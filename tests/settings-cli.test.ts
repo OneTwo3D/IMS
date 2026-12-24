@@ -74,9 +74,21 @@ const SET = ['--by', 'jan', '--reason', 'switchover step M']
 
 test('allowlist contains exactly the switches that exist on development, and none is a credential', () => {
   assert.deepEqual([...SYSTEM_SWITCH_KEYS].sort(), [
-    'first_load_mintsoft_archive_enabled', 'landed_cost_floor_cogs_enabled', 'mintsoft_align_up_requires_receipt_evidence', 'mintsoft_asn_send_supplier_enabled', 'mintsoft_asn_supplier_required', 'mintsoft_parent_sku_delete_enabled', 'mintsoft_product_parity_enabled', 'mintsoft_supplier_create_enabled', 'mobile_api_enabled', 'purchase_event_fx_rates_enabled', 'refund_delete_enabled', 'refund_returns_in_transit_enabled', 'return_condition_check_enabled', 'sales_order_discount_tax_apportion_enabled', 'stock_adjustment_reason_cost_required', 'stock_adjustment_release_reserved', 'storefront_customer_email_enabled', 'trackship_refire_enabled', 'wc_invoice_document_enabled', 'wc_invoice_note_enabled', 'wc_order_amendment_unpaid_rewrite_enabled', 'wc_order_amendment_write_enabled', 'wc_refund_credit_note_parity_enabled', 'wc_release_unpaid_pending_reservations_enabled', 'wc_withdrawal_outcome_enabled', 'wms_despatch_date_enabled', 'wms_despatch_quantity_check_enabled', 'wms_merge_candidate_mode', 'wms_merge_hold_enabled', 'wms_mixed_warehouse_push_enabled', 'wms_refund_remainder_task_enabled', 'wms_sku_rename_remap_enabled', 'xero_coupon_demo_checks_passed', 'xero_coupon_discount_account_enabled', 'xero_coupon_reclass_journals_posted', 'xero_credit_note_allocation_enabled', 'xero_credit_note_duplicate_check_enabled', 'xero_defer_unpaid_invoiced_revenue_enabled', 'xero_parallel_draft_invoice_prefix', 'xero_parallel_draft_sales_invoices_enabled', 'xero_refund_payment_cash_out_date_enabled', 'xero_store_credit_settlement_enabled',
+    'cart_comparison_enabled', 'cart_engine_enabled', 'first_load_mintsoft_archive_enabled', 'landed_cost_floor_cogs_enabled', 'mintsoft_align_up_requires_receipt_evidence', 'mintsoft_asn_send_supplier_enabled', 'mintsoft_asn_supplier_required', 'mintsoft_parent_sku_delete_enabled', 'mintsoft_product_parity_enabled', 'mintsoft_supplier_create_enabled', 'mobile_api_enabled', 'purchase_event_fx_rates_enabled', 'refund_delete_enabled', 'refund_returns_in_transit_enabled', 'return_condition_check_enabled', 'sales_order_discount_tax_apportion_enabled', 'stock_adjustment_reason_cost_required', 'stock_adjustment_release_reserved', 'storefront_customer_email_enabled', 'trackship_refire_enabled', 'wc_invoice_document_enabled', 'wc_invoice_note_enabled', 'wc_order_amendment_unpaid_rewrite_enabled', 'wc_order_amendment_write_enabled', 'wc_refund_credit_note_parity_enabled', 'wc_release_unpaid_pending_reservations_enabled', 'wc_withdrawal_outcome_enabled', 'wms_despatch_date_enabled', 'wms_despatch_quantity_check_enabled', 'wms_merge_candidate_mode', 'wms_merge_hold_enabled', 'wms_mixed_warehouse_push_enabled', 'wms_refund_remainder_task_enabled', 'wms_sku_rename_remap_enabled', 'xero_coupon_demo_checks_passed', 'xero_coupon_discount_account_enabled', 'xero_coupon_reclass_journals_posted', 'xero_credit_note_allocation_enabled', 'xero_credit_note_duplicate_check_enabled', 'xero_defer_unpaid_invoiced_revenue_enabled', 'xero_parallel_draft_invoice_prefix', 'xero_parallel_draft_sales_invoices_enabled', 'xero_refund_payment_cash_out_date_enabled', 'xero_store_credit_settlement_enabled',
   ])
   for (const k of SYSTEM_SWITCH_KEYS) assert.equal(SENSITIVE_SETTING_KEYS.has(k), false)
+})
+
+test('the comparison switch refuses to turn on while the engine is off', async () => {
+  const argv = ['--key', 'cart_comparison_enabled', '--value', 'true', ...SET, '--yes', '--confirm-admin']
+  const refused = await run('set', argv)
+  assert.equal(refused.code, 3)
+  assert.match(refused.err, /cart_engine_enabled/)
+  assert.equal(refused.f.transactions, 0)
+  assert.equal(refused.f.settings.size, 0)
+  const ok = await run('set', argv, fakeDb({ cart_engine_enabled: 'true' }))
+  assert.equal(ok.code, 0, ok.err)
+  assert.equal(ok.f.settings.get('cart_comparison_enabled')!.value, 'true')
 })
 
 // [mutation: the first-load archive switch defaults on, or is not ADMIN] (it lets an operator command write to the LIVE warehouse)

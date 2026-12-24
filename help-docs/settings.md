@@ -480,6 +480,15 @@ All reset options require a typed confirmation to prevent accidental data loss.
 
 If you need to change the organisation base currency after setup, use a database reset and reconfigure the system from scratch.
 
+### Cart engine (built, switched off)
+
+IMS has two switches for its own cart engine, which will price a basket in IMS. Both are **off**, and no screen or scheduled job uses either of them yet, so nothing behaves differently.
+
+- `cart_engine_enabled` (off by default): the cart engine itself.
+- `cart_comparison_enabled` (off by default): the comparison of the engine's quotes with shop orders. It can only be turned on while `cart_engine_enabled` is on, and `cart_engine_enabled` cannot be turned off while it is on.
+
+Both are administrator switches with no settings screen: they are set on the server with `npm run settings:set ... --yes --confirm-admin`.
+
 ### Cron jobs
 
 The system relies on scheduled jobs to keep external systems in sync and to maintain data hygiene. They are managed on **Settings > System > Scheduler**: each job has an on/off switch and a frequency, grouped by area (System, WooCommerce, Xero, Mintsoft and WMS groups only appear when that plugin is on). Change what you need and press **Save & Apply**; the system writes the schedule into the server's crontab. Each cron endpoint requires the `CRON_SECRET` bearer header in the request.
