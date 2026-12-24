@@ -236,7 +236,7 @@ function cannotBeComplete(state: QuoteState, input: QuoteInput, facts: QuoteFact
 
 function dutyFee(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, facts: QuoteFacts, eu: EuContext | null): Outcome {
   // Without a chosen option there is nothing to ask about; the shipping step has given the reason.
-  if (!state.shipping) return notAsked('shipping_not_chosen')
+  if (!state.shipping && !state.shippingNotNeeded) return notAsked('shipping_not_chosen')
   if (isPartBasket(state)) return notAsked('part_basket') // the quote has its reason from the line left out
   if (includesDuties(state)) {
     const alone = eu ? handlingAlone(eu) : {}
@@ -278,13 +278,13 @@ export function needsDutyAnswer(state: QuoteState, input: QuoteInput, facts: Quo
 
 /**
  * What the duty provider is asked, from the state after step 5, as the shop's plugin builds it. Null where the duty step would not use an answer
- * (`needsDutyAnswer`): not `eu_ddp` or an export delivered duty paid, no lines or a part of the basket only, no chosen option, an option that
+ * (`needsDutyAnswer`): not `eu_ddp` or an export delivered duty paid, no lines or a part of the basket only, no chosen option where one is needed, an option that
  * includes duties, duty or fee settings that are missing or unusable, a fee rate that is missing, or a quote that cannot be complete anyway. An origin country that is none is sent as unknown.
  */
 export function buildDutyRequest(state: QuoteState, input: QuoteInput, facts: QuoteFacts): DutyRequest | null {
   const { treatment, shipping } = state
   const settings = facts.dutyConfig
-  if (!needsDutyAnswer(state, input, facts) || !input.shipTo || !treatment || !shipping || !settings) return null
+  if (!needsDutyAnswer(state, input, facts) || !input.shipTo || !treatment || (!shipping && !state.shippingNotNeeded) || !settings) return null
 
   const lines: DutyRequest['lines'] = state.lines.map((line) => {
     const code = line.hsCodes.map((raw) => raw.replace(/\D/g, '')).find((digits) => digits !== '')
@@ -306,7 +306,7 @@ export function buildDutyRequest(state: QuoteState, input: QuoteInput, facts: Qu
     importCountry: customsCountry(treatment),
     importState: input.shipTo.state?.trim().toUpperCase() || null,
     currency: input.currency,
-    shippingNet: shipping.net,
+    shippingNet: shipping?.net ?? toMoney('0'), // nothing shipped
     importType: treatment.scheme === 'export' && input.customerType === 'business' ? 'commercial' : 'private',
     transportMode: settings.transportMode,
     preferentialRates: settings.preferentialRates,

@@ -160,6 +160,7 @@ export function replayCatalogueOf(recording: WooRecording, settings: ReplaySetti
         hsCodes: entry.hsCode ? [entry.hsCode] : [], countryOfOrigin: entry.countryOfOrigin ?? null, weightKg: entry.weight ?? null,
         oversellAllowed: false, lengthCm: entry.length ?? null, widthCm: entry.width ?? null, heightCm: entry.height ?? null,
         shippingClass: entry.shippingClass ?? null, originCodes: terms.originCodes, isBackorder: false,
+        virtual: terms.virtual ?? entry.virtual ?? null,
       },
     }
   }

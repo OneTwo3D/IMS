@@ -19,7 +19,7 @@ import type { Quote, QuoteLine } from '@/lib/domain/cart/quote/types'
 import {
   EMPTY_FORM, STEP_NAMES, addShippingRow, applyCustomer, buildRequest, codesProblem, detailText, differsFromPriced, discountUnknown, dropUnpricedChoice,
   enterChoice, feeUnknown, latestOnly, leaveShippingPrice, money, percent, pricedShippingRows, pricedSummary, reasonSentence, rejectionText,
-  removeShippingRow, setShippingRow, settleChoice, silentSources, taxRows, traceText, type BasketFormState,
+  removeShippingRow, setShippingRow, afterQuote, silentSources, taxRows, traceText, type BasketFormState,
 } from './quote-texts'
 
 export type QuoteCustomer = {
@@ -324,6 +324,9 @@ export function QuoteResultView({ quote, labels = {}, taxRateNames = {}, summary
 
       <Card className="space-y-2 p-4">
         <h2 className="font-semibold">Shipping and fees</h2>
+        {quote.trace.some((entry) => entry.code === 'shipping_not_needed') && (
+          <p className="text-sm">Nothing has to be shipped: every product in this basket is virtual.</p>
+        )}
         <Table>
           <TableHeader>
             <TableRow>{['Charge', 'Net', 'VAT rate', 'VAT'].map((head) => <TableHead key={head}>{head}</TableHead>)}</TableRow>
@@ -431,13 +434,12 @@ export function CartQuoteClient({ customers, currencies, taxRateNames }: { custo
     try {
       const quote = await runTestQuote(input, options)
       if (isLatest()) {
-        // Typed rows are listed by the form itself; free shipping and Calcurates' options are chosen by their own ids.
-        const listed = quote.shippingOptions.filter((option) => option.source === 'free_shipping' || submitted.providers === 'live')
-        const settled = settleChoice(submitted, listed)
-        setOffered(listed)
+        const after = afterQuote(submitted, offered, quote)
+        const settled = after.settle(submitted)
+        setOffered(after.offered)
         setResult({ quote, priced: settled.form })
         if (settled.dropped) {
-          setForm((current) => settleChoice(current, listed).form)
+          setForm((current) => after.settle(current).form)
           setDropped((count) => count + 1)
           setNotice(true)
         }

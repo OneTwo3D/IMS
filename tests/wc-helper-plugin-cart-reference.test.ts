@@ -306,6 +306,7 @@ type Shop = {
   related?: [object: number, termTaxonomyId: number][]
   names?: [termId: number, slug: string][]
   termMeta?: [termId: number, key: string, value: string][]
+  meta?: [post: number, key: string, value: string][]
 }
 const serialised = (members: Record<string, number>) => `a:${Object.keys(members).length}:{${Object.entries(members).map(([k, v]) => `s:${k.length}:"${k}";i:${v};`).join('')}}`
 const group = (ttid: number, taxonomy: 'post_translations' | 'term_translations', members: Record<string, number>): NonNullable<Shop['terms']>[number] => [ttid, ttid, taxonomy, 0, serialised(members)]
@@ -339,6 +340,7 @@ echo json_encode(['code' => $resp instanceof WP_Error ? $resp->code : $resp->sta
     db.prepare('INSERT INTO wp_postmeta VALUES (?, ?, ?)').run(post, '_sku', sku)
     db.prepare('INSERT INTO wp_postmeta VALUES (?, ?, ?)').run(post, '_price', '12.34')
   }
+  for (const row of shop.meta ?? []) db.prepare('INSERT INTO wp_postmeta VALUES (?, ?, ?)').run(...row)
   for (const row of shop.terms ?? []) db.prepare('INSERT INTO wp_term_taxonomy VALUES (?, ?, ?, ?, ?)').run(...row)
   for (const row of shop.related ?? []) db.prepare('INSERT INTO wp_term_relationships VALUES (?, ?)').run(...row)
 
@@ -351,7 +353,7 @@ echo json_encode(['code' => $resp instanceof WP_Error ? $resp->code : $resp->sta
 /** The relationships that make ids members of the translation group row `termTaxonomyId`. */
 const members = (termTaxonomyId: number, ...ids: number[]): [number, number][] => ids.map((id) => [id, termTaxonomyId])
 
-const product = (id: string, over: Record<string, unknown> = {}) => ({ id, parent_id: null, variation: false, sku: null, group: null, sellable: true, category_ids: [], brand_ids: [], shipping_class: null, origin_codes: [], ...over })
+const product = (id: string, over: Record<string, unknown> = {}) => ({ id, parent_id: null, variation: false, sku: null, group: null, sellable: true, category_ids: [], brand_ids: [], shipping_class: null, origin_codes: [], virtual: false, ...over })
 const variation = (id: string, parent: string | null, over: Record<string, unknown> = {}) => product(id, { parent_id: parent, variation: true, ...over })
 
 const SHOP_DB: Shop = {
@@ -402,8 +404,8 @@ test('catalogue map: every product and variation that is not trash, with transla
   })
   // No name, title or price reaches the answer, and the number of queries does not depend on the number of products.
   assert.doesNotMatch(JSON.stringify(out.data), /Name of|German category|12\.34|NOT-A-PRODUCT|GONE/)
-  assert.equal(out.queries.length, 7)
-  assert.equal(catalogue({ posts: [[1, 'product', 'publish', 0]] }).queries.length, 7)
+  assert.equal(out.queries.length, 8)
+  assert.equal(catalogue({ posts: [[1, 'product', 'publish', 0]] }).queries.length, 8)
 })
 
 test('catalogue map: without Polylang every group is null, and without brands the list is empty', () => {
@@ -472,7 +474,7 @@ test('catalogue map: a post and a term with the same id stay in their own transl
 })
 
 test('catalogue map: a database error in any of its queries is an error, never a partial list', () => {
-  for (let query = 0; query < 7; query++) {
+  for (let query = 0; query < 8; query++) {
     assert.equal(catalogue(SHOP_DB, { failing: query }).code, 'oti_cart_catalogue_unreadable', `error in query ${query}`)
     assert.equal(catalogue(SHOP_DB, { nothing: query }).code, 'oti_cart_catalogue_unreadable', `no result of query ${query}`)
   }
@@ -501,4 +503,19 @@ test('catalogue map: a failed read of the shipping classes or the origins fails 
     assert.equal(catalogue(shop, { failing }).code, 'oti_cart_catalogue_unreadable', `query ${failing}`)
     assert.equal(catalogue(shop, { nothing: failing }).code, 'oti_cart_catalogue_unreadable', `query ${failing}`)
   }
+})
+
+test('catalogue map: virtual is the product\'s or variation\'s own _virtual meta, never its parent\'s', () => {
+  const out = catalogue({
+    posts: [[1, 'product', 'publish', 0], [2, 'product_variation', 'publish', 1], [3, 'product_variation', 'publish', 1], [4, 'product', 'publish', 0], [5, 'product', 'publish', 0]],
+    meta: [[1, '_virtual', 'yes'], [3, '_virtual', 'yes'], [4, '_virtual', 'no'], [5, '_downloadable', 'yes']],
+  })
+  assert.equal(out.code, 200)
+  assert.deepEqual((out.data!.products as { id: string; virtual: boolean }[]).map((p) => [p.id, p.virtual]), [['1', true], ['2', false], ['3', true], ['4', false], ['5', false]])
+})
+
+test('catalogue map: a failed read of the virtual products fails the whole read', () => {
+  const shop: Shop = { posts: [[1, 'product', 'publish', 0]] }
+  assert.equal(catalogue(shop, { failing: 7 }).code, 'oti_cart_catalogue_unreadable')
+  assert.equal(catalogue(shop, { nothing: 7 }).code, 'oti_cart_catalogue_unreadable')
 })

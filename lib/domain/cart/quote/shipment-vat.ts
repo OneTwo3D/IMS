@@ -28,7 +28,7 @@ export type VatPart = VatRate & { tax: Decimal }
 export type ShipmentVat = {
   standard: VatRate | null
   lines: (VatPart | null)[] // in the order of state.lines
-  shipping: VatPart | null // on state.shipping's price; on nothing while no option is chosen
+  shipping: VatPart | null // on state.shipping's price; on nothing while no option is chosen, and none where nothing is shipped
   specialRegion: SpecialVatRegion | null
   problems: ('vat_rate_unusable' | 'vat_rate_ambiguous')[] // why configured rates that are needed are not known
 }
@@ -74,11 +74,12 @@ const on = (rate: VatRate | null, net: Decimal): VatPart | null => rate && { ...
 
 export function shipmentVat(state: QuoteState, input: QuoteInput, facts: QuoteFacts): ShipmentVat {
   const shippingNet = state.shipping ? requireDecimal(state.shipping.net) : toDecimal(0)
+  const notShipped = state.shippingNotNeeded ? on(NO_VAT, toDecimal(0)) : null // whatever the rates are, there is no shipping to tax
   if (state.treatment?.vatRemoved || state.treatment?.scheme === 'export') {
     return { standard: NO_VAT, lines: state.lines.map((line) => on(NO_VAT, requireDecimal(line.net))), shipping: on(NO_VAT, shippingNet), specialRegion: null, problems: [] }
   }
   const specialRegion = specialVatRegion(input.shipTo)
-  if (specialRegion) return { standard: null, lines: state.lines.map(() => null), shipping: null, specialRegion, problems: [] }
+  if (specialRegion) return { standard: null, lines: state.lines.map(() => null), shipping: notShipped, specialRegion, problems: [] }
 
   const products = new Map((facts.products ?? []).map((p) => [p.productId, p]))
   const categories = state.lines.map((line) => products.get(line.productId)?.taxCategory ?? 'STANDARD')
@@ -99,7 +100,7 @@ export function shipmentVat(state: QuoteState, input: QuoteInput, facts: QuoteFa
       ? rates.reduce((highest, rate) => (toDecimal(rate!.taxRate).gt(toDecimal(highest!.taxRate)) ? rate : highest))
       : null
   }
-  return { standard, lines: state.lines.map((line, i) => on(rates[i]!, requireDecimal(line.net))), shipping: on(shippingRate, shippingNet), specialRegion, problems: [...problems] }
+  return { standard, lines: state.lines.map((line, i) => on(rates[i]!, requireDecimal(line.net))), shipping: notShipped ?? on(shippingRate, shippingNet), specialRegion, problems: [...problems] }
 }
 
 /** Every line of the input is priced, and no rule or coupon that could change what it comes to is left unjudged. */

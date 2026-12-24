@@ -99,7 +99,7 @@ test('cart quote facts', { skip }, async (t) => {
     euFeeConfig: async () => ({}),
   })
   // With no catalogue the shipping request is not made; the override stands for the provider where a complete quote is wanted.
-  const known = () => ({ ...deps(), catalogue: async () => ({ ok: true as const, value: { maps: { productIdByExternal: new Map(), categoryIdByExternal: new Map(), brandIdByExternal: new Map(), sellableProductIds: new Set<string>() }, termsByProductId: new Map([[variant, { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null }], [dear, { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null }]]) } }) })
+  const known = () => ({ ...deps(), catalogue: async () => ({ ok: true as const, value: { maps: { productIdByExternal: new Map(), categoryIdByExternal: new Map(), brandIdByExternal: new Map(), sellableProductIds: new Set<string>() }, termsByProductId: new Map([[variant, { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: null }], [dear, { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: null }]]) } }) })
 
   await t.test('gathers products, rates and prices and calls providers once', async () => {
     const d = known()

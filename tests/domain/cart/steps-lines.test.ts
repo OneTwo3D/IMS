@@ -23,7 +23,7 @@ const product = (over: Partial<ProductFact> = {}): ProductFact => ({
   productId: 'p1', sku: 'SKU-1', name: 'Part', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
   salesPriceBase: '4.99', salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
   parentProductId: null, categoryIds: ['c1'], categoryIdsWithAncestors: ['c1'], brandIds: [], hsCodes: ['848590'], countryOfOrigin: 'GB', weightKg: '0.1', oversellAllowed: false,
-  lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, ...over,
+  lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: null, ...over,
 })
 
 const rate = (surchargePercent: string): FxFact => ({ ok: true, rate: '1.17300000', surchargePercent, asOf: '2026-12-24T00:00:00.000Z' })

@@ -36,7 +36,8 @@ const number = (value: string | null): number | undefined => (value !== null && 
  * comes to read another attribute needs it added here.
  *
  * `is_featured` must be present: the two catch-all packing rules match it true and false and use the same boxes, so a product without it
- * would match neither. `virtual` and `downloadable`: the engine cannot tell them yet, and the shop leaves such products out of the request.
+ * would match neither. `virtual` is always false: a virtual line is
+ * never sent (buildShippingRequest leaves it out). `downloadable`: the engine cannot tell it yet, and the shop leaves such products out of the request.
  */
 export const CALCURATES_ATTRIBUTES: ReadonlyArray<readonly [string, (line: Line) => unknown]> = [
   ['sku', (line) => line.sku],
@@ -105,6 +106,8 @@ const idOf = (value: unknown): string => {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new Unreadable()
   return String(value)
 }
+/** A list the published format lets be null or absent: read as empty. */
+const optionalList = (value: unknown): Obj[] => (value === null || value === undefined ? [] : list(value))
 const priority = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) ? value : null)
 
 /** The label the shop's plugin makes: the display name, else the name, and the additional texts bracketed directly behind it. Null without a name. */
@@ -126,7 +129,11 @@ function succeeded(data: unknown): Found[] {
   const found: Found[] = []
   const add = (id: string, holder: Obj, label: string | null, at: number | null, itemAt: number | null = null) =>
     found.push({ id: `calcurates:${id}`, label, rate: holder.rate, priority: at, itemPriority: itemAt })
-  const good = (rows: Obj[]) => rows.filter((row) => row.success === true)
+  // `success` says at every level whether there is a price. Anything but true or false is an answer of another shape, not a failed rate.
+  const good = (rows: Obj[]) => rows.filter((row) => {
+    if (typeof row.success !== 'boolean') throw new Unreadable()
+    return row.success
+  })
 
   for (const group of ['flatRates', 'freeShipping', 'mergedShippingOptions', 'cheapestMergedShippingOptions']) {
     for (const rate of good(list(groups[group]))) add(idOf(rate.id), rate, labelOf(rate), priority(rate.priority))
@@ -139,7 +146,7 @@ function succeeded(data: unknown): Found[] {
   }
   /** One option for each rate of a carrier: its services together. */
   const carrierRates = (carrier: Obj, prefix: string, at: number | null) => {
-    for (const rate of good(list(carrier.rates))) {
+    for (const rate of good(optionalList(carrier.rates))) {
       const services = list(rate.services)
       const names = services.map(labelOf)
       const carrierName = labelOf(carrier)
@@ -150,7 +157,7 @@ function succeeded(data: unknown): Found[] {
   }
   for (const carrier of good(list(groups.carriers))) carrierRates(carrier, '', priority(carrier.priority))
   for (const shopping of good(list(groups.rateShopping))) {
-    for (const carrier of good(list(shopping.carriers))) carrierRates(carrier, `${idOf(shopping.id)}_`, priority(shopping.priority))
+    for (const carrier of good(optionalList(shopping.carriers))) carrierRates(carrier, `${idOf(shopping.id)}_`, priority(shopping.priority))
   }
   return found
 }

@@ -8,7 +8,7 @@ import type { QuoteFacts, QuoteState, QuoteStep, QuoteTotals } from '../types'
  *
  * A total that is not wholly known is left out, never shown as if whole:
  * - goods subtotal, rule, coupon, goods net: a line was left out. All but the subtotal also where a rule or coupon could not be judged.
- * - shipping: no option is chosen.
+ * - shipping: no option is chosen (where nothing is shipped it is 0 and known).
  * - fees: as the goods net, or the duty step could not work out every fee.
  * - tax: as the fees, or shipping is not chosen, or a rate is missing. Where VAT is removed or the goods are exported it is zero whatever else is,
  *   except an export decided by the value of the goods (Norway) while the goods are not wholly known.
@@ -53,7 +53,7 @@ export const applyTotals: QuoteStep = (state, input, facts) => {
 
   const { treatment } = state
   const noVat = treatment !== null && (treatment.vatRemoved || (treatment.scheme === 'export' && !exportNotSettled(state, input)))
-  const parts = noVat ? [] : feesKnown && state.treatment && state.shipping ? taxParts(state, facts) : null
+  const parts = noVat ? [] : feesKnown && state.treatment && (state.shipping || state.shippingNotNeeded) ? taxParts(state, facts) : null
   const tax = parts && add(parts.map((part) => part.tax))
 
   const totals: QuoteState['totals'] = {

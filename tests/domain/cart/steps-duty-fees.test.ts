@@ -24,7 +24,7 @@ const product = (productId: string, price: string, over: Partial<ProductFact> = 
   productId, sku: `SKU-${productId}`, name: `Item ${productId}`, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
   salesPriceBase: price, salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
   parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: ['8477.80'], countryOfOrigin: 'CN', weightKg: null, oversellAllowed: false,
-  lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, ...over,
+  lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: null, ...over,
 })
 
 const vat = (countryCode: string, rate = 0.21, over: Partial<TaxRateCandidate> = {}): TaxRateCandidate => ({

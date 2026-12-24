@@ -36,7 +36,7 @@ export function emptyState(): QuoteState {
   return {
     fxRateToBase: null, lines: [], fees: [], shipping: null, shippingOptions: [], treatment: null, rejectedCodes: [], trace: [],
     reasons: [], acceptedCoupons: [], ordinaryCouponAccepted: false, freeShippingByCoupon: false, spendNotJudged: false, feesComplete: false,
-    totals: {}, credit: { applied: [], total: '0.00' }, amountDue: null,
+    totals: {}, shippingNotNeeded: false, credit: { applied: [], total: '0.00' }, amountDue: null,
   }
 }
 
@@ -50,7 +50,7 @@ const TOTALS: Record<keyof CompleteQuote['totals'], true> = {
 function missingParts(state: QuoteState): string[] {
   const parts: [string, unknown][] = [
     ...Object.keys(TOTALS).map((key): [string, unknown] => [key, state.totals[key as keyof CompleteQuote['totals']]]),
-    ['amountDue', state.amountDue], ['treatment', state.treatment], ['shipping', state.shipping],
+    ['amountDue', state.amountDue], ['treatment', state.treatment], ['shipping', state.shippingNotNeeded ? true : state.shipping], // none where nothing is shipped
   ]
   return parts.filter(([, value]) => value === undefined || value === null).map(([name]) => name)
 }

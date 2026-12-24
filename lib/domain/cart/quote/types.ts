@@ -93,6 +93,7 @@ export type QuoteState = Omit<QuoteBody, 'engineVersion' | 'currency' | 'pricedA
   spendNotJudged: boolean // an accepted coupon's minimum or maximum spend could not be judged, for want of a VAT rate
   feesComplete: boolean // set by the duty step: every fee the quote owes is in `fees`
   totals: Partial<CompleteQuote['totals']>
+  shippingNotNeeded: boolean // every line is virtual: there is no option to choose and the shipping is 0
   credit: CompleteQuote['credit']
   amountDue: Money | null
 }
@@ -107,6 +108,7 @@ export type ProductFact = {
   hsCodes: string[]; countryOfOrigin: string | null; weightKg: string | null; oversellAllowed: boolean
   lengthCm: string | null; widthCm: string | null; heightCm: string | null // lengthCm is Product.depthCm: the WooCommerce import stores the shop's length there
   shippingClass: string | null; originCodes: string[] | null; isBackorder: boolean
+  virtual: boolean | null // the shop's own flag of this product or variation; null: not known
 }
 
 // rate: 1 base unit = rate quote-currency units, exactly as fx_rates stores it (before any surcharge).

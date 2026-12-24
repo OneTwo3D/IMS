@@ -376,6 +376,7 @@ export type WooCatalogueRead = {
     // Helper 1.7.0 and later; absent from an older answer, which is "not known", not "none".
     shippingClass?: string | null // the class slug; a variation without one has its parent's
     originCodes?: string[] // the origin codes of the product (a variation: of its parent); [] where it has no origin
+    virtual?: boolean // the product's or variation's own flag
   }[]
   /** Every `group` here and above is the id of one of the copies: the default language's where there is one, else the lowest. */
   categories: { id: string; parentId: string | null; group: string | null }[]
@@ -413,6 +414,7 @@ function catalogueOf(root: Record<string, unknown>): WooCatalogueRead {
       sellable: row.sellable as boolean, categoryIds: termsOf(row.category_ids, categories.ids), brandIds: termsOf(row.brand_ids, brands.ids),
       ...(row.shipping_class === undefined ? {} : { shippingClass: row.shipping_class === null ? null : text(row.shipping_class) || refuseCatalogue() }),
       ...(row.origin_codes === undefined ? {} : { originCodes: Array.isArray(row.origin_codes) ? row.origin_codes.map(text) : refuseCatalogue() }),
+      ...(row.virtual === undefined ? {} : { virtual: typeof row.virtual === 'boolean' ? row.virtual : refuseCatalogue() }),
     }
     // A variation has its parent's terms and none of its own.
     if (product.variation && product.categoryIds.length + product.brandIds.length > 0) refuseCatalogue()

@@ -174,7 +174,7 @@ test('a cost is rounded to 2 decimals half up, and zero is a price', async () =>
 
 test('a rate that did not succeed, at any level, is no option', async () => {
   const options = await values({
-    flatRates: [flat(1, { success: false, message: 'Not for you' }), flat(2, { success: 'yes' })],
+    flatRates: [flat(1, { success: false, message: 'Not for you' }), flat(2, { success: false })],
     tableRates: [{ id: 3, name: 'T', success: false, methods: [flat(31)] }],
     carriers: [{ id: 4, name: 'C', success: false, rates: [{ success: true, rate: rate(1), services: [{ id: 41, name: 'S' }] }] }, { id: 5, name: 'C', success: true, rates: [{ success: false, rate: null, services: [] }] }],
     rateShopping: [{ id: 6, name: 'R', success: false, carriers: [{ id: 61, name: 'C', success: true, rates: [{ success: true, rate: rate(1), services: [{ id: 62, name: 'S' }] }] }] }],
@@ -235,5 +235,48 @@ test('the fixtures hold nothing of an account or of a person', () => {
   for (const file of files) {
     const text = readFileSync(join(FIXTURES, file), 'utf8')
     for (const forbidden of ['accountNumber', '@', '+44', 'surcharge', 'baseRate']) assert.ok(!text.includes(forbidden), `${file}: ${forbidden}`)
+  }
+})
+
+test('a success that is not a boolean, at any level, makes the whole answer unreadable', async () => {
+  const carrier = (over: Json) => ({ id: 30, name: 'C', success: true, rates: [{ success: true, rate: rate(1), services: [{ id: 31, name: 'S' }] }], ...over })
+  for (const success of [1, 'yes', undefined]) {
+    const bad: Json[] = [
+      { flatRates: [flat(2, { success })] },
+      { freeShipping: [flat(2, { success })] },
+      { tableRates: [{ id: 3, name: 'T', success, methods: [flat(31)] }] },
+      { tableRates: [{ id: 3, name: 'T', success: true, methods: [flat(31, { success })] }] },
+      { inStorePickups: [{ id: 7, name: 'P', success, stores: [flat(71)] }] },
+      { inStorePickups: [{ id: 7, name: 'P', success: true, stores: [flat(71, { success })] }] },
+      { carriers: [carrier({ success })] },
+      { carriers: [carrier({ rates: [{ success, rate: rate(1), services: [{ id: 31, name: 'S' }] }] })] },
+      { rateShopping: [{ id: 6, name: 'R', success, carriers: [carrier({})] }] },
+      { rateShopping: [{ id: 6, name: 'R', success: true, carriers: [carrier({ success })] }] },
+      { mergedShippingOptions: [flat(8, { success })] },
+      { cheapestMergedShippingOptions: [flat(9, { success })] },
+    ]
+    for (const one of bad) {
+      const answer = { ...one, flatRates: [...((one.flatRates as Json[] | undefined) ?? []), flat(1)] }
+      assert.deepEqual(await provider(response(answer)).options(), UNREADABLE, `${String(success)} ${Object.keys(one).join()}`)
+    }
+  }
+})
+
+for (const absent of [null, undefined]) {
+  test(`a successful carrier with rates ${String(absent)} gives no option and loses no other`, async () => {
+    assert.deepEqual((await values({ flatRates: [flat(1)], carriers: [{ id: 30, name: 'C', success: true, rates: absent }] })).map((o) => o.id), ['calcurates:1'])
+  })
+  test(`rate shopping with carriers ${String(absent)} gives no option and loses no other`, async () => {
+    assert.deepEqual((await values({ flatRates: [flat(1)], rateShopping: [{ id: 6, name: 'R', success: true, carriers: absent }] })).map((o) => o.id), ['calcurates:1'])
+  })
+  test(`a rate shopping carrier with rates ${String(absent)} gives no option and loses no other`, async () => {
+    const shopping = { id: 6, name: 'R', success: true, carriers: [{ id: 61, name: 'C', success: true, rates: absent }] }
+    assert.deepEqual((await values({ flatRates: [flat(1)], rateShopping: [shopping] })).map((o) => o.id), ['calcurates:1'])
+  })
+}
+
+test('the eight groups, the methods of a table and the stores of a pickup stay strict', async () => {
+  for (const over of [{ carriers: null }, { rateShopping: null }, { tableRates: [{ id: 3, name: 'T', success: true, methods: null }] }, { inStorePickups: [{ id: 7, name: 'P', success: true, stores: null }] }]) {
+    assert.deepEqual(await provider(response({ flatRates: [flat(1)], ...over })).options(), UNREADABLE, JSON.stringify(over))
   }
 })

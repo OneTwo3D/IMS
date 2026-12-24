@@ -10,6 +10,10 @@ import type { IncompleteReason, ProviderResult, QuoteFacts, QuoteInput, QuoteSta
 /**
  * Step 4: shipping.
  *
+ * A basket of virtual products only needs no shipping, as `WC_Cart::needs_shipping` says it: no option is offered or chosen (an id in the input is
+ * ignored), no provider is asked, the shipping is 0 and nothing about shipping makes the quote incomplete (trace `shipping_not_needed`). Every line of
+ * the input must be priced and known to be virtual. Otherwise a virtual line is only left out of the provider's request, as the shop's plugin does.
+ *
  * The options are the free one of the destination (free-shipping.ts), first, and the provider's. None is chosen for the customer. A provider that
  * failed, answered nothing or gave an answer that cannot be read is `shipping_unavailable`, never a price of zero; choosing the free option does not
  * need the provider. An answer cannot be read when a price is not a plain amount of at most 2 decimals, an id is repeated, or an id has the form of
@@ -65,9 +69,18 @@ function providerOptions(answer: ProviderResult<ShippingOption[]> | undefined, c
   }
 }
 
+/** Every line of the input is priced, and the shop says each of them is virtual. */
+function needsNoShipping(state: QuoteState, input: QuoteInput, facts: QuoteFacts): boolean {
+  const virtual = new Set((facts.products ?? []).filter((product) => product.virtual === true).map((product) => product.productId))
+  return state.lines.length === new Set(input.lines.map((line) => line.productId)).size && state.lines.every((line) => virtual.has(line.productId))
+}
+
 export const applyShipping: QuoteStep = (state, input, facts) => {
   if (!input.shipTo || state.lines.length === 0) return state
   if (destinationCountry(input.shipTo.country) === null) return { ...state, reasons: [...state.reasons, 'no_address'] }
+  if (needsNoShipping(state, input, facts)) {
+    return { ...state, shippingNotNeeded: true, totals: { ...state.totals, shippingNet: toMoney('0') }, trace: [...state.trace, { step: 4, code: 'shipping_not_needed', detail: {} }] }
+  }
   const reasons: IncompleteReason[] = []
   const isBase = input.currency === facts.baseCurrency
   const fx = usableRate(facts)
@@ -122,7 +135,8 @@ export const applyShipping: QuoteStep = (state, input, facts) => {
 
 /**
  * What the shipping provider is asked, from the state after step 3. Null where there is nothing true to ask: no address or an unknown country, no lines, or a basket of
- * which a line was left out (rates for a part of it would be wrong).
+ * which a line was left out (rates for a part of it would be wrong), or nothing to
+ * ship. Virtual lines are left out; `goodsNet` stays that of the whole basket (the shop's plugin sends no sum).
  *
  * `categoryIds` are the product's own categories (a variant: its parent's), not their parents: the shop's shipping plugin sends
  * `$product->get_category_ids()`. The VAT number goes only for an EU-27 business whose identifier is accepted, as on the shop, and it is that
@@ -132,12 +146,14 @@ export function buildShippingRequest(state: QuoteState, input: QuoteInput, facts
   const { goodsNet } = state.totals
   if (!input.shipTo || destinationCountry(input.shipTo.country) === null || state.lines.length === 0 || goodsNet === undefined) return null
   if (state.reasons.includes('product_unavailable') || state.reasons.includes('no_exchange_rate')) return null
+  if (needsNoShipping(state, input, facts)) return null
 
   const products = new Map((facts.products ?? []).map((p) => [p.productId, p]))
   const lines: ShippingRequest['lines'] = []
   for (const line of state.lines) {
     const product = products.get(line.productId)
     if (!product) return null
+    if (product.virtual === true) continue // the shop's plugin does not send it
     lines.push({
       productId: line.productId, sku: line.sku, quantity: line.quantity, unitPrice: line.unitPrice, net: line.net, weightKg: line.weightKg, categoryIds: line.categoryIds,
       lengthCm: product.lengthCm, widthCm: product.widthCm, heightCm: product.heightCm,

@@ -442,3 +442,14 @@ test('catalogue map: shipping class and origin codes are read where the plugin s
     assert.deepEqual(await answer([{ ...PRODUCT, ...bad }]), { ok: false, code: 'unreadable' }, JSON.stringify(bad))
   }
 })
+
+test('catalogue map: virtual is read where the plugin sends it, absent where it does not, and a boolean only', async () => {
+  const answer = async (products: Record<string, unknown>[]) => fetchWooCatalogueMap(fake(() => json({ ...CATALOGUE, products })).deps)
+  const sent = await answer([{ ...PRODUCT, virtual: true }, { ...PRODUCT, id: '12', group: null, virtual: false }])
+  assert.ok(sent.ok)
+  assert.deepEqual(sent.value.products.map((p) => p.virtual), [true, false])
+  const older = await answer([PRODUCT])
+  assert.ok(older.ok)
+  assert.ok(!('virtual' in older.value.products[0]!))
+  for (const virtual of [null, 'yes', 1]) assert.deepEqual(await answer([{ ...PRODUCT, virtual }]), { ok: false, code: 'unreadable' }, String(virtual))
+})

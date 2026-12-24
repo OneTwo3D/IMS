@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import type { ShippingOption } from '../../../lib/domain/cart/providers/types'
-import { computeQuote, emptyState } from '../../../lib/domain/cart/quote/compute-quote'
+import { computeQuote, emptyState, runSteps } from '../../../lib/domain/cart/quote/compute-quote'
+import { buildDutyRequest } from '../../../lib/domain/cart/quote/steps/duty-fees'
+import { applyTaxTreatment } from '../../../lib/domain/cart/quote/steps/tax-treatment'
 import type { FreeShippingMethod } from '../../../lib/domain/cart/quote/free-shipping'
 import { toQuoteCurrency } from '../../../lib/domain/cart/quote/shop-rate'
 import { applyCoupons, resolveCoupons } from '../../../lib/domain/cart/quote/steps/coupons'
@@ -25,7 +27,7 @@ const product = (productId: string, price: string, over: Partial<ProductFact> = 
   productId, sku: `SKU-${productId}`, name: productId, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
   salesPriceBase: price, salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
   parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: [], countryOfOrigin: null, weightKg: null, oversellAllowed: false,
-  lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, ...over,
+  lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: null, ...over,
 })
 
 const vat = (countryCode: string): TaxRateCandidate => ({
@@ -485,4 +487,52 @@ test('provider and step together: the pounds Calcurates gives are offered in the
   const result = computeQuote(input, { ...facts, shipping: answer })
   assert.equal(result.shipping?.net, '4.73')
   assert.equal(result.shipping?.courierKey, 'calcurates:1')
+})
+
+// --- Virtual products ---
+
+const virtual = (id: string, over: Partial<ProductFact> = {}) => product(id, '10.00', { virtual: true, ...over })
+const requestOf = (basket: Basket) => {
+  const { input, facts } = setup(basket)
+  return buildShippingRequest([applyLines, resolveCoupons, applyDiscountRules, applyCoupons].reduce((state, step) => step(state, input, facts), emptyState()), input, facts)
+}
+
+test('a virtual line is left out of the shipping request; a line not known to be virtual goes as before', () => {
+  const sent = requestOf({ products: [virtual('G'), product('A', '27.46', { virtual: false }), product('B', '1.00', { virtual: null })] })
+  assert.deepEqual(sent?.lines.map((line) => line.productId), ['A', 'B'])
+})
+
+test('a basket of virtual lines only is asked about nowhere', () => {
+  assert.equal(requestOf({ products: [virtual('G'), virtual('H')] }), null)
+})
+
+for (const shippingOptionId of [null, 'A', 'free_shipping:127', 'calcurates:9']) {
+  test(`a basket of virtual lines only needs no shipping, with the option ${String(shippingOptionId)} in the input`, () => {
+    const result = quote({ products: [virtual('G')], input: { shippingOptionId }, facts: { shipping: { ok: false, reason: 'not_requested', code: 'not_requested' }, freeShipping: undefined } })
+    assert.deepEqual(result.reasons, [])
+    assert.equal(result.status, 'complete')
+    assert.equal(result.shipping, null)
+    assert.deepEqual(result.shippingOptions, [])
+    assert.equal(result.totals.shippingNet, '0.00')
+    assert.deepEqual([result.totals.taxTotal, result.status === 'complete' && result.totals.grandTotal], ['2.00', '12.00'])
+    assert.deepEqual(result.trace.filter((entry) => entry.step === 4), [{ step: 4, code: 'shipping_not_needed', detail: {} }])
+  })
+}
+
+test('with a line left out, the virtual lines that remain do not say that nothing has to be shipped', () => {
+  const result = quote({ products: [virtual('G'), product('A', '27.46', { sellable: false })] })
+  assert.ok(result.reasons.includes('shipping_not_chosen'))
+  assert.ok(!result.trace.some((entry) => entry.code === 'shipping_not_needed'))
+})
+
+test('a basket of virtual lines to a delivered-duty-paid destination is asked for duty, with no shipping', () => {
+  const { input, facts } = setup({ products: [virtual('G', { salesPriceBase: '200.00' })], input: { shipTo: { country: 'CH', postcode: '8001' } } })
+  const result = computeQuote(input, { ...facts, dutyConfig: { ddpCountries: ['CH'], exportCountry: 'GB', includeHandling: false, transportMode: 'courier', preferentialRates: false } })
+  assert.ok(!result.trace.some((entry) => entry.code === 'duty_not_asked' && entry.detail.why === 'shipping_not_chosen'), JSON.stringify(result.trace))
+})
+
+test('what the duty provider is asked for a basket with nothing to ship holds a shipping of 0', () => {
+  const { input, facts } = setup({ products: [virtual('G', { salesPriceBase: '200.00' })], input: { shipTo: { country: 'CH', postcode: '8001' } } })
+  const known: QuoteFacts = { ...facts, dutyConfig: { ddpCountries: ['CH'], exportCountry: 'GB', includeHandling: false, transportMode: 'courier', preferentialRates: false } }
+  assert.equal(buildDutyRequest(runSteps(input, known, applyTaxTreatment), input, known)?.shippingNet, '0.00')
 })

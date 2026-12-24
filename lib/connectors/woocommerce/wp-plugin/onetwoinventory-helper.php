@@ -31,7 +31,8 @@
  *      (GET /wp-json/oti/v1/cart-reference/customer-roles?ids=) and which products hold a fixed price in another currency
  *      (GET /wp-json/oti/v1/cart-reference/fixed-price-products) and the structure of the catalogue: product ids with translation
  *      groups (membership from term_relationships) and terms, category and brand ids (GET /wp-json/oti/v1/cart-reference/catalogue-map). They write nothing but the single-use nonce claim.
- *      1.7.0: the catalogue map also gives each product's shipping class slug and the Calcurates origin codes of its `origin` terms.
+ *      1.7.0: the catalogue map also gives each product's shipping class slug and the Calcurates origin codes of its `origin` terms,
+ *      and whether it is virtual.
  *   3. Partial-Shipment Receiver — signed REST endpoint
  *      POST /wp-json/oti/v1/order/{id}/partial-shipment that IMS posts each
  *      despatched part of a split fulfilment to (WMS-neutral: Mintsoft or any future WMS,
@@ -1479,7 +1480,8 @@ if (!function_exists('oti_handle_cart_catalogue_map')) {
     /**
      * The structure of the catalogue: every product and variation (drafts and private ones included, trash and auto-drafts not) with its
      * parent, whether it is a variation, SKU, translation group, whether it can be sold and its own category and brand ids, its shipping class slug (a variation
-     * without one has its parent's) and the origin codes of its `origin` terms (a variation: its parent's), and every category and brand. No name,
+     * without one has its parent's) the origin codes of its `origin` terms (a variation: its parent's) and whether
+     * it is virtual (its own `_virtual`: WooCommerce does not inherit it), and every category and brand. No name,
      * product slug or price. Read straight from the database, because the REST lists are filtered by language, in a fixed number of queries. A
      * failed query, an undecodable group or an object in two groups fails the whole read: never a partial list. Groups are
      * oti_cart_translation_groups'.
@@ -1497,6 +1499,7 @@ if (!function_exists('oti_handle_cart_catalogue_map')) {
             'classes'    => "SELECT tr.object_id, t.slug FROM {$wpdb->term_relationships} tr INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id INNER JOIN {$wpdb->terms} t ON t.term_id = tt.term_id INNER JOIN {$wpdb->posts} p ON p.ID = tr.object_id WHERE tt.taxonomy = 'product_shipping_class' AND {$listed} ORDER BY tr.object_id ASC, t.term_id ASC",
             'origins'    => "SELECT tr.object_id, tt.term_id, tm.meta_value FROM {$wpdb->term_relationships} tr INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id INNER JOIN {$wpdb->posts} p ON p.ID = tr.object_id LEFT JOIN {$wpdb->termmeta} tm ON tm.term_id = tt.term_id AND tm.meta_key = 'origin_code' WHERE tt.taxonomy = 'origin' AND p.post_type = 'product' AND p.post_status NOT IN ('trash', 'auto-draft') ORDER BY tr.object_id ASC, tt.term_id ASC, tm.meta_id ASC",
             'groups'     => "SELECT tr.object_id, tt.term_taxonomy_id, tt.taxonomy, tt.description FROM {$wpdb->term_taxonomy} tt INNER JOIN {$wpdb->term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id WHERE tt.taxonomy IN ('post_translations', 'term_translations')",
+            'virtual'    => "SELECT m.post_id FROM {$wpdb->postmeta} m INNER JOIN {$wpdb->posts} p ON p.ID = m.post_id WHERE m.meta_key = '_virtual' AND m.meta_value = 'yes' AND {$listed}",
         ];
         $read = [];
         foreach ($queries as $name => $query) {
@@ -1550,6 +1553,11 @@ if (!function_exists('oti_handle_cart_catalogue_map')) {
             $origins[(int) $row['object_id']] = ($origins[(int) $row['object_id']] ?? []) + [(int) $row['term_id'] => (string) $row['meta_value']];
         }
 
+        $virtual = [];
+        foreach ($read['virtual'] as $row) {
+            $virtual[(int) $row['post_id']] = true;
+        }
+
         $products = [];
         foreach ($posts as $id => $row) {
             $variation = $row['post_type'] === 'product_variation';
@@ -1565,6 +1573,7 @@ if (!function_exists('oti_handle_cart_catalogue_map')) {
                 'brand_ids'    => $own[$id]['pwb-brand'] ?? [],
                 'shipping_class' => $classes[$id] ?? ($variation ? $classes[$parent] ?? null : null),
                 'origin_codes' => array_values($origins[$variation ? $parent : $id] ?? []),
+                'virtual'      => isset($virtual[$id]),
             ];
         }
         $category_rows = [];

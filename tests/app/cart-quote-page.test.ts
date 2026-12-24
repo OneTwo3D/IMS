@@ -605,3 +605,57 @@ test('what went wrong with Calcurates is said in plain words', async () => {
   assert.match(said('shipping_price_no_rate', {}), /exchange rate/)
   assert.match(said('product_terms_unknown', {}), /1\.7\.0/)
 })
+
+// --- A run that got no answer about shipping ---
+
+const failedRun = (code: string, detail: Record<string, string>) => ({ ...incomplete, reasons: ['shipping_unavailable'], shippingOptions: [], trace: [{ step: 4, code, detail }] })
+const FAILED_RUNS = [
+  ...['budget_spent', 'timeout', 'unreachable'].map((code) => [code, failedRun('provider_failed', { provider: 'shipping', code })] as const),
+  ['unreadable', failedRun('shipping_provider_unreadable', { why: 'unreadable' })] as const,
+  ['no request', failedRun('shipping_provider_not_gathered', {})] as const,
+  ['unknown terms', failedRun('product_terms_unknown', {})] as const,
+  ['no rate', failedRun('shipping_price_no_rate', {})] as const,
+  ['nothing to ship', { ...complete, shippingOptions: [], trace: [{ step: 4, code: 'shipping_not_needed', detail: {} }] }] as const,
+]
+
+for (const [name, run] of FAILED_RUNS) {
+  test(`a run with ${name} keeps the chosen Calcurates option, and the next good answer settles it`, async () => {
+    const { EMPTY_FORM } = await texts()
+    const { page, basket } = await mounted()
+    const chosen = { ...EMPTY_FORM, providers: 'live' as const, shippingOptionId: calcurates.id }
+    answerQuote = async () => ({ ...complete, shippingOptions: [calcurates] })
+    await basket().onSubmit(chosen)
+    answerQuote = async () => run
+    await basket().onSubmit(chosen)
+    assert.equal(basket().initial.shippingOptionId, calcurates.id)
+    assert.deepEqual(basket().offered.map((o) => o.id), [calcurates.id])
+    assert.doesNotMatch(page.render().html, /no longer offered/)
+    answerQuote = async () => ({ ...complete, shippingOptions: [{ ...calcurates, id: 'calcurates:2' }] })
+    await basket().onSubmit(chosen)
+    assert.equal(basket().initial.shippingOptionId, '')
+    assert.deepEqual(basket().offered.map((o) => o.id), ['calcurates:2'])
+    assert.match(page.render().html, /no longer offered/)
+  })
+}
+
+test('an answer that offers no option at all settles the choice', async () => {
+  const { EMPTY_FORM } = await texts()
+  const { basket } = await mounted()
+  answerQuote = async () => failedRun('shipping_provider_unreadable', { why: 'empty' })
+  await basket().onSubmit({ ...EMPTY_FORM, providers: 'live', shippingOptionId: calcurates.id })
+  assert.equal(basket().initial.shippingOptionId, '')
+})
+
+test('a failed Calcurates run still settles a free shipping choice that the free shipping setting no longer offers', async () => {
+  const { EMPTY_FORM } = await texts()
+  const { basket } = await mounted()
+  answerQuote = async () => failedRun('provider_failed', { provider: 'shipping', code: 'timeout' })
+  await basket().onSubmit({ ...EMPTY_FORM, providers: 'live', shippingOptionId: 'free_shipping:1' })
+  assert.equal(basket().initial.shippingOptionId, '')
+})
+
+test('a result for a basket with nothing to ship says so', async () => {
+  const html = await resultView({ ...complete, shipping: null, shippingOptions: [], trace: [{ step: 4, code: 'shipping_not_needed', detail: {} }] })
+  assert.match(html, /Nothing has to be shipped: every product in this basket is virtual\./)
+  assert.doesNotMatch(await resultView(complete), /Nothing has to be shipped/)
+})

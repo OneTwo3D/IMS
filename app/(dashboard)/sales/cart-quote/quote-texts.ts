@@ -36,6 +36,7 @@ const TRACE: Record<string, string> = {
   recorded_discounts_missing: 'A past order holds no discount for a line',
   threshold_rate_missing: 'No exchange rate for the currency of the EU or Norway threshold',
   export_duty_settings_missing: 'The duty settings for this destination are missing',
+  shipping_not_needed: 'Nothing has to be shipped',
   shipping_provider_not_gathered: 'No shipping price was asked for',
   shipping_provider_unreadable: 'The shipping answer cannot be read',
   product_terms_unknown: "The shop's categories or origins of a product are not known",
@@ -261,6 +262,31 @@ export function removeShippingRow(form: BasketFormState, key: string): BasketFor
 export function settleChoice(form: BasketFormState, offered: { id: string }[]): { form: BasketFormState; dropped: boolean } {
   const gone = isQuotedId(form.shippingOptionId) && !offered.some((option) => option.id === form.shippingOptionId)
   return gone ? { form: { ...form, shippingOptionId: '' }, dropped: true } : { form, dropped: false }
+}
+
+/** Trace codes of the shipping step after which Calcurates' options are not known. An answer that offers nothing (`why: 'empty'`) is known. */
+const CALCURATES_SILENT = ({ code, detail }: QuoteTraceEntry) =>
+  code === 'shipping_provider_not_gathered' || code === 'product_terms_unknown' || code === 'shipping_price_no_rate' ||
+  (code === 'provider_failed' && detail.provider === 'shipping') || (code === 'shipping_provider_unreadable' && detail.why !== 'empty')
+
+/**
+ * The options the form lists after a quote, and the choice. Where the quote does not say what a source offers (it failed or was not asked, or
+ * nothing has to be shipped), the source's earlier options and a choice of one of them stay: the next good answer settles it.
+ */
+export function afterQuote(form: BasketFormState, before: Quote['shippingOptions'], quote: Quote) {
+  const live = form.providers === 'live'
+  const step4 = quote.trace.filter((entry) => entry.step === 4)
+  const notJudged = step4.some((entry) => entry.code === 'shipping_not_needed') ||
+    (quote.status === 'incomplete' && quote.reasons.some((reason) => reason === 'no_address' || reason === 'no_lines'))
+  const silent = {
+    free_shipping: notJudged || step4.some((entry) => entry.code === 'free_shipping_unreadable' || entry.code === 'free_shipping_no_rate'),
+    provider: live && (notJudged || step4.some(CALCURATES_SILENT)),
+  }
+  // Typed rows are listed by the form itself; free shipping and Calcurates' options are chosen by their own ids.
+  const listed = quote.shippingOptions.filter((option) => option.source === 'free_shipping' || live)
+  const offered = [...listed, ...before.filter((option) => silent[option.source] && !listed.some((now) => now.id === option.id))]
+  const kept = silent[isFreeId(form.shippingOptionId) ? 'free_shipping' : 'provider']
+  return { offered, settle: (current: BasketFormState) => (kept ? { form: current, dropped: false } : settleChoice(current, offered)) }
 }
 
 /** What Enter in the product search takes: the product of that SKU or barcode, or the only one found, else none. */

@@ -191,7 +191,7 @@ test('the recorded rate is inverted, and the markup of the day is put on it', ()
   const product: ProductFact = {
     productId: 'p', sku: 'INV', name: 'Invented', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: '4.99', salePriceBase: null, salesPriceTaxInclusive: false,
     taxCategory: 'STANDARD', parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: [], countryOfOrigin: null, weightKg: null,
-    oversellAllowed: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false,
+    oversellAllowed: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: null,
   }
   const priceWith = (fx: ReturnType<typeof at>) => computeQuote(
     { lines: [{ productId: 'p', quantity: 1 }], customer: { kind: 'guest' }, customerType: 'private', vatNumber: null, eori: null, shipTo: null, billTo: null, currency: 'EUR', codes: [], shippingOptionId: null, pricedAt: '2026-11-02T10:00:00Z' },
@@ -669,4 +669,12 @@ test('the origins of the recorded catalogue map reach the product facts; a recor
   assert.equal(replayCatalogueOf(base).products['wc-10']!.fact.originCodes, null)
   base.shop!.catalogueMap.products[0]!.originCodes = ['CBG']
   assert.deepEqual(replayCatalogueOf(base).products['wc-10']!.fact.originCodes, ['CBG'])
+})
+
+test('a recorded virtual product is a virtual fact; a recording without the field leaves it not known', () => {
+  const given = recording([{ id: 10, regular: '4.99' }])
+  given.catalogue[0]!.virtual = true
+  assert.equal(replayCatalogueOf(given).products['wc-10']!.fact.virtual, true)
+  delete (given.catalogue[0] as { virtual?: boolean }).virtual
+  assert.equal(replayCatalogueOf(given).products['wc-10']!.fact.virtual, null)
 })
