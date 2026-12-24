@@ -101,10 +101,8 @@ export async function recordRefundWithoutReturnWarehouse(input: {
   /** Units not in stock: returned ones, and ones on lines with no product in IMS. */
   units?: { returned?: number; unmatched?: number }
 }): Promise<void> {
-  const counts = [
-    input.units?.returned ? ` ${input.units.returned} returned unit(s) are not in stock.` : '',
-    input.units?.unmatched ? ` ${input.units.unmatched} unit(s) are on lines IMS could not match to a product.` : '',
-  ].join('')
+  const returnedCount = input.units?.returned ? ` ${input.units.returned} returned unit(s) are not in stock.` : ''
+  const unmatchedCount = input.units?.unmatched ? ` ${input.units.unmatched} unit(s) are on lines IMS could not match to a product.` : ''
   const label = `WooCommerce refund ${input.wcRefundId} on order #${input.orderNumber ?? input.externalOrderId}`
   try {
     await input.writeActivity({
@@ -113,7 +111,7 @@ export async function recordRefundWithoutReturnWarehouse(input: {
       action: 'refund_synced_no_return_warehouse',
       tag: 'sync',
       level: 'WARNING',
-      description: `${label} returned units, but no active default return warehouse is set: nothing was restocked and no cost of goods sold was reversed. Set the default return warehouse in Settings > Warehouses, then deal with the returned units (a stock adjustment adds the stock but does not reverse the shipped cost of goods sold, which needs a manual cost correction). Only units that had already shipped are affected.${counts}`,
+      description: `${label} returned units, but no active default return warehouse is set: nothing was restocked and no cost of goods sold was reversed. Set the default return warehouse in Settings > Warehouses, then deal with the returned units (a stock adjustment adds the stock but does not reverse the shipped cost of goods sold, which needs a manual cost correction). Only units that had already shipped are affected.${returnedCount}${unmatchedCount}`,
       metadata: { externalRefundId: input.wcRefundId, amount: input.amount },
       resolveUser: false,
     })
@@ -122,7 +120,7 @@ export async function recordRefundWithoutReturnWarehouse(input: {
       orderId: input.orderId,
       externalOrderId: String(input.externalOrderId),
       reason: 'REFUND_NO_RETURN_WAREHOUSE',
-      queryText: `${label} refunded returned units, but IMS has no active default return warehouse, so it restocked nothing and reversed no shipped cost of goods sold. Set the default return warehouse in Settings > Warehouses, then, if the goods really came back, add them with a stock adjustment into that warehouse. A stock adjustment does NOT reverse the shipped cost of goods sold: that needs a separate cost correction in the accounts, and IMS cannot restock this refund after the fact. Only units that had already shipped are affected; if none had shipped, nothing is owed.${counts}`,
+      queryText: `${label} refunded returned units, but IMS has no active default return warehouse, so it restocked nothing and reversed no shipped cost of goods sold. Set the default return warehouse in Settings > Warehouses, then, if the goods really came back, add them with a stock adjustment into that warehouse. A stock adjustment does NOT reverse the shipped cost of goods sold: that needs a separate cost correction in the accounts, and IMS cannot restock this refund after the fact. Only units that had already shipped are affected; if none had shipped, nothing is owed.${returnedCount}${unmatchedCount}`,
       payload: { orderNumber: input.orderNumber },
       dedupeBasis: `refund-no-return-warehouse:${input.wcRefundId}`,
     })
