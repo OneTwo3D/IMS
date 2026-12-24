@@ -56,6 +56,9 @@ import {
   sumCostLayerSnapshotQty,
   takeFromSnapshotEntries,
   unaccountedAllocationQty,
+  refundRelievedEntriesByAllocation,
+  refundRelievedQtyByAllocation,
+  splitSnapshotByRefunds,
   unrecordedShipmentEntries,
   type CostLayerSnapshotEntry,
 } from '@/lib/cost-layer-snapshots'
@@ -337,6 +340,8 @@ export type A2ShipmentRow<TLine> = {
 export function planA2Reclassification<TLine extends { lineId: string; productId: string | null; qty: Prisma.Decimal | number }, TShipment extends A2ShipmentRow<TLine>>(order: {
   allocations: A2AllocationRow[]
   shipments: TShipment[]
+  /** The order's refunds. Units they relieved stay pinned on the row but have left its quantity. */
+  refunds?: Array<{ lines: Array<{ costLayerSnapshot: unknown }> }>
 }): {
   outstandingByAllocation: Map<string, Decimal>
   shipmentAccountedByAllocation: Map<string, Decimal>
@@ -357,6 +362,7 @@ export function planA2Reclassification<TLine extends { lineId: string; productId
     }
   }
 
+  const relievedQtyByAllocation = refundRelievedQtyByAllocation((order.refunds ?? []).flatMap((refund) => refund.lines))
   const outstandingByAllocation = new Map<string, Decimal>()
   const shipmentAccountedByAllocation = new Map<string, Decimal>()
   const stampEmptyAllocationIds: string[] = []
@@ -369,6 +375,7 @@ export function planA2Reclassification<TLine extends { lineId: string; productId
       allocatedQty: costedQty ? toDecimal(alloc.qty).sub(costedQty) : alloc.qty,
       snapshot,
       shippedQty,
+      relievedQty: relievedQtyByAllocation.get(alloc.id),
     })
     if (outstanding.gt(0)) outstandingByAllocation.set(alloc.id, outstanding)
     // Recorded even when the row owes nothing else: the record is what stops the NEXT pass
@@ -629,17 +636,9 @@ export function buildAllocationAvailability(
     }
   }
 
-  for (const priorRefundLine of priorRefundLines) {
-    for (const entry of parseCostLayerSnapshot(priorRefundLine.costLayerSnapshot)) {
-      if (entry.source !== 'allocation' || !entry.orderAllocationId) continue
-      const available = allocationAvailability.get(entry.orderAllocationId) ?? []
-      // Qty-based, matching the shipment relief above, so allocation availability
-      // tracking is consistent and order-independent in total relieved qty (scjz.21).
-      allocationAvailability.set(
-        entry.orderAllocationId,
-        reduceSnapshotByQty(available, entry.qty),
-      )
-    }
+  // Not FIFO like the shipments above: a refund's units never ship, and it says which pins they were.
+  for (const [allocationId, relieved] of refundRelievedEntriesByAllocation(priorRefundLines)) {
+    allocationAvailability.set(allocationId, splitSnapshotByRefunds(allocationAvailability.get(allocationId) ?? [], relieved).rest)
   }
   return allocationAvailability
 }
@@ -2745,6 +2744,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           where: {
             refund: {
               orderId: { in: orderIds },
+              deletedAt: null,
             },
           },
           select: {
@@ -4263,6 +4263,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
                 costLayerSnapshot: true,
               },
             },
+            refunds: { where: { deletedAt: null }, select: { lines: { select: { costLayerSnapshot: true } } } },
             shipments: {
               where: { status: 'SHIPPED' },
               select: {

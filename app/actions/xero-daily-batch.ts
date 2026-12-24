@@ -514,6 +514,7 @@ async function previewGroupA2(newlyDeferredIds: string[], journaled: Map<string,
     orderNumber: true,
     externalOrderNumber: true,
     allocations: { select: { id: true, lineId: true, productId: true, warehouseId: true, qty: true, costLayerSnapshot: true } },
+    refunds: { where: { deletedAt: null }, select: { lines: { select: { costLayerSnapshot: true } } } },
     shipments: {
       where: { status: 'SHIPPED' },
       select: {
@@ -728,7 +729,7 @@ async function previewGroupBPass(
           select: { lineId: true, productId: true, qty: true, shipment: { select: { orderId: true } } },
         }),
         db.salesOrderRefundLine.findMany({
-          where: { refund: { orderId: { in: [...bPartialOrderIds] } } },
+          where: { refund: { orderId: { in: [...bPartialOrderIds] }, deletedAt: null } },
           select: { costLayerSnapshot: true, bookedUnshippedQty: true, salesOrderLineId: true, productId: true, refund: { select: { orderId: true } } },
         }),
       ])
@@ -913,7 +914,7 @@ async function readLegacyCostInputs(shipments: PreviewShipmentRow[], earlierCost
       where: { shipment: { orderId: { in: orderIds }, shipmentJournalDate: { not: null }, cogsRelievedFromInventoryAt: null } },
       select: { costLayerSnapshot: true },
     }),
-    db.salesOrderRefundLine.findMany({ where: { refund: { orderId: { in: orderIds } } }, select: { costLayerSnapshot: true } }),
+    db.salesOrderRefundLine.findMany({ where: { refund: { orderId: { in: orderIds }, deletedAt: null } }, select: { costLayerSnapshot: true } }),
   ])
   const availability = buildAllocationAvailability(allocations, [...priorShipmentLines, ...earlierCostLines], priorRefundLines)
   return { allocations, availability }
