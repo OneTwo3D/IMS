@@ -21,6 +21,7 @@ test('a supplier return at the same time as other writes', SKIP, async (t) => {
   const fx = await mobileFixtures()
   const { db, run, call, mkDevice, mkWarehouse, mkProduct, qtyAt } = fx
   const returns = await import('../../app/api/mobile/v1/supplier-returns/route')
+  const moves = await import('../../app/api/mobile/v1/moves/route')
   const actions = await import('../../app/actions/purchase-orders')
   const { runAsMobilePrincipal } = await import('@/lib/mobile/principal')
 
@@ -40,7 +41,10 @@ test('a supplier return at the same time as other writes', SKIP, async (t) => {
     await db.transitSubledgerMovement.deleteMany({ where: { sourceRef: { in: entityIds } } })
     await db.costLayerSourceLine.deleteMany({ where: { costLayer: byProduct } })
     await db.cogsEntry.deleteMany({ where: { costLayer: byProduct } })
+    const transfers = (await db.stockTransfer.findMany({ where: { lines: { some: byProduct } }, select: { id: true } })).map((x) => x.id)
     await db.costLayer.deleteMany({ where: byProduct })
+    await db.stockTransferLine.deleteMany({ where: { transferId: { in: transfers } } })
+    await db.stockTransfer.deleteMany({ where: { id: { in: transfers } } })
     await db.stockMovement.deleteMany({ where: byProduct })
     await db.purchaseReturnLine.deleteMany({ where: { returnId: { in: returnIds } } })
     await db.purchaseReturn.deleteMany({ where: byPo })
@@ -145,6 +149,23 @@ test('a supplier return at the same time as other writes', SKIP, async (t) => {
     assert.deepEqual([a.status, b.status], [200, 200], JSON.stringify([a.body, b.body]))
     assert.deepEqual(a.body, b.body)
     assert.deepEqual(await state(po), [4, 3, 1, 1])
+  })
+
+  await t.test('one requestId for a return and a move at once: one of them is a conflict', async () => {
+    const po = await seed(4)
+    const shelf = await mkWarehouse(`shelf${serial}`)
+    const requestId = randomUUID()
+    const move = () => call(moves.POST, device.token, { body: { requestId, productId: po.productId, qty: 1, fromWarehouseId: gic.id, toWarehouseId: shelf.id } })
+    const release = await hold((tx) => tx.$queryRaw`SELECT id FROM stock_levels WHERE "productId" = ${po.productId} AND "warehouseId" = ${gic.id} FOR UPDATE`)
+    const first = post(po, 1, requestId)
+    await waiting(1)
+    const second = move()
+    await waiting(2)
+    await release()
+    const [returned, moved] = [await first, await second]
+    assert.equal(returned.status, 200, JSON.stringify(returned.body))
+    assert.deepEqual(error(moved), [409, 'conflict'], JSON.stringify(moved.body))
+    assert.deepEqual(await state(po), [4, 1, 3, 1])
   })
 
   await t.test('a reservation first: the return does not take reserved stock', async () => {

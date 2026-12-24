@@ -198,6 +198,13 @@ test('scanner API: return to supplier', { skip }, async (t) => {
     assert.deepEqual(await returnable(p.id, gic.id), { [newer.lineIds[0]]: '4', [older.lineIds[0]]: '4' })
     assert.equal(await db.activityLog.count({ where: { entityId: newer.id, action: { in: ['returned', 'purchase_return'] } } }), 2)
     assert.deepEqual(error(await post(body(newer.lineIds[0], gic.id, 4.0001))), [422, 'refused'])
+
+    // Never more than the line has not yet sent back, whatever stock lies here; and nothing from an order that takes no returns.
+    await db.purchaseOrderLine.update({ where: { id: older.lineIds[0] }, data: { qtyReturned: 3 } })
+    assert.deepEqual(await returnable(p.id, gic.id), { [newer.lineIds[0]]: '4', [older.lineIds[0]]: '1' })
+    await db.purchaseOrder.update({ where: { id: older.id }, data: { status: 'CLOSED' } })
+    assert.deepEqual(await returnable(p.id, gic.id), { [newer.lineIds[0]]: '4' })
+    assert.deepEqual(error(await post(body(older.lineIds[0], gic.id, 1))), [422, 'refused'])
   })
 
   await t.test('attribution follows the stock over goods-in -> quarantine -> goods-in -> quarantine, and the engine takes exactly what is shown', async () => {
@@ -306,6 +313,8 @@ test('scanner API: return to supplier', { skip }, async (t) => {
     const moved = { requestId: randomUUID(), productId: p.id, qty: 1, fromWarehouseId: gic.id, toWarehouseId: shelf.id }
     assert.equal((await call(moves.POST, device.token, { body: moved })).status, 200)
     assert.deepEqual(error(await post(body(other.lineIds[0], gic.id, 1, { requestId: moved.requestId }))), [409, 'conflict'])
+    // Said even where the request would be refused for something else.
+    assert.deepEqual(error(await post(body(other.lineIds[0], shelf.id, 1, { requestId: moved.requestId }))), [409, 'conflict'])
     assert.equal(await returnsOf(other.id), 0)
     assert.deepEqual(error(await call(moves.POST, device.token, { body: { ...moved, requestId: request.requestId } })), [409, 'conflict'])
 
