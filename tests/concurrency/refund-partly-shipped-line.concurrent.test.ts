@@ -675,6 +675,23 @@ test('a FULL refund of a dispatched shipment with a late landed cost leaves its 
   })
 })
 
+// THE RETURN MOVEMENT IS BOOKED WITH THE STAGING, SO AFTER A FAILED STAGING IT APPEARS ONLY AT THE RETRY.
+for (const when of ['before', 'after'] as const) {
+  test(`a FULL refund with a return whose staging is retried ${when} the batch ends the same`, { skip }, async () => {
+    await dispatchedNotJournaled(5, async (s) => {
+      const refundId = await s.refundFailingStaging(5, { withReturn: true })
+      assert.equal(await s.restocked(), 0, 'nothing is restocked without its staging')
+      if (when === 'after') await s.batch()
+      await s.retry(refundId)
+      await s.batch()
+      await s.batch()
+      assert.equal(await s.restocked(), 5)
+      assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 0, sales: 0 })
+      assert.equal(await s.inventory(), 0)
+    })
+  })
+}
+
 test('dispatched with no cost on record at all, a return is refused: nothing can value the unit', { skip }, async () => {
   await dispatchedNotJournaled(5, async (s) => {
     const result = await s.request(1, { withReturn: true })
