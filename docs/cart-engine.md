@@ -424,7 +424,7 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 
 **Answer and outcome.** The job's answer is the summary, or `skipped`, or `{ "aborted": "run_failed" }` (something threw; no text of it is returned or logged). A run that `stopped` for any reason, that has `errors` or that was aborted is a failed run (HTTP 500). Orders counted in `failed` are findings, not a failure of the run.
 
-**Runbook.**
+**Runbook.** The rollout, step by step, and the go/no-go: [`docs/ops/cart-comparison-rollout.md`](ops/cart-comparison-rollout.md). About the runs themselves:
 
 - **First LIVE run: a small cap** (`npm run cart:compare -- --live --max 3`). The run has never been run against the real shop and providers. Read the saved rows before raising the cap or switching the job on. Dutify bills each request.
 - **`maxOrders` counts orders judged or skipped**, not orders tried: an order left for later does not count, so a LIVE run tries up to four times the cap (at most 400), and a REPLAY reads up to 1000 orders from the shop. Orders given up at the end of a run come on top.

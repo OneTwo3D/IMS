@@ -32,7 +32,7 @@ The count looks at the last 30 days (London days, today included). It reads **Re
 
 What is not met is listed under the heading. Orders of trade accounts are shown separately and are not counted. New orders that were given up after seven days (for example because a provider did not answer) are counted on the page and do not stop the result from reading **Ready**.
 
-**Ready** is information only. Nothing is switched on by it.
+**Ready** is information only. Nothing is switched on by it: the owner decides whether the engine is to be used.
 
 ## Limits
 

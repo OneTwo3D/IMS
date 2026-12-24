@@ -523,7 +523,7 @@ If you need to change the organisation base currency after setup, use a database
 
 ### Cart engine (built, switched off)
 
-IMS has two switches for its own cart engine, which will price a basket in IMS. Both are **off**, and no screen or scheduled job uses either of them yet, so nothing behaves differently.
+IMS has two switches for its own cart engine, which will price a basket in IMS. Both are **off**. While they are off the pages **Cart test quote** and **Cart comparison** do not exist and the job `cart-comparison` does nothing. To put the comparison to work, an administrator follows `docs/ops/cart-comparison-rollout.md`.
 
 - `cart_engine_enabled` (off by default): the cart engine itself.
 - `cart_comparison_enabled` (off by default): the comparison of the engine's quotes with shop orders. It can only be turned on while `cart_engine_enabled` is on, and `cart_engine_enabled` cannot be turned off while it is on.
