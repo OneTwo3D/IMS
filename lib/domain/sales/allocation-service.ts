@@ -2102,6 +2102,11 @@ async function declaresUnaccountedAllocationQty(
  * schema does not support mixed staged/unstaged snapshots for one order.
  *
  * Safe to call unconditionally; no-ops when inventoryAllocatedDate is null.
+ *
+ * WITHOUT `nextAllocations` IT CLEARS EVERY ROW'S PINS where the debit stands: the caller must have READ
+ * them first, and must be about to delete the rows. A caller that keeps any row (a one-row edit, a
+ * release of some units) must not call it that way: it reads the record under lock, changes the rows,
+ * re-files them and then declares what is left ({@link handBackEditedAllocationsToA2}).
  * Must run inside the same transaction as the allocation mutation.
  *
  * ---------------------------------------------------------------------------
@@ -2123,8 +2128,8 @@ async function declaresUnaccountedAllocationQty(
  *
  * The permit is CALLER-DECLARED, in the same sense as r2's completion authority: `nextAllocations`
  * is the caller stating what it is about to write, and this function checks it against the
- * database's own record of what was posted. A caller that declares nothing — `updateAllocation`,
- * `addAllocation`, the cancellation and teardown releases — is refused the JOURNAL-SAFE PATH
+ * database's own record of what was posted. A caller that declares nothing — the cancellation and
+ * teardown releases, and the one-row editor through `assertOneRowAllocationEditAllowed` — is refused the JOURNAL-SAFE PATH
  * exactly as before, because none of them can show what the order will be left holding. It is no
  * longer refused the record: since r9 the blanket reset clears the stamp alone and leaves every
  * row's posted evidence where it stands.
@@ -2333,6 +2338,7 @@ export async function resetAllocationAccountingIfStaged(
   // Kept from r9 is the half the merged rule does not cover: the row is not the only place the
   // record can die. Where the row itself is DESTROYED — the deallocation teardown, the manual
   // editor, the rebalancer — the units are orphaned and their debit is stranded, so those paths
+  // (only the teardown and the cancellation come through this branch; the other two re-file)
   // raise `reverseOrphanedAllocationPosting` rather than relying on a record that no longer exists.
   const stagedDebit = await resolveStagedAllocationDebit(tx, so)
   if (stagedDebit.standing) {

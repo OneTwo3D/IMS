@@ -337,10 +337,11 @@ export async function releaseReservationsForRemovalInTx(
  * (by SalesOrder.createdAt DESC). Customers who have been waiting longest
  * keep their reservations.
  *
- * Only touches orders in PROCESSING or ALLOCATED status. Skips orders
- * with a journaled shipment or with `inventoryAllocatedDate` already
- * staged for the accounting batch — those require a refund workflow to
- * reverse cleanly. Never throws; always logs per release.
+ * Only touches orders in PROCESSING or ALLOCATED status. Skips orders with a
+ * journaled shipment — those require a refund workflow to reverse cleanly. An
+ * order the accounting batch has staged keeps its stamp and the pins of the units
+ * it keeps; the released units' debit is reversed. Never throws; always logs per
+ * release.
  *
  * Returns the orderIds whose allocations changed so callers can trigger
  * a shopping-stock sync for them.
