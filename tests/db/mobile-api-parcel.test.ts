@@ -372,6 +372,48 @@ test('scanner API: the parcel to the 3PL', { skip }, async (t) => {
     assert.equal((await openDrafts()).length, 0)
   })
 
+  await t.test('a repeat of an applied save whose figure changed says it was saved; a new save from an old figure does not', async () => {
+    const p = await mkGoods('saved', 30)
+    const id = randomUUID()
+    assert.equal((await put(p.id, 3, 0, { requestId: id })).status, 200)
+    assert.equal((await put(p.id, 4, 3)).status, 200)
+    const saidSaved = async () => {
+      const res = await put(p.id, 3, 0, { requestId: id })
+      assert.deepEqual([res.status, res.body.error], [409, { code: 'changed', message: 'Your change was saved, but the parcel has changed since. Look again.', saved: true }])
+    }
+    await saidSaved()
+    const refused = await put(p.id, 3, 0)
+    assert.deepEqual([refused.body.error.code, 'saved' in refused.body.error], ['changed', false])
+    assert.match(refused.body.error.message, /Nothing was done/)
+    // Changed, then dispatched: still the figure that left, not the one of the repeat.
+    const [draft] = await openDrafts()
+    assert.ok((await asIms(() => transfers.dispatchTransfer(draft.id))).success)
+    await saidSaved()
+    assert.equal((await openDrafts()).length, 0)
+  })
+
+  await t.test('a removal repeated after a new parcel holds the product answers for the old parcel only', async () => {
+    const p = await mkGoods('removed', 30)
+    const removal = randomUUID()
+    assert.equal((await put(p.id, 2, 0)).status, 200)
+    assert.equal((await put(p.id, 0, 2, { requestId: removal })).status, 200)
+    const [old] = await openDrafts()
+    assert.ok((await asIms(() => transfers.cancelTransfer(old.id))).success)
+    assert.equal((await put(p.id, 5, 0)).status, 200)
+    assert.deepEqual(answer(await put(p.id, 0, 2, { requestId: removal })), [200, '0'])
+    assert.equal(await storedQty(p.id), 5)
+    await clear()
+  })
+
+  await t.test('an unknown product is 404 also when both figures are 0, and nothing is remembered', async () => {
+    const p = await mkGoods('known', 5)
+    assert.equal((await put(p.id, 1, 0)).status, 200)
+    const id = randomUUID()
+    assert.deepEqual(answer(await put('nope', 0, 0, { requestId: id })), [404, 'not_found'])
+    assert.equal(await db.parcelLineSave.count({ where: { requestId: id } }), 0)
+    await clear()
+  })
+
   await t.test('IMS pages: dispatch, cancel and a change of warehouses all end the open parcel', async () => {
     const p = await mkGoods('pages', 20)
     const start = async () => {

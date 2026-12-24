@@ -42,6 +42,8 @@ const UNFINISHED = 'A notice for this parcel is being sent, or an earlier attemp
 
 const refused = (message: string) => new MobileApiError(422, 'refused', message)
 const changed = () => new MobileApiError(409, 'changed', 'The parcel has changed since it was shown. Nothing was done. Look again.')
+/** For a repeat of a save that WAS applied: `saved` tells the app so. */
+const savedThenChanged = () => new MobileApiError(409, 'changed', 'Your change was saved, but the parcel has changed since. Look again.', { saved: true })
 
 export type ParcelRoute = { from: CountWarehouse; to: CountWarehouse; connector: string }
 
@@ -177,8 +179,8 @@ type ParcelReadClient = Pick<typeof db, 'parcelLineSave' | 'stockTransferLine'>
 
 /**
  * Whether this requestId has already saved a line. It never writes: true when that parcel still holds the saved figure (also after
- * it was sent or cancelled), 409 `changed` when it no longer does, 409 `conflict` when the id saved something else, and false when
- * the id has saved nothing. A repeat is so never applied a second time.
+ * it was sent or cancelled), 409 `changed` with `saved` when it no longer does, 409 `conflict` when the id saved something else,
+ * and false when the id has saved nothing. A repeat is so never applied a second time.
  */
 export async function isParcelLineSaved(input: ParcelLineInput, client: ParcelReadClient = db): Promise<boolean> {
   const save = await client.parcelLineSave.findUnique({ where: { requestId: input.requestId } })
@@ -190,7 +192,7 @@ export async function isParcelLineSaved(input: ParcelLineInput, client: ParcelRe
     where: { transferId: save.transferId, productId: save.productId },
     select: { productId: true, qty: true },
   })
-  if (!(byProduct(lines).get(save.productId) ?? new Prisma.Decimal(0)).equals(save.qty)) throw changed()
+  if (!(byProduct(lines).get(save.productId) ?? new Prisma.Decimal(0)).equals(save.qty)) throw savedThenChanged()
   return true
 }
 
@@ -247,6 +249,12 @@ async function setParcelLineInTx(
 
   const own = draft?.lines.filter((line) => line.productId === input.productId) ?? []
   const current = byProduct(own).get(input.productId) ?? new Prisma.Decimal(0)
+  const product = await tx.product.findUnique({
+    where: { id: input.productId },
+    select: { sku: true, name: true, lifecycleStatus: true, wmsProductLinks: { where: { connector: route.connector }, select: { id: true }, take: 1 } },
+  })
+  if (!product) throw new MobileApiError(404, 'not_found', 'Product not found.')
+
   if (!current.equals(lineQty(input.expectedQty))) throw changed()
   const remember = (transferId: string) => tx.parcelLineSave.create({
     data: { requestId: input.requestId, transferId, productId: input.productId, qty, expectedQty: lineQty(input.expectedQty) },
@@ -255,12 +263,6 @@ async function setParcelLineInTx(
     if (draft) await remember(draft.id)
     return
   }
-
-  const product = await tx.product.findUnique({
-    where: { id: input.productId },
-    select: { sku: true, name: true, lifecycleStatus: true, wmsProductLinks: { where: { connector: route.connector }, select: { id: true }, take: 1 } },
-  })
-  if (!product) throw new MobileApiError(404, 'not_found', 'Product not found.')
 
   // Taking units out is always allowed; putting more in needs a product the 3PL knows and stock that is free.
   if (qty.greaterThan(current)) {
