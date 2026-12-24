@@ -619,7 +619,17 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
   let batch: OrderRef[] = []
   let probe = false
   while (!summary.stopped && summary.compared + summary.skipped < cap) {
-    if (batch.length === 0) batch = [...(await nextBatch())]
+    if (batch.length === 0) {
+      try {
+        batch = [...(await nextBatch())]
+      } catch (error) {
+        // Nothing is done yet where the first page fails; after that the summary of what was done is kept.
+        if (tried.length === 0) throw error
+        summary.errors++
+        summary.stopped = 'errors'
+        break
+      }
+    }
     if (batch.length === 0) break
     const ref = probe ? batch.pop()! : batch.shift()!
     tried.push(ref.salesOrderId)
@@ -654,8 +664,9 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
     if (answer !== 'go' && answer !== 'probe') summary.stopped ??= STOPPED_BY[answer]
   }
 
-  // An old order whose shop read failed is given up only where the shop gave another in this run: else it may be the shop that is down.
-  for (const { ref, order } of oneReadWell ? shopFailed : []) {
+  // An old order whose shop read failed is given up only where the shop gave another in this run, and not where the run stopped because the
+  // shop could not be read: else it may be the shop that is down.
+  for (const { ref, order } of oneReadWell && summary.stopped !== 'shop_unreadable' ? shopFailed : []) {
     const row = givenUp(options, ref, order, 'shop_read')
     if (!row) continue
     summary.notCompared--

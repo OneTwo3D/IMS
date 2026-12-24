@@ -36,10 +36,11 @@ export function faultStreak(): { after: (event: OrderEvent, moreInBatch: boolean
         last = event
         if (probed) return last
       }
+      // Only a probe that did not end the streak counts: a few orders that always fail, spread over a queue of good ones, never stop a run.
+      if (probed && faults > 0) probes++
       if (faults < FAULTS_IN_A_ROW) return 'go'
       // A probe that neither ended the streak nor added to it answered nothing: another is asked while there is one.
       if (probes >= PROBES_PER_RUN || !moreInBatch) return last
-      probes++
       probing = true
       return 'probe'
     },

@@ -701,9 +701,74 @@ test('a compared order ends the streak; a skipped one only a streak of shop read
   assert.deepEqual(await run('ffnf'), ['shop_unreadable', 0, 0, 4, 0])
 })
 
-test('a run has three probes; the next streak then stops it', async () => {
+test('a probe that ends the streak leaves the run its three probes', async () => {
   // Each streak is ended by the probe (an m from the far end).
-  assert.deepEqual(await run('fff' + 'fff' + 'fff' + 'fff' + 'mmm' + 'mmm'), ['shop_unreadable', 3, 0, 12, 0])
+  assert.deepEqual(await run('fff' + 'fff' + 'fff' + 'fff' + 'mmmm'), [null, 4, 0, 12, 0])
+})
+
+test('orders that always fail do not keep a repeated replay from the good ones', async () => {
+  const failing = new Set(Array.from({ length: 12 }, (_, i) => String(i * 10 + 1)))
+  const orders = many(120)
+  const replayedAt = new Map<string, number>()
+  let round = 0
+  let saved: string[] = []
+  const h: ReturnType<typeof harness> = harness({ orders, shipping: neverShipping(), ports: {
+    readOrder: async (id) => (failing.has(id) ? { ok: false, code: 'http_500' } : { ok: true, order: orders[Number(id) - 1]! }),
+    // Never replayed first, then the longest ago.
+    olderOrders: async (_selection, limit, tried) => h.refs.filter((ref) => !tried.includes(ref.salesOrderId))
+      .sort((a, b) => (replayedAt.get(a.salesOrderId) ?? 0) - (replayedAt.get(b.salesOrderId) ?? 0)).slice(0, limit)
+      .map((ref) => ({ ...ref, replayed: replayedAt.has(ref.salesOrderId) })),
+    save: async (row) => { replayedAt.set(row.salesOrderId, ++round); saved.push(row.salesOrderId) },
+  } })
+  for (let i = 0; i < 4; i++) {
+    saved = []
+    const summary = await h.run({ kind: 'REPLAY', maxOrders: 200, selection: SELECTION })
+    assert.deepEqual([summary.stopped, summary.compared, new Set(saved).size], [null, 108, 108], `run ${i}`)
+  }
+})
+
+test('nothing is given up as shop_read in a run that stopped because the shop could not be read', async () => {
+  const orders = Array.from({ length: 8 }, () => wcOrder({ date_created_gmt: OLD }))
+  const h: ReturnType<typeof harness> = harness({ orders, ports: {
+    readOrder: async (id) => (id === '1' ? { ok: true, order: orders[0]! } : { ok: false, code: 'http_500' }),
+    pendingOrders: async () => h.refs.map((ref) => ({ ...ref, orderCreatedAt: `${OLD}Z` })),
+  } })
+  const summary = await h.run()
+  assert.deepEqual([summary.stopped, summary.gaveUp, summary.notCompared, h.rows.length], ['shop_unreadable', 0, 4, 1])
+})
+
+test('a failed read of a further replay page keeps the summary', async () => {
+  const h: ReturnType<typeof harness> = harness({ orders: many(2), shipping: neverShipping(), ports: {
+    olderOrders: async (_selection, _limit, tried) => {
+      if (tried.length > 0) throw new Error('db')
+      return h.refs.map((ref) => ({ ...ref, replayed: false }))
+    },
+  } })
+  // Both orders of the first page are tried; the next page and the read of `more` fail.
+  const summary = await replayRun(h)
+  assert.deepEqual([summary.stopped, summary.compared, summary.errors, summary.more], ['errors', 2, 2, true])
+})
+
+// --- Behaviours of the streak in the run ---
+
+test('a give-up that cannot be saved is a fault, at once and at the end of the run', async () => {
+  const gone = harness({ orders: many(6, { date_created_gmt: OLD }), ports: { readOrder: async () => ({ ok: false, code: 'not_found' }), save: async () => { throw new Error('db') }, pendingOrders: async () => gone.refs.map((ref) => ({ ...ref, orderCreatedAt: `${OLD}Z` })) } })
+  assert.equal((await gone.run()).stopped, 'errors')
+
+  const orders = [wcOrder({ date_created_gmt: OLD }), wcOrder()]
+  const late = harness({ orders, ports: {
+    readOrder: async (id) => (id === '1' ? { ok: false, code: 'http_500' } : { ok: true, order: orders[1]! }),
+    pendingOrders: async () => late.refs.map((ref) => ({ ...ref, orderCreatedAt: `${OLD}Z` })),
+    save: async (row) => { if (row.status === 'SKIPPED') throw new Error('db') },
+  } })
+  const summary = await late.run()
+  assert.deepEqual([summary.gaveUp, summary.notCompared, summary.errors, summary.compared], [0, 0, 1, 1])
+})
+
+test('a reason that ends the run is not renamed by the streak', async () => {
+  const spent = { calls: [] as unknown[], options: async () => ({ ok: false as const, reason: 'error' as const, code: 'budget_spent' }) }
+  const h = harness({ orders: many(4), shipping: spent, ports: { readOrder: async (id) => (id === '4' ? { ok: true, order: wcOrder() } : { ok: false, code: 'http_500' }) } })
+  assert.equal((await h.run()).stopped, 'budget_spent')
 })
 
 test('an order outside the regions ends a streak of shop reads only', async () => {
@@ -718,6 +783,8 @@ test('an order outside the regions ends a streak of shop reads only', async () =
   }
   assert.equal(await of('ffoffm'), null)
   assert.equal(await of('ppop'), 'provider_unavailable')
+  // Without the order outside, the fourth would be the third fault and the last one the probe.
+  assert.equal(await of('ffoffmf'), null)
 })
 
 test('a provider outage or failing saves cost at most four duty calls, whatever the selection', async () => {

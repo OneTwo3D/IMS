@@ -28,7 +28,10 @@ test('a probe that neither ends the streak nor adds to it is followed by another
   assert.deepEqual(answers(['provider', 'provider', 'provider', 'neutral', 'skipped', 'neutral', 'neutral']), ['go', 'go', 'probe', 'probe', 'probe', 'provider', 'provider'])
 })
 
-test('a run has three probes', () => {
-  const round: OrderEvent[] = ['shop', 'shop', 'shop', 'compared']
-  assert.deepEqual(answers([...round, ...round, ...round, ...round]).slice(12), ['go', 'go', 'shop', 'go'])
+test('only a probe that did not end the streak counts towards the three of a run', () => {
+  const ended: OrderEvent[] = ['shop', 'shop', 'shop', 'compared']
+  assert.deepEqual(answers([...ended, ...ended, ...ended, ...ended, ...ended]).filter((answer) => answer !== 'go' && answer !== 'probe'), [])
+  // Two that answered nothing, then one that ends the streak: one is left.
+  const three: OrderEvent[] = ['shop', 'shop', 'shop']
+  assert.deepEqual(answers([...three, 'neutral', 'neutral', 'compared', ...three, 'neutral', ...three]).slice(5), ['go', 'go', 'go', 'probe', 'shop', 'shop', 'shop', 'shop'])
 })
