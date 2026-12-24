@@ -130,7 +130,7 @@ test('o3d-zpa7: the chain that makes the race unreachable is pinned in every reg
   const shared = readFileSync(join(process.cwd(), 'lib/domain/accounting/daily-batch-group-b-lock.ts'), 'utf8')
     .replace(/\s+/g, ' ')
   assert.ok(
-    shared.includes("status: 'SHIPPED', shipmentJournalDate: null, order: { refundStatus: { not: 'FULL' }, revenueDeferredDate: { not: null },"),
+    shared.includes("status: 'SHIPPED', shipmentJournalDate: null, order: { revenueDeferredDate: { not: null },"),
     'DAILY_BATCH_GROUP_B_SHIPMENT_WHERE must still require revenueDeferredDate — it is what ties a journaled '
     + 'shipment to Group A1 (o3d-zpa7)',
   )

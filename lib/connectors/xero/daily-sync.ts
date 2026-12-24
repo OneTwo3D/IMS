@@ -63,6 +63,8 @@ import {
   assertGroupBSnapshotsWereLocked,
   groupBShipmentWhere,
   groupBShipmentBelongsToPass,
+  loadFullOrdersNeitherPassCosts,
+  loadFullOrdersWithUnrecordedReturns,
   shippedBeforePayment,
   lockCostLayersForGroupBWindow,
 } from '@/lib/domain/accounting/daily-batch-group-b-lock'
@@ -96,6 +98,7 @@ import {
 import { GRIR_BALANCE_SOURCE_TYPES } from '@/lib/domain/accounting/grir-subledger-movement'
 import { buildGrirReclassJournal, buildGrirReclassReferenceId, grirAccountMappingRefusal, netGrirMovements } from '@/lib/domain/accounting/grir-reclass-journal'
 import { resolveWarrantyCostAccount, warrantyCostOfShipment } from '@/lib/domain/accounting/warranty-coupons'
+import { warnUncreditedInTransitReturns } from '@/lib/domain/accounting/uncredited-in-transit-returns'
 import { loadUnjournaledReturnCredits, unjournaledReturnKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
 import { clampRecreateWindowToCutoff, recreateRetentionWindow } from '@/lib/domain/accounting/daily-batch-retention'
 import { dailyBatchReferenceDate } from '@/lib/domain/accounting/daily-batch-reference'
@@ -1502,15 +1505,22 @@ export async function recreateMissingDailyBatchLogs(
   const orphanA2Orders = await db.salesOrder.findMany({
     where: {
       inventoryAllocatedDate: journaledDateFilter,
-      // o3d-o97 r3: NEVER rebuild an A2 journal for a fully-refunded order. Group A2's own window
-      // excludes `refundStatus: FULL` permanently, and so does Group B, so a debit re-posted here
-      // has nothing left in IMS that will ever relieve it. The case is now reachable: a refund
-      // that CANNOT account for the A2 debit deliberately keeps the order's A2 stamp so the
-      // standing invariants stay able to report it (see refund-service.ts) — so without this filter
-      // the very orders held open for a human to resolve would be candidates for a fresh,
-      // permanently unrelievable debit. (o3d-o97 r6 closed the other half of that: a CANCELLED log
-      // no longer reads as "no journal" and no longer licenses a rebuild on its own.)
-      refundStatus: { not: 'FULL' },
+      // o3d-o97 r3: never rebuild an A2 journal for a fully-refunded order whose debit nothing will relieve. Group A2's own
+      // window excludes `refundStatus: FULL` permanently, and a refund that CANNOT account for the A2 debit deliberately
+      // keeps the order's A2 stamp so the standing invariants stay able to report it (see refund-service.ts): those are
+      // the orders with `allocationBasisUnresolved` on a live refund, and a fresh debit on one of them would be
+      // permanently unrelievable. (o3d-o97 r6 closed the other half of that: a CANCELLED log no longer reads as "no
+      // journal" and no longer licenses a rebuild on its own.)
+      // The other fully refunded orders that still carry the stamp are the ones kept for Group B: goods left, the full
+      // refund gave back only what never shipped, and Group B relieves the rest (before or after this sweep). Their A2
+      // journal is owed like any other.
+      OR: [
+        { refundStatus: { not: 'FULL' } },
+        {
+          refunds: { none: { deletedAt: null, allocationBasisUnresolved: { not: null } } },
+          shipments: { some: { status: 'SHIPPED', cogsRelievedFromInventoryAt: null } },
+        },
+      ],
     },
     select: {
       id: true,
@@ -2503,6 +2513,23 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
     // skipped silently — it is the one outcome where a human has to decide whether to re-post.
     result.errors.push(...await recreateMissingDailyBatchLogs(settings, baseCurrency, negativeBasisRefusals, lockDate))
 
+  /** Said once per order: the batch skips it every night and the warning stays in the activity log. */
+  const reportUncostedFullOrder = async (orderId: string, description: string, refundIds: string[]) => {
+    const action = 'daily_batch_full_refund_return_not_costed'
+    if (await db.activityLog.count({ where: { entityId: orderId, action } }) > 0) return
+    await logActivity({
+      entityType: 'SALES_ORDER',
+      entityId: orderId,
+      action,
+      tag: 'accounting',
+      level: 'WARNING',
+      description,
+      metadata: { orderId, refundIds },
+      resolveUser: false,
+    }).catch(() => { /* a report that cannot be written must not change what the batch posts */ })
+  }
+  const orderName = (order: { orderId: string; orderNumber: string | null }) => order.orderNumber ?? order.orderId.slice(0, 8)
+
   // --- Group B: Shipment Revenue Recognition + COGS ---
   //
   // ACC-H12: RUN IN TWO PASSES, THE DIRECT ONE FIRST. A shipment that left while its order was not yet deferred is
@@ -2526,6 +2553,14 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
   // An order that failed or was refused in an earlier pass is skipped AS A UNIT: its later shipments
   // must not be journaled past its stuck earlier one (the old single window failed whole orders).
   const excludedOrderIds = new Set<string>()
+  const unrecordedReturnOrders = mode === 'direct' ? await loadFullOrdersWithUnrecordedReturns(db) : []
+  for (const order of unrecordedReturnOrders) {
+    if (order.reportRefundIds.length === 0) continue
+    await reportUncostedFullOrder(order.orderId, `Order ${orderName(order)} was refunded in full with its goods returned, by a refund that does not record what came back from the shipments still waiting for the daily batch. Their cost of goods sold was NOT journaled, so that returned goods are not booked as sold. If some dispatched goods did not come back, book their cost to COGS by journal.`, order.reportRefundIds)
+  }
+  for (const order of mode === 'direct' ? await loadFullOrdersNeitherPassCosts(db) : []) {
+    await reportUncostedFullOrder(order.orderId, `Order ${orderName(order)} was refunded in full and still carries its inventory allocation stamp but not its revenue deferral stamp, so no daily batch pass takes its dispatched shipments. Their cost of goods sold was NOT journaled. Check what left and did not come back, and book its cost to COGS by journal.`, [])
+  }
   const groupBStartedAt = Date.now()
   let bPasses = 0
   const hasMoreBeforeThisGroup = result.hasMore.groupB
@@ -2557,10 +2592,10 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
       // lib/domain/accounting/daily-batch-group-b-lock.ts). The same read also REVALIDATES status: a
       // shipment that stopped qualifying while we waited for the lock is simply not returned.
       const candidateWindow = takeDailyBatchWindow(await tx.shipment.findMany({
-        where: excludedShipmentIds.size > 0
-          ? { AND: [groupBShipmentWhere(mode), { id: { notIn: [...excludedShipmentIds] } }, { orderId: { notIn: [...excludedOrderIds] } }] }
+        where: excludedShipmentIds.size > 0 || unrecordedReturnOrders.length > 0
+          ? { AND: [groupBShipmentWhere(mode), { id: { notIn: [...excludedShipmentIds] } }, { orderId: { notIn: [...excludedOrderIds, ...unrecordedReturnOrders.map((order) => order.orderId)] } }] }
           : groupBShipmentWhere(mode),
-        select: { id: true, orderId: true, createdAt: true, shippedAt: true, order: { select: { revenueDeferredDate: true, paidAt: true } }, lines: { select: { costLayerSnapshot: true } } },
+        select: { id: true, orderId: true, createdAt: true, shippedAt: true, order: { select: { revenueDeferredDate: true, paidAt: true, refundStatus: true } }, lines: { select: { costLayerSnapshot: true } } },
         orderBy: { createdAt: 'asc' },
         take: passLimit + 1,
       }), passLimit)
@@ -2754,7 +2789,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
       // soft-delete exception (ledger cascade): includes soft-deleted refunds on purpose, their credit-note and reversal rows are still in the ledger and must be netted.
       const refunds = await tx.salesOrderRefund.findMany({
         where: { orderId: { in: orderIds } },
-        select: { id: true, orderId: true, unearnedReversedAmount: true, accountingRetryRequired: true },
+        select: { id: true, orderId: true, unearnedReversedAmount: true, accountingRetryRequired: true, reversalStagingState: true, deletedAt: true },
       })
       // o3d-fk9py: a refund whose journal was only shadowed (never sent) is not proof the reversal reached the ledger.
       const shadowedRefundIds = new Set(
@@ -3402,6 +3437,17 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           data: { remainingQty: { decrement } },
         })
       }
+
+      // With the journal that books their full cost: returns held in transit that nothing has credited.
+      await warnUncreditedInTransitReturns(tx, {
+        journaled: processedShipments.map((shipment) => ({ id: shipment.id, orderId: shipment.orderId })),
+        accounts: {
+          cogs: settings.xero_cogs_account,
+          inventory: settings.xero_inventory_account,
+          transit: settings.xero_transit_account,
+          warranty: resolveWarrantyCostAccount(settings.xero_warranty_cost_account),
+        },
+      })
 
       return processedShipmentCount
     }, GROUP_B_TX_OPTIONS)

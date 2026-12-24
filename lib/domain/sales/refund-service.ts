@@ -26,6 +26,8 @@ import { eas182RefundFigures } from '@/lib/domain/accounting/eu-vat-credit-note'
 import { unstampedOrderIsScheme } from '@/lib/domain/sales/eu-vat-scheme-evidence'
 import { priorRefundedTax } from '@/lib/domain/sales/refund-182-prior-tax'
 import { addMoney, currencyMinorUnits, multiplyMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { parseLateCostShares } from '@/lib/domain/accounting/group-b-late-cost-transit'
+import { groupBWillCostDispatched } from '@/lib/domain/accounting/daily-batch-group-b-lock'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { isFullRefundAmount } from '@/lib/domain/sales/refund-thresholds'
 import { loadConfirmedJournalIds } from '@/lib/domain/accounting/asserted-journal-confirmation'
@@ -1984,6 +1986,71 @@ async function recordBookedUnshippedQtyTx(
   }
 }
 
+/**
+ * RETURNED UNITS OF A DISPATCHED SHIPMENT THE BATCH HAS NOT JOURNALED, FOR A REFUND WHOSE GOODS ARE IN TRANSIT.
+ *
+ * Staging reads journaled shipments only, so these units would get no COGS reversal, and Group B's own return credit skips
+ * in-transit refunds (nothing is back on the shelf to debit Inventory with). They are reversed here instead, DR Stock in
+ * Transit / CR COGS, ahead of the Group B journal that debits COGS for them: COGS reads low until the next batch.
+ *
+ * Each unit is valued at the issued cost on the shipment line, which is what Group B debits for it (a later landed-cost
+ * revaluation stays in COGS, as for a journaled unit). Only units Group B will cost are returned: see
+ * `groupBWillCostDispatched`. A shipment line with no cost snapshot is costed by the batch from the allocation instead, so
+ * its figure is not known here: it is left out and reported.
+ */
+async function unjournaledInTransitReturnUnits(
+  tx: Prisma.TransactionClient,
+  params: {
+    orderId: string
+    refundId: string
+    refundLines: CreatedRefundLine[]
+    shipments: ReadonlyArray<{ id: string; lines: ReadonlyArray<{ id: string; lineId: string; productId: string; costLayerSnapshot: Prisma.JsonValue | null }> }>
+    /** The units staging took from journaled shipments. */
+    journaledRows: RefundReturnRow[]
+    /** A fully refunded, never deferred order: the batch leaves such a shipment uncosted (`loadFullOrdersWithUnrecordedReturns`). */
+    neverJournaled: boolean
+  },
+): Promise<Array<{ row: RefundReturnRow & { sourceCostLayerId: string }; shipmentLineId: string }>> {
+  if (params.shipments.length === 0) return []
+  const refund = await tx.salesOrderRefund.findUnique({ where: { id: params.refundId }, select: { externalRefundId: true } })
+  let fallbackRows: RefundReturnRow[]
+  try {
+    fallbackRows = await buildRefundFallbackReturnRows(tx, params.orderId, params.refundLines, params.refundId, { skipUnshipped: refund?.externalRefundId != null })
+  } catch (error) {
+    if (!isRefundReturnSourceError(error)) throw error
+    return []
+  }
+  const added = reconcileStagedAndFallbackReturnRows(params.journaledRows, fallbackRows).rows.slice(params.journaledRows.length)
+  const units: Array<{ row: RefundReturnRow & { sourceCostLayerId: string }; shipmentLineId: string }> = []
+  const uncosted: Array<{ productId: string; qty: number; shipmentId: string }> = []
+  for (const row of added) {
+    const shipment = params.shipments.find((candidate) => candidate.id === row.shipmentId)
+    if (!shipment || !row.sourceCostLayerId) continue
+    // The shipment line of the refunded order line: two lines can share a product and a cost layer and book to different accounts.
+    const orderLineId = params.refundLines.find((refundLine) => refundLine.id === row.refundLineId)?.lineId
+    const line = shipment.lines.find((candidate) => (!orderLineId || candidate.lineId === orderLineId) && candidate.productId === row.productId
+      && parseCostLayerSnapshot(candidate.costLayerSnapshot).some((entry) => entry.costLayerId === row.sourceCostLayerId))
+    if (line) units.push({ row: { ...row, sourceCostLayerId: row.sourceCostLayerId }, shipmentLineId: line.id })
+    else uncosted.push({ productId: row.productId, qty: row.qty, shipmentId: shipment.id })
+  }
+  if (uncosted.length > 0) {
+    await tx.activityLog.create({
+      data: {
+        entityType: 'SALES_ORDER',
+        entityId: params.orderId,
+        action: 'refund_in_transit_cogs_not_reversed',
+        tag: 'accounting',
+        level: 'WARNING',
+        description: withLedgerCheck(`Refund ${params.refundId} did not reverse the COGS of ${uncosted.map((u) => `${u.qty} x product ${u.productId}`).join(', ')}: the shipment carries no cost snapshot. ${params.neverJournaled
+          ? 'The order is fully refunded and was never deferred, so the daily batch will not journal this shipment and there is nothing to reverse for the returned goods. If some dispatched goods did not come back, book their cost to COGS by hand.'
+          : 'What the daily batch will book for it is not known yet. Once the batch has journaled it, move the returned cost from COGS to Stock in Transit (or Inventory, if it has arrived) by hand; the batch then logs the amount.'}`),
+        metadata: { orderId: params.orderId, refundId: params.refundId, uncosted },
+      },
+    })
+  }
+  return units
+}
+
 async function stageRefundAccountingReversals(
   client: RefundServiceClient,
   params: {
@@ -2055,6 +2122,8 @@ async function stageRefundAccountingReversals(
         // back out of Allocated Inventory for this order — the THIRD relief source, and the one
         // that did not exist when the open balance below was written. See the netting there.
         allocationReversalAmount: true,
+        revenueDeferredDate: true,
+        accountingInvoiceId: true,
         allocations: {
           select: {
             id: true,
@@ -2429,11 +2498,14 @@ async function stageRefundAccountingReversals(
     // Accumulated here because this is the one place a unit is priced from the residual, so it
     // cannot drift from `allocationRowBasisMissing`.
     let unrecordedQtyRefunded = 0
+    // What A2 debited for a pinned unit: the price on the pin itself (A2 stamps it, and its own fresh pins name no
+    // allocation row), else the row's recorded price. Undefined = neither is on record.
+    const recordedAllocationUnitCost = (entry: CostLayerSnapshotEntry, allocationId = entry.orderAllocationId): DecimalInput | undefined => (
+      entry.postedUnitCostBase ?? (allocationId ? postedAllocationUnitCostByAllocationId.get(allocationId) : undefined)
+    )
     const applyPostedAllocationUnitCosts = (entries: CostLayerSnapshotEntry[]): CostLayerSnapshotEntry[] => (
       entries.map((entry) => {
-        const posted = entry.orderAllocationId
-          ? postedAllocationUnitCostByAllocationId.get(entry.orderAllocationId)
-          : undefined
+        const posted = recordedAllocationUnitCost(entry)
         if (posted != null) return { ...entry, unitCostBase: posted }
         const entryQty = refundBoundaryNumber(entry.qty)
         if (entryQty > 0) {
@@ -3160,11 +3232,13 @@ async function stageRefundAccountingReversals(
     const unjournaledDispatched = (await tx.shipment.findMany({
       where: { orderId: params.orderId, status: 'SHIPPED', shipmentJournalDate: null },
       select: {
+        id: true,
         status: true,
         shipmentJournalDate: true,
         warehouseId: true,
         cogsRelievedFromInventoryAt: true,
-        lines: { select: { lineId: true, productId: true, qty: true, costLayerSnapshot: true } },
+        lateCostShares: true,
+        lines: { select: { id: true, lineId: true, productId: true, qty: true, costLayerSnapshot: true } },
       },
     })).filter((shipment) => shipment.status === 'SHIPPED' && !shipment.shipmentJournalDate)
     const unjournaledRows = unjournaledDispatched.flatMap((shipment) =>
@@ -3259,8 +3333,15 @@ async function stageRefundAccountingReversals(
       }
     }
 
+    // What Group B will still credit to Allocated Inventory for those shipments: their recorded cost, or (no snapshot yet,
+    // or a late landed cost that goes to Transit) the allocation basis their units hold.
+    let dispatchedAwaitingRelief = toDecimal(0)
     for (const shipment of unjournaledDispatched) {
       if (shipment.cogsRelievedFromInventoryAt) continue
+      const snapshots = shipment.lines.map((line) => parseCostLayerSnapshot(line.costLayerSnapshot))
+      const costed = parseLateCostShares(shipment.lateCostShares).length === 0
+        && shipment.lines.every((line, index) => !(refundBoundaryNumber(line.qty) > 0) || snapshots[index].length > 0)
+      if (costed) for (const entries of snapshots) dispatchedAwaitingRelief = addMoney(dispatchedAwaitingRelief, sumCostLayerSnapshot(entries))
       for (const shipmentLine of shipment.lines) {
         // By quantity, from the rows the snapshot names; a line with no snapshot yet (or units it does not cover) comes off
         // this line's rows for the component, the shipment's warehouse first.
@@ -3270,7 +3351,13 @@ async function stageRefundAccountingReversals(
           if (!available) return
           const taken = Math.min(wanted, left, available.reduce((sum, entry) => sum + refundBoundaryNumber(entry.qty), 0))
           if (!(taken > 0)) return
-          allocationAvailability.set(allocationId, reduceSnapshotByQty(available, taken))
+          const reduced = reduceSnapshotByQty(available, taken)
+          if (!costed) {
+            // Valued only: these units are not being refunded here, so they say nothing about the refund's own basis.
+            const debit = (entries: CostLayerSnapshotEntry[]) => sumCostLayerSnapshot(entries.map((entry) => ({ ...entry, unitCostBase: recordedAllocationUnitCost(entry, allocationId) ?? unrecordedRowUnitCost })))
+            dispatchedAwaitingRelief = addMoney(dispatchedAwaitingRelief, subtractMoney(debit(available), debit(reduced)))
+          }
+          allocationAvailability.set(allocationId, reduced)
           left -= taken
         }
         for (const entry of parseCostLayerSnapshot(shipmentLine.costLayerSnapshot)) {
@@ -3536,6 +3623,35 @@ async function stageRefundAccountingReversals(
       nonQtyRevenue += roundingDelta
     }
 
+    // The shipment lines of the units taken from shipments not journaled yet (in-transit returns only).
+    const unjournaledLines = new Map<string, { shipmentId: string; lineId: string }>()
+    if (params.returnInTransit && params.returnWarehouseId && !params.chargeback && orderAccounting && groupBWillCostDispatched(orderAccounting)) {
+      const journaledShipmentByLine = new Map((orderAccounting.shipments ?? []).flatMap((shipment) => shipment.lines.map((line) => [line.id, shipment.id] as const)))
+      const journaledRows = [...refundLayerSnapshots].flatMap(([refundLineId, entries]) => entries.flatMap((entry): RefundReturnRow[] => {
+        const productId = productIdByCostLayerId.get(entry.costLayerId)
+        if (entry.source !== 'shipment' || !productId) return []
+        return [{ productId, qty: refundBoundaryNumber(entry.qty), refundLineId, shipmentId: entry.shipmentLineId ? journaledShipmentByLine.get(entry.shipmentLineId) ?? null : null }]
+      }))
+      const units = await unjournaledInTransitReturnUnits(tx, {
+        orderId: params.orderId,
+        refundId: params.refundId,
+        refundLines: params.refundLines,
+        shipments: unjournaledDispatched.filter((shipment) => !shipment.cogsRelievedFromInventoryAt),
+        journaledRows,
+        neverJournaled: params.newStatus === 'REFUNDED' && !orderAccounting?.revenueDeferredDate,
+      })
+      for (const { row, shipmentLineId } of units) {
+        if (!row.refundLineId || row.unitCostBase == null) continue
+        const line = unjournaledDispatched.flatMap((shipment) => shipment.lines).find((candidate) => candidate.id === shipmentLineId)
+        unjournaledLines.set(shipmentLineId, { shipmentId: row.shipmentId!, lineId: line?.lineId ?? '' })
+        productIdByCostLayerId.set(row.sourceCostLayerId, row.productId)
+        poLineIdByCostLayerId.set(row.sourceCostLayerId, row.poLineId ?? null)
+        const entries = refundLayerSnapshots.get(row.refundLineId) ?? []
+        entries.push(...serializeCostLayerSnapshot([{ costLayerId: row.sourceCostLayerId, qty: row.qty, unitCostBase: row.unitCostBase, shipmentLineId, source: 'shipment' }]))
+        refundLayerSnapshots.set(row.refundLineId, entries)
+      }
+    }
+
     for (const refundLine of params.refundLines) {
       const costSnapshot = refundLayerSnapshots.get(refundLine.id) ?? []
       await tx.salesOrderRefundLine.update({
@@ -3554,6 +3670,7 @@ async function stageRefundAccountingReversals(
       for (const shipment of orderAccounting?.shipments ?? []) {
         for (const shipmentLine of shipment.lines) shipmentIdByShipmentLineId.set(shipmentLine.id, shipment.id)
       }
+      for (const [shipmentLineId, from] of unjournaledLines) shipmentIdByShipmentLineId.set(shipmentLineId, from.shipmentId)
       snapshotReturnRows = params.refundLines.flatMap((refundLine) => (
         (refundLayerSnapshots.get(refundLine.id) ?? []).flatMap((entry) => {
           if (entry.source !== 'shipment') return []
@@ -3660,11 +3777,10 @@ async function stageRefundAccountingReversals(
     // Group A2 (DAILY_BATCH_INVENTORY_ALLOC) posted DR Allocated Inventory / CR Inventory for this
     // order's allocated cost. Exactly three things relieve that contra and there is no fourth: a
     // Group B shipment journal (DR COGS / CR Allocated), a refund's allocation reversal (DR
-    // Inventory / CR Allocated), and nothing else. Once refundStatus is FULL, BOTH daily-batch
-    // windows exclude this order permanently — Group A2 and Group B each filter
-    // `refundStatus: { not: 'FULL' }` — so no later run can ever post either side of it again.
-    // The un-stage immediately below is therefore the last moment anything in IMS will look at
-    // this order's A2 posting.
+    // Inventory / CR Allocated), and nothing else. Once refundStatus is FULL, Group A2 excludes this
+    // order permanently (`refundStatus: { not: 'FULL' }`), and Group B only still relieves the units
+    // already dispatched and waiting to be journaled. For everything else, the un-stage immediately
+    // below is the last moment anything in IMS will look at this order's A2 posting.
     //
     // The line-driven reversal (`allocationRefundSnapshot`) only covers allocation cost the refund
     // LINES consumed, but `newStatus` is decided by AMOUNT (isFullRefundAmount), not by line
@@ -3954,11 +4070,18 @@ async function stageRefundAccountingReversals(
       : cappedAllocationCredit(lineAllocationBasis, openAllocatedContra)
     const lineAllocationReversal = roundQuantity(lineAllocationBasis, 2).toNumber()
     const cappedLineAllocationReversal = roundQuantity(cappedLineBasis, 2).toNumber()
-    // A full refund closes BOTH batch windows for ever (`refundStatus: { not: 'FULL' }` on Group A2
-    // and Group B), so this is the last moment anything will look at the order's A2 posting: the
-    // part of the open balance no line reached has to come out now or never.
+    // A full refund closes the Group A2 window for ever and leaves Group B only the dispatched units waiting to be journaled,
+    // so this is the last moment anything will look at the rest of the order's A2 posting: the part of the open balance no line
+    // reached has to come out now or never.
+    // Except what a dispatched shipment still has to be journaled for: those goods left, and Group B relieves their debit
+    // (DR COGS). That needs the order's stamps, which the update below therefore keeps.
+    const awaitsGroupB = params.newStatus === 'REFUNDED' && stagedA2?.inventoryAllocatedDate != null
+      && unjournaledDispatched.some((shipment) => !shipment.cogsRelievedFromInventoryAt && shipment.lines.some((line) => refundBoundaryNumber(line.qty) > 0))
     const residualAllocationBasis = params.newStatus === 'REFUNDED'
-      ? subtractMoney(toDecimal(openAllocatedContra), cappedLineBasis)
+      ? subtractMoney(
+          subtractMoney(toDecimal(openAllocatedContra), cappedLineBasis),
+          awaitsGroupB ? dispatchedAwaitingRelief : toDecimal(0),
+        )
       : toDecimal(0)
     const allocationReversal = roundQuantity(
       addMoney(cappedLineBasis, residualAllocationBasis.gt(0) ? residualAllocationBasis : toDecimal(0)),
@@ -3977,9 +4100,9 @@ async function stageRefundAccountingReversals(
     // So the un-stage is now CONDITIONAL. If this refund could not account for the A2 debit, the
     // A2 stamp and its attribution SURVIVE — the standing invariants keep reporting the order,
     // exactly as claimed — and the reason is recorded on the refund row, which outlives every
-    // stamp on the order. Keeping the stamp is inert for the batches: Group A2 selects only
-    // `inventoryAllocatedDate: null`, and both groups exclude `refundStatus: FULL`, so a
-    // fully-refunded order is out of both windows whatever its stamp says.
+    // stamp on the order. Keeping the stamp does not reopen Group A2, which selects only
+    // `inventoryAllocatedDate: null` and excludes `refundStatus: FULL`. Group B still takes a dispatched, unjournaled
+    // shipment of such an order and relieves that shipment's own cost, nothing more.
     // o3d-o97 r6: a REFUSAL is not a cap. Under r5 both were reported for the same refund, because a
     // refusal zeroes `cappedLineBasis` and so trivially "bit into" the line value — and the cap's
     // sentence then printed `openAllocatedContra ?? 0`, telling an operator the balance was £0.00
@@ -4143,7 +4266,7 @@ async function stageRefundAccountingReversals(
       },
     })
 
-    if (params.newStatus === 'REFUNDED') {
+    if (params.newStatus === 'REFUNDED' && !awaitsGroupB) {
       // o3d-0qoo: each batch ref is cleared IN THE SAME UPDATE as the stamp it pairs with. A row
       // left holding a ref with no stamp would make the delete guard match a batch the row is no
       // longer part of, and block that order forever. The A1 ref is still discarded with nothing
@@ -4165,11 +4288,11 @@ async function stageRefundAccountingReversals(
           }),
         },
       })
-      // A FULL refund whose basis resolved credits the whole open Allocated residue (above), which is every earlier trim's pounds too: their refused
-      // reversal rows are discharged. An unresolved basis credits nothing, so they stand.
-      if (!allocationBasisUnresolved) {
-        await clearOrderAllocatedReversalRefusals(tx as unknown as PostingRefusalClient, params.orderId, { resolution: 'refund_staged', withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) })
-      }
+    }
+    // A FULL refund whose basis resolved credits the whole open Allocated residue (above), which is every earlier trim's pounds too: their refused
+    // reversal rows are discharged. An unresolved basis credits nothing, so they stand.
+    if (params.newStatus === 'REFUNDED' && !allocationBasisUnresolved) {
+      await clearOrderAllocatedReversalRefusals(tx as unknown as PostingRefusalClient, params.orderId, { resolution: 'refund_staged', withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) })
     }
 
     // WARRANTY REPLACEMENT lines (lib/domain/accounting/warranty-coupons.ts): the part of the reversal that returns a warranty line's shipped cost credits the warranty account, not COGS.
@@ -4177,6 +4300,7 @@ async function stageRefundAccountingReversals(
     const warrantyOrderLineIds = new Set((orderAccounting?.lines ?? []).filter((l) => (l as { warrantyReplacement?: boolean }).warrantyReplacement === true).map((l) => l.id))
     const orderLineByShipmentLine = new Map<string, string>()
     for (const shipment of orderAccounting?.shipments ?? []) for (const sl of shipment.lines) orderLineByShipmentLine.set(sl.id, (sl as { lineId?: string }).lineId ?? '')
+    for (const [shipmentLineId, from] of unjournaledLines) orderLineByShipmentLine.set(shipmentLineId, from.lineId)
     const warrantyRefundSnapshot = warrantyOrderLineIds.size === 0
       ? []
       : shipmentRefundSnapshot.filter((entry) => entry.shipmentLineId && warrantyOrderLineIds.has(orderLineByShipmentLine.get(entry.shipmentLineId) ?? ''))
@@ -6178,7 +6302,10 @@ export async function createSalesOrderRefund(
     // ACC-H12: an order that is not deferred still owes a COGS reversal for stock that comes back from a shipment the
     // batch costed on shipment, so staging follows for it too (the staging itself reverses only that cost).
     const costedShipmentCount = so.revenueDeferredDate ? 0 : await tx.shipment.count({ where: { orderId: input.orderId, shipmentJournalDate: { not: null }, cogsRelievedFromInventoryAt: { not: null } } })
-    const costedShipmentsOnlyStaging = costedShipmentCount > 0
+    // An in-transit return of a dispatched unit the batch has still to journal is reversed by staging too, deferred or not.
+    const awaitingCostedReturn = !so.revenueDeferredDate && returnInTransit && groupBWillCostDispatched(so)
+      && (await tx.shipment.count({ where: { orderId: input.orderId, status: 'SHIPPED', shipmentJournalDate: null } })) > 0
+    const costedShipmentsOnlyStaging = costedShipmentCount > 0 || awaitingCostedReturn
     const accountingStagingFollows = Boolean((so.revenueDeferredDate || costedShipmentsOnlyStaging) && input.accountingSettings)
     // Under the order lock this transaction holds: the stamp it reads cannot change before the lines are written. Not read at all unless the caller says the switch is on.
     const schemeSnapshot = input.euVatSchemeSnapshot === true ? await resolveSchemePostingSnapshot(tx, input.orderId) : null
@@ -6729,16 +6856,17 @@ export async function createSalesOrderRefund(
         // Stock in Transit for it, in THIS commit (the one that persists the staged syncs below). If either
         // fails, both roll back and the refund stays owing its accounting.
         if (txResult.returnInTransit) {
-          const stagedRows = result.snapshotReturnRows ?? []
+          // Every returned unit: the staged ones, then any that staging could not price (they carry no transit debit).
+          const documentRows = reconcileStagedAndFallbackReturnRows(result.snapshotReturnRows ?? [], txResult.fallbackReturnRows).rows
           await settleReturnExpectationTx(tx, {
             refundId: txResult.createdRefund.id,
             orderId: input.orderId,
             creditNoteNumber: txResult.creditNoteNumber,
             expectedWarehouseId: txResult.restockWarehouseId,
-            rows: stagedRows.length > 0 ? stagedRows : txResult.fallbackReturnRows,
+            rows: documentRows,
             transit: returnExpectationTransitLinkFromSyncs(result.accountingSyncs),
           })
-          await persistReturnShipmentQty(tx, txResult.createdRefund.id, stagedRows.length > 0 ? stagedRows : txResult.fallbackReturnRows)
+          await persistReturnShipmentQty(tx, txResult.createdRefund.id, documentRows)
         }
         await tx.salesOrderRefund.update({
           where: { id: txResult.createdRefund.id },
@@ -7402,7 +7530,9 @@ export async function retrySalesOrderRefundAccounting(
       const costedOnlyRestage = !refund.order.revenueDeferredDate
         && refund.accountingRetrySyncs == null
         && refund.reversalStagingState === REVERSAL_STAGING_NOT_STAGED
-        && (await tx.shipment.count({ where: { orderId: refund.orderId, shipmentJournalDate: { not: null }, cogsRelievedFromInventoryAt: { not: null } } })) > 0
+        && ((await tx.shipment.count({ where: { orderId: refund.orderId, shipmentJournalDate: { not: null }, cogsRelievedFromInventoryAt: { not: null } } })) > 0
+          || (refund.returnInTransit && !!refund.returnWarehouseId && !refund.chargeback && groupBWillCostDispatched(refund.order)
+            && (await tx.shipment.count({ where: { orderId: refund.orderId, status: 'SHIPPED', shipmentJournalDate: null } })) > 0))
       if (!refund.order.revenueDeferredDate && !costedOnlyRestage) {
         // Re-staging is not the alternative on either branch below, and the omission is worth
         // stating: every reversal amount is derived from the stamps the un-stage removed. A re-stage
@@ -7539,11 +7669,8 @@ export async function retrySalesOrderRefundAccounting(
         if (snapshotRows.length > 0 && fallbackRows.length > 0 && !refund.returnInTransit) {
           await persistReturnCostSplit(tx, refund.id, reconciled.split)
         }
-        // An in-transit refund values its document from the staged snapshot (or, with none, the fallback), as the
-        // Stock in Transit journal does; only a refund that restocks now reconciles the two.
-        const returnRows = refund.returnInTransit
-          ? (snapshotRows.length > 0 ? snapshotRows : fallbackRows)
-          : reconciled.rows
+        // An in-transit refund's document lists the same reconciled rows a restock would book.
+        const returnRows = reconciled.rows
         await persistReturnShipmentQty(tx, refund.id, returnRows)
         if (refund.returnInTransit) {
           // Value (or, for a refund this build created before the document moved into the refund transaction,

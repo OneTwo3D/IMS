@@ -76,18 +76,22 @@ export function sumPostedUnearnedReversal(
  */
 export function durableUnearnedReversalTopUp(
   reversalSyncs: Array<{ payload: unknown; payloadAccountNets?: unknown; refundId?: string | null }>,
-  refunds: Array<{ id: string; unearnedReversedAmount: unknown; accountingRetryRequired?: boolean | null; shadowed?: boolean }>,
+  refunds: Array<{ id: string; unearnedReversedAmount: unknown; accountingRetryRequired?: boolean | null; reversalStagingState?: string | null; deletedAt?: Date | null; shadowed?: boolean }>,
   unearnedRevenueAccount: string,
 ): number {
   let total = 0
   for (const refund of refunds) {
     if (refund.unearnedReversedAmount == null) continue
-    // A column is a STAGING figure: it is written before anything is queued. With no counted row for the refund it is proved only by
-    // retention having erased the row, which is not the case while the refund still owes its accounting (nothing was queued) or its
-    // journal was only shadowed (never sent). Counting it there would net a reversal that never reaches Xero (refund-service refuses
-    // the same two states on its relief path).
+    // With no counted row for the refund the column is netted except in two cases. A SHADOWED journal is never sent. A refund that
+    // still owes its accounting counts only when its staging COMMITTED (the retry queues the recorded journals, or a person raises
+    // them by hand): netting it is what keeps the daily batch from releasing the same revenue while it waits. It is netted rather than
+    // holding the order out of the batch because some retries are refused until someone acts, which would strand the order's cost
+    // and revenue. Un-staged, or deleted while still waiting, nothing will ever be posted for it.
     const hasRows = reversalSyncs.some((sync) => sync.refundId === refund.id)
-    if (!hasRows && (refund.accountingRetryRequired || refund.shadowed)) continue
+    if (!hasRows) {
+      if (refund.shadowed) continue
+      if (refund.accountingRetryRequired && (refund.deletedAt || refund.reversalStagingState !== 'STAGED')) continue
+    }
     const durable = Number(refund.unearnedReversedAmount)
     if (!Number.isFinite(durable)) continue
     const rowsTotal = sumPostedUnearnedReversal(
