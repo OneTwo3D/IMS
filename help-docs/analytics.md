@@ -126,7 +126,7 @@ A row reads **Unmatched** for revenue and margin when any of its dispatches cann
 | **Velocity Rankings** | Top and bottom movers by sales velocity over the selected window. |
 | **ABC Analysis** | Pareto classification by COGS or revenue contribution. |
 | **Reorder Planning** | Suggested reorder quantity using reorder point, reorder quantity, safety stock, lead time, sales velocity, available stock, and inbound open purchase orders. This page also carries the tools of the old Reorder Forecast (ABC, status and search filters, historical-sales import). See [Reorder Planning](#reorder-planning) below. |
-| **Backorders** | Non-cancelled sales-order demand not covered by committed shipments or allocations, with expected inbound quantity and projected fill date. |
+| **Backorders** | Non-cancelled sales-order demand not covered by committed shipments or allocations, with expected inbound quantity and projected fill date. Refunded units are not demand, so **Ordered** (the original quantity) can exceed committed plus allocated plus backordered. A refund of units that had shipped and came back does not reduce what is still owed on the unshipped units. |
 | **Component Shortages** | BOM component demand from draft and in-progress production orders compared with available plus inbound stock. |
 
 Reorder suggestions are never negative. They are planning guidance and should be reviewed before creating supplier documents.

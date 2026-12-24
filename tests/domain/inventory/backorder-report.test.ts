@@ -421,6 +421,7 @@ test('collector uses the order-scoped query shapes and expands kit requirements'
         return [{ lineId: 'line-kit', productId: 'component-1', qty: 2 }]
       },
     },
+    salesOrderRefundLine: { findMany: async () => [] },
     shipmentLine: {
       findMany: async (args: unknown) => {
         calls.shipmentLine = args
@@ -469,6 +470,7 @@ test('collector uses the order-scoped query shapes and expands kit requirements'
       // subtracts were written in the units of this recipe — a collector that stopped selecting it
       // would silently go back to measuring demand against the current graph.
       fulfillmentRequirements: true,
+      order: { select: { refundStatus: true } },
       product: {
         select: {
           id: true,
@@ -554,6 +556,7 @@ test('o3d-4kfh: the collector nets committed shipments out of the retained alloc
         { lineId: 'line-1', productId: 'product-1', warehouseId: 'warehouse-1', qty: 5 },
       ],
     },
+    salesOrderRefundLine: { findMany: async () => [] },
     shipmentLine: {
       findMany: async () => [{
         lineId: 'line-1',
@@ -602,6 +605,7 @@ test('o3d-4kfh: netting is per allocation ROW, so a shipment cannot cancel anoth
         { lineId: 'line-1', productId: 'product-1', warehouseId: 'warehouse-2', qty: 4 },
       ],
     },
+    salesOrderRefundLine: { findMany: async () => [] },
     shipmentLine: {
       findMany: async () => [{
         lineId: 'line-1',

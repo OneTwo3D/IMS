@@ -34,6 +34,7 @@ import {
 } from '@/lib/products/fulfillment-coverage'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
 import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
+import { loadRefundedUnitsByOrderLine } from '@/lib/domain/sales/refund-demand-netting'
 import { readReturnConditionCheckEnabled, sellableStockLevelWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 
 const DEFAULT_PAGE_SIZE = 100
@@ -96,6 +97,7 @@ export type ReplenishmentReportClient = {
   salesOrderLine: FindManyDelegate
   orderAllocation: FindManyDelegate
   shipmentLine: FindManyDelegate
+  salesOrderRefundLine: FindManyDelegate
   productionOrder: FindManyDelegate
   bomItem: FindManyDelegate
   /** Per-warehouse threshold overrides. Optional so a client without the table reads as "no overrides". */
@@ -1695,6 +1697,7 @@ export async function getBackorderDemandReport(
       ),
     }))
   const openAllocatedByLine = calculateDecimalCoverageByLine(requirementsByLine, openAllocations)
+  const refundedByLine = await loadRefundedUnitsByOrderLine(client, lines)
 
   const inboundByProduct = inboundOpenPoByProduct(openPoLines)
   const fillDateByProduct = earliestInboundDateByProduct(openPoLines)
@@ -1705,7 +1708,8 @@ export async function getBackorderDemandReport(
     // Both sides are now in PARENT-LINE units, so the clamp is a genuine over-commitment guard
     // rather than the unit-mismatch absorber it used to be.
     const committedQty = Prisma.Decimal.min(orderedQty, committedByLine.get(line.id) ?? new Prisma.Decimal(0))
-    const remainingAfterCommitted = Prisma.Decimal.max(new Prisma.Decimal(0), orderedQty.sub(committedQty))
+    const refundedQty = refundedByLine.get(line.id) ?? new Prisma.Decimal(0)
+    const remainingAfterCommitted = Prisma.Decimal.max(new Prisma.Decimal(0), orderedQty.sub(refundedQty).sub(committedQty))
     const openAllocationQty = openAllocatedByLine.get(line.id) ?? new Prisma.Decimal(0)
     const allocatedQty = Prisma.Decimal.min(remainingAfterCommitted, openAllocationQty)
     const backorderQty = remainingAfterCommitted.sub(allocatedQty)
@@ -1764,7 +1768,7 @@ export async function getBackorderDemandReport(
       allocatedQty: quantityString(totals.allocatedQty),
       backorderQty: quantityString(totals.backorderQty),
     },
-    notices: ['Backorder demand includes non-cancelled sales order lines where ordered qty exceeds committed shipment qty plus still-open allocation qty. Unassigned inbound POs are included in product totals but are not treated as warehouse-specific cover.'],
+    notices: ['Backorder demand includes non-cancelled sales order lines where ordered qty, less refunded units, exceeds committed shipment qty plus still-open allocation qty. Units that shipped, came back and were refunded do not reduce what is still owed. Unassigned inbound POs are included in product totals but are not treated as warehouse-specific cover.'],
   }
 }
 
