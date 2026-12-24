@@ -79,7 +79,6 @@ import { loadNettedRefundLines } from '@/lib/domain/sales/refund-demand-netting'
 import {
   accountedAllocationQty,
   cappedRelievedQty,
-  refundRelievedQtyByAllocation,
   parseCostLayerSnapshot,
   reduceSnapshotByQty,
   serializeCostLayerSnapshot,
@@ -89,6 +88,7 @@ import {
   type CostLayerSnapshotEntry,
   type SerializedCostLayerSnapshotEntry,
 } from '@/lib/cost-layer-snapshots'
+import { loadRefundRelievedQtyByAllocation } from '@/lib/domain/sales/refund-relieved-units'
 import { businessDateYmd } from '@/lib/business-date'
 import { buildAllocationDebitUnstageUpdate, parseAllocationDebitPasses, sumAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
 import { findDurableShadowRecords, shadowRecordNamesSyncLog } from '@/lib/domain/outbound-shadow/durable-evidence'
@@ -844,21 +844,6 @@ function pricedPinsAmount(
     amount = amount.add(toDecimal(entry.qty).mul(toDecimal(price)))
   }
   return roundQuantity(amount, 4).toNumber()
-}
-
-/**
- * The units refunds have relieved from each allocation row of an order (see
- * {@link refundRelievedQtyByAllocation}), from the live refund lines. Read it under the order lock.
- */
-export async function loadRefundRelievedQtyByAllocation(
-  client: Pick<Prisma.TransactionClient, 'salesOrderRefundLine'>,
-  orderId: string,
-): Promise<Map<string, Prisma.Decimal>> {
-  const lines = await client.salesOrderRefundLine.findMany({
-    where: { refund: { orderId, deletedAt: null } },
-    select: { costLayerSnapshot: true },
-  })
-  return refundRelievedQtyByAllocation(lines)
 }
 
 /** One (line, product) scope's rows, with the record each held AS OF THE LOCK. */

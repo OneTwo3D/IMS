@@ -448,6 +448,7 @@ const tx = {
   // SO-to-PO pegging: the release order asks which orders are pegged; none are in these scenarios.
   salesOrderLinePeg: { findMany: async () => [] },
   wmsOrderPushLink: { updateMany: async () => ({ count: 0 }) },
+  salesOrderRefundLine: { findMany: async () => [] },
   orderAllocation: {
     // Honours BOTH shapes production asks for: the release loop's
     // `{ productId, warehouseId, order: { status: { in } } }` scan, and the reconciler's
@@ -531,6 +532,7 @@ const tx = {
 mock.module('@/lib/db', {
   namedExports: {
     db: {
+      salesOrderRefundLine: { findMany: async () => [] },
       orderAllocation: {
         // Phase 1 candidate gather, outside the transaction.
         findMany: async ({ where }: { where: { productId: string; warehouseId: string } }) => state.allocations

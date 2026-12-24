@@ -677,6 +677,7 @@ function createClient(state: MemoryState): AllocationServiceClient {
       },
     },
     // The whole-open-debit reversal reads every refund's recorded relief (none in these fixtures).
+    salesOrderRefundLine: { findMany: async () => [] },
     salesOrderRefund: { findMany: async () => [] },
     shipment: {
       // The DEALLOCATION guard's read (releaseOrderAllocationsForDeallocationInTx): every
@@ -3458,6 +3459,7 @@ function createResetTx(options: {
         }))
       },
     },
+    salesOrderRefundLine: { findMany: async () => [] },
     orderAllocation: {
       findMany: async () => (options.persistedAllocations ?? []).map((row) => ({
         lineId: row.lineId,

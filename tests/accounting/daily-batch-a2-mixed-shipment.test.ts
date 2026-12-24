@@ -577,6 +577,7 @@ test('Xero live Group A2 posts only the INCREMENT after an undeclared allocation
     shipmentLine: { findMany: async () => [] },
     activityLog: { create: async () => ({}) },
     accountingSyncLog: { findUnique: async () => null },
+    salesOrderRefundLine: { findMany: async () => [] },
     orderAllocation: {
       findMany: async () => [{
         lineId: 'line-1',
