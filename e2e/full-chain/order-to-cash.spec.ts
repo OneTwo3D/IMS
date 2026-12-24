@@ -584,7 +584,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
       //    not zero (no restock) and not two (a single delivery double-writing the movement). This is a
       //    per-delivery correctness check, NOT an idempotency-under-duplicates proof: that requires a
       //    SECOND delivery of the same refund, which is OC-16's dedicated scope (webhook replay
-      //    idempotency). The movement's own guard (idempotencyKey on refundId+refundLineId+warehouseId,
+      //    idempotency). The movement's own guard (idempotencyKey on refundId+refundLineId+warehouseId+productId,
       //    docs/sales.md "Warehouse-scoped idempotency") is what would dedup such a replay — exercised there.
       const movements = await returnInboundMovementsFor('SalesOrderRefund', refundId, warehouseId)
       expect(movements.length, 'one refund delivery -> exactly one RETURN_INBOUND movement').toBe(1)

@@ -5341,6 +5341,22 @@ test('applyReturnInboundStockTx scopes refund movement idempotency to the return
   ])
 })
 
+test('applyReturnInboundStockTx books in productId order, whatever order the rows come in', async () => {
+  const state = baseState()
+
+  const returned = await applyReturnInboundStockTx(createClient(state) as Prisma.TransactionClient, {
+    referenceType: 'SalesOrderRefund',
+    referenceId: 'refund-1',
+    warehouseId: 'warehouse-a',
+    rows: [{ productId: 'product-2', qty: 1, refundLineId: 'refund-line-1' }, { productId: 'product-1', qty: 2, refundLineId: 'refund-line-1' }],
+    note: 'Refund return',
+  })
+
+  assert.deepEqual(state.movements.map((movement) => movement.productId), ['product-1', 'product-2'])
+  assert.deepEqual(state.stockLevels.map((stockLevel) => stockLevel.productId), ['product-1', 'product-2'])
+  assert.deepEqual(returned.map((row) => row.productId), ['product-2', 'product-1'])
+})
+
 test('applyReturnInboundStockTx does not create return cost layers on movement idempotency conflict', async () => {
   const state = baseState({
     movements: [{

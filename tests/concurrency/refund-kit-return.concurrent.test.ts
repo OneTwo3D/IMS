@@ -21,7 +21,7 @@ const SWITCH = 'refund_returns_in_transit_enabled'
 const SETTINGS: Array<[string, string]> = [
   ['plugin_xero_enabled', 'true'], ['xero_sync_enabled', 'true'], ['xero_cogs_account', '5000'], ['xero_inventory_account', '1200'],
   ['xero_allocated_inventory_account', '1210'], ['xero_unearned_revenue_account', '2100'], ['xero_sales_account', '4000'],
-  ['xero_transit_account', '1300'], [SWITCH, 'false'],
+  ['xero_transit_account', '1300'], [SWITCH, 'false'], ['refund_delete_enabled', 'true'],
 ]
 const accountingSettings = {
   connector: 'xero', syncEnabled: true, salesAccount: '4000', shippingAccount: '4010', discountAccount: '', cogsAccount: '5000',
@@ -39,7 +39,7 @@ type JournalLine = { accountCode: string; debit?: number; credit?: number }
 async function openRig() {
   config({ path: '.env.local', quiet: true })
   config({ quiet: true })
-  const [{ Prisma }, { db }, refunds, { allocateSalesOrder }, shipments, { runDailyBatchSync }, { restockWmsReturnInboxTx }, { refundInboundMovementKey }] = await Promise.all([
+  const [{ Prisma }, { db }, refunds, { allocateSalesOrder }, shipments, { runDailyBatchSync }, { restockWmsReturnInboxTx }, { deleteSalesOrderRefund }] = await Promise.all([
     import('@/app/generated/prisma/client'),
     import('@/lib/db'),
     import('@/lib/domain/sales/refund-service'),
@@ -47,14 +47,14 @@ async function openRig() {
     import('@/lib/domain/sales/shipment-service'),
     import('@/lib/connectors/xero/daily-sync'),
     import('@/lib/domain/inventory/wms-return-restock'),
-    import('@/lib/domain/inventory/stock-movement-idempotency'),
+    import('@/lib/domain/sales/refund-delete-service'),
   ])
-  return { Prisma, db, ...refunds, allocateSalesOrder, ...shipments, runDailyBatchSync, restockWmsReturnInboxTx, refundInboundMovementKey }
+  return { Prisma, db, ...refunds, allocateSalesOrder, ...shipments, runDailyBatchSync, restockWmsReturnInboxTx, deleteSalesOrderRefund }
 }
 type Rig = Awaited<ReturnType<typeof openRig>>
 
 /** An order of 3 kits (and, with `looseC1`, a separate line of that many C1), allocated, shipped and journaled by the app. */
-async function scenario(rig: Rig, options: { looseC1?: number } = {}) {
+async function scenario(rig: Rig, options: { looseC1?: number; journal?: boolean } = {}) {
   const { Prisma, db } = rig
   const D = (v: string | number) => new Prisma.Decimal(String(v))
   const suffix = randomUUID().replace(/-/g, '').slice(0, 12)
@@ -99,9 +99,11 @@ async function scenario(rig: Rig, options: { looseC1?: number } = {}) {
       assert.equal(moved.success, true, `${targetStatus} (${JSON.stringify(moved)})`)
     }
   }
-  const run = await rig.runDailyBatchSync()
-  assert.deepEqual(run.errors, [], 'the batch ran clean')
-  await db.accountingSyncLog.updateMany({ where: { type: { in: [...BATCH_TYPES] } }, data: { status: 'SYNCED' } })
+  if (options.journal !== false) {
+    const run = await rig.runDailyBatchSync()
+    assert.deepEqual(run.errors, [], 'the batch ran clean')
+    await db.accountingSyncLog.updateMany({ where: { type: { in: [...BATCH_TYPES] } }, data: { status: 'SYNCED' } })
+  }
 
   const productIds = [c1, c2, kit.id]
   let externalRefundId = Math.floor(Math.random() * 1_000_000_000)
@@ -161,6 +163,7 @@ async function scenario(rig: Rig, options: { looseC1?: number } = {}) {
     await db.activityLog.deleteMany({ where: { entityId: { in: [order.id, ...refundIds] } } }).catch(() => {})
     await db.integrationOutbox.deleteMany({ where: { payloadJson: { path: ['orderId'], equals: order.id } } }).catch(() => {})
     await db.wmsReturnsInbox.deleteMany({ where: { orderId: order.id } }).catch(() => {})
+    await db.salesOrderRefundDeletion.deleteMany({ where: { orderId: order.id } }).catch(() => {})
     await db.returnExpectationLine.deleteMany({ where: { expectation: { orderId: order.id } } }).catch(() => {})
     await db.returnExpectation.deleteMany({ where: { orderId: order.id } }).catch(() => {})
     await db.cogsEntry.deleteMany({ where: { costLayer: { productId: { in: productIds } } } }).catch(() => {})
@@ -329,5 +332,21 @@ test('two simultaneous bookings of one kit return make exactly one set of moveme
     await Promise.all([first, second])
     assert.equal(blocked, true, 'PRECONDITION: the second booking is parked on the first one\'s key')
     assert.deepEqual(await s.returned(), whole(3, 6))
+  })
+})
+
+test('deleting a kit refund takes back the stock and layers of both components', { skip }, async () => {
+  await withOrder({ journal: false }, async (s) => {
+    // Nothing journaled and no accounting settings, so the delete has no journal or credit note to unwind.
+    const result = await s.rig.createSalesOrderRefund(s.db, {
+      orderId: s.orderId, lines: [{ ...kitItem(s, KITS), description: 'kit test', totalBase: KITS * 10 }],
+      reason: 'Recorded in error', returnWarehouseId: s.returnsId, creditNotePrefix: `KD${randomUUID().slice(0, 6)}-`,
+    })
+    assert.equal(result.success, true, result.success ? '' : result.error)
+    if (!result.success) return
+    assert.deepEqual(await s.returned(), whole(3, 6))
+    const deleted = await s.rig.deleteSalesOrderRefund(s.db, { refundId: result.createdRefund.id, actorUserId: null, reason: 'recorded in error' })
+    assert.equal(deleted.success, true, JSON.stringify(deleted))
+    assert.deepEqual(await s.returned(), whole(0, 0, 0, 0))
   })
 })
