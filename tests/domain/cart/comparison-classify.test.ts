@@ -253,13 +253,13 @@ test('the treatment the shop gave is read from the destination, the exemption an
   assert.equal(at('GB', exempt), 'domestic')
   for (const country of ['DE', 'MC']) {
     assert.equal(at(country, exempt), 'eu_business', country)
-    assert.equal(at(country, { fee_lines: [fee('duty_flat')] }), 'eu_ioss', country)
-    assert.equal(at(country, { fee_lines: [fee('duty_fee')] }), 'eu_ddp', country)
-    assert.equal(at(country, { fee_lines: [fee('uhf')] }), 'eu_ddp', country)
-    assert.equal(at(country, { fee_lines: [fee('duty_flat'), fee('uhf')] }), null, country)
-    assert.equal(at(country, { fee_lines: [fee('duty_flat'), fee('duty_fee')] }), null, country)
+    // Every combination of the three kinds. The handling fee (`uhf`) stands beside the flat duty on one order, and says nothing by itself.
+    const combinations: [string[], Scheme | null][] = [
+      [[], null], [['duty_flat'], 'eu_ioss'], [['duty_fee'], 'eu_ddp'], [['uhf'], null], [['duty_flat', 'uhf'], 'eu_ioss'],
+      [['duty_fee', 'uhf'], 'eu_ddp'], [['duty_flat', 'duty_fee'], null], [['duty_flat', 'duty_fee', 'uhf'], null],
+    ]
+    for (const [kinds, scheme] of combinations) assert.equal(at(country, { fee_lines: kinds.map(fee) }), scheme, `${country} ${kinds.join('+')}`)
     assert.equal(at(country, { fee_lines: [{ total: '1.00', name: 'Import Duty' }] }), null, country)
-    assert.equal(at(country), null, country)
   }
   assert.equal(at('NO', { total_tax: '0.01' }), 'voec')
   assert.equal(at('NO', { total_tax: '0.00' }), 'export')

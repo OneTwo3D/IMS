@@ -44,8 +44,8 @@ const DECIMAL_RE = /^-?\d+(\.\d+)?$/
 
 /**
  * The tax treatment the shop gave the order, or null where it cannot be told (then no scheme is compared). Under the EU it is read from the
- * exemption and from the kinds of the fee lines: `duty_flat` alone is IOSS, `duty_fee` or `uhf` alone is DDP; both, or neither, cannot be told. That
- * includes an IOSS order that carries the flat handling fee (`uhf`) beside its flat duty.
+ * exemption and from the kinds of the fee lines: `duty_flat` without `duty_fee` is IOSS, `duty_fee` without `duty_flat` is DDP; both, neither, or
+ * `uhf` alone cannot be told. The handling fee (`uhf`) stands beside either duty line, so it does not say which scheme it is.
  */
 export function wooTreatmentOf(order: WcFullOrder): TaxTreatment['scheme'] | null {
   const shipTo = shipToOf(order)
@@ -56,8 +56,7 @@ export function wooTreatmentOf(order: WcFullOrder): TaxTreatment['scheme'] | nul
     if (identityOf(order).businessId.state === 'valid') return 'eu_business' // valid here only where the order says it is VAT exempt
     const kinds = (order.fee_lines ?? []).map(feeKindOf)
     const flat = kinds.includes('duty_flat')
-    const other = kinds.includes('duty_fee') || kinds.includes('uhf')
-    if (flat === other) return null
+    if (flat === kinds.includes('duty_fee')) return null
     return flat ? 'eu_ioss' : 'eu_ddp'
   }
   if (country === 'NO') {
