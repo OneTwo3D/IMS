@@ -5202,7 +5202,7 @@ test('createSalesOrderRefund rejects restocking a refund line with no shipped so
 
   assert.deepEqual(result, {
     success: false,
-    error: 'Cannot restock product product-2 for refund: no shipment line exists on the original order. Process as cash-only or refund a shipped line. The refunded units stay reserved until this is finished. IMS retries by itself every 15 minutes.',
+    error: 'Cannot restock product product-2 for refund: no shipment line exists on the original order. Process as cash-only or refund a shipped line.',
   })
   assert.equal(state.refunds.length, 0)
   assert.equal(state.refundLines.length, 0)
@@ -5247,7 +5247,7 @@ test('createSalesOrderRefund unwraps transaction-wrapped return source errors', 
 
   assert.deepEqual(result, {
     success: false,
-    error: 'Cannot restock product product-1 for refund: no shipment line exists on the original order. Process as cash-only or refund a shipped line. The refunded units stay reserved until this is finished. IMS retries by itself every 15 minutes.',
+    error: 'Cannot restock product product-1 for refund: no shipment line exists on the original order. Process as cash-only or refund a shipped line.',
   })
   assert.equal(state.refunds.length, 0)
   assert.equal(state.refundLines.length, 0)
@@ -6281,7 +6281,7 @@ test('retrySalesOrderRefundAccounting requires a pending accounting failure', as
 
   assert.deepEqual(result, {
     success: false,
-    error: 'No failed refund accounting action is pending for this refund',
+    error: 'No failed refund accounting action is pending for this refund', notWaiting: true,
   })
 })
 
