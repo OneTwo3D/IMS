@@ -414,3 +414,29 @@ for (const first of ['refund', 'despatch'] as const) {
     }
   })
 }
+
+test('a full shop refund that returned 3 and cancelled 2: the warehouse reporting the whole order sent gets one warning for 2 units', { skip }, async () => {
+  await withShopOrder({}, async (s) => {
+    await threeShipped(s)
+    await s.refund(5)
+    assert.deepEqual(await s.stored(), [2])
+    assert.deepEqual(await s.refundWarehouses(), ['returns'])
+    const { applyExternalFulfillmentUpdate } = await import('@/lib/fulfillment/external-fulfillment')
+    const outcome = await applyExternalFulfillmentUpdate({ source: 'mintsoft', lookup: { orderId: s.orderId }, targetShipmentStatus: 'SHIPPED' })
+    assert.equal(outcome.success, true, outcome.success ? '' : outcome.error)
+    const rows = await s.activity('external_fulfillment_cancelled_units_check')
+    assert.equal(rows.length, 1)
+    assert.match(String(rows[0]!.description), /2 x /)
+  })
+})
+
+test('a refund that adopted its parcel still owes the unshipped units to a warehouse despatch', { skip }, async () => {
+  await withShopOrder({}, async (s) => {
+    await threeShipped(s)
+    await s.arrive(1)
+    await s.refund(1)
+    assert.deepEqual(await s.refundWarehouses(), [null], 'PRECONDITION: the refund adopted the arrival')
+    const { findExternalFulfillmentShortfall } = await import('@/lib/fulfillment/external-fulfillment')
+    assert.deepEqual((await findExternalFulfillmentShortfall(s.orderId)).map((row) => Number(row.demandQty)), [5])
+  })
+})

@@ -494,12 +494,14 @@ type RefundGoodsLeftMarks = {
   accountingRetryRequired: boolean
   /** Routed in transit: books no movement, so its returned units are the physically proven ones (in-transit-returned-units.ts). */
   returnInTransit?: boolean
+  /** Returns-inbox units this refund adopted: they came back, although it keeps no return warehouse and books no movement. */
+  inboxAdoptions?: ReadonlyArray<{ qty: Prisma.Decimal; inbox: { productId: string | null } }>
 }
 
 /** Does this refund's OWN record say goods left, before any per-product measurement? */
 function refundEvidencesGoodsLeft(refund: RefundGoodsLeftMarks | null): boolean {
   if (!refund) return false
-  return refund.returnWarehouseId !== null || refund.chargeback
+  return refund.returnWarehouseId !== null || refund.chargeback || Boolean(refund.inboxAdoptions?.length)
 }
 
 /**
@@ -511,7 +513,7 @@ function refundEvidencesGoodsLeft(refund: RefundGoodsLeftMarks | null): boolean 
  */
 function refundGoodsLeftIsUnmeasured(refund: RefundGoodsLeftMarks): boolean {
   // An in-transit refund never owes a movement: `accountingRetryRequired` there is not "the return is still to be written".
-  return refund.chargeback || (refund.accountingRetryRequired && !refund.returnInTransit)
+  return refund.chargeback || (refund.accountingRetryRequired && !refund.returnInTransit && !refund.inboxAdoptions?.length)
 }
 
 export async function findExternalFulfillmentShortfall(
@@ -568,6 +570,7 @@ export async function findExternalFulfillmentShortfall(
             accountingRetryRequired: true,
             // Routed in transit: measured by the physical-return proof, not by movements.
             returnInTransit: true,
+            inboxAdoptions: { select: { qty: true, inbox: { select: { productId: true } } } },
           },
         },
       },
@@ -636,6 +639,18 @@ export async function findExternalFulfillmentShortfall(
     const [refundId, productId] = provenKey.split('\u0000')
     const budgetKey = key(refundId, productId)
     returnedBudget.set(budgetKey, (returnedBudget.get(budgetKey) ?? new Prisma.Decimal(0)).add(units))
+  }
+
+  // Adopted returns-inbox units, once per refund: its lines share one refund record.
+  const adoptedRefunds = new Set<string>()
+  for (const line of refundLines) {
+    if (adoptedRefunds.has(line.refundId)) continue
+    adoptedRefunds.add(line.refundId)
+    for (const adoption of line.refund?.inboxAdoptions ?? []) {
+      if (!adoption.inbox.productId) continue
+      const budgetKey = key(line.refundId, adoption.inbox.productId)
+      returnedBudget.set(budgetKey, (returnedBudget.get(budgetKey) ?? new Prisma.Decimal(0)).add(toDecimal(adoption.qty)))
+    }
   }
 
   for (const refundLine of refundLines) {
@@ -1164,8 +1179,8 @@ async function guardUnscopedDespatch(update: ExternalFulfillmentUpdate, order: R
 }
 
 /**
- * A despatch that was ACCEPTED for an order with units cancelled before they were sent (a chargeback, or a full refund without
- * a return). IMS booked no stock or cost for those units, so unless the warehouse's quantities show that only booked units
+ * A despatch that was ACCEPTED for an order with units cancelled before they were sent (a chargeback, a full refund without
+ * a return, or a full shop refund, which may return some units and cancel the rest). IMS booked no stock or cost for those units, so unless the warehouse's quantities show that only booked units
  * went, a person is asked to check. It never changes the outcome. Logged once per order.
  */
 async function warnCancelledUnitsMayHaveLeft(update: ExternalFulfillmentUpdate): Promise<void> {
@@ -1175,7 +1190,11 @@ async function warnCancelledUnitsMayHaveLeft(update: ExternalFulfillmentUpdate):
   const cancelled = await db.salesOrderRefundLine.findMany({
     where: {
       bookedUnshippedQty: { gt: 0 },
-      refund: { orderId: order.id, deletedAt: null, OR: [{ chargeback: true }, { returnWarehouseId: null, order: { refundStatus: 'FULL' } }] },
+      refund: {
+        orderId: order.id,
+        deletedAt: null,
+        OR: [{ chargeback: true }, { returnWarehouseId: null, order: { refundStatus: 'FULL' } }, { externalRefundId: { not: null }, order: { refundStatus: 'FULL' } }],
+      },
     },
     select: { salesOrderLineId: true, bookedUnshippedQty: true },
   })
