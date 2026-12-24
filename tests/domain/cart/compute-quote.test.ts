@@ -190,15 +190,26 @@ const coupons = (kind: 'percent' | 'store_credit', index: number) => ({
   usageLimitReached: false, emailRestricted: false, modifiedAt: null,
 })
 const rateFor = (countryCode: string) => ({
-  id: `vat-${countryCode}`, name: countryCode, rate: 0.2, accountingTaxType: null, countryCode, taxCategory: 'STANDARD' as const,
+  id: `vat-${countryCode}`, name: `${countryCode} VAT`, rate: 0.2, accountingTaxType: null, countryCode, taxCategory: 'STANDARD' as const,
   usedFor: 'SALES' as const, isCompound: false, reverseCharge: false, reportingCategory: null, components: [],
 })
+const otherRates = (countryCode: string) => [
+  { ...rateFor(countryCode), id: `reduced-${countryCode}`, rate: 0.07, taxCategory: 'REDUCED' as const },
+  { ...rateFor(countryCode), id: `zero-${countryCode}`, rate: 0, taxCategory: 'ZERO' as const },
+]
+const tenPercentRule = {
+  id: '1', priority: 10, exclusive: false, filters: [{ kind: 'all_products' as const }], conditions: [], modifiedAt: null, applyAs: 'price' as const, dateFrom: null, dateTo: null,
+  type: 'simple' as const, adjustment: { type: 'percentage' as const, value: '10' },
+}
 
 const fullFacts: QuoteFacts = {
-  baseCurrency: 'GBP', products: [part, { ...part, productId: 'dear', salesPriceBase: '900.00', salePriceBase: null }, { ...part, productId: 'off', sellable: false }],
+  baseCurrency: 'GBP', products: [
+    part, { ...part, productId: 'dear', salesPriceBase: '900.00', salePriceBase: null }, { ...part, productId: 'off', sellable: false },
+    { ...part, productId: 'reduced', taxCategory: 'REDUCED' }, { ...part, productId: 'zero', taxCategory: 'ZERO', hsCodes: [] },
+  ],
   fx: { ok: true, rate: '1.17', surchargePercent: '2', asOf: input.pricedAt }, thresholdFx: { ok: true, currency: 'EUR', rate: '1.17' },
   rules: { ok: true, rules: [] }, customerRoles: [], coupons: [coupons('percent', 0), coupons('store_credit', 1)],
-  taxRates: ['GB', 'DE', 'FR', 'ES'].map(rateFor), vatRounding: 'at_subtotal',
+  taxRates: ['GB', 'DE', 'FR', 'ES', 'PT', 'NO'].flatMap((country) => [rateFor(country), ...otherRates(country)]), vatRounding: 'at_subtotal',
   shipping: { ok: true, value: [{ id: 'A', label: 'A', courierKey: null, net: '3.95', dutiesIncluded: false, source: 'provider' }] },
   freeShipping: { ok: true, methods: [] },
   duty: { ok: true, value: { state: 'usable', duty: '1.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: 'GBP' } },
@@ -207,30 +218,44 @@ const fullFacts: QuoteFacts = {
   dutyConfig: { ddpCountries: ['US'], includeHandling: true, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' },
 }
 
-// A reason and the trace codes that explain it. no_lines, no_address and shipping_not_chosen explain themselves.
-const EXPLAINS: Record<Exclude<IncompleteReason, 'no_lines' | 'no_address' | 'shipping_not_chosen'>, string[]> = {
-  product_unavailable: ['line_refused'],
-  no_exchange_rate: ['line_refused', 'coupon_no_rate', 'free_shipping_no_rate', 'threshold_rate_missing', 'fee_rate_missing', 'balance_rate_missing'],
-  unsupported_rule: ['rule_unsupported', 'rules_unusable'],
-  unsupported_coupon: ['coupon_unsupported'],
-  shipping_unavailable: ['shipping_provider_failed', 'shipping_provider_unreadable', 'shipping_provider_not_gathered', 'free_shipping_unreadable'],
-  tax_rate_missing: ['vat_rate_missing'],
-  duty_unavailable: [
-    'export_duty_settings_missing', 'fee_settings_not_gathered', 'fee_setting_unusable', 'duty_regime_unpriced', 'pricing_instant_unreadable',
-    'duty_settings_not_gathered', 'duty_setting_unusable', 'duty_not_gathered', 'duty_provider_failed', 'duty_answer_unreadable',
-  ],
-  balance_unavailable: ['balance_not_gathered', 'balance_provider_failed', 'balance_answer_unreadable', 'balance_missing', 'balance_rate_missing'],
+// Every trace code of a failure and the one or two reasons it can stand for. no_lines, no_address and shipping_not_chosen explain themselves.
+const EXPLAINS: Record<string, IncompleteReason[]> = {
+  line_refused: ['product_unavailable', 'no_exchange_rate'],
+  coupon_no_rate: ['no_exchange_rate'], free_shipping_no_rate: ['no_exchange_rate'], threshold_rate_missing: ['no_exchange_rate'], fee_rate_missing: ['no_exchange_rate'], balance_rate_missing: ['no_exchange_rate'],
+  rule_unsupported: ['unsupported_rule'], rules_unusable: ['unsupported_rule'],
+  coupon_unsupported: ['unsupported_coupon'],
+  shipping_provider_failed: ['shipping_unavailable'], shipping_provider_unreadable: ['shipping_unavailable'], shipping_provider_not_gathered: ['shipping_unavailable'], free_shipping_unreadable: ['shipping_unavailable'],
+  vat_rate_missing: ['tax_rate_missing'], coupon_spend_not_judged: ['tax_rate_missing'], vat_rate_unusable: ['tax_rate_missing'],
+  export_duty_settings_missing: ['duty_unavailable'], fee_settings_not_gathered: ['duty_unavailable'], fee_setting_unusable: ['duty_unavailable'], duty_regime_unpriced: ['duty_unavailable'], pricing_instant_unreadable: ['duty_unavailable'],
+  duty_settings_not_gathered: ['duty_unavailable'], duty_setting_unusable: ['duty_unavailable'], duty_not_gathered: ['duty_unavailable'], duty_provider_failed: ['duty_unavailable'], duty_answer_unreadable: ['duty_unavailable'],
+  balance_not_gathered: ['balance_unavailable'], balance_provider_failed: ['balance_unavailable'], balance_answer_unreadable: ['balance_unavailable'], balance_missing: ['balance_unavailable'],
+}
+
+/** A failed provider is no reason where the free option, which needs none, is chosen. */
+const excused = (code: string, result: Quote) => code.startsWith('shipping_provider_') && (result.shipping?.optionId.startsWith('free_shipping:') ?? false)
+
+/** The grand total again, from the parts of the quote. Floating point is close enough to check two decimals. */
+function summed(result: Quote, perLine: boolean): number {
+  const parts = [...result.lines, result.shipping!, ...result.fees]
+  return parts.reduce((total, part) => {
+    const tax = Number(part.net) * Number(part.taxRate)
+    return total + Number(part.net) + ('taxable' in part && !part.taxable ? 0 : perLine ? Math.round(tax * 100 + 1e-7) / 100 : tax)
+  }, 0)
 }
 
 test('every quote is complete with all its totals, or incomplete with reasons that the trace explains', () => {
   const line = (productId: string, quantity = 1) => [{ productId, quantity }]
   const inputs: Partial<QuoteInput>[] = [
     {}, { lines: [] }, { lines: line('off') }, { lines: [...line('p1'), ...line('off')] }, { lines: line('p1', 0) }, { lines: line('dear') },
+    { lines: [...line('p1'), ...line('reduced', 3), ...line('zero')] },
     { shipTo: null }, { shippingOptionId: null }, { shippingOptionId: 'none' }, { pricedAt: 'soon' },
     ...['GB', 'DE', 'MC', 'NO', 'US', 'CH', 'CA', 'JE', 'PT', 'ZZ', ''].flatMap((country) => [{ shipTo: { country } }, { shipTo: { country }, lines: line('dear') }]),
-    { shipTo: { country: 'ES', postcode: '35001' } }, { shipTo: { country: 'ES' } }, { shipTo: { country: 'ES', postcode: '28001' } }, { shipTo: { country: 'DE' }, customerType: 'business' as const },
+    { shipTo: { country: 'ES', postcode: '35001' } }, { shipTo: { country: 'ES' } }, { shipTo: { country: 'ES', postcode: '28001' } }, { shipTo: { country: 'PT', postcode: '1000-001' } },
+    { shipTo: { country: 'DE' }, customerType: 'business' as const },
     { codes: ['a', 'b'] }, { codes: ['b'] }, { codes: ['a', 'b'], lines: [] }, { codes: ['a', 'b'], shipTo: { country: 'DE' } },
   ]
+  const duty = fullFacts.duty!.ok ? fullFacts.duty!.value : assert.fail()
+  const nok = { ...fullFacts, thresholdFx: { ok: true as const, currency: 'NOK' as const, rate: '13.5' } }
   const facts: QuoteFacts[] = [
     fullFacts, {},
     ...(Object.keys(fullFacts) as (keyof QuoteFacts)[]).map((key) => ({ ...fullFacts, [key]: undefined })),
@@ -238,8 +263,11 @@ test('every quote is complete with all its totals, or incomplete with reasons th
     { ...fullFacts, balances: { ok: false, reason: 'error', code: 'x' } }, { ...fullFacts, fx: { ok: false } }, { ...fullFacts, thresholdFx: { ok: false } },
     { ...fullFacts, rules: { ok: false, unsupported: [] } }, { ...fullFacts, taxRates: [] }, { ...fullFacts, freeShipping: { ok: false } },
     { ...fullFacts, coupons: [{ index: 0, state: 'unsupported', why: 'other' }, { index: 1, state: 'not_found' }] },
+    { ...fullFacts, vatRounding: 'per_line' }, { ...fullFacts, rules: { ok: true, rules: [tenPercentRule] } },
+    nok, { ...fullFacts, duty: { ok: true, value: { ...duty, currency: 'EUR' } } },
   ]
   let done = 0
+  const seen = new Set<string>()
   for (const over of inputs) {
     for (const currency of ['GBP', 'EUR']) {
       for (const [n, given] of facts.entries()) {
@@ -247,23 +275,31 @@ test('every quote is complete with all its totals, or incomplete with reasons th
         const at = `${JSON.stringify(over)} ${currency} facts ${n}`
         let result!: Quote
         assert.doesNotThrow(() => { result = computeQuote(asked, given) }, at)
+        const codes = result.trace.map((t) => t.code)
+        const reasons = result.status === 'incomplete' ? result.reasons : []
+        for (const code of codes) {
+          if (!Object.hasOwn(EXPLAINS, code) || excused(code, result)) continue
+          assert.ok(EXPLAINS[code]!.some((reason) => reasons.includes(reason)), `${code} without its reason: ${at}`)
+        }
         if (result.status === 'complete') {
           done++
           for (const key of ['goodsSubtotal', 'ruleDiscountTotal', 'couponDiscountTotal', 'goodsNet', 'shippingNet', 'feesNet', 'taxByRate', 'taxTotal', 'grandTotal'] as const) {
             assert.notEqual(result.totals[key], undefined, `${key}: ${at}`)
           }
           assert.ok(result.amountDue !== null && result.treatment && result.shipping, at)
+          assert.equal(result.totals.grandTotal, summed(result, given.vatRounding === 'per_line').toFixed(2), at)
+          seen.add(result.treatment.scheme)
           continue
         }
         assert.ok(result.reasons.length > 0, at)
         assert.equal('grandTotal' in result.totals, false, at)
-        const codes = new Set(result.trace.map((t) => t.code))
         for (const reason of result.reasons) {
           if (reason === 'no_lines' || reason === 'no_address' || reason === 'shipping_not_chosen') continue
-          assert.ok(EXPLAINS[reason].some((code) => codes.has(code)), `${reason} is not explained: ${at} ${[...codes].join()}`)
+          assert.ok(codes.some((code) => Object.hasOwn(EXPLAINS, code) && EXPLAINS[code]!.includes(reason)), `${reason} is not explained: ${at} ${codes.join()}`)
         }
       }
     }
   }
   assert.ok(done > 100, `only ${done} complete quotes: the table is not testing them`)
+  assert.deepEqual([...seen].sort(), ['domestic', 'eu_business', 'eu_ddp', 'eu_ioss', 'export', 'voec'])
 })

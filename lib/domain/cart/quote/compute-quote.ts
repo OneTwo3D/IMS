@@ -35,7 +35,7 @@ const STEPS: QuoteStep[] = [
 export function emptyState(): QuoteState {
   return {
     fxRateToBase: null, lines: [], fees: [], shipping: null, shippingOptions: [], treatment: null, rejectedCodes: [], trace: [],
-    reasons: [], acceptedCoupons: [], ordinaryCouponAccepted: false, freeShippingByCoupon: false, feesComplete: false,
+    reasons: [], acceptedCoupons: [], ordinaryCouponAccepted: false, freeShippingByCoupon: false, spendNotJudged: false, feesComplete: false,
     totals: {}, credit: { applied: [], total: '0.00' }, amountDue: null,
   }
 }

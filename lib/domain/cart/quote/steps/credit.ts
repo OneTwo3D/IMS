@@ -1,6 +1,7 @@
 import { toDecimal } from '@/lib/domain/math/decimal'
 import type { BalanceFact } from '../../providers/types'
 import { requireDecimal, sumMoney, toMoney } from '../money'
+import { providerFailure } from '../provider-failure'
 import { toQuoteCurrency, usableRate } from '../shop-rate'
 import type { Money, QuoteFacts, QuoteInput, QuoteState, QuoteStep, QuoteTraceEntry } from '../types'
 
@@ -36,8 +37,7 @@ const failed = (code: string, detail: QuoteTraceEntry['detail'] = {}): Read => (
 function worthOf(indexes: number[], input: QuoteInput, facts: QuoteFacts): Read {
   if (!facts.balances) return failed('balance_not_gathered')
   if (!facts.balances.ok) {
-    const { reason, code } = facts.balances
-    return failed('balance_provider_failed', { reason, code: /^[a-z0-9_]{1,60}$/.test(code) ? code : 'other' })
+    return failed('balance_provider_failed', providerFailure(facts.balances))
   }
   const balances = readBalances(facts.balances.value, input, facts)
   if (!balances) return failed('balance_answer_unreadable')
@@ -77,7 +77,10 @@ export const applyCredit: QuoteStep = (state, input, facts) => {
       continue
     }
     const used = toMoney(due.lt(amount) ? due : amount)
-    if (toDecimal(used).isZero()) continue // nothing is left to pay
+    if (toDecimal(used).isZero()) { // nothing is left to pay
+      trace.push({ step: 9, code: 'credit_not_needed', detail: { index } })
+      continue
+    }
     due = due.sub(used)
     applied.push({ index, amount: used })
     trace.push({ step: 9, code: 'credit_applied', detail: { index, amount: used } })

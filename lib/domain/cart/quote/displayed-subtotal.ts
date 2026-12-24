@@ -1,8 +1,8 @@
-import { Prisma } from '@/app/generated/prisma/client'
 import { EU27 } from '@/lib/domain/accounting/eu-vat-regime'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
-import { destinationCountry, pickDestinationRate } from './destination'
+import { destinationCountry, isEuDestination, pickDestinationRate } from './destination'
 import { requireDecimal, toMoney } from './money'
+import { countedTax, specialVatRegion } from './shipment-vat'
 import type { Money, QuoteFacts, QuoteInput, QuoteLine, QuoteState } from './types'
 
 /**
@@ -33,6 +33,25 @@ export function businessVatRemoved(input: QuoteInput, facts: QuoteFacts): boolea
   return input.customerType === 'business' && country !== null && EU27.has(country) && acceptedBusinessId(facts) !== null
 }
 
+/** The destinations whose checkout shows VAT: the UK VAT area, the EU and Norway. */
+const chargesVat = (country: string) => country === 'GB' || country === 'IM' || country === 'NO' || isEuDestination(country)
+
+/**
+ * Whether the subtotals lack a VAT rate they need, so that a minimum or maximum spend cannot be judged. With no country known they are judged
+ * without one, provisionally.
+ */
+export function subtotalRateUnknown(state: QuoteState, input: QuoteInput, facts: QuoteFacts): boolean {
+  const country = input.shipTo ? destinationCountry(input.shipTo.country) : null
+  if (country === null || (state.treatment?.vatRemoved ?? businessVatRemoved(input, facts))) return false
+  if (specialVatRegion(input.shipTo)) return true
+  if (!chargesVat(country)) return false
+  const products = new Map((facts.products ?? []).map((p) => [p.productId, p]))
+  return state.lines.some((line) => {
+    const productCategory = products.get(line.productId)?.taxCategory ?? 'STANDARD'
+    return pickDestinationRate({ productCategory, country, rates: facts.taxRates ?? [] }).matched === 'fallback'
+  })
+}
+
 /** The sum of one amount of each line, with VAT at the destination's rate unless the VAT is removed. */
 function withVat(state: QuoteState, input: QuoteInput, facts: QuoteFacts, amount: (line: QuoteLine) => Decimal): Decimal {
   const noVat = state.treatment?.vatRemoved ?? businessVatRemoved(input, facts)
@@ -47,7 +66,7 @@ function withVat(state: QuoteState, input: QuoteInput, facts: QuoteFacts, amount
       rates: facts.taxRates ?? [],
     })
     const tax = net.mul(toDecimal(String(taxRateValue)))
-    return total.add(net).add(facts.vatRounding === 'per_line' ? tax.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP) : tax)
+    return total.add(net).add(countedTax(tax, facts))
   }, toDecimal(0))
 }
 

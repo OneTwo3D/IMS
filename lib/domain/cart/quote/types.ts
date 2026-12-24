@@ -41,8 +41,8 @@ export type QuoteLine = {
   regularUnitPrice: Money // equals unitPrice unless onSale; rule percentages work on this one
   ruleDiscount: ExactAmount; couponDiscount: Money; net: ExactAmount // net = unitPrice × quantity − ruleDiscount − couponDiscount; ruleDiscount can be negative
   rulePriceChange: ExactAmount // the part of ruleDiscount that is a change of the item price (an applyAs 'price' rule, or a sale price lost to a cart-coupon rule); the shop shows it in the item price, not as a discount
-  taxRateId: string | null; taxRate: string // fraction, e.g. '0.2'
-  tax: string // 4 decimals: the tax that counts (rounded to the penny first where the quote rounds per line). Totals are summed from unrounded amounts, not from this
+  taxRateId: string | null; taxRate: string | null // fraction, e.g. '0.2'; null where the VAT step could not tell the rate
+  tax: string | null // 4 decimals: the tax that counts (rounded to the penny first where the quote rounds per line). Totals are summed from unrounded amounts, not from this
   hsCodes: string[]; countryOfOrigin: string | null; weightKg: string | null
   categoryIds: string[] // the product's own categories: what discount rules compare
   categoryIdsWithAncestors: string[] // those and every parent of them: what coupon restrictions compare
@@ -72,7 +72,7 @@ export type QuoteTraceEntry = { step: 1|2|3|4|5|6|7|8|9; code: string; detail: R
 type QuoteBody = {
   engineVersion: number; currency: string; pricedAt: string; fxRateToBase: string | null
   lines: QuoteLine[]; fees: QuoteFee[]
-  shipping: { optionId: string; label: string; courierKey: string | null; net: Money; taxRateId: string | null; taxRate: string; tax: string } | null
+  shipping: { optionId: string; label: string; courierKey: string | null; net: Money; taxRateId: string | null; taxRate: string | null; tax: string | null } | null
   shippingOptions: ShippingOption[]
   treatment: TaxTreatment | null
   rejectedCodes: { index: number; reason: string }[] // position in input.codes, never the code itself
@@ -89,6 +89,7 @@ export type QuoteState = Omit<QuoteBody, 'engineVersion' | 'currency' | 'pricedA
   acceptedCoupons: number[] // positions in input.codes, set when coupons are resolved; store credit among them is used as payment
   ordinaryCouponAccepted: boolean // set when coupons are resolved, before the discount rules run
   freeShippingByCoupon: boolean
+  spendNotJudged: boolean // an accepted coupon's minimum or maximum spend could not be judged, for want of a VAT rate
   feesComplete: boolean // set by the duty step: every fee the quote owes is in `fees`
   totals: Partial<CompleteQuote['totals']>
   credit: CompleteQuote['credit']

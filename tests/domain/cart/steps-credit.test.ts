@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import type { BalanceFact } from '../../../lib/domain/cart/providers/types'
-import { computeQuote } from '../../../lib/domain/cart/quote/compute-quote'
+import { computeQuote, emptyState } from '../../../lib/domain/cart/quote/compute-quote'
+import { applyCredit } from '../../../lib/domain/cart/quote/steps/credit'
 import type { CouponFact, ProductFact, QuoteFacts, QuoteInput } from '../../../lib/domain/cart/quote/types'
 import type { TaxRateCandidate } from '../../../lib/tax/resolve-rate'
 
@@ -160,4 +161,35 @@ test('a balance failure is a reason also where there is no grand total', () => {
   const result = quote({ input: { shippingOptionId: null }, facts: { balances: { ok: false, reason: 'error', code: 'x' } } })
   assert.ok(result.status === 'incomplete')
   assert.deepEqual(result.reasons, ['shipping_not_chosen', 'balance_unavailable'])
+})
+
+test('a credit that is not needed says so', () => {
+  const two = complete({ codes: 2, facts: { balances: balances(balance(0, '50.00'), balance(1, '10.00')) } })
+  assert.deepEqual(step9(two), [['credit_applied', { index: 0, amount: '37.69' }], ['credit_not_needed', { index: 1 }]])
+  const nothing = complete({ lines: [['0.00', 1]], facts: { balances: balances(balance(0, '5.00')), shipping: { ok: true, value: [{ id: 'A', label: 'A', courierKey: null, net: '0.00', dutiesIncluded: false, source: 'provider' }] } } })
+  assert.deepEqual([nothing.totals.grandTotal, nothing.amountDue, step9(nothing)], ['0.00', '0.00', [['credit_not_needed', { index: 0 }]]])
+})
+
+test('a conversion at an exact half goes up', () => {
+  const result = complete({
+    input: { currency: 'EUR' },
+    facts: { fx: { ok: true, rate: '1.25', surchargePercent: '10', asOf: AT }, balances: balances(balance(0, '1.00')) },
+  })
+  assert.equal(result.credit.total, '1.38') // 1.375
+})
+
+// Through computeQuote a coupon is not accepted without a rate, so the step is asked directly.
+test('a balance that needs a rate that is missing is no_exchange_rate', () => {
+  const state = applyCredit(
+    { ...emptyState(), acceptedCoupons: [0] },
+    { currency: 'EUR', codes: ['X'] } as QuoteInput,
+    { baseCurrency: 'GBP', fx: { ok: false }, coupons: [credit(0)], balances: balances(balance(0, '1.00')) },
+  )
+  assert.deepEqual(state.reasons, ['no_exchange_rate'])
+  assert.deepEqual(step9(state), [['balance_rate_missing', { index: 0 }]])
+})
+
+test('a provider reason that is not known is not copied, and a missing code is said to be missing', () => {
+  refused({ facts: { balances: { ok: false, reason: 'secret text', code: 'x' } as never } }, 'balance_provider_failed', { reason: 'other', code: 'x' })
+  refused({ facts: { balances: { ok: false, reason: 'error' } as never } }, 'balance_provider_failed', { reason: 'error', code: 'missing' })
 })

@@ -1,6 +1,6 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
-import { displayedSubtotalExact } from '../displayed-subtotal'
+import { displayedSubtotalExact, subtotalRateUnknown } from '../displayed-subtotal'
 import { requireDecimal, sumExact, sumMoney, toExact, toMoney } from '../money'
 import { sharePercentCoupon } from '../percent-coupon'
 import { toQuoteCurrency, usableRate } from '../shop-rate'
@@ -92,13 +92,21 @@ function takesLine(products: Products, coupon: FoundCoupon, line: QuoteLine): bo
   return listed && !isNamed(products, line, coupon.excludedProductIds) && !inCategories(line, coupon.excludedCategoryIds) && !(coupon.excludeSaleItems && line.onSale)
 }
 
+/** The coupon has a spend limit, and the subtotal it is compared with lacks a VAT rate. */
+function spendNotJudged(state: QuoteState, input: QuoteInput, facts: QuoteFacts, coupon: FoundCoupon): boolean {
+  const { minimumSpend, maximumSpend } = couponAmounts(coupon, input, facts)
+  return (minimumSpend !== null || maximumSpend !== null) && subtotalRateUnknown(state, input, facts)
+}
+
 /** Why the basket refuses the coupon, or null. */
 function refusal(state: QuoteState, input: QuoteInput, facts: QuoteFacts, coupon: FoundCoupon): string | null {
   if (coupon.expiresAt !== null && Date.parse(input.pricedAt) > Date.parse(coupon.expiresAt)) return 'expired'
-  const { minimumSpend, maximumSpend } = couponAmounts(coupon, input, facts)
-  const subtotal = displayedSubtotalExact(state, input, facts)
-  if (minimumSpend !== null && requireDecimal(minimumSpend).gt(subtotal)) return 'minimum_spend'
-  if (maximumSpend !== null && requireDecimal(maximumSpend).lt(subtotal)) return 'maximum_spend'
+  if (!spendNotJudged(state, input, facts, coupon)) {
+    const { minimumSpend, maximumSpend } = couponAmounts(coupon, input, facts)
+    const subtotal = displayedSubtotalExact(state, input, facts)
+    if (minimumSpend !== null && requireDecimal(minimumSpend).gt(subtotal)) return 'minimum_spend'
+    if (maximumSpend !== null && requireDecimal(maximumSpend).lt(subtotal)) return 'maximum_spend'
+  }
 
   const products: Products = new Map((facts.products ?? []).map((p) => [p.productId, p]))
   const { lines } = state
@@ -144,6 +152,7 @@ export const resolveCoupons: QuoteStep = (state, input, facts) => {
   const trace: QuoteTraceEntry[] = []
   let accepted: AcceptedCoupon[] = []
   let unsupported = false
+  let notJudged = false
   const incomplete = (index: number, why: string) => {
     unsupported = true
     trace.push({ step: 3, code: 'coupon_unsupported', detail: { index, why } })
@@ -174,6 +183,10 @@ export const resolveCoupons: QuoteStep = (state, input, facts) => {
       }
     }
     if (coupon.emailRestricted) trace.push({ step: 3, code: 'credit_email_restricted', detail: { index } })
+    if (spendNotJudged(basket, input, facts, coupon)) {
+      notJudged = true
+      trace.push({ step: 3, code: 'coupon_spend_not_judged', detail: { index } })
+    }
     accepted.push({ index, coupon })
   }
 
@@ -188,7 +201,9 @@ export const resolveCoupons: QuoteStep = (state, input, facts) => {
     freeShippingByCoupon: accepted.some((a) => a.coupon.freeShipping),
     acceptedCoupons: accepted.map((a) => a.index).sort((a, b) => a - b),
     rejectedCodes: [...state.rejectedCodes, ...rejected].sort((a, b) => a.index - b.index),
-    reasons: unsupported ? [...state.reasons, 'unsupported_coupon'] : state.reasons,
+    spendNotJudged: notJudged,
+    // A limit that could not be judged must never let the quote be complete.
+    reasons: [...state.reasons, ...(unsupported ? ['unsupported_coupon' as const] : []), ...(notJudged ? ['tax_rate_missing' as const] : [])],
     trace: [...state.trace, ...trace],
   }
 }

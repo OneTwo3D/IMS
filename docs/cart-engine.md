@@ -14,7 +14,9 @@ Money is exact decimal text (`quote/money.ts`). `quoteHash` identifies a complet
 
 ## The steps
 
-Each step takes a working state, the input and the facts, and returns a new state with its trace entries. 1. Lines and prices.
+Each step takes a working state, the input and the facts, and returns a new state with its trace entries.
+
+1. Lines and prices.
 2. Discount rules. Coupons are resolved before this step, because an accepted ordinary coupon switches the rules off.
 3. Coupons.
 4. Shipping options, with the chosen one applied.
@@ -53,6 +55,7 @@ Step 3 (`quote/steps/coupons.ts`) does what WooCommerce does; the header of that
 - Codes are resolved before the discount rules (`resolveCoupons`). An accepted ordinary coupon (not a loyalty coupon, not store credit) switches the rules off and is judged on the basket without them; loyalty coupons and store credit are judged on the basket as it then is.
 - While a quote is incomplete because a line was refused, `rejectedCodes` is provisional: coupons are judged on the lines that are left, so a code can be refused that the whole basket would take, or the other way round.
 - Category restrictions of a coupon, included and excluded, count the product's categories **and all their parents** (`categoryIdsWithAncestors`), as WooCommerce does: a coupon for a parent category takes a product in a child category, a discount rule for the parent does not. A variant carries its parent product's categories and brands. The parents counted are those of the canonical (default language) category.
+- A minimum or maximum spend is not judged while the subtotal lacks a VAT rate it needs (no rate for a line in a country that charges VAT, or a Spanish or Portuguese address outside the mainland or not judged). The coupon is then applied provisionally, the trace says `coupon_spend_not_judged`, no goods net or discount totals are given and the quote is `tax_rate_missing`. With no country known yet, limits are judged without VAT, so a refusal is provisional.
 - A refused code is listed in `rejectedCodes` and takes nothing off: `not_found`, `expired`, `minimum_spend`, `maximum_spend`, `not_applicable`, `individual_use` or `already_applied` (the same code twice).
 - Minimum and maximum spend compare the goods including VAT at the destination's rate (`quote/displayed-subtotal.ts`): after price-change rules, before coupons and cart-coupon rules, without shipping. An EU-27 business with an accepted identifier pays no VAT there (see Tax treatment). The country is read as in step 5 (`UK` as `GB`, `EL` as `GR`), and Monaco takes the French rate where there is none of its own (`quote/destination.ts`).
 - Fixed product coupons apply first, then percent, then fixed basket; each percent or product coupon works on the price before the others and none takes more than is left of a line. A percent coupon's total rounds an exact half down; a fixed basket amount is spread over the units, the rest penny by penny, over every line whatever its product restrictions.
@@ -185,7 +188,9 @@ Step 7 (`quote/steps/vat.ts`) sets the rate and the tax of each line, of the cho
 
 - **Rounding.** The shop's checkout rounds VAT once per order (its setting "round tax at subtotal" is on; checked against paid amounts). Some stored orders were re-rounded per line after payment, so a stored total can differ from the paid one by a few pence. The engine rounds once per order (`vatRounding` `at_subtotal`, also when none is given); `per_line` rounds each line's, fee's and shipping's tax to the penny before summing, for comparing with such orders.
 - A line's, shipping's and fee's `tax` is text of 4 decimals. Totals are summed from the unrounded amounts, never from these texts (two lines of 0.945 and 2.745 at 21% total 4.46; from the texts they would be 4.47).
-- A rate that is needed and missing is `tax_rate_missing`, with a `vat_rate_missing` trace entry naming the line, the shipping or the fee. A 0% rate is a rate.
+- A rate that is needed and missing is `tax_rate_missing`, with a `vat_rate_missing` trace entry naming the line, the shipping or the fee. A 0% rate is a rate. A line or shipping without a rate shows `taxRate` and `tax` as null, not as 0.
+- A configured rate that is no fraction from 0 to below 1 counts as not configured (trace `vat_rate_unusable`).
+- **Other territories (open point).** The French overseas departments, Åland, Livigno, Büsingen, Heligoland and Mount Athos have VAT of their own and are charged the mainland rate today.
 - Without a tax treatment the step does nothing: the quote has its reason already.
 - **Regions with their own VAT (open point).** IMS tax rates have a country and no region. The Canary Islands, Ceuta and Melilla (Spain; state `GC`, `TF`, `CN`, `CE` or `ML`, or a postcode starting 35, 38, 51 or 52) and Madeira and the Azores (Portugal; state `PT-20` or `PT-30`, or a postcode 9000 to 9999) do not have their mainland's rates, so no rate is used there: `tax_rate_missing`, with the trace entry `special_vat_region` naming the region (never the postcode). Such an address cannot be quoted with VAT until the engine has rates by region. An accepted business pays no VAT and is quoted. The subtotals that coupons and free shipping compare still use the mainland rate in those regions and in an address that is not judged, and the tax treatment still follows the country (these territories are not treated as outside the EU).
 - **Spain and Portugal need a postcode.** Where VAT is charged, the region is judged only from a state on the lists above (with or without `ES-` or `PT-`) or from a well-formed postcode (5 digits for Spain, 4 or 7 for Portugal, spaces, hyphens and a country prefix aside); a well-formed postcode on no list is the mainland. Anything else (the country alone, a short postcode, a province name) is `tax_rate_missing` with the trace entry `vat_region_not_judged`, which names the country only. A cart estimate with the country alone is therefore incomplete there. An accepted business is not affected.
@@ -195,9 +200,11 @@ Step 7 (`quote/steps/vat.ts`) sets the rate and the tax of each line, of the cho
 Step 8 (`quote/steps/totals.ts`). `grandTotal` is the goods, shipping and fees without VAT plus the VAT, summed unrounded and rounded once, half up. It is the amount that counts: `goodsNet`, `taxByRate` and `taxTotal` are rounded each on its own for display and can add up to a penny more or less. Do not add the parts up again. `taxTotal` is the VAT on lines, shipping and taxable fees; the import VAT inside a Duty Fee is part of that fee's `net`.
 
 - `taxByRate` groups by rate id and rate and keeps a 0% rate; with VAT removed or goods exported it is empty. WooCommerce instead groups by rate code, rounds the shipping tax of a rate apart from the rest and hides zero amounts, so the shop can show a VAT a penny from ours.
-- An incomplete quote holds only the totals that are wholly known. With a line left out there are no goods, fee or tax totals; with a rule or coupon that cannot be judged only the goods subtotal of the goods totals, and no fee or tax total; without a chosen option no shipping or tax total; with fees that could not all be worked out no fee or tax total. Where VAT is removed or the goods are exported the tax total is 0 in any case, except an export decided by the value of the goods (Norway above 3000 NOK): while the goods are not wholly known it could be VOEC, so no tax total is given.
+- An incomplete quote holds only the totals that are wholly known. With a line left out there are no goods, fee or tax totals; with a rule or coupon that cannot be judged only the goods subtotal of the goods totals, and no fee or tax total; without a chosen option no shipping or tax total; with fees that could not all be worked out no fee or tax total. Where VAT is removed or the goods are exported the tax total is 0 in any case, except an export decided by the value of the goods (Norway above 3000 NOK): while the goods are not wholly known it could be VOEC, so no tax total is given and the lines and the shipping show no rate.
 
 ## Credit
+
+A balance that needs an exchange rate that is missing is `no_exchange_rate`. A store credit that was entered and is not needed (nothing is left to pay) leaves the trace entry `credit_not_needed`.
 
 Step 9 (`quote/steps/credit.ts`). Store credit is payment: it changes no total and no VAT, only `amountDue`. The accepted store-credit codes are used in the order entered, each up to what is left.
 

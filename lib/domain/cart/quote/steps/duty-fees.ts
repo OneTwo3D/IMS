@@ -4,6 +4,7 @@ import { isAssignedIsoAlpha2 } from '@/lib/iso-3166-1-alpha2'
 import { computeEuCustomsFees, DEFAULT_EU_FEE_CONFIG, type DutyQuoteState, type EuFeeConfig, type EuFeeResult } from '@/lib/trade/eu-customs-fees'
 import type { DutyQuote, DutyRequest } from '../../providers/types'
 import { requireDecimal, toExact, toMoney } from '../money'
+import { providerFailure } from '../provider-failure'
 import { countedTax, shipmentVat, type VatRate } from '../shipment-vat'
 import type { IncompleteReason, Money, QuoteFacts, QuoteFee, QuoteInput, QuoteState, QuoteStep, QuoteTraceEntry, TaxTreatment } from '../types'
 import { thresholdRate } from './tax-treatment'
@@ -137,10 +138,12 @@ function handlingAlone(eu: EuContext): Outcome {
   const result = askModule(eu, { calcuratesStandDown: true })
   if (result.regime !== 'over_threshold') return unpriced(result)
   const owed = result.overThresholdUhf
-  if (!owed) return {}
+  const tooSmall: Outcome = { trace: [entry('duty_fee_not_charged', { why: 'a_penny_or_less' })] }
+  // The module gives none for a fee of a penny or less as for one that is not owed. Asked with a large fee it tells the two apart.
+  if (!owed) return askModule(eu, { calcuratesStandDown: true }, { uhfPerUnit: '100' }).overThresholdUhf ? tooSmall : {}
   if (result.vatRateMissing) return vatMissing('handling_fee')
   const net = eu.toQuote(owed.gross)
-  if (toDecimal(net).lte(PENNY)) return {}
+  if (toDecimal(net).lte(PENNY)) return tooSmall
   const handling = eu.toQuote(owed.handlingComponent)
   return {
     fees: [fee('duty_fee', net, false, null, { duty: '0.00', handling, tax: toMoney(toDecimal(net).sub(toDecimal(handling))) })],
@@ -236,8 +239,7 @@ function dutyFee(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, 
   if (!isAssignedIsoAlpha2(facts.dutyConfig.exportCountry)) return incomplete('duty_unavailable', 'duty_setting_unusable', { key: 'exportCountry' })
   if (!facts.duty) return incomplete('duty_unavailable', 'duty_not_gathered')
   if (!facts.duty.ok) {
-    const { reason, code } = facts.duty
-    return incomplete('duty_unavailable', 'duty_provider_failed', { reason, code: /^[a-z0-9_]{1,60}$/.test(code) ? code : 'other' })
+    return incomplete('duty_unavailable', 'duty_provider_failed', providerFailure(facts.duty))
   }
   if (!isReadable(facts.duty.value, input.currency)) return incomplete('duty_unavailable', 'duty_answer_unreadable')
   return quotedFee(state, input, facts, facts.duty.value, eu)

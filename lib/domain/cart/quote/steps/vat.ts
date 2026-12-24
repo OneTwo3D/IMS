@@ -1,4 +1,4 @@
-import { shipmentVat, countedTax, type VatRate } from '../shipment-vat'
+import { exportNotSettled, shipmentVat, countedTax, type VatRate } from '../shipment-vat'
 import { requireDecimal } from '../money'
 import type { QuoteState, QuoteStep, QuoteTraceEntry } from '../types'
 
@@ -31,26 +31,34 @@ export const applyVat: QuoteStep = (state, input, facts) => {
     taxRateId: rate.taxRateId, taxRate: rate.taxRate, tax: countedTax(requireDecimal(net).mul(requireDecimal(rate.taxRate)), facts).toFixed(4),
   })
 
+  const NOT_KNOWN = { taxRateId: null, taxRate: null, tax: null }
+  const unsettled = exportNotSettled(state, input)
+
   const lines = state.lines.map((line, i) => {
+    if (unsettled) return { ...line, ...NOT_KNOWN }
     const part = vat.lines[i]
     if (part) return { ...line, ...taxed(line.net, part) }
     miss({ for: 'line', productId: line.productId })
-    return line
+    return { ...line, ...NOT_KNOWN }
   })
   let shipping: QuoteState['shipping'] = state.shipping
   if (shipping) {
-    if (vat.shipping) shipping = { ...shipping, ...taxed(shipping.net, vat.shipping) }
-    else miss({ for: 'shipping' })
+    if (unsettled) shipping = { ...shipping, ...NOT_KNOWN }
+    else if (vat.shipping) shipping = { ...shipping, ...taxed(shipping.net, vat.shipping) }
+    else {
+      shipping = { ...shipping, ...NOT_KNOWN }
+      miss({ for: 'shipping' })
+    }
   }
   const fees = state.fees.map((fee) => {
     if (!fee.taxable) return { ...fee, tax: '0.0000' }
     // The duty step gives a taxable fee no rate id when the destination has no standard rate.
-    if (fee.taxRateId !== null) return { ...fee, ...taxed(fee.net, fee) }
+    if (fee.taxRateId !== null) return { ...fee, ...taxed(fee.net, { taxRateId: fee.taxRateId, taxRate: fee.taxRate }) }
     miss({ for: 'fee', kind: fee.kind })
     return fee
   })
 
-  const region: QuoteTraceEntry[] = []
+  const region: QuoteTraceEntry[] = vat.unusable ? [{ step: 7, code: 'vat_rate_unusable', detail: {} }] : []
   if (vat.specialRegion) {
     const { country, region: name } = vat.specialRegion
     region.push(name ? { step: 7, code: 'special_vat_region', detail: { country, region: name } } : { step: 7, code: 'vat_region_not_judged', detail: { country } })

@@ -3,6 +3,7 @@ import { destinationCountry } from '../destination'
 import { acceptedBusinessId, businessVatRemoved, discountedSubtotal, displayedSubtotal } from '../displayed-subtotal'
 import { freeShippingOption } from '../free-shipping'
 import { toMoney } from '../money'
+import { providerFailure } from '../provider-failure'
 import { toQuoteCurrency, usableRate } from '../shop-rate'
 import type { IncompleteReason, ProviderResult, QuoteFacts, QuoteInput, QuoteState, QuoteStep, QuoteTraceEntry } from '../types'
 
@@ -25,7 +26,7 @@ const isFreeShippingId = (id: string) => /^free_shipping:\d+$/.test(id) // the e
 function providerOptions(answer: ProviderResult<ShippingOption[]> | undefined): { options: ShippingOption[] | null; trace: QuoteTraceEntry[] } {
   const unusable = (code: string, detail: QuoteTraceEntry['detail']) => ({ options: null, trace: [{ step: 4 as const, code, detail }] })
   if (!answer) return unusable('shipping_provider_not_gathered', {})
-  if (!answer.ok) return unusable('shipping_provider_failed', { reason: answer.reason, code: /^[a-z0-9_]{1,60}$/.test(answer.code) ? answer.code : 'other' })
+  if (!answer.ok) return unusable('shipping_provider_failed', providerFailure(answer))
   const options = answer.value
   if (!Array.isArray(options) || !options.every((option) => typeof option === 'object' && option !== null)) {
     return unusable('shipping_provider_unreadable', { why: 'unreadable' })

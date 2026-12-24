@@ -359,3 +359,123 @@ test('the steps change neither the state nor the facts they were given', () => {
   applyTotals(applyVat(state, input, facts), input, facts)
   assert.equal(JSON.stringify([state, input, facts]), before)
 })
+
+// --- Leftovers: tax rates that cannot be used ---
+
+test('a tax rate that is no fraction from 0 to below 1 counts as not configured, and never throws', () => {
+  const bad: unknown[] = [Number.NaN, Number.POSITIVE_INFINITY, 'abc', '0.2', -0.2, 1, 20, null]
+  const component = (rate: unknown) => ({ name: 'c', rate: rate as number, compoundOnPrevious: false, accountingTaxType: null, sortOrder: 0 })
+  const rates = [
+    ...bad.map((rate) => [vat('GB', rate as number)]),
+    [vat('GB', 0.2, { components: [component('abc')] })], [vat('GB', 0.2, { components: [component(2)] })],
+  ]
+  for (const [n, taxRates] of rates.entries()) {
+    let result!: ReturnType<typeof incomplete>
+    assert.doesNotThrow(() => { result = incomplete({ facts: { taxRates, shipping: ships('3.95') } }) }, `rates ${n}`)
+    assert.deepEqual(result.reasons, ['tax_rate_missing'], `rates ${n}`)
+    assert.deepEqual(vatTrace(result)[0], ['vat_rate_unusable', {}], `rates ${n}`)
+    assert.deepEqual([result.lines[0]!.taxRateId, result.lines[0]!.taxRate, result.shipping!.taxRate], [null, null, null], `rates ${n}`)
+  }
+})
+
+// --- Leftovers: spend limits while a needed rate is unknown ---
+
+const atLeast30: CouponFact = { ...tenPercentCoupon, minimumSpend: '30.00' } as CouponFact
+const atMost20: CouponFact = { ...tenPercentCoupon, maximumSpend: '20.00' } as CouponFact
+
+test('a minimum or maximum spend is not judged while a needed rate is unknown', () => {
+  const cases: Basket[] = [
+    { facts: { taxRates: [] } },
+    { country: 'DE', facts: { taxRates: [vat('GB')], euFeeConfig: {} } },
+    { input: { shipTo: { country: 'ES', postcode: '35001' } }, facts: { euFeeConfig: {} } },
+  ]
+  for (const basket of cases) {
+    for (const coupon of [atLeast30, atMost20]) {
+      const result = incomplete({ ...basket, products: [product('A', '27.00')], input: { ...basket.input, codes: ['X'] }, facts: { ...basket.facts, coupons: [coupon] } })
+      assert.deepEqual(result.rejectedCodes, [])
+      assert.ok(result.reasons.includes('tax_rate_missing'))
+      assert.ok(result.trace.some((t) => t.code === 'coupon_spend_not_judged' && t.detail.index === 0))
+      assert.deepEqual(Object.keys(result.totals).filter((k) => ['goodsNet', 'couponDiscountTotal', 'ruleDiscountTotal', 'taxTotal'].includes(k)), [])
+    }
+  }
+})
+
+test('a spend limit is judged where no VAT is needed', () => {
+  const business = incomplete({
+    products: [product('A', '27.00')], input: { codes: ['X'], customerType: 'business', shipTo: { country: 'DE' }, shippingOptionId: null },
+    facts: { coupons: [atLeast30], taxRates: [], businessId: { state: 'valid', identifier: { kind: 'eori', value: 'DE1' } } },
+  })
+  assert.deepEqual(business.rejectedCodes, [{ index: 0, reason: 'minimum_spend' }])
+  const jersey = incomplete({ products: [product('A', '27.00')], country: 'JE', input: { codes: ['X'] }, facts: { coupons: [atLeast30] } })
+  assert.deepEqual(jersey.rejectedCodes, [{ index: 0, reason: 'minimum_spend' }])
+})
+
+// --- Leftovers: a Norwegian export whose goods are not wholly known ---
+
+test('lines and shipping show no VAT rate in a Norwegian export while the goods are not wholly known', () => {
+  const result = incomplete(norway({ coupons: [{ index: 0, state: 'unsupported', why: 'other' }] }))
+  assert.deepEqual([...result.lines, result.shipping!].map((l) => [l.taxRateId, l.taxRate, l.tax]), [[null, null, null], [null, null, null]])
+  assert.deepEqual(result.reasons, ['unsupported_coupon'])
+  const known = incomplete({ ...norway({ coupons: [], shipping: ships('1.00') }), products: [product('A', '300.00')], input: { shippingOptionId: null } })
+  assert.equal(known.treatment!.scheme, 'export')
+  assert.deepEqual(known.lines.map((l) => [l.taxRate, l.tax]), [['0', '0.0000']])
+})
+
+// --- Further VAT cases ---
+
+test('a rule price, a coupon, fees, several rates and shipping add up in both rounding modes', () => {
+  const mix = (vatRounding: 'at_subtotal' | 'per_line') => complete({
+    products: [product('A', '1.11'), product('B', '3.33', { taxCategory: 'REDUCED' }), product('C', '5.55', { taxCategory: 'ZERO', hsCodes: [] })], quantities: [3, 1, 1],
+    country: 'DE', input: { codes: ['X'] },
+    facts: {
+      rules: { ok: true, rules: [tenPercent] }, coupons: [{ ...tenPercentCoupon, origin: 'loyalty' } as CouponFact], shipping: ships('3.95'), vatRounding,
+      euFeeConfig: {}, thresholdFx: AT_PAR, taxRates: [vat('DE', 0.19), vat('DE', 0.07, { id: 'de-red', taxCategory: 'REDUCED' }), vat('DE', 0, { id: 'de-zero', taxCategory: 'ZERO' })],
+    },
+  })
+  // Nets after 10% rule and 10% coupon: 2.697 (coupon per line floor 0.29), 2.707, 4.505.
+  for (const mode of ['at_subtotal', 'per_line'] as const) {
+    const result = mix(mode)
+    const taxed = [...result.lines, result.shipping!, ...result.fees]
+    let sum = 0
+    for (const part of taxed) {
+      const tax = Number(part.net) * Number(part.taxRate)
+      sum += Number(part.net) + (mode === 'per_line' ? Math.round(tax * 100 + 1e-9) / 100 : tax)
+    }
+    assert.equal(result.totals.grandTotal, sum.toFixed(2), mode)
+    assert.deepEqual(result.totals.taxByRate.map((r) => r.taxRateId).sort(), ['de-red', 'de-zero', 'vat-DE'], mode)
+  }
+})
+
+test('per line rounds the tax of shipping and of a taxable fee too', () => {
+  const basket = (vatRounding: 'at_subtotal' | 'per_line') => complete({
+    products: [product('A', '1.11')], country: 'DE',
+    facts: { shipping: ships('1.11'), vatRounding, euFeeConfig: { dutyPerUnit: '1.11', uhfEnabled: false }, thresholdFx: AT_PAR, taxRates: [vat('DE', 0.2)] },
+  })
+  assert.deepEqual([basket('at_subtotal').totals.taxTotal, basket('per_line').totals.taxTotal], ['0.67', '0.66'])
+  assert.equal(basket('per_line').fees[0]!.tax, '0.2200')
+})
+
+test('VAT totals in Monaco, the Isle of Man and under VOEC', () => {
+  const monaco = complete({ country: 'MC', facts: { euFeeConfig: NO_FLAT_FEES } })
+  assert.deepEqual(monaco.totals.taxByRate, [{ taxRateId: 'vat-FR', rate: '0.2', tax: '2.00' }])
+  const man = complete({ country: 'IM' })
+  assert.deepEqual(man.totals.taxByRate, [{ taxRateId: 'vat-GB', rate: '0.2', tax: '2.00' }])
+  const voec = complete(norway({ coupons: [tenPercentCoupon] }))
+  assert.deepEqual(voec.totals.taxByRate, [{ taxRateId: 'vat-NO', rate: '0.25', tax: '51.75' }])
+})
+
+test('the rates can add up to a penny more than the tax total', () => {
+  const result = complete({
+    products: [product('A', '0.03'), product('B', '0.03', { taxCategory: 'REDUCED' })],
+    facts: { taxRates: [vat('GB', 0.2), vat('GB', 0.19, { id: 'gb-red', taxCategory: 'REDUCED' })] },
+  })
+  assert.deepEqual([result.totals.taxByRate.map((r) => r.tax), result.totals.taxTotal], [['0.01', '0.01'], '0.01'])
+})
+
+test('shipping takes the highest of several non-standard rates into the totals', () => {
+  const result = complete({
+    products: [product('A', '10.00', { taxCategory: 'REDUCED' }), product('B', '10.00', { taxCategory: 'ZERO' })],
+    facts: { shipping: ships('10.00'), taxRates: [...RATES, vat('GB', 0.05, { id: 'gb-red', taxCategory: 'REDUCED' })] },
+  })
+  assert.deepEqual([result.shipping!.taxRateId, result.totals.taxTotal], ['gb-red', '1.00'])
+})

@@ -1,6 +1,6 @@
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { requireDecimal, sumMoney, toMoney } from '../money'
-import { countedTax } from '../shipment-vat'
+import { countedTax, exportNotSettled, goodsWhollyKnown } from '../shipment-vat'
 import type { QuoteFacts, QuoteState, QuoteStep, QuoteTotals } from '../types'
 
 /**
@@ -28,7 +28,7 @@ function taxParts(state: QuoteState, facts: QuoteFacts): Part[] | null {
   const parts: Part[] = []
   for (const { net, taxRateId, taxRate } of taxed) {
     if (taxRateId === null) return null
-    parts.push({ taxRateId, rate: taxRate, tax: countedTax(requireDecimal(net).mul(requireDecimal(taxRate)), facts) })
+    parts.push({ taxRateId, rate: taxRate!, tax: countedTax(requireDecimal(net).mul(requireDecimal(taxRate!)), facts) })
   }
   return parts
 }
@@ -47,13 +47,12 @@ function byRate(parts: Part[]): QuoteTotals['taxByRate'] {
 
 export const applyTotals: QuoteStep = (state, input, facts) => {
   const wholeLines = state.lines.length > 0 && new Set(input.lines.map((line) => line.productId)).size === state.lines.length
-  const wholeGoods = wholeLines && !state.reasons.includes('unsupported_rule') && !state.reasons.includes('unsupported_coupon')
+  const wholeGoods = goodsWhollyKnown(state, input)
   const feesKnown = wholeGoods && state.feesComplete
   const { goodsSubtotal, ruleDiscountTotal, couponDiscountTotal, goodsNet, shippingNet } = state.totals
 
-  // An export reached by a value threshold (Norway) is known only with the goods: with less of them it could be a scheme that charges VAT.
   const { treatment } = state
-  const noVat = treatment !== null && (treatment.vatRemoved || (treatment.scheme === 'export' && (treatment.thresholdCurrency === null || wholeGoods)))
+  const noVat = treatment !== null && (treatment.vatRemoved || (treatment.scheme === 'export' && !exportNotSettled(state, input)))
   const parts = noVat ? [] : feesKnown && state.treatment && state.shipping ? taxParts(state, facts) : null
   const tax = parts && add(parts.map((part) => part.tax))
 

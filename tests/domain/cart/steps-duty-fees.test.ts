@@ -616,3 +616,10 @@ test('fee settings that are no plain object are unusable, whatever keys they sho
   }
   assert.deepEqual(fees({ facts: settings(Object.assign(Object.create(null), { dutyEnabled: false })) }).map((f) => f.kind), ['uhf'])
 })
+
+test('a handling fee alone of a penny or less is not a line, and the trace says so', () => {
+  const shipping = { ok: true as const, value: [option({ dutiesIncluded: true })] }
+  const basket = over({}, { shipping, euFeeConfig: { ...SHOP, uhfPerUnit: '0.01' }, taxRates: [vat('DE', 0)] })
+  assert.deepEqual(fees(basket), [])
+  assert.deepEqual(codes(quote(basket)), ['duty_included_in_shipping', 'duty_fee_not_charged'])
+})
