@@ -1,6 +1,7 @@
 import { revalidatePath } from 'next/cache'
 import { z } from 'zod'
 import { requirePermission } from '@/lib/auth/server'
+import { db } from '@/lib/db'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { PO_SHORT_NOTE_MAX_LENGTH } from '@/lib/domain/purchasing/po-line-short-note'
 import { SHORT_RESOLUTIONS } from '@/lib/mobile/dto'
@@ -32,7 +33,8 @@ export const POST = mobileRoute<{ poLineId: string }, ShortNoteInput>(
       throw new MobileApiError(422, 'refused', 'Only "coming later" can be chosen here. Closing a quantity is not available yet.')
     }
     const answer = await saveComingLater(poLineId, input, ctx.session.user.id)
-    revalidatePath('/purchase-orders/[id]', 'page')
+    const line = await db.purchaseOrderLine.findUnique({ where: { id: poLineId }, select: { poId: true } })
+    if (line) revalidatePath(`/purchase-orders/${line.poId}`)
     return answer
   },
 )

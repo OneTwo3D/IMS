@@ -6,8 +6,8 @@ import {
   loadPurchaseOrderLineOutstandingQty,
   requirePoLineOutstandingQty,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
-import { loadCurrentShortNotes } from '@/lib/domain/purchasing/po-line-short-note'
-import { floorQuantity, toDecimal } from '@/lib/domain/math/decimal'
+import { isShortNoteOver, loadCurrentShortNotes } from '@/lib/domain/purchasing/po-line-short-note'
+import { addMoney, floorQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import { lockPurchaseOrders } from '@/lib/domain/wms/transfer-asn-lock-order'
 import { assertRequestIdUnusedElsewhere, requestIdConflict } from '@/lib/mobile/committed'
 import { externalWmsWarehouseIds, type ShortLine, type ShortResolution } from '@/lib/mobile/dto'
@@ -65,7 +65,8 @@ export async function loadIncompleteLines(): Promise<ShortLine[]> {
     .flatMap(({ po, line }): ShortLine[] => {
       const short = requirePoLineOutstandingQty(outstanding, line.id)
       if (!hasPoOutstandingQty(short)) return []
-      const note = notes.get(line.id)
+      const found = notes.get(line.id)
+      const note = found && !isShortNoteOver(found, short.landed.qty) ? found : null
       return [{
         poId: po.id,
         poLineId: line.id,
@@ -80,7 +81,7 @@ export async function loadIncompleteLines(): Promise<ShortLine[]> {
         qtyReceived: line.qtyReceived.toString(),
         qtyShort: floorQuantity(short.qty, 4).toString(),
         since: po.receipts[0]?.receivedAt.toISOString() ?? null,
-        comingLater: note ? { note: note.note, at: note.createdAt.toISOString() } : null,
+        comingLater: note ? { qty: note.qty.toString(), note: note.note, at: note.createdAt.toISOString() } : null,
       }]
     })
     // Stable: the lines of one order stay in the order's own line order.
@@ -152,7 +153,7 @@ export async function saveComingLater(poLineId: string, input: ShortNoteInput, u
       if (!po.destinationWarehouse?.active) throw new MobileApiError(422, 'refused', 'The destination warehouse of this purchase order is not active.')
 
       // The time of writing, under the lock, and not of the transaction's start: the newest row is the note shown.
-      await tx.purchaseOrderLineShortNote.create({ data: { requestId, poLineId, qty: toDecimal(qty), note, createdById: userId, createdAt: new Date() } })
+      await tx.purchaseOrderLineShortNote.create({ data: { requestId, poLineId, qty: toDecimal(qty), coversLandedQty: addMoney(outstanding.landed.qty, toDecimal(qty)), note, createdById: userId, createdAt: new Date() } })
       await logActivityInTransaction(tx, {
         userId,
         entityType: 'PURCHASE_ORDER',
