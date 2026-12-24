@@ -56,3 +56,21 @@ for (const order of [['A', 'B'], ['B', 'A']]) {
     assert.deepEqual(cancelled, { A: 2, B: 0 })
   })
 }
+
+/** A refund that adopted one returns-inbox unit and restocked the rest itself: one movement per line, the adopted unit in neither. */
+for (const order of [['A', 'B'], ['B', 'A']]) {
+  test(`a refund that adopted some units and restocked the rest: the adopted unit serves one line only (read order ${order.join('')})`, async () => {
+    const partly = { ...refund, inboxAdoptions: [{ qty: 1, inbox: { productId: 'P' } }] }
+    const lines = order.map((id) => ({ id: `RL-${id}`, salesOrderLineId: id, productId: 'P', qty: 2, refundId: 'R', refund: partly }))
+    const netted = await loadNettedRefundLines(client({
+      shipped: fx.shipped,
+      movements: [
+        { referenceId: 'R', productId: 'P', qty: 1, idempotencyKey: key('A') },
+        { referenceId: 'R', productId: 'P', qty: 1, idempotencyKey: key('B') },
+      ],
+    }, lines), {})
+    const cancelled = Object.fromEntries(netted.map((l) => [l.salesOrderLineId, Number(l.qty)]))
+    // Three units are known back (1 + 1 moved, 1 adopted): line A takes the adopted one (lines are read in id order), B does not.
+    assert.deepEqual(cancelled, { A: 0, B: 1 })
+  })
+}

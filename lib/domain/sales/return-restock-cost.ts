@@ -395,12 +395,13 @@ async function returnedByRefundsSince(tx: Prisma.TransactionClient, params: { or
  * LOCK: the order row lock, taken here (it is re-entrant) and held by the caller to commit: the refund write that records the adoption runs under the
  * same lock, and so does the inbox restock (it locks the order first), so two refunds racing for one arrival serialise and the second sees the first's claim.
  *
- * ALL-OR-NOTHING: the refund adopts only when every returned product is fully covered; a partly covered refund keeps today's behaviour (a limit, stated
- * rather than guessed at). Returns the per-row quantities to record, or null when nothing is adopted.
+ * ALL-OR-NOTHING at creation: the refund adopts only when every returned product is fully covered; a partly covered refund keeps today's behaviour (a limit,
+ * stated rather than guessed at). With `allowPartial` (a restock made after the refund was saved, whose rest the refund then books itself) it returns
+ * whatever is there. Returns the per-row quantities to record, or null when nothing is adopted.
  */
 export async function findRestockedInboxesToAdopt(
   tx: Prisma.TransactionClient,
-  params: { orderId: string; lines: ReadonlyArray<{ productId?: string | null; qty: number }>; restockedSince?: Date },
+  params: { orderId: string; lines: ReadonlyArray<{ productId?: string | null; qty: number }>; restockedSince?: Date; allowPartial?: boolean },
 ): Promise<InboxAdoption[] | null> {
   const wanted = new Map<string, number>()
   for (const line of params.lines) {
@@ -412,7 +413,7 @@ export async function findRestockedInboxesToAdopt(
   const adoptions = new Map<string, number>()
   for (const [productId, qty] of wanted) {
     const free = await loadFreeRestockedRows(tx, { orderId: params.orderId, productId, restockedSince: params.restockedSince })
-    if (free.length === 0) return null
+    if (free.length === 0 && !params.allowPartial) return null
 
     let need = qty
     for (const row of free) {
@@ -422,9 +423,9 @@ export async function findRestockedInboxesToAdopt(
       adoptions.set(row.id, Math.round(((adoptions.get(row.id) ?? 0) + take) * 1e6) / 1e6)
       need -= take
     }
-    if (need > 1e-9) return null
+    if (need > 1e-9 && !params.allowPartial) return null
   }
-  return [...adoptions].map(([inboxId, qty]) => ({ inboxId, qty }))
+  return adoptions.size === 0 ? null : [...adoptions].map(([inboxId, qty]) => ({ inboxId, qty }))
 }
 
 const money2 = (n: number): number => Math.round(n * 100) / 100

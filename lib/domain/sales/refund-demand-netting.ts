@@ -111,14 +111,15 @@ export async function netRefundLinesForDemand<T extends RefundLineForNetting>(
   // A restock still owed has booked nothing yet (it books all its movements at once).
   const booked = new Set(movements.map((movement) => movement.referenceId))
   const restockAwaited = (line: T) => !!options.awaitedAsReturned && !line.refund?.returnInTransit && !!line.refund?.returnWarehouseId && !!line.refund?.accountingRetryRequired && !booked.has(line.refundId ?? '')
-  // Adopted returns-inbox units are this refund's too (once per refund: its lines share one refund record).
+  // Adopted returns-inbox units are this refund's too (once per refund: its lines share one refund record). A pool of their own,
+  // on top of a line's own movements: a refund can adopt some units and book in the rest itself.
   const adoptionsAdded = new Set<string>()
   for (const line of marked) {
     if (!line.refundId || adoptionsAdded.has(line.refundId)) continue
     adoptionsAdded.add(line.refundId)
     for (const adoption of line.refund?.inboxAdoptions ?? []) {
       if (!adoption.inbox.productId) continue
-      const k = budgetKey(`refund:${line.refundId}`, adoption.inbox.productId)
+      const k = budgetKey(`adopted:${line.refundId}`, adoption.inbox.productId)
       budget.set(k, (budget.get(k) ?? new Prisma.Decimal(0)).add(toDecimal(adoption.qty as never)))
     }
   }
@@ -178,7 +179,8 @@ export async function netRefundLinesForDemand<T extends RefundLineForNetting>(
     for (const [componentId, factor] of perUnit) {
       if (!factor.gt(0)) continue
       anyRequirement = true
-      const available = budget.get(budgetKey(budgetScope, componentId)) ?? new Prisma.Decimal(0)
+      const available = (budget.get(budgetKey(budgetScope, componentId)) ?? new Prisma.Decimal(0))
+        .add(budget.get(budgetKey(`adopted:${line.refundId ?? ''}`, componentId)) ?? new Prisma.Decimal(0))
       if (!restockAwaited(line)) cameBackUnits = Prisma.Decimal.min(cameBackUnits, available.div(factor))
       const shipped = (shippedByLineProduct.get(budgetKey(lineId, componentId)) ?? new Prisma.Decimal(0)).div(factor)
       shippedUnits = shippedUnits === null ? shipped : Prisma.Decimal.min(shippedUnits, shipped)
@@ -197,8 +199,13 @@ export async function netRefundLinesForDemand<T extends RefundLineForNetting>(
     returnedByLine.set(lineId, (returnedByLine.get(lineId) ?? new Prisma.Decimal(0)).add(cameBackUnits))
     for (const [componentId, factor] of perUnit) {
       if (!factor.gt(0)) continue
-      const k = budgetKey(budgetScope, componentId)
-      budget.set(k, (budget.get(k) ?? new Prisma.Decimal(0)).sub(cameBackUnits.mul(factor)))
+      // Its own movements first, the rest from the adopted pool, so no adopted unit serves two lines.
+      const own = budgetKey(budgetScope, componentId)
+      const pooled = budgetKey(`adopted:${line.refundId ?? ''}`, componentId)
+      const used = cameBackUnits.mul(factor)
+      const fromOwn = Prisma.Decimal.min(used, Prisma.Decimal.max(new Prisma.Decimal(0), budget.get(own) ?? new Prisma.Decimal(0)))
+      budget.set(own, (budget.get(own) ?? new Prisma.Decimal(0)).sub(fromOwn))
+      budget.set(pooled, (budget.get(pooled) ?? new Prisma.Decimal(0)).sub(used.sub(fromOwn)))
     }
     netByLine.set(line, Prisma.Decimal.max(new Prisma.Decimal(0), qty.sub(cameBackUnits)))
   }
