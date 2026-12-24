@@ -10,6 +10,9 @@ export const CART_COMPARISON_SWITCH_KEY = 'cart_comparison_enabled'
 /** The currency surcharges, a reserved row that is not a switch; its parser is quote/shop-rate.ts. */
 export { CART_CURRENCY_SURCHARGES_KEY } from './quote/shop-rate'
 
+/** The shop's free shipping methods, a reserved row that is not a switch; its parser is quote/free-shipping.ts. */
+export { CART_FREE_SHIPPING_METHODS_KEY } from './quote/free-shipping'
+
 export async function isCartEngineEnabled(): Promise<boolean> {
   return (await getSettingValue(CART_ENGINE_SWITCH_KEY)) === 'true'
 }

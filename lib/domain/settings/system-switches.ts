@@ -15,6 +15,10 @@ import { WMS_MERGE_CANDIDATE_MODES, WMS_MERGE_CANDIDATE_MODE_SETTING } from '@/l
  * The merge-candidate mode accepts the two values its screen accepts (`off`, `flag`; case and surrounding space ignored, stored lower case), and
  * refuses the reserved `hold`, which the reader would store-and-ignore.
  *
+ * JSON VALUES. Two cart-engine settings are JSON documents. This module cannot import their parsers (nothing under `lib/` outside the cart engine may
+ * import it), so the command passes the key's own parser to `validateSwitchValue`; without one a JSON value is refused. What is stored is the parsed
+ * value written out again, so a key given twice cannot be stored.
+ *
  * AN ALLOWLIST, NOT A DENYLIST. A key that is not listed is refused, and so is every key in the encrypted-settings set (a credential), before
  * anything is read or written, with a message that never echoes a stored value.
  *
@@ -28,12 +32,14 @@ import { WMS_MERGE_CANDIDATE_MODES, WMS_MERGE_CANDIDATE_MODE_SETTING } from '@/l
  * of the e-mails is anchored to it.
  */
 
-export type SwitchKind = 'boolean' | 'enum'
+export type SwitchKind = 'boolean' | 'enum' | 'json'
 
 export type SwitchDefinition = {
   readonly key: string
   readonly kind: SwitchKind
   readonly allowed: readonly string[]
+  /** `json` only: what a refusal says the value must be. */
+  readonly valueRule?: string
   /** What the reader assumes when no row exists. */
   readonly defaultValue: string
   /** Switches that must already be `true` / a given value before this one may be turned on. */
@@ -63,6 +69,10 @@ const BOOLEAN_VALUES = ['true', 'false'] as const
 
 const booleanSwitch = (key: string, requires?: SwitchDefinition['requires'], adminOnly?: boolean): SwitchDefinition => ({
   key, kind: 'boolean', allowed: BOOLEAN_VALUES, defaultValue: 'false', requires, adminOnly,
+})
+
+const jsonSetting = (key: string, defaultValue: string, valueRule: string): SwitchDefinition => ({
+  key, kind: 'json', allowed: [], defaultValue, valueRule, adminOnly: true,
 })
 
 // Literals, not imports of the connector's constants: that module imports the database client, which this registry (and its tests) must not load.
@@ -162,6 +172,10 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   // The cart engine and the comparison of its quotes with shop orders; the readers are in lib/domain/cart/settings.ts. ADMIN: they switch on a second way of pricing a sale.
   booleanSwitch('cart_engine_enabled', undefined, true),
   booleanSwitch('cart_comparison_enabled', [{ key: 'cart_engine_enabled', value: 'true', why: 'the comparison run prices orders with the cart engine' }], true),
+  // Two values of the cart engine, ADMIN because they change what a basket costs: the surcharge on converted prices and the free shipping methods.
+  // Their keys and parsers are in lib/domain/cart/; literals here, held equal by tests.
+  jsonSetting('cart_currency_surcharges', '{}', 'a JSON object of currency code (three capital letters, not the base currency) to percentage written as text, from "0" to "20" with at most 2 decimals, for example {"EUR":"2"}'),
+  jsonSetting('cart_free_shipping_methods', '[]', 'a JSON array of free shipping methods, each with id ("free_shipping:<number>"), labels (en, de, fr, es), courierKey (text or null), countries, requires (none, coupon, min_amount, either or both), minAmount (text, or null where no minimum is needed) and ignoreDiscounts, with no id or country in two methods (see docs/cart-engine.md)'),
   booleanSwitch('trackship_refire_enabled'),
   booleanSwitch('wc_withdrawal_outcome_enabled'),
   // The order discount of a manual order is taxed at its lines' rates (and the invoice, refund and VAT report follow). ADMIN: it changes the tax IMS stores on new orders and the lines it posts to the LIVE ledger. Off keeps the header-rate treatment byte for byte.
@@ -337,8 +351,22 @@ export function resolveSwitchKey(key: string | undefined): { ok: true; def: Swit
   return { ok: true, def }
 }
 
-/** Normalise and validate a proposed value the way the owning reader and screen do. */
-export function validateSwitchValue(def: SwitchDefinition, raw: string): { ok: true; value: string } | SwitchRefusal {
+/** Parsed and written out again, or null where the text is not JSON. */
+function canonicalJsonText(raw: string): string | null {
+  try {
+    return JSON.stringify(JSON.parse(raw))
+  } catch {
+    return null
+  }
+}
+
+/** Normalise and validate a proposed value the way the owning reader and screen do. `accepts` is the reader's parser of a `json` value. */
+export function validateSwitchValue(def: SwitchDefinition, raw: string, accepts?: (value: string) => boolean): { ok: true; value: string } | SwitchRefusal {
+  if (def.kind === 'json') {
+    const value = canonicalJsonText(raw)
+    if (value === null || !accepts?.(value)) return { ok: false, error: `${def.key} must be ${def.valueRule}. Nothing was written.` }
+    return { ok: true, value }
+  }
   if (def.kind === 'enum') {
     const value = raw.trim().toLowerCase()
     if (!def.allowed.includes(value)) return { ok: false, error: `${def.key} must be one of: ${def.allowed.join(', ')}.` }
@@ -352,6 +380,7 @@ export function validateSwitchValue(def: SwitchDefinition, raw: string): { ok: t
 /** The value a reader would use for a stored row: the stored value, or the default when unset. */
 export function effectiveValue(def: SwitchDefinition, stored: string | null | undefined): string {
   if (stored === null || stored === undefined) return def.defaultValue
+  if (def.kind === 'json') return stored
   if (def.kind === 'enum') return stored.trim().toLowerCase() === 'flag' ? 'flag' : 'off'
   return stored === 'true' ? 'true' : 'false'
 }

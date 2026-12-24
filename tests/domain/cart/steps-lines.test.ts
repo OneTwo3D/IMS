@@ -150,7 +150,7 @@ test('computeQuote runs the step', () => {
   const quote = computeQuote(input, { baseCurrency: 'GBP', products: [product()], rules: { ok: true, rules: [] } })
   assert.deepEqual(quote.lines.map((l) => l.net), ['4.99'])
   assert.ok(quote.status === 'incomplete')
-  assert.deepEqual(quote.reasons, []) // until the total step is written
+  assert.deepEqual(quote.reasons, ['shipping_unavailable']) // shipping was not gathered; step 1 adds no reason
 })
 
 test('a sale price that is not below the list price does not count', () => {

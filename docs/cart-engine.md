@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. No page, job or screen uses it yet, and only the first three steps of the calculation are written: it cannot produce a complete quote.
+The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. No page, job or screen uses it yet, and only the first five steps of the calculation are written: it cannot produce a complete quote.
 
 Code is in `lib/domain/cart/`. It may import IMS domain code; no other code under `lib/` may import it (lint and a test enforce this).
 
@@ -14,7 +14,7 @@ Money is exact decimal text (`quote/money.ts`). `quoteHash` identifies a complet
 
 ## The steps
 
-Each step takes a working state, the input and the facts, and returns a new state with its trace entries. Steps 1 to 3 are written; the others are still to be written. Until the total step is, a basket with no fault is incomplete with an empty list of reasons.
+Each step takes a working state, the input and the facts, and returns a new state with its trace entries. Steps 1 to 5 are written; the others are still to be written. Until the total step is, a basket with no fault is incomplete with an empty list of reasons.
 
 1. Lines and prices.
 2. Discount rules. Coupons are resolved before this step, because an accepted ordinary coupon switches the rules off.
@@ -59,7 +59,7 @@ Step 3 (`quote/steps/coupons.ts`) does what WooCommerce does; the header of that
 - Minimum and maximum spend compare the goods including VAT at the destination's rate (`quote/displayed-subtotal.ts`): after price-change rules, before coupons and cart-coupon rules, without shipping. A validated EU business pays no VAT there.
 - Fixed product coupons apply first, then percent, then fixed basket; each percent or product coupon works on the price before the others and none takes more than is left of a line. A percent coupon's total rounds an exact half down; a fixed basket amount is spread over the units, the rest penny by penny, over every line whatever its product restrictions.
 - A fixed amount and the spend limits are the coupon's own value for the quote currency where it has one, else the GBP value converted like a price. A percentage is never converted.
-- Store credit is not a discount; it is kept for the payment step. A free-shipping coupon takes its amount off and opens free shipping in step 4.
+- Store credit is not a discount; it is kept for the payment step. A free-shipping coupon takes its amount off and opens free shipping in step 4 (see Shipping).
 - A coupon the engine cannot judge makes the quote incomplete with `unsupported_coupon`: one it does not understand or was not given, one whose usage limit is reached, one bound to an e-mail address (store credit bound to an address is taken, with the trace entry `credit_email_restricted`; enforcing the address is not built).
 
 A line's `net` is never below 0. Where a line has a fraction of a penny, a coupon can take under a penny more than is left of it. Each total is also rounded on its own, so `goodsSubtotal` less the rule and coupon totals can differ from `goodsNet` by a whole penny (a subtotal of 10.00 with a rule discount of 0.005 gives a rule total of 0.01 and a `goodsNet` of 10.00). Read each total as it is; never derive one from the others.
@@ -98,9 +98,26 @@ A coupon is unsupported when it is of another type, limits the number of items o
 
 `surchargeMismatches` compares the setting `cart_currency_surcharges` with the currency plugin's markup: a percentage must be equal; a plain number is an amount added to the rate and must come within 0.05 percentage points; a plain number without a rate is a mismatch. `freeShippingMismatches` lists the enabled free-shipping methods of the shop that the setting does not hold or holds with other countries, requirement, minimum or discount switch; zone 0 is exempt, and labels are not compared.
 
-## Free shipping in the shop
+## Shipping
 
-The step that offers free shipping is not written yet, and nothing reads the setting `cart_free_shipping_methods`. This is its value, as the type `FreeShippingMethod` (`quote/free-shipping.ts`), from the shop's zones read on 2026-12-24:
+Step 4 (`quote/steps/shipping.ts`) lists the options and applies the one the customer chose (`shippingOptionId`). The free option of the destination, where there is one, comes first; then the shipping provider's. Nothing is chosen for the customer. The chosen price is `shipping.net` and `totals.shippingNet`; its VAT is for step 7.
+
+- No offered option chosen is `shipping_not_chosen`, also for an id that is not offered.
+- A provider that failed, was not asked, listed nothing or gave a price that cannot be read is `shipping_unavailable`, never a price of 0. The free option does not need the provider: when it is chosen, a provider failure adds no reason. The trace entry `shipping_provider_failed` says why the provider failed.
+- A free-shipping setting that was not gathered or cannot be read is `shipping_unavailable` as well: it is not read as "no free shipping".
+- Without an address or without a priced line the step does nothing; the quote already has its reason.
+
+`buildShippingRequest` in the same file makes the provider's request from the basket after step 3: each line's quantity, unit price, net after rules and coupons without VAT, weight, sizes, shipping class, origin and backorder, and the address with its company. A size the product does not have is sent as not known, never as 0. `categoryIds` are the product's own categories (a variant: its parent's), not their parents, because the shop's shipping plugin (`calcurates-for-woocommerce`, `RatesRequestBodyBuilder::prepare_products_data`) sends `get_category_ids()`. The VAT number is sent only for a validated EU business (the EORI where there is no VAT number), as on the shop. There is no request when a line was left out of the quote. No provider is called yet.
+
+### Free shipping
+
+The free option comes from the setting `cart_free_shipping_methods` (`quote/free-shipping.ts`, type `FreeShippingMethod`), a JSON array, default `[]`, set with `npm run settings:set` (see `docs/settings.md`). It is not filled, and nothing gathers it for a quote yet. A method applies to the countries it names; the one with `["*"]` applies to every country no other method names. Its option has the id the shop writes on the order, the label in the quote's `locale` (English when none is given), the price 0.00 and the `courierKey`.
+
+- `requires` is `none`, `coupon`, `min_amount`, `either` or `both`. The coupon is an accepted coupon that grants free shipping.
+- The minimum is in GBP and is converted like a coupon amount. It is compared with the goods including VAT after price-change rules; with `ignoreDiscounts` false, coupons and cart-coupon rules and their VAT are taken off first. A validated EU business has no VAT in either figure. This is `is_available` of WooCommerce's free shipping method (read 2026-12-24). It has not been compared with recorded shop orders yet.
+- A zone's postcode and state restrictions are not modelled.
+
+**Do not enter the value below as it stands**: the German, French and Spanish labels and the courier service (`courierKey`) are not known yet, and both are to be entered before the setting is filled. It is the shop's zones as read on 2026-12-24, with the English title standing in for the other labels:
 
 ```json
 [
@@ -114,7 +131,27 @@ The step that offers free shipping is not written yet, and nothing reads the set
 - The World zone holds the six continents apart from Antarctica, so it is entered as `*`.
 - Method 160 (UK, "Add-on Order") is switched off in the shop and is not entered. Method 156 (the shop's zone 0, the rest of the world) is not entered either: the World zone covers all six inhabited continents, so no normal order reaches zone 0. It is enabled in the shop, so a check of the setting against the shop has to exempt zone 0.
 - The switch of a method is the one the REST API reports. The currency switcher keeps the settings in force in a copy per currency (`..._settings_GBP`), which is what the API returned; the `enabled: no` inside that copy means nothing, and the plain option without the currency is out of date.
-- Still open: the German, French and Spanish labels (the English title stands in for them above and staff must replace it) and which courier service sends a free order (`courierKey`).
+- Still open: the German, French and Spanish labels (from the shop's translations, entered by staff) and which courier service sends a free order (`courierKey`).
+
+## Tax treatment
+
+Step 5 (`quote/steps/tax-treatment.ts`) decides the scheme and the delivery terms from the country shipped to. It sets no VAT rate; that is step 7.
+
+| Destination | Customer and value | `scheme` | `deliveryTerms` |
+|---|---|---|---|
+| GB, IM, JE, GG | any | `domestic` | none |
+| EU-27 and Monaco | business with a validated EORI or VAT number | `eu_business` (no VAT) | DDU |
+| EU-27 and Monaco | anyone else, up to and including 150 EUR | `eu_ioss` | DDP |
+| EU-27 and Monaco | anyone else, above 150 EUR | `eu_ddp` | DDP |
+| Norway | up to and including 3000 NOK | `voec` | DDP |
+| Norway | above 3000 NOK | `export` | as below |
+| Everywhere else | any | `export` | DDP where the duty settings list the country, else DDU |
+
+- The value is the goods after rules and coupons, without VAT and shipping (`goodsNet`), at the plain exchange rate of the threshold's currency, rounded to 2 decimals. The thresholds are those of the VAT regime module (`lib/domain/accounting/eu-vat-regime.ts`).
+- A business whose identifier is invalid, could not be checked or was not checked is treated as private and pays VAT (trace `business_id_not_accepted`).
+- Monaco counts as the EU here, as France does; the regime module's `EU27` leaves it out. The engine asks one function (`isEuDestination` in `quote/displayed-subtotal.ts`), and the same function removes VAT from the subtotals of coupons and free shipping.
+- A missing threshold rate is `no_exchange_rate`; missing duty settings for an export are `duty_unavailable`; a blank country is `no_address`. The treatment is then left out.
+- While a line is left out of the quote, the treatment is provisional: it is judged on the lines that are left.
 
 ## Complete and incomplete
 
@@ -125,13 +162,13 @@ A quote is complete, with a grand total and an amount due, or incomplete, with r
 | `no_lines` | The basket is empty |
 | `no_address` | No ship-to address |
 | `product_unavailable` | A line cannot be sold or priced |
-| `no_exchange_rate` | No rate for the quote currency |
+| `no_exchange_rate` | No rate for the quote currency or for a threshold |
 | `unsupported_rule` | A discount rule the engine does not understand |
 | `unsupported_coupon` | A coupon the engine cannot judge |
 | `shipping_unavailable` | No shipping options could be had |
 | `shipping_not_chosen` | No offered shipping option is chosen |
 | `tax_rate_missing` | No VAT rate for the destination |
-| `duty_unavailable` | Duty is due and could not be quoted |
+| `duty_unavailable` | Duty is due and could not be quoted, or the duty settings were not gathered |
 | `balance_unavailable` | A store credit balance could not be used |
 
 ## Switches

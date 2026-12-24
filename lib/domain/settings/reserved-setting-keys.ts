@@ -54,10 +54,10 @@ const MAINTENANCE_FENCE_SETTING_KEYS = [
 const LEASE_SETTING_KEYS = ['mintsoft_auth_lock'] as const
 
 /**
- * The cart engine's currency surcharges. A literal: nothing under `lib/` outside the cart engine may import it (checked against its own constant by
- * `tests/settings/reserved-setting-keys.test.ts`).
+ * The cart engine's JSON-valued settings and what each holds. Literals: nothing under `lib/` outside the cart engine may import it (checked against its
+ * own constants by `tests/settings/reserved-setting-keys.test.ts`).
  */
-const CART_ENGINE_SETTING_KEYS = ['cart_currency_surcharges'] as const
+const CART_ENGINE_SETTING_KEYS = [['cart_currency_surcharges', 'currency surcharges'], ['cart_free_shipping_methods', 'free shipping methods']] as const
 
 /**
  * Families whose keys are BUILT at run time and so can never appear in any exact list.
@@ -111,9 +111,9 @@ const RESERVED_SETTING_KEY_REASONS: ReadonlyMap<string, string> = new Map([
     key,
     `${key} is a lease, not a setting. Its value is a claim one process holds; writing it by hand hands the same claim to two.`,
   ] as [string, string]),
-  ...CART_ENGINE_SETTING_KEYS.map((key) => [
+  ...CART_ENGINE_SETTING_KEYS.map(([key, holds]) => [
     key,
-    `${key} holds the cart engine's currency surcharges. It is checked when read (lib/domain/cart/quote/shop-rate.ts) and no settings screen writes it yet.`,
+    `${key} holds the cart engine's ${holds}. Set it with npm run settings:set, which checks the value; no settings screen writes it yet.`,
   ] as [string, string]),
 ])
 

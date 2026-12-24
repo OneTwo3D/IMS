@@ -1,6 +1,8 @@
 import { applyCoupons, resolveCoupons } from './steps/coupons'
 import { applyDiscountRules } from './steps/discount-rules'
 import { applyLines } from './steps/lines'
+import { applyShipping } from './steps/shipping'
+import { applyTaxTreatment } from './steps/tax-treatment'
 import { ENGINE_VERSION, type CompleteQuote, type IncompleteReason, type Quote, type QuoteFacts, type QuoteInput, type QuoteState, type QuoteStep } from './types'
 
 /** The calculation of a quote: pure, the same input and facts give the same quote. */
@@ -19,8 +21,8 @@ const STEPS: QuoteStep[] = [
   resolveCoupons, // before step 2, because an accepted ordinary coupon switches the discount rules off
   applyDiscountRules, // 2 discount rules
   applyCoupons, // 3 coupons
-  notYetWritten, // 4 shipping
-  notYetWritten, // 5 tax treatment
+  applyShipping, // 4 shipping
+  applyTaxTreatment, // 5 tax treatment
   notYetWritten, // 6 duty and fees
   notYetWritten, // 7 VAT
   notYetWritten, // 8 total

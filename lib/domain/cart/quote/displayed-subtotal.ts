@@ -1,9 +1,9 @@
 import { Prisma } from '@/app/generated/prisma/client'
-import { EU27 } from '@/lib/domain/accounting/eu-vat-regime'
+import { EU27, normaliseDestination } from '@/lib/domain/accounting/eu-vat-regime'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { pickTaxRate } from '@/lib/tax/resolve-rate'
 import { requireDecimal, toMoney } from './money'
-import type { Money, QuoteFacts, QuoteInput, QuoteState } from './types'
+import type { Money, QuoteFacts, QuoteInput, QuoteLine, QuoteState } from './types'
 
 /**
  * The goods as the shop shows them, including VAT: what minimum and maximum spend compare with (WooCommerce includes/class-wc-cart.php line 1121,
@@ -16,17 +16,26 @@ import type { Money, QuoteFacts, QuoteInput, QuoteState } from './types'
  * has not been checked against WooCommerce.
  */
 
-/** A validated EU business pays no VAT (the rule the tax treatment step applies). */
-export function businessVatRemoved(input: QuoteInput, facts: QuoteFacts): boolean {
-  return input.customerType === 'business' && facts.businessId?.state === 'valid' && !!input.shipTo && EU27.has(input.shipTo.country.toUpperCase())
+/**
+ * Whether the engine treats a destination as the EU: the EU-27, and Monaco, which follows France as in `SCHEME_DESTINATIONS`. The regime module's
+ * `EU27` leaves Monaco out, so every EU test of the engine goes through here.
+ */
+export function isEuDestination(country: string): boolean {
+  const code = normaliseDestination(country)
+  return EU27.has(code === 'MC' ? 'FR' : code)
 }
 
-/** Not rounded to the penny: the shop compares a minimum or maximum spend with this. */
-export function displayedSubtotalExact(state: QuoteState, input: QuoteInput, facts: QuoteFacts): Decimal {
+/** A validated EU business pays no VAT. The one statement of that rule: the subtotals and the tax treatment step both ask here. */
+export function businessVatRemoved(input: QuoteInput, facts: QuoteFacts): boolean {
+  return input.customerType === 'business' && facts.businessId?.state === 'valid' && !!input.shipTo && isEuDestination(input.shipTo.country)
+}
+
+/** The sum of one amount of each line, with VAT at the destination's rate unless the VAT is removed. */
+function withVat(state: QuoteState, input: QuoteInput, facts: QuoteFacts, amount: (line: QuoteLine) => Decimal): Decimal {
   const noVat = state.treatment?.vatRemoved ?? businessVatRemoved(input, facts)
   const products = new Map((facts.products ?? []).map((p) => [p.productId, p]))
   return state.lines.reduce((total, line) => {
-    const net = requireDecimal(line.unitPrice).mul(line.quantity).sub(requireDecimal(line.rulePriceChange))
+    const net = amount(line)
     if (noVat) return total.add(net)
     // No rate for the destination counts as none here; the VAT step is the one that makes such a quote incomplete.
     const { taxRateValue } = pickTaxRate({
@@ -39,6 +48,16 @@ export function displayedSubtotalExact(state: QuoteState, input: QuoteInput, fac
     const tax = net.mul(toDecimal(String(taxRateValue)))
     return total.add(net).add(facts.vatRounding === 'per_line' ? tax.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP) : tax)
   }, toDecimal(0))
+}
+
+/** Not rounded to the penny: the shop compares a minimum or maximum spend with this. */
+export function displayedSubtotalExact(state: QuoteState, input: QuoteInput, facts: QuoteFacts): Decimal {
+  return withVat(state, input, facts, (line) => requireDecimal(line.unitPrice).mul(line.quantity).sub(requireDecimal(line.rulePriceChange)))
+}
+
+/** The displayed subtotal less coupons, cart-coupon rules and their VAT: what free shipping compares where discounts count. */
+export function discountedSubtotal(state: QuoteState, input: QuoteInput, facts: QuoteFacts): Money {
+  return toMoney(withVat(state, input, facts, (line) => requireDecimal(line.net)))
 }
 
 export function displayedSubtotal(state: QuoteState, input: QuoteInput, facts: QuoteFacts): Money {
