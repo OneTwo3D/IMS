@@ -167,6 +167,23 @@ test('split warehouse: the part is net of what was shipped by hand from the ware
   assert.deepEqual(await part(), [['l1', 2], ['l2', 2]])
 })
 
+test('split warehouse: units shipped by hand, returned and refunded are not sent again (gross refunds against net shipped units)', { skip }, async (t) => {
+  const d = await deps()
+  const s = await seed(d, `ps${randomUUID().slice(0, 8)}`)
+  t.after(async () => { await d.db.stockMovement.deleteMany({ where: { productId: s.productId } }); await cleanup(d, s) })
+  const alloc = (lineId: string, productId: string, warehouseId: string, qty: number) => d.db.orderAllocation.create({ data: { orderId: s.orderId, lineId, productId, warehouseId, qty } })
+  await alloc(s.line1, s.productId, s.warehouseId, 5)
+  await alloc(s.line2, s.product2Id, s.otherId, 2)
+  await shipLine(d, s, s.line1, s.productId, 2, at(1)) // by hand from the warehouse this link serves
+  const refund = await d.db.salesOrderRefund.create({
+    data: { orderId: s.orderId, totalForeign: 20, totalBase: 20, returnWarehouseId: s.warehouseId, lines: { create: [{ salesOrderLineId: s.line1, productId: s.productId, description: 'Widget', qty: 2, unitPriceBase: 10, totalBase: 20 }] } },
+    select: { id: true },
+  })
+  await d.db.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId: s.productId, toWarehouseId: s.warehouseId, qty: 2, referenceType: 'SalesOrderRefund', referenceId: refund.id } as never })
+  const scope = await d.loader.loadMixedScopeForOrder(d.db, s.orderId, s.warehouseId)
+  assert.deepEqual(scope?.mode === 'MIXED' ? scope.lines.map((l) => [l.lineId, l.quantity]) : null, [[s.line1, 3]], 'the customer is owed 3, not 5')
+})
+
 test('unreadable shipped units fail closed: a shipment line whose good the line is not made of refuses the build, and the split read throws', { skip }, async (t) => {
   const d = await deps()
   const s = await seed(d, `ps${randomUUID().slice(0, 8)}`)

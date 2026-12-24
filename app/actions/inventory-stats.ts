@@ -4,6 +4,7 @@ import { db } from '@/lib/db'
 import { requirePermission } from '@/lib/auth/server'
 import { assertOverviewAnalyticsAccess } from '@/lib/security/overview-analytics-access'
 import type { ProductLifecycleStatus } from '@/app/generated/prisma/client'
+import { loadRefundedUnitsByOrderLine } from '@/lib/domain/sales/refund-demand-netting'
 import { isQuarantineWarehouseType, readReturnConditionCheckEnabled } from '@/lib/domain/inventory/quarantine-warehouse'
 
 // ---------------------------------------------------------------------------
@@ -158,11 +159,14 @@ export async function getStockAllocations(): Promise<StockAllocationRow[]> {
   // Count pending orders per product
   const pendingLines = await db.salesOrderLine.findMany({
     where: { order: { status: { in: ['DRAFT', 'PENDING_PAYMENT', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING'] } } },
-    select: { productId: true, orderId: true },
+    select: { id: true, productId: true, orderId: true, qty: true, order: { select: { refundStatus: true } } },
   })
+  // A line whose units have all been refunded waits for nothing (as the backorder report has it).
+  const refunded = await loadRefundedUnitsByOrderLine(db, pendingLines)
   const pendingByProduct = new Map<string, Set<string>>()
   for (const l of pendingLines) {
     if (!l.productId) continue
+    if (l.order.refundStatus === 'FULL' || refunded.get(l.id)?.gte(l.qty)) continue
     if (!pendingByProduct.has(l.productId)) pendingByProduct.set(l.productId, new Set())
     pendingByProduct.get(l.productId)!.add(l.orderId)
   }

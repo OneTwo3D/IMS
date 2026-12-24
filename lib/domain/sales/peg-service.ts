@@ -1,6 +1,7 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import type { SalesOrderLinePegEndReason } from '@/app/generated/prisma/client'
 import { loadPurchaseOrderLineLandedQty } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { loadRefundedUnitsByOrderLine } from '@/lib/domain/sales/refund-demand-netting'
 import { logActivityInTransaction } from '@/lib/activity-log'
 
 /**
@@ -183,6 +184,8 @@ export type PegSettled = { allocated: Decimal; hold: Decimal }
  *   pool       = line allocation now - the lowest baseline among the pegs (what the line gained since the first peg)
  *   allocated  = min(received, pool), oldest peg first
  *   hold       = received - allocated, capped so the holds together never exceed the line's still-unallocated demand
+ *
+ * `lineQty` is the line's demand (see loadLineDemand: refunded units are not owed), not the ordered quantity.
  */
 export function settlePegs(pegs: PegSettleInput[], lineAllocated: Decimal, lineQty: Decimal): Map<string, PegSettled> {
   const sorted = [...pegs].sort(byAge)
@@ -261,6 +264,15 @@ async function loadLineAllocations(tx: Tx, lines: Array<{ id: string; productId:
   const out = new Map<string, Decimal>(lines.map((line) => [line.id, ZERO]))
   for (const row of await loadLineAllocationRows(tx, lines)) out.set(row.lineId, (out.get(row.lineId) ?? ZERO).add(row.qty))
   return out
+}
+
+/**
+ * Per line, the quantity the customer is still to be given: ordered less the refunded (cancelled) units, by the one netting
+ * rule, so shipped units that came back cancel nothing. Never below 0. Read in the caller's transaction.
+ */
+async function loadLineDemand(tx: Tx, lines: Array<{ id: string; orderId: string; productId: string | null; qty: Decimal }>): Promise<Map<string, Decimal>> {
+  const refunded = await loadRefundedUnitsByOrderLine(tx, lines)
+  return new Map(lines.map((line) => [line.id, Prisma.Decimal.max(ZERO, line.qty.sub(refunded.get(line.id) ?? ZERO))]))
 }
 
 /** Per line, the warehouses its own allocation sits in, most first (where absorbed peg units are taken from). */
@@ -375,12 +387,12 @@ export async function loadPegContext(tx: Tx, orderId: string, productIds: string
   const lines = [...new Map(pegs.map((peg) => [peg.salesOrderLineId, peg.salesOrderLine])).values()]
   const allocations = await loadLineAllocations(tx, lines)
   const allocationWarehouses = await loadLineAllocationWarehouses(tx, lines)
+  const demand = await loadLineDemand(tx, lines)
   const settledByPeg = new Map<string, PegSettled>()
   const pegsByLine = new Map<string, LoadedPeg[]>()
   for (const peg of pegs) pegsByLine.set(peg.salesOrderLineId, [...(pegsByLine.get(peg.salesOrderLineId) ?? []), peg])
   for (const [lineId, group] of pegsByLine) {
-    const line = group[0]!.salesOrderLine
-    const settled = settlePegs(group, allocations.get(lineId) ?? ZERO, line.qty)
+    const settled = settlePegs(group, allocations.get(lineId) ?? ZERO, demand.get(lineId)!)
     for (const [pegId, value] of settled) settledByPeg.set(pegId, value)
   }
   const holdWarehouses = (peg: LoadedPeg, hold: Decimal): WarehouseQty =>
@@ -504,21 +516,27 @@ export async function evaluatePegs(tx: Tx, pegs: LoadedPeg[], userId: string | n
   const lines = [...new Map(pegs.map((peg) => [peg.salesOrderLineId, peg.salesOrderLine])).values()]
   const allocations = await loadLineAllocations(tx, lines)
   const landed = await loadPurchaseOrderLineLandedQty(tx, [...new Map(pegs.map((peg) => [peg.purchaseOrderLineId, peg.purchaseOrderLine])).values()].map((line) => ({ id: line.id, qtyReceived: line.qtyReceived })))
+  const demand = await loadLineDemand(tx, lines)
 
   const pegsByLine = new Map<string, LoadedPeg[]>()
   for (const peg of pegs) pegsByLine.set(peg.salesOrderLineId, [...(pegsByLine.get(peg.salesOrderLineId) ?? []), peg])
   for (const [lineId, group] of pegsByLine) {
     const line = group[0]!.salesOrderLine
     const lineAllocated = allocations.get(lineId) ?? ZERO
-    const settled = settlePegs(group, lineAllocated, line.qty)
+    const lineDemand = demand.get(lineId)!
+    const settled = settlePegs(group, lineAllocated, lineDemand)
     for (const peg of group) {
       const state = settled.get(peg.id)!
       const order = line.order
       const po = peg.purchaseOrderLine.po
       let reason: SalesOrderLinePegEndReason | null = null
+      let label: string | undefined
       if (order.status === 'CANCELLED' || order.refundStatus === 'FULL') reason = 'SALES_ORDER_CANCELLED'
       else if (!(PEG_OPEN_ORDER_STATUSES as readonly string[]).includes(order.status)) reason = 'SALES_ORDER_ADVANCED'
-      else if (state.allocated.gte(peg.qty.sub(EPSILON)) || line.qty.sub(lineAllocated).lte(EPSILON)) reason = 'FULLY_ALLOCATED'
+      else if (state.allocated.gte(peg.qty.sub(EPSILON)) || lineDemand.sub(lineAllocated).lte(EPSILON)) {
+        reason = 'FULLY_ALLOCATED'
+        if (state.allocated.lt(peg.qty.sub(EPSILON)) && line.qty.sub(lineAllocated).gt(EPSILON)) label = 'nothing more is owed on the order line after a refund'
+      }
       else if (po.status === 'CANCELLED' || po.status === 'CLOSED') reason = 'PURCHASE_ORDER_CANCELLED'
       else if (
         peg.receivedQty.lt(peg.qty.sub(EPSILON))
@@ -527,7 +545,7 @@ export async function evaluatePegs(tx: Tx, pegs: LoadedPeg[], userId: string | n
 
       if (reason) {
         peg.allocatedQty = state.allocated
-        ended.push(await endPeg(tx, peg, reason, userId))
+        ended.push(await endPeg(tx, peg, reason, userId, label))
       } else if (!state.allocated.equals(peg.allocatedQty)) {
         await tx.salesOrderLinePeg.update({ where: { id: peg.id }, data: { allocatedQty: state.allocated } })
         peg.allocatedQty = state.allocated
@@ -708,7 +726,7 @@ export function decidePeg(input: {
   }
   const lacking = Prisma.Decimal.max(ZERO, input.salesLineQty.sub(input.salesLineRefundedQty).sub(input.salesLineAllocated).sub(input.salesLineOtherPegRemaining))
   if (input.qty.gt(lacking.add(EPSILON))) {
-    return { ok: false, error: `The order line only still needs ${lacking.toString()} (ordered, less allocated, less already pegged)` }
+    return { ok: false, error: `The order line only still needs ${lacking.toString()} (ordered, less refunded, allocated and already pegged)` }
   }
   return { ok: true }
 }

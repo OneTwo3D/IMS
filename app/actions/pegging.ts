@@ -7,6 +7,7 @@ import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { loadPurchaseOrderLineLandedQty } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { loadRefundedUnitsByOrderLine } from '@/lib/domain/sales/refund-demand-netting'
 import {
   PEGGABLE_PURCHASE_ORDER_STATUSES, PEG_OPEN_ORDER_STATUSES, decidePeg, endPegInTx, loadLineAllocations, loadLivePegs,
   loadLandedByWarehouse, lockPegsForProducts, refreshPegReceipts, settlePegs, warehouseQtyToJson,
@@ -160,15 +161,15 @@ export async function createPeg(input: { salesOrderLineId: string; purchaseOrder
       const landedLine = (await loadLandedByWarehouse(tx, [{ id: poLine.id, qtyReceived: poLine.qtyReceived, destinationWarehouseId: poLine.po.destinationWarehouseId }])).get(poLine.id)!
       const landed = landedLine.total
       const allocated = (await loadLineAllocations(tx, [{ id: line.id, productId: line.productId }])).get(line.id) ?? ZERO
-      const refunded = (await tx.salesOrderRefundLine.aggregate({ where: { salesOrderLineId: line.id }, _sum: { qty: true } }))._sum.qty ?? ZERO
+      const refunded = (await loadRefundedUnitsByOrderLine(tx, [line])).get(line.id) ?? ZERO
 
       const ownPegs = live.filter((p) => p.salesOrderLineId === line.id)
-      const settled = settlePegs(ownPegs, allocated, line.qty)
+      const settled = settlePegs(ownPegs, allocated, Prisma.Decimal.max(ZERO, line.qty.sub(refunded)))
       const salesOther = ownPegs.reduce((sum, p) => sum.add(p.qty.sub(settled.get(p.id)?.allocated ?? ZERO)), ZERO)
       const purchaseOther = live.filter((p) => p.purchaseOrderLineId === poLine.id).reduce((sum, p) => sum.add(p.qty.sub(p.receivedQty)), ZERO)
 
       const decision = decidePeg({
-        qty, salesLineQty: line.qty, salesLineRefundedQty: new Prisma.Decimal(refunded), salesLineAllocated: allocated, salesLineOtherPegRemaining: salesOther,
+        qty, salesLineQty: line.qty, salesLineRefundedQty: refunded, salesLineAllocated: allocated, salesLineOtherPegRemaining: salesOther,
         purchaseLineQty: poLine.qty, purchaseLineLanded: landed, purchaseLineOtherPegRemaining: purchaseOther,
       })
       if (!decision.ok) return { error: decision.error }
