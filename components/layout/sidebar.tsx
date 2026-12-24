@@ -42,6 +42,7 @@ const SALES_CHILDREN = [
 
 const STORE_CREDIT_WARNINGS_CHILD = { href: '/sales/store-credit-warnings', label: 'Store-credit warnings' }
 const CART_QUOTE_CHILD = { href: '/sales/cart-quote', label: 'Cart test quote' }
+const CART_COMPARISON_CHILD = { href: '/sales/cart-comparison', label: 'Cart comparison' }
 
 function getSettingsChildren(accountingIntegrationEnabled: boolean) {
   return [
@@ -101,6 +102,7 @@ export function Sidebar({
     ...SALES_CHILDREN,
     ...(can('sales.refund') ? [STORE_CREDIT_WARNINGS_CHILD] : []),
     ...(cartEngineEnabled && can('sales.create') ? [CART_QUOTE_CHILD] : []),
+    ...(cartEngineEnabled && can('sales') ? [CART_COMPARISON_CHILD] : []),
   ]
 
   // Supplier gets a completely different navigation
