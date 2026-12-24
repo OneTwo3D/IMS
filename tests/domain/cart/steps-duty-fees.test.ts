@@ -46,7 +46,7 @@ type Basket = { products?: ProductFact[]; quantities?: number[]; country?: strin
 function setup({ products = [product('A', '100.00')], quantities = [], country = 'DE', input: over, facts: factsOver }: Basket) {
   const input: QuoteInput = { ...base, lines: products.map((p, i) => ({ productId: p.productId, quantity: quantities[i] ?? 1 })), shipTo: { country }, ...over }
   const facts: QuoteFacts = {
-    baseCurrency: 'GBP', products, rules: { ok: true, rules: [] }, coupons: [], taxRates: [vat('DE'), vat('FR', 0.2), vat('GR', 0.24), vat('GB', 0.2)],
+    baseCurrency: 'GBP', products, rules: { ok: true, rules: [] }, coupons: [], taxRates: [vat('DE'), vat('FR', 0.2), vat('GR', 0.24), vat('GB', 0.2), vat('NO', 0.25)],
     fx: { ok: true, rate: '1', surchargePercent: '0', asOf: AT }, thresholdFx: { ok: true, currency: 'EUR', rate: '1' }, freeShipping: { ok: true, methods: [] },
     shipping: { ok: true, value: [option()] }, euFeeConfig: {}, dutyConfig, ...factsOver,
   }
@@ -56,8 +56,7 @@ function setup({ products = [product('A', '100.00')], quantities = [], country =
 function quote(basket: Basket) {
   const { input, facts } = setup(basket)
   const result = computeQuote(input, facts)
-  assert.ok(result.status === 'incomplete') // the VAT and total steps are not written yet
-  return result
+  return { ...result, reasons: result.status === 'incomplete' ? result.reasons : [] } // none for a complete quote
 }
 
 const fees = (basket: Basket) => {
@@ -74,9 +73,9 @@ const unavailable = (basket: Basket, traceCode: string, reason = 'duty_unavailab
 }
 
 const flat = (kind: 'duty_flat' | 'uhf', label: string, net: string, rate = '0.21', taxRateId: string | null = 'vat-DE') =>
-  ({ kind, label, net, taxable: true, taxRateId, taxRate: rate, tax: '0', components: null })
+  ({ kind, label, net, taxable: true, taxRateId, taxRate: rate, tax: taxRateId === null ? '0' : (Number(net) * Number(rate)).toFixed(4), components: null }) // '0': no rate to tax it with
 const dutyFee = (net: string, components: { duty: string; tax: string; handling: string }) =>
-  ({ kind: 'duty_fee', label: 'Import Duty', net, taxable: false, taxRateId: null, taxRate: '0', tax: '0', components })
+  ({ kind: 'duty_fee', label: 'Import Duty', net, taxable: false, taxRateId: null, taxRate: '0', tax: '0.0000', components })
 
 // --- No fees ---
 
@@ -230,7 +229,7 @@ test('the fee of the module is converted like the flat fees', () => {
 
 test('a duty fee line that is taxable gets the fee net, at the standard rate', () => {
   const result = fees(over({}, { euFeeConfig: { dutyFeeLineTaxable: true } }))
-  assert.deepEqual(result, [{ ...dutyFee('5.86', { duty: '3.86', handling: '2.00', tax: '0.00' }), taxable: true, taxRateId: 'vat-DE', taxRate: '0.21' }])
+  assert.deepEqual(result, [{ ...dutyFee('5.86', { duty: '3.86', handling: '2.00', tax: '0.00' }), taxable: true, taxRateId: 'vat-DE', taxRate: '0.21', tax: '1.2306' }])
 })
 
 test('a missing rate where VAT is due gives no duty fee', () => {
@@ -591,7 +590,7 @@ test('a kept handling fee in a GBP quote', () => {
 test('a kept fee on a taxable line stays net; a priced-nothing quote still gives a non-taxable line', () => {
   const euFeeConfig = { ...SHOP, dutyFeeLineTaxable: true }
   assert.deepEqual(fees(over({ additional: '2.00', unionHandling: '2.00' }, { euFeeConfig })), [
-    { ...dutyFee('5.86', { duty: '3.86', handling: '2.00', tax: '0.00' }), taxable: true, taxRateId: 'vat-DE', taxRate: '0.21' },
+    { ...dutyFee('5.86', { duty: '3.86', handling: '2.00', tax: '0.00' }), taxable: true, taxRateId: 'vat-DE', taxRate: '0.21', tax: '1.2306' },
   ])
   assert.deepEqual(fees(over({ state: 'none', duty: '0.00', salesTax: '0.00' }, { euFeeConfig: { dutyFeeLineTaxable: true } })), [
     dutyFee('2.42', { duty: '0.00', handling: '2.00', tax: '0.42' }),

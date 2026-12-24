@@ -2,7 +2,7 @@
 
 - Two administrator switches, `cart_engine_enabled` and `cart_comparison_enabled`, both off by default and set with `npm run settings:set`. The comparison switch needs the engine switch on. No screen or scheduled job uses them yet, so nothing changes.
 - Lint and a test stop the rest of the IMS library code from depending on the cart engine.
-- A first skeleton of the quote calculation and its types, described in `docs/cart-engine.md`. It cannot produce a complete quote yet.
+- A first skeleton of the quote calculation and its types, described in `docs/cart-engine.md`.
 - Cart lines are priced from the GBP list or sale price, and in another currency at the exchange rate plus a per-currency surcharge (`cart_currency_surcharges`, a reserved setting with no screen yet). The surcharge does not touch the accounting rate.
 - A sale price counts only when it is below the list price, a rate of zero or less counts as no rate, and a negative price refuses the line.
 - The quote applies discount rules (simple, quantity tiers, buy X get Y) as the shop does. Rules are not yet read from anywhere, so nothing changes.
@@ -17,3 +17,4 @@
 - Stricter reading of shipping answers in the cart quote (more than 2 decimals, repeated or free-shipping ids are refused and every failure is explained in the trace); tax rates without a country no longer apply to export destinations, and the Isle of Man takes the GB rate where it has none; a free shipping setting naming an unknown country is refused. `npm run settings:set` no longer refers to a screen for the two cart settings.
 - The cart quote adds duty and EU customs fees as the shop does: flat duty and Union handling fee up to 150 EUR, a single import duty line from a duty quote above it and for exports delivered duty paid. A duty quote that cannot be had leaves the quote incomplete instead of estimating. The EU customs fee rule now has one caller, the cart engine; no duty provider is called and nothing is switched on.
 - The duty step of the cart quote explains every Duty Fee in the trace, refuses fee settings it does not know and country codes that are not ISO codes, and treats a 0% standard rate the same for every handling fee.
+- The cart quote now ends with VAT (rounded once per order, as the shop's checkout does), the totals and store credit as payment, so a quote can be complete. Addresses in regions with their own VAT rates (Canary Islands, Ceuta, Melilla, Madeira, Azores) are not quoted with VAT. Nothing calls the engine yet, so nothing changes.

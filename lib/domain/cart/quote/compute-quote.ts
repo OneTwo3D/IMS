@@ -1,10 +1,13 @@
 import { destinationCountry } from './destination'
 import { applyCoupons, resolveCoupons } from './steps/coupons'
+import { applyCredit } from './steps/credit'
 import { applyDiscountRules } from './steps/discount-rules'
 import { applyDutyAndFees } from './steps/duty-fees'
 import { applyLines } from './steps/lines'
 import { applyShipping } from './steps/shipping'
 import { applyTaxTreatment } from './steps/tax-treatment'
+import { applyTotals } from './steps/totals'
+import { applyVat } from './steps/vat'
 import { ENGINE_VERSION, type CompleteQuote, type IncompleteReason, type Quote, type QuoteFacts, type QuoteInput, type QuoteState, type QuoteStep } from './types'
 
 /** The calculation of a quote: pure, the same input and facts give the same quote. */
@@ -15,8 +18,6 @@ const REASON_ORDER: Record<IncompleteReason, number> = {
   shipping_unavailable: 6, shipping_not_chosen: 7, tax_rate_missing: 8, duty_unavailable: 9, balance_unavailable: 10,
 }
 
-const notYetWritten: QuoteStep = (state) => state
-
 /** In the order they run; the number is the step of the trace. */
 const STEPS: QuoteStep[] = [
   applyLines, // 1 lines and prices
@@ -26,20 +27,35 @@ const STEPS: QuoteStep[] = [
   applyShipping, // 4 shipping
   applyTaxTreatment, // 5 tax treatment
   applyDutyAndFees, // 6 duty and fees
-  notYetWritten, // 7 VAT
-  notYetWritten, // 8 total
-  notYetWritten, // 9 credit and gift cards, as payment
+  applyVat, // 7 VAT
+  applyTotals, // 8 totals
+  applyCredit, // 9 credit and gift cards, as payment
 ]
 
 export function emptyState(): QuoteState {
   return {
     fxRateToBase: null, lines: [], fees: [], shipping: null, shippingOptions: [], treatment: null, rejectedCodes: [], trace: [],
-    reasons: [], acceptedCoupons: [], ordinaryCouponAccepted: false, freeShippingByCoupon: false,
+    reasons: [], acceptedCoupons: [], ordinaryCouponAccepted: false, freeShippingByCoupon: false, feesComplete: false,
     totals: {}, credit: { applied: [], total: '0.00' }, amountDue: null,
   }
 }
 
-/** Decides complete or incomplete. Complete needs no reason, a grand total and an amount due. */
+// Every total of a complete quote. A Record, so a new total does not compile until it is listed.
+const TOTALS: Record<keyof CompleteQuote['totals'], true> = {
+  goodsSubtotal: true, ruleDiscountTotal: true, couponDiscountTotal: true, goodsNet: true, shippingNet: true, feesNet: true, taxByRate: true, taxTotal: true,
+  grandTotal: true,
+}
+
+/** What a complete quote would lack. Names of parts only, so that an error holds no customer data. */
+function missingParts(state: QuoteState): string[] {
+  const parts: [string, unknown][] = [
+    ...Object.keys(TOTALS).map((key): [string, unknown] => [key, state.totals[key as keyof CompleteQuote['totals']]]),
+    ['amountDue', state.amountDue], ['treatment', state.treatment], ['shipping', state.shipping],
+  ]
+  return parts.filter(([, value]) => value === undefined || value === null).map(([name]) => name)
+}
+
+/** Decides complete or incomplete. No reason means every total, an amount due, a treatment and shipping: anything less is a fault of a step. */
 export function finishQuote(input: QuoteInput, state: QuoteState): Quote {
   const reasons = [...new Set(state.reasons)]
   reasons.sort((a, b) => REASON_ORDER[a] - REASON_ORDER[b])
@@ -49,8 +65,10 @@ export function finishQuote(input: QuoteInput, state: QuoteState): Quote {
     lines: state.lines, fees: state.fees, shipping: state.shipping, shippingOptions: state.shippingOptions,
     treatment: state.treatment, rejectedCodes: state.rejectedCodes, trace: state.trace,
   }
-  if (reasons.length === 0 && state.totals.grandTotal !== undefined && state.amountDue !== null) {
-    return { ...body, status: 'complete', totals: state.totals as CompleteQuote['totals'], credit: state.credit, amountDue: state.amountDue }
+  if (reasons.length === 0) {
+    const missing = missingParts(state)
+    if (missing.length > 0) throw new Error(`Quote with no reason but without: ${missing.join(', ')}`)
+    return { ...body, status: 'complete', totals: state.totals as CompleteQuote['totals'], credit: state.credit, amountDue: state.amountDue! }
   }
   const totals = { ...state.totals }
   delete totals.grandTotal

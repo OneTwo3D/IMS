@@ -39,7 +39,11 @@ export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
   if (!input.shipTo || goodsNet === undefined) return state
   const destination = destinationCountry(input.shipTo.country)
   const trace: QuoteTraceEntry[] = []
-  const without = (reason: IncompleteReason): QuoteState => ({ ...state, reasons: [...state.reasons, reason], trace: [...state.trace, ...trace] })
+  const without = (reason: IncompleteReason, code?: string): QuoteState => ({
+    ...state,
+    reasons: [...state.reasons, reason],
+    trace: [...state.trace, ...trace, ...(code ? [{ step: 5 as const, code, detail: {} }] : [])],
+  })
   if (destination === null) return without('no_address')
   const treated = (treatment: Partial<TaxTreatment> & Pick<TaxTreatment, 'scheme' | 'deliveryTerms'>): QuoteState => ({
     ...state,
@@ -63,16 +67,16 @@ export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
   const threshold = eu ? EUR : destination === 'NO' ? NOK : null
   if (!threshold) {
     const deliveryTerms = exportTerms()
-    return deliveryTerms === undefined ? without('duty_unavailable') : treated({ scheme: 'export', deliveryTerms })
+    return deliveryTerms === undefined ? without('duty_unavailable', 'export_duty_settings_missing') : treated({ scheme: 'export', deliveryTerms })
   }
 
   const rate = thresholdRate(facts.thresholdFx, threshold.currency)
-  if (rate === null) return without('no_exchange_rate')
+  if (rate === null) return without('no_exchange_rate', 'threshold_rate_missing')
   const convertedValue = toMoney(requireDecimal(goodsNet).mul(rate))
   const measured = { thresholdCurrency: threshold.currency, intrinsicValue: goodsNet, convertedValue }
   const over = toDecimal(convertedValue).gt(threshold.limit)
   if (eu) return treated({ scheme: over ? 'eu_ddp' : 'eu_ioss', deliveryTerms: 'DDP', ...measured })
   if (!over) return treated({ scheme: 'voec', deliveryTerms: 'DDP', ...measured })
   const deliveryTerms = exportTerms()
-  return deliveryTerms === undefined ? without('duty_unavailable') : treated({ scheme: 'export', deliveryTerms, ...measured })
+  return deliveryTerms === undefined ? without('duty_unavailable', 'export_duty_settings_missing') : treated({ scheme: 'export', deliveryTerms, ...measured })
 }

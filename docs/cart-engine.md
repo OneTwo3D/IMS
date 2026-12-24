@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. No page, job or screen uses it yet, and only the first six steps of the calculation are written: it cannot produce a complete quote.
+The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. No page, job or screen uses it yet: all nine steps of the calculation are written, but nothing gathers the facts for them.
 
 Code is in `lib/domain/cart/`. It may import IMS domain code; no other code under `lib/` may import it (lint and a test enforce this).
 
@@ -14,9 +14,7 @@ Money is exact decimal text (`quote/money.ts`). `quoteHash` identifies a complet
 
 ## The steps
 
-Each step takes a working state, the input and the facts, and returns a new state with its trace entries. Steps 1 to 6 are written; the others are still to be written. Until the total step is, a basket with no fault is incomplete with an empty list of reasons.
-
-1. Lines and prices.
+Each step takes a working state, the input and the facts, and returns a new state with its trace entries. 1. Lines and prices.
 2. Discount rules. Coupons are resolved before this step, because an accepted ordinary coupon switches the rules off.
 3. Coupons.
 4. Shipping options, with the chosen one applied.
@@ -176,14 +174,39 @@ Step 6 (`quote/steps/duty-fees.ts`) charges what the shop's landed cost plugin (
 - **Union handling fee in a duty quote.** `DutyQuote.unionHandling` is the part of `additional` that is that fee. In `dutify` mode (or where our fee is not owed) it is kept and the standard VAT is added on it, outside the VAT credit. In `wclc` mode ours replaces it. A quote without it gets ours in both modes, also a quote that priced nothing. `null` with additional charges means they were not fully itemised: nothing of ours is added, they count as duty (trace `union_fee_unidentified`, only where a fee of ours would be owed). Where VAT on the handling fee is due and the destination's standard rate is missing or 0%, the quote is `tax_rate_missing`, for a kept fee as for one of ours. A destination outside the EU never gets the fee.
 - **Failures.** A duty provider that failed, was not asked or answered something that cannot be read (not an object, an amount that is not a plain number of zero or more with at most 2 decimals, another currency, amounts in an answer that says it priced nothing) is `duty_unavailable`. So are missing duty settings, and a fee threshold that does not fit the treatment. The shop estimates a percentage of the goods there (5% today); the engine never does. An all-zero answer is an answer.
 - **Shipping.** A Duty Fee needs the chosen option: without one nothing is asked (trace `duty_not_asked`) and the reason is the shipping step's. Where the option includes duties there is no Duty Fee; in the EU the handling fee is still charged, alone, as it is not duty. The flat fees do not depend on shipping.
-- **VAT.** `quote/shipment-vat.ts` gives the VAT of the lines and of the shipping, for this step's credit and for step 7: the destination's rate for each product's tax category, shipping at the standard rate when any line has it and else at the highest line rate, nothing where VAT is removed or the goods are exported. A rate that is needed and missing is `tax_rate_missing`. A fee carries its rate; its `tax` and `totals.feesNet` are still to be set.
+- **VAT.** `quote/shipment-vat.ts` gives the VAT of the lines and of the shipping, for this step's credit and for step 7: the destination's rate for each product's tax category, shipping at the standard rate when any line has it and else at the highest line rate, nothing where VAT is removed or the goods are exported. A rate that is needed and missing is `tax_rate_missing`. A fee carries its rate; its `tax` is set in step 7 and `totals.feesNet` in step 8.
 - **Monaco** is charged as France, businesses too, and the duty provider is asked about France (`importCountry` `FR`).
 
 `buildDutyRequest` makes the provider's request for `eu_ddp` and DDP exports (CH and US at any value): each line's name, net unit price to 4 decimals, quantity, first HS code cut to 6 digits, country of origin and the weight of the whole line; the chosen shipping price; `commercial` only for a business customer in an export. There is no request without a chosen option, for one that includes duties, without duty settings, with an export country that is no ISO code or for a part of a basket. A country of origin that is no ISO code is sent as not known. No provider is called yet.
 
+## VAT
+
+Step 7 (`quote/steps/vat.ts`) sets the rate and the tax of each line, of the chosen shipping and of each fee (none on a fee that is not taxable). Lines and shipping take their rates from `quote/shipment-vat.ts`, as step 6 does; a fee has the rate step 6 gave it.
+
+- **Rounding.** The shop's checkout rounds VAT once per order (its setting "round tax at subtotal" is on; checked against paid amounts). Some stored orders were re-rounded per line after payment, so a stored total can differ from the paid one by a few pence. The engine rounds once per order (`vatRounding` `at_subtotal`, also when none is given); `per_line` rounds each line's, fee's and shipping's tax to the penny before summing, for comparing with such orders.
+- A line's, shipping's and fee's `tax` is text of 4 decimals. Totals are summed from the unrounded amounts, never from these texts (two lines of 0.945 and 2.745 at 21% total 4.46; from the texts they would be 4.47).
+- A rate that is needed and missing is `tax_rate_missing`, with a `vat_rate_missing` trace entry naming the line, the shipping or the fee. A 0% rate is a rate.
+- Without a tax treatment the step does nothing: the quote has its reason already.
+- **Regions with their own VAT (open point).** IMS tax rates have a country and no region. The Canary Islands, Ceuta and Melilla (Spain; state `GC`, `TF`, `CE` or `ML`, or a postcode starting 35, 38, 51 or 52) and Madeira and the Azores (Portugal; state `PT-20` or `PT-30`, or a postcode 9000 to 9999) do not have their mainland's rates, so no rate is used there: `tax_rate_missing`, with the trace entry `special_vat_region` naming the region (never the postcode). Such an address cannot be quoted with VAT until the engine has rates by region. An accepted business pays no VAT and is quoted. An address with neither state nor postcode is taken as mainland. The subtotals that coupons and free shipping compare still use the mainland rate there, and the tax treatment still follows the country (these territories are not treated as outside the EU).
+
+## Totals
+
+Step 8 (`quote/steps/totals.ts`). `grandTotal` is the goods, shipping and fees without VAT plus the VAT, summed unrounded and rounded once, half up. It is the amount that counts: `goodsNet`, `taxByRate` and `taxTotal` are rounded each on its own for display and can add up to a penny more or less. Do not add the parts up again. `taxTotal` is the VAT on lines, shipping and taxable fees; the import VAT inside a Duty Fee is part of that fee's `net`.
+
+- `taxByRate` groups by rate id and rate and keeps a 0% rate; with VAT removed or goods exported it is empty. WooCommerce instead groups by rate code, rounds the shipping tax of a rate apart from the rest and hides zero amounts, so the shop can show a VAT a penny from ours.
+- An incomplete quote holds only the totals that are wholly known. With a line left out there are no goods, fee or tax totals; with a rule or coupon that cannot be judged only the goods subtotal of the goods totals, and no fee or tax total; without a chosen option no shipping or tax total; with fees that could not all be worked out no fee or tax total. Where VAT is removed or the goods are exported the tax total is 0 in any case.
+
+## Credit
+
+Step 9 (`quote/steps/credit.ts`). Store credit is payment: it changes no total and no VAT, only `amountDue`. The accepted store-credit codes are used in the order entered, each up to what is left.
+
+- A balance in GBP in a quote of another currency is converted like a price (rate and surcharge), rounded half up; a balance already in the quote currency is taken as it is.
+- A balance of 0 applies nothing (trace `credit_empty`).
+- A needed balance that was not gathered, a failed provider, an accepted credit without a balance, or an answer that cannot be read (not a list, a position that is no entered code or named twice, an amount that is not plain with at most 2 decimals, a third currency) is `balance_unavailable`. The reason is given also where there is no grand total. No balance is needed without an accepted store credit.
+
 ## Complete and incomplete
 
-A quote is complete, with a grand total and an amount due, or incomplete, with reasons and no grand total. A step that cannot run adds its reason and the later steps still run where they can. Each reason is listed once, in this order:
+A quote is complete, with every total, a treatment, shipping and an amount due, or incomplete, with reasons and no grand total or amount due. A quote with no reason that lacks any of these is a fault in the engine and throws. A step that cannot run adds its reason and the later steps still run where they can. Each reason is listed once, in this order:
 
 | Reason | Meaning |
 |---|---|

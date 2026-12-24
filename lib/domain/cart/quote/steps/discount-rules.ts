@@ -271,7 +271,8 @@ export const applyDiscountRules: QuoteStep = (state: QuoteState, input, facts) =
   if (!facts.rules && state.lines.length === 0) return state
   // Rules that were not gathered, or that hold one the engine does not understand, are never read as "no rules".
   if (!facts.rules?.ok) {
-    const trace: QuoteTraceEntry[] = (facts.rules?.unsupported ?? []).map(({ ruleId, why }) => ({ step: 2, code: 'rule_unsupported', detail: { ruleId, why } }))
+    const refused: QuoteTraceEntry[] = (facts.rules?.unsupported ?? []).map(({ ruleId, why }) => ({ step: 2, code: 'rule_unsupported', detail: { ruleId, why } }))
+    const trace: QuoteTraceEntry[] = refused.length > 0 ? refused : [{ step: 2, code: 'rules_unusable', detail: { why: facts.rules ? 'no_rule_named' : 'not_gathered' } }]
     return { ...state, reasons: [...state.reasons, 'unsupported_rule'], trace: [...state.trace, ...trace] }
   }
 

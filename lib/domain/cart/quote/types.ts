@@ -42,7 +42,7 @@ export type QuoteLine = {
   ruleDiscount: ExactAmount; couponDiscount: Money; net: ExactAmount // net = unitPrice × quantity − ruleDiscount − couponDiscount; ruleDiscount can be negative
   rulePriceChange: ExactAmount // the part of ruleDiscount that is a change of the item price (an applyAs 'price' rule, or a sale price lost to a cart-coupon rule); the shop shows it in the item price, not as a discount
   taxRateId: string | null; taxRate: string // fraction, e.g. '0.2'
-  tax: string // 4 decimals, not rounded to the penny
+  tax: string // 4 decimals: the tax that counts (rounded to the penny first where the quote rounds per line). Totals are summed from unrounded amounts, not from this
   hsCodes: string[]; countryOfOrigin: string | null; weightKg: string | null
   categoryIds: string[] // the product's own categories: what discount rules compare
   categoryIdsWithAncestors: string[] // those and every parent of them: what coupon restrictions compare
@@ -89,6 +89,7 @@ export type QuoteState = Omit<QuoteBody, 'engineVersion' | 'currency' | 'pricedA
   acceptedCoupons: number[] // positions in input.codes, set when coupons are resolved; store credit among them is used as payment
   ordinaryCouponAccepted: boolean // set when coupons are resolved, before the discount rules run
   freeShippingByCoupon: boolean
+  feesComplete: boolean // set by the duty step: every fee the quote owes is in `fees`
   totals: Partial<CompleteQuote['totals']>
   credit: CompleteQuote['credit']
   amountDue: Money | null

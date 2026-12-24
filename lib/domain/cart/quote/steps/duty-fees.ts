@@ -4,7 +4,7 @@ import { isAssignedIsoAlpha2 } from '@/lib/iso-3166-1-alpha2'
 import { computeEuCustomsFees, DEFAULT_EU_FEE_CONFIG, type DutyQuoteState, type EuFeeConfig, type EuFeeResult } from '@/lib/trade/eu-customs-fees'
 import type { DutyQuote, DutyRequest } from '../../providers/types'
 import { requireDecimal, toExact, toMoney } from '../money'
-import { shipmentVat, type VatRate } from '../shipment-vat'
+import { countedTax, shipmentVat, type VatRate } from '../shipment-vat'
 import type { IncompleteReason, Money, QuoteFacts, QuoteFee, QuoteInput, QuoteState, QuoteStep, QuoteTraceEntry, TaxTreatment } from '../types'
 import { thresholdRate } from './tax-treatment'
 
@@ -25,7 +25,7 @@ import { thresholdRate } from './tax-treatment'
  * Unlike the shop, a duty quote that cannot be had is never replaced by a percentage of the goods: the quote is incomplete. So is one whose fee or
  * duty settings hold a value that cannot be used: the module would read it as "not owed" or throw.
  *
- * A fee carries its rate; its `tax` and `totals.feesNet` are for the later steps.
+ * A fee carries its rate; its `tax` and `totals.feesNet` are for the later steps. `feesComplete` tells them whether every fee owed is listed.
  */
 
 export type EuFeeConfigFact = Partial<EuFeeConfig>
@@ -64,11 +64,11 @@ function unusableSettings(config: unknown): string[] {
   return Object.keys(values).some((key) => !Object.hasOwn(SETTING_RULES, key)) ? [...bad, 'unknown_key'] : bad
 }
 
-type Outcome = { fees?: QuoteFee[]; reasons?: IncompleteReason[]; trace?: QuoteTraceEntry[] }
+type Outcome = { fees?: QuoteFee[]; reasons?: IncompleteReason[]; trace?: QuoteTraceEntry[]; unknown?: boolean } // unknown: a fee may be owed and is not listed
 
 const entry = (code: string, detail: QuoteTraceEntry['detail'] = {}): QuoteTraceEntry => ({ step: 6, code, detail })
-const incomplete = (reason: IncompleteReason, code: string, detail?: QuoteTraceEntry['detail']): Outcome => ({ reasons: [reason], trace: [entry(code, detail)] })
-const noted = (code: string, detail?: QuoteTraceEntry['detail']): Outcome => ({ trace: [entry(code, detail)] })
+const incomplete = (reason: IncompleteReason, code: string, detail?: QuoteTraceEntry['detail']): Outcome => ({ reasons: [reason], trace: [entry(code, detail)], unknown: true })
+const notAsked = (why: string): Outcome => ({ trace: [entry('duty_not_asked', { why })], unknown: true })
 const vatMissing = (where: string) => incomplete('tax_rate_missing', 'vat_rate_missing', { for: where })
 
 /** What became of the Union handling fee on a charged Duty Fee: the quote's is kept, ours is added or replaces the quote's, or there is none. */
@@ -95,7 +95,7 @@ type EuContext = { state: QuoteState; treatment: TaxTreatment; at: Date; config:
 function euContext(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, facts: QuoteFacts): EuContext | Outcome {
   if (!facts.euFeeConfig) return incomplete('duty_unavailable', 'fee_settings_not_gathered') // never the module's defaults unasked: the shop's differ
   const bad = unusableSettings(facts.euFeeConfig)
-  if (bad.length > 0) return { reasons: ['duty_unavailable'], trace: bad.map((key) => entry('fee_setting_unusable', { key })) } // the key, never its value
+  if (bad.length > 0) return { reasons: ['duty_unavailable'], trace: bad.map((key) => entry('fee_setting_unusable', { key })), unknown: true } // the key, never its value
   const rate = thresholdRate(facts.thresholdFx, 'EUR')
   if (rate === null) return incomplete('no_exchange_rate', 'fee_rate_missing')
   const at = new Date(input.pricedAt)
@@ -126,7 +126,7 @@ function flatFees(eu: EuContext): Outcome {
   const fees: QuoteFee[] = []
   if (result.duty) fees.push(fee('duty_flat', eu.toQuote(result.duty.net), true, eu.standard))
   if (result.uhf) fees.push(fee('uhf', eu.toQuote(result.uhf.net), true, eu.standard))
-  if (fees.length > 0 && !eu.standard) return { ...vatMissing('flat_fees'), fees }
+  if (fees.length > 0 && !eu.standard) return { ...vatMissing('flat_fees'), fees, unknown: false }
   return { fees, trace: [entry('flat_fees', { units: result.units })] }
 }
 
@@ -171,7 +171,7 @@ function quotedFee(state: QuoteState, input: QuoteInput, facts: QuoteFacts, quot
   const vat = shipmentVat(state, input, facts)
   const parts = [...vat.lines, vat.shipping]
   if (parts.some((part) => part === null)) return vatMissing('goods_and_shipping')
-  const storeVat = parts.reduce((total, part) => total.add(facts.vatRounding === 'per_line' ? part!.tax.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP) : part!.tax), ZERO)
+  const storeVat = parts.reduce((total, part) => total.add(countedTax(part!.tax, facts)), ZERO)
   const salesTax = amount('salesTax')
   const credit = storeVat.lt(salesTax) ? storeVat : salesTax
   const uncredited = salesTax.sub(credit)
@@ -223,8 +223,8 @@ function quotedFee(state: QuoteState, input: QuoteInput, facts: QuoteFacts, quot
 
 function dutyFee(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, facts: QuoteFacts, eu: EuContext | null): Outcome {
   // Without a chosen option there is nothing to ask about; the shipping step has given the reason.
-  if (!state.shipping) return noted('duty_not_asked', { why: 'shipping_not_chosen' })
-  if (isPartBasket(state)) return noted('duty_not_asked', { why: 'part_basket' }) // the quote has its reason from the line left out
+  if (!state.shipping) return notAsked('shipping_not_chosen')
+  if (isPartBasket(state)) return notAsked('part_basket') // the quote has its reason from the line left out
   if (includesDuties(state)) {
     const alone = eu ? handlingAlone(eu) : {}
     return { ...alone, trace: [entry('duty_included_in_shipping'), ...(alone.trace ?? [])] }
@@ -251,9 +251,9 @@ function outcome(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, 
 export const applyDutyAndFees: QuoteStep = (state, input, facts) => {
   const { treatment } = state
   if (!input.shipTo || !treatment || state.lines.length === 0) return state
-  if (treatment.scheme !== 'eu_ioss' && !needsDutyQuote(treatment)) return state
-  const { fees = [], reasons = [], trace = [] } = outcome(state, treatment, input, facts)
-  return { ...state, fees: [...state.fees, ...fees], reasons: [...state.reasons, ...reasons], trace: [...state.trace, ...trace] }
+  if (treatment.scheme !== 'eu_ioss' && !needsDutyQuote(treatment)) return { ...state, feesComplete: true }
+  const { fees = [], reasons = [], trace = [], unknown = false } = outcome(state, treatment, input, facts)
+  return { ...state, fees: [...state.fees, ...fees], feesComplete: !unknown, reasons: [...state.reasons, ...reasons], trace: [...state.trace, ...trace] }
 }
 
 // --- The request to the provider ---

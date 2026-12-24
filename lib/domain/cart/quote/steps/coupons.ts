@@ -132,7 +132,12 @@ export const resolveCoupons: QuoteStep = (state, input, facts) => {
     const missing = input.codes.flatMap((_, index) =>
       facts.coupons?.find((c) => c.index === index)?.state === 'not_found' ? [{ index, reason: 'not_found' }] : [],
     )
-    return { ...state, rejectedCodes: [...state.rejectedCodes, ...missing], reasons: [...state.reasons, 'no_exchange_rate'] }
+    return {
+      ...state,
+      rejectedCodes: [...state.rejectedCodes, ...missing],
+      reasons: [...state.reasons, 'no_exchange_rate'],
+      trace: [...state.trace, { step: 3, code: 'coupon_no_rate', detail: {} }],
+    }
   }
 
   const rejected: QuoteState['rejectedCodes'] = []

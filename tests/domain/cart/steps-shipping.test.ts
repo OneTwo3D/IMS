@@ -67,15 +67,14 @@ function setup({ price = '27.46', products = [product('A', price)], quantities =
 function quote(basket: Basket) {
   const { input, facts } = setup(basket)
   const result = computeQuote(input, facts)
-  assert.ok(result.status === 'incomplete') // the VAT and total steps are not written yet
-  return result
+  return { ...result, reasons: result.status === 'incomplete' ? result.reasons : [] } // none for a complete quote
 }
 
 const offered = (basket: Basket) => quote(basket).shippingOptions.filter((o) => o.source === 'free_shipping').map((o) => o.id)
 
 test('the chosen option is applied', () => {
   const result = quote({ price: '10.00', input: { shippingOptionId: 'B' } })
-  assert.deepEqual(result.shipping, { optionId: 'B', label: 'Option B', courierKey: 'courier-B', net: '7.50', taxRateId: null, taxRate: '0', tax: '0' })
+  assert.deepEqual(result.shipping, { optionId: 'B', label: 'Option B', courierKey: 'courier-B', net: '7.50', taxRateId: 'vat-GB', taxRate: '0.2', tax: '1.5000' })
   assert.equal(result.totals.shippingNet, '7.50')
   assert.deepEqual(result.shippingOptions, [A, B])
   assert.deepEqual(result.reasons, [])
@@ -140,7 +139,7 @@ test('the free option is offered, not forced', () => {
   assert.equal(unchosen.shipping, null)
   assert.equal(quote({ input: { shippingOptionId: 'A' } }).shipping!.net, '3.95')
   const free = quote({ input: { shippingOptionId: 'free_shipping:127' } })
-  assert.deepEqual([free.shipping!.net, free.shipping!.tax, free.totals.shippingNet], ['0.00', '0', '0.00'])
+  assert.deepEqual([free.shipping!.net, free.shipping!.tax, free.totals.shippingNet], ['0.00', '0.0000', '0.00'])
   assert.deepEqual(free.reasons, []) // nothing from steps 4 and 5 keeps it from completing
 })
 
