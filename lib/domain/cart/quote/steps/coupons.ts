@@ -4,7 +4,7 @@ import { displayedSubtotalExact } from '../displayed-subtotal'
 import { requireDecimal, sumExact, sumMoney, toExact, toMoney } from '../money'
 import { sharePercentCoupon } from '../percent-coupon'
 import { toQuoteCurrency, usableRate } from '../shop-rate'
-import type { CouponFact, Money, ProductFact, QuoteFacts, QuoteInput, QuoteLine, QuoteState, QuoteStep, QuoteTraceEntry } from '../types'
+import type { CouponFact, Money, ProductFact, QuoteFacts, QuoteInput, QuoteLine, QuoteState, QuoteStep, QuoteTraceEntry, UnsupportedCouponWhy } from '../types'
 import { applyDiscountRules } from './discount-rules'
 
 /**
@@ -41,7 +41,14 @@ export type { CouponFact }
 type FoundCoupon = Extract<CouponFact, { state: 'found' }>
 type AcceptedCoupon = { index: number; coupon: FoundCoupon }
 
-const RANK: Record<FoundCoupon['kind'], number> = { fixed_product: 1, percent: 2, fixed_cart: 3, store_credit: 4 }
+// Store credit is payment, not a discount, and has no place in the order.
+const RANK: Record<Exclude<FoundCoupon['kind'], 'store_credit'>, number> = { fixed_product: 1, percent: 2, fixed_cart: 3 }
+
+// A Record, so a new word does not compile until it is listed.
+const UNSUPPORTED_WHY: Record<UnsupportedCouponWhy, true> = { discount_type: true, item_limit: true, per_user_limit: true, other: true }
+
+/** The facts come from an adapter: anything but a listed word is 'other', never copied into the trace. */
+const knownWhy = (why: string) => (Object.hasOwn(UNSUPPORTED_WHY, why) ? why : 'other')
 
 const positive = (value: Money | null): Money | null => (value !== null && requireDecimal(value).gt(0) ? value : null)
 
@@ -119,7 +126,13 @@ const sameCode = (a: string, b: string) => a.trim().toLowerCase() === b.trim().t
  */
 export const resolveCoupons: QuoteStep = (state, input, facts) => {
   if (input.codes.length === 0) return state
-  if (!isBase(input, facts) && !usableRate(facts)) return { ...state, reasons: [...state.reasons, 'no_exchange_rate'] }
+  // A code that does not exist needs no rate to be refused; nothing else can be judged without one.
+  if (!isBase(input, facts) && !usableRate(facts)) {
+    const missing = input.codes.flatMap((_, index) =>
+      facts.coupons?.find((c) => c.index === index)?.state === 'not_found' ? [{ index, reason: 'not_found' }] : [],
+    )
+    return { ...state, rejectedCodes: [...state.rejectedCodes, ...missing], reasons: [...state.reasons, 'no_exchange_rate'] }
+  }
 
   const rejected: QuoteState['rejectedCodes'] = []
   const trace: QuoteTraceEntry[] = []
@@ -135,7 +148,7 @@ export const resolveCoupons: QuoteStep = (state, input, facts) => {
     const fact = facts.coupons?.find((c) => c.index === index)
     if (!fact) return incomplete(index, 'not gathered')
     if (fact.state === 'not_found') return rejected.push({ index, reason: 'not_found' })
-    if (fact.state === 'unsupported') return incomplete(index, fact.why)
+    if (fact.state === 'unsupported') return incomplete(index, knownWhy(fact.why))
     found.push({ index, coupon: fact })
   })
 
@@ -228,10 +241,12 @@ export const applyCoupons: QuoteStep = (state, input, facts) => {
   const coupons = state.acceptedCoupons
     .flatMap((index) => {
       const fact = facts.coupons?.find((c) => c.index === index)
-      if (fact?.state !== 'found' || fact.kind === 'store_credit') return []
-      return [{ index, coupon: fact, amount: requireDecimal(couponAmounts(fact, input, facts).amount) }]
+      if (fact?.state !== 'found') return []
+      const { kind } = fact
+      if (kind === 'store_credit') return []
+      return [{ index, coupon: fact, kind, amount: requireDecimal(couponAmounts(fact, input, facts).amount) }]
     })
-    .sort((a, b) => RANK[a.coupon.kind] - RANK[b.coupon.kind] || a.amount.comparedTo(b.amount) || a.index - b.index)
+    .sort((a, b) => RANK[a.kind] - RANK[b.kind] || a.amount.comparedTo(b.amount) || a.index - b.index)
 
   const trace: QuoteTraceEntry[] = []
   for (const { index, coupon, amount: signed } of coupons) {

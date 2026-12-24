@@ -93,7 +93,11 @@ function holds(basket: Basket, condition: RuleCondition): boolean {
   return shares(roles, condition.roles) === (condition.method === 'in_list')
 }
 
-const unreadableDate = (rule: DiscountRule) => [rule.dateFrom, rule.dateTo].some((date) => date !== null && Number.isNaN(Date.parse(date)))
+/** A date of the rule cannot be read, or the rule has a date and the quote's instant cannot be read. */
+function unreadableDate(rule: DiscountRule, pricedAt: string): boolean {
+  const dates = [rule.dateFrom, rule.dateTo].filter((date) => date !== null)
+  return dates.length > 0 && [pricedAt, ...dates].some((date) => Number.isNaN(Date.parse(date)))
+}
 
 /** Dates are compared with the quote's instant; both ends count. */
 function inDate(rule: DiscountRule, pricedAt: string): boolean {
@@ -271,7 +275,7 @@ export const applyDiscountRules: QuoteStep = (state: QuoteState, input, facts) =
   }
 
   // A date that cannot be read is a rule the engine does not understand, not a rule that is out of date.
-  const unreadable = facts.rules.rules.filter(unreadableDate)
+  const unreadable = facts.rules.rules.filter((rule) => unreadableDate(rule, input.pricedAt))
   if (unreadable.length > 0) {
     const trace: QuoteTraceEntry[] = unreadable.map((rule) => ({ step: 2, code: 'rule_unsupported', detail: { ruleId: rule.id, why: 'unreadable date' } }))
     return { ...state, reasons: [...state.reasons, 'unsupported_rule'], trace: [...state.trace, ...trace] }

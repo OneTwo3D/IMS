@@ -42,7 +42,7 @@ const basketOff = (amount: string, over: Spec = {}) => found({ kind: 'fixed_cart
 const productOff = (amount: string, over: Spec = {}) => found({ kind: 'fixed_product', amount, ...over })
 const loyalty = (amount: string, over: Spec = {}) => basketOff(amount, { origin: 'loyalty', ...over })
 const credit = (amount: string, over: Spec = {}) => found({ kind: 'store_credit', amount, ...over })
-type Coupon = Omit<Found, 'index'> | { state: 'not_found' } | { state: 'unsupported'; why: string }
+type Coupon = Omit<Found, 'index'> | { state: 'not_found' } | { state: 'unsupported'; why: Extract<CouponFact, { state: 'unsupported' }>['why'] }
 
 /** The shop's 10% as a cart-coupon rule on every line. */
 const rule10: DiscountRule = {
@@ -292,7 +292,7 @@ test('a free-shipping coupon is accepted', () => {
 })
 
 test('unsupported, usage limit reached and email restricted make the quote incomplete', () => {
-  const cases: Coupon[] = [{ state: 'unsupported', why: 'type free_gift' }, percent('10', { usageLimitReached: true }), percent('10', { emailRestricted: true })]
+  const cases: Coupon[] = [{ state: 'unsupported', why: 'discount_type' }, percent('10', { usageLimitReached: true }), percent('10', { emailRestricted: true })]
   for (const coupon of cases) {
     const state = run({ coupons: [coupon], rules: [rule10] })
     assert.deepEqual(state.reasons, ['unsupported_coupon'])
@@ -370,6 +370,61 @@ test('computeQuote resolves coupons before the rules, and no code reaches the qu
   assert.deepEqual([quote.totals.couponDiscountTotal, quote.totals.ruleDiscountTotal], ['2.75', '0.00'])
   assert.deepEqual(quote.rejectedCodes, [{ index: 1, reason: 'not_applicable' }])
   assert.ok(!JSON.stringify(quote).includes('SECRET'))
+})
+
+test('the reason of an unsupported coupon reaches the trace only as one of the known words', () => {
+  const why = (given: string) => {
+    const coupon = { state: 'unsupported', why: given } as unknown as Coupon
+    return run({ coupons: [coupon] }).trace.find((t) => t.code === 'coupon_unsupported')?.detail.why
+  }
+  for (const known of ['discount_type', 'item_limit', 'per_user_limit', 'other']) assert.equal(why(known), known)
+  for (const unknown of ['coupon SECRET-ONE is odd', 'toString', '']) assert.equal(why(unknown), 'other')
+})
+
+test('a code that is not found is listed also when there is no exchange rate', () => {
+  const state = run({ coupons: [basketOff('5.00'), { state: 'not_found' }], input: { currency: 'EUR' } })
+  assert.deepEqual(state.rejectedCodes, [{ index: 1, reason: 'not_found' }])
+  assert.ok(state.reasons.includes('no_exchange_rate'))
+  assert.deepEqual(state.acceptedCoupons, [])
+})
+
+const applications = (basket: Basket) => run(basket).trace.filter((t) => t.code === 'coupon_applied').map((t) => t.detail)
+
+test('every applied coupon leaves a trace entry with what it took', () => {
+  assert.deepEqual(applications({ coupons: [basketOff('5.00'), percent('10'), credit('1.00')] }), [
+    { index: 1, amount: '2.75' },
+    { index: 0, amount: '5.00' },
+  ])
+})
+
+test('of two coupons of one type the smaller amount applies first', () => {
+  const coupons = [productOff('4.00'), productOff('3.00')]
+  assert.deepEqual(applications({ coupons, products: [product('A', '5.00')] }), [
+    { index: 1, amount: '3.00' },
+    { index: 0, amount: '2.00' },
+  ])
+})
+
+test('a loyalty percent coupon beside a cart-coupon rule works on the price before both', () => {
+  const state = run({ coupons: [percent('10', { origin: 'loyalty' })], rules: [rule10] })
+  assert.deepEqual(state.lines.map((l) => [l.ruleDiscount, l.couponDiscount, l.net]), [['1.50', '1.50', '11.97'], ['1.25', '1.25', '9.99']])
+  assert.deepEqual([state.totals.ruleDiscountTotal, state.totals.couponDiscountTotal, state.totals.goodsNet], ['2.75', '2.75', '21.96'])
+})
+
+test('a loyalty fixed-product coupon beside a cart-coupon rule takes at most what the rule left', () => {
+  const each = (amount: string) => run({ coupons: [productOff(amount, { origin: 'loyalty', productIds: ['A'] })], rules: [rule10] })
+  assert.deepEqual(each('1.00').lines.map((l) => [l.ruleDiscount, l.couponDiscount, l.net]), [['1.50', '3.00', '10.47'], ['1.25', '0.00', '11.24']])
+  assert.deepEqual(each('4.99').lines.map((l) => [l.ruleDiscount, l.couponDiscount, l.net]), [['1.50', '13.47', '0.00'], ['1.25', '0.00', '11.24']])
+})
+
+test('a negative amount takes nothing and a percentage over 100 takes the goods', () => {
+  for (const coupon of [percent('-10'), basketOff('-5.00'), productOff('-1.00')]) assert.equal(couponTotal({ coupons: [coupon] }), '0.00', coupon.state)
+  assert.deepEqual(couponLines({ coupons: [percent('150')] }), ['14.97', '12.49'])
+})
+
+test('pennies left over go to the earlier of two lines with the same unit price', () => {
+  assert.deepEqual(couponLines({ coupons: [basketOff('1.01')], products: [product('A', '5.00'), product('B', '5.00')] }), ['0.51', '0.50'])
+  assert.deepEqual(couponLines({ coupons: [percent('10')], products: [product('A', '0.15'), product('B', '0.15')] }), ['0.02', '0.01'])
 })
 
 test('the steps do not change the state they were given', () => {

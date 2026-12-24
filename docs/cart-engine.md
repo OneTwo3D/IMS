@@ -43,7 +43,7 @@ Step 2 (`quote/steps/discount-rules.ts`) does what the shop's discount plugin do
 - Buy X get Y counts either each basket line by itself (`countBy 'line'`: with the cheapest product in categories, every line that qualifies gives its units, on the cheapest not yet given; with named products the units are given once) or all filtered lines together (`'filter_set'`). A `buy.quantity` below 1 discounts nothing.
 - `applyAs 'cart_coupon'` takes the amount off as a percent coupon, rounded half down to the penny and shared over every line of the same parent product (`quote/percent-coupon.ts`). The item price of a line that wins such a rule is the regular price, so a sale item loses its sale price first.
 - A line's `ruleDiscount` includes `rulePriceChange`, the part that is a change of the item price; both are negative where a rule raises a sale price.
-- Rules that were not gathered, or that contain one the engine does not understand (a start or end date that cannot be read counts), make the quote incomplete with `unsupported_rule`; no rule is then applied.
+- Rules that were not gathered, or that contain one the engine does not understand (a start or end date that cannot be read counts, as does a quote instant that cannot be read for a rule with a date), make the quote incomplete with `unsupported_rule`; no rule is then applied.
 
 Each rule that wins a line leaves a `rule_applied` trace entry with the rule, the product and the amount before penny rounding.
 
@@ -52,6 +52,7 @@ Each rule that wins a line leaves a `rule_applied` trace entry with the rule, th
 Step 3 (`quote/steps/coupons.ts`) does what WooCommerce does; the header of that file holds the details and the source lines. Nothing reads coupons from the shop yet. A coupon is known by its position in the entered codes: no code is kept in the facts, the quote or the trace.
 
 - Codes are resolved before the discount rules (`resolveCoupons`). An accepted ordinary coupon (not a loyalty coupon, not store credit) switches the rules off and is judged on the basket without them; loyalty coupons and store credit are judged on the basket as it then is.
+- While a quote is incomplete because a line was refused, `rejectedCodes` is provisional: coupons are judged on the lines that are left, so a code can be refused that the whole basket would take, or the other way round.
 - A refused code is listed in `rejectedCodes` and takes nothing off: `not_found`, `expired`, `minimum_spend`, `maximum_spend`, `not_applicable`, `individual_use` or `already_applied` (the same code twice).
 - Minimum and maximum spend compare the goods including VAT at the destination's rate (`quote/displayed-subtotal.ts`): after price-change rules, before coupons and cart-coupon rules, without shipping. A validated EU business pays no VAT there.
 - Fixed product coupons apply first, then percent, then fixed basket; each percent or product coupon works on the price before the others and none takes more than is left of a line. A percent coupon's total rounds an exact half down; a fixed basket amount is spread over the units, the rest penny by penny, over every line whatever its product restrictions.
@@ -60,6 +61,8 @@ Step 3 (`quote/steps/coupons.ts`) does what WooCommerce does; the header of that
 - A coupon the engine cannot judge makes the quote incomplete with `unsupported_coupon`: one it does not understand or was not given, one whose usage limit is reached, one bound to an e-mail address (store credit bound to an address is taken, with the trace entry `credit_email_restricted`; enforcing the address is not built).
 
 ## Complete and incomplete
+
+A line's `net` is never below 0. Where a line has a fraction of a penny, a coupon can take under a penny more than is left of it, so `goodsSubtotal` less the rule and coupon totals can differ from `goodsNet` by under a penny per line. Read each total as it is; never derive one from the others.
 
 A quote is complete, with a grand total and an amount due, or incomplete, with reasons and no grand total. A step that cannot run adds its reason and the later steps still run where they can. Each reason is listed once, in this order:
 

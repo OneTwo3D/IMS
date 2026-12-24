@@ -11,6 +11,9 @@ import type { Money, QuoteFacts, QuoteInput, QuoteState } from './types'
  *
  * Each line at the price of the item after price-change rules (unit price x quantity less the change of the item price), before coupons and
  * cart-coupon rules, plus VAT at the rate of the destination for the product's tax category. Without shipping.
+ *
+ * The shop keeps the tax unrounded (`at_subtotal`), which is what was read in the source. `per_line` rounds only the tax of each line here; that
+ * has not been checked against WooCommerce.
  */
 
 /** A validated EU business pays no VAT (the rule the tax treatment step applies). */

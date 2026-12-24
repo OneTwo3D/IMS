@@ -107,6 +107,9 @@ export type ProductFact = {
 // surchargePercent: '0' when none; always '0' for the base currency
 export type FxFact = { ok: true; rate: string; surchargePercent: string; asOf: string } | { ok: false }
 
+/** Why the adapter could not express a coupon. A closed list, so that no free text (which could hold a code) reaches a trace. */
+export type UnsupportedCouponWhy = 'discount_type' | 'item_limit' | 'per_user_limit' | 'other'
+
 export type CouponFact = { index: number } & (
   | {
       state: 'found'; kind: 'percent' | 'fixed_cart' | 'fixed_product' | 'store_credit'; amount: string
@@ -118,7 +121,7 @@ export type CouponFact = { index: number } & (
       usageLimitReached: boolean; emailRestricted: boolean; modifiedAt: string | null
     }
   | { state: 'not_found' }
-  | { state: 'unsupported'; why: string }
+  | { state: 'unsupported'; why: UnsupportedCouponWhy }
 )
 
 export type ThresholdFxFact = { ok: true; currency: 'EUR' | 'NOK'; rate: string } | { ok: false } // threshold-currency units per one quote-currency unit

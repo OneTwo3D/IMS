@@ -168,6 +168,18 @@ test('a date that cannot be read makes the quote incomplete', () => {
   }
 })
 
+test('a quote instant that cannot be read makes the quote incomplete where a rule has a date', () => {
+  const basket = (over: Partial<Common>) => run({ products: [product('A', '10.00')], rules: [simple(percent('10'), { id: '3', ...over })], input: { pricedAt: 'now' } })
+  for (const over of [{ dateFrom: PRICED_AT }, { dateTo: PRICED_AT }]) {
+    const state = basket(over)
+    assert.deepEqual(state.reasons, ['unsupported_rule'])
+    assert.deepEqual(state.lines.map((l) => l.ruleDiscount), ['0.00'])
+    assert.deepEqual(state.trace, [{ step: 2, code: 'rule_unsupported', detail: { ruleId: '3', why: 'unreadable date' } }])
+  }
+  // A rule without dates does not need the instant.
+  assert.deepEqual(basket({}).lines.map((l) => l.ruleDiscount), ['1.00'])
+})
+
 const tiers: [number, number | null, string][] = [[5, 9, '5'], [10, null, '10']]
 
 test('a bulk rule picks the range by quantity', () => {
