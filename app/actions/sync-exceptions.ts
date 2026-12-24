@@ -3739,8 +3739,6 @@ export async function recordRefundParkManually(
         // monetary one that brought none back, without opening the metadata.
         (restockedUnits === 0
           ? ' No units were returned (monetary refund).'
-          : result.returnStock?.refusedForArrivals
-            ? ` This refund did NOT book the ${restockedUnits} returned unit(s): returned units of the order were restocked after it was recorded, so see the warning before adding any stock.`
           : result.returnStock?.notBooked
             ? ` The ${restockedUnits} returned unit(s) are NOT in stock yet: booking them failed. Use "Retry Accounting" on the order.`
             : (result.returnStock?.bookedUnits ?? 0) > 0

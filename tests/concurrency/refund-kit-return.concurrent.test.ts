@@ -531,30 +531,38 @@ test('the warehouse restocked every unit before the retry: the retry adopts the 
   })
 })
 
-for (const recorded of [false, true]) {
-  test(`the warehouse restocked ${recorded ? 'every unit after the journals were recorded' : 'only some units'} before the retry: it refuses and books nothing`, { skip }, async () => {
-    await withOrder({}, async (s) => {
-      let refundId = ''
-      if (recorded) {
-        refundId = (await s.refund([kitItem(s, KITS)])).createdRefund.id
-        await loseRestock(s, refundId)
-        await arrive(s, s.c2, 6)
-      } else {
-        await failingOnce(s, async () => {
-          const result = await s.request([kitItem(s, KITS)])
-          if (result.success) refundId = result.createdRefund.id
-        })
-      }
-      await arrive(s, s.c1, 3)
-      const before = await arrivedOnly(s)
-      const retried = await retryOf(s, refundId)
-      assert.equal(retried.success, false)
-      assert.match(retried.success ? '' : retried.error, /count them twice/)
-      assert.match(retried.success ? '' : retried.error, /the credit note can still be\)\. Retrying succeeds once the rest/)
-      assert.deepEqual(await arrivedOnly(s), before)
-    })
+test('the warehouse restocked every unit after the journals were recorded: the retry refuses and books nothing', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    const refundId = (await s.refund([kitItem(s, KITS)])).createdRefund.id
+    await loseRestock(s, refundId)
+    await arrive(s, s.c2, 6)
+    await arrive(s, s.c1, 3)
+    const before = await arrivedOnly(s)
+    const retried = await retryOf(s, refundId)
+    assert.equal(retried.success, false)
+    assert.match(retried.success ? '' : retried.error, /IMS cannot match them to this refund\. Nothing was booked, so no unit is counted twice\./)
+    assert.deepEqual(await arrivedOnly(s), before)
   })
-}
+})
+
+test('the warehouse restocked only some units before the retry: the retry takes them over and books in the rest', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    let refundId = ''
+    await failingOnce(s, async () => {
+      const result = await s.request([kitItem(s, KITS)])
+      if (result.success) refundId = result.createdRefund.id
+    })
+    await arrive(s, s.c1, 3)
+    const retried = await retryOf(s, refundId)
+    assert.equal(retried.success, true, retried.success ? '' : retried.error)
+    if (!retried.success) return
+    // Component 1 came from the warehouse, component 2 from the refund; only the latter's cost is reversed here.
+    assert.deepEqual(await arrivedOnly(s), [[3, 3], [6, 6]])
+    assert.equal(s.debited(retried.accountingSyncs, '1200'), 6)
+    assert.deepEqual(retried.returnedRows.map((row) => row.qty), [6])
+    assert.equal(await s.db.salesOrderRefundInboxAdoption.count({ where: { refundId } }), 1)
+  })
+})
 
 /** Staging sleeps where it writes the refund line's cost snapshot: after it has taken its locks, before it restocks. */
 async function pausingStaging(s: Scenario, ms: number, body: (paused: () => Promise<void>) => Promise<void>) {
@@ -613,7 +621,7 @@ function beforeStaging(s: Scenario, between: () => Promise<void>) {
 }
 
 for (const all of [true, false]) {
-  test(`${all ? 'every unit' : 'some units'} scanned in between the refund and its staging ${all ? 'are adopted' : 'hold the restock'}: nothing is booked twice`, { skip }, async () => {
+  test(`${all ? 'every unit' : 'some units'} scanned in between the refund and its staging ${all ? 'are adopted' : 'are taken over and the rest booked in'}: nothing is booked twice`, { skip }, async () => {
     await withOrder({}, async (s) => {
       const client = beforeStaging(s, async () => {
         await arrive(s, s.c1, 3)
@@ -622,19 +630,12 @@ for (const all of [true, false]) {
       const result = await s.request([kitItem(s, KITS)], accountingSettings, false, client)
       assert.equal(result.success, true, result.success ? '' : result.error)
       if (!result.success) return
-      assert.deepEqual(await arrivedOnly(s), all ? [[3, 3], [6, 6]] : [[3, 3], [0, 0]])
-      assert.deepEqual(result.returnedRows, [])
-      if (all) {
-        assert.equal(result.accountingWarning, undefined)
-        assert.equal(result.returnStockNotBooked, false)
-        assert.equal(s.debited(result.accountingSyncs, '1200'), 0)
-        assert.equal(await s.db.activityLog.count({ where: { entityId: s.orderId, action: 'refund_adopted_returns_inbox' } }), 1)
-      } else {
-        assert.match(result.accountingWarning ?? '', /count them twice/)
-        assert.equal(result.returnStockNotBooked, true)
-        assert.equal(result.returnStockRefusedForArrivals, true)
-        assert.deepEqual(result.accountingSyncs, [])
-      }
+      assert.deepEqual(await arrivedOnly(s), [[3, 3], [6, 6]])
+      assert.equal(result.accountingWarning, undefined)
+      assert.equal(result.returnStockNotBooked, false)
+      assert.deepEqual(result.returnedRows.map((row) => row.qty), all ? [] : [6])
+      assert.equal(s.debited(result.accountingSyncs, '1200'), all ? 0 : 6)
+      assert.equal(await s.db.activityLog.count({ where: { entityId: s.orderId, action: 'refund_adopted_returns_inbox' } }), 1)
     })
   })
 }

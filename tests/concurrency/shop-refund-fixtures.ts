@@ -141,10 +141,10 @@ export async function shopRefundScenario(rig: ShopRefundRig, options: ShopRefund
   const refundJournals: JournalLine[][] = []
   let creditNotes = 0
   let externalRefundId = Math.floor(Math.random() * 1_000_000_000)
-  type RefundHow = { noWarehouse?: boolean; inIms?: boolean; lines?: Array<{ lineId: string; qty: number; unmatched?: boolean }>; externalRefundId?: number }
+  type RefundHow = { noWarehouse?: boolean; inIms?: boolean; lines?: Array<{ lineId: string; qty: number; unmatched?: boolean }>; externalRefundId?: number; client?: ShopRefundRig['db'] }
   const request = (qty: number, how: RefundHow = {}, settingsFor: typeof accountingSettings = accountingSettings) => {
     const lines = how.lines ?? [{ lineId, qty }]
-    return rig.createSalesOrderRefund(db, {
+    return rig.createSalesOrderRefund(how.client ?? db, {
       orderId: order.id,
       // `unmatched`: a shop refund line IMS could not tie to a product.
       lines: lines.map((line) => ({ ...(line.unmatched ? { lineId: line.lineId, productId: null } : { lineId: line.lineId, productId: product.id }), description: 'sh', qty: line.qty, totalBase: line.qty * 10 })),
