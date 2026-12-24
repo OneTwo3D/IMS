@@ -175,7 +175,8 @@ export async function shopRefundScenario(rig: ShopRefundRig, options: ShopRefund
     await release()
     return result
   }
-  const refundFailingStaging = async (qty: number, how: RefundHow = {}) => {
+  /** A refund whose second step really fails: saved, nothing staged or restocked, and NOTHING released. It is left waiting. */
+  const refundWaiting = async (qty: number, how: RefundHow = {}) => {
     const broken = new Proxy(accountingSettings as object, {
       get: (target, key) => { if (key === 'inventoryAccount' || key === 'unearnedRevenueAccount' || key === 'transitAccount') throw new Error('settings unavailable'); return Reflect.get(target, key) },
     }) as never
@@ -184,8 +185,12 @@ export async function shopRefundScenario(rig: ShopRefundRig, options: ShopRefund
     if (!result.success) throw new Error('unreachable')
     assert.notEqual(result.accountingWarning, undefined, 'the staging failed')
     creditNotes += qty * 10
-    await release()
     return result.createdRefund.id
+  }
+  const refundFailingStaging = async (qty: number, how: RefundHow = {}) => {
+    const refundId = await refundWaiting(qty, how)
+    await release()
+    return refundId
   }
   const retry = async (refundId: string) => {
     const result = await rig.retrySalesOrderRefundAccounting(db, { refundId, accountingSettings, activeAccountingConnector: 'xero' })
@@ -304,7 +309,7 @@ export async function shopRefundScenario(rig: ShopRefundRig, options: ShopRefund
 
   return {
     rig, db, orderId: order.id, lineId, lines: order.lines.map((l) => l.id), productId: product.id, parts, mainId: main.id, returnsId: returns.id,
-    allocate, addStock, batch, draft, dispatch, ship, move, shippedUnits, request, refund, refundFailingStaging, retry, release, queueReversals,
+    allocate, addStock, batch, draft, dispatch, ship, move, shippedUnits, request, refund, refundFailingStaging, refundWaiting, retry, release, queueReversals,
     parcel, restock, arrive, restockJournal, returnedOnHand, refundWarehouses, balances, net, stored, netted, stockOf, stockNow, activity, clean,
   }
 }

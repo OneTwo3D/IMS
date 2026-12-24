@@ -228,8 +228,9 @@ export const cronOutcomes = {
   // a pass that threw is reported as ok: false with failures (the route classifies held throws itself and passes the class)
   'reallocation-sweep': (r: ReallocationSweepCronResult) => from(r, r.ok === false ? 'failed' : null, counts(r, ['errors', 'stockEnqueueFailures'])),
   // failed: number in each of the two drains
-  'refund-reservation-release': (r: { release: ProcessRefundReservationReleaseResult; unmatchedWarnings: ProcessRefundReservationReleaseResult }) =>
-    from(r, counts(r, ['failed'])),
+  // accountingRetry.error: the automatic refund accounting retry threw (a refused refund is recorded on the refund, not here). Held release jobs (`held`) are not failures
+  'refund-reservation-release': (r: { accountingRetry?: { error?: string }; release: ProcessRefundReservationReleaseResult; unmatchedWarnings: ProcessRefundReservationReleaseResult }) =>
+    from(r, counts(r, ['failed']), r.accountingRetry?.error ? 'failed' : null),
   // failed: number (events that failed to process) and error texts, per connector tick and per drain
   'shopping-webhook-inbox': (r: ShoppingWebhookInboxCronResult) => from(r, counts(r, ['failed', 'deadLettered']), structural(r)),
   // error texts and lists in each section (orders, products, stock, queued pushes); held pushes are recognised by their text;

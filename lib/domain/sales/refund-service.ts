@@ -44,6 +44,8 @@ import {
   REVERSAL_STAGING_STAGED,
   reversalRecordVerdict,
 } from '@/lib/domain/sales/refund-reversal-record'
+import { WAITING_REFUND_REVERSAL_UNSETTLED } from '@/lib/domain/sales/waiting-refund-text'
+import { isWaitingRefund } from '@/lib/domain/sales/refund-staging-pending'
 import { refundWouldExceedOrderTotal } from '@/lib/domain/sales/o2c-guards'
 import { REFUND_PARK_MANUAL_RESOLUTION_HINT } from '@/lib/domain/sales/refund-manual-resolution'
 import { findGrossOverPaidBalance, findOverAllocatedRefundTarget, invalidQuantityRefusal, nonSaleRowRefusal, overAllocatedRefundTargetMessage, publicRefundLineRefusal } from '@/lib/domain/sales/refund-target-balances'
@@ -584,7 +586,8 @@ export type CreateSalesOrderRefundResult =
     }
 
 export type RetrySalesOrderRefundAccountingResult =
-  | { success: false; error: string }
+  /** `notWaiting`: there was nothing for this run to do (gone, discharged, or no longer waiting). */
+  | { success: false; error: string; notWaiting?: true }
   | {
       success: true
       orderId: string
@@ -817,6 +820,12 @@ const LATE_RESTOCK_ARRIVAL_REFUSAL = withLedgerCheck('The returned stock of this
   + '(returns inbox or return scan), so booking it now could count them twice. The returned stock was not booked and the accounting reversals were not queued (the credit note can still be). '
   + 'Retrying succeeds once the rest of this refund\'s returned units have been restocked the same way: the refund then adopts them. Until a retry succeeds it stays on the accounting retry list and further refunds on the order stay blocked. '
   + 'If the rest will not arrive, check the order\'s return movements, correct any units still missing with a stock adjustment and have the reversals posted by hand in the accounting system; an administrator then has to clear the flag, and there is no screen for that.')
+
+class UnsettledAllocationReversalError extends Error {
+  constructor() {
+    super(WAITING_REFUND_REVERSAL_UNSETTLED)
+  }
+}
 
 class LateRestockArrivalError extends Error {
   constructor() {
@@ -2231,6 +2240,11 @@ async function stageRefundAccountingReversals(
      * of skipping the cross-ledger check the way an omitted optional did.
      */
     activeConnector: AccountingConnectorId | null
+    /**
+     * A RETRY with accounting on: where the only thing that would leave this refund's Allocated Inventory basis unresolved
+     * is a reversal journal of the order that can still post, throw (rolling everything back) instead of staging without it.
+     */
+    waitForUnsettledReversals?: boolean
   },
 ): Promise<{
   accountingSyncs: RefundAccountingSyncRequest[]
@@ -3156,6 +3170,9 @@ async function stageRefundAccountingReversals(
     // can precede its order's refund by many months.
     let allocationReversalRelief = 0
     let allocationReversalReliefUnresolved: string | null = null
+    // Every unsettled reversal can still post: queued, in flight, or failed (retried from the sync page). A cancelled,
+    // shadowed or operator-settled one never will, so waiting for it could not help.
+    let allocationReversalMaySettle = false
     {
       const reversalRows = priorReversals.filter((row) => (
         row.type === 'ALLOCATION_REVERSAL' && row.referenceType === 'SalesOrder'
@@ -3194,6 +3211,8 @@ async function stageRefundAccountingReversals(
       // Read only when `unsettled` is empty (below), i.e. when EVERY remaining row proves an amount.
       const legible = reversalRows.filter((row) => journalRowProvesAmount(row) && journalNetsReadable(row))
       if (unsettled.length > 0) {
+        allocationReversalMaySettle = unsettled.every((row) => row.settlementBasis === null
+          && (row.status === 'PENDING' || row.status === 'PROCESSING' || row.status === 'FAILED'))
         // Deliberately BEFORE the arithmetic, and a refusal rather than a partial figure: an
         // in-flight or abandoned reversal is pounds that may or may not have moved, and either
         // guess is wrong in the ledger. The refusal names the statuses so an operator can see which.
@@ -4283,6 +4302,12 @@ async function stageRefundAccountingReversals(
     // cancelled journal is deleted, the record resolves, the invariant stops reporting the order and
     // the under-reversal is permanent on a FULL refund. So it is reported whenever it moved money.
     const refusalWithheldLineReversal = allocationBasisUnresolved != null && lineAllocationReversal > 0.005
+    // Only where this refusal would cost something, by the same two tests that record it below.
+    if (params.waitForUnsettledReversals && allocationReversalMaySettle
+      && blockingReasons.every((reason) => reason === allocationReversalReliefUnresolved)
+      && ((allocationBasisUnresolved != null && params.newStatus === 'REFUNDED') || refusalWithheldLineReversal)) {
+      throw new UnsettledAllocationReversalError()
+    }
     const assumedReliefCounted = assumedReliefTotal > 0.005 && assumedReliefNotes.length > 0
     const withheldSomething = (allocationBasisUnresolved != null && params.newStatus === 'REFUNDED')
       || refusalWithheldLineReversal
@@ -4746,7 +4771,8 @@ function formatRefundAccountingError(error: unknown): string {
 }
 
 function accountingWarningMessage(error: unknown): string {
-  return `Refund was created, but accounting reversal staging failed: ${formatRefundAccountingError(error)}`
+  const detail = formatRefundAccountingError(error).trim().replace(/\.$/, '')
+  return `Refund was created, but accounting reversal staging failed: ${detail}. The refunded units stay reserved until this is finished. IMS retries by itself every 15 minutes.`
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -7554,6 +7580,11 @@ export async function retrySalesOrderRefundAccounting(
      * different figure from the refund it settles.
      */
     creditNotePostingEnabled?: boolean
+    /**
+     * The automatic retry: act only on a refund that is still WAITING (findWaitingRefund's test), decided here under the
+     * order lock, so it can never re-queue one that a concurrent run has staged (a held credit note included).
+     */
+    onlyIfWaiting?: boolean
   },
 ): Promise<RetrySalesOrderRefundAccountingResult> {
   try {
@@ -7643,9 +7674,12 @@ export async function retrySalesOrderRefundAccounting(
         },
       })
       // SOFT DELETE: a deleted refund is closed; a retry would re-stage its credit note and journals.
-      if (!refund || refund.deletedAt) return { success: false, error: 'Refund not found' }
+      if (!refund || refund.deletedAt) return { success: false, error: 'Refund not found', notWaiting: true }
       if (!refund.accountingRetryRequired) {
-        return { success: false, error: 'No failed refund accounting action is pending for this refund' }
+        return { success: false, error: 'No failed refund accounting action is pending for this refund', notWaiting: true }
+      }
+      if (input.onlyIfWaiting && !isWaitingRefund(refund)) {
+        return { success: false, error: 'This refund is no longer waiting for its accounting', notWaiting: true }
       }
 
       // -------------------------------------------------------------------------------------------
@@ -7863,6 +7897,9 @@ export async function retrySalesOrderRefundAccounting(
         chargeback: refund.chargeback,
         activeConnector: input.activeAccountingConnector ?? null,
         ...(costedOnlyRestage ? { costedShipmentsOnly: true } : {}),
+        // Accounting off: nothing will ever post, so there is nothing to wait for. Sync merely switched off is not that:
+        // the journal posts once it is on again.
+        waitForUnsettledReversals: Boolean(input.accountingSettings.connector),
       })
 
       let returnedRows: Array<{ productId: string; sku: string; qty: number }> = []
@@ -7928,9 +7965,11 @@ export async function retrySalesOrderRefundAccounting(
       }
     })
   } catch (error) {
-    const warning = accountingWarningMessage(error)
-    await client.salesOrderRefund.update({
-      where: { id: input.refundId },
+    // Not a failure of the staging: it is waiting, and says so in its own words.
+    const warning = error instanceof UnsettledAllocationReversalError ? error.message : accountingWarningMessage(error)
+    // Only while the retry is still required: a second retry that lost the race must not flag a finished refund again.
+    await client.salesOrderRefund.updateMany({
+      where: { id: input.refundId, accountingRetryRequired: true },
       data: {
         accountingRetryRequired: true,
         accountingWarning: warning,

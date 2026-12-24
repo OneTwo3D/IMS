@@ -201,7 +201,7 @@ test('scanner API: incomplete purchase orders', { skip }, async (t) => {
     const asn = await db.wmsAsnMap.create({
       data: {
         connector: 'mintsoft', // wms-connector-boundary-ok: a test fixture row, not a core flow branch
-        externalAsnId: `${run}-asn`, sourceType: 'PURCHASE_ORDER', sourceId: credited.id, warehouseId: gic.id, status: 'OPEN',
+        externalAsnId: `${run}-asn-${randomUUID()}`, sourceType: 'PURCHASE_ORDER', sourceId: credited.id, warehouseId: gic.id, status: 'OPEN',
         lines: { create: [{ externalAsnLineId: `${run}-asn-1`, sourceType: 'PURCHASE_ORDER_LINE', sourceLineId: credited.lineIds[0], productId: credited.products[0].id, sku: 'x', expectedQty: '10', qtyAccountedViaSnapshot: '5' }] },
       },
     })
@@ -224,8 +224,8 @@ test('scanner API: incomplete purchase orders', { skip }, async (t) => {
     assert.equal((await db.purchaseOrder.findUniqueOrThrow({ where: { id: po.id } })).status, 'PARTIALLY_RECEIVED')
     const [row] = await notes(po.lineIds[0])
     assert.deepEqual([row.note, row.qty.toString(), row.createdById], ['Back order, week 2', '4', warehouseRole.user.id])
-    assert.deepEqual((await itemOf(po.lineIds[0])).comingLater, { note: 'Back order, week 2', at: row.createdAt.toISOString() })
-    assert.deepEqual((await pageLine(po)).comingLater, { note: 'Back order, week 2', at: row.createdAt.toISOString(), by: 'Scanner' })
+    assert.deepEqual((await itemOf(po.lineIds[0])).comingLater, { qty: '4', note: 'Back order, week 2', at: row.createdAt.toISOString() })
+    assert.deepEqual((await pageLine(po)).comingLater, { qty: '4', note: 'Back order, week 2', at: row.createdAt.toISOString(), by: 'Scanner' })
 
     assert.equal((await post(po.lineIds[0], body, warehouseRole.token)).status, 200)
     assert.equal((await post(po.lineIds[0], { ...body, note: 'Back order, week 2' })).status, 200)
@@ -268,6 +268,40 @@ test('scanner API: incomplete purchase orders', { skip }, async (t) => {
     assert.deepEqual(error(await post(po.lineIds[0], note(3))), [409, 'changed'])
     assert.equal((await post(po.lineIds[0], body)).status, 200)
     assert.equal((await notes(po.lineIds[0])).length, 2)
+  })
+
+  await t.test('a note is over once its quantity has arrived, also when the line is raised; a part receipt leaves it with its quantity', async () => {
+    const po = await mkShort([10], [4])
+    assert.equal((await post(po.lineIds[0], note(6, 'six to come'))).status, 200)
+    await arrive(po, [2])
+    let item = await itemOf(po.lineIds[0])
+    assert.deepEqual([item.qtyShort, item.comingLater.qty, item.comingLater.note], ['4', '6', 'six to come'])
+    assert.equal((await pageLine(po)).comingLater!.qty, '6')
+    await arrive(po, [4])
+    await db.purchaseOrderLine.update({ where: { id: po.lineIds[0] }, data: { qty: 13 } })
+    await db.purchaseOrder.update({ where: { id: po.id }, data: { status: 'PARTIALLY_RECEIVED' } })
+    item = await itemOf(po.lineIds[0])
+    assert.deepEqual([item.qtyShort, item.comingLater], ['3', null], 'the new 3 do not carry the old note')
+    assert.equal((await pageLine(po)).comingLater, null)
+    // A new note on them is shown.
+    assert.equal((await post(po.lineIds[0], note(3))).status, 200)
+    assert.equal((await itemOf(po.lineIds[0])).comingLater.qty, '3')
+  })
+
+  await t.test('units a warehouse connector booked in count as arrived for a note', async () => {
+    const po = await mkShort([10], [4])
+    assert.equal((await post(po.lineIds[0], note(6))).status, 200)
+    const asn = await db.wmsAsnMap.create({
+      data: {
+        connector: 'mintsoft', externalAsnId: `${run}-asn-${randomUUID()}`, sourceType: 'PURCHASE_ORDER', sourceId: po.id, warehouseId: gic.id, status: 'BOOKED_IN', closedAt: new Date(), // wms-connector-boundary-ok: a test fixture row, not a core flow branch
+        lines: { create: [{ externalAsnLineId: `${run}-asnl-${randomUUID()}`, sourceType: 'PURCHASE_ORDER_LINE', sourceLineId: po.lineIds[0], productId: po.products[0].id, sku: po.products[0].sku, expectedQty: 6, qtyAccountedViaSnapshot: 6 }] },
+      },
+    })
+    asnIds.push(asn.id)
+    await db.purchaseOrderLine.update({ where: { id: po.lineIds[0] }, data: { qty: 12 } })
+    const item = await itemOf(po.lineIds[0])
+    assert.deepEqual([item.qtyShort, item.comingLater], ['2', null])
+    assert.equal((await pageLine(po)).comingLater, null)
   })
 
   await t.test('figures, texts and resolutions that are refused write nothing', async () => {

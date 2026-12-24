@@ -677,7 +677,8 @@ function createClient(state: MemoryState): AllocationServiceClient {
       },
     },
     // The whole-open-debit reversal reads every refund's recorded relief (none in these fixtures).
-    salesOrderRefund: { findMany: async () => [] },
+    // No refund of these fixtures is waiting for its accounting (the allocator asks before it writes).
+    salesOrderRefund: { findMany: async () => [], findFirst: async () => null },
     shipment: {
       // The DEALLOCATION guard's read (releaseOrderAllocationsForDeallocationInTx): every
       // non-PENDING shipment on the order. Honours the `not` predicate, so a PENDING shipment

@@ -261,7 +261,7 @@ A paired scanner (**Settings > Scanners**) can list the goods orders that are wa
 
 A scanner also lists what is still outstanding on part-received orders into a warehouse you run yourself, oldest receipt first, with or without a bill. An order from which nothing has arrived is only in the waiting list, and orders into a 3PL-run warehouse are not listed. For a short line the operator can note that **the rest is coming later**, with a short remark. It needs a role that may receive purchase orders and no PIN.
 
-The note closes nothing, moves no stock and posts nothing. The order page shows it under the product on that line, with the date and who wrote it. A newer note replaces the one shown, and it disappears once nothing is outstanding on the line. Recording a supplier refund or writing off a missing quantity is not available from the scanner.
+The note closes nothing, moves no stock and posts nothing. The order page shows it under the product on that line, with the quantity that was short when it was written, the date and who wrote it. A newer note replaces the one shown. It disappears once that quantity has arrived (also if you then raise the line), or once nothing is outstanding. Recording a supplier refund or writing off a missing quantity is not available from the scanner.
 
 ### Sales orders pegged to this purchase order
 
@@ -329,6 +329,14 @@ A supplier return takes stock out at the cost of the **purchase order being retu
 
 A return does not strand the rest of the order. While quantity is still due on any line, the order stays **Partially Received** after a return: you can still receive the balance, edit, close or cancel it, and the balance stays in the incoming figures. The order moves to **Partially Returned** or **Returned** only when nothing is left to receive.
 
+
+A return dialog that is submitted twice books once. If the same submission arrives again with different lines, quantities, reason or notes, it is refused: reload the page and look at the order's returns before booking more. **Return Items** is offered only in the statuses a return can be booked in, so not on a **Shipped** order, where nothing has been received.
+
+### Returning to the supplier with a scanner
+
+A paired scanner can send goods back from the **goods-in** or **quarantine** warehouse: the operator picks the order the product came from, a reason (Settings > Inventory > Supplier Return Reasons) and, for now, "credit". It books the same return as this page, including the draft supplier credit note where IMS can work one out; otherwise Finance enters the credit. It needs a role that may receive purchase orders, and the operator's PIN while the scanner asks for one.
+
+The scanner is stricter than this page: it returns no more than is received on the order line, free in that warehouse (not reserved for a customer order and not on a quarantine hold) and still attributable to the line. The stock leaves IMS when the return is booked, not when the parcel is posted. **A scanner return cannot be undone.**
 
 ## Purchase Invoicing
 

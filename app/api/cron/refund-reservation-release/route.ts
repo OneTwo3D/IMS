@@ -2,6 +2,7 @@ import { verifyCron } from '@/lib/cron-auth'
 import { enforceCronRateLimit } from '@/lib/cron-rate-limit'
 import { getMaintenanceModeResponse } from '@/lib/maintenance-mode'
 import { processRefundReservationReleaseOutbox, processRefundUnmatchedWarningOutbox } from '@/lib/domain/sales/refund-reservation-release-outbox'
+import { retryWaitingRefundAccounting } from '@/lib/domain/sales/waiting-refund-retry'
 import { cronResultResponse } from '@/lib/ops/cron-response'
 import { cronOutcome } from '@/lib/ops/cron-outcomes'
 
@@ -19,9 +20,15 @@ export async function GET(request: Request) {
   const maintenance = await getMaintenanceModeResponse('cron')
   if (maintenance) return maintenance
 
+  // FIRST: finish the refunds whose accounting is still owed (a success releases their reservations at once). A throw
+  // here must not stop the drain below.
+  const accountingRetry = await retryWaitingRefundAccounting().catch((error: unknown) => {
+    console.error('[refund] the automatic refund accounting retry did not run', error)
+    return { attempted: 0, succeeded: 0, refused: 0, error: 'the automatic refund accounting retry did not run' }
+  })
   const release = await processRefundReservationReleaseOutbox()
   // Separate row/duty: deliver durable unmatched-refund-line WARNINGs without re-running allocation (r10).
   const unmatchedWarnings = await processRefundUnmatchedWarningOutbox()
-  const body = { release, unmatchedWarnings }
+  const body = { accountingRetry, release, unmatchedWarnings }
   return cronResultResponse(body, { outcomeClass: cronOutcome('refund-reservation-release', body) })
 }

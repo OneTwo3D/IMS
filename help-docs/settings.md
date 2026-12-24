@@ -133,6 +133,7 @@ Found at **Settings > Inventory**, this section includes:
 - **Accounting mapping** — when an accounting connector is enabled, each adjustment reason can be linked to an account code
   - A setting, `stock_adjustment_reason_cost_required`, is off by default (not yet switched on); it is an ADMIN system switch with no settings screen, set with `npm run settings:set` (see Stock Control). Once the owner turns it on, every stock adjustment needs an active reason, a valued adjustment is refused while its reason has no account, and a stock count with no variance reason chosen uses the active reason named **Stock count**. See [Stock Control](stock-control.md#reason-and-unit-cost-required-not-yet-switched-on).
 - **Return reasons** — the list of reasons an operator can pick when processing a refund (for example *Arrived damaged*, *Wrong item sent*, *Changed mind*). Each reason has a name, a sort order and an Active flag, like the stock adjustment reasons. Needs the Settings permission. Names must be unique ignoring case. Set a reason **Inactive** to retire it: it leaves the refund dialog but keeps its history in the Returns report. A reason that refunds already use cannot be deleted. A WooCommerce refund whose reason text matches an **active** reason name (ignoring case and surrounding spaces) is mapped to it when it is imported; any other text is left unmapped. IMS never creates a reason by itself, and the free-text refund reason is never changed by this list.
+- **Supplier return reasons** — the reasons offered on the handheld scanner when goods go back to a supplier. **Damaged**, **Wrong item**, **Poor quality** and **Other** are there to start with. Each has a name, a sort order and an Active flag; names must be unique ignoring case. With no active reason the scanner does not offer returns to suppliers. A reason that a supplier return uses cannot be deleted: set it inactive. A full data reset removes the list. Needs the Settings permission. See [Returning to the supplier with a scanner](purchasing.md#returning-to-the-supplier-with-a-scanner).
 
 ## Sales Settings
 
@@ -559,7 +560,7 @@ Defaults are what the Scheduler shows until you change them. "On" means switched
 | `/api/cron/xero-tax-rate-drift` | Compare IMS tax rates with the live Xero rates and raise the drift alert | Hourly | On |
 | `/api/cron/accounting-fx-revaluation` | **Retired.** Answers a successful skip and does nothing: Xero revalues open foreign balances itself | — | Not in the Scheduler list; do not schedule it, and remove it from the server's own cron if it is there |
 | `/api/cron/delivery-status` | Tracking provider polling | Every 15 min | On |
-| `/api/cron/refund-reservation-release` | Safety net that releases stock reservations for refunded units | Every 15 min | On |
+| `/api/cron/refund-reservation-release` | Retries refund accounting that did not finish (nothing is retried while accounting sync is off), then releases stock reservations for refunded units | Every 15 min | On |
 | `/api/cron/product-sync-marks` | Sends the shop and warehouse sync owed by products edited by CSV, 25 products per run | Every 5 min | On |
 | `/api/cron/reallocation-sweep` | Re-run allocation for processing orders left short | Every 15 min | On |
 | `/api/cron/invariant-check` | Scheduled data-integrity check (see below) | Daily at 04:00 | On |

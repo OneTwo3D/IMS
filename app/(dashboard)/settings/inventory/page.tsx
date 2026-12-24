@@ -5,6 +5,7 @@ import { SlidersHorizontal, FolderTree, Undo2 } from 'lucide-react'
 import { Card } from '@/components/ui/card'
 import { getAdjustmentReasons, getWarehousesForSettings, getAccountCodes } from '@/app/actions/settings'
 import { getReturnReasons } from '@/app/actions/return-reasons'
+import { getSupplierReturnReasons } from '@/app/actions/supplier-return-reasons'
 import { ReturnReasonsTable } from '@/components/settings/return-reasons-table'
 import { listCategoryTree } from '@/app/actions/categories'
 import { AdjustmentReasonsTable } from '@/components/settings/adjustment-reasons-table'
@@ -28,9 +29,10 @@ export default async function InventorySettingsPage() {
   if (!gate.authorized) return <AccessDenied permission={gate.permission} />
 
   const pluginState = await getIntegrationPluginState()
-  const [reasons, returnReasons, warehouses, accountCodes, categories, goodsInWarehouse, scannedReturnReasonId] = await Promise.all([
+  const [reasons, returnReasons, supplierReturnReasons, warehouses, accountCodes, categories, goodsInWarehouse, scannedReturnReasonId] = await Promise.all([
     getAdjustmentReasons(),
     getReturnReasons(),
+    getSupplierReturnReasons(),
     getWarehousesForSettings(),
     pluginState.xero ? getAccountCodes() : Promise.resolve([]),
     listCategoryTree(),
@@ -111,6 +113,18 @@ export default async function InventorySettingsPage() {
           unmapped, and reasons are never created automatically. Set a reason inactive to retire it; one that refunds use cannot be deleted.
         </p>
         <ReturnReasonsTable reasons={returnReasons} />
+      </Card>
+
+      <Card className="p-6">
+        <div className="flex items-center gap-2 mb-4">
+          <Undo2 className="h-4 w-4 text-muted-foreground" />
+          <h2 className="text-base font-semibold">Supplier Return Reasons</h2>
+        </div>
+        <p className="text-sm text-muted-foreground mb-4">
+          The reasons offered on the handheld scanner when goods go back to a supplier. With no active reason the scanner does not offer
+          returns to suppliers. Set a reason inactive to retire it; one that returns use cannot be deleted.
+        </p>
+        <ReturnReasonsTable reasons={supplierReturnReasons} kind="supplier" />
       </Card>
     </div>
   )

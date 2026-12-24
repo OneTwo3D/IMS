@@ -2,6 +2,8 @@
 
 import { hasOpenMovedStockTask, MOVED_STOCK_HOLD_REFUSAL } from '@/lib/domain/wms/moved-stock-hold'
 import { markWmsScopeDirtyInTx } from '@/lib/domain/wms/scope-dirty'
+import { findWaitingRefund } from '@/lib/domain/sales/refund-staging-pending'
+import { WAITING_REFUND_RESERVATIONS_REFUSAL } from '@/lib/domain/sales/waiting-refund-text'
 import type { ShipmentServiceClient } from '@/lib/domain/sales/shipment-service'
 import { revalidatePath } from 'next/cache'
 import type { Prisma } from '@/app/generated/prisma/client'
@@ -460,6 +462,9 @@ export async function autoAllocateOrder(
   // o3d-67y: true when refuseIfShipmentsExist declined because a shipment exists. The reservation was left
   // untouched by design; the shipment-vs-refund reservation reconciliation is tracked separately (o3d-339).
   refused?: boolean
+  // A refund of the order is still waiting for its accounting: nothing was written (committed:false). Batch callers
+  // skip such an order silently; `error` is the operator text for the buttons.
+  waitingForRefund?: boolean
   // o3d-67y: true ONLY when the allocation transaction actually COMMITTED (runAllocation ran) — reservedQty is
   // now reconciled. A pre-transaction exit (no eligible warehouse, permission bail) leaves committed FALSE, so
   // a post-refund backstop must NOT treat it as a completed release (Codex review r3).
@@ -514,6 +519,7 @@ export async function autoAllocateOrder(
         refused: allocationResult.refused,
         skipped: allocationResult.skipped,
         skippedStatus: allocationResult.skippedStatus,
+        waitingForRefund: allocationResult.waitingForRefund,
         committed: false,
       }
     }
@@ -967,6 +973,8 @@ export async function updateAllocation(
 
     await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, alloc.orderId)
+      // Allowed while a refund waits for its accounting: the edit reverses its own batch amounts, and the retry refuses until
+      // that reversal journal has posted, then ends at zero (tests/concurrency/refund-release-waits-edits).
       // Reducing or releasing stays allowed: it cannot send the order a second time.
       if ((newWarehouseId !== alloc.warehouseId ? newQty > 0 : toDecimal(newQty).gt(toDecimal(alloc.qty))) && await hasOpenMovedStockTask(tx, alloc.orderId)) {
         throw new Error(MOVED_STOCK_HOLD_REFUSAL)
@@ -1022,6 +1030,8 @@ export async function addAllocation(
 
     await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, orderId)
+      // Allowed while a refund waits for its accounting: added units are reclassified like any other. A reversal journal of
+      // this order still unposted makes the retry wait for it (tests/concurrency/refund-release-waits-edits).
       // Switch return_condition_check_enabled, re-checked under the warehouse row lock (see updateAllocation).
       if (await quarantineTargetUnderLock(tx, warehouseId)) throw new Error(QUARANTINE_ALLOCATION_REFUSAL)
       await assertNotQuoteUnderLock(tx, orderId, 'stock cannot be allocated to it')
@@ -1275,6 +1285,8 @@ export async function deallocateOrder(orderId: string): Promise<{ success: boole
 
     const deallocationResult = await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, orderId)
+      // A waiting refund's retry reads these rows and the batch amounts posted on them.
+      if (await findWaitingRefund(tx, orderId)) throw new Error(WAITING_REFUND_RESERVATIONS_REFUSAL)
       // o3d-4kfh: the DEALLOCATION variant, which refuses outright while any non-PENDING shipment
       // exists rather than releasing the reservation out from under it (and deleting the allocation
       // identity the accounting sub-ledger resolves through).
@@ -1553,6 +1565,8 @@ export async function releaseCompletedOrderLeftovers(
       const acknowledged = Boolean(plan.warehouseRefusal && plan.warehouseAcknowledgeable && parsed.data.acknowledgeWarehouseChecked)
       if (plan.warehouseRefusal && !acknowledged) throw new Error(plan.warehouseRefusal)
       const auditReason = acknowledged ? `${parsed.data.reason} [confirmed by the operator: ${WAREHOUSE_CHECKED_ACKNOWLEDGEMENT}]` : parsed.data.reason
+      // A direct trim, outside the allocator: it waits for a refund's accounting too.
+      if (await findWaitingRefund(tx, parsed.data.orderId)) throw new Error(WAITING_REFUND_RESERVATIONS_REFUSAL)
       await assertReleaseKeepsOtherReservations(tx, parsed.data.orderId, plan)
 
       const orderRef = order.orderNumber ?? order.externalOrderNumber ?? parsed.data.orderId.slice(0, 8)

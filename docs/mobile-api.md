@@ -34,7 +34,7 @@ Every error has the body `{ "error": { "code": "...", "message": "..." } }`. A b
 
 ## Repeating a write
 
-A stock write (`POST /moves`, `POST /pos/:id/receive`, `POST /transfers/:id/receive`, `POST /pos/lines/:poLineId/short`, `POST /counts`, `PUT /counts/:id/lines/:productId`, `POST /adjustments`, `POST /quarantine/holds`, `POST /returns`, and the three parcel writes) carries a client-generated UUID `requestId`, echoed in the reply. `200` is sent only after the booking has committed.
+A stock write (`POST /moves`, `POST /pos/:id/receive`, `POST /transfers/:id/receive`, `POST /pos/lines/:poLineId/short`, `POST /supplier-returns`, `POST /counts`, `PUT /counts/:id/lines/:productId`, `POST /adjustments`, `POST /quarantine/holds`, `POST /returns`, and the three parcel writes) carries a client-generated UUID `requestId`, echoed in the reply. `200` is sent only after the booking has committed.
 
 If the reply is lost, send the same body again, with the same `requestId`. A request that already committed answers success again, and books nothing more (the one exception is a parcel line save whose figure has changed since: `409 changed` with `saved: true`, below). This answer comes before every refusal that depends on state: a completed order, no outstanding quantity, no free stock, an expired PIN sign-in, the role, or the API having been switched off. Only the version header and the device token are checked first. The same `requestId` with different content is `409 conflict`.
 
@@ -43,6 +43,8 @@ A repeated move, write-off, receipt or stock change also finishes the follow-up 
 A repeated `POST /transfers/:id/receive` must name the same transfer, lines and quantities (the order of the lines is free). It answers success whatever the transfer's status, the destination or the role are by then, also for the receipt that completed the transfer; `complete` is the state of the transfer now, so it may be `true` where the first answer was `false`. It finishes the follow-up work (allocating backorders, queuing the store stock sync) except while the API is switched off.
 
 A repeated `POST /pos/lines/:poLineId/short` must name the same line, `qty`, `resolution` and `note` (an empty note and no note are the same). It answers success also after the quantity has changed or the note has been replaced, and writes nothing.
+
+A repeated `POST /supplier-returns` must name the same `poLineId`, `warehouseId`, `qty`, `outcome`, `reasonId` and `note` (an empty note and no note are the same); it answers the first `reference`, also when the order has ended since, and queues the store stock sync again (and releases reservations left uncovered) unless writes are refused just then. The reason may have been renamed or set inactive since.
 
 A repeated write-off must name the same `reasonId` as the booking; the reason may have been renamed, edited or removed since. The booked reason id is kept in the Activity log, so once that entry has been removed by log retention (30 days by default) the repeat answers `409 conflict` and books nothing.
 
@@ -83,6 +85,8 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 | `POST /transfers/:id/receive` | `{ requestId, lines: [{ lineId, qty }] }` | `{ requestId, complete: boolean }` |
 | `GET /pos/incomplete` | | `{ items: ShortLine[] }`, see [Incomplete orders](#incomplete-orders) |
 | `POST /pos/lines/:poLineId/short` | `{ requestId, qty, resolution, note? }` | `{ requestId }` |
+| `GET /supplier-returns/sources?productId=&warehouseId=` | | `{ items: SupplierReturnSource[] }`, see [Returning to the supplier](#returning-to-the-supplier) |
+| `POST /supplier-returns` | `{ requestId, poLineId, warehouseId, qty, outcome, reasonId, note? }` | `{ requestId, reference }` |
 | `POST /adjustments` | `{ requestId, productId, warehouseId, fromQty, toQty, reasonId }` | `{ requestId, qty, replayed }`, see [Changing a product's stock](#changing-a-products-stock) |
 | `GET /push` | | `PushState`, see [Push notifications](#push-notifications) |
 | `PUT /push` | `{ fid?, on?: { [typeId]: boolean } }` | `PushState` |
@@ -131,15 +135,26 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 - `qtyShort` is the outstanding quantity, as `qtyOutstanding` in `GET /pos/:id` (cut to 4 decimals; a line with 0.0001 or less is not listed). It is not always `qtyOrdered - qtyReceived`: `qtyReceived` is what is booked as received on the line, and units a warehouse connector brought in another way are not in it, while `qtyShort` allows for them.
 - `since` is the last receipt on the order, `null` when there is none.
 - `name` is the line's own description where it has one, else the product's name, as in `GET /pos/:id`.
-- `comingLater` is the newest note on the line, or `null`. `note` may be `null`.
+- `comingLater` is the newest note on the line, or `null`. `note` may be `null`. `qty` (decimal string) is the quantity that was short when the note was written; after a part receipt it can be more than `qtyShort`.
 
 `POST /pos/lines/:poLineId/short` needs `purchasing.receive` and no PIN sign-in: it closes nothing, moves no stock and posts nothing.
 
 - Body: `requestId`, `qty` (at least 0.0001, at most 4 decimals), `resolution`, and an optional `note` (plain text, at most 500 characters after trimming; empty or `null` means none). Anything else is `400 invalid`.
 - `resolution` must be `COMING_LATER`. `SUPPLIER_REFUND` and `WRITTEN_OFF` are `422 refused`.
 - `qty` must equal the line's short quantity at that moment, else `409 changed` (also when nothing is outstanding any more).
-- `422 refused` also: an order that is not partly received, or a destination that is 3PL-run or not active. `404 not_found`: unknown line.
-- A later note replaces the one shown; the earlier ones are kept. The note disappears when nothing is outstanding. The IMS shows it, with its date and author, on the order's line.
+- `422 refused` also: an order that is not partly received, or a destination that is 3PL-run or not active. A closed or cancelled order has nothing outstanding, so it answers `409 changed`, not `422`. `404 not_found`: unknown line.
+- A later note replaces the one shown; the earlier ones are kept. A note is hidden once as many more units have landed on the line as were short when it was written (by any route, units a warehouse connector booked in included), also if the line is raised afterwards, and while nothing is outstanding. A receipt of only some of them leaves it. The IMS shows it, with its quantity, date and author, on the order's line.
+
+## Returning to the supplier
+
+`GET /meta` has `supplierReturnOutcomes: ('CREDIT' | 'REPLACEMENT')[]` (what can be asked of the supplier; empty = off, show only what is listed) and `supplierReturnReasons: { id, name }[]` (the active reasons, in their order, from Settings > Inventory). They are `["CREDIT"]` and the reasons when the role may receive purchase orders (`purchasing.receive`, which the Warehouse role has) and at least one reason is active, else both `[]`. `REPLACEMENT` is not offered yet. A server without these fields has neither route. No response carries a cost, a price or customer data.
+
+- Both routes need `purchasing.receive` (`403 forbidden`). `warehouseId` is the goods-in warehouse or the quarantine warehouse the IMS runs itself; any other is `422 refused`.
+- `GET /supplier-returns/sources` needs no PIN. It lists the purchase order lines the product can be returned from, out of that warehouse, newest receipt first. `returnable` (decimal string, at most 4 decimals) is the smallest of: received minus returned on the line; on hand minus reserved minus open quarantine holds in that warehouse; and the stock there that is still attributable to the line. A line with nothing is left out, and so are orders that are cancelled, closed or fully returned. Stock without a purchase order (opening stock, adjustments) gives an empty list. The IMS moves and consumes the oldest stock first, so with several orders in stock the order shown need not be the one on the parcel: let the operator choose by the supplier's paperwork.
+- `POST /supplier-returns` needs a PIN sign-in while the scanner asks for one (`403 pin_required`). Body: `requestId`, `poLineId`, `warehouseId`, `qty` (at least 0.0001, at most 4 decimals), `outcome`, `reasonId`, and an optional `note` (plain text, at most 500 characters after trimming). Anything else is `400 invalid`.
+- The same limits are applied again inside the booking: `422 refused` when the quantity is no longer returnable. It never releases stock reserved for orders and never takes held stock (end the hold first). `422 refused` also: `outcome` `REPLACEMENT`, a reason that is not active, an order in a status that takes no returns. `404 not_found`: unknown line.
+- It books the purchase order page's return: the stock leaves when this is booked (not when the parcel is posted), a draft supplier credit note is made where the IMS can work one out (otherwise Finance enters it), and `reference` is the return's. The reason's name and the note are kept on the return, and the reason's name goes into the credit note's reason.
+- A scanner return cannot be undone.
 
 ## App update
 
@@ -323,6 +338,8 @@ type Meta = {
   stockCounts: true
   transfers: boolean
   shortResolutions: ('COMING_LATER' | 'SUPPLIER_REFUND' | 'WRITTEN_OFF')[]
+  supplierReturnOutcomes: ('CREDIT' | 'REPLACEMENT')[]
+  supplierReturnReasons: { id: string; name: string }[]
   push: boolean
   quarantine: { id: string; code: string; name: string } | null
   returns: boolean
@@ -347,8 +364,9 @@ type TransferForReceipt = ExpectedTransfer & {
 type ShortLine = {
   poId: string; poLineId: string; reference: string; supplier: string; productId: string; sku: string; name: string
   barcode: string | null; imageUrl: string | null; qtyOrdered: string; qtyReceived: string; qtyShort: string
-  since: string | null; comingLater: { note: string | null; at: string } | null
+  since: string | null; comingLater: { qty: string; note: string | null; at: string } | null
 }
+type SupplierReturnSource = { poId: string; poLineId: string; reference: string; supplier: string; receivedAt: string | null; returnable: string }
 type ParcelItem = { productId: string; sku: string; name: string; barcode: string | null; imageUrl: string | null; qty: string }
 type ParcelView = {
   parcel: { id: string; reference: string; lines: ParcelItem[] } | null

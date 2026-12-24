@@ -13,6 +13,12 @@ import { config } from 'dotenv'
 const RUN = process.env.RUN_DB_CONCURRENCY_TESTS === '1'
 const skip = !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1'
 
+// A waiting refund cannot reach this caller today (its own gate refuses any refunded order first), so the guard inside the allocator is driven by forcing its lookup.
+let refundWaiting = false
+mock.module('@/lib/domain/sales/refund-staging-pending', {
+  namedExports: { findWaitingRefund: async () => (refundWaiting ? { id: 'forced' } : null), isWaitingRefund: () => false, WAITING_REFUND_WHERE: { id: 'no-refund-in-this-file' } },
+})
+
 let accountingMocked = false
 async function mockAccounting() {
   if (accountingMocked) return
@@ -675,4 +681,31 @@ test('[hu8g9 LOW 2/6] the failed-read cap waits for the row\'s age, and a second
   const free = await f.div.drainDeferredWcOrderDivergences()
   assert.equal(free.busy, undefined)
   assert.equal(reads, 1, 'with the lock free the same drain reads the row')
+})
+
+test('[rewrite] a refund waiting for its accounting: the rewrite is skipped to be tried again, and nothing is written', { skip }, async (t) => {
+  const f = await fixture(t)
+  t.after(async () => { refundWaiting = false })
+  const a = await f.makeProduct('A')
+  await f.setSwitch(SW.divergence, true)
+  await f.setSwitch(SW.write, false)
+  await f.setSwitch(SW.rewrite, true)
+  await f.deliver({ specs: [{ id: 1, sku: a, qty: 2, unit: 10 }], at: T1 })
+  const warehouseStock = () => f.db.stockLevel.findMany({ where: { warehouseId: f.warehouseId }, select: { quantity: true, reservedQty: true } })
+  const product = await f.db.product.findFirstOrThrow({ where: { sku: a }, select: { id: true } })
+  await f.db.stockLevel.upsert({ where: { productId_warehouseId: { productId: product.id, warehouseId: f.warehouseId } }, create: { productId: product.id, warehouseId: f.warehouseId, quantity: 10 }, update: { quantity: 10 } })
+  const { allocateSalesOrder } = await import('@/lib/domain/sales/allocation-service')
+  await allocateSalesOrder(f.db, { orderId: f.orderId })
+  const state = async () => JSON.stringify([await f.lines(), await warehouseStock(), await f.db.orderAllocation.findMany({ where: { orderId: f.orderId } })])
+  const before = await state()
+
+  refundWaiting = true
+  const out = await f.rewriteMod.rewriteUnpaidOrderFromWc(f.orderId, f.payload({ specs: [{ id: 1, sku: a, qty: 3, unit: 10 }], at: T2 }) as never, null)
+  assert.equal(out.kind, 'skipped', JSON.stringify(out))
+  assert.equal((out as { retry?: boolean }).retry, true)
+  assert.equal(await state(), before)
+  assert.equal(await f.rewrittenCount(), 0)
+
+  refundWaiting = false
+  assert.equal((await f.rewriteMod.rewriteUnpaidOrderFromWc(f.orderId, f.payload({ specs: [{ id: 1, sku: a, qty: 3, unit: 10 }], at: T3 }) as never, null)).kind, 'rewritten')
 })

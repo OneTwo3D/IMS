@@ -15,6 +15,19 @@ export const WAITING_REFUND_WHERE = {
   reversalStagingState: REVERSAL_STAGING_NOT_STAGED,
 } satisfies Prisma.SalesOrderRefundWhereInput
 
+/** The same test on a row already read (the three columns plus the retry record). Keep in step with WAITING_REFUND_WHERE. */
+export function isWaitingRefund(refund: {
+  deletedAt?: Date | null
+  accountingRetryRequired?: boolean | null
+  accountingRetrySyncs?: Prisma.JsonValue | null
+  reversalStagingState?: string | null
+}): boolean {
+  return refund.deletedAt == null
+    && refund.accountingRetryRequired === true
+    && refund.accountingRetrySyncs == null
+    && refund.reversalStagingState === REVERSAL_STAGING_NOT_STAGED
+}
+
 export async function findWaitingRefund(
   tx: Pick<Prisma.TransactionClient, 'salesOrderRefund'>,
   orderId: string,

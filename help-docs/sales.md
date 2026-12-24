@@ -273,7 +273,7 @@ Services and fees on an order (a delivery charge, for example) never need a ship
 2. If the rest will never be sent, use **Refund** on the order for those units and answer that the goods did **not** come back. This creates a credit note and releases the stock.
 3. Then press **Mark as shipped**. The button appears once every shipment has left and nothing is owed. It needs the permission to process sales. The customer may get a dispatch e-mail. For a shop order IMS also asks WooCommerce to complete it; nothing is sent while sending to WooCommerce is on hold, and an order that is cancelled or fully refunded there is left as it is. The button is not shown on an archived order.
 
-If a refund on the order still has accounting to finish, the order cannot be marked as shipped: use **Retry Accounting** first.
+If a refund on the order still has accounting to finish, the order cannot be marked as shipped yet. IMS retries it by itself every 15 minutes; **Retry Accounting** does the same at once (it needs the permission to refund).
 
 A partial refund of an amount only (no quantities) does not reduce what is owed.
 
@@ -389,7 +389,7 @@ shipment can never go back to being a draft. So **Reopen for repack** is offered
 packed shipment that holds units a refund removed, which could not be dispatched anyway. Reopening it
 turns it back into a draft and, in the same step, releases the refunded units' reservation. Then unpack
 the parcel and use **Create Shipments** to build what is still owed. It is refused while a refund on the order still has accounting to
-finish: use **Retry Accounting** first. Any other shipment on such an order
+finish: IMS retries it every 15 minutes, or use **Retry Accounting** first. Any other shipment on such an order
 is not offered the button: it can be dispatched as it is.
 
 Once nothing committed is left, the draft shows a **Finish repack recovery** button, which runs the
@@ -649,6 +649,8 @@ A refund you record by hand with a return warehouse on an order that has **no sh
 ### A refund whose returned stock could not be booked
 
 The returned stock is booked together with what depends on it. If booking it fails while the refund also has accounting reversals to stage, the refund is kept, none of the reversals is queued, and the refund shows an accounting warning; **Retry Accounting** books the stock and queues the reversals in one step. If there are no reversals to stage, the refund is not recorded at all and you can simply record it again.
+
+Until this is finished the refunded units stay reserved and the order's reservations are not rebuilt: an action that would rebuild or release them (**Allocate** / **Re-Allocate**, finalising a draft, **Finish repack recovery**, closing an order without a refund, releasing what a completed order still holds, **Deallocate**) is refused and says so. **Edit order** cannot change the lines of a refunded order in any case. Changing or adding a reservation by hand on the order page stays possible. When that releases stock that the accounts already hold as allocated, IMS raises an **Allocation Reversal** journal, and a retry made before that journal has posted is refused (it books nothing and the refund stays waiting); the automatic retry finishes the refund afterwards. If the journal has failed, retry it on the accounting sync page. IMS retries by itself every 15 minutes and then releases the units; **Retry Accounting** (it needs the permission to refund) does the same at once. The automatic retry does nothing while accounting sync is switched off, and it does not queue a credit note that was held back after the reversals were recorded: use **Retry Accounting** for that.
 
 Retry Accounting also books the stock for an older refund that is still waiting with its reversals recorded but no stock booked.
 

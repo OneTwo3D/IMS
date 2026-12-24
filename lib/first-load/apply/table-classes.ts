@@ -129,6 +129,7 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   return_expectations: { kind: 'MUST_BE_EMPTY', reason: 'return expectations: goods a refund sent back that have not arrived' },
   return_expectation_write_offs: { kind: 'MUST_BE_EMPTY', reason: 'operator write-offs of returns that never arrived: runtime state a first load starts empty' },
   return_reasons: { kind: 'CONFIG_ALLOWED', reason: 'configured return reasons: business configuration (names and order), not personal data; the runner never writes it' },
+  supplier_return_reasons: { kind: 'CONFIG_ALLOWED', reason: 'configured supplier return reasons: names and order, four seeded by migration, not personal data; the runner never writes it' },
   sales_order_invoice_documents: { kind: 'MUST_BE_EMPTY', reason: 'customer invoice documents fetched from the ledger for existing orders' },
   sales_order_lines: { kind: 'MUST_BE_EMPTY', reason: 'sales orders and their refunds' },
   sales_order_line_pegs: { kind: 'MUST_BE_EMPTY', reason: 'sales-order to purchase-order pegs: they reference sales orders, which a first load never creates' },

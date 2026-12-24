@@ -166,7 +166,7 @@ async function scenario(rig: Rig, options: Options) {
     assert.equal(result.success, true, `allocate (${result.success ? '' : result.error})`)
   }
   /** The post-refund release exactly as the refund action runs it. The reversal it queues is then posted. */
-  const release = async (options: { post?: boolean } = {}) => {
+  const release = async (options: { post?: boolean; mayWait?: boolean } = {}): Promise<'released' | 'waiting'> => {
     const result = await rig.allocateSalesOrder(db, {
       orderId: order.id, userId: null, refuseIfShipmentsExist: true, trimUnshippedWhenShipmentsExist: true,
       // The action resolves the refund's durable backstop in the same transaction; dispatch waits for it.
@@ -174,8 +174,22 @@ async function scenario(rig: Rig, options: Options) {
         for (const refund of await tx.salesOrderRefund.findMany({ where: { orderId: order.id }, select: { id: true } })) await rig.resolveRefundReservationReleaseOutbox(refund.id, { client: tx })
       },
     })
+    // A refund still waiting for its accounting: nothing is released until a retry has finished it.
+    if (options.mayWait && result.waitingForRefund) return 'waiting'
     assert.equal(result.success, true, `release (${result.success ? '' : result.error})`)
     if (options.post !== false) await post()
+    return 'released'
+  }
+  /** A release that ran while the refund was still waiting. The allocator now refuses that; orders released before it did can still hold this state. */
+  const releaseBeforeRetry = async () => {
+    const ids = (await db.salesOrderRefund.findMany({ where: { orderId: order.id, accountingRetryRequired: true }, select: { id: true } })).map((refund) => refund.id)
+    assert.ok(ids.length > 0, 'a refund is waiting')
+    await db.salesOrderRefund.updateMany({ where: { id: { in: ids } }, data: { accountingRetryRequired: false } })
+    try {
+      await release()
+    } finally {
+      await db.salesOrderRefund.updateMany({ where: { id: { in: ids } }, data: { accountingRetryRequired: true } })
+    }
   }
   const batch = async () => {
     const run = await rig.runDailyBatchSync()
@@ -468,7 +482,7 @@ async function scenario(rig: Rig, options: Options) {
   return {
     db, rig, orderId: order.id, main: main.id, second: second.id, parts,
     edit, add, remove, takeOff, deallocate, held,
-    allocate, release, batch, confirm, dispatch, overShip, ship, startShipped, logParcel, refund, refundFailingStaging, retry, post,
+    allocate, release, releaseBeforeRetry, batch, confirm, dispatch, overShip, ship, startShipped, logParcel, refund, refundFailingStaging, retry, post,
     stockIn, stockOut, lateCost, lastShipmentJournal, openFindings, journals, figures, allocated, steps, booked, rows, revalue, forgetPostedPrices, growLine, clean,
   }
 }
@@ -607,7 +621,7 @@ for (const [suffix, options] of variants(true)) {
         await reclassified(s)
         if (path === 'draft shipment') await s.confirm()
         const refundId = await s.refundFailingStaging(1)
-        await s.release()
+        await s.releaseBeforeRetry()
         await s.retry(refundId)
         await s.allocated(16, 'the release and retry')
         await s.ship(4)
@@ -939,9 +953,12 @@ test('case 1 with the release racing the retry of a failed staging', { skip }, a
       await reclassified(s)
       if (round % 2) await s.confirm()
       const refundId = await s.refundFailingStaging(1)
-      const calls = [() => s.release({ post: false }), () => s.retry(refundId)]
+      let held = false
+      const calls = [async () => { held = await s.release({ post: false, mayWait: true }) === 'waiting' }, () => s.retry(refundId)]
       if (round % 4 > 1) calls.reverse()
       await Promise.all(calls.map((call) => call()))
+      // The release that came first changed nothing and runs after the retry, as the retry action does it.
+      if (held) await s.release({ post: false })
       await s.post()
       await s.allocated(16, `the race (round ${round})`)
       await s.ship(4)
@@ -1315,7 +1332,7 @@ for (const released of [true, false]) for (const retried of ['never', 'before th
     await withOrder({}, async (s) => {
       await reclassified(s)
       const refundId = await s.refundFailingStaging(1)
-      if (released) await s.release()
+      if (released) await s.releaseBeforeRetry()
       await s.edit(s.main, s.main, 0)
       await s.allocated(0, 'the deletion')
       if (retried === 'before the units are added') await s.retry(refundId)
@@ -1325,8 +1342,8 @@ for (const released of [true, false]) for (const retried of ['never', 'before th
       await s.allocated(16, 'the 4 added again')
       if (retried === 'after the batch') await s.retry(refundId)
       await s.allocated(16, 'the retry')
-      // Dispatch waits for the post-refund release where none has run yet.
-      if (!released) await s.release()
+      // Dispatch waits for the post-refund release where none has run yet, but not for that of a refund still waiting for its accounting.
+      if (!released && retried !== 'never' && retried !== 'after the shipment') await s.release()
       await s.allocated(16, 'the release')
       await s.ship(4)
       await s.allocated(0, 'the shipment')

@@ -38,6 +38,12 @@ const stockSyncs: string[][] = []
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async (ids: string[]) => { stockSyncs.push(ids) } } })
 mock.module('@/lib/notifications', { namedExports: { notify: async () => {} } })
 
+// A waiting refund cannot reach this caller today (its own gate refuses any refunded order first), so the guard inside the allocator is driven by forcing its lookup.
+let refundWaiting = false
+mock.module('@/lib/domain/sales/refund-staging-pending', {
+  namedExports: { findWaitingRefund: async () => (refundWaiting ? { id: 'forced' } : null), isWaitingRefund: () => false, WAITING_REFUND_WHERE: { id: 'no-refund-in-this-file' } },
+})
+
 type World = {
   tag: string
   warehouseId: string
@@ -960,4 +966,21 @@ test('an order edit that changes the email waits for an erasure that holds the C
   assert.equal(result.success, false, 'it ran after the request committed, saw it and refused')
   assert.match(String(result.error), /email address of this order cannot be changed/)
   assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id }, select: { customerEmail: true } })).customerEmail, `guest-race-${w.tag}@example.invalid`)
+})
+
+test('a refund waiting for its accounting stops the re-reservation: the edit is refused with the waiting text and writes nothing', SKIP, async (t) => {
+  const w = await seedWorld()
+  t.after(async () => { refundWaiting = false; await w.teardown() })
+  const { updateSalesOrder } = await import('@/app/actions/sales')
+  const { WAITING_REFUND_RESERVATIONS_REFUSAL } = await import('@/lib/domain/sales/waiting-refund-text')
+  const id = await createConfirmed(w, [{ p: 'p1', qty: 2 }])
+  const before = await snapshot(id)
+  const reserved = await reservation(w, id)
+
+  refundWaiting = true
+  const refused = await updateSalesOrder(id, inputFor(w, [{ p: 'p2', qty: 1 }]) as never, await versionOf(id))
+  assert.equal(refused.success, false)
+  assert.equal(refused.error, `Stock could not be re-reserved for the edited order, so nothing was changed: ${WAITING_REFUND_RESERVATIONS_REFUSAL}`)
+  assert.equal(await snapshot(id), before)
+  assert.deepEqual(await reservation(w, id), reserved)
 })

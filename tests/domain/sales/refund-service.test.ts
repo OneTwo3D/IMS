@@ -700,6 +700,12 @@ function createClient(state: State): RefundServiceClient {
       },
     },
     salesOrderRefund: {
+      // The retry's failure write, fenced on the refund still requiring the retry.
+      updateMany: async ({ where, data }: { where: { id: string; accountingRetryRequired: boolean }; data: Record<string, unknown> }) => {
+        const rows = state.refunds.filter((row) => row.id === where.id && (row as Record<string, unknown>).accountingRetryRequired === where.accountingRetryRequired)
+        for (const row of rows) Object.assign(row, data)
+        return { count: rows.length }
+      },
       // Filters on whatever keys the caller supplied. The refund service queries this three
       // ways: by {orderId, externalRefundId} (external replay), by {orderId, chargeback} and
       // by {orderId} alone (the o3d-6oyu.18 cross-path conflict guard).
@@ -6239,7 +6245,7 @@ test('retrySalesOrderRefundAccounting does not restock allocation-only refund ro
   assert.equal(result.success, false)
   assert.equal(
     result.success ? '' : result.error,
-    'Refund was created, but accounting reversal staging failed: Cannot restock product product-1 for refund: no shipment line exists on the original order. Process as cash-only or refund a shipped line.',
+    'Refund was created, but accounting reversal staging failed: Cannot restock product product-1 for refund: no shipment line exists on the original order. Process as cash-only or refund a shipped line. The refunded units stay reserved until this is finished. IMS retries by itself every 15 minutes.',
   )
   assert.equal(state.movements.length, 0)
   assert.equal(state.stockLevels.length, 0)
@@ -6281,7 +6287,7 @@ test('retrySalesOrderRefundAccounting requires a pending accounting failure', as
 
   assert.deepEqual(result, {
     success: false,
-    error: 'No failed refund accounting action is pending for this refund',
+    error: 'No failed refund accounting action is pending for this refund', notWaiting: true,
   })
 })
 
