@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
-import { RECORDED_FEE_KINDS, WOO_RECORDING_SCHEMA, assertNoPersonalData, censusRecording, codePlaceholder, closedCustomerRoles, newRedactionContext, recordedCatalogueEntry, recordedCoupon, recordedPastEnd, redactOrder, redactRuleRows, redactShopCatalogue, redactSku, validateRecording, type WooRecording } from '@/lib/ops/woo-recording'
+import { RECORDED_FEE_KINDS, WOO_RECORDING_SCHEMA, assertNoPersonalData, censusRecording, insideGitWorkTree, codePlaceholder, closedCustomerRoles, newRedactionContext, recordedCatalogueEntry, recordedCoupon, recordedPastEnd, redactOrder, redactRuleRows, redactShopCatalogue, redactSku, validateRecording, type WooRecording } from '@/lib/ops/woo-recording'
 import { classifyWcCouponLines } from '@/lib/connectors/woocommerce/sync/coupon-classification'
 import { WCLC_FEE_KINDS } from '@/lib/connectors/woocommerce/sync/field-mapping'
 import { readWcEuVatFacts } from '@/lib/connectors/woocommerce/sync/eu-vat-facts'
@@ -95,10 +95,9 @@ test('redaction keeps what the import and the money arithmetic need, and renumbe
   assert.equal(a.billing.country, 'FR')
   assert.equal(a.line_items[0]!.sku, 'SKU-1')
   assert.equal(a.line_items[0]!.price, 20)
-  assert.deepEqual(a.line_items[0]!.meta_data.map((m) => [m.key, m.value]), [['pa_size', '10m'], ['_gift_message', 'redacted']])
+  assert.deepEqual(a.line_items[0]!.meta_data, [], 'a meta entry that is not on the keep list is dropped, key included')
   assert.equal(a.meta_data.find((m) => m.key === '_base_currency_exchange_rate')!.value, '0.8367')
-  assert.equal(a.meta_data.find((m) => m.key === '_ebay_user_id')!.value, 'redacted', 'a plugin value is replaced, its key stays')
-  assert.deepEqual(a.meta_data.find((m) => m.key === '_plugin_blob')!.value, {}, 'an object value keeps its type, loses its content')
+  assert.deepEqual(a.meta_data.map((m) => m.key), ['_base_currency_exchange_rate', '_billing_vat_number'])
   assert.equal('_links' in (a as unknown as Record<string, unknown>), false)
   assert.match((a.coupon_lines[0] as { code: string }).code, /^coupon-\d+/)
   // The same buyer keeps ONE placeholder across orders (customer matching stays observable); a guest stays a guest.
@@ -256,7 +255,7 @@ test('coupon_info: the type and amount survive, the id and code are replaced, no
   const { out, value } = redactedInfo([4711, 'jane-doe-10', 'percent', 10, true, { email: REAL_EMAIL }])
   const line = out.coupon_lines[0] as unknown as { id: number; code: string; meta_data: Array<{ key: string; value: unknown }> }
   assert.equal(value, JSON.stringify([line.id, line.code, 'percent', 10]))
-  assert.equal(line.meta_data[1]!.value, 'redacted')
+  assert.equal(line.meta_data.length, 1, 'no other entry of a coupon line is kept')
   assert.doesNotMatch(JSON.stringify(out.coupon_lines), /jane|doe|4711|real-shop/i)
   // WooCommerce writes a null type for a fixed-cart coupon; store credit stays store credit; an array stays an array.
   assert.equal(redactedInfo([1, 'x', null, '5.00']).value, JSON.stringify([line.id, line.code, null, '5.00']))
@@ -273,7 +272,7 @@ test('coupon_info: kept only on coupon lines, and the classifier reads the recor
   const raw = couponOrder([4711, 'jane-doe-10', 'percent', 10])
   raw.line_items[0]!.meta_data.push({ id: 99, key: 'coupon_info', value: JSON.stringify([1, REAL_EMAIL, 'percent', 1]) })
   const out = redactOrder(newRedactionContext(900_000), raw, 0)
-  assert.equal(out.line_items[0]!.meta_data.at(-1)!.value, 'redacted')
+  assert.ok(!out.line_items[0]!.meta_data.some((m) => m.key === 'coupon_info'))
   for (const [type, kind] of [['percent', 'DISCOUNT'], ['smart_coupon', 'STORE_CREDIT'], [null, 'UNKNOWN'], ['loyalty_points', 'UNKNOWN']] as const) {
     const before = couponOrder([1, 'save', type, 1])
     const after = redactOrder(newRedactionContext(900_000), before, 0)
@@ -817,7 +816,7 @@ test('the recording and its id map are written outside the checkout, readable by
     for (const file of [out, `${out}.order-ids.json`]) assert.equal(statSync(file).mode & 0o777, 0o600, file)
     assert.deepEqual(JSON.parse(readFileSync(`${out}.order-ids.json`, 'utf8')), { '900001': 1000 })
     assert.throws(() => writeRecording(out, '{}\n', {}), /exists/)
-    assert.throws(() => writeRecording(path.resolve('tests/never-written.json'), '{}\n', {}), /inside the repository/)
+    assert.throws(() => writeRecording(path.resolve('tests/never-written.json'), '{}\n', {}), /inside a git work tree/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -857,4 +856,97 @@ test('a failed product, tax or order read writes nothing; a deleted product is r
   assert.deepEqual((await failing('products/10/variations/11', 404)).recording.shop!.deletedProducts, ['11'])
   const gone = (await failing('products/10', 404)).recording
   assert.deepEqual([gone.shop!.deletedProducts, gone.shop!.parents], [['10'], []])
+})
+
+/** A recording of one order through the whole recorder, the shop's product carrying `productSku`. */
+async function recorded(edit: (order: WcFullOrder) => void, productSku = 'WIDGET-1-RED') {
+  const { sources } = recorderShop()
+  const order = personal(4790, 0)
+  order.coupon_lines = []
+  edit(order)
+  const get = sources.get
+  return buildRecording({ ...sources, get: async (route, query) => {
+    if (route === 'orders') return { status: 200, body: (query!.page ?? '1') === '1' ? [order] : [], total: 1, totalPages: 1 }
+    const answer = await get(route, query)
+    return route.startsWith('products') ? { ...answer, body: { ...(answer.body as object), sku: productSku } } : answer
+  } }, ['processing'], () => {})
+}
+
+test('a name typed into an order line SKU, a meta key or an attribute value never reaches the file', async () => {
+  const { recording, serialised } = await recorded((order) => {
+    order.line_items[0]!.sku = 'CUSTOM-DOERINGTON'
+    order.line_items[0]!.meta_data = [{ id: 1, key: 'pa_engraving', value: 'doerington' }] as never
+    order.meta_data.push({ id: 90, key: '_note_for_Doerington', value: 'x' } as never)
+  })
+  assert.doesNotMatch(serialised, /doerington|pa_engraving|_note_for/i)
+  assert.match(recording.orders[0]!.line_items[0]!.sku, /^redacted-sku-[0-9a-f]+$/)
+  assert.deepEqual(recording.orders[0]!.line_items[0]!.meta_data, [])
+  // personal()'s two plugin entries and its shipping note, and the two added here: 5.
+  assert.equal(recording.droppedMetaEntries, 5)
+})
+
+test('a coupon code inside an order line SKU is replaced; a SKU of the shop\'s catalogue is kept', async () => {
+  const code = { id: 80, code: 'save-ab12cd', discount: '1.00', discount_tax: '0.00', meta_data: [{ id: 1, key: 'coupon_info', value: JSON.stringify([5, 'save-ab12cd', 'percent', 10]) }] }
+  const { recording, serialised } = await recorded((order) => {
+    order.coupon_lines = [code] as never
+    order.line_items[0]!.sku = 'GIFT-save-ab12cd'
+  })
+  assert.doesNotMatch(serialised, /ab12cd/)
+  assert.match(recording.orders[0]!.line_items[0]!.sku, /^redacted-sku-/)
+  assert.equal((await recorded((order) => { order.line_items[0]!.sku = 'WIDGET-1-RED' })).recording.orders[0]!.line_items[0]!.sku, 'WIDGET-1-RED')
+})
+
+test('an ordinary order is recorded: postcode 9000, surname Price, a product SKU that holds the word', async () => {
+  const { recording } = await recorded((order) => {
+    order.billing = { ...order.billing, last_name: 'Price', postcode: '9000', country: 'DK' }
+    order.shipping = { ...order.billing }
+    order.line_items[0]!.sku = 'KIT-PRICE-9000'
+    order.total = '9000.00'
+  }, 'KIT-PRICE-9000')
+  assert.equal(recording.orders[0]!.line_items[0]!.sku, 'KIT-PRICE-9000')
+})
+
+test('scan: a number where no amount, id or date belongs is compared whole, and keys of an order are searched', () => {
+  const ctx = newRedactionContext(900_000)
+  const order = personal(4791, 0)
+  order.billing = { ...order.billing, postcode: '10115', last_name: REAL_SURNAME }
+  redactOrder(ctx, order, 0)
+  for (const file of [{ surprise: '10115' }, { surprise: 10115 }, { orders: [{ line_items: [{ unexpected: 10115 }] }] }, { sku: 'CUSTOM-DOERINGTON' }]) {
+    assert.throws(() => assertNoPersonalData(ctx, JSON.stringify(file)), /personal data survived redaction/, JSON.stringify(file))
+  }
+  assert.throws(() => assertNoPersonalData(ctx, JSON.stringify({ orders: [{ _note_for_Doerington: true }] })), /field kind: name/)
+  // The same number as an amount or an id is no postcode.
+  assert.doesNotThrow(() => assertNoPersonalData(ctx, JSON.stringify({ orders: [{ total: '10115', id: 10115, meta_data: [{ key: '_paypal_net', value: '10115' }] }] })))
+})
+
+test('a rule that shows no cart label is matched by its title, with one placeholder on both sides', () => {
+  const ctx = newRedactionContext(900_000)
+  const [row, plain] = redactRuleRows(ctx, [
+    { id: '1', cart_title: 'Autumn Weeks', product_adjustments: JSON.stringify({ type: 'percentage', value: '5', apply_as_cart_rule: '1', cart_label: '' }) },
+    { id: '2', product_adjustments: JSON.stringify({ type: 'percentage', value: '5', cart_label: '' }) },
+  ])
+  assert.equal((JSON.parse(row!.product_adjustments as string) as { cart_label: string }).cart_label, 'rule-label-1')
+  assert.equal('cart_title' in row!, false)
+  assert.equal((JSON.parse(plain!.product_adjustments as string) as { cart_label: string }).cart_label, '')
+  const order = personal(4792, 0)
+  order.coupon_lines = [{ id: 80, code: 'autumn weeks', discount: '1.00', discount_tax: '0.00', meta_data: [{ id: 1, key: 'coupon_info', value: JSON.stringify([0, 'autumn weeks', 'percent', 5]) }] }] as never
+  assert.equal((redactOrder(ctx, order, 0).coupon_lines[0] as unknown as { code: string }).code, 'rule-label-1')
+})
+
+test('a recording is never written inside a git work tree, a symlink into one included', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'woo-record-'))
+  try {
+    const tree = path.join(dir, 'checkout')
+    mkdirSync(path.join(tree, 'sub'), { recursive: true })
+    writeFileSync(path.join(tree, '.git'), 'gitdir: elsewhere\n') // a worktree has a .git file
+    symlinkSync(path.join(tree, 'sub'), path.join(dir, 'link'))
+    symlinkSync(process.cwd(), path.join(dir, 'repo'))
+    for (const out of [path.join(tree, 'r.json'), path.join(dir, 'link', 'r.json'), path.join(dir, 'repo', 'tests', 'never-written.json')]) {
+      assert.throws(() => writeRecording(out, '{}\n', {}), /inside a git work tree/, out)
+    }
+    assert.equal(insideGitWorkTree(path.join(dir, 'link')), true)
+    assert.equal(insideGitWorkTree(dir), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

@@ -9,16 +9,18 @@
  *     so the same buyer keeps ONE placeholder across orders (the customer-matching behaviour stays observable) but nothing can
  *     be recomputed from the recording;
  *   - IP address, user agent, customer note, order key, transaction id, payment URL, cart hash: fixed placeholders;
- *   - order meta values and line-item meta values: replaced by a placeholder of the same JSON type, EXCEPT the allow-listed
- *     keys below, which the import code or the money arithmetic reads, and then only a value from a closed list or of a strict
- *     shape (`keptMetaValue`);
+ *   - order meta and line-item meta: an entry that is not on a keep list is DROPPED, key included (only the number dropped is
+ *     recorded). The kept keys are the ones the import code or the money arithmetic reads, and then only a value from a closed list
+ *     or of a strict shape (`keptMetaValue`);
+ *   - an order line's SKU that no product of the recording's catalogue has: a placeholder (`closeOrderSkus`);
  *   - line, shipping, fee, tax and coupon lines: field by field (`LINE_FIELDS`); a product name, shipping title, fee name or tax
  *     label becomes a fixed word, and a field nothing names keeps its type and loses its content;
  *   - the order's own id, number and line-item ids: renumbered from a base, so a recording does not name a real order;
  *   - unknown top-level strings: placeholders (a plugin that adds a field cannot leak through it).
  *
  * `assertNoPersonalData` then searches the finished JSON for every personal value it was given and THROWS if one survived,
- * which is what makes the redaction a checked property and not a hope. The billing / shipping `state` is free text in
+ * which is what makes the redaction a checked property and not a hope. Only the shop's own text (catalogue, tax rates, rules,
+ * coupon terms) is not searched. The billing / shipping `state` is free text in
  * WooCommerce for many countries, so only a region code from a fixed list is kept (see `regionCodeOrBlank`).
  *
  * A coupon line's `coupon_info` and `coupon_data`, and the order's `smart_coupons_contribution`, are rebuilt, not copied: the
@@ -33,6 +35,8 @@
  * or Portuguese postcode becomes a FIXED one of the same VAT region (`representativePostcode`), never one with the customer's digits.
  */
 import { createHmac, randomBytes } from 'node:crypto'
+import { existsSync, realpathSync } from 'node:fs'
+import path from 'node:path'
 
 import { extractWcCustomsFields, type WcCustomsSource } from '../connectors/woocommerce/sync/customs-fields.ts'
 
@@ -55,7 +59,7 @@ export const KEPT_ORDER_META = new Set([
   // What the gateway paid out, and in which currency: the paid total of an order whose stored VAT was later re-rounded.
   '_paypal_fee', '_paypal_net', '_paypal_currency', '_stripe_fee', '_stripe_net', '_stripe_currency',
 ])
-/** Line / shipping / fee meta keys whose values are kept. `pa_*` attribute slugs are kept too (see `keepItemMeta`). */
+/** Line / shipping / fee meta keys whose values are kept. */
 export const KEPT_ITEM_META = new Set([
   '_reduced_stock',
   '_line_subtotal_base_currency', '_line_subtotal_tax_base_currency', '_line_total_base_currency', '_line_tax_base_currency',
@@ -64,7 +68,7 @@ export const KEPT_ITEM_META = new Set([
   // Woo Discount Rules' record of a line's price: its numbers and rule ids (see `redactWdrRecord`), never a title or label.
   '_wdr_discounts',
 ])
-const keepItemMeta = (key: string): boolean => KEPT_ITEM_META.has(key) || key.startsWith('pa_')
+const keepItemMeta = (key: string): boolean => KEPT_ITEM_META.has(key)
 /** The per-coupon-line base-currency amounts the store-credit amount check of a foreign-currency order compares with. Kept on coupon lines only. */
 const KEPT_COUPON_META = new Set(['discount_amount_base_currency', 'discount_amount_tax_base_currency'])
 const keepCouponMeta = (key: string): boolean => keepItemMeta(key) || KEPT_COUPON_META.has(key)
@@ -157,8 +161,7 @@ function keptMetaValue(key: string, value: unknown): Json {
           : key === '_paypal_currency' || key === '_stripe_currency' ? matching(value, CURRENCY_SHAPE)
           : key === '_o3d_ioss_fx_pair' ? typeof value === 'string' && FX_PAIR_SHAPE.test(value.trim())
             : key === '_o3d_is_voucher_for' ? (typeof value === 'number' || typeof value === 'string') && /^\d{1,7}$/.test(String(value))
-              : key.startsWith('pa_') ? matching(value, SLUG_SHAPE)
-                : isDecimal(value)
+              : isDecimal(value)
   return kept ? (value as Json) : placeholderOfType(value)
 }
 
@@ -202,10 +205,12 @@ export type RedactionContext = {
   orderIdBase: number
   customerIds: Map<number, number>
   emails: Map<string, string>
+  /** Meta entries that were on no keep list. */
+  droppedMeta: number
 }
 
 export function newRedactionContext(orderIdBase = 900_000, salt: Buffer = randomBytes(32)): RedactionContext {
-  return { salt, personal: new Set(), couponCodes: new Set(), codePlaceholders: new Map(), labelPlaceholders: new Map(), askedCodes: new Map(), kinds: new Map(), orderIdBase, customerIds: new Map(), emails: new Map() }
+  return { salt, personal: new Set(), couponCodes: new Set(), codePlaceholders: new Map(), labelPlaceholders: new Map(), askedCodes: new Map(), kinds: new Map(), orderIdBase, customerIds: new Map(), emails: new Map(), droppedMeta: 0 }
 }
 
 const noteAndRemember = (ctx: RedactionContext, value: unknown, kind: string): void => {
@@ -360,13 +365,26 @@ function redactAddress(ctx: RedactionContext, address: Record<string, unknown> |
   return out
 }
 
+/** The entries that stay in a recording; the others are counted and dropped, key and all. */
+function listedMeta(ctx: RedactionContext, meta: unknown, listed: (key: string) => boolean): unknown[] {
+  if (!Array.isArray(meta)) return []
+  const out = meta.filter((entry) => {
+    const key = (entry as { key?: unknown } | null)?.key
+    return typeof key === 'string' && listed(key)
+  })
+  ctx.droppedMeta += meta.length - out.length
+  return out
+}
+
+/** Order keys that stay although their value is not kept: whether there is one is what is read. */
+const PRESENCE_META = (key: string): boolean => VAT_NUMBER_META.has(key) || WC_UNMODELLED_CREDIT_META_KEYS.includes(key)
+const COUPON_RECORDS: ReadonlySet<string> = new Set(['coupon_info', 'coupon_data'])
+
 function redactMeta(ctx: RedactionContext, meta: unknown, kept: (key: string) => boolean): Json[] {
   if (!Array.isArray(meta)) return []
   return meta.map((entry, index) => {
     const m = (entry ?? {}) as { id?: unknown; key?: unknown; value?: unknown }
-    const rawKey = typeof m.key === 'string' ? m.key : ''
-    // A key is a plugin's field name; one that is not shaped like a field name may carry anything.
-    const key = rawKey === '' || /^(?!.*\d{8})[A-Za-z0-9_.-]{1,100}$/.test(rawKey) ? rawKey : 'redacted_key'
+    const key = typeof m.key === 'string' ? m.key : ''
     // An unmodelled store-credit record must not turn into a harmless zero: anything but a readable zero stays unreadable, so it is still refused.
     if (WC_UNMODELLED_CREDIT_META_KEYS.includes(key)) return { id: index + 1, key, value: isReadableZeroCreditRecord(m.value) ? 0 : 'redacted' }
     // Whether the order holds a VAT number at all is what the replay reads, so an empty one stays empty.
@@ -571,7 +589,9 @@ export function redactOrder(ctx: RedactionContext, order: WcFullOrder, index: nu
       const lineId = (nextLineId += 1)
       const item = redactLine(ctx, source, lineId, kind === 'refund' ? 'line' : kind)
       const rawMeta = source.meta_data
-      item.meta_data = redactMeta(ctx, rawMeta, kind === 'coupon' ? keepCouponMeta : keepItemMeta)
+      const kept = kind === 'coupon' ? keepCouponMeta : keepItemMeta
+      const listed = listedMeta(ctx, rawMeta, (key) => kept(key) || PRESENCE_META(key) || (kind === 'coupon' && COUPON_RECORDS.has(key)))
+      item.meta_data = redactMeta(ctx, listed, kept)
       if (kind === 'coupon') {
         const rawCode = String(source.code ?? '')
         const original = normaliseWcCouponCode(rawCode)
@@ -587,7 +607,7 @@ export function redactOrder(ctx: RedactionContext, order: WcFullOrder, index: nu
         item.code = code
         const placeholders = new Map<string, string>()
         item.meta_data = (item.meta_data as Array<{ key: string; value: Json }>).map((m, i) => {
-          const value = (rawMeta as Array<{ value?: unknown }>)[i]?.value
+          const value = (listed as Array<{ value?: unknown }>)[i]?.value
           if (m.key === 'coupon_info') return { ...m, value: redactCouponInfo(value, infoId === null ? null : infoId === 0 ? 0 : lineId, code, placeholders) }
           return m.key === 'coupon_data' ? { ...m, value: redactCouponData(value, placeholders) } : m
         })
@@ -614,8 +634,8 @@ export function redactOrder(ctx: RedactionContext, order: WcFullOrder, index: nu
     codes.set(original, marked)
     for (const line of out.coupon_lines as Array<{ code: string }>) if (line.code === code) line.code = marked
   }
-  const rawOrderMeta = Array.isArray(raw.meta_data) ? (raw.meta_data as Array<{ value?: unknown }>) : []
-  out.meta_data = (redactMeta(ctx, raw.meta_data, (key) => KEPT_ORDER_META.has(key)) as Array<{ key: string; value: Json }>).map((m, i) => {
+  const rawOrderMeta = listedMeta(ctx, raw.meta_data, (key) => KEPT_ORDER_META.has(key) || PRESENCE_META(key) || key === WC_STORE_CREDIT_CONTRIBUTION_META_KEY) as Array<{ value?: unknown }>
+  out.meta_data = (redactMeta(ctx, rawOrderMeta, (key) => KEPT_ORDER_META.has(key)) as Array<{ key: string; value: Json }>).map((m, i) => {
     if (m.key !== WC_STORE_CREDIT_CONTRIBUTION_META_KEY) return m
     const value = rawOrderMeta[i]?.value
     for (const rawCode of Object.keys((readJsonValue(value).parsed ?? {}) as object)) {
@@ -628,13 +648,21 @@ export function redactOrder(ctx: RedactionContext, order: WcFullOrder, index: nu
     ? raw.tax_lines.map((entry, i) => {
       const source = entry as Record<string, unknown>
       const line = redactLine(ctx, source, id * 10 + i, 'tax')
-      if ('meta_data' in source) line.meta_data = redactMeta(ctx, source.meta_data, () => false)
+      if ('meta_data' in source) line.meta_data = redactMeta(ctx, listedMeta(ctx, source.meta_data, () => false), () => false)
       return line
     })
     : []
   out.refunds = Array.isArray(raw.refunds) ? raw.refunds.map((r, i) => ({ id: id * 10 + i, reason: '', total: decimalField((r as { total?: unknown }).total ?? '0', {}, ctx) })) : []
   return out as unknown as WcFullOrder
 }
+
+/** The top-level fields the import's order type names. */
+const TYPED_TOP_LEVEL = new Set([
+  'id', 'parent_id', 'status', 'currency', 'version', 'prices_include_tax', 'date_created', 'date_modified', 'discount_total', 'discount_tax', 'shipping_total', 'shipping_tax', 'cart_tax', 'total', 'total_tax',
+  'customer_id', 'order_key', 'billing', 'shipping', 'payment_method', 'payment_method_title', 'transaction_id', 'customer_ip_address', 'customer_user_agent', 'created_via', 'customer_note', 'date_completed', 'date_paid',
+  'cart_hash', 'number', 'meta_data', 'line_items', 'tax_lines', 'shipping_lines', 'fee_lines', 'coupon_lines', 'refunds', 'payment_url', 'is_editable', 'needs_payment', 'needs_processing',
+  'date_created_gmt', 'date_modified_gmt', 'date_completed_gmt', 'date_paid_gmt', 'currency_symbol',
+])
 
 /** Whole strings the redactor writes itself, and the closed words it lets through: none of them says anything about a person. */
 const OWN_WORDS: readonly RegExp[] = [
@@ -644,44 +672,92 @@ const OWN_WORDS: readonly RegExp[] = [
   /^(redacted(-[A-Za-z0-9_-]+)?|redacted_key|wc_order_recorded\d+|txn-\d+|buyer-[0-9a-f]{10}@example\.invalid|unrecognised_type(_\d+)?|store_credit(_\d+)?)$/,
   /^(percent|fixed_cart|fixed_product|smart_coupon|customer|subscriber|wholesale|other|simple|variable|variation|publish|private|draft|yes|no|true|false)$/,
   /^(duty_flat|uhf|duty_fee|product_level|cart_level|percentage|flat|fixed_price|(wdr_)?(simple|bulk|set|cart|buy_x_get_x|buy_x_get_y)_discount)$/,
+  new RegExp(`^${PLUGIN_FX_CONFLICT_TEXT}$`),
 ]
 /** A number or a date, as money, totals and instants are written. */
 const NUMBER_OR_DATE: readonly RegExp[] = [/^-?\d{1,7}(\.\d{1,20})?$/, /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})?)?$/]
-/** Fields that hold the shop's identifiers: a meta field's name, a SKU, a shipping class. A surname that is one of their words is no leak. */
-const IDENTIFIER_FIELDS: ReadonlySet<string> = new Set(['key', 'sku', 'shippingClass'])
+const words = (list: string): ReadonlySet<string> => new Set(list.split(' '))
+/** Fields that hold amounts, ids, quantities, rates or dates: only there is a number or a date not searched. */
+const NUMERIC_FIELDS = words(
+  'id parent_id number customer_id product_id variation_id quantity price total total_tax subtotal subtotal_tax discount discount_tax ' +
+  'discount_total shipping_total shipping_tax cart_tax tax_total shipping_tax_total rate_id rate_percent instance_id amount nominal_amount refund_total store_credit_used version ' +
+  'date_created date_modified date_completed date_paid date_created_gmt date_modified_gmt date_completed_gmt date_paid_gmt ' +
+  'schemaVersion recordedAt perPage page returned totalHeader totalPagesHeader status droppedMetaEntries')
+/** The field names of an order as the store sends it: a name that is one of them says nothing. Any other key of an order is searched. */
+const ORDER_FIELDS: ReadonlySet<string> = new Set([
+  ...TYPED_TOP_LEVEL, ...TOP_STRUCTURES, ...NUMERIC_FIELDS, ...Object.values(LINE_FIELDS).flatMap((rules) => Object.keys(rules)),
+  ...words('first_name last_name company address_1 address_2 city state postcode country email phone meta_data key value code discount_type reason name image src taxes parent_name global_unique_id cogs_value free_shipping store_credit_used'),
+  // Inside the records that are kept.
+  ...words('initial_price discounted_price saved_amount is_free_product applied_rules type applied_in discount_value discount_quantity discount_price by_rates recorded currency'),
+])
+/** The meta keys a recording can hold: all from closed lists. */
+const META_KEYS: ReadonlySet<string> = new Set([...KEPT_ORDER_META, ...KEPT_ITEM_META, ...KEPT_COUPON_META, ...COUPON_RECORDS, ...VAT_NUMBER_META, ...WC_UNMODELLED_CREDIT_META_KEYS, WC_STORE_CREDIT_CONTRIBUTION_META_KEY])
+/** The parts of a recording that are the shop's own text, or the recorder's own: no order is read into them. */
+const SHOP_PARTS = words('catalogue taxRates shop pages statuses method recordedAt')
 
-type Found = { text: string; identifier: boolean }
+/** `whole`: a number where none is expected is compared as a whole. */
+type Found = { text: string; whole: boolean }
+type Walk = { field: string; inOrder: boolean; amounts: boolean; skus: ReadonlySet<string> }
 
-/** Every string VALUE of the recording that a person's data could be in. JSON text inside a value is opened; keys are not searched. */
-function searchable(value: unknown, field: string, into: Found[]): Found[] {
+/** Every value, and every unknown key of an order, that a person's data could be in. JSON text inside a value is opened. */
+function searchable(value: unknown, at: Walk, into: Found[]): Found[] {
+  const add = (text: string) => {
+    if (text === '' || OWN_WORDS.some((shape) => shape.test(text))) return
+    const number = NUMBER_OR_DATE.some((shape) => shape.test(text))
+    if (number && (at.amounts || NUMERIC_FIELDS.has(at.field))) return
+    into.push({ text: text.toLowerCase(), whole: number })
+  }
   if (typeof value === 'string') {
     if (value.startsWith('[') || value.startsWith('{')) {
-      try { return searchable(JSON.parse(value), field, into) } catch { /* text that is not JSON: searched as it is */ }
+      try { return searchable(JSON.parse(value), at, into) } catch { /* text that is not JSON: searched as it is */ }
     }
-    if (value !== '' && ![...OWN_WORDS, ...NUMBER_OR_DATE].some((shape) => shape.test(value))) into.push({ text: value.toLowerCase(), identifier: IDENTIFIER_FIELDS.has(field) })
-  } else if (Array.isArray(value)) {
-    for (const entry of value) searchable(entry, field, into)
+    // An order line's SKU that is a product's SKU is the shop's text.
+    if (!(at.field === 'sku' && at.skus.has(value))) add(value)
+  } else if (typeof value === 'number') add(String(value))
+  else if (Array.isArray(value)) {
+    for (const entry of value) searchable(entry, at, into)
   } else if (isPlainObject(value)) {
-    // An attribute's term (`pa_colour`: `black`) is the shop's own word.
-    const term = typeof value.key === 'string' && value.key.startsWith('pa_')
-    for (const [name, entry] of Object.entries(value)) if (!(term && name === 'value')) searchable(entry, name, into)
+    const metaKey = typeof value.key === 'string' && META_KEYS.has(value.key)
+    for (const [name, entry] of Object.entries(value)) {
+      if (at.inOrder && !ORDER_FIELDS.has(name) && !OWN_WORDS.some((shape) => shape.test(name)) && !/^\d{1,7}$/.test(name)) into.push({ text: name.toLowerCase(), whole: false })
+      if (metaKey && name === 'key') continue
+      searchable(entry, { ...at, field: name, inOrder: at.inOrder || name === 'orders', amounts: at.amounts || (metaKey && name === 'value') }, into)
+    }
   }
   return into
+}
+
+/** The SKUs of the recording's own catalogue. */
+function catalogueSkus(recording: Record<string, unknown>): Set<string> {
+  const shop = isPlainObject(recording.shop) ? recording.shop : {}
+  const map = isPlainObject(shop.catalogueMap) ? shop.catalogueMap : {}
+  const entries = [recording.catalogue, shop.parents, map.products].flatMap((list) => (Array.isArray(list) ? (list as { sku?: unknown }[]) : []))
+  return new Set(entries.flatMap((entry) => (typeof entry?.sku === 'string' && entry.sku !== '' ? [entry.sku] : [])))
+}
+
+/** Replaces every order line SKU that no product of the catalogue has: what only an order says can be a customer's text. */
+export function closeOrderSkus(ctx: RedactionContext, orders: readonly WcFullOrder[], known: ReadonlySet<string>): void {
+  for (const line of orders.flatMap((order) => order.line_items)) {
+    if (line.sku && !known.has(line.sku)) line.sku = `redacted-sku-${hashed(ctx, 'sku', line.sku)}`
+  }
 }
 
 const escaped = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 /**
- * Throws when a personal value seen while redacting is still in the recording: as a whole word of a string value, or as the whole of a field
- * of the shop's identifiers. The message names the kind of field, never the value.
+ * Throws when a personal value seen while redacting is still in the recording, as a whole word of what an order gave. The message names the
+ * kind of field, never the value.
  */
 export function assertNoPersonalData(ctx: RedactionContext, serialised: string): void {
   let parsed: unknown = serialised
   try { parsed = JSON.parse(serialised) } catch { /* not JSON: searched as one text */ }
-  const strings = typeof parsed === 'string' ? [{ text: parsed.toLowerCase(), identifier: false }] : searchable(parsed, '', [])
+  const recording = isPlainObject(parsed) && 'schemaVersion' in parsed && Array.isArray(parsed.orders) ? parsed : null
+  const from = recording ? Object.fromEntries(Object.entries(recording).filter(([name]) => !SHOP_PARTS.has(name))) : parsed
+  const strings = typeof from === 'string' ? [{ text: from.toLowerCase(), whole: false }]
+    : searchable(from, { field: '', inOrder: false, amounts: false, skus: recording ? catalogueSkus(recording) : new Set() }, [])
   const found = (needle: string, inWord: string) => {
     const word = new RegExp(`(?<![${inWord}])${escaped(needle)}(?![${inWord}])`, 'u')
-    return strings.some(({ text, identifier }) => (identifier ? text === needle : word.test(text)))
+    return strings.some(({ text, whole }) => (whole ? text === needle : word.test(text)))
   }
   // The longest first: the message then names the most telling field.
   for (const needle of [...ctx.personal].sort((a, b) => b.length - a.length)) {
@@ -691,6 +767,16 @@ export function assertNoPersonalData(ctx: RedactionContext, serialised: string):
   // An underscore is part of a word here: a code such as "flat" is otherwise found inside "flat_rate".
   for (const code of ctx.couponCodes) {
     if (found(code, '\\p{L}\\p{N}_')) throw new Error('a coupon code survived redaction (refusing to store the recording)')
+  }
+}
+
+/** Whether a directory, symlinks followed, lies inside any git work tree. One that does not exist yet is judged by the nearest that does. */
+export function insideGitWorkTree(directory: string): boolean {
+  let current = path.resolve(directory)
+  while (!existsSync(current) && path.dirname(current) !== current) current = path.dirname(current)
+  for (current = realpathSync(current); ; current = path.dirname(current)) {
+    if (existsSync(path.join(current, '.git'))) return true
+    if (path.dirname(current) === current) return false
   }
 }
 
@@ -773,11 +859,29 @@ function redactRuleValue(ctx: RedactionContext, value: unknown, key: string, sku
 
 /** The helper's discount rule rows. Call BEFORE the orders are redacted: a virtual coupon line of an order is named by a rule's cart label. */
 export function redactRuleRows(ctx: RedactionContext, rows: readonly unknown[]): Record<string, unknown>[] {
-  return rows.map((row) => Object.fromEntries(Object.entries(row as Record<string, unknown>).map(([column, value]) => {
-    if (typeof value !== 'string') return [column, redactRuleValue(ctx, value, column, false)]
-    const { parsed, write } = readJsonValue(value)
-    return [column, parsed !== null && typeof parsed === 'object' ? write(redactRuleValue(ctx, parsed, column, false)) : ruleText(value)]
-  })))
+  return rows.map((row) => {
+    const { cart_title: title, ...columns } = row as Record<string, unknown>
+    const out = Object.fromEntries(Object.entries(columns).map(([column, value]) => {
+      if (typeof value !== 'string') return [column, redactRuleValue(ctx, value, column, false)]
+      const { parsed, write } = readJsonValue(value)
+      return [column, parsed !== null && typeof parsed === 'object' ? write(redactRuleValue(ctx, parsed, column, false)) : ruleText(value)]
+    }))
+    if (typeof title === 'string') labelByTitle(ctx, out, normaliseWcCouponCode(title))
+    return out
+  })
+}
+
+/**
+ * Where a cart rule shows no label, the shop names its coupon by the rule's title: the title's placeholder stands as the label, so the rule and
+ * the order line carry the same one.
+ */
+function labelByTitle(ctx: RedactionContext, row: Record<string, unknown>, title: string): void {
+  if (title === '') return
+  for (const column of ['product_adjustments', 'bulk_adjustments']) {
+    const { parsed, write } = readJsonValue(row[column])
+    if (!isPlainObject(parsed) || !['1', 1, true].includes(parsed.apply_as_cart_rule as string)) continue
+    if (['', '0'].includes(String(parsed.cart_label ?? '').trim())) row[column] = write({ ...(parsed as Record<string, Json>), cart_label: labelPlaceholder(ctx, title) })
+  }
 }
 
 const COUPON_AMOUNTS = ['amount', 'minimum_amount', 'maximum_amount'] as const
@@ -842,6 +946,8 @@ export type WooRecording = {
   /** What the store answered for each /orders page asked, including the first page past the last. */
   pages: Array<{ page: number; status: number; returned: number; totalHeader: number | null; totalPagesHeader: number | null; errorCode?: string }>
   orders: WcFullOrder[]
+  /** How many meta entries of the orders were on no keep list and are not here. */
+  droppedMetaEntries?: number
   catalogue: RecordedCatalogueEntry[]
   taxRates: RecordedTaxRate[]
   /** Schema 2: the shop's rules, coupons, catalogue structure and roles. */
@@ -904,13 +1010,6 @@ export type RecordingCensus = {
   taxRateIdsOnOrders: number[]
   taxRateIdsNotInRecordedTable: number[]
 }
-
-const TYPED_TOP_LEVEL = new Set([
-  'id', 'parent_id', 'status', 'currency', 'version', 'prices_include_tax', 'date_created', 'date_modified', 'discount_total', 'discount_tax', 'shipping_total', 'shipping_tax', 'cart_tax', 'total', 'total_tax',
-  'customer_id', 'order_key', 'billing', 'shipping', 'payment_method', 'payment_method_title', 'transaction_id', 'customer_ip_address', 'customer_user_agent', 'created_via', 'customer_note', 'date_completed', 'date_paid',
-  'cart_hash', 'number', 'meta_data', 'line_items', 'tax_lines', 'shipping_lines', 'fee_lines', 'coupon_lines', 'refunds', 'payment_url', 'is_editable', 'needs_payment', 'needs_processing',
-  'date_created_gmt', 'date_modified_gmt', 'date_completed_gmt', 'date_paid_gmt', 'currency_symbol',
-])
 
 export function censusRecording(recording: WooRecording): RecordingCensus {
   const count = <K extends string>(into: Record<K, number>, key: K) => { into[key] = (Object.hasOwn(into, key) ? into[key] : 0) + 1 }

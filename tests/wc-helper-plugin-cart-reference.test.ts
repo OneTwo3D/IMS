@@ -113,7 +113,18 @@ test('the rules handler selects only enabled, non-deleted rows and returns no ti
   assert.match(rest!, /^WHERE enabled = 1 AND deleted = 0 ORDER BY priority ASC, id ASC$/)
   // used_limits is compared, never returned: the only computed column is the yes/no
   const columns = select!.replace(/CASE WHEN .*? END AS /, '').split(',').map((c) => c.trim())
-  assert.deepEqual(columns, ['id', 'enabled', 'deleted', 'exclusive', 'priority', 'apply_to', 'filters', 'conditions', 'product_adjustments', 'cart_adjustments', 'buy_x_get_x_adjustments', 'buy_x_get_y_adjustments', 'bulk_adjustments', 'set_adjustments', 'other_discounts', 'date_from', 'date_to', 'usage_limits', 'rule_language', 'additional', 'max_discount_sum', 'discount_type', 'modified_on', 'usage_limit_reached'])
+  assert.deepEqual(columns, ['id', 'enabled', 'deleted', 'exclusive', 'priority', 'apply_to', 'filters', 'conditions', 'product_adjustments', 'cart_adjustments', 'buy_x_get_x_adjustments', 'buy_x_get_y_adjustments', 'bulk_adjustments', 'set_adjustments', 'other_discounts', 'date_from', 'date_to', 'usage_limits', 'rule_language', 'additional', 'max_discount_sum', 'discount_type', 'modified_on', 'title', 'usage_limit_reached'])
+})
+
+test('a title leaves the shop only for a cart rule that shows no cart label, as cart_title', () => {
+  const row = (id: string, column: string, adjustment: string) => `['id' => '${id}', 'title' => 'Title ${id}', '${column}' => '${adjustment}']`
+  const out = rules(`return [${[
+    row('1', 'product_adjustments', '{"apply_as_cart_rule":"1","cart_label":""}'),
+    row('2', 'bulk_adjustments', '{"apply_as_cart_rule":1,"cart_label":"0"}'),
+    row('3', 'product_adjustments', '{"apply_as_cart_rule":"1","cart_label":"Shown"}'),
+    row('4', 'product_adjustments', '{"cart_label":""}'),
+  ].join(', ')}];`) as { data: { rules: Record<string, string>[] } }
+  assert.deepEqual(out.data.rules.map((r) => [r.id, r.title, r.cart_title]), [['1', undefined, 'Title 1'], ['2', undefined, 'Title 2'], ['3', undefined, undefined], ['4', undefined, undefined]])
 })
 
 test('a rules table that cannot be read is an error, never an empty rule list', () => {

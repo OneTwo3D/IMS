@@ -422,3 +422,10 @@ test('coupons: a restriction that an add-on plugin keeps in coupon meta is flagg
   // One limit among empty entries is a limit, also where the key is held twice.
   assert.equal(await flagged([['product_brands', []], ['product_brands', ['secret-value']]]), true)
 })
+
+test('the title the plugin sends for a cart rule with no label is passed on', async () => {
+  const { deps } = fake(() => json({ ok: true, rules: [{ ...RULE_ROW, cart_title: 'Invented Days' }] }))
+  const result = await fetchWooDiscountRuleRows(deps)
+  assert.ok(result.ok)
+  assert.equal((result.value[0] as { cart_title?: string }).cart_title, 'Invented Days')
+})

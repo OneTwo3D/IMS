@@ -39,7 +39,9 @@ import {
   type WooRecording,
   WOO_RECORDING_SCHEMA,
   assertNoPersonalData,
+  closeOrderSkus,
   closedCustomerRoles,
+  insideGitWorkTree,
   newRedactionContext,
   recordedCatalogueEntry,
   recordedCoupon,
@@ -48,7 +50,6 @@ import {
   redactShopCatalogue,
 } from '../lib/ops/woo-recording.ts'
 
-const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
 const PER_PAGE = 100
 const MAX_PAGES = 200
 
@@ -206,20 +207,20 @@ export async function buildRecording(sources: RecorderSources, selection: string
     for (const t of r.body as Array<Record<string, unknown>>) taxRates.push({ id: Number(t.id), country: String(t.country ?? ''), state: String(t.state ?? ''), rate: String(t.rate ?? ''), name: String(t.name ?? ''), class: String(t.class ?? ''), compound: t.compound === true, shipping: t.shipping === true, priority: Number(t.priority ?? 1) })
   }
 
-  const recording: WooRecording = { schemaVersion: WOO_RECORDING_SCHEMA, recordedAt: new Date().toISOString(), method: 'GET-only', statuses, perPage: PER_PAGE, pages, orders, catalogue, taxRates, shop: { catalogueMap, rules, coupons, customerRoles, parents, deletedProducts } }
+  const skus = [...catalogue, ...parents, ...catalogueMap.products].flatMap((entry) => entry.sku || [])
+  closeOrderSkus(ctx, orders, new Set(skus))
+
+  const recording: WooRecording = { droppedMetaEntries: ctx.droppedMeta, schemaVersion: WOO_RECORDING_SCHEMA, recordedAt: new Date().toISOString(), method: 'GET-only', statuses, perPage: PER_PAGE, pages, orders, catalogue, taxRates, shop: { catalogueMap, rules, coupons, customerRoles, parents, deletedProducts } }
   const serialised = `${JSON.stringify(recording, null, 2)}\n`
   assertNoPersonalData(ctx, serialised)
   return { recording, serialised, idMap }
 }
 
-const insideRepository = (file: string): boolean => {
-  const rel = path.relative(REPO_ROOT, file)
-  return !rel.startsWith('..') && !path.isAbsolute(rel)
-}
+const IN_WORK_TREE = 'refusing: --out is inside a git work tree; a recording must stay outside every checkout'
 
-/** Writes the recording and, beside it, the private map to the shop's order numbers: owner only, never inside the checkout, never over a file. */
+/** Writes the recording and, beside it, the private map to the shop's order numbers: owner only, never inside a git work tree, never over a file. */
 export function writeRecording(out: string, serialised: string, idMap: Record<string, number>): void {
-  if (insideRepository(out)) throw new Error('refusing: --out is inside the repository checkout; a recording must stay outside it')
+  if (insideGitWorkTree(path.dirname(out))) throw new Error(IN_WORK_TREE)
   const idFile = `${out}.order-ids.json`
   for (const file of [out, idFile]) if (existsSync(file)) throw new Error(`${file} exists already; nothing was written`)
   writeFileSync(out, serialised, { mode: 0o600, flag: 'wx' })
@@ -238,8 +239,8 @@ async function main(argv: readonly string[]): Promise<number> {
     console.error(args.error)
     return 2
   }
-  if (insideRepository(args.out)) {
-    console.error('refusing: --out is inside the repository checkout; a recording must stay outside it')
+  if (insideGitWorkTree(path.dirname(args.out))) {
+    console.error(IN_WORK_TREE)
     return 2
   }
   const env = readEnvFile(args.envFile)

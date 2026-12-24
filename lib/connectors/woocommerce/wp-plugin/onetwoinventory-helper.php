@@ -1295,7 +1295,8 @@ if (!function_exists('oti_cart_redact_conditions')) {
 if (!function_exists('oti_handle_cart_discount_rules')) {
     /**
      * The enabled, not deleted rows of Woo Discount Rules, with the columns that decide a price or show that a rule cannot be copied. No
-     * title, description, author, used coupons or usage count. usage_limit_reached is the shop's own test (its front-end query), as 0 or 1.
+     * description, author, used coupons or usage count. The title is sent, as cart_title, only for a cart rule that shows no cart label:
+     * the shop then shows the customer the title as the coupon's name. usage_limit_reached is the shop's own test (its front-end query), as 0 or 1.
      * Conditions are redacted (oti_cart_redact_conditions).
      */
     function oti_handle_cart_discount_rules(WP_REST_Request $request)
@@ -1303,12 +1304,19 @@ if (!function_exists('oti_handle_cart_discount_rules')) {
         global $wpdb;
         $table = $wpdb->prefix . 'wdr_rules';
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL -- read only; the only variable is the table prefix.
-        $rows = $wpdb->get_results("SELECT id, enabled, deleted, exclusive, priority, apply_to, filters, conditions, product_adjustments, cart_adjustments, buy_x_get_x_adjustments, buy_x_get_y_adjustments, bulk_adjustments, set_adjustments, other_discounts, date_from, date_to, usage_limits, rule_language, additional, max_discount_sum, discount_type, modified_on, CASE WHEN (usage_limits > used_limits OR used_limits IS NULL OR usage_limits = 0) THEN 0 ELSE 1 END AS usage_limit_reached FROM {$table} WHERE enabled = 1 AND deleted = 0 ORDER BY priority ASC, id ASC", ARRAY_A);
+        $rows = $wpdb->get_results("SELECT id, enabled, deleted, exclusive, priority, apply_to, filters, conditions, product_adjustments, cart_adjustments, buy_x_get_x_adjustments, buy_x_get_y_adjustments, bulk_adjustments, set_adjustments, other_discounts, date_from, date_to, usage_limits, rule_language, additional, max_discount_sum, discount_type, modified_on, title, CASE WHEN (usage_limits > used_limits OR used_limits IS NULL OR usage_limits = 0) THEN 0 ELSE 1 END AS usage_limit_reached FROM {$table} WHERE enabled = 1 AND deleted = 0 ORDER BY priority ASC, id ASC", ARRAY_A);
         if (!is_array($rows) || $wpdb->last_error !== '') {
             // A missing or changed table is an error: an empty list would mean "the shop has no rules".
             return new WP_Error('oti_cart_rules_unreadable', 'The discount rules could not be read', ['status' => 500]);
         }
         foreach ($rows as $index => $row) {
+            unset($rows[$index]['title']);
+            foreach (['product_adjustments', 'bulk_adjustments'] as $column) {
+                $adjustment = json_decode((string) ($row[$column] ?? ''), true);
+                if (is_array($adjustment) && !empty($adjustment['apply_as_cart_rule']) && in_array(trim((string) ($adjustment['cart_label'] ?? '')), ['', '0'], true)) {
+                    $rows[$index]['cart_title'] = (string) ($row['title'] ?? '');
+                }
+            }
             if (!array_key_exists('conditions', $row)) {
                 continue;
             }

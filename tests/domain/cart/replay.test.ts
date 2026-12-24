@@ -4,11 +4,11 @@ import path from 'node:path'
 import { test } from 'node:test'
 
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
-import { offlineQuoteDeps, paidTotalOf, settledDeps, quoteInputFromWcOrder, quotePartsOf, replayCatalogueOf, vatRoundingOf, wooPartsOf, type ReplayMode, type ReplayOptions, type ReplaySettings } from '@/lib/domain/cart/comparison/from-wc-order'
+import { legacyDutySkip, offlineQuoteDeps, paidTotalOf, settledDeps, quoteInputFromWcOrder, quotePartsOf, replayCatalogueOf, vatRoundingOf, wooPartsOf, type ReplayMode, type ReplayOptions, type ReplaySettings } from '@/lib/domain/cart/comparison/from-wc-order'
 import { computeQuote } from '@/lib/domain/cart/quote/compute-quote'
 import { quote } from '@/lib/domain/cart/quote/gather-facts'
 import type { CompleteQuote, CouponFact, ProductFact } from '@/lib/domain/cart/quote/types'
-import { validateRecording, type WooRecording } from '@/lib/ops/woo-recording'
+import { insideGitWorkTree, validateRecording, type WooRecording } from '@/lib/ops/woo-recording'
 
 // Every order, product, coupon and rule here is invented.
 
@@ -313,7 +313,7 @@ const readCases = (directory: string) => (existsSync(directory) ? readdirSync(di
 function realCaseFiles() {
   const directory = process.env.CART_REPLAY_REAL_DIR
   if (!directory) return []
-  assert.ok(path.relative(process.cwd(), path.resolve(directory)).startsWith('..'), 'CART_REPLAY_REAL_DIR must be outside the repository')
+  assert.ok(!insideGitWorkTree(directory), 'CART_REPLAY_REAL_DIR must be outside every git work tree')
   const files = readCases(directory)
   assert.ok(files.length > 0, 'CART_REPLAY_REAL_DIR holds no case file')
   return files.map(({ name, file }) => ({ name, file: { ...file, real: true } }))
@@ -464,7 +464,8 @@ test('store-credit records that disagree skip the order', () => {
   ;(eur.coupon_lines![0] as unknown as { meta_data: unknown[] }).meta_data.push({ id: 2, key: 'discount_amount_base_currency', value: '4.00' }, { id: 3, key: 'discount_amount_tax_base_currency', value: '0' })
   assert.equal(skip(eur), null)
   // A coupon line with no record of its type at all.
-  assert.equal(skip(order({ coupons: [{ code: 'coupon-1', discount: '1.00', info: false }] })), 'credit_conflict')
+  assert.equal(skip(order({ coupons: [{ code: 'coupon-1', discount: '1.00', info: false }] })), 'no_coupon_type')
+  assert.equal(skip(order({ coupons: [{ code: 'gift card 5', discount: '1.00', info: false }] })), 'credit_conflict')
   // A rule's line recognised by its name alone, on a line with no record.
   assert.equal(quoteInputFromWcOrder(order({ coupons: [{ code: 'rule-label-1', discount: '1.00', info: false }] }), catalogue(undefined, { rules: [labelled] }), 'recorded_prices_and_discounts').skip, null)
 })
@@ -532,4 +533,44 @@ test('a live-mode input is quoted against providers, with a settled order\'s cou
   // A code the shop no longer has is missing data: the quote is refused, not completed without the discount.
   const gone = await quote({ ...read.input, shippingOptionId: 'live:1' }, { ...providers, coupons: settledDeps({ ...deps, coupons: async () => [{ index: 0, state: 'not_found' }] }).coupons })
   assert.equal(gone.status, 'incomplete')
+})
+
+test('a price record is matched to the shop\'s 2 decimal line subtotal within half a penny per line, and prices the line', async () => {
+  // 10% off 15.95 is 14.355, which the REST API writes as a subtotal of 14.36 (or 14.35). 3 of them: 43.065, written 43.07 or 43.06.
+  const skip = (subtotal: string, quantity = 1, unit = 14.354999999999999) =>
+    quoteInputFromWcOrder(order({ lines: [{ quantity, subtotal, wdr: wdr(15.95, unit, quantity) }] }), catalogue([{ id: 10, regular: '15.95' }], { rules: [ruleRow()] }), 'recorded_prices').skip
+  for (const [subtotal, quantity] of [['14.36', 1], ['14.35', 1], ['43.07', 3], ['43.06', 3]] as const) assert.equal(skip(subtotal, quantity), null, subtotal)
+  assert.equal(skip('14.36', 1, 14.35), 'unreadable_wdr', 'a penny out')
+  assert.equal(skip('43.08', 3), 'unreadable_wdr')
+  // 15.95 + VAT 0.2: the engine takes 10% off the record's 15.95: 14.355 -> 14.36; VAT 2.872 -> 2.87; total 17.23.
+  const read = quoteInputFromWcOrder(order({ lines: [{ subtotal: '14.35', wdr: wdr(15.95, 14.355) }] }), catalogue([{ id: 10, regular: '20.00' }], { rules: [ruleRow()] }), 'recorded_prices', { recordedShipping: true })
+  const got = await quote(read.input, offlineQuoteDeps(read.overrides).deps) as CompleteQuote
+  assert.deepEqual([got.lines[0]!.unitPrice, got.totals.grandTotal], ['15.95', '17.23'])
+  // Two lines of one product under one record are one line, however each subtotal was rounded.
+  const two = order({ lines: [{ subtotal: '14.36', wdr: wdr(15.95, 14.355) }, { quantity: 3, subtotal: '43.07', wdr: wdr(15.95, 14.355, 3) }] })
+  assert.equal(quoteInputFromWcOrder(two, catalogue([{ id: 10, regular: '15.95' }], { rules: [ruleRow()] }), 'recorded_prices').skip, null)
+})
+
+test('a price record of 3 decimals prices the line', async () => {
+  // Nothing saved: 11.961 is the shop's price; the line is 11.96, VAT 2.392 -> 2.39, total 14.35.
+  const o = order({ lines: [{ subtotal: '11.96', tax: '2.39', wdr: wdr(11.961, 11.961) }], totalTax: '2.39', total: '14.35' })
+  const read = quoteInputFromWcOrder(o, catalogue([{ id: 10, regular: '12.00' }]), 'recorded_prices', { recordedShipping: true })
+  assert.equal(read.skip, null)
+  const got = await quote(read.input, offlineQuoteDeps(read.overrides).deps) as CompleteQuote
+  assert.deepEqual(quotePartsOf(got), wooPartsOf(o))
+})
+
+test('the legacy duty check is judged with the scheme of the quote, for a live quote too', () => {
+  const o = order({ country: 'DE', fees: [{ name: 'EU Import Duty', total: '4.50' }] })
+  // A GBP order with no recorded EUR rate: the input cannot tell the scheme, so the gathered quote does.
+  assert.equal(quoteInputFromWcOrder(o, catalogue(), 'live', { recordedDuty: true }).skip, null)
+  assert.equal(legacyDutySkip(o, { scheme: 'eu_ioss' }), 'legacy_duty')
+  assert.deepEqual([legacyDutySkip(o, { scheme: 'eu_ddp' }), legacyDutySkip(o, null)], [null, null])
+  assert.equal(legacyDutySkip(order({ fees: [{ total: '4.50', kind: 'duty_fee' }] }), { scheme: 'eu_ioss' }), null)
+})
+
+test('a rule that shows no cart label: its virtual line is found under the placeholder of its title', () => {
+  // As the recorder writes it: the title's placeholder stands as the label.
+  const read = quoteInputFromWcOrder(order({ coupons: [{ code: 'rule-label-1', discount: '0.50', virtual: true }] }), catalogue(undefined, { rules: [labelled] }), 'recorded_prices')
+  assert.deepEqual([read.skip, read.input.codes], [null, []])
 })

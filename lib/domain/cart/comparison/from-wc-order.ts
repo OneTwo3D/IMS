@@ -12,7 +12,7 @@ import type { QuoteDeps } from '../quote/gather-facts'
 import { applyTaxTreatment } from '../quote/steps/tax-treatment'
 import { requireDecimal, sumExact, toMoney } from '../quote/money'
 import { toQuoteCurrency } from '../quote/shop-rate'
-import type { CompleteQuote, CouponFact, FxFact, Money, ProductFact, QuoteAddress, QuoteFacts, QuoteInput, ThresholdFxFact, VatRoundingFact } from '../quote/types'
+import type { CompleteQuote, CouponFact, FxFact, Money, ProductFact, QuoteAddress, QuoteFacts, QuoteInput, TaxTreatment, ThresholdFxFact, VatRoundingFact } from '../quote/types'
 import { parseWooRules } from '../rules/parse-woo-rules'
 import type { RulesFact } from '../rules/types'
 
@@ -48,10 +48,11 @@ import type { RulesFact } from '../rules/types'
  *
  * A LINE PRICE with `_wdr_discounts` is taken from that record: `initial_price` is the unit price before the rules (ex VAT, order currency), never
  * today's price. Its figures carry float noise, so they are read from their text and rounded to 8 decimals; `discounted_price` has to be the
- * line's subtotal per unit, to the penny.
+ * line's subtotal within half a penny (the REST API writes it at 2 decimals); the price is the record's, not the rounded subtotal's.
  *
  * DUTY under the EU low-value scheme (`eu_ioss`) is always the engine's own flat duty: that is what the comparison tests. An older duty line
- * without `_wclc_fee_kind` cannot be told apart from it, so such an order is `legacy_duty`.
+ * without `_wclc_fee_kind` cannot be told apart from it, so such an order is `legacy_duty`. The input is judged with what the order holds; a
+ * `live` quote can gather a threshold rate the order did not have, so its caller asks `legacyDutySkip` again with the quote's treatment.
  *
  * HOW AN ORDER IS READ (wooPartsOf). Line subtotals already hold a price-change rule. Coupon lines are discounts, a rule's virtual coupon (named
  * by its cart label) and loyalty coupons included; a store credit line is payment, not a discount. Duty is the fee lines of a duty kind, and the
@@ -73,6 +74,7 @@ export type SkipReason =
   | 'unpriced_line' // no unit price of 2 decimals and no record of one
   | 'unreadable_wdr' | 'unknown_fee_kind'
   | 'credit_conflict' // the store-credit and coupon records disagree
+  | 'no_coupon_type' // a coupon line without any record of its type
   | 'no_shipping_line' | 'two_shipping_lines'
   | 'rule_missing' | 'coupon_missing' | 'legacy_duty'
 export type WcOrderFacts = { input: QuoteInput; overrides: Partial<QuoteFacts>; skip: null | SkipReason }
@@ -107,6 +109,8 @@ export type ReplayCatalogue = {
 
 const BASE_CURRENCY = 'GBP'
 const PAID_TOLERANCE = toDecimal('0.05')
+// What the REST API's rounding of a line subtotal can differ by.
+const HALF_PENNY = toDecimal('0.005')
 const MARKUP_CHANGE = Date.parse('2026-12-23T13:56:00Z')
 const RECORDED_ID = 'recorded'
 const TAX_CATEGORIES: Readonly<Record<string, ProductFact['taxCategory']>> = { '': 'STANDARD', standard: 'STANDARD', 'reduced-rate': 'REDUCED', 'zero-rate': 'ZERO' }
@@ -193,6 +197,15 @@ const isDispatchLine = (line: { method_title?: string; total?: string }) =>
 const isDutyFee = (fee: { name?: string; meta_data?: Meta }) =>
   Boolean(meta(fee.meta_data, '_wclc_fee_kind')) || LEGACY_DUTY_FEE_NAMES.includes((fee.name ?? '').trim())
 
+const hasLegacyDuty = (order: Order) => (order.fee_lines ?? []).filter(isDutyFee).some((fee) => !meta(fee.meta_data as Meta, '_wclc_fee_kind'))
+
+/**
+ * An older duty line cannot be told from the flat duty the engine charges under the low-value scheme. For a quote with the recorded duty; a
+ * `live` caller gives the treatment of the quote it got, as the threshold rate may only be known then.
+ */
+export const legacyDutySkip = (order: WcFullOrder, treatment: Pick<TaxTreatment, 'scheme'> | null): 'legacy_duty' | null =>
+  treatment?.scheme === 'eu_ioss' && hasLegacyDuty(order) ? 'legacy_duty' : null
+
 const classify = (order: Order) =>
   classifyWcCouponLines(order.coupon_lines ?? [], order.meta_data, order.fee_lines, { orderCurrency: order.currency, baseCurrency: BASE_CURRENCY })
 
@@ -204,6 +217,7 @@ function couponsOf(order: Order) {
     gross: sum([(line as { discount?: string }).discount ?? '0', (line as { discount_tax?: string }).discount_tax ?? '0']),
     discount: amount((line as { discount?: string }).discount ?? '0'),
     credit: classified[i]!.kind === 'STORE_CREDIT',
+    untyped: !['coupon_info', 'coupon_data'].some((key) => meta((line as { meta_data?: Meta }).meta_data, key) !== undefined),
   }))
 }
 
@@ -414,7 +428,7 @@ function wdrRecordOf(line: { meta_data?: unknown }): WdrRecord | null | undefine
 
 type PricedLine = { productId: string; quantity: number; subtotal: Decimal; total: Decimal; record?: WdrRecord }
 
-const sameRecord = (a?: WdrRecord, b?: WdrRecord) => (a && b ? a.initial.eq(b.initial) && a.discounted.eq(b.discounted) : !a && !b)
+const sameRecord = (a: WdrRecord, b: WdrRecord) => a.initial.eq(b.initial) && a.discounted.eq(b.discounted)
 
 /** The order's lines by product, or why they cannot be replayed. */
 function linesOf(order: Order, catalogue: ReplayCatalogue): PricedLine[] | SkipReason {
@@ -428,13 +442,15 @@ function linesOf(order: Order, catalogue: ReplayCatalogue): PricedLine[] | SkipR
     if (!Number.isInteger(quantity) || quantity < 1) return 'bad_quantity'
     const subtotal = amount(line.subtotal)
     const record = wdrRecordOf(line)
-    // The line's subtotal per unit is the price the record ends at.
-    if (record === null || (record && !subtotal.div(quantity).sub(record.discounted).abs().lt('0.005'))) return 'unreadable_wdr'
+    // The line's subtotal is the price the record ends at, times the quantity.
+    if (record === null || (record && subtotal.sub(record.discounted.mul(quantity)).abs().gt(HALF_PENNY))) return 'unreadable_wdr'
     const next: PricedLine = { productId, quantity, subtotal, total: amount(line.total), record }
     const known = lines.get(productId)
     if (!known) lines.set(productId, next)
     else {
-      if (!known.subtotal.mul(quantity).eq(next.subtotal.mul(known.quantity)) || !sameRecord(known.record, record)) return 'two_prices'
+      // With records the price is theirs: each subtotal is rounded on its own.
+      const samePrice = known.record && record ? sameRecord(known.record, record) : !known.record && !record && known.subtotal.mul(quantity).eq(next.subtotal.mul(known.quantity))
+      if (!samePrice) return 'two_prices'
       lines.set(productId, { ...known, quantity: known.quantity + quantity, subtotal: known.subtotal.add(next.subtotal), total: known.total.add(next.total) })
     }
   }
@@ -452,7 +468,8 @@ function productAtOrder(line: PricedLine, catalogue: ReplayCatalogue, fx: FxFact
   const unit = line.record ? line.record.initial : line.subtotal.div(line.quantity)
   // Without a rate no line is priced; the engine says so.
   if (!fx.ok) return { ...fact, salesPriceBase: regular, salePriceBase: onSale }
-  if (unit.decimalPlaces() > 2) return null
+  // A record is the shop's own price, whatever its decimals; without one only a price in pennies is a unit price.
+  if (!line.record && unit.decimalPlaces() > 2) return null
   const converted = (gbp: string) => (fx.rate === '1' ? toMoney(gbp) : toQuoteCurrency(gbp, fx))
   const is = (gbp: string | null) => gbp !== null && unit.eq(converted(gbp))
   const own = unit.div(toDecimal(fx.rate).mul(toDecimal(fx.surchargePercent).div(100).add(1))).toFixed(12)
@@ -500,8 +517,11 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
     coupon.infoId === 0 || (coupon.infoId === null && labels.has(normaliseWcCouponCode(coupon.code)))
   // A rule's coupon that is told by its name has no record of a type, which says nothing about credit.
   const named = coupons.filter((coupon) => coupon.infoId === null && virtual(coupon) && !wcCouponTextSaysStoreCredit(coupon.code, [])).map((coupon) => coupon.code.trim())
-  if (classify(order).signalProblems.some((problem) => !named.includes(problem.code)) ||
+  const untyped = coupons.filter((coupon) => coupon.untyped && !wcCouponTextSaysStoreCredit(coupon.code, [])).map((coupon) => coupon.code.trim())
+  const problems = classify(order).signalProblems.filter((problem) => !named.includes(problem.code))
+  if (problems.some((problem) => !untyped.includes(problem.code)) ||
     (order.fee_lines ?? []).some((fee) => wcCouponTextSaysStoreCredit(fee.name ?? '', []))) return skipped('credit_conflict')
+  if (problems.length > 0) return skipped('no_coupon_type')
 
   const shippingLines = shippingLinesOf(order)
   if (shippingLines.length === 0 && !lines.every((line) => catalogue.virtualProductIds.includes(line.productId))) return skipped('no_shipping_line')
@@ -553,7 +573,7 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
     }
   }
   const live: WcOrderFacts = { input, overrides: { ...settled, ...fromOrder() }, skip: null }
-  const legacyDuty = recordedDuty && dutyFees.some((fee) => kindOf(fee) === '')
+  const legacyDuty = recordedDuty && hasLegacyDuty(order)
   // In live mode the rest is gathered. Only an older duty line still needs the order's facts, to be judged.
   if (mode === 'live' && !legacyDuty) return live
 
@@ -602,8 +622,8 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
       ? { ok: true, value: coded.flatMap((coupon, index) => credits.filter((credit) => credit.index === coupon.position).map((credit) => ({ index, balance: toMoney(credit.used), currency: order.currency }))) }
       : NOT_REQUESTED,
   }
-  // An older duty line cannot be told from the flat duty the engine charges under the low-value scheme.
-  if (legacyDuty && runSteps(input, overrides, applyTaxTreatment).treatment?.scheme === 'eu_ioss') return skipped('legacy_duty')
+  const legacySkip = legacyDuty ? legacyDutySkip(order, runSteps(input, overrides, applyTaxTreatment).treatment) : null
+  if (legacySkip) return skipped(legacySkip)
   return mode === 'live' ? live : { input, overrides, skip: null }
 }
 

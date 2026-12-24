@@ -136,6 +136,8 @@ export async function fetchWooDiscountRuleRows(deps: CartReferenceDeps = {}): Pr
       if (value !== null && typeof value !== 'string' && typeof value !== 'number') return unreadable
       out[column] = value
     }
+    // Sent only for a cart rule that shows no label: the shop then names its coupon by the title.
+    if (typeof row.cart_title === 'string' && row.cart_title !== '') out.cart_title = row.cart_title
     rows.push({ ...out, usage_limit_reached: reached === '1' })
   }
   return { ok: true, value: rows }

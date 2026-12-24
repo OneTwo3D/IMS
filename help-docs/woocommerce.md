@@ -903,7 +903,7 @@ The IMS can read, without changing anything in the shop, what its cart engine ne
 
 | Read | Where it comes from | What is returned |
 |---|---|---|
-| Discount rules | helper plugin, `GET /wp-json/oti/v1/cart-reference/discount-rules` | The enabled, not deleted Woo Discount Rules rows: the columns that decide a price or show that a rule cannot be copied, and `usage_limit_reached` (yes or no). A condition keeps its options only when it is of type `cart_item_products`, or `user_role` (operator and role slugs only); any other condition is passed on as its type alone, so coupon codes and customer data named in conditions stay in the shop. No title, description, author, used coupons or usage count |
+| Discount rules | helper plugin, `GET /wp-json/oti/v1/cart-reference/discount-rules` | The enabled, not deleted Woo Discount Rules rows: the columns that decide a price or show that a rule cannot be copied, and `usage_limit_reached` (yes or no). A condition keeps its options only when it is of type `cart_item_products`, or `user_role` (operator and role slugs only); any other condition is passed on as its type alone, so coupon codes and customer data named in conditions stay in the shop. No description, author, used coupons or usage count. A title is sent (`cart_title`) only for a cart rule that shows no cart label: the shop then shows the title to the customer as the coupon's name |
 | Customer roles | helper plugin, `GET /wp-json/oti/v1/cart-reference/customer-roles?ids=` | Role slugs of at most 100 user ids per request. No name, e-mail address or login |
 | Coupons | WooCommerce REST API, `coupons?code=`, one request per code | The fields a coupon is judged by. E-mail restrictions are reduced to yes or no inside the reader; `used_by` is not asked for; the code is not passed on |
 | Free shipping | WooCommerce REST API, shipping zones with their locations and methods | The `free_shipping` methods of every zone, the rest-of-the-world zone included. `min_amount` is in GBP |
@@ -923,7 +923,8 @@ The four helper-plugin routes are signed with the webhook secret over the timest
 | Discount rules | The rule rows; a cart label becomes `rule-label-<n>`, and any text that is not an identifier, number or date is blanked |
 | Coupons used by the orders | The fields a coupon is judged by, under `coupon-<n>`. Of e-mail restrictions only whether there is one; no `used_by`, no description |
 | Customer roles | Per placeholder customer: `customer`, `subscriber`, `wholesale`, anything else as `other` |
-| Order meta | Also the gateway's fee and net amount (`_paypal_*`, `_stripe_*`) and Stripe's payout currency (PayPal stores none). No cost of goods |
+| Order meta | Also the gateway's fee and net amount (`_paypal_*`, `_stripe_*`) and Stripe's payout currency (PayPal stores none). No cost of goods. Meta that is not on the keep list is dropped, name included; only the number dropped is recorded |
+| Order line SKUs | Kept where a product of the recording has that SKU, otherwise a placeholder |
 | A line's price record (`_wdr_discounts`) | Unit price before and after the rules, the saved amount, and per applied rule its id, type and figures. No title or label |
 | Coupon lines | Whether `coupon_info` holds id 0 (a discount rule's own coupon, named `rule-label-<n>`) or a real coupon's (replaced). The shop is asked only about real ones |
 

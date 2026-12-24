@@ -7,7 +7,7 @@ has to match the order to the penny on all seven parts (line prices, discounts, 
 is written by hand; the sums of each case are in its `sum`.
 
 **Cases from recorded orders are never committed.** A recording holds the shop's prices and discount rules. Keep the case files in a directory outside the
-repository and run the test with `CART_REPLAY_REAL_DIR=<directory>`; the test refuses a directory inside the checkout, and a file here that says `real`.
+repository and run the test with `CART_REPLAY_REAL_DIR=<directory>`; the test refuses a directory inside any git work tree (symlinks followed), and a file here that says `real`.
 
 ## A file
 
