@@ -5,8 +5,9 @@ import type { Adjustment, DiscountRule, RuleCondition, RuleFilter, RulesFact } f
  *
  * Whatever rules/types.ts cannot express is refused, never approximated, and ONE refusal refuses the whole set. `why` is one of the words
  * written here; no text of the shop reaches it. One exception: a rule that was already over at the pricing instant is left out instead of
- * refusing, whatever is wrong with it, provided both its dates can be read. A rule the engine can express stays in the set, over or not, and
- * the engine judges it by the quote's instant. A rule not yet started is not left out.
+ * refusing for anything in its content, provided both its dates can be read. A row with a bad id or an unreadable usage flag is not read at all,
+ * so it refuses even when over. A rule the engine can express stays in the set, over or not, and the engine judges it by the quote's instant. A
+ * rule not yet started is not left out.
  *
  * DATES AND CHANGE TIMES. The shop saves a date as strtotime() of the site's wall clock (WDR/Helpers/Rule.php 1310-1313, WordPress runs PHP in
  * UTC) and compares it with current_time('timestamp'), the wall clock of now counted as if it were UTC (WDR/Models/DBTable.php 191-194). So
@@ -24,7 +25,7 @@ import type { Adjustment, DiscountRule, RuleCondition, RuleFilter, RulesFact } f
  * CART-COUPON LABELS. The shop makes one coupon of the rules that share a label (WDR/Controllers/ManageDiscount.php 922: the label through
  * the filter `woocommerce_coupon_code`, then lower case). A label PHP finds empty ('' or '0') is replaced by the rule's title
  * (WDR/Helpers/Helper.php 237-253), which the plugin does not send. That filter runs WooCommerce's coupon-code sanitiser, which is not
- * reproduced here, so a label with `&` or `<` cannot be compared either. Both are refused when there is more than one cart-coupon rule.
+ * reproduced here, so a label with `&`, `<` or a backslash cannot be compared either. Both are refused when there is more than one cart-coupon rule.
  */
 
 export type WooIdMaps = {
@@ -338,7 +339,7 @@ export function parseWooRules(rows: unknown[], maps: WooIdMaps, at: Date): Rules
   // The shop collapses cart coupons of one label into one. A rule already over takes part in none.
   const coupons = parsed.filter(({ rule }) => rule.applyAs === 'cart_coupon' && !(rule.dateTo !== null && Date.parse(rule.dateTo) < at.getTime()))
   // A label that cannot be compared could be any other rule's, so then every one of them is refused.
-  const unknown = coupons.some(({ label }) => label === null || /[&<]/.test(label))
+  const unknown = coupons.some(({ label }) => label === null || /[&<\\]/.test(label))
   for (const { rule, label } of coupons) {
     if (coupons.length > 1 && (unknown || coupons.some((other) => other.rule !== rule && other.label === label))) unsupported.push({ ruleId: rule.id, why: 'same_cart_label' })
   }

@@ -140,6 +140,16 @@ test('a per-currency minimum of "0" is no minimum, not "convert the GBP one"', a
   assert.deepEqual(empty.rejectedCodes, [{ index: 0, reason: 'minimum_spend' }])
 })
 
+test('a per-currency maximum of "0" is no maximum, not "convert the GBP one"', async () => {
+  const eur = (maximum_amount: string) => [{ key: '_coupon_currency_data', value: { EUR: { minimum_amount: '', maximum_amount } } }]
+  const zero = await found({ maximum_amount: '5', meta_data: eur('0') })
+  assert.deepEqual(zero.perCurrency.EUR, { amount: null, minimumSpend: null, maximumSpend: '0' })
+  assert.deepEqual(judge(zero).acceptedCoupons, [0])
+  // An empty value falls back to the converted GBP maximum of 6 EUR.
+  const empty = judge(await found({ maximum_amount: '5', meta_data: eur('') }))
+  assert.deepEqual(empty.rejectedCodes, [{ index: 0, reason: 'maximum_spend' }])
+})
+
 test('usage_count at usage_limit sets usageLimitReached', async () => {
   assert.equal((await found({ usage_limit: 3, usage_count: 3 })).usageLimitReached, true)
   assert.equal((await found({ usage_limit: 3, usage_count: 2 })).usageLimitReached, false)
@@ -212,11 +222,11 @@ test("a store-credit coupon's amount is its balance, in GBP", async () => {
 
 test('malformed currency data is a failed read, never the GBP amount', async () => {
   const { wooBalanceProvider } = await load()
-  for (const value of ['junk', 5, ['x'], { EUR: 'junk' }, { EUR: [] }, { EUR: { coupon_amount: 30 } }, { EUR: { coupon_amount: 'x' } }]) {
+  for (const value of ['junk', 5, ['x'], { EUR: 'junk' }, { EUR: [] }, { EUR: { coupon_amount: 30 } }, { EUR: { coupon_amount: 'x' } }, { EUR: { coupon_amount: [] } }]) {
     const provider = wooBalanceProvider(port({ [CODES.credit]: coupon({ discount_type: 'smart_coupon', meta_data: [{ key: '_coupon_currency_data', value }] }) }))
     assert.deepEqual(await provider.balances([CODES.credit], 'EUR'), { ok: false, reason: 'error', code: 'woo_unreadable' }, JSON.stringify(value))
   }
-  for (const value of ['', null, [], {}, { USD: { coupon_amount: '1' } }]) {
+  for (const value of ['', null, [], {}, { USD: { coupon_amount: '1' } }, { EUR: {} }, { EUR: { coupon_amount: '' } }, { EUR: { coupon_amount: null } }]) {
     const provider = wooBalanceProvider(port({ [CODES.credit]: coupon({ discount_type: 'smart_coupon', meta_data: [{ key: '_coupon_currency_data', value }] }) }))
     assert.deepEqual(await provider.balances([CODES.credit], 'EUR'), { ok: true, value: [{ index: 0, balance: '10.00', currency: 'GBP' }] }, JSON.stringify(value))
   }
@@ -296,6 +306,14 @@ test('a rules read failure is a refusal', async () => {
   assert.deepEqual(await wooRulesSource({ maps: async () => maps, read: answer({}, 500) })(at), failed('rules_unreadable'))
   assert.deepEqual(await wooRulesSource({ maps: async () => { throw new Error('no maps') }, read: answer({ ok: true, rules: [] }) })(at), failed('maps_unreadable'))
   assert.deepEqual(await wooRulesSource({ maps: async () => maps, read: answer({ ok: true, rules: [] }) })(at), { ok: true, rules: [] })
+})
+
+test('an unexpected error while the rules are read into the engine is a refusal, not a rejected promise', async () => {
+  const { wooRulesSource } = await load()
+  const rule = { id: '1', enabled: '1', deleted: '0', exclusive: '0', priority: '1', filters: '{"1":{"type":"products","method":"in_list","value":["1"]}}', conditions: '[]', product_adjustments: '{"type":"percentage","value":"10"}', discount_type: 'wdr_simple_discount', usage_limit_reached: 0 }
+  const full = Object.fromEntries(['apply_to', 'cart_adjustments', 'buy_x_get_x_adjustments', 'buy_x_get_y_adjustments', 'bulk_adjustments', 'set_adjustments', 'other_discounts', 'date_from', 'date_to', 'usage_limits', 'rule_language', 'additional', 'max_discount_sum', 'modified_on'].map((key) => [key, null]))
+  const broken = { ...maps, productIdByExternal: { get: () => { throw new TypeError('boom') } } as never }
+  assert.deepEqual(await wooRulesSource({ maps: async () => broken, read: answer({ ok: true, rules: [{ ...full, ...rule }] }) })(new Date('2026-12-24T10:00:00Z')), { ok: false, unsupported: [{ ruleId: '*', why: 'rules_unreadable' }] })
 })
 
 test('roles: a guest has none to read, a customer is looked up by the shop id, and a failure throws', async () => {

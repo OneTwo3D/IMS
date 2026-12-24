@@ -22,7 +22,11 @@ import type { RulesFact } from '../rules/types'
 
 // --- Discount rules ---
 
-/** `maps` is the caller's: the IMS holds no external category ids and one external id per product, so it cannot be read from the database alone. */
+/**
+ * `maps` is the caller's: the IMS holds no external category ids and one external id per product, so it cannot be read from the database alone.
+ * The returned function takes the quote's `pricedAt` as `at`: it decides which rules are left out as already over, and the engine judges the
+ * rest at that same instant.
+ */
 export function wooRulesSource(deps: { maps: () => Promise<WooIdMaps>; read?: CartReferenceDeps }): (at: Date) => Promise<RulesFact> {
   return async (at) => {
     const failed = (why: RuleRefusal): RulesFact => ({ ok: false, unsupported: [{ ruleId: '*', why }] })
@@ -39,7 +43,11 @@ export function wooRulesSource(deps: { maps: () => Promise<WooIdMaps>; read?: Ca
     } catch {
       return failed('maps_unreadable')
     }
-    return parseWooRules(rows.value, maps, at)
+    try {
+      return parseWooRules(rows.value, maps, at)
+    } catch {
+      return failed('rules_unreadable')
+    }
   }
 }
 

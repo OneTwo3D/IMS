@@ -249,7 +249,7 @@ test('a cart-coupon rule the shop names by its title is refused beside any other
 })
 
 test('a label the shop may rewrite is refused beside another cart-coupon rule', () => {
-  for (const label of ['Nuts & Bolts', 'Under <5']) {
+  for (const label of ['Nuts & Bolts', 'Under <5', 'Nuts \\ Bolts']) {
     const one = row({ id: '1', product_adjustments: cartRule(label) })
     assert.deepEqual(refused([one, row({ id: '2', product_adjustments: cartRule('Other') })]).map((u) => u.why), ['same_cart_label', 'same_cart_label'], label)
     assert.equal(parsed([one, row({ id: '2' })]).length, 2, label)
@@ -280,6 +280,14 @@ test('an expressible rule stays when over, and its label collides with nothing',
   const coupon = (id: string, over: Record<string, unknown> = {}) => row({ id, product_adjustments: cartRule('Sale'), ...over })
   assert.deepEqual(parsed([coupon('1', JANUARY), coupon('2')]).map((r) => r.id), ['1', '2'])
   assert.equal(refused([coupon('1', JANUARY), coupon('2')], maps, new Date('2026-01-15T00:00:00Z')).length, 2)
+})
+
+test('in the same-label check a rule still counts at its last instant and not after it', () => {
+  const coupon = (id: string, over: Record<string, unknown> = {}) => row({ id, product_adjustments: cartRule('Sale'), ...over })
+  const rows = [coupon('1', JANUARY), coupon('2')]
+  const end = Date.parse('2026-01-31T23:59:00.999Z')
+  assert.deepEqual(refused(rows, maps, new Date(end)).map((u) => u.why), ['same_cart_label', 'same_cart_label'])
+  assert.equal(parsed(rows, maps, new Date(end + 1)).length, 2)
 })
 
 const LIVE_ROW = {

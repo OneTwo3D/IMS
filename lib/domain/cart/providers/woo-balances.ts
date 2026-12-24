@@ -29,7 +29,9 @@ function ownAmount(coupon: Obj, currency: string): { amount: unknown } | null | 
   const entry = value[currency]
   if (entry === undefined) return null
   if (!isObject(entry)) return 'malformed'
-  return empty(entry.coupon_amount) ? null : { amount: entry.coupon_amount }
+  // At amount level only nothing stored is "none": an empty list there is not an amount and is refused by the caller.
+  const amount = entry.coupon_amount
+  return amount === undefined || amount === null || amount === '' ? null : { amount }
 }
 
 export function wooBalanceProvider(port: WooGetPort): BalanceProvider {
