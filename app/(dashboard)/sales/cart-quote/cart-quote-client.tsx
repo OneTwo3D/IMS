@@ -15,10 +15,10 @@ import { Select } from '@/components/ui/select'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
 import type { Quote, QuoteLine } from '@/lib/domain/cart/quote/types'
-import { toIsoCountryCode } from '@/lib/countries'
 
 import {
-  EMPTY_FORM, STEP_NAMES, buildRequest, latestOnly, money, pricedShippingRows, reasonText, silentSources, traceText, type BasketFormState,
+  EMPTY_FORM, STEP_NAMES, addShippingRow, applyCustomer, buildRequest, latestOnly, money, pricedShippingRows, reasonText, removeShippingRow, setShippingRow,
+  shippingRowNumber, silentSources, traceText, type BasketFormState,
 } from './quote-texts'
 
 export type QuoteCustomer = {
@@ -64,19 +64,9 @@ export function BasketForm({ initial = EMPTY_FORM, customers, currencies, freeOp
       <Input id={id} maxLength={200} value={form[key]} onChange={(event) => update({ [key]: event.target.value })} />
     </Field>
   )
-  const chooseCustomer = (customerId: string) => {
-    const customer = customers.find((c) => c.id === customerId)
-    const address = customer?.shippingAddress ?? customer?.billingAddress
-    update({
-      customerId,
-      ...(customer && { vatNumber: customer.taxNumber ?? '', company: customer.company ?? '' }),
-      ...(address && {
-        country: toIsoCountryCode(address.country) ?? '', state: address.county ?? '', postcode: address.postcode ?? '',
-        city: address.city ?? '', line1: address.line1 ?? '', line2: address.line2 ?? '',
-      }),
-    })
-  }
+  const chooseCustomer = (customerId: string) => update(applyCustomer(form, customers.find((c) => c.id === customerId) ?? null))
   const rows = pricedShippingRows(form.shipping)
+  const unpricedChoice = form.shipping.find((row) => row.key === form.shippingOptionId && row.net.trim() === '')
 
   return (
     <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); onSubmit(form) }}>
@@ -154,29 +144,34 @@ export function BasketForm({ initial = EMPTY_FORM, customers, currencies, freeOp
 
       <fieldset className="space-y-2">
         <legend className="font-semibold">Test shipping (amounts in the chosen currency, without VAT)</legend>
-        {form.shipping.map((row, index) => {
-          const change = (patch: Partial<typeof row>) => update({ shipping: form.shipping.map((r, i) => (i === index ? { ...r, ...patch } : r)) })
+        {form.shipping.map((row) => {
+          const number = shippingRowNumber(row.key)
           return (
-            <div key={index} className="grid grid-cols-2 gap-2">
-              <Field id={`cq-ship-label-${index}`} label={`Shipping name ${index + 1}`}>
-                <Input id={`cq-ship-label-${index}`} maxLength={200} value={row.label} onChange={(event) => change({ label: event.target.value })} />
+            <div key={row.key} className="flex flex-wrap items-end gap-2">
+              <Field id={`cq-ship-label-${row.key}`} label={`Shipping name ${number}`}>
+                <Input id={`cq-ship-label-${row.key}`} maxLength={200} value={row.label} onChange={(event) => update(setShippingRow(form, row.key, { label: event.target.value }))} />
               </Field>
-              <Field id={`cq-ship-net-${index}`} label={`Shipping price ${index + 1}`}>
-                <Input id={`cq-ship-net-${index}`} inputMode="decimal" pattern={MONEY_PATTERN} value={row.net} onChange={(event) => change({ net: event.target.value })} />
+              <Field id={`cq-ship-net-${row.key}`} label={`Shipping price ${number}`}>
+                <Input id={`cq-ship-net-${row.key}`} inputMode="decimal" pattern={MONEY_PATTERN} value={row.net} onChange={(event) => update(setShippingRow(form, row.key, { net: event.target.value }))} />
               </Field>
+              {form.shipping.length > 1 && (
+                <Button type="button" variant="outline" size="sm" onClick={() => update(removeShippingRow(form, row.key))}>
+                  Remove<span className="sr-only"> shipping price {number}</span>
+                </Button>
+              )}
             </div>
           )
         })}
         {form.shipping.length < 5 && (
-          <Button type="button" variant="outline" size="sm" onClick={() => update({ shipping: [...form.shipping, { label: 'Test shipping', net: '' }] })}>
+          <Button type="button" variant="outline" size="sm" onClick={() => update(addShippingRow(form))}>
             Add a shipping price
           </Button>
         )}
         <Field id="cq-ship-option" label="Chosen shipping option">
           <Select id="cq-ship-option" value={form.shippingOptionId} onChange={(event) => update({ shippingOptionId: event.target.value })}>
-            <option value="">None</option>
-            {rows.map((row, index) => <option key={`test-${index + 1}`} value={`test-${index + 1}`}>{row.label} ({row.net})</option>)}
-            {rows.length === 0 && <option value="test-1">The first typed price</option>}
+            <option value="">None chosen</option>
+            {rows.map((row) => <option key={row.key} value={row.key}>{row.label} ({row.net})</option>)}
+            {unpricedChoice && <option value={unpricedChoice.key}>Shipping price {shippingRowNumber(unpricedChoice.key)} (no price yet)</option>}
             {freeOptions.map((option) => <option key={option.id} value={option.id}>{option.label} (free shipping)</option>)}
           </Select>
         </Field>

@@ -1,5 +1,7 @@
+import type { AddressData } from '@/app/actions/customers'
 import type { IncompleteReason, QuoteInput, QuoteTraceEntry } from '@/lib/domain/cart/quote/types'
 import type { CartTestOptions } from '@/lib/domain/cart/test-quote'
+import { toIsoCountryCode } from '@/lib/countries'
 import { formatMoneyCodeExact } from '@/lib/utils'
 
 /** The words and the pure parts of the "Cart test quote" page. Types only from lib/domain/cart: this file is part of the browser bundle. */
@@ -118,7 +120,8 @@ export type BasketFormState = {
   customerId: string; customerType: 'private' | 'business'; vatNumber: string; eori: string
   country: string; state: string; postcode: string; city: string; line1: string; line2: string; company: string
   currency: string; codes: string
-  shipping: { label: string; net: string }[]; shippingOptionId: string
+  /** A row's key stays with it for as long as it exists. `shippingOptionId` is the chosen row's key, a free shipping option's id, or '' for no choice. */
+  shipping: { key: string; label: string; net: string }[]; shippingOptionId: string
   duty: { duty: string; salesTax: string; additional: string; excise: string; handling: string }
   businessId: 'valid' | 'invalid' | 'unavailable'
 }
@@ -127,16 +130,62 @@ export const EMPTY_FORM: BasketFormState = {
   lines: [], customerId: '', customerType: 'private', vatNumber: '', eori: '',
   country: '', state: '', postcode: '', city: '', line1: '', line2: '', company: '',
   currency: 'GBP', codes: '',
-  shipping: [{ label: 'Test shipping', net: '' }], shippingOptionId: 'test-1',
+  shipping: [{ key: 'row-1', label: 'Test shipping', net: '' }], shippingOptionId: 'row-1',
   duty: { duty: '', salesTax: '', additional: '', excise: '', handling: '' },
   businessId: 'invalid',
 }
 
 const given = (value: string) => value.trim() || null
 
-/** The typed rows that have a price; the option ids `test-1`, `test-2`, ... follow this order. */
+const priced = (row: { net: string }) => row.net.trim() !== ''
+/** The typed rows that have a price. The server numbers their options `test-1`, `test-2`, ... in this order. */
 export const pricedShippingRows = (rows: BasketFormState['shipping']) =>
-  rows.filter((row) => row.net.trim() !== '').map((row) => ({ label: row.label.trim() || 'Test shipping', net: row.net.trim() }))
+  rows.filter(priced).map((row) => ({ key: row.key, label: row.label.trim() || 'Test shipping', net: row.net.trim() }))
+
+/** The id to ask for: found from the chosen row's key when the request is made, so that it follows the row. */
+function requestedOption(form: BasketFormState): string | null {
+  if (form.shippingOptionId.startsWith('free_shipping:')) return form.shippingOptionId
+  const position = pricedShippingRows(form.shipping).findIndex((row) => row.key === form.shippingOptionId)
+  return position === -1 ? null : `test-${position + 1}`
+}
+
+export const shippingRowNumber = (key: string) => Number(key.slice('row-'.length))
+
+export function addShippingRow(form: BasketFormState): BasketFormState {
+  const number = Math.max(0, ...form.shipping.map((row) => shippingRowNumber(row.key))) + 1
+  return { ...form, shipping: [...form.shipping, { key: `row-${number}`, label: 'Test shipping', net: '' }] }
+}
+
+/** A chosen row that loses its price is chosen no longer. */
+export function setShippingRow(form: BasketFormState, key: string, patch: { label?: string; net?: string }): BasketFormState {
+  const shipping = form.shipping.map((row) => (row.key === key ? { ...row, ...patch } : row))
+  const lost = form.shippingOptionId === key && form.shipping.some((row) => row.key === key && priced(row)) && !shipping.some((row) => row.key === key && priced(row))
+  return { ...form, shipping, shippingOptionId: lost ? '' : form.shippingOptionId }
+}
+
+export function removeShippingRow(form: BasketFormState, key: string): BasketFormState {
+  return { ...form, shipping: form.shipping.filter((row) => row.key !== key), shippingOptionId: form.shippingOptionId === key ? '' : form.shippingOptionId }
+}
+
+export type FormCustomer = { id: string; company: string | null; taxNumber: string | null; shippingAddress: AddressData | null; billingAddress: AddressData | null }
+
+/** Every field that describes a customer is set or emptied, for Guest (`null`) too: nothing of the previous choice stays. */
+export function applyCustomer(form: BasketFormState, customer: FormCustomer | null): BasketFormState {
+  const address = customer?.shippingAddress ?? customer?.billingAddress
+  return {
+    ...form,
+    customerId: customer?.id ?? '',
+    company: customer?.company ?? '',
+    vatNumber: customer?.taxNumber ?? '',
+    eori: '', // none is held for a customer
+    country: toIsoCountryCode(address?.country) ?? '',
+    state: address?.county ?? '',
+    postcode: address?.postcode ?? '',
+    city: address?.city ?? '',
+    line1: address?.line1 ?? '',
+    line2: address?.line2 ?? '',
+  }
+}
 
 export function buildRequest(form: BasketFormState, pricedAt: string): { input: QuoteInput; options: CartTestOptions } {
   const amounts = Object.entries(form.duty).map(([key, value]) => [key, value.trim() || '0'] as const)
@@ -155,12 +204,12 @@ export function buildRequest(form: BasketFormState, pricedAt: string): { input: 
       billTo: null,
       currency: form.currency,
       codes: form.codes.split(/[\s,]+/).filter(Boolean),
-      shippingOptionId: form.shippingOptionId || null,
+      shippingOptionId: requestedOption(form),
       pricedAt,
     },
     options: {
       providers: 'test',
-      testShipping: pricedShippingRows(form.shipping),
+      testShipping: pricedShippingRows(form.shipping).map(({ label, net }) => ({ label, net })),
       testDuty: dutyGiven
         ? { state: amounts.some(([, value]) => Number(value) > 0) ? 'usable' : 'none', ...duty, unionHandling: '0', currency: form.currency }
         : null,

@@ -155,7 +155,7 @@ test('the form becomes the request: no country is no address, blank test values 
   assert.deepEqual(empty.options, { providers: 'test', testShipping: [], testDuty: null, testBusinessId: 'invalid' })
   const full = buildRequest({
     ...EMPTY_FORM, lines: [{ productId: 'p1', label: 'x', quantity: '3' }], customerId: 'c1', country: 'GB', postcode: ' CB1 1AA ', codes: ' ONE, two\nthree ',
-    shipping: [{ label: 'Courier', net: '3.95' }, { label: '', net: '' }], duty: { duty: '2', salesTax: '', additional: '', excise: '', handling: '' },
+    shipping: [{ key: 'row-1', label: 'Courier', net: '3.95' }, { key: 'row-2', label: '', net: '' }], shippingOptionId: 'row-1', duty: { duty: '2', salesTax: '', additional: '', excise: '', handling: '' },
   }, at)
   assert.deepEqual(full.input.lines, [{ productId: 'p1', quantity: 3 }])
   assert.deepEqual(full.input.customer, { kind: 'customer', customerId: 'c1' })
@@ -174,4 +174,84 @@ test('the sidebar links the page only with the switch on and sales.create', asyn
   assert.ok(html('ADMIN', true).includes(link) && html('ADMIN', true).includes('Cart test quote'))
   assert.ok(html('MANAGER', true).includes(link))
   for (const off of [html('ADMIN', false), html('ADMIN'), html('FINANCE', true), html('WAREHOUSE', true), html('READONLY', true), html('SUPPLIER', true)]) assert.ok(!off.includes(link))
+})
+
+// --- The chosen shipping option follows its row ---
+
+const shippingForm = async () => {
+  const { EMPTY_FORM } = await texts()
+  return { ...EMPTY_FORM, shippingOptionId: 'row-2', shipping: [{ key: 'row-1', label: 'A', net: '1' }, { key: 'row-2', label: 'B', net: '2' }, { key: 'row-3', label: 'C', net: '3' }] }
+}
+/** The typed price the request chooses, or null where it chooses none. */
+const chosenInRequest = async (form: unknown) => {
+  const { buildRequest } = await texts()
+  const { input, options } = buildRequest(form as Parameters<typeof buildRequest>[0], '2026-12-01T10:00:00.000Z')
+  if (input.shippingOptionId === null) return null
+  return options.testShipping![Number(input.shippingOptionId.replace('test-', '')) - 1] ?? input.shippingOptionId
+}
+const B = { label: 'B', net: '2' }
+
+test('clearing the price of another row keeps the chosen row', async () => {
+  const { setShippingRow } = await texts()
+  assert.deepEqual(await chosenInRequest(await shippingForm()), B)
+  assert.deepEqual(await chosenInRequest(setShippingRow(await shippingForm(), 'row-1', { net: '' })), B)
+})
+
+test('removing another row keeps the chosen row and renumbers none', async () => {
+  const { removeShippingRow } = await texts()
+  const form = removeShippingRow(await shippingForm(), 'row-1')
+  assert.deepEqual(form.shipping.map((row: { key: string }) => row.key), ['row-2', 'row-3'])
+  assert.equal(form.shippingOptionId, 'row-2')
+  assert.deepEqual(await chosenInRequest(form), B)
+})
+
+test('the choice is cleared when the chosen row loses its price or is removed, and the select says so', async () => {
+  const { setShippingRow, removeShippingRow } = await texts()
+  const { BasketForm } = await client()
+  const view = (initial: unknown) => render(React.createElement(BasketForm, { initial: initial as never, customers: [], currencies: [], freeOptions: [], pending: false, onSubmit() {} }))
+  for (const form of [setShippingRow(await shippingForm(), 'row-2', { net: ' ' }), removeShippingRow(await shippingForm(), 'row-2')]) {
+    assert.equal(form.shippingOptionId, '')
+    assert.equal(await chosenInRequest(form), null)
+    assert.match(view(form), /<option value="" selected="">None chosen<\/option>/)
+  }
+  assert.match(view(await shippingForm()), /<option value="row-2" selected="">B \(2\)<\/option>/)
+})
+
+test('the first row is chosen at the start, shown as having no price until it has one', async () => {
+  const { EMPTY_FORM, setShippingRow } = await texts()
+  const { BasketForm } = await client()
+  const html = render(React.createElement(BasketForm, { customers: [], currencies: [], freeOptions: [], pending: false, onSubmit() {} }))
+  assert.match(html, /<option value="row-1" selected="">Shipping price 1 \(no price yet\)<\/option>/)
+  assert.deepEqual(await chosenInRequest(setShippingRow(EMPTY_FORM, 'row-1', { net: '4' })), { label: 'Test shipping', net: '4' })
+})
+
+// --- Choosing a customer replaces everything of the previous one ---
+
+const customerA = {
+  id: 'a', company: 'A GmbH', taxNumber: 'DE123456789', billingAddress: null,
+  shippingAddress: { line1: 'A line 1', line2: 'A line 2', city: 'Berlin', county: 'BE', postcode: '10115', country: 'DE' },
+}
+const customerB = { id: 'b', company: 'B Ltd', taxNumber: 'GB1', shippingAddress: null, billingAddress: null }
+const customerC = {
+  id: 'c', company: null, taxNumber: null, shippingAddress: null,
+  billingAddress: { line1: 'C line 1', city: 'Paris', postcode: '75001', country: 'FR' },
+}
+const OF_CUSTOMER = ['customerId', 'company', 'vatNumber', 'eori', 'country', 'state', 'postcode', 'city', 'line1', 'line2'] as const
+const afterA = async (next: typeof customerA | typeof customerB | typeof customerC | null) => {
+  const { EMPTY_FORM, applyCustomer } = await texts()
+  const form = applyCustomer({ ...applyCustomer(EMPTY_FORM, customerA), eori: 'DE999' }, next)
+  return Object.fromEntries(OF_CUSTOMER.map((key) => [key, form[key]]))
+}
+const nothing = Object.fromEntries(OF_CUSTOMER.map((key) => [key, '']))
+
+test('a customer with no address held leaves none of the previous address', async () => {
+  assert.deepEqual(await afterA(customerB), { ...nothing, customerId: 'b', company: 'B Ltd', vatNumber: 'GB1' })
+})
+
+test('choosing Guest empties everything of the previous customer', async () => {
+  assert.deepEqual(await afterA(null), nothing)
+})
+
+test('a customer with an address replaces every field', async () => {
+  assert.deepEqual(await afterA(customerC), { ...nothing, customerId: 'c', country: 'FR', postcode: '75001', city: 'Paris', line1: 'C line 1' })
 })
