@@ -60,9 +60,9 @@ Step 3 (`quote/steps/coupons.ts`) does what WooCommerce does; the header of that
 - Store credit is not a discount; it is kept for the payment step. A free-shipping coupon takes its amount off and opens free shipping in step 4.
 - A coupon the engine cannot judge makes the quote incomplete with `unsupported_coupon`: one it does not understand or was not given, one whose usage limit is reached, one bound to an e-mail address (store credit bound to an address is taken, with the trace entry `credit_email_restricted`; enforcing the address is not built).
 
-## Complete and incomplete
+A line's `net` is never below 0. Where a line has a fraction of a penny, a coupon can take under a penny more than is left of it. Each total is also rounded on its own, so `goodsSubtotal` less the rule and coupon totals can differ from `goodsNet` by a whole penny (a subtotal of 10.00 with a rule discount of 0.005 gives a rule total of 0.01 and a `goodsNet` of 10.00). Read each total as it is; never derive one from the others.
 
-A line's `net` is never below 0. Where a line has a fraction of a penny, a coupon can take under a penny more than is left of it, so `goodsSubtotal` less the rule and coupon totals can differ from `goodsNet` by under a penny per line. Read each total as it is; never derive one from the others.
+## Complete and incomplete
 
 A quote is complete, with a grand total and an amount due, or incomplete, with reasons and no grand total. A step that cannot run adds its reason and the later steps still run where they can. Each reason is listed once, in this order:
 
