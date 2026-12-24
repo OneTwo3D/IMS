@@ -7,9 +7,8 @@ import { isShadowedObligation } from './ledger-standing'
  * (`allocationBatchAmount`) and — since this branch — the journal it was staged into
  * (`allocationBatchSyncLogId`).
  *
- * TWO un-stage sites clear all of that on an order that is NOT being refunded:
- * `resetAllocationAccountingIfStaged` (an allocation edit, a release, an order cancellation) and
- * `releaseOverallocations` (the rebalancer). Clearing it does two separate harms, and the second is
+ * `resetAllocationAccountingIfStaged` can clear all of that on an order that is NOT being refunded
+ * (an allocation edit, a release, an order cancellation). Clearing it does two separate harms, and the second is
  * only possible because of the first:
  *
  *   1. IT DESTROYS THE ONLY RECORD OF A POSTED DEBIT. `allocationBatchAmount` is what a later

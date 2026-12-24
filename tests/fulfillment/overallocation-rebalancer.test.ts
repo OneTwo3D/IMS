@@ -650,11 +650,6 @@ function seedStagedOverallocation(
   }
 }
 
-/** o3d-o97 r4: the record that the un-stage was WITHHELD because the A2 debit still stands. */
-function stageRetainedEntries() {
-  return state.txActivity.filter((entry) => entry.action === 'allocation_accounting_stage_retained')
-}
-
 /** The A2 un-stage write, distinguished from the ALLOCATED→PROCESSING status write. */
 function unstageWrite() {
   return state.salesOrderUpdates.find((data) => 'inventoryAllocatedDate' in data)
@@ -682,130 +677,32 @@ function shipmentIds(): string[] {
   return state.shipments.map((shipment) => shipment.id).sort()
 }
 
-test('releaseOverallocations clears inventoryAllocatedBatchRef in the same update as the stamp (o3d-0qoo)', async () => {
-  // o3d-o97 r4: the clear only happens where the A2 debit is positively known NOT to stand, so the
-  // fixture says so. o3d-o97 r5: and it says so with A2's OWN RECORD — a recorded debit of exactly
-  // £0.00 — rather than with a journal STATUS. r4 used a CANCELLED journal here, which is an
-  // abandonment written by a sweep or an operator and proves nothing about whether pounds moved.
-  reset()
-  seedStagedOverallocation({ allocationBatchAmount: 0, allocationBatchSyncLogId: 'a2-log-1', journalStatus: 'CANCELLED' })
-  const { releaseOverallocations } = await loadRebalancer()
+// A release takes units off; it adds none. So on a stamped order it touches neither the A2 stamp and its recorded debit nor
+// any row's pins: the released scope's record is re-filed (the reversal tests below). Clearing them first, as this pass once
+// did, left nothing to reverse and the released units' cost stood in Allocated Inventory.
+for (const [name, a2] of [
+  ['a recorded debit of £0.00', { allocationBatchAmount: 0, allocationBatchSyncLogId: 'a2-log-1', journalStatus: 'CANCELLED' }],
+  ['a posted journal', { allocationBatchAmount: 40, allocationBatchSyncLogId: 'a2-log-1', journalStatus: 'SYNCED' }],
+  ['a cancelled journal', { allocationBatchAmount: 40, allocationBatchSyncLogId: 'a2-log-1', journalStatus: 'CANCELLED' }],
+  ['no journal attribution', { allocationBatchAmount: 40 }],
+] as const) {
+  test(`releaseOverallocations leaves the A2 stamp, debit and pins alone on a stamped order with ${name}`, async () => {
+    reset()
+    seedStagedOverallocation(a2)
+    const { releaseOverallocations } = await loadRebalancer()
 
-  const result = await releaseOverallocations(
-    [{ productId: 'product-1', warehouseId: 'warehouse-1' }],
-    { source: 'stock_adjustment', referenceId: 'adj-1' },
-  )
+    const result = await releaseOverallocations(
+      [{ productId: 'product-1', warehouseId: 'warehouse-1' }],
+      { source: 'stock_adjustment', referenceId: 'adj-1' },
+    )
 
-  assertNoSwallowedFailure()
-  assert.equal(result.released, 1, 'the overallocated unit was actually released')
-  assert.deepEqual(state.deletedAllocationIds, ['alloc-1'])
-
-  const write = unstageWrite()
-  assert.ok(write, 'the A2 un-stage write must have happened')
-  // deepEqual, not a per-key lookup: it proves the ref key is PRESENT and null rather than
-  // merely absent, which is exactly what an omitted Prisma field would look like.
-  assert.deepEqual(write, {
-    inventoryAllocatedDate: null,
-    inventoryAllocatedBatchRef: null,
-    allocationBatchAmount: null,
-    allocationBatchPasses: Prisma.DbNull,
-    // o3d-o97 r3: the journal ATTRIBUTION goes in the same update as the amount it describes —
-    // which journal row carried the debit, on which ledger, to which account. An order that is no
-    // longer staged must not keep describing a posting the next A2 run has not made.
-    allocationBatchSyncLogId: null,
-    allocationBatchConnector: null,
-    allocationBatchAccountCode: null,
+    assertNoSwallowedFailure()
+    assert.equal(result.released, 1, 'the over-allocated unit is released')
+    assert.deepEqual(state.deletedAllocationIds, ['alloc-1'])
+    assert.equal(unstageWrite(), undefined, 'no write to the stamp or the recorded debit')
+    assert.deepEqual(state.allocationUpdates, [], 'no blanket clear of the pins')
   })
-  // o3d-0i5y r10 asserted the OPPOSITE here — `state.allocationUpdates` empty, on the reasoning that
-  // nulling every row's `costLayerSnapshot` makes Group A2 read an empty row and post the WHOLE
-  // order again. That assertion is superseded rather than deleted (rebase onto o3d-o97 / PR #635):
-  // the merged rule keeps the STAMP wherever the debit stands, and A2 selects only on
-  // `inventoryAllocatedDate: null`, so it never looks at this order again and the second posting
-  // r10 was defending against is unreachable. This test is the branch where the debit is proved NOT
-  // to stand, so the record it clears is an empty one.
-  assert.deepEqual(state.allocationUpdates.length, 1, 'and the cost snapshots are still nulled alongside it')
-  assert.deepEqual(stageRetainedEntries(), [])
-})
-
-test('releaseOverallocations KEEPS the A2 stamp and its recorded debit when the journal POSTED (o3d-o97 r4)', async () => {
-  // THE FINDING, on the rebalancer's copy of the same un-stage. Nulling the stamp here destroys the
-  // only record of the £40 A2 put into Allocated Inventory AND puts the order back into the A2
-  // window, where the next run raises a SECOND debit at the new pins. Only the second one has a
-  // record, so a later refund's residue can only relieve that one and the first is stranded for
-  // ever. The RELEASE still happens — the over-allocated unit is still given back — but the
-  // accounting evidence survives it.
-  reset()
-  seedStagedOverallocation({ allocationBatchAmount: 40, allocationBatchSyncLogId: 'a2-log-1', journalStatus: 'SYNCED' })
-  const { releaseOverallocations } = await loadRebalancer()
-
-  const result = await releaseOverallocations(
-    [{ productId: 'product-1', warehouseId: 'warehouse-1' }],
-    { source: 'stock_adjustment', referenceId: 'adj-1' },
-  )
-
-  assertNoSwallowedFailure()
-  assert.equal(result.released, 1, 'the over-allocated unit is still released')
-  assert.deepEqual(state.deletedAllocationIds, ['alloc-1'])
-  assert.equal(unstageWrite(), undefined, 'and no un-stage write happened at all — the £40 record stays')
-  assert.equal(stageRetainedEntries().length, 1)
-  assert.match(
-    String(stageRetainedEntries()[0].description),
-    /Group A2 debited Allocated Inventory £40\.00 in total for this order; its latest pass is under journal a2-log-1 \(SYNCED\), and any earlier pass may be under another journal/,
-  )
-  assert.equal(state.allocationUpdates.length, 1, 'the pins this pass changed are still cleared')
-})
-
-test('releaseOverallocations KEEPS the A2 stamp when the journal is CANCELLED too (o3d-o97 r5)', async () => {
-  // r4 let one status through the gate: a CANCELLED journal cleared the stamp, the £40 and the
-  // attribution outright. CANCELLED is written by the cross-connector orphan sweep, by an order
-  // cancellation and by an operator, and a claimed row is retired without anyone being able to see
-  // whether the remote call had already landed — the processors post BEFORE persisting SYNCED.
-  //
-  // WORKED. A2 debits £40 under a2-log-1, which reaches Xero; the row is later marked CANCELLED.
-  // The rebalancer then releases an over-allocated unit:
-  //   r4  the stamp and the £40 are nulled, so Group A2 — which selects on
-  //       `inventoryAllocatedDate: null` — re-values the order at its new pins and raises a SECOND
-  //       debit. Allocated Inventory holds both; only the second is on record; the first is
-  //       stranded for ever with its only evidence deleted by the same write.
-  //   r5  the release still happens and the record survives it.
-  reset()
-  seedStagedOverallocation({ allocationBatchAmount: 40, allocationBatchSyncLogId: 'a2-log-1', journalStatus: 'CANCELLED' })
-  const { releaseOverallocations } = await loadRebalancer()
-
-  const result = await releaseOverallocations(
-    [{ productId: 'product-1', warehouseId: 'warehouse-1' }],
-    { source: 'stock_adjustment', referenceId: 'adj-1' },
-  )
-
-  assertNoSwallowedFailure()
-  assert.equal(result.released, 1, 'the over-allocated unit is still released')
-  assert.equal(unstageWrite(), undefined, 'and no un-stage write happened at all — the £40 record stays')
-  assert.equal(stageRetainedEntries().length, 1)
-  assert.match(
-    String(stageRetainedEntries()[0].description),
-    /latest Group A2 pass is recorded CANCELLED, which says the row was abandoned and not that the ledger was never reached/,
-  )
-  assert.equal(state.allocationUpdates.length, 1, 'the pins this pass changed are still cleared')
-})
-
-test('releaseOverallocations KEEPS the A2 stamp for an order staged before the attribution existed (o3d-o97 r4)', async () => {
-  // The legacy shape, and the one every order in the database has on the day this ships: a stamp
-  // and a recorded amount, but no journal id. Nothing can retroactively prove that batch never
-  // posted, so the record is kept — the reading that cannot strand pounds.
-  reset()
-  seedStagedOverallocation({ allocationBatchAmount: 40 })
-  const { releaseOverallocations } = await loadRebalancer()
-
-  await releaseOverallocations(
-    [{ productId: 'product-1', warehouseId: 'warehouse-1' }],
-    { source: 'stock_adjustment', referenceId: 'adj-1' },
-  )
-
-  assertNoSwallowedFailure()
-  assert.equal(unstageWrite(), undefined)
-  assert.equal(stageRetainedEntries().length, 1)
-  assert.match(String(stageRetainedEntries()[0].description), /named no journal/)
-})
+}
 
 test('releaseOverallocations skips the order entirely when a shipment is journaled (o3d-0qoo)', async () => {
   // Group B posted means the release is refused, so neither the stamp nor the ref is touched —

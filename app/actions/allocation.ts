@@ -33,6 +33,8 @@ import { roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import {
   allocateSalesOrder,
   applyAllocationReservationDelta,
+  assertOneRowAllocationEditAllowed,
+  handBackEditedAllocationsToA2,
   buildAvailableStockMap,
   canonicalAllocationQty,
   clearDormantFulfillmentPinsInTx,
@@ -44,7 +46,6 @@ import {
   refileAccountedRecordsForScope,
   releaseOrderAllocationsForDeallocationInTx,
   trimUnshippedAllocationsForRefundTx,
-  resetAllocationAccountingIfStaged,
   validateAllocationIntegrity,
   type AllocationUnallocatedLine,
 } from '@/lib/domain/sales/allocation-service'
@@ -627,7 +628,7 @@ async function applyAllocationUpdateInTx(
   // release exists to stop, arriving through a TOCTOU instead of through the floor.
   const locked = await tx.orderAllocation.findUnique({
     where: { id: allocationId },
-    select: { id: true, orderId: true, lineId: true, productId: true, warehouseId: true, qty: true },
+    select: { id: true, orderId: true, lineId: true, productId: true, warehouseId: true, qty: true, fulfillmentGraphVersion: true, createdAt: true },
   })
   if (!locked) {
     throw new Error('This allocation no longer exists — someone else changed it while you were editing. Reload and retry.')
@@ -645,8 +646,9 @@ async function applyAllocationUpdateInTx(
     throw new Error('This allocation changed while you were editing it. Reload and retry.')
   }
 
-  // A manual edit declares nothing and keeps the blanket refusal.
-  await resetAllocationAccountingIfStaged(tx, locked.orderId)
+  // A manual edit declares nothing and keeps the blanket refusal. The stamp, the pins and the recorded amount are left
+  // alone here: the record is read under lock below, before the first row write, and re-filed after it.
+  await assertOneRowAllocationEditAllowed(tx, locked.orderId)
 
   await lockStockLevels(tx, [locked.productId], Array.from(new Set([locked.warehouseId, newWarehouseId])))
 
@@ -817,11 +819,16 @@ async function applyAllocationUpdateInTx(
         data: { qty: retainedAtDestination.add(requestedQty) },
       })
       await tx.orderAllocation.delete({ where: { id: allocationId } })
-    } else {
-      await tx.orderAllocation.update({
-        where: { id: allocationId },
-        data: { warehouseId: newWarehouseId, qty: requestedQty },
+    } else if (newWarehouseId !== locked.warehouseId) {
+      // A move is a new row, as in the re-allocation. Refunds name the pins they took by row id, and the re-filing below
+      // leaves those pins behind: a row that kept its id would read them as relieved from the pins it still holds, and
+      // Group A2 would debit that many units a second time.
+      await tx.orderAllocation.delete({ where: { id: allocationId } })
+      await tx.orderAllocation.create({
+        data: { orderId: locked.orderId, lineId: locked.lineId, productId: locked.productId, warehouseId: newWarehouseId, qty: requestedQty, fulfillmentGraphVersion: locked.fulfillmentGraphVersion, createdAt: locked.createdAt },
       })
+    } else {
+      await tx.orderAllocation.update({ where: { id: allocationId }, data: { qty: requestedQty } })
     }
 
     // Reserve the CHANGE in the destination row's residual. On a merge the destination already
@@ -923,6 +930,7 @@ async function applyAllocationUpdateInTx(
     { lineId: locked.lineId, productId: locked.productId },
     lockedScopeRecords,
   )
+  await handBackEditedAllocationsToA2(tx, locked.orderId)
 
   const integrityError = await validateAllocationIntegrity(tx, locked.orderId, [locked.lineId])
   if (integrityError) throw new Error(integrityError)
@@ -1013,7 +1021,7 @@ export async function addAllocation(
       if (await quarantineTargetUnderLock(tx, warehouseId)) throw new Error(QUARANTINE_ALLOCATION_REFUSAL)
       await assertNotQuoteUnderLock(tx, orderId, 'stock cannot be allocated to it')
       if (await hasOpenMovedStockTask(tx, orderId)) throw new Error(MOVED_STOCK_HOLD_REFUSAL)
-      await resetAllocationAccountingIfStaged(tx, orderId)
+      await assertOneRowAllocationEditAllowed(tx, orderId)
       const graph = await loadFulfillmentProductGraph(tx, [productId])
 
       // o3d-kouj: THE LINE MUST BELONG TO THE ORDER WE LOCKED.
@@ -1225,6 +1233,9 @@ export async function addAllocation(
         })).filter((delta) => delta.qty.gt(0)),
         'reserve',
       )
+      // Adding takes no unit off any row, so there is nothing to re-file: the pins stay where they are and Group A2 is
+      // asked for the new quantity alone.
+      await handBackEditedAllocationsToA2(tx, orderId)
 
       const integrityError = await validateAllocationIntegrity(tx, orderId, [lineId])
       if (integrityError) throw new Error(integrityError)

@@ -19,7 +19,6 @@ test('the un-stage update clears the amount, the pass history and the attributio
 // so the amount can never be cleared while the pass history it must sum to is left behind.
 const UNSTAGE_WRITERS = [
   'lib/domain/sales/allocation-service.ts',
-  'lib/fulfillment/overallocation-rebalancer.ts',
 ]
 
 test('every order-level A2 un-stage writer goes through the shared helper', () => {

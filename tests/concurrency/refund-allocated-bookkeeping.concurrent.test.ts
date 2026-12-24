@@ -4,13 +4,18 @@ import { randomUUID } from 'node:crypto'
 import test, { mock } from 'node:test'
 import { config } from 'dotenv'
 
-mock.module('@/lib/auth/server', { namedExports: { requirePermission: async () => undefined } })
+const signedIn = async () => ({ user: { id: undefined, role: 'ADMIN' } })
+mock.module('@/lib/auth/server', { namedExports: { requirePermission: signedIn, requireInternalUser: signedIn, requireRole: signedIn, requireFreshPermission: signedIn } })
+mock.module('@/lib/auth', { namedExports: { auth: signedIn } })
+mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
 
 /**
  * The Allocated Inventory (1210) balance after refunds, through the REAL services against a real Postgres: the
  * allocator, shipment confirmation and dispatch, the daily batch, the refund service and the post-refund release.
  * Line of 5, price 10, cost 4, no tax, shipping or discount. Sales is net income; Inventory is the change from the
  * start. Allocated Inventory and Unearned Revenue must end at 0 in every case.
+ *
+ * The manual allocation editor, "add allocation" and the over-allocation release are exercised at the end of the file.
  */
 
 const skip = process.env.RUN_DB_CONCURRENCY_TESTS !== '1'
@@ -18,7 +23,7 @@ const skip = process.env.RUN_DB_CONCURRENCY_TESTS !== '1'
 async function openRig() {
   config({ path: '.env.local', quiet: true })
   config({ quiet: true })
-  const [{ Prisma, PrismaClient }, { PrismaPg }, refunds, { runDailyBatchSync }, { db: appDb }, allocation, shipments, costLayers, { resolveRefundReservationReleaseOutbox }, invariants] = await Promise.all([
+  const [{ Prisma, PrismaClient }, { PrismaPg }, refunds, { runDailyBatchSync }, { db: appDb }, allocation, shipments, costLayers, { resolveRefundReservationReleaseOutbox }, invariants, editor, rebalancer] = await Promise.all([
     import('@/app/generated/prisma/client'),
     import('@prisma/adapter-pg'),
     import('@/lib/domain/sales/refund-service'),
@@ -29,6 +34,8 @@ async function openRig() {
     import('@/lib/cost-layers'),
     import('@/lib/domain/sales/refund-reservation-release-outbox'),
     import('@/lib/domain/accounting/invariants'),
+    import('@/app/actions/allocation'),
+    import('@/lib/fulfillment/overallocation-rebalancer'),
   ])
   const connectionString = process.env.DATABASE_URL
   assert.ok(connectionString, 'DATABASE_URL is set')
@@ -42,6 +49,10 @@ async function openRig() {
     transitionShipmentStatus: shipments.transitionShipmentStatus,
     updateSnapshotsForCostLayerChange: costLayers.updateSnapshotsForCostLayerChange,
     refreshShipmentCogsForCostLayerChange: costLayers.refreshShipmentCogsForCostLayerChange,
+    updateAllocation: editor.updateAllocation,
+    addAllocation: editor.addAllocation,
+    deallocateOrder: editor.deallocateOrder,
+    releaseReservationsForRemovalInTx: rebalancer.releaseReservationsForRemovalInTx,
     collectAccountingInvariantRows: invariants.collectAccountingInvariantRows,
     evaluateAccountingInvariantRows: invariants.evaluateAccountingInvariantRows,
   }
@@ -74,6 +85,8 @@ type Options = {
   kit?: Part[]
   /** Stock (in line units) on hand in the main and second warehouse when the order is first allocated. */
   stock?: [number, number?]
+  /** Unit cost of a plain product (default 4). */
+  unitCost?: number
   /** Cost layers of the main warehouse for a plain product, oldest first (default: one layer at 4). */
   layers?: Array<{ qty: number; unitCost: number }>
 }
@@ -91,7 +104,7 @@ async function scenario(rig: Rig, options: Options) {
   const returns = await db.warehouse.create({ data: { code: `AR${suffix.slice(0, 8)}`, name: `ab returns ${suffix}`, availableForSale: false }, select: { id: true } })
   const product = await db.product.create({ data: { sku: `AB-${suffix}`, name: `ab ${suffix}`, type: options.kit ? 'KIT' : 'SIMPLE' }, select: { id: true } })
   const parts: Array<Part & { productId: string }> = []
-  for (const [index, part] of (options.kit ?? [{ factor: 1, unitCost: 4 }]).entries()) {
+  for (const [index, part] of (options.kit ?? [{ factor: 1, unitCost: options.unitCost ?? 4 }]).entries()) {
     const productId = options.kit
       ? (await db.product.create({ data: { sku: `AC${index}-${suffix}`, name: `ac ${index}`, type: 'SIMPLE' }, select: { id: true } })).id
       : product.id
@@ -365,6 +378,57 @@ async function scenario(rig: Rig, options: Options) {
     invoiced += units * 10
   }
 
+  /** The row of the line's (first) component in a warehouse. */
+  const rowAt = async (warehouseId: string) => (await rows()).filter((row) => row.warehouseId === warehouseId)
+  /** The manual allocation editor: every component row in `from` set to `units` line units at `to` (0 deletes). Its reversal is then posted. */
+  const edit = async (from: string, to: string, units: number) => {
+    for (const part of parts) {
+      const row = (await rowAt(from)).find((candidate) => candidate.productId === part.productId)
+      assert.ok(row, 'there is a row to edit')
+      const result = await rig.updateAllocation(row.id, to, units * part.factor)
+      assert.equal(result.success, true, `edit (${result.success ? '' : result.error})`)
+    }
+    await post()
+  }
+  /** "Add allocation" of `units` of the line's product. */
+  const add = async (warehouseId: string, units: number) => {
+    const result = await rig.addAllocation(order.id, lineId, product.id, warehouseId, units)
+    assert.equal(result.success, true, `add (${result.success ? '' : result.error})`)
+    await post()
+  }
+  const deallocate = async () => {
+    const result = await rig.deallocateOrder(order.id)
+    assert.equal(result.success, true, `deallocate (${result.success ? '' : result.error})`)
+    await post()
+  }
+  /** A stock removal of `units` line units, as a stock adjustment books it: the over-allocation release first, then the stock. */
+  const remove = async (warehouseId: string, units: number) => {
+    await rig.appDb.$transaction(async (tx) => {
+      for (const part of parts) {
+        const qty = units * part.factor
+        await rig.releaseReservationsForRemovalInTx(tx, { productId: part.productId, warehouseId }, qty, { source: 'stock_adjustment' })
+        let left = qty
+        for (const layer of await tx.costLayer.findMany({ where: { productId: part.productId, warehouseId, remainingQty: { gt: 0 } }, orderBy: { receivedAt: 'desc' } })) {
+          const take = Math.min(left, Number(layer.remainingQty))
+          if (take > 0) await tx.costLayer.update({ where: { id: layer.id }, data: { remainingQty: { decrement: D(take) } } })
+          left -= take
+        }
+        await tx.stockLevel.update({ where: { productId_warehouseId: { productId: part.productId, warehouseId } }, data: { quantity: { decrement: D(qty) } } })
+      }
+    }, { timeout: 30_000 })
+    await post()
+  }
+  /** Stock removal that takes `units` line units off the order: the unreserved stock goes first, and all of it comes back afterwards. */
+  const takeOff = async (warehouseId: string, units: number) => {
+    const level = await db.stockLevel.findUniqueOrThrow({ where: { productId_warehouseId: { productId: parts[0].productId, warehouseId } } })
+    const gone = (Number(level.quantity) - Number(level.reservedQty)) / parts[0].factor + units
+    await remove(warehouseId, gone)
+    await stockIn(warehouseId, gone)
+  }
+  /** Line units of each warehouse's rows. */
+  const held = async () => (await rows()).filter((row) => row.productId === parts[0].productId)
+    .map((row) => `${row.warehouseId === main.id ? 'main' : 'second'} ${Number(row.qty) / parts[0].factor}`).sort()
+
   const clean = async () => {
     const refundIds = (await db.salesOrderRefund.findMany({ where: { orderId: order.id }, select: { id: true } })).map((r) => r.id)
     await db.accountingSyncLog.deleteMany({ where: { OR: [{ type: { in: [...BATCH_TYPES, 'ALLOCATION_REVERSAL'] } }, { referenceType: 'SalesOrderRefund', referenceId: { in: refundIds } }, { referenceId: order.id }] } }).catch(() => {})
@@ -396,6 +460,7 @@ async function scenario(rig: Rig, options: Options) {
 
   return {
     db, rig, orderId: order.id, main: main.id, second: second.id, parts,
+    edit, add, remove, takeOff, deallocate, held,
     allocate, release, batch, confirm, dispatch, overShip, ship, startShipped, refund, refundFailingStaging, retry, post,
     stockIn, stockOut, lateCost, lastShipmentJournal, openFindings, journals, figures, allocated, steps, booked, rows, revalue, forgetPostedPrices, growLine, clean,
   }
@@ -882,3 +947,451 @@ test('case 1 with the release racing the retry of a failed staging', { skip }, a
     })
   }
 })
+
+// ---------------------------------------------------------------------------
+// The manual allocation editor, "add allocation" and the over-allocation release on an order the batch has stamped:
+// units kept keep their pins, units taken off are reversed once, units added are reclassified by the next pass.
+// ---------------------------------------------------------------------------
+
+/** When the edit happens: before the batch has reclassified anything, after it, or after a refunded unit was released. */
+const WHEN = ['before the batch', 'after the batch', 'after a partial refund'] as const
+type When = (typeof WHEN)[number]
+
+/** Allocates, then reclassifies and refunds as `when` says. Returns the units the order still owes and whether 1210 is debited. */
+async function reach(s: Scenario, when: When) {
+  await s.allocate()
+  if (when === 'before the batch') return { owed: 5, debited: false }
+  await s.batch()
+  await s.allocated(20, 'the reclassification')
+  if (when === 'after the batch') return { owed: 5, debited: true }
+  await s.refund(1)
+  await s.release()
+  await s.allocated(16, 'the refund and release')
+  return { owed: 4, debited: true }
+}
+
+/** Ships `units`, then checks Allocated Inventory is closed and only those units left stock. */
+async function shipAndClose(s: Scenario, label: string, units: number, cost = 4) {
+  await s.ship(units)
+  const figures = await s.figures()
+  console.log(`CASE ${label}: ${JSON.stringify(figures)} steps=${JSON.stringify(s.steps)}`)
+  assert.deepEqual(s.steps, [])
+  assert.deepEqual([figures.allocated, figures.cogs, figures.inventory], [0, units * cost, -units * cost])
+}
+
+for (const [suffix, options] of variants(true)) for (const when of WHEN) {
+  if (!options.kit) test(`manual edit: decrease by one [${when}${suffix}]`, { skip }, async () => {
+    await withOrder(options, async (s) => {
+      const { owed, debited } = await reach(s, when)
+      await s.edit(s.main, s.main, owed - 1)
+      await s.allocated(debited ? (owed - 1) * 4 : 0, 'the decrease')
+      await s.batch()
+      await s.allocated((owed - 1) * 4, 'the next batch')
+      await shipAndClose(s, `decrease ${when}${suffix}`, owed - 1)
+    })
+  })
+
+  if (!options.kit) test(`manual edit: the row deleted, then added back [${when}${suffix}]`, { skip }, async () => {
+    await withOrder(options, async (s) => {
+      const { owed, debited } = await reach(s, when)
+      await s.edit(s.main, s.main, 0)
+      await s.allocated(0, 'the delete')
+      await s.batch()
+      await s.allocated(0, 'a batch with nothing allocated')
+      await s.add(s.main, owed)
+      await s.batch()
+      await s.allocated(owed * 4, `the units added back${debited ? '' : ' (first reclassification)'}`)
+      await shipAndClose(s, `delete and add ${when}${suffix}`, owed)
+    })
+  })
+
+  if (!options.kit) test(`manual edit: the row moved to the second warehouse [${when}${suffix}]`, { skip }, async () => {
+    await withOrder({ ...options, stock: [5, 5] }, async (s) => {
+      const { owed, debited } = await reach(s, when)
+      await s.edit(s.main, s.second, owed)
+      assert.deepEqual(await s.held(), [`second ${owed}`])
+      await s.allocated(debited ? owed * 4 : 0, 'the move')
+      await s.batch()
+      await s.allocated(owed * 4, 'the next batch')
+      await shipAndClose(s, `move ${when}${suffix}`, owed)
+    })
+  })
+
+  if (!options.kit) test(`manual edit: a reduced row grown again [${when}${suffix}]`, { skip }, async () => {
+    await withOrder(options, async (s) => {
+      const { owed, debited } = await reach(s, when)
+      await s.edit(s.main, s.main, owed - 2)
+      await s.edit(s.main, s.main, owed)
+      await s.allocated(debited ? (owed - 2) * 4 : 0, 'two units off and on again')
+      await s.batch()
+      await s.allocated(owed * 4, 'the next batch')
+      await shipAndClose(s, `grow ${when}${suffix}`, owed)
+    })
+  })
+
+  test(`over-allocation release: stock removal takes units [${when}${suffix}]`, { skip }, async () => {
+    await withOrder(options, async (s) => {
+      const { owed, debited } = await reach(s, when)
+      // After a refund the release has freed one unit, so one more has to go before the order gives any up.
+      await s.remove(s.main, 5 - owed + 2)
+      assert.deepEqual(await s.held(), [`main ${owed - 2}`])
+      await s.allocated(debited ? (owed - 2) * 4 : 0, 'the removal')
+      await s.batch()
+      await s.allocated((owed - 2) * 4, 'the next batch')
+      await shipAndClose(s, `removal ${when}${suffix}`, owed - 2)
+    })
+  })
+
+  test(`over-allocation release: the whole row, then stock comes back [${when}${suffix}]`, { skip }, async () => {
+    await withOrder(options, async (s) => {
+      const { owed } = await reach(s, when)
+      await s.remove(s.main, 5)
+      assert.deepEqual(await s.held(), [])
+      await s.allocated(0, 'the removal')
+      await s.stockIn(s.main, owed)
+      await s.allocate()
+      await s.batch()
+      await s.allocated(owed * 4, 'the units allocated again')
+      await shipAndClose(s, `removal of all ${when}${suffix}`, owed)
+    })
+  })
+}
+
+for (const [suffix, options] of variants(true)) for (const how of ['editor', 'add allocation'] as const) {
+  if (!options.kit || how === 'add allocation') test(`units added after the batch are reclassified by the next pass only [${how}${suffix}]`, { skip }, async () => {
+    await withOrder({ ...options, stock: [3] }, async (s) => {
+      await s.allocate()
+      await s.batch()
+      await s.allocated(12, 'the reclassification of 3')
+      await s.stockIn(s.main, 2)
+      if (how === 'editor') await s.edit(s.main, s.main, 5)
+      else await s.add(s.main, 2)
+      await s.allocated(12, 'the addition')
+      await s.batch()
+      await s.allocated(20, 'the next batch: the 2 new units once')
+      await s.batch()
+      await s.allocated(20, 'a further batch')
+      await shipAndClose(s, `added ${how}${suffix}`, 5)
+    })
+  })
+}
+
+test('units added in the second warehouse after the batch, then merged back into one row', { skip }, async () => {
+  await withOrder({ stock: [3, 2] }, async (s) => {
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { shipFromWarehouseId: s.main } })
+    await s.add(s.main, 3)
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { status: 'ALLOCATED' } })
+    await s.batch()
+    await s.allocated(12, 'the reclassification of 3')
+    await s.add(s.second, 2)
+    await s.batch()
+    await s.allocated(20, 'the 2 added')
+    await s.stockIn(s.main, 2)
+    await s.edit(s.second, s.main, 2)
+    assert.deepEqual(await s.held(), ['main 5'])
+    await s.allocated(20, 'the merge')
+    await s.batch()
+    await s.allocated(20, 'the next batch')
+    await shipAndClose(s, 'merge', 5)
+  })
+})
+
+test('after a partial refund, a row merged into another keeps the balance', { skip }, async () => {
+  await withOrder({ stock: [3, 2] }, async (s) => {
+    await reclassified(s)
+    await s.refund(1)
+    await s.release()
+    assert.deepEqual(await s.held(), ['main 3', 'second 1'])
+    await s.stockIn(s.main, 1)
+    await s.edit(s.second, s.main, 1)
+    assert.deepEqual(await s.held(), ['main 4'])
+    await s.allocated(16, 'the merge')
+    await s.batch()
+    await s.allocated(16, 'the next batch')
+    await shipAndClose(s, 'refund then merge', 4)
+  })
+})
+
+test('repeated edits each reverse and reclassify only what changed', { skip }, async () => {
+  await withOrder({ stock: [5, 5] }, async (s) => {
+    await reclassified(s)
+    await s.edit(s.main, s.main, 4)
+    await s.allocated(16, '5 to 4')
+    await s.edit(s.main, s.main, 4)
+    await s.allocated(16, 'saved unchanged')
+    await s.edit(s.main, s.main, 2)
+    await s.allocated(8, '4 to 2')
+    await s.add(s.second, 3)
+    await s.batch()
+    await s.allocated(20, '3 added in the second warehouse')
+    await s.edit(s.main, s.second, 2)
+    assert.deepEqual(await s.held(), ['second 5'])
+    await s.allocated(20, 'merged into the second warehouse')
+    await s.edit(s.second, s.main, 5)
+    await s.allocated(20, 'moved back')
+    await s.edit(s.main, s.main, 1)
+    await s.allocated(4, 'down to 1')
+    await s.edit(s.main, s.main, 0)
+    await s.allocated(0, 'deleted')
+    await s.add(s.main, 2)
+    await s.edit(s.main, s.main, 5)
+    await s.batch()
+    await s.allocated(20, 'all 5 again')
+    await shipAndClose(s, 'repeated', 5)
+  })
+})
+
+test('deallocate and allocate again after the batch: the units are reclassified again', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await reclassified(s)
+    await s.deallocate()
+    await s.allocated(0, 'the deallocation')
+    await s.allocate()
+    await s.batch()
+    await s.allocated(20, 'allocated again')
+    await shipAndClose(s, 'deallocate', 5)
+  })
+})
+
+/** Pins of 3 at 4 and 2 at 6: the editor keeps the oldest pins, which are the layers dispatch then takes. */
+for (const change of ['decrease', 'removal'] as const) {
+  test(`mixed cost: ${change} from 5 to 4 reverses the unit at 6`, { skip }, async () => {
+    await withOrder(MIXED, async (s) => {
+      await s.allocate()
+      await s.batch()
+      await s.allocated(24, 'the reclassification')
+      if (change === 'decrease') await s.edit(s.main, s.main, 4)
+      else await s.remove(s.main, 1)
+      await s.allocated(18, `the ${change}`)
+      await s.batch()
+      // The removal took the newest layer (the unit at 6), so both leave 3 at 4 and 1 at 6 or 4 to dispatch.
+      await s.ship(4)
+      const figures = await s.figures()
+      console.log(`CASE mixed ${change}: ${JSON.stringify(figures)} steps=${JSON.stringify(s.steps)}`)
+      assert.deepEqual(s.steps, [])
+      assert.deepEqual([figures.allocated, figures.cogs, figures.inventory], [0, 18, -18])
+    })
+  })
+}
+
+test('mixed cost: after a refund of the unit at 6, a further decrease reverses one unit at 4', { skip }, async () => {
+  await withOrder(MIXED, async (s) => {
+    await s.allocate()
+    await s.batch()
+    await s.refund(1)
+    await s.release()
+    await s.allocated(18, 'the refund')
+    await s.edit(s.main, s.main, 3)
+    await s.allocated(12, 'the decrease: the oldest three pins stay, all at 4')
+    await shipAndClose(s, 'mixed refund then decrease', 3)
+  })
+})
+
+test('the manual editor still refuses a change once a shipment is journaled', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.startShipped(2)
+    const [row] = await s.rows()
+    const edited = await s.rig.updateAllocation(row.id, s.main, 4)
+    assert.match(edited.error ?? '', /after shipments have been posted/)
+    const added = await s.rig.addAllocation(s.orderId, row.lineId, row.productId, s.second, 1)
+    assert.match(added.error ?? '', /after shipments have been posted/)
+    await s.ship(3)
+  })
+})
+
+test('a manual edit while the batch runs', { skip }, async () => {
+  for (let round = 0; round < 12; round++) {
+    await withOrder({ stock: [5, 5] }, async (s) => {
+      await s.allocate()
+      // Half the rounds start stamped, half with everything still to reclassify.
+      if (round % 2) await s.batch()
+      const [row] = await s.rows()
+      const shape = round % 3
+      const edit = () => s.rig.updateAllocation(row.id, shape === 1 ? s.second : s.main, shape === 2 ? 0 : shape === 1 ? 5 : 3)
+      const calls: Array<() => Promise<unknown>> = [edit, () => s.rig.runDailyBatchSync().then((run) => assert.deepEqual(run.errors, []))]
+      if (round % 4 > 1) calls.reverse()
+      const results = await Promise.all(calls.map((call) => call()))
+      const edited = results.find((result) => result && typeof result === 'object' && 'success' in result) as { success: boolean; error?: string }
+      assert.equal(edited.success, true, edited.error)
+      await s.post()
+      await s.batch()
+      const owed = [3, 5, 0][shape]
+      await s.allocated(owed * 4, `the race (round ${round})`)
+      if (owed > 0) await shipAndClose(s, `race ${round}`, owed)
+      else assert.deepEqual(s.steps, [])
+    })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Fractional costs. Each reversal is rounded to pence, so several of them can leave a penny or two of the debit: the one
+// that takes the last reclassified unit off the order takes exactly what is open.
+// ---------------------------------------------------------------------------
+
+/** Units come off one at a time (or as named), then all 5 are allocated again, reclassified and shipped. 1210 ends at 0. */
+async function takenOffThenAgain(s: Scenario, how: 'editor' | 'rebalancer' | 'editor then deallocation' | 'rebalancer then deallocation', units: number) {
+  await s.allocate()
+  await s.batch()
+  const one = how.startsWith('editor') ? (left: number) => s.edit(s.main, s.main, left) : () => s.takeOff(s.main, 1)
+  const last = how.endsWith('deallocation') ? 1 : 0
+  for (let left = units - 1; left >= last; left--) await one(left)
+  if (last) await s.deallocate()
+  assert.deepEqual(await s.held(), [])
+  await s.allocated(0, 'every unit taken off')
+  await s.allocate()
+  await s.batch()
+  await s.ship(5)
+  await s.allocated(0, 'the shipment of the units allocated again')
+  assert.deepEqual(s.steps, [])
+}
+
+const ROUNDING: Array<[string, number]> = [['reversals round down', 1.3333], ['reversals round up', 1.6667], ['two halves', 1.334]]
+for (const [direction, unitCost] of ROUNDING) for (const how of ['editor', 'rebalancer', 'editor then deallocation', 'rebalancer then deallocation'] as const) {
+  test(`fractional cost, ${direction}: one at a time by ${how}`, { skip }, async () => {
+    await withOrder({ unitCost, stock: [5] }, async (s) => { await takenOffThenAgain(s, how, 5) })
+  })
+}
+
+test('fractional cost: 2 units, 2 to 1 to 0', { skip }, async () => {
+  await withOrder({ unitCost: 1.334, stock: [2] }, async (s) => {
+    await s.allocate()
+    await s.batch()
+    await s.edit(s.main, s.main, 1)
+    await s.edit(s.main, s.main, 0)
+    await s.allocated(0, 'deleted')
+    await s.stockIn(s.main, 3)
+    await s.allocate()
+    await s.batch()
+    await s.ship(5)
+    await s.allocated(0, 'the shipment')
+    assert.deepEqual(s.steps, [])
+  })
+})
+
+const KITS: Array<[string, Part[]]> = [
+  ['reversals round down', [{ factor: 1, unitCost: 1.3333 }, { factor: 1, unitCost: 2.3333 }, { factor: 1, unitCost: 0.7833 }]],
+  ['reversals round up', [{ factor: 1, unitCost: 1.3367 }, { factor: 1, unitCost: 2.3367 }, { factor: 1, unitCost: 0.7867 }]],
+]
+for (const [direction, kit] of KITS) for (const how of ['one stock removal', 'deallocation'] as const) {
+  test(`fractional cost kit, ${direction}: ${how}`, { skip }, async () => {
+    await withOrder({ kit }, async (s) => {
+      await s.allocate()
+      await s.batch()
+      if (how === 'deallocation') await s.deallocate()
+      else await s.remove(s.main, 5)
+      await s.allocated(0, how)
+      if (how !== 'deallocation') await s.stockIn(s.main, 5)
+      await s.allocate()
+      await s.batch()
+      await s.ship(5)
+      await s.allocated(0, 'the shipment')
+      assert.deepEqual(s.steps, [])
+    })
+  })
+}
+
+test('fractional cost: a real amount left open by a refused reversal is never swept into a later one', { skip }, async () => {
+  await withOrder({ unitCost: 1.3333 }, async (s) => {
+    await s.allocate()
+    await s.batch()
+    await s.db.accountingSyncLog.updateMany({ where: { type: 'DAILY_BATCH_INVENTORY_ALLOC' }, data: { status: 'PENDING' } })
+    const [row] = await s.rows()
+    const refused = await s.rig.updateAllocation(row.id, s.main, 3)
+    assert.equal(refused.success, true, refused.error)
+    await s.post()
+    await s.allocated(6.67, 'the refused reversal')
+    await s.edit(s.main, s.main, 0)
+    // The 2 refused units (2.67) are still owed by hand, as the refusal says: only the 3 reversed now come off (4.00).
+    await s.allocated(2.67, 'the deletion')
+    assert.deepEqual(s.steps, [])
+  })
+})
+
+/** A refund of 1 whose staging failed, then every unit comes off: what a later retry does must not relieve a unit twice. */
+for (const released of [true, false]) for (const retried of ['never', 'before the units are added', 'after the batch', 'after the shipment'] as const) {
+  test(`unread refund relief: ${released ? 'released then ' : ''}row deleted, 4 added again [retry ${retried}]`, { skip }, async () => {
+    await withOrder({}, async (s) => {
+      await reclassified(s)
+      const refundId = await s.refundFailingStaging(1)
+      if (released) await s.release()
+      await s.edit(s.main, s.main, 0)
+      await s.allocated(0, 'the deletion')
+      if (retried === 'before the units are added') await s.retry(refundId)
+      await s.allocated(0, 'the deletion and retry')
+      await s.add(s.main, 4)
+      await s.batch()
+      await s.allocated(16, 'the 4 added again')
+      if (retried === 'after the batch') await s.retry(refundId)
+      await s.allocated(16, 'the retry')
+      // Dispatch waits for the post-refund release where none has run yet.
+      if (!released) await s.release()
+      await s.allocated(16, 'the release')
+      await s.ship(4)
+      await s.allocated(0, 'the shipment')
+      if (retried === 'after the shipment') await s.retry(refundId)
+      await s.allocated(0, 'the end')
+      assert.deepEqual(s.steps, [])
+    })
+  })
+}
+
+/** A small seeded generator, so a failing sequence can be replayed. */
+function random(seed: number) {
+  let state = seed
+  return (below: number) => {
+    state = (state * 48271) % 2147483647
+    return state % below
+  }
+}
+
+/**
+ * Random editor, add, release, deallocation and allocation steps. The expectation is kept here, apart from the code: 1210
+ * is what the reclassified units still on the order cost (to within rounding), exactly 0 whenever none is, and exactly 0
+ * after the last allocation ships.
+ */
+for (const [seed, unitCost] of [[11, 1.3333], [23, 1.6667], [37, 0.7835], [41, 2.3349], [53, 1.005], [67, 3.4999]] as const) {
+  test(`fractional cost: random sequence ${seed} at ${unitCost}`, { skip }, async () => {
+    await withOrder({ unitCost, stock: [8] }, async (s) => {
+      const next = random(seed)
+      let held = 0
+      let debited = 0
+      const trace: string[] = []
+      const check = async (step: string) => {
+        trace.push(step)
+        const actual = (await s.figures()).allocated
+        const expected = debited * unitCost
+        if (debited === 0 ? actual !== 0 : Math.abs(actual - expected) > 0.05) assert.fail(`1210 ${actual}, expected ${expected.toFixed(4)} after ${trace.join(', ')}`)
+      }
+      const takenTo = (left: number) => { held = left; debited = Math.min(debited, left) }
+      for (let round = 0; round < 3; round++) {
+        for (let step = 0; step < 12; step++) {
+          const choice = next(6)
+          if (held === 0) {
+            if (choice < 3) { held = 1 + next(5); await s.add(s.main, held) } else { held = 5; await s.allocate() }
+            // The batch takes allocated orders; "add allocation" leaves the status to the operator.
+            await s.db.salesOrder.update({ where: { id: s.orderId }, data: { status: 'ALLOCATED' } })
+            await check(`hold ${held}`)
+          } else if (choice === 0) {
+            takenTo(next(held)); await s.edit(s.main, s.main, held); await check(`edit down to ${held}`)
+          } else if (choice === 1) {
+            const by = 1 + next(held); takenTo(held - by); await s.takeOff(s.main, by); await check(`release ${by}`)
+          } else if (choice === 2 && held < 5) {
+            const by = 1 + next(5 - held); held += by; await s.add(s.main, by); await check(`add ${by}`)
+          } else if (choice === 3 && step % 4 === 3) {
+            takenTo(0); await s.deallocate(); await check('deallocate')
+          } else {
+            await s.batch(); debited = held; await check('batch')
+          }
+        }
+        if (held > 0) { takenTo(0); await s.deallocate() }
+        await check('round end')
+      }
+      await s.allocate()
+      await s.batch()
+      await s.ship(5)
+      debited = 0
+      await check('shipped')
+      assert.deepEqual(s.steps, [])
+    })
+  })
+}
