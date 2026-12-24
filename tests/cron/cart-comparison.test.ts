@@ -6,7 +6,7 @@ process.env.CRON_SECRET = 'test-cron-secret-0123456789abcdef0123456789abcdef'
 const state = { enabled: true, locked: false, released: 0, ports: 0, runs: [] as unknown[], stored: null as string | null, throws: false }
 const SUMMARY = { compared: 1, matched: 1, passed: 0, failed: 0, skipped: 0, notCompared: 0, errors: 0, errorsBy: { read: 0, catalogue: 0, quote: 0, save: 0 }, gaveUp: 0, outOfRegion: 0, more: false, stopped: null }
 
-mock.module('@/lib/cron-rate-limit', { namedExports: { enforceCronRateLimit: async () => null, CRON_RATE_LIMIT_FIFTEEN_MINUTE_MAX: 1 } })
+mock.module('@/lib/cron-rate-limit', { namedExports: { enforceCronRateLimit: async () => null } })
 mock.module('@/lib/maintenance-mode', { namedExports: { getMaintenanceModeResponse: async () => null } })
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => {} } })
 mock.module('@/lib/domain/cart/settings', { namedExports: { isCartComparisonEnabled: async () => state.enabled } })
