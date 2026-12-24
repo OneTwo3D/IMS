@@ -155,6 +155,8 @@ test('every path that links a customer to a sales order is in the census', () =>
  */
 const CONTACT_COPY_CENSUS: Record<string, number> = {
   'app/actions/sales.ts': 2, // the manual order's invoice payload, and the refund's credit note payload
+  // Not an accounting payload and no name is copied: the line is `contactName: null` in the shipping-rate request to Calcurates.
+  'lib/domain/cart/providers/calcurates-shipping.ts': 1,
   'lib/connectors/woocommerce/sync/order-import.ts': 1, // the storefront order's invoice payload (also the hold's accountingPayload)
 }
 
