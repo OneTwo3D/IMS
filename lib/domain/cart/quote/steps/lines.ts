@@ -31,7 +31,10 @@ function mergeQuantities(lines: QuoteInput['lines']): Map<string, number> {
   return merged
 }
 
-function refusal(product: ProductFact | undefined, quantity: number): string | null {
+/** The `why` words of a refused line. */
+export type LineRefusal = 'quantity' | 'unknown_product' | 'variable_parent' | 'not_sellable' | 'tax_inclusive_price' | 'no_price' | 'no_exchange_rate'
+
+function refusal(product: ProductFact | undefined, quantity: number): LineRefusal | null {
   if (!isQuantity(quantity)) return 'quantity'
   if (!product) return 'unknown_product'
   if (product.type === 'VARIABLE') return 'variable_parent'
@@ -51,7 +54,7 @@ export const applyLines: QuoteStep = (state, input, facts) => {
   const lines: QuoteLine[] = []
   const reasons: QuoteState['reasons'] = []
   const refused: QuoteTraceEntry[] = []
-  const refuse = (productId: string, why: string, reason: QuoteState['reasons'][number]) => {
+  const refuse = (productId: string, why: LineRefusal, reason: QuoteState['reasons'][number]) => {
     reasons.push(reason)
     refused.push({ step: 1, code: 'line_refused', detail: { productId, why } })
   }

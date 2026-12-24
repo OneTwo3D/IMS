@@ -4,7 +4,7 @@ import { toDecimal } from '@/lib/domain/math/decimal'
 import { destinationCountry, isEuDestination } from '../quote/destination'
 import { requireDecimal, toMoney } from '../quote/money'
 import type { Money, Quote, TaxTreatment } from '../quote/types'
-import { feeKindOf, identityOf, instantOf, paidTotalOf, quotePartsOf, shipToOf, type WooParts } from './from-wc-order'
+import { feeKindOf, identityOf, instantOf, paidTotalOf, quotePartsOf, shipToOf, shippingLinesOf, type WooParts } from './from-wc-order'
 
 /**
  * What a past order and a quote of it are compared by. Pure: no setting, database or clock. See docs/cart-engine.md.
@@ -14,8 +14,9 @@ export const COMPARED_PARTS = ['linePrices', 'discounts', 'shipping', 'duty', 'f
 /** `diff` is the quote's amount less the order's. Both are null where there is no complete quote. */
 export type PartDiff = { part: (typeof COMPARED_PARTS)[number]; woo: Money; ims: Money | null; diff: Money | null }
 
-/** All seven, in the order of `COMPARED_PARTS`. A missing or incomplete quote has no amounts: its partial totals are never compared. */
-export function comparePartsOf(woo: WooParts, quote: Quote | null): PartDiff[] {
+/** All seven, in the order of `COMPARED_PARTS`; none where the order's amounts cannot be read. A missing or incomplete quote has no amounts: its partial totals are never compared. */
+export function comparePartsOf(woo: WooParts | null, quote: Quote | null): PartDiff[] {
+  if (woo === null) return []
   const ims = quote?.status === 'complete' ? quotePartsOf(quote) : null
   return COMPARED_PARTS.map((part) => ({
     part, woo: woo[part], ims: ims?.[part] ?? null,
@@ -45,7 +46,9 @@ const DECIMAL_RE = /^-?\d+(\.\d+)?$/
 /**
  * The tax treatment the shop gave the order, or null where it cannot be told (then no scheme is compared). Under the EU it is read from the
  * exemption and from the kinds of the fee lines: `duty_flat` without `duty_fee` is IOSS, `duty_fee` without `duty_flat` is DDP; both, neither, or
- * `uhf` alone cannot be told. The handling fee (`uhf`) stands beside either duty line, so it does not say which scheme it is.
+ * `uhf` alone cannot be told. The handling fee (`uhf`) stands beside the flat duty line, so it does not say which scheme it is.
+ * Null too where the engine would give another scheme than the order shows, so that none is compared: Monaco with the VAT exemption (the engine's
+ * business rule is for the EU-27), and Norway with no VAT and nothing shipped (vouchers only, which the engine calls `voec`).
  */
 export function wooTreatmentOf(order: WcFullOrder): TaxTreatment['scheme'] | null {
   const shipTo = shipToOf(order)
@@ -53,7 +56,7 @@ export function wooTreatmentOf(order: WcFullOrder): TaxTreatment['scheme'] | nul
   if (country === null) return null
   if (country === 'GB' || country === 'IM') return 'domestic'
   if (EU27.has(country) || isEuDestination(country)) {
-    if (identityOf(order).businessId.state === 'valid') return 'eu_business' // valid here only where the order says it is VAT exempt
+    if (identityOf(order).businessId.state === 'valid') return EU27.has(country) ? 'eu_business' : null // valid only where the order says it is VAT exempt
     const kinds = (order.fee_lines ?? []).map(feeKindOf)
     const flat = kinds.includes('duty_flat')
     if (flat === kinds.includes('duty_fee')) return null
@@ -62,7 +65,8 @@ export function wooTreatmentOf(order: WcFullOrder): TaxTreatment['scheme'] | nul
   if (country === 'NO') {
     const tax = String(order.total_tax ?? '')
     if (!DECIMAL_RE.test(tax)) return null
-    return toDecimal(tax).gt(0) ? 'voec' : 'export'
+    if (toDecimal(tax).gt(0)) return 'voec'
+    return shippingLinesOf(order).length === 0 ? null : 'export'
   }
   return 'export'
 }

@@ -229,7 +229,8 @@ function couponsOf(order: Order) {
   }))
 }
 
-const shippingLinesOf = (order: Order) => (order.shipping_lines ?? []).filter((line) => !isDispatchLine(line))
+/** The order's shipping lines, without the empty line dispatch adds. */
+export const shippingLinesOf = (order: WcFullOrder) => (order.shipping_lines ?? []).filter((line) => !isDispatchLine(line))
 
 /** The stored amounts and their VAT, before any credit. */
 const storedParts = (order: Order): Decimal =>

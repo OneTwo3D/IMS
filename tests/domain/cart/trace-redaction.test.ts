@@ -108,6 +108,61 @@ test('no label, description, unknown field, unknown detail key or misshapen valu
   assert.notEqual((redactTrace(quote) as Quote).lines[0], quote.lines[0])
 })
 
+test('a name in a field of the wrong shape or kind is not kept', () => {
+  const base = quoteOfAnOrder() as Extract<Quote, { status: 'complete' }>
+  const name = SECRET.lastName // a plain word, as far as a shape can tell; `setting` takes such a word, so `key` gets two
+  const quote = {
+    ...base,
+    lines: [{ ...base.lines[0]!, countryOfOrigin: name, onSale: name, categoryIds: name }],
+    fees: name,
+    shipping: name,
+    shippingOptions: [{ id: 'o1', courierKey: null, net: '1.00', dutiesIncluded: name, source: 'provider' }],
+    treatment: { scheme: 'export', deliveryTerms: 'DDU', destination: name, vatRemoved: name, thresholdCurrency: name, intrinsicValue: name, convertedValue: null },
+    rejectedCodes: name,
+    trace: [{ step: 6, code: 'fee_setting_unusable', detail: { key: `${SECRET.firstName} ${name}`, country: name, currency: name, for: name, why: 'jane', reason: 'jane' } }, { step: 3, code: 'jane', detail: {} }],
+    totals: name,
+    credit: name,
+  } as unknown as Quote
+  const redacted = redactTrace(quote) as Redacted
+  assert.deepEqual(leaks(redacted), [])
+  assert.equal(JSON.stringify(redacted).includes('jane'), false)
+})
+
+test('the words of why, reason and a trace code are the engine\'s own', () => {
+  const base = quoteOfAnOrder()
+  const redacted = redactTrace({
+    ...base,
+    rejectedCodes: [{ index: 0, reason: 'individual_use' }, { index: 1, reason: 'save10jane' as never }],
+    trace: [
+      { step: 3, code: 'coupon_unsupported', detail: { index: 0, why: 'unreadable date' } },
+      { step: 4, code: 'provider_failed', detail: { provider: 'shipping', reason: 'timeout', code: 'timeout' } },
+      { step: 4, code: 'quillfeather', detail: { why: 'jane doe', reason: 'jane' } },
+    ],
+  }) as Redacted
+  assert.deepEqual(redacted.rejectedCodes, [{ index: 0, reason: 'individual_use' }, { index: 1, reason: 'redacted' }])
+  assert.deepEqual(redacted.trace.map((t) => [t.code, t.detail]), [
+    ['coupon_unsupported', { index: 0, why: 'unreadable date' }],
+    ['provider_failed', { provider: 'shipping', reason: 'timeout', code: 'timeout' }],
+    ['redacted', { why: 'redacted', reason: 'redacted' }],
+  ])
+})
+
+// The scans below read source text by pattern. They see literal codes and keys only: a code or a `detail` that is passed in a variable or spread in
+// (`...providerFailure(...)`), and code outside the scanned files, are not seen. Such a miss is safe: the value reads `redacted`.
+test('every trace code the engine writes is known', () => {
+  const root = path.join(process.cwd(), 'lib/domain/cart/quote')
+  const files = ['compute-quote.ts', ...readdirSync(path.join(root, 'steps')).map((name) => `steps/${name}`)]
+  const found = new Set<string>(['recorded_discounts_missing', 'recorded_discounts']) // chosen by a condition
+  for (const file of files) {
+    const source = readFileSync(path.join(root, file), 'utf8')
+    for (const match of source.matchAll(/(?:code: '|entry\('|unusable\('|failed\('|incomplete\('[a-z_]+', '|without\('[a-z_]+', ')([a-z_]+)'(?=[^\n]*)/g)) found.add(match[1]!)
+  }
+  assert.ok(found.size > 40 && found.has('duty_not_asked'), [...found].join())
+  const trace = [...found].map((code) => ({ step: 1 as const, code, detail: {} }))
+  const kept = (redactTrace({ ...quoteOfAnOrder(), trace }) as Quote).trace.map((entry) => entry.code)
+  assert.deepEqual([...found].filter((code) => !kept.includes(code)), [])
+})
+
 test('an incomplete quote without totals is redacted without a throw', () => {
   const body: Record<string, unknown> = { ...quoteOfAnOrder() }
   delete body.credit

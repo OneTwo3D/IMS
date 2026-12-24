@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
 import { classify, COMPARED_PARTS, FAILING_CAUSES, PASSING_CAUSES, type ChangeEvidence, type ClassifyArgs, type ComparisonCause } from '@/lib/domain/cart/comparison/classify'
 import { allEqual, channelSkip, comparePartsOf, madeByStaff, storedTotalSkip, wooTreatmentOf } from '@/lib/domain/cart/comparison/compare'
-import { quoteInputFromWcOrder, wooPartsOf, type ReplayCatalogue, type WooParts } from '@/lib/domain/cart/comparison/from-wc-order'
+import { quoteInputFromWcOrder, quotePartsOf, wooPartsOf, type ReplayCatalogue, type WooParts } from '@/lib/domain/cart/comparison/from-wc-order'
 import type { CompleteQuote, IncompleteQuote, IncompleteReason, Quote, TaxTreatment } from '@/lib/domain/cart/quote/types'
 
 // Every order and quote here is invented.
@@ -197,6 +197,50 @@ test('PASSING_CAUSES and FAILING_CAUSES together are every cause, with no overla
   assert.deepEqual([...PASSING_CAUSES, ...FAILING_CAUSES].sort(), Object.keys(every).sort())
 })
 
+test('with both kinds of evidence and only one replay given, the cause is that of the replay there is', () => {
+  const both = evidence({ priceChangedSince: true, ruleOrCouponChangedSince: true })
+  const duty = quoteOf({ duty: '4.00', vat: '3.80', total: '22.80' })
+  assert.deepEqual(said({ live: LIVE_OFF, replays: { recorded_prices: duty }, evidence: both }), ['FAIL', 'duty_quote'])
+})
+
+test('a replay whose regular price differs from the live one does not pass on rule evidence', () => {
+  const at = (regular: string, discount: string) => {
+    const quote = quoteOf({ discount, ...(discount !== '0.00' && { vat: '3.20', total: '19.20' }) })
+    return { ...quote, lines: [{ ...quote.lines[0]!, onSale: true, regularUnitPrice: regular }] }
+  }
+  const changed = evidence({ ruleOrCouponChangedSince: true })
+  assert.deepEqual(said({ live: at('20.00', '2.00'), replays: { recorded_prices_and_discounts: at('12.00', '0.00') }, evidence: changed }), ['FAIL', 'unexplained'])
+  assert.deepEqual(said({ live: at('20.00', '2.00'), replays: { recorded_prices_and_discounts: at('20.00', '0.00') }, evidence: changed }), ['PASS_INPUT_CHANGED', 'rule_or_coupon_changed'])
+})
+
+/** A complete quote with these lines, `[product, quantity, unit price]`, and the amounts of `quoteOf`. */
+const linesOf = (lines: [string, number, string][], over: Q = {}): CompleteQuote => {
+  const quote = quoteOf(over)
+  return { ...quote, lines: lines.map(([productId, quantity, unitPrice]) => ({ ...quote.lines[0]!, productId, quantity, unitPrice, regularUnitPrice: unitPrice })) }
+}
+const RULE = evidence({ ruleOrCouponChangedSince: true })
+const offBy = (lines: [string, number, string][]) => linesOf(lines, { discount: '1.00', vat: '3.40', total: '20.40' })
+/** The order is what the replay quotes, so that only the lines of the two quotes decide. */
+const passes = (live: [string, number, string][], replay: [string, number, string][]) => {
+  const quoted = linesOf(replay)
+  return judge({ woo: quotePartsOf(quoted), live: offBy(live), replays: { recorded_prices_and_discounts: quoted }, evidence: RULE }).status
+}
+
+test('rule evidence passes only where every line, its product, quantity and price, is alike', () => {
+  assert.equal(passes([['p1', 1, '10.00'], ['p2', 1, '4.00']], [['p2', 1, '4.00'], ['p1', 1, '10.00']]), 'PASS_INPUT_CHANGED', 'order of lines')
+  // One product on two lines: each of them counts.
+  assert.equal(passes([['p1', 1, '9.00'], ['p1', 1, '10.00']], [['p1', 1, '10.00'], ['p1', 1, '10.00']]), 'FAIL', 'two lines of one product')
+  assert.equal(passes([['p1', 1, '10.00']], [['p1', 2, '10.00']]), 'FAIL', 'quantity')
+  assert.equal(passes([['p1', 1, '10.00'], ['p2', 1, '10.00']], [['p1', 1, '10.00']]), 'FAIL', 'a line fewer')
+  assert.equal(passes([['p1', 1, '10.00']], [['p2', 1, '10.00']]), 'FAIL', 'another product')
+})
+
+test('a skipped order with no readable amounts has a verdict with no parts; without a skip that is a mistake', () => {
+  const verdict = judge({ woo: null, live: null, skip: 'blank_amount' })
+  assert.deepEqual([verdict.status, verdict.skipReason, verdict.parts], ['SKIPPED', 'blank_amount', []])
+  assert.throws(() => judge({ woo: null }), /without a skip/)
+})
+
 // --- Skips ---
 
 const order = (over: Record<string, unknown> = {}) => ({
@@ -251,8 +295,10 @@ test('the treatment the shop gave is read from the destination, the exemption an
   const exempt = { meta_data: [{ key: 'is_vat_exempt', value: 'yes' }] }
   assert.deepEqual(['GB', 'IM', 'uk'].map((c) => at(c)), ['domestic', 'domestic', 'domestic'])
   assert.equal(at('GB', exempt), 'domestic')
+  // The engine gives Monaco no business scheme (the ruling is for the EU-27), so an exempt Monaco order compares no scheme.
+  assert.equal(at('MC', exempt), null)
+  assert.equal(at('DE', exempt), 'eu_business')
   for (const country of ['DE', 'MC']) {
-    assert.equal(at(country, exempt), 'eu_business', country)
     // Every combination of the three kinds. The handling fee (`uhf`) stands beside the flat duty on one order, and says nothing by itself.
     const combinations: [string[], Scheme | null][] = [
       [[], null], [['duty_flat'], 'eu_ioss'], [['duty_fee'], 'eu_ddp'], [['uhf'], null], [['duty_flat', 'uhf'], 'eu_ioss'],
@@ -264,6 +310,10 @@ test('the treatment the shop gave is read from the destination, the exemption an
   assert.equal(at('NO', { total_tax: '0.01' }), 'voec')
   assert.equal(at('NO', { total_tax: '0.00' }), 'export')
   assert.equal(at('NO', { total_tax: '' }), null)
+  // No VAT and nothing shipped (vouchers only): the engine says `voec` there, so no scheme is read. A dispatch line is not shipping.
+  assert.equal(at('NO', { total_tax: '0.00', shipping_lines: [] }), null)
+  assert.equal(at('NO', { total_tax: '0.00', shipping_lines: [{ total: '0.00', method_title: 'Shipped by FedEx' }] }), null)
+  assert.equal(at('NO', { total_tax: '0.50', shipping_lines: [] }), 'voec')
   assert.deepEqual(['US', 'CH', 'JE'].map((c) => at(c, exempt)), ['export', 'export', 'export'])
   assert.equal(wooTreatmentOf(order({ shipping: {}, billing: { country: 'US' } })), 'export')
   assert.equal(wooTreatmentOf(order({ shipping: {}, billing: {} })), null)

@@ -24,7 +24,8 @@ import { virtualLines } from '../virtual'
  * goods only needs no duty settings. A country that is no known code is `no_address`.
  *
  * A basket of vouchers only (nothing is shipped and every line is ZERO) crosses no border: no threshold is judged and no threshold rate needed. The
- * scheme is the destination's below the threshold (`eu_ioss`, `voec`, else `export`), without delivery terms.
+ * scheme is the destination's below the threshold (`eu_ioss`, `voec`, else `export`), without delivery terms; an accepted EU business stays
+ * `eu_business`, without delivery terms too.
  */
 
 const UK_VAT_AREA = ['GB', 'IM']
@@ -57,10 +58,13 @@ export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
     trace: [...state.trace, ...trace],
   })
 
+  const zero = new Set((facts.products ?? []).filter((product) => product.taxCategory === 'ZERO').map((product) => product.productId))
+  const vouchersOnly = state.shippingNotNeeded && state.lines.every((line) => zero.has(line.productId))
+
   if (UK_VAT_AREA.includes(destination)) return treated({ scheme: 'domestic', deliveryTerms: null })
   if (businessVatRemoved(input, facts)) {
     if (facts.businessId?.state === 'unverified') trace.push({ step: 5, code: 'business_id_unverified', detail: {} })
-    return treated({ scheme: 'eu_business', deliveryTerms: 'DDU', vatRemoved: true })
+    return treated({ scheme: 'eu_business', deliveryTerms: vouchersOnly ? null : 'DDU', vatRemoved: true })
   }
 
   const exportTerms = (): TaxTreatment['deliveryTerms'] | undefined =>
@@ -84,8 +88,7 @@ export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
     trace.push({ step: 5, code: 'business_id_not_accepted', detail: { state: facts.businessId?.state ?? 'not_gathered' } })
   }
   const threshold = eu ? EUR : destination === 'NO' ? NOK : null
-  const zero = new Set((facts.products ?? []).filter((product) => product.taxCategory === 'ZERO').map((product) => product.productId))
-  if (state.shippingNotNeeded && state.lines.every((line) => zero.has(line.productId))) {
+  if (vouchersOnly) {
     noteVirtual()
     return treated({ scheme: eu ? 'eu_ioss' : threshold ? 'voec' : 'export', deliveryTerms: null })
   }

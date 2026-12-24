@@ -105,6 +105,15 @@ test('a basket of vouchers only needs no threshold rate and gets its scheme from
   }
 })
 
+test('a basket of vouchers only of an accepted EU business has no delivery terms either', () => {
+  const result = quote({
+    products: [card('V', '10.00')], country: 'DE', currency: 'EUR', facts: { thresholdFx: undefined, taxRates: RATES, businessId: { state: 'valid', identifier: { kind: 'vat_number', value: 'DE1' } } },
+    input: { customerType: 'business', vatNumber: 'DE1' },
+  })
+  assert.deepEqual(result.reasons, [])
+  assert.deepEqual([result.treatment?.scheme, result.treatment?.deliveryTerms, result.treatment?.vatRemoved], ['eu_business', null, true])
+})
+
 test('virtual goods that are no vouchers, and a voucher beside a refused line, still need the threshold rate', () => {
   const download = quote({ products: [product('A', '10.00', { virtual: true })], facts: { thresholdFx: undefined } })
   assert.deepEqual(download.reasons, ['no_exchange_rate'])

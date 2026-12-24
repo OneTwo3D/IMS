@@ -68,6 +68,8 @@ export type QuoteTotals = {
   taxByRate: { taxRateId: string | null; rate: string; tax: Money }[]; taxTotal: Money
 }
 
+export type CouponRejection = 'not_found' | 'expired' | 'minimum_spend' | 'maximum_spend' | 'not_applicable' | 'already_applied' | 'individual_use'
+
 export type QuoteTraceEntry = { step: 1|2|3|4|5|6|7|8|9; code: string; detail: Record<string, string | number | boolean | null> }
 
 type QuoteBody = {
@@ -76,7 +78,7 @@ type QuoteBody = {
   shipping: { optionId: string; label: string; courierKey: string | null; net: Money; taxRateId: string | null; taxRate: string | null; tax: string | null } | null
   shippingOptions: ShippingOption[]
   treatment: TaxTreatment | null
-  rejectedCodes: { index: number; reason: string }[] // position in input.codes, never the code itself
+  rejectedCodes: { index: number; reason: CouponRejection }[] // position in input.codes, never the code itself
   trace: QuoteTraceEntry[]
 }
 

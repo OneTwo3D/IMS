@@ -4,7 +4,7 @@ import { displayedSubtotalExact, subtotalRateUnknown } from '../displayed-subtot
 import { requireDecimal, sumExact, sumMoney, toExact, toMoney } from '../money'
 import { sharePercentCoupon } from '../percent-coupon'
 import { toQuoteCurrency, usableRate } from '../shop-rate'
-import type { CouponFact, Money, ProductFact, QuoteFacts, QuoteInput, QuoteLine, QuoteState, QuoteStep, QuoteTraceEntry, UnsupportedCouponWhy } from '../types'
+import type { CouponFact, CouponRejection, Money, ProductFact, QuoteFacts, QuoteInput, QuoteLine, QuoteState, QuoteStep, QuoteTraceEntry, UnsupportedCouponWhy } from '../types'
 import { applyDiscountRules } from './discount-rules'
 
 /**
@@ -48,7 +48,7 @@ const RANK: Record<Exclude<FoundCoupon['kind'], 'store_credit'>, number> = { fix
 const UNSUPPORTED_WHY: Record<UnsupportedCouponWhy, true> = { discount_type: true, item_limit: true, per_user_limit: true, other: true }
 
 /** The facts come from an adapter: anything but a listed word is 'other', never copied into the trace. */
-const knownWhy = (why: string) => (Object.hasOwn(UNSUPPORTED_WHY, why) ? why : 'other')
+const knownWhy = (why: string): UnsupportedCouponWhy => (Object.hasOwn(UNSUPPORTED_WHY, why) ? (why as UnsupportedCouponWhy) : 'other')
 
 const positive = (value: Money | null): Money | null => (value !== null && requireDecimal(value).gt(0) ? value : null)
 
@@ -98,8 +98,11 @@ function spendNotJudged(state: QuoteState, input: QuoteInput, facts: QuoteFacts,
   return (minimumSpend !== null || maximumSpend !== null) && subtotalRateUnknown(state, input, facts)
 }
 
+/** The `why` words of a coupon that cannot be judged. */
+export type CouponWhy = UnsupportedCouponWhy | 'not gathered' | 'usage limit reached' | 'unreadable date' | 'email restricted'
+
 /** Why the basket refuses the coupon, or null. */
-function refusal(state: QuoteState, input: QuoteInput, facts: QuoteFacts, coupon: FoundCoupon): string | null {
+function refusal(state: QuoteState, input: QuoteInput, facts: QuoteFacts, coupon: FoundCoupon): CouponRejection | null {
   if (coupon.expiresAt !== null && Date.parse(input.pricedAt) > Date.parse(coupon.expiresAt)) return 'expired'
   if (!spendNotJudged(state, input, facts, coupon)) {
     const { minimumSpend, maximumSpend } = couponAmounts(coupon, input, facts)
@@ -138,7 +141,7 @@ export const resolveCoupons: QuoteStep = (state, input, facts) => {
   // A code that does not exist needs no rate to be refused; nothing else can be judged without one.
   if (!isBase(input, facts) && !usableRate(facts)) {
     const missing = input.codes.flatMap((_, index) =>
-      facts.coupons?.find((c) => c.index === index)?.state === 'not_found' ? [{ index, reason: 'not_found' }] : [],
+      facts.coupons?.find((c) => c.index === index)?.state === 'not_found' ? [{ index, reason: 'not_found' as const }] : [],
     )
     return {
       ...state,
@@ -153,7 +156,7 @@ export const resolveCoupons: QuoteStep = (state, input, facts) => {
   let accepted: AcceptedCoupon[] = []
   let unsupported = false
   let notJudged = false
-  const incomplete = (index: number, why: string) => {
+  const incomplete = (index: number, why: CouponWhy) => {
     unsupported = true
     trace.push({ step: 3, code: 'coupon_unsupported', detail: { index, why } })
   }
@@ -176,7 +179,7 @@ export const resolveCoupons: QuoteStep = (state, input, facts) => {
     if (accepted.some((other) => sameCode(input.codes[other.index], input.codes[index]))) return rejected.push({ index, reason: 'already_applied' })
     if (isOrdinary(coupon)) {
       if (coupon.individualUse) {
-        rejected.push(...accepted.filter((other) => isOrdinary(other.coupon)).map((other) => ({ index: other.index, reason: 'individual_use' })))
+        rejected.push(...accepted.filter((other) => isOrdinary(other.coupon)).map((other) => ({ index: other.index, reason: 'individual_use' as const })))
         accepted = accepted.filter((other) => !isOrdinary(other.coupon))
       } else if (accepted.some((other) => isOrdinary(other.coupon) && other.coupon.individualUse)) {
         return rejected.push({ index, reason: 'individual_use' })

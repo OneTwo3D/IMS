@@ -28,8 +28,11 @@ export type ChangeEvidence = {
 }
 export type Verdict = { status: ComparisonStatus; cause: ComparisonCause | null; parts: PartDiff[]; skipReason: string | null }
 export type ClassifyArgs = {
-  woo: WooParts
+  woo: WooParts | null // null only with a skip: an order whose amounts cannot be read is skipped, and has no parts
   live: Quote | null // null only with a skip: a skipped order is not quoted
+  // Quotes of the same order with the order's own prices (and, in the second mode, its discounts). In a LIVE run their shipping and duty MUST come
+  // from the live providers: a replay that holds the order's own shipping or duty would let a live shipping or duty difference pass on price or rule
+  // evidence.
   replays: Partial<Record<ReplayMode, Quote>>
   evidence: ChangeEvidence
   wooTreatment: TaxTreatment['scheme'] | null
@@ -64,25 +67,28 @@ function causeOf(quote: Quote, woo: WooParts, wooTreatment: ClassifyArgs['wooTre
   return 'unexplained'
 }
 
-/** Whether both quotes price every product alike, before rules and coupons. */
+/** Whether both quotes hold the same lines, before rules and coupons: product, quantity, price, and the regular price where both hold one. */
 function sameUnitPrices(live: Quote, replay: Quote): boolean {
-  const prices = new Map(live.lines.map((line) => [line.productId, line.unitPrice]))
-  return live.lines.length === replay.lines.length &&
-    replay.lines.every((line) => prices.has(line.productId) && toDecimal(prices.get(line.productId)!).eq(line.unitPrice))
+  const regular = live.lines.every((line) => line.regularUnitPrice !== undefined) && replay.lines.every((line) => line.regularUnitPrice !== undefined)
+  const keys = (quote: Quote) => quote.lines.map((line) => JSON.stringify([
+    line.productId, line.quantity, toDecimal(line.unitPrice).toFixed(), regular ? toDecimal(line.regularUnitPrice).toFixed() : null,
+  ])).sort()
+  return JSON.stringify(keys(live)) === JSON.stringify(keys(replay))
 }
 
 /**
  * First match wins: skipped; incomplete live quote; all parts equal; a replay that matches and has its own evidence; else the cause of what differs,
- * in the replay judged last where there is evidence and that replay, else in the live quote. `parts` is always the live quote against the order.
+ * in the last replay the evidence names that there is, else in the live quote. `parts` is always the live quote against the order (none of an order
+ * without readable amounts).
  *
  * Rule or coupon evidence alone does not pass an order whose unit prices differ: the replay it names takes the order's prices too, and an edited
  * rule is no evidence about a price.
  */
 export function classify({ woo, live, replays, evidence, wooTreatment, skip, currency }: ClassifyArgs): Verdict {
-  if (skip === null && live === null) throw new TypeError('No quote without a skip')
+  if (skip === null && (live === null || woo === null)) throw new TypeError('No quote or no amounts without a skip')
   const parts = comparePartsOf(woo, live)
   const verdict = (status: ComparisonStatus, cause: ComparisonCause | null = null): Verdict => ({ status, cause, parts, skipReason: null })
-  if (skip !== null || live === null) return { ...verdict('SKIPPED'), skipReason: skip }
+  if (skip !== null || live === null || woo === null) return { ...verdict('SKIPPED'), skipReason: skip }
   if (live.status === 'incomplete') return verdict('FAIL', causeOf(live, woo, wooTreatment))
   if (allEqual(parts)) return verdict('MATCH')
 
@@ -97,8 +103,7 @@ export function classify({ woo, live, replays, evidence, wooTreatment, skip, cur
     if (replay && allEqual(comparePartsOf(woo, replay)) && (priceEvidence || sameUnitPrices(live, replay))) return verdict('PASS_INPUT_CHANGED', cause)
   }
 
-  const last = attempts.at(-1)
-  const judged = last ? replays[last.mode] : undefined
+  const judged = attempts.flatMap(({ mode }) => replays[mode] ?? []).at(-1)
   // A replay that matches and was not let pass says nothing about what differs.
   const basis = judged && !allEqual(comparePartsOf(woo, judged)) ? judged : live
   return verdict('FAIL', causeOf(basis, woo, wooTreatment))

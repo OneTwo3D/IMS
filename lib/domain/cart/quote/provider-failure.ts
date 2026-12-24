@@ -1,5 +1,7 @@
 /** What a trace may say of a failed provider answer. The answer comes from outside: nothing of it is copied but a known reason and a code word. */
 
+export type ProviderFailureReason = 'timeout' | 'error' | 'unconfigured' | 'not_requested' | 'other'
+
 const REASONS = ['timeout', 'error', 'unconfigured', 'not_requested']
 
 export function providerFailure(answer: { reason?: unknown; code?: unknown }): { reason: string; code: string } {

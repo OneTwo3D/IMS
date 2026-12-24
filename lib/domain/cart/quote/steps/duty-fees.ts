@@ -76,7 +76,10 @@ type Outcome = { fees?: QuoteFee[]; reasons?: IncompleteReason[]; trace?: QuoteT
 
 const entry = (code: string, detail: QuoteTraceEntry['detail'] = {}): QuoteTraceEntry => ({ step: 6, code, detail })
 const incomplete = (reason: IncompleteReason, code: string, detail?: QuoteTraceEntry['detail']): Outcome => ({ reasons: [reason], trace: [entry(code, detail)], unknown: true })
-const notAsked = (why: string): Outcome => ({ trace: [entry('duty_not_asked', { why })], unknown: true })
+/** The `why` words of step 6, and the reasons the fee module gives. */
+export type DutyWhy = 'shipping_not_chosen' | 'part_basket' | 'quote_incomplete' | 'a_penny_or_less' | NonNullable<EuFeeResult['reason']>
+
+const notAsked = (why: DutyWhy): Outcome => ({ trace: [entry('duty_not_asked', { why })], unknown: true })
 const vatMissing = (where: string) => incomplete('tax_rate_missing', 'vat_rate_missing', { for: where })
 
 /** What became of the Union handling fee on a charged Duty Fee: the quote's is kept, ours is added or replaces the quote's, or there is none. */
