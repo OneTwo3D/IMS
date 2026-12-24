@@ -9075,6 +9075,7 @@ async function unstageThroughDeclaredAllocationRewrite(state: State, declaredQty
       },
     },
     activityLog: { create: async ({ data }: { data: Record<string, unknown> }) => data },
+    salesOrderRefundLine: { findMany: async () => [] },
     orderAllocation: {
       findMany: async () => state.allocations.map((row) => ({
         lineId: row.lineId,

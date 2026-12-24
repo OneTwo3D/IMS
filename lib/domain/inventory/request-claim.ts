@@ -8,15 +8,16 @@ import { RETURN_BOOKING_CONNECTORS, scannedReturnIdPrefix } from '@/lib/domain/i
  * A request id (the scanner's `requestId`) belongs to ONE stock write. Each kind of write records it in a different place, so no
  * unique index stops two kinds from both committing under one id. Each booking transaction therefore claims the id here.
  */
-export type RequestWriteKind = 'move' | 'scrap' | 'change' | 'receipt' | 'count' | 'count_line' | 'hold' | 'return' | 'parcel'
+export type RequestWriteKind = 'move' | 'scrap' | 'change' | 'receipt' | 'count' | 'count_line' | 'hold' | 'return' | 'parcel' | 'parcel_line'
 
-type ClaimClient = Pick<Prisma.TransactionClient, 'stockTransfer' | 'stockMovement' | 'purchaseReceipt' | 'stockCount' | 'stockCountLineSave' | 'quarantineHold' | 'wmsReturnsInbox'>
+type ClaimClient = Pick<Prisma.TransactionClient, 'stockTransfer' | 'stockMovement' | 'purchaseReceipt' | 'stockCount' | 'stockCountLineSave' | 'quarantineHold' | 'wmsReturnsInbox' | 'parcelLineSave'>
 
 /** Whether a write of ANOTHER kind has already committed under this id. */
 export async function isRequestIdUsedByAnotherKind(client: ClaimClient, requestId: string, kind: RequestWriteKind): Promise<boolean> {
   // One after another: an interactive transaction has one connection.
   if (kind !== 'move' && await client.stockTransfer.findUnique({ where: { requestKey: requestId }, select: { id: true } })) return true
   if (kind !== 'parcel' && await client.stockTransfer.findUnique({ where: { parcelDispatchRequestId: requestId }, select: { id: true } })) return true
+  if (kind !== 'parcel_line' && await client.parcelLineSave.findUnique({ where: { requestId }, select: { requestId: true } })) return true
   if (kind !== 'scrap' && await client.stockMovement.findUnique({ where: { idempotencyKey: requestOnceStockAdjustmentMovementKey(requestId) }, select: { id: true } })) return true
   if (kind !== 'change' && await client.stockMovement.findUnique({ where: { idempotencyKey: requestOnceStockChangeMovementKey(requestId) }, select: { id: true } })) return true
   if (kind !== 'count' && await client.stockCount.findUnique({ where: { requestId }, select: { id: true } })) return true

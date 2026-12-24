@@ -3458,6 +3458,7 @@ function createResetTx(options: {
         }))
       },
     },
+    salesOrderRefundLine: { findMany: async () => [] },
     orderAllocation: {
       findMany: async () => (options.persistedAllocations ?? []).map((row) => ({
         lineId: row.lineId,

@@ -56,6 +56,16 @@ test('scanner stock counts: setting and request ids', { skip }, async (t) => {
     assert.equal(await isRequestIdUsedByAnotherKind(db, startId, 'count_line'), true)
     assert.equal(await isRequestIdUsedByAnotherKind(db, saveId, 'count'), true)
     await assert.rejects(db.$transaction((tx) => claimRequestId(tx, saveId, 'move')), { name: 'RequestIdClaimedError' })
+    // A parcel line save's id is taken too.
+    const parcelId = randomUUID()
+    const parcel = await db.stockTransfer.create({ data: { reference: `${run}-P`, fromWarehouseId: warehouse.id, toWarehouseId: warehouse.id } })
+    try {
+      await db.parcelLineSave.create({ data: { requestId: parcelId, transferId: parcel.id, productId: 'p', qty: 1, expectedQty: 0 } })
+      for (const kind of ['move', 'count_line', 'parcel'] as const) assert.equal(await isRequestIdUsedByAnotherKind(db, parcelId, kind), true, `parcel line id as ${kind}`)
+      assert.equal(await isRequestIdUsedByAnotherKind(db, parcelId, 'parcel_line'), false)
+    } finally {
+      await db.stockTransfer.delete({ where: { id: parcel.id } })
+    }
     // And the other way round: a booked move's id cannot start a count or save a line.
     const moveId = randomUUID()
     const transfer = await db.stockTransfer.create({ data: { reference: `${run}-T`, fromWarehouseId: warehouse.id, toWarehouseId: warehouse.id, requestKey: moveId } })

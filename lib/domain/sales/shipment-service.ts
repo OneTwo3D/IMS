@@ -41,6 +41,7 @@ import {
   type OutstandingReleaseReadClient,
 } from '@/lib/domain/sales/refund-reservation-release-outbox'
 import { loadNettedRefundLines } from '@/lib/domain/sales/refund-demand-netting'
+import { compareRowsToReduce } from '@/lib/domain/sales/refund-unshipped-trim-plan'
 import { UNCOMMITTED_SHIPMENT_STATUS } from '@/lib/domain/inventory/reservation-residual'
 import { withSavepoint } from '@/lib/db/savepoint'
 import { loadDespatchInstantFloors, resolveDespatchInstant, SNAPSHOT_RUNNING_MARK, tryLockInventorySnapshotFloorShared, type DespatchInstantResolution } from '@/lib/domain/sales/despatch-instant'
@@ -367,35 +368,40 @@ async function loadOrderLeafQuantities(
   return { lineLabelById, untrackedLineIds, orderedByLeaf, refundedByLeaf, shippedByLeaf, plannedByLeaf }
 }
 
+/**
+ * What of one (order line, leaf product) may still be on shipments that have not left: ordered − netted refunded −
+ * already shipped, never below zero. The ONE calculation of the dispatch cap and the shipment build.
+ *
+ * Quantised to the Decimal(12,4) boundary the shipment rows persist at (o3d-odu), so a single fractional component
+ * (0.5 kit x 0.3333 = 0.16665, persisted 0.1667) isn't rejected by a rounding ulp — the false-reject that made every
+ * fractional kit dispatch fail. Rounded AFTER the whole subtraction, not per term: rounding three terms separately lets
+ * half-ulp errors compound. Kept exact (epsilon-only) beyond that, so nothing can be over-shipped.
+ */
+function shippableLeafQty(
+  quantities: Pick<OrderLeafQuantities, 'orderedByLeaf' | 'refundedByLeaf' | 'shippedByLeaf'>,
+  key: string,
+): Prisma.Decimal {
+  const orderedQty = quantities.orderedByLeaf.get(key) ?? new Prisma.Decimal(0)
+  const refundedQty = quantities.refundedByLeaf.get(key) ?? new Prisma.Decimal(0)
+  const shippedQty = quantities.shippedByLeaf.get(key) ?? new Prisma.Decimal(0)
+  return Prisma.Decimal.max(new Prisma.Decimal(0), roundQuantity(orderedQty.sub(refundedQty).sub(shippedQty), 4))
+}
+
 async function validateActiveShipmentTotalsWithinOrder(
   client: ShipmentServiceClient,
   orderId: string,
 ): Promise<string | null> {
-  const {
-    lineLabelById,
-    orderedByLeaf,
-    refundedByLeaf,
-    shippedByLeaf,
-    plannedByLeaf,
-  } = await loadOrderLeafQuantities(client, orderId)
+  const quantities = await loadOrderLeafQuantities(client, orderId)
+  const { lineLabelById, refundedByLeaf, plannedByLeaf } = quantities
 
   for (const [key, { lineId, plannedQty }] of plannedByLeaf) {
     const label = lineLabelById.get(lineId)
     if (!label) {
       return `Shipment line ${lineId} no longer belongs to this order. Reload and retry.`
     }
-    const orderedQty = orderedByLeaf.get(key) ?? new Prisma.Decimal(0)
     const refundedQty = refundedByLeaf.get(key) ?? new Prisma.Decimal(0)
-    const shippedQty = shippedByLeaf.get(key) ?? new Prisma.Decimal(0)
-    // Still shippable = ordered − refunded − already-shipped, never below zero. Only the not-yet-shipped
-    // planned quantity is checked against it, so a historical post-ship refund doesn't fail the order.
-    // Quantised to the Decimal(12,4) boundary the shipment rows persist at (o3d-odu), so a single
-    // fractional component (0.5 kit x 0.3333 = 0.16665, persisted 0.1667) isn't rejected by a
-    // rounding ulp — the false-reject that made every fractional kit dispatch fail. Rounded AFTER
-    // the whole subtraction, not per term: rounding three terms separately lets half-ulp errors
-    // compound. Kept exact (epsilon-only) beyond that, so nothing can be over-shipped.
-    let shippableQty = roundQuantity(orderedQty.sub(refundedQty).sub(shippedQty), 4)
-    if (shippableQty.lt(0)) shippableQty = new Prisma.Decimal(0)
+    // Only the not-yet-shipped planned quantity is capped, so a historical post-ship refund doesn't fail the order.
+    const shippableQty = shippableLeafQty(quantities, key)
     if (plannedQty.gt(shippableQty.add(SHIPMENT_QTY_EPSILON_DECIMAL))) {
       if (refundedQty.gt(0)) {
         // o3d-2k5: the remedy is now a control that exists, and the message names the three steps in
@@ -590,51 +596,34 @@ export async function confirmSalesOrderShipments(
     const allocAfterShipments = allocs.map((alloc) => {
       const key = `${alloc.lineId}|${alloc.warehouseId}|${alloc.productId}`
       const committed = committedByAllocationKey.get(key) ?? 0
-      const effectiveQty = Math.max(0, shipmentBoundaryNumber(alloc.qty) - committed)
+      // To the column's 4 places BEFORE the > 0 filter: a float remainder (0.33330000000000004) would be stored as a 0 line.
+      const effectiveQty = Math.max(0, shipmentBoundaryNumber(roundQuantity(shipmentBoundaryNumber(alloc.qty) - committed, 4)))
       return { ...alloc, qty: effectiveQty }
     }).filter((alloc) => alloc.qty > 0)
 
-    // Refunded units must not ship even if stale allocation rows still reserve them
-    // (refund state is orthogonal now and a refund does not delete allocations).
-    // Allocations are leaf-product rows, so a refunded sales line is expanded to its
-    // component requirements (kit/BOM aware) before reducing the matching allocations.
-    const shipmentRefundLines = await loadNettedRefundLines(tx, { refund: { orderId } })
-    const refundProductIds = [...new Set(
-      shipmentRefundLines.map((refundLine) => refundLine.productId).filter((id): id is string => !!id),
-    )]
-    const refundGraph = refundProductIds.length > 0
-      ? await loadFulfillmentProductGraph(tx, refundProductIds)
-      : new Map()
-    // o3d-kouj: netted against the ORDER LINE's pinned recipe, for the same reason the dispatch cap
-    // is. This build-time netting and `validateActiveShipmentTotalsWithinOrder` must agree unit for
-    // unit — the cap is the backstop for a shipment that predates the refund, so if the two expanded
-    // different recipes the backstop would refuse shipments this builder had just written.
-    const refundedOrderLines = shipmentRefundLines.some((refundLine) => refundLine.salesOrderLineId)
-      ? await tx.salesOrderLine.findMany({
-        where: { orderId },
-        select: { id: true, productId: true, fulfillmentRequirements: true },
-      })
-      : []
-    const refundedOrderLineById = new Map(refundedOrderLines.map((line) => [line.id, line]))
-    for (const refundLine of shipmentRefundLines) {
-      if (!refundLine.salesOrderLineId || !refundLine.productId || shipmentBoundaryNumber(refundLine.qty) <= 0) continue
-      const refundedLine = refundedOrderLineById.get(refundLine.salesOrderLineId)
-      const requirements = lineFulfillmentRequirementQuantities(
-        refundedLine?.productId === refundLine.productId
-          ? refundedLine
-          : { id: refundLine.salesOrderLineId, productId: refundLine.productId },
-        toDecimal(refundLine.qty),
-        refundGraph,
-      )
-      for (const [componentId, componentQty] of requirements) {
-        let remaining = shipmentBoundaryNumber(componentQty)
-        for (const alloc of allocAfterShipments) {
-          if (remaining <= 0) break
-          if (alloc.lineId !== refundLine.salesOrderLineId || alloc.productId !== componentId) continue
-          const take = Math.min(remaining, alloc.qty)
-          alloc.qty -= take
-          remaining -= take
-        }
+    // Refunded units must not ship, even where the allocation rows still hold them (the release after the refund was
+    // refused, failed or has not run). Usually it HAS run and the rows are already smaller, so the refunded quantity is
+    // never taken off the rows as such: only what they hold ABOVE what is still owed comes off. A line that holds less
+    // than it is owed keeps all of it. What is owed is the dispatch cap's own calculation, less what is already on
+    // committed shipments, so this build and that check agree unit for unit. Lines with no netted refund are untouched.
+    const quantities = await loadOrderLeafQuantities(tx, orderId)
+    for (const [key, refundedQty] of quantities.refundedByLeaf) {
+      if (refundedQty.lte(0)) continue
+      const owedQty = shippableLeafQty(quantities, key).sub(quantities.plannedByLeaf.get(key)?.plannedQty ?? 0)
+      // The same row order as the release's trim, so these drafts are still backed after a pending release runs.
+      const openRows = allocAfterShipments
+        .filter((alloc) => `${alloc.lineId}|${alloc.productId}` === key)
+        .sort((a, b) => compareRowsToReduce(
+          { warehouseId: a.warehouseId, room: toDecimal(a.qty) },
+          { warehouseId: b.warehouseId, room: toDecimal(b.qty) },
+        ))
+      const openQty = openRows.reduce((sum, alloc) => sum.add(toDecimal(alloc.qty)), new Prisma.Decimal(0))
+      let excess = roundQuantity(openQty.sub(Prisma.Decimal.max(new Prisma.Decimal(0), owedQty)), 4)
+      for (const alloc of openRows) {
+        if (excess.lte(0)) break
+        const take = Prisma.Decimal.min(excess, roundQuantity(alloc.qty, 4))
+        alloc.qty = shipmentBoundaryNumber(roundQuantity(toDecimal(alloc.qty).sub(take), 4))
+        excess = excess.sub(take)
       }
     }
     const effectiveAllocs = allocAfterShipments.filter((alloc) => alloc.qty > 0)

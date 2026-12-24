@@ -181,6 +181,15 @@ never ship: a backordered or unallocated unit is still booked as unshipped, with
 (a return warehouse, even one that ended with nothing to return; an adopted arrival; a storefront refund; a chargeback)
 books **shipped** units first, as before.
 
+**The cost pins after a refund.** An allocation row's pins are every unit Group A2 debited for it that has not been
+reversed. Units shipped, or relieved by a refund, stay in the pins and are netted when read, by the row id their shipment
+or refund entry names. So a re-allocation or a release after a refund does not reverse the refunded units a second time,
+and a row that grows after one is debited for the grown units. The row's posted amount is rewritten with its pins. A
+refund of unshipped units takes the **newest** pins, because dispatch consumes the oldest layers first. Rows written
+before the posted unit cost was recorded on each pin take what the row's amount leaves for them; where any pin lacks it,
+a missing pin is not reported as lost basis. No existing order is repaired: one whose Allocated Inventory was already
+wrong stays wrong until corrected by hand.
+
 **Chargeback on a partly shipped order.** It credits everything, so it consumes the shipped units (COGS stays, nothing
 restocked) and then the unshipped ones: their Unearned is reversed and their Allocated released, as far as a cost basis
 exists (backordered units have none, and that no longer fails the staging). `booked_unshipped_qty` on the chargeback line

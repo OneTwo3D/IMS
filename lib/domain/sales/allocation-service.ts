@@ -78,15 +78,18 @@ import { clearOrderAllocatedReversalRefusals, type PostingRefusalClient } from '
 import { loadNettedRefundLines } from '@/lib/domain/sales/refund-demand-netting'
 import {
   accountedAllocationQty,
+  cappedRelievedQty,
   parseCostLayerSnapshot,
   reduceSnapshotByQty,
   serializeCostLayerSnapshot,
   sumCostLayerSnapshotQty,
+  splitSnapshotByRefunds,
   sumPostedCostLayerSnapshot,
   takeFromSnapshotEntries,
   type CostLayerSnapshotEntry,
   type SerializedCostLayerSnapshotEntry,
 } from '@/lib/cost-layer-snapshots'
+import { loadRefundRelievedEntriesByAllocation } from '@/lib/domain/sales/refund-relieved-units'
 import { businessDateYmd } from '@/lib/business-date'
 import { buildAllocationDebitUnstageUpdate, parseAllocationDebitPasses, sumAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
 import { findDurableShadowRecords, shadowRecordNamesSyncLog } from '@/lib/domain/outbound-shadow/durable-evidence'
@@ -613,6 +616,11 @@ export type AccountedRecordPlanEntry = {
    * dropping. `null` when the row already holds its record and must simply be left alone.
    */
   write: SerializedCostLayerSnapshotEntry[] | null
+  /**
+   * The row's `allocationBatchAmount` to write WITH `write`: the price of the pins it now holds.
+   * `undefined` = leave the row's amount as it is (no pin can be priced from a record).
+   */
+  amount?: number
 }
 
 /** Keyed by {@link allocationScopeKey} of the row in the NEXT set. */
@@ -681,8 +689,10 @@ export type AccountedRecordCarryOver = {
  * recorded FACT. A reset means "come back to A2 for whatever is NEW", never "forget what was posted".
  */
 export function planAccountedRecordCarryOver(
-  existing: ReadonlyArray<{ lineId: string; productId: string; warehouseId: string; costLayerSnapshot?: Prisma.JsonValue | null }>,
+  existing: ReadonlyArray<{ id?: string; lineId: string; productId: string; warehouseId: string; costLayerSnapshot?: Prisma.JsonValue | null; allocationBatchAmount?: Prisma.Decimal | number | string | null }>,
   next: ReadonlyArray<{ lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal }>,
+  /** The pins refunds have relieved from each existing row, by row id ({@link refundRelievedEntriesByAllocation}). */
+  relievedByAllocationId: ReadonlyMap<string, ReadonlyArray<CostLayerSnapshotEntry>> = new Map(),
 ): AccountedRecordCarryOver {
   const nextQtyByKey = new Map<string, Prisma.Decimal>()
   for (const row of next) {
@@ -698,30 +708,53 @@ export function planAccountedRecordCarryOver(
     const lineProduct = `${lineId}|${productId}`
     poolByLineProduct.set(lineProduct, [...(poolByLineProduct.get(lineProduct) ?? []), ...entries])
   }
+  // What a pin with no price of its own was debited at: its row's recorded amount, less the pins that do
+  // carry a price, per unit of the rest. Carried with the entry, never read off a layer's current cost.
+  const rowPriceByEntry = new Map<CostLayerSnapshotEntry, Prisma.Decimal>()
+  const relievedByKey = new Map<string, Prisma.Decimal>()
 
   for (const row of existing) {
     const entries = parseCostLayerSnapshot(row.costLayerSnapshot ?? null)
     if (entries.length === 0) continue
+    const rowPrice = recordedRowUnitPrice(entries, row.allocationBatchAmount)
+    if (rowPrice != null) {
+      for (const entry of entries) {
+        if (entry.postedUnitCostBase == null) rowPriceByEntry.set(entry, rowPrice)
+      }
+    }
+    // The row's pins with and without the ones its refunds took, each keeping its row price.
+    const { rest: unrelieved, relieved: relievedPins } = splitSnapshotByRefunds(entries, (row.id == null ? undefined : relievedByAllocationId.get(row.id)) ?? [], (source, copy) => {
+      const price = rowPriceByEntry.get(source)
+      if (price != null) rowPriceByEntry.set(copy, price)
+    })
+    const relieved = sumCostLayerSnapshotQty(relievedPins)
     const key = allocationScopeKey(row)
     const surviving = nextQtyByKey.get(key)
     if (surviving === undefined) {
-      addToPool(row.lineId, row.productId, entries)
+      // The row goes. What refunds relieved from it is already reversed by them, so it leaves with the
+      // row; only the rest can move, or be owed a reversal.
+      addToPool(row.lineId, row.productId, unrelieved)
       continue
     }
+    relievedByKey.set(key, relieved)
     const recordedQty = sumCostLayerSnapshotQty(entries)
+    // The row's quantity has already lost the units a refund took off it; its pins still hold them.
+    const capacity = surviving.add(relieved)
     // Compared against the allocation epsilon, not exactly: `persistedAllocations` is canonicalised
     // to numeric(12,4) and can land half an ulp below the record it covers exactly. Trimming half a
     // millionth of a unit off a record — and raising a reversal for it — would be noise, not a fix.
-    if (recordedQty.lte(surviving.add(ALLOCATION_EPSILON_DECIMAL))) {
+    if (recordedQty.lte(capacity.add(ALLOCATION_EPSILON_DECIMAL))) {
       plan.set(key, { entries, write: null })
       continue
     }
     // FIFO from the FRONT, so the units this row keeps are the ones recorded earliest — which is
     // where A2 writes its `source: 'shipment'` entries, the record of units that have already left.
     // Trimming those off would re-present dispatched units as never accounted.
-    const { taken } = takeFromSnapshotEntries(entries, surviving.toNumber())
-    plan.set(key, { entries: taken, write: serializeCostLayerSnapshot(taken) })
-    addToPool(row.lineId, row.productId, reduceSnapshotByQty(entries, sumCostLayerSnapshotQty(taken)))
+    // The relieved pins stay with the row their refund names; only the others can move.
+    const { taken } = takePricedFromSnapshotEntries(unrelieved, surviving, rowPriceByEntry)
+    const held = [...taken, ...relievedPins]
+    plan.set(key, { entries: held, write: serializeCostLayerSnapshot(held), amount: pricedPinsAmount(held, rowPriceByEntry) })
+    addToPool(row.lineId, row.productId, withoutFromFront(unrelieved, sumCostLayerSnapshotQty(taken), rowPriceByEntry))
   }
 
   for (const [lineProduct, stranded] of poolByLineProduct) {
@@ -735,13 +768,15 @@ export function planAccountedRecordCarryOver(
       if (pool.length === 0) break
       const key = allocationScopeKey(destination)
       const held = plan.get(key)?.entries ?? []
-      const headroom = (nextQtyByKey.get(key) ?? toDecimal(0)).sub(sumCostLayerSnapshotQty(held))
+      const headroom = (nextQtyByKey.get(key) ?? toDecimal(0))
+        .add(relievedByKey.get(key) ?? toDecimal(0))
+        .sub(sumCostLayerSnapshotQty(held))
       if (headroom.lte(ALLOCATION_EPSILON_DECIMAL)) continue
-      const { taken } = takeFromSnapshotEntries(pool, headroom.toNumber())
+      const { taken } = takePricedFromSnapshotEntries(pool, headroom, rowPriceByEntry)
       if (taken.length === 0) continue
-      pool = reduceSnapshotByQty(pool, sumCostLayerSnapshotQty(taken))
+      pool = withoutFromFront(pool, sumCostLayerSnapshotQty(taken), rowPriceByEntry)
       const entries = [...held, ...taken]
-      plan.set(key, { entries, write: serializeCostLayerSnapshot(entries) })
+      plan.set(key, { entries, write: serializeCostLayerSnapshot(entries), amount: pricedPinsAmount(entries, rowPriceByEntry) })
     }
 
     // NOT dumped on the last destination the way r8 dumped it. A row cannot hold a record for units
@@ -753,8 +788,75 @@ export function planAccountedRecordCarryOver(
   return { records: plan, orphaned }
 }
 
+/** {@link reduceSnapshotByQty}, keeping each entry's row price with the entry that stands for it. */
+function withoutFromFront(
+  entries: CostLayerSnapshotEntry[],
+  qty: Prisma.Decimal,
+  rowPriceByEntry: Map<CostLayerSnapshotEntry, Prisma.Decimal>,
+): CostLayerSnapshotEntry[] {
+  let left = qty
+  const rest: CostLayerSnapshotEntry[] = []
+  for (const entry of entries) {
+    const entryQty = toDecimal(entry.qty)
+    const take = entryQty.lt(left) ? entryQty : left
+    left = left.sub(take)
+    const remaining = roundQuantity(entryQty.sub(take), 6)
+    if (!remaining.gt('0.0000001')) continue
+    const kept = { ...entry, qty: remaining.toFixed(6) }
+    const price = rowPriceByEntry.get(entry)
+    if (price != null) rowPriceByEntry.set(kept, price)
+    rest.push(kept)
+  }
+  return rest
+}
+
+/** {@link takeFromSnapshotEntries} from the front, keeping each entry's row price with the taken copy. */
+function takePricedFromSnapshotEntries(
+  entries: CostLayerSnapshotEntry[],
+  qty: Prisma.Decimal,
+  rowPriceByEntry: Map<CostLayerSnapshotEntry, Prisma.Decimal>,
+): { taken: CostLayerSnapshotEntry[] } {
+  const { taken } = takeFromSnapshotEntries(entries, qty.toNumber())
+  // Takes run over the entries in order, so the nth taken copy is of the nth positive entry.
+  const sources = entries.filter((entry) => toDecimal(entry.qty).gt(0))
+  taken.forEach((copy, index) => {
+    const price = rowPriceByEntry.get(sources[index])
+    if (price != null) rowPriceByEntry.set(copy, price)
+  })
+  return { taken }
+}
+
+/** The price of a row's pins that carry none, from the row's recorded amount. Null when it cannot be derived. */
+function recordedRowUnitPrice(
+  entries: CostLayerSnapshotEntry[],
+  amount: Prisma.Decimal | number | string | null | undefined,
+): Prisma.Decimal | null {
+  if (amount == null) return null
+  const { posted, unevidenced } = sumPostedCostLayerSnapshot(entries)
+  const qty = sumCostLayerSnapshotQty(unevidenced)
+  if (!qty.gt(0)) return null
+  const rest = toDecimal(amount).sub(posted)
+  return rest.gt(0) ? rest.div(qty) : toDecimal(0)
+}
+
+/** What these pins were debited at, or undefined when one of them has no recorded price at all. */
+function pricedPinsAmount(
+  entries: CostLayerSnapshotEntry[],
+  rowPriceByEntry: ReadonlyMap<CostLayerSnapshotEntry, Prisma.Decimal>,
+): number | undefined {
+  let amount = toDecimal(0)
+  for (const entry of entries) {
+    const price = entry.postedUnitCostBase ?? rowPriceByEntry.get(entry)
+    if (price == null) return undefined
+    amount = amount.add(toDecimal(entry.qty).mul(toDecimal(price)))
+  }
+  return roundQuantity(amount, 4).toNumber()
+}
+
 /** One (line, product) scope's rows, with the record each held AS OF THE LOCK. */
 export type LockedAccountedRecordRow = {
+  id?: string
+  allocationBatchAmount?: Prisma.Decimal | number | string | null
   lineId: string
   productId: string
   warehouseId: string
@@ -797,7 +899,7 @@ export async function lockAccountedRecordsForScope(
 ): Promise<LockedAccountedRecordRow[]> {
   return tx.$queryRaw<LockedAccountedRecordRow[]>(
     Prisma.sql`
-      SELECT "lineId", "productId", "warehouseId", "costLayerSnapshot"
+      SELECT id, "lineId", "productId", "warehouseId", "costLayerSnapshot", "accounting_allocation_batch_amount" AS "allocationBatchAmount"
       FROM "order_allocations"
       WHERE "orderId" = ${orderId} AND "lineId" = ${lineId} AND "productId" = ${productId}
       ORDER BY id
@@ -816,7 +918,7 @@ export async function lockAccountedRecordsForOrder(
 ): Promise<LockedAccountedRecordRow[]> {
   return tx.$queryRaw<LockedAccountedRecordRow[]>(
     Prisma.sql`
-      SELECT "lineId", "productId", "warehouseId", "costLayerSnapshot"
+      SELECT id, "lineId", "productId", "warehouseId", "costLayerSnapshot", "accounting_allocation_batch_amount" AS "allocationBatchAmount"
       FROM "order_allocations"
       WHERE "orderId" = ${orderId}
       ORDER BY id
@@ -865,6 +967,11 @@ function assertAccountedRecordBaseUnmoved(
   }
 }
 
+/** The row amount that goes into the same statement as the carried pins. */
+function carriedAmount(record: AccountedRecordPlanEntry | undefined): { allocationBatchAmount?: number } {
+  return record?.amount === undefined ? {} : { allocationBatchAmount: record.amount }
+}
+
 /**
  * RE-FILE GROUP A2'S RECORD ONTO THE ROWS THIS CHANGE LEFT BEHIND, AND REVERSE WHAT NOTHING CAN
  * HOLD (o3d-0i5y r11).
@@ -907,11 +1014,13 @@ export async function refileAccountedRecordsForScope(
   const { records, orphaned } = planAccountedRecordCarryOver(
     base,
     writtenRows.map((row) => ({ ...row, qty: toDecimal(row.qty) })),
+    await loadRefundRelievedEntriesByAllocation(tx, orderId),
   )
   for (const row of writtenRows) {
     // `write` is null for a row that already holds its own record and must simply be left alone;
     // re-writing it would serialize a value nothing asked to change.
-    const carried = records.get(allocationScopeKey(row))?.write
+    const record = records.get(allocationScopeKey(row))
+    const carried = record?.write
     if (!carried) continue
     await tx.orderAllocation.update({
       where: {
@@ -921,7 +1030,7 @@ export async function refileAccountedRecordsForScope(
           productId: row.productId,
         },
       },
-      data: { costLayerSnapshot: carried as Prisma.InputJsonValue },
+      data: { costLayerSnapshot: carried as Prisma.InputJsonValue, ...carriedAmount(record) },
     })
   }
   // LAST, after every row write, so the journal and the state it describes commit together (the r9
@@ -1915,6 +2024,16 @@ async function declaresUnaccountedAllocationQty(
   }
   if (nextByKey.size === 0) return { unaccounted: false, accountedQty: new Prisma.Decimal(0) }
 
+  const [rowsWithIds, relievedByAllocationId] = await Promise.all([
+    tx.orderAllocation.findMany({ where: { orderId }, select: { id: true, lineId: true, productId: true, warehouseId: true } }),
+    loadRefundRelievedEntriesByAllocation(tx, orderId),
+  ])
+  const relievedByKey = new Map<string, Prisma.Decimal>()
+  for (const row of rowsWithIds) {
+    const relieved = relievedByAllocationId.get(row.id)
+    if (relieved) relievedByKey.set(allocationScopeKey(row), sumCostLayerSnapshotQty(relieved))
+  }
+
   const [persisted, shippedLines] = await Promise.all([
     records
       ? Promise.resolve([])
@@ -1964,7 +2083,9 @@ async function declaresUnaccountedAllocationQty(
       shippedQty: shippedByKey.get(key) ?? 0,
     })
     accountedQty = accountedQty.add(accounted)
-    if (nextQty.gt(accounted.add(ALLOCATION_EPSILON_DECIMAL))) unaccounted = true
+    // A row's quantity has lost the units refunds relieved; its record still holds them.
+    const held = nextQty.add(cappedRelievedQty(pinnedByKey.get(key) ?? [], relievedByKey.get(key)))
+    if (held.gt(accounted.add(ALLOCATION_EPSILON_DECIMAL))) unaccounted = true
   }
   return { unaccounted, accountedQty }
 }
@@ -2747,6 +2868,11 @@ export async function trimUnshippedAllocationsForRefundTx(
      * of the units that left the order). Off for a refund, whose own cost reversal has already consumed those units from the record.
      */
     reverseAccounting?: boolean
+    /**
+     * A PARTIAL refund's release: re-file the posted records onto the rows that survive the trim and reverse what no
+     * row and no refund accounts for, WITHOUT the accounting reset or the integrity check `reverseAccounting` adds.
+     */
+    refileRecords?: boolean
     /** Default true. The release action passes false: the warehouse order is proven finished, so what it frees was never part of what was sent. */
     markWmsDirty?: boolean
     /**
@@ -2785,7 +2911,9 @@ export async function trimUnshippedAllocationsForRefundTx(
   await lockStockLevels(tx, [...new Set(steps.map((step) => step.productId))], [...new Set(steps.map((step) => step.warehouseId))])
   // The posted records, read under the row lock this transaction holds until commit and before the first row write (see lockAccountedRecordsForScope).
   const lockedScopeRecords = new Map<string, Awaited<ReturnType<typeof lockAccountedRecordsForScope>>>()
-  if (params.reverseAccounting) {
+  // With nothing left to ship, the debit is left to the refund's own closing reversal unless the caller reverses it here.
+  const refileRecords = params.reverseAccounting === true || (params.refileRecords === true && !params.noDemand)
+  if (refileRecords) {
     for (const scope of scopes) lockedScopeRecords.set(`${scope.lineId}|${scope.productId}`, await lockAccountedRecordsForScope(tx, params.orderId, scope.lineId, scope.productId))
   }
   for (const step of steps) {
@@ -2805,11 +2933,13 @@ export async function trimUnshippedAllocationsForRefundTx(
     cause: params.cause ?? 'a refund releasing the unshipped reservation of its units',
     userId: params.userId,
   })
-  if (params.reverseAccounting) {
-    await clearDormantFulfillmentPinsInTx(tx, params.orderId)
+  if (params.reverseAccounting) await clearDormantFulfillmentPinsInTx(tx, params.orderId)
+  if (refileRecords) {
     for (const scope of scopes) {
       await refileAccountedRecordsForScope(tx, params.orderId, scope, lockedScopeRecords.get(`${scope.lineId}|${scope.productId}`) ?? [])
     }
+  }
+  if (params.reverseAccounting) {
     const integrityLineIds = [...new Set(scopes.map((scope) => scope.lineId))]
     // On a completed order only the lines whose rows were written against an older component graph skip the check; every other line is still validated.
     const staleLineIds = params.completedOrder === true ? new Set(await staleFulfillmentGraphLineIds(tx, params.orderId, integrityLineIds)) : new Set<string>()
@@ -4294,6 +4424,7 @@ export async function allocateSalesOrder(
             orderId,
             noDemand: lockedStatus === 'CANCELLED' || locked?.refundStatus === 'FULL',
             userId: input.userId ?? null,
+            refileRecords: true,
           })
           await input.onReconciledInTx?.(tx)
           return {
@@ -4843,6 +4974,7 @@ export async function allocateSalesOrder(
       const { records: accountedRecords, orphaned: orphanedRecord } = planAccountedRecordCarryOver(
         lockedRecordBase,
         persistedAllocations,
+        await loadRefundRelievedEntriesByAllocation(tx, orderId),
       )
 
       await resetAllocationAccountingIfStaged(tx, orderId, {
@@ -4905,7 +5037,8 @@ export async function allocateSalesOrder(
         // warehouse move — is WRITTEN onto the row that now holds those units. `write` is null for a
         // row that already carries its own record, which is then left exactly as it is: re-writing
         // it would serialize a value nothing asked to change.
-        const carriedRecord = accountedRecords.get(allocationScopeKey(alloc))?.write
+        const record = accountedRecords.get(allocationScopeKey(alloc))
+        const carriedRecord = record?.write
         if (existingByScopeKey.has(allocationScopeKey(alloc))) {
           await tx.orderAllocation.updateMany({
             where: {
@@ -4917,7 +5050,7 @@ export async function allocateSalesOrder(
             data: {
               qty: alloc.qty,
               fulfillmentGraphVersion,
-              ...(carriedRecord ? { costLayerSnapshot: carriedRecord as Prisma.InputJsonValue } : {}),
+              ...(carriedRecord ? { costLayerSnapshot: carriedRecord as Prisma.InputJsonValue, ...carriedAmount(record) } : {}),
             },
           })
           continue
@@ -4930,7 +5063,7 @@ export async function allocateSalesOrder(
             warehouseId: alloc.warehouseId,
             qty: alloc.qty,
             fulfillmentGraphVersion,
-            ...(carriedRecord ? { costLayerSnapshot: carriedRecord as Prisma.InputJsonValue } : {}),
+            ...(carriedRecord ? { costLayerSnapshot: carriedRecord as Prisma.InputJsonValue, ...carriedAmount(record) } : {}),
           },
         })
       }

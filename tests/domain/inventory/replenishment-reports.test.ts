@@ -28,6 +28,7 @@ function unusedClient(): ReplenishmentReportClient {
     salesOrderLine: unused,
     orderAllocation: unused,
     shipmentLine: unused,
+    salesOrderRefundLine: unused,
     productionOrder: unused,
     bomItem: unused,
   }

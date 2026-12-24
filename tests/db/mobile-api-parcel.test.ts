@@ -230,9 +230,10 @@ test('scanner API: the parcel to the 3PL', { skip }, async (t) => {
     assert.deepEqual(keys(row), ['available', 'barcode', 'imageUrl', 'name', 'productId', 'qty', 'sku'])
     assert.deepEqual([row.qty, row.available], ['10', '5']) // 10 on hand, 2 reserved, 3 packed
 
-    // Already that figure: 200 and nothing written, whatever the caller thought was there.
-    const again = await put(p.id, 3, 99)
-    assert.equal(again.status, 200)
+    // Already that figure: 200 and nothing written when the caller was shown it, 409 changed when it was shown another.
+    assert.equal((await put(p.id, 3, 3)).status, 200)
+    const stale = await put(p.id, 3, 99)
+    assert.deepEqual([stale.status, stale.body.error.code], [409, 'changed'])
     assert.equal((await openDrafts())[0].lines.length, 1)
     // Another figure than shown: 409 changed, nothing written. So a late repeat cannot undo a newer figure.
     assert.equal((await put(p.id, 5, 3)).status, 200)
@@ -277,6 +278,140 @@ test('scanner API: the parcel to the 3PL', { skip }, async (t) => {
       assert.equal(Number((await openDrafts())[0].lines.find((l) => l.productId === a.id)!.qty), same[0].status === 200 ? 3 : 4)
       await asIms(() => transfers.cancelTransfer(drafts[0].id))
     }
+  })
+
+  const storedQty = async (productId: string) => (await openDrafts())[0]?.lines.filter((l) => l.productId === productId).reduce((sum, l) => sum + Number(l.qty), 0) ?? 0
+  const saveLogs = (productId: string) => db.activityLog.count({ where: { entityId: productId, action: 'parcel_line_set' } })
+  const answer = (res: Awaited<ReturnType<typeof put>>) => [res.status, res.body.error?.code ?? res.body.qty]
+
+  await t.test('two scanners each adding a unit: one is told the parcel changed, at once or one after the other', async () => {
+    const p = await mkGoods('both', 30)
+    assert.equal((await put(p.id, 2, 0)).status, 200)
+    for (let shown = 2; shown < 8; shown++) {
+      const results = await Promise.all([put(p.id, shown + 1, shown), put(p.id, shown + 1, shown)])
+      assert.deepEqual(results.map((r) => r.status).sort(), [200, 409], JSON.stringify(results.map((r) => r.body)))
+      assert.equal(results.find((r) => r.status === 409)!.body.error.code, 'changed')
+      assert.equal(await storedQty(p.id), shown + 1)
+    }
+    assert.equal((await put(p.id, 9, 8)).status, 200)
+    assert.deepEqual(answer(await put(p.id, 9, 8)), [409, 'changed'])
+    assert.equal(await storedQty(p.id), 9)
+    await clear()
+  })
+
+  await t.test('the same requestId again: success, nothing written twice, and never applied again', async () => {
+    const p = await mkGoods('repeat', 30)
+    const other = await mkGoods('repeat2', 30)
+    const first = randomUUID()
+    // The same request twice at once, the first one also making the parcel.
+    const both = await Promise.all([put(p.id, 2, 0, { requestId: first }), put(p.id, 2, 0, { requestId: first })])
+    assert.deepEqual(both.map(answer), [[200, '2'], [200, '2']])
+    assert.deepEqual([(await openDrafts()).length, await storedQty(p.id), await saveLogs(p.id)], [1, 2, 1])
+    assert.deepEqual(answer(await put(p.id, 2, 0, { requestId: first })), [200, '2'])
+    assert.equal(await saveLogs(p.id), 1)
+
+    // Other content, another product, or another kind of write under the same id.
+    for (const res of [await put(p.id, 3, 0, { requestId: first }), await put(p.id, 2, 1, { requestId: first }), await put(other.id, 2, 0, { requestId: first })]) {
+      assert.deepEqual(answer(res), [409, 'conflict'])
+    }
+    const move = await call(moves.POST, device.token, { body: { requestId: first, productId: p.id, qty: 1, fromWarehouseId: restock.id, toWarehouseId: threePl.id } })
+    assert.deepEqual([move.status, move.body.error.code], [409, 'conflict'])
+    const spent = await dispatchBody({ requestId: first })
+    assert.deepEqual([(await post(spent)).status, (await openDrafts())[0].status], [409, 'DRAFT'])
+
+    // Removed: the removal repeats; the older save is superseded and is not put back.
+    const removal = randomUUID()
+    assert.deepEqual(answer(await put(p.id, 0, 2, { requestId: removal })), [200, '0'])
+    assert.deepEqual(answer(await put(p.id, 0, 2, { requestId: removal })), [200, '0'])
+    assert.deepEqual(answer(await put(p.id, 2, 0, { requestId: first })), [409, 'changed'])
+    assert.deepEqual([await storedQty(p.id), await saveLogs(p.id)], [0, 2])
+    assert.deepEqual(answer(await put(p.id, 0, 2)), [409, 'changed'])
+
+    // The repeat is answered also while the API is off.
+    await fx.setSwitch(false)
+    assert.deepEqual(answer(await put(p.id, 0, 2, { requestId: removal })), [200, '0'])
+    await fx.setSwitch(true)
+  })
+
+  await t.test('two first scans at the same moment make one parcel with one unit', async () => {
+    for (let round = 0; round < 6; round++) {
+      await db.stockTransfer.updateMany({ where: { parcelOpenKey: { not: null } }, data: { parcelOpenKey: null, scannerParcel: false, status: 'CANCELLED' } })
+      const p = await mkGoods(`first-${round}`, 5)
+      const results = await Promise.all([put(p.id, 1, 0), put(p.id, 1, 0)])
+      assert.deepEqual(results.map((r) => r.status).sort(), [200, 409], JSON.stringify(results.map((r) => r.body)))
+      assert.deepEqual([(await openDrafts()).length, await storedQty(p.id)], [1, 1])
+    }
+    await clear()
+  })
+
+  await t.test('an IMS edit, a dispatch or a cancel in between: a repeat claims success only for the figure still there', async () => {
+    const p = await mkGoods('between', 30)
+    const id = randomUUID()
+    assert.equal((await put(p.id, 3, 0, { requestId: id })).status, 200)
+    const edit = async (qty: number) => {
+      const [draft] = await openDrafts()
+      const res = await asIms(() => transfers.updateTransferDraft(draft.id, restock.id, threePl.id, [{ productId: p.id, sku: 'x', productName: 'x', qty }]))
+      assert.ok(res.success, res.message)
+    }
+    await edit(5)
+    assert.deepEqual(answer(await put(p.id, 3, 0, { requestId: id })), [409, 'changed'])
+    assert.equal(await storedQty(p.id), 5)
+    await edit(3)
+    assert.deepEqual(answer(await put(p.id, 3, 0, { requestId: id })), [200, '3'])
+
+    const [sentDraft] = await openDrafts()
+    assert.ok((await asIms(() => transfers.dispatchTransfer(sentDraft.id))).success)
+    assert.deepEqual(answer(await put(p.id, 3, 0, { requestId: id })), [200, '3'])
+    assert.equal((await openDrafts()).length, 0)
+
+    const next = randomUUID()
+    assert.equal((await put(p.id, 2, 0, { requestId: next })).status, 200)
+    const [cancelled] = await openDrafts()
+    assert.ok((await asIms(() => transfers.cancelTransfer(cancelled.id))).success)
+    assert.deepEqual(answer(await put(p.id, 2, 0, { requestId: next })), [200, '2'])
+    assert.equal((await openDrafts()).length, 0)
+  })
+
+  await t.test('a repeat of an applied save whose figure changed says it was saved; a new save from an old figure does not', async () => {
+    const p = await mkGoods('saved', 30)
+    const id = randomUUID()
+    assert.equal((await put(p.id, 3, 0, { requestId: id })).status, 200)
+    assert.equal((await put(p.id, 4, 3)).status, 200)
+    const saidSaved = async () => {
+      const res = await put(p.id, 3, 0, { requestId: id })
+      assert.deepEqual([res.status, res.body.error], [409, { code: 'changed', message: 'Your change was saved, but the parcel has changed since. Look again.', saved: true }])
+    }
+    await saidSaved()
+    const refused = await put(p.id, 3, 0)
+    assert.deepEqual([refused.body.error.code, 'saved' in refused.body.error], ['changed', false])
+    assert.match(refused.body.error.message, /Nothing was done/)
+    // Changed, then dispatched: still the figure that left, not the one of the repeat.
+    const [draft] = await openDrafts()
+    assert.ok((await asIms(() => transfers.dispatchTransfer(draft.id))).success)
+    await saidSaved()
+    assert.equal((await openDrafts()).length, 0)
+  })
+
+  await t.test('a removal repeated after a new parcel holds the product answers for the old parcel only', async () => {
+    const p = await mkGoods('removed', 30)
+    const removal = randomUUID()
+    assert.equal((await put(p.id, 2, 0)).status, 200)
+    assert.equal((await put(p.id, 0, 2, { requestId: removal })).status, 200)
+    const [old] = await openDrafts()
+    assert.ok((await asIms(() => transfers.cancelTransfer(old.id))).success)
+    assert.equal((await put(p.id, 5, 0)).status, 200)
+    assert.deepEqual(answer(await put(p.id, 0, 2, { requestId: removal })), [200, '0'])
+    assert.equal(await storedQty(p.id), 5)
+    await clear()
+  })
+
+  await t.test('an unknown product is 404 also when both figures are 0, and nothing is remembered', async () => {
+    const p = await mkGoods('known', 5)
+    assert.equal((await put(p.id, 1, 0)).status, 200)
+    const id = randomUUID()
+    assert.deepEqual(answer(await put('nope', 0, 0, { requestId: id })), [404, 'not_found'])
+    assert.equal(await db.parcelLineSave.count({ where: { requestId: id } }), 0)
+    await clear()
   })
 
   await t.test('IMS pages: dispatch, cancel and a change of warehouses all end the open parcel', async () => {

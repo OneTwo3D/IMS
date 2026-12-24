@@ -207,3 +207,26 @@ export async function loadNettedRefundLines(client: unknown, where: unknown): Pr
   } as never)
   return netRefundLinesForDemand(client, rows)
 }
+
+/**
+ * Units each order line no longer owes because they were refunded (netted, in the line's own units), for a
+ * set of order lines from any number of orders, with ONE refund-line read. Demand reports use this.
+ *
+ * A refund line counts only under its own order, the line it names and that line's product, which is what
+ * the shipment service's netting amounts to. Deleted refunds are ignored.
+ */
+export async function loadRefundedUnitsByOrderLine(
+  client: unknown,
+  lines: ReadonlyArray<{ id: string; orderId: string; productId: string | null }>,
+): Promise<Map<string, Prisma.Decimal>> {
+  const refunded = new Map<string, Prisma.Decimal>()
+  if (lines.length === 0) return refunded
+  const lineById = new Map(lines.map((line) => [line.id, line]))
+  const orderIds = [...new Set(lines.map((line) => line.orderId))]
+  for (const row of await loadNettedRefundLines(client, { refund: { orderId: { in: orderIds }, deletedAt: null } })) {
+    const line = row.salesOrderLineId ? lineById.get(row.salesOrderLineId) : undefined
+    if (!line || line.orderId !== row.refund.orderId || line.productId !== row.productId) continue
+    refunded.set(line.id, (refunded.get(line.id) ?? new Prisma.Decimal(0)).add(toDecimal(row.qty as never)))
+  }
+  return refunded
+}
