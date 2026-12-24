@@ -177,7 +177,7 @@ A parcel a customer sent back can be booked on the scanner by its RMA number (`R
 
 **Set up first:** a goods-in warehouse, at least one active return reason, and the **Adjustment reason for scanned returns and booked arrivals** (Settings > Inventory). The scanner does not offer returns while one is missing, or while the condition check on returns is switched on.
 
-**Returns in transit should be on.** With it off, a refund restocks its units at once into the return warehouse. Scanned AFTER such a refund, those units are refused as already in stock. Scanned BEFORE it, the refund adds them a second time: correct that with a stock adjustment.
+**Returns in transit should be on.** With it off, a refund restocks its units at once into the return warehouse. Scanned AFTER such a refund, the units it returned are refused as already in stock. Units a WooCommerce refund cancelled can still be booked in. Scanned BEFORE it, a refund made in IMS adds them a second time: correct that with a stock adjustment. A WooCommerce refund links to the scanned arrival instead. Log a returned parcel before refunding in WooCommerce if the customer still wants the rest of the order.
 
 What the scanner may say:
 
