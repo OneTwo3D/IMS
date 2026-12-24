@@ -77,7 +77,9 @@ const WRITERS: Record<string, Record<string, number>> = {
     'lib/connectors/xero/sync-processor.ts': 1,
     // app/actions/sales.ts includes the automatic retry storing its refusal in `accounting_warning`, one of the trigger's guarded columns.
     'app/actions/sales.ts': 3, 'lib/domain/accounting/back-reference.ts': 1, 'lib/domain/sales/refund-accounting-discharge.ts': 1,
-    'lib/domain/sales/refund-basis-backfill.ts': 1, 'lib/domain/sales/refund-service.ts': 10,
+    'lib/domain/sales/refund-basis-backfill.ts': 1,
+    // Includes a partly taken-over return shrinking `returnCostSplit` (product ids, quantities and costs): not a free-text column; pinned all the same.
+    'lib/domain/sales/refund-service.ts': 11,
     // Stamps `stockCorrectionQueuedAt`, a timestamp: not a free-text column, so the trigger is irrelevant to it; pinned all the same.
     'lib/connectors/woocommerce/sync/refund-stock-correction.ts': 1,
     // Stamps `deferralAdjustmentRef`, a daily-batch journal reference: not a free-text column, so the trigger is irrelevant to it; pinned all the same.
