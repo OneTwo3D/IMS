@@ -3434,6 +3434,7 @@ model StockTransfer {
   toWarehouse     Warehouse           @relation("TransferTo", fields: [toWarehouseId], references: [id])
   lines           StockTransferLine[]
   transitSnapshots InventoryTransitSnapshot[]
+  parcelLineSaves ParcelLineSave[]
 
   @@index([fromWarehouseId])
   @@index([toWarehouseId])
@@ -3456,6 +3457,21 @@ model StockTransferLine {
   @@index([transferId])
   @@index([costLayerSnapshot(ops: JsonbOps)], type: Gin, map: "stock_transfer_lines_costLayerSnapshot_gin_idx")
   @@map("stock_transfer_lines")
+}
+
+/// One line save of the scanner's parcel, kept so that a repeat of the same request id is recognised and writes nothing.
+model ParcelLineSave {
+  requestId   String   @id
+  transferId  String
+  productId   String
+  qty         Decimal  @db.Decimal(12, 4)
+  expectedQty Decimal  @db.Decimal(12, 4)
+  createdAt   DateTime @default(now())
+
+  transfer    StockTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
+
+  @@index([transferId])
+  @@map("parcel_line_saves")
 }
 
 model StockCount {

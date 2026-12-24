@@ -159,6 +159,7 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   stock_sync_jobs: { kind: 'MUST_BE_EMPTY', reason: 'stock-sync state and jobs' },
   stock_sync_states: { kind: 'MUST_BE_EMPTY', reason: 'stock-sync state and jobs' },
   stock_transfer_lines: { kind: 'MUST_BE_EMPTY', reason: 'stock transfers' },
+  parcel_line_saves: { kind: 'MUST_BE_EMPTY', reason: 'stock transfers' },
   stock_transfers: { kind: 'MUST_BE_EMPTY', reason: 'stock transfers' },
   storefront_order_erasure_obligations: { kind: 'MUST_BE_EMPTY', reason: 'storefront erasure obligations: order ids only, written by the order sync' },
   storefront_customer_erasure_tombstones: { kind: 'MUST_BE_EMPTY', reason: 'storefront erasure tombstones: a hash of the storefront customer id and the erasure time, written by the erasure' },
