@@ -130,6 +130,32 @@ test('the order discount follows zero-rated goods, a header rate with a real cod
   assert.deepEqual([gb.payload.lines[0]!.taxType, gb.payload.shippingTaxType], ['OUTPUT2', 'OUTPUT2'])
 })
 
+test('an edit of a posted export invoice keeps shipping on the code it was posted with, even after the rate is remapped', SKIP, async (t) => {
+  process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
+  const w = await seedWorld()
+  t.after(() => w.teardown())
+  const posted = await order(w, 'US')
+  const invoiceId = `XERO-${w.tag}`
+  await w.db.accountingSyncLog.updateMany({ where: { referenceId: posted.id, type: 'SALES_INVOICE' }, data: { status: 'SYNCED', externalTransactionId: invoiceId, syncedAt: new Date() } })
+  await w.db.salesOrder.update({ where: { id: posted.id }, data: { accountingInvoiceId: invoiceId, accountingInvoiceConnector: 'xero', invoiceNumber: `INV-${w.tag}`, invoicedAt: new Date('2026-09-30T00:00:00Z') } })
+  await w.db.taxRate.update({ where: { id: w.rates.gbZero.id }, data: { accountingTaxType: 'EXEMPTOUTPUT' } })
+  await w.db.taxRate.create({ data: { name: `ZZ zero two ${w.tag}`, rate: '0', taxCategory: 'ZERO', accountingTaxType: 'ZERORATEDOUTPUT', usedFor: 'SALES', active: true } })
+  t.after(() => w.db.taxRate.deleteMany({ where: { name: `ZZ zero two ${w.tag}` } }))
+  const { updateSalesOrder } = await import('@/app/actions/sales')
+  const current = await w.db.salesOrder.findUniqueOrThrow({ where: { id: posted.id }, select: { updatedAt: true, lines: { select: { id: true } } } })
+  const address = { line1: '1 Test St', country: 'US' }
+  const edited = await updateSalesOrder(posted.id, {
+    customerName: 'Export Customer', currency: 'GBP', shipFromWarehouseId: w.warehouseId, billingAddress: address, shippingAddress: address,
+    pricesIncludeVat: false, shippingForeign: 6,
+    lines: [{ orderLineId: current.lines[0]!.id, productId: w.products.standard.id, sku: w.products.standard.sku, description: 'Goods', qty: 1, unitPriceForeign: 10, taxRateId: w.rates.gbZero.id }],
+  } as never, current.updatedAt.toISOString())
+  assert.equal(edited.success, true, edited.error)
+  const update = await w.db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: posted.id, type: 'SALES_INVOICE_UPDATE' } })
+  const payload = update.payload as unknown as Payload
+  assert.equal(payload.lines[0]!.taxType, 'ZERORATEDOUTPUT')
+  assert.equal(payload.shippingTaxType, 'ZERORATEDOUTPUT')
+})
+
 test('a manual order with an unreadable country warns on create and on edit, and saves', SKIP, async (t) => {
   process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
   const w = await seedWorld()

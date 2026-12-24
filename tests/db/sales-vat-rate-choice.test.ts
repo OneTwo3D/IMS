@@ -44,6 +44,10 @@ test("[db] the margin loaders find a 'gb' rate for a company stored as 'GB'", { 
   })
   assert.equal((await loadListPriceFacts([product.id])).get(product.id)?.salesVatRate, 0.2, 'list price facts')
   assert.equal(Number((await loadForecastMoneyInputs([product.id])).get(product.id)?.salesVatRate), 0.2, 'reorder forecast')
+  // The company country stored as a name is the same country.
+  await db.organisation.update({ where: { id: org.id }, data: { country: 'United Kingdom' } })
+  assert.equal((await loadListPriceFacts([product.id])).get(product.id)?.salesVatRate, 0.2, 'list price facts, country name')
+  assert.equal(Number((await loadForecastMoneyInputs([product.id])).get(product.id)?.salesVatRate), 0.2, 'reorder forecast, country name')
 })
 
 test('[db] two rates for a country: the higher one, the same after the rows move', { skip }, async (t) => {
