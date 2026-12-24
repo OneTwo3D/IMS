@@ -803,14 +803,16 @@ function splitRowsByAdoption(rows: ReadonlyArray<RefundReturnRow>, adoptedByProd
 type ArrivalsBeforeRestock =
   | { kind: 'none' }
   /** The arrivals cover every unit: the refund books no stock and no COGS reversal of its own. */
-  | { kind: 'adopted' }
+  | { kind: 'adopted'; raiseReclass: () => Promise<unknown> }
   /** They cover some: the refund keeps its return warehouse, takes `adopted` over and books `rest` itself. */
-  | { kind: 'partial'; adopted: RefundReturnRow[]; rest: RefundReturnRow[] }
+  | { kind: 'partial'; adopted: RefundReturnRow[]; rest: RefundReturnRow[]; raiseReclass: () => Promise<unknown> }
 
 /**
  * For a restock made after the refund committed: the warehouse may have put some or all of the goods back since. The refund adopts
  * those arrivals as creation does (no second stock-in, and staging posts no reversal for them) and books in only the rest.
  * Only arrivals restocked since the refund was created count: creation already decided about the earlier ones.
+ * The caller raises the reclass task (`raiseReclass`) as the LAST step of its transaction: its activity-log entry is written
+ * outside the transaction, so raised earlier it would outlive a retry that is then refused and rolled back.
  */
 async function adoptArrivalsBeforeRestock(
   tx: Prisma.TransactionClient,
@@ -829,8 +831,8 @@ async function adoptArrivalsBeforeRestock(
     await tx.salesOrderRefund.update({ where: { id: params.refundId }, data: { returnCostSplit: split.length > 0 ? split as never : Prisma.DbNull } })
     await logAdoptedReturnsInbox(tx, { ...params, adoptions, bookedByRefund: rest.reduce((sum, row) => sum + row.qty, 0) })
   }
-  await raiseAdoptionReclassTask(tx, { refundId: params.refundId, orderId: params.orderId, orderRef: params.orderRef, adoptions, rows: adopted })
-  return rest.length === 0 ? { kind: 'adopted' } : { kind: 'partial', adopted, rest }
+  const raiseReclass = () => raiseAdoptionReclassTask(tx, { refundId: params.refundId, orderId: params.orderId, orderRef: params.orderRef, adoptions, rows: adopted })
+  return rest.length === 0 ? { kind: 'adopted', raiseReclass } : { kind: 'partial', adopted, rest, raiseReclass }
 }
 
 async function logAdoptedReturnsInbox(
@@ -7145,11 +7147,13 @@ export async function createSalesOrderRefund(
         let restockWarehouseId = txResult.returnInTransit ? undefined : txResult.restockWarehouseId
         let restockRows = txResult.fallbackReturnRows
         let adoptedRows: RefundReturnRow[] = []
+        let raiseReclass: (() => Promise<unknown>) | undefined
         if (restockWarehouseId) {
           const arrivals = await adoptArrivalsBeforeRestock(tx, {
             refundId: txResult.createdRefund.id, orderId: input.orderId, orderRef: refundOrderRef,
             creditNoteNumber: txResult.creditNoteNumber, rows: txResult.fallbackReturnRows, refundCreatedAt: current.createdAt,
           })
+          if (arrivals.kind !== 'none') raiseReclass = arrivals.raiseReclass
           if (arrivals.kind === 'adopted') restockWarehouseId = undefined
           if (arrivals.kind === 'partial') ({ rest: restockRows, adopted: adoptedRows } = arrivals)
         }
@@ -7280,6 +7284,7 @@ export async function createSalesOrderRefund(
             fallbackRows: restockRows,
           })
           : []
+        await raiseReclass?.()
         return { ...result, returnedRows: restocked }
       })
       if (staged) {
@@ -7948,6 +7953,7 @@ export async function retrySalesOrderRefundAccounting(
       let restockRows: RefundReturnRow[] = []
       let adoptedRows: RefundReturnRow[] = []
       let partlyAdopted = false
+      let raiseReclass: (() => Promise<unknown>) | undefined
       if (await refundRestockIsOwed(tx, refund)) {
         let owedRows: RefundReturnRow[] = []
         try {
@@ -7958,6 +7964,7 @@ export async function retrySalesOrderRefundAccounting(
         const arrivals = await adoptArrivalsBeforeRestock(tx, {
           refundId: refund.id, orderId: refund.orderId, orderRef: refundOrderRef, creditNoteNumber: refund.creditNoteNumber, rows: owedRows, refundCreatedAt: refund.createdAt,
         })
+        if (arrivals.kind !== 'none') raiseReclass = arrivals.raiseReclass
         if (arrivals.kind === 'adopted') returnWarehouseId = undefined
         else if (arrivals.kind === 'partial') {
           partlyAdopted = true
@@ -8040,6 +8047,7 @@ export async function retrySalesOrderRefundAccounting(
       })
       // bcz9.4: the COGS subledger row is recorded by queueRefundAccountingActions when
       // it queues these staged syncs, atomically with the COGS_REVERSAL sync.
+      await raiseReclass?.()
 
       return {
         success: true,

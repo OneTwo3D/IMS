@@ -1,6 +1,7 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
+import { WAITING_REFUND_REVERSAL_UNSETTLED as UNSETTLED } from '@/lib/domain/sales/waiting-refund-text'
 import { openShopRefundRig, shopRefundScenario, BATCH_TYPES, TRANSIT_SWITCH, type ShopRefundOptions, type ShopRefundScenario } from './shop-refund-fixtures'
 
 /**
@@ -39,6 +40,7 @@ async function withOrder(options: ShopRefundOptions, body: (s: World) => Promise
     await body(s)
   } finally {
     await s.db.integrationOutbox.deleteMany({ where: { payloadJson: { path: ['orderId'], equals: s.orderId } } })
+    await s.db.accountingSyncLog.deleteMany({ where: { type: 'ALLOCATION_REVERSAL' } })
     await s.clean()
     // After the order: an active rate with no country left behind changes what a later file in the same database resolves.
     if (zeroRateId) await s.db.taxRate.delete({ where: { id: zeroRateId } })
@@ -49,7 +51,7 @@ async function withOrder(options: ShopRefundOptions, body: (s: World) => Promise
 async function books(s: World) {
   const refunds = await s.db.salesOrderRefund.findMany({ where: { orderId: s.orderId }, select: { id: true } })
   const rows = await s.db.accountingSyncLog.findMany({
-    where: { type: { not: 'CREDIT_NOTE' }, OR: [{ type: { in: [...BATCH_TYPES] } }, { referenceId: { in: refunds.map((r) => r.id) } }] },
+    where: { type: { not: 'CREDIT_NOTE' }, OR: [{ type: { in: [...BATCH_TYPES, 'ALLOCATION_REVERSAL'] } }, { referenceId: { in: refunds.map((r) => r.id) } }] },
     select: { payload: true, settlementBasis: true },
   })
   const lines = rows.filter((row) => row.settlementBasis !== 'HELD_SHADOW')
@@ -191,9 +193,11 @@ for (const journaled of [true, false]) {
   })
 }
 
-test('a second refund after the partial finish returns everything that is still out and ends at zero', { skip }, async () => {
+// Not journaled, the second refund's returned rows come from the shipments themselves, where an earlier refund's units are counted off.
+for (const journaled of [true, false]) {
+test(`a second refund after the partial finish returns everything that is still out and ends at zero (${journaled ? 'journaled' : 'not yet journaled'})`, { skip }, async () => {
   await withOrder({}, async (s) => {
-    await retry(await shippedThenWaiting(s, true, 2, 1))
+    await retry(await shippedThenWaiting(s, journaled, 2, 1))
     const second = await s.refund(3)
     assert.equal(await refundMovements(s, second.createdRefund.id), 3, 'all three are booked in')
     await s.batch()
@@ -204,11 +208,11 @@ test('a second refund after the partial finish returns everything that is still 
   })
 })
 
-test('two order lines of one product, one adopted unit: each returned unit counts once, then and at the next refund', { skip }, async () => {
+test(`two order lines of one product, one adopted unit: each returned unit counts once, then and at the next refund (${journaled ? 'journaled' : 'not yet journaled'})`, { skip }, async () => {
   await withOrder({ lines: [2, 2] }, async (s) => {
     await s.batch()
     await s.ship()
-    await s.batch()
+    if (journaled) await s.batch()
     const [a, b] = s.lines as [string, string]
     const one = [{ lineId: a, qty: 1 }, { lineId: b, qty: 1 }]
     const refundId = await s.refundWaiting(2, { lines: one })
@@ -224,6 +228,7 @@ test('two order lines of one product, one adopted unit: each returned unit count
     assert.equal(await s.returnedOnHand(), 4)
   })
 })
+}
 
 test('a kit of which only one component arrived: that component is taken over, the other booked in', { skip }, async () => {
   await withOrder({ kit: true }, async (s) => {
@@ -306,6 +311,81 @@ test('returns in transit: the warehouse cannot book a parcel in while the refund
     await s.db.setting.update({ where: { key: TRANSIT_SWITCH }, data: { value: 'false' } })
   })
 })
+
+// ---------------------------------------------------------------------------
+// A reservation was changed, and its reversal journal has not posted when the retry runs. After a dispatch from the warehouse
+// that line cannot be released there any more, so the change is made after the batch and before the dispatch.
+// ---------------------------------------------------------------------------
+
+/** What a stock decrease runs: it takes one unit's worth of the order's reservation away, with a reversal journal to post. */
+async function releaseOneByStockDecrease(s: World) {
+  const { releaseReservationsForRemovalInTx } = await import('@/lib/fulfillment/overallocation-rebalancer')
+  // Every component alike, so a kit's rows stay in matching quantities.
+  for (const part of s.parts) {
+    const item = { productId: part.productId, warehouseId: s.mainId }
+    const { quantity, reservedQty } = await s.db.stockLevel.findUniqueOrThrow({ where: { productId_warehouseId: item }, select: { quantity: true, reservedQty: true } })
+    const removal = Number(quantity) - (Number(reservedQty) - part.factor)
+    const outcome = await s.db.$transaction((tx) => releaseReservationsForRemovalInTx(tx, item, removal, { source: 'stock_adjustment' }, [s.orderId]))
+    assert.ok(outcome.releases.length > 0, 'a reservation was released')
+  }
+  assert.ok(await s.db.accountingSyncLog.count({ where: { type: 'ALLOCATION_REVERSAL', status: 'PENDING' } }) > 0, 'its reversal journal is waiting to post')
+}
+
+/** Everything a retry could write: the refund, its adoptions and movements, the stock, the journals, the tasks and the log. */
+async function written(s: World, refundId: string) {
+  return {
+    refund: await s.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { returnWarehouseId: true, returnCostSplit: true, reversalStagingState: true, accountingRetryRequired: true, lines: { select: { costLayerSnapshot: true }, orderBy: { id: 'asc' } } } }),
+    adopted: await adoptedUnits(s, refundId),
+    movements: await refundMovements(s, refundId),
+    stock: await s.stockNow(),
+    journals: await s.db.accountingSyncLog.count(),
+    tasks: (await s.activity('refund_adoption_reclass_owed')).length,
+    took: (await s.activity('refund_adopted_returns_inbox')).length,
+  }
+}
+
+for (const kit of [false, true]) {
+  for (const where of ['shop', 'IMS'] as const) {
+    test(`a released reservation's reversal still pending at the retry (${kit ? 'kit' : 'product'}, ${where}): the retry refuses and undoes all of the take-over, then finishes once it posts`, { skip }, async () => {
+      const run = async (failing: boolean) => {
+        let answer: Awaited<ReturnType<typeof end>> | undefined
+        await withOrder({ kit }, async (s) => {
+          await s.batch()
+          await releaseOneByStockDecrease(s)
+          await s.ship(2)
+          await s.batch()
+          const how = where === 'shop' ? {} : { inIms: true }
+          if (!failing) await s.refund(5, how)
+          else {
+            const refundId = await s.refundWaiting(5, how)
+            await s.arrive(1)
+            const before = await written(s, refundId)
+            assert.deepEqual(await (await actions()).retryRefundAccounting(refundId), { success: false, error: UNSETTLED })
+            assert.deepEqual(await written(s, refundId), before, 'the refused retry wrote nothing')
+            assert.equal(before.adopted + before.movements + before.tasks + before.took, 0)
+            assert.equal((await retryState(s, refundId)).accountingWarning, UNSETTLED)
+            await s.db.accountingSyncLog.updateMany({ where: { status: 'PENDING' }, data: { status: 'SYNCED' } })
+            await retry(refundId)
+            const each = s.parts.reduce((sum, part) => sum + part.factor, 0)
+            assert.equal(await adoptedUnits(s, refundId), each)
+            assert.equal(await refundMovements(s, refundId), each)
+          }
+          await s.batch()
+          await s.batch()
+          answer = await end(s)
+        })
+        return answer!
+      }
+      const healthy = await run(false)
+      const partial = await run(true)
+      assert.deepEqual({ unearned: partial.unearned, allocated: partial.allocated }, { unearned: 0, allocated: 0 }, 'nothing stays in 1210 or Unearned')
+      assert.equal(partial.owed, 4)
+      assert.equal(Math.round((partial.cogs - partial.owed) * 100) / 100, healthy.cogs)
+      assert.deepEqual(partial.stock, healthy.stock)
+      assert.equal(partial.shipped, healthy.shipped)
+    })
+  }
+}
 
 // ---------------------------------------------------------------------------
 // The refusals that remain: the older restock-only path, where no reversal is ever staged again
