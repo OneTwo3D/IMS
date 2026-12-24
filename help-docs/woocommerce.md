@@ -924,7 +924,7 @@ The four helper-plugin routes are signed with the webhook secret over the timest
 | Discount rules | The rule rows; a cart label becomes `rule-label-<n>` (with `&` added where the label holds a character that changes how the shop writes it; an empty label and `0` are kept), and any text that is not an identifier, number or date is blanked. A role the rule names that is not a standard one becomes `role-<n>` |
 | Coupons used by the orders | The fields a coupon is judged by, under `coupon-<n>`. Of e-mail restrictions only whether there is one; no `used_by`, no description |
 | Customer roles | Per placeholder customer: `customer`, `subscriber`, `wholesale`, anything else as the same `role-<n>` the rules use |
-| Spanish and Portuguese postcodes | One fixed postcode per VAT region. Where the customer's own is that postcode (Portugal: its four-digit part), none is recorded |
+| Spanish and Portuguese postcodes | One fixed postcode per VAT region. Where the customer's own is that postcode (Portugal: its four-digit part), none is recorded. So an ES or PT order with no recorded postcode was placed with the fixed one (Portugal: the same four digits) or with none |
 | Order meta | Also the gateway's fee and net amount (`_paypal_*`, `_stripe_*`) and Stripe's payout currency (PayPal stores none). No cost of goods. Meta that is not on the keep list is dropped, name included; only the number dropped is recorded |
 | Order line SKUs | Kept where a product of the recording has that SKU, otherwise a placeholder |
 | A line's price record (`_wdr_discounts`) | Unit price before and after the rules, the saved amount, and per applied rule its id, type and figures. No title or label |

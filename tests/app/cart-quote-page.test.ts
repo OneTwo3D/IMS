@@ -17,14 +17,19 @@ mock.module('next/navigation', {
 mock.module('next/link', {
   defaultExport: ({ children, href }: { children?: React.ReactNode; href: string }) => React.createElement('a', { href }, children),
 })
-mock.module('@/lib/domain/cart/settings', { namedExports: { isCartEngineEnabled: async () => engineOn } })
+let engineReadFails = false
+mock.module('@/lib/domain/cart/settings', {
+  namedExports: { isCartEngineEnabled: async () => { if (engineReadFails) throw new Error('setting read failed'); return engineOn } },
+})
+mock.module('@/lib/db', { namedExports: { db: { taxRate: { findMany: async () => [{ id: 't', name: 'GB VAT' }] } } } })
 mock.module('@/lib/auth/server', {
   namedExports: { authorizePage: async (permission: string) => (authorized ? { authorized: true, session: {} } : { authorized: false, permission }) },
 })
 let customersRead = 0
 mock.module('@/app/actions/customers', { namedExports: { getCustomers: async () => { customersRead += 1; return [] } } })
 mock.module('@/app/actions/currencies', { namedExports: { getCurrencies: async () => [{ code: 'GBP', name: 'Pound', active: true }] } })
-mock.module('@/app/actions/cart-quote-test', { namedExports: { runTestQuote: async () => ({}) } })
+let answerQuote: () => Promise<unknown> = async () => ({})
+mock.module('@/app/actions/cart-quote-test', { namedExports: { runTestQuote: async () => answerQuote() } })
 mock.module('@/app/actions/product-picker', { namedExports: { searchPickerProducts: async () => ({ products: [], stockLevels: {}, avgCogs: null }) } })
 
 const DIR = '@/app/(dashboard)/sales/cart-quote'
@@ -123,7 +128,7 @@ test('the source that did not answer is named', async () => {
   assert.deepEqual(silentSources([{ step: 1, code: 'converted', detail: {} }]), [])
 })
 
-test('every reason and known trace code has a text; an unknown one is shown as it is', async () => {
+test('reasons and trace codes are words; an unknown one is shown as it is', async () => {
   const { reasonText, traceText } = await texts()
   for (const reason of ['no_lines', 'no_address', 'product_unavailable', 'no_exchange_rate', 'unsupported_rule', 'unsupported_coupon', 'shipping_unavailable', 'shipping_not_chosen', 'tax_rate_missing', 'duty_unavailable', 'balance_unavailable']) {
     assert.ok(reasonText(reason).length > 10, reason)
@@ -149,18 +154,18 @@ test('an older answer cannot replace a newer one', async () => {
 
 test('the form becomes the request: no country is no address, blank test values are not given', async () => {
   const { buildRequest, EMPTY_FORM } = await texts()
-  const at = '2026-12-01T10:00:00.000Z'
-  const empty = buildRequest(EMPTY_FORM, at)
-  assert.deepEqual([empty.input.shipTo, empty.input.billTo, empty.input.customer, empty.input.codes, empty.input.vatNumber, empty.input.pricedAt], [null, null, { kind: 'guest' }, [], null, at])
+  const empty = buildRequest(EMPTY_FORM)
+  assert.deepEqual([empty.input.shipTo, empty.input.billTo, empty.input.customer, empty.input.codes, empty.input.vatNumber], [null, null, { kind: 'guest' }, [], null])
+  assert.ok(!('pricedAt' in empty.input), 'the browser sends no time')
   assert.deepEqual(empty.options, { providers: 'test', testShipping: [], testDuty: null, testBusinessId: 'invalid' })
   const full = buildRequest({
-    ...EMPTY_FORM, lines: [{ productId: 'p1', label: 'x', quantity: '3' }], customerId: 'c1', country: 'GB', postcode: ' CB1 1AA ', codes: ' ONE, two\nthree ',
-    shipping: [{ key: 'row-1', label: 'Courier', net: '3.95' }, { key: 'row-2', label: '', net: '' }], shippingOptionId: 'row-1', duty: { duty: '2', salesTax: '', additional: '', excise: '', handling: '' },
-  }, at)
+    ...EMPTY_FORM, lines: [{ productId: 'p1', label: 'x', quantity: '3' }], customerId: 'c1', country: 'GB', postcode: ' CB1 1AA ', codes: ' BLACK FRIDAY \r\n\n two,three ',
+    shipping: [{ key: 'row-1', label: 'Courier', net: '3.95' }, { key: 'row-2', label: '', net: '' }], shippingOptionId: 'row-1', duty: { ...EMPTY_FORM.duty, duty: '2' },
+  })
   assert.deepEqual(full.input.lines, [{ productId: 'p1', quantity: 3 }])
   assert.deepEqual(full.input.customer, { kind: 'customer', customerId: 'c1' })
   assert.deepEqual(full.input.shipTo, { country: 'GB', state: null, postcode: 'CB1 1AA', city: null, line1: null, line2: null, company: null })
-  assert.deepEqual(full.input.codes, ['ONE', 'two', 'three'])
+  assert.deepEqual(full.input.codes, ['BLACK FRIDAY', 'two,three'])
   assert.deepEqual(full.options.testShipping, [{ label: 'Courier', net: '3.95' }])
   assert.deepEqual(full.options.testDuty, { state: 'usable', duty: '2', salesTax: '0', additional: '0', excise: '0', handling: '0', unionHandling: '0', currency: 'GBP' })
 })
@@ -185,7 +190,7 @@ const shippingForm = async () => {
 /** The typed price the request chooses, or null where it chooses none. */
 const chosenInRequest = async (form: unknown) => {
   const { buildRequest } = await texts()
-  const { input, options } = buildRequest(form as Parameters<typeof buildRequest>[0], '2026-12-01T10:00:00.000Z')
+  const { input, options } = buildRequest(form as Parameters<typeof buildRequest>[0])
   if (input.shippingOptionId === null) return null
   return options.testShipping![Number(input.shippingOptionId.replace('test-', '')) - 1] ?? input.shippingOptionId
 }
@@ -205,16 +210,42 @@ test('removing another row keeps the chosen row and renumbers none', async () =>
   assert.deepEqual(await chosenInRequest(form), B)
 })
 
-test('the choice is cleared when the chosen row loses its price or is removed, and the select says so', async () => {
-  const { setShippingRow, removeShippingRow } = await texts()
+const view = async (initial: unknown) => {
   const { BasketForm } = await client()
-  const view = (initial: unknown) => render(React.createElement(BasketForm, { initial: initial as never, customers: [], currencies: [], freeOptions: [], pending: false, onSubmit() {} }))
-  for (const form of [setShippingRow(await shippingForm(), 'row-2', { net: ' ' }), removeShippingRow(await shippingForm(), 'row-2')]) {
+  return render(React.createElement(BasketForm, { initial: initial as never, customers: [], currencies: [], freeOptions: [], pending: false, onSubmit() {} }))
+}
+
+test('emptying the chosen price to retype it keeps the choice', async () => {
+  const { setShippingRow } = await texts()
+  const emptied = setShippingRow(await shippingForm(), 'row-2', { net: '' })
+  assert.equal(emptied.shippingOptionId, 'row-2')
+  assert.match(await view(emptied), /<option value="row-2" selected="">Shipping price 2 \(no price yet\)<\/option>/)
+  assert.deepEqual(await chosenInRequest(setShippingRow(emptied, 'row-2', { net: '9' })), { label: 'B', net: '9' })
+})
+
+test('the choice is cleared when the field is left empty, on calculate, or when the chosen row is removed, and the select says so', async () => {
+  const { setShippingRow, removeShippingRow, leaveShippingPrice, dropUnpricedChoice } = await texts()
+  const emptied = setShippingRow(await shippingForm(), 'row-2', { net: ' ' })
+  for (const form of [leaveShippingPrice(emptied, 'row-2', true), dropUnpricedChoice(emptied), removeShippingRow(await shippingForm(), 'row-2')]) {
     assert.equal(form.shippingOptionId, '')
     assert.equal(await chosenInRequest(form), null)
-    assert.match(view(form), /<option value="" selected="">None chosen<\/option>/)
+    assert.match(await view(form), /<option value="" selected="">None chosen<\/option>/)
   }
-  assert.match(view(await shippingForm()), /<option value="row-2" selected="">B \(2\)<\/option>/)
+  // Passing over a field that was empty already takes no choice away, and neither does leaving another row empty.
+  assert.equal(leaveShippingPrice(emptied, 'row-2', false).shippingOptionId, 'row-2')
+  assert.equal(leaveShippingPrice(setShippingRow(await shippingForm(), 'row-1', { net: '' }), 'row-1', true).shippingOptionId, 'row-2')
+  assert.equal(dropUnpricedChoice({ ...(await shippingForm()), shippingOptionId: 'free_shipping:1' }).shippingOptionId, 'free_shipping:1')
+  assert.match(await view(await shippingForm()), /<option value="row-2" selected="">B \(2\)<\/option>/)
+})
+
+test('a row key is never used again, and the visible numbers have no gaps', async () => {
+  const { EMPTY_FORM, addShippingRow, removeShippingRow } = await texts()
+  const two = addShippingRow(EMPTY_FORM)
+  const again = addShippingRow(removeShippingRow(two, two.shipping[1]!.key))
+  assert.deepEqual(again.shipping.map((row: { key: string }) => row.key), ['row-1', 'row-3'])
+  const html = await view(again)
+  assert.match(html, />Shipping price 2</)
+  assert.doesNotMatch(html, />Shipping price 3</)
 })
 
 test('the first row is chosen at the start, shown as having no price until it has one', async () => {
@@ -254,4 +285,259 @@ test('choosing Guest empties everything of the previous customer', async () => {
 
 test('a customer with an address replaces every field', async () => {
   assert.deepEqual(await afterA(customerC), { ...nothing, customerId: 'c', country: 'FR', postcode: '75001', city: 'Paris', line1: 'C line 1' })
+})
+
+// --- What the page says beside a result ---
+
+const resultView = async (quote: unknown, extra: object = {}) => {
+  const { QuoteResultView } = await client()
+  return render(React.createElement(QuoteResultView as React.FC<Record<string, unknown>>, { quote, ...extra }))
+}
+const escaped = (text: string) => text.replaceAll("'", '&#x27;')
+
+test('a chosen free shipping option that a new quote no longer offers is cleared, and said so', async () => {
+  const { settleChoice } = await texts()
+  const form = { ...(await shippingForm()), shippingOptionId: 'free_shipping:1' }
+  const offered = [{ id: 'free_shipping:1', label: 'Free shipping', net: '0.00' }]
+  assert.deepEqual(settleChoice(form, offered), { form, dropped: false })
+  assert.deepEqual(settleChoice(form, []), { form: { ...form, shippingOptionId: '' }, dropped: true })
+  assert.deepEqual(settleChoice(await shippingForm(), []).dropped, false)
+})
+
+/** The page's component, with its form element found in the tree and the action answered by hand. */
+async function mounted() {
+  const { CartQuoteClient, BasketForm } = await client()
+  const { mountClientComponent } = await import('@/tests/fixtures/render-client-component')
+  const page = mountClientComponent(CartQuoteClient, { customers: [], currencies: [{ code: 'GBP', name: 'Pound' }], taxRateNames: {} })
+  const find = (node: unknown): { props: Record<string, unknown> } | null => {
+    if (Array.isArray(node)) return node.reduce<{ props: Record<string, unknown> } | null>((found, child) => found ?? find(child), null)
+    if (!node || typeof node !== 'object') return null
+    const element = node as { type?: unknown; props?: Record<string, unknown> }
+    if (element.type === BasketForm) return element as { props: Record<string, unknown> }
+    return element.props ? find(element.props.children) : null
+  }
+  const basket = () => find(page.render().tree)!.props as unknown as {
+    onSubmit: (form: unknown) => Promise<void>; onChange: (form: unknown) => void; initial: { shippingOptionId: string }; freeOptions: { id: string }[]
+  }
+  return { page, basket }
+}
+const freeQuote = { ...complete, shippingOptions: [{ id: 'free_shipping:1', label: 'Free shipping', net: '0.00', courierKey: null, dutiesIncluded: false, source: 'free_shipping' }] }
+
+test('the free shipping options stay during a calculation and after an error, and a choice that is gone is cleared visibly', async () => {
+  const { EMPTY_FORM } = await texts()
+  const { page, basket } = await mounted()
+  answerQuote = async () => freeQuote
+  await basket().onSubmit(EMPTY_FORM)
+  assert.deepEqual(basket().freeOptions.map((option) => option.id), ['free_shipping:1'])
+  const chosen = { ...EMPTY_FORM, shippingOptionId: 'free_shipping:1' }
+  let fail!: (reason: Error) => void
+  answerQuote = () => new Promise((_, reject) => { fail = reject })
+  const running = basket().onSubmit(chosen)
+  assert.deepEqual(basket().freeOptions.map((option) => option.id), ['free_shipping:1'], 'during the calculation')
+  fail(new Error('x'))
+  await running
+  assert.deepEqual(basket().freeOptions.map((option) => option.id), ['free_shipping:1'], 'after an error')
+  assert.equal(basket().initial.shippingOptionId, 'free_shipping:1')
+  answerQuote = async () => complete
+  await basket().onSubmit(chosen)
+  assert.equal(basket().initial.shippingOptionId, '')
+  assert.deepEqual(basket().freeOptions, [])
+  assert.match(page.render().html, /no longer offered/)
+  assert.doesNotMatch(page.render().html, /before your changes/)
+})
+
+test('an older answer and an older failure change nothing', async () => {
+  const { EMPTY_FORM } = await texts()
+  const { page, basket } = await mounted()
+  const pending: { resolve: (quote: unknown) => void; reject: (error: Error) => void }[] = []
+  answerQuote = () => new Promise((resolve, reject) => { pending.push({ resolve, reject }) })
+  const first = basket().onSubmit(EMPTY_FORM)
+  const second = basket().onSubmit(EMPTY_FORM)
+  const third = basket().onSubmit(EMPTY_FORM)
+  pending[2]!.resolve(complete)
+  await third
+  pending[0]!.reject(new Error('old'))
+  pending[1]!.resolve(incomplete)
+  await Promise.all([first, second])
+  const html = page.render().html
+  assert.match(html, /Grand total/)
+  assert.doesNotMatch(html, /could not be calculated|This quote is incomplete|Calculating/)
+})
+
+test('a result says when the basket has changed since, and what was priced', async () => {
+  const { EMPTY_FORM } = await texts()
+  const { page, basket } = await mounted()
+  answerQuote = async () => ({ ...complete, treatment: { scheme: 'domestic', deliveryTerms: null, destination: 'GB' } })
+  const form = { ...EMPTY_FORM, country: 'GB', postcode: 'CB1 1AA' }
+  await basket().onSubmit(form)
+  assert.doesNotMatch(page.render().html, /before your changes/)
+  assert.match(page.render().html, /Priced: GB CB1 1AA, private customer, UK sale, no delivery terms, 2026-12-01 10:00 UTC/)
+  basket().onChange({ ...form, postcode: 'CB2 2BB' })
+  assert.match(page.render().html, /This result is for the basket before your changes/)
+  assert.match(page.render().html, /Priced: GB CB1 1AA/)
+  basket().onChange(form)
+  assert.doesNotMatch(page.render().html, /before your changes/)
+})
+
+test('the summary says what is not known', async () => {
+  const { pricedSummary, EMPTY_FORM } = await texts()
+  assert.equal(pricedSummary({ ...EMPTY_FORM, customerType: 'business' }, incomplete as never), 'Priced: no address, business customer, tax treatment not known, delivery terms not known, 2026-12-01 10:00 UTC')
+})
+
+test('Enter in "Add a product" takes the exact or only match, else nothing, and never submits', async () => {
+  const { enterChoice } = await texts()
+  const products = [{ id: 'a', sku: 'AB-1', barcode: '111' }, { id: 'b', sku: 'AB-10', barcode: null }]
+  assert.equal(enterChoice(products as never, ' ab-1 ')?.id, 'a')
+  assert.equal(enterChoice(products as never, '111')?.id, 'a')
+  assert.equal(enterChoice(products as never, 'AB'), null)
+  assert.equal(enterChoice([products[1]] as never, 'AB')?.id, 'b')
+  assert.equal(enterChoice([] as never, 'AB'), null)
+  const { handleSearchEnter } = await client()
+  let prevented = 0
+  const added: unknown[] = []
+  const press = (key: string, searching = false) => handleSearchEnter({ key, preventDefault: () => { prevented += 1 } } as never, { results: [products[1]] as never, searching, query: 'AB' }, (product: unknown) => added.push(product))
+  press('a')
+  assert.deepEqual([prevented, added.length], [0, 0])
+  press('Enter', true) // the search has not answered for what is typed
+  assert.deepEqual([prevented, added.length], [1, 0])
+  press('Enter')
+  assert.deepEqual([prevented, added], [2, [products[1]]])
+})
+
+test('a VAT number at a private customer says that it has no effect', async () => {
+  const { EMPTY_FORM } = await texts()
+  const sentence = /A VAT number has no effect for a private customer/
+  assert.match(await view({ ...EMPTY_FORM, vatNumber: 'DE1' }), sentence)
+  assert.doesNotMatch(await view({ ...EMPTY_FORM, vatNumber: 'DE1', customerType: 'business' }), sentence)
+  assert.doesNotMatch(await view(EMPTY_FORM), sentence)
+})
+
+test('too many or too long codes have their own text', async () => {
+  const { codesProblem, EMPTY_FORM } = await texts()
+  assert.equal(codesProblem('a\nb\n\n'), null)
+  assert.equal(codesProblem(Array.from({ length: 20 }, () => 'x'.repeat(100)).join('\n')), null)
+  assert.match(codesProblem(Array.from({ length: 21 }, (_, i) => `c${i}`).join('\n'))!, /At most 20 codes/)
+  const long = codesProblem(`ok\n${'x'.repeat(101)}`)!
+  assert.match(long, /line 2 .*100 characters/)
+  assert.doesNotMatch(long, /xxx/)
+  assert.match(await view({ ...EMPTY_FORM, codes: 'x'.repeat(101) }), /100 characters/)
+})
+
+test('the Union handling fee part of the additional charges: typed, not known, or none', async () => {
+  const { buildRequest, EMPTY_FORM } = await texts()
+  const fee = (duty: Partial<typeof EMPTY_FORM.duty>) => buildRequest({ ...EMPTY_FORM, duty: { ...EMPTY_FORM.duty, ...duty } }).options.testDuty?.unionHandling
+  assert.equal(fee({ additional: '5', unionHandling: '3' }), '3')
+  assert.equal(fee({ additional: '5' }), null)
+  assert.equal(fee({ additional: '0' }), '0')
+  assert.equal(fee({ duty: '2' }), '0')
+  assert.match(await view(EMPTY_FORM), /Union handling fee within the additional charges/)
+})
+
+const unread = (reasons: string[], trace: object[] = []) => ({ ...incomplete, reasons, fees: [], trace })
+const cells = (html: string) => [...html.matchAll(/<td[^>]*>(.*?)<\/td>/g)].map((match) => match[1])
+
+test('rule and coupon discounts are "not known" where their source was not read', async () => {
+  const discounts = async (quote: unknown) => cells(await resultView(quote)).slice(3, 5)
+  assert.deepEqual(await discounts(unread(['unsupported_rule'])), ['not known', '£0.00'])
+  assert.deepEqual(await discounts(unread(['unsupported_coupon'])), ['£0.00', 'not known'])
+  assert.deepEqual(await discounts(unread(['no_exchange_rate'], [{ step: 3, code: 'coupon_no_rate', detail: {} }])), ['£0.00', 'not known'])
+  assert.deepEqual(await discounts(unread(['no_address'])), ['£0.00', '£0.00'])
+})
+
+test('a fee that may be owed and is not listed has a "not known" row', async () => {
+  const row = /Duty and customs fees<\/td><td[^>]*>not known/
+  for (const [step, code] of [[6, 'provider_failed'], [6, 'duty_not_asked'], [6, 'vat_rate_missing'], [5, 'threshold_rate_missing'], [5, 'export_duty_settings_missing']] as const) {
+    assert.match(await resultView(unread(['duty_unavailable'], [{ step, code, detail: {} }])), row, code)
+  }
+  assert.doesNotMatch(await resultView(unread(['no_address'])), row)
+  assert.doesNotMatch(await resultView({ ...incomplete, trace: [{ step: 6, code: 'vat_rate_missing', detail: {} }] }), row) // the fee is listed
+  assert.doesNotMatch(await resultView(complete), row)
+})
+
+test('the threshold, export duty and free shipping failures have sentences, also on a complete quote', async () => {
+  const { silentSources } = await texts()
+  const said = (step: number, code: string, detail: object = {}) => silentSources([{ step: step as 4, code, detail: detail as never }]).join(' ')
+  assert.match(said(5, 'threshold_rate_missing', { currency: 'EUR' }), /no exchange rate for EUR/i)
+  assert.match(said(5, 'export_duty_settings_missing'), /duty settings/i)
+  assert.match(said(4, 'free_shipping_unreadable', { why: 'unreadable' }), /free shipping setting/i)
+  const html = await resultView({ ...complete, trace: [{ step: 2, code: 'rule_unsupported', detail: { ruleId: '*', why: 'rules_unreadable' } }] })
+  assert.match(html, new RegExp(escaped("The shop's discount rules did not answer")))
+})
+
+test('a rejected code has a sentence, with the reason code beside it', async () => {
+  const { rejectionText } = await texts()
+  for (const reason of ['not_found', 'expired', 'minimum_spend', 'maximum_spend', 'not_applicable', 'already_applied', 'individual_use']) {
+    assert.notEqual(rejectionText(reason), reason)
+    assert.ok(rejectionText(reason).length > 10, reason)
+  }
+  assert.equal(rejectionText('brand_new'), 'brand_new')
+  assert.match(await resultView(complete), /Code 1 was not accepted: [^<]*shop has no coupon[^<]*<code[^>]*>not_found<\/code>/)
+})
+
+test('trace amounts carry the currency, a null detail is "not known", and a product is named', async () => {
+  const trace = [
+    { step: 2, code: 'rule_applied', detail: { ruleId: '7', productId: 'p1', amount: '1.50' } },
+    { step: 6, code: 'duty_fee_charged', detail: { vatCredit: '2.00', handling: 'none' } },
+    { step: 6, code: 'duty_regime_unpriced', detail: { regime: 'x', why: null } },
+    { step: 1, code: 'line_refused', detail: { productId: 'p9', why: 'no_price' } },
+  ]
+  const html = await resultView({ ...incomplete, reasons: ['product_unavailable'], trace }, { labels: { p1: 'SKU-1 Widget', p9: 'SKU-9 Gadget' } })
+  assert.match(html, /amount: £1\.50/)
+  assert.match(html, /vatCredit: £2\.00/)
+  assert.match(html, /why: not known/)
+  assert.match(html, /product: SKU-1 Widget/)
+  assert.doesNotMatch(html, /productId|: null/)
+  assert.match(html, /cannot be sold or has no usable price\. Affected: SKU-9 Gadget/)
+})
+
+test('two VAT rows of one percentage are told apart by their rate name, with keys of their own', async () => {
+  const { taxRows } = await texts()
+  const rows = taxRows([{ taxRateId: 'a', rate: '0.2', tax: '1.00' }, { taxRateId: 'b', rate: '0.2', tax: '2.00' }, { taxRateId: 'c', rate: '0.05', tax: '0.50' }], { a: 'GB VAT', b: 'IM VAT', c: 'GB reduced' })
+  assert.deepEqual(rows.map((row: { label: string }) => row.label), ['VAT at 20% (GB VAT)', 'VAT at 20% (IM VAT)', 'VAT at 5%'])
+  assert.equal(new Set(rows.map((row: { key: string }) => row.key)).size, 3)
+  assert.equal(new Set(taxRows([{ taxRateId: null, rate: '0.2', tax: '1' }, { taxRateId: 'z', rate: '0.2', tax: '2' }], {}).map((row: { label: string }) => row.label)).size, 2)
+  const html = await resultView({ ...complete, totals: { ...complete.totals, taxByRate: [{ taxRateId: 't', rate: '0.2', tax: '1.00' }, { taxRateId: 'u', rate: '0.2', tax: '2.00' }] } }, { taxRateNames: { t: 'GB VAT', u: 'Other' } })
+  assert.match(html, /VAT at 20% \(GB VAT\)/)
+  assert.match(html, /VAT at 20% \(Other\)/)
+})
+
+test('the page is not found when the switch cannot be read', async () => {
+  engineReadFails = true
+  authorized = true
+  await assert.rejects((await page())(), /NEXT_NOT_FOUND/)
+  engineReadFails = false
+})
+
+// --- Every reason and code the engine can give has words ---
+
+test('every trace code and reason in lib/domain/cart has a text', async () => {
+  const { readdirSync, readFileSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const { traceText, reasonText } = await texts()
+  const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+    entry.isDirectory() ? files(join(dir, entry.name)) : entry.name.endsWith('.ts') ? [join(dir, entry.name)] : [])
+  const codes = new Set<string>()
+  for (const file of files(join(process.cwd(), 'lib/domain/cart'))) {
+    const source = readFileSync(file, 'utf8')
+    const all = (pattern: RegExp) => [...source.matchAll(pattern)].flatMap((match) => match.slice(1))
+    for (const code of [
+      ...all(/step: \d(?: as const)?, code: '([a-z0-9_]+)'/g),
+      ...all(/step: \d(?: as const)?, code: [\w.]+ \? '([a-z0-9_]+)' : '([a-z0-9_]+)'/g),
+      // The steps' own helpers that make a trace entry. (Elsewhere a `failed(...)` says why a fact could not be had.)
+      ...(file.includes('/quote/') ? [...all(/\b(?:entry|unusable|failed)\('([a-z0-9_]+)'/g), ...all(/\b(?:without|incomplete)\('[a-z_]+', '([a-z0-9_]+)'/g)] : []),
+    ]) codes.add(code)
+    // The VAT problems are passed on as trace codes.
+    for (const union of all(/problems: \(([^)]+)\)\[\]/g)) for (const code of union.matchAll(/'([a-z_]+)'/g)) codes.add(code[1]!)
+  }
+  for (const code of ['converted', 'threshold_rate_missing', 'duty_not_asked', 'provider_failed', 'balance_missing', 'recorded_discounts_missing', 'vat_rate_ambiguous', 'shipping_provider_unreadable']) {
+    assert.ok(codes.has(code), `the scan finds ${code}`)
+  }
+  assert.ok(codes.size >= 50, String(codes.size))
+  assert.deepEqual([...codes].filter((code) => traceText(code) === code), [])
+
+  const types = readFileSync(join(process.cwd(), 'lib/domain/cart/quote/types.ts'), 'utf8')
+  const union = /export type IncompleteReason =([\s\S]*?)\n\n/.exec(types)![1]!
+  const reasons = [...union.matchAll(/'([a-z_]+)'/g)].map((match) => match[1]!)
+  assert.ok(reasons.length >= 11)
+  assert.deepEqual(reasons.filter((reason) => reasonText(reason) === reason), [])
 })

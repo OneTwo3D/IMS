@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 
 import { runTestQuote } from '@/app/actions/cart-quote-test'
 import type { AddressData } from '@/app/actions/customers'
@@ -17,8 +17,9 @@ import { Textarea } from '@/components/ui/textarea'
 import type { Quote, QuoteLine } from '@/lib/domain/cart/quote/types'
 
 import {
-  EMPTY_FORM, STEP_NAMES, addShippingRow, applyCustomer, buildRequest, latestOnly, money, pricedShippingRows, reasonText, removeShippingRow, setShippingRow,
-  shippingRowNumber, silentSources, traceText, type BasketFormState,
+  EMPTY_FORM, STEP_NAMES, addShippingRow, applyCustomer, buildRequest, codesProblem, detailText, differsFromPriced, discountUnknown, dropUnpricedChoice,
+  enterChoice, feeUnknown, latestOnly, leaveShippingPrice, money, percent, pricedShippingRows, pricedSummary, reasonSentence, rejectionText,
+  removeShippingRow, setShippingRow, settleChoice, silentSources, taxRows, traceText, type BasketFormState,
 } from './quote-texts'
 
 export type QuoteCustomer = {
@@ -29,7 +30,8 @@ type CurrencyOption = { code: string; name: string }
 type FreeOption = { id: string; label: string; net: string }
 
 const DUTY_FIELDS = [
-  ['duty', 'Duty'], ['salesTax', 'Import sales tax'], ['additional', 'Additional charges'], ['excise', 'Excise'], ['handling', 'Carrier handling'],
+  ['duty', 'Duty'], ['salesTax', 'Import sales tax'], ['additional', 'Additional charges'], ['unionHandling', 'Union handling fee within the additional charges'],
+  ['excise', 'Excise'], ['handling', 'Carrier handling'],
 ] as const
 const MONEY_PATTERN = '\\d{1,8}(\\.\\d{1,2})?'
 
@@ -40,6 +42,19 @@ function Field({ id, label, children }: { id: string; label: string; children: R
       {children}
     </div>
   )
+}
+
+type PickedProduct = { id: string; sku: string; name: string; barcode?: string | null }
+
+/** Enter in the product search (a barcode scanner sends one) adds a product or does nothing: it never submits the basket. */
+export function handleSearchEnter<T extends PickedProduct>(
+  event: { key: string; preventDefault: () => void }, search: { results: T[]; searching: boolean; query: string }, add: (product: T) => void,
+) {
+  if (event.key !== 'Enter') return
+  event.preventDefault()
+  if (search.searching) return
+  const chosen = enterChoice(search.results, search.query)
+  if (chosen) add(chosen)
 }
 
 export function BasketForm({ initial = EMPTY_FORM, customers, currencies, freeOptions, pending, onChange, onSubmit }: {
@@ -65,25 +80,35 @@ export function BasketForm({ initial = EMPTY_FORM, customers, currencies, freeOp
     </Field>
   )
   const chooseCustomer = (customerId: string) => update(applyCustomer(form, customers.find((c) => c.id === customerId) ?? null))
+  const enteredWithPrice = useRef(false)
+  const add = (product: PickedProduct) => {
+    update({ lines: [...form.lines, { productId: product.id, label: `${product.sku} ${product.name}`, quantity: '1' }] })
+    setSearch('')
+  }
+  const codes = codesProblem(form.codes)
   const rows = pricedShippingRows(form.shipping)
   const unpricedChoice = form.shipping.find((row) => row.key === form.shippingOptionId && row.net.trim() === '')
 
   return (
-    <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); onSubmit(form) }}>
+    <form className="space-y-4" onSubmit={(event) => {
+      event.preventDefault()
+      if (codes) return
+      const sent = dropUnpricedChoice(form)
+      if (sent !== form) update(sent)
+      onSubmit(sent)
+    }}>
       <fieldset className="space-y-2">
         <legend className="font-semibold">Products</legend>
         <Field id="cq-search" label="Add a product">
-          <Input id="cq-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="SKU, name or barcode" autoComplete="off" />
+          <Input id="cq-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="SKU, name or barcode" autoComplete="off"
+            onKeyDown={(event) => handleSearchEnter(event, { results: picker.results, searching: picker.searching, query: search }, add)} />
         </Field>
         <p className="sr-only" role="status">{search.trim() && !picker.searching ? `${picker.results.length} products found` : ''}</p>
         {search.trim() !== '' && (
           <ul className="max-h-48 overflow-y-auto rounded-md border">
             {picker.results.map((product) => (
               <li key={product.id}>
-                <button type="button" className="w-full px-3 py-2 text-left text-sm hover:bg-muted" onClick={() => {
-                  update({ lines: [...form.lines, { productId: product.id, label: `${product.sku} ${product.name}`, quantity: '1' }] })
-                  setSearch('')
-                }}>
+                <button type="button" className="w-full px-3 py-2 text-left text-sm hover:bg-muted" onClick={() => add(product)}>
                   {product.sku} {product.name}
                 </button>
               </li>
@@ -117,6 +142,9 @@ export function BasketForm({ initial = EMPTY_FORM, customers, currencies, freeOp
             <option value="business">Business</option>
           </Select>
         </Field>
+        {form.customerType === 'private' && form.vatNumber.trim() !== '' && (
+          <p className="text-sm text-muted-foreground sm:col-span-2">A VAT number has no effect for a private customer.</p>
+        )}
         {textField('cq-vat', 'VAT number', 'vatNumber')}
         {textField('cq-eori', 'EORI', 'eori')}
         <Field id="cq-country" label="Country">
@@ -138,21 +166,26 @@ export function BasketForm({ initial = EMPTY_FORM, customers, currencies, freeOp
           </Select>
         </Field>
         <Field id="cq-codes" label="Codes (coupons and store credit, one per line)">
-          <Textarea id="cq-codes" rows={2} autoComplete="off" value={form.codes} onChange={(event) => update({ codes: event.target.value })} />
+          <Textarea id="cq-codes" rows={2} autoComplete="off" value={form.codes} aria-invalid={codes ? true : undefined}
+            aria-describedby={codes ? 'cq-codes-problem' : undefined} onChange={(event) => update({ codes: event.target.value })} />
         </Field>
+        {codes && <p id="cq-codes-problem" role="alert" className="text-sm text-destructive sm:col-span-2">{codes}</p>}
       </fieldset>
 
       <fieldset className="space-y-2">
         <legend className="font-semibold">Test shipping (amounts in the chosen currency, without VAT)</legend>
-        {form.shipping.map((row) => {
-          const number = shippingRowNumber(row.key)
+        {form.shipping.map((row, index) => {
+          const number = index + 1
           return (
             <div key={row.key} className="flex flex-wrap items-end gap-2">
               <Field id={`cq-ship-label-${row.key}`} label={`Shipping name ${number}`}>
                 <Input id={`cq-ship-label-${row.key}`} maxLength={200} value={row.label} onChange={(event) => update(setShippingRow(form, row.key, { label: event.target.value }))} />
               </Field>
               <Field id={`cq-ship-net-${row.key}`} label={`Shipping price ${number}`}>
-                <Input id={`cq-ship-net-${row.key}`} inputMode="decimal" pattern={MONEY_PATTERN} value={row.net} onChange={(event) => update(setShippingRow(form, row.key, { net: event.target.value }))} />
+                <Input id={`cq-ship-net-${row.key}`} inputMode="decimal" pattern={MONEY_PATTERN} value={row.net}
+                  onFocus={() => { enteredWithPrice.current = row.net.trim() !== '' }}
+                  onBlur={() => { const left = leaveShippingPrice(form, row.key, enteredWithPrice.current); if (left !== form) update(left) }}
+                  onChange={(event) => { if (event.target.value.trim() !== '') enteredWithPrice.current = true; update(setShippingRow(form, row.key, { net: event.target.value })) }} />
               </Field>
               {form.shipping.length > 1 && (
                 <Button type="button" variant="outline" size="sm" onClick={() => update(removeShippingRow(form, row.key))}>
@@ -171,7 +204,7 @@ export function BasketForm({ initial = EMPTY_FORM, customers, currencies, freeOp
           <Select id="cq-ship-option" value={form.shippingOptionId} onChange={(event) => update({ shippingOptionId: event.target.value })}>
             <option value="">None chosen</option>
             {rows.map((row) => <option key={row.key} value={row.key}>{row.label} ({row.net})</option>)}
-            {unpricedChoice && <option value={unpricedChoice.key}>Shipping price {shippingRowNumber(unpricedChoice.key)} (no price yet)</option>}
+            {unpricedChoice && <option value={unpricedChoice.key}>Shipping price {form.shipping.indexOf(unpricedChoice) + 1} (no price yet)</option>}
             {freeOptions.map((option) => <option key={option.id} value={option.id}>{option.label} (free shipping)</option>)}
           </Select>
         </Field>
@@ -199,9 +232,7 @@ export function BasketForm({ initial = EMPTY_FORM, customers, currencies, freeOp
   )
 }
 
-const rate = (taxRate: string | null) => (taxRate === null ? 'not known' : `${Number((Number(taxRate) * 100).toFixed(4))}%`)
-
-function LinesTable({ lines, currency }: { lines: QuoteLine[]; currency: string }) {
+function LinesTable({ lines, currency, unknown }: { lines: QuoteLine[]; currency: string; unknown: { rule: boolean; coupon: boolean } }) {
   return (
     <Table>
       <TableHeader>
@@ -215,10 +246,10 @@ function LinesTable({ lines, currency }: { lines: QuoteLine[]; currency: string 
             <TableCell>{line.description}<span className="block text-xs text-muted-foreground">{line.sku}</span></TableCell>
             <TableCell>{line.quantity}</TableCell>
             <TableCell>{money(line.unitPrice, currency)}</TableCell>
-            <TableCell>{money(line.ruleDiscount, currency)}</TableCell>
-            <TableCell>{money(line.couponDiscount, currency)}</TableCell>
+            <TableCell>{money(unknown.rule ? null : line.ruleDiscount, currency)}</TableCell>
+            <TableCell>{money(unknown.coupon ? null : line.couponDiscount, currency)}</TableCell>
             <TableCell>{money(line.net, currency)}</TableCell>
-            <TableCell>{rate(line.taxRate)}</TableCell>
+            <TableCell>{percent(line.taxRate)}</TableCell>
             <TableCell>{money(line.tax, currency)}</TableCell>
           </TableRow>
         ))}
@@ -227,12 +258,18 @@ function LinesTable({ lines, currency }: { lines: QuoteLine[]; currency: string 
   )
 }
 
-export function QuoteResultView({ quote }: { quote: Quote }) {
+export function QuoteResultView({ quote, labels = {}, taxRateNames = {}, summary, changed = false }: {
+  quote: Quote
+  labels?: Record<string, string> // IMS product id to SKU and name, of the basket that was priced
+  taxRateNames?: Record<string, string>
+  summary?: string
+  changed?: boolean // the form no longer asks what was priced
+}) {
   const { currency } = quote
   const silent = silentSources(quote.trace)
   const steps = [...new Set(quote.trace.map((entry) => entry.step))].sort((a, b) => a - b)
-  const sum = (label: string, value: string, strong = false) => (
-    <TableRow key={label} className={strong ? 'font-semibold' : undefined}>
+  const sum = (label: string, value: string, strong = false, key = label) => (
+    <TableRow key={key} className={strong ? 'font-semibold' : undefined}>
       <TableCell>{label}</TableCell>
       <TableCell className="text-right">{value}</TableCell>
     </TableRow>
@@ -240,22 +277,30 @@ export function QuoteResultView({ quote }: { quote: Quote }) {
 
   return (
     <div className="space-y-4">
+      {changed && <p className="text-sm font-semibold">This result is for the basket before your changes.</p>}
+      {summary && <p className="text-sm text-muted-foreground">{summary}</p>}
       {quote.status === 'incomplete' && (
         <Card className="space-y-2 p-4">
           <h2 className="font-semibold">This quote is incomplete, so it has no total</h2>
-          <ul className="list-disc pl-5 text-sm">{quote.reasons.map((reason) => <li key={reason}>{reasonText(reason)}</li>)}</ul>
-          {silent.length > 0 && <ul className="list-disc pl-5 text-sm">{silent.map((sentence) => <li key={sentence}>{sentence}</li>)}</ul>}
+          <ul className="list-disc pl-5 text-sm">{quote.reasons.map((reason) => <li key={reason}>{reasonSentence(reason, quote.trace, labels)}</li>)}</ul>
+        </Card>
+      )}
+      {silent.length > 0 && (
+        <Card className="p-4">
+          <ul className="list-disc pl-5 text-sm">{silent.map((sentence) => <li key={sentence}>{sentence}</li>)}</ul>
         </Card>
       )}
       {quote.rejectedCodes.length > 0 && (
         <Card className="p-4 text-sm">
-          {quote.rejectedCodes.map(({ index, reason }) => <p key={index}>Code {index + 1} was not accepted: {reason.replaceAll('_', ' ')}.</p>)}
+          {quote.rejectedCodes.map(({ index, reason }, position) => (
+            <p key={position}>Code {index + 1} was not accepted: {rejectionText(reason)}. <code className="text-xs text-muted-foreground">{reason}</code></p>
+          ))}
         </Card>
       )}
 
       <Card className="space-y-2 p-4">
         <h2 className="font-semibold">Lines</h2>
-        <LinesTable lines={quote.lines} currency={currency} />
+        <LinesTable lines={quote.lines} currency={currency} unknown={discountUnknown(quote)} />
       </Card>
 
       <Card className="space-y-2 p-4">
@@ -269,7 +314,7 @@ export function QuoteResultView({ quote }: { quote: Quote }) {
               <TableRow>
                 <TableCell>{quote.shipping.label}</TableCell>
                 <TableCell>{money(quote.shipping.net, currency)}</TableCell>
-                <TableCell>{rate(quote.shipping.taxRate)}</TableCell>
+                <TableCell>{percent(quote.shipping.taxRate)}</TableCell>
                 <TableCell>{money(quote.shipping.tax, currency)}</TableCell>
               </TableRow>
             )}
@@ -277,10 +322,18 @@ export function QuoteResultView({ quote }: { quote: Quote }) {
               <TableRow key={index}>
                 <TableCell>{fee.label}</TableCell>
                 <TableCell>{money(fee.net, currency)}</TableCell>
-                <TableCell>{fee.taxable ? rate(fee.taxRate) : 'no VAT'}</TableCell>
+                <TableCell>{fee.taxable ? percent(fee.taxRate) : 'no VAT'}</TableCell>
                 <TableCell>{fee.taxable ? money(fee.tax, currency) : money('0.00', currency)}</TableCell>
               </TableRow>
             ))}
+            {feeUnknown(quote) && (
+              <TableRow>
+                <TableCell>Duty and customs fees</TableCell>
+                <TableCell>not known</TableCell>
+                <TableCell>not known</TableCell>
+                <TableCell>not known</TableCell>
+              </TableRow>
+            )}
           </TableBody>
         </Table>
         {quote.shippingOptions.length > 0 && (
@@ -301,7 +354,7 @@ export function QuoteResultView({ quote }: { quote: Quote }) {
               {sum('Goods after discounts', money(quote.totals.goodsNet, currency))}
               {sum('Shipping', money(quote.totals.shippingNet, currency))}
               {sum('Fees', money(quote.totals.feesNet, currency))}
-              {quote.totals.taxByRate.map((tax) => sum(`VAT at ${rate(tax.rate)}`, money(tax.tax, currency)))}
+              {taxRows(quote.totals.taxByRate, taxRateNames).map((row) => sum(row.label, money(row.tax, currency), false, row.key))}
               {sum('VAT total', money(quote.totals.taxTotal, currency))}
               {sum('Grand total', money(quote.totals.grandTotal, currency), true)}
               {sum('Store credit applied', money(quote.credit.total, currency))}
@@ -321,7 +374,7 @@ export function QuoteResultView({ quote }: { quote: Quote }) {
                 {quote.trace.filter((entry) => entry.step === step).map((entry, index) => (
                   <li key={index} className="break-words">
                     {traceText(entry.code)} <code className="text-xs text-muted-foreground">{entry.code}</code>
-                    {Object.entries(entry.detail).map(([key, value]) => <span key={key} className="ml-2 text-muted-foreground">{key}: {String(value)}</span>)}
+                    {Object.entries(entry.detail).map(([key, value]) => <span key={key} className="ml-2 text-muted-foreground">{detailText(key, value, currency, labels)}</span>)}
                   </li>
                 ))}
               </ul>
@@ -333,10 +386,16 @@ export function QuoteResultView({ quote }: { quote: Quote }) {
   )
 }
 
-export function CartQuoteClient({ customers, currencies }: { customers: QuoteCustomer[]; currencies: CurrencyOption[] }) {
+type Result = { quote: Quote; priced: BasketFormState }
+
+export function CartQuoteClient({ customers, currencies, taxRateNames }: { customers: QuoteCustomer[]; currencies: CurrencyOption[]; taxRateNames: Record<string, string> }) {
   const [open, setOpen] = useState(false)
   const [form, setForm] = useState<BasketFormState>(EMPTY_FORM)
-  const [quote, setQuote] = useState<Quote | null>(null)
+  const [result, setResult] = useState<Result | null>(null)
+  // Kept through a calculation and an error: only a new quote says what is offered now.
+  const [offered, setOffered] = useState<FreeOption[]>([])
+  const [dropped, setDropped] = useState(0) // how often a choice was taken away: the open form is made anew from `form` then
+  const [notice, setNotice] = useState(false)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const [startRequest] = useState(latestOnly)
@@ -347,11 +406,22 @@ export function CartQuoteClient({ customers, currencies }: { customers: QuoteCus
     setOpen(false)
     setPending(true)
     setError('')
-    setQuote(null)
-    const { input, options } = buildRequest(submitted, new Date().toISOString())
+    setNotice(false)
+    setResult(null)
+    const { input, options } = buildRequest(submitted)
     try {
-      const answer = await runTestQuote(input, options)
-      if (isLatest()) setQuote(answer)
+      const quote = await runTestQuote(input, options)
+      if (isLatest()) {
+        const listed = quote.shippingOptions.filter((option) => option.source === 'free_shipping')
+        const settled = settleChoice(submitted, listed)
+        setOffered(listed)
+        setResult({ quote, priced: settled.form })
+        if (settled.dropped) {
+          setForm((current) => settleChoice(current, listed).form)
+          setDropped((count) => count + 1)
+          setNotice(true)
+        }
+      }
     } catch {
       // What was thrown is not shown: it must not repeat anything of the basket.
       if (isLatest()) setError('The quote could not be calculated. Check the quantities and amounts, and that the cart engine is still switched on.')
@@ -359,6 +429,7 @@ export function CartQuoteClient({ customers, currencies }: { customers: QuoteCus
     if (isLatest()) setPending(false)
   }
 
+  const quote = result?.quote ?? null
   const status = pending ? 'Calculating…' : error || (quote === null ? '' : quote.status === 'complete'
     ? `Quote complete. Amount due ${money(quote.amountDue, quote.currency)}.`
     : 'Quote incomplete. The reasons are listed below.')
@@ -366,17 +437,22 @@ export function CartQuoteClient({ customers, currencies }: { customers: QuoteCus
   return (
     <div className="space-y-4">
       <Button onClick={() => setOpen(true)}>New test quote</Button>
-      <p aria-live="polite" role="status" className="text-sm">{status}</p>
+      <p aria-live="polite" role="status" className="text-sm">
+        {status}{notice && ' The free shipping that was chosen is no longer offered for this basket, so no shipping option is chosen.'}
+      </p>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="max-h-[90vh] w-[95vw] max-w-[95vw] overflow-y-auto sm:max-w-3xl">
           <DialogHeader>
             <DialogTitle>Test basket</DialogTitle>
           </DialogHeader>
-          <BasketForm initial={form} customers={customers} currencies={currencies} pending={pending} onChange={setForm} onSubmit={calculate}
-            freeOptions={(quote?.shippingOptions ?? []).filter((option) => option.source === 'free_shipping')} />
+          <BasketForm key={dropped} initial={form} customers={customers} currencies={currencies} pending={pending} onChange={setForm} onSubmit={calculate}
+            freeOptions={offered} />
         </DialogContent>
       </Dialog>
-      {quote && <QuoteResultView quote={quote} />}
+      {result && (
+        <QuoteResultView quote={result.quote} taxRateNames={taxRateNames} summary={pricedSummary(result.priced, result.quote)}
+          changed={differsFromPriced(result.priced, form)} labels={Object.fromEntries(result.priced.lines.map((line) => [line.productId, line.label]))} />
+      )}
     </div>
   )
 }

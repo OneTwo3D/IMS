@@ -41,7 +41,6 @@ export const cartTestRequestSchema = z.strictObject({
     currency,
     codes: z.array(z.string().min(1).max(100)).max(20),
     shippingOptionId: text.nullable(),
-    pricedAt: z.iso.datetime({ offset: true }),
     locale: z.enum(['en', 'de', 'fr', 'es']).optional(),
   }),
   options: z.strictObject({

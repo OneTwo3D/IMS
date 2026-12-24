@@ -617,17 +617,30 @@ test('a sale date that cannot be read is a skip; one with a zone is read', () =>
   assert.deepEqual([zoned.skip, zoned.overrides.products![0]!.salePriceBase !== null], [null, true])
 })
 
-test('a rule or coupon changed after the order marks the case', () => {
-  const taken = (over: { coupon?: string | null; rule?: string | null }) => {
-    const o = order({ coupons: [{ code: 'coupon-1', discount: '0.50' }] })
-    const shop = catalogue(undefined, { rules: [ruleRow({ modified_on: over.rule ?? null })], coupons: [{ code: 'coupon-1', row: couponRow({ date_modified_gmt: over.coupon ?? null }) }] })
-    return quoteInputFromWcOrder(o, shop, 'recorded_prices').marks.filter((mark) => mark === 'edited_since_order')
+test('a rule or coupon the order used and that changed after it marks the case', () => {
+  // The order is of 2026-11-02 10:00 UTC. Its line was priced by rule 1; rule 2 is another of the shop's.
+  const taken = (over: { coupon?: string | null; rule?: string | null; other?: string | null; line?: boolean; virtual?: boolean }) => {
+    const o = order({
+      lines: [{ subtotal: '4.00', total: '3.50', ...(over.line !== false && { wdr: wdr(4.99, 4, 1, 1) }) }],
+      coupons: [{ code: 'coupon-1', discount: '0.50' }, ...(over.virtual ? [{ code: 'label-1', discount: '0.00' }] : [])],
+    })
+    if (over.virtual) (o.coupon_lines![1] as unknown as { meta_data: unknown[] }).meta_data = [{ id: 2, key: 'coupon_info', value: JSON.stringify([0, 'label-1', 'fixed_cart', 0]) }]
+    const shop = catalogue(undefined, {
+      rules: [ruleRow({ modified_on: over.rule ?? null }), ruleRow({ id: 2, modified_on: over.other ?? null, cart_adjustments: JSON.stringify({ cart_label: 'label-1' }) })],
+      coupons: [{ code: 'coupon-1', row: couponRow({ date_modified_gmt: over.coupon ?? null }) }],
+    })
+    const read = quoteInputFromWcOrder(o, shop, 'recorded_prices')
+    assert.equal(read.skip, null)
+    return read.marks.filter((mark) => mark === 'edited_since_order')
   }
-  // The order is of 2026-11-02 10:00 UTC.
+  const [before, after] = ['2026-11-01 09:00:00', '2026-11-03 09:00:00']
   assert.deepEqual(taken({}), [])
-  assert.deepEqual(taken({ coupon: '2026-11-01T09:00:00', rule: '2026-11-01 09:00:00' }), [])
+  assert.deepEqual(taken({ coupon: '2026-11-01T09:00:00', rule: before }), [])
   assert.deepEqual(taken({ coupon: '2026-11-03T09:00:00' }), ['edited_since_order'])
-  assert.deepEqual(taken({ rule: '2026-11-03 09:00:00' }), ['edited_since_order'])
+  assert.deepEqual(taken({ rule: after }), ['edited_since_order'])
+  assert.deepEqual(taken({ other: after }), [], 'a rule the order did not use')
+  assert.deepEqual(taken({ rule: after, line: false }), [], 'no line records it')
+  assert.deepEqual(taken({ other: after, virtual: true }), ['edited_since_order'], 'used as the cart rule its coupon line names')
 })
 
 test('free shipping stays known from the order\'s record where the coupon is gone', () => {

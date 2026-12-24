@@ -1,5 +1,5 @@
 import type { AddressData } from '@/app/actions/customers'
-import type { IncompleteReason, QuoteInput, QuoteTraceEntry } from '@/lib/domain/cart/quote/types'
+import type { IncompleteReason, Quote, QuoteInput, QuoteTraceEntry } from '@/lib/domain/cart/quote/types'
 import type { CartTestOptions } from '@/lib/domain/cart/test-quote'
 import { toIsoCountryCode } from '@/lib/countries'
 import { formatMoneyCodeExact } from '@/lib/utils'
@@ -34,6 +34,8 @@ const TRACE: Record<string, string> = {
   credit_email_restricted: 'Store credit is limited to certain e-mail addresses',
   recorded_discounts: 'Discounts taken from a past order',
   recorded_discounts_missing: 'A past order holds no discount for a line',
+  threshold_rate_missing: 'No exchange rate for the currency of the EU or Norway threshold',
+  export_duty_settings_missing: 'The duty settings for this destination are missing',
   shipping_provider_not_gathered: 'No shipping price was asked for',
   shipping_provider_unreadable: 'The shipping answer cannot be read',
   product_terms_unknown: "The shop's categories of a product are not known",
@@ -81,7 +83,7 @@ const textOf = (table: Record<string, string>, code: string) => (Object.hasOwn(t
 export const reasonText = (reason: string) => textOf(REASONS, reason)
 export const traceText = (code: string) => textOf(TRACE, code)
 
-/** Which source gave no usable answer, told from the trace, one sentence each. */
+/** Why something could not be worked out, told from the trace, one sentence each. */
 export function silentSources(trace: QuoteTraceEntry[]): string[] {
   const sentences = trace.flatMap(({ code, detail }) => {
     if (detail.why === 'rules_unreadable') return ["The shop's discount rules did not answer (is the shop connected?)."]
@@ -93,9 +95,69 @@ export function silentSources(trace: QuoteTraceEntry[]): string[] {
     if (code === 'provider_failed' && detail.provider === 'shipping') return ['No test shipping price was given.']
     if (code === 'provider_failed' && detail.provider === 'duty') return ['No test duty quote was given.']
     if (code === 'provider_failed' && detail.provider === 'balances') return ["The shop's store-credit balances did not answer."]
+    if (code === 'free_shipping_unreadable') return ['The free shipping setting of this system was not read, so it is not known whether free shipping is offered.']
+    if (code === 'threshold_rate_missing') return [`There is no exchange rate for ${detail.currency ?? 'the currency'}, which the import threshold of this destination is judged in.`]
+    if (code === 'export_duty_settings_missing') return ['The duty settings for exports are missing, so the delivery terms of this destination are not known.']
     return []
   })
   return [...new Set(sentences)]
+}
+
+const REJECTIONS: Record<string, string> = {
+  not_found: 'the shop has no coupon or store credit of that code',
+  expired: 'it has expired',
+  minimum_spend: 'the basket is below its minimum spend',
+  maximum_spend: 'the basket is above its maximum spend',
+  not_applicable: 'it does not apply to the products in the basket',
+  already_applied: 'the same code is already applied',
+  individual_use: 'it cannot be combined with another coupon in the basket',
+}
+export const rejectionText = (reason: string) => textOf(REJECTIONS, reason)
+
+/** A reason as a sentence; an unavailable product is named from the lines the trace says were left out. */
+export function reasonSentence(reason: string, trace: QuoteTraceEntry[], labels: Record<string, string>): string {
+  if (reason !== 'product_unavailable') return reasonText(reason)
+  const refused = trace.filter((entry) => entry.code === 'line_refused').map((entry) => String(entry.detail.productId))
+  const names = [...new Set(refused)].map((id) => labels[id] ?? id)
+  return names.length === 0 ? reasonText(reason) : `${reasonText(reason)} Affected: ${names.join(', ')}.`
+}
+
+/** Which discounts of the lines are unknown, because what gives them was not read or could not be used: 0.00 would be a guess. */
+export const discountUnknown = (quote: Quote) => ({
+  rule: quote.status === 'incomplete' && quote.reasons.includes('unsupported_rule'),
+  coupon: quote.status === 'incomplete' && (quote.reasons.includes('unsupported_coupon') || quote.trace.some((entry) => entry.code === 'coupon_no_rate')),
+})
+
+/** Trace codes after which a duty or customs fee can be owed although none is listed. */
+const FEE_UNKNOWN: Record<number, string[]> = {
+  5: ['threshold_rate_missing', 'export_duty_settings_missing'],
+  6: [
+    'duty_not_asked', 'provider_failed', 'fee_settings_not_gathered', 'fee_setting_unusable', 'fee_rate_missing', 'pricing_instant_unreadable',
+    'duty_settings_not_gathered', 'duty_setting_unusable', 'duty_not_gathered', 'duty_answer_unreadable', 'duty_regime_unpriced', 'vat_rate_missing',
+  ],
+}
+export const feeUnknown = (quote: Quote) =>
+  quote.status === 'incomplete' && quote.fees.length === 0 && quote.trace.some((entry) => FEE_UNKNOWN[entry.step]?.includes(entry.code) ?? false)
+
+/** Detail keys of a trace entry that hold money in the quote's currency. */
+const MONEY_DETAILS = ['amount', 'vatCredit']
+
+export function detailText(key: string, value: string | number | boolean | null, currency: string, labels: Record<string, string>): string {
+  if (value === null) return `${key}: not known`
+  if (key === 'productId') return `product: ${labels[String(value)] ?? value}`
+  if (MONEY_DETAILS.includes(key) && typeof value === 'string') return `${key}: ${money(value, currency)}`
+  return `${key}: ${value}`
+}
+
+export const percent = (taxRate: string | null) => (taxRate === null ? 'not known' : `${Number((Number(taxRate) * 100).toFixed(4))}%`)
+
+/** The VAT rows of the totals. Rows of one percentage are told apart by the name of their tax rate. */
+export function taxRows(taxes: { taxRateId: string | null; rate: string; tax: string }[], names: Record<string, string>) {
+  return taxes.map((tax, index) => {
+    const same = taxes.filter((other) => percent(other.rate) === percent(tax.rate)).length > 1
+    const name = (tax.taxRateId !== null && names[tax.taxRateId]) || `rate ${index + 1}`
+    return { key: `tax-${index}-${tax.taxRateId}`, label: `VAT at ${percent(tax.rate)}${same ? ` (${name})` : ''}`, tax: tax.tax }
+  })
 }
 
 /** An amount with its currency and every decimal it has: nothing is rounded here. */
@@ -122,7 +184,8 @@ export type BasketFormState = {
   currency: string; codes: string
   /** A row's key stays with it for as long as it exists. `shippingOptionId` is the chosen row's key, a free shipping option's id, or '' for no choice. */
   shipping: { key: string; label: string; net: string }[]; shippingOptionId: string
-  duty: { duty: string; salesTax: string; additional: string; excise: string; handling: string }
+  nextRow: number // the number of the next row's key: a key is never used again
+  duty: { duty: string; salesTax: string; additional: string; unionHandling: string; excise: string; handling: string }
   businessId: 'valid' | 'invalid' | 'unavailable'
 }
 
@@ -130,8 +193,8 @@ export const EMPTY_FORM: BasketFormState = {
   lines: [], customerId: '', customerType: 'private', vatNumber: '', eori: '',
   country: '', state: '', postcode: '', city: '', line1: '', line2: '', company: '',
   currency: 'GBP', codes: '',
-  shipping: [{ key: 'row-1', label: 'Test shipping', net: '' }], shippingOptionId: 'row-1',
-  duty: { duty: '', salesTax: '', additional: '', excise: '', handling: '' },
+  shipping: [{ key: 'row-1', label: 'Test shipping', net: '' }], shippingOptionId: 'row-1', nextRow: 2,
+  duty: { duty: '', salesTax: '', additional: '', unionHandling: '', excise: '', handling: '' },
   businessId: 'invalid',
 }
 
@@ -149,22 +212,53 @@ function requestedOption(form: BasketFormState): string | null {
   return position === -1 ? null : `test-${position + 1}`
 }
 
-export const shippingRowNumber = (key: string) => Number(key.slice('row-'.length))
+const rowNumber = (key: string) => Number(key.slice('row-'.length))
 
 export function addShippingRow(form: BasketFormState): BasketFormState {
-  const number = Math.max(0, ...form.shipping.map((row) => shippingRowNumber(row.key))) + 1
-  return { ...form, shipping: [...form.shipping, { key: `row-${number}`, label: 'Test shipping', net: '' }] }
+  const number = Math.max(form.nextRow, ...form.shipping.map((row) => rowNumber(row.key) + 1))
+  return { ...form, nextRow: number + 1, shipping: [...form.shipping, { key: `row-${number}`, label: 'Test shipping', net: '' }] }
 }
 
-/** A chosen row that loses its price is chosen no longer. */
+/** The choice stays while its row's price is being retyped: `leaveShippingPrice` and `dropUnpricedChoice` take it away. */
 export function setShippingRow(form: BasketFormState, key: string, patch: { label?: string; net?: string }): BasketFormState {
-  const shipping = form.shipping.map((row) => (row.key === key ? { ...row, ...patch } : row))
-  const lost = form.shippingOptionId === key && form.shipping.some((row) => row.key === key && priced(row)) && !shipping.some((row) => row.key === key && priced(row))
-  return { ...form, shipping, shippingOptionId: lost ? '' : form.shippingOptionId }
+  return { ...form, shipping: form.shipping.map((row) => (row.key === key ? { ...row, ...patch } : row)) }
 }
+
+const unpricedChosen = (form: BasketFormState) => form.shipping.some((row) => row.key === form.shippingOptionId && !priced(row))
+
+/** A chosen row that is calculated without a price is chosen no longer. */
+export const dropUnpricedChoice = (form: BasketFormState): BasketFormState => (unpricedChosen(form) ? { ...form, shippingOptionId: '' } : form)
+
+/** The price field of a row is left: where it had a price when entered (`had`) and is now empty, the row is chosen no longer. */
+export const leaveShippingPrice = (form: BasketFormState, key: string, had: boolean): BasketFormState =>
+  had && form.shippingOptionId === key ? dropUnpricedChoice(form) : form
 
 export function removeShippingRow(form: BasketFormState, key: string): BasketFormState {
   return { ...form, shipping: form.shipping.filter((row) => row.key !== key), shippingOptionId: form.shippingOptionId === key ? '' : form.shippingOptionId }
+}
+
+/** A chosen option that a new quote no longer offers is cleared; `offered` are the options the form lists from the quote. */
+export function settleChoice(form: BasketFormState, offered: { id: string }[]): { form: BasketFormState; dropped: boolean } {
+  const gone = form.shippingOptionId.startsWith('free_shipping:') && !offered.some((option) => option.id === form.shippingOptionId)
+  return gone ? { form: { ...form, shippingOptionId: '' }, dropped: true } : { form, dropped: false }
+}
+
+/** What Enter in the product search takes: the product of that SKU or barcode, or the only one found, else none. */
+export function enterChoice<T extends { sku: string; barcode?: string | null }>(results: T[], query: string): T | null {
+  const typed = query.trim().toLowerCase()
+  const exact = results.filter((product) => product.sku.toLowerCase() === typed || product.barcode?.toLowerCase() === typed)
+  if (exact.length === 1) return exact[0]!
+  return results.length === 1 ? results[0]! : null
+}
+
+const codesOf = (codes: string) => codes.split('\n').map((code) => code.trim()).filter(Boolean)
+
+/** Why the codes cannot be sent, or null. The code itself is not repeated. */
+export function codesProblem(codes: string): string | null {
+  const lines = codesOf(codes)
+  if (lines.length > 20) return `At most 20 codes can be priced at once; there are ${lines.length}.`
+  const long = lines.findIndex((code) => code.length > 100)
+  return long === -1 ? null : `The code on line ${long + 1} is longer than the 100 characters a code can have.`
 }
 
 export type FormCustomer = { id: string; company: string | null; taxNumber: string | null; shippingAddress: AddressData | null; billingAddress: AddressData | null }
@@ -187,10 +281,12 @@ export function applyCustomer(form: BasketFormState, customer: FormCustomer | nu
   }
 }
 
-export function buildRequest(form: BasketFormState, pricedAt: string): { input: QuoteInput; options: CartTestOptions } {
-  const amounts = Object.entries(form.duty).map(([key, value]) => [key, value.trim() || '0'] as const)
+/** The request, without a time: the server prices at its own. */
+export function buildRequest(form: BasketFormState): { input: Omit<QuoteInput, 'pricedAt'>; options: CartTestOptions } {
+  const { unionHandling, ...typed } = form.duty
+  const amounts = Object.entries(typed).map(([key, value]) => [key, value.trim() || '0'] as const)
   const dutyGiven = Object.values(form.duty).some((value) => value.trim() !== '')
-  const duty = Object.fromEntries(amounts) as BasketFormState['duty']
+  const duty = Object.fromEntries(amounts) as Omit<BasketFormState['duty'], 'unionHandling'>
   return {
     input: {
       lines: form.lines.map((line) => ({ productId: line.productId, quantity: Number(line.quantity) })),
@@ -203,17 +299,40 @@ export function buildRequest(form: BasketFormState, pricedAt: string): { input: 
         : null,
       billTo: null,
       currency: form.currency,
-      codes: form.codes.split(/[\s,]+/).filter(Boolean),
+      codes: codesOf(form.codes),
       shippingOptionId: requestedOption(form),
-      pricedAt,
     },
     options: {
       providers: 'test',
       testShipping: pricedShippingRows(form.shipping).map(({ label, net }) => ({ label, net })),
       testDuty: dutyGiven
-        ? { state: amounts.some(([, value]) => Number(value) > 0) ? 'usable' : 'none', ...duty, unionHandling: '0', currency: form.currency }
+        ? {
+            state: amounts.some(([, value]) => Number(value) > 0) ? 'usable' : 'none', ...duty, currency: form.currency,
+            // Part of the additional charges; with such charges and nothing typed, how much of them it is is not known.
+            unionHandling: unionHandling.trim() || (Number(duty.additional) > 0 ? null : '0'),
+          }
         : null,
       testBusinessId: form.businessId,
     },
   }
+}
+
+/** Whether the form no longer asks what `priced` asked. */
+export const differsFromPriced = (priced: BasketFormState, form: BasketFormState) => JSON.stringify(buildRequest(priced)) !== JSON.stringify(buildRequest(form))
+
+const SCHEMES: Record<string, string> = {
+  domestic: 'UK sale', eu_ioss: 'EU sale under IOSS', eu_ddp: 'EU import above the IOSS threshold', eu_business: 'EU business sale without VAT',
+  voec: 'Norway sale under VOEC', export: 'export',
+}
+
+/** One line on what a result is for: the destination, the customer type, the tax treatment, the delivery terms and the time. */
+export function pricedSummary(priced: BasketFormState, quote: Quote): string {
+  const { treatment } = quote
+  return `Priced: ${[
+    [priced.country, priced.postcode.trim()].filter(Boolean).join(' ') || 'no address',
+    `${priced.customerType} customer`,
+    treatment ? textOf(SCHEMES, treatment.scheme) : 'tax treatment not known',
+    treatment ? (treatment.deliveryTerms ?? 'no delivery terms') : 'delivery terms not known',
+    `${quote.pricedAt.slice(0, 16).replace('T', ' ')} UTC`,
+  ].join(', ')}`
 }

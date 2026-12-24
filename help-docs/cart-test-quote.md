@@ -9,12 +9,14 @@ The page is **off by default**. It exists only while the cart engine is switched
 ## Making a test quote
 
 1. Press **New test quote**.
-2. Add products by SKU, name or barcode and set the quantities.
+2. Add products by SKU, name or barcode and set the quantities. **Enter** (and a barcode scanner) adds the product of that SKU or barcode, or the only one found, and otherwise does nothing.
 3. Choose a customer (or leave **Guest**), the customer type, and the delivery address. Each choice, **Guest** included, replaces the address, company, VAT number and EORI with what is held for that choice, or empties them.
-4. Choose the currency, and type any coupon or store-credit codes, one per line.
+4. Choose the currency, and type any coupon or store-credit codes, one per line (at most 20, each of at most 100 characters). A space or comma is part of a code.
 5. Type the test values (below) and press **Calculate**.
 
-The result says whether the quote is complete. A complete quote shows the lines, shipping, fees, VAT by rate, store credit applied and the amount due. An incomplete quote says why and shows **no total**. **How it was worked out** lists the steps the engine took.
+A VAT number has no effect while the customer type is **Private**. No billing address is used.
+
+The result says whether the quote is complete. Above it, one line says what was priced (destination, customer type, tax treatment, delivery terms and the time, which is the server's), and a note appears once the form no longer matches it. A discount or fee that could not be worked out reads **not known**. A complete quote shows the lines, shipping, fees, VAT by rate, store credit applied and the amount due. An incomplete quote says why and shows **no total**. **How it was worked out** lists the steps the engine took.
 
 ## Where the figures come from
 
@@ -24,10 +26,14 @@ The result says whether the quote is complete. A complete quote shows the lines,
 
 Products, their GBP prices, exchange rates, VAT rates and the free shipping setting are this system's own.
 
-- **Shipping.** Each typed price is an option; choose one in **Chosen shipping option**. The choice stays with its row; when that row loses its price or is removed, the list shows **None chosen**. Free shipping is offered beside them where the shop's settings give it; it can be chosen after the first calculation has listed it.
-- **Duty.** Leave all duty amounts empty to say there is no duty quote. An order that needs one is then incomplete; duty is never taken as zero. The duty settings are test values too: delivered duty paid to Switzerland and the United States, by courier, handling included, exported from Great Britain, EU fees at their defaults.
+- **Shipping.** Each typed price is an option; choose one in **Chosen shipping option**. The choice stays with its row; when that row is removed, left without a price, or calculated without one, the list shows **None chosen**. A free shipping choice that a new quote no longer offers is cleared, and the page says so. Free shipping is offered beside them where the shop's settings give it; it can be chosen after the first calculation has listed it.
+- **Duty.** Leave all duty amounts empty to say there is no duty quote. An order that needs one is then incomplete; duty is never taken as zero. An empty duty amount beside a filled one counts as 0. **Union handling fee within the additional charges** says how much of the additional charges is that fee; left empty with additional charges above 0 it is not known, and with none it is 0. The duty settings are test values too: delivered duty paid to Switzerland and the United States, by courier, handling included, exported from Great Britain, EU fees at their defaults.
 - **Business identifier.** For a business shipped to the EU with a VAT number or EORI, choose whether the check answers valid, not valid (the default) or not at all.
 
 ## If the shop does not answer
 
 Where the shop is not connected, or a part of it does not answer, the quote is incomplete and names what did not answer. A product that is not linked to the shop has no shop categories, so shipping cannot be quoted for it.
+
+## For developers
+
+`next.config.ts` switches off the terminal log of server actions (`logging.serverFunctions`), because `next dev` would otherwise print the typed codes and addresses. It is off for every server action of the system.

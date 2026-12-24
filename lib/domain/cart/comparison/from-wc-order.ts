@@ -408,8 +408,8 @@ function rolesOf(order: Order, catalogue: ReplayCatalogue, rules: RulesFact): { 
   return { rules: unjudged ? { ok: false, unsupported: [{ ruleId: '*', why: 'condition' }] } : rules, roles: roles ?? [] }
 }
 
-/** What `_wdr_discounts` says of a line: unit prices before and after the rules, what was saved, and the rules that set the price. */
-type WdrRecord = { initial: Decimal; discounted: Decimal; saved: Decimal; priceRules: string[] }
+/** What `_wdr_discounts` says of a line: unit prices before and after the rules, what was saved, the rules that set the price and all it names. */
+type WdrRecord = { initial: Decimal; discounted: Decimal; saved: Decimal; priceRules: string[]; rules: string[] }
 
 /** A figure of the record: its text through Decimal, the shop's float noise rounded away. */
 const tidy = (value: unknown): Decimal | null => {
@@ -433,7 +433,7 @@ function wdrRecordOf(line: { meta_data?: unknown }): WdrRecord | null | undefine
   const applied = Object.values(record.applied_rules as Record<string, AppliedRule>)
   if (applied.some((rule) => !/^\d+$/.test(String(rule?.id)))) return null
   const onPrice = applied.filter((rule) => rule.discount?.applied_in === 'product_level')
-  return { initial, discounted, saved, priceRules: (onPrice.length > 0 ? onPrice : applied).map((rule) => String(rule.id)) }
+  return { initial, discounted, saved, priceRules: (onPrice.length > 0 ? onPrice : applied).map((rule) => String(rule.id)), rules: applied.map((rule) => String(rule.id)) }
 }
 
 type PricedLine = { productId: string; quantity: number; subtotal: Decimal; total: Decimal; record?: WdrRecord }
@@ -575,8 +575,12 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
     const modified = Object.hasOwn(catalogue.coupons, bare(code)) ? catalogue.coupons[bare(code)]!.date_modified_gmt : null
     return typeof modified === 'string' && modified !== '' && after(gmt(modified))
   })
+  // The rules the order used: those a line's record names, and those whose cart label a rule coupon line of the order carries.
+  const recordedIds = new Set(lines.flatMap((line) => line.record?.rules ?? []))
+  const ruleCoupons = coupons.filter(virtual).map((coupon) => normaliseWcCouponCode(coupon.code))
+  const usedRules = liveRules(catalogue.ruleRows).filter((row) => recordedIds.has(String(row.id)) || [...ruleLabels([row])].some((label) => ruleCoupons.includes(label)))
   const marks: CaseMark[] = [
-    ...(couponChanged || liveRules(catalogue.ruleRows).some((row) => after(ruleChangeTime(row.modified_on))) ? ['edited_since_order' as const] : []),
+    ...(couponChanged || usedRules.some((row) => after(ruleChangeTime(row.modified_on))) ? ['edited_since_order' as const] : []),
     ...(vatRoundingFound(order) === 'undecided' ? ['vat_rounding_undecided' as const] : []),
   ]
   const country = shipTo ? destinationCountry(shipTo.country) : null

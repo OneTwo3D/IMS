@@ -5,6 +5,7 @@ import { getCurrencies } from '@/app/actions/currencies'
 import { getCustomers } from '@/app/actions/customers'
 import { AccessDenied } from '@/components/auth/access-denied'
 import { authorizePage } from '@/lib/auth/server'
+import { db } from '@/lib/db'
 import { isCartEngineEnabled } from '@/lib/domain/cart/settings'
 
 import { CartQuoteClient } from './cart-quote-client'
@@ -14,10 +15,11 @@ export const dynamic = 'force-dynamic'
 
 /** What the new cart engine would charge for a basket staff type in. Not found while `cart_engine_enabled` is off. */
 export default async function CartQuotePage() {
-  if (!(await isCartEngineEnabled())) notFound()
+  // A switch that cannot be read is off.
+  if (!(await isCartEngineEnabled().catch(() => false))) notFound()
   const gate = await authorizePage('sales.create')
   if (!gate.authorized) return <AccessDenied permission={gate.permission} />
-  const [customers, currencies] = await Promise.all([getCustomers(), getCurrencies(true)])
+  const [customers, currencies, taxRates] = await Promise.all([getCustomers(), getCurrencies(true), db.taxRate.findMany({ select: { id: true, name: true } })])
 
   return (
     <div className="space-y-4">
@@ -33,6 +35,7 @@ export default async function CartQuotePage() {
           shippingAddress: c.shippingAddress, billingAddress: c.billingAddress,
         }))}
         currencies={currencies.map(({ code, name }) => ({ code, name }))}
+        taxRateNames={Object.fromEntries(taxRates.map(({ id, name }) => [id, name]))}
       />
     </div>
   )

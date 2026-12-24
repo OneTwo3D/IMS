@@ -38,5 +38,8 @@ They are left visible: nothing is rounded away or tolerated.
 - The threshold rate comes from the order (`_o3d_ioss_fx_rate`). A GBP order to the EU without it is `incomplete: no_exchange_rate`.
 - A product on sale when ordered whose sale has since been removed from the shop is replayed with the sale price as its regular price, so rules that exclude sale items or work from the regular price judge it wrongly. An ended sale cannot be detected.
 
+- Where the order stores line amounts with more than 2 decimals, the recorded coupon discount of a line is rounded to pennies.
+- A cart rule with neither a cart label nor a title can be read differently by the replay and by the live rule reader.
+
 Store credit partly spent in another currency: the shop deducts a wrong amount. The order is compared on its seven parts, which are all before credit; no case
 may take the shop's remaining balance after such a spend as the expected value.

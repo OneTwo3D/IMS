@@ -288,7 +288,7 @@ A quote is complete, with every total, a treatment, shipping and an amount due, 
 - **A rule's own coupon** is a coupon line with `coupon_info` id 0 (by cart label only where that record is unreadable). A cart rule with no label has its title as the coupon's name: the helper sends it then (`cart_title`), and the recording writes the same placeholder as the rule's label and on the order line.
 - **Line prices** of a line with `_wdr_discounts` come from that record (`initial_price` is the unit price before the rules), never from today's price.
 - **Skipped, never guessed,** one reason per cause: `cancelled`, `failed`, `no_lines`, `unreadable_date`, `blank_amount`, `unmapped_product`, `deleted_product`, `bad_quantity`, `two_prices` (one product at two prices), `unpriced_line`, `unreadable_sale_date` (a reduced price whose sale dates cannot be read), `unreadable_wdr`, `unknown_fee_kind`, `credit_conflict` (store-credit or coupon records that disagree, or a store-credit fee line), `no_coupon_type` (a coupon line without any record of its type), `no_shipping_line`, `two_shipping_lines` (only where the recorded shipping is used), `rule_missing` and `coupon_missing` (only where discounts are computed: the rule or coupon of the order is not in the recording; store credit needs no row), and `legacy_duty`.
-- **Marks.** A case that is quoted can carry `edited_since_order` (a rule or coupon it uses was changed after the order) or `vat_rounding_undecided` (the order's VAT fits both rounding rules; `at_subtotal` is used).
+- **Marks.** A case that is quoted can carry `edited_since_order` (a rule or coupon the order used was changed after the order: the rules its lines' `_wdr_discounts` records name, the rules whose cart label a rule-coupon line carries, and the codes; a rule switched off or deleted since the order is not in the recording, so its change cannot be seen) or `vat_rounding_undecided` (the order's VAT fits both rounding rules; `at_subtotal` is used).
 - **Recorded line amounts** (`recordedLines`) keep the precision the order stores.
 - **Free shipping** of a coupon stays known from the order's own record where the coupon is gone.
 - **Duty under the EU low-value scheme** is always the engine's own flat duty, which is what the comparison tests; an older duty line without a fee kind there is `legacy_duty`. The input is judged with the threshold rate the order holds. A `live` quote can gather a rate the order did not have, so **after a live quote with the recorded duty, call `legacyDutySkip(order, quote.treatment)`** and drop the order where it says `legacy_duty`.
@@ -310,7 +310,9 @@ differences expected on real orders are in the [README there](../tests/fixtures/
 - **Typed:** shipping prices (option ids `test-1`, `test-2`, ...), the duty quote (none typed is `unconfigured`, so duty is never 0 by default) and what the business identifier check answers (`invalid` unless chosen).
 - **Test settings, constants:** DDP to CH and US, handling included, courier, no preferential rates, export from GB; EU fee settings `{}`.
 - The browser code imports only types from the cart engine.
-- In `next dev` the framework logs the arguments of server actions, which here include typed codes and addresses; production does not.
+- The time of a quote is the server's: the request carries none.
+- `next.config.ts` sets `logging.serverFunctions: false`, so `next dev` does not print action arguments (typed codes and addresses) either.
+- Beside a result the page shows what was priced, and says when the form has changed since. Rule and coupon discounts that could not be read, and a duty or customs fee that may be owed and is not listed, read "not known". Every trace code and incomplete reason has a sentence; a test reads the sources of `lib/domain/cart` to hold that.
 
 ## Switches
 

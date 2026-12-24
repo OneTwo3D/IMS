@@ -79,6 +79,9 @@ test('cart test quote', { skip }, async (t) => {
     vatNumber: null, eori: null, shipTo: { country: 'GB', postcode: 'CB1 1AA' }, billTo: null, currency: 'GBP', codes: [] as string[],
     shippingOptionId: 'test-1' as string | null, pricedAt: AT,
   }
+  // What the browser sends: no time, the server's own is used.
+  const sent: Omit<typeof basket, 'pricedAt'> & { pricedAt?: string } = { ...basket }
+  delete sent.pricedAt
   const typed = { providers: 'test' as const, testShipping: [{ label: 'Courier', net: '3.95' }] }
   const terms = { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [] }
   const shop = () => ({
@@ -93,23 +96,23 @@ test('cart test quote', { skip }, async (t) => {
     await engine(true)
     for (const denied of ['WAREHOUSE', 'FINANCE', 'READONLY', 'SUPPLIER'] as const) {
       role = denied
-      await assert.rejects(runTestQuote(basket, typed), (error: unknown) => error instanceof PermissionDeniedError && /sales\.create/.test(error.message))
+      await assert.rejects(runTestQuote(sent, typed), (error: unknown) => error instanceof PermissionDeniedError && /sales\.create/.test(error.message))
     }
     role = 'MANAGER'
   })
 
   await t.test('answers not found while cart_engine_enabled is off, whatever is asked', async () => {
     await engine(false)
-    for (const request of [() => runTestQuote(basket, typed), () => runTestQuote({} as never, { providers: 'live' })]) {
+    for (const request of [() => runTestQuote(sent, typed), () => runTestQuote({} as never, { providers: 'live' })]) {
       await assert.rejects(request(), (error: unknown) => String((error as { digest?: string }).digest).includes('404'))
     }
     await db.setting.create({ data: { key: SWITCH, value: 'TRUE' } })
-    await assert.rejects(runTestQuote(basket, typed), (error: unknown) => String((error as { digest?: string }).digest).includes('404'))
+    await assert.rejects(runTestQuote(sent, typed), (error: unknown) => String((error as { digest?: string }).digest).includes('404'))
   })
 
   await t.test('returns an incomplete quote with reasons and no grand total for a basket with no address', async () => {
     await engine(true)
-    const result = await runTestQuote({ ...basket, shipTo: null }, typed)
+    const result = await runTestQuote({ ...sent, shipTo: null }, typed)
     assert.equal(result.status, 'incomplete')
     assert.ok(result.status === 'incomplete' && result.reasons.includes('no_address'), JSON.stringify(result))
     assert.ok(!('grandTotal' in result.totals))
@@ -117,7 +120,7 @@ test('cart test quote', { skip }, async (t) => {
 
   await t.test('with no shop connected the quote is incomplete and the trace names what did not answer', async () => {
     await engine(true)
-    const result = await runTestQuote(basket, typed)
+    const result = await runTestQuote(sent, typed)
     assert.ok(result.status === 'incomplete' && result.reasons.includes('unsupported_rule'), JSON.stringify(result))
     assert.ok(result.trace.some((entry) => ['rules_unreadable', 'maps_unreadable'].includes(String(entry.detail.why))), JSON.stringify(result.trace))
   })
@@ -159,18 +162,37 @@ test('cart test quote', { skip }, async (t) => {
     }
   })
 
+  await t.test('a balance source that throws leaves the quote incomplete and says nothing of the cause', async () => {
+    const credit = async (codes: string[]) => codes.map((_, index) => ({
+      index, state: 'found' as const, kind: 'store_credit' as const, amount: '10', expiresAt: null, minimumSpend: null, maximumSpend: null,
+      productIds: [], excludedProductIds: [], categoryIds: [], excludedCategoryIds: [], excludeSaleItems: false, individualUse: false, freeShipping: false,
+      origin: 'ordinary' as const, perCurrency: {}, usageLimitReached: false, emailRestricted: false, modifiedAt: null,
+    }))
+    const balances = { balances: async (): Promise<never> => { throw new Error('cause-SECRETCODE') } }
+    const result = await runCartTestQuote({ ...basket, codes: ['SECRETCODE'] }, typed, { ...shop(), coupons: credit, balances })
+    assert.ok(result.status === 'incomplete' && result.reasons.includes('balance_unavailable'), JSON.stringify(result))
+    assert.doesNotMatch(JSON.stringify(result), /SECRETCODE/)
+  })
+
+  await t.test('the time of a quote is the server\'s', async () => {
+    await engine(true)
+    const before = Date.now()
+    const result = await runTestQuote(sent, typed)
+    assert.ok(Date.parse(result.pricedAt) >= before && Date.parse(result.pricedAt) <= Date.now(), result.pricedAt)
+  })
+
   await t.test('an unexpected failure is thrown without its cause', async (s) => {
     await engine(true)
     const delegate = db.product as { findMany: unknown }
     const original = delegate.findMany
     delegate.findMany = async () => { throw new Error('cause-SECRETCODE') }
     s.after(() => { delegate.findMany = original })
-    await assert.rejects(runTestQuote({ ...basket, codes: ['SECRETCODE'] }, typed), (error: Error) => error.message === 'The quote could not be calculated' && error.cause === undefined)
+    await assert.rejects(runTestQuote({ ...sent, codes: ['SECRETCODE'] }, typed), (error: Error) => error.message === 'The quote could not be calculated' && error.cause === undefined)
   })
 
   await t.test('live providers are refused until they are built', async () => {
     await engine(true)
-    await assert.rejects(runTestQuote(basket, { providers: 'live' }), { message: 'Live providers are not built yet' })
+    await assert.rejects(runTestQuote(sent, { providers: 'live' }), { message: 'Live providers are not built yet' })
   })
 
   await t.test('refuses what is out of bounds or unknown, saying nothing of the content', async () => {
@@ -178,7 +200,19 @@ test('cart test quote', { skip }, async (t) => {
     const line = { productId: cheap, quantity: 1 }
     const duty = { state: 'usable' as const, duty: '1.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: 'GBP' }
     const bad: [string, unknown, unknown][] = [
-      ['unknown input key', { ...basket, extra: 1 }, typed],
+      ['unknown input key', { ...sent, extra: 1 }, typed],
+      ['21 shipping rows', sent, { providers: 'test', testShipping: Array.from({ length: 21 }, () => ({ label: 'x', net: '1' })) }],
+      ['label of 201', sent, { providers: 'test', testShipping: [{ label: 'x'.repeat(201), net: '1' }] }],
+      ['empty label', sent, { providers: 'test', testShipping: [{ label: '', net: '1' }] }],
+      ['eori of 201', { ...sent, eori: 'x'.repeat(201) }, typed],
+      ['product id of 201', { ...sent, lines: [{ productId: 'x'.repeat(201), quantity: 1 }] }, typed],
+      ['customer id of 201', { ...sent, customer: { kind: 'customer', customerId: 'x'.repeat(201) } }, typed],
+      ['option id of 201', { ...sent, shippingOptionId: 'x'.repeat(201) }, typed],
+      ['duty currency', sent, { ...typed, testDuty: { ...duty, currency: 'gbp' } }],
+      ['unknown shipping row key', sent, { providers: 'test', testShipping: [{ label: 'x', net: '1', id: 'y' }] }],
+      ['unknown duty key', sent, { ...typed, testDuty: { ...duty, other: '1' } }],
+      ['duty 3 decimals', sent, { ...typed, testDuty: { ...duty, duty: '1.005' } }],
+      ['duty 9 digits', sent, { ...typed, testDuty: { ...duty, salesTax: '123456789' } }],
       ['unknown line key', { ...basket, lines: [{ ...line, price: '0' }] }, typed],
       ['unknown address key', { ...basket, shipTo: { country: 'GB', name: 'x' } }, typed],
       ['unknown customer key', { ...basket, customer: { kind: 'guest', customerId: 'x' } }, typed],
@@ -192,7 +226,7 @@ test('cart test quote', { skip }, async (t) => {
       ['address of 201', { ...basket, shipTo: { country: 'GB', city: 'x'.repeat(201) } }, typed],
       ['vat number of 201', { ...basket, vatNumber: 'x'.repeat(201) }, typed],
       ['currency', { ...basket, currency: 'gbp' }, typed],
-      ['pricedAt', { ...basket, pricedAt: '2026-13-01' }, typed],
+      ['a time from the browser', { ...sent, pricedAt: AT }, typed],
       ['providers', basket, { providers: 'other' }],
       ['shipping 3 decimals', basket, { providers: 'test', testShipping: [{ label: 'x', net: '1.005' }] }],
       ['shipping negative', basket, { providers: 'test', testShipping: [{ label: 'x', net: '-1' }] }],
@@ -203,17 +237,19 @@ test('cart test quote', { skip }, async (t) => {
       ['business id', basket, { ...typed, testBusinessId: 'yes' }],
     ]
     for (const [name, input, options] of bad) {
-      await assert.rejects(runTestQuote(input as never, options as never), { message: 'Invalid quote request' }, name)
+      const { pricedAt, ...fromBrowser } = input as typeof basket
+      const wire = name === 'a time from the browser' ? { ...fromBrowser, pricedAt } : fromBrowser
+      await assert.rejects(runTestQuote(wire as never, options as never), { message: 'Invalid quote request' }, name)
     }
     // The bounds themselves are accepted.
-    await runTestQuote({ ...basket, lines: Array.from({ length: 200 }, () => ({ ...line, quantity: 100000 })), codes: Array.from({ length: 20 }, () => 'x'.repeat(100)) }, { providers: 'test', testShipping: [{ label: 'x', net: '12345678.99' }] })
+    await runTestQuote({ ...sent, lines: Array.from({ length: 200 }, () => ({ ...line, quantity: 100000 })), codes: Array.from({ length: 20 }, () => 'x'.repeat(100)) }, { providers: 'test', testShipping: [{ label: 'x', net: '12345678.99' }] })
   })
 
   await t.test('writes nothing', async () => {
     await engine(true)
     const counts = async () => [await db.setting.count(), await db.activityLog.count(), await db.salesOrder.count(), JSON.stringify(await db.setting.findMany({ orderBy: { key: 'asc' } }))]
     const before = await counts()
-    await runTestQuote({ ...basket, codes: ['SECRETCODE'] }, typed)
+    await runTestQuote({ ...sent, codes: ['SECRETCODE'] }, typed)
     await runCartTestQuote(basket, typed, shop())
     assert.deepEqual(await counts(), before)
   })

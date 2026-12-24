@@ -39,10 +39,10 @@ export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
   if (!input.shipTo || goodsNet === undefined) return state
   const destination = destinationCountry(input.shipTo.country)
   const trace: QuoteTraceEntry[] = []
-  const without = (reason: IncompleteReason, code?: string): QuoteState => ({
+  const without = (reason: IncompleteReason, code?: string, detail: QuoteTraceEntry['detail'] = {}): QuoteState => ({
     ...state,
     reasons: [...state.reasons, reason],
-    trace: [...state.trace, ...trace, ...(code ? [{ step: 5 as const, code, detail: {} }] : [])],
+    trace: [...state.trace, ...trace, ...(code ? [{ step: 5 as const, code, detail }] : [])],
   })
   if (destination === null) return without('no_address')
   const treated = (treatment: Partial<TaxTreatment> & Pick<TaxTreatment, 'scheme' | 'deliveryTerms'>): QuoteState => ({
@@ -71,7 +71,7 @@ export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
   }
 
   const rate = thresholdRate(facts.thresholdFx, threshold.currency)
-  if (rate === null) return without('no_exchange_rate', 'threshold_rate_missing')
+  if (rate === null) return without('no_exchange_rate', 'threshold_rate_missing', { currency: threshold.currency })
   const convertedValue = toMoney(requireDecimal(goodsNet).mul(rate))
   const measured = { thresholdCurrency: threshold.currency, intrinsicValue: goodsNet, convertedValue }
   const over = toDecimal(convertedValue).gt(threshold.limit)
