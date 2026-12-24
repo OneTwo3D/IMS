@@ -34,6 +34,7 @@ const NOTIFIABLE_WARNING_COUNTS_SETTING = 'cron_invariant_check_notifiable_warni
  *  - accounting_sync_failed: a posting that failed and is held in the backlog.
  *  - refund_missing_credit_note_sync / refund_missing_reversal_sync: refund money not yet mirrored in the ledger.
  *  - refund_reversal_record_undecidable: a refund that still owes accounting and must be decided by hand.
+ *  - refund_return_stock_not_booked: a released refund whose returned goods never reached stock.
  *  - return_in_transit_overdue / return_in_transit_check_failed: a refund's returned goods still in transit past the alert age (30 days by default), or the check itself failed.
  *  - allocated_inventory_*: the Allocated Inventory cost spread on shipped orders, a comparison that could not be made, or a check that failed.
  *    A level difference (and a foreign posting while the producer hold stands) is a warning until the operator UI lands, then critical; it notifies here meanwhile.
@@ -49,6 +50,7 @@ export const NOTIFIABLE_WARNING_CODES: readonly string[] = [
   'refund_missing_credit_note_sync',
   'refund_missing_reversal_sync',
   'refund_reversal_record_undecidable',
+  'refund_return_stock_not_booked',
   'allocated_inventory_shipped_order_residue',
   'allocated_inventory_comparison_withheld',
   'allocated_inventory_level_difference',

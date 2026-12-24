@@ -593,6 +593,7 @@ test('the named warning list is exactly the reviewed codes', () => {
     'allocated_inventory_shipped_order_residue',
     'refund_missing_credit_note_sync',
     'refund_missing_reversal_sync',
+    'refund_return_stock_not_booked',
     'refund_reversal_record_undecidable',
     'return_in_transit_check_failed',
     'return_in_transit_overdue',
