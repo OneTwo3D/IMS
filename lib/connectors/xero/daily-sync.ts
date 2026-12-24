@@ -56,6 +56,7 @@ import {
   sumCostLayerSnapshotQty,
   takeFromSnapshotEntries,
   unaccountedAllocationQty,
+  refundRelievedQtyByAllocation,
   unrecordedShipmentEntries,
   type CostLayerSnapshotEntry,
 } from '@/lib/cost-layer-snapshots'
@@ -337,6 +338,8 @@ export type A2ShipmentRow<TLine> = {
 export function planA2Reclassification<TLine extends { lineId: string; productId: string | null; qty: Prisma.Decimal | number }, TShipment extends A2ShipmentRow<TLine>>(order: {
   allocations: A2AllocationRow[]
   shipments: TShipment[]
+  /** The order's refunds. Units they relieved stay pinned on the row but have left its quantity. */
+  refunds?: Array<{ lines: Array<{ costLayerSnapshot: unknown }> }>
 }): {
   outstandingByAllocation: Map<string, Decimal>
   shipmentAccountedByAllocation: Map<string, Decimal>
@@ -357,6 +360,7 @@ export function planA2Reclassification<TLine extends { lineId: string; productId
     }
   }
 
+  const relievedQtyByAllocation = refundRelievedQtyByAllocation((order.refunds ?? []).flatMap((refund) => refund.lines))
   const outstandingByAllocation = new Map<string, Decimal>()
   const shipmentAccountedByAllocation = new Map<string, Decimal>()
   const stampEmptyAllocationIds: string[] = []
@@ -369,6 +373,7 @@ export function planA2Reclassification<TLine extends { lineId: string; productId
       allocatedQty: costedQty ? toDecimal(alloc.qty).sub(costedQty) : alloc.qty,
       snapshot,
       shippedQty,
+      relievedQty: relievedQtyByAllocation.get(alloc.id),
     })
     if (outstanding.gt(0)) outstandingByAllocation.set(alloc.id, outstanding)
     // Recorded even when the row owes nothing else: the record is what stops the NEXT pass
@@ -4263,6 +4268,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
                 costLayerSnapshot: true,
               },
             },
+            refunds: { where: { deletedAt: null }, select: { lines: { select: { costLayerSnapshot: true } } } },
             shipments: {
               where: { status: 'SHIPPED' },
               select: {

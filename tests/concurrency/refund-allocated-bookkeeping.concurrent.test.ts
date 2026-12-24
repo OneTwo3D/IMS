@@ -332,6 +332,7 @@ async function scenario(rig: Rig, options: Options) {
     await db.cogsSubledgerMovement.deleteMany({ where: { OR: [{ sourceRef: { in: refundIds } }, { idempotencyKey: { startsWith: 'dispatch:' } }, { idempotencyKey: { startsWith: 'refund-unjournaled-return:' } }] } }).catch(() => {})
     await db.activityLog.deleteMany({ where: { entityId: { in: [order.id, ...refundIds] } } }).catch(() => {})
     await db.integrationOutbox.deleteMany({ where: { payloadJson: { path: ['orderId'], equals: order.id } } }).catch(() => {})
+    await db.cogsEntry.deleteMany({ where: { costLayer: { productId: { in: productIds } } } }).catch(() => {})
     await db.stockMovement.deleteMany({ where: { productId: { in: productIds } } }).catch(() => {})
     await db.costLayerSourceLine.deleteMany({ where: { costLayer: { productId: { in: productIds } } } }).catch(() => {})
     await db.costLayer.deleteMany({ where: { productId: { in: productIds } } }).catch(() => {})

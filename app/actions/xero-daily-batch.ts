@@ -514,6 +514,7 @@ async function previewGroupA2(newlyDeferredIds: string[], journaled: Map<string,
     orderNumber: true,
     externalOrderNumber: true,
     allocations: { select: { id: true, lineId: true, productId: true, warehouseId: true, qty: true, costLayerSnapshot: true } },
+    refunds: { where: { deletedAt: null }, select: { lines: { select: { costLayerSnapshot: true } } } },
     shipments: {
       where: { status: 'SHIPPED' },
       select: {

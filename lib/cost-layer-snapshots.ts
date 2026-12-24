@@ -248,17 +248,49 @@ export function accountedAllocationQty(input: {
 }
 
 /**
+ * THE PINS OF AN ALLOCATION ROW HAVE ONE MEANING: every unit Group A2 debited for the row that has
+ * not been reversed. A unit that has since shipped, or that a refund has relieved, STAYS in the pins
+ * and is netted when they are read, by the row id the shipment or refund entry names. This is the
+ * refunded half of that netting: per allocation row id, the units refunds have relieved from it
+ * (`source: 'allocation'` entries of the order's live refund lines). A row's quantity has already lost
+ * those units, so it can hold `qty + relieved` units of pins. Cap it at what the row pins.
+ */
+export function refundRelievedQtyByAllocation(
+  refundLines: ReadonlyArray<{ costLayerSnapshot: unknown }>,
+): Map<string, Decimal> {
+  const relieved = new Map<string, Decimal>()
+  for (const line of refundLines) {
+    for (const entry of parseCostLayerSnapshot(line.costLayerSnapshot)) {
+      if (entry.source !== 'allocation' || !entry.orderAllocationId) continue
+      relieved.set(entry.orderAllocationId, (relieved.get(entry.orderAllocationId) ?? toDecimal(0)).add(toDecimal(entry.qty)))
+    }
+  }
+  return relieved
+}
+
+/** {@link refundRelievedQtyByAllocation} for one row, never more than the row pins (a cleared pin cannot be relieved). */
+export function cappedRelievedQty(snapshot: CostLayerSnapshotEntry[], relieved: DecimalInput | undefined): Decimal {
+  if (relieved == null) return toDecimal(0)
+  const pinned = sumCostLayerSnapshotQty(snapshot)
+  const qty = toDecimal(relieved)
+  return qty.gt(pinned) ? pinned : qty
+}
+
+/**
  * How much of an allocation row's quantity Group A2 has NOT yet reclassified into Allocated
- * Inventory — the row's allocated quantity less {@link accountedAllocationQty}, floored at zero
- * because a refund or a shrunk row can leave more accounted than allocated.
+ * Inventory — the row's allocated quantity (plus the units refunds took off it, which its pins still
+ * hold) less {@link accountedAllocationQty}, floored at zero because a shrunk row can leave more
+ * accounted than allocated.
  */
 export function unaccountedAllocationQty(input: {
   allocatedQty: DecimalInput
   snapshot: CostLayerSnapshotEntry[]
   shippedQty: DecimalInput
+  relievedQty?: DecimalInput
 }): Decimal {
   const { accounted } = accountedAllocationQty(input)
-  const outstanding = roundQuantity(toDecimal(input.allocatedQty).sub(accounted), 6)
+  const held = toDecimal(input.allocatedQty).add(cappedRelievedQty(input.snapshot, input.relievedQty))
+  const outstanding = roundQuantity(held.sub(accounted), 6)
   return outstanding.gt('0.0000001') ? outstanding : toDecimal(0)
 }
 
@@ -337,6 +369,14 @@ export function takeFromSnapshotEntries(
   }
 
   return { taken, remainingQty: remainingQty.toNumber() }
+}
+
+/**
+ * {@link reduceSnapshotByQty} from the NEWEST pin backwards, for units that will never be dispatched. Pins are recorded
+ * oldest layer first and dispatch consumes oldest first, so the units a refund takes off the order are the last ones.
+ */
+export function reduceSnapshotTailByQty(entries: CostLayerSnapshotEntry[], qty: DecimalInput): CostLayerSnapshotEntry[] {
+  return reduceSnapshotByQty([...entries].reverse(), qty).reverse()
 }
 
 /**

@@ -17,8 +17,11 @@ import {
   recordedPostedBasis,
   reduceSnapshotByCostLayer,
   reduceSnapshotByQty,
+  reduceSnapshotTailByQty,
   serializeCostLayerSnapshot,
   sumCostLayerSnapshot,
+  sumCostLayerSnapshotQty,
+  sumPostedCostLayerSnapshot,
   takeFromSnapshotEntries,
   type CostLayerSnapshotEntry,
 } from '@/lib/cost-layer-snapshots'
@@ -2342,12 +2345,21 @@ async function stageRefundAccountingReversals(
     )
     for (const allocation of orderAccounting?.allocations ?? []) {
       if (allocation.allocationBatchAmount == null) continue
-      const postedAmount = refundBoundaryNumber(allocation.allocationBatchAmount)
-      const allocatedQty = aReclassifiedRowQty(allocation)
-      if (allocatedQty <= 0) continue
+      let postedAmount = refundBoundaryNumber(allocation.allocationBatchAmount)
+      let pricedQty = aReclassifiedRowQty(allocation)
+      // The amount is what the row's PINS were debited at, and the row's quantity has lost the units refunds took
+      // off it, so it is never divided by that. This price is for the pins that carry none: the amount less the pins
+      // that do, per unit of the rest. A row with no pins at all has only its quantity.
+      const pins = parseCostLayerSnapshot(allocation.costLayerSnapshot)
+      if (pins.length > 0) {
+        const { posted, unevidenced } = sumPostedCostLayerSnapshot(pins)
+        postedAmount -= refundBoundaryNumber(posted)
+        pricedQty = refundBoundaryNumber(sumCostLayerSnapshotQty(unevidenced))
+      }
+      if (pricedQty <= 0) continue
       postedAllocationUnitCostByAllocationId.set(
         allocation.id,
-        postedAmount > 0 ? postedAmount / allocatedQty : 0,
+        postedAmount > 0 ? postedAmount / pricedQty : 0,
       )
     }
 
@@ -3385,7 +3397,7 @@ async function stageRefundAccountingReversals(
             // Qty-based, consistent with the shipment relief above (scjz.21).
             allocationAvailability.set(
               entry.orderAllocationId,
-              reduceSnapshotByQty(available, entry.qty),
+              reduceSnapshotTailByQty(available, entry.qty),
             )
           }
         }
@@ -3490,7 +3502,10 @@ async function stageRefundAccountingReversals(
           // Over the scope as a whole, so a pin carried to another row is not read as lost. A penny covers rounding.
           const debitedValue = debitedRows.reduce((sum, row) => sum + refundBoundaryNumber(row.allocationBatchAmount ?? 0), 0)
           const pinnedValue = rows.reduce((sum, row) => sum + refundBoundaryNumber(recordedPostedBasis(parseCostLayerSnapshot(row.costLayerSnapshot))), 0)
-          lostBasisByScope.set(scope, debitedValue - pinnedValue > 0.01 ? Math.max(0, debited - gone - takenBefore - pinned) : 0)
+          // Pins with no price of their own are worth whatever their layer costs TODAY, so a revaluation alone would read
+          // as a loss: the test answers only where every pin carries what was posted for it.
+          const everyPinPriced = rows.every((row) => parseCostLayerSnapshot(row.costLayerSnapshot).every((entry) => entry.postedUnitCostBase != null))
+          lostBasisByScope.set(scope, everyPinPriced && debitedValue - pinnedValue > 0.01 ? Math.max(0, debited - gone - takenBefore - pinned) : 0)
         }
         const stillToShip = Math.max(0, (ordered - cancelledUnits) * factor - gone)
         const requestedQty = Math.min(qty * factor, Math.max(0, pinned + (lostBasisByScope.get(scope) ?? 0) - stillToShip))
@@ -3503,19 +3518,15 @@ async function stageRefundAccountingReversals(
           )
             continue
           const available = allocationAvailability.get(allocation.id) ?? []
-          const taken = takeFromSnapshotEntries(available, remainingQty, {
+          // Unshipped units: the newest pins, since dispatch will consume from the oldest.
+          const taken = takeFromSnapshotEntries([...available].reverse(), remainingQty, {
             orderAllocationId: allocation.id,
             source: 'allocation',
           })
           consumed.push(...applyPostedAllocationUnitCosts(taken.taken))
+          const takenQty = remainingQty - taken.remainingQty
           remainingQty = taken.remainingQty
-          allocationAvailability.set(
-            allocation.id,
-            reduceSnapshotByCostLayer(
-              available,
-              taken.taken.map((entry) => ({ costLayerId: entry.costLayerId, qty: entry.qty })),
-            ),
-          )
+          allocationAvailability.set(allocation.id, reduceSnapshotTailByQty(available, takenQty))
         }
         if (remainingQty > 0.0000001) {
           throw new Error(
