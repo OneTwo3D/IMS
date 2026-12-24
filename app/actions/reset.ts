@@ -366,6 +366,7 @@ async function clearFullScope() {
   await db.currency.deleteMany({})
   await db.taxRate.deleteMany({})
   await db.adjustmentReason.deleteMany({})
+  await db.supplierReturnReason.deleteMany({})
   await db.documentTemplate.deleteMany({})
   // THE TWO HALVES OF A CONNECTOR BINDING GO TOGETHER — ONE TRANSACTION, PIN BEFORE TOKEN (o3d-9tbz r7).
   //

@@ -2042,12 +2042,37 @@ model PurchaseReturn {
   returnedAt  DateTime  @default(now())
   reason      String?
   notes       String?
+  /// The chosen supplier return reason and what was asked of the supplier. Set by the handheld scanner; null on returns made on the IMS page and on older rows.
+  reasonId    String?
+  outcome     SupplierReturnOutcome?
   createdAt   DateTime  @default(now())
 
   po          PurchaseOrder      @relation(fields: [poId], references: [id])
+  reasonRef   SupplierReturnReason? @relation(fields: [reasonId], references: [id], onDelete: Restrict)
   lines       PurchaseReturnLine[]
 
+  @@index([reasonId])
+
   @@map("purchase_returns")
+}
+
+enum SupplierReturnOutcome {
+  CREDIT
+  REPLACEMENT
+}
+
+/// The reasons offered when goods go back to a supplier (Settings > Inventory). The same shape as the customer return reasons.
+model SupplierReturnReason {
+  id        String   @id @default(cuid())
+  name      String
+  sortOrder Int      @default(0)
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  returns PurchaseReturn[]
+
+  @@map("supplier_return_reasons")
 }
 
 model PurchaseReturnLine {

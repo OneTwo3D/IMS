@@ -99,6 +99,14 @@ export const apiRouteAuthPolicy = {
     access: 'mobile-device',
     reason: 'Scanner API: authenticated by the paired device token (mobileRoute); notes a short PO line as coming later, books nothing; needs purchasing.receive.',
   },
+  '/api/mobile/v1/supplier-returns': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); returns goods to the supplier, needs purchasing.receive and a PIN sign-in while the scanner asks for one.',
+  },
+  '/api/mobile/v1/supplier-returns/sources': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); the order lines a product can be returned from, no costs; needs purchasing.receive.',
+  },
   '/api/mobile/v1/moves': {
     access: 'mobile-device',
     reason: 'Scanner API: authenticated by the paired device token (mobileRoute); stock moves and write-offs; a write-off needs the operator PIN session.',

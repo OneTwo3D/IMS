@@ -330,6 +330,14 @@ A supplier return takes stock out at the cost of the **purchase order being retu
 A return does not strand the rest of the order. While quantity is still due on any line, the order stays **Partially Received** after a return: you can still receive the balance, edit, close or cancel it, and the balance stays in the incoming figures. The order moves to **Partially Returned** or **Returned** only when nothing is left to receive.
 
 
+A return dialog that is submitted twice books once. If the same submission arrives again with different lines, quantities, reason or notes, it is refused: reload the page and look at the order's returns before booking more. **Return Items** is offered only in the statuses a return can be booked in, so not on a **Shipped** order, where nothing has been received.
+
+### Returning to the supplier with a scanner
+
+A paired scanner can send goods back from the **goods-in** or **quarantine** warehouse: the operator picks the order the product came from, a reason (Settings > Inventory > Supplier Return Reasons) and, for now, "credit". It books the same return as this page, including the draft supplier credit note where IMS can work one out; otherwise Finance enters the credit. It needs a role that may receive purchase orders, and the operator's PIN while the scanner asks for one.
+
+The scanner is stricter than this page: it returns no more than is received on the order line, free in that warehouse (not reserved for a customer order and not on a quarantine hold) and still attributable to the line. The stock leaves IMS when the return is booked, not when the parcel is posted. **A scanner return cannot be undone.**
+
 ## Purchase Invoicing
 
 Record supplier invoices (bills) against purchase orders to track what has been billed. This helps reconcile POs with accounts payable.

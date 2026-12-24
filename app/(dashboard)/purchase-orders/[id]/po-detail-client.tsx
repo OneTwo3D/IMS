@@ -2176,7 +2176,8 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
   const canEmailPo = poEmailEnabled && (po.status === 'PO_SENT' || po.status === 'SHIPPED' || po.status === 'PARTIALLY_RECEIVED')
   const canShip = po.status === 'PO_SENT'
   const canReceive = ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED'].includes(po.status)
-  const canReturn = ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'RECEIVED', 'INVOICED', 'PARTIALLY_RETURNED'].includes(po.status)
+  // The statuses the return engine takes (lib/domain/purchasing/purchase-return.ts): not SHIPPED, which it refuses.
+  const canReturn = ['PO_SENT', 'PARTIALLY_RECEIVED', 'RECEIVED', 'INVOICED', 'PARTIALLY_RETURNED'].includes(po.status)
   const canClose = ['RFQ_SENT', 'QUOTE_RECEIVED', 'PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'PARTIALLY_RETURNED', 'RECEIVED', 'INVOICED'].includes(po.status)
   const hasBillableProduct = po.lines.some((l) => l.qty - l.qtyBilled > 0)
   const hasBillableCost = po.freightCostLines.some((c) => c.amountForeign - c.amountBilled > 0)

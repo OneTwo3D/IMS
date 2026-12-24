@@ -44,6 +44,10 @@ export type Meta = {
   transfers: boolean
   /** What can be chosen for a short PO line (POST /pos/lines/:poLineId/short); [] when the role may not receive orders. */
   shortResolutions: ShortResolution[]
+  /** What can be asked of the supplier (POST /supplier-returns); [] = the scanner cannot return to a supplier. */
+  supplierReturnOutcomes: SupplierReturnOutcomeName[]
+  /** The active supplier return reasons, in their order. [] with no outcomes. */
+  supplierReturnReasons: { id: string; name: string }[]
   /** Notifications are switched on and the sending key is configured (GET/PUT /push). */
   push: boolean
   /** The quarantine warehouse the IMS runs itself; null when there is none or more than one. */
@@ -144,6 +148,18 @@ export type ShortLine = {
   qtyShort: string
   since: string | null
   comingLater: { qty: string; note: string | null; at: string } | null
+}
+
+export type SupplierReturnOutcomeName = 'CREDIT' | 'REPLACEMENT'
+
+/** A purchase order line goods can be returned from, and how much now. No cost or price. */
+export type SupplierReturnSource = {
+  poId: string
+  poLineId: string
+  reference: string
+  supplier: string
+  receivedAt: string | null
+  returnable: string
 }
 
 /** The order behind an RMA. No name, address or price. */

@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { createContext, useContext, useState } from 'react'
 import { Pencil, Trash2, Plus, Check, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -12,6 +12,21 @@ import {
   deleteReturnReason,
   type ReturnReason,
 } from '@/app/actions/return-reasons'
+import {
+  createSupplierReturnReason,
+  updateSupplierReturnReason,
+  deleteSupplierReturnReason,
+} from '@/app/actions/supplier-return-reasons'
+
+/** The two lists have the same shape; which one this table edits. */
+export type ReturnReasonKind = 'customer' | 'supplier'
+
+const ACTIONS = {
+  customer: { create: createReturnReason, update: updateReturnReason, remove: deleteReturnReason },
+  supplier: { create: createSupplierReturnReason, update: updateSupplierReturnReason, remove: deleteSupplierReturnReason },
+}
+
+const ActionsContext = createContext(ACTIONS.customer)
 
 type FieldState = { name: string; sortOrder: number; active: boolean }
 
@@ -51,12 +66,13 @@ function EditForm({ reason, onSaved, onCancel }: { reason: ReturnReason; onSaved
   const [fields, setFields] = useState<FieldState>({ name: reason.name, sortOrder: reason.sortOrder, active: reason.active })
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
+  const actions = useContext(ActionsContext)
 
   async function handleSave() {
     if (!fields.name.trim()) { setError('Name is required'); return }
     setPending(true)
     setError('')
-    const result = await updateReturnReason(reason.id, fields)
+    const result = await actions.update(reason.id, fields)
     setPending(false)
     if (result.success && result.item) onSaved(result.item)
     else setError(result.message ?? Object.values(result.errors ?? {}).flat()[0] ?? 'Failed to save.')
@@ -80,11 +96,12 @@ function EditForm({ reason, onSaved, onCancel }: { reason: ReturnReason; onSaved
 function ReasonRow({ reason, onUpdated, onDeleted }: { reason: ReturnReason; onUpdated: (updated: ReturnReason) => void; onDeleted: (id: string) => void }) {
   const [editing, setEditing] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const actions = useContext(ActionsContext)
 
   async function handleDelete() {
     if (!confirm(`Delete return reason "${reason.name}"?`)) return
     setDeleting(true)
-    const result = await deleteReturnReason(reason.id)
+    const result = await actions.remove(reason.id)
     if (result.error) {
       alert(result.error)
       setDeleting(false)
@@ -117,13 +134,14 @@ function AddReasonRow({ onAdded }: { onAdded: (item: ReturnReason) => void }) {
   const [fields, setFields] = useState<FieldState>(emptyFields)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
+  const actions = useContext(ActionsContext)
 
   async function handleSave() {
     if (!fields.name.trim()) { setError('Name is required'); return }
     setPending(true)
     setError('')
     try {
-      const result = await createReturnReason(fields)
+      const result = await actions.create(fields)
       setPending(false)
       if (result.success && result.item) {
         onAdded(result.item)
@@ -163,10 +181,11 @@ function AddReasonRow({ onAdded }: { onAdded: (item: ReturnReason) => void }) {
   )
 }
 
-export function ReturnReasonsTable({ reasons: initial }: { reasons: ReturnReason[] }) {
+export function ReturnReasonsTable({ reasons: initial, kind = 'customer' }: { reasons: ReturnReason[]; kind?: ReturnReasonKind }) {
   const [reasons, setReasons] = useState(initial)
 
   return (
+    <ActionsContext.Provider value={ACTIONS[kind]}>
     <Table>
       <TableHeader>
         <TableRow>
@@ -193,5 +212,6 @@ export function ReturnReasonsTable({ reasons: initial }: { reasons: ReturnReason
         <AddReasonRow onAdded={(item) => setReasons((prev) => [...prev, item])} />
       </TableBody>
     </Table>
+    </ActionsContext.Provider>
   )
 }
