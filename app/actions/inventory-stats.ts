@@ -161,7 +161,8 @@ export async function getStockAllocations(): Promise<StockAllocationRow[]> {
     where: { order: { status: { in: ['DRAFT', 'PENDING_PAYMENT', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING'] } } },
     select: { id: true, productId: true, orderId: true, qty: true, order: { select: { refundStatus: true } } },
   })
-  // A line whose units have all been refunded waits for nothing (as the backorder report has it).
+  // A line whose units have all been refunded waits for nothing. This agrees with the backorder report on refunds only: shipped
+  // units are not subtracted here.
   const refunded = await loadRefundedUnitsByOrderLine(db, pendingLines)
   const pendingByProduct = new Map<string, Set<string>>()
   for (const l of pendingLines) {

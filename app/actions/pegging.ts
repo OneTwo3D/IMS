@@ -131,13 +131,16 @@ export async function createPeg(input: { salesOrderLineId: string; purchaseOrder
   const qty = new Prisma.Decimal(input.qty).toDecimalPlaces(4)
   try {
     const outcome = await db.$transaction(async (tx) => {
+      const head = await tx.salesOrderLine.findUnique({ where: { id: input.salesOrderLineId }, select: { orderId: true } })
+      if (!head) return { error: 'Sales order line not found' }
+      await lockSalesOrder(tx, head.orderId)
+      // Read under the order lock: an edit or a refund that held it has committed by now.
       const line = await tx.salesOrderLine.findUnique({
         where: { id: input.salesOrderLineId },
         select: { id: true, orderId: true, productId: true, qty: true, product: { select: { type: true } }, order: { select: { orderNumber: true, externalOrderNumber: true } } },
       })
       if (!line) return { error: 'Sales order line not found' }
       if (!line.productId || line.product?.type === 'KIT') return { error: 'Only a plain stock product line can be pegged (a kit line cannot)' }
-      await lockSalesOrder(tx, line.orderId)
       const order = await tx.salesOrder.findUnique({ where: { id: line.orderId }, select: { status: true, refundStatus: true } })
       if (!order || !(PEG_OPEN_ORDER_STATUSES as readonly string[]).includes(order.status) || order.refundStatus === 'FULL') {
         return { error: 'Only an open order that has not been picked or shipped can be pegged' }

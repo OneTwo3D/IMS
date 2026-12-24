@@ -270,8 +270,12 @@ async function loadLineAllocations(tx: Tx, lines: Array<{ id: string; productId:
  * Per line, the quantity the customer is still to be given: ordered less the refunded (cancelled) units, by the one netting
  * rule, so shipped units that came back cancel nothing. Never below 0. Read in the caller's transaction.
  */
-async function loadLineDemand(tx: Tx, lines: Array<{ id: string; orderId: string; productId: string | null; qty: Decimal }>): Promise<Map<string, Decimal>> {
-  const refunded = await loadRefundedUnitsByOrderLine(tx, lines)
+async function loadLineDemand(
+  tx: Tx,
+  lines: Array<{ id: string; orderId: string; productId: string | null; qty: Decimal }>,
+  options?: { awaitedAsReturned: boolean },
+): Promise<Map<string, Decimal>> {
+  const refunded = await loadRefundedUnitsByOrderLine(tx, lines, options)
   return new Map(lines.map((line) => [line.id, Prisma.Decimal.max(ZERO, line.qty.sub(refunded.get(line.id) ?? ZERO))]))
 }
 
@@ -415,6 +419,8 @@ export async function loadPegContext(tx: Tx, orderId: string, productIds: string
   for (const peg of pegs) {
     if (peg.salesOrderLine.orderId === orderId) continue
     if (!(PEG_HOLDING_ORDER_STATUSES as readonly string[]).includes(peg.salesOrderLine.order.status)) continue
+    // A full refund owes nothing, whether or not it names units (an amount-only refund does not).
+    if (peg.salesOrderLine.order.refundStatus === 'FULL') continue
     // Defence in depth: the sweep ends a peg whose purchase order has closed, but until it runs that peg must not keep stock back.
     if ((PO_STATUSES_HOLDING_NOTHING as readonly string[]).includes(peg.purchaseOrderLine.po.status)) continue
     const settled = settledByPeg.get(peg.id)
@@ -517,6 +523,8 @@ export async function evaluatePegs(tx: Tx, pegs: LoadedPeg[], userId: string | n
   const allocations = await loadLineAllocations(tx, lines)
   const landed = await loadPurchaseOrderLineLandedQty(tx, [...new Map(pegs.map((peg) => [peg.purchaseOrderLineId, peg.purchaseOrderLine])).values()].map((line) => ({ id: line.id, qtyReceived: line.qtyReceived })))
   const demand = await loadLineDemand(tx, lines)
+  // What the line could owe once every return still awaited is in: a peg never ENDS on units that may yet be owed again.
+  const couldOwe = await loadLineDemand(tx, lines.filter((line) => demand.get(line.id)!.lt(line.qty)), { awaitedAsReturned: true })
 
   const pegsByLine = new Map<string, LoadedPeg[]>()
   for (const peg of pegs) pegsByLine.set(peg.salesOrderLineId, [...(pegsByLine.get(peg.salesOrderLineId) ?? []), peg])
@@ -525,6 +533,7 @@ export async function evaluatePegs(tx: Tx, pegs: LoadedPeg[], userId: string | n
     const lineAllocated = allocations.get(lineId) ?? ZERO
     const lineDemand = demand.get(lineId)!
     const settled = settlePegs(group, lineAllocated, lineDemand)
+    const endDemand = couldOwe.get(lineId) ?? lineDemand
     for (const peg of group) {
       const state = settled.get(peg.id)!
       const order = line.order
@@ -533,7 +542,7 @@ export async function evaluatePegs(tx: Tx, pegs: LoadedPeg[], userId: string | n
       let label: string | undefined
       if (order.status === 'CANCELLED' || order.refundStatus === 'FULL') reason = 'SALES_ORDER_CANCELLED'
       else if (!(PEG_OPEN_ORDER_STATUSES as readonly string[]).includes(order.status)) reason = 'SALES_ORDER_ADVANCED'
-      else if (state.allocated.gte(peg.qty.sub(EPSILON)) || lineDemand.sub(lineAllocated).lte(EPSILON)) {
+      else if (state.allocated.gte(peg.qty.sub(EPSILON)) || endDemand.sub(lineAllocated).lte(EPSILON)) {
         reason = 'FULLY_ALLOCATED'
         if (state.allocated.lt(peg.qty.sub(EPSILON)) && line.qty.sub(lineAllocated).gt(EPSILON)) label = 'nothing more is owed on the order line after a refund'
       }

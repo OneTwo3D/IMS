@@ -57,6 +57,8 @@ async function destroy(d: Deps, f: Fixture) {
   const run = async (op: () => Promise<unknown>) => { try { await op() } catch (error) { console.warn(`cleanup: ${(error as Error).message}`) } }
   await run(() => d.db.salesOrderLinePeg.deleteMany({ where: { OR: [{ purchaseOrderLineId: f.poLineId }, { salesOrderLineId: { in: f.lineIds } }] } }))
   await run(() => d.db.stockMovement.deleteMany({ where: { productId: f.productId } }))
+  await run(() => d.db.returnExpectationLine.deleteMany({ where: { productId: f.productId } }))
+  await run(() => d.db.returnExpectation.deleteMany({ where: { orderId: { in: f.orderIds } } }))
   await run(() => d.db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId: { in: f.orderIds } } } }))
   await run(() => d.db.salesOrderRefund.deleteMany({ where: { orderId: { in: f.orderIds } } }))
   await run(() => d.db.shipmentLine.deleteMany({ where: { shipment: { orderId: { in: f.orderIds } } } }))
@@ -257,4 +259,97 @@ test('stock allocations: an order whose line for the product is fully refunded i
   await d.db.salesOrder.update({ where: { id: full.orderId }, data: { refundStatus: 'FULL' } })
   const row = (await d.stats.getStockAllocations()).find((r) => r.productId === f.productId)
   assert.equal(row?.pendingOrders, 3, 'open, partly refunded and the one whose refund was deleted')
+}))
+
+/** 10 ordered, 8 allocated and shipped, the other 2 pegged; then 2 SHIPPED units are refunded with a return that is still awaited. */
+async function awaitedReturn(d: Deps, f: Fixture, mode: 'restockOwed' | 'inTransit') {
+  const pegged = await order(d, f, 10)
+  await reserve(d, f, pegged, 8)
+  await ship(d, f, pegged, 8)
+  const p = await peg(d, f, pegged, 2, 8)
+  const r = await refund(d.db, f, pegged, 2, { returnedToStock: true })
+  let expectationLineId: string | null = null
+  if (mode === 'restockOwed') {
+    await d.db.salesOrderRefund.update({ where: { id: r.id }, data: { accountingRetryRequired: true } })
+  } else {
+    await d.db.salesOrderRefund.update({ where: { id: r.id }, data: { returnInTransit: true } })
+    const doc = await d.db.returnExpectation.create({
+      data: { reference: `RX-${r.id}`, orderId: pegged.orderId, refundId: r.id, expectedWarehouseId: f.warehouseId, lines: { create: [{ refundLineId: r.lines[0]!.id, productId: f.productId, sku: 'PGR', qty: 2, costSnapshot: [] }] } },
+      select: { lines: { select: { id: true } } },
+    })
+    expectationLineId = doc.lines[0]!.id
+  }
+  return { pegged, pegId: p.id, refundId: r.id, refundLineId: r.lines[0]!.id, expectationLineId }
+}
+type Awaited2 = Awaited<ReturnType<typeof awaitedReturn>>
+
+/** The goods come back: into stock, and recorded the way each route records it. */
+async function bookReturn(d: Deps, f: Fixture, a: Awaited2) {
+  await d.db.stockLevel.update({ where: { productId_warehouseId: { productId: f.productId, warehouseId: f.warehouseId } }, data: { quantity: { increment: 2 } } })
+  if (a.expectationLineId) {
+    await d.db.returnExpectationLine.update({ where: { id: a.expectationLineId }, data: { qtyReceived: 2 } })
+  } else {
+    await d.db.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId: f.productId, toWarehouseId: f.warehouseId, qty: 2, referenceType: 'SalesOrderRefund', referenceId: a.refundId, idempotencyKey: `t:${a.refundId}:line:${a.refundLineId}:warehouse:${f.warehouseId}` } })
+    await d.db.salesOrderRefund.update({ where: { id: a.refundId }, data: { accountingRetryRequired: false } })
+  }
+}
+
+for (const mode of ['restockOwed', 'inTransit'] as const) {
+  test(`a return still awaited (${mode}): the hold drops but the peg stays, and it holds again once the goods are booked`, SKIP, () => withFixture(async (d, f) => {
+    const a = await awaitedReturn(d, f, mode)
+    const older = await order(d, f, 2, new Date('2026-01-01T00:00:00Z'))
+    await receive(d, f, 2)
+    await d.allocation.allocateSalesOrder(d.db, { orderId: older.orderId })
+    assert.equal(await allocated(d, older), 2, 'nothing is held while the units count as cancelled')
+    await d.pegService.sweepPegs(d.db)
+    assert.equal((await pegRow(d, a.pegId)).endedAt, null)
+
+    await bookReturn(d, f, a)
+    const second = await order(d, f, 5, new Date('2026-01-02T00:00:00Z'))
+    await d.allocation.allocateSalesOrder(d.db, { orderId: second.orderId })
+    assert.equal(await allocated(d, second), 0, 'the returned units are owed again, so the peg holds them')
+    await d.allocation.allocateSalesOrder(d.db, { orderId: a.pegged.orderId, capPeggedLines: true })
+    assert.equal(await allocated(d, a.pegged), 10)
+    assert.equal((await pegRow(d, a.pegId)).endReason, 'FULLY_ALLOCATED')
+  }))
+
+  test(`a return settled without owing anything (${mode}): the peg then ends`, SKIP, () => withFixture(async (d, f) => {
+    const a = await awaitedReturn(d, f, mode)
+    await d.pegService.sweepPegs(d.db)
+    assert.equal((await pegRow(d, a.pegId)).endedAt, null)
+    // restock owed: the flag is cleared and nothing was booked. In transit: the units are written off.
+    if (a.expectationLineId) await d.db.returnExpectationLine.update({ where: { id: a.expectationLineId }, data: { qtyWrittenOff: 2 } })
+    else await d.db.salesOrderRefund.update({ where: { id: a.refundId }, data: { accountingRetryRequired: false } })
+    await d.pegService.sweepPegs(d.db)
+    assert.equal((await pegRow(d, a.pegId)).endReason, 'FULLY_ALLOCATED')
+  }))
+}
+
+test('a real cancellation still ends the peg while the restock flag is owed: nothing had shipped', SKIP, () => withFixture(async (d, f) => {
+  const { pegged, pegId } = await peggedAndOlder(d, f, 6, 4)
+  const r = await refund(d.db, f, pegged, 4, { returnedToStock: true })
+  await d.db.salesOrderRefund.update({ where: { id: r.id }, data: { accountingRetryRequired: true } })
+  await d.pegService.sweepPegs(d.db)
+  assert.equal((await pegRow(d, pegId)).endReason, 'FULLY_ALLOCATED')
+}))
+
+test('an amount-only full refund: the peg holds nothing', SKIP, () => withFixture(async (d, f) => {
+  const { older, pegged } = await peggedAndOlder(d, f, 0, 10)
+  await d.db.salesOrder.update({ where: { id: pegged.orderId }, data: { refundStatus: 'FULL' } })
+  await receive(d, f, 10)
+  await d.allocation.allocateSalesOrder(d.db, { orderId: older.orderId })
+  assert.equal(await allocated(d, older), 10)
+}))
+
+test('an order line changed while createPeg waits for the order lock is read after the lock', SKIP, () => withFixture(async (d, f) => {
+  const o = await order(d, f, 10)
+  let pending: ReturnType<typeof createPeg> | null = null
+  await d.db.$transaction(async (tx) => {
+    await d.allocation.lockSalesOrder(tx, o.orderId)
+    pending = createPeg(d, f, o, 10)
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    await tx.salesOrderLine.update({ where: { id: o.lineId }, data: { qty: 6 } })
+  }, { timeout: 15_000 })
+  const result = await pending!
+  assert.match(result.success ? '' : result.error, /only still needs 6 /)
 }))
