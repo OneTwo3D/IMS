@@ -973,6 +973,8 @@ export async function updateAllocation(
 
     await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, alloc.orderId)
+      // A waiting refund's retry reads these rows and the batch amounts posted on them.
+      if (await findWaitingRefund(tx, alloc.orderId)) throw new Error(WAITING_REFUND_RESERVATIONS_REFUSAL)
       // Reducing or releasing stays allowed: it cannot send the order a second time.
       if ((newWarehouseId !== alloc.warehouseId ? newQty > 0 : toDecimal(newQty).gt(toDecimal(alloc.qty))) && await hasOpenMovedStockTask(tx, alloc.orderId)) {
         throw new Error(MOVED_STOCK_HOLD_REFUSAL)
@@ -1281,6 +1283,8 @@ export async function deallocateOrder(orderId: string): Promise<{ success: boole
 
     const deallocationResult = await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, orderId)
+      // A waiting refund's retry reads these rows and the batch amounts posted on them.
+      if (await findWaitingRefund(tx, orderId)) throw new Error(WAITING_REFUND_RESERVATIONS_REFUSAL)
       // o3d-4kfh: the DEALLOCATION variant, which refuses outright while any non-PENDING shipment
       // exists rather than releasing the reservation out from under it (and deleting the allocation
       // identity the accounting sub-ledger resolves through).
