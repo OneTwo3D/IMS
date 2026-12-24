@@ -1360,6 +1360,8 @@ test('o3d-o97 r4 + o3d-2sm1: the refund queries carry no refundStatus, status or
     salesOrder: { async findMany() { return [] } },
     shipment: { async findMany() { return [] } },
     accountingSyncLog: { async findMany() { return [] } },
+    stockMovement: { async findFirst() { return { createdAt: new Date('2026-01-01T00:00:00.000Z') } }, async findMany() { return [] } },
+    shipmentLine: { async findMany() { return [] } },
     salesOrderRefund: {
       async findMany(args: unknown) {
         refundQueries.push(args as { where: unknown; select?: Record<string, unknown> })
@@ -1385,7 +1387,8 @@ test('o3d-o97 r4 + o3d-2sm1: the refund queries carry no refundStatus, status or
       {
         deletedAt: null, returnWarehouseId: { not: null }, returnInTransit: false, chargeback: false, accountingRetryRequired: false,
         returnShipmentQty: { equals: Prisma.DbNull },
-        lines: { some: { productId: { not: null }, qty: { gt: 0 } } },
+        createdAt: { gt: new Date('2026-01-01T00:00:00.000Z') },
+        lines: { some: { salesOrderLineId: { not: null }, qty: { gt: 0 } } },
       },
     ],
   )

@@ -630,6 +630,30 @@ for (const all of [true, false]) {
   })
 }
 
+test('the invariants report only what can be proved: shipped stock, on a refund newer than the movements retention kept', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    const result = await s.refund([kitItem(s, KITS)])
+    const refundId = result.createdRefund.id
+    await s.db.salesOrderRefund.update({ where: { id: refundId }, data: { accountingRetryRequired: false } })
+    await loseRestock(s, refundId)
+    assert.equal(await unbooked(s, refundId), 1)
+
+    // Every movement older than the refund gone, as retention leaves it: its own movements may have been deleted too.
+    const createdAt = (await s.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { createdAt: true } })).createdAt
+    const older = await s.db.stockMovement.findMany({ where: { createdAt: { lt: createdAt } } })
+    await s.db.stockMovement.updateMany({ where: { id: { in: older.map((m) => m.id) } }, data: { createdAt: new Date(createdAt.getTime() + 1000) } })
+    assert.equal(await unbooked(s, refundId), 0, 'not provable')
+    for (const m of older) await s.db.stockMovement.update({ where: { id: m.id }, data: { createdAt: m.createdAt } })
+    assert.equal(await unbooked(s, refundId), 1)
+
+    await s.db.product.updateMany({ where: { id: { in: [s.c1, s.c2] } }, data: { type: 'NON_INVENTORY' } })
+    assert.equal(await unbooked(s, refundId), 0, 'no stock product')
+    await s.db.product.updateMany({ where: { id: { in: [s.c1, s.c2] } }, data: { type: 'SIMPLE' } })
+    await s.db.shipment.updateMany({ where: { orderId: s.orderId }, data: { status: 'PACKED' } })
+    assert.equal(await unbooked(s, refundId), 0, 'never shipped')
+  })
+})
+
 test('the refund action says that the goods are not in stock when booking them failed, and what it booked when it did not', { skip }, async () => {
   mock.module('../../lib/domain/sales/post-refund-release.ts', { namedExports: { releaseReservationsAfterRefund: async () => undefined } })
   mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {}, unstable_cache: (fn: unknown) => fn } })
