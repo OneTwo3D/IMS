@@ -369,7 +369,7 @@ type RefundRow = { id: string; orderId: string; deletedAt: Date | null; allocati
 const ASSERTED_NOTE = `the A2 journal this order was staged into was ${ASSERTED_SETTLED_CLAUSE} (SYNCED on an operator's assertion)${BLOCKING_REASONS_END}. WHAT TO DO: ...`
 type OrderJournal = SyncRow & { orderId?: string }
 type OrderRow = { id: string; allocationBatchSyncLogId: string | null; allocationBatchPasses: unknown }
-type ShipmentRow = { id: string; orderId: string; allocatedReliefSyncLogId: string | null; allocatedReliefAmount?: number }
+type ShipmentRow = { id: string; orderId: string; allocatedReliefSyncLogId: string | null; allocatedReliefAmount?: number; awaitingBatch?: boolean }
 
 type ReleaseWorld = { refunds: RefundRow[]; journals: OrderJournal[]; orders: OrderRow[]; shipments: ShipmentRow[] }
 
@@ -421,6 +421,12 @@ function releaseWorld(w: ReleaseWorld) {
     shipment: {
       findMany: async (args: { where: { orderId?: string; allocatedReliefSyncLogId?: string }; take?: number; cursor?: { id: string }; skip?: number }) =>
         pageOf(w.shipments.filter((sh) => (args.where.orderId === undefined || sh.orderId === args.where.orderId) && (args.where.allocatedReliefSyncLogId === undefined || sh.allocatedReliefSyncLogId === args.where.allocatedReliefSyncLogId)), args),
+      // Dispatched shipments the daily batch has not journaled yet: a row says so with `awaitingBatch`.
+      count: async ({ where }: { where: { orderId: string; status: string; shipmentJournalDate: null } }) => {
+        assert.equal(where.status, 'SHIPPED')
+        assert.equal(where.shipmentJournalDate, null)
+        return w.shipments.filter((sh) => sh.orderId === where.orderId && sh.awaitingBatch).length
+      },
     },
     accountingSyncLog: {
       findMany: async ({ where }: { where: { type: { in: string[] }; OR: Array<{ referenceType?: string; referenceId?: string | { in: string[] }; id?: { in: string[] } }> } }) =>
@@ -445,6 +451,23 @@ const full = (over: Partial<RefundRow> = {}): RefundRow => ({ id: 'refund-1', or
 const ownJournal = (over: Partial<OrderJournal> = {}): OrderJournal => journal({ settlementBasis: 'OPERATOR_CONFIRMED', referenceType: 'SalesOrder', referenceId: 'order-1', ...over })
 const world = (over: Partial<ReleaseWorld> = {}): ReleaseWorld => ({ refunds: [full()], journals: [], orders: [{ id: 'order-1', allocationBatchSyncLogId: 'a2-1', allocationBatchPasses: null }], shipments: [], ...over })
 const options = (orderIds: string[]) => ({ orderIds, userId: 'user-1', userLabel: 'Pat', reason: 'test' })
+
+test('a withheld FULL refund is not released while a dispatched shipment is waiting for the daily batch', async () => {
+  reversalCalls.length = 0
+  reversalAnswer = 'reversed'
+  const w = world({
+    journals: [ownJournal({ id: 'a2-1', referenceType: 'DailyBatch', referenceId: 'A2-1' })],
+    shipments: [{ id: 'sh-1', orderId: 'order-1', allocatedReliefSyncLogId: null, awaitingBatch: true }],
+  })
+  const { client, orderUpdates } = releaseWorld(w)
+  const result = await releaseWithheldFullRefundAllocationReversals(client, options(['order-1']))
+  assert.deepEqual(result.released, [])
+  assert.deepEqual(result.failed, [])
+  assert.match(result.stillWithheld[0]?.reason ?? '', /waiting for the daily batch/)
+  assert.equal(reversalCalls.length, 0)
+  assert.equal(orderUpdates.length, 0)
+  assert.equal(w.refunds[0].allocationBasisUnresolved, ASSERTED_NOTE)
+})
 
 test('a withheld FULL refund is released once every journal of the order is confirmed: the whole open debit is reversed, the asserted note and the A2 stamp are cleared', async () => {
   reversalCalls.length = 0

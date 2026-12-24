@@ -646,6 +646,35 @@ test('dispatched with no cost snapshot yet, no return: the units are still left 
   }, {}, false)
 })
 
+// THE BATCH'S OWN PINS NAME NO ALLOCATION ROW. What Group B will still credit for a shipment it costs from them has to be
+// read from the price each pin carries, or a full refund credits Allocated for pounds Group B credits again.
+test('a FULL refund of dispatched units with no cost snapshot leaves their Allocated debit to Group B', { skip }, async () => {
+  await dispatchedNotJournaled(5, async (s) => {
+    const refundId = await s.refund(5)
+    const refund = await s.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { allocatedReliefAmount: true, allocationBasisUnresolved: true } })
+    assert.deepEqual([Number(refund.allocatedReliefAmount ?? 0), refund.allocationBasisUnresolved], [0, null])
+    await s.batch()
+    await s.batch()
+    assert.deepEqual(await s.balances(), written)
+    assert.equal(await s.inventory(), A2_INVENTORY)
+  }, {}, false)
+})
+
+test('a FULL refund of a dispatched shipment with a late landed cost leaves its Allocated debit to Group B', { skip }, async () => {
+  await dispatchedNotJournaled(5, async (s) => {
+    const line = await s.db.shipmentLine.findFirstOrThrow({ where: { shipment: { orderId: s.orderId } } })
+    const [entry] = line.costLayerSnapshot as Array<Record<string, string>>
+    await s.db.shipmentLine.update({ where: { id: line.id }, data: { costLayerSnapshot: [{ ...entry, unitCostBase: '5' }] } })
+    await s.db.shipment.update({ where: { id: line.shipmentId }, data: { lateCostShares: [{ costLayerId: entry.costLayerId, purchaseOrderId: 'po-late', amount: 5 }] } })
+    const refundId = await s.refund(5)
+    const refund = await s.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { allocatedReliefAmount: true, allocationBasisUnresolved: true } })
+    assert.deepEqual([Number(refund.allocatedReliefAmount ?? 0), refund.allocationBasisUnresolved], [0, null])
+    await s.batch()
+    await s.batch()
+    assert.deepEqual([await s.net('1210'), await s.net('1250'), await s.inventory()], [0, -5, A2_INVENTORY])
+  })
+})
+
 test('dispatched with no cost on record at all, a return is refused: nothing can value the unit', { skip }, async () => {
   await dispatchedNotJournaled(5, async (s) => {
     const result = await s.request(1, { withReturn: true })

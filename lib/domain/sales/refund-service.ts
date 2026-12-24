@@ -2496,11 +2496,14 @@ async function stageRefundAccountingReversals(
     // Accumulated here because this is the one place a unit is priced from the residual, so it
     // cannot drift from `allocationRowBasisMissing`.
     let unrecordedQtyRefunded = 0
+    // What A2 debited for a pinned unit: the price on the pin itself (A2 stamps it, and its own fresh pins name no
+    // allocation row), else the row's recorded price. Undefined = neither is on record.
+    const recordedAllocationUnitCost = (entry: CostLayerSnapshotEntry, allocationId = entry.orderAllocationId): DecimalInput | undefined => (
+      entry.postedUnitCostBase ?? (allocationId ? postedAllocationUnitCostByAllocationId.get(allocationId) : undefined)
+    )
     const applyPostedAllocationUnitCosts = (entries: CostLayerSnapshotEntry[]): CostLayerSnapshotEntry[] => (
       entries.map((entry) => {
-        const posted = entry.orderAllocationId
-          ? postedAllocationUnitCostByAllocationId.get(entry.orderAllocationId)
-          : undefined
+        const posted = recordedAllocationUnitCost(entry)
         if (posted != null) return { ...entry, unitCostBase: posted }
         const entryQty = refundBoundaryNumber(entry.qty)
         if (entryQty > 0) {
@@ -3348,10 +3351,9 @@ async function stageRefundAccountingReversals(
           if (!(taken > 0)) return
           const reduced = reduceSnapshotByQty(available, taken)
           if (!costed) {
-            dispatchedAwaitingRelief = addMoney(dispatchedAwaitingRelief, subtractMoney(
-              sumCostLayerSnapshot(applyPostedAllocationUnitCosts(available)),
-              sumCostLayerSnapshot(applyPostedAllocationUnitCosts(reduced)),
-            ))
+            // Valued only: these units are not being refunded here, so they say nothing about the refund's own basis.
+            const debit = (entries: CostLayerSnapshotEntry[]) => sumCostLayerSnapshot(entries.map((entry) => ({ ...entry, unitCostBase: recordedAllocationUnitCost(entry, allocationId) ?? unrecordedRowUnitCost })))
+            dispatchedAwaitingRelief = addMoney(dispatchedAwaitingRelief, subtractMoney(debit(available), debit(reduced)))
           }
           allocationAvailability.set(allocationId, reduced)
           left -= taken
