@@ -27,18 +27,26 @@ import type { ProductFact, QuoteFacts, QuoteInput, QuoteLine, QuoteState, QuoteS
  *    the regular one, so a sale item loses its sale price. The coupon is D (discount per unit x quantity over the rule's lines) as a percentage
  *    of the current price of all lines whose parent product is among the rule's lines, then shared and rounded as a percent coupon
  *    (percent-coupon.ts). Each such coupon works on the price before the others.
- * 9. Buy X get Y (PRO/Rules/CheapestCommon.php 190, 234; Cheapest.php 218, 365, 409; BuyXGetY.php 278, 463): the lines that pass the filters are
- *    counted together. 'recursive' gives the units once for every full `buy.quantity` and ignores `maxQuantity`. The cheapest product is found by
- *    the price it sells at, takes what it has units for and passes the rest on. With named products, each one gets the units. The discount is
- *    from the regular price and, averaged over the line's quantity, competes with the other rules on that line. The shop only changes prices for
- *    these; the rule's own `applyAs` is followed here.
+ * 9. Buy X get Y (PRO/Rules/CheapestCommon.php calculateDiscountForAnItemIndividual and calculateDiscountForCartItems; Cheapest.php 218, 365;
+ *    BuyXGetY.php 231, 463). countBy 'filter_set': the lines that pass the filters are counted together and the units are given once. countBy 'line':
+ *    with the cheapest in categories, EVERY filtered line whose own quantity is in the range gives its units, on the cheapest units not yet given;
+ *    with named products the shop gives them once, for the first such line. 'recursive' gives the units once for every full `buy.quantity` counted
+ *    and ignores `maxQuantity`; a `buy.quantity` below 1 gives nothing. The cheapest product is found by the price it sells at (a tie takes the
+ *    earlier line), takes what it has units for and passes the rest on. With named products, each one gets the units. The discount is from the
+ *    regular price and, averaged over the line's quantity, competes with the other rules on that line. The shop only changes prices for these; the
+ *    rule's own `applyAs` is followed here.
  *
  * Not verified on the shop, because no live rule is of that kind: the role condition, buy X get Y with named products, recursive, exclusive,
  * flat and fixed-price adjustments. Confirmed from code only: points 7 and 8 on a sale item.
  *
- * Not in the rule model, so the importer must report such a rule as unsupported: rule languages, a maximum discount sum, usage limits, bulk or
- * buy X get Y counted per variable product, buy X get Y counted per line, conditions joined by "or", and two cart-coupon rules with one label
- * (the shop collapses them into one coupon).
+ * Where named-product buy X get Y and exclusive named-product rules differ from the shop: a `free_product` rule adds an extra item to the basket there
+ * and a missing named product is added automatically (here only what is in the basket is discounted); products are matched as named, variants under
+ * their parent, not through the shop's variant choice; and an exclusive named-product rule counts once its range is met in the shop, even with no
+ * named product in the basket, while here it counts only when it gives a line a discount.
+ *
+ * Anything rules/types.ts cannot express is unsupported and must be reported by the importer: among others rule languages, a maximum discount sum,
+ * usage limits, bulk or buy X get Y counted per variable product, conditions joined by "or", and two cart-coupon rules with one label (the shop
+ * collapses them into one coupon).
  */
 
 const GUEST_ROLE = 'woo_discount_rules_guest'
@@ -85,7 +93,9 @@ function holds(basket: Basket, condition: RuleCondition): boolean {
   return shares(roles, condition.roles) === (condition.method === 'in_list')
 }
 
-/** Dates are compared with the quote's instant. A date that cannot be read leaves the rule out. */
+const unreadableDate = (rule: DiscountRule) => [rule.dateFrom, rule.dateTo].some((date) => date !== null && Number.isNaN(Date.parse(date)))
+
+/** Dates are compared with the quote's instant; both ends count. */
 function inDate(rule: DiscountRule, pricedAt: string): boolean {
   const at = Date.parse(pricedAt)
   return (rule.dateFrom === null || Date.parse(rule.dateFrom) <= at) && (rule.dateTo === null || at <= Date.parse(rule.dateTo))
@@ -103,31 +113,41 @@ function perUnit(adjustment: Adjustment | 'free', regular: Decimal): Decimal {
 
 const regularPrice = (line: QuoteLine) => requireDecimal(line.regularUnitPrice)
 
-/** Units of the product a buy X get Y rule gives, by line position. */
-function freeUnits(basket: Basket, rule: Extract<DiscountRule, { type: 'buy_x_get_y' }>, counted: number): Map<number, number> {
+/** How many units a buy X get Y rule gives for this many bought. */
+function earnedUnits(rule: Extract<DiscountRule, { type: 'buy_x_get_y' }>, counted: number): number {
   const { quantity, maxQuantity } = rule.buy
-  let units = 0
-  if (counted >= quantity) {
-    if (rule.recursive) units = Math.floor(counted / quantity) * rule.get.quantity
-    else if (maxQuantity === null || counted <= maxQuantity) units = rule.get.quantity
-  }
+  if (quantity < 1 || counted < quantity) return 0
+  if (rule.recursive) return Math.floor(counted / quantity) * rule.get.quantity
+  return maxQuantity === null || counted <= maxQuantity ? rule.get.quantity : 0
+}
+
+/** Units of the product a buy X get Y rule gives, by line position. `passing` marks the lines that pass the rule's filters. */
+function freeUnits(basket: Basket, rule: Extract<DiscountRule, { type: 'buy_x_get_y' }>, passing: boolean[]): Map<number, number> {
+  const filtered = basket.lines.filter((_, i) => passing[i])
+  const earned = (rule.countBy === 'filter_set' ? [totalQuantity(filtered)] : filtered.map((line) => line.quantity))
+    .map((counted) => earnedUnits(rule, counted))
+    .filter((units) => units > 0)
 
   const given = new Map<number, number>()
-  const hand = (indexes: number[]) => {
+  /** Hands out units in the order of the lines, never more than a line still has. */
+  const hand = (indexes: number[], units: number) => {
     let left = units
     for (const index of indexes) {
-      const take = Math.min(left, basket.lines[index].quantity)
-      if (take > 0) given.set(index, Math.max(given.get(index) ?? 0, take))
+      const have = given.get(index) ?? 0
+      const take = Math.min(left, basket.lines[index].quantity - have)
+      if (take > 0) given.set(index, have + take)
       left -= take
     }
   }
   const positions = basket.lines.map((_, index) => index)
   const from = rule.get.from
   if (from.kind === 'products') {
-    for (const productId of from.productIds) hand(positions.filter((i) => isNamed(basket, basket.lines[i], [productId])))
+    if (earned.length === 0) return given
+    for (const productId of new Set(from.productIds)) hand(positions.filter((i) => isNamed(basket, basket.lines[i], [productId]) && !given.has(i)), earned[0])
   } else {
     const price = (i: number) => requireDecimal(basket.lines[i].unitPrice)
-    hand(positions.filter((i) => shares(basket.lines[i].categoryIds, from.categoryIds)).sort((a, b) => price(a).comparedTo(price(b))))
+    const cheapest = positions.filter((i) => shares(basket.lines[i].categoryIds, from.categoryIds)).sort((a, b) => price(a).comparedTo(price(b)))
+    for (const units of earned) hand(cheapest, units)
   }
   return given
 }
@@ -143,7 +163,7 @@ function offers(basket: Basket, rule: DiscountRule): Map<number, Decimal> {
   }
 
   if (rule.type === 'buy_x_get_y') {
-    for (const [index, units] of freeUnits(basket, rule, counted)) offer(index, rule.get.adjustment, units)
+    for (const [index, units] of freeUnits(basket, rule, passing)) offer(index, rule.get.adjustment, units)
     return result
   }
   basket.lines.forEach((line, index) => {
@@ -247,6 +267,13 @@ export const applyDiscountRules: QuoteStep = (state: QuoteState, input, facts) =
   // Rules that were not gathered, or that hold one the engine does not understand, are never read as "no rules".
   if (!facts.rules?.ok) {
     const trace: QuoteTraceEntry[] = (facts.rules?.unsupported ?? []).map(({ ruleId, why }) => ({ step: 2, code: 'rule_unsupported', detail: { ruleId, why } }))
+    return { ...state, reasons: [...state.reasons, 'unsupported_rule'], trace: [...state.trace, ...trace] }
+  }
+
+  // A date that cannot be read is a rule the engine does not understand, not a rule that is out of date.
+  const unreadable = facts.rules.rules.filter(unreadableDate)
+  if (unreadable.length > 0) {
+    const trace: QuoteTraceEntry[] = unreadable.map((rule) => ({ step: 2, code: 'rule_unsupported', detail: { ruleId: rule.id, why: 'unreadable date' } }))
     return { ...state, reasons: [...state.reasons, 'unsupported_rule'], trace: [...state.trace, ...trace] }
   }
 

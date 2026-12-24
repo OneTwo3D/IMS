@@ -6,7 +6,8 @@ export type RuleFilter =
   | { kind: 'categories'; method: 'in_list' | 'not_in_list'; categoryIds: string[] }
   | { kind: 'brands'; method: 'in_list' | 'not_in_list'; brandIds: string[] }
   | { kind: 'skus'; method: 'in_list' | 'not_in_list'; skus: string[] }
-  | { kind: 'on_sale'; method: 'in_list' | 'not_in_list' } // 'not_in_list': only products that are not on sale
+  // 'not_in_list': only products that are not on sale. A sale price of 0 counts as on sale here, and not in the shop's filter.
+  | { kind: 'on_sale'; method: 'in_list' | 'not_in_list' }
 
 export type RuleCondition =
   | { kind: 'customer_role'; method: 'in_list' | 'not_in_list'; roles: string[] }
@@ -16,13 +17,17 @@ export type Adjustment = { type: 'percentage' | 'flat' | 'fixed_price'; value: s
 
 export type DiscountRule = {
   id: string; priority: number; exclusive: boolean; filters: RuleFilter[]; conditions: RuleCondition[]; modifiedAt: string | null
-  applyAs: 'price' | 'cart_coupon' // 'price': the item price changes; 'cart_coupon': the item price stays and a percent coupon takes the amount off
+  // 'price': the item price changes to the discounted regular price. 'cart_coupon': the item price of a line the rule wins becomes the regular price,
+  // also on a sale item (confirmed on the stage shop on 2026-12-24: regular 12.49, sale 9.99, 5% from 2 units: 2 units cost 23.73; copied on purpose so
+  // that comparison works), and a percent coupon takes the discount off it.
+  applyAs: 'price' | 'cart_coupon'
   dateFrom: string | null; dateTo: string | null // ISO instants, both inclusive; compared with input.pricedAt
 } & (
   | { type: 'simple'; adjustment: Adjustment }
   | { type: 'bulk'; countBy: 'line' | 'filter_set'; ranges: { from: number; to: number | null; adjustment: Adjustment }[] }
   | {
-      type: 'buy_x_get_y'; buy: { quantity: number; maxQuantity: number | null }
+      // countBy 'line' (the shop's operator `product`): each filtered basket line is counted by itself. 'filter_set' (`product_cumulative`): together.
+      type: 'buy_x_get_y'; countBy: 'line' | 'filter_set'; buy: { quantity: number; maxQuantity: number | null }
       get: { from: { kind: 'products'; productIds: string[] } | { kind: 'cheapest_in_categories'; categoryIds: string[] }; quantity: number; adjustment: Adjustment | 'free' }; recursive: boolean
     }
 )

@@ -40,9 +40,10 @@ Step 2 (`quote/steps/discount-rules.ts`) does what the shop's discount plugin do
 - Each line gets at most one rule, the one with the biggest discount; a tie goes to the lowest priority number, then the lowest id. An exclusive rule that matches a line replaces the whole rule set.
 - Percentages are taken from the regular price. Flat and fixed-price amounts are per unit and are never converted.
 - `applyAs 'price'` changes the item price and keeps fractions of a penny. On a sale item it replaces the sale price and can end above it.
+- Buy X get Y counts either each basket line by itself (`countBy 'line'`: with the cheapest product in categories, every line that qualifies gives its units, on the cheapest not yet given; with named products the units are given once) or all filtered lines together (`'filter_set'`). A `buy.quantity` below 1 discounts nothing.
 - `applyAs 'cart_coupon'` takes the amount off as a percent coupon, rounded half down to the penny and shared over every line of the same parent product (`quote/percent-coupon.ts`). The item price of a line that wins such a rule is the regular price, so a sale item loses its sale price first.
 - A line's `ruleDiscount` includes `rulePriceChange`, the part that is a change of the item price; both are negative where a rule raises a sale price.
-- Rules that were not gathered, or that contain one the engine does not understand, make the quote incomplete with `unsupported_rule`; no rule is then applied.
+- Rules that were not gathered, or that contain one the engine does not understand (a start or end date that cannot be read counts), make the quote incomplete with `unsupported_rule`; no rule is then applied.
 
 Each rule that wins a line leaves a `rule_applied` trace entry with the rule, the product and the amount before penny rounding.
 
