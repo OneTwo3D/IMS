@@ -512,3 +512,25 @@ for (const noWarehouse of [false, true]) {
     })
   }
 }
+
+// With accounting off there is no staging, so the stock is booked from the rows built at creation: they must honour the same number.
+for (const transit of [false, true]) {
+  for (const kit of [false, true]) {
+    test(`with accounting off, refund 3 returns one unit, not three (${transit ? 'transit on' : 'transit off'}, ${kit ? 'kit' : 'product'})`, { skip }, async () => {
+      await withShopOrder({ kit, transit }, async (s) => {
+        await s.ship(3)
+        const result = await s.request(3, {}, null as never)
+        assert.equal(result.success, true)
+        if (!result.success) return
+        assert.deepEqual(await s.stored(), [2])
+        if (transit) {
+          const expected = await s.db.returnExpectationLine.aggregate({ where: { expectation: { refundId: result.createdRefund.id } }, _sum: { qty: true } })
+          assert.equal(Number(expected._sum.qty ?? 0), kit ? 3 : 1, 'component units expected back')
+          assert.equal(await s.returnedOnHand(), 0)
+        } else {
+          assert.equal(await s.returnedOnHand(), 1)
+        }
+      })
+    })
+  }
+}
