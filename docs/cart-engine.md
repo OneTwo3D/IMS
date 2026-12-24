@@ -279,6 +279,15 @@ A quote is complete, with every total, a treatment, shipping and an amount due, 
 | `duty_unavailable` | Duty is due and could not be quoted, or the duty or fee settings were not gathered |
 | `balance_unavailable` | A store credit balance could not be used |
 
+## Replaying past orders
+
+`lib/domain/cart/comparison/from-wc-order.ts` turns a past WooCommerce order and a recording of the shop (schema 2, see `docs/woocommerce.md`) into a quote input, the facts the order settled and the order's amounts in seven parts: line prices, discounts, shipping, duty, fees, VAT and total. It calls nothing. How an order is read and what each mode takes from it is written in the file's header.
+
+- **Exchange rate.** The order stores GBP per unit of its currency, without Aelia's markup. The engine's rate is the inverse; the markup is 0.02 added to the rate for orders created before 2026-12-23 13:56 UTC and 2% of the rate from then on. A foreign order without a readable value has no rate. Confirmed on EUR and USD orders; NOK rests on one order line.
+- **Modes.** `live` gives only what the order settled; `recorded_prices` also the recording's rules, coupons, products and tax rates; `recorded_prices_and_discounts` takes the line amounts from the order (`recordedLines`, which step 3 puts on the lines in place of computed discounts); `recorded_all` also the shipping price and the duty fee.
+- **Skipped, never guessed:** cancelled, failed, no lines, a product the catalogue map does not resolve, and an unsupported line (no unit price, one product at two prices, a store-credit fee line, two shipping methods, conflicting coupon records).
+- **Open:** the shop's shipping methods are not mapped to the provider's option ids; a replay uses the order's own shipping line. A recording holds no fee, duty or free-shipping settings: a caller states them, or the fee module's defaults apply.
+
 ## Switches
 
 Both are off by default, set with `npm run settings:set`, and need the administrator confirmation.

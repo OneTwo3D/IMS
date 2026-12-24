@@ -158,4 +158,9 @@ export type QuoteFacts = {
   euFeeConfig?: EuFeeConfigFact // the shop's fee settings; needed for an EU destination, where {} means the module's defaults
   dutyConfig?: DutyConfigFact
   baseCurrency?: string
+  /**
+   * Replay of a past order only, never gathered: what each product's line came to on that order. Given, step 3 puts these amounts on the lines and
+   * computes no discount. `subtotal`: after price-change rules, before discounts; `total`: after all discounts. Both without VAT, quote currency.
+   */
+  recordedLines?: { productId: string; subtotal: Money; total: Money }[]
 }

@@ -175,18 +175,23 @@ export function wooCouponsSource(port: WooGetPort, maps: () => Promise<CouponIdM
     } catch {
       ids = null
     }
-    return codes.map((code, index): CouponFact => {
-      const row = read.value[index]
-      if (row === null) return { index, state: 'not_found' }
-      if (!ids) return { index, state: 'unsupported', why: 'other' }
-      try {
-        return couponOf(index, code, row, ids)
-      } catch (error) {
-        if (!(error instanceof Unsupported)) throw error
-        return { index, state: 'unsupported', why: error.why }
-      }
-    })
+    return couponFactsOf(codes, read.value, ids)
   }
+}
+
+/** The facts of codes whose reduced rows (`readWooCoupons`) are at hand: null is a code the shop has no coupon for, null `ids` maps that could not be read. */
+export function couponFactsOf(codes: string[], rows: readonly unknown[], ids: CouponIdMaps | null): CouponFact[] {
+  return codes.map((code, index): CouponFact => {
+    const row = rows[index]
+    if (row === null) return { index, state: 'not_found' }
+    if (!ids) return { index, state: 'unsupported', why: 'other' }
+    try {
+      return couponOf(index, code, row, ids)
+    } catch (error) {
+      if (!(error instanceof Unsupported)) throw error
+      return { index, state: 'unsupported', why: error.why }
+    }
+  })
 }
 
 // --- Customer roles ---

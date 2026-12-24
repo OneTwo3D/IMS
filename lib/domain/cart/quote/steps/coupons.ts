@@ -246,8 +246,40 @@ function fixedBasket(lines: Work[], amount: Decimal): void {
   }
 }
 
+/** The line amounts of a past order (`facts.recordedLines`) in place of computed discounts. A line the order does not tell is unjudged. */
+function recordedDiscounts(state: QuoteState, recorded: NonNullable<QuoteFacts['recordedLines']>): QuoteState {
+  let missing = false
+  const lines = state.lines.map((line) => {
+    const amounts = recorded.find((entry) => entry.productId === line.productId)
+    if (!amounts) {
+      missing = true
+      return line
+    }
+    const gross = requireDecimal(line.unitPrice).mul(line.quantity)
+    const priceChange = gross.sub(requireDecimal(amounts.subtotal))
+    const couponDiscount = requireDecimal(amounts.subtotal).sub(requireDecimal(amounts.total))
+    return { ...line, rulePriceChange: toExact(priceChange), ruleDiscount: toExact(priceChange), couponDiscount: toMoney(couponDiscount), net: toExact(requireDecimal(amounts.total)) }
+  })
+  return {
+    ...state,
+    lines,
+    reasons: missing ? [...state.reasons, 'unsupported_coupon'] : state.reasons,
+    totals: lineTotals(state, lines),
+    trace: [...state.trace, { step: 3, code: missing ? 'recorded_discounts_missing' : 'recorded_discounts', detail: {} }],
+  }
+}
+
+const lineTotals = (state: QuoteState, lines: QuoteLine[]): QuoteState['totals'] => ({
+  ...state.totals,
+  goodsSubtotal: toMoney(sumExact(lines.map((l) => toExact(requireDecimal(l.unitPrice).mul(l.quantity))))),
+  ruleDiscountTotal: toMoney(sumExact(lines.map((l) => l.ruleDiscount))),
+  couponDiscountTotal: sumMoney(lines.map((l) => l.couponDiscount)),
+  goodsNet: toMoney(sumExact(lines.map((l) => l.net))),
+})
+
 export const applyCoupons: QuoteStep = (state, input, facts) => {
   if (state.lines.length === 0) return state
+  if (facts.recordedLines) return recordedDiscounts(state, facts.recordedLines)
   const products: Products = new Map((facts.products ?? []).map((p) => [p.productId, p]))
   const itemPrice = (line: QuoteLine) => requireDecimal(line.unitPrice).mul(line.quantity).sub(requireDecimal(line.rulePriceChange))
   const lines: Work[] = state.lines.map((line) => ({
@@ -299,13 +331,7 @@ export const applyCoupons: QuoteStep = (state, input, facts) => {
   return {
     ...state,
     lines: applied,
-    totals: {
-      ...state.totals,
-      goodsSubtotal: toMoney(sumExact(applied.map((l) => toExact(requireDecimal(l.unitPrice).mul(l.quantity))))),
-      ruleDiscountTotal: toMoney(sumExact(applied.map((l) => l.ruleDiscount))),
-      couponDiscountTotal: sumMoney(applied.map((l) => l.couponDiscount)),
-      goodsNet: toMoney(sumExact(applied.map((l) => l.net))),
-    },
+    totals: lineTotals(state, applied),
     trace: [...state.trace, ...trace],
   }
 }
