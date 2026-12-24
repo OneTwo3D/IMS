@@ -57,6 +57,10 @@ async function seedWorld() {
   const teardown = async () => {
     await db.accountingSyncLog.deleteMany({ where: { referenceId: { in: orderIds } } })
     await db.activityLog.deleteMany({ where: { entityId: { in: orderIds } } })
+    const refunds = (await db.salesOrderRefund.findMany({ where: { orderId: { in: orderIds } }, select: { id: true } })).map((r) => r.id)
+    await db.accountingSyncLog.deleteMany({ where: { referenceId: { in: refunds } } })
+    await db.salesOrderRefundLine.deleteMany({ where: { refundId: { in: refunds } } })
+    await db.salesOrderRefund.deleteMany({ where: { id: { in: refunds } } })
     await db.salesOrderLine.deleteMany({ where: { orderId: { in: orderIds } } })
     await db.salesOrder.deleteMany({ where: { id: { in: orderIds } } })
     await db.stockLevel.deleteMany({ where: { warehouseId: warehouse.id } })
@@ -247,9 +251,9 @@ test('the addresses edit refuses to move a manual draft to another country, and 
     w.orderIds.push(created.order!.id)
     return created.order!.id
   }
-  const edit = async (id: string, billing: string, shipping: string) => {
+  const edit = async (id: string, billing: string, shipping: string, options?: { acknowledgeShopDesync: boolean }) => {
     const { updatedAt } = await w.db.salesOrder.findUniqueOrThrow({ where: { id }, select: { updatedAt: true } })
-    return updateSalesOrderAddressesAndNotes(id, { billingAddress: address(billing), shippingAddress: address(shipping) }, updatedAt.toISOString())
+    return updateSalesOrderAddressesAndNotes(id, { billingAddress: address(billing), shippingAddress: address(shipping) }, updatedAt.toISOString(), options)
   }
   for (const [from, to] of [['US', 'GB'], ['US', 'DE'], ['GB', 'US']] as const) {
     const id = await draft(from)
@@ -265,7 +269,7 @@ test('the addresses edit refuses to move a manual draft to another country, and 
   }
   const shop = await draft('US')
   await w.db.shoppingOrderLink.create({ data: { orderId: shop, connector: 'woocommerce', externalOrderId: `MX-${w.tag}` } })
-  const moved = await edit(shop, 'GB', 'GB')
+  const moved = await edit(shop, 'GB', 'GB', { acknowledgeShopDesync: true })
   assert.equal(moved.success, true, moved.error)
 })
 
@@ -280,11 +284,10 @@ test('a refund raised before the invoice is sent credits shipping and discount o
   const line = await w.db.salesOrderLine.findFirstOrThrow({ where: { orderId: sold.id }, select: { id: true } })
   const refunded = await createRefund(sold.id, [
     { lineId: line.id, productId: w.products.standard.id, description: 'Goods', qty: 1, totalBase: 10, lineKind: 'sale' },
-    { description: 'Shipping', qty: 1, totalBase: 5, lineKind: 'shipping' },
+    { productId: null, description: 'Shipping', qty: 0, totalBase: 5, lineKind: 'shipping' },
   ] as never, 'test')
   assert.equal(refunded.success, true, refunded.error)
   const note = await w.db.accountingSyncLog.findFirstOrThrow({ where: { type: 'CREDIT_NOTE', referenceId: { in: (await w.db.salesOrderRefund.findMany({ where: { orderId: sold.id }, select: { id: true } })).map((r) => r.id) } } })
-  w.orderIds.push(note.referenceId!)
   const payload = note.payload as unknown as { lines: Array<{ description?: string; taxType?: string }> }
   assert.deepEqual(payload.lines.map((l) => l.taxType), payload.lines.map(() => 'ZERORATEDOUTPUT'), JSON.stringify(payload.lines))
   assert.ok(payload.lines.length >= 2)
