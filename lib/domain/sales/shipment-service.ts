@@ -41,6 +41,7 @@ import {
   type OutstandingReleaseReadClient,
 } from '@/lib/domain/sales/refund-reservation-release-outbox'
 import { loadNettedRefundLines } from '@/lib/domain/sales/refund-demand-netting'
+import { compareRowsToReduce } from '@/lib/domain/sales/refund-unshipped-trim-plan'
 import { UNCOMMITTED_SHIPMENT_STATUS } from '@/lib/domain/inventory/reservation-residual'
 import { withSavepoint } from '@/lib/db/savepoint'
 import { loadDespatchInstantFloors, resolveDespatchInstant, SNAPSHOT_RUNNING_MARK, tryLockInventorySnapshotFloorShared, type DespatchInstantResolution } from '@/lib/domain/sales/despatch-instant'
@@ -595,7 +596,8 @@ export async function confirmSalesOrderShipments(
     const allocAfterShipments = allocs.map((alloc) => {
       const key = `${alloc.lineId}|${alloc.warehouseId}|${alloc.productId}`
       const committed = committedByAllocationKey.get(key) ?? 0
-      const effectiveQty = Math.max(0, shipmentBoundaryNumber(alloc.qty) - committed)
+      // To the column's 4 places BEFORE the > 0 filter: a float remainder (0.33330000000000004) would be stored as a 0 line.
+      const effectiveQty = Math.max(0, shipmentBoundaryNumber(roundQuantity(shipmentBoundaryNumber(alloc.qty) - committed, 4)))
       return { ...alloc, qty: effectiveQty }
     }).filter((alloc) => alloc.qty > 0)
 
@@ -608,13 +610,19 @@ export async function confirmSalesOrderShipments(
     for (const [key, refundedQty] of quantities.refundedByLeaf) {
       if (refundedQty.lte(0)) continue
       const owedQty = shippableLeafQty(quantities, key).sub(quantities.plannedByLeaf.get(key)?.plannedQty ?? 0)
-      const openRows = allocAfterShipments.filter((alloc) => `${alloc.lineId}|${alloc.productId}` === key)
+      // The same row order as the release's trim, so these drafts are still backed after a pending release runs.
+      const openRows = allocAfterShipments
+        .filter((alloc) => `${alloc.lineId}|${alloc.productId}` === key)
+        .sort((a, b) => compareRowsToReduce(
+          { warehouseId: a.warehouseId, room: toDecimal(a.qty) },
+          { warehouseId: b.warehouseId, room: toDecimal(b.qty) },
+        ))
       const openQty = openRows.reduce((sum, alloc) => sum.add(toDecimal(alloc.qty)), new Prisma.Decimal(0))
       let excess = roundQuantity(openQty.sub(Prisma.Decimal.max(new Prisma.Decimal(0), owedQty)), 4)
       for (const alloc of openRows) {
         if (excess.lte(0)) break
         const take = Prisma.Decimal.min(excess, roundQuantity(alloc.qty, 4))
-        alloc.qty = shipmentBoundaryNumber(toDecimal(alloc.qty).sub(take))
+        alloc.qty = shipmentBoundaryNumber(roundQuantity(toDecimal(alloc.qty).sub(take), 4))
         excess = excess.sub(take)
       }
     }

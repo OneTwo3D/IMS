@@ -45,6 +45,17 @@ export type TrimCommittedRow = { lineId: string; productId: string; warehouseId:
 
 export type TrimStep = { lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal }
 
+/**
+ * Which row gives units back first: the most room (quantity not covered by committed shipments), then the warehouse id.
+ * The trim and the shipment build both use it, so a draft built while the release is pending stays backed once it runs.
+ */
+export function compareRowsToReduce(
+  a: { warehouseId: string; room: Prisma.Decimal },
+  b: { warehouseId: string; room: Prisma.Decimal },
+): number {
+  return b.room.comparedTo(a.room) || a.warehouseId.localeCompare(b.warehouseId)
+}
+
 const EPSILON = new Prisma.Decimal('0.000001')
 const rowKey = (row: { lineId: string; productId: string; warehouseId: string }) => `${row.lineId}\u0000${row.productId}\u0000${row.warehouseId}`
 
@@ -103,7 +114,7 @@ export function planUnshippedTrim(input: {
           room: toDecimal(row.qty).sub(committedAtRow.get(rowKey(row)) ?? 0),
         }))
         .filter((entry) => entry.room.gt(EPSILON))
-        .sort((a, b) => b.room.comparedTo(a.room) || a.row.warehouseId.localeCompare(b.row.warehouseId))
+        .sort((a, b) => compareRowsToReduce({ warehouseId: a.row.warehouseId, room: a.room }, { warehouseId: b.row.warehouseId, room: b.room }))
       for (const { row, room } of trimmable) {
         if (excess.lte(EPSILON)) break
         const take = Prisma.Decimal.min(excess, room)

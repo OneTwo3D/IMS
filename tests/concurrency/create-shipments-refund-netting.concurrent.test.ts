@@ -55,6 +55,8 @@ type Options = {
   ordered: number
   /** Sell a kit of P1 x1 + P2 x2 instead of the single product. */
   kit?: boolean
+  /** The kit's component quantities, when not 1 and 2. */
+  kitFactors?: number[]
   /** Kits (or units) in stock per warehouse, in warehouse order. */
   stock: number[]
 }
@@ -71,7 +73,7 @@ async function scenario(options: Options) {
     warehouses.push((await db.warehouse.create({ data: { code: `CS${i}${suffix.slice(0, 7)}`, name: `netting ${i} ${suffix}` }, select: { id: true } })).id)
   }
   const returnWarehouseId = warehouses[warehouses.length - 1]!
-  const factors = options.kit ? [1, 2] : [1]
+  const factors = options.kit ? options.kitFactors ?? [1, 2] : [1]
   const leaves: string[] = []
   for (const [index] of factors.entries()) {
     leaves.push((await db.product.create({ data: { sku: `P${index + 1}-${suffix}`, name: `P${index + 1}`, type: 'SIMPLE' }, select: { id: true } })).id)
@@ -85,7 +87,7 @@ async function scenario(options: Options) {
   const addStock = async (warehouseIndex: number, units: number) => {
     const warehouseId = warehouses[warehouseIndex]!
     for (const [i, productId] of leaves.entries()) {
-      const qty = D(units * factors[i]!)
+      const qty = D(factors[i]!).mul(units)
       await db.costLayer.create({ data: { productId, warehouseId, receivedQty: qty, remainingQty: qty, unitCostBase: D(1) } })
       await db.stockLevel.upsert({
         where: { productId_warehouseId: { productId, warehouseId } },
@@ -213,7 +215,13 @@ async function scenario(options: Options) {
     for (const row of previous) await db.setting.create({ data: { key: row.key, value: row.value } })
   }
 
-  return { orderId: order.id, allocate, addStock, refund, release, rows, create, ship, shipsExactly, clean }
+  /** Create Shipments must be refused as fully covered and leave no draft behind, of any quantity. */
+  const createRefused = async () => {
+    await assert.rejects(() => rig.confirmSalesOrderShipments(db, order.id), ALL_COVERED)
+    assert.equal(await db.shipment.count({ where: { orderId: order.id, status: 'PENDING' } }), 0, 'no draft shipment')
+  }
+
+  return { createRefused, orderId: order.id, allocate, addStock, refund, release, rows, create, ship, shipsExactly, clean }
 }
 type Scenario = Awaited<ReturnType<typeof scenario>>
 
@@ -316,15 +324,18 @@ for (const released of [true, false]) {
     })
   })
 
-  test(`rows in two warehouses, ${state}`, { skip }, async () => {
-    await withOrder({ ordered: 5, stock: [3, 2] }, async (s) => {
-      assert.deepEqual(await s.rows(), [3, 2])
-      await s.refund(1)
-      if (released) await s.release()
-      assert.equal((await s.rows()).reduce((a, b) => a + b, 0), released ? 4 : 5)
-      await s.shipsExactly(4, !released)
+  for (const stock of [[3, 2], [2, 3]]) {
+    // With the release not done, the drafts have to survive it: the build reduces the same warehouse the release will.
+    test(`rows in two warehouses holding ${stock.join(' and ')}, ${state}`, { skip }, async () => {
+      await withOrder({ ordered: 5, stock }, async (s) => {
+        assert.deepEqual(await s.rows(), stock)
+        await s.refund(1)
+        if (released) await s.release()
+        assert.equal((await s.rows()).reduce((a, b) => a + b, 0), released ? 4 : 5)
+        await s.shipsExactly(4, !released)
+      })
     })
-  })
+  }
 
   test(`an under-allocated line keeps everything it holds, ${state}`, { skip }, async () => {
     await withOrder({ ordered: 5, stock: [3] }, async (s) => {
@@ -333,6 +344,25 @@ for (const released of [true, false]) {
       assert.deepEqual(await s.rows(), [3, 0])
       const built = await s.create()
       assert.equal(built.units, 3, 'units drafted')
+    })
+  })
+}
+
+// A component quantity of 0.3333 leaves open rows whose subtraction is not exact in floating point.
+for (const { ordered, shipped, refunded } of [
+  { ordered: 5, shipped: 4, refunded: 2 },
+  { ordered: 5, shipped: 4, refunded: 5 },
+  { ordered: 3, shipped: 1, refunded: 3 },
+  { ordered: 5, shipped: 4, refunded: 1 },
+  { ordered: 3, shipped: 1, refunded: 2 },
+]) {
+  test(`fractional kit, order ${ordered}, ${shipped} shipped, ${refunded} refunded, release not done: nothing is drafted`, { skip }, async () => {
+    await withOrder({ ordered, kit: true, kitFactors: [1, 0.3333], stock: [shipped] }, async (s) => {
+      await s.ship((await s.create()).shipments)
+      await s.addStock(0, ordered - shipped)
+      await s.allocate()
+      await s.refund(refunded)
+      await s.createRefused()
     })
   })
 }
