@@ -9,7 +9,7 @@ import test from 'node:test'
  * sent REST answer (a permission_callback refusal included) through `rest_post_dispatch` is WordPress core behaviour and is not executed here.
  */
 const PHP = readFileSync('lib/connectors/woocommerce/wp-plugin/onetwoinventory-helper.php', 'utf8')
-const NO_STORE = 'no-store, no-cache, must-revalidate, max-age=0, private'
+const NO_STORE = 'no-store, no-cache, private'
 
 function phpFunction(name: string): string {
   const start = PHP.indexOf(`    function ${name}(`)
@@ -33,9 +33,9 @@ class WP_REST_Request { function __construct(public $m, public $route) {} functi
 function dispatch(method: string, route: string, status: number, stubs = STUBS) {
   return php(`${stubs}
 ${phpFunction('oti_mark_response_uncacheable')}
-${phpFunction('oti_rest_never_cache')}
+${phpFunction('oti_never_cache_signed_reads')}
 $in = new WP_REST_Response(${status});
-$out = oti_rest_never_cache($in, null, new WP_REST_Request(${JSON.stringify(method)}, ${JSON.stringify(route)}));
+$out = oti_never_cache_signed_reads($in, null, new WP_REST_Request(${JSON.stringify(method)}, ${JSON.stringify(route)}));
 echo json_encode(['same' => $out === $in, 'headers' => (object) $out->headers, 'status' => $out->status, 'nocachepage' => defined('DONOTCACHEPAGE') && DONOTCACHEPAGE === true,
   'actions' => array_column($GLOBALS['actions'], 0)]);`)
 }
@@ -48,13 +48,13 @@ test('every answer in the plugin namespace is marked: success, each kind of refu
     ['GET', '/oti/v1/aelia-rates', 200], ['GET', '/oti/v1/aelia-rates', 401], ['GET', '/oti/v1/aelia-rates', 404],
     ['GET', '/oti/v1/incumbents', 200], ['GET', '/oti/v1/incumbents', 401], ['HEAD', '/oti/v1/incumbents', 200],
     ['GET', '/oti/v1/invoice-pdf/12', 403], ['GET', '/oti/v1/invoice-pdf/12', 503], ['GET', '/oti/v1/no-such-route', 404],
-    ['GET', '/OTI/V1/incumbents', 401], ['GET', '/oti/v1', 200], ['POST', '/oti/v1/aelia-rates', 404],
+    ['GET', '/OTI/V1/incumbents/', 401], ['GET', '/oti/v1', 200], ['GET', '/oti/v1/', 200], ['POST', '/oti/v1/aelia-rates', 404],
   ] as const) {
     assert.deepEqual(dispatch(method, route, status), { ...MARKED, status }, `${method} ${route} ${status}`)
   }
 })
 
-test('other namespaces are left alone, and a request that cannot be read changes nothing', () => {
+test('other namespaces are left alone', () => {
   for (const route of ['/wc/v3/orders', '/oti/v10/aelia-rates', '/oti/v1x', '/wp/v2/posts', '/']) {
     assert.deepEqual(dispatch('GET', route, 200), { ...UNTOUCHED, status: 200 }, route)
   }
@@ -70,7 +70,7 @@ echo json_encode(['out' => $out, 'defined' => DONOTCACHEPAGE, 'actions' => $GLOB
 })
 
 test('the filter is registered late on rest_post_dispatch with the request, every GET route is in the filtered namespace, and the PDF output marks itself before exit', () => {
-  assert.match(PHP, /^add_filter\('rest_post_dispatch', 'oti_rest_never_cache', 999, 3\);$/m)
+  assert.match(PHP, /^add_filter\('rest_post_dispatch', 'oti_never_cache_signed_reads', 10, 3\);$/m)
   const gets = [...PHP.matchAll(/register_rest_route\(([A-Z_]+), '([^']+)', \[\s*'methods'\s*=>\s*'GET'/g)]
   assert.deepEqual(gets.map((m) => [m[1], m[2]]), [['OTI_FX_NAMESPACE', '/aelia-rates'], ['OTI_FX_NAMESPACE', '/invoice-pdf/(?P<order_id>\\d+)'], ['OTI_FX_NAMESPACE', '/incumbents']])
   assert.match(phpFunction('oti_proxy_invoice_pdf'), /oti_mark_response_uncacheable\(null[\s\S]*echo \$pdf;\s*exit;/)

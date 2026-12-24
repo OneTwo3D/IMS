@@ -17,7 +17,7 @@ const hop = (url: string, method = 'GET', redirectCount = 0) => ({ method, url: 
 const GOOD = `https://shop.example.com${AELIA_RATES_PATH}`
 
 test('the allowlist is the two read paths, each allowing only the unique-per-request parameter (the incumbents probe is the second)', () => {
-  const params = { oti_read: /^[0-9a-f]{32}$/ }
+  const params = { oti_nc: /^[0-9a-f]{32}$/ }
   assert.deepEqual(HELPER_READ_ALLOWLIST, [{ path: '/wp-json/oti/v1/aelia-rates', params }, { path: '/wp-json/oti/v1/incumbents', params }])
 })
 
@@ -25,10 +25,10 @@ test('hop gate: the unique parameter passes only in its exact shape, once, and a
   const value = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
   for (const path of [AELIA_RATES_PATH, '/wp-json/oti/v1/incumbents']) {
     const url = `https://shop.example.com${path}`
-    assert.equal(helperReadHopRefusal(BASE, hop(`${url}?oti_read=${value}`)), null)
+    assert.equal(helperReadHopRefusal(BASE, hop(`${url}?oti_nc=${value}`)), null)
     for (const query of [
-      'oti_read=', `oti_read=${value.slice(1)}`, `oti_read=${value}0`, `oti_read=${value.toUpperCase()}`, `oti_read=${value}%0A`,
-      `oti_read=${value}&oti_read=${value}`, `oti_read=${value}&force=1`, `oti_read=${value}&_method=POST`, `OTI_READ=${value}`,
+      'oti_nc=', `oti_nc=${value.slice(1)}`, `oti_nc=${value}0`, `oti_nc=${value.toUpperCase()}`, `oti_nc=${value}%0A`,
+      `oti_nc=${value}&oti_nc=${value}`, `oti_nc=${value}&force=1`, `oti_nc=${value}&_method=POST`, `OTI_NC=${value}`,
       `toString=${value}`, `_=${value}`,
     ]) assert.equal(helperReadHopRefusal(BASE, hop(`${url}?${query}`)), 'parameter', `${path}?${query}`)
   }
@@ -68,8 +68,8 @@ test('the read: a GET with an empty body, signed with HMAC-SHA256 of the empty b
   assert.equal((seen[0].options.hopGate as (h: ReturnType<typeof hop>) => string | null)(hop(seen[0].url)), null)
   const sent = new URL(seen[0].url)
   assert.equal(`${sent.origin}${sent.pathname}`, `https://shop.example.com${AELIA_RATES_PATH}`)
-  assert.deepEqual([...sent.searchParams.keys()], ['oti_read'])
-  assert.match(sent.searchParams.get('oti_read')!, /^[0-9a-f]{32}$/)
+  assert.deepEqual([...sent.searchParams.keys()], ['oti_nc'])
+  assert.match(sent.searchParams.get('oti_nc')!, /^[0-9a-f]{32}$/)
   await readAeliaRatesFromWc({ fetchImpl, settings: { url: 'https://shop.example.com', secret: 'sekret' } })
   assert.notEqual(seen[1].url, seen[0].url, 'every read asks for a URL no cache has stored')
   assert.equal((seen[1].init.headers as Record<string, string>)['X-OTI-Signature'], (seen[0].init.headers as Record<string, string>)['X-OTI-Signature'], 'the parameter is not signed')

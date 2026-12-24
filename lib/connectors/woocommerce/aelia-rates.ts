@@ -24,23 +24,17 @@ export const INCUMBENTS_PATH = '/wp-json/oti/v1/incumbents'
 const READ_TIMEOUT_MS = 15_000
 
 /**
- * THE ONE QUERY PARAMETER OF A HELPER READ: a fresh random value per request, so that a page cache on the store (LiteSpeed keeps REST answers) cannot answer a read with a stored one. It is not part
- * of any signature and the plugin does not read it, so every plugin version accepts it.
+ * A random query parameter on every helper read. A plugin before 1.5.4 does not mark its answers as not cacheable and ignores the parameter (it is not part of any signature): a page cache that stores
+ * REST answers by address then stores each of ours under an address nobody else knows, never under the bare one.
  */
-export const HELPER_READ_UNIQUE_PARAM = 'oti_read'
-const HELPER_READ_UNIQUE_VALUE = /^[0-9a-f]{32}$/
-
-/** The URL of one helper read: the store base, the path and this request's unique value. */
-export function helperReadUrl(storeBaseUrl: string, path: string): URL {
-  const url = new URL(storeBaseUrl.replace(/\/+$/, '') + path)
-  url.searchParams.set(HELPER_READ_UNIQUE_PARAM, randomBytes(16).toString('hex'))
-  return url
-}
+export const NO_CACHE_PARAM = 'oti_nc'
+const NO_CACHE_VALUE_RE = /^[0-9a-f]{32}$/
+export const noCacheValue = (): string => randomBytes(16).toString('hex')
 
 /** The GET allowlist for the helper plugin's namespace: exact path -> the query parameters allowed on it (name -> the shape its value must have). Adding a read adds a row HERE. */
 export const HELPER_READ_ALLOWLIST: ReadonlyArray<{ path: string; params: Readonly<Record<string, RegExp>> }> = [
-  { path: AELIA_RATES_PATH, params: { [HELPER_READ_UNIQUE_PARAM]: HELPER_READ_UNIQUE_VALUE } },
-  { path: INCUMBENTS_PATH, params: { [HELPER_READ_UNIQUE_PARAM]: HELPER_READ_UNIQUE_VALUE } },
+  { path: AELIA_RATES_PATH, params: { [NO_CACHE_PARAM]: NO_CACHE_VALUE_RE } },
+  { path: INCUMBENTS_PATH, params: { [NO_CACHE_PARAM]: NO_CACHE_VALUE_RE } },
 ]
 
 /** The decision the hop gate makes for one hop. A string refuses the hop (nothing is sent). Exported so a test drives it directly. */
@@ -87,7 +81,8 @@ export async function readAeliaRatesFromWc(deps: AeliaRatesReadDeps = {}): Promi
   if (!validated.ok) return { ok: false, reason: 'not_configured', message: validated.error }
 
   const base = new URL(validated.normalizedUrl)
-  const endpoint = helperReadUrl(validated.normalizedUrl, AELIA_RATES_PATH)
+  const endpoint = new URL(validated.normalizedUrl.replace(/\/+$/, '') + AELIA_RATES_PATH)
+  endpoint.searchParams.set(NO_CACHE_PARAM, noCacheValue())
   const signature = createHmac('sha256', secret).update('').digest('hex')
   const send = deps.fetchImpl ?? connectorFetch
   let res: Response
