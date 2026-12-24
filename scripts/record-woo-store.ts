@@ -1,6 +1,6 @@
 #!/usr/bin/env tsx
 /**
- * RECORD A WOOCOMMERCE STORE FOR THE INITIAL-IMPORT REHEARSAL (npm run record:woo-store).
+ * RECORD A WOOCOMMERCE STORE (npm run record:woo-store): its open orders for the initial-import rehearsal, or chosen past orders for the cart replay.
  *
  * READ-ONLY. Every request is a GET: the orders (by default the open ones, the owner-decided statuses, paged exactly as the initial import pages
  * them, until the first EMPTY page, which is recorded too; with --orders, the past orders a file names, for the cart replay), each product / variation the order lines name and its parent, the coupons those orders used,
@@ -10,7 +10,8 @@
  *
  *   npm run record:woo-store -- --env-file <file> --out <recording.json> [--statuses processing,pending,on-hold | --orders <ids.txt>]
  *
- *   <ids.txt>  one shop order id per line; all statuses are asked, and every id has to come back
+ *   --statuses  the statuses whose orders are all recorded (the open ones by default); it takes no past orders into a cart replay unless named
+ *   <ids.txt>   for the cart replay: one shop order id per line; all statuses are asked, and every id has to come back
  *
  *   <file>  mode 600, holding WOO_URL=https://... WOO_CONSUMER_KEY=ck_... WOO_CONSUMER_SECRET=cs_... (the READ-ONLY key) and
  *           WOO_WEBHOOK_SECRET=... (signs the helper plugin's reads)
@@ -194,23 +195,26 @@ export async function buildRecording(sources: RecorderSources, selection: string
     const roles = helperValue(await sources.roles([...ctx.customerIds.keys()]), 'customer roles')
     for (const [original, placeholder] of ctx.customerIds) {
       const slugs = roles[String(original)]
-      if (slugs) customerRoles[String(placeholder)] = closedCustomerRoles(slugs)
+      if (slugs) customerRoles[String(placeholder)] = closedCustomerRoles(ctx, slugs)
     }
   }
 
   const taxRates: RecordedTaxRate[] = []
+  let limitedTaxRates = 0
+  const limited = (t: Record<string, unknown>) => [t.postcode, t.city, t.postcodes, t.cities].some((value) => (Array.isArray(value) ? value.length > 0 : typeof value === 'string' && value !== ''))
   for (let page = 1; page <= 20; page += 1) {
     const r = await get('taxes', { per_page: '100', page: String(page) })
     report(`taxes page ${page}: HTTP ${r.status}`)
     if (r.status !== 200 || !Array.isArray(r.body)) throw failed(`taxes page ${page}`, r.status)
     if (r.body.length === 0) break
-    for (const t of r.body as Array<Record<string, unknown>>) taxRates.push({ id: Number(t.id), country: String(t.country ?? ''), state: String(t.state ?? ''), rate: String(t.rate ?? ''), name: String(t.name ?? ''), class: String(t.class ?? ''), compound: t.compound === true, shipping: t.shipping === true, priority: Number(t.priority ?? 1) })
+    for (const t of r.body as Array<Record<string, unknown>>) if (limited(t)) limitedTaxRates += 1
+    else taxRates.push({ id: Number(t.id), country: String(t.country ?? ''), state: String(t.state ?? ''), rate: String(t.rate ?? ''), name: String(t.name ?? ''), class: String(t.class ?? ''), compound: t.compound === true, shipping: t.shipping === true, priority: Number(t.priority ?? 1) })
   }
 
   const skus = [...catalogue, ...parents, ...catalogueMap.products].flatMap((entry) => entry.sku || [])
   closeOrderSkus(ctx, orders, new Set(skus))
 
-  const recording: WooRecording = { droppedMetaEntries: ctx.droppedMeta, schemaVersion: WOO_RECORDING_SCHEMA, recordedAt: new Date().toISOString(), method: 'GET-only', statuses, perPage: PER_PAGE, pages, orders, catalogue, taxRates, shop: { catalogueMap, rules, coupons, customerRoles, parents, deletedProducts } }
+  const recording: WooRecording = { droppedMetaEntries: ctx.droppedMeta, schemaVersion: WOO_RECORDING_SCHEMA, recordedAt: new Date().toISOString(), method: 'GET-only', statuses, perPage: PER_PAGE, pages, orders, catalogue, taxRates, limitedTaxRates, shop: { catalogueMap, rules, coupons, customerRoles, parents, deletedProducts } }
   const serialised = `${JSON.stringify(recording, null, 2)}\n`
   assertNoPersonalData(ctx, serialised)
   return { recording, serialised, idMap }

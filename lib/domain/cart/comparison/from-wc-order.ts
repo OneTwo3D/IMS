@@ -1,7 +1,7 @@
 import { classifyWcCouponLines, normaliseWcCouponCode, wcCouponTextSaysStoreCredit } from '@/lib/connectors/woocommerce/sync/coupon-classification'
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
-import { couponInfoId, LEGACY_DUTY_FEE_NAMES, RECORDED_FEE_KINDS, type RecordedCatalogueEntry, type RecordedTaxRate, type WooRecording } from '@/lib/ops/woo-recording'
+import { couponInfoFreeShipping, couponInfoId, LEGACY_DUTY_FEE_NAMES, RECORDED_FEE_KINDS, VAT_NUMBER_META_KEYS, WDR_META_KEY, type RecordedCatalogueEntry, type RecordedTaxRate, type WooRecording } from '@/lib/ops/woo-recording'
 import type { TaxRateCandidate } from '@/lib/tax/resolve-rate'
 import { couponFactsOf } from '../providers/woo-reference'
 import { buildWooCatalogue } from '../providers/woo-catalogue'
@@ -13,7 +13,7 @@ import { applyTaxTreatment } from '../quote/steps/tax-treatment'
 import { requireDecimal, sumExact, toMoney } from '../quote/money'
 import { toQuoteCurrency } from '../quote/shop-rate'
 import type { CompleteQuote, CouponFact, FxFact, Money, ProductFact, QuoteAddress, QuoteFacts, QuoteInput, TaxTreatment, ThresholdFxFact, VatRoundingFact } from '../quote/types'
-import { parseWooRules } from '../rules/parse-woo-rules'
+import { parseWooRules, ruleChangeTime } from '../rules/parse-woo-rules'
 import type { RulesFact } from '../rules/types'
 
 /**
@@ -71,13 +71,15 @@ export type SkipReason =
   | 'blank_amount' // an amount of the order is empty or no number
   | 'unmapped_product' | 'deleted_product'
   | 'bad_quantity' | 'two_prices' // one product at two prices: the engine holds one
+  | 'unreadable_sale_date' // a sale price whose dates cannot be read
   | 'unpriced_line' // no unit price of 2 decimals and no record of one
   | 'unreadable_wdr' | 'unknown_fee_kind'
   | 'credit_conflict' // the store-credit and coupon records disagree
   | 'no_coupon_type' // a coupon line without any record of its type
   | 'no_shipping_line' | 'two_shipping_lines'
   | 'rule_missing' | 'coupon_missing' | 'legacy_duty'
-export type WcOrderFacts = { input: QuoteInput; overrides: Partial<QuoteFacts>; skip: null | SkipReason }
+export type CaseMark = 'edited_since_order' | 'vat_rounding_undecided'
+export type WcOrderFacts = { input: QuoteInput; overrides: Partial<QuoteFacts>; skip: null | SkipReason; marks: CaseMark[] }
 export type WooParts = { linePrices: Money; discounts: Money; shipping: Money; duty: Money; fees: Money; vat: Money; total: Money }
 
 /** What a recording does not record and a caller may state: the shop's settings. */
@@ -119,6 +121,7 @@ const NOT_RECORDED = { ok: false, reason: 'unconfigured', code: 'not_recorded' }
 
 // --- The catalogue of a recording ---
 
+// The rate is a percentage and the engine's `TaxRateCandidate` takes it as a number: no money goes through this float.
 const taxRateOf = (rate: RecordedTaxRate): TaxRateCandidate[] => {
   const taxCategory = Object.hasOwn(TAX_CATEGORIES, rate.class) ? TAX_CATEGORIES[rate.class]! : null
   // A rate of a state only is left out: the engine's rates have no region.
@@ -185,11 +188,10 @@ const decimalMeta = (order: Order, key: string): Decimal | null => {
 const amount = (value: unknown): Decimal => requireDecimal(value as string)
 const sum = (values: unknown[]): Decimal => values.reduce<Decimal>((total, value) => total.add(amount(value)), toDecimal(0))
 
-/** The order's GMT time as an instant; WooCommerce writes it without a zone, so no machine's time zone is applied. */
-function instantOf(order: Order): string {
-  const raw = String((order as { date_created_gmt?: unknown }).date_created_gmt ?? '')
-  return /(Z|[+-]\d{2}:?\d{2})$/.test(raw) ? raw : `${raw}Z`
-}
+/** A GMT time of the shop as an instant; WooCommerce writes it without a zone, so no machine's time zone is applied. */
+const gmt = (raw: string): string => (/(Z|[+-]\d{2}:?\d{2})$/.test(raw) ? raw : `${raw}Z`)
+
+const instantOf = (order: Order): string => gmt(String((order as { date_created_gmt?: unknown }).date_created_gmt ?? ''))
 
 const isDispatchLine = (line: { method_title?: string; total?: string }) =>
   (line.method_title ?? '').trim().toLowerCase() === 'shipped by fedex' && amount(line.total ?? '0').isZero()
@@ -217,6 +219,7 @@ function couponsOf(order: Order) {
     gross: sum([(line as { discount?: string }).discount ?? '0', (line as { discount_tax?: string }).discount_tax ?? '0']),
     discount: amount((line as { discount?: string }).discount ?? '0'),
     credit: classified[i]!.kind === 'STORE_CREDIT',
+    freeShipping: couponInfoFreeShipping((line as { meta_data?: unknown }).meta_data),
     untyped: !['coupon_info', 'coupon_data'].some((key) => meta((line as { meta_data?: Meta }).meta_data, key) !== undefined),
   }))
 }
@@ -265,18 +268,27 @@ export function paidTotalOf(order: WcFullOrder): Money | null {
   return paid.length === 1 ? paid[0]! : null
 }
 
-/** `per_line` where every stored line tax has at most 2 decimals although one worked out from the line has more: the shop rounded each. */
-export function vatRoundingOf(order: WcFullOrder): VatRoundingFact {
+/**
+ * The VAT rounding rule the order's line and shipping taxes show: a stored tax of more than 2 decimals means `at_subtotal`; taxes of at most 2
+ * where one worked out from the amount has more mean `per_line`. `undecided`: both rules give what is stored.
+ */
+export function vatRoundingFound(order: WcFullOrder): VatRoundingFact | 'undecided' {
   const percentOf = new Map((order.tax_lines ?? []).map((line) => [line.rate_id, (line as { rate_percent?: number }).rate_percent]))
   let unrounded = false
-  for (const line of order.line_items ?? []) {
+  for (const line of [...(order.line_items ?? []), ...shippingLinesOf(order)]) {
     if (amount((line as { total_tax?: string }).total_tax ?? '0').decimalPlaces() > 2) return 'at_subtotal'
     const rates = ((line as { taxes?: { id: number; total: string }[] }).taxes ?? []).filter((tax) => tax.total !== '').map((tax) => percentOf.get(tax.id))
     if (rates.length === 0 || rates.some((rate) => typeof rate !== 'number')) continue
     const tax = rates.reduce<Decimal>((total, rate) => total.add(amount(line.total).mul(String(rate)).div(100)), toDecimal(0))
     if (tax.decimalPlaces() > 2) unrounded = true
   }
-  return unrounded ? 'per_line' : 'at_subtotal'
+  return unrounded ? 'per_line' : 'undecided'
+}
+
+/** The rule a quote of the order follows: where the order cannot tell, at the subtotal, the shop's setting. */
+export function vatRoundingOf(order: WcFullOrder): VatRoundingFact {
+  const found = vatRoundingFound(order)
+  return found === 'undecided' ? 'at_subtotal' : found
 }
 
 export function quotePartsOf(quote: CompleteQuote): WooParts {
@@ -310,11 +322,9 @@ function thresholdFxOf(order: Order, country: string | null, settings: ReplaySet
   return stated ? { ok: true, currency, rate: stated } : { ok: false }
 }
 
-const VAT_META_KEYS = ['_billing_vat', '_vat_number', 'billing_vat_number', '_billing_eu_vat_number', 'vat_number', '_vat_id', '_billing_vat_number']
-
 function identityOf(order: Order): Pick<QuoteInput, 'customerType' | 'vatNumber'> & { businessId: NonNullable<QuoteFacts['businessId']> } {
   const exempt = ['yes', '1', 'true'].includes(String(meta(order.meta_data as Meta, 'is_vat_exempt') ?? '').toLowerCase())
-  const numbered = VAT_META_KEYS.some((key) => String(meta(order.meta_data as Meta, key) ?? '').trim() !== '')
+  const numbered = VAT_NUMBER_META_KEYS.some((key) => String(meta(order.meta_data as Meta, key) ?? '').trim() !== '')
   if (exempt) return { customerType: 'business', vatNumber: RECORDED_ID, businessId: { state: 'valid', identifier: { kind: 'vat_number', value: RECORDED_ID } } }
   if (numbered) return { customerType: 'business', vatNumber: RECORDED_ID, businessId: { state: 'invalid' } }
   return { customerType: 'private', vatNumber: null, businessId: { state: 'not_checked' } }
@@ -348,7 +358,7 @@ function ruleLabels(rows: ReplayCatalogue['ruleRows']): Set<string> {
   const labels = new Set<string>()
   const walk = (value: unknown, key: string): void => {
     if (typeof value === 'string') {
-      if (key === 'cart_label' && value) labels.add(normaliseWcCouponCode(value))
+      if (key === 'cart_label' && value && value !== '0') labels.add(normaliseWcCouponCode(value))
       else if (value.startsWith('{') || value.startsWith('[')) {
         try { walk(JSON.parse(value), key) } catch { /* the rule parser reports it */ }
       }
@@ -371,11 +381,11 @@ function couponFacts(codes: string[], catalogue: ReplayCatalogue): CouponFact[] 
 }
 
 /** A found coupon that takes nothing: it keeps the code known where the order's own amounts give the discounts. */
-function neutral(index: number, fact: CouponFact, credit: boolean): CouponFact {
+function neutral(index: number, fact: CouponFact, credit: boolean, freeShipping: boolean): CouponFact {
   return {
     index, state: 'found', kind: credit ? 'store_credit' : 'percent', amount: '0', expiresAt: null, minimumSpend: null, maximumSpend: null,
     productIds: [], excludedProductIds: [], categoryIds: [], excludedCategoryIds: [], excludeSaleItems: false, individualUse: false,
-    freeShipping: fact.state === 'found' && fact.freeShipping, origin: 'loyalty', // 'loyalty' combines with everything
+    freeShipping: freeShipping || (fact.state === 'found' && fact.freeShipping), origin: 'loyalty', // 'loyalty' combines with everything
     perCurrency: {}, usageLimitReached: false, emailRestricted: false, modifiedAt: null,
   }
 }
@@ -411,7 +421,7 @@ type AppliedRule = { id?: unknown; discount?: { applied_in?: unknown } }
 
 /** Undefined where the line holds no record, null where it holds one that cannot be read. */
 function wdrRecordOf(line: { meta_data?: unknown }): WdrRecord | null | undefined {
-  let value = meta(line.meta_data as Meta, '_wdr_discounts')
+  let value = meta(line.meta_data as Meta, WDR_META_KEY)
   if (value === undefined || value === null || value === '') return undefined
   if (typeof value === 'string') {
     try { value = JSON.parse(value) } catch { return null }
@@ -457,19 +467,29 @@ function linesOf(order: Order, catalogue: ReplayCatalogue): PricedLine[] | SkipR
   return [...lines.values()]
 }
 
+/** Whether a sale that started or ended at `text` had done so: null where the date cannot be read. */
+const saleInstant = (text: string | null, absent: number): number | null => {
+  if (!text) return absent
+  const instant = Date.parse(gmt(text))
+  return Number.isNaN(instant) ? null : instant
+}
+
 /**
  * The product fact that prices the line as the order did: GBP prices that the engine converts back to the order's unit price before the rules
- * (the record's `initial_price` where there is one). Null where the line has no unit price of its own to take.
+ * (the record's `initial_price` where there is one). A skip reason where the line has no unit price of its own to take, or the product's sale
+ * cannot be dated.
  */
-function productAtOrder(line: PricedLine, catalogue: ReplayCatalogue, fx: FxFact, at: number, ruleCoupon: boolean): ProductFact | null {
+function productAtOrder(line: PricedLine, catalogue: ReplayCatalogue, fx: FxFact, at: number, ruleCoupon: boolean): ProductFact | SkipReason {
   const { fact, regular, sale, saleFrom, saleTo } = catalogue.products[line.productId]!
-  const onSale = regular && sale && toDecimal(sale).lt(regular) &&
-    (!saleFrom || Date.parse(`${saleFrom}Z`) <= at) && (!saleTo || at <= Date.parse(`${saleTo}Z`)) ? sale : null
+  const reduced = regular && sale && toDecimal(sale).lt(regular) ? sale : null
+  const [from, to] = [saleInstant(saleFrom, -Infinity), saleInstant(saleTo, Infinity)]
+  if (reduced && (from === null || to === null)) return 'unreadable_sale_date'
+  const onSale = reduced && from! <= at && at <= to! ? reduced : null
   const unit = line.record ? line.record.initial : line.subtotal.div(line.quantity)
   // Without a rate no line is priced; the engine says so.
   if (!fx.ok) return { ...fact, salesPriceBase: regular, salePriceBase: onSale }
   // A record is the shop's own price, whatever its decimals; without one only a price in pennies is a unit price.
-  if (!line.record && unit.decimalPlaces() > 2) return null
+  if (!line.record && unit.decimalPlaces() > 2) return 'unpriced_line'
   const converted = (gbp: string) => (fx.rate === '1' ? toMoney(gbp) : toQuoteCurrency(gbp, fx))
   const is = (gbp: string | null) => gbp !== null && unit.eq(converted(gbp))
   const own = unit.div(toDecimal(fx.rate).mul(toDecimal(fx.surchargePercent).div(100).add(1))).toFixed(12)
@@ -495,7 +515,7 @@ const EMPTY_INPUT: QuoteInput = { lines: [], customer: { kind: 'guest' }, custom
 
 export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatalogue, mode: ReplayMode, options: ReplayOptions = {}): WcOrderFacts {
   const pricedAt = instantOf(order)
-  const skipped = (skip: NonNullable<WcOrderFacts['skip']>): WcOrderFacts => ({ input: { ...EMPTY_INPUT, currency: order.currency, pricedAt }, overrides: {}, skip })
+  const skipped = (skip: NonNullable<WcOrderFacts['skip']>): WcOrderFacts => ({ input: { ...EMPTY_INPUT, currency: order.currency, pricedAt }, overrides: {}, skip, marks: [] })
   if (order.status === 'cancelled') return skipped('cancelled')
   if (order.status === 'failed') return skipped('failed')
   if ((order.line_items ?? []).length === 0) return skipped('no_lines')
@@ -549,6 +569,16 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
     pricedAt,
   }
   const settled: Partial<QuoteFacts> = { baseCurrency: BASE_CURRENCY, fx, businessId: identity.businessId, vatRounding: vatRoundingOf(order) }
+  // Rules and coupons are used as they are now; a case judged with one changed since the order says so.
+  const after = (instant: string | null) => instant !== null && Date.parse(instant) > Date.parse(pricedAt)
+  const couponChanged = codes.some((code) => {
+    const modified = Object.hasOwn(catalogue.coupons, bare(code)) ? catalogue.coupons[bare(code)]!.date_modified_gmt : null
+    return typeof modified === 'string' && modified !== '' && after(gmt(modified))
+  })
+  const marks: CaseMark[] = [
+    ...(couponChanged || liveRules(catalogue.ruleRows).some((row) => after(ruleChangeTime(row.modified_on))) ? ['edited_since_order' as const] : []),
+    ...(vatRoundingFound(order) === 'undecided' ? ['vat_rounding_undecided' as const] : []),
+  ]
   const country = shipTo ? destinationCountry(shipTo.country) : null
   const dutyFees = (order.fee_lines ?? []).filter(isDutyFee).filter((fee) => !['duty_flat', 'uhf'].includes(kindOf(fee)))
 
@@ -572,7 +602,7 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
       }),
     }
   }
-  const live: WcOrderFacts = { input, overrides: { ...settled, ...fromOrder() }, skip: null }
+  const live: WcOrderFacts = { input, overrides: { ...settled, ...fromOrder() }, skip: null, marks }
   const legacyDuty = recordedDuty && hasLegacyDuty(order)
   // In live mode the rest is gathered. Only an older duty line still needs the order's facts, to be judged.
   if (mode === 'live' && !legacyDuty) return live
@@ -589,7 +619,7 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
   const ruleCoupon = coupons.some(virtual)
   for (const priced of lines) {
     const product = productAtOrder(priced, catalogue, fx, Date.parse(pricedAt), ruleCoupon)
-    if (!product) return skipped('unpriced_line')
+    if (typeof product === 'string') return skipped(product)
     products.push(product)
   }
   // A rule can name the parent of a variant by its SKU.
@@ -600,7 +630,7 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
 
   const { rules, roles } = rolesOf(order, catalogue, recordedDiscounts ? { ok: true, rules: [] } : rulesOf(catalogue, pricedAt))
   // Store credit is payment: the order's own line is enough to apply it where the shop's row no longer says so.
-  const found = couponFacts(codes, catalogue).map((fact, i) => (coded[i]!.credit && !(fact.state === 'found' && fact.kind === 'store_credit') ? neutral(i, fact, true) : fact))
+  const found = couponFacts(codes, catalogue).map((fact, i) => (coded[i]!.credit && !(fact.state === 'found' && fact.kind === 'store_credit') ? neutral(i, fact, true, coded[i]!.freeShipping) : fact))
   const credits = creditsOf(order)
   const thresholdFx = thresholdFxOf(order, country, catalogue.settings)
   const overrides: Partial<QuoteFacts> = {
@@ -608,8 +638,8 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
     products,
     rules,
     customerRoles: roles,
-    ...(codes.length > 0 && { coupons: recordedDiscounts ? found.map((fact, i) => neutral(i, fact, coded[i]!.credit)) : found }),
-    ...(recordedDiscounts && { recordedLines: lines.map((l) => ({ productId: l.productId, subtotal: toMoney(l.subtotal), total: toMoney(l.total) })) }),
+    ...(codes.length > 0 && { coupons: recordedDiscounts ? found.map((fact, i) => neutral(i, fact, coded[i]!.credit, coded[i]!.freeShipping)) : found }),
+    ...(recordedDiscounts && { recordedLines: lines.map((l) => ({ productId: l.productId, subtotal: l.subtotal.toFixed(), total: l.total.toFixed() })) }),
     taxRates: catalogue.taxRates,
     ...(thresholdFx && { thresholdFx }),
     freeShipping,
@@ -624,7 +654,7 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
   }
   const legacySkip = legacyDuty ? legacyDutySkip(order, runSteps(input, overrides, applyTaxTreatment).treatment) : null
   if (legacySkip) return skipped(legacySkip)
-  return mode === 'live' ? live : { input, overrides, skip: null }
+  return mode === 'live' ? live : { input, overrides, skip: null, marks }
 }
 
 // --- Replay reaches nothing ---

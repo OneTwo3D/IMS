@@ -19,6 +19,8 @@ repository and run the test with `CART_REPLAY_REAL_DIR=<directory>`; the test re
 
 ## How a case is replayed
 
+The exchange rate, the VAT rounding rule, the VAT-exempt status, the customer's roles and the store-credit balance also come from the order, so a case does not test those.
+
 Recorded prices, recorded shipping and the recorded duty fee; discounts are **computed** from the recording's rules and coupons. A case whose rule or coupon
 was edited after the order says `"discounts": "recorded"` with a `reason`.
 
@@ -31,6 +33,10 @@ They are left visible: nothing is rounded away or tolerated.
 - EU fee amounts and thresholds on an order in a currency other than EUR: the shop used its exchange rate with the markup, the engine uses the plain rate.
 - Under the EU low-value scheme the duty is always the engine's own flat duty, whatever the order was charged.
 - A recording holds no EU fee, duty or threshold settings. Without them the engine's defaults are used, which need not be the shop's: state them in `settings`.
+
+- A fee that is neither a duty fee nor a handling fee is not reproduced, so the fees and total differ by it.
+- The threshold rate comes from the order (`_o3d_ioss_fx_rate`). A GBP order to the EU without it is `incomplete: no_exchange_rate`.
+- A product on sale when ordered whose sale has since been removed from the shop is replayed with the sale price as its regular price, so rules that exclude sale items or work from the regular price judge it wrongly. An ended sale cannot be detected.
 
 Store credit partly spent in another currency: the shop deducts a wrong amount. The order is compared on its seven parts, which are all before credit; no case
 may take the shop's remaining balance after such a spend as the expected value.

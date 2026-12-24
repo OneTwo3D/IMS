@@ -346,6 +346,17 @@ async function replayCase(file: CaseFile, one: Case) {
   return { got: got as CompleteQuote, order, shopCatalogue }
 }
 
+/** The coupon types a quote computed: of the order's coupon lines, those whose code the quote accepted. */
+function couponTypesComputed(got: CompleteQuote, codes: string[], order: WcFullOrder, shopCatalogue: ReturnType<typeof replayCatalogueOf>): string[] {
+  const rejected = new Set(got.rejectedCodes.map((entry) => entry.index))
+  return (order.coupon_lines ?? []).flatMap((line) => {
+    const code = String((line as { code?: unknown }).code)
+    const index = codes.indexOf(code)
+    const row = index >= 0 && !rejected.has(index) ? shopCatalogue.coupons[code.replace(/-store_credit$/i, '')] : undefined
+    return row ? [String(row.discount_type) === 'smart_coupon' ? 'store_credit' : String(row.discount_type)] : []
+  })
+}
+
 test('each case in tests/fixtures/cart-replay/*.json matches to the penny on every part', async () => {
   const files = caseFiles()
   assert.ok(files.flatMap(({ file }) => file.cases).length > 0, 'the directory holds no case')
@@ -368,10 +379,7 @@ test('each case in tests/fixtures/cart-replay/*.json matches to the penny on eve
         if (entry.code !== 'rule_applied') continue
         computed.add(String(shopCatalogue.ruleRows.find((row) => String(row.id) === entry.detail.ruleId)?.discount_type))
       }
-      for (const line of order.coupon_lines ?? []) {
-        const row = shopCatalogue.coupons[String((line as { code?: unknown }).code).replace(/-store_credit$/i, '')]
-        if (row) computed.add(String(row.discount_type) === 'smart_coupon' ? 'store_credit' : String(row.discount_type))
-      }
+      for (const type of couponTypesComputed(got, readCase(file, one).read.input.codes, order, shopCatalogue)) computed.add(type)
     }
   }
   // Starts to apply with the first real case.
@@ -573,4 +581,72 @@ test('a rule that shows no cart label: its virtual line is found under the place
   // As the recorder writes it: the title's placeholder stands as the label.
   const read = quoteInputFromWcOrder(order({ coupons: [{ code: 'rule-label-1', discount: '0.50', virtual: true }] }), catalogue(undefined, { rules: [labelled] }), 'recorded_prices')
   assert.deepEqual([read.skip, read.input.codes], [null, []])
+})
+
+// --- Smaller gaps of a replay ---
+
+test('recorded line amounts keep the precision the order stores', () => {
+  // (A subtotal that is no unit price in pennies skips the order unless the line has a record; the discounted total is often not one.)
+  const o = order({ lines: [{ quantity: 2, subtotal: '23.72', total: '21.3579' }] })
+  const read = quoteInputFromWcOrder(o, catalogue(), 'recorded_prices_and_discounts')
+  assert.deepEqual([read.skip, read.overrides.recordedLines], [null, [{ productId: 'wc-10', subtotal: '23.72', total: '21.3579' }]])
+})
+
+test('the VAT rounding rule is read from the shipping tax too, and a case says where the order cannot tell', () => {
+  const shipped = (tax: string) => {
+    const o = order({ lines: [{ subtotal: '5.00', tax: '1.00' }], shipping: [{ total: '3.33' }] })
+    Object.assign(o.shipping_lines![0]!, { total_tax: tax, taxes: [{ id: 1, total: tax }] })
+    return o
+  }
+  // 20% of 3.33 is 0.666: the goods (1.00) tell nothing, the shipping does.
+  const read = (o: WcFullOrder) => { const got = quoteInputFromWcOrder(o, catalogue(), 'recorded_prices'); return [got.overrides.vatRounding, got.marks] }
+  assert.deepEqual(read(shipped('0.67')), ['per_line', []])
+  assert.deepEqual(read(shipped('0.666')), ['at_subtotal', []])
+  assert.deepEqual(read(order({ lines: [{ subtotal: '5.00', tax: '1.00' }] })), ['at_subtotal', ['vat_rounding_undecided']])
+})
+
+test('a sale date that cannot be read is a skip; one with a zone is read', () => {
+  const dated = (saleFrom: string | null, saleTo: string | null = null) => {
+    const source = recording([{ id: 10, regular: '10.00', sale: '8.00' }])
+    Object.assign(source.catalogue[0]!, { saleFrom, saleTo })
+    return quoteInputFromWcOrder(order({ lines: [{ subtotal: '8.00' }] }), replayCatalogueOf(source), 'recorded_prices')
+  }
+  assert.equal(dated('redacted').skip, 'unreadable_sale_date')
+  assert.equal(dated(null, 'next week').skip, 'unreadable_sale_date')
+  const zoned = dated('2026-11-01T00:00:00+00:00', '2026-11-30T00:00:00Z')
+  assert.deepEqual([zoned.skip, zoned.overrides.products![0]!.salePriceBase !== null], [null, true])
+})
+
+test('a rule or coupon changed after the order marks the case', () => {
+  const taken = (over: { coupon?: string | null; rule?: string | null }) => {
+    const o = order({ coupons: [{ code: 'coupon-1', discount: '0.50' }] })
+    const shop = catalogue(undefined, { rules: [ruleRow({ modified_on: over.rule ?? null })], coupons: [{ code: 'coupon-1', row: couponRow({ date_modified_gmt: over.coupon ?? null }) }] })
+    return quoteInputFromWcOrder(o, shop, 'recorded_prices').marks.filter((mark) => mark === 'edited_since_order')
+  }
+  // The order is of 2026-11-02 10:00 UTC.
+  assert.deepEqual(taken({}), [])
+  assert.deepEqual(taken({ coupon: '2026-11-01T09:00:00', rule: '2026-11-01 09:00:00' }), [])
+  assert.deepEqual(taken({ coupon: '2026-11-03T09:00:00' }), ['edited_since_order'])
+  assert.deepEqual(taken({ rule: '2026-11-03 09:00:00' }), ['edited_since_order'])
+})
+
+test('free shipping stays known from the order\'s record where the coupon is gone', () => {
+  const o = order({ coupons: [{ code: 'coupon-1', discount: '0.50' }] })
+  ;(o.coupon_lines![0] as unknown as { meta_data: unknown[] }).meta_data = [{ id: 1, key: 'coupon_info', value: JSON.stringify([5, 'coupon-1', 'percent', 10, true]) }]
+  for (const mode of ['recorded_prices_and_discounts', 'recorded_all'] as ReplayMode[]) {
+    const [coupon] = quoteInputFromWcOrder(o, catalogue(), mode).overrides.coupons!
+    assert.equal(coupon!.state === 'found' && coupon!.freeShipping, true, mode)
+  }
+})
+
+test('coverage counts a coupon type only when the quote took the code', async () => {
+  const taken = async (row: Record<string, unknown>) => {
+    const shopCatalogue = catalogue(undefined, { coupons: [{ code: 'coupon-1', row: couponRow(row) }] })
+    const o = order({ coupons: [{ code: 'coupon-1', discount: '0.50' }] })
+    const read = quoteInputFromWcOrder(o, shopCatalogue, 'recorded_prices', { recordedShipping: true })
+    const got = await quote(read.input, offlineQuoteDeps(read.overrides).deps) as CompleteQuote
+    return couponTypesComputed(got, read.input.codes, o, shopCatalogue)
+  }
+  assert.deepEqual(await taken({}), ['percent'])
+  assert.deepEqual(await taken({ date_expires_gmt: '2026-10-01T00:00:00' }), [], 'a rejected coupon gave no discount')
 })

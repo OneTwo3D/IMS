@@ -920,13 +920,17 @@ The four helper-plugin routes are signed with the webhook secret over the timest
 |---|---|
 | Products (line products and variation parents) | Regular and sale price (GBP) with the sale dates and change time, category ids, whether it is virtual, weight and sizes, HS code and country of origin, tax and shipping class. No name, description, stock or cost. A product the shop answers 404 for is listed as deleted |
 | Catalogue structure | The catalogue map read above, SKUs replaced as on the order lines |
-| Discount rules | The rule rows; a cart label becomes `rule-label-<n>`, and any text that is not an identifier, number or date is blanked |
+| Tax rates | Rates for a country or region. A rate limited to postcodes or cities is left out; only the number left out is recorded |
+| Discount rules | The rule rows; a cart label becomes `rule-label-<n>` (with `&` added where the label holds a character that changes how the shop writes it; an empty label and `0` are kept), and any text that is not an identifier, number or date is blanked. A role the rule names that is not a standard one becomes `role-<n>` |
 | Coupons used by the orders | The fields a coupon is judged by, under `coupon-<n>`. Of e-mail restrictions only whether there is one; no `used_by`, no description |
-| Customer roles | Per placeholder customer: `customer`, `subscriber`, `wholesale`, anything else as `other` |
+| Customer roles | Per placeholder customer: `customer`, `subscriber`, `wholesale`, anything else as the same `role-<n>` the rules use |
+| Spanish and Portuguese postcodes | One fixed postcode per VAT region. Where the customer's own is that postcode (Portugal: its four-digit part), none is recorded |
 | Order meta | Also the gateway's fee and net amount (`_paypal_*`, `_stripe_*`) and Stripe's payout currency (PayPal stores none). No cost of goods. Meta that is not on the keep list is dropped, name included; only the number dropped is recorded |
 | Order line SKUs | Kept where a product of the recording has that SKU, otherwise a placeholder |
 | A line's price record (`_wdr_discounts`) | Unit price before and after the rules, the saved amount, and per applied rule its id, type and figures. No title or label |
 | Coupon lines | Whether `coupon_info` holds id 0 (a discount rule's own coupon, named `rule-label-<n>`) or a real coupon's (replaced). The shop is asked only about real ones |
+
+Personal values and coupon codes shorter than 4 characters are not searched for by the final privacy check; they are protected only by the field-by-field replacement.
 
 ### Partial-shipment signature (plugin 1.5.3)
 

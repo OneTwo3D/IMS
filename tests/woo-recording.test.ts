@@ -254,7 +254,9 @@ const redactedInfo = (info: unknown, type = 'string') => {
 test('coupon_info: the type and amount survive, the id and code are replaced, nothing else is kept', () => {
   const { out, value } = redactedInfo([4711, 'jane-doe-10', 'percent', 10, true, { email: REAL_EMAIL }])
   const line = out.coupon_lines[0] as unknown as { id: number; code: string; meta_data: Array<{ key: string; value: unknown }> }
-  assert.equal(value, JSON.stringify([line.id, line.code, 'percent', 10]))
+  // The fifth slot says the coupon gave free shipping: it is kept only as `true`, and nothing after it is.
+  assert.equal(value, JSON.stringify([line.id, line.code, 'percent', 10, true]))
+  assert.equal(redactedInfo([1, 'x', 'percent', 10, REAL_EMAIL]).value, JSON.stringify([line.id, line.code, 'percent', 10]))
   assert.equal(line.meta_data.length, 1, 'no other entry of a coupon line is kept')
   assert.doesNotMatch(JSON.stringify(out.coupon_lines), /jane|doe|4711|real-shop/i)
   // WooCommerce writes a null type for a fixed-cart coupon; store credit stays store credit; an array stays an array.
@@ -545,9 +547,10 @@ test('schema 2 keeps prices, categories, weight, HS code and origin in the catal
 })
 
 test('schema 2 keeps a customer role only from the closed list', () => {
-  assert.deepEqual(closedCustomerRoles(['customer', 'subscriber', 'wholesale']), ['customer', 'subscriber', 'wholesale'])
-  assert.deepEqual(closedCustomerRoles(['jane_doerington_vip', 'shop_manager', 'customer']), ['customer', 'other'])
-  assert.deepEqual(closedCustomerRoles([]), [])
+  const ctx = newRedactionContext(900_000)
+  assert.deepEqual(closedCustomerRoles(ctx, ['customer', 'subscriber', 'wholesale']), ['customer', 'subscriber', 'wholesale'])
+  assert.deepEqual(closedCustomerRoles(ctx, ['jane_doerington_vip', 'shop_manager', 'customer']), ['customer', 'role-1', 'role-2'])
+  assert.deepEqual(closedCustomerRoles(ctx, []), [])
 })
 
 test('coupon codes are replaced by coupon-<n> and the same code maps to the same placeholder in orders and in the coupon list', () => {
@@ -628,8 +631,6 @@ test('Spain and Portugal: a fixed postcode of the same VAT region, never the cus
   const cases: [string, string, string, string?][] = [
     ['ES', '28013', '28001'], ['ES', '35500', '35001'], ['ES', '38700', '35001'], ['ES', '51005', '51001'], ['ES', '52006', '52001'], ['ES', 'no code here', '35001', 'TF'],
     ['PT', '4100-129', '1000-001'], ['PT', '9050-021', '9000-001'], ['PT', '9700-045', '9500-001'],
-    // Where the customer's postcode IS the representative, a second one of the region is written.
-    ['ES', '28001', '28002'], ['PT', '1000-001', '1000-002'], ['ES', 'ES-35001', '35002'],
   ]
   for (const [country, from, expected, state] of cases) {
     const got = written(country, from, state)
@@ -704,7 +705,7 @@ test('the recorder writes schema 2: the shop part with placeholders, and nothing
   // A rule's label is no coupon: only the real code is asked for, and listed.
   assert.equal(asked.filter((route) => route === 'coupons').length, 1)
   assert.deepEqual(recording.shop!.coupons.map((coupon) => coupon.code), ['coupon-1'])
-  assert.deepEqual(recording.shop!.customerRoles, { 500001: ['customer', 'other'] })
+  assert.deepEqual(recording.shop!.customerRoles, { 500001: ['customer', 'role-1'] })
   assert.doesNotMatch(serialised, /jane|doerington|real-shop/i)
 })
 
@@ -949,4 +950,71 @@ test('a recording is never written inside a git work tree, a symlink into one in
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('a postcode that is the representative one is not recorded: the second of a pair would tell whose it was', () => {
+  const ctx = newRedactionContext(900_000)
+  const written = (country: string, postcode: string, state = '') => {
+    const order = personal(4790, 0)
+    order.billing = { ...order.billing, country, postcode, state }
+    order.shipping = { ...order.shipping, country, postcode, state }
+    const out = redactOrder(ctx, order, 0)
+    assertNoPersonalData(ctx, JSON.stringify([out, { shipping: { postcode: '1000-001' } }]))
+    return (out.shipping as { postcode: string }).postcode
+  }
+  assert.equal(written('ES', '28001'), 'FX1 1AA')
+  assert.equal(written('ES', 'ES-35001', 'TF'), 'FX1 1AA')
+  // Portugal is compared on the four-digit part, so the customer's own digits are never written.
+  assert.equal(written('PT', '1000'), 'FX1 1AA')
+  assert.equal(written('PT', '1000-123'), 'FX1 1AA')
+  assert.equal(written('PT', '9000-555'), 'FX1 1AA')
+  assert.equal(written('PT', '1250-001'), '1000-001')
+})
+
+test('tax rates limited to postcodes or cities are left out of a recording, and counted', async () => {
+  const rate = { id: 226, country: 'ES', state: '', rate: '21.0000', name: 'ES VAT', class: 'standard', compound: false, shipping: true, priority: 1, postcode: '', city: '', postcodes: [], cities: [] }
+  const limited = [{ ...rate, id: 227, postcode: '35*' }, { ...rate, id: 228, cities: ['FIXTURETOWN'] }, { ...rate, id: 229, postcodes: ['51001'] }, { ...rate, id: 230, city: 'FIXTURETOWN' }]
+  const { sources } = recorderShop()
+  const { recording } = await buildRecording({ ...sources, get: async (route, query) => (route === 'taxes' ? { status: 200, body: query?.page === '1' ? [rate, ...limited] : [], total: 5, totalPages: 1 } : sources.get(route, query)) }, ['processing'], () => {})
+  assert.deepEqual([recording.taxRates.map((one) => one.id), recording.limitedTaxRates], [[226], 4])
+})
+
+test('a label the rules parser refuses stays refused after redaction', () => {
+  const ctx = newRedactionContext(900_000)
+  const row = (label: string, id: string) => ({ id, cart_title: 'Invented Deal', product_adjustments: JSON.stringify({ type: 'percentage', value: '5', apply_as_cart_rule: '0', cart_label: label }) })
+  const labels = redactRuleRows(ctx, ['0', 'Black & White', 'a<b', 'c\\d', 'Plain Days'].map((label, i) => row(label, String(i + 1))))
+    .map((one) => (JSON.parse(one.product_adjustments as string) as { cart_label: string }).cart_label)
+  assert.deepEqual(labels, ['0', 'rule-label-1&', 'rule-label-2&', 'rule-label-3&', 'rule-label-4'])
+  // A label of "0" is as good as none: a cart rule with it is named by its title.
+  const [titled] = redactRuleRows(ctx, [{ id: '9', cart_title: 'Invented Deal', product_adjustments: JSON.stringify({ apply_as_cart_rule: '1', cart_label: '0' }) }])
+  assert.equal((JSON.parse(titled!.product_adjustments as string) as { cart_label: string }).cart_label, 'rule-label-5')
+})
+
+test('a role slug has the same placeholder in a rule condition and on a customer', async () => {
+  const conditions = JSON.stringify([{ type: 'user_role', options: { operator: 'in_list', value: ['jane_vip', 'wholesale', 'woo_discount_rules_guest'] } }])
+  const { sources } = recorderShop()
+  const { recording, serialised } = await buildRecording({
+    ...sources,
+    rules: async () => ({ ok: true, value: [{ id: '3', filters: '[]', conditions, usage_limit_reached: false }] }),
+    roles: async (ids) => ({ ok: true, value: Object.fromEntries(ids.map((id) => [String(id), ['jane_vip', 'other_firm', 'customer']])) }),
+  }, ['processing'], () => {})
+  const roles = (JSON.parse(recording.shop!.rules[0]!.conditions as string) as { options: { value: string[] } }[])[0]!.options.value
+  assert.deepEqual(roles, ['role-1', 'wholesale', 'woo_discount_rules_guest'])
+  assert.deepEqual(recording.shop!.customerRoles, { 500001: ['customer', 'role-1', 'role-2'] })
+  assert.doesNotMatch(serialised, /jane|other_firm/i)
+})
+
+test('a surname that is a field name of an order does not refuse the recording', () => {
+  for (const surname of ['Lang', 'Compound']) {
+    const order = personal(4791, 0)
+    order.billing = { ...order.billing, last_name: surname }
+    Object.assign(order, { lang: 'en' })
+    const ctx = newRedactionContext(900_000)
+    assert.doesNotThrow(() => assertNoPersonalData(ctx, JSON.stringify({ schemaVersion: 2, orders: [redactOrder(ctx, order, 0)] })), surname)
+  }
+})
+
+test('the free-shipping slot of coupon_info survives', () => {
+  const info = redactOrder(newRedactionContext(900_000), couponOrder([7, 'JANE-DOE-10', 'percent', '10', true]), 0).coupon_lines[0]!.meta_data!.find((m) => m.key === 'coupon_info')!
+  assert.deepEqual(JSON.parse(info.value as string).slice(2), ['percent', '10', true])
 })

@@ -286,8 +286,8 @@ function dateOf(value: unknown, edge: 'start' | 'end'): string | null {
   return seconds > 0 ? new Date(londonInstant(seconds * 1000, edge)).toISOString() : refuse('date')
 }
 
-/** Informational: null where it cannot be read. */
-function changeTime(value: unknown): string | null {
+/** A rule row's `modified_on` as an instant. Informational: null where it cannot be read. */
+export function ruleChangeTime(value: unknown): string | null {
   if (typeof value !== 'string' || !/^[1-9]\d{3}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value)) return null
   const wall = Date.parse(`${value.replace(' ', 'T')}Z`)
   return Number.isNaN(wall) ? null : new Date(londonInstant(wall, 'start')).toISOString()
@@ -328,7 +328,7 @@ function ruleOf(row: Obj, id: string, maps: WooIdMaps): Parsed {
     label,
     rule: {
       id, priority: integer(row.priority, 'row'), exclusive: exclusive === '1', filters, conditions, applyAs,
-      dateFrom: dateOf(row.date_from, 'start'), dateTo: dateOf(row.date_to, 'end'), modifiedAt: changeTime(row.modified_on), ...shape,
+      dateFrom: dateOf(row.date_from, 'start'), dateTo: dateOf(row.date_to, 'end'), modifiedAt: ruleChangeTime(row.modified_on), ...shape,
     },
   }
 }

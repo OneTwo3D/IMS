@@ -46,6 +46,9 @@ import type { WcFullOrder } from '../connectors/woocommerce/sync/types.ts'
 
 export const WOO_RECORDING_SCHEMA = 2
 
+/** The line meta key of Woo Discount Rules' record of a price. */
+export const WDR_META_KEY = '_wdr_discounts'
+
 /** Order-level meta keys whose VALUES are kept: they are money, flags and fee classification the import reads. */
 export const KEPT_ORDER_META = new Set([
   '_base_currency_exchange_rate',
@@ -66,7 +69,7 @@ export const KEPT_ITEM_META = new Set([
   '_o3d_is_voucher', '_o3d_is_voucher_for',
   '_wclc_fee', '_wclc_fee_kind',
   // Woo Discount Rules' record of a line's price: its numbers and rule ids (see `redactWdrRecord`), never a title or label.
-  '_wdr_discounts',
+  WDR_META_KEY,
 ])
 const keepItemMeta = (key: string): boolean => KEPT_ITEM_META.has(key)
 /** The per-coupon-line base-currency amounts the store-credit amount check of a foreign-currency order compares with. Kept on coupon lines only. */
@@ -151,7 +154,7 @@ function redactWdrRecord(value: unknown): Json {
 /** The value kept for an allow-listed meta key: the original when it has the key's closed list or strict shape, otherwise a placeholder. */
 function keptMetaValue(key: string, value: unknown): Json {
   if (value === '' || value === null) return value
-  if (key === '_wdr_discounts') return redactWdrRecord(value)
+  if (key === WDR_META_KEY) return redactWdrRecord(value)
   if (key === 'vat_compliance_vat_paid') return redactVatRecord(value)
   if (key === '_o3d_ioss_reason') return typeof value === 'string' && value.includes(PLUGIN_FX_CONFLICT_TEXT) ? PLUGIN_FX_CONFLICT_TEXT : placeholderOfType(value)
   const kept = key === 'is_vat_exempt' || key === 'is_gift' || key === '_o3d_is_voucher' || key === '_wclc_fee' ? isFlag(value)
@@ -174,7 +177,8 @@ export function redactSku(ctx: RedactionContext, sku: string): string {
 }
 
 /** The order meta keys a customer-entered VAT number is kept under (field-mapping's list; that module loads the database client). */
-const VAT_NUMBER_META: ReadonlySet<string> = new Set(['_billing_vat', '_vat_number', 'billing_vat_number', '_billing_eu_vat_number', 'vat_number', '_vat_id', '_billing_vat_number'])
+export const VAT_NUMBER_META_KEYS: readonly string[] = ['_billing_vat', '_vat_number', 'billing_vat_number', '_billing_eu_vat_number', 'vat_number', '_vat_id', '_billing_vat_number']
+const VAT_NUMBER_META: ReadonlySet<string> = new Set(VAT_NUMBER_META_KEYS)
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
 
@@ -198,6 +202,8 @@ export type RedactionContext = {
   codePlaceholders: Map<string, string>
   /** The same for a rule's cart label: a namespace of its own, as a real coupon can carry the name of a label. */
   labelPlaceholders: Map<string, string>
+  /** And for a role slug outside the closed list, as a rule condition and a customer both carry it. */
+  rolePlaceholders: Map<string, string>
   /** The coupons the orders used (normalised code to the code as written), which the recorder asks the shop for. No rule's virtual coupon. */
   askedCodes: Map<string, string>
   /** What kind of field each personal value was, for the final scan's message. */
@@ -210,7 +216,7 @@ export type RedactionContext = {
 }
 
 export function newRedactionContext(orderIdBase = 900_000, salt: Buffer = randomBytes(32)): RedactionContext {
-  return { salt, personal: new Set(), couponCodes: new Set(), codePlaceholders: new Map(), labelPlaceholders: new Map(), askedCodes: new Map(), kinds: new Map(), orderIdBase, customerIds: new Map(), emails: new Map(), droppedMeta: 0 }
+  return { salt, personal: new Set(), couponCodes: new Set(), codePlaceholders: new Map(), labelPlaceholders: new Map(), rolePlaceholders: new Map(), askedCodes: new Map(), kinds: new Map(), orderIdBase, customerIds: new Map(), emails: new Map(), droppedMeta: 0 }
 }
 
 const noteAndRemember = (ctx: RedactionContext, value: unknown, kind: string): void => {
@@ -239,12 +245,15 @@ export function codePlaceholder(ctx: RedactionContext, rawCode: string): string 
   return placeholder
 }
 
-/** The placeholder of a rule's cart label, as a rule row and a virtual coupon line both carry it. */
+/**
+ * The placeholder of a rule's cart label, as a rule row and a virtual coupon line both carry it. The rules parser cannot compare a label with
+ * `&`, `<` or a backslash and refuses it, so the placeholder of such a label keeps a `&`.
+ */
 function labelPlaceholder(ctx: RedactionContext, original: string): string {
   if (original.length >= 4) ctx.couponCodes.add(original)
   let placeholder = ctx.labelPlaceholders.get(original)
   if (placeholder === undefined) {
-    placeholder = `rule-label-${ctx.labelPlaceholders.size + 1}`
+    placeholder = `rule-label-${ctx.labelPlaceholders.size + 1}${/[&<\\]/.test(original) ? '&' : ''}`
     ctx.labelPlaceholders.set(original, placeholder)
   }
   return placeholder
@@ -255,15 +264,24 @@ function labelPlaceholder(ctx: RedactionContext, original: string): string {
  * coupon a discount rule makes; every coupon of the shop, loyalty and store credit included, has a positive id.
  */
 export function couponInfoId(meta: unknown): number | null {
+  const parsed = couponInfo(meta)
+  if (!parsed) return null
+  const id: unknown = parsed[0]
+  const number = typeof id === 'number' ? id : typeof id === 'string' && /^\d+$/.test(id) ? Number(id) : null
+  return number !== null && Number.isSafeInteger(number) && number >= 0 ? number : null
+}
+
+/** Whether `coupon_info` says the coupon gave free shipping: a fifth slot, written only where it did. */
+export const couponInfoFreeShipping = (meta: unknown): boolean => couponInfo(meta)?.[4] === true
+
+/** The list in a coupon line's `coupon_info`, or null where it cannot be read. */
+function couponInfo(meta: unknown): unknown[] | null {
   const entry = (Array.isArray(meta) ? (meta as { key?: unknown; value?: unknown }[]) : []).find((m) => m?.key === 'coupon_info')
   let parsed: unknown = entry?.value
   if (typeof parsed === 'string') {
     try { parsed = JSON.parse(parsed) } catch { return null }
   }
-  if (!Array.isArray(parsed) || parsed.length < 3) return null
-  const id: unknown = parsed[0]
-  const number = typeof id === 'number' ? id : typeof id === 'string' && /^\d+$/.test(id) ? Number(id) : null
-  return number !== null && Number.isSafeInteger(number) && number >= 0 ? number : null
+  return Array.isArray(parsed) && parsed.length >= 3 ? parsed : null
 }
 
 function hashed(ctx: RedactionContext, kind: string, value: string): string {
@@ -297,12 +315,13 @@ function regionCodeOrBlank(country: unknown, state: unknown): string {
 
 /**
  * SPAIN AND PORTUGAL. The VAT of an address there depends on its region (cart/quote/shipment-vat.ts), which the postcode tells, so a
- * recording cannot blank it. It writes one of two FIXED postcodes of the same region instead: the second where the customer's own is the
- * first. A test compares these regions with the engine's (code under lib/ outside lib/domain/cart may not import it).
+ * recording cannot blank it. It writes one FIXED postcode of the same region instead. Where that postcode is the customer's own (in Portugal:
+ * has the same four digits), none is recorded: writing another one would tell whose it was. A test compares these regions with the engine's
+ * (code under lib/ outside lib/domain/cart may not import it).
  */
-const REPRESENTATIVE_POSTCODES: Readonly<Record<'ES' | 'PT', Readonly<Record<string, readonly [string, string]>>>> = {
-  ES: { mainland: ['28001', '28002'], canary_islands: ['35001', '35002'], ceuta: ['51001', '51002'], melilla: ['52001', '52002'] },
-  PT: { mainland: ['1000-001', '1000-002'], madeira: ['9000-001', '9000-002'], azores: ['9500-001', '9500-002'] },
+const REPRESENTATIVE_POSTCODES: Readonly<Record<'ES' | 'PT', Readonly<Record<string, string>>>> = {
+  ES: { mainland: '28001', canary_islands: '35001', ceuta: '51001', melilla: '52001' },
+  PT: { mainland: '1000-001', madeira: '9000-001', azores: '9500-001' },
 }
 const ES_STATE_REGIONS: Readonly<Record<string, string>> = { CN: 'canary_islands', GC: 'canary_islands', TF: 'canary_islands', CE: 'ceuta', ML: 'melilla' }
 const PT_STATE_REGIONS: Readonly<Record<string, string>> = { '20': 'azores', '30': 'madeira' }
@@ -310,7 +329,13 @@ const ES_PREFIX_REGIONS: Readonly<Record<string, string>> = { '35': 'canary_isla
 
 const comparablePostcode = (country: string, postcode: string): string => postcode.toUpperCase().replace(/[\s.-]/g, '').replace(new RegExp(`^${country}`), '')
 
-/** The fixed postcode written for a Spanish or Portuguese address; null where the address shows no region (it then stays unjudgeable). */
+/** Whether a postcode says what the fixed one says: the same, or in Portugal the same four digits. */
+function ownsRepresentative(country: 'ES' | 'PT', own: string, fixed: string): boolean {
+  const written = comparablePostcode(country, fixed)
+  return country === 'PT' ? own.slice(0, 4) === written.slice(0, 4) : own === written
+}
+
+/** The fixed postcode written for a Spanish or Portuguese address; null where none is recorded (the address then stays unjudgeable). */
 function representativePostcode(country: unknown, state: unknown, postcode: unknown): string | null {
   const code = typeof country === 'string' ? country.trim().toUpperCase() : ''
   if (code !== 'ES' && code !== 'PT') return null
@@ -323,14 +348,19 @@ function representativePostcode(country: unknown, state: unknown, postcode: unkn
       ? ownEntry(ES_PREFIX_REGIONS, own.slice(0, 2)) ?? 'mainland'
       : own.startsWith('9') ? (Number(own.slice(0, 4)) < 9500 ? 'madeira' : 'azores') : 'mainland'
   }
-  const [first, second] = REPRESENTATIVE_POSTCODES[code][region]!
-  return own === comparablePostcode(code, first) ? second : first
+  const fixed = REPRESENTATIVE_POSTCODES[code][region]!
+  return ownsRepresentative(code, own, fixed) ? null : fixed
 }
 
-/** A customer postcode that happens to be one of the fixed ones is not sought by the final scan: it stands in other orders by design. */
+/**
+ * A customer postcode that is a fixed one, or (Portugal) its four digits alone, is not sought by the final scan: it stands in other orders
+ * by design.
+ */
 const isRepresentativePostcode = (value: unknown): boolean =>
-  typeof value === 'string' && (['ES', 'PT'] as const).some((country) =>
-    Object.values(REPRESENTATIVE_POSTCODES[country]).flat().some((fixed) => comparablePostcode(country, fixed) === comparablePostcode(country, value.trim())))
+  typeof value === 'string' && (['ES', 'PT'] as const).some((country) => Object.values(REPRESENTATIVE_POSTCODES[country]).some((fixed) => {
+    const own = comparablePostcode(country, value.trim())
+    return own === comparablePostcode(country, fixed) || (country === 'PT' && own === fixed.slice(0, 4))
+  }))
 
 function redactAddress(ctx: RedactionContext, address: Record<string, unknown> | undefined, orderId: number): Record<string, unknown> {
   const a = address ?? {}
@@ -431,7 +461,7 @@ function redactCouponType(type: string, placeholders: Map<string, string>): stri
 /**
  * `coupon_info` is WooCommerce's `[id, code, discount_type, amount]` (a JSON string). It is REBUILT from those four slots: the coupon id and
  * code are replaced, the type is kept only when the importer knows it (any other text becomes a fixed word that classifies the same way),
- * the amount only when it is a plain non-negative number, and anything after the fourth slot is dropped. `placeholders` is shared by the line's
+ * the amount only when it is a plain non-negative number, a fifth slot only when it is `true` (free shipping), and anything else is dropped. `placeholders` is shared by the line's
  * records, so two that named different types still differ. A value that is not such an array
  * becomes the ordinary placeholder, which the importer refuses as unreadable.
  */
@@ -445,6 +475,7 @@ function redactCouponInfo(value: unknown, couponId: number | null, code: string,
   const keptType: Json = type === null ? null : typeof type !== 'string' ? 0 : redactCouponType(type.trim(), placeholders)
   const rebuilt: Json[] = [couponId, code, keptType]
   if (parsed.length > 3) rebuilt.push((typeof amount === 'number' && Number.isFinite(amount) && amount >= 0) || (typeof amount === 'string' && /^\d+(\.\d+)?$/.test(amount)) ? (amount as Json) : 0)
+  if (parsed.length > 4 && parsed[4] === true) rebuilt.push(true)
   return typeof value === 'string' ? JSON.stringify(rebuilt) : rebuilt
 }
 
@@ -668,7 +699,7 @@ const TYPED_TOP_LEVEL = new Set([
 const OWN_WORDS: readonly RegExp[] = [
   /^(Customer|Recorded\d+|1 Fixture Street|Fixtureville|FX1 1AA|Recorded customer note|Payment|hash|000000|0\.0\.0\.0|GET-only)$/,
   /^(Recorded product \d+|Shipping|Shipped by FedEx|Fee|Fee \(store credit\)|Tax \d+|TAX-\d+)$/,
-  /^((wlr-)?coupon-(line-)?\d+(-STORE_CREDIT)?|rule-label-\d+|UNMATCHED\d+)$/,
+  /^((wlr-)?coupon-(line-)?\d+(-STORE_CREDIT)?|rule-label-\d+&?|UNMATCHED\d+)$/,
   /^(redacted(-[A-Za-z0-9_-]+)?|redacted_key|wc_order_recorded\d+|txn-\d+|buyer-[0-9a-f]{10}@example\.invalid|unrecognised_type(_\d+)?|store_credit(_\d+)?)$/,
   /^(percent|fixed_cart|fixed_product|smart_coupon|customer|subscriber|wholesale|other|simple|variable|variation|publish|private|draft|yes|no|true|false)$/,
   /^(duty_flat|uhf|duty_fee|product_level|cart_level|percentage|flat|fixed_price|(wdr_)?(simple|bulk|set|cart|buy_x_get_x|buy_x_get_y)_discount)$/,
@@ -687,6 +718,8 @@ const NUMERIC_FIELDS = words(
 const ORDER_FIELDS: ReadonlySet<string> = new Set([
   ...TYPED_TOP_LEVEL, ...TOP_STRUCTURES, ...NUMERIC_FIELDS, ...Object.values(LINE_FIELDS).flatMap((rules) => Object.keys(rules)),
   ...words('first_name last_name company address_1 address_2 city state postcode country email phone meta_data key value code discount_type reason name image src taxes parent_name global_unique_id cogs_value free_shipping store_credit_used'),
+  // Names the shop sends that are also surnames (the language plugin's order field, a tax line's).
+  ...words('lang compound'),
   // Inside the records that are kept.
   ...words('initial_price discounted_price saved_amount is_free_product applied_rules type applied_in discount_value discount_quantity discount_price by_rates recorded currency'),
 ])
@@ -837,18 +870,32 @@ export function redactShopCatalogue(ctx: RedactionContext, read: WooCatalogueRea
 const RULE_TEXT_SHAPES: readonly RegExp[] = [DECIMAL_SHAPE, SKU_SHAPE, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/]
 const ruleText = (value: string): string => (value === '' || RULE_TEXT_SHAPES.some((shape) => shape.test(value)) ? value : 'redacted')
 
-/** A rule's JSON column: cart labels become their placeholder, SKUs their replacement, and any other text that is not an identifier is blanked. */
+/**
+ * A rule's JSON column: cart labels and role slugs become their placeholder, SKUs their replacement, and any other text that is not an identifier
+ * is blanked. A label the shop reads as empty ('' or '0') stays as it is.
+ */
 function redactRuleValue(ctx: RedactionContext, value: unknown, key: string, skus: boolean): Json {
   if (typeof value === 'string') {
     if (key === 'cart_label') {
       const original = normaliseWcCouponCode(value)
-      return original === '' ? '' : labelPlaceholder(ctx, original)
+      return original === '' || original === '0' ? original : labelPlaceholder(ctx, original)
     }
     return skus ? redactSku(ctx, value) : ruleText(value)
   }
   if (Array.isArray(value)) return value.map((entry) => redactRuleValue(ctx, entry, key, skus))
   if (isPlainObject(value)) {
     const sku = value.type === 'product_sku'
+    if (value.type === 'user_role' && isPlainObject(value.options)) {
+      const { value: roles, ...options } = value.options
+      const list = Array.isArray(roles) ? roles : isPlainObject(roles) ? Object.values(roles) : null
+      return {
+        type: 'user_role',
+        options: {
+          ...(redactRuleValue(ctx, options, 'options', skus) as Record<string, Json>),
+          value: list ? list.map((slug) => (typeof slug === 'string' && slug !== '' ? rolePlaceholder(ctx, slug) : placeholderOfType(slug))) : placeholderOfType(roles),
+        },
+      }
+    }
     return Object.fromEntries(Object.entries(value).filter(([name]) => name !== '__proto__').map(([name, entry]) => [
       /^[A-Za-z0-9_-]{1,64}$/.test(name) ? name : 'redacted_key',
       redactRuleValue(ctx, entry, name, (sku && name === 'value') || (skus && name !== 'type' && name !== 'method')),
@@ -927,10 +974,23 @@ export function recordedCoupon(ctx: RedactionContext, code: string, row: unknown
 }
 
 const RECORDED_ROLES: ReadonlySet<string> = new Set(['customer', 'subscriber', 'wholesale'])
+/** The discount plugin's own word for a guest, in a rule condition. */
+const GUEST_ROLE = 'woo_discount_rules_guest'
 
-/** A role slug is a shop's own word and can name a person or a firm: only the closed list is kept, anything else becomes `other`. */
-export function closedCustomerRoles(slugs: readonly string[]): string[] {
-  return [...new Set(slugs.map((slug) => (RECORDED_ROLES.has(slug) ? slug : 'other')))].sort()
+/** A role slug is a shop's own word and can name a person or a firm: only the closed list is kept, any other has a placeholder. */
+function rolePlaceholder(ctx: RedactionContext, slug: string): string {
+  if (RECORDED_ROLES.has(slug) || slug === GUEST_ROLE) return slug
+  let placeholder = ctx.rolePlaceholders.get(slug)
+  if (placeholder === undefined) {
+    placeholder = `role-${ctx.rolePlaceholders.size + 1}`
+    ctx.rolePlaceholders.set(slug, placeholder)
+  }
+  return placeholder
+}
+
+/** A customer's roles as recorded: the same words and placeholders as the rule conditions. */
+export function closedCustomerRoles(ctx: RedactionContext, slugs: readonly string[]): string[] {
+  return [...new Set(slugs.map((slug) => rolePlaceholder(ctx, slug)))].sort()
 }
 
 export type RecordedCatalogueEntry = { productId: number; variationId: number; sku: string; type: string; status: string; manageStock?: boolean; stockQuantity?: number | null; virtual?: boolean } & Partial<RecordedProductDetail>
@@ -950,6 +1010,8 @@ export type WooRecording = {
   droppedMetaEntries?: number
   catalogue: RecordedCatalogueEntry[]
   taxRates: RecordedTaxRate[]
+  /** Tax rates of the shop that hold for some postcodes or cities only. They are not in `taxRates`: a rate here has no such limit. */
+  limitedTaxRates?: number
   /** Schema 2: the shop's rules, coupons, catalogue structure and roles. */
   shop?: RecordedShop
 }

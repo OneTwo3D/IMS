@@ -160,7 +160,7 @@ export type QuoteFacts = {
   baseCurrency?: string
   /**
    * Replay of a past order only, never gathered: what each product's line came to on that order. Given, step 3 puts these amounts on the lines and
-   * computes no discount. `subtotal`: after price-change rules, before discounts; `total`: after all discounts. Both without VAT, quote currency.
+   * computes no discount. `subtotal`: after price-change rules, before discounts; `total`: after all discounts. Both without VAT, quote currency, with the decimals the order stores.
    */
-  recordedLines?: { productId: string; subtotal: Money; total: Money }[]
+  recordedLines?: { productId: string; subtotal: ExactAmount; total: ExactAmount }[]
 }
