@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { canMarkShipped, canRefundOrder, describeOwedUnits, summariseFulfilment } from '../lib/domain/sales/fulfilment-summary'
+import { canMarkShipped, canRefundOrder, describeOwedUnits, markShippedConfirmText, owedUnitsRefusal, summariseFulfilment } from '../lib/domain/sales/fulfilment-summary'
 import { packingSlipRefusal, orderPackingSlipAvailable, packingSlipUrl, selectShipmentsForSlip } from '../lib/domain/sales/packing-slip-scope'
 
 test('no summary for statuses that already say it, or with no shipments', () => {
@@ -65,7 +65,8 @@ test('Mark as shipped needs every parcel dispatched and nothing owed', () => {
     for (const [name, shipmentStatuses] of parcels) {
       for (const outstandingQty of [null, 0, 3]) {
         const expected = ['ALLOCATED', 'PICKING', 'PACKING'].includes(status) && name === 'all' && outstandingQty === 0
-        assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty }), expected, `${status} ${name} ${outstandingQty}`)
+        assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty, archived: false }), expected, `${status} ${name} ${outstandingQty}`)
+        assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty, archived: true }), false, 'an archived order cannot change status')
       }
     }
   }
@@ -77,4 +78,18 @@ test('the refusal names each order line once, and a kit line without a component
     describeOwedUnits([{ lineId: 'k', label: 'KIT', outstandingQty: 3 }, { lineId: 'k', label: 'KIT', outstandingQty: 6 }, { lineId: 'b', label: 'SKU-B', outstandingQty: 1 }]),
     'KIT (kit parts outstanding), SKU-B (1 outstanding)',
   )
+})
+
+test('the owed-units refusal advises only what the order page offers in that status', () => {
+  const owed = [{ lineId: 'a', label: 'SKU-A', outstandingQty: 3 }]
+  for (const status of ['ALLOCATED', 'PICKING', 'PACKING']) assert.match(owedUnitsRefusal(owed, status), /refund them if they will not be sent/, status)
+  for (const status of ['PENDING_PAYMENT', 'ON_HOLD', 'PROCESSING']) {
+    assert.match(owedUnitsRefusal(owed, status), /SKU-A \(3 outstanding\)\. It cannot be marked as shipped until they are shipped or refunded\.$/, status)
+  }
+})
+
+test('the confirm of Mark as shipped promises neither an e-mail nor a completion', () => {
+  assert.match(markShippedConfirmText(false), /may get a dispatch e-mail\.$/)
+  assert.doesNotMatch(markShippedConfirmText(false), /WooCommerce/)
+  assert.match(markShippedConfirmText(true), /may get a dispatch e-mail\. For a shop order IMS also asks WooCommerce to complete it\./)
 })

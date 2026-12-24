@@ -59,9 +59,12 @@ export function describeOwedUnits(shortfall: ReadonlyArray<{ lineId: string; lab
     .join(', ')
 }
 
-export function owedUnitsRefusal(shortfall: Parameters<typeof describeOwedUnits>[0]): string {
-  return `This order still owes units that have not shipped: ${describeOwedUnits(shortfall)}. `
-    + 'Ship them (Create Shipments), or refund them if they will not be sent. Then mark the order as shipped.'
+/** `orderStatus` is the status at the refusal: the order page offers Create Shipments and Refund only while the parcels are being worked. */
+export function owedUnitsRefusal(shortfall: Parameters<typeof describeOwedUnits>[0], orderStatus: string | undefined): string {
+  const owed = `This order still owes units that have not shipped: ${describeOwedUnits(shortfall)}. `
+  return owed + (orderStatus !== undefined && SUMMARISED_ORDER_STATUSES.has(orderStatus)
+    ? 'Ship them (Create Shipments), or refund them if they will not be sent. Then mark the order as shipped.'
+    : 'It cannot be marked as shipped until they are shipped or refunded.')
 }
 
 /** Order statuses in which parcels are being worked: a partly shipped order waits in one of these. */
@@ -88,11 +91,25 @@ export function canMarkShipped(input: {
   status: string
   shipmentStatuses: readonly string[]
   outstandingQty: number | null
+  /** The server refuses a status change on an archived order. */
+  archived: boolean
 }): boolean {
-  return IN_FULFILMENT.has(input.status)
+  return !input.archived
+    && IN_FULFILMENT.has(input.status)
     && input.shipmentStatuses.length > 0
     && input.shipmentStatuses.every((status) => status === 'SHIPPED')
     && input.outstandingQty === 0
+}
+
+/**
+ * The confirm of "Mark as shipped". The dispatch e-mail and the WooCommerce completion both depend on settings and on the
+ * shop order, so neither is promised.
+ */
+export function markShippedConfirmText(shopOrder: boolean): string {
+  return 'Mark this order as shipped?\n\nNothing is left to send. The customer may get a dispatch e-mail.'
+    + (shopOrder
+      ? ' For a shop order IMS also asks WooCommerce to complete it. Nothing is sent while sending to WooCommerce is on hold, and an order that is cancelled or fully refunded in WooCommerce is left as it is.'
+      : '')
 }
 
 export const FULFILMENT_TONE_CLASS: Record<FulfilmentTone, string> = {

@@ -731,7 +731,7 @@ export function describeExternalFulfillmentShortfall(
   return 'External fulfillment would mark this order shipped without covering everything ordered: '
     + `${detail}. The goods have already left the warehouse, so recording the smaller quantity would `
     + 'under-book stock movement and COGS permanently. Allocate and add the missing units to a '
-    + 'shipment, or refund the units that will not be sent.'
+    + 'shipment, or refund the units that will not be sent (Refund is offered on a partly shipped order that is Allocated, Picking or Packing).'
 }
 
 /**

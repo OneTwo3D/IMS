@@ -2,6 +2,7 @@ import './scratch-database-setup' // FIRST: refuses to load unless the scratch D
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 import { canMarkShipped, canRefundOrder } from '@/lib/domain/sales/fulfilment-summary'
+import { WAITING_REFUND_REFUSAL } from '@/lib/domain/sales/waiting-refund-text'
 import { BATCH_TYPES, withShopOrder, type ShopRefundScenario } from './shop-refund-fixtures'
 
 /**
@@ -46,7 +47,7 @@ async function buttons(s: ShopRefundScenario) {
   const shipments = await s.db.shipment.findMany({ where: { orderId: s.orderId }, select: { status: true } })
   return {
     refund: canRefundOrder({ status: order.status, refundStatus: order.refundStatus, partlyShipped: order.partlyShipped === true, exchangeOffered: false }),
-    markShipped: canMarkShipped({ status: order.status, shipmentStatuses: shipments.map((row) => row.status), outstandingQty: order.shipmentOutstandingQty }),
+    markShipped: canMarkShipped({ status: order.status, shipmentStatuses: shipments.map((row) => row.status), outstandingQty: order.shipmentOutstandingQty, archived: order.archived }),
   }
 }
 
@@ -189,7 +190,7 @@ test('a warehouse despatch of a short order is still refused, and accepted once 
     const short = await despatch()
     assert.equal(short.success, false)
     assert.equal(short.success ? '' : short.refusal, 'coverage_shortfall')
-    assert.match(short.success ? '' : short.error, /or refund the units that will not be sent\.$/)
+    assert.match(short.success ? '' : short.error, /or refund the units that will not be sent \(Refund is offered on a partly shipped order that is Allocated, Picking or Packing\)\.$/)
     await s.refund(3)
     const accepted = await despatch()
     assert.equal(accepted.success, true, accepted.success ? '' : accepted.error)
@@ -210,5 +211,63 @@ test('a short despatch warns with the two ways to finish the order', { skip }, a
     const warnings = await s.activity('shipped_short')
     assert.equal(warnings.length, 1)
     assert.match(String(warnings[0]!.description), /Allocate and ship the remainder, or refund the units that will not be sent and then mark the order as shipped\.$/)
+  })
+})
+
+/**
+ * Line A (2 units) ships; line B (3 units) is refunded but the refund's accounting fails. Closing now would trim B's
+ * allocation and its posted amount, the retry would relieve nothing and Allocated Inventory would stay at 12.
+ */
+for (const kit of [false, true]) {
+  for (const where of ['shop', 'IMS'] as const) {
+    test(`a refund waiting for its accounting (${kit ? 'kit' : 'product'}, ${where} refund): Shipped is refused until the retry succeeds`, { skip }, async () => {
+      await withShopOrder({ kit, lines: [2, 3] }, async (s) => {
+        await s.batch()
+        await s.ship(2)
+        await s.batch()
+        const [, lineB] = s.lines
+        const refundId = await s.refundFailingStaging(3, { inIms: where === 'IMS', lines: [{ lineId: lineB!, qty: 3 }] })
+        assert.equal((await (await actions()).getSalesOrder(s.orderId))!.refundWaitingAccounting, true)
+        const before = await snapshot(s)
+
+        const refused = await markShipped(s)
+        assert.equal(refused.success, false)
+        assert.equal(refused.error, WAITING_REFUND_REFUSAL)
+        const { applySalesOrderStatusTransition } = await actions()
+        const { INTERNAL_STATUS_TRANSITION_BYPASS } = await import('@/lib/sales/status-transition-bypass')
+        const bypassed = await applySalesOrderStatusTransition(s.orderId, 'SHIPPED', undefined, { internalBypassToken: INTERNAL_STATUS_TRANSITION_BYPASS })
+        assert.equal(bypassed.error, WAITING_REFUND_REFUSAL)
+        assert.notEqual(bypassed.permanent, true)
+        assert.deepEqual(await snapshot(s), before)
+
+        await s.retry(refundId)
+        assert.equal((await (await actions()).getSalesOrder(s.orderId))!.refundWaitingAccounting, false)
+        const accepted = await markShipped(s)
+        assert.equal(accepted.success, true, accepted.error)
+        await s.batch()
+        const balances = await s.balances()
+        assert.deepEqual({ unearned: balances.unearned, allocated: balances.allocated }, { unearned: 0, allocated: 0 })
+        assert.equal((await s.stockOf()).reserved, 0)
+      })
+    })
+  }
+}
+
+test('a refund whose credit note alone is held does not block Shipped', { skip }, async () => {
+  await withShopOrder({ lines: [2, 3] }, async (s) => {
+    await s.batch()
+    await s.ship(2)
+    await s.batch()
+    const [, lineB] = s.lines
+    const refunded = await s.refund(3, { lines: [{ lineId: lineB!, qty: 3 }] })
+    // Staged, with the flag still set: what a held credit note leaves behind.
+    await s.db.salesOrderRefund.update({ where: { id: refunded.createdRefund.id }, data: { accountingRetryRequired: true } })
+    assert.deepEqual(await buttons(s), { refund: true, markShipped: true })
+    assert.equal((await (await actions()).getSalesOrder(s.orderId))!.refundWaitingAccounting, false)
+    const accepted = await markShipped(s)
+    assert.equal(accepted.success, true, accepted.error)
+    await s.batch()
+    assert.deepEqual(await s.balances(), CLOSED_BOOKS)
+    assert.equal((await s.stockOf()).reserved, 0)
   })
 })
