@@ -368,7 +368,8 @@ export async function receiveTransferInTx(tx: Prisma.TransactionClient, id: stri
     select: { id: true, productId: true, costLayerSnapshot: true },
   })
   const snapshotByLineId = new Map(linesWithSnapshots.map((l) => [l.id, l.costLayerSnapshot]))
-  const productIds = transfer.lines.map((line) => line.productId)
+  // Sorted, so that two receipts insert missing stock rows in the same order.
+  const productIds = [...new Set(transfer.lines.map((line) => line.productId))].sort()
   if (productIds.length > 0) {
     await tx.stockLevel.createMany({
       data: productIds.map((productId) => ({
@@ -519,7 +520,8 @@ export async function receiveTransferPartialInTx(
   // Empty plan = the selected lines are already fully received (e.g. an
   // idempotent retry whose first submit completed them) — a no-op success,
   // not an error.
-  const planProductIds = [...new Set(plan.map((p) => lineById.get(p.lineId)!.productId))]
+  // Sorted, so that two receipts insert missing stock rows in the same order.
+  const planProductIds = [...new Set(plan.map((p) => lineById.get(p.lineId)!.productId))].sort()
   await tx.stockLevel.createMany({
     data: planProductIds.map((productId) => ({ productId, warehouseId: transfer.toWarehouseId, quantity: 0 })),
     skipDuplicates: true,
