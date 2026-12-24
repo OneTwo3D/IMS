@@ -7440,9 +7440,9 @@ model CartComparisonResult {
   status            String    // 'MATCH' | 'PASS_INPUT_CHANGED' | 'FAIL' | 'SKIPPED'
   cause             String?
   skipReason        String?
-  region            String
+  region            String?
   tradeAccount      Boolean
-  currency          String
+  currency          String?
   orderCreatedAt    DateTime
   parts             Json      // the seven amounts: the shop's, the engine's, the difference
   marks             Json      // code words about the case

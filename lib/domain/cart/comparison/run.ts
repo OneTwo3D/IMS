@@ -1,5 +1,6 @@
 import { readWcShippingLineCourierKey } from '@/lib/connectors/woocommerce/sync/courier-key'
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
+import { sumExact, toMoney } from '../quote/money'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { surchargeMismatches } from '../providers/woo-reference'
 import type { ShippingOption } from '../providers/types'
@@ -10,8 +11,8 @@ import { ENGINE_VERSION, type Quote, type QuoteFacts, type QuoteInput } from '..
 import { classify, type ChangeEvidence, type ComparisonCause, type ComparisonSkip, type ComparisonStatus, type PartDiff } from './classify'
 import { allEqual, channelSkip, comparePartsOf, madeByStaff, storedTotalSkip, wooTreatmentOf } from './compare'
 import {
-  BASE_CURRENCY, identityOf, instantOf, legacyDutySkip, quoteInputFromWcOrder, settledDeps, shipToOf, shippingLinesOf, wooPartsOf,
-  type ReplayCatalogue, type ReplayMode, type WcOrderFacts, type WooParts,
+  BASE_CURRENCY, discountSourcesOf, identityOf, instantOf, legacyDutySkip, quoteInputFromWcOrder, saleRunsAt, settledDeps, shipToOf, shippingLinesOf, wooPartsOf,
+  type DiscountSources, type ReplayCatalogue, type ReplayMode, type WcOrderFacts, type WooParts,
 } from './from-wc-order'
 import { regionOf, type Region } from './region'
 import { redactTrace } from './trace-redaction'
@@ -23,6 +24,13 @@ import { redactTrace } from './trace-redaction'
  */
 
 export const MAX_ORDERS_PER_RUN = 200
+/** A LIVE run asks for more than its cap, so that orders left for a later run do not keep those behind them waiting. */
+const PENDING_PER_CAP = 4
+const MAX_PENDING = 400
+/** The orders a REPLAY run reads from the shop at most. */
+const MAX_REPLAY_READS = 1000
+/** An order older than this that is left for later because of its own state is given up. */
+const GIVE_UP_AFTER_MS = 7 * 24 * 60 * 60 * 1000
 
 export type ComparisonKind = 'LIVE' | 'REPLAY'
 export type OrderRef = { salesOrderId: string; externalOrderId: string; orderCreatedAt: string }
@@ -30,7 +38,8 @@ export type OrderSelection = { from: Date; to: Date; regions: Region[] }
 
 export type ComparisonRow = {
   salesOrderId: string; kind: ComparisonKind; status: ComparisonStatus; cause: ComparisonCause | null; skipReason: string | null
-  region: Region; tradeAccount: boolean; currency: string; orderCreatedAt: Date
+  /** Null, as `currency` is, only on a given-up order the shop's record of which could not be read. */
+  region: Region | null; tradeAccount: boolean; currency: string | null; orderCreatedAt: Date
   parts: PartDiff[]; marks: string[]
   recordedFxRate: string | null; imsFxRate: string | null; fxRateDiffers: boolean
   surchargePercent: string | null; surchargeDiffers: boolean
@@ -38,15 +47,18 @@ export type ComparisonRow = {
   trace: unknown; engineVersion: number; comparedAt: Date
 }
 
+/** The GBP prices observed last at or before an instant, and whether an observation of the product follows it (a price changed since). */
+export type PriceInForce = { regularPrice: string | null; salePrice: string | null; changedSince: boolean }
+
 export type ComparisonPorts = {
   /** The setting or key a run of this kind cannot do without, by name, or null. Asked before anything else. */
   missingSetting: (kind: ComparisonKind) => Promise<string | null>
-  /** LIVE only: states when the comparison was first on, where nothing states it yet. Never overwrites. */
-  startLiveComparison: (now: Date) => Promise<void>
+  /** LIVE only: states when the comparison was first on, where nothing states it yet; never overwrites. False where what is stated cannot be read. */
+  startLiveComparison: (now: Date) => Promise<boolean>
   /** LIVE only: a row per product whose GBP regular or sale price differs from its latest one. */
   recordPriceObservations: (now: Date) => Promise<void>
-  /** Those of the products whose price was observed to change after `since`; a first observation is no change. */
-  priceChangedProducts: (productIds: string[], since: Date) => Promise<string[]>
+  /** By product id; a product with no observation at or before `at` has no entry. */
+  pricesInForce: (productIds: string[], at: Date) => Promise<Map<string, PriceInForce>>
   /** LIVE only. IMS product id to the currencies the shop holds a fixed price in. Throws on a refused read. */
   fixedPriceProducts: () => Promise<Map<string, string[]>>
   /** Aelia's markup per currency. Throws on a refused read. */
@@ -58,8 +70,9 @@ export type ComparisonPorts = {
   tradeRoles: () => Promise<string[]>
   /** WooCommerce orders not yet compared LIVE, oldest first. */
   pendingOrders: (limit: number) => Promise<OrderRef[]>
-  olderOrders: (selection: OrderSelection, limit: number) => Promise<OrderRef[]>
-  /** `code` is a word, never a message. 'not_found': the shop has no such order, which is no failed read. */
+  /** Orders of the selection without those of `tried`; never compared first, then the longest ago compared. */
+  olderOrders: (selection: OrderSelection, limit: number, tried: string[]) => Promise<OrderRef[]>
+  /** `code` is a word, never a message. 'not_found': the shop's own answer that it has no such order, which is no failed read. */
   readOrder: (externalOrderId: string) => Promise<{ ok: true; order: WcFullOrder } | { ok: false; code: string }>
   /**
    * The shop's sources as they are now, for this order: products are keyed by IMS product id, coupons by `couponKeyOf(code)`, roles by the shop's
@@ -78,13 +91,17 @@ export type ComparisonPorts = {
 }
 
 export type ComparisonOptions = { kind: ComparisonKind; maxOrders: number; now: Date; selection?: OrderSelection }
-export type StopReason = 'budget_spent' | 'unconfigured' | 'shop_unreadable'
+export type StopReason = 'budget_spent' | 'unconfigured' | 'provider_refused' | 'shop_unreadable'
 export type ComparisonSummary = {
   compared: number; matched: number; passed: number; failed: number; skipped: number; notCompared: number; errors: number
+  /** Of `skipped`: orders given up after seven days. */
+  gaveUp: number
+  /** REPLAY: orders read from the shop that are in none of the regions asked for, and whether orders of the selection were left untried. */
+  outOfRegion: number; more: boolean
   stopped: StopReason | null; missing?: string
 }
 
-export type Retry = 'provider' | 'budget_spent' | 'unconfigured' | 'business_id' | 'balances'
+export type Retry = 'provider' | 'budget_spent' | 'unconfigured' | 'provider_refused' | 'business_id' | 'balances'
 type LineFact = { productId: string; unitPrice: string; regularUnitPrice: string }
 type ShippingLine = WcFullOrder['shipping_lines'][number]
 
@@ -118,42 +135,92 @@ export function chooseShippingOption(lines: ShippingLine[], options: ShippingOpt
   return name === '' ? null : only(paid.filter((option) => labelOf(option.label) === name))
 }
 
-// Codes of questions that were never put to a provider, or that it refused as they are: asking again gives the same, so the order fails.
-const NOT_ASKED: ReadonlySet<string> = new Set(['product_terms_unknown', 'calcurates_no_address', 'calcurates_weight_missing', 'calcurates_bad_line', 'dutify_bad_request'])
+// Codes of questions that were never put to a provider, or that it refuses as they are: asking again gives the same, so the order fails.
+const NOT_ASKED = ['product_terms_unknown', 'calcurates_no_address', 'calcurates_weight_missing', 'calcurates_bad_line', 'dutify_bad_request']
+const FINAL = {
+  shipping: new Set([...NOT_ASKED, 'http_400', 'http_422']),
+  duty: new Set([...NOT_ASKED, 'dutify_http_400', 'dutify_http_422']),
+  balances: new Set(NOT_ASKED),
+}
+// Codes that speak of the key or the account, not of the order: every other order would get the same.
+const KEY_REFUSED: Record<keyof typeof FINAL, ReadonlySet<string>> = {
+  shipping: new Set(['http_401', 'http_403', 'http_429']),
+  duty: new Set(['dutify_auth', 'dutify_quota', 'dutify_rate_limited']),
+  balances: new Set(),
+}
+const ENDS_THE_RUN: ReadonlySet<string> = new Set(['budget_spent', 'unconfigured', 'provider_refused'])
 
 /** Why the order is to be tried again instead of judged: an answer is missing that another run may get. `shipping`: whether the quote needs a provider's price. */
 export function retryReasonOf(facts: QuoteFacts, need: { shipping: boolean }): Retry | null {
   const found: Retry[] = []
-  for (const answer of [need.shipping ? facts.shipping : undefined, facts.duty, facts.balances]) {
-    if (!answer || answer.ok || answer.reason === 'not_requested' || NOT_ASKED.has(answer.code)) continue
-    found.push(answer.code === 'budget_spent' ? 'budget_spent' : answer.reason === 'unconfigured' ? 'unconfigured' : answer === facts.balances ? 'balances' : 'provider')
+  for (const source of ['shipping', 'duty', 'balances'] as const) {
+    const answer = source === 'shipping' && !need.shipping ? undefined : facts[source]
+    if (!answer || answer.ok || answer.reason === 'not_requested' || FINAL[source].has(answer.code)) continue
+    found.push(answer.code === 'budget_spent' ? 'budget_spent'
+      : answer.reason === 'unconfigured' ? 'unconfigured'
+        : KEY_REFUSED[source].has(answer.code) ? 'provider_refused'
+          : source === 'balances' ? 'balances' : 'provider')
   }
   if (facts.businessId?.state === 'unavailable') found.push('business_id')
   // What ends the run comes first.
-  return found.find((reason) => reason === 'budget_spent' || reason === 'unconfigured') ?? found[0] ?? null
+  return found.find((reason) => ENDS_THE_RUN.has(reason)) ?? found[0] ?? null
 }
 
 /**
  * Price evidence of the lines: what the shop's records say of EVERY line whose live price differs from the order's. One changed product excuses no
- * other line; the two kinds may be mixed over lines.
+ * other line; the two kinds may be mixed over lines. `earlier`: the lines as the engine prices them with the prices in force at the order, of the
+ * products whose price changed since; a line has that evidence only where this arrives at the order's unit price. (A WooCommerce order stores no
+ * regular price of its own, so there is none to hold it against.)
  */
-export function priceEvidenceOf({ live, recorded, observed, fixed, currency }: {
-  live: LineFact[]; recorded: LineFact[]; observed: ReadonlySet<string>; fixed: ReadonlyMap<string, string[]>; currency: string
+export function priceEvidenceOf({ live, recorded, earlier, fixed, currency }: {
+  live: LineFact[]; recorded: LineFact[]; earlier: LineFact[]; fixed: ReadonlyMap<string, string[]>; currency: string
 }): { priceChangedSince: boolean; fixedCurrencyPrice: boolean } {
   const priceOf = (lines: LineFact[]) => new Map(lines.map((line) => [line.productId, `${toDecimal(line.unitPrice).toFixed(2)} ${toDecimal(line.regularUnitPrice).toFixed(2)}`]))
+  const unitOf = (lines: LineFact[]) => new Map(lines.map((line) => [line.productId, toDecimal(line.unitPrice).toFixed(2)]))
   const [now, then] = [priceOf(live), priceOf(recorded)]
+  const [ordered, before] = [unitOf(recorded), unitOf(earlier)]
   const differing = [...new Set([...now.keys(), ...then.keys()])].filter((productId) => now.get(productId) !== then.get(productId))
+  const changed = (productId: string) => before.has(productId) && before.get(productId) === ordered.get(productId)
   const isFixed = (productId: string) => currency !== BASE_CURRENCY && (fixed.get(productId)?.includes(currency) ?? false)
-  const explained = differing.every((productId) => observed.has(productId) || isFixed(productId))
-  return { priceChangedSince: explained && differing.some((productId) => observed.has(productId)), fixedCurrencyPrice: explained && differing.some(isFixed) }
+  const explained = differing.every((productId) => changed(productId) || isFixed(productId))
+  return { priceChangedSince: explained && differing.some(changed), fixedCurrencyPrice: explained && differing.some(isFixed) }
 }
 
 /** The mark of a changed rule or coupon the order used, or a rule the live quote applied that changed after the order (a new one). */
 export function ruleChangedSince(marks: string[], live: Quote, rules: QuoteFacts['rules'], createdAt: string): boolean {
   if (marks.includes('edited_since_order')) return true
   if (!rules?.ok) return false
-  const applied = new Set(live.trace.filter((entry) => entry.code === 'rule_applied').map((entry) => String(entry.detail.ruleId)))
-  return rules.rules.some((rule) => applied.has(rule.id) && rule.modifiedAt !== null && Date.parse(rule.modifiedAt) > Date.parse(createdAt))
+  const applied = appliedRules(live)
+  return rules.rules.some((rule) => applied.has(rule.id) && changedAfter(rule.modifiedAt, createdAt))
+}
+
+const appliedRules = (live: Quote) => new Set(live.trace.filter((entry) => entry.code === 'rule_applied').map((entry) => String(entry.detail.ruleId)))
+const changedAfter = (modifiedAt: string | null, since: string) => modifiedAt !== null && Date.parse(modifiedAt) > Date.parse(since)
+
+/**
+ * Rule or coupon evidence, per source: that something changed (`ruleChangedSince`) excuses no discount of something that did not. A coupon whose
+ * discount in the quote differs from the order's must itself have changed since; the automatic rules are one source, of which at least one must
+ * have. `otherSources`: that source differs and also holds a rule that did not change.
+ */
+function discountEvidenceOf(changed: boolean, sources: DiscountSources, live: Quoted, createdAt: string): { changed: boolean; otherSources: boolean } {
+  const none = { changed: false, otherSources: false }
+  if (!changed) return none
+  const taken = new Map<number, string>()
+  for (const { code, detail } of live.quote.trace) if (code === 'coupon_applied') taken.set(Number(detail.index), String(detail.amount))
+  const couponChanged = (index: number) => {
+    const fact = live.facts.coupons?.find((coupon) => coupon.index === index)
+    return fact?.state === 'found' && changedAfter(fact.modifiedAt, createdAt)
+  }
+  if (sources.coupons.some((coupon) => toMoney(taken.get(coupon.index) ?? '0') !== coupon.discount && !coupon.changed && !couponChanged(coupon.index))) return none
+
+  if (toMoney(sumExact(live.quote.lines.map((line) => line.ruleDiscount))) === sources.rules.discount) return { changed: true, otherSources: false }
+  const rules = new Map(sources.rules.used.map((rule) => [rule.id, rule.changed]))
+  const stated = live.facts.rules?.ok ? live.facts.rules.rules : []
+  for (const id of appliedRules(live.quote)) {
+    rules.set(id, rules.get(id) === true || changedAfter(stated.find((rule) => rule.id === id)?.modifiedAt ?? null, createdAt))
+  }
+  const states = [...rules.values()]
+  return states.includes(true) ? { changed: true, otherSources: states.includes(false) } : none
 }
 
 // What an order's recorded facts settle and a live replay has to gather again, as the live quote did.
@@ -179,7 +246,7 @@ export function replayOverlay(replay: WcOrderFacts, live: QuoteFacts, shippingOp
 // --- The sources of one order ---
 
 /** Each question once: an equal one is answered from memory, with a copy, so that no two quotes share a fact. */
-function remembered<A extends unknown[], R>(call: (...args: A) => Promise<R>): (...args: A) => Promise<R> {
+export function remembered<A extends unknown[], R>(call: (...args: A) => Promise<R>): (...args: A) => Promise<R> {
   const answers = new Map<string, Promise<R>>()
   return async (...args) => {
     const key = JSON.stringify(args)
@@ -189,43 +256,71 @@ function remembered<A extends unknown[], R>(call: (...args: A) => Promise<R>): (
   }
 }
 
+type Sources = { deps: QuoteDeps; refused: () => 'shop' | 'source' | null }
+
 /** The order's sources, shared by its passes and replays. `refused()`: a read was refused, which the quote itself may not show. */
-function sourcesOf(live: QuoteDeps): { deps: QuoteDeps; refused: () => boolean } {
-  let refused = false
-  const noted = <A extends unknown[], R>(call: (...args: A) => Promise<R>) => remembered(async (...args: A) => {
+function sourcesOf(live: QuoteDeps): Sources {
+  const refused = new Set<'shop' | 'source'>()
+  const noted = <A extends unknown[], R>(kind: 'shop' | 'source', call: (...args: A) => Promise<R>) => remembered(async (...args: A) => {
     try {
       return await call(...args)
     } catch (error) {
-      refused = true
+      refused.add(kind)
       throw error
     }
   })
-  const catalogue = noted(live.catalogue)
+  const catalogue = noted('shop', live.catalogue)
   const options = remembered((request: Parameters<QuoteDeps['shipping']['options']>[0]) => live.shipping.options(request))
   const duty = remembered((request: Parameters<QuoteDeps['duty']['quote']>[0]) => live.duty.quote(request))
   const balances = remembered((codes: string[], currency: string) => live.balances.balances(codes, currency))
-  const dutyConfig = live.dutyConfig && noted(live.dutyConfig)
-  const euFeeConfig = live.euFeeConfig && noted(live.euFeeConfig)
+  const dutyConfig = live.dutyConfig && noted('source', live.dutyConfig)
+  const euFeeConfig = live.euFeeConfig && noted('source', live.euFeeConfig)
   const deps: QuoteDeps = {
     db: live.db, businessIds: live.businessIds, shipping: { options }, duty: { quote: duty }, balances: { balances },
     catalogue: async () => {
       const read = await catalogue()
-      if (!read.ok) refused = true
+      if (!read.ok) refused.add('shop')
       return read
     },
-    rules: remembered(live.rules), coupons: noted(live.coupons), roles: live.roles,
+    rules: noted('shop', live.rules), coupons: noted('shop', live.coupons), roles: live.roles,
     ...(dutyConfig && { dutyConfig }), ...(euFeeConfig && { euFeeConfig }),
   }
-  return { deps, refused: () => refused }
+  return { deps, refused: () => (refused.has('shop') ? 'shop' : refused.has('source') ? 'source' : null) }
+}
+
+/** For a REPLAY: every source of the shop, and the shipping and identifier services, throw; `ask` throws where one was reached, caught or not. */
+export function sealedFrom(live: QuoteDeps): { deps: QuoteDeps; ask: <T>(run: () => Promise<T>) => Promise<T> } {
+  let reached = false
+  const never = async (): Promise<never> => {
+    reached = true
+    throw new Error('not_in_a_replay')
+  }
+  return {
+    deps: { ...live, shipping: { options: never }, balances: { balances: never }, businessIds: { check: never }, catalogue: never, rules: never, coupons: never, roles: never },
+    ask: async (run) => {
+      const result = await run()
+      if (reached) throw new Error('A replay reached a source it must not call')
+      return result
+    },
+  }
 }
 
 const rulesUnread = (facts: QuoteFacts) =>
   facts.rules?.ok === false && facts.rules.unsupported.some((refusal) => refusal.why === 'rules_unreadable' || refusal.why === 'maps_unreadable')
 
-/** Thrown inside an order to leave it for a later run. */
+/** Thrown inside an order to leave it for a later run. 'shop': a read of the shop failed; 'source': one of the database or the settings. */
 class Retried extends Error {
-  constructor(readonly reason: Retry | 'source' | 'shop') {
+  constructor(readonly reason: Retry | 'not_found' | 'source' | 'shop') {
     super('retried')
+  }
+}
+
+/** A read of the shop through a port: one that throws is a failed read like a refused one. */
+async function fromShop<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read()
+  } catch {
+    throw new Retried('shop')
   }
 }
 
@@ -236,11 +331,13 @@ async function quoted(input: QuoteInput, deps: QuoteDeps, overrides: Partial<Quo
   return { input, facts, quote: computeQuote(input, facts) }
 }
 
-/** Throws `Retried` where an answer is missing. */
-function judgeable(result: Quoted, sources: { refused: () => boolean }, shipping: boolean): Quoted {
+/** Throws `Retried` where an answer is missing: first for what ends the run, then for a failed shop read, then for the order's own state. */
+function judgeable(result: Quoted, sources: Sources, shipping: boolean): Quoted {
   const reason = retryReasonOf(result.facts, { shipping })
-  if (reason) throw new Retried(reason)
-  if (sources.refused() || rulesUnread(result.facts)) throw new Retried('source')
+  if (reason && ENDS_THE_RUN.has(reason)) throw new Retried(reason)
+  const refused = rulesUnread(result.facts) ? 'shop' : sources.refused()
+  if (refused === 'shop') throw new Retried('shop')
+  if (reason ?? refused) throw new Retried((reason ?? refused)!)
   return result
 }
 
@@ -250,6 +347,8 @@ type RunWide = { fixed: Map<string, string[]>; markups: Record<string, string | 
 type Judged = {
   live: Quoted | null; replays: Partial<Record<ReplayMode, Quote>>; evidence: ChangeEvidence
   skip: ComparisonSkip | null
+  /** The pass rests on a changed rule while an unchanged one took part. */
+  otherSources?: boolean
 }
 
 const NO_EVIDENCE: ChangeEvidence = { priceChangedSince: false, ruleOrCouponChangedSince: false, manualEdit: false, fixedCurrencyPrice: false }
@@ -287,14 +386,15 @@ async function judgeLive(ports: ComparisonPorts, run: RunWide, order: WcFullOrde
   const lines = shippingLinesOf(order)
   const ask = (shippingOptionId: string | null) => quoted({ ...facts.input, shippingOptionId }, deps, facts.overrides)
 
-  // The engine chooses no option: the first pass lists them, the second is asked with the order's.
+  // The engine chooses no option: the first pass lists them, the second is asked with the order's. An order that is to be tried again is left
+  // after the first pass, before the duty provider (billed) is asked.
   let live = await ask(null)
   const chosen = lines.length > 0 ? chooseShippingOption(lines, live.quote.shippingOptions) : null
-  if (chosen) live = await ask(chosen.id)
-  const legacy = legacyDutySkip(order, live.quote.treatment)
-  if (legacy) return skipped(legacy)
   const needsShipping = lines.length > 0 && chosen?.source !== 'free_shipping'
   judgeable(live, sources, needsShipping)
+  if (chosen) live = judgeable(await ask(chosen.id), sources, needsShipping)
+  const legacy = legacyDutySkip(order, live.quote.treatment)
+  if (legacy) return skipped(legacy)
 
   const replays: Judged['replays'] = {}
   if (!differs(wooPartsOf(order), live.quote)) return { live, replays, evidence: NO_EVIDENCE, skip: null }
@@ -302,13 +402,24 @@ async function judgeLive(ports: ComparisonPorts, run: RunWide, order: WcFullOrde
   const createdAt = instantOf(order)
   const recorded = quoteInputFromWcOrder(order, catalogue, 'recorded_prices_and_discounts')
   const priced = recorded.skip === null ? runSteps(recorded.input, recorded.overrides, applyLines).lines : null
-  const observed = new Set(await ports.priceChangedProducts(live.quote.lines.map((line) => line.productId), new Date(createdAt)))
+  const history = await ports.pricesInForce(live.quote.lines.map((line) => line.productId), new Date(createdAt))
+  // The engine given the price in force at the order in place of the live one: same order, currency and rate; a sale only within its dates.
+  const earlier = runSteps(live.input, {
+    ...live.facts,
+    products: (live.facts.products ?? []).flatMap((product) => {
+      const then = history.get(product.productId)
+      if (!then?.changedSince) return []
+      const onSale = saleRunsAt(catalogue.products[product.productId], Date.parse(createdAt))
+      return [{ ...product, salesPriceBase: then.regularPrice, salePriceBase: onSale ? then.salePrice : null }]
+    }),
+  }, applyLines).lines
+  const changed = discountEvidenceOf(ruleChangedSince(facts.marks, live.quote, live.facts.rules, createdAt), discountSourcesOf(order, catalogue), live, createdAt)
   const evidence: ChangeEvidence = {
     ...(priced
-      ? priceEvidenceOf({ live: live.quote.lines, recorded: priced, observed, fixed: run.fixed, currency: order.currency })
+      ? priceEvidenceOf({ live: live.quote.lines, recorded: priced, earlier, fixed: run.fixed, currency: order.currency })
       : { priceChangedSince: false, fixedCurrencyPrice: false }),
     manualEdit: madeByStaff(order.created_via),
-    ruleOrCouponChangedSince: ruleChangedSince(facts.marks, live.quote, live.facts.rules, createdAt),
+    ruleOrCouponChangedSince: changed.changed,
   }
   const modes: ReplayMode[] = [
     ...(evidence.priceChangedSince || evidence.fixedCurrencyPrice || evidence.manualEdit ? ['recorded_prices' as const] : []),
@@ -318,7 +429,7 @@ async function judgeLive(ports: ComparisonPorts, run: RunWide, order: WcFullOrde
     const overlay = replayOverlay(quoteInputFromWcOrder(order, catalogue, mode), live.facts, chosen?.id ?? null)
     if (overlay) replays[mode] = judgeable(await quoted(overlay.input, deps, overlay.overrides), sources, needsShipping).quote
   }
-  return { live, replays, evidence, skip: null }
+  return { live, replays, evidence, skip: null, otherSources: changed.otherSources }
 }
 
 /**
@@ -331,34 +442,26 @@ async function judgeReplay(ports: ComparisonPorts, order: WcFullOrder, catalogue
   if (skip) return skipped(skip)
 
   const sources = sourcesOf(await ports.liveDeps())
-  let reached = false
-  const never = async (): Promise<never> => {
-    reached = true
-    throw new Error('not_in_a_replay')
-  }
-  const deps: QuoteDeps = {
-    ...sources.deps, shipping: { options: never }, balances: { balances: never }, businessIds: { check: never },
-    catalogue: never, rules: never, coupons: never, roles: never,
-  }
+  const sealed = sealedFrom(sources.deps)
   const ask = async (recorded: WcOrderFacts) => {
     const overrides: Partial<QuoteFacts> = { ...recorded.overrides }
     for (const key of ['duty', 'euFeeConfig', 'dutyConfig', 'taxRates'] as const) delete overrides[key]
     if (overrides.thresholdFx?.ok === false) delete overrides.thresholdFx
-    const result = await quoted(recorded.input, deps, overrides)
-    if (reached) throw new Error('A replay reached a source it must not call')
-    return judgeable(result, sources, false)
+    return judgeable(await sealed.ask(() => quoted(recorded.input, sealed.deps, overrides)), sources, false)
   }
 
   const live = await ask(facts)
   const legacy = legacyDutySkip(order, live.quote.treatment)
   if (legacy) return skipped(legacy)
-  const evidence = { ...NO_EVIDENCE, ruleOrCouponChangedSince: ruleChangedSince(facts.marks, live.quote, facts.overrides.rules, instantOf(order)) }
+  const createdAt = instantOf(order)
+  const changed = discountEvidenceOf(ruleChangedSince(facts.marks, live.quote, live.facts.rules, createdAt), discountSourcesOf(order, catalogue), live, createdAt)
+  const evidence = { ...NO_EVIDENCE, ruleOrCouponChangedSince: changed.changed }
   const replays: Judged['replays'] = {}
   if (evidence.ruleOrCouponChangedSince && differs(wooPartsOf(order), live.quote)) {
     const discounted = quoteInputFromWcOrder(order, catalogue, 'recorded_prices_and_discounts', { recordedShipping: true })
     if (discounted.skip === null) replays.recorded_prices_and_discounts = (await ask(discounted)).quote
   }
-  return { live, replays, evidence, skip: null }
+  return { live, replays, evidence, skip: null, otherSources: changed.otherSources }
 }
 
 const regionOfOrder = (order: WcFullOrder) =>
@@ -384,7 +487,11 @@ async function rowOf(ports: ComparisonPorts, run: RunWide, options: ComparisonOp
     salesOrderId: ref.salesOrderId, kind: options.kind, status: verdict.status, cause: verdict.cause, skipReason: verdict.skipReason,
     region: regionOfOrder(order), tradeAccount: roles.some((role) => run.tradeRoles.includes(role)), currency: order.currency, orderCreatedAt,
     parts: verdict.parts,
-    marks: live ? [...quoteInputFromWcOrder(order, catalogue!, 'live').marks, ...(limitedTaxRates > 0 ? ['limited_tax_rates'] : [])] : [],
+    marks: live ? [
+      ...quoteInputFromWcOrder(order, catalogue!, 'live').marks,
+      ...(limitedTaxRates > 0 ? ['limited_tax_rates'] : []),
+      ...(judged.otherSources ? ['other_discount_sources'] : []),
+    ] : [],
     recordedFxRate: fx?.rate ?? null, imsFxRate, fxRateDiffers: foreign && !sameRate,
     surchargePercent: fx ? toDecimal(fx.surchargePercent).toFixed(2) : null, surchargeDiffers,
     wooScheme, imsScheme: live?.quote.treatment?.scheme ?? null,
@@ -394,10 +501,11 @@ async function rowOf(ports: ComparisonPorts, run: RunWide, options: ComparisonOp
 
 type Outcome = ComparisonStatus | 'out_of_region'
 
-async function compareOrder(ports: ComparisonPorts, run: RunWide, options: ComparisonOptions, ref: OrderRef): Promise<Outcome> {
-  const read = await ports.readOrder(ref.externalOrderId)
-  if (!read.ok) throw new Retried(read.code === 'not_found' ? 'source' : 'shop')
+async function compareOrder(ports: ComparisonPorts, run: RunWide, options: ComparisonOptions, ref: OrderRef, seen: { order?: WcFullOrder }): Promise<Outcome> {
+  const read = await fromShop(() => ports.readOrder(ref.externalOrderId))
+  if (!read.ok) throw new Retried(read.code === 'not_found' ? 'not_found' : 'shop')
   const { order } = read
+  seen.order = order
   const regions = options.kind === 'REPLAY' ? options.selection?.regions ?? [] : []
   if (regions.length > 0 && !regions.includes(regionOfOrder(order))) return 'out_of_region'
 
@@ -408,7 +516,7 @@ async function compareOrder(ports: ComparisonPorts, run: RunWide, options: Compa
   let limitedTaxRates = 0
   if (channel) judged = skipped(channel)
   else {
-    const shop = await ports.catalogue(order)
+    const shop = await fromShop(() => ports.catalogue(order))
     if (!shop.ok) throw new Retried('shop')
     catalogue = shop.value
     limitedTaxRates = shop.limitedTaxRates ?? 0
@@ -419,17 +527,48 @@ async function compareOrder(ports: ComparisonPorts, run: RunWide, options: Compa
   return row.status
 }
 
+/** The words of an order's own state, for which it is given up once it is old; never a fault of the run, the key or a read. */
+const OWN_STATE: ReadonlySet<string> = new Set(['provider', 'business_id', 'balances', 'not_found', 'error'])
+
+/**
+ * The row of a LIVE order that is given up: nothing was compared. Null where it is not to be given up. `order` is absent where the shop's record
+ * could not be read, and the region and currency are null then.
+ */
+function givenUp(options: ComparisonOptions, ref: OrderRef, order: WcFullOrder | undefined, word: string): ComparisonRow | null {
+  if (options.kind !== 'LIVE' || !OWN_STATE.has(word)) return null
+  // What the order says of itself may be what threw.
+  const read = <T>(value: () => T): T | null => {
+    try {
+      return value()
+    } catch {
+      return null
+    }
+  }
+  const created = order ? read(() => new Date(instantOf(order))) : null
+  const orderCreatedAt = created && !Number.isNaN(created.getTime()) ? created : new Date(ref.orderCreatedAt)
+  if (!(options.now.getTime() - orderCreatedAt.getTime() > GIVE_UP_AFTER_MS)) return null
+  return {
+    salesOrderId: ref.salesOrderId, kind: options.kind, status: 'SKIPPED', cause: null, skipReason: `not_comparable_${word}`,
+    region: order ? read(() => regionOfOrder(order)) : null, tradeAccount: false, currency: order?.currency ?? null, orderCreatedAt,
+    parts: [], marks: [], recordedFxRate: null, imsFxRate: null, fxRateDiffers: false, surchargePercent: null, surchargeDiffers: false,
+    wooScheme: null, imsScheme: null, trace: null, engineVersion: ENGINE_VERSION, comparedAt: options.now,
+  }
+}
+
 const SHOP_FAILURES_TO_STOP = 3
 
 export async function runCartComparison(ports: ComparisonPorts, options: ComparisonOptions): Promise<ComparisonSummary> {
-  const summary: ComparisonSummary = { compared: 0, matched: 0, passed: 0, failed: 0, skipped: 0, notCompared: 0, errors: 0, stopped: null }
-  if (options.kind === 'REPLAY' && !options.selection) throw new Error('A replay run needs a selection of orders')
+  const summary: ComparisonSummary = {
+    compared: 0, matched: 0, passed: 0, failed: 0, skipped: 0, notCompared: 0, errors: 0, gaveUp: 0, outOfRegion: 0, more: false, stopped: null,
+  }
+  const { selection } = options
+  if (options.kind === 'REPLAY' && !selection) throw new Error('A replay run needs a selection of orders')
   const missing = await ports.missingSetting(options.kind)
   if (missing !== null) return { ...summary, stopped: 'unconfigured', missing }
   const cap = Math.min(MAX_ORDERS_PER_RUN, Math.max(0, Math.floor(options.maxOrders) || 0))
   const live = options.kind === 'LIVE'
   if (live) {
-    await ports.startLiveComparison(options.now)
+    if (!(await ports.startLiveComparison(options.now))) return { ...summary, stopped: 'unconfigured', missing: 'cart_comparison_started_at' }
     await ports.recordPriceObservations(options.now)
   }
   if (cap === 0) return summary
@@ -442,33 +581,53 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
   }
   const run: RunWide = { ...shop, surcharges: await ports.imsSurcharges(), tradeRoles: await ports.tradeRoles() }
 
-  // More than the cap is asked for, so that orders left for a later run do not keep the queue behind them waiting.
-  const refs = live
-    ? await ports.pendingOrders(Math.min(MAX_ORDERS_PER_RUN, 2 * cap))
-    : await ports.olderOrders(options.selection!, MAX_ORDERS_PER_RUN)
+  const tried: string[] = []
+  async function* queue() {
+    if (live) {
+      yield* await ports.pendingOrders(Math.min(MAX_PENDING, PENDING_PER_CAP * cap))
+      return
+    }
+    // Page on: an order outside the regions saves no row and would otherwise come first for ever.
+    while (tried.length < MAX_REPLAY_READS) {
+      const batch = await ports.olderOrders(selection!, Math.min(MAX_ORDERS_PER_RUN, MAX_REPLAY_READS - tried.length), [...tried])
+      if (batch.length === 0) return
+      yield* batch
+    }
+  }
+
   let shopFailures = 0
-  for (const ref of refs) {
+  for await (const ref of queue()) {
     if (summary.compared + summary.skipped >= cap) break
+    tried.push(ref.salesOrderId)
+    const seen: { order?: WcFullOrder } = {}
     try {
-      const outcome = await compareOrder(ports, run, options, ref)
+      const outcome = await compareOrder(ports, run, options, ref, seen)
+      if (outcome === 'out_of_region') {
+        summary.outOfRegion++
+        continue
+      }
       shopFailures = 0
-      if (outcome === 'out_of_region') continue
       if (outcome === 'SKIPPED') summary.skipped++
       else {
         summary.compared++
         summary[outcome === 'MATCH' ? 'matched' : outcome === 'FAIL' ? 'failed' : 'passed']++
       }
     } catch (error) {
-      if (!(error instanceof Retried)) {
-        summary.errors++
-        continue
-      }
-      summary.notCompared++
-      if (error.reason === 'budget_spent' || error.reason === 'unconfigured') summary.stopped = error.reason
-      shopFailures = error.reason === 'shop' ? shopFailures + 1 : 0
+      const reason = error instanceof Retried ? error.reason : null
+      // An error that is no retry says nothing of the shop: the count of its failures is left as it is.
+      if (reason) shopFailures = reason === 'shop' ? shopFailures + 1 : 0
+      const row = givenUp(options, ref, seen.order, reason ?? 'error')
+      const saved = row !== null && (await ports.save(row).then(() => true, () => false))
+      if (saved) {
+        summary.skipped++
+        summary.gaveUp++
+      } else if (reason) summary.notCompared++
+      else summary.errors++
+      if (reason && ENDS_THE_RUN.has(reason)) summary.stopped = reason as StopReason
       if (shopFailures >= SHOP_FAILURES_TO_STOP) summary.stopped = 'shop_unreadable'
       if (summary.stopped) break
     }
   }
+  if (!live) summary.more = (await ports.olderOrders(selection!, 1, [...tried])).length > 0
   return summary
 }

@@ -73,12 +73,20 @@ test('cart comparison in the database', { skip }, async (t) => {
 
   await t.test('the start of the comparison is stated once', async () => {
     await setting(STARTED, null)
-    await ports.startLiveComparison(new Date('2026-12-01T00:00:00Z'))
-    await ports.startLiveComparison(new Date('2026-12-02T00:00:00Z'))
+    assert.equal(await ports.startLiveComparison(new Date('2026-12-01T00:00:00Z')), true)
+    assert.equal(await ports.startLiveComparison(new Date('2026-12-02T00:00:00Z')), true)
     assert.equal((await db.setting.findUnique({ where: { key: STARTED } }))?.value, '2026-12-01T00:00:00.000Z')
     await setting(STARTED, null)
     await Promise.all([1, 2, 3].map((day) => ports.startLiveComparison(new Date(Date.UTC(2026, 11, day)))))
     assert.equal(await db.setting.count({ where: { key: STARTED } }), 1)
+    for (const value of ['', 'yesterday', '1', '2026-13-40']) {
+      await setting(STARTED, value)
+      assert.equal(await ports.startLiveComparison(new Date('2026-12-02T00:00:00Z')), false, value)
+      assert.deepEqual(await ports.pendingOrders(200), [], value)
+      assert.equal((await db.setting.findUnique({ where: { key: STARTED } }))?.value, value, 'never overwritten')
+    }
+    await setting(STARTED, '2026-12-20')
+    assert.equal(await ports.startLiveComparison(new Date('2026-12-02T00:00:00Z')), true, 'a date set by hand')
   })
 
   await t.test('pending orders: WooCommerce links, not linked by hand, created since the start, not yet compared, oldest first', async () => {
@@ -113,7 +121,7 @@ test('cart comparison in the database', { skip }, async (t) => {
     await order({ created: '2026-05-31T23:00:00Z' })
     await order({ created: '2026-06-07T00:00:00Z', handLinked: true })
     await order({ created: '2026-06-07T00:00:00Z', connector: 'ebay' })
-    const of = async (regions: Parameters<typeof ports.olderOrders>[0]['regions'], limit = 200) => mine(await ports.olderOrders({ ...window, regions }, limit))
+    const of = async (regions: Parameters<typeof ports.olderOrders>[0]['regions'], limit = 200, tried: string[] = []) => mine(await ports.olderOrders({ ...window, regions }, limit, tried))
     assert.deepEqual(await of([]), [gb.id, us.id, de.id, ch.id, unknown.id])
     // An order without a readable country in the IMS is left to the run, which reads the shop's.
     assert.deepEqual(await of(['GB', 'US']), [gb.id, us.id, unknown.id])
@@ -123,6 +131,10 @@ test('cart comparison in the database', { skip }, async (t) => {
     await ports.save(rowOf(us.id))
     assert.deepEqual(await of([]), [us.id, de.id, ch.id, unknown.id, gb.id])
     assert.deepEqual(await of([], 2), [us.id, de.id])
+    assert.deepEqual(await of([], 2, [us.id, de.id]), [ch.id, unknown.id])
+    // Replayed ones come last, the longest ago compared first.
+    await ports.save(rowOf(us.id, { kind: 'REPLAY', comparedAt: new Date('2026-12-27T00:00:00Z') }))
+    assert.deepEqual(await of([]), [de.id, ch.id, unknown.id, us.id, gb.id])
   })
 
   await t.test('a price observation is added only when a price changes, and a first one is no change', async () => {
@@ -136,11 +148,13 @@ test('cart comparison in the database', { skip }, async (t) => {
     const unpriced = await product('C', {})
     const rows = (productId: string) => db.cartPriceObservation.findMany({ where: { productId }, orderBy: { firstSeenAt: 'asc' } })
     const at = (day: number) => new Date(Date.UTC(2026, 11, day))
-    const changed = (since: Date) => ports.priceChangedProducts([changing, steady, unpriced], since)
+    const inForce = async (at: Date) => Object.fromEntries(await ports.pricesInForce([changing, steady, unpriced], at))
+    const price = (regularPrice: string | null, salePrice: string | null, changedSince: boolean) => ({ regularPrice, salePrice, changedSince })
 
     await Promise.all([ports.recordPriceObservations(at(1)), ports.recordPriceObservations(at(1))])
     for (const id of [changing, steady, unpriced]) assert.equal((await rows(id)).length, 1)
-    assert.deepEqual(await changed(new Date(0)), [], 'a starting point is no change')
+    assert.deepEqual(await inForce(new Date(0)), {}, 'nothing was observed then')
+    assert.deepEqual(await inForce(at(2)), { [changing]: price('10', null, false), [steady]: price('10', '8', false), [unpriced]: price(null, null, false) })
 
     await db.product.update({ where: { id: changing }, data: { salesPriceBase: '11.0000' } })
     await db.product.update({ where: { id: unpriced }, data: { salePriceBase: '0.0000' } })
@@ -149,9 +163,10 @@ test('cart comparison in the database', { skip }, async (t) => {
     assert.deepEqual((await rows(changing)).map((row) => row.regularPrice?.toFixed(2)), ['10.00', '11.00'])
     assert.equal((await rows(steady)).length, 1)
     assert.deepEqual((await rows(unpriced)).map((row) => row.salePrice?.toFixed(2) ?? null), [null, '0.00'])
-    assert.deepEqual((await changed(at(2))).sort(), [changing, unpriced].sort())
-    assert.deepEqual(await changed(at(3)), [], 'strictly after')
-    assert.deepEqual(await ports.priceChangedProducts([], at(2)), [])
+    assert.deepEqual(await inForce(at(2)), { [changing]: price('10', null, true), [steady]: price('10', '8', false), [unpriced]: price(null, null, true) })
+    // At the instant of an observation it is the one in force.
+    assert.deepEqual((await inForce(at(3)))[changing], price('11', null, false))
+    assert.deepEqual(await ports.pricesInForce([], at(2)), new Map())
   })
 
   await t.test('a LIVE row is final, a REPLAY row replaces its own', async () => {
@@ -166,6 +181,10 @@ test('cart comparison in the database', { skip }, async (t) => {
     assert.deepEqual(stored[0]!.parts, [{ part: 'total', woo: '1.00', ims: '1.00', diff: '0.00' }])
     assert.deepEqual(stored[0]!.marks, ['edited_since_order'])
     assert.deepEqual([stored[1]!.surchargePercent?.toFixed(2), stored[1]!.imsFxRate?.toFixed(8)], ['2.00', '1.17300000'])
+    const gone = await order()
+    await ports.save(rowOf(gone.id, { status: 'SKIPPED', skipReason: 'not_comparable_not_found', region: null, currency: null, parts: [], marks: [], trace: null }))
+    const row = await db.cartComparisonResult.findUnique({ where: { salesOrderId_kind: { salesOrderId: gone.id, kind: 'LIVE' } } })
+    assert.deepEqual([row?.region, row?.currency, row?.trace, row?.skipReason], [null, null, null, 'not_comparable_not_found'])
   })
 
   await t.test('rate, surcharges and trade roles', async () => {

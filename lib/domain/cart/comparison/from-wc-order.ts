@@ -509,6 +509,12 @@ function productAtOrder(line: PricedLine, catalogue: ReplayCatalogue, fx: FxFact
   return { ...fact, salesPriceBase: own, salePriceBase: null }
 }
 
+/** Whether the product's sale, as the shop dates it now, ran at the instant. No product: there are no dates to stop it. */
+export function saleRunsAt(product: Pick<ReplayProduct, 'saleFrom' | 'saleTo'> | undefined, at: number): boolean {
+  const [from, to] = [saleInstant(product?.saleFrom ?? null, -Infinity), saleInstant(product?.saleTo ?? null, Infinity)]
+  return from !== null && to !== null && from <= at && at <= to
+}
+
 /** Every amount the order is read from is a number: a blank one is a skip, not a throw. */
 function hasBlankAmount(order: Order): boolean {
   const is = (value: unknown) => typeof value === 'number' || (typeof value === 'string' && DECIMAL_RE.test(value))
@@ -519,6 +525,57 @@ function hasBlankAmount(order: Order): boolean {
   const coupons = (order.coupon_lines ?? []) as Line[]
   return !(is(order.total) && is(order.total_tax) && lines.every((line) => is(line.subtotal) && is(line.total) && unlessAbsent(line.total_tax)) &&
     charges.every((line) => is(line.total) && unlessAbsent(line.total_tax)) && coupons.every((line) => unlessAbsent(line.discount) && unlessAbsent(line.discount_tax)))
+}
+
+type OrderCoupon = ReturnType<typeof couponsOf>[number]
+
+/** Whether a coupon line is a rule's own coupon, told by its record or else by the rule's cart label. */
+const ruleCouponIn = (labels: Set<string>) => (coupon: OrderCoupon) =>
+  coupon.infoId === 0 || (coupon.infoId === null && labels.has(normaliseWcCouponCode(coupon.code)))
+
+const isAfter = (instant: string | null, since: string) => instant !== null && Date.parse(instant) > Date.parse(since)
+
+/** The coupons the order's customer entered, in the order of the quote's codes; `position` is the coupon line's. */
+const codedCoupons = (coupons: OrderCoupon[], virtual: (coupon: OrderCoupon) => boolean) =>
+  coupons.map((coupon, position) => ({ ...coupon, position })).filter((coupon) => coupon.code !== '' && !virtual(coupon))
+
+function couponChangedSince(catalogue: ReplayCatalogue, code: string, since: string): boolean {
+  const modified = Object.hasOwn(catalogue.coupons, couponKeyOf(code)) ? catalogue.coupons[couponKeyOf(code)]!.date_modified_gmt : null
+  return typeof modified === 'string' && modified !== '' && isAfter(gmt(modified), since)
+}
+
+/** The rules the order used: those a line's record names, and those whose cart label a rule coupon line of the order carries. */
+function usedRulesOf(recordedIds: ReadonlySet<string>, ruleCoupons: OrderCoupon[], catalogue: ReplayCatalogue) {
+  const names = ruleCoupons.map((coupon) => normaliseWcCouponCode(coupon.code))
+  return liveRules(catalogue.ruleRows).filter((row) => recordedIds.has(String(row.id)) || [...ruleLabels([row])].some((label) => names.includes(label)))
+}
+
+/**
+ * The order's own discounts, ex VAT, by where each came from. `coupons`: the entered ones, `index` in the quote's codes, store credit left out
+ * (payment, no discount). `rules`: what the automatic rules took, price changes (from the lines' records) and the rules' own coupon lines, with
+ * the rules the order used. `changed`: saved after the order. For a `live` or a computed quote of an order that is no skip.
+ */
+export type DiscountSources = {
+  coupons: { index: number; discount: Money; changed: boolean }[]
+  rules: { discount: Money; used: { id: string; changed: boolean }[] }
+}
+
+export function discountSourcesOf(order: WcFullOrder, catalogue: ReplayCatalogue): DiscountSources {
+  const since = instantOf(order)
+  const coupons = couponsOf(order)
+  const virtual = ruleCouponIn(ruleLabels(liveRules(catalogue.ruleRows)))
+  const records = order.line_items.map((line) => ({ quantity: Number(line.quantity), record: wdrRecordOf(line) }))
+  const priceChanges = records.reduce(
+    (total, { quantity, record }) => (record ? total.add(record.initial.sub(record.discounted).mul(quantity)) : total), toDecimal(0))
+  const recordedIds = new Set(records.flatMap(({ record }) => record?.rules ?? []))
+  return {
+    coupons: codedCoupons(coupons, virtual).flatMap((coupon, index) =>
+      (coupon.credit ? [] : [{ index, discount: toMoney(coupon.discount), changed: couponChangedSince(catalogue, coupon.code, since) }])),
+    rules: {
+      discount: toMoney(coupons.filter(virtual).reduce((total, coupon) => total.add(coupon.discount), priceChanges)),
+      used: usedRulesOf(recordedIds, coupons.filter(virtual), catalogue).map((row) => ({ id: String(row.id), changed: isAfter(ruleChangeTime(row.modified_on), since) })),
+    },
+  }
 }
 
 const EMPTY_INPUT: QuoteInput = { lines: [], customer: { kind: 'guest' }, customerType: 'private', vatNumber: null, eori: null, shipTo: null, billTo: null, currency: BASE_CURRENCY, codes: [], shippingOptionId: null, pricedAt: '' }
@@ -542,8 +599,7 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
 
   const labels = ruleLabels(liveRules(catalogue.ruleRows))
   const coupons = couponsOf(order)
-  const virtual = (coupon: (typeof coupons)[number]) =>
-    coupon.infoId === 0 || (coupon.infoId === null && labels.has(normaliseWcCouponCode(coupon.code)))
+  const virtual = ruleCouponIn(labels)
   // A rule's coupon that is told by its name has no record of a type, which says nothing about credit.
   const named = coupons.filter((coupon) => coupon.infoId === null && virtual(coupon) && !wcCouponTextSaysStoreCredit(coupon.code, [])).map((coupon) => coupon.code.trim())
   const untyped = coupons.filter((coupon) => coupon.untyped && !wcCouponTextSaysStoreCredit(coupon.code, [])).map((coupon) => coupon.code.trim())
@@ -556,7 +612,7 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
   if (shippingLines.length === 0 && !lines.every((line) => catalogue.virtualProductIds.includes(line.productId))) return skipped('no_shipping_line')
   if (recordedShipping && shippingLines.length > 1) return skipped('two_shipping_lines')
 
-  const coded = coupons.map((coupon, position) => ({ ...coupon, position })).filter((coupon) => coupon.code !== '' && !virtual(coupon))
+  const coded = codedCoupons(coupons, virtual)
   const codes = coded.map((coupon) => coupon.code)
   const shipTo = shipToOf(order)
   const identity = identityOf(order)
@@ -582,17 +638,10 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
   // `rule_or_coupon_changed`. Store credit is left out: it is payment, not a discount, and spending it may touch its record. Using an ordinary coupon
   // does not move its modified date (read in WooCommerce's source, and seen on 98 uses of 83 coupons since September 2026). Known gap: an amount
   // changed only by code may not move the date; such an order is then a failure to look at, never a wrong pass.
-  const after = (instant: string | null) => instant !== null && Date.parse(instant) > Date.parse(pricedAt)
-  const couponChanged = coded.filter((coupon) => !coupon.credit).some(({ code }) => {
-    const modified = Object.hasOwn(catalogue.coupons, couponKeyOf(code)) ? catalogue.coupons[couponKeyOf(code)]!.date_modified_gmt : null
-    return typeof modified === 'string' && modified !== '' && after(gmt(modified))
-  })
-  // The rules the order used: those a line's record names, and those whose cart label a rule coupon line of the order carries.
-  const recordedIds = new Set(lines.flatMap((line) => line.record?.rules ?? []))
-  const ruleCoupons = coupons.filter(virtual).map((coupon) => normaliseWcCouponCode(coupon.code))
-  const usedRules = liveRules(catalogue.ruleRows).filter((row) => recordedIds.has(String(row.id)) || [...ruleLabels([row])].some((label) => ruleCoupons.includes(label)))
+  const couponChanged = coded.filter((coupon) => !coupon.credit).some(({ code }) => couponChangedSince(catalogue, code, pricedAt))
+  const usedRules = usedRulesOf(new Set(lines.flatMap((line) => line.record?.rules ?? [])), coupons.filter(virtual), catalogue)
   const marks: CaseMark[] = [
-    ...(couponChanged || usedRules.some((row) => after(ruleChangeTime(row.modified_on))) ? ['edited_since_order' as const] : []),
+    ...(couponChanged || usedRules.some((row) => isAfter(ruleChangeTime(row.modified_on), pricedAt)) ? ['edited_since_order' as const] : []),
     ...(vatRoundingFound(order) === 'undecided' ? ['vat_rounding_undecided' as const] : []),
   ]
   const country = shipTo ? destinationCountry(shipTo.country) : null

@@ -4,8 +4,8 @@ import test from 'node:test'
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
 import type { ReplayCatalogue, ReplayProduct } from '@/lib/domain/cart/comparison/from-wc-order'
 import {
-  chooseShippingOption, priceEvidenceOf, replayOverlay, retryReasonOf, ruleChangedSince, runCartComparison,
-  type ComparisonOptions, type ComparisonPorts, type ComparisonRow, type OrderRef,
+  chooseShippingOption, priceEvidenceOf, remembered, replayOverlay, retryReasonOf, ruleChangedSince, runCartComparison, sealedFrom,
+  type ComparisonOptions, type ComparisonPorts, type ComparisonRow, type OrderRef, type PriceInForce,
 } from '@/lib/domain/cart/comparison/run'
 import { fixedBalances, fixedBusinessId, fixedDuty, fixedShipping, failingDuty, failingShipping } from '@/lib/domain/cart/providers/test-providers'
 import type { DutyQuote, ShippingOption } from '@/lib/domain/cart/providers/types'
@@ -120,16 +120,16 @@ function harness(setup: Setup = {}) {
   }
   const ports: ComparisonPorts = {
     missingSetting: async () => null,
-    startLiveComparison: async () => { calls.started++ },
+    startLiveComparison: async () => { calls.started++; return true },
     recordPriceObservations: async () => { calls.priceObservations++ },
-    priceChangedProducts: async () => [],
+    pricesInForce: async () => new Map(),
     fixedPriceProducts: async () => new Map(),
     aeliaMarkups: async () => ({}),
     imsSurcharges: async () => ({}),
     imsFxRate: async () => null,
     tradeRoles: async () => [],
     pendingOrders: async (limit) => refs.slice(0, limit),
-    olderOrders: async (_selection, limit) => refs.slice(0, limit),
+    olderOrders: async (_selection, limit, tried) => refs.filter((ref) => !tried.includes(ref.salesOrderId)).slice(0, limit),
     readOrder: async (externalOrderId) => { calls.readOrder++; return { ok: true, order: orders[Number(externalOrderId) - 1]! } },
     catalogue: async () => ({ ok: true, value: setup.catalogue ?? catalogueOf() }),
     liveDeps: async () => { calls.liveDeps++; return deps },
@@ -146,6 +146,11 @@ const only = <T>(list: T[]): T => {
   return list[0]!
 }
 const verdictOf = (row: ComparisonRow) => [row.status, row.cause, row.skipReason]
+
+/** The prices in force at the order's creation, as observed, and whether a later observation exists. */
+const earlier = (regularPrice: string, over: Partial<PriceInForce> = {}, productId = 'p1') => async () =>
+  new Map([[productId, { regularPrice, salePrice: null, changedSince: true, ...over }]])
+const many = (n: number, over: Order = {}) => Array.from({ length: n }, () => wcOrder(over))
 
 // --- Pure choices ---
 
@@ -189,7 +194,7 @@ test('price evidence passes only where every line whose price differs has its ow
   const live = [lineFact('p1', '100.00'), lineFact('p2', '50.00'), lineFact('p3', '10.00')]
   const recorded = [lineFact('p1', '80.00'), lineFact('p2', '40.00'), lineFact('p3', '10.00')]
   const of = (observed: string[], fixed: [string, string[]][] = [], currency = 'EUR') =>
-    priceEvidenceOf({ live, recorded, observed: new Set(observed), fixed: new Map(fixed), currency })
+    priceEvidenceOf({ live, recorded, earlier: recorded.filter((line) => observed.includes(line.productId)), fixed: new Map(fixed), currency })
   assert.deepEqual(of(['p1', 'p2']), { priceChangedSince: true, fixedCurrencyPrice: false })
   assert.deepEqual(of(['p1']), { priceChangedSince: false, fixedCurrencyPrice: false }, 'one changed product does not excuse another line')
   assert.deepEqual(of(['p1', 'p3']), { priceChangedSince: false, fixedCurrencyPrice: false })
@@ -197,8 +202,15 @@ test('price evidence passes only where every line whose price differs has its ow
   assert.deepEqual(of([], [['p1', ['EUR']], ['p2', ['EUR']]]), { priceChangedSince: false, fixedCurrencyPrice: true })
   assert.deepEqual(of([], [['p1', ['USD']], ['p2', ['EUR']]]), { priceChangedSince: false, fixedCurrencyPrice: false })
   assert.deepEqual(of([], [['p1', ['GBP']], ['p2', ['GBP']]], 'GBP'), { priceChangedSince: false, fixedCurrencyPrice: false })
-  assert.deepEqual(priceEvidenceOf({ live, recorded: live, observed: new Set(['p1']), fixed: new Map(), currency: 'GBP' }), { priceChangedSince: false, fixedCurrencyPrice: false })
-  assert.deepEqual(priceEvidenceOf({ live: [lineFact('p1', '10.00', '12.00')], recorded: [lineFact('p1', '10.00')], observed: new Set(), fixed: new Map(), currency: 'GBP' }), { priceChangedSince: false, fixedCurrencyPrice: false })
+  assert.deepEqual(priceEvidenceOf({ live, recorded: live, earlier: live, fixed: new Map(), currency: 'GBP' }), { priceChangedSince: false, fixedCurrencyPrice: false })
+  assert.deepEqual(priceEvidenceOf({ live: [lineFact('p1', '10.00', '12.00')], recorded: [lineFact('p1', '10.00')], earlier: [], fixed: new Map(), currency: 'GBP' }), { priceChangedSince: false, fixedCurrencyPrice: false })
+  // A line whose regular price alone differs needs its own evidence too.
+  assert.deepEqual(priceEvidenceOf({
+    live: [lineFact('p1', '10.00', '12.00'), lineFact('p2', '50.00')], recorded: [lineFact('p1', '10.00'), lineFact('p2', '40.00')],
+    earlier: [lineFact('p2', '40.00')], fixed: new Map(), currency: 'GBP',
+  }), { priceChangedSince: false, fixedCurrencyPrice: false })
+  // An earlier price that does not arrive at the order's is no evidence.
+  assert.deepEqual(priceEvidenceOf({ live, recorded, earlier: [lineFact('p1', '85.00'), lineFact('p2', '40.00')], fixed: new Map(), currency: 'GBP' }), { priceChangedSince: false, fixedCurrencyPrice: false })
 })
 
 test('a rule or coupon changed since the order: the mark, or a newer rule the live quote applied', () => {
@@ -233,7 +245,7 @@ test('an overlay replay gathers shipping, duty and what depends on them live, an
 test('a matching order runs one quote and saves one row', async () => {
   const h = harness()
   const summary = await h.run()
-  assert.deepEqual(summary, { compared: 1, matched: 1, passed: 0, failed: 0, skipped: 0, notCompared: 0, errors: 0, stopped: null })
+  assert.deepEqual(summary, { compared: 1, matched: 1, passed: 0, failed: 0, skipped: 0, notCompared: 0, errors: 0, gaveUp: 0, outOfRegion: 0, more: false, stopped: null })
   const row = only(h.rows)
   assert.deepEqual([row.salesOrderId, row.kind, ...verdictOf(row)], ['so-1', 'LIVE', 'MATCH', null, null])
   assert.deepEqual([row.region, row.currency, row.tradeAccount, row.recordedFxRate, row.imsFxRate, row.fxRateDiffers, row.surchargePercent, row.surchargeDiffers], ['GB', 'GBP', false, null, null, false, null, false])
@@ -246,7 +258,7 @@ test('a matching order runs one quote and saves one row', async () => {
 
 test('price evidence gives a second quote and a pass', async () => {
   const order = wcOrder({ total: '102.00', total_tax: '17.00', line_items: [{ subtotal: '80.00', total: '80.00', product_id: 1, quantity: 1 }] })
-  const h = harness({ orders: [order], ports: { priceChangedProducts: async () => ['p1'] } })
+  const h = harness({ orders: [order], ports: { pricesInForce: earlier('80') } })
   const summary = await h.run()
   assert.equal(summary.passed, 1, JSON.stringify([summary, h.rows]))
   assert.deepEqual(verdictOf(only(h.rows)), ['PASS_INPUT_CHANGED', 'price_changed', null])
@@ -256,7 +268,7 @@ test('price evidence gives a second quote and a pass', async () => {
 
 test('a live shipping difference does not pass because of price evidence, nor because of rule evidence', async () => {
   const order = wcOrder({ total: '102.00', total_tax: '17.00', line_items: [{ subtotal: '80.00', total: '80.00', product_id: 1, quantity: 1 }] })
-  const price = harness({ orders: [order], options: [option({ net: '6.00' })], ports: { priceChangedProducts: async () => ['p1'] } })
+  const price = harness({ orders: [order], options: [option({ net: '6.00' })], ports: { pricesInForce: earlier('80') } })
   await price.run()
   assert.deepEqual(verdictOf(only(price.rows)), ['FAIL', 'shipping_rate', null])
 
@@ -271,7 +283,7 @@ test('a live duty difference does not pass because of price or rule evidence', a
     ...us, total: '87.00', total_tax: '0.00', line_items: [{ subtotal: '80.00', total: '80.00', product_id: 1, quantity: 1 }],
     fee_lines: [{ total: '2.00', meta_data: [{ key: '_wclc_fee_kind', value: 'duty_fee' }] }],
   })
-  const h = harness({ orders: [order], ports: { priceChangedProducts: async () => ['p1'] }, rules: [rule({ modifiedAt: '2026-12-27T11:00:00Z' })] })
+  const h = harness({ orders: [order], ports: { pricesInForce: earlier('80') }, rules: [rule({ modifiedAt: '2026-12-27T11:00:00Z' })] })
   await h.run()
   const row = only(h.rows)
   assert.deepEqual(verdictOf(row), ['FAIL', 'duty_quote', null], JSON.stringify(row.parts))
@@ -370,10 +382,10 @@ test('an order that cannot be read is counted notCompared and no row is saved; t
   const unreadable = { readOrder: async () => ({ ok: false as const, code: 'http_500' }) }
   const h = harness({ ports: unreadable })
   assert.deepEqual([(await h.run()).notCompared, h.rows.length], [1, 0])
-  const many = harness({ orders: [wcOrder(), wcOrder(), wcOrder(), wcOrder()], ports: unreadable })
-  const summary = await many.run()
+  const four = harness({ orders: many(4), ports: unreadable })
+  const summary = await four.run()
   assert.deepEqual([summary.stopped, summary.notCompared], ['shop_unreadable', 3])
-  const gone = harness({ orders: [wcOrder(), wcOrder(), wcOrder(), wcOrder()], ports: { readOrder: async () => ({ ok: false, code: 'not_found' }) } })
+  const gone = harness({ orders: many(4), ports: { readOrder: async () => ({ ok: false, code: 'not_found' }) } })
   assert.deepEqual([(await gone.run()).stopped, (await gone.run()).notCompared], [null, 4])
   const catalogue = harness({ ports: { catalogue: async () => ({ ok: false, code: 'http_500' }) } })
   assert.deepEqual([(await catalogue.run()).notCompared, catalogue.rows.length], [1, 0])
@@ -390,10 +402,10 @@ test('one order that throws does not stop the run, and its error text is not ret
   let n = 0
   const h = harness({
     orders: [wcOrder(), wcOrder()],
-    ports: { priceChangedProducts: async () => [], imsFxRate: async () => null, catalogue: async () => { if (n++ === 0) throw new Error('Quillfeather exploded'); return { ok: true, value: catalogueOf() } } },
+    ports: { save: async () => { if (n++ === 0) throw new Error('Quillfeather exploded') } },
   })
   const summary = await h.run()
-  assert.deepEqual([summary.errors, summary.matched, h.rows.length], [1, 1, 1])
+  assert.deepEqual([summary.errors, summary.matched], [1, 1])
   assert.ok(!JSON.stringify(summary).includes('Quillfeather'))
 })
 
@@ -520,9 +532,9 @@ test('maxOrders is capped at 200, and stuck orders do not use up the cap', async
   let asked = 0
   const h = harness({ ports: { pendingOrders: async (limit) => { asked = limit; return [] } } })
   await h.run({ maxOrders: 5000 })
-  assert.equal(asked, 200)
+  assert.equal(asked, 400)
   await h.run({ maxOrders: 10 })
-  assert.equal(asked, 20)
+  assert.equal(asked, 40)
   const orders = [wcOrder(), wcOrder(), wcOrder()]
   const stuck = harness({ orders, ports: { readOrder: async (id) => (id === '1' ? { ok: false, code: 'not_found' } : { ok: true, order: orders[Number(id) - 1]! }) } })
   const summary = await stuck.run({ maxOrders: 1 })
@@ -573,4 +585,337 @@ test('a replay neither counts nor saves an order outside the regions asked for',
   const h = harness({ orders: [wcOrder({ billing: { country: 'CH' }, shipping: { country: 'CH' } }), wcOrder()], shipping: neverShipping() })
   const summary = await h.run({ kind: 'REPLAY', maxOrders: 1, selection: SELECTION })
   assert.deepEqual([summary.compared, summary.notCompared, h.rows.map((r) => r.salesOrderId)], [1, 0, ['so-2']])
+})
+
+// --- Retries are found before a billed call ---
+
+const US = { billing: { country: 'US' }, shipping: { country: 'US' } }
+const usOrder = (over: Order = {}) => wcOrder({ ...US, total: '106.00', total_tax: '0.00', ...over })
+
+const CREDIT: CouponFact = {
+  index: 0, state: 'found', kind: 'store_credit', amount: '500.00', expiresAt: null, minimumSpend: null, maximumSpend: null, productIds: [], excludedProductIds: [],
+  categoryIds: [], excludedCategoryIds: [], excludeSaleItems: false, individualUse: false, freeShipping: false, origin: 'ordinary', perCurrency: {},
+  usageLimitReached: false, emailRestricted: false, modifiedAt: null,
+}
+
+test('an order that will be retried makes no duty call', async () => {
+  const order = usOrder({ coupon_lines: [{ code: 'gift-abc', discount: '1.00', discount_tax: '0.00', meta_data: [{ key: 'coupon_data', value: { discount_type: 'smart_coupon' } }] }] })
+  const balances = { calls: [] as unknown[], balances: async () => ({ ok: false as const, reason: 'timeout' as const, code: 'timeout' }) }
+  const h = harness({ orders: [order], coupons: [CREDIT], deps: { balances } })
+  assert.equal((await h.run()).notCompared, 1)
+  assert.deepEqual([h.calledProviders().duty, h.rows.length], [0, 0])
+
+  const fees = harness({ orders: [usOrder()], deps: { euFeeConfig: async () => { throw new Error('db') } } })
+  assert.equal((await fees.run()).notCompared, 1)
+  assert.deepEqual([fees.calledProviders().duty, fees.rows.length], [0, 0])
+})
+
+const legacyOrder = () => wcOrder({
+  billing: { country: 'DE' }, shipping: { country: 'DE' }, total: '125.00', total_tax: '19.00', fee_lines: [{ name: 'EU Import Duty', total: '3.00', meta_data: [] }],
+})
+
+test('an order with an older duty line under the low-value scheme is skipped, in both kinds, and only with every read answered', async () => {
+  const live = harness({ orders: [legacyOrder()] })
+  await live.run()
+  assert.deepEqual(verdictOf(only(live.rows)), ['SKIPPED', null, 'legacy_duty'])
+  const replay = harness({ orders: [legacyOrder()], shipping: neverShipping() })
+  await replay.run({ kind: 'REPLAY', selection: { ...SELECTION, regions: [] } })
+  assert.deepEqual(verdictOf(only(replay.rows)), ['SKIPPED', null, 'legacy_duty'])
+  const refused = harness({ orders: [legacyOrder()], deps: { dutyConfig: async () => { throw new Error('db') } } })
+  assert.equal((await refused.run()).notCompared, 1)
+  const late = harness({ orders: [legacyOrder()], shipping: failingShipping('timeout') })
+  assert.equal((await late.run()).notCompared, 1)
+  assert.equal(refused.rows.length + late.rows.length, 0)
+})
+
+// --- Three failed shop reads in a row ---
+
+const stopOf = async (h: ReturnType<typeof harness>) => {
+  const summary = await h.run()
+  return [summary.stopped, summary.notCompared, summary.errors]
+}
+const couponOrder = { coupon_lines: [{ code: 'saveten', discount: '0.00', discount_tax: '0.00', meta_data: [{ key: 'coupon_data', value: { discount_type: 'percent' } }] }] }
+
+test('a refused read of the rules, the coupons or the catalogue is a failed shop read', async () => {
+  for (const why of ['rules_unreadable', 'maps_unreadable'] as const) {
+    const rules = harness({ orders: many(5), deps: { rules: async () => ({ ok: false, unsupported: [{ ruleId: '*', why }] }) } })
+    assert.deepEqual(await stopOf(rules), ['shop_unreadable', 3, 0], why)
+  }
+  const thrown = harness({ orders: many(5), deps: { rules: async () => { throw new Error('refused') } } })
+  assert.deepEqual(await stopOf(thrown), ['shop_unreadable', 3, 0])
+  const coupons = harness({ orders: many(5, couponOrder), deps: { coupons: async () => { throw new Error('refused') } } })
+  assert.deepEqual(await stopOf(coupons), ['shop_unreadable', 3, 0])
+  const catalogue = harness({ orders: many(5), deps: { catalogue: async () => ({ ok: false, code: 'unreadable' }) } })
+  assert.deepEqual(await stopOf(catalogue), ['shop_unreadable', 3, 0])
+  // With a provider that failed too, the order is still one the shop could not be read for.
+  const both = harness({ orders: many(5), shipping: failingShipping('timeout'), deps: { rules: async () => ({ ok: false, unsupported: [{ ruleId: '*', why: 'rules_unreadable' }] }) } })
+  assert.deepEqual(await stopOf(both), ['shop_unreadable', 3, 0])
+})
+
+test('a port of the shop that throws is a failed shop read; a refused settings read is not', async () => {
+  for (const port of ['readOrder', 'catalogue'] as const) {
+    const h = harness({ orders: many(5), ports: { [port]: async () => { throw new Error('x') } } })
+    assert.deepEqual(await stopOf(h), ['shop_unreadable', 3, 0], port)
+  }
+  const config = harness({ orders: Array.from({ length: 5 }, () => usOrder()), deps: { dutyConfig: async () => { throw new Error('db') } } })
+  assert.deepEqual(await stopOf(config), [null, 5, 0])
+})
+
+test('failures count in a row: a judged order or another retry ends it, another error does not', async () => {
+  const bad = { ok: false as const, code: 'http_500' }
+  const sequence = (codes: string) => {
+    const orders = [...codes].map((c) => (c === 'e' ? wcOrder({ number: 'throws' }) : wcOrder()))
+    return harness({
+      orders,
+      ports: {
+        readOrder: async (id) => (codes[Number(id) - 1] === 'f' ? bad : codes[Number(id) - 1] === 'n' ? { ok: false, code: 'not_found' } : { ok: true, order: orders[Number(id) - 1]! }),
+        save: async (row) => { if (codes[Number(row.salesOrderId.slice(3)) - 1] === 'e') throw new Error('x') },
+      },
+    })
+  }
+  assert.deepEqual(await stopOf(sequence('ffmffm')), [null, 4, 0], 'm: judged')
+  assert.deepEqual(await stopOf(sequence('ffnff')), [null, 5, 0])
+  assert.deepEqual(await stopOf(sequence('ffeffm')), ['shop_unreadable', 3, 1])
+})
+
+// --- The seven day limit ---
+
+const OLD = '2026-12-20T08:00:00' // more than 7 days before NOW
+const oldRef = (over: Partial<ComparisonPorts> = {}) => ({ pendingOrders: async () => [{ salesOrderId: 'so-1', externalOrderId: '1', orderCreatedAt: `${OLD}Z` }], ...over })
+
+test('an order older than seven days that cannot be compared for its own state is given up', async () => {
+  const cases: [string, Setup][] = [
+    ['provider', { shipping: failingShipping('timeout') }],
+    ['not_found', { ports: { readOrder: async () => ({ ok: false, code: 'not_found' }) } }],
+    ['error', { ports: { pricesInForce: async () => { throw new Error('Quillfeather') } }, options: [option({ net: '6.00' })] }],
+  ]
+  for (const [word, setup] of cases) {
+    const h = harness({ ...setup, orders: [wcOrder({ date_created_gmt: OLD })], ports: oldRef(setup.ports) })
+    const summary = await h.run()
+    assert.deepEqual([summary.skipped, summary.gaveUp, summary.notCompared, summary.errors, summary.compared], [1, 1, 0, 0, 0], word)
+    const row = only(h.rows)
+    assert.deepEqual(verdictOf(row), ['SKIPPED', null, `not_comparable_${word}`])
+    assert.deepEqual([row.region, row.currency], word === 'not_found' ? [null, null] : ['GB', 'GBP'], word)
+    assert.deepEqual([row.trace, row.parts, row.orderCreatedAt.toISOString()], [null, [], `${OLD}.000Z`])
+    assert.ok(!JSON.stringify(row).includes('Quillfeather'))
+  }
+  const balances = { calls: [] as unknown[], balances: async () => ({ ok: false as const, reason: 'timeout' as const, code: 'timeout' }) }
+  const credit = harness({ orders: [usOrder({ date_created_gmt: OLD, coupon_lines: [{ code: 'gift-abc', discount: '1.00', discount_tax: '0.00', meta_data: [{ key: 'coupon_data', value: { discount_type: 'smart_coupon' } }] }] })], coupons: [CREDIT], deps: { balances }, ports: oldRef() })
+  await credit.run()
+  assert.equal(only(credit.rows).skipReason, 'not_comparable_balances')
+
+  const young = harness({ shipping: failingShipping('timeout') })
+  assert.deepEqual([(await young.run()).gaveUp, young.rows.length], [0, 0])
+  const goneYoung = harness({ ports: { readOrder: async () => ({ ok: false, code: 'not_found' }) } })
+  assert.deepEqual([(await goneYoung.run()).gaveUp, goneYoung.rows.length], [0, 0])
+})
+
+test('a fault of the run or of a source never gives an order up', async () => {
+  const old = [wcOrder({ date_created_gmt: OLD })]
+  const spent = { calls: [] as unknown[], options: async () => ({ ok: false as const, reason: 'error' as const, code: 'budget_spent' }) }
+  const refusedKey = { calls: [] as unknown[], options: async () => ({ ok: false as const, reason: 'error' as const, code: 'http_401' }) }
+  const setups: Setup[] = [
+    { shipping: spent }, { shipping: failingShipping('unconfigured') }, { shipping: refusedKey },
+    { ports: { readOrder: async () => ({ ok: false, code: 'http_500' }) } }, { ports: { catalogue: async () => ({ ok: false, code: 'http_500' }) } },
+    { deps: { rules: async () => { throw new Error('x') } } }, { deps: { euFeeConfig: async () => { throw new Error('db') } } },
+  ]
+  for (const setup of setups) {
+    const h = harness({ ...setup, orders: old, ports: oldRef(setup.ports) })
+    const summary = await h.run()
+    assert.deepEqual([summary.gaveUp, summary.notCompared, h.rows.length], [0, 1, 0], JSON.stringify(summary))
+  }
+  const replay = harness({ orders: old, ports: {
+    readOrder: async () => ({ ok: false, code: 'not_found' }),
+    olderOrders: async (_selection, _limit, tried) => (tried.length > 0 ? [] : [{ salesOrderId: 'so-1', externalOrderId: '1', orderCreatedAt: `${OLD}Z` }]),
+  } })
+  await replay.run({ kind: 'REPLAY', selection: SELECTION })
+  assert.equal(replay.rows.length, 0)
+})
+
+// --- Provider answers ---
+
+test('a refused key or account ends the run at once', async () => {
+  for (const code of ['http_401', 'http_403', 'http_429']) {
+    const shipping = { calls: [] as unknown[], options: async () => ({ ok: false as const, reason: 'error' as const, code }) }
+    assert.deepEqual(await stopOf(harness({ orders: many(3), shipping })), ['provider_refused', 1, 0], code)
+  }
+  for (const code of ['dutify_auth', 'dutify_quota', 'dutify_rate_limited']) {
+    const duty = { calls: [] as unknown[], quote: async () => ({ ok: false as const, reason: 'error' as const, code }) }
+    assert.deepEqual(await stopOf(harness({ orders: [usOrder(), usOrder()], duty })), ['provider_refused', 1, 0], code)
+  }
+})
+
+test('a request a provider refuses as it is fails the order', async () => {
+  for (const code of ['http_400', 'http_422']) {
+    const need = { shipping: true }
+    assert.equal(retryReasonOf({ shipping: { ok: false, reason: 'error', code } }, need), null, code)
+    assert.equal(retryReasonOf({ duty: { ok: false, reason: 'error', code: `dutify_${code}` } }, need), null, code)
+    assert.equal(retryReasonOf({ balances: { ok: false, reason: 'error', code } }, need), 'balances', 'balances are read from the shop')
+  }
+  const duty = { calls: [] as unknown[], quote: async () => ({ ok: false as const, reason: 'error' as const, code: 'dutify_http_422' }) }
+  const h = harness({ orders: [usOrder()], duty })
+  await h.run()
+  assert.deepEqual(verdictOf(only(h.rows)), ['FAIL', 'duty_quote', null])
+})
+
+test('a start of the comparison that cannot be read ends a LIVE run', async () => {
+  const h = harness({ ports: { startLiveComparison: async () => false } })
+  const summary = await h.run()
+  assert.deepEqual([summary.stopped, summary.missing, h.calls.readOrder, h.calls.priceObservations], ['unconfigured', 'cart_comparison_started_at', 0, 0])
+})
+
+// --- Price evidence ---
+
+test('price evidence needs the price in force at the order to give the price of the order', async () => {
+  const order = wcOrder({ total: '102.00', total_tax: '17.00', line_items: [{ subtotal: '80.00', total: '80.00', product_id: 1, quantity: 1 }] })
+  const run = async (port: ComparisonPorts['pricesInForce'], catalogue = catalogueOf()) => {
+    const asked: [string[], string][] = []
+    const h = harness({ orders: [order], catalogue, ports: { pricesInForce: async (ids, at) => { asked.push([ids, at.toISOString()]); return port(ids, at) } } })
+    await h.run()
+    assert.deepEqual(asked, [[['p1'], '2026-12-27T10:00:00.000Z']], 'asked for the instant of the order')
+    return verdictOf(only(h.rows)).slice(0, 2)
+  }
+  assert.deepEqual(await run(earlier('80')), ['PASS_INPUT_CHANGED', 'price_changed'])
+  assert.deepEqual((await run(earlier('100')))[0], 'FAIL', 'the price in force was not the order price')
+  assert.deepEqual((await run(earlier('80', { changedSince: false })))[0], 'FAIL', 'no later change')
+  assert.deepEqual((await run(async () => new Map()))[0], 'FAIL', 'nothing observed at or before the order')
+  assert.deepEqual(await run(earlier('90', { salePrice: '80' })), ['PASS_INPUT_CHANGED', 'price_changed'], 'the earlier sale price')
+  const ended = catalogueOf()
+  ended.products.p1 = { ...ended.products.p1!, saleTo: '2026-12-01T00:00:00' }
+  assert.deepEqual((await run(earlier('90', { salePrice: '80' }), ended))[0], 'FAIL', 'the sale had ended')
+})
+
+test("the row holds the shop order's creation date", async () => {
+  const h = harness({ orders: [wcOrder({ date_created_gmt: '2026-12-26T07:00:00' })] })
+  await h.run()
+  assert.equal(only(h.rows).orderCreatedAt.toISOString(), '2026-12-26T07:00:00.000Z')
+})
+
+// --- Rule and coupon evidence, per source ---
+
+const couponRow = (amount: string, modified: string) => ({
+  discount_type: 'percent', amount, date_modified_gmt: modified, date_expires_gmt: null, minimum_amount: '', maximum_amount: '',
+  product_ids: [], excluded_product_ids: [], product_categories: [], excluded_product_categories: [], exclude_sale_items: false, individual_use: false,
+  free_shipping: false, meta_data: [], email_restricted: false, other_restrictions: false, limit_usage_to_x_items: null, usage_limit: null, usage_limit_per_user: null, usage_count: 0,
+})
+const couponLine = (code: string, discount: string) => ({ code, discount, discount_tax: '0.00', meta_data: [{ key: 'coupon_data', value: { discount_type: 'percent' } }] })
+const couponFact = (index: number, amount: string): CouponFact => ({ ...CREDIT, index, kind: 'percent', amount } as CouponFact)
+const BEFORE = '2026-12-01T12:00:00'
+const AFTER = '2026-12-27T12:00:00'
+
+test('a changed coupon excuses its own discount only, LIVE and REPLAY', async () => {
+  // aa gives 5%, saved again with the same amount; bb gives 10% and the shop took 2.00.
+  const order = wcOrder({
+    total: '117.60', total_tax: '19.60', line_items: [{ subtotal: '100.00', total: '93.00', product_id: 1, quantity: 1 }],
+    coupon_lines: [couponLine('aa', '5.00'), couponLine('bb', '2.00')],
+  })
+  const facts = [couponFact(0, '5'), couponFact(1, '10')]
+  const run = async (aa: string, bb: string, kind: 'LIVE' | 'REPLAY') => {
+    const h = harness({ orders: [order], coupons: facts, catalogue: catalogueOf({ coupons: { aa: couponRow('5', aa), bb: couponRow('10', bb) } }), ...(kind === 'REPLAY' && { shipping: neverShipping() }) })
+    await h.run({ kind, selection: SELECTION })
+    return verdictOf(only(h.rows)).slice(0, 2)
+  }
+  for (const kind of ['LIVE', 'REPLAY'] as const) {
+    assert.equal((await run(AFTER, BEFORE, kind))[0], 'FAIL', kind)
+    assert.deepEqual(await run(BEFORE, AFTER, kind), ['PASS_INPUT_CHANGED', 'rule_or_coupon_changed'], kind)
+  }
+})
+
+const ruleRow = (id: string, modified: string, value = '10') => ({
+  id, enabled: '1', deleted: '0', exclusive: '0', priority: '1', apply_to: null, filters: '{"1":{"type":"all_products"}}', conditions: '[]',
+  product_adjustments: `{"type":"percentage","value":"${value}","cart_label":"Sale ${id}"}`, cart_adjustments: '[]', buy_x_get_x_adjustments: '[]', buy_x_get_y_adjustments: '[]',
+  bulk_adjustments: '{"cart_label":""}', set_adjustments: '{"cart_label":""}', other_discounts: null, date_from: null, date_to: null, usage_limits: '0',
+  rule_language: '[]', additional: '{"condition_relationship":"and"}', max_discount_sum: null, discount_type: 'wdr_simple_discount', modified_on: modified.replace('T', ' '), usage_limit_reached: false,
+})
+const recordedRule = (id: number, initial: number, discounted: number) => [{ key: '_wdr_discounts', value: {
+  initial_price: initial, discounted_price: discounted, saved_amount: initial - discounted, applied_rules: { [id]: { id, discount: { applied_in: 'product_level' } } },
+} }]
+
+test('the automatic rules are one source: one of them must have changed, and an unchanged other one is marked', async () => {
+  // The order had rule 8 at 5.00; the engine gives 10.00 by rule 7.
+  const order = wcOrder({
+    total: '120.00', total_tax: '20.00', line_items: [{ subtotal: '95.00', total: '95.00', product_id: 1, quantity: 1, meta_data: recordedRule(8, 100, 95) }],
+  })
+  const run = async (live: string, used: string) => {
+    const h = harness({ orders: [order], rules: [rule({ id: '7', modifiedAt: live })], catalogue: catalogueOf({ ruleRows: [ruleRow('8', used, '5')] }) })
+    await h.run()
+    const row = only(h.rows)
+    return [row.status, row.marks.includes('other_discount_sources')]
+  }
+  assert.deepEqual(await run(`${BEFORE}Z`, BEFORE), ['FAIL', false])
+  assert.deepEqual(await run(`${AFTER}Z`, BEFORE), ['PASS_INPUT_CHANGED', true])
+  const both = await run(`${AFTER}Z`, AFTER)
+  assert.deepEqual(both, ['PASS_INPUT_CHANGED', false])
+})
+
+test('a changed coupon does not excuse an unchanged rule that differs', async () => {
+  const order = wcOrder({
+    total: '115.20', total_tax: '19.20', line_items: [{ subtotal: '100.00', total: '91.00', product_id: 1, quantity: 1 }],
+    coupon_lines: [couponLine('aa', '5.00'), couponLine('Sale 7', '4.00')].map((line, i) => (i === 1 ? { ...line, meta_data: [{ key: 'coupon_info', value: '[0,"Sale 7","fixed_cart",4]' }] } : line)),
+  })
+  const h = harness({ orders: [order], coupons: [couponFact(0, '5')], catalogue: catalogueOf({ coupons: { aa: couponRow('5', AFTER) }, ruleRows: [ruleRow('7', BEFORE)] }) })
+  await h.run()
+  assert.equal(only(h.rows).status, 'FAIL')
+})
+
+test('a replay takes a changed rule as evidence', async () => {
+  const h = harness({ orders: [wcOrder()], catalogue: catalogueOf({ ruleRows: [ruleRow('7', AFTER)] }), shipping: neverShipping() })
+  await replayRun(h)
+  assert.deepEqual(verdictOf(only(h.rows)), ['PASS_INPUT_CHANGED', 'rule_or_coupon_changed', null], JSON.stringify(only(h.rows).parts))
+})
+
+// --- REPLAY paging ---
+
+test('a replay pages past orders outside the regions and says what it left', async () => {
+  const ch = wcOrder({ billing: { country: 'CH' }, shipping: { country: 'CH' } })
+  const h = harness({ orders: [...Array.from({ length: 250 }, () => ch), wcOrder()], shipping: neverShipping() })
+  const summary = await replayRun(h)
+  assert.deepEqual([summary.outOfRegion, summary.compared, summary.more], [250, 1, false])
+
+  const capped = harness({ orders: many(3), shipping: neverShipping() })
+  const first = await capped.run({ kind: 'REPLAY', maxOrders: 2, selection: SELECTION })
+  assert.deepEqual([first.compared, first.more], [2, true])
+
+  const endless = harness({ orders: Array.from({ length: 1100 }, () => ch), shipping: neverShipping() })
+  const bounded = await replayRun(endless)
+  assert.deepEqual([bounded.outOfRegion, bounded.more, endless.calls.readOrder], [1000, true, 1000])
+})
+
+// --- Gaps the review found ---
+
+test('skipped orders count towards the cap', async () => {
+  const h = harness({ orders: [...many(2, { created_via: 'ebay' }), wcOrder()] })
+  const summary = await h.run({ maxOrders: 2 })
+  assert.deepEqual([summary.skipped, summary.compared, h.rows.length], [2, 0, 2])
+})
+
+test('an equal duty question is put to the provider once', async () => {
+  // Made by staff, so a replay is run; its prices are the live ones, so it asks the same.
+  const h = harness({ orders: [usOrder({ created_via: 'admin', total: '110.00' })] })
+  await h.run()
+  assert.equal(h.rows.length, 1)
+  assert.equal(h.calledProviders().duty, 1)
+})
+
+test('a provider that does not answer a replay leaves the order for later', async () => {
+  let n = 0
+  const duty = { calls: [] as unknown[], quote: async () => (n++ === 0 ? { ok: true as const, value: DUTY } : { ok: false as const, reason: 'timeout' as const, code: 'timeout' }) }
+  const order = usOrder({ total: '86.00', line_items: [{ subtotal: '80.00', total: '80.00', product_id: 1, quantity: 1 }] })
+  const h = harness({ orders: [order], duty, ports: { pricesInForce: earlier('80') } })
+  const summary = await h.run()
+  assert.deepEqual([n, summary.notCompared, h.rows.length], [2, 1, 0])
+})
+
+test('a remembered answer is a copy each time', async () => {
+  let n = 0
+  const ask = remembered(async (key: string) => ({ key, list: [++n] }))
+  const [a, b] = [await ask('x'), await ask('x')]
+  a.list.push(9)
+  assert.deepEqual([b.list, (await ask('x')).list, n], [[1], [1], 1])
+})
+
+test('a replay that reaches a sealed source throws, even where the quote swallows it', async () => {
+  const sealed = sealedFrom({} as QuoteDeps)
+  assert.equal(await sealed.ask(async () => 'done'), 'done')
+  await assert.rejects(sealed.ask(async () => sealed.deps.rules(NOW).catch(() => 'swallowed')), /must not call/)
 })

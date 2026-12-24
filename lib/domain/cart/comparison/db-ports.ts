@@ -5,7 +5,7 @@ import { EU27 } from '@/lib/domain/accounting/eu-vat-regime'
 import { CART_CURRENCY_SURCHARGES_KEY, parseSurcharges } from '../quote/shop-rate'
 import { BASE_CURRENCY } from './from-wc-order'
 import { regionOf, type Region } from './region'
-import type { ComparisonPorts, ComparisonRow, OrderRef } from './run'
+import type { ComparisonPorts, ComparisonRow, OrderRef, PriceInForce } from './run'
 
 /**
  * THE DATABASE SIDE OF THE CART COMPARISON. It writes `cart_comparison_results`, `cart_price_observations` and one setting row, and nothing else.
@@ -16,7 +16,7 @@ export const CART_COMPARISON_STARTED_AT_KEY = 'cart_comparison_started_at'
 export const CART_COMPARISON_TRADE_ROLES_KEY = 'cart_comparison_trade_roles'
 
 export type ComparisonDbPorts = Pick<ComparisonPorts,
-  'startLiveComparison' | 'recordPriceObservations' | 'priceChangedProducts' | 'imsSurcharges' | 'imsFxRate' | 'tradeRoles' | 'pendingOrders' | 'olderOrders' | 'save'>
+  'startLiveComparison' | 'recordPriceObservations' | 'pricesInForce' | 'imsSurcharges' | 'imsFxRate' | 'tradeRoles' | 'pendingOrders' | 'olderOrders' | 'save'>
 
 // An order a shop delivery updates: a hand-linked one is handled outside the import, and its IMS record is not the shop's order.
 const LINKED = { connector: 'woocommerce', handLinked: false } as const
@@ -45,6 +45,15 @@ function mayBeIn(regions: Region[], shipping: Prisma.JsonValue, billing: Prisma.
   return (EU27.has(country) ? [false, true] : [false]).some((vatExempt) => regions.includes(regionOf({ shippingCountry: country, vatExempt })))
 }
 
+// A date, or an instant with its zone: what `Date` would otherwise make of other text is not what was meant.
+const STARTED_RE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}))?$/
+
+async function startedAt(client: typeof db): Promise<Date | null> {
+  const value = await settingValue(client, CART_COMPARISON_STARTED_AT_KEY)
+  const started = new Date(value && STARTED_RE.test(value) ? value : '')
+  return Number.isNaN(started.getTime()) ? null : started
+}
+
 const settingValue = async (client: typeof db, key: string) => (await client.setting.findUnique({ where: { key } }))?.value ?? null
 
 const rowData = (row: ComparisonRow) => ({
@@ -59,6 +68,7 @@ export function comparisonDbPorts(client: typeof db = db): ComparisonDbPorts {
     startLiveComparison: async (now) => {
       // Of two runs at once, the first insert stands.
       await client.setting.createMany({ data: [{ key: CART_COMPARISON_STARTED_AT_KEY, value: now.toISOString() }], skipDuplicates: true })
+      return (await startedAt(client)) !== null
     },
 
     recordPriceObservations: async (now) => {
@@ -79,19 +89,19 @@ export function comparisonDbPorts(client: typeof db = db): ComparisonDbPorts {
       })
     },
 
-    priceChangedProducts: async (productIds, since) => {
-      if (productIds.length === 0) return []
+    pricesInForce: async (productIds, at) => {
+      const found = new Map<string, PriceInForce>()
+      if (productIds.length === 0) return found
       const rows = await client.cartPriceObservation.findMany({
-        where: { productId: { in: productIds } }, select: { productId: true, firstSeenAt: true }, orderBy: [{ firstSeenAt: 'asc' }, { id: 'asc' }],
+        where: { productId: { in: productIds } }, select: { productId: true, regularPrice: true, salePrice: true, firstSeenAt: true },
+        orderBy: [{ firstSeenAt: 'asc' }, { id: 'asc' }],
       })
-      const seen = new Set<string>()
-      const changed = new Set<string>()
-      for (const { productId, firstSeenAt } of rows) {
-        // A product's first row is where the observation started, not a change.
-        if (seen.has(productId) && firstSeenAt > since) changed.add(productId)
-        seen.add(productId)
+      for (const { productId, regularPrice, salePrice, firstSeenAt } of rows) {
+        const inForce = found.get(productId)
+        if (firstSeenAt <= at) found.set(productId, { regularPrice: regularPrice?.toFixed() ?? null, salePrice: salePrice?.toFixed() ?? null, changedSince: false })
+        else if (inForce) inForce.changedSince = true
       }
-      return [...changed]
+      return found
     },
 
     imsSurcharges: async () => {
@@ -107,8 +117,8 @@ export function comparisonDbPorts(client: typeof db = db): ComparisonDbPorts {
     tradeRoles: async () => ((await settingValue(client, CART_COMPARISON_TRADE_ROLES_KEY)) ?? '').split(',').map((role) => role.trim()).filter(Boolean),
 
     pendingOrders: async (limit) => {
-      const started = new Date((await settingValue(client, CART_COMPARISON_STARTED_AT_KEY)) ?? '')
-      if (Number.isNaN(started.getTime())) return []
+      const started = await startedAt(client)
+      if (!started) return []
       const orders = await client.salesOrder.findMany({
         where: { externalCreatedAt: { gte: started }, shoppingLinks: { some: LINKED }, cartComparisonResults: { none: { kind: 'LIVE' } } },
         select: ORDER_FIELDS, orderBy: [{ externalCreatedAt: 'asc' }, { id: 'asc' }], take: limit,
@@ -116,15 +126,16 @@ export function comparisonDbPorts(client: typeof db = db): ComparisonDbPorts {
       return orders.map(refOf)
     },
 
-    olderOrders: async ({ from, to, regions }, limit) => {
+    olderOrders: async ({ from, to, regions }, limit, tried) => {
       const orders = await client.salesOrder.findMany({
-        where: { externalCreatedAt: { gte: from, lte: to }, shoppingLinks: { some: LINKED } },
-        select: { ...ORDER_FIELDS, shippingAddress: true, billingAddress: true, cartComparisonResults: { where: { kind: 'REPLAY' }, select: { id: true } } },
+        where: { externalCreatedAt: { gte: from, lte: to }, shoppingLinks: { some: LINKED }, id: { notIn: tried } },
+        select: { ...ORDER_FIELDS, shippingAddress: true, billingAddress: true, cartComparisonResults: { where: { kind: 'REPLAY' }, select: { comparedAt: true } } },
         orderBy: [{ externalCreatedAt: 'asc' }, { id: 'asc' }],
       })
       const within = orders.filter((order) => mayBeIn(regions, order.shippingAddress, order.billingAddress))
-      const replayed = (order: (typeof within)[number]) => order.cartComparisonResults.length > 0
-      return [...within.filter((order) => !replayed(order)), ...within.filter(replayed)].slice(0, limit).map(refOf)
+      // Never replayed first (0), then the longest ago; the sort keeps the order of creation among equals.
+      const comparedAt = (order: (typeof within)[number]) => order.cartComparisonResults[0]?.comparedAt.getTime() ?? 0
+      return within.sort((a, b) => comparedAt(a) - comparedAt(b)).slice(0, limit).map(refOf)
     },
 
     save: async (row) => {
