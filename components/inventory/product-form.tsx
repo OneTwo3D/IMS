@@ -3,6 +3,7 @@
 import { useActionState, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
@@ -18,6 +19,7 @@ import type { ProductFormState } from '@/app/actions/products'
 import { COUNTRY_LIST, defaultCountryOfOriginLabel, toIsoCountryCode } from '@/lib/countries'
 import { fieldErrorText, focusFirstInvalid } from '@/lib/forms/field-errors'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
+import { stockTrackingChange } from '@/lib/products/stock-tracking-change'
 
 type VariableProduct = { id: string; sku: string; name: string }
 type ProductCategoryOption = { id: string; name: string; parentId: string | null; path: string }
@@ -147,7 +149,21 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
     }
   }
 
+  // Saving an existing product with stock tracking switched on or off asks first.
+  const trackingChange = stockTrackingChange(defaultValues?.type, fields.type)
+  const [confirmingType, setConfirmingType] = useState(false)
+  const typeConfirmed = useRef(false)
+
   const formRef = useRef<HTMLFormElement>(null)
+
+  function confirmBeforeSave(event: React.FormEvent<HTMLFormElement>) {
+    const confirmed = typeConfirmed.current
+    typeConfirmed.current = false
+    if (!trackingChange || confirmed) return
+    event.preventDefault()
+    setConfirmingType(true)
+  }
+
   const messageRef = useRef<HTMLParagraphElement>(null)
   // After a failed submit, bring the first invalid field (or the form-level
   // message) into view and focus it.
@@ -177,7 +193,7 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
   const willCreateCategory = cleanedCategoryPath.length > 0 && !categoryMatchesExisting
 
   const formContent = (
-    <form ref={formRef} id="product-detail-form" action={formAction} className="space-y-6">
+    <form ref={formRef} id="product-detail-form" action={formAction} onSubmit={confirmBeforeSave} className="space-y-6">
       {inline && headerSlot && createPortal(
         <Button type="submit" form="product-detail-form" disabled={isPending}>
           {isPending ? 'Saving…' : 'Save Product'}
@@ -628,7 +644,32 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
     </form>
   )
 
-  if (inline) return formContent
+  const typeConfirmation = (
+    <ConfirmDialog
+      open={confirmingType}
+      onOpenChange={setConfirmingType}
+      title={trackingChange === 'stop' ? 'Stop tracking stock for this product?' : 'Start tracking stock for this product?'}
+      description={trackingChange === 'stop' ? (
+        <>
+          <p>The type changes from Simple to Non-Inventory. IMS stops tracking stock for this product.</p>
+          <p>If it is in your shop, IMS stops updating the shop&apos;s stock figure. Turn off stock management for it in the shop.</p>
+        </>
+      ) : (
+        <>
+          <p>The type changes from Non-Inventory to Simple. IMS starts tracking stock for this product, starting at 0.</p>
+          <p>Add any stock you already hold with a stock adjustment. If it is in your shop, the next stock update sends the IMS figure, so the shop can show it as out of stock until then.</p>
+        </>
+      )}
+      confirmLabel="Change type and save"
+      onConfirm={() => {
+        typeConfirmed.current = true
+        setConfirmingType(false)
+        formRef.current?.requestSubmit()
+      }}
+    />
+  )
+
+  if (inline) return <>{formContent}{typeConfirmation}</>
 
   return (
     <Dialog open onOpenChange={() => {}}>
@@ -637,6 +678,7 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
           <DialogTitle>{title ?? 'Product'}</DialogTitle>
         </DialogHeader>
         {formContent}
+        {typeConfirmation}
       </DialogContent>
     </Dialog>
   )

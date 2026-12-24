@@ -720,6 +720,18 @@ function parseLeadTimeOverride(value: string | null | undefined): number | null 
   return Number.isInteger(n) && n > 0 ? n : null
 }
 
+/** A SIMPLE <-> NON_INVENTORY change refused inside the write transaction. */
+class StockTrackingChangeRefusedError extends Error {}
+
+const PRODUCT_TYPE_NAMES: Record<ProductDetail['type'], string> = {
+  SIMPLE: 'Simple',
+  VARIABLE: 'Variable',
+  VARIANT: 'Variant',
+  KIT: 'Kit',
+  BOM: 'BOM',
+  NON_INVENTORY: 'Non-Inventory',
+}
+
 export type ProductFormState = {
   errors?: Record<string, string[]>
   message?: string
@@ -956,6 +968,7 @@ export async function updateProduct(
     productId: id,
     type: data.type,
     parentId: data.parentId,
+    allowStockTrackingChange: true,
   })
   if (!structureValidation.ok) {
     return { errors: structureValidation.fieldErrors, message: structureValidation.message }
@@ -1028,8 +1041,13 @@ export async function updateProduct(
       type: data.type,
       parentId: data.parentId,
       client: tx,
+      allowStockTrackingChange: true,
     })
-    if (!revalidated.ok) throw new ProductStructureChangedError(revalidated.message ?? 'Product structure changed')
+    if (!revalidated.ok) {
+      // A blocker that arrived since the first check is shown at the Type field, like the first check's.
+      if (structureValidation.stockTrackingChange) throw new StockTrackingChangeRefusedError(revalidated.message)
+      throw new ProductStructureChangedError(revalidated.message ?? 'Product structure changed')
+    }
 
     const previous = await tx.product.findUnique({
       where: { id },
@@ -1163,6 +1181,7 @@ export async function updateProduct(
     return {
       from: previousCategoryName,
       to: data.categoryName ?? null,
+      previousType: revalidated.current && revalidated.current.type !== data.type ? revalidated.current.type : null,
     }
     })
   } catch (error) {
@@ -1172,6 +1191,9 @@ export async function updateProduct(
       return { errors: { sku: ['SKU already in use by another product'] } }
     }
     if (error instanceof ProductBarcodeTwinError) return { errors: { barcode: [error.message] } }
+    if (error instanceof StockTrackingChangeRefusedError) {
+      return { errors: { type: [error.message] }, message: error.message }
+    }
     // Before the ProductStructureChangedError branch: this is not a stale-read conflict and
     // reloading will not help, so it must not be told to reload.
     if (error instanceof ComponentGraphInFlightSalesError) {
@@ -1189,20 +1211,23 @@ export async function updateProduct(
     throw error
   }
 
+  const { previousType, ...categoryNameChange } = updatedCategoryChange
   await logActivity({
     entityType: 'PRODUCT',
     entityId: id,
     action: 'updated',
     tag: 'inventory',
     level: 'INFO',
-    description: `Updated product ${data.sku} — ${data.name}`,
+    description: `Updated product ${data.sku} — ${data.name}`
+      + (previousType ? ` (type changed from ${PRODUCT_TYPE_NAMES[previousType]} to ${PRODUCT_TYPE_NAMES[data.type]})` : ''),
     metadata: {
       sku: data.sku,
       name: data.name,
       type: data.type,
+      ...(previousType ? { previousType } : {}),
       mpn: data.mpn ?? null,
       categoryName: data.categoryName ?? null,
-      categoryNameChange: updatedCategoryChange,
+      categoryNameChange,
       preferredSupplierId: data.preferredSupplierId ?? null,
       preferredSupplierLocked: data.preferredSupplierLocked,
     },
