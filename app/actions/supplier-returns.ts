@@ -24,16 +24,16 @@ export async function getSupplierReturnList(): Promise<SupplierReturnList> {
 type Result = { success: boolean; error?: string }
 
 async function change(
-  run: (userId: string) => Promise<ChangedSupplierReturn[]>,
+  userId: string,
+  run: () => Promise<ChangedSupplierReturn[]>,
   action: 'return_shipped' | 'return_unshipped' | 'return_tracking_changed',
   describe: (row: ChangedSupplierReturn) => string,
 ): Promise<Result> {
   try {
-    const session = await requirePermission('purchasing.receive')
-    const changed = await run(session.user.id)
+    const changed = await run()
     for (const row of changed) {
       await logActivity({
-        userId: session.user.id,
+        userId,
         entityType: 'PURCHASE_ORDER',
         entityId: row.poId,
         action,
@@ -48,22 +48,26 @@ async function change(
   } catch (error) {
     if (error instanceof SupplierReturnShippingRefusal) return { success: false, error: error.message }
     console.error(error)
-    return { success: false, error: error instanceof Error && error.name === 'AuthorizationError' ? error.message : 'The supplier return could not be updated.' }
+    return { success: false, error: 'The supplier return could not be updated.' }
   }
 }
 
 const named = (row: ChangedSupplierReturn) => `supplier return ${row.reference ?? row.id} of PO ${row.poReference}`
 
 export async function markSupplierReturnsShipped(ids: string[], details: ShippingDetails = {}): Promise<Result> {
+  const session = await requirePermission('purchasing.receive')
   return change(
-    (userId) => changeSupplierReturnShipping(ids, { kind: 'ship', userId, details }),
+    session.user.id,
+    () => changeSupplierReturnShipping(ids, { kind: 'ship', userId: session.user.id, details }),
     'return_shipped',
     (row) => `Marked ${named(row)} as shipped`,
   )
 }
 
 export async function markSupplierReturnsNotShipped(ids: string[]): Promise<Result> {
+  const session = await requirePermission('purchasing.receive')
   return change(
+    session.user.id,
     () => changeSupplierReturnShipping(ids, { kind: 'unship' }),
     'return_unshipped',
     (row) => `Marked ${named(row)} as not shipped yet`,
@@ -71,7 +75,9 @@ export async function markSupplierReturnsNotShipped(ids: string[]): Promise<Resu
 }
 
 export async function updateSupplierReturnTracking(ids: string[], details: ShippingDetails): Promise<Result> {
+  const session = await requirePermission('purchasing.receive')
   return change(
+    session.user.id,
     () => changeSupplierReturnShipping(ids, { kind: 'tracking', details }),
     'return_tracking_changed',
     (row) => `Changed the tracking of ${named(row)}`,
