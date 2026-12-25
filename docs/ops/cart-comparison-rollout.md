@@ -322,7 +322,7 @@ Failures:
 | The cart engine cannot price this order | The rule, coupon or basket named in the order's detail | Owner: change the rule in the shop, or ask for it to be built |
 | The amounts differ and no reason is known | The order's detail | Developer |
 
-A price, rule or coupon changed since the order, a fixed price in another currency and an order placed by staff count as passed.
+A price, rule or coupon changed since the order, a fixed price in another currency and an order placed by staff in the shop's admin count as passed. An order whose channel is missing or unknown is not taken as a staff order.
 So does an order with a product on sale that also had a discount rule: the live shop drops the sale price there, the new engine
 keeps the lower price (the owner's decision). The shop itself is not changed by this.
 For orders that differ because of a fixed price the page lists **all** their products, not only the ones with a fixed price:

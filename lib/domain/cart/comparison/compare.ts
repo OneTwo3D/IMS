@@ -34,11 +34,12 @@ export function channelSkip(createdVia: unknown): 'other_channel' | null {
   return createdVia === 'ebay' ? 'other_channel' : null
 }
 
-const SHOP_CHANNELS = ['checkout', 'store-api', 'ebay']
-
-/** Whether a person, not a customer, made the order: everything else, a missing value too. */
+/**
+ * Whether a person, not a customer, made the order, so that its prices can have been set by hand: the shop admin only. A missing or unknown channel
+ * is no evidence of that. The live shop had only checkout, admin and ebay in the 12 months before this was written.
+ */
 export function madeByStaff(createdVia: unknown): boolean {
-  return typeof createdVia !== 'string' || !SHOP_CHANNELS.includes(createdVia)
+  return createdVia === 'admin'
 }
 
 const DECIMAL_RE = /^-?\d+(\.\d+)?$/

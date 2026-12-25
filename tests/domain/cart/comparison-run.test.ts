@@ -311,6 +311,15 @@ test('an order made by staff is judged on its own prices', async () => {
   assert.deepEqual(verdictOf(only(h.rows)), ['PASS_INPUT_CHANGED', 'manual_edit', null])
 })
 
+test('an order of a missing or unknown channel is not a staff order: its price difference fails', async () => {
+  for (const created_via of ['rest-api', '', undefined]) {
+    const order = wcOrder({ created_via, total: '102.00', total_tax: '17.00', line_items: [{ subtotal: '80.00', total: '80.00', product_id: 1, quantity: 1 }] })
+    const h = harness({ orders: [order] })
+    await h.run()
+    assert.equal(only(h.rows).status, 'FAIL', String(created_via))
+  }
+})
+
 test('provider calls for one order: one shipping call over both passes and the replays, one duty call at most', async () => {
   const order = wcOrder({ billing: { country: 'US' }, shipping: { country: 'US' }, total: '106.00', total_tax: '0.00' })
   const h = harness({ orders: [order] })

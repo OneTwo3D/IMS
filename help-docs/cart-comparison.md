@@ -11,7 +11,7 @@ The page only reads. It starts no comparison, marks no failure as dealt with and
 - **New order (live):** an order placed after the comparison started, compared once, with the engine as it was at that time. A result is not worked out again. Only an order that was given up after an error, and so has no result, can be compared again.
 - **Replayed order:** an older order, priced again with its own prices and shipping. Replaying it again replaces the earlier result.
 - **Same amounts:** lines, discounts, shipping, duty, fees, VAT and total are equal to the penny.
-- **Passed:** the amounts differ, and a price, discount rule or coupon has changed since the order. With the order's own prices and discounts the engine gets the same amounts.
+- **Passed:** the amounts differ, and a price, discount rule or coupon has changed since the order. With the order's own prices and discounts the engine gets the same amounts. An order that staff made in the shop's admin passes the same way with its own prices; an order whose channel is missing or unknown is not taken as one.
 - **Passed: a sale item with a discount rule.** The new engine charges the lower of the sale price and the rule's price. The live shop still drops the sale price, so it can charge more. Such an order passes when this difference alone explains it.
 - **Failed:** the amounts differ and nothing explains it as a change since the order. It also counts as failed when this system could not work out the whole price (for example no shipping price or no duty), when it cannot price the order at all, and when only VAT, discounts or the total differ by a few pence.
 - **Not compared:** the order cannot be compared, for the reason shown. It counts neither way.

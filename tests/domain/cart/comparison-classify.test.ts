@@ -282,11 +282,12 @@ test('parts without a complete quote are never equal', () => {
   assert.equal(comparePartsOf(woo({ total: '30.00' }), quoteOf())[6]!.diff, '-8.40')
 })
 
-test('only an eBay order is another channel; anything but the checkout and eBay is made by staff', () => {
+test('only an eBay order is another channel; only an order made in the shop admin is made by staff', () => {
   assert.equal(channelSkip('ebay'), 'other_channel')
   for (const other of ['checkout', 'store-api', 'admin', '', undefined, null, 'eBay']) assert.equal(channelSkip(other), null, String(other))
-  for (const shop of ['checkout', 'store-api', 'ebay']) assert.equal(madeByStaff(shop), false, shop)
-  for (const staff of ['admin', 'rest-api', '', ' ', undefined, null, 5]) assert.equal(madeByStaff(staff), true, String(staff))
+  assert.equal(madeByStaff('admin'), true)
+  // A missing or unknown channel is no evidence that a person set a price.
+  for (const other of ['checkout', 'store-api', 'ebay', 'rest-api', 'Admin', '', ' ', undefined, null, 5]) assert.equal(madeByStaff(other), false, String(other))
 })
 
 test('the treatment the shop gave is read from the destination, the exemption and the fee lines', () => {
