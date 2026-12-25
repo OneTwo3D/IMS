@@ -353,8 +353,9 @@ function judgeable(result: Quoted, sources: Sources, shipping: boolean): Quoted 
   const reason = retryReasonOf(result.facts, { shipping })
   if (reason && ENDS_THE_RUN.has(reason)) throw new Retried(reason)
   // The engine takes a source that threw as one that did not answer: a fault of our own is thrown again here.
-  if (sources.refused() === 'ours') throw new OurFault()
-  const refused = rulesUnread(result.facts) ? 'shop' : sources.refused()
+  const held = sources.refused()
+  if (held === 'ours') throw new OurFault()
+  const refused = rulesUnread(result.facts) ? 'shop' : held
   if (refused === 'shop') throw new Retried('shop')
   if (reason ?? refused) throw new Retried((reason ?? refused)!)
   return result

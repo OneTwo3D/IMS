@@ -1198,7 +1198,8 @@ test('an order outside the regions reads no catalogue and ends no streak of fail
 })
 
 test('a foreign row says the shop stated no markup, which is not the same as none recorded', async () => {
-  for (const markups of [{}, { EUR: null }]) {
+  const stated: Record<string, string | null>[] = [{}, { EUR: null }]
+  for (const markups of stated) {
     const h = harness({ orders: [wcOrder({ currency: 'EUR' })], ports: { aeliaMarkups: async () => markups } })
     await h.run()
     assert.equal(only(h.rows).shopMarkup, 'none', JSON.stringify(markups))
