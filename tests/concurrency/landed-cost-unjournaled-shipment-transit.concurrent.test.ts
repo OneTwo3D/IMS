@@ -336,6 +336,9 @@ test('late landed cost on sold units of a not-yet-journaled shipment clears Tran
       }
       const { result } = await recalculate(sale.world)
       await postJournals(result)
+      // Held out of the closing of a finished order (an old order-level reversal does that), which would otherwise take the whole
+      // open balance here: this case is about how far the late cost alone gives back.
+      await db.accountingSyncLog.create({ data: { connector: 'xero', type: 'UNEARNED_REV_REVERSAL', status: 'SYNCED', referenceType: 'SalesOrder', referenceId: sale.orderId, payload: { lines: [] } } })
       assert.deepEqual((await runDailyBatchSync()).errors, [], 'Group B ran clean')
       const [s1, s2] = await Promise.all(shipmentIds.map((id) => db.shipment.findUniqueOrThrow({ where: { id } })))
       assert.equal(Number(s1!.allocatedReliefAmount), 100, 'S1 carries no late cost and relieves its cost')
@@ -350,6 +353,7 @@ test('late landed cost on sold units of a not-yet-journaled shipment clears Tran
       assert.equal(net.get(ALLOCATED) ?? 0, -10, 'only the pin/dispatch spread (150 debited, 160 relieved) is left in Allocated Inventory, as before')
       assert.equal(net.get(INVENTORY_ACCOUNT) ?? 0, -130, 'Inventory: -150 reclassified to Allocated, +10 reclass of the 5 left units, +10 give-back')
     } finally {
+      await db.accountingSyncLog.deleteMany({ where: { type: 'UNEARNED_REV_REVERSAL', referenceType: 'SalesOrder', referenceId: sale.orderId } })
       for (const id of shipmentIds.slice(1)) {
         await db.cogsSubledgerMovement.deleteMany({ where: { sourceRef: id } })
         await db.transitSubledgerMovement.deleteMany({ where: { sourceRef: id } })
