@@ -213,7 +213,7 @@ async function reportAllocatedNotClosed(tx: Prisma.TransactionClient, orderId: s
       action: ALLOCATED_NOT_CLOSED_ACTION,
       tag: 'accounting',
       level: 'WARNING',
-      description: withLedgerCheck(`Nothing is left to ship on this order, but IMS did not close its Allocated Inventory: ${cause}. Counting that journal as posted, by IMS's records £${Math.abs(balance).toFixed(2)} would be left ${balance > 0 ? 'in' : 'overdrawn on'} the account. The daily batch does not come back to this. ${first}${refunds} Then check the order's journals in the ledger. If all £${debit} of it was posted, by that journal or another way, post ${entry} £${Math.abs(balance).toFixed(2)} by hand if the difference is real.${notPosted} If you have already posted a correction for an earlier warning on this order, post only the difference between it and the entry that applies. Ignore this if you have already posted it.`),
+      description: withLedgerCheck(`Nothing is left to ship on this order, but IMS did not close its Allocated Inventory: ${cause}. Counting that journal as posted, by IMS's records £${Math.abs(balance).toFixed(2)} would be left ${balance > 0 ? 'in' : 'overdrawn on'} the account. The daily batch does not come back to this. ${first}${refunds} Then check the order's journals in the ledger. If all £${debit} of the allocation journal was posted, by that journal or another way, post ${entry} £${Math.abs(balance).toFixed(2)} by hand if the difference is real.${notPosted} If you have already posted a correction for an earlier warning on this order, post only the difference between it and the entry that applies. Ignore this if you have already posted it.`),
       metadata: { orderId, balance, credited },
     },
   })

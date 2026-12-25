@@ -693,7 +693,7 @@ for (const c of WARNED) {
       }
       const figure = '(DR (?:Inventory|Allocated Inventory) / CR (?:Inventory|Allocated Inventory)) £([0-9]+\\.[0-9]{2})'
       // Posted in full (another way): the ledger holds the debit as well.
-      assert.equal(r2(actual + c.debit + entry(new RegExp(`all £${c.debit.toFixed(2)} of it was posted[^.]*?post ${figure}`))), 0, 'posted')
+      assert.equal(r2(actual + c.debit + entry(new RegExp(`all £${c.debit.toFixed(2)} of the allocation journal was posted[^.]*?post ${figure}`))), 0, 'posted')
       // Not posted at all: the entry for a posted journal must not be used.
       assert.equal(r2(actual + entry(new RegExp(`none of it was posted, do not post that entry[^£]*?${figure}`))), 0, 'not posted')
       // Posted in part, or unknown: the stated rule, for any amount that reached the ledger.
