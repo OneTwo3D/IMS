@@ -1228,6 +1228,14 @@ test('a fault of our own inside a source of the engine is an error, not the shop
   assert.deepEqual([summary.errors, summary.notCompared, h.rows.length], [1, 0, 0], JSON.stringify(summary))
 })
 
+test('a fault of our own reading a store-credit balance is an error, not an order to be given up', async () => {
+  const order = usOrder({ date_created_gmt: OLD, coupon_lines: [{ code: 'gift-abc', discount: '1.00', discount_tax: '0.00', meta_data: [{ key: 'coupon_data', value: { discount_type: 'smart_coupon' } }] }] })
+  const balances = { calls: [] as unknown[], balances: async () => { throw new OurFault() } }
+  const h = harness({ orders: [order], coupons: [CREDIT], deps: { balances }, ports: oldRef() })
+  const summary = await h.run()
+  assert.deepEqual([summary.errors, summary.notCompared, h.rows.length], [1, 0, 0], JSON.stringify(summary))
+})
+
 test('the row holds the markup of the shop it was judged against, none in the base currency', async () => {
   const h = harness({ orders: [wcOrder({ currency: 'EUR' })], ports: { aeliaMarkups: async () => ({ EUR: '2%' }) } })
   await h.run()

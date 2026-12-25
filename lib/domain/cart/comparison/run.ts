@@ -288,7 +288,7 @@ function sourcesOf(live: QuoteDeps): Sources {
   const catalogue = noted('shop', live.catalogue)
   const options = remembered((request: Parameters<QuoteDeps['shipping']['options']>[0]) => live.shipping.options(request))
   const duty = remembered((request: Parameters<QuoteDeps['duty']['quote']>[0]) => live.duty.quote(request))
-  const balances = remembered((codes: string[], currency: string) => live.balances.balances(codes, currency))
+  const balances = noted('source', (codes: string[], currency: string) => live.balances.balances(codes, currency))
   const dutyConfig = live.dutyConfig && noted('source', live.dutyConfig)
   const euFeeConfig = live.euFeeConfig && noted('source', live.euFeeConfig)
   const deps: QuoteDeps = {

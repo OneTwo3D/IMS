@@ -360,3 +360,12 @@ test('a failed VAT rate or coupon read is our fault where the stored connection 
   await assert.rejects(coupons(lost), (error: unknown) => error instanceof OurFault)
   await assert.rejects(coupons(connected), (error: unknown) => !(error instanceof OurFault))
 })
+
+test('a failed store-credit balance read is our fault where the stored connection can no longer be read', async () => {
+  const port = () => ({ get: async () => ({ ok: false as const }) })
+  const lost = async () => ({ ok: false as const, code: 'wc_credentials_unreadable' as const })
+  const balancesOf = (credentials: LivePortsDeps['credentials']) => portsOf(fakeShop({ openPort: port }).shop, { credentials }).liveDeps()
+    .then((deps) => deps.balances.balances(['gift-abc'], 'GBP'))
+  await assert.rejects(balancesOf(lost), (error: unknown) => error instanceof OurFault)
+  assert.equal((await balancesOf(connected)).ok, false)
+})

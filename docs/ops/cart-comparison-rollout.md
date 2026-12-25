@@ -7,7 +7,8 @@ comparison are described in [`docs/cart-engine.md`](../cart-engine.md); the repo
 Nothing here changes what a customer pays. The comparison reads the shop, prices its orders a second time and stores the differences.
 
 **Marks used below.** **[writes IMS]** changes a setting or stores results in this system. **[billed]** can send a request that
-Dutify charges for. **[shop]** changes the shop. Nothing in this runbook writes to the shop except installing the helper plugin.
+Dutify charges for. **[shop]** changes the shop. This runbook changes the shop in two ways only: the helper plugin is installed, and
+an API key for the test installation is created and later revoked.
 
 ## Before you start
 
@@ -46,7 +47,10 @@ comparing, up to 50 a day are billed. So the test installation is switched off b
    press **Download plugin (.zip)**.
 2. In WordPress: **Plugins → Add New → Upload Plugin**, choose the zip, **Install Now**, and activate it (over an older version,
    replace it).
-3. In WordPress, **Settings → onetwoInventory**, the shared secret must be the webhook secret of the IMS.
+3. In WordPress, **Settings → onetwoInventory**, the shared secret must be the webhook secret of the **live installation**
+   (see [Which installation does what](#which-installation-does-what)). The shop holds one such secret and checks every signed
+   call with it, so **this runbook never changes it**. Do not press **Regenerate Secret** on the live installation either. Where
+   the shop holds no secret, or another one than the live installation's, stop: the owner has to put that right first.
 
 The cart engine uses these reads of it, all `GET` under `/wp-json/oti/v1`, signed with the webhook secret:
 
@@ -64,9 +68,31 @@ Orders, coupons, VAT rates and shipping zones are read with the WooCommerce REST
 
 On the test installation now; all of it again on the live one in step 6.
 
-Have the shop connection first: **Integrations**, tab **Connection**: **Store URL**, **Consumer Key**, **Consumer Secret**, then
-**Save Connection** and **Test Connection**. The **Webhook Secret** is on the tab **Orders**. Where one of the four
-(`wc_url`, `wc_consumer_key`, `wc_consumer_secret`, `wc_webhook_secret`) is missing, a run stops as `unconfigured`.
+**On the test installation, first of all: its outbound writes are held.** With the live installation's webhook secret it can sign
+calls that the live shop accepts, writing ones included.
+
+```bash
+npx tsx --env-file=<env file> scripts/outbound-status.ts --expect-held      # must exit 0
+```
+
+The command reads only the file and environment it is given: also confirm that no other environment file or service setting of the
+running test installation sets `WC_WRITEBACK_ALLOWED_ORIGIN`. While it is unset there, every request to the shop other than `GET`
+and `HEAD` is refused before it is sent. That covers each signed call of this system that writes: the exchange-rate push and its
+connection test, partial shipments, the TrackShip re-fire and the withdrawal outcome. The erasure request, which uses its own
+application password, is refused the same way. The signed reads listed in step 1 still pass. Do not go on until this holds.
+
+**Then the shop connection:** **Integrations**, tab **Connection**: **Store URL**, **Consumer Key**, **Consumer Secret**, then
+**Save Connection** and **Test Connection**. Give the test installation a REST API key of its own with **Read** permission
+(WooCommerce → Settings → Advanced → REST API) [shop], so that it can be revoked without touching the live installation's.
+
+**The webhook secret.** Where one of the four (`wc_url`, `wc_consumer_key`, `wc_consumer_secret`, `wc_webhook_secret`) is
+missing, a run stops as `unconfigured`.
+
+- **Test installation:** it gets the live installation's secret, entered by the owner from the password store. The screen (tab
+  **Orders**) can only generate a new one, so the owner adds the line `WC_WEBHOOK_SECRET=<the secret>` to the test
+  installation's environment file in an editor, never on a command line, and restarts that installation. The value in the
+  environment is used instead of the stored one, and the tab says that it is set by the environment.
+- **Live installation:** it has the secret already (step 1). Change nothing there.
 
 **The two keys** are entered by the owner and have **no settings screen**. They are piped in on standard input from the password
 store, never typed as an argument or pasted into a chat:
@@ -140,9 +166,9 @@ On the test installation.
    by a setting: the IMS needs a current exchange rate for that currency. A method named as not checked belongs to the shop's
    rest-of-world zone.
 3. On **Cart test quote** press **New test quote**, add a product, give a UK address with a postcode, leave **Shipping prices
-   from** on **Typed here (test values)**, type a price in **Shipping price 1** (without one there is no shipping option and the
-   quote is incomplete) and press **Calculate**. The form closes; press **New test quote** again (what was typed is kept), choose
-   your price under **Chosen shipping option** and press **Calculate**. This reads the shop and calls no other service.
+   from** on **Typed here (test values)**, type a price in **Shipping price 1** (already chosen in a new form; without a price
+   there is no shipping option and the quote is incomplete) and press **Calculate**. This reads the shop and calls no other
+   service.
 4. Press **New test quote**, choose **Calcurates, with duty from Dutify** and press **Calculate**. A UK quote asks Calcurates
    only. Press **New test quote** again, choose one of the options under **Chosen shipping option**, press **Calculate** and
    compare with the shop's checkout.
@@ -186,7 +212,8 @@ cost up to three failed paid calls. Only the daily budget limits the cost (25 Du
 ## 6. Move to the live installation [writes IMS] [billed]
 
 1. **Switch the test installation off** (see [Switching everything off](#switching-everything-off): its job, then both
-   switches). Calls it already made today were billed; with the live installation's own 25, up to 50 can be billed on that day.
+   switches, then the secret and the shop key it was given). Calls it already made today were billed; with the live
+   installation's own 25, up to 50 can be billed on that day.
 2. On the live installation: enter every setting and key of step 2.
 3. Switch the engine on and check the shop settings (step 3, points 1 and 2).
 4. Do step 5 there, in full.
@@ -212,8 +239,9 @@ files outside the checkout; see [`docs/woocommerce.md`](../woocommerce.md)).
 
 ## 8. The report page, on screen
 
-On the live installation. **Open step: not yet done.** The report page has not been looked at in a running application with a login. Open
-**Sales → Cart comparison** at desktop width and at phone width, open one failing order, and note what cannot be read or used.
+On the live installation. **Open step: not yet done.** The report page has not been looked at in a running application with a
+login. Open **Sales → Cart comparison** at desktop width and at phone width, open one failing order, and note what cannot be
+read or used.
 
 ## 9. The hourly job [writes IMS] [billed]
 
@@ -222,8 +250,9 @@ On the live installation only.
 **Settings → System**, tab **Scheduler**, group **Cart engine**: switch **Cart comparison** on and press **Save & Apply**. Where
 the button reads **Save**, the server's crontab is kept by hand and has to get the job (`17 * * * *`) too.
 
-The job compares new orders, up to the cap, once an hour. Watch the first days: the line **Waiting more than two days to be compared** on the report page, the runs that failed, and
-the Dutify calls. Where orders wait because a daily budget is spent, raise that budget (the Dutify one only with the owner's OK).
+The job compares new orders, up to the cap, once an hour. Watch the first days: the line **Waiting more than two days to be
+compared** on the report page, the runs that failed, and the Dutify calls. Where orders wait because a daily budget is spent,
+raise that budget (the Dutify one only with the owner's OK).
 
 ## What a difference means and who acts
 
@@ -296,6 +325,14 @@ cap. To stop further provider calls at once, set `cart_duty_daily_call_budget` a
 run stops as `budget_spent` at its next call that would be counted. A run that needs no further call (a replay of orders that owe
 no duty, or answers already stored) goes on to its cap: it costs nothing, but reads the shop and stores results. Put the values
 back before the next start.
+
+**A test installation that is finished with**, after the two steps above:
+
+1. Remove the `WC_WEBHOOK_SECRET` line from its environment file, and from any copy made of that file for this work, and restart
+   it. The screen cannot clear a secret, which is why step 2 puts the live one in the file and not in the database.
+2. In WooCommerce, revoke the REST API key made for the test installation [shop]. The test installation may keep the dead key:
+   the screen cannot clear it either. Where it used a key that something else uses too, do not revoke it; tell the owner.
+3. Leave `WC_WRITEBACK_ALLOWED_ORIGIN` unset there.
 
 **The start of the comparison stays** (`cart_comparison_started_at`). Orders placed while it was off are waiting when it is
 switched on again: they are priced at the later day's prices, those for a duty country are billed, those older than two days

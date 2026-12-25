@@ -285,6 +285,15 @@ export function comparisonLivePorts(deps: LivePortsDeps = {}): ComparisonPorts {
   const liveDeps = shared(async () => {
     const { port } = await shop()
     const coupons = liveCouponsSource(port, maps)
+    const credit = wooBalanceProvider(port)
+    // The balance provider answers instead of throwing, so a connection that can no longer be read is asked for after a not-ok answer.
+    const balances: typeof credit = {
+      balances: async (codes, currency) => {
+        const read = await credit.balances(codes, currency)
+        if (!read.ok) await stillConnected()
+        return read
+      },
+    }
     return (deps.liveDeps ?? liveQuoteDeps)({ useDailyBudget: true }, {
       stored: deps.stored,
       shop: () => ({
@@ -292,7 +301,7 @@ export function comparisonLivePorts(deps: LivePortsDeps = {}): ComparisonPorts {
           await stillConnected()
           throw error
         }),
-        roles: wooRolesSource(), balances: wooBalanceProvider(port),
+        roles: wooRolesSource(), balances,
       }),
     })
   })
