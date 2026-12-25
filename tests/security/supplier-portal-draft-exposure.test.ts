@@ -85,7 +85,7 @@ function readHook<T>(value: T): T {
 }
 const LINE = {
   id: 'line-1', totalForeign: new Prisma.Decimal('0'), totalBase: new Prisma.Decimal('0'),
-  taxForeign: new Prisma.Decimal('0'), taxBase: new Prisma.Decimal('0'), taxRate: null,
+  taxForeign: new Prisma.Decimal('0'), taxBase: new Prisma.Decimal('0'), taxRate: null, product: { sku: 'SKU-1', name: 'Product 1' },
 }
 const tx = {
   $queryRaw: async () => [],
