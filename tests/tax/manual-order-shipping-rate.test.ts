@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { decideManualShippingRate, type ShippingRateCandidate, type ShippingRateLine } from '@/lib/tax/manual-order-shipping-rate'
+import { decideManualShippingRate, editSelectedRateId, previewShippingRate, shippingRateDifferenceNote, type ShippingRateCandidate, type ShippingRateLine } from '@/lib/tax/manual-order-shipping-rate'
 
 const rate = (id: string, over: Partial<ShippingRateCandidate> = {}): ShippingRateCandidate =>
   ({ id, name: id, rate: 0.2, accountingTaxType: 'OUTPUT2', reverseCharge: false, countryCode: 'GB', usedFor: 'SALES', active: true, ...over })
@@ -44,3 +44,25 @@ test('a covered export needs no order rate', () => {
   const zeroLine = line({ taxRateId: 'zero', rate: 0, accountingTaxType: 'ZERORATEDOUTPUT' })
   assert.equal(decide({ destinationCountry: 'US', lines: [zeroLine], rates: [zero] }).kind, 'not-needed')
 })
+
+test('the form opens with the stored rate selected, never inferred away from it', () => {
+  assert.equal(editSelectedRateId('std', [rate('std')]), 'std')
+  assert.equal(editSelectedRateId(null, [rate('std')]), '')
+  assert.equal(editSelectedRateId('std', [rate('std', { active: false })]), '')
+})
+
+test('the form leaves a line on a rate it does not hold to the server, and uses a held rate as it is now', () => {
+  const preview = (lines: Array<{ charged: boolean; taxRateId: string | null; rate: number }>, rates = [rate('std')]) => previewShippingRate({ lines, rates, destinationCountry: 'US', shippingAmount: 5 })
+  assert.equal(preview([{ charged: true, taxRateId: 'retired', rate: 0 }]).kind, 'server-decides')
+  assert.equal(preview([{ charged: true, taxRateId: 'std', rate: 0.175 }]).kind, 'goods-rate')
+})
+
+test('a chosen rate that is not the products\' one is noted, not blocked', () => {
+  const rates = [rate('std'), rate('low', { rate: 0.05 })]
+  const goodsRate = decide({ lines: [line({ taxRateId: 'low', rate: 0.05 })], rates })
+  assert.equal(shippingRateDifferenceNote(rates[0], goodsRate, rates), 'Shipping uses std (20%), the products use low (5%).')
+  assert.equal(shippingRateDifferenceNote(rates[1], goodsRate, rates), null)
+  assert.equal(shippingRateDifferenceNote(undefined, goodsRate, rates), null)
+  assert.equal(shippingRateDifferenceNote(rates[0], decide({ lines: [line(), line({ taxRateId: 'low', rate: 0.05 })], rates }), rates), null)
+})
+

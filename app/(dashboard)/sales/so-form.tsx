@@ -22,7 +22,7 @@ import { formatCountryDisplay, toIsoCountryCode } from '@/lib/countries'
 import { formatMoney } from '@/lib/utils'
 import { pickTaxRate } from '@/lib/tax/pick-tax-rate'
 import { salesDestinationCountryText } from '@/lib/tax/export-shipping-zero-rate'
-import { decideManualShippingRate, type ShippingRateDecision } from '@/lib/tax/manual-order-shipping-rate'
+import { editSelectedRateId, previewShippingRate, shippingRateDifferenceNote } from '@/lib/tax/manual-order-shipping-rate'
 import { INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE, inclusivePricesWithoutOrderRate } from '@/lib/domain/sales/sales-order-vat-basis'
 import type { TaxCategory } from '@/app/generated/prisma/client'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
@@ -135,39 +135,21 @@ function shippingRateDecision(
   taxRates: TaxRateRow[],
   country: string | null,
   shippingAmount: number,
-): ShippingRateDecision {
-  return decideManualShippingRate({
-    orderRateChosen: false,
+) {
+  return previewShippingRate({
     shippingAmount,
     destinationCountry: toIsoCountryCode(country) ?? country,
     lines: lines.map((l) => {
-      const row = taxRates.find((t) => t.id === l.taxRateId)
       const gross = l.qty * l.unitPrice
-      return { charged: gross - parseDiscount(l.discount, gross) > 0, taxRateId: l.taxRateId, rate: l.taxRateValue, accountingTaxType: row?.accountingTaxType ?? null, reverseCharge: row?.reverseCharge ?? false }
+      return { charged: gross - parseDiscount(l.discount, gross) > 0, taxRateId: l.taxRateId, rate: l.taxRateValue }
     }),
     rates: taxRates,
   })
 }
 
-/**
- * The VAT Rate the edit form opens with. The order stores the rate its shipping took from the products in the same place as a chosen one, so a stored rate that is exactly what the products give is opened as
- * not chosen: it then follows the products when the lines or the country change, and a mix of rates asks for a choice instead of keeping the old figure.
- */
-function editSelectedRateId(order: SoDetail, taxRates: TaxRateRow[]): string {
-  const stored = taxRates.find((t) => t.active && t.name === order.taxRateName)
-  if (!stored) return ''
-  if (!isManualOrder(order) || !(order.shippingForeign > 0)) return stored.id
-  const goods = shippingRateDecision(order.lines.map((l) => ({
-    qty: l.qty, unitPrice: l.unitPriceForeign, discount: l.discountAmount > 0 ? String(l.discountAmount) : '',
-    taxRateId: l.taxRateId, taxRateValue: l.taxRatePercent ?? 0,
-  })), taxRates, null, order.shippingForeign)
-  return goods.kind === 'goods-rate' && goods.name === stored.name ? '' : stored.id
-}
-
 /** The form lines for a saved order. A line whose stored rate is not what the resolver would pick today is kept as a manual override; the rest re-resolve as the order is edited. */
 function editLinesFromOrder(order: SoDetail, products: PickerProduct[], taxRates: TaxRateRow[], homeCountry: string | null): LineItem[] {
-  const selectedId = editSelectedRateId(order, taxRates)
-  const selected = taxRates.find((t) => t.id === selectedId)
+  const selected = taxRates.find((t) => t.id === editSelectedRateId(order.taxRateName, taxRates))
   const orderDefault = formOrderDefault(selected)
   const country = salesDestinationCountryText(
     (order.shippingAddress as { country?: string | null } | null)?.country,
@@ -257,7 +239,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
   const [salesRep, setSalesRep] = useState(order ? (order.salesRep ?? currentUserName) : currentUserName)
   const [notes, setNotes] = useState(order?.notes ?? '')
   const [internalNotes, setInternalNotes] = useState(order?.internalNotes ?? '')
-  const [taxRateId, setTaxRateId] = useState(order ? editSelectedRateId(order, taxRates) : '')
+  const [taxRateId, setTaxRateId] = useState(order ? editSelectedRateId(order.taxRateName, taxRates) : '')
   const [pricesIncludeVat, setPricesIncludeVat] = useState(order ? order.pricesIncludeVat : true)
 
   // Lines
@@ -554,8 +536,11 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
   const orderDiscountAmount = parseDiscount(orderDiscount, linesGrossBeforeOrderDisc)
   // Shipping (+ fees) with no VAT Rate chosen: the rate saving will give it, or why saving will refuse.
   const feesTotal = fees.reduce((s, f) => s + f.amount, 0)
-  const shippingDecision = isManualOrder(order) && !selectedTaxRate ? shippingRateDecision(lines, taxRates, destCountry, shippingAmount + feesTotal) : null
+  // `fromProducts` is what choosing no rate would give; it decides the figures only while none is chosen.
+  const fromProducts = isManualOrder(order) ? shippingRateDecision(lines, taxRates, destCountry, shippingAmount + feesTotal) : null
+  const shippingDecision = selectedTaxRate ? null : fromProducts
   const goodsRate = shippingDecision?.kind === 'goods-rate' ? shippingDecision : null
+  const differenceNote = shippingRateDifferenceNote(selectedTaxRate, fromProducts, taxRates)
   const shippingRefusal = shippingDecision?.kind === 'refused' && lines.length > 0 ? shippingDecision.message : null
   // The rate the order's shipping, fees and discount are priced at: the chosen one, else the products' one.
   const headerRate = selectedTaxRate ? vatRate : (goodsRate?.rate ?? 0)
@@ -598,7 +583,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
     // The server refuses this too, with the same text. An order with a posted invoice is left to the server: it asks the export rule of the posted tax codes, which the form does not hold.
     if (shippingRefusal && !order?.accountingInvoiceId) { setError(shippingRefusal); return }
     // The server refuses this too; saying so here saves the round trip (see lib/domain/sales/sales-order-vat-basis.ts).
-    if (inclusivePricesWithoutOrderRate({ pricesIncludeVat, orderRate: headerRate, anyLineCarriesVat: lines.some((l) => l.taxRateValue > 0) })) {
+    if (shippingDecision?.kind !== 'server-decides' && inclusivePricesWithoutOrderRate({ pricesIncludeVat, orderRate: headerRate, anyLineCarriesVat: lines.some((l) => l.taxRateValue > 0) })) {
       setError(INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE)
       return
     }
@@ -753,7 +738,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
                 <Label>VAT Rate</Label>
                 <div className="flex items-center gap-3">
                   <select value={taxRateId} onChange={(e) => handleTaxRateChange(e.target.value)} className="flex-1 min-w-0 h-9 rounded-md border border-input bg-background px-3 text-sm">
-                    <option value="">{goodsRate ? 'From the products' : 'No VAT'}</option>
+                    <option value="">{fromProducts?.kind === 'goods-rate' ? 'From the products' : 'No VAT'}</option>
                     {taxRates.filter((t) => t.usedFor === 'SALES' || t.usedFor === 'BOTH').map((t) => (
                       <option key={t.id} value={t.id}>{t.name} ({(t.rate * 100).toFixed(0)}%)</option>
                     ))}
@@ -938,6 +923,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
                 VAT on shipping: {selectedTaxRate.name} ({Number((vatRate * 100).toFixed(2))}%), the chosen VAT Rate.
               </p>
             )}
+            {differenceNote && <p className="text-xs text-yellow-600" data-testid="shipping-vat-differs">{differenceNote}</p>}
             {shippingRefusal && <p className="text-xs text-destructive" data-testid="shipping-vat-refusal">{shippingRefusal}</p>}
             {order && isManualOrder(order) && !order.taxRateName && order.shippingForeign > 0 && goodsRate && goodsRate.rate > 0 && (
               <p className="text-xs text-yellow-600" data-testid="shipping-vat-change">

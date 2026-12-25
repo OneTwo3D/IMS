@@ -127,7 +127,7 @@ test('mixed rates, a product with no rate and no charged line are refused; a cho
   assert.equal((await payloadOf(w, chosen)).shippingTaxType, 'RRINPUT')
 })
 
-test('an edit of a draft and of a confirmed order follows the goods, a country change included', SKIP, async (t) => {
+test('a saved rate is kept on edit, a country change included; choosing "from the products" again follows the goods', SKIP, async (t) => {
   process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
   const w = await seedWorld()
   t.after(() => w.teardown())
@@ -135,6 +135,11 @@ test('an edit of a draft and of a confirmed order follows the goods, a country c
     // A confirmed order can only be edited once its invoice is posted.
     const id = isDraft ? await created(w, 'GB', { isDraft }) : await posted(w, 'GB', {})
     assert.deepEqual([(await stored(w, id)).rate, (await stored(w, id)).total], ['GB Standard', 18])
+    // As the form sends it on opening: the stored rate, selected. The goods move to DE, shipping stays as selected.
+    const kept = await edit(w, id, 'DE', { taxRateName: w.rates.gbStandard.name, taxRateValue: 0.2 })
+    assert.equal(kept.success, true, kept.error)
+    assert.deepEqual([(await stored(w, id)).rate, (await stored(w, id)).total], ['GB Standard', 17.9])
+    // Switched back to "from the products".
     const moved = await edit(w, id, 'DE')
     assert.equal(moved.success, true, moved.error)
     assert.deepEqual([(await stored(w, id)).rate, (await stored(w, id)).total], ['DE VAT', 17.85])
@@ -218,6 +223,11 @@ test('a posted US invoice moved to GB is updated with a code on shipping, or the
   assert.equal(result.success, false)
   assert.match(result.error!, /would carry no accounting tax type on shipping/)
   assert.deepEqual(await stored(w, refused), before)
+  // With the update switched off nothing is sent, so nothing is refused.
+  await w.db.setting.update({ where: { key: 'xero_sync_sales_invoice' }, data: { value: 'off' } })
+  const unsent = await edit(w, refused, 'GB', { lines: zeroLine, taxRateName: untyped.name })
+  await w.db.setting.update({ where: { key: 'xero_sync_sales_invoice' }, data: { value: 'submitted' } })
+  assert.equal(unsent.success, true, unsent.error)
 })
 
 test('a posted export invoice can still be edited after one of its zero rates was re-mapped', SKIP, async (t) => {
@@ -270,4 +280,46 @@ test('reverse-charge goods: shipping is not taken from them', SKIP, async (t) =>
   const p = await payloadOf(w, chosen)
   console.log(`reverse charge, chosen rate: goods ${p.lines[0]!.taxType}, shipping ${p.shippingTaxType}`)
   assert.deepEqual([p.lines[0]!.taxType, p.shippingTaxType], ['ECOUTPUTSERVICES', 'ZERORATEDOUTPUT'])
+})
+
+test('a posted order re-derived after its goods\' rate was mapped elsewhere is refused with what is true', SKIP, async (t) => {
+  process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
+  const w = await seedWorld()
+  t.after(() => w.teardown())
+  const id = await posted(w, 'GB', {})
+  await w.db.taxRate.update({ where: { id: w.rates.gbStandard.id }, data: { accountingTaxType: 'OUTPUT' } })
+  const r = await edit(w, id, 'GB')
+  assert.equal(r.success, false)
+  assert.match(r.error!, /VAT rate "GB Standard .*" now has a different accounting tax type/)
+  assert.doesNotMatch(r.error!, /no longer active/)
+})
+
+test('a US draft whose stored line rate a re-key has since replaced is accepted', SKIP, async (t) => {
+  process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
+  const w = await seedWorld()
+  const old = await w.db.taxRate.create({ data: { name: `Old zero ${w.tag}`, rate: '0', taxCategory: 'ZERO', accountingTaxType: 'ZERORATEDOUTPUT', usedFor: 'SALES', active: true }, select: { id: true } })
+  t.after(async () => {
+    await w.teardown()
+    await w.db.taxRate.deleteMany({ where: { id: old.id } })
+  })
+  const lines = [goods(w, 'standard', { taxRateId: old.id })]
+  const id = await created(w, 'US', { lines, isDraft: true })
+  await w.db.taxRate.update({ where: { id: old.id }, data: { active: false, replacedById: w.rates.gbZero.id } })
+  const r = await edit(w, id, 'US', { lines })
+  assert.equal(r.success, true, r.error)
+})
+
+test('the CSV import dry run reports the refusal that saving would give', SKIP, async (t) => {
+  process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
+  const w = await seedWorld()
+  t.after(() => w.teardown())
+  const { importSalesOrdersCsv } = await import('@/app/actions/import')
+  const csv = `orderKey,customerName,currency,sku,qty,unitPriceForeign,shippingForeign\r\nSHIPVAT-${w.tag},Csv Customer,GBP,${w.products.exempt.sku},1,10,5\r\n`
+  for (const mode of ['preview', 'execute']) {
+    const form = new FormData()
+    form.set('file', new File([csv], 'x.csv'))
+    form.set('mode', mode)
+    assert.match(JSON.stringify(await importSalesOrdersCsv(form)), /a product line has no VAT rate/, mode)
+  }
+  assert.equal(await w.db.salesOrder.count({ where: { externalOrderNumber: `SHIPVAT-${w.tag}` } }), 0)
 })
