@@ -54,7 +54,36 @@ async function build(o: Options) {
 
   const layerValue = async () => (await db.costLayer.findMany({ where: { productId: { in: s.parts.map((p) => p.productId) } }, select: { remainingQty: true, unitCostBase: true } }))
     .reduce((sum, layer) => sum + Number(layer.remainingQty) * Number(layer.unitCostBase), 0)
-  const valueAtStart = await layerValue()
+  let valueAtStart = await layerValue()
+  /** Receive more stock, as a backorder's goods arriving, and allocate what is still owed. */
+  const restock = async (qty: number, cost: number, wh: 'A' | 'B' = 'A') => {
+    for (const part of s.parts) {
+      const units = qty * part.factor
+      const unit = r2((cost * part.unitCost) / 4)
+      await db.costLayer.create({ data: { productId: part.productId, warehouseId: whId[wh], receivedQty: D(units), remainingQty: D(units), unitCostBase: D(unit), receivedAt: new Date() } })
+      await db.stockLevel.upsert({ where: { productId_warehouseId: { productId: part.productId, warehouseId: whId[wh] } }, create: { productId: part.productId, warehouseId: whId[wh], quantity: D(units), reservedQty: D(0) }, update: { quantity: { increment: D(units) } } })
+      valueAtStart += units * unit
+    }
+    await s.allocate()
+  }
+  /** Somebody else sends `units` of the oldest stock: what this order pinned there now ships from a later layer. */
+  const sendElsewhere = async (units: number) => {
+    for (const part of s.parts) {
+      const layer = await db.costLayer.findFirstOrThrow({ where: { productId: part.productId, remainingQty: { gt: 0 } }, orderBy: { receivedAt: 'asc' }, select: { id: true, unitCostBase: true, warehouseId: true } })
+      const qty = units * part.factor
+      await db.costLayer.update({ where: { id: layer.id }, data: { remainingQty: { decrement: qty } } })
+      await db.stockLevel.update({ where: { productId_warehouseId: { productId: part.productId, warehouseId: layer.warehouseId } }, data: { quantity: { decrement: qty } } })
+      valueAtStart -= qty * Number(layer.unitCostBase)
+    }
+  }
+  /** A line added to the order after the fact (the same product), then allocated. */
+  const addLine = async (qty: number) => {
+    const line = await db.salesOrderLine.create({ data: { orderId: s.orderId, productId: s.productId, description: 'sh', qty: D(qty), unitPriceForeign: D(10), unitPriceBase: D(10), taxForeign: D(0), taxBase: D(0), totalForeign: D(10 * qty), totalBase: D(10 * qty), taxRateId: zero.id }, select: { id: true } })
+    lines.push(line.id)
+    const total = await db.salesOrder.findUniqueOrThrow({ where: { id: s.orderId }, select: { subtotalForeign: true, totalForeign: true, subtotalBase: true, totalBase: true } })
+    await db.salesOrder.update({ where: { id: s.orderId }, data: { subtotalForeign: total.subtotalForeign.add(10 * qty), totalForeign: total.totalForeign.add(10 * qty), subtotalBase: total.subtotalBase.add(10 * qty), totalBase: total.totalBase.add(10 * qty) } })
+    await s.allocate()
+  }
 
   const post = () => db.accountingSyncLog.updateMany({ where: { status: 'PENDING' }, data: { status: 'SYNCED' } })
   /** The nightly batch with its journals left queued. */
@@ -136,6 +165,11 @@ async function build(o: Options) {
   }
   /** 1210 is empty, and Inventory moved by exactly what the cost layers did. */
   const assertClosed = async (label: string) => {
+    for (const row of await journals()) {
+      const debit = r2(row.lines.reduce((sum, line) => sum + (line.debit ?? 0), 0))
+      const credit = r2(row.lines.reduce((sum, line) => sum + (line.credit ?? 0), 0))
+      assert.equal(debit, credit, `${label}: ${row.type} balances (${JSON.stringify(row.lines)})`)
+    }
     const b = await books()
     assert.equal(b.allocated, 0, `${label}: Allocated Inventory is closed`)
     assert.ok(Math.abs(b.inventory - b.layers) < 0.02, `${label}: Inventory ${b.inventory} moved as the cost layers did (${b.layers})`)
@@ -151,7 +185,7 @@ async function build(o: Options) {
     await db.taxRate.delete({ where: { id: zero.id } }).catch(() => {})
     await db.user.delete({ where: { id: session.user.id } }).catch(() => {})
   }
-  return { s, db, D, lines, whId, post, nightly, batch, ship, refund, retry, journals, net, books, finish, assertClosed, belowZeroWarnings, clean }
+  return { s, db, D, lines, whId, post, nightly, batch, ship, refund, retry, journals, net, books, finish, assertClosed, belowZeroWarnings, restock, addLine, sendElsewhere, clean }
 }
 type World = Awaited<ReturnType<typeof build>>
 
@@ -360,7 +394,7 @@ test('the gates: without proof from stored data the last shipment closes nothing
     const last = await w.ship([2])
     const { openAllocatedBalanceForClosing } = await import('@/lib/domain/accounting/allocated-close')
     const ask = () => w.db.$transaction(async (tx) => {
-      const open = await openAllocatedBalanceForClosing(tx, { orderId: w.s.orderId, batchShipmentIds: new Set(last), otherBatchRelief: w.D(0), activeConnector: 'xero', allocatedInventoryAccount: '1210' })
+      const open = await openAllocatedBalanceForClosing(tx, { orderId: w.s.orderId, batchShipmentIds: new Set(last), otherBatchRelief: w.D(0), closingRelief: w.D(0), activeConnector: 'xero', allocatedInventoryAccount: '1210' })
       return open === null ? null : Number(open)
     })
     const open = await ask()
@@ -450,4 +484,197 @@ test('a balance already below zero is not written back by a refund, and is repor
     assert.equal(await refundRelief(w, refundId), 0, 'nothing negative is recorded')
     assert.equal((await w.belowZeroWarnings()).length, 1)
   })
+})
+
+// A second allocation pass and the last shipment in the same night: the pass's journal is still queued when Group B runs.
+
+/** 4 units at 4.00 in stock against `ordered`: the rest is a backorder. */
+const BACKORDER = (lines: number[], kit = false): Options => ({ lines, layers: [{ wh: 'A', qty: 4, cost: 4 }], kit })
+
+for (const kit of [false, true]) {
+  test(`a backorder restocked and shipped the same night as its allocation pass is closed (${kit ? 'kit' : 'product'})`, { skip }, async () => {
+    await withWorld(BACKORDER([6], kit), async (w) => {
+      await w.batch()
+      await w.ship()
+      await w.batch()
+      await w.restock(2, 9)
+      await w.ship()
+      await w.batch()
+      await w.assertClosed('restocked, allocated and shipped the same day')
+    })
+  })
+}
+
+test('all of a backorder shipped together after the restock, the same night, is closed', { skip }, async () => {
+  await withWorld(BACKORDER([6]), async (w) => {
+    await w.batch()
+    await w.restock(2, 9)
+    await w.ship()
+    await w.batch()
+    await w.assertClosed('six together')
+  })
+})
+
+test('the same with the restock in the other warehouse', { skip }, async () => {
+  await withWorld(BACKORDER([6]), async (w) => {
+    await w.batch()
+    await w.ship()
+    await w.batch()
+    await w.restock(2, 12, 'B')
+    await w.ship()
+    await w.batch()
+    await w.assertClosed('two warehouses')
+  })
+})
+
+test('a same-night second pass whose pinned stock was sent elsewhere: the difference leaves Inventory', { skip }, async () => {
+  await withWorld({ lines: [6], layers: [{ wh: 'A', qty: 5, cost: 4 }] }, async (w) => {
+    await w.batch()
+    await w.ship([3])
+    await w.batch()
+    await w.restock(2, 9)
+    await w.sendElsewhere(1)
+    await w.ship()
+    await w.batch()
+    await w.assertClosed('sent elsewhere')
+    assert.equal((await w.belowZeroWarnings()).length, 0)
+  })
+})
+
+test('two lines, a refund and a same-night restock are closed', { skip }, async () => {
+  await withWorld(BACKORDER([2, 4]), async (w) => {
+    await w.batch()
+    await w.ship()
+    await w.batch()
+    await w.refund([0, 1])
+    await w.restock(2, 9)
+    await w.ship()
+    await w.batch()
+    await w.assertClosed('two lines with a refund')
+  })
+})
+
+test('a line added and shipped the same night is closed', { skip }, async () => {
+  await withWorld({ lines: [4], layers: [{ wh: 'A', qty: 4, cost: 4 }, { wh: 'A', qty: 2, cost: 9 }] }, async (w) => {
+    await w.batch()
+    await w.ship([2])
+    await w.batch()
+    await w.addLine(2)
+    await w.ship()
+    await w.batch()
+    await w.assertClosed('line added')
+  })
+})
+
+test('a line added after the order closed is closed again when it ships', { skip }, async () => {
+  await withWorld(TWO_WAREHOUSES, async (w) => {
+    await w.batch()
+    await w.ship()
+    await w.batch()
+    await w.assertClosed('first time')
+    // As an order re-opened to take another line.
+    await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { status: 'ALLOCATED' } })
+    await w.restock(2, 9)
+    await w.addLine(2)
+    await w.ship()
+    await w.batch()
+    await w.assertClosed('after the added line')
+  })
+})
+
+test('a second allocation pass values the new units at their own layer, not the one the order already holds', { skip }, async () => {
+  await withWorld(BACKORDER([6]), async (w) => {
+    await w.batch()
+    await w.restock(2, 9)
+    await w.batch()
+    const order = await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { allocationBatchAmount: true } })
+    assert.equal(Number(order.allocationBatchAmount), 34, '4 at 4.00 and 2 at 9.00')
+  })
+})
+
+/** The allocation journal of a two-pass order, tampered with, asked at the moment Group B would ask. */
+async function withSecondPassQueued(body: (w: World, journalId: string, ask: () => Promise<number | null>) => Promise<void>) {
+  await withWorld(BACKORDER([6]), async (w) => {
+    await w.batch()
+    await w.ship()
+    await w.batch()
+    await w.restock(2, 9)
+    await w.nightly() // A2 queues the second pass; nothing is left to ship yet, so nothing closes
+    const order = await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { allocationBatchSyncLogId: true } })
+    const last = await w.ship()
+    const { openAllocatedBalanceForClosing } = await import('@/lib/domain/accounting/allocated-close')
+    const ask = () => w.db.$transaction(async (tx) => {
+      const open = await openAllocatedBalanceForClosing(tx, { orderId: w.s.orderId, batchShipmentIds: new Set(last), otherBatchRelief: w.D(0), closingRelief: w.D(0), activeConnector: 'xero', allocatedInventoryAccount: '1210' })
+      return open === null ? null : Number(open)
+    })
+    await body(w, order.allocationBatchSyncLogId!, ask)
+  })
+}
+
+test('a queued allocation journal counts for closing only while it is queued on the active connector', { skip }, async () => {
+  await withSecondPassQueued(async (w, journalId, ask) => {
+    const set = (data: Record<string, unknown>) => w.db.accountingSyncLog.update({ where: { id: journalId }, data })
+    const original = await w.db.accountingSyncLog.findUniqueOrThrow({ where: { id: journalId }, select: { status: true, connector: true, payload: true } })
+    assert.equal(original.status, 'PENDING')
+    const open = await ask()
+    assert.ok(open !== null && open > 0, `queued: closable (${open})`)
+    await set({ status: 'PROCESSING' })
+    assert.equal(await ask(), open, 'in flight counts too')
+    await set({ status: 'CANCELLED' })
+    assert.equal(await ask(), null, 'cancelled')
+    await set({ status: 'FAILED' })
+    assert.equal(await ask(), null, 'failed')
+    await set({ status: 'PENDING', connector: 'quickbooks' })
+    assert.equal(await ask(), null, 'another connector')
+    await set({ connector: 'xero', payload: { lines: [] } })
+    assert.equal(await ask(), null, 'a queued journal that does not carry the debit')
+    await set({ payload: original.payload as object })
+    assert.equal(await ask(), open)
+  })
+})
+
+test('a balance that cannot be closed because the allocation journal failed is reported once', { skip }, async () => {
+  await withSecondPassQueued(async (w, journalId, ask) => {
+    await w.db.accountingSyncLog.update({ where: { id: journalId }, data: { status: 'FAILED' } })
+    assert.equal(await ask(), null)
+    assert.equal(await ask(), null)
+    const warnings = await w.s.activity('allocated_inventory_close_unproven')
+    assert.equal(warnings.length, 1)
+    assert.equal(warnings[0]!.level, 'WARNING')
+    assert.match(warnings[0]!.description, /FAILED/)
+  })
+})
+
+test('the below-zero warning states the balance after the journal, once, and says so if already corrected', { skip }, async () => {
+  await withWorld(TWO_WAREHOUSES, async (w) => {
+    await w.batch()
+    await w.ship([2])
+    await w.batch()
+    const first = await w.db.shipment.findFirstOrThrow({ where: { orderId: w.s.orderId, shipmentJournalDate: { not: null } }, select: { id: true, allocatedReliefAmount: true } })
+    await w.db.shipment.update({ where: { id: first.id }, data: { allocatedReliefAmount: w.D(Number(first.allocatedReliefAmount) + 100) } })
+    const journal = (await w.journals()).find((row) => row.type === 'DAILY_BATCH_GROUP_B')!
+    await w.db.accountingSyncLog.update({ where: { id: journal.id }, data: { payload: { lines: journal.lines.map((line) => (line.accountCode === '1210' ? { ...line, credit: (line.credit ?? 0) + 100 } : line)) } } })
+    await w.finish()
+    const warnings = await w.belowZeroWarnings()
+    assert.equal(warnings.length, 1)
+    const allocated = (await w.books()).allocated
+    assert.ok(allocated < 0)
+    assert.equal((warnings[0]!.metadata as { balance: number }).balance, allocated, 'the balance after the journal')
+    assert.match(warnings[0]!.description, /already (posted|corrected)/i)
+    await w.refund([1])
+    await w.refund([1])
+    assert.equal((await w.belowZeroWarnings()).length, 1, 'not said again for the same amount')
+  })
+})
+
+test('an order with an order-level unearned reversal is not closed by its finishing refund either', { skip }, async () => {
+  const taken: number[] = []
+  for (const tamper of [false, true]) {
+    await withWorld(TWO_WAREHOUSES, async (w) => {
+      await oneUnitFromFinished(w, -1)
+      if (tamper) await w.db.accountingSyncLog.create({ data: { connector: 'xero', type: 'UNEARNED_REV_REVERSAL', status: 'CANCELLED', referenceType: 'SalesOrder', referenceId: w.s.orderId, payload: { lines: [] } } })
+      taken.push(await refundRelief(w, await w.refund([1])))
+    })
+  }
+  assert.equal(taken[0], r2(taken[1]! + 1))
 })

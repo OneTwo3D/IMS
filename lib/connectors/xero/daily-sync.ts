@@ -15,7 +15,7 @@
 
 import { loadConfirmedJournalIds } from '@/lib/domain/accounting/asserted-journal-confirmation'
 import { completedOrderStillHoldsUndispatched } from '@/lib/domain/sales/completed-order-leftovers'
-import { INVENTORY_CLOSING_DESCRIPTION, INVENTORY_CLOSING_WITH_LATE_COST_DESCRIPTION, openAllocatedBalanceForClosing } from '@/lib/domain/accounting/allocated-close'
+import { INVENTORY_CLOSING_DESCRIPTION, INVENTORY_CLOSING_WITH_LATE_COST_DESCRIPTION, openAllocatedBalancesForClosing } from '@/lib/domain/accounting/allocated-close'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { createAccountingSyncLogRow } from '@/lib/domain/accounting/sync-log-row'
 import { destinationAndOperationForSyncType, xeroBeforeCutoffRefusal, xeroCutoffFloor, xeroNotBeforeCutoffWhere, xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
@@ -404,6 +404,7 @@ export function valueA2Order(
     id: string
     allocations: A2AllocationRow[]
     shipments: Array<A2ShipmentRow<{ lineId: string; productId: string | null; id: string; costLayerSnapshot: Prisma.JsonValue | null; qty: Prisma.Decimal | number }>>
+    refunds?: Array<{ lines: Array<{ costLayerSnapshot: unknown }> }>
   },
   plan: ReturnType<typeof planA2Reclassification>,
   snapshot: LayerSnapshot,
@@ -467,12 +468,7 @@ export function valueA2Order(
       }
     }
     const consumed = outstanding
-      ? consumeSnapshotLayers(
-          snapshot,
-          alloc.productId,
-          alloc.warehouseId,
-          outstanding.toNumber(),
-        )
+      ? consumeOutstandingLayers(snapshot, order, alloc, outstanding.toNumber())
       : []
     orderConsumption.push({ productId: alloc.productId, warehouseId: alloc.warehouseId, consumed })
     orderAppended.push(...recorded, ...consumed)
@@ -589,6 +585,46 @@ function consumeSnapshotLayers(
   }
 
   return consumed
+}
+
+/**
+ * The layers for quantity a pass still has to value, PASSING OVER the units this order already holds from earlier passes.
+ * A pin does not reduce a layer's remaining quantity, so without this a second pass (a backorder's goods arriving, a line
+ * added) took the same oldest layer again and valued the new units at its cost. What the order holds is its rows' own
+ * recorded pins, less what has been dispatched or refunded out of them. Where the rest of the stock cannot cover the
+ * quantity it is taken from anywhere, as before: a pass never values fewer units than it did.
+ */
+function consumeOutstandingLayers(
+  snapshot: LayerSnapshot,
+  order: {
+    allocations: A2AllocationRow[]
+    shipments: Array<{ lines: Array<{ costLayerSnapshot: unknown }> }>
+    refunds?: Array<{ lines: Array<{ costLayerSnapshot: unknown }> }>
+  },
+  alloc: A2AllocationRow,
+  qty: number,
+): CostLayerSnapshotEntry[] {
+  const rows = order.allocations.filter((row) => row.productId === alloc.productId && row.warehouseId === alloc.warehouseId)
+  const held = buildAllocationAvailability(
+    rows,
+    order.shipments.flatMap((shipment) => shipment.lines),
+    (order.refunds ?? []).flatMap((refund) => refund.lines),
+  )
+  const layers = snapshot.get(makeLayerKey(alloc.productId, alloc.warehouseId)) ?? []
+  const setAside: Array<{ layer: (typeof layers)[number]; qty: number }> = []
+  // A shipment-source entry records units that have left; it holds nothing on a layer.
+  for (const entry of [...held.values()].flat()) {
+    if (entry.source === 'shipment') continue
+    const layer = layers.find((candidate) => candidate.id === entry.costLayerId)
+    if (!layer) continue
+    const take = Math.min(layer.remainingQty, toDecimal(entry.qty).toNumber())
+    layer.remainingQty -= take
+    setAside.push({ layer, qty: take })
+  }
+  const consumed = consumeSnapshotLayers(snapshot, alloc.productId, alloc.warehouseId, qty)
+  for (const aside of setAside) aside.layer.remainingQty += aside.qty
+  const short = roundQuantity(toDecimal(qty).sub(sumCostLayerSnapshotQty(consumed)), 6).toNumber()
+  return short > 0 ? [...consumed, ...consumeSnapshotLayers(snapshot, alloc.productId, alloc.warehouseId, short)] : consumed
 }
 
 /**
@@ -1905,7 +1941,8 @@ export async function recreateMissingDailyBatchLogs(
       if (warrantyDebit > 0) lines.push({ accountCode: resolveWarrantyCostAccount(settings.xero_warranty_cost_account), description: `Warranty replacement cost — ${summary.shipmentCount} shipment(s)`, debit: warrantyDebit, _warranty: true } as JournalLinePayload)
       if (allocatedCredit > 0) lines.push({ accountCode: settings.xero_allocated_inventory_account, description: `COGS — ${summary.shipmentCount} shipment(s)`, credit: allocatedCredit })
       if (inventoryCredit > 0) lines.push({ accountCode: settings.xero_inventory_account, description: `COGS shipped before payment — ${summary.shipmentCount} shipment(s)`, credit: inventoryCredit })
-      // The Transit share of a late landed cost on these sold units, and the Inventory a Group A2 over-relief gives back (see group-b-late-cost-transit.ts).
+      // The Transit share of a late landed cost on these sold units (see group-b-late-cost-transit.ts), and the Inventory line that gives back a
+      // Group A2 over-relief and carries the closing difference of a finished order (see allocated-close.ts).
       const transitShare = round2(summary.transit)
       if (transitShare !== 0) lines.push(transitShare > 0 ? { accountCode: settings.xero_transit_account, description: `Late landed cost on sold units — ${summary.shipmentCount} shipment(s)`, credit: transitShare } : { accountCode: settings.xero_transit_account, description: `Late landed cost on sold units — ${summary.shipmentCount} shipment(s)`, debit: -transitShare })
       const inventoryRestore = round2(summary.inventoryRestore)
@@ -3229,20 +3266,21 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
       }
       // The last shipment of a finished order relieves the order's whole open Allocated balance, not just its own cost,
       // and the difference goes to Inventory. It adds to any late landed cost restore on the same shipment.
-      for (const [orderId, closingShipmentId] of closingShipmentByOrder) {
-        const split = lateCostSplitByShipmentId.get(closingShipmentId)
-        if (!split) continue
+      const closing = [...closingShipmentByOrder].filter(([, shipmentId]) => lateCostSplitByShipmentId.has(shipmentId))
+      const openBalances = await openAllocatedBalancesForClosing(tx, closing.map(([orderId, closingShipmentId]) => {
         const batchShipmentIds = new Set((shipmentsByOrder.get(orderId) ?? []).map((shipment) => shipment.id).filter((id) => shipmentResults.has(id)))
-        const otherBatchRelief = [...batchShipmentIds].filter((id) => id !== closingShipmentId)
-          .reduce((sum, id) => addMoney(sum, lateCostSplitByShipmentId.get(id)!.relief), toDecimal(0))
-        const open = await openAllocatedBalanceForClosing(tx, {
+        return {
           orderId,
           batchShipmentIds,
-          otherBatchRelief,
-          activeConnector: XERO_CONNECTOR,
-          allocatedInventoryAccount: settings.xero_allocated_inventory_account,
-        })
-        if (open === null) continue
+          otherBatchRelief: [...batchShipmentIds].filter((id) => id !== closingShipmentId)
+            .reduce((sum, id) => addMoney(sum, lateCostSplitByShipmentId.get(id)!.relief), toDecimal(0)),
+          closingRelief: lateCostSplitByShipmentId.get(closingShipmentId)!.relief,
+        }
+      }), { activeConnector: XERO_CONNECTOR, allocatedInventoryAccount: settings.xero_allocated_inventory_account })
+      for (const [orderId, closingShipmentId] of closing) {
+        const open = openBalances.get(orderId)
+        if (open === undefined) continue
+        const split = lateCostSplitByShipmentId.get(closingShipmentId)!
         lateCostSplitByShipmentId.set(closingShipmentId, {
           relief: open,
           transit: split.transit,
