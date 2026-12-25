@@ -112,6 +112,12 @@ export function CaseClient({ view, actions }: { view: ReturnCaseDetail; actions:
   const [withdrawing, setWithdrawing] = useState(false)
   const [amounts, setAmounts] = useState<AmountDraft[] | null>(null)
   const [note, setNote] = useState(view.staffNote ?? '')
+  // The stored note changes under the box (a rejection adds its reason): show that, or saving would write over it.
+  const [storedNote, setStoredNote] = useState(view.staffNote)
+  if (view.staffNote !== storedNote) {
+    setStoredNote(view.staffNote)
+    setNote(view.staffNote ?? '')
+  }
   const [language, setLanguage] = useState<'en' | 'de' | 'fr' | 'es'>('en')
   const [copied, setCopied] = useState<string | null>(null)
   const copy = async (code: string, text: string) => {
