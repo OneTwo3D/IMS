@@ -9,8 +9,8 @@ import { wooBalanceProvider } from '../providers/woo-balances'
 import { wooCatalogueSource } from '../providers/woo-catalogue'
 import { couponFactsOf, wooRolesSource, wooRulesSource, type CouponIdMaps } from '../providers/woo-reference'
 import type { WooIdMaps } from '../rules/parse-woo-rules'
-import { CART_DUTY_SETTINGS, CART_EU_FEE_SETTINGS_KEY, readDutyConfig } from '../settings'
-import { parseEuFeeSettings, type EuFeeConfigFact } from './steps/duty-fees'
+import { CART_DUTY_SETTINGS, CART_EU_FEE_SETTINGS_KEY, readDutyConfig, readStoredEuFeeSettings } from '../settings'
+import type { EuFeeConfigFact } from './steps/duty-fees'
 import type { QuoteDeps } from './gather-facts'
 import type { DutyConfigFact } from './types'
 
@@ -70,8 +70,8 @@ export async function readLiveFeeSettings(stored: () => Promise<ReadonlyMap<stri
     const message = error instanceof Error ? error.message : ''
     throw new LiveSettingMissing(message.startsWith(CART_DUTY_SETTINGS.transportMode) ? CART_DUTY_SETTINGS.transportMode : CART_DUTY_SETTINGS.ddpCountries)
   })
-  const euFee = parseEuFeeSettings(rows.get(CART_EU_FEE_SETTINGS_KEY)!)
-  if (!euFee.ok) throw new LiveSettingMissing(CART_EU_FEE_SETTINGS_KEY)
+  const euFee = await readStoredEuFeeSettings(async (key) => rows.get(key) ?? null)
+  if (euFee.state !== 'stored') throw new LiveSettingMissing(CART_EU_FEE_SETTINGS_KEY)
   return { dutyConfig, euFeeConfig: euFee.value }
 }
 

@@ -34,12 +34,18 @@ export const CART_DUTY_SETTINGS = {
 /** The EU customs fee settings, a reserved row that is not a switch; its parser is in quote/steps/duty-fees.ts. No row is no setting: never a default. */
 export const CART_EU_FEE_SETTINGS_KEY = 'cart_eu_fee_settings'
 
-/** The stored EU customs fee settings, from their row. No row, or one that cannot be read, is no setting: a quote then has no fee figure. */
-export async function readStoredEuFeeSettings(): Promise<{ state: 'absent' | 'unreadable' } | { state: 'stored'; value: EuFeeConfigFact }> {
+const storedRow = async (key: string): Promise<string | null> => {
   const { db } = await import('@/lib/db')
-  const row = await db.setting.findUnique({ where: { key: CART_EU_FEE_SETTINGS_KEY } })
-  if (!row) return { state: 'absent' }
-  const parsed = parseEuFeeSettings(row.value)
+  return (await db.setting.findUnique({ where: { key } }))?.value ?? null
+}
+
+/** The stored EU customs fee settings, from their row. No row, or one that cannot be read, is no setting: a quote then has no fee figure. */
+export async function readStoredEuFeeSettings(
+  read: (key: string) => Promise<string | null> = storedRow,
+): Promise<{ state: 'absent' | 'unreadable' } | { state: 'stored'; value: EuFeeConfigFact }> {
+  const value = await read(CART_EU_FEE_SETTINGS_KEY)
+  if (value === null) return { state: 'absent' }
+  const parsed = parseEuFeeSettings(value)
   return parsed.ok ? { state: 'stored', value: parsed.value } : { state: 'unreadable' }
 }
 
