@@ -95,7 +95,7 @@ export type ComparisonPorts = {
    * The orders of `ids` (IMS sales order ids or order numbers) whose LIVE row says they were given up after an error, and those of `ids` that are
    * not such an order.
    */
-  givenUpOrders: (ids: string[]) => Promise<{ refs: OrderRef[]; notGivenUp: string[] }>
+  givenUpOrders: (ids: string[]) => Promise<{ refs: OrderRef[]; notGivenUp: string[]; cannotCompare: CannotCompare[] }>
   /**
    * A LIVE row is final: a second one of the same order is dropped. The one exception: a row given up after an error holds no verdict, and a row
    * that is not itself a give-up takes its place. A REPLAY row replaces the order's own REPLAY row.
@@ -117,6 +117,8 @@ export class OurFault extends Error {
 }
 export type StopReason = 'budget_spent' | 'unconfigured' | 'provider_refused' | 'shop_unreadable' | 'provider_unavailable' | 'errors' | 'lock_lost'
 export type ErrorStep = 'read' | 'catalogue' | 'quote' | 'save'
+/** An order given up after an error that a named run cannot take: what the IMS no longer holds of it. */
+export type CannotCompare = { id: string; missing: ('shop_link' | 'creation_date')[] }
 export type ComparisonSummary = {
   compared: number; matched: number; passed: number; failed: number; skipped: number; notCompared: number; errors: number
   /** `errors` by the step that threw: the shop's order record, its catalogue, the quote and judgement, or the save of the row. */
@@ -128,6 +130,8 @@ export type ComparisonSummary = {
   stopped: StopReason | null; missing?: string
   /** A run for named orders: those that are not given up after an error, so nothing was done with them. */
   notGivenUp?: string[]
+  /** A run for named orders: those given up after an error that lack what reading them from the shop takes. */
+  cannotCompare?: CannotCompare[]
 }
 
 export type Retry = 'provider' | 'budget_spent' | 'unconfigured' | 'provider_refused' | 'business_id' | 'balances'
@@ -657,6 +661,7 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
       if (options.orders) {
         const found = await ports.givenUpOrders(options.orders)
         summary.notGivenUp = found.notGivenUp
+        summary.cannotCompare = found.cannotCompare
         return found.refs
       }
       return ports.pendingOrders(Math.min(MAX_PENDING, PENDING_PER_CAP * cap))

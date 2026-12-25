@@ -6,7 +6,7 @@ import { CART_CURRENCY_SURCHARGES_KEY, parseSurcharges } from '../quote/shop-rat
 import { BASE_CURRENCY } from './from-wc-order'
 import { GIVEN_UP_ERROR, GIVEN_UP_PREFIX, JUDGED_STATUSES, type Pending } from './gate'
 import { regionOf, type Region } from './region'
-import type { ComparisonPorts, ComparisonRow, OrderRef, PriceInForce } from './run'
+import type { CannotCompare, ComparisonPorts, ComparisonRow, OrderRef, PriceInForce } from './run'
 
 /**
  * THE DATABASE SIDE OF THE CART COMPARISON. It writes `cart_comparison_results`, `cart_price_observations` and one setting row, and nothing else.
@@ -26,7 +26,7 @@ const ORDER_FIELDS = { id: true, externalCreatedAt: true, shoppingLinks: { where
 
 type OrderRecord = Prisma.SalesOrderGetPayload<{ select: typeof ORDER_FIELDS }>
 
-// Both filters below require a link and a creation date.
+// Every list of refs below holds only orders with a link and a creation date.
 const refOf = (order: OrderRecord): OrderRef =>
   ({ salesOrderId: order.id, externalOrderId: order.shoppingLinks[0]!.externalOrderId, orderCreatedAt: order.externalCreatedAt!.toISOString() })
 
@@ -171,14 +171,21 @@ export function comparisonDbPorts(client: typeof db = db): ComparisonDbPorts {
     },
 
     givenUpOrders: async (ids) => {
-      const found = await client.salesOrder.findMany({
+      const givenUp = await client.salesOrder.findMany({
         where: {
-          OR: [{ id: { in: ids } }, { orderNumber: { in: ids } }], externalCreatedAt: { not: null }, shoppingLinks: { some: LINKED },
+          OR: [{ id: { in: ids } }, { orderNumber: { in: ids } }],
           cartComparisonResults: { some: { kind: 'LIVE', status: 'SKIPPED', skipReason: GIVEN_UP_ERROR } },
         },
         select: { ...ORDER_FIELDS, orderNumber: true }, orderBy: [{ externalCreatedAt: 'asc' }, { id: 'asc' }],
       })
-      return { refs: found.map(refOf), notGivenUp: ids.filter((id) => !found.some((order) => order.id === id || order.orderNumber === id)) }
+      const lacks = (order: (typeof givenUp)[number]): CannotCompare['missing'] =>
+        [...(order.shoppingLinks.length === 0 ? ['shop_link' as const] : []), ...(order.externalCreatedAt === null ? ['creation_date' as const] : [])]
+      const named = ids.map((id) => ({ id, order: givenUp.find((order) => order.id === id || order.orderNumber === id) }))
+      return {
+        refs: givenUp.filter((order) => lacks(order).length === 0).map(refOf),
+        notGivenUp: named.flatMap(({ id, order }) => (order ? [] : [id])),
+        cannotCompare: named.flatMap(({ id, order }) => (order && lacks(order).length > 0 ? [{ id, missing: lacks(order) }] : [])),
+      }
     },
 
     save: async (row) => {

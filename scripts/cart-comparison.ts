@@ -7,7 +7,7 @@ import { getMaintenanceModeState } from '@/lib/maintenance-mode'
 import { storedMaxOrders, underComparisonLock } from '@/lib/domain/cart/comparison/job'
 import { comparisonLivePorts } from '@/lib/domain/cart/comparison/live-ports'
 import type { Region } from '@/lib/domain/cart/comparison/region'
-import { MAX_ORDERS_PER_RUN, runCartComparison, type ComparisonKind, type ComparisonPorts, type OrderSelection } from '@/lib/domain/cart/comparison/run'
+import { MAX_ORDERS_PER_RUN, runCartComparison, type CannotCompare, type ComparisonKind, type ComparisonPorts, type OrderSelection } from '@/lib/domain/cart/comparison/run'
 
 /**
  * `npm run cart:compare -- --live [--max <n>]`
@@ -84,6 +84,11 @@ export type CartCompareCliOptions = {
   disconnect?: () => Promise<void>
 }
 
+const LACKING: Record<CannotCompare['missing'][number], string> = {
+  shop_link: 'no WooCommerce shop link (a hand-made link does not count)',
+  creation_date: 'no creation date',
+}
+
 export async function runCartCompareCli(options: CartCompareCliOptions = {}): Promise<number> {
   const stdout = options.stdout ?? console
   const stderr = options.stderr ?? console
@@ -121,6 +126,9 @@ export async function runCartCompareCli(options: CartCompareCliOptions = {}): Pr
       return 3
     }
     for (const id of result.notGivenUp ?? []) stdout.log(`${id} is not an order given up after an error`)
+    for (const { id, missing } of result.cannotCompare ?? []) {
+      stdout.log(`${id} was given up after an error but cannot be judged again: it has ${missing.map((what) => LACKING[what]).join(' and ')}`)
+    }
     stdout.log(JSON.stringify(result))
     if (result.more) stdout.log('Orders of this selection that were never replayed are left.')
     return result.stopped !== null || result.errors > 0 ? 5 : 0

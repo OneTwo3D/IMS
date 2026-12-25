@@ -190,9 +190,16 @@ test('cart comparison in the database', { skip }, async (t) => {
     await ports.save(rowOf(replay.id, { ...givenUp, kind: 'REPLAY' }))
     await ports.save(rowOf(unlinked.id, givenUp))
     const label = async (id: string) => (await db.salesOrder.findUniqueOrThrow({ where: { id }, select: { orderNumber: true } })).orderNumber!
-    const found = await ports.givenUpOrders([await label(broke.id), other.id, judged.id, replay.id, unlinked.id, 'no-such-order'])
+    // Given up after an error, and no longer to be read from the shop: hand linked since, or without a creation date.
+    const [handLinked, undated, lost] = [await order({ handLinked: true }), await order({ created: null }), await order({ link: false, created: null })]
+    for (const { id } of [handLinked, undated, lost]) await ports.save(rowOf(id, givenUp))
+    const found = await ports.givenUpOrders([await label(broke.id), other.id, judged.id, replay.id, unlinked.id, 'no-such-order', handLinked.id, await label(undated.id), lost.id])
     assert.deepEqual(found.refs.map((ref) => ref.salesOrderId), [broke.id])
-    assert.deepEqual(found.notGivenUp, [other.id, judged.id, replay.id, unlinked.id, 'no-such-order'])
+    assert.deepEqual(found.notGivenUp, [other.id, judged.id, replay.id, 'no-such-order'])
+    assert.deepEqual(found.cannotCompare, [
+      { id: unlinked.id, missing: ['shop_link'] }, { id: handLinked.id, missing: ['shop_link'] },
+      { id: await label(undated.id), missing: ['creation_date'] }, { id: lost.id, missing: ['shop_link', 'creation_date'] },
+    ])
     assert.deepEqual((await ports.givenUpOrders([broke.id])).refs, found.refs, 'by id as by number')
     // Another give-up does not take the error's place: it would stop blocking without a verdict.
     await ports.save(rowOf(broke.id, { ...givenUp, skipReason: 'not_comparable_provider' }))

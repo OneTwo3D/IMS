@@ -129,7 +129,7 @@ function harness(setup: Setup = {}) {
     imsFxRate: async () => null,
     tradeRoles: async () => [],
     pendingOrders: async (limit) => refs.slice(0, limit),
-    givenUpOrders: async () => ({ refs: [], notGivenUp: [] }),
+    givenUpOrders: async () => ({ refs: [], notGivenUp: [], cannotCompare: [] }),
     olderOrders: async (_selection, limit, tried) => refs.filter((ref) => !tried.includes(ref.salesOrderId)).slice(0, limit).map((ref) => ({ ...ref, replayed: false })),
     readOrder: async (externalOrderId) => { calls.readOrder++; return { ok: true, order: orders[Number(externalOrderId) - 1]! } },
     catalogue: async () => ({ ok: true, value: setup.catalogue ?? catalogueOf() }),
@@ -1250,11 +1250,12 @@ test('the row holds the markup of the shop it was judged against, none in the ba
 
 test('a run for named orders judges those given up after an error, and only those, whatever their age', async () => {
   const asked: string[][] = []
-  const h = harness({ orders: many(3), ports: { givenUpOrders: async (ids) => { asked.push(ids); return { refs: [h.refs[1]!], notGivenUp: ['so-9'] } } } })
-  const summary = await h.run({ orders: ['so-2', 'so-9'] })
-  assert.deepEqual(asked, [['so-2', 'so-9']])
+  const h = harness({ orders: many(3), ports: { givenUpOrders: async (ids) => { asked.push(ids); return { refs: [h.refs[1]!], notGivenUp: ['so-9'], cannotCompare: [{ id: 'so-3', missing: ['creation_date'] }] } } } })
+  const summary = await h.run({ orders: ['so-2', 'so-9', 'so-3'] })
+  assert.deepEqual(asked, [['so-2', 'so-9', 'so-3']])
   assert.deepEqual(h.rows.map((r) => [r.salesOrderId, r.status]), [['so-2', 'MATCH']])
   assert.deepEqual([summary.compared, summary.matched, summary.notGivenUp], [1, 1, ['so-9']])
+  assert.deepEqual(summary.cannotCompare, [{ id: 'so-3', missing: ['creation_date'] }])
 })
 
 test('a run for named orders never writes a give-up: an order that fails again keeps the row it has', async () => {
@@ -1267,7 +1268,7 @@ test('a run for named orders never writes a give-up: an order that fails again k
     const h = harness({
       orders: [wcOrder({ date_created_gmt: '2026-11-02T10:00:00' })],
       ...(name === 'a failed provider' && { shipping: failingShipping('timeout') }),
-      ports: { ...ports, givenUpOrders: async () => ({ refs: h.refs, notGivenUp: [] }) },
+      ports: { ...ports, givenUpOrders: async () => ({ refs: h.refs, notGivenUp: [], cannotCompare: [] }) },
     })
     const summary = await h.run({ orders: ['so-1'] })
     assert.deepEqual([h.rows.length, summary.gaveUp, summary.compared], [0, 0, 0], name)

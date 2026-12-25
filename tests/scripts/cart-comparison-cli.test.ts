@@ -119,3 +119,13 @@ test('--order judges named orders again in a LIVE run, and says which of them ar
     assert.deepEqual([refused.code, refused.calls.ports], [3, 0], argv.slice(0, 6).join(' '))
   }
 })
+
+test('--order says what a given-up order lacks when it cannot be judged again, not that it was never given up', async () => {
+  const cannotCompare = [{ id: 'so-8', missing: ['shop_link'] }, { id: 'so-9', missing: ['creation_date'] }, { id: 'so-10', missing: ['shop_link', 'creation_date'] }]
+  const { code, out } = await cli(['--live', '--order', 'so-8', '--order', 'so-9', '--order', 'so-10'], {}, { ...SUMMARY, notGivenUp: [], cannotCompare })
+  assert.equal(code, 0)
+  assert.match(out, /so-8 was given up after an error but cannot be judged again: it has no WooCommerce shop link \(a hand-made link does not count\)$/m)
+  assert.match(out, /so-9 was given up after an error but cannot be judged again: it has no creation date$/m)
+  assert.match(out, /so-10 was given up after an error but cannot be judged again: it has no WooCommerce shop link \(a hand-made link does not count\) and no creation date$/m)
+  assert.doesNotMatch(out, /is not an order given up/)
+})

@@ -53,3 +53,4 @@
 - The dashboard layout reads the cart engine switch in the same settings read as the integration plugin switches, so it costs no query of its own.
 - Documentation corrections: every new order given up after an error blocks the cart comparison, trade account or not; the WooCommerce help no longer says the reconcile sync makes up for every delivery refused during an upgrade.
 - The cart comparison page and its help say that judging a given-up order again asks the shipping and duty providers, and that a duty request is billed.
+- `npm run cart:compare -- --live --order` says what a given-up order lacks (shop link, creation date) when it cannot be judged again, instead of saying it was not given up.
