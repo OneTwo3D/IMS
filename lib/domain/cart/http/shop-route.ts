@@ -1,0 +1,153 @@
+import { readLimitedRequestBody } from '@/lib/security/read-limited-request-body'
+import { checkRateLimit } from '@/lib/security/rate-limit'
+import type { CartOwner, CartResult } from '../basket/service'
+import { isCartEngineEnabled } from '../settings'
+import { authenticateShopClient, type ShopClientContext } from './service-auth'
+
+/**
+ * THE ONE DOOR OF THE SHOP API, /api/shop/v1 (docs/cart-engine.md, "Shop API: access"). In this order: the switch (404), the API version (426),
+ * the service credential (401), the request limit (429), the body (400), the handler. While the switch is off the API does not exist. No answer
+ * and no log line holds a token or a value of the request, and the text of an unexpected error goes nowhere.
+ */
+
+export const SHOP_API_VERSION = 1
+export const SHOP_MAX_BODY_BYTES = 128 * 1024
+/** One credential serves all the shop's customers, so this only stops a runaway client. */
+export const SHOP_RATE_LIMIT_PER_MINUTE = 1200
+
+/** Every code of the API with its status. */
+export const SHOP_ERROR_STATUS = {
+  invalid: 400, // details.faults names the fields
+  unauthorized: 401,
+  not_found: 404, // also: the switch is off, and a basket that is not the caller's
+  conflict: 409, // details.currentVersion
+  checkout_in_progress: 409,
+  refused: 422,
+  unsupported_version: 426,
+  rate_limited: 429, // with Retry-After
+  server_error: 500,
+  not_configured: 503, // details.setting
+} as const
+
+export type ShopErrorCode = keyof typeof SHOP_ERROR_STATUS
+
+/** What a refusal may say beyond its code. Never an entered value. */
+export type ShopErrorDetails = { faults?: { field: string; why: string }[]; currentVersion?: number; setting?: string }
+
+export class ShopApiError extends Error {
+  constructor(readonly status: number, readonly code: ShopErrorCode, message: string, readonly details?: ShopErrorDetails) {
+    super(message)
+    this.name = 'ShopApiError'
+  }
+}
+
+const refusal = (code: ShopErrorCode, message: string, details?: ShopErrorDetails) => new ShopApiError(SHOP_ERROR_STATUS[code], code, message, details)
+
+/** The one 404 of a basket: none by that id, not the caller's, or no well-formed owner header. All three must answer the same bytes. */
+export const noSuchBasket = (): ShopApiError => refusal('not_found', 'No such basket.')
+
+/** The value of a basket service call, or its refusal thrown as the API answers it. Handlers never translate a failure themselves. */
+export function cartValue<T>(result: CartResult<T>): T {
+  if (result.ok) return result.value
+  switch (result.code) {
+    case 'not_found':
+      throw noSuchBasket()
+    case 'conflict':
+      throw refusal('conflict', result.message, { currentVersion: result.currentVersion })
+    case 'checkout_in_progress':
+      throw refusal('checkout_in_progress', result.message)
+    case 'invalid':
+      throw refusal('invalid', result.message, { faults: result.details })
+  }
+}
+
+const GUEST_TOKEN = /^[0-9a-f]{64}$/
+const CUSTOMER_ID = /^[\x21-\x7e]{1,200}$/
+
+/**
+ * Whose basket an existing basket is asked for as, from headers alone: X-Cart-Token (a guest) or X-Cart-Customer (a customer id). Both,
+ * neither or an ill-formed value: null, and the route throws `noSuchBasket()`.
+ */
+export function cartOwnerFrom(req: Request): CartOwner | null {
+  const token = req.headers.get('x-cart-token')
+  const customerId = req.headers.get('x-cart-customer')
+  if (token !== null && customerId === null) return GUEST_TOKEN.test(token) ? { kind: 'guest', token } : null
+  if (customerId !== null && token === null) return CUSTOMER_ID.test(customerId) ? { kind: 'customer', customerId } : null
+  return null
+}
+
+class ShopReply {
+  constructor(readonly status: number, readonly body: unknown) {}
+}
+
+/** A handler's answer with a status other than 200. */
+export const shopReply = (status: number, body: unknown): ShopReply => new ShopReply(status, body)
+
+const NO_STORE = { 'Cache-Control': 'no-store' }
+
+function errorResponse(error: ShopApiError, headers: Record<string, string> = {}): Response {
+  const { code, message, details } = error
+  return Response.json({ error: { code, message, details } }, { status: error.status, headers: { ...NO_STORE, ...headers } })
+}
+
+function respond(result: unknown): Response {
+  if (result === undefined) return new Response(null, { status: 204, headers: NO_STORE })
+  const reply = result instanceof ShopReply ? result : new ShopReply(200, result)
+  return Response.json(reply.body, { status: reply.status, headers: NO_STORE })
+}
+
+const badBody = (why: 'too_long' | 'format') => refusal('invalid', 'The request body is not accepted.', { faults: [{ field: 'body', why }] })
+
+/** The body as a JSON object. The reader's own refusal is never passed on. */
+async function readBody(req: Request, allowEmpty: boolean): Promise<Record<string, unknown>> {
+  let parsed: unknown
+  try {
+    const read = await readLimitedRequestBody(req, { maxBytes: SHOP_MAX_BODY_BYTES, emptyBodyAllowed: true })
+    if (!read.ok) throw badBody(read.response.status === 413 ? 'too_long' : 'format')
+    if (read.body === '' && allowEmpty) return {}
+    parsed = JSON.parse(read.body)
+  } catch (error) {
+    throw error instanceof ShopApiError ? error : badBody('format')
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw badBody('format')
+  return parsed as Record<string, unknown>
+}
+
+export type ShopRouteOptions<P, I> = {
+  /** Given: the body is read, and this turns it into the handler's input. Absent: the body is never read. */
+  parse?: (body: Record<string, unknown>, params: P) => I
+  /** An empty body is `{}` rather than a refusal. */
+  allowEmptyBody?: boolean
+}
+
+/**
+ * Wraps a /api/shop/v1 handler. The handler returns the JSON body (200), `undefined` (204) or `shopReply(status, body)`, and refuses by
+ * throwing a `ShopApiError`.
+ */
+export function shopRoute<P = Record<string, never>, I = undefined>(
+  options: ShopRouteOptions<P, I>,
+  handler: (req: Request, ctx: ShopClientContext, params: P, input: I) => Promise<unknown>,
+): (req: Request, route: { params: Promise<P> }) => Promise<Response> {
+  return async (req, route) => {
+    try {
+      // Nothing of the request is looked at before this.
+      if (!(await isCartEngineEnabled())) return errorResponse(refusal('not_found', 'Not found.'))
+      if (req.headers.get('x-api-version') !== String(SHOP_API_VERSION)) {
+        return errorResponse(refusal('unsupported_version', `This server speaks shop API version ${SHOP_API_VERSION}. Send X-Api-Version: ${SHOP_API_VERSION}.`))
+      }
+      const ctx = await authenticateShopClient(req.headers.get('authorization'))
+      if (!ctx) return errorResponse(refusal('unauthorized', 'The service credential is missing, unknown or revoked.'))
+      // Fails open: a limiter that is down must not close the shop.
+      const limit = await checkRateLimit(`shop-api:${ctx.clientId}`, SHOP_RATE_LIMIT_PER_MINUTE, 60_000)
+      if (!limit.allowed) return errorResponse(refusal('rate_limited', 'Too many requests.'), { 'Retry-After': String(limit.retryAfterSec) })
+
+      const params = await route.params
+      const input = (options.parse ? options.parse(await readBody(req, options.allowEmptyBody === true), params) : undefined) as I
+      return respond(await handler(req, ctx, params, input))
+    } catch (error) {
+      if (error instanceof ShopApiError) return errorResponse(error)
+      console.error('[shop-api] unhandled error', error instanceof Error ? error.name : typeof error)
+      return errorResponse(refusal('server_error', 'Something went wrong on the server.'))
+    }
+  }
+}

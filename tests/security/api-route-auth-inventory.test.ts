@@ -125,6 +125,26 @@ test('mobile-device routes live under /api/mobile/v1 and use mobileRoute, and ev
   }
 })
 
+test('shop-service routes and the routes under /api/shop/v1 are the same set, and each is built with shopRoute', async () => {
+  const files = await discoverApiRouteFiles()
+  const fileByRoute = new Map(files.map((file) => [apiRoutePathFromFile(file), file]))
+
+  let checked = 0
+  for (const [route, policy] of Object.entries(apiRouteAuthPolicy)) {
+    assert.equal(policy.access === 'shop-service', route.startsWith('/api/shop/v1/'), `${route}: access shop-service belongs to /api/shop/v1/ and nowhere else`)
+    if (policy.access !== 'shop-service') continue
+    const file = fileByRoute.get(route)
+    assert.ok(file, `${route} route file was not discovered`)
+    const source = await readFile(file, 'utf8')
+    // Every exported method, not only the first: one bare export beside a wrapped one would be an open door.
+    const exported = source.match(/^export .*$/gm) ?? []
+    assert.ok(exported.length > 0, `${route} exports nothing`)
+    for (const line of exported) assert.match(line, /^export const (GET|POST|PUT|PATCH|DELETE) = shopRoute\b/, `${route} must be built with shopRoute: ${line}`)
+    checked += 1
+  }
+  assert.ok(checked >= 1)
+})
+
 test('route discovery follows Next.js route file and URL segment conventions', async () => {
   const fixtureRoot = await mkdtemp(path.join(tmpdir(), 'ims-api-routes-'))
   const apiDir = path.join(fixtureRoot, 'app', 'api')

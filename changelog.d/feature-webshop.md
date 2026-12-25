@@ -57,3 +57,4 @@
 - Two new tables for shop baskets and their lines (expand-only).
 - `npm run cart:compare -- --live --order` names by its sales order id an order that cannot be judged again where its number names more than one order. The WooCommerce help says that cancellations and trashing reach only orders not yet despatched.
 - A basket service on those tables: guest and customer baskets with a version per write, expiry 30 or 90 days ahead, checked input with a typed reason for every refusal, and quoting through the cart engine. No price is stored. Nothing calls it yet.
+- The first part of a shop API under `/api/shop/v1/`: service credentials made and revoked with `npm run shop-api:credential` (only their hash is stored), a request limit, and `GET /api/shop/v1/meta`. It answers 404 while the cart engine is switched off, which it is. One new table (expand-only).

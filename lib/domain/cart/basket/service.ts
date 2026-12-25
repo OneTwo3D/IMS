@@ -84,14 +84,15 @@ function viewOf(row: CartRow, now: Date): CartView {
   }
 }
 
-/** Active in the currencies table, as the order forms require; the base currency always counts, as their lists have it. */
-async function isEnabledCurrency(code: string): Promise<boolean> {
-  if (code === (await resolveBaseCurrencyCode(db))) return true
-  return (await db.currency.findUnique({ where: { code }, select: { active: true } }))?.active === true
+/** Active in the currencies table, as the order forms require; the base currency always counts, as their lists have it, and comes first. */
+export async function enabledCurrencyCodes(): Promise<string[]> {
+  const base = await resolveBaseCurrencyCode(db)
+  const active = await db.currency.findMany({ where: { active: true }, select: { code: true } })
+  return [base, ...active.map((currency) => currency.code).filter((code) => code !== base).sort()]
 }
 
 async function checkEnabled(code: string | null | undefined, faults: CartFault[]): Promise<void> {
-  if (typeof code === 'string' && !(await isEnabledCurrency(code))) faults.push({ field: 'currency', why: 'not_enabled' })
+  if (typeof code === 'string' && !(await enabledCurrencyCodes()).includes(code)) faults.push({ field: 'currency', why: 'not_enabled' })
 }
 
 /** Under the customer's row lock, so that an erasure cannot pass between the check and the insert. */

@@ -533,6 +533,41 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 | `unknown` | No record of that id can own a basket. |
 | `not_enabled` | The currency is not active. |
 
+## Shop API: access
+
+The webshop talks to the IMS under `/api/shop/v1/`. So far the only route is `GET /api/shop/v1/meta`, which answers `{ "apiVersion": 1, "currencies": [...], "holdMinutes": 15 }` (the enabled currencies, the base currency first).
+
+**The switch.** While `cart_engine_enabled` is off, every route answers 404, with or without a credential, and nothing of the request is looked at. (A path or method that no route has keeps the framework's own answer.)
+
+**A request** carries `X-Api-Version: 1` (else 426) and `Authorization: Bearer <token>`, the service credential of the shop (else 401). It is checked in this order: switch, version, credential, request limit, body. A basket that exists is asked for with exactly one of `X-Cart-Token` (a guest's token) or `X-Cart-Customer` (a customer id); both, neither or an ill-formed value is the same 404 as a basket that does not exist.
+
+**Credential.** One token for the whole shop, made and revoked from the command line on the server:
+
+```
+npm run shop-api:credential -- create --name <name>
+npm run shop-api:credential -- list
+npm run shop-api:credential -- revoke --id <id>
+```
+
+`create` prints the token once, alone on standard output. Only its SHA-256 is stored, so a lost token cannot be read back: make a new one and revoke the old one. A name is 1 to 60 characters and unique, also after revocation. To replace a token without a break, create the new one, give it to the shop, then revoke the old one. `list` shows when each was last used (written at most once a minute).
+
+**Limits.** 1200 requests a minute for each credential (429 with `Retry-After`; it only stops a runaway client, and requests go through while the limiter's store is down). A body is at most 128 KB and a JSON object.
+
+**Answers** are never cached (`Cache-Control: no-store`). A refusal is `{ "error": { "code", "message", "details"? } }`; `details` holds `faults` (`{ field, why }`), `currentVersion` or `setting`, never an entered value. The text of an unexpected error is neither answered nor logged.
+
+| `code` | Status |
+| --- | --- |
+| `invalid` | 400 |
+| `unauthorized` | 401 |
+| `not_found` | 404 |
+| `conflict` | 409 |
+| `checkout_in_progress` | 409 |
+| `refused` | 422 |
+| `unsupported_version` | 426 |
+| `rate_limited` | 429 |
+| `server_error` | 500 |
+| `not_configured` | 503 |
+
 ## The staff test quote
 
 **Sales → Cart test quote** (`/sales/cart-quote`; the help article is `help-docs/cart-test-quote.md`). `runTestQuote` (`app/actions/cart-quote-test.ts`) checks, in this order, the permission `sales.create`, the switch `cart_engine_enabled` (off is "not found"), and the request against a strict schema (unknown keys refused; at most 200 lines and 20 codes, quantities whole numbers from 1 to 100000). It then calls `runCartTestQuote` (`lib/domain/cart/test-quote.ts`). It stores no basket, quote or address and writes no log entry (live providers save their day's counts, and Dutify's answers for a day), and what it throws says nothing of the request or a cause.
@@ -552,5 +587,5 @@ Both are off by default, set with `npm run settings:set`, and need the administr
 
 | Setting | Effect |
 |---|---|
-| `cart_engine_enabled` | Switches the cart engine on: the staff test quote and cart comparison pages and their menu links appear |
+| `cart_engine_enabled` | Switches the cart engine on: the staff test quote and cart comparison pages and their menu links appear, and the shop API answers |
 | `cart_comparison_enabled` | Switches on the comparison of its quotes with shop orders; needs the engine switch on |

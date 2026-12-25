@@ -11,6 +11,9 @@ import type { DutyConfigFact } from './quote/types'
 export const CART_ENGINE_SWITCH_KEY = 'cart_engine_enabled'
 export const CART_COMPARISON_SWITCH_KEY = 'cart_comparison_enabled'
 
+/** How long a checkout holds stock. */
+export const STOCK_HOLD_MINUTES = 15
+
 /** The currency surcharges, a reserved row that is not a switch; its parser is quote/shop-rate.ts. */
 export { CART_CURRENCY_SURCHARGES_KEY } from './quote/shop-rate'
 

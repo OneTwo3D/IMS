@@ -48,6 +48,7 @@ test('signed webhook, cron, shop HMAC and OAuth routes are exempt', async () => 
     '/api/cron/accounting-sync',
     '/api/auth/callback/credentials',
     '/api/accounting/callback',
+    '/api/shop/v1/meta',
   ]) {
     const res = await send(path, 'POST', { origin: 'https://wp.shop.example', 'sec-fetch-site': 'cross-site' })
     assert.equal(res.status, 200, `${path} must not be origin-checked`)
@@ -58,7 +59,7 @@ test('every policy route that is not cookie-authenticated is exempt and every ot
   for (const [pattern, entry] of Object.entries(apiRouteAuthPolicy)) {
     const concrete = pattern.replace(/\[\.\.\.[^\]]+\]/g, 'a/b').replace(/\[[^\]]+\]/g, 'x')
     assert.ok(resolveApiRouteAccess(concrete), `${pattern} resolves`)
-    const exempt = ['public-webhook', 'cron-secret', 'xero-oauth', 'internal-dev-only', 'mobile-device'].includes(entry.access)
+    const exempt = ['public-webhook', 'cron-secret', 'xero-oauth', 'internal-dev-only', 'mobile-device', 'shop-service'].includes(entry.access)
     assert.equal(csrfOriginCheckApplies('POST', concrete), !exempt, `${pattern} (${entry.access})`)
   }
 })

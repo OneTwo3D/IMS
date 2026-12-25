@@ -8,6 +8,7 @@ export type ApiRouteAccess =
   | 'xero-oauth'
   | 'internal-dev-only'
   | 'mobile-device'
+  | 'shop-service'
 
 export type ApiRoutePolicyEntry = {
   access: ApiRouteAccess
@@ -624,6 +625,10 @@ export const apiRouteAuthPolicy = {
     access: 'authenticated',
     reason: 'Requires an authenticated admin, finance, or manager role before serving uploaded invoice PDFs.',
   },
+  '/api/shop/v1/meta': {
+    access: 'shop-service',
+    reason: 'Shop API: authenticated by the shop service credential (shopRoute), 404 while cart_engine_enabled is off; the enabled currencies and the hold time, no customer data.',
+  },
   '/api/webhooks/mintsoft/asn-booked-in': {
     access: 'public-webhook',
     reason: 'Public Mintsoft webhook endpoint; verifies plugin enablement, shared signature, and fresh signed timestamp.',
@@ -650,6 +655,7 @@ export const apiRouteAccessValues = [
   'xero-oauth',
   'internal-dev-only',
   'mobile-device',
+  'shop-service',
 ] as const satisfies readonly ApiRouteAccess[]
 
 export function getApiRoutePolicy(route: string): ApiRoutePolicyEntry | undefined {
