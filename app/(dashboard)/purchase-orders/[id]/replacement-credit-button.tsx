@@ -7,7 +7,14 @@ import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 
 /** "Supplier will credit instead" on one replacement return that still awaits units. */
-export function ReplacementCreditButton({ poId, returnId, reference, units }: { poId: string; returnId: string; reference: string; units: number }) {
+export function ReplacementCreditButton({ poId, returnId, reference, units, onNotice }: {
+  poId: string
+  returnId: string
+  reference: string
+  units: number
+  /** What the person must be told after a success. Kept by the page: this button is gone once nothing is awaited. */
+  onNotice: (notice: string | null) => void
+}) {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
   // Set while the confirmation is open: one id per opening, so a double click is one request.
@@ -22,7 +29,12 @@ export function ReplacementCreditButton({ poId, returnId, reference, units }: { 
       </Button>
       <ConfirmDialog
         open={requestId !== null}
-        onOpenChange={(open) => { if (!open) setRequestId(null) }}
+        onOpenChange={(open) => {
+          if (open) return
+          setRequestId(null)
+          // After a refusal the page is behind: show what is there now.
+          if (error) router.refresh()
+        }}
         title="Supplier will credit instead"
         confirmLabel="Supplier will credit instead"
         pending={isPending}
@@ -35,9 +47,10 @@ export function ReplacementCreditButton({ poId, returnId, reference, units }: { 
         }
         onConfirm={() => startTransition(async () => {
           if (!requestId) return
-          const result = await convertReplacementToCredit(poId, returnId, requestId)
+          const result = await convertReplacementToCredit(poId, returnId, requestId, units)
           if (result.success) {
             setRequestId(null)
+            onNotice(result.notice ?? null)
             router.refresh()
           } else {
             setError(result.error ?? 'Failed to change the replacement to a credit')

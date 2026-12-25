@@ -43,7 +43,8 @@ test('supplier replacements', { skip }, async (t) => {
   const orders = await import('../../app/actions/purchase-orders.ts')
   const fxSettings = await import('@/lib/domain/purchasing/purchase-event-fx-settings')
   const { returnCreditScope } = await import('@/lib/domain/accounting/grir-subledger-movement')
-  const { loadSupplierReturnList } = await import('@/lib/domain/purchasing/supplier-return-list')
+  const { loadSupplierReturnList, supplierReturnWording } = await import('@/lib/domain/purchasing/supplier-return-list')
+  const { loadReturnsNote, renderReturnsNote } = await import('@/lib/purchasing/supplier-returns-note')
   const { recalculateLandedCosts, queueLandedCostAdjustmentJournals } = await import('@/lib/domain/purchasing/landed-cost-service')
 
   const previousSettings = await db.setting.findMany({ where: { key: { in: SETTINGS.map(([key]) => key) } } })
@@ -480,8 +481,13 @@ test('supplier replacements', { skip }, async (t) => {
 
   // ── "Supplier will credit instead" ─────────────────────────────────────────────────────────────────────────────
   const lastReplacementReturn = (po: Order) => db.purchaseReturn.findFirstOrThrow({ where: { poId: po.id, outcome: 'REPLACEMENT' }, orderBy: { createdAt: 'desc' } })
-  const convert = async (po: Order, returnId?: string, requestId = randomUUID()) =>
-    orders.convertReplacementToCredit(po.id, returnId ?? (await lastReplacementReturn(po)).id, requestId)
+  // The number the dialog shows: everything of the return that has not arrived (a repeat of a success sends the same one).
+  const convert = async (po: Order, returnId?: string, requestId = randomUUID(), units?: number) => {
+    const id = returnId ?? (await lastReplacementReturn(po)).id
+    const values = await db.purchaseReturnReplacementValue.findMany({ where: { returnLine: { returnId: id } } })
+    const shown = units ?? (values.reduce((sum, v) => sum + Number(v.qty) - Number(v.qtyReplaced), 0) || 1)
+    return orders.convertReplacementToCredit(po.id, id, requestId, shown)
+  }
   const converted = async (po: Order, returnId?: string) => {
     const result = await convert(po, returnId)
     assert.equal(result.success, true, result.error)
@@ -547,6 +553,12 @@ test('supplier replacements', { skip }, async (t) => {
     assert.deepEqual([...scope].map(([id, qty]) => [id, Number(qty)]), [[po.lineId, 2]], 'the credit may clear the converted units only')
     const listed = (await loadSupplierReturnList()).waiting.flatMap((g) => g.returns).find((r) => r.poId === po.id)
     assert.equal(listed!.outcome, 'CREDIT', 'the supplier returns list asks for a credit now')
+    assert.equal(listed!.asked, 'Credit requested for 2; 1 already replaced')
+    assert.deepEqual(listed!.lines.map((l) => [l.qty, l.asked]), [[3, null]])
+    const note = await loadReturnsNote([listed!.id])
+    assert.ok(note.ok)
+    assert.equal(note.data.returns[0]!.asked, 'Credit requested for 2; 1 already replaced', 'and so does the returns note')
+    assert.ok((await renderReturnsNote(note.data)).length > 1000)
     const shown = (await orders.getPurchaseOrder(po.id))!.returns[0]!
     assert.deepEqual([shown.awaitingReplacement, shown.creditedInstead], [0, 2])
     await post(drafts[0]!.id)
@@ -645,13 +657,67 @@ test('supplier replacements', { skip }, async (t) => {
     assert.equal(await cancelled(po), 0)
   })
 
-  await t.test('billed over two bills: no draft, and the order\'s log says to raise the credit', async () => {
+  await t.test('the number confirmed must be the number still awaited', async () => {
+    const po = await mkOrder()
+    await receive(po, 10)
+    await bill(po, 10)
+    await giveBack(po, 3)
+    const returnId = (await lastReplacementReturn(po)).id
+    await receive(po, 1)
+    const before = JSON.stringify([await line(po), await status(po), await cancelled(po), (await credits(po)).length])
+    const stale = await convert(po, returnId, randomUUID(), 3)
+    assert.equal(stale.success, false)
+    assert.match(stale.error!, /^2 units of this return are awaited as a replacement now, not 3\. Nothing was changed/)
+    assert.equal(JSON.stringify([await line(po), await status(po), await cancelled(po), (await credits(po)).length]), before)
+    assert.equal((await convert(po, returnId, randomUUID(), 2)).success, true)
+    assert.equal((await convert(po, returnId, randomUUID(), 2)).success, true, 'a repeat of the success')
+    const other = await convert(po, returnId, randomUUID(), 3)
+    assert.match(other.error!, /^0 units of this return are awaited as a replacement now, not 3\./)
+  })
+
+  await t.test('other credits on the bill: the person is told the draft is smaller, or that there is none', async () => {
+    for (const [manual, drafted, told] of [[900, [100], /for less than is owed/], [1000, [], /No draft supplier credit note was created, because other credit notes/], [100, [200], null]] as const) {
+      const po = await mkOrder()
+      await receive(po, 10)
+      await bill(po, 10)
+      const recorded = await orders.recordSupplierFreightCreditNote({ poId: po.id, amountForeign: manual })
+      assert.equal(recorded.success, true, recorded.error)
+      await giveBack(po, 2)
+      const result = await convert(po)
+      assert.equal(result.success, true, result.error)
+      if (told) assert.match(result.notice!, told)
+      else assert.equal(result.notice, undefined)
+      assert.deepEqual((await credits(po)).filter((c) => c.isReturnGenerated).map((c) => Number(c.amountForeign)), drafted)
+    }
+  })
+
+  await t.test('a return for credit over two bills: the same notice', async () => {
+    const po = await mkOrder()
+    await receive(po, 10)
+    await bill(po, 5)
+    await bill(po, 5)
+    const result = await orders.returnPurchaseOrder(po.id, [{ poLineId: po.lineId, qtyReturned: 2, warehouseId: gic.id }], 'faulty', undefined, randomUUID(), 'CREDIT')
+    assert.equal(result.success, true, result.error)
+    assert.match(result.notice!, /over more than one bill/)
+  })
+
+  await t.test('a return of two lines, partly replaced and then credited: each line says which', () => {
+    const value = (qtyCancelled: number, qtyReplaced: number) => ({ replacementValues: [{ qtyCancelled, qtyReplaced }] })
+    assert.deepEqual(supplierReturnWording({ outcome: 'REPLACEMENT', lines: [value(0, 1), value(2, 0)] }),
+      { asked: 'Credit requested for 2; 1 already replaced', lines: ['1 already replaced', 'credit for 2'] })
+    assert.deepEqual(supplierReturnWording({ outcome: 'REPLACEMENT', lines: [value(0, 1)] }), { asked: 'Replacement requested', lines: [null] })
+    assert.deepEqual(supplierReturnWording({ outcome: 'REPLACEMENT', lines: [value(2, 0)] }), { asked: 'Credit requested', lines: [null] })
+  })
+
+  await t.test('billed over two bills: no draft, and the person and the order\'s log are told to raise the credit', async () => {
     const po = await mkOrder()
     await receive(po, 10)
     await bill(po, 5)
     await bill(po, 5)
     await giveBack(po, 2)
-    await converted(po)
+    const result = await convert(po)
+    assert.equal(result.success, true, result.error)
+    assert.match(result.notice!, /over more than one bill/)
     assert.equal((await credits(po)).length, 0)
     assert.equal(await db.activityLog.count({ where: { entityId: po.id, action: 'return_overbilled_bill', level: 'WARNING' } }), 1)
   })

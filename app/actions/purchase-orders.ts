@@ -53,6 +53,7 @@ import { recordAccountingPostingRefusal, type PostingRefusalClient } from '@/lib
 import { accountingPayloadKey } from '@/lib/accounting/payload-key'
 import { multiComponentTaxRateNames } from '@/lib/accounting/multi-component-warning'
 import { enqueueStockSync } from '@/lib/shopping'
+import { returnCreditNotice } from '@/lib/domain/purchasing/return-credit-notice'
 import { allocateBackordersForProducts } from '@/lib/fulfillment/backorder-allocator'
 import { reconcilePegsForPoLineRewrite, recordPegsRemovedWithLines } from '@/lib/domain/sales/peg-service'
 import { createCostLayer } from '@/lib/cost-layers'
@@ -3947,7 +3948,7 @@ export async function returnPurchaseOrder(
   idempotencyKey?: string,
   /** What the supplier is asked for. A credit is the default, and is stored as NULL. */
   outcome?: 'CREDIT' | 'REPLACEMENT',
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: boolean; error?: string; notice?: string }> {
   const storedOutcome = outcome === 'REPLACEMENT' ? outcome : undefined
   try {
     const session = await requirePermission('purchasing.receive')
@@ -4016,7 +4017,7 @@ export async function returnPurchaseOrder(
     revalidatePath(`/purchase-orders/${id}`)
     await finishPurchaseReturn({ po, lines: linesWithQty, reason, booked, chartConnector: accountingSettings.connector, outcome: storedOutcome })
 
-    return { success: true }
+    return { success: true, notice: returnCreditNotice(booked) ?? undefined }
   } catch (e) {
     // Idempotency race: two submits with the same key reach the create
     // concurrently; the unique index rejects the loser. The winner did the work,
@@ -4049,10 +4050,10 @@ export async function returnPurchaseOrder(
  * returned for credit (lib/domain/purchasing/replacement-conversion.ts). Same permission as booking a return. A repeat answers
  * success and changes nothing.
  */
-export async function convertReplacementToCredit(poId: string, returnId: string, requestId: string): Promise<{ success: boolean; error?: string }> {
+export async function convertReplacementToCredit(poId: string, returnId: string, requestId: string, units: number): Promise<{ success: boolean; error?: string; notice?: string }> {
   try {
     const session = await requirePermission('purchasing.receive')
-    const input = z.object({ poId: z.string().min(1), returnId: z.string().min(1), requestId: z.string().min(1).max(100) }).parse({ poId, returnId, requestId })
+    const input = z.object({ poId: z.string().min(1), returnId: z.string().min(1), requestId: z.string().min(1).max(100), units: z.number().positive() }).parse({ poId, returnId, requestId, units })
     const accountingSettings = await getAccountingSettings()
     const done = await db.$transaction(
       async (tx) => convertReplacementToCreditInTx(tx, { ...input, userId: session.user.id, accountingSettings }),
@@ -4069,7 +4070,7 @@ export async function convertReplacementToCredit(poId: string, returnId: string,
     } catch (syncError) {
       console.error(syncError)
     }
-    return { success: true }
+    return { success: true, notice: returnCreditNotice(done.credit) ?? undefined }
   } catch (e) {
     if (e instanceof ReplacementConversionRefusal || e instanceof PendingDocumentDeletionError) return { success: false, error: e.message }
     const message = toInventoryConstraintMessage(e, 'Failed to change the replacement to a credit.')

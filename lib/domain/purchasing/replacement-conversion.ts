@@ -41,6 +41,8 @@ export type ReplacementConversion =
 export async function convertReplacementToCreditInTx(tx: Prisma.TransactionClient, input: {
   poId: string
   returnId: string
+  /** How many units the person was shown, and confirmed. */
+  units: number
   /** The submit's own id, kept on the activity entry. */
   requestId: string
   userId: string
@@ -62,13 +64,25 @@ export async function convertReplacementToCreditInTx(tx: Prisma.TransactionClien
     select: { id: true, poLineId: true, qty: true, qtyReplaced: true, qtyCancelled: true },
   })
   const openRows = rows.filter((row) => openReplacementQty(row).gt(0))
+  const confirmed = roundQuantity(toDecimal(input.units), 4)
+  const open = openRows.reduce((sum, row) => sum.add(openReplacementQty(row)), toDecimal(0))
+  const notWhatWasShown = () => new ReplacementConversionRefusal(
+    `${open.toNumber()} ${open.eq(1) ? 'unit' : 'units'} of this return ${open.eq(1) ? 'is' : 'are'} awaited as a replacement now, not ${confirmed.toNumber()}. Nothing was changed. Close this and check the return.`,
+  )
   if (openRows.length === 0) {
-    if (rows.some((row) => row.qtyCancelled.gt(0))) return { converted: false }
+    // A repeat of a request that succeeded: what it confirmed is what the rows hold as credited.
+    const credited = rows.reduce((sum, row) => sum.add(row.qtyCancelled), toDecimal(0))
+    if (credited.gt(0)) {
+      if (credited.eq(confirmed)) return { converted: false }
+      throw notWhatWasShown()
+    }
     throw new ReplacementConversionRefusal('The replacement for this return has already arrived, so there is nothing to credit.')
   }
   if (![...RETURNABLE_PO_STATUSES, 'SHIPPED'].includes(po.status)) {
     throw new ReplacementConversionRefusal('A replacement cannot be changed to a credit on a purchase order in this status.')
   }
+
+  if (!open.eq(confirmed)) throw notWhatWasShown()
 
   const openByLine = new Map<string, Prisma.Decimal>()
   for (const row of openRows) openByLine.set(row.poLineId, (openByLine.get(row.poLineId) ?? toDecimal(0)).add(openReplacementQty(row)))

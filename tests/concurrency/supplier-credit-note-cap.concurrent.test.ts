@@ -319,7 +319,7 @@ test('the draft raised by "Supplier will credit instead" is refused when its bil
   const returned = await returnPurchaseOrder(order.poId, [{ poLineId: order.poLineId, qtyReturned: 2, warehouseId: order.warehouseId }], 'faulty', undefined, `${order.tag}-ret`, 'REPLACEMENT')
   assert.equal(returned.success, true, String(returned.error))
   const purchaseReturn = await db.purchaseReturn.findFirstOrThrow({ where: { poId: order.poId }, select: { id: true } })
-  const converted = await convertReplacementToCredit(order.poId, purchaseReturn.id, `${order.tag}-convert`)
+  const converted = await convertReplacementToCredit(order.poId, purchaseReturn.id, `${order.tag}-convert`, 2)
   assert.equal(converted.success, true, String(converted.error))
   const credit = await db.supplierCreditNote.findFirstOrThrow({ where: { poId: order.poId }, select: { id: true, amountForeign: true, isReturnGenerated: true } })
   draftIds.push(credit.id)

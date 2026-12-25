@@ -80,6 +80,7 @@ export type BookedPurchaseReturn = {
   overBilling: PurchaseOrderOverBillingSummary
   creditNote: { id: string; amountForeign: number; invoiceId: string } | null
   suppressedReturnCredit: number
+  severalBills: boolean
   billFx: PurchaseBillFxReconcileResult
 }
 
@@ -87,6 +88,8 @@ export type ReturnCreditResult = {
   overBilling: PurchaseOrderOverBillingSummary
   creditNote: { id: string; amountForeign: number; invoiceId: string } | null
   suppressedReturnCredit: number
+  /** Over-billed on more than one bill: no draft was worked out. */
+  severalBills: boolean
 }
 
 const NO_RETURN_CREDIT: ReturnCreditResult = {
@@ -94,6 +97,7 @@ const NO_RETURN_CREDIT: ReturnCreditResult = {
   overBilling: computePurchaseOrderOverBilling({ lines: [], invoices: [] }),
   creditNote: null,
   suppressedReturnCredit: 0,
+  severalBills: false,
 }
 
 /**
@@ -173,6 +177,7 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
   // rather than double-credit.
   let createdCreditNote: { id: string; amountForeign: number; invoiceId: string } | null = null
   let suppressedReturnCreditForeign = 0
+  let severalBills = false
   if (billingInvoices.length > 0) {
     const invoiceIds = billingInvoices.map((inv) => inv.id)
     // Split existing credits: ALL credits cap the bill's total credit, but
@@ -193,7 +198,7 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
         returnCreditedByInvoice.set(c.purchaseInvoiceId, (returnCreditedByInvoice.get(c.purchaseInvoiceId) ?? 0) + amount)
       }
     }
-    const { draft, suppressedForeign } = computeReturnCreditNoteDraft({
+    const { draft, suppressedForeign, severalBills: overSeveralBills = false } = computeReturnCreditNoteDraft({
       poLines: billingLines.map((l) => ({ poLineId: l.id, qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced })),
       bills: billingInvoices.map((inv) => ({
         invoiceId: inv.id,
@@ -210,6 +215,7 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
       })),
     })
     suppressedReturnCreditForeign = suppressedForeign
+    severalBills = overSeveralBills
     if (draft) {
       // o3d-ngmt.21: the bill the return would credit must not be on its way out of Xero. Read under the purchase order's lock (taken first,
       // above), which the bill delete's request and its completion take before the bill: a request committed first refuses the return here,
@@ -237,7 +243,7 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
       createdCreditNote = { id: cn.id, amountForeign: draft.amountForeign, invoiceId: draft.invoiceId }
     }
   }
-  return { overBilling: overBillingComputed, creditNote: createdCreditNote, suppressedReturnCredit: suppressedReturnCreditForeign }
+  return { overBilling: overBillingComputed, creditNote: createdCreditNote, suppressedReturnCredit: suppressedReturnCreditForeign, severalBills }
 }
 
 export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, input: {

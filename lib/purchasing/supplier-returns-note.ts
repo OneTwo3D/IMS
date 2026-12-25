@@ -2,7 +2,7 @@ import { db } from '@/lib/db'
 import { createPdfDocument, drawFooter, drawHeader, drawTable, getBranding, pdfToBuffer, tablePageBottom, type PdfTableColumn } from '@/lib/pdf'
 import { formatCountryDisplay } from '@/lib/countries'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
-import { supplierReturnAsks } from '@/lib/domain/purchasing/supplier-return-list'
+import { supplierReturnAsks, supplierReturnWording } from '@/lib/domain/purchasing/supplier-return-list'
 import { formatDateTime } from '@/lib/format-datetime'
 
 /**
@@ -21,7 +21,9 @@ export type ReturnsNoteData = {
     notes: string | null
     carrier: string | null
     trackingNumber: string | null
-    lines: Array<{ sku: string; supplierSku: string; description: string; qty: number }>
+    lines: Array<{ sku: string; supplierSku: string; description: string; qty: number; asked?: string | null }>
+    /** What is asked, in words. Without it the outcome says it. */
+    asked?: string | null
   }>
 }
 
@@ -39,7 +41,7 @@ export async function loadReturnsNote(ids: string[]): Promise<{ ok: true; data: 
       lines: {
         select: {
           qtyReturned: true, poLine: { select: { productId: true, description: true, product: { select: { sku: true, name: true } } } },
-          replacementValues: { select: { qtyCancelled: true } },
+          replacementValues: { select: { qtyCancelled: true, qtyReplaced: true } },
         },
         orderBy: { id: 'asc' },
       },
@@ -63,7 +65,10 @@ export async function loadReturnsNote(ids: string[]): Promise<{ ok: true; data: 
         contactName: supplier.contactName,
         address: [supplier.addressLine1, supplier.addressLine2, supplier.city, supplier.county, supplier.postcode, formatCountryDisplay(supplier.country)].filter(Boolean).join('\n'),
       },
-      returns: rows.map((row) => ({
+      returns: rows.map((row) => {
+        const wording = supplierReturnWording(row)
+        return {
+        asked: wording.asked,
         reference: row.reference ?? row.id,
         poReference: row.po.reference,
         returnedAt: row.returnedAt,
@@ -72,13 +77,15 @@ export async function loadReturnsNote(ids: string[]): Promise<{ ok: true; data: 
         notes: row.notes,
         carrier: row.carrier,
         trackingNumber: row.trackingNumber,
-        lines: row.lines.map((line) => ({
+        lines: row.lines.map((line, index) => ({
+          asked: wording.lines[index] ?? null,
           sku: line.poLine.product.sku,
           supplierSku: supplierSkus.get(line.poLine.productId) ?? '',
           description: line.poLine.description || line.poLine.product.name,
           qty: Number(line.qtyReturned),
         })),
-      })),
+        }
+      }),
     },
   }
 }
@@ -104,7 +111,7 @@ export async function renderReturnsNote(data: ReturnsNoteData): Promise<Buffer> 
   for (const item of data.returns) {
     const heading = `Purchase order ${item.poReference} - return ${item.reference} (${day(item.returnedAt)})`
     const tracking = [item.carrier, item.trackingNumber].filter(Boolean).join(' ')
-    const asked = item.outcome === 'REPLACEMENT' ? 'Replacement requested' : item.outcome === 'CREDIT' ? 'Credit requested' : null
+    const asked = item.asked ?? (item.outcome === 'REPLACEMENT' ? 'Replacement requested' : item.outcome === 'CREDIT' ? 'Credit requested' : null)
     const details = [asked, item.reason && `Reason: ${item.reason}`, item.notes && `Note: ${item.notes}`, tracking && `Tracking: ${tracking}`]
       .filter((text): text is string => Boolean(text))
     // Keep a return together with its heading: when it does not fit on the rest of the page, it starts on a new one.
@@ -118,7 +125,7 @@ export async function renderReturnsNote(data: ReturnsNoteData): Promise<Buffer> 
     doc.font('Helvetica').fontSize(9)
     for (const text of details) doc.text(text, 50, doc.y, { width: pageWidth })
     doc.y += 6
-    drawTable(doc, COLUMNS, item.lines.map((line) => [line.sku, line.supplierSku, line.description, String(line.qty)]), branding, { startHere: true })
+    drawTable(doc, COLUMNS, item.lines.map((line) => [line.sku, line.supplierSku, line.asked ? `${line.description} (${line.asked})` : line.description, String(line.qty)]), branding, { startHere: true })
     doc.y += 10
   }
 

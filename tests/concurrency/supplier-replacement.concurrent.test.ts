@@ -201,9 +201,9 @@ test('a supplier replacement at the same time as other writes', SKIP, async (t) 
 
   // ── "Supplier will credit instead" against a receipt, a close and itself ──
   const ROUNDS = 10
-  const convert = async (po: Po) => {
+  const convert = async (po: Po, units: number) => {
     const row = await db.purchaseReturn.findFirstOrThrow({ where: { poId: po.poId } })
-    return () => asIms(() => actions.convertReplacementToCredit(po.poId, row.id, randomUUID()))
+    return () => asIms(() => actions.convertReplacementToCredit(po.poId, row.id, randomUUID(), units))
   }
   const cancelled = async (po: Po) => (await db.purchaseReturnReplacementValue.findMany({ where: { poLineId: po.lineId } }))
     .reduce((sum, row) => sum + Number(row.qtyCancelled), 0)
@@ -211,7 +211,7 @@ test('a supplier replacement at the same time as other writes', SKIP, async (t) 
   await t.test(`credit instead first, then the receipt of a replacement, ${ROUNDS} rounds: the receipt is refused`, async () => {
     for (let round = 0; round < ROUNDS; round++) {
       const po = await seed(10, 3)
-      const [converted, received] = await race(po, await convert(po), () => receive(po, 1))
+      const [converted, received] = await race(po, await convert(po, 3), () => receive(po, 1))
       assert.deepEqual([converted.success, received.success], [true, false], `${converted.error} / ${received.error}`)
       assert.deepEqual(await state(po), [10, 0, 0, 7])
       assert.equal(await cancelled(po), 3)
@@ -219,11 +219,14 @@ test('a supplier replacement at the same time as other writes', SKIP, async (t) 
     }
   })
 
-  await t.test(`the receipt first, then credit instead, ${ROUNDS} rounds: only what has not arrived is credited`, async () => {
+  await t.test(`the receipt first, then credit instead, ${ROUNDS} rounds: the stale number is refused and nothing is credited`, async () => {
     for (let round = 0; round < ROUNDS; round++) {
       const po = await seed(10, 3)
-      const [received, converted] = await race(po, () => receive(po, 1), await convert(po))
-      assert.deepEqual([received.success, converted.success], [true, true], `${received.error} / ${converted.error}`)
+      const [received, converted] = await race(po, () => receive(po, 1), await convert(po, 3))
+      assert.deepEqual([received.success, converted.success], [true, false], `${received.error} / ${converted.error}`)
+      assert.match(String(converted.error), /2 units of this return are awaited/)
+      assert.equal(await cancelled(po), 0)
+      assert.equal((await (await convert(po, 2))()).success, true)
       assert.deepEqual(await state(po), [11, 1, 1, 8])
       assert.equal(await cancelled(po), 2)
     }
@@ -232,7 +235,7 @@ test('a supplier replacement at the same time as other writes', SKIP, async (t) 
   await t.test(`credit instead first, then close, ${ROUNDS} rounds: both succeed`, async () => {
     for (let round = 0; round < ROUNDS; round++) {
       const po = await seed(4, 2)
-      const [converted, closed] = await race(po, await convert(po), () => close(po))
+      const [converted, closed] = await race(po, await convert(po, 2), () => close(po))
       assert.deepEqual([converted.success, closed.success], [true, true], `${converted.error} / ${closed.error}`)
       assert.equal(await status(po), 'CLOSED')
       assert.equal(await cancelled(po), 2)
@@ -242,7 +245,7 @@ test('a supplier replacement at the same time as other writes', SKIP, async (t) 
   await t.test(`close first, then credit instead, ${ROUNDS} rounds: the close is refused and the conversion books`, async () => {
     for (let round = 0; round < ROUNDS; round++) {
       const po = await seed(4, 2)
-      const [closed, converted] = await race(po, () => close(po), await convert(po))
+      const [closed, converted] = await race(po, () => close(po), await convert(po, 2))
       assert.deepEqual([closed.success, converted.success], [false, true], `${closed.error} / ${converted.error}`)
       assert.equal(await status(po), 'PARTIALLY_RECEIVED')
       assert.equal(await cancelled(po), 2)
@@ -252,7 +255,7 @@ test('a supplier replacement at the same time as other writes', SKIP, async (t) 
   await t.test(`a double click, ${ROUNDS} rounds: one conversion`, async () => {
     for (let round = 0; round < ROUNDS; round++) {
       const po = await seed(10, 2)
-      const click = await convert(po)
+      const click = await convert(po, 2)
       const [a, b] = await race(po, click, click)
       assert.deepEqual([a.success, b.success], [true, true], `${a.error} / ${b.error}`)
       assert.deepEqual(await state(po), [10, 0, 0, 8])
