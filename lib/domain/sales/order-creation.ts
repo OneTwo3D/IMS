@@ -62,11 +62,12 @@ export async function createSalesOrderInTx<S extends Prisma.SalesOrderSelect>(
   await lockCustomerForOrderLink(tx, write.customerId)
   return tx.salesOrder.create({
     data: {
+      // `data` first: a key that arrives in it through a spread (TypeScript does not check those) never replaces a value claimed or locked above.
+      ...write.data,
       externalOrderNumber,
       orderNumber,
       customerId: write.customerId,
       taxRateName: write.taxRateName,
-      ...write.data,
       lines: { create: write.lines },
     },
     // The id is always read: the invoice below is queued for it.

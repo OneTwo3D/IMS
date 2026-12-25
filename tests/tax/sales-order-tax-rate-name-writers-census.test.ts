@@ -18,7 +18,29 @@ import { lockOrderNamedTaxRate, NamedTaxRateGoneError } from '../../lib/tax/writ
  * of the column are found separately. A writer it cannot classify fails the test.
  */
 
-type Site = { file: string; line: number; op: string; receiver: string; data: string | null; name: string | null; locked: boolean }
+type Site = { file: string; line: number; op: string; receiver: string; data: string | null; name: string | null; locked: boolean; inTx: string | null }
+
+/**
+ * A SHARED WRITER THAT RUNS IN ITS CALLER'S TRANSACTION (`export async function <name>InTx(tx: Prisma.TransactionClient, …)`) opens none of its own: its body is the transaction callback, from its
+ * declaration. Only when it is the last top-level declaration before the write, so a lock in an earlier function never counts. Its callers are held to a transaction by the caller census below.
+ */
+function inTxWriter(code: string, before: number): { name: string; at: number } | null {
+  const last = [...code.slice(0, before).matchAll(/^(?:export )?(?:async )?(?:function|const|let|class) /gm)].pop()
+  const decl = last && code.slice(last.index).match(/^export async function ([\w$]+InTx)\b[^(]*\(\s*tx: Prisma\.TransactionClient\b/)
+  return last && decl ? { name: decl[1]!, at: last.index! } : null
+}
+
+/** The calls of `name` in one source that are not inside a `$transaction((tx) => …)` callback with `tx` as their first argument. */
+export function callsOutsideTransaction(source: string, name: string): { calls: number; outside: number[] } {
+  const code = blankNonCode(source)
+  const spans = [...code.matchAll(/\$transaction\s*\(\s*(?:async\s*)?\(?\s*tx\b/g)].map((t) => {
+    const open = code.indexOf('(', t.index)
+    return [open, open + balancedFrom(code, open).length] as const
+  })
+  const calls = [...code.matchAll(new RegExp(`(?<!function\\s)\\b${name}\\s*(?:<[^()]*>)?\\s*\\(`, 'g'))]
+  const outside = calls.filter((c) => !(spans.some(([from, to]) => c.index > from && c.index < to) && /^[^(]*\(\s*tx\s*,/.test(code.slice(c.index))))
+  return { calls: calls.length, outside: outside.map((c) => source.slice(0, c.index).split('\n').length) }
+}
 
 /** The `taxRateName` write sites of one source (every salesOrder write whose data names the column, plus any whose data cannot be read in a file that mentions the column). */
 export function salesOrderNameSites(file: string, source: string): Site[] {
@@ -45,14 +67,17 @@ export function salesOrderNameSites(file: string, source: string): Site[] {
       }
       const name = data === null ? null : topLevelProperty(data, 'taxRateName')
       // The lock must sit in the SAME transaction callback, before the write, on the value the write persists.
-      const txStart = code.lastIndexOf('$transaction(', m.index)
+      const opened = code.lastIndexOf('$transaction(', m.index)
+      const writer = inTxWriter(code, m.index)
+      const inTx = writer && writer.at > opened ? writer : null
+      const txStart = inTx ? inTx.at : opened
       const segment = txStart === -1 ? '' : code.slice(txStart, m.index)
       const lock = segment.match(/lockOrderNamedTaxRate\s*\(\s*(tx)\s*,\s*([^,)]*)/)
       // The call also locks the order's LINE rates in the same statement (lock order: one statement, ascending id).
       const lockArgs = lock === null ? '' : balancedFrom(segment, segment.indexOf('(', lock.index!))
       const written = name === SHORTHAND ? 'taxRateName' : (name ?? '')
       const locked = lock !== null && m[1] === 'tx' && written !== '' && written.includes(lock[2]!.trim()) && /\blineRateIds\s*:[^,}]*taxRateId/.test(lockArgs)
-      sites.push({ file, line, op: m[2]!, receiver: m[1]!, data, name, locked })
+      sites.push({ file, line, op: m[2]!, receiver: m[1]!, data, name, locked, inTx: inTx?.name ?? null })
     }
   }
   return sites
@@ -107,6 +132,20 @@ test('the census reaches every writer of SalesOrder.taxRateName and each non-exe
   assert.deepEqual(unlocked, [], 'these write SalesOrder.taxRateName without lockOrderNamedTaxRate(tx, <the persisted name>) earlier in the same transaction')
   // The exemptions are real writers (not stale entries), so the table cannot silently outlive its reason.
   for (const file of Object.keys(EXEMPT_FILES)) assert.ok(writers.some((s) => s.file === file), `${file} is exempt but no longer writes taxRateName: remove the entry`)
+})
+
+test('every caller of a shared in-transaction writer of the column hands it the transaction of a $transaction callback', () => {
+  const names = [...new Set(censusSites().filter((s) => s.name !== null && s.inTx !== null).map((s) => s.inTx!))]
+  assert.deepEqual(names, ['createSalesOrderInTx'])
+  for (const name of names) {
+    let calls = 0
+    for (const [file, source] of allSources()) {
+      const found = callsOutsideTransaction(source, name)
+      calls += found.calls
+      assert.deepEqual(found.outside, [], `${file}: ${name} must be called with the tx of a $transaction callback, or its locks are released before the write`)
+    }
+    assert.ok(calls > 0, `${name} has no caller: the check above would be vacuous`)
+  }
 })
 
 test('the raw-SQL writers of the column are exactly the exempt rate-editor refresh, whose only callers (the editor and the operator switch-on) hold the edited rate\'s row lock first', () => {
@@ -172,6 +211,14 @@ test('the detector accepts a locked writer and reports each unlocked shape', () 
     assert.equal(sites.length, 1, `${label}: one writer found`)
     assert.equal(sites[0]!.locked, false, `${label}: reported as unlocked`)
   }
+  // The shared in-transaction writer: its body is the transaction, and only its own lock counts.
+  const lockLine = `  await lockOrderNamedTaxRate(tx, write.taxRateName, { lineRateIds: write.lines.map((l) => l.taxRateId) })\n`
+  const shared = (name: string, inner: string): string => `export async function ${name}<S extends Prisma.SalesOrderSelect>(\n  tx: Prisma.TransactionClient,\n  write: W,\n) {\n${inner}  return tx.salesOrder.create({ data: { taxRateName: write.taxRateName } })\n}\n`
+  assert.deepEqual(sitesOf(shared('makeInTx', lockLine)).map((s) => [s.locked, s.inTx]), [[true, 'makeInTx']])
+  assert.deepEqual(sitesOf(shared('makeInTx', '')).map((s) => s.locked), [false], 'an InTx writer with no lock')
+  assert.deepEqual(sitesOf(`export async function otherInTx(tx: Prisma.TransactionClient, write: W) {\n${lockLine}}\n${shared('makeInTx', '')}`).map((s) => s.locked), [false], 'the lock of an earlier function')
+  assert.deepEqual(sitesOf(shared('make', lockLine)).map((s) => s.locked), [false], 'a function that is not named as an in-transaction writer')
+  assert.deepEqual(callsOutsideTransaction(`await db.$transaction((tx) => makeInTx(tx, w), O)\nawait makeInTx(db, w)\nawait makeInTx(tx, w)`, 'makeInTx'), { calls: 3, outside: [2, 3] })
   // A write that does not set the column is not a writer.
   assert.deepEqual(sitesOf(wrap(`    return tx.salesOrder.update({ where: { id: 'a' }, data: { status: 'DRAFT' } })`)), [])
   // Raw SQL is found by its own scan.
