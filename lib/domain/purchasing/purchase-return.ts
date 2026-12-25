@@ -13,6 +13,7 @@ import {
   loadPurchaseOrderLineLandedQty,
   PO_LANDED_QTY_EPSILON,
   requirePoLineLandedQty,
+  purchaseOrderLineUngatedRemainderNumber,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { buildStockMovementValueFieldsFromConsumed } from '@/lib/domain/inventory/stock-movement-value'
 import { addMoney, multiplyMoney, roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
@@ -316,7 +317,7 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
     // PARTIALLY_RETURNED / RETURNED. A RECEIVED / INVOICED order has nothing outstanding by definition.
     const landedAfterReturn = await loadPurchaseOrderLineLandedQty(tx, updatedLines)
     const hasOutstanding = ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'PARTIALLY_RETURNED'].includes(statusBeforeReturn)
-      && updatedLines.some((line) => Number(line.qty) - requirePoLineLandedQty(landedAfterReturn, line.id).qtyNumber > PO_LANDED_QTY_EPSILON)
+      && updatedLines.some((line) => purchaseOrderLineUngatedRemainderNumber({ lineQty: Number(line.qty), landedQty: requirePoLineLandedQty(landedAfterReturn, line.id).qtyNumber }) > PO_LANDED_QTY_EPSILON)
     const statusAfterReturn: PurchaseOrderStatus = hasOutstanding
       ? (statusBeforeReturn === 'PO_SENT' || statusBeforeReturn === 'SHIPPED' ? statusBeforeReturn : 'PARTIALLY_RECEIVED')
       : (allReceivedReturned ? 'RETURNED' : 'PARTIALLY_RETURNED')

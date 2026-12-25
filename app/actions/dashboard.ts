@@ -2,6 +2,7 @@
 
 import { db } from '@/lib/db'
 import { outstandingPoValueBase } from '@/lib/domain/purchasing/outstanding-po-value'
+import { loadPurchaseOrderLineOutstandingQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 import { getSetting } from '@/app/actions/settings'
 import { requirePermission } from '@/lib/auth/server'
@@ -326,7 +327,8 @@ export async function getDashboardData(
       where: { type: 'GOODS', status: { in: INCOMING_PO_STATUSES } },
       select: {
         subtotalBase: true,
-        lines: { select: { qty: true, qtyReceived: true, unitCostBase: true } },
+        status: true,
+        lines: { select: { id: true, qty: true, qtyReceived: true, unitCostBase: true } },
       },
     }),
     db.salesOrder.findMany({
@@ -360,6 +362,12 @@ export async function getDashboardData(
       select: { id: true, orderNumber: true, externalOrderNumber: true, customerName: true, totalBase: true, status: true, createdAt: true },
     }),
   ])
+
+  // One batched read: units the warehouse stock sync booked in are no longer still to come.
+  const openPoOutstanding = await loadPurchaseOrderLineOutstandingQty(
+    db,
+    openPOs.flatMap((po) => po.lines.map((l) => ({ id: l.id, qty: l.qty, qtyReceived: l.qtyReceived, poStatus: po.status }))),
+  )
 
   const inventoryValue = costLayers.reduce((s, cl) => s + Number(cl.remainingQty) * Number(cl.unitCostBase), 0)
 
@@ -479,7 +487,7 @@ export async function getDashboardData(
     activeProducts: products.filter((p) => p.lifecycleStatus === 'ACTIVE').length,
     inventoryValue: r2(inventoryValue),
     openPurchaseOrders: openPOs.length,
-    openPOValue: r2(outstandingPoValueBase(openPOs)),
+    openPOValue: r2(outstandingPoValueBase(openPOs, openPoOutstanding)),
     pendingSalesOrders: pendingSales.length,
     pendingSalesValue: r2(pendingSales.reduce((s, so) => s + Number(so.totalBase), 0)),
     avgOrderValue: currentOrders.length > 0 ? money(cur.net / currentOrders.length, netSalesBoundCurrent) : 0,

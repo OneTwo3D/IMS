@@ -66,6 +66,10 @@ import {
   loadPurchaseOrderLineOutstandingQty,
   requirePoLineLandedQty,
   requirePoLineOutstandingQty,
+  purchaseOrderLineUngatedRemainderQty,
+  purchaseOrderLineUngatedRemainderNumber,
+  resolvePurchaseOrderLineOutstandingQty,
+  type PurchaseOrderLineLandedQty,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { isShortNoteOver, loadCurrentShortNotes } from '@/lib/domain/purchasing/po-line-short-note'
 import { isPurchasableProductStatus } from '@/lib/products/lifecycle'
@@ -280,7 +284,9 @@ export type PoLineRow = {
   purchaseUnitQty: number | null
   qtyReturned: number
   grossUnitCostBase: number // unitCostBase + landed cost per unit
-  qtyToReceive: number  // qty - qtyReceived (still outstanding)
+  qtyArrived: number    // landed: qtyReceived plus units the warehouse stock sync booked in that are not on it yet
+  qtyNotArrived: number // ordered less arrived, never negative, whatever the order's status
+  qtyToReceive: number  // what a receipt will accept: qtyNotArrived, and 0 on a cancelled or closed order
   qtyRemaining: number  // qtyReceived - qtyReturned (net on hand)
   sortOrder: number
   /** The line's own estimated delivery (ISO), or null when it inherits the order's. */
@@ -733,7 +739,7 @@ function mapLine(l: {
   taxRateId?: string | null
   taxRate?: { id: string; name: string; rate: unknown; taxCategory?: string } | null
   product: { sku: string; name: string; imageUrl: string | null; barcode?: string | null; parent?: { imageUrl: string | null } | null }
-}, headerEta: Date | null = null): PoLineRow {
+}, landed: PurchaseOrderLineLandedQty, poStatus: string, headerEta: Date | null = null): PoLineRow {
   const qty = Number(l.qty)
   const qtyReceived = Number(l.qtyReceived)
   const qtyReturned = Number(l.qtyReturned)
@@ -761,7 +767,9 @@ function mapLine(l: {
     qtyReceived,
     qtyBilled: 0, // overridden by getPurchaseOrder with sum across invoices
     qtyReturned,
-    qtyToReceive: Math.max(0, qty - qtyReceived),
+    qtyArrived: landed.qtyNumber,
+    qtyNotArrived: Math.max(0, purchaseOrderLineUngatedRemainderNumber({ lineQty: qty, landedQty: landed.qtyNumber })),
+    qtyToReceive: resolvePurchaseOrderLineOutstandingQty({ lineQty: qty, landed, poStatus }).qtyNumber,
     qtyRemaining: Math.max(0, qtyReceived - qtyReturned),
     sortOrder: l.sortOrder,
     expectedDelivery: l.expectedDelivery?.toISOString() ?? null,
@@ -1130,9 +1138,7 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
   const grossUnitCostBaseByLine = landedAllocation.grossUnitCostBaseByLine
   // RECEIVED means LANDED (o3d-papk): units a WMS alignment brought into stock sit on wms_asn_line_maps and never
   // on qtyReceived, but they were laid at the floored cost all the same.
-  const landedQtyByLine = landedAllocation.floors.length > 0
-    ? await loadPurchaseOrderLineLandedQty(db, po.lines.map((line) => ({ id: line.id, qtyReceived: line.qtyReceived })))
-    : new Map()
+  const landedQtyByLine = await loadPurchaseOrderLineLandedQty(db, po.lines.map((line) => ({ id: line.id, qtyReceived: line.qtyReceived })))
   // Switch landed_cost_floor_cogs_enabled: the badge says the unabsorbed amount is posted to cost of sales (read only when something is floored).
   const floorCogs = landedAllocation.floors.length > 0 && await readLandedFloorCogsEnabled(db)
   const landedCostFloors = landedAllocation.floors.map((floor) => {
@@ -1141,7 +1147,7 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
     // Units already received were laid at the floored cost (past tense); units still to come will be (future).
     // The residue is split over the same two quantities, so the sentence never describes more units than it names.
     const received = Prisma.Decimal.min(new Prisma.Decimal(landedQtyByLine.get(floor.lineId)?.qty ?? poLine?.qtyReceived ?? 0), floor.qty)
-    const outstanding = floor.qty.sub(received)
+    const outstanding = purchaseOrderLineUngatedRemainderQty({ lineQty: floor.qty, landedQty: received })
     const entryFor = (qty: Prisma.Decimal): FlooredLandedCreditEntry => ({
       label,
       unabsorbedBase: unabsorbedBaseForQty(floor.unflooredGrossUnitCostBase, qty),
@@ -1164,7 +1170,7 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
   })
 
   const comingLater = await loadComingLaterForDetail(po.status, po.lines)
-  const mappedLines = po.lines.map((line) => mapLine(line, po.expectedDelivery)).map((line) => {
+  const mappedLines = po.lines.map((line) => mapLine(line, requirePoLineLandedQty(landedQtyByLine, line.id), po.status, po.expectedDelivery)).map((line) => {
     return {
       ...line,
       comingLater: comingLater.get(line.id) ?? null,

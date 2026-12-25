@@ -136,7 +136,7 @@ A row of six small tiles under the charts:
 | Tile | What it shows |
 |---|---|
 | **Open Orders** | Sales orders still being worked (draft, pending payment, processing, allocated, picking or packing) and their value. |
-| **Open POs** | Purchase orders with stock still to arrive, and the value of what is outstanding on them. |
+| **Open POs** | Purchase orders with stock still to arrive, and the value of what is outstanding on them. Units the warehouse stock sync has already booked in are not valued as outstanding. |
 | **Inventory Value** | Value of stock on hand from FIFO cost layers, and the number of active products. |
 | **Low Stock** | Products with 1 to 5 units available, and beneath it how many are out of stock. |
 | **Shipping** | Shipping charged in the selected period. |
