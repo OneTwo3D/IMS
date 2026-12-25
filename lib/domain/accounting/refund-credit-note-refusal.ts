@@ -1,6 +1,6 @@
 import { accountingPostingKey, type AccountingPostingKey } from '@/lib/accounting/posting-key'
 import { classifyPriorAttempts, priorAttemptsWhere, PRIOR_ATTEMPT_SELECT, type PriorAttemptRow } from '@/lib/domain/accounting/prior-posting-evidence'
-import { clearAccountingPostingRefusal, recordAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
+import { recordAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import type { Prisma } from '@/app/generated/prisma/client'
 
 /**
@@ -12,8 +12,9 @@ import type { Prisma } from '@/app/generated/prisma/client'
  * hand posting, mark handled, Retry Accounting. A FAILED row is different: the take is refused while it stands, so it is first retried or
  * settled in the sync log.
  *
- * HOW THE ROW CLOSES (no mechanism of its own): the next enqueue that finds the credit note queued or posted clears it (Retry Accounting after the
- * FAILED row was retried or settled as posted); "Mark as handled" closes it; deleting the refund closes it (refund-delete-service.ts).
+ * HOW THE ROW CLOSES (no mechanism of its own): the next enqueue that finds the credit note queued or posted clears it (Retry Accounting, or the
+ * retry's own credit-note hand-off once a waiting refund can finish, after the FAILED row was retried or settled as posted); "Mark as handled"
+ * closes it; deleting the refund closes it (refund-delete-service.ts).
  */
 export const REFUND_CREDIT_NOTE_REFUSAL_REASON = 'refund_credit_note_prior_attempt'
 
@@ -107,7 +108,7 @@ function readRefundCreditNoteAttempts(db: Pick<RefundCreditNoteClient, 'accounti
 
 /**
  * FOR A WAITING REFUND, whose retry does not queue its credit note again once a row exists, so no enqueue says anything about a dead one.
- * Records the inbox row and returns the text to show beside the waiting text; clears the row once the credit note is queued or posted.
+ * Records the inbox row and returns the text to show beside the waiting text. It clears nothing: the hand-off that finishes the refund does.
  */
 export async function reviewWaitingRefundCreditNote(
   db: RefundCreditNoteClient & PostingRefusalClient,
@@ -115,11 +116,7 @@ export async function reviewWaitingRefundCreditNote(
 ): Promise<string | null> {
   const key = refundCreditNotePostingKey(refundId)
   const blocker = await readRefundCreditNoteBlocker(db, refundId)
-  if (blocker) {
-    await recordRefundCreditNoteRefusal(db, key, blocker)
-    return refundCreditNoteProblemText(blocker)
-  }
-  const verdict = classifyPriorAttempts(await readRefundCreditNoteAttempts(db, refundId))
-  if (verdict.kind === 'live' || verdict.kind === 'posted') await clearAccountingPostingRefusal(db, key)
-  return null
+  if (!blocker) return null
+  await recordRefundCreditNoteRefusal(db, key, blocker)
+  return refundCreditNoteProblemText(blocker)
 }

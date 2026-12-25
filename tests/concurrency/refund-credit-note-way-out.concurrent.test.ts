@@ -217,7 +217,7 @@ test('a waiting refund shows the credit note problem beside its waiting text, an
     assert.equal(settled.success, true, JSON.stringify(settled))
     const still = await retry(refundId)
     assert.equal(still.error, UNSETTLED, 'only the waiting text is left')
-    assert.deepEqual((await inbox(s, refundId)).map((r) => r.resolution), ['queued'], 'and the row has closed')
+    assert.deepEqual((await inbox(s, refundId)).map((r) => r.resolution), [null], 'the row stays until the refund finishes its accounting')
     await postJournals(s)
     await assertSettled(s, refundId, 'queued')
   })

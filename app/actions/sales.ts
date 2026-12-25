@@ -91,7 +91,7 @@ import {
 } from '@/lib/accounting'
 import { postingIsOwed, reportPostingNotQueued } from '@/lib/domain/accounting/enqueue-outcome'
 import { recordAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
-import { readRefundCreditNoteBlocker, refundCreditNoteIdempotencyKey, refundCreditNoteProblemText, reviewWaitingRefundCreditNote } from '@/lib/domain/accounting/refund-credit-note-refusal'
+import { readRefundCreditNoteBlocker, refundCreditNoteProblemText, reviewWaitingRefundCreditNote } from '@/lib/domain/accounting/refund-credit-note-refusal'
 import {
   openRefundAccountingObligationLedger,
   type RefundAccountingObligation,
@@ -3551,7 +3551,7 @@ async function queueRefundAccountingActions(input: {
   // caller reports the warning — instead of committing a credit note to books it does not describe.
   const sendCreditNoteRow = async (payload: Record<string, unknown>) => await queueAccountingSync({
     ...creditNote,
-    idempotencyKey: refundCreditNoteIdempotencyKey(input.refundId),
+    idempotencyKey: `sales-order-refund:${input.refundId}:credit-note`,
     chartConnector: settings.connector,
     payload,
   })

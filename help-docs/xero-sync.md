@@ -3289,7 +3289,8 @@ still waiting for a journal shows this after its waiting text). One row for the 
   the refund.
 
 The exceptions row leaves the list when **Retry Accounting** (or IMS's own retry of a waiting refund) finds the credit
-note queued or posted, when it is marked as handled, or when the refund is deleted. Until one of those, it stays listed.
+note queued or posted, when it is marked as handled, or when the refund is deleted. For a refund that is still waiting for
+an earlier posting, that happens only once the refund can finish. Until then, it stays listed.
 
 ### Payments and updates refused because IMS cannot tell which connector holds the document
 

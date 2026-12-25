@@ -1284,12 +1284,15 @@ test('[o3d-j625 r26] every writer to a refusal row accounts for the hand-post cl
   assert.match(suppression, /where: \{ \.\.\.key, resolvedAt: null, handPostClaimedAt: \{ not: null \} \}/,
     'the deferral record only fires while a claim is held, which is the whole of what it records')
 
-  // THE REFUND DELETE's one write closes the owed-posting record an adopting refund raised, because the refund it names is gone. It is an
+  // THE REFUND DELETE's writes close the owed-posting record an adopting refund raised, because the refund it names is gone. It is an
   // updateMany on a single scope, predicated on `resolvedAt: null` AND `handPostClaimedAt: null`: a row an operator has claimed to settle by hand
   // is never resolved from under them (the same rule as the clear), so it cannot cause a stuck suppression or a duplicate hand-post.
+  // The third write closes the deleted refund's refused credit-note row, on its own posting key and under the same two predicates.
   const refundDelete = await readFile(path.join(root, 'lib/domain/sales/refund-delete-service.ts'), 'utf8')
-  assert.equal((refundDelete.match(/accountingPostingRefusal\.(update|updateMany|upsert|delete|deleteMany|create)\(/g) ?? []).length, 2,
-    'the refund delete makes exactly two refusal-row writes: the unclaimed row, and the row an unmark claimed automatically')
+  assert.equal((refundDelete.match(/accountingPostingRefusal\.(update|updateMany|upsert|delete|deleteMany|create)\(/g) ?? []).length, 3,
+    'the refund delete makes exactly three refusal-row writes: the unclaimed row, the row an unmark claimed automatically, and the unclaimed credit-note row')
+  assert.match(refundDelete, /where: \{ \.\.\.refundCreditNotePostingKey\(refund\.id\), resolvedAt: null, handPostClaimedAt: null \}/,
+    'the credit-note row is closed only while unresolved and unclaimed')
   assert.match(refundDelete, /where: \{ id: claimed\.id, resolvedAt: null, handPostClaimedAt: claimed\.handPostClaimedAt \}/,
     'the second closes only the row whose claim is still the one the unmark took (read just before, conditional on it)')
   assert.match(refundDelete, /claimed\.handPostClaimedAt\.getTime\(\) !== claimed\.unmarkedAt\.getTime\(\)\) continue/,
