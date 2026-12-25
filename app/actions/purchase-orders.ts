@@ -3417,10 +3417,11 @@ export async function receivePurchaseOrder(
           ...(idempotencyToken ? { externalKey: manualReceiptKey(idempotencyToken) } : {}),
           ...(fxValuation ? { fxRateToBase: fxValuation.storedRateToBase, fxRateSource: fxValuation.source } : {}),
           lines: {
-            create: linesWithQty.map((rl) => ({
+            create: linesWithQty.map((rl, i) => ({
               poLineId: rl.poLineId,
               qtyReceived: rl.qtyReceived,
               warehouseId: rl.warehouseId || null,
+              ...(splits[i]!.replacement.gt(0) ? { qtyReplacement: splits[i]!.replacement.toFixed(4) } : {}),
             })),
           },
         },
@@ -3584,12 +3585,15 @@ export async function receivePurchaseOrder(
       const allReceived = newStatus === 'RECEIVED'
       const receiptTransition = validatePurchaseReceiptStatusUpdate(currentPo.status, newStatus)
       if (!receiptTransition.success) throw new Error(receiptTransition.error)
+      // The order's received date is when the ORDERED goods were in, which awaited replacements do not put off (supplier lead times read it).
+      const orderedGoodsIn = updatedLines.some((line) => toDecimal(line.qtyReopened).gt(0)) && updatedLines.every((line) =>
+        purchaseOrderLineRemainder(line, requirePoLineLandedQty(updatedLanded, line.id).qty).ordinarySigned.lte(0))
       await tx.purchaseOrder.update({
         where: { id },
         data: {
           status: newStatus,
-          // The first completion keeps its date: an order reopened for a replacement was received when it first completed.
-          ...(allReceived && !currentPo.receivedAt && { receivedAt: new Date() }),
+          // The first date stays: an order reopened for a replacement was received when it first completed.
+          ...((allReceived || orderedGoodsIn) && !currentPo.receivedAt && { receivedAt: new Date() }),
         },
       })
 

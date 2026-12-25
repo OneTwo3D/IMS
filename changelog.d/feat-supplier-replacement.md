@@ -8,3 +8,4 @@ Must not be released without the follow-up change that adds "Supplier will credi
 - The Supplier Returns list and returns note say what was asked of the supplier.
 - Scanner API: `supplierReturnOutcomes` includes `REPLACEMENT`; purchase order lines and incomplete lines carry `qtyAwaitingReplacement`.
 - A receipt keeps the order's first received date, and no longer re-stamps a linked freight order that is already received, invoiced or closed.
+- Replacements are not counted in supplier performance, lead time or on-time figures, or in the observed lead time used for reorder points.

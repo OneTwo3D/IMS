@@ -88,7 +88,9 @@ test('a system receipt with no rate at the receipt instant refuses (the port ski
 test('the action honours the table-only policy ONLY for a system actor and skips the Xero pre-read with it; the port asks for it', () => {
   const action = read('app/actions/purchase-orders.ts').slice(read('app/actions/purchase-orders.ts').indexOf('export async function receivePurchaseOrder('))
   assert.match(action, /const fxFromRateTableOnly = system\?\.systemImportToken === SYSTEM_IMPORT && options\?\.fxFromRateTableOnly === true/)
-  assert.match(action, /if \(!alreadyCommitted && !fxFromRateTableOnly\) \{\s*try \{[^]*?purchaseFxChecks = await preparePurchaseReceiptFx\(\[id\]/)
+  // The one other condition: a receipt of supplier replacements only, which is valued at no rate at all. It means exactly "no line has ordered units left".
+  assert.match(action, /const replacementOnly = \[\.\.\.receiveByPoLine\.keys\(\)\]\.every\(\(poLineId\) => requirePoLineOutstandingQty\(earlyOutstanding, poLineId\)\.ordinary\.lte\(0\)\)/)
+  assert.match(action, /if \(!alreadyCommitted && !fxFromRateTableOnly && !replacementOnly\) \{\s*try \{[^]*?purchaseFxChecks = await preparePurchaseReceiptFx\(\[id\]/)
   assert.match(action, /resolveReceiptFxValuation\(tx, \{ poId: id, at: receiptInstant, checks: purchaseFxChecks, tableRateOnly: fxFromRateTableOnly \}\)/)
   assert.match(read('lib/qoblex-delta/apply-ims.ts'), /receiptAt, fxFromRateTableOnly: true \}/)
 })

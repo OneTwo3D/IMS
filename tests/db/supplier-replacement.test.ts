@@ -404,6 +404,64 @@ test('supplier replacements', { skip }, async (t) => {
     })
   }
 
+  await t.test('a receipt line records how much of it was replacement, and the order keeps the date the ordered units were in', async () => {
+    const po = await mkOrder()
+    await receive(po, 4)
+    await giveBack(po, 1)
+    await receive(po, 6) // the last ordered units: the replacement is still awaited
+    const ordered = await db.purchaseOrder.findUniqueOrThrow({ where: { id: po.id } })
+    assert.equal(ordered.status, 'PARTIALLY_RECEIVED')
+    assert.ok(ordered.receivedAt, 'the ordered units are all in')
+    await receive(po, 1)
+    const done = await db.purchaseOrder.findUniqueOrThrow({ where: { id: po.id } })
+    assert.equal(done.status, 'RECEIVED')
+    assert.equal(done.receivedAt!.getTime(), ordered.receivedAt!.getTime())
+    const receiptLines = await db.purchaseReceiptLine.findMany({ where: { poLineId: po.lineId }, orderBy: { receipt: { receivedAt: 'asc' } } })
+    assert.deepEqual(receiptLines.map((l) => [Number(l.qtyReceived), Number(l.qtyReplacement)]), [[4, 0], [6, 0], [1, 1]])
+  })
+
+  await t.test('an order whose every unit went back for replacement is not shown as returned in full', async () => {
+    const po = await mkOrder({ qty: 3 })
+    await receive(po, 3)
+    await giveBack(po, 3)
+    const shown = async () => {
+      const detail = await orders.getPurchaseOrder(po.id)
+      return [detail!.isFullyReturned, detail!.isPartiallyReturned]
+    }
+    assert.deepEqual(await shown(), [false, true])
+    const credited = await mkOrder({ qty: 3 })
+    await receive(credited, 3)
+    await giveBack(credited, 3, 'CREDIT')
+    assert.equal((await orders.getPurchaseOrder(credited.id))!.isFullyReturned, true)
+  })
+
+  await t.test('closing short with a replacement in: the original layer takes the freight, the replacement keeps its value', async () => {
+    const supplier = await db.supplier.create({ data: { name: `${run} short`, currency: 'GBP', taxRateId: taxRate.id } })
+    supplierIds.push(supplier.id)
+    const productA = await mkProduct('closeA')
+    const productB = await mkProduct('closeB')
+    const created = await db.purchaseOrder.create({
+      data: {
+        reference: `${run}-SHORT`, supplierId: supplier.id, currency: 'GBP', fxRateToBase: 1, status: 'PO_SENT',
+        subtotalForeign: 100, subtotalBase: 100, totalForeign: 110, totalBase: 110, directFreightForeign: 10, directFreightBase: 10, destinationWarehouseId: gic.id,
+        lines: { create: [productA, productB].map((p, i) => ({ productId: p.id, qty: 5, sortOrder: i, unitCostForeign: 10, unitCostBase: 10, totalForeign: 50, totalBase: 50 })) },
+        freightCostLines: { create: [{ description: 'freight', amountForeign: 10, amountBase: 10, vatable: false, distributionMethod: 'BY_VALUE' }] },
+      },
+      include: { lines: { orderBy: { sortOrder: 'asc' } } },
+    })
+    poIds.push(created.id)
+    const po = { id: created.id, lineId: created.lines[0]!.id, productId: productA.id, sku: productA.sku, supplierId: supplier.id, unit: 10, qty: 5 }
+    const start = await sit()
+    await receive(po, 5) // at 11: half the freight
+    await giveBack(po, 2)
+    await receive(po, 2)
+    const closed = await orders.advancePoStatus(po.id, 'CLOSED')
+    assert.equal(closed.success, true, closed.error)
+    assert.deepEqual((await layers(po)).map((l) => [l.qty, l.unit, l.repl]), [[5, 12, false], [2, 11, true]])
+    // 50 of goods and the 10 of freight, none of either billed yet.
+    assert.equal(round((await sit()) - start), -60)
+  })
+
   await t.test('a page return is recognised again; the same key asking for something else is refused', async () => {
     const po = await mkOrder()
     await receive(po, 10)

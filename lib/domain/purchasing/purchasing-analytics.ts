@@ -2,7 +2,6 @@ import { effectiveLineEta } from '@/lib/domain/purchasing/line-eta'
 import {
   loadPurchaseOrderLineOutstandingQty,
   requirePoLineOutstandingQty,
-  purchaseOrderLineOrdinaryLandedQty,
   type PoLineQty,
   type PurchaseOrderLandedQtyClient,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
@@ -55,8 +54,6 @@ export type PurchasingAnalyticsClient = {
   purchaseReceipt: FindManyDelegate
   purchaseReturnLine: FindManyDelegate
   supplierProduct: FindManyDelegate
-  /** Read only when a line of the period has supplier replacements. */
-  costLayer?: FindManyDelegate
 }
 
 export type PurchasingAnalyticsDeps = {
@@ -193,6 +190,8 @@ type ReceiptRow = {
   lines: Array<{
     poLineId: string
     qtyReceived: DecimalInput
+    /** Of `qtyReceived`, the supplier replacements. */
+    qtyReplacement?: DecimalInput
     poLine: {
       qty: DecimalInput
       qtyReceived: PoLineQty
@@ -502,6 +501,7 @@ async function loadReceipts(client: PurchasingAnalyticsClient, window: { dateFro
         select: {
           poLineId: true,
           qtyReceived: true,
+          qtyReplacement: true,
           poLine: {
             select: {
               qty: true,
@@ -519,23 +519,24 @@ async function loadReceipts(client: PurchasingAnalyticsClient, window: { dateFro
     take: SOURCE_ROW_LIMIT + 1,
   }) as ReceiptRow[]
   assertSourceLimit(receipts.length, SOURCE_ROW_LIMIT, 'Purchase receipt source rows')
-  return receipts
+  return receipts.flatMap(orderedUnitsOfReceipt)
 }
 
-/** Per order line, the replacement units whose receipt laid a layer in the period. A customer return of one is not a receipt. */
-async function loadReplacementQtyReceived(
-  client: PurchasingAnalyticsClient,
-  window: { dateFrom: Date; dateToExclusive: Date },
-  poLineIds: string[],
-): Promise<Map<string, Prisma.Decimal>> {
-  const result = new Map<string, Prisma.Decimal>()
-  if (poLineIds.length === 0 || !client.costLayer) return result
-  const layers = await client.costLayer.findMany({
-    where: { poLineId: { in: poLineIds }, replacementValueId: { not: null }, returnMovementId: null, receivedAt: { gte: window.dateFrom, lt: window.dateToExclusive } },
-    select: { poLineId: true, receivedQty: true },
-  }) as Array<{ poLineId: string; receivedQty: Prisma.Decimal }>
-  for (const layer of layers) result.set(layer.poLineId, (result.get(layer.poLineId) ?? new Prisma.Decimal(0)).add(toDecimal(layer.receivedQty)))
-  return result
+/**
+ * A receipt as the supplier figures see it: its ordered units only. A supplier replacement is not a delivery of the order, so it counts in no
+ * quantity, lead time or on-time figure; a receipt that brought nothing but replacements is left out.
+ */
+function orderedUnitsOfReceipt(receipt: ReceiptRow): ReceiptRow[] {
+  let replaced = false
+  const lines = receipt.lines.flatMap((line) => {
+    const replacement = toDecimal(line.qtyReplacement ?? 0)
+    if (replacement.lte(0)) return [line]
+    replaced = true
+    const ordered = toDecimal(line.qtyReceived).sub(replacement)
+    return ordered.gt(0) ? [{ ...line, qtyReceived: ordered }] : []
+  })
+  if (!replaced) return [receipt]
+  return lines.length > 0 ? [{ ...receipt, lines }] : []
 }
 
 export async function getSupplierPerformanceReport(
@@ -584,8 +585,7 @@ export async function getSupplierPerformanceReport(
     onTimeReceiptCount: number
     expectedReceiptCount: number
     orderedByLine: Map<string, Prisma.Decimal>
-    /** Per order line, what the receipts of the period brought in. */
-    receivedByLine: Map<string, { received: Prisma.Decimal; poLine: ReceiptRow['lines'][number]['poLine'] }>
+    receivedByLine: Map<string, Prisma.Decimal>
     returnedQty: Prisma.Decimal
     leadTimes: Prisma.Decimal[]
     configuredLeadTimes: Prisma.Decimal[]
@@ -625,11 +625,7 @@ export async function getSupplierPerformanceReport(
     }
     for (const line of receipt.lines) {
       supplier.orderedByLine.set(line.poLineId, toDecimal(line.poLine.qty))
-      const seen = supplier.receivedByLine.get(line.poLineId)
-      supplier.receivedByLine.set(line.poLineId, {
-        received: (seen?.received ?? new Prisma.Decimal(0)).add(toDecimal(line.qtyReceived)),
-        poLine: line.poLine,
-      })
+      supplier.receivedByLine.set(line.poLineId, (supplier.receivedByLine.get(line.poLineId) ?? new Prisma.Decimal(0)).add(toDecimal(line.qtyReceived)))
     }
   }
   for (const row of returns) {
@@ -647,22 +643,9 @@ export async function getSupplierPerformanceReport(
     supplier.rfqResponseDays.push(daysBetween(order.rfqSentAt, order.updatedAt))
   }
 
-  const replacedInPeriod = await loadReplacementQtyReceived(client, window, [...bySupplier.values()]
-    .flatMap((supplier) => [...supplier.receivedByLine])
-    .flatMap(([poLineId, { poLine }]) => toDecimal(poLine.qtyReplaced).gt(0) ? [poLineId] : []))
-
   const rows = [...bySupplier.entries()].map<SupplierPerformanceReportRow>(([supplierId, supplier]) => {
     const orderedQty = [...supplier.orderedByLine.values()].reduce((total, qty) => total.add(qty), new Prisma.Decimal(0))
-    // A replacement is not over-delivery: the replacements received in the period are left out, and a line with replacements
-    // counts no more than the units it has received once each.
-    const receivedQty = [...supplier.receivedByLine].reduce((total, [poLineId, { received, poLine }]) => total.add(
-      toDecimal(poLine.qtyReplaced).gt(0)
-        ? Prisma.Decimal.max(0, Prisma.Decimal.min(
-          received.sub(replacedInPeriod.get(poLineId) ?? 0),
-          purchaseOrderLineOrdinaryLandedQty(poLine, poLine.qtyReceived),
-        ))
-        : received,
-    ), new Prisma.Decimal(0))
+    const receivedQty = [...supplier.receivedByLine.values()].reduce((total, qty) => total.add(qty), new Prisma.Decimal(0))
     const qtyVariance = receivedQty.sub(orderedQty)
     const averageLeadTime = supplier.leadTimes.length === 0
       ? new Prisma.Decimal(0)
@@ -696,8 +679,8 @@ export async function getSupplierPerformanceReport(
     supplierCount: String(rows.length),
     receipts: String(rows.reduce((total, row) => total + row.receiptCount, 0)),
   }, [
-    'On-time rate compares PurchaseReceipt.receivedAt with PurchaseOrder.expectedDelivery for receipts that have an expected date.',
-    'Actual lead time is measured from poSentAt/createdAt to PurchaseReceipt.receivedAt, so it includes carrier transit plus any internal receiving delay before IMS receipt posting.',
+    'On-time rate compares PurchaseReceipt.receivedAt with PurchaseOrder.expectedDelivery for receipts that have an expected date. Supplier replacements are not counted.',
+    'Actual lead time is measured from poSentAt/createdAt to PurchaseReceipt.receivedAt, so it includes carrier transit plus any internal receiving delay before IMS receipt posting. Supplier replacements are not counted.',
     'RFQ response days use updatedAt for RFQs that reached QUOTE_RECEIVED or later because the schema does not store a dedicated quoteReceivedAt timestamp.',
   ], options.paginate !== false)
 }
@@ -922,7 +905,7 @@ export async function getLeadTimeReport(
     supplierSkuPairs: String(rows.length),
     maxP95LeadTimeDays: rows[0]?.p95LeadTimeDays ?? '0',
   }, [
-    'Lead time is PurchaseReceipt.receivedAt minus PurchaseOrder.poSentAt, falling back to PO createdAt when poSentAt is absent; it includes carrier transit plus any internal receiving delay before IMS receipt posting.',
+    'Lead time is PurchaseReceipt.receivedAt minus PurchaseOrder.poSentAt, falling back to PO createdAt when poSentAt is absent; it includes carrier transit plus any internal receiving delay before IMS receipt posting. Supplier replacements are not counted.',
     'The Reorder Planning report uses observed P95 lead time for a supplier/product when SupplierProduct.leadTimeDays is not configured.',
   ], options.paginate !== false)
 }

@@ -1,6 +1,7 @@
 -- expand-only
 -- Supplier replacements: the value that left on a return the supplier is to replace (one row per return line and consumed cost layer), and the
--- mark on the cost layers a replacement lays. No existing row changes: the table is new and the column is NULL.
+-- mark on the cost layers a replacement lays, and how many of a receipt line's units were replacements. No existing row's values change: the
+-- table is new, the cost layer column is NULL and the receipt line column is 0.
 CREATE TABLE "purchase_return_replacement_values" (
   "id" TEXT NOT NULL,
   "returnLineId" TEXT NOT NULL,
@@ -33,3 +34,5 @@ ALTER TABLE "purchase_return_replacement_values" ADD CONSTRAINT "purchase_return
 ALTER TABLE "cost_layers" ADD COLUMN "replacementValueId" TEXT;
 CREATE INDEX "cost_layers_replacementValueId_idx" ON "cost_layers"("replacementValueId");
 ALTER TABLE "cost_layers" ADD CONSTRAINT "cost_layers_replacementValueId_fkey" FOREIGN KEY ("replacementValueId") REFERENCES "purchase_return_replacement_values"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+
+ALTER TABLE "purchase_receipt_lines" ADD COLUMN "qtyReplacement" DECIMAL(12,4) NOT NULL DEFAULT 0;

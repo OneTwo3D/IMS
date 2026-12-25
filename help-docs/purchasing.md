@@ -352,6 +352,7 @@ With **Replacement**:
 - The units come back into stock at **exactly the value they left at**, including their share of freight and the exchange rate of that time, even if freight or the rate has changed since. Later freight or other landed costs added to the order do not change the value of replaced units; the order's other units are revalued as usual.
 - A replacement that the supplier sends straight to the 3PL is received on the purchase order page. It is not announced to the warehouse system: **Create ASN** asks only for ordered goods not yet received.
 - Close and Cancel are refused while replacements are awaited.
+- Replacements do not count in the supplier performance and lead time figures, or in the observed lead time used for reorder points: only ordered units do. A replacement arriving later does not move the order's received date.
 - A return cannot be undone, and there is no way to change a replacement return to a credit.
 
 ### Sending the parcel: Supplier Returns

@@ -1910,6 +1910,8 @@ model PurchaseReceiptLine {
   qtyReceived          Decimal   @db.Decimal(12, 4)
   coveredBySnapshotQty Decimal   @db.Decimal(12, 4) @default(0)
   warehouseId          String?   // warehouse goods were received into
+  /// Of qtyReceived, the units that were supplier replacements. The rest are ordered units.
+  qtyReplacement       Decimal   @db.Decimal(12, 4) @default(0)
 
   receipt     PurchaseReceipt   @relation(fields: [receiptId], references: [id])
   poLine      PurchaseOrderLine @relation(fields: [poLineId], references: [id])
