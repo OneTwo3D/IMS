@@ -84,12 +84,13 @@ for (const [name, emptyIndex, values] of [['last', 3, [list(30), list(30), list(
 // Ten attributes sharing their values: a name that cannot be read must be given up on without trying every order (10! of them).
 test('an unreadable child of many attributes that share values is given up on quickly', async () => {
   const { createCombinationReader } = await import('@/lib/products/variant-combinations')
-  const values = Array.from({ length: 10 }, () => ['x', 'x x'])
+  // The slowest shape the limits allow (6 attributes, 243 combinations): about 0.5 s, and over 6 s when dead ends are retried.
+  const values = [...Array.from({ length: 5 }, () => ['x', 'x x', 'x x x']), ['x']]
   const started = Date.now()
-  const children = Array.from({ length: 50 }, (_, i) => ({ sku: `c${i}`, name: `P - ${'x '.repeat(10)}y${i}` }))
+  const children = Array.from({ length: 500 }, (_, i) => ({ sku: `c${i}`, name: `P - ${'x '.repeat(8)}y${i}` }))
   const short = { sku: 'short', name: 'P - x x' }
-  assert.equal(createCombinationReader('P', values)([...children, short]).unmatched.length, 51)
-  assert.ok(Date.now() - started < 2000)
+  assert.equal(createCombinationReader('P', values)([...children, short]).unmatched.length, 501)
+  assert.ok(Date.now() - started < 4000)
 })
 
 test('more than six attributes are refused before anything is written, however few combinations they make', async () => {
