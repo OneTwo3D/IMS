@@ -295,7 +295,7 @@ start and are unaffected; the editor lists them so you know the change will not 
 
 ### Non-Inventory
 
-A product that appears in sales and purchase orders but is not tracked in stock. Use this for services, digital goods, or miscellaneous charges.
+A product that appears in sales and purchase orders but is not tracked in stock. Use this for services, digital goods, or miscellaneous charges. To change it to or from Simple, see [Product Type Changes](#product-type-changes).
 
 
 ## Product Detail Page
@@ -337,7 +337,46 @@ The system blocks a type change if the product still has any of the following at
 
 This is especially important when changing a Bundle or BOM back to a Simple product. Clear the attached stock and operational documents first, then change the type.
 
-Variable parents and Non-Inventory products cannot be converted through the standard product editor.
+Variable parents cannot be converted through the standard product editor.
+
+#### Switching stock tracking on or off (Simple and Non-Inventory)
+
+On the product page you can change a product between **Simple** and **Non-Inventory**, if it has no variable parent. No other type can be changed to or from Non-Inventory, and the CSV import and the WooCommerce sync cannot make this change. IMS asks you to confirm before it saves.
+
+**Non-Inventory to Simple** starts stock tracking at 0. It is blocked if the product:
+
+- has any stock history (a stock movement, a cost record, or stock on hand or reserved)
+- is on an open sales order, open manufacturing order or open stock transfer
+- has had goods received on any purchase order, even a closed one (an open purchase order with nothing received does not block)
+- is part of a kit that is on an open sales order
+- is on a closed order that is not fully booked in the accounts yet (see below)
+
+**Simple to Non-Inventory** stops stock tracking. It is blocked if the product:
+
+- has stock on hand, reserved stock, or stock left in its cost records
+- is on an open sales order, purchase order, manufacturing order or stock transfer
+- is part of a kit that is on an open sales order
+- is the only stock-tracked component of a kit
+- is on a closed order that is not fully booked in the accounts yet (see below)
+
+After a change to Non-Inventory you can change back only if the product never had a stock movement.
+
+An open return or refund does not block the change. Wait until goods still on their way back have been booked in and dealt with: units booked in after the change count as stock, but the page of a Non-Inventory product does not show them.
+
+Stock is checked warehouse by warehouse, so quantities in two warehouses never cancel each other out. Past stock movements, used-up cost records and closed orders that are booked do not block it.
+
+**Closed orders not fully booked in the accounts yet.** The change is blocked, and the order is named, while the daily accounting batch still has work on it that the change would upset:
+
+- an order with nothing else to ship, no shipment, and revenue still to be released (either direction)
+- a kit order whose shipment is not journaled yet and that has no record of what the kit contained
+
+Once the daily batch has booked the order, the change is allowed. An order that IMS never posted an invoice for does not block. An order invoiced by IMS but not yet paid stays blocked until it is paid and booked.
+
+The refusal is shown under **Type** and names up to three of the documents in the way.
+
+The shop link is kept. **In your shop:** after a change to Simple, the next stock update sends the IMS figure, so the product can show as out of stock until you add stock. After a change to Non-Inventory, IMS no longer sends stock figures, so turn off stock management for the product in the shop, or it keeps the last figure sent.
+
+After a change to Simple, margin reports treat the product's lines on older orders as stocked lines with no recorded cost.
 
 
 ## Customs Data and HS Code Review

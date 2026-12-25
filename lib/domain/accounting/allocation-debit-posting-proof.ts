@@ -292,6 +292,20 @@ export function assertedJournalRemedy(params: {
   )
 }
 
+/**
+ * Can this journal still post? Queued, in flight or failed (retried from the sync page) with nobody's settlement recorded on it. A cancelled,
+ * shadowed or operator-settled row never will, so nothing may wait for it. The caller has established that the row exists on the active connector.
+ */
+export function journalRowMayStillSettle(row: LedgerStandingRow): boolean {
+  return row.settlementBasis === null && (row.status === 'PENDING' || row.status === 'PROCESSING' || row.status === 'FAILED')
+}
+
+/** The same for a figure several rows carry: something is still unproved, and every unproved row may still post. */
+export function journalsMayStillSettle(rows: ReadonlyArray<JournalProofRow>): boolean {
+  const unproved = rows.filter((row) => !journalRowProvesAmount(row))
+  return unproved.length > 0 && unproved.every(journalRowMayStillSettle)
+}
+
 /** The status word for a row the amount proof refused, naming an operator assertion where there is one. */
 export function describeJournalRowState(row: LedgerStandingRow): string {
   return ledgerStanding(row) === 'ASSERTED_POSTED' ? `${row.status}${ASSERTED_STATE_SUFFIX}` : row.status
@@ -460,8 +474,11 @@ export type AllocationDebitPostingProof<C extends string = string> =
       accountCode: string | null
       reason: string
     }
-  /** The fact cannot be established. `reason` is written for an operator who has to repair it by hand. */
-  | { kind: 'refused'; reason: string }
+  /**
+   * The fact cannot be established. `reason` is written for an operator who has to repair it by hand.
+   * `maySettle`: refused only because of journals that can still post ({@link journalRowMayStillSettle}), so asking again later may answer differently.
+   */
+  | { kind: 'refused'; reason: string; maySettle?: true }
 
 export type AllocationDebitPostingProofClient = {
   /** Optional: a client without it never finds coverage, so a shadow pass keeps its refusal. */
@@ -714,8 +731,21 @@ export async function proveAllocationDebitPosting<C extends string = string>(
     // else that did not settle keeps the original refusal.
     const standing = ledgerStanding(journal)
     if (standing !== 'ASSERTED_POSTED' && !journalRowProvesAmount(journal)) {
+      // The journals before this one are proved; the ones after it are asked too, so one that never can post is not waited for.
+      let maySettle = journalRowMayStillSettle(journal)
+      const ids = [...byJournal.keys()]
+      for (const laterId of ids.slice(ids.indexOf(journalId) + 1)) {
+        if (!maySettle) break
+        const later = await client.accountingSyncLog.findUnique({
+          where: { id: laterId },
+          select: { connector: true, payload: true, payloadAccountNets: true, ...LEDGER_STANDING_SELECT },
+        })
+        maySettle = later?.connector === target.activeConnector && (journalRowProvesAmount(later) || journalRowMayStillSettle(later)
+          || (isShadowedObligation(later) && await openingCoveredShadowDebit(client, order.orderId, { activeConnector: target.activeConnector, allocatedInventoryAccount: target.allocatedInventoryAccount }) != null))
+      }
       return {
         kind: 'refused',
+        ...(maySettle ? { maySettle: true as const } : {}),
         reason: journalRowIsSettled(journal)
           ? 'the A2 journal this order was staged into is SYNCED but its settlement basis is not one this build recognises, so whether it reached the ledger cannot be established'
           : standing === 'PROVEN_NOT_POSTED' && provenCauseOf(journal) === 'VERIFIED_REVERSAL'
