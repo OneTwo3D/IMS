@@ -126,7 +126,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
 
   async function handleBulkDelete() {
     const ids = [...selectedIds]
-    if (!confirm(`Delete ${ids.length} product${ids.length !== 1 ? 's' : ''}? Products with activity or variants will be skipped.`)) return
+    if (!confirm(`Delete ${ids.length} product${ids.length !== 1 ? 's' : ''}? Products with activity, variants or a WooCommerce link will be skipped.`)) return
     setBulkPending(true)
     setBulkMsg(null)
     try {
@@ -134,9 +134,13 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
       setBulkPending(false)
       setSelectedIds(new Set())
       const skippedCount = result.skipped.length
+      const skippedByReason = [...new Set(result.skipped.map((s) => s.reason))].map((reason) => {
+        const skus = result.skipped.filter((s) => s.reason === reason).map((s) => s.sku)
+        return `${skus.length} ${reason}: ${skus.join(', ')}`
+      })
       setBulkMsg(
         skippedCount > 0
-          ? `Deleted ${result.deleted}, skipped ${skippedCount} (${result.skipped.map((s) => s.sku).join(', ')})`
+          ? `Deleted ${result.deleted}, skipped ${skippedCount} (${skippedByReason.join('; ')})`
           : `Deleted ${result.deleted} product${result.deleted !== 1 ? 's' : ''}.`
       )
       startTransition(() => router.refresh())

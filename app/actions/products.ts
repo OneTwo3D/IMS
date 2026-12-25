@@ -34,6 +34,7 @@ import { blocksClearingInvalidOrigin } from '@/lib/products/country-of-origin'
 import { productSchema } from '@/lib/products/product-schema'
 import { buildProductListWhere } from '@/lib/products/list-filter'
 import { ProductBarcodeTwinError, findBarcodeTwin, lockProductBarcodes } from '@/lib/products/barcode-lock'
+import { MAX_VARIANT_COMBINATIONS, countVariantCombinations, parseOptionValues, variantCombinationLimitMessage } from '@/lib/products/variant-combinations'
 import { ProductSkuTakenError, ProductStructureChangedError, lockProductSkusForWrite } from '@/lib/products/sku-write-lock'
 import { COMPONENT_GRAPH_WRITE_LOCK_KEY } from '@/lib/db/advisory-locks'
 // o3d-zzgp: every incoming-stock badge below asks "how much of this transfer line is
@@ -1875,9 +1876,22 @@ export async function generateVariantsFromOptions(
     return { created: 0, skipped: 0, error: 'No options defined — save options first' }
   }
 
-  const optionValues = options.map((o) =>
-    o.values.split(',').map((v) => v.trim()).filter(Boolean)
-  )
+  const optionValues = options.map((o) => parseOptionValues(o.values))
+
+  const combinationCount = countVariantCombinations(optionValues)
+  if (combinationCount > MAX_VARIANT_COMBINATIONS) {
+    const error = variantCombinationLimitMessage(combinationCount)
+    await logActivity({
+      entityType: 'PRODUCT',
+      entityId: productId,
+      action: 'created',
+      tag: 'inventory',
+      level: 'ERROR',
+      description: `Failed to generate variants for SKU ${product.sku}: ${error}`,
+      metadata: { productId, combinationCount },
+    })
+    return { created: 0, skipped: 0, error }
+  }
 
   // Cartesian product of all option value arrays
   const combinations = optionValues.reduce<string[][]>(
@@ -1977,6 +1991,25 @@ export async function generateVariantsFromOptions(
   return { created, skipped }
 }
 
+/**
+ * The products WooCommerce knows. Deleting one would leave the store selling something IMS no longer holds, so neither
+ * delete path may remove it. Any one record is enough: the cached WooCommerce id, a product link row, or a successful
+ * product sync in either direction (which survives the cached id being cleared).
+ */
+async function findWooLinkedProductIds(ids: string[]): Promise<Set<string>> {
+  const [mapped, synced] = await Promise.all([
+    db.product.findMany({
+      where: { id: { in: ids }, OR: [{ externalProductId: { not: null } }, { shoppingLinks: { some: { connector: 'woocommerce' } } }] },
+      select: { id: true },
+    }),
+    db.shoppingSyncLog.findMany({
+      where: { connector: 'woocommerce', entityType: 'Product', status: 'SYNCED', entityId: { in: ids } },
+      select: { entityId: true },
+    }),
+  ])
+  return new Set([...mapped.map((p) => p.id), ...synced.flatMap((log) => log.entityId ? [log.entityId] : [])])
+}
+
 export async function deleteOrDeactivateVariant(
   id: string,
   forceDeactivate = false
@@ -2010,6 +2043,10 @@ export async function deleteOrDeactivateVariant(
 
     if (movements > 0 || orderLines > 0 || poLines > 0 || costLayers > 0 || returnLines > 0) {
       return { action: 'error', error: 'HAS_ACTIVITY' }
+    }
+
+    if ((await findWooLinkedProductIds([id])).has(id)) {
+      return { action: 'error', error: 'This variant is linked to WooCommerce and cannot be deleted. Set its status to End of life instead.' }
     }
 
     // Clean up auxiliary records before deletion
@@ -2093,6 +2130,7 @@ export async function bulkDeleteProducts(
   const hasCostLayers = new Set(costLayerHits.map((r) => r.productId))
   const hasReturnLines = new Set(returnLineHits.map((r) => r.productId))
   const hasVariants = new Set(variantHits.map((r) => r.parentId).filter(Boolean))
+  const wooLinked = await findWooLinkedProductIds(ids)
 
   let deleted = 0
   const skipped: { sku: string; reason: string }[] = []
@@ -2104,6 +2142,10 @@ export async function bulkDeleteProducts(
     }
     if (hasMovements.has(product.id) || hasOrderLines.has(product.id) || hasPoLines.has(product.id) || hasCostLayers.has(product.id) || hasReturnLines.has(product.id)) {
       skipped.push({ sku: product.sku, reason: 'has activity' })
+      continue
+    }
+    if (wooLinked.has(product.id)) {
+      skipped.push({ sku: product.sku, reason: 'linked to WooCommerce' })
       continue
     }
 

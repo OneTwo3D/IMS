@@ -1,0 +1,75 @@
+import assert from 'node:assert/strict'
+import test, { beforeEach, mock } from 'node:test'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+
+/** Variant generation multiplies the option value counts, so a few long lists can ask for millions of rows. */
+const state = { options: [] as { name: string; values: string }[], created: 0, activity: [] as { level: string; description: string }[] }
+const list = (count: number) => Array.from({ length: count }, (_, i) => `v${i}`).join(', ')
+const options = (...counts: number[]) => counts.map((count, i) => ({ name: `O${i}`, values: list(count) }))
+
+mock.module('next/cache', { namedExports: { revalidatePath: () => {} } })
+mock.module('next/navigation', { namedExports: { redirect: () => {}, useRouter: () => ({ refresh() {}, push() {} }) } })
+mock.module('next/link', { defaultExport: ({ children, href }: { children?: React.ReactNode; href: string }) => React.createElement('a', { href }, children) })
+mock.module('@/components/providers/base-currency-provider', { namedExports: { useBaseCurrency: () => ({ code: 'GBP', symbol: '£', symbolPosition: 'PREFIX' }) } })
+mock.module('@/components/inventory/stock-flow-dialog', { namedExports: { StockFlowButton: () => null } })
+mock.module('@/lib/activity-log', { namedExports: { logActivity: async (entry: { level: string; description: string }) => { state.activity.push(entry) } } })
+mock.module('@/lib/auth/server', {
+  namedExports: { requireAuth: async () => ({}), requireInternalUser: async () => ({}), requirePermission: async () => {} },
+})
+mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {}, pushProductMetadata: async () => {} } })
+mock.module('@/lib/products/sku-write-lock', { namedExports: { lockProductSkusForWrite: async () => {} } })
+mock.module('@/lib/db', {
+  namedExports: {
+    db: {
+      product: { findUnique: async () => ({ sku: 'P', name: 'Parent', type: 'VARIABLE' }), findMany: async () => [] },
+      productOption: { findMany: async () => state.options },
+      $transaction: async (run: (tx: unknown) => Promise<unknown>) => run({
+        product: { findUnique: async () => null, create: async () => ({ id: `c${++state.created}` }) },
+      }),
+    },
+  },
+})
+
+const generate = async () => (await import('@/app/actions/products')).generateVariantsFromOptions('p1')
+const render = async () => {
+  const { VariantGenerator } = await import('@/components/inventory/variant-generator')
+  const initialOptions = state.options.map((o, i) => ({ id: `${i}`, sortOrder: i, ...o }))
+  return renderToStaticMarkup(React.createElement(VariantGenerator, { productId: 'p1', initialOptions, variants: [] }))
+}
+
+beforeEach(() => { state.options = []; state.created = 0; state.activity = [] })
+
+test('exactly 500 combinations are generated', async () => {
+  state.options = options(20, 25)
+  assert.deepEqual(await generate(), { created: 500, skipped: 0 })
+})
+
+test('501 combinations are refused before anything is written', async () => {
+  state.options = options(3, 167)
+  const result = await generate()
+  assert.match(result.error ?? '', /501 variant combinations.*limit is 500/)
+  assert.deepEqual([result.created, result.skipped, state.created], [0, 0, 0])
+  assert.equal(state.activity[0]?.level, 'ERROR')
+})
+
+test('a product far too large to build in memory is refused without building it', async () => {
+  state.options = options(100, 100, 100, 100, 100, 100)
+  assert.match((await generate()).error ?? '', /limit is 500/)
+  assert.equal(state.created, 0)
+})
+
+test('the preview lists up to 500 combinations and offers to generate them', async () => {
+  state.options = options(20, 25)
+  const html = await render()
+  assert.match(html, /500 combinations/)
+  assert.match(html, /Generate Variants/)
+})
+
+test('the preview does not build more than 500 combinations; it says why instead', async () => {
+  state.options = options(100, 100, 100, 100, 100, 100)
+  const html = await render()
+  assert.match(html, /limit is 500/)
+  assert.doesNotMatch(html, /Generate Variants/)
+  assert.doesNotMatch(html, /v0 \/ v0/)
+})
