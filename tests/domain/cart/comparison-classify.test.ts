@@ -190,9 +190,9 @@ test('anything else: FAIL, unexplained', () => {
 test('PASSING_CAUSES and FAILING_CAUSES together are every cause, with no overlap', () => {
   const every: Record<ComparisonCause, true> = {
     rounding: true, price_changed: true, rule_or_coupon_changed: true, fixed_currency_price: true, shipping_rate: true, duty_quote: true, tax_treatment: true,
-    manual_edit: true, unsupported: true, unexplained: true,
+    manual_edit: true, unsupported: true, unexplained: true, sale_price_kept: true,
   }
-  assert.deepEqual([...PASSING_CAUSES], ['price_changed', 'rule_or_coupon_changed', 'fixed_currency_price', 'manual_edit'])
+  assert.deepEqual([...PASSING_CAUSES], ['price_changed', 'rule_or_coupon_changed', 'fixed_currency_price', 'manual_edit', 'sale_price_kept'])
   assert.deepEqual([...FAILING_CAUSES], ['rounding', 'shipping_rate', 'duty_quote', 'tax_treatment', 'unsupported', 'unexplained'])
   assert.deepEqual([...PASSING_CAUSES, ...FAILING_CAUSES].sort(), Object.keys(every).sort())
 })
@@ -330,4 +330,19 @@ test('an order whose stored total was rounded again before the fix is skipped, a
   assert.equal(paid('21.61', 'nonsense'), null)
   assert.equal(paid(''), null)
   assert.equal(storedTotalSkip(order({ total: '21.61' })), null, 'nothing says what was paid')
+})
+
+test("the shop's way with a sale item: a matching replay of it passes as sale_price_kept, before any evidence", () => {
+  const verdict = judge({ live: LIVE_OFF, replays: { sale_as_shop: quoteOf() } })
+  assert.deepEqual([verdict.status, verdict.cause], ['PASS_INPUT_CHANGED', 'sale_price_kept'])
+  assert.deepEqual(verdict.parts.find((p) => p.part === 'linePrices')!.diff, '1.00', "the parts stay the live quote's")
+  assert.deepEqual(said({ live: LIVE_OFF, replays: { sale_as_shop: quoteOf(), ...MATCHING }, evidence: evidence({ priceChangedSince: true }) }), ['PASS_INPUT_CHANGED', 'sale_price_kept'])
+})
+
+test("the shop's way with a sale item that does not match changes nothing of the verdict", () => {
+  const off = quoteOf({ shipping: '6.00', total: '22.60' })
+  for (const sale of [off, incomplete('shipping_unavailable')]) {
+    assert.deepEqual(said({ live: LIVE_OFF, replays: { sale_as_shop: sale } }), said({ live: LIVE_OFF }))
+    assert.deepEqual(said({ live: LIVE_OFF, replays: { sale_as_shop: sale, ...MATCHING }, evidence: evidence({ priceChangedSince: true }) }), ['PASS_INPUT_CHANGED', 'price_changed'])
+  }
 })

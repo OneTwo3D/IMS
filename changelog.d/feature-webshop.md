@@ -64,5 +64,6 @@
 - The shop API can now create, read and change baskets and quote them (`/api/shop/v1/carts`), described in docs/shop-api.md. It answers 404 while the cart engine is switched off, which it is.
 - Shop API corrections: a basket line with an unknown key is refused, an incomplete quote holds no fees or shipping price, a missing version reads `required`, and coupons that could not be read say so (`not_readable`).
 - Creating a sales order and queueing its sales invoice now live in the shared sales library, so that a webshop checkout can use them later. Nothing changes.
+- A product on sale that also has a discount rule now sells at the lower of the two prices in the cart engine (owner's decision): a rule counts on such a line only where it beats the sale. The live shop still does the old thing and drops the sale price; the cart comparison passes an order that differs for this reason alone as `sale_price_kept`. The engine version is now 3. The engine is switched off, so no customer sees a change.
 
 Docs: none — internal refactor moving sales order creation and invoice queueing into lib/domain/sales; no behaviour changes.

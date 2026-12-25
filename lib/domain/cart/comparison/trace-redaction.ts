@@ -24,6 +24,7 @@ const shaped = (shape: RegExp): Keep => (value) =>
 // No shape holds '@' or a line break.
 const id = shaped(/^[A-Za-z0-9_.:()&+/#*-]+$/)
 const word = shaped(/^[a-z0-9_]+$/)
+const ids = shaped(/^\d+(,\d+)*$/) // rule ids of the shop, joined: a trace detail holds no list
 const amount = shaped(/^-?\d+(\.\d+)?$/)
 const country = shaped(/^[A-Z]{2}$/)
 const currency = shaped(/^[A-Z]{3}$/)
@@ -73,7 +74,7 @@ const FAILURES: Record<ProviderFailureReason, true> = { timeout: true, error: tr
 
 /** Every code of a trace entry. They have no type; a test reads the sources to hold that none is missing. */
 const TRACE_CODES = Object.fromEntries([
-  'line_refused', 'converted', 'rules_off_by_coupon', 'rule_unsupported', 'rules_unusable', 'rule_applied', 'coupon_no_rate', 'coupon_unsupported',
+  'line_refused', 'converted', 'rules_off_by_coupon', 'rule_unsupported', 'rules_unusable', 'rule_applied', 'sale_price_kept', 'coupon_no_rate', 'coupon_unsupported',
   'credit_email_restricted', 'coupon_spend_not_judged', 'recorded_discounts_missing', 'recorded_discounts', 'coupon_applied',
   'shipping_provider_not_gathered', 'product_terms_unknown', 'provider_failed', 'shipping_provider_unreadable', 'shipping_price_no_rate',
   'shipping_not_needed', 'shipping_not_asked', 'free_shipping_unreadable', 'free_shipping_no_rate', 'free_shipping_minimum_not_judged', 'shipping_weight_missing',
@@ -91,7 +92,7 @@ const DETAIL: Record<string, Keep> = {
   amount, vatCredit: amount, rate: amount, surchargePercent: amount,
   provider: word, reason: oneOf({ ...FAILURES, ...REJECTIONS }), code: word, state: word, for: word, kind: word, handling: word, region: word, regime: word,
   why,
-  ruleId: id, productId: id, sku: id,
+  ruleId: id, ruleIds: ids, productId: id, sku: id,
   currency, country, key: setting,
 }
 export const DETAIL_KEYS: readonly string[] = Object.keys(DETAIL)

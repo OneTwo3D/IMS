@@ -40,3 +40,7 @@ Where the shop is not connected, or a part of it does not answer, the quote is i
 ## For developers
 
 `next.config.ts` switches off the terminal log of server actions (`logging.serverFunctions`), because `next dev` would otherwise print the typed codes and addresses. It is off for every server action of the system.
+
+## Sale items and discount rules
+
+A product on sale that also has a discount rule is charged the lower of the two prices: the sale price stays unless the rule's price for the whole line is below it. The trace says where a sale price was kept. The live shop still does otherwise: there a rule that applies replaces the sale price, even where the result is dearer.

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { toDecimal } from '../../../lib/domain/math/decimal'
 import { computeQuote, emptyState } from '../../../lib/domain/cart/quote/compute-quote'
 import { sharePercentCoupon } from '../../../lib/domain/cart/quote/percent-coupon'
 import { applyDiscountRules } from '../../../lib/domain/cart/quote/steps/discount-rules'
@@ -80,15 +81,137 @@ test('the same rule as a price change keeps the fractions', () => {
   assert.deepEqual([line.unitPrice, line.ruleDiscount, line.rulePriceChange, line.net], ['4.99', '1.497', '1.497', '13.473'])
 })
 
-// The shop sets the item price of a line that a cart-coupon rule wins to the price the rule was worked from, the regular one, before the coupon.
-test('a cart-coupon rule on a sale item starts from the regular price, not the sale price', () => {
-  const [line] = run({ products: [product('A', '12.49', { salePriceBase: '9.99' })], rules: [simple(percent('10'))] }).lines
-  assert.deepEqual([line.unitPrice, line.ruleDiscount, line.rulePriceChange, line.net], ['9.99', '-1.25', '-2.50', '11.24'])
+// A product on sale that also has a rule sells at the LOWER of the two prices. The shop does otherwise: it sets the item price of a line that a cart-coupon
+// rule wins to the regular price, and a price-change rule replaces the sale price too. `saleAgainstRule: 'shop'` gives that, for the comparison only.
+const SHOP = { saleAgainstRule: 'shop' } as const
+const saleItem = (productId = 'A', over: Partial<ProductFact> = {}) => product(productId, '12.49', { salePriceBase: '9.99', ...over })
+const amounts = (basket: Basket) => run(basket).lines.map((l) => [l.unitPrice, l.ruleDiscount, l.rulePriceChange, l.net])
+const kept = (basket: Basket) => run(basket).trace.filter((t) => t.code === 'sale_price_kept').map((t) => t.detail)
+
+test('a cart-coupon rule that is weaker than the sale leaves the sale price; the shop starts from the regular price', () => {
+  const basket = { products: [saleItem()], rules: [simple(percent('10'))] }
+  assert.deepEqual(amounts(basket), [['9.99', '0.00', '0.00', '9.99']])
+  assert.deepEqual(applied(basket), [])
+  assert.deepEqual(kept(basket), [{ productId: 'A', ruleIds: '1' }])
+  assert.deepEqual(amounts({ ...basket, facts: SHOP }), [['9.99', '-1.25', '-2.50', '11.24']])
+  assert.deepEqual(kept({ ...basket, facts: SHOP }), [])
 })
 
-test('a price-change rule on a sale item replaces the sale price', () => {
-  const [line] = run({ products: [product('A', '12.49', { salePriceBase: '9.99' })], rules: [simple(percent('10'), { applyAs: 'price' })] }).lines
-  assert.deepEqual([line.ruleDiscount, line.rulePriceChange, line.net], ['-1.251', '-1.251', '11.241'])
+test('a price-change rule that is weaker than the sale leaves the sale price; the shop replaces it', () => {
+  const basket = { products: [saleItem()], rules: [simple(percent('10'), { applyAs: 'price' })] }
+  assert.deepEqual(amounts(basket), [['9.99', '0.00', '0.00', '9.99']])
+  assert.deepEqual(kept(basket), [{ productId: 'A', ruleIds: '1' }])
+  assert.deepEqual(amounts({ ...basket, facts: SHOP }), [['9.99', '-1.251', '-1.251', '11.241']])
+})
+
+test("the owner's case: 5% from 2 units against a sale price", () => {
+  const basket = { products: [saleItem()], rules: [bulk([[2, null, '5']])] }
+  const one = run(basket)
+  assert.deepEqual([one.lines[0].net, one.trace], ['9.99', []], 'one unit: no range, so no offer and nothing kept from one')
+  const two = run({ ...basket, quantities: [2] })
+  assert.equal(two.lines[0].net, '19.98')
+  assert.deepEqual(two.trace, [{ step: 2, code: 'sale_price_kept', detail: { productId: 'A', ruleIds: '1' } }])
+  assert.equal(run({ ...basket, quantities: [2], facts: SHOP }).lines[0].net, '23.73')
+})
+
+test('a rule that beats the sale price wins, as a coupon and as a price change', () => {
+  for (const [applyAs, net] of [['cart_coupon', '8.74'], ['price', '8.743']] as const) {
+    const basket = { products: [saleItem()], rules: [simple(percent('30'), { applyAs })] }
+    assert.equal(run(basket).lines[0].net, net, applyAs)
+    assert.deepEqual(applied(basket), [{ ruleId: '1', productId: 'A', amount: '3.747' }], applyAs)
+    assert.deepEqual(kept(basket), [], applyAs)
+  }
+})
+
+test('a rule that gives the same price as the sale does not count', () => {
+  for (const applyAs of ['cart_coupon', 'price'] as const) {
+    const basket = { products: [saleItem()], quantities: [3], rules: [simple(flat('2.50'), { applyAs })] }
+    assert.deepEqual(amounts(basket), [['9.99', '0.00', '0.00', '29.97']], applyAs)
+    assert.deepEqual([applied(basket), kept(basket)], [[], [{ productId: 'A', ruleIds: '1' }]], applyAs)
+  }
+})
+
+test('every rule that lost on a line is named, in priority order; a line another rule wins is not named', () => {
+  const rules = [simple(percent('10'), { id: '4', priority: 9 }), simple(flat('1.00'), { id: '8', priority: 2 })]
+  assert.deepEqual(kept({ products: [saleItem()], rules }), [{ productId: 'A', ruleIds: '8,4' }])
+  const beaten = { products: [saleItem()], rules: [...rules, simple(percent('30'), { id: '9' })] }
+  assert.deepEqual([kept(beaten), applied(beaten).map((d) => d.ruleId)], [[], ['9']])
+})
+
+const variants = [saleItem('A', { parentProductId: 'P' }), product('B', '20.00', { parentProductId: 'P' })]
+
+test('a variant that kept its sale price takes no share of a cart-coupon rule of its sibling', () => {
+  const basket = { products: variants, rules: [simple(percent('10'))] }
+  assert.deepEqual(amounts(basket), [['9.99', '0.00', '0.00', '9.99'], ['20.00', '2.00', '0.00', '18.00']])
+  assert.deepEqual(applied(basket), [{ ruleId: '1', productId: 'B', amount: '2.00' }])
+  assert.deepEqual(kept(basket), [{ productId: 'A', ruleIds: '1' }])
+  // As the shop: both win, 3.249 in all over the two regular prices, the penny left over going to the dearer unit.
+  assert.deepEqual(discounts({ ...basket, facts: SHOP }), ['-1.26', '2.01'])
+})
+
+test('a sale line that no rule offered anything still takes a share, as in the shop', () => {
+  const basket = { products: variants, rules: [simple(percent('10'), { filters: only('B') })] }
+  assert.deepEqual(discounts(basket), discounts({ ...basket, facts: SHOP }))
+  assert.equal(discounts(basket)[0] === '0.00', false)
+  assert.deepEqual(kept(basket), [])
+})
+
+test('an exclusive rule that only loses against sale prices does not switch the other rules off', () => {
+  const basket = {
+    products: [saleItem(), product('B', '20.00')],
+    rules: [simple(percent('5'), { id: '1', exclusive: true, filters: only('A') }), simple(percent('10'), { id: '2', filters: only('B') })],
+  }
+  assert.deepEqual(discounts(basket), ['0.00', '2.00'])
+  assert.deepEqual(applied(basket).map((d) => d.ruleId), ['2'])
+  assert.deepEqual(kept(basket), [{ productId: 'A', ruleIds: '1' }])
+  assert.deepEqual(applied({ ...basket, facts: SHOP }).map((d) => d.ruleId), ['1'])
+})
+
+test('buy X get Y on a sale item counts only where the free units are worth more than the sale saves on the line', () => {
+  const rules = [buyXGetY({ buy: { quantity: 2, maxQuantity: null }, get: { from: { kind: 'products', productIds: ['A'] }, quantity: 1, adjustment: 'free' } })]
+  // 3 x 12.49: one free unit is 12.49. Against 9.99 the sale saves 7.50, so the free unit wins: 37.47 - 12.49.
+  const wins = { products: [saleItem()], quantities: [3], rules }
+  assert.deepEqual([run(wins).lines[0].net, kept(wins)], ['24.98', []])
+  // Against 5.00 the sale saves 22.47: the line stays at 15.00.
+  const loses = { products: [product('A', '12.49', { salePriceBase: '5.00' })], quantities: [3], rules }
+  assert.deepEqual([run(loses).lines[0].net, kept(loses)], ['15.00', [{ productId: 'A', ruleIds: '1' }]])
+  assert.equal(run({ ...loses, facts: SHOP }).lines[0].net, '24.98')
+})
+
+test('a line that kept its sale price still counts towards a quantity step', () => {
+  const basket = { products: [saleItem(), product('B', '20.00')], rules: [bulk([[2, null, '10']], 'filter_set')] }
+  assert.deepEqual(discounts(basket), ['0.00', '2.00'])
+})
+
+test('in another currency the choice is made on the converted prices', () => {
+  const fx = { ok: true as const, rate: '1.17300000', surchargePercent: '2', asOf: PRICED_AT }
+  const basket = (value: string) => ({ products: [saleItem()], rules: [simple(percent(value), { applyAs: 'price' })], input: { currency: 'EUR' }, facts: { fx } })
+  // 12.49 and 9.99 are 14.94 and 11.95: the sale saves 2.99.
+  assert.deepEqual([run(basket('10')).lines[0].net, kept(basket('10'))], ['11.95', [{ productId: 'A', ruleIds: '1' }]])
+  assert.deepEqual([run(basket('30')).lines[0].net, kept(basket('30'))], ['10.458', []])
+})
+
+test('a sale line never costs more than its sale price, nor more than the rule alone would make it', () => {
+  let cases = 0
+  for (const regular of ['0.99', '10.00', '12.49']) {
+    for (const sale of ['0.50', '0.79', '7.50', '9.99']) {
+      if (Number(sale) >= Number(regular)) continue
+      for (const value of ['5', '20', '25', '30', '50']) {
+        for (const quantity of [1, 2, 3, 7]) {
+          for (const applyAs of ['cart_coupon', 'price'] as const) {
+            const basket = { quantities: [quantity], rules: [simple(percent(value), { applyAs })] }
+            const onSale = run({ ...basket, products: [product('A', regular, { salePriceBase: sale })] }).lines[0]
+            const alone = run({ ...basket, products: [product('A', regular)] }).lines[0]
+            const saleTotal = toDecimal(sale).mul(quantity)
+            const lower = toDecimal(alone.net).lt(saleTotal) ? toDecimal(alone.net) : saleTotal
+            assert.equal(toDecimal(onSale.net).toString(), lower.toString(), `${regular} ${sale} ${value}% x${quantity} ${applyAs}`)
+            cases += 1
+          }
+        }
+      }
+    }
+  }
+  assert.ok(cases > 200, `${cases} cases`)
 })
 
 test('a line gets the biggest discount only', () => {
@@ -311,9 +434,11 @@ test('units the cheapest product does not have go to the next cheapest', () => {
 
 test('the cheapest product is found by the price it sells at, and reduced from its regular price', () => {
   const products = [kitBasket[0], kitBasket[1], product('P8', '20.00', { salePriceBase: '8.00', categoryIds: ['C'] })]
-  const lines = run({ products, rules: [kitRule()] }).lines
+  const lines = run({ products, rules: [kitRule()], facts: SHOP }).lines
   assert.deepEqual([lines[2].net, lines[2].ruleDiscount], ['18.00', '-10.00'])
   assert.equal(lines[1].ruleDiscount, '0.00')
+  // Half of the regular 20.00 is dearer than the sale price: the sale price stays, and the unit is not handed on to another line.
+  assert.deepEqual(discounts({ products, rules: [kitRule()] }), ['0.00', '0.00', '0.00'])
 })
 
 test('the cheapest-product discount competes with other rules averaged over the line', () => {

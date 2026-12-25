@@ -10,8 +10,8 @@ import { BASE_CURRENCY, type ReplayMode, type SkipReason, type WooParts } from '
 
 export { COMPARED_PARTS, type PartDiff } from './compare'
 
-export type ComparisonCause = 'rounding' | 'price_changed' | 'rule_or_coupon_changed' | 'fixed_currency_price' | 'shipping_rate' | 'duty_quote' | 'tax_treatment' | 'manual_edit' | 'unsupported' | 'unexplained'
-export const PASSING_CAUSES: readonly ComparisonCause[] = ['price_changed', 'rule_or_coupon_changed', 'fixed_currency_price', 'manual_edit']
+export type ComparisonCause = 'rounding' | 'price_changed' | 'rule_or_coupon_changed' | 'fixed_currency_price' | 'shipping_rate' | 'duty_quote' | 'tax_treatment' | 'manual_edit' | 'sale_price_kept' | 'unsupported' | 'unexplained'
+export const PASSING_CAUSES: readonly ComparisonCause[] = ['price_changed', 'rule_or_coupon_changed', 'fixed_currency_price', 'manual_edit', 'sale_price_kept']
 export const FAILING_CAUSES: readonly ComparisonCause[] = ['rounding', 'shipping_rate', 'duty_quote', 'tax_treatment', 'unsupported', 'unexplained']
 export type ComparisonStatus = 'MATCH' | 'PASS_INPUT_CHANGED' | 'FAIL' | 'SKIPPED'
 export type ComparisonSkip = SkipReason | 'other_channel' | 'stored_total_rewritten'
@@ -33,7 +33,8 @@ export type ClassifyArgs = {
   // Quotes of the same order with the order's own prices (and, in the second mode, its discounts). In a LIVE run their shipping and duty MUST come
   // from the live providers: a replay that holds the order's own shipping or duty would let a live shipping or duty difference pass on price or rule
   // evidence.
-  replays: Partial<Record<ReplayMode, Quote>>
+  // `sale_as_shop` is no replay of the order's prices: the quote that would be judged, with sale items treated as the shop treats them.
+  replays: Partial<Record<ReplayMode | 'sale_as_shop', Quote>>
   evidence: ChangeEvidence
   wooTreatment: TaxTreatment['scheme'] | null
   skip: ComparisonSkip | null
@@ -77,9 +78,9 @@ function sameUnitPrices(live: Quote, replay: Quote): boolean {
 }
 
 /**
- * First match wins: skipped; incomplete live quote; all parts equal; a replay that matches and has its own evidence; else the cause of what differs,
- * in the last replay the evidence names that there is, else in the live quote. `parts` is always the live quote against the order (none of an order
- * without readable amounts).
+ * First match wins: skipped; incomplete live quote; all parts equal; the shop's way with a sale item matches; a replay that matches and has its own
+ * evidence; else the cause of what differs, in the last replay the evidence names that there is, else in the live quote. `parts` is always the live
+ * quote against the order (none of an order without readable amounts).
  *
  * Rule or coupon evidence alone does not pass an order whose unit prices differ: the replay it names takes the order's prices too, and an edited
  * rule is no evidence about a price.
@@ -91,6 +92,7 @@ export function classify({ woo, live, replays, evidence, wooTreatment, skip, cur
   if (skip !== null || live === null || woo === null) return { ...verdict('SKIPPED'), skipReason: skip }
   if (live.status === 'incomplete') return verdict('FAIL', causeOf(live, woo, wooTreatment))
   if (allEqual(parts)) return verdict('MATCH')
+  if (replays.sale_as_shop && allEqual(comparePartsOf(woo, replays.sale_as_shop))) return verdict('PASS_INPUT_CHANGED', 'sale_price_kept')
 
   const fixed = evidence.fixedCurrencyPrice && currency !== BASE_CURRENCY
   const priceEvidence = fixed || evidence.manualEdit || evidence.priceChangedSince

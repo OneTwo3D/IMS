@@ -339,7 +339,8 @@ function readCase(file: CaseFile, one: Case) {
 async function replayCase(file: CaseFile, one: Case) {
   const { read, order, shopCatalogue } = readCase(file, one)
   assert.equal(read.skip, null, one.name)
-  const { deps, calls } = offlineQuoteDeps(read.overrides)
+  // Every case is an order as the shop prices it, so sale items are treated its way (the engine itself sells at the lower price).
+  const { deps, calls } = offlineQuoteDeps({ ...read.overrides, saleAgainstRule: 'shop' })
   const got = await quote(read.input, deps)
   assert.deepEqual(calls, [], one.name)
   assert.equal(got.status, 'complete', `${one.name}: ${JSON.stringify(got.status === 'incomplete' ? got.reasons : [])}`)
@@ -693,4 +694,16 @@ test('a recorded virtual product is a virtual fact; a recording without the fiel
   assert.equal(replayCatalogueOf(given).products['wc-10']!.fact.virtual, true)
   delete (given.catalogue[0] as { virtual?: boolean }).virtual
   assert.equal(replayCatalogueOf(given).products['wc-10']!.fact.virtual, null)
+})
+
+test('the engine itself charges the sale price where the shop dropped it: the two sale item cases', async () => {
+  const file = caseFiles().find(({ name }) => name === 'synthetic.json')!.file
+  const cases = file.cases.filter((one) => one.name.includes('sale item'))
+  assert.equal(cases.length, 2)
+  for (const one of cases) {
+    const { read } = readCase(file, one)
+    const got = await quote(read.input, offlineQuoteDeps(read.overrides).deps)
+    assert.deepEqual([quotePartsOf(got as CompleteQuote).linePrices, quotePartsOf(got as CompleteQuote).discounts], ['19.98', '0.00'], one.name)
+    assert.ok(got.trace.some((entry) => entry.code === 'sale_price_kept'), one.name)
+  }
 })

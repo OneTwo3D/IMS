@@ -323,6 +323,8 @@ Failures:
 | The amounts differ and no reason is known | The order's detail | Developer |
 
 A price, rule or coupon changed since the order, a fixed price in another currency and an order placed by staff count as passed.
+So does an order with a product on sale that also had a discount rule: the live shop drops the sale price there, the new engine
+keeps the lower price (the owner's decision). The shop itself is not changed by this.
 For orders that differ because of a fixed price the page lists **all** their products, not only the ones with a fixed price:
 look in the shop which of them has one. The owner can decide to remove it.
 

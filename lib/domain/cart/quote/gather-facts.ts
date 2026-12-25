@@ -223,6 +223,7 @@ export async function gatherQuoteFacts(input: QuoteInput, deps: QuoteDeps): Prom
     isGiven(key) ? given[key] : await gather()
   const facts: QuoteFacts = {}
   if (given.recordedLines !== undefined) facts.recordedLines = given.recordedLines // of a replayed order: nothing to gather it from
+  if (given.saleAgainstRule !== undefined) facts.saleAgainstRule = given.saleAgainstRule // of the comparison with the shop: never gathered
   /** A fact that is left out has no key, so that a stored copy is the same. */
   const set = <K extends keyof QuoteFacts>(key: K, value: QuoteFacts[K]) => {
     if (value !== undefined) facts[key] = value

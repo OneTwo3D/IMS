@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { readdirSync, readFileSync } from 'node:fs'
+import path from 'node:path'
 import test from 'node:test'
 
 import { fixedBalances, fixedBusinessId, fixedDuty, fixedShipping } from '../../../lib/domain/cart/providers/test-providers'
@@ -245,6 +247,34 @@ test('overridden facts are not gathered at all', async () => {
   const s = setup({ deps: { db: {} as never, catalogue: nothing, rules: nothing, coupons: nothing, roles: nothing, dutyConfig: nothing, euFeeConfig: nothing, overrides: first } })
   assert.deepEqual(await gatherQuoteFacts(to('DE', { codes: ['X'] }), s.deps), first)
   assert.deepEqual(s.providerCalls(), [0, 0, 0, 0])
+})
+
+test('the shop behaviour for sale items is never gathered: a quote without the override sells at the lower price', async () => {
+  const facts = await gatherQuoteFacts(to('GB'), setup({ products: [row('p1', { salePriceBase: dec('1.00') })] }).deps)
+  assert.ok(!('saleAgainstRule' in facts))
+  const given = await gatherQuoteFacts(to('GB'), setup({ deps: { overrides: { saleAgainstRule: 'shop' } } }).deps)
+  assert.equal(given.saleAgainstRule, 'shop', 'the override of the comparison is carried through')
+})
+
+/** Who names the flag at all: the type, the step that reads it, the gathering that carries an override through, and the comparison that sets it. No shop route. */
+test('nothing but the comparison sets the shop behaviour for sale items', () => {
+  const naming: string[] = []
+  let scanned = 0
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === 'generated') continue
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) { walk(full); continue }
+      if (!/\.(ts|tsx|mts|mjs|js)$/.test(entry.name)) continue
+      scanned += 1
+      if (readFileSync(full, 'utf8').includes('saleAgainstRule')) naming.push(path.relative(process.cwd(), full))
+    }
+  }
+  for (const root of ['app', 'lib', 'scripts']) walk(path.join(process.cwd(), root))
+  assert.ok(scanned > 1000, `the scan must be non-vacuous (scanned ${scanned})`)
+  assert.deepEqual(naming.sort(), [
+    'lib/domain/cart/comparison/run.ts', 'lib/domain/cart/quote/gather-facts.ts', 'lib/domain/cart/quote/steps/discount-rules.ts', 'lib/domain/cart/quote/types.ts',
+  ])
 })
 
 test('which rules and coupons need the shop terms of a product', () => {

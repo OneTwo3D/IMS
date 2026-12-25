@@ -21,6 +21,9 @@ repository and run the test with `CART_REPLAY_REAL_DIR=<directory>`; the test re
 
 The exchange rate, the VAT rounding rule, the VAT-exempt status, the customer's roles and the store-credit balance also come from the order, so a case does not test those.
 
+A case is an order as the shop prices it, so a product on sale with a discount rule is treated the shop's way here: the sale price is dropped. The engine itself
+charges the lower of the two (`docs/cart-engine.md`).
+
 Recorded prices, recorded shipping and the recorded duty fee; discounts are **computed** from the recording's rules and coupons. A case whose rule or coupon
 was edited after the order says `"discounts": "recorded"` with a `reason`.
 

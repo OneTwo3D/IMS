@@ -2,15 +2,15 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
-import type { ReplayCatalogue, ReplayProduct } from '@/lib/domain/cart/comparison/from-wc-order'
+import { quotePartsOf, wooPartsOf, type ReplayCatalogue, type ReplayProduct } from '@/lib/domain/cart/comparison/from-wc-order'
 import {
-  chooseShippingOption, OurFault, priceEvidenceOf, remembered, replayOverlay, retryReasonOf, ruleChangedSince, runCartComparison, sealedFrom,
+  chooseShippingOption, OurFault, priceEvidenceOf, remembered, replayOverlay, retryReasonOf, ruleChangedSince, shopSaleReplay, runCartComparison, sealedFrom,
   type ComparisonOptions, type ComparisonPorts, type ComparisonRow, type OrderRef, type PriceInForce,
 } from '@/lib/domain/cart/comparison/run'
 import { fixedBalances, fixedBusinessId, fixedDuty, fixedShipping, failingDuty, failingShipping } from '@/lib/domain/cart/providers/test-providers'
 import type { DutyQuote, ShippingOption } from '@/lib/domain/cart/providers/types'
-import type { QuoteDeps } from '@/lib/domain/cart/quote/gather-facts'
-import type { CouponFact, Quote, QuoteFacts } from '@/lib/domain/cart/quote/types'
+import { quote, type QuoteDeps } from '@/lib/domain/cart/quote/gather-facts'
+import type { CompleteQuote, CouponFact, Quote, QuoteFacts } from '@/lib/domain/cart/quote/types'
 import type { DiscountRule } from '@/lib/domain/cart/rules/types'
 import { Prisma } from '../../../app/generated/prisma/client'
 
@@ -236,7 +236,8 @@ test('an overlay replay gathers shipping, duty and what depends on them live, an
   const overlay = replayOverlay(replayFacts, { products: liveProducts }, 'calcurates:1')
   assert.ok(overlay)
   assert.equal(overlay.input.shippingOptionId, 'calcurates:1')
-  assert.deepEqual(Object.keys(overlay.overrides).sort(), ['coupons', 'products'])
+  assert.deepEqual(Object.keys(overlay.overrides).sort(), ['coupons', 'products', 'saleAgainstRule'])
+  assert.equal(overlay.overrides.saleAgainstRule, 'shop', "the order's recorded prices are the shop's, and are judged its way")
   assert.deepEqual(overlay.overrides.products, [{ ...liveProducts[0], salesPriceBase: '80', salePriceBase: '70' }])
   assert.equal(replayOverlay({ ...replayFacts, skip: 'rule_missing' }, { products: liveProducts }, null), null)
 })
@@ -1279,4 +1280,70 @@ test('a run for named orders never writes a give-up: an order that fails again k
 test('a run for named orders is a LIVE run only', async () => {
   const h = harness()
   await assert.rejects(h.run({ kind: 'REPLAY', orders: ['so-1'], selection: { from: new Date(0), to: NOW, regions: [] } }), /LIVE/)
+})
+
+// --- A product on sale with a discount rule: the shop dropped the sale price, the engine keeps the lower price ---
+
+const saleProducts = [productRow('p1', { salePriceBase: dec('80') }), productRow('p2')]
+/** The shop's way: 10% off the regular 100.00 replaces the sale price of 80.00. 90.00, shipping 5.00, VAT 19.00, total 114.00. */
+const oldWayOrder = (over: Order = {}) => wcOrder({ total: '114.00', total_tax: '19.00', line_items: [{ subtotal: '90.00', total: '90.00', product_id: 1, quantity: 1 }], ...over })
+
+test('an order the shop priced the old way passes as sale_price_kept', async () => {
+  const h = harness({ orders: [oldWayOrder()], products: saleProducts, rules: [rule()] })
+  const summary = await h.run()
+  const row = only(h.rows)
+  assert.deepEqual([...verdictOf(row), summary.passed], ['PASS_INPUT_CHANGED', 'sale_price_kept', null, 1], JSON.stringify(row.parts))
+  assert.equal(row.parts.find((p) => p.part === 'linePrices')!.ims, '80.00', 'the row holds what the engine charges now')
+  assert.ok(JSON.stringify(row.trace).includes('"sale_price_kept"'))
+})
+
+test('an order priced the old way with one more difference fails', async () => {
+  const h = harness({ orders: [oldWayOrder()], products: saleProducts, rules: [rule()], options: [option({ net: '6.00' })] })
+  await h.run()
+  assert.equal(only(h.rows).status, 'FAIL')
+})
+
+test('the replay of the shop behaviour is asked only for a sale line kept from a rule, and only where the quote does not match', async () => {
+  const basket = { lines: [{ productId: 'p1', quantity: 1 }], customer: { kind: 'guest' as const }, customerType: 'private' as const, vatNumber: null, eori: null, shipTo: { country: 'GB' }, billTo: null, currency: 'GBP', codes: [], shippingOptionId: 'calcurates:1', pricedAt: CREATED_Z }
+  const quoted = async (products: Row[]) => quote(basket, {
+    db: fakeDb(products, {}), shipping: fixedShipping([option()]), duty: fixedDuty(DUTY), balances: fixedBalances([]), businessIds: fixedBusinessId({ state: 'not_checked' }),
+    catalogue: async () => ({ ok: true, value: { maps: { productIdByExternal: new Map(), categoryIdByExternal: new Map(), brandIdByExternal: new Map(), sellableProductIds: new Set<string>() }, termsByProductId: new Map([['p1', { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: null }]]) } }),
+    rules: async () => ({ ok: true, rules: [rule()] }), coupons: async () => [], roles: async () => [],
+  })
+  let asked = 0
+  const ask = async (found: Quote) => { asked++; return found }
+  const [onSale, full] = [await quoted(saleProducts), await quoted([productRow('p1')])]
+  assert.deepEqual([onSale.status, full.status], ['complete', 'complete'], JSON.stringify(onSale))
+  const theOldWay = wooPartsOf(oldWayOrder())
+  assert.equal(await shopSaleReplay(theOldWay, full, () => ask(full)), null, 'no sale line')
+  assert.equal(await shopSaleReplay(quotePartsOf(onSale as CompleteQuote), onSale, () => ask(onSale)), null, 'the order matches')
+  assert.equal(asked, 0)
+  assert.equal(await shopSaleReplay(theOldWay, onSale, () => ask(onSale)), onSale)
+  assert.equal(asked, 1)
+})
+
+test('a recorded-price replay of an order with a sale line is priced the shop way and keeps its own cause', async () => {
+  // At the order the regular price was 90.00 and the sale price 80.00; the shop charged 10% off 90.00. The regular price is 100.00 now.
+  const order = oldWayOrder({
+    total: '103.20', total_tax: '17.20',
+    line_items: [{ subtotal: '81.00', total: '81.00', product_id: 1, quantity: 1, meta_data: [{ key: '_wdr_discounts', value: {
+      initial_price: 90, discounted_price: 81, saved_amount: 9, applied_rules: { 7: { id: 7, discount: { applied_in: 'product_level' } } },
+    } }] }],
+  })
+  const products = { p1: { ...replayProduct('p1'), sale: '80' } }
+  const h = harness({ orders: [order], products: saleProducts, rules: [rule()], catalogue: catalogueOf({ products, ruleRows: [ruleRow('7', '2026-12-01T00:00:00')] }, ['p1']), ports: { pricesInForce: earlier('90', { salePrice: '80' }) } })
+  await h.run()
+  assert.deepEqual(verdictOf(only(h.rows)), ['PASS_INPUT_CHANGED', 'price_changed', null], JSON.stringify(only(h.rows).parts))
+})
+
+test('a replayed older order with a sale line passes as sale_price_kept', async () => {
+  const order = oldWayOrder({
+    line_items: [{ subtotal: '90.00', total: '90.00', product_id: 1, quantity: 1, meta_data: [{ key: '_wdr_discounts', value: {
+      initial_price: 100, discounted_price: 90, saved_amount: 10, applied_rules: { 7: { id: 7, discount: { applied_in: 'product_level' } } },
+    } }] }],
+  })
+  const products = { p1: { ...replayProduct('p1'), sale: '80' } }
+  const h = harness({ orders: [order], shipping: neverShipping(), catalogue: catalogueOf({ products, ruleRows: [ruleRow('7', '2026-12-01T00:00:00')] }, ['p1']) })
+  await replayRun(h)
+  assert.deepEqual(verdictOf(only(h.rows)), ['PASS_INPUT_CHANGED', 'sale_price_kept', null], JSON.stringify(only(h.rows).parts))
 })

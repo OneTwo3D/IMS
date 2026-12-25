@@ -9,7 +9,7 @@ import type { LineRefusal } from './steps/lines'
 
 /** Types of the cart quote: input, facts, working state and result. See docs/cart-engine.md. */
 
-export const ENGINE_VERSION = 2
+export const ENGINE_VERSION = 3
 
 export type Money = string // decimal string, exactly 2 decimals, quote currency
 export type ExactAmount = string // decimal string, quote currency, at least 2 decimals, never rounded: '13.47' or '13.473'
@@ -60,7 +60,7 @@ export type QuoteLine = {
   unitPrice: Money; priceSource: (typeof PRICE_SOURCES)[number]; onSale: boolean // 'base': the quote is in GBP; 'converted': GBP price × rate × (1 + surcharge)
   regularUnitPrice: Money // equals unitPrice unless onSale; rule percentages work on this one
   ruleDiscount: ExactAmount; couponDiscount: Money; net: ExactAmount // net = unitPrice × quantity − ruleDiscount − couponDiscount; ruleDiscount can be negative
-  rulePriceChange: ExactAmount // the part of ruleDiscount that is a change of the item price (an applyAs 'price' rule, or a sale price lost to a cart-coupon rule); the shop shows it in the item price, not as a discount
+  rulePriceChange: ExactAmount // the part of ruleDiscount that is a change of the item price (an applyAs 'price' rule, or a sale price a rule that beats it takes off a cart-coupon line); the shop shows it in the item price, not as a discount
   taxRateId: string | null; taxRate: string | null // fraction, e.g. '0.2'; null where the VAT step could not tell the rate
   tax: string | null // 4 decimals: the tax that counts (rounded to the penny first where the quote rounds per line). Totals are summed from unrounded amounts, not from this
   hsCodes: string[]; countryOfOrigin: string | null; weightKg: string | null
@@ -185,6 +185,11 @@ export type QuoteFacts = {
   euFeeConfig?: EuFeeConfigFact // the shop's fee settings; needed for an EU destination, where {} means the module's defaults
   dutyConfig?: DutyConfigFact
   baseCurrency?: string
+  /**
+   * The comparison with the live shop only, never gathered and never set by a shop route: step 2 treats a sale item as the shop does, so that a rule
+   * that wins a line works from the regular price even where that gives a higher price than the sale. Absent: the line sells at the lower of the two.
+   */
+  saleAgainstRule?: 'shop'
   /**
    * Replay of a past order only, never gathered: what each product's line came to on that order. Given, step 3 puts these amounts on the lines and
    * computes no discount. `subtotal`: after price-change rules, before discounts; `total`: after all discounts. Both without VAT, quote currency, with the decimals the order stores.

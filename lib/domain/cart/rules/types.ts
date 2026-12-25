@@ -18,8 +18,8 @@ export type Adjustment = { type: 'percentage' | 'flat' | 'fixed_price'; value: s
 export type DiscountRule = {
   id: string; priority: number; exclusive: boolean; filters: RuleFilter[]; conditions: RuleCondition[]; modifiedAt: string | null
   // 'price': the item price changes to the discounted regular price. 'cart_coupon': the item price of a line the rule wins becomes the regular price,
-  // also on a sale item (confirmed on the stage shop on 2026-12-24: regular 12.49, sale 9.99, 5% from 2 units: 2 units cost 23.73; copied on purpose so
-  // that comparison works), and a percent coupon takes the discount off it.
+  // and a percent coupon takes the discount off it. A sale item takes a rule only where that is lower than its sale price; the shop takes it in any
+  // case (confirmed on the stage shop on 2026-12-24: regular 12.49, sale 9.99, 5% from 2 units: 2 units cost 23.73). See steps/discount-rules.ts.
   applyAs: 'price' | 'cart_coupon'
   dateFrom: string | null; dateTo: string | null // ISO instants, both inclusive; compared with input.pricedAt
 } & (

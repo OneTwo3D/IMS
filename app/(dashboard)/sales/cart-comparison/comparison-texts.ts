@@ -14,6 +14,7 @@ export const causeText = textOf({
   duty_quote: 'Duty or customs fees differ, or could not be worked out.',
   tax_treatment: 'The VAT treatment differs, or a VAT rate is missing.',
   manual_edit: 'Staff placed the order, so its prices are their own.',
+  sale_price_kept: 'The product was on sale and had a discount rule: the shop dropped the sale price, the new engine keeps the lower price.',
   unsupported: 'The cart engine cannot price this order.',
   unexplained: 'The amounts differ and no reason is known.',
 })
