@@ -244,8 +244,8 @@ function cannotBeComplete(state: QuoteState, input: QuoteInput, facts: QuoteFact
 }
 
 function dutyFee(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, facts: QuoteFacts, eu: EuContext | null): Outcome {
-  // Without a chosen option there is nothing to ask about; the shipping step has given the reason.
-  if (!state.shipping) return notAsked('shipping_not_chosen')
+  // Without a chosen option there is nothing to ask about; the shipping step has given the reason, or did not ask for a quote that cannot be complete.
+  if (!state.shipping) return notAsked(state.trace.some((entry) => entry.code === 'shipping_not_asked') ? 'quote_incomplete' : 'shipping_not_chosen')
   if (isPartBasket(state)) return notAsked('part_basket') // the quote has its reason from the line left out
   if (includesDuties(state)) {
     const alone = eu ? handlingAlone(eu) : {}

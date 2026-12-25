@@ -75,6 +75,9 @@ function needsNoShipping(state: QuoteState, input: QuoteInput, facts: QuoteFacts
   return state.lines.length === new Set(input.lines.map((line) => line.productId)).size && state.lines.every((line) => virtual.has(line.productId))
 }
 
+/** A discount the engine cannot reproduce: no quote of this basket can be complete, whatever shipping would cost. */
+const cannotBeQuoted = (state: QuoteState) => state.reasons.includes('unsupported_rule') || state.reasons.includes('unsupported_coupon')
+
 export const applyShipping: QuoteStep = (state, input, facts) => {
   if (!input.shipTo || state.lines.length === 0) return state
   if (destinationCountry(input.shipTo.country) === null) return { ...state, reasons: [...state.reasons, 'no_address'] }
@@ -85,7 +88,9 @@ export const applyShipping: QuoteStep = (state, input, facts) => {
   const isBase = input.currency === facts.baseCurrency
   const fx = usableRate(facts)
   const { options: provided, trace: providerTrace, reasons: providerReasons } = providerOptions(facts.shipping, { quote: input.currency, base: facts.baseCurrency, fx })
-  const trace: QuoteTraceEntry[] = [...providerTrace]
+  // The provider was not asked because a rule or coupon already rules a complete quote out: no price of its is missed.
+  const notAsked = cannotBeQuoted(state) && (!facts.shipping || (!facts.shipping.ok && facts.shipping.reason === 'not_requested'))
+  const trace: QuoteTraceEntry[] = notAsked ? [{ step: 4, code: 'shipping_not_asked', detail: { why: 'quote_incomplete' } }] : [...providerTrace]
 
   let free: ShippingOption | null = null
   if (!facts.freeShipping?.ok) {
@@ -119,7 +124,7 @@ export const applyShipping: QuoteStep = (state, input, facts) => {
 
   const shippingOptions = [...(free ? [free] : []), ...(provided ?? [])]
   const chosen = shippingOptions.find((option) => option.id === input.shippingOptionId)
-  if (!chosen) reasons.push(provided ? 'shipping_not_chosen' : 'shipping_unavailable')
+  if (!chosen && !notAsked) reasons.push(provided ? 'shipping_not_chosen' : 'shipping_unavailable')
   const net = chosen ? toMoney(chosen.net) : null
 
   // Which lines have no weight, where that is why there is no price: the provider's code says only that one has none.
@@ -154,7 +159,7 @@ export const applyShipping: QuoteStep = (state, input, facts) => {
 export function buildShippingRequest(state: QuoteState, input: QuoteInput, facts: QuoteFacts): ShippingRequest | null {
   const { goodsNet } = state.totals
   if (!input.shipTo || destinationCountry(input.shipTo.country) === null || state.lines.length === 0 || goodsNet === undefined) return null
-  if (state.reasons.includes('product_unavailable') || state.reasons.includes('no_exchange_rate')) return null
+  if (state.reasons.includes('product_unavailable') || state.reasons.includes('no_exchange_rate') || cannotBeQuoted(state)) return null
   if (needsNoShipping(state, input, facts)) return null
 
   const products = new Map((facts.products ?? []).map((p) => [p.productId, p]))

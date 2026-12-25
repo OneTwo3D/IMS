@@ -377,6 +377,18 @@ test('without an exchange rate step 4 offers no free option and builds no reques
   assert.equal(buildShippingRequest({ ...priced, reasons: ['no_exchange_rate'] }, input, facts), null)
 })
 
+test('where a rule or coupon already rules a complete quote out, no provider is asked for shipping and none is missed', () => {
+  const { input, facts } = setup({})
+  const priced = [applyLines, resolveCoupons, applyDiscountRules, applyCoupons].reduce((s, step) => step(s, input, facts), emptyState())
+  for (const reason of ['unsupported_rule', 'unsupported_coupon'] as const) assert.equal(buildShippingRequest({ ...priced, reasons: [reason] }, input, facts), null, reason)
+  const unasked = { ok: false as const, reason: 'not_requested' as const, code: 'not_requested' }
+  for (const shipping of [unasked, undefined]) {
+    const result = quote({ facts: { rules: { ok: false, unsupported: [{ ruleId: '7', why: 'filter' }] }, shipping }, input: { shippingOptionId: 'A' } })
+    assert.deepEqual(result.reasons, ['unsupported_rule'])
+    assert.deepEqual(result.trace.filter((t) => t.step === 4), [{ step: 4, code: 'shipping_not_asked', detail: { why: 'quote_incomplete' } }])
+  }
+})
+
 test('an unknown country with every line refused gives both reasons', () => {
   const result = quote({ products: [product('A', '10.00', { sellable: false })], input: { shipTo: { country: 'ZZ' } } })
   assert.deepEqual(result.reasons, ['no_address', 'product_unavailable'])

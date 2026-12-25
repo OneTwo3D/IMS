@@ -263,7 +263,8 @@ test('unknown terms where a category rule or coupon decides leave the quote inco
     assert.deepEqual(facts.coupons![0], { index: 0, state: 'unsupported', why: 'other' })
     assert.equal(facts.coupons![1]!.state, 'found')
     const result = incomplete(computeQuote({ ...input, codes: ['X', 'Y'] }, facts))
-    assert.ok(result.reasons.includes('unsupported_coupon') && result.reasons.includes('shipping_unavailable'))
+    assert.ok(result.reasons.includes('unsupported_coupon'))
+    assert.ok(!result.reasons.includes('shipping_unavailable'), 'nothing was asked, so no shipping price is missed')
   }
 })
 
@@ -272,6 +273,15 @@ test('rules and coupons that cannot be read are never none', async () => {
   const facts = await gatherQuoteFacts({ ...input, codes: ['X', 'Y'] }, s.deps)
   assert.deepEqual(facts.rules, { ok: false, unsupported: [{ ruleId: '*', why: 'rules_unreadable' }] })
   assert.deepEqual(facts.coupons, [{ index: 0, state: 'unsupported', why: 'other' }, { index: 1, state: 'unsupported', why: 'other' }])
+})
+
+test('an unsupported rule or coupon asks no provider for shipping', async () => {
+  const rules = setup({ deps: { rules: () => Promise.reject(new Error('x')) } })
+  await gatherQuoteFacts(input, rules.deps)
+  assert.equal(rules.shipping.calls.length, 0)
+  const coupons = setup({ coupons: [{ index: 0, state: 'unsupported', why: 'other' }] })
+  await gatherQuoteFacts({ ...input, codes: ['X'] }, coupons.deps)
+  assert.equal(coupons.shipping.calls.length, 0)
 })
 
 test('a provider that throws or rejects with anything is provider_threw, without its text', async () => {

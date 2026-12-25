@@ -38,6 +38,7 @@ const TRACE: Record<string, string> = {
   export_duty_settings_missing: 'The duty settings for this destination are missing or cannot be read',
   shipping_not_needed: 'Nothing has to be shipped',
   shipping_provider_not_gathered: 'No shipping price was asked for',
+  shipping_not_asked: 'No shipping price was asked for',
   shipping_provider_unreadable: 'The shipping answer cannot be read',
   product_terms_unknown: "The shop's categories or origins of a product are not known",
   shipping_price_no_rate: 'No exchange rate for the shipping prices',
@@ -288,7 +289,7 @@ export function settleChoice(form: BasketFormState, offered: { id: string }[]): 
 
 /** Trace codes of the shipping step after which Calcurates' options are not known. An answer that offers nothing (`why: 'empty'`) is known. */
 const CALCURATES_SILENT = ({ code, detail }: QuoteTraceEntry) =>
-  code === 'shipping_provider_not_gathered' || code === 'product_terms_unknown' || code === 'shipping_price_no_rate' ||
+  code === 'shipping_provider_not_gathered' || code === 'shipping_not_asked' || code === 'product_terms_unknown' || code === 'shipping_price_no_rate' ||
   (code === 'provider_failed' && detail.provider === 'shipping') || (code === 'shipping_provider_unreadable' && detail.why !== 'empty')
 
 /** What the prices of the offered options depend on: an option priced for another basket, address or currency is not current. */
