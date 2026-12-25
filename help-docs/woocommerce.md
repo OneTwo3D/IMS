@@ -437,7 +437,7 @@ At the Mintsoft step of the switchover IMS takes over from the old bridge plugin
 If your store uses the EU order-withdrawal button plugin, IMS follows its statuses (the defaults are `pending-wdraw` for a submitted request and `withdrawn` for an approved one; the names can be changed in settings if your plugin uses others):
 
 - **Request submitted** — the order goes **On Hold** in IMS and shows a **Withdrawal hold** badge. IMS will not send it to the warehouse.
-- **Request approved** — the order is cancelled, and nothing from the storefront can move it afterwards.
+- **Request approved** — the order is cancelled, and nothing from the storefront can move it afterwards. If part of the order has already shipped, it cannot be cancelled and stays open: see [finishing a partly shipped order](sales.md).
 - **Request rejected** — the storefront puts the order back to its earlier status, but IMS deliberately **keeps the hold** and writes a warning to the activity log. There is **no automatic release**, because releasing would put the goods back on the pick line off a customer-facing status change. Release it yourself with **Release withdrawal hold** on the order, then move it back to Processing.
 - **Already shipped** — a withdrawal is then a return, not a hold or a cancellation. IMS leaves the order's stage alone and writes a warning to the activity log; handle it as a refund and return.
 
