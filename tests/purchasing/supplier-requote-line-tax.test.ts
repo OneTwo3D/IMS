@@ -129,7 +129,6 @@ const tx = {
     },
   },
   purchaseOrderLine: {
-    findFirst: async () => RFQ_LINE,
     update: async (args: LineUpdate) => {
       lineUpdates.push(args)
       // Reflect the write back, the way the subsequent findMany would read it.
@@ -140,6 +139,9 @@ const tx = {
       return args
     },
     findMany: async () => [{
+      id: RFQ_LINE.id,
+      product: { sku: 'SKU-1', name: 'Item' },
+      taxRate: RFQ_LINE.taxRate,
       totalForeign: RFQ_LINE.totalForeign,
       totalBase: RFQ_LINE.totalBase,
       taxForeign: RFQ_LINE.taxForeign,

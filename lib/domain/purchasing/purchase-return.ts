@@ -17,7 +17,7 @@ import {
 } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { buildStockMovementValueFieldsFromConsumed } from '@/lib/domain/inventory/stock-movement-value'
 import { addMoney, multiplyMoney, roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
-import { billNetPayableForeign } from '@/lib/domain/purchasing/bill-net-payable'
+import { supplierCreditCeilingForeign } from '@/lib/domain/purchasing/supplier-credit-cap'
 import {
   billCreditRate,
   NO_BILL_FX_RECONCILE,
@@ -380,7 +380,7 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
         subtotalForeign: inv.subtotalForeign,
         totalForeign: inv.totalForeign,
         // What is owed to the supplier: the credit's ceiling and gross-up (a reverse-charge bill's stored total includes VAT it accounts for itself).
-        netPayableForeign: billNetPayableForeign(inv, po.currency),
+        netPayableForeign: supplierCreditCeilingForeign(inv, po.currency),
         // Per-event FX (step 3b): a credit reverses its bill at the BILL's rate: the exact rate of a bill valued under the switch (its 8dp copy otherwise).
         fxRateToBase: billCreditRate(inv).rateToBase,
         alreadyCreditedForeign: allCreditedByInvoice.get(inv.id) ?? 0,

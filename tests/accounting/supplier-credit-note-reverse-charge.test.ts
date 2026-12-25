@@ -95,8 +95,16 @@ function transactionClient(pending: Array<() => void>) {
   // Any model the enqueue reads that this file does not model answers "nothing there" — a missing
   // delegate would otherwise throw and the control case would fail for a reason unrelated to the gate.
   const empty = { findFirst: async () => null, findUnique: async () => null, findMany: async () => [], count: async () => 0 }
+  // The bill re-read under the posting locks for the credit cap: IMS's total is each line's net plus its VAT, reverse charge included.
+  const lockedBill = () => {
+    const lines = ((CREDIT_NOTE.purchaseInvoice as { lines: Array<Record<string, unknown>> } | null)?.lines ?? [])
+    const total = lines.reduce((sum, l) => sum + Number(l.totalForeign) * (1 + Number(l.taxRateValue)), 0)
+    return { totalForeign: new Prisma.Decimal(total.toFixed(4)), lines }
+  }
   const modelled = {
+    purchaseInvoice: { findUnique: async () => lockedBill() },
     supplierCreditNote: {
+      aggregate: async () => ({ _sum: { amountForeign: otherCredits === null ? null : new Prisma.Decimal(otherCredits) } }),
       updateMany: async () => { pending.push(() => { committed.posted++ }); return { count: 1 } },
     },
     accountingSyncLog: {
