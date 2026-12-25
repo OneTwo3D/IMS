@@ -1,5 +1,5 @@
 import type { AddressData } from '@/app/actions/customers'
-import type { IncompleteReason, Quote, QuoteInput, QuoteTraceEntry } from '@/lib/domain/cart/quote/types'
+import type { IncompleteReason, Quote, QuoteInput, QuoteTraceEntry, ReasonDetail } from '@/lib/domain/cart/quote/types'
 import type { CartTestOptions } from '@/lib/domain/cart/test-quote'
 import { toIsoCountryCode } from '@/lib/countries'
 import { formatMoneyCodeExact } from '@/lib/utils'
@@ -15,6 +15,7 @@ const REASONS: Record<IncompleteReason, string> = {
   unsupported_coupon: 'A code cannot be applied, or could not be read.',
   shipping_unavailable: 'No shipping price is available.',
   shipping_not_chosen: 'No shipping option is chosen.',
+  shipping_option_unknown: 'The chosen shipping option is not offered for this basket.',
   tax_rate_missing: 'A VAT rate that is needed is not configured.',
   duty_unavailable: 'The duty or customs fees cannot be worked out.',
   balance_unavailable: 'A store-credit balance could not be read.',
@@ -152,9 +153,17 @@ const REJECTIONS: Record<string, string> = {
 }
 export const rejectionText = (reason: string) => textOf(REJECTIONS, reason)
 
+/** What a reason's details point at: the codes, as their place in the list, and the parts of the address. */
+function pointedAt(reason: string, details: ReasonDetail[]): string {
+  const own = details.filter((detail) => detail.reason === reason)
+  const codes = own.flatMap((detail) => ('code' in detail ? [`code ${detail.code + 1}`] : []))
+  const parts = [...new Set(own.flatMap((detail) => ('missing' in detail ? detail.missing : [])))]
+  return `${codes.length > 0 ? ` Affected: ${codes.join(', ')}.` : ''}${parts.length > 0 ? ` Missing in the address: ${parts.join(' or ')}.` : ''}`
+}
+
 /** A reason as a sentence; an unavailable product is named from the lines the trace says were left out. */
-export function reasonSentence(reason: string, trace: QuoteTraceEntry[], labels: Record<string, string>): string {
-  if (reason !== 'product_unavailable') return reasonText(reason)
+export function reasonSentence(reason: string, trace: QuoteTraceEntry[], labels: Record<string, string>, details: ReasonDetail[] = []): string {
+  if (reason !== 'product_unavailable') return `${reasonText(reason)}${pointedAt(reason, details)}`
   const refused = trace.filter((entry) => entry.code === 'line_refused').map((entry) => String(entry.detail.productId))
   const names = [...new Set(refused)].map((id) => labels[id] ?? id)
   return names.length === 0 ? reasonText(reason) : `${reasonText(reason)} Affected: ${names.join(', ')}.`

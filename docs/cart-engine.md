@@ -103,7 +103,7 @@ A coupon is unsupported when it is of another type, limits the number of items o
 
 Step 4 (`quote/steps/shipping.ts`) lists the options and applies the one the customer chose (`shippingOptionId`). The free option of the destination, where there is one, comes first; then the shipping provider's. Nothing is chosen for the customer. The chosen price is `shipping.net` and `totals.shippingNet`; its VAT is for step 7.
 
-- No offered option chosen is `shipping_not_chosen`, also for an id that is not offered.
+- No option chosen is `shipping_not_chosen`. A chosen id that is not offered (stale, or never offered) is `shipping_option_unknown`, where the source that would list it could be read; else it is `shipping_not_chosen` beside that source's own reason.
 - A provider that failed, was not asked, listed nothing or gave an answer that cannot be read is `shipping_unavailable`, never a price of 0. An answer cannot be read when it is not a list of options, a price is not a plain amount of at most 2 decimals, two options have one id, an id has the form of a free shipping method's (`free_shipping:<n>`), or a price is in a currency that is neither the quote's nor the base currency.
 - A provider may name the currency of a price (`currency` of the option). A price in the base currency is converted by this step with the facts' rate and surcharge; without a rate it is `no_exchange_rate` (trace `shipping_price_no_rate`). The options of a quote are all in the quote's currency and name none. The free option does not need the provider: when it is chosen, a provider failure adds no reason. The trace says what happened: `provider_failed`, `shipping_provider_unreadable`, `shipping_provider_not_gathered` or `product_terms_unknown` (the provider was not called because a product's categories are not known).
 - A free-shipping minimum that decides while the subtotal lacks a VAT rate it needs is not judged: the quote is `tax_rate_missing` (trace `free_shipping_minimum_not_judged`), and the free option is listed only if the minimum is met without that VAT. A method that asks for no amount, or whose coupon already decides, is not affected.
@@ -187,7 +187,7 @@ Step 5 (`quote/steps/tax-treatment.ts`) decides the scheme and the delivery term
 - The value is the goods after rules and coupons, without VAT and shipping (`goodsNet`), at the plain exchange rate of the threshold's currency, rounded to 2 decimals. The thresholds are those of the VAT regime module (`lib/domain/accounting/eu-vat-regime.ts`).
 - Jersey and Guernsey are not in the UK VAT area, and the live shop has no VAT rate for them, so they are an export. Free shipping of the Channel Islands method is not affected.
 - A tax rate without a country applies to GB, the Isle of Man, the EU-27 and Monaco, never to an export destination; for a known country only when its category is not STANDARD (`quote/destination.ts`, see Which rate). The Isle of Man takes the GB rate where it has none of its own, as Monaco takes the French one.
-- An identifier counts when it is validated, or when it is an EORI of valid format and the EU service cannot be reached (owner's decision of 2026-12-08): VAT is removed and the trace entry `business_id_unverified` marks the quote for a manual check. A VAT number whose service does not answer does not count, nor does a blank value. An EU-27 business without one is treated as private and pays VAT (trace `business_id_not_accepted`). The check itself is not built.
+- An identifier counts when it is validated, or when it is an EORI of valid format and the EU service cannot be reached (owner's decision of 2026-12-08): VAT is removed and `businessIdUnverified` with the trace entry `business_id_unverified` marks the quote for a manual check. A VAT number whose service does not answer does not count, nor does a blank value. An EU-27 business without one is treated as private and pays VAT (trace `business_id_not_accepted`). The check itself is not built.
 - A business in Monaco pays VAT: the owner's ruling is for the EU-27, and the regime module's `EU27` leaves Monaco out. Monaco still counts as the EU for delivery terms and the 150 EUR threshold, as France does. Whether VAT is removed is asked of one function, `businessVatRemoved` (`quote/displayed-subtotal.ts`), by this step, the subtotals of coupons and free shipping, and the shipping request.
 - A basket of vouchers only (nothing is shipped and every line is in the ZERO category) is judged against no threshold and needs no threshold rate or duty settings: `eu_ioss` for the EU and Monaco, `voec` for Norway, `export` elsewhere (an accepted EU business stays `eu_business`), with no delivery terms, no duty and no fees. Virtual goods of another category are judged as any basket.
 - A missing threshold rate is `no_exchange_rate`; missing duty settings for an export are `duty_unavailable`; a country that is no known ISO code (also `XI`: an address in Northern Ireland carries `GB`) is `no_address`. The treatment is then left out.
@@ -342,10 +342,26 @@ A quote is complete, with every total, a treatment, shipping and an amount due, 
 | `unsupported_rule` | A discount rule the engine does not understand |
 | `unsupported_coupon` | A coupon the engine cannot judge |
 | `shipping_unavailable` | No shipping options could be had |
-| `shipping_not_chosen` | No offered shipping option is chosen |
+| `shipping_not_chosen` | No shipping option is chosen |
+| `shipping_option_unknown` | The chosen shipping option id is not offered |
 | `tax_rate_missing` | No VAT rate for the destination |
 | `duty_unavailable` | Duty is due and could not be quoted, or the duty or fee settings were not gathered |
 | `balance_unavailable` | A store credit balance could not be used |
+
+The reasons are stable codes. `details` says, for a program, what a reason is about; a reason that points at nothing has no entry, and one reason can have several. Lines and codes are positions in `input.lines` and `input.codes` (from 0): a quote never holds an entered code.
+
+| Reason | Detail |
+|---|---|
+| `product_unavailable`, `no_exchange_rate` (of a line) | `line`, `productId`, `why` (`quantity`, `unknown_product`, `variable_parent`, `not_sellable`, `tax_inclusive_price`, `no_price`, `no_exchange_rate`); one entry per basket line of the product |
+| `unsupported_coupon` | `code`, `why` |
+| `no_address` | `missing`: `country` |
+| `shipping_unavailable` | `missing`: what Calcurates needs and the address lacks (`postcode`); no entry for any other failure |
+| `tax_rate_missing` | `missing`: for a Spanish or Portuguese address whose region cannot be told; `state` and `postcode`, either of which settles it |
+| `shipping_option_unknown` | `optionId` |
+
+A coupon the basket refuses is not a reason: it is in `rejectedCodes`. There is no stock code: the engine does not judge stock, and the plan that adds the basket adds the code together with the stock fact.
+
+`businessIdUnverified` is true where VAT is removed for an EORI that could not be checked, so a check by hand is owed; it is part of the quote and of `quoteHash`, as the trace is not. A stored comparison keeps the reasons and details as codes and positions, without the option id (`comparison/trace-redaction.ts`).
 
 ## Replaying past orders
 

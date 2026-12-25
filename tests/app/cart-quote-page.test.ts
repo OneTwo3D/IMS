@@ -136,7 +136,7 @@ test('the source that did not answer is named', async () => {
 
 test('reasons and trace codes are words; an unknown one is shown as it is', async () => {
   const { reasonText, traceText } = await texts()
-  for (const reason of ['no_lines', 'no_address', 'product_unavailable', 'no_exchange_rate', 'unsupported_rule', 'unsupported_coupon', 'shipping_unavailable', 'shipping_not_chosen', 'tax_rate_missing', 'duty_unavailable', 'balance_unavailable']) {
+  for (const reason of ['no_lines', 'no_address', 'product_unavailable', 'no_exchange_rate', 'unsupported_rule', 'unsupported_coupon', 'shipping_unavailable', 'shipping_not_chosen', 'shipping_option_unknown', 'tax_rate_missing', 'duty_unavailable', 'balance_unavailable']) {
     assert.ok(reasonText(reason).length > 10, reason)
     assert.notEqual(reasonText(reason), reason)
   }
@@ -805,4 +805,12 @@ test('the page says which duty settings a quote with Calcurates uses, and that D
   assert.match(stored, /stored duty settings/i)
   assert.doesNotMatch(stored, /no duty settings are stored/i)
   dutyStored = false
+})
+
+test('a reason with details says which code and which part of the address', async () => {
+  const { reasonSentence } = await texts()
+  assert.equal(reasonSentence('unsupported_coupon', [], {}, [{ reason: 'unsupported_coupon', code: 1, why: 'other' }]), 'A code cannot be applied, or could not be read. Affected: code 2.')
+  assert.equal(reasonSentence('shipping_unavailable', [], {}, [{ reason: 'shipping_unavailable', missing: ['postcode'] }]), 'No shipping price is available. Missing in the address: postcode.')
+  assert.equal(reasonSentence('tax_rate_missing', [], {}, [{ reason: 'tax_rate_missing', missing: ['state', 'postcode'] }]), 'A VAT rate that is needed is not configured. Missing in the address: state or postcode.')
+  assert.equal(reasonSentence('duty_unavailable', [], {}, [{ reason: 'tax_rate_missing', missing: ['postcode'] }]), 'The duty or customs fees cannot be worked out.')
 })

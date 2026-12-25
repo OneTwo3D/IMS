@@ -3,7 +3,7 @@ import type { ProviderFailureReason } from '../quote/provider-failure'
 import type { CouponWhy } from '../quote/steps/coupons'
 import type { DutyWhy } from '../quote/steps/duty-fees'
 import type { LineRefusal } from '../quote/steps/lines'
-import type { CompleteQuote, CouponRejection, IncompleteQuote, Quote, QuoteFee, QuoteLine, QuoteTotals, TaxTreatment } from '../quote/types'
+import type { CompleteQuote, CouponRejection, IncompleteQuote, Quote, QuoteFee, QuoteLine, ReasonDetail, QuoteTotals, TaxTreatment } from '../quote/types'
 import type { RuleRefusal } from '../rules/parse-woo-rules'
 
 /**
@@ -127,8 +127,12 @@ const TOTALS: Record<keyof QuoteTotals | 'grandTotal', Keep> = {
   goodsSubtotal: amount, ruleDiscountTotal: amount, couponDiscountTotal: amount, goodsNet: amount, shippingNet: amount, feesNet: amount,
   taxByRate: list(object({ taxRateId: id, rate: amount, tax: amount })), taxTotal: amount, grandTotal: amount,
 }
+// The option id a caller sent is left out: nothing of it is needed to judge an order.
+const REASON_DETAIL: Record<Exclude<DetailKey, 'optionId'>, Keep> = { reason: word, line: count, productId: id, why, code: count, missing: list(word) }
+type DetailKey = ReasonDetail extends infer Detail ? (Detail extends ReasonDetail ? keyof Detail : never) : never
+
 const BODY: Record<keyof CompleteQuote | keyof IncompleteQuote, Keep> = {
-  status: word, reasons: list(word), engineVersion: count, currency, pricedAt: instant, fxRateToBase: amount,
+  status: word, reasons: list(word), details: list(object(REASON_DETAIL)), businessIdUnverified: flag, engineVersion: count, currency, pricedAt: instant, fxRateToBase: amount,
   lines: list(object(LINE)), fees: list(object(FEE)), shipping: object(SHIPPING), shippingOptions: list(object(OPTION)), treatment: object(TREATMENT),
   rejectedCodes: list(object({ index: count, reason: oneOf(REJECTIONS) })),
   trace: list(object({ step: count, code: oneOf(TRACE_CODES), detail })),

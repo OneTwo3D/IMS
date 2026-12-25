@@ -8,14 +8,15 @@ import { applyShipping } from './steps/shipping'
 import { applyTaxTreatment } from './steps/tax-treatment'
 import { applyTotals } from './steps/totals'
 import { applyVat } from './steps/vat'
-import { ENGINE_VERSION, type CompleteQuote, type IncompleteReason, type Quote, type QuoteFacts, type QuoteInput, type QuoteState, type QuoteStep } from './types'
+import { ENGINE_VERSION, type CompleteQuote, type IncompleteReason, type Quote, type QuoteFacts, type QuoteInput, type QuoteState, type QuoteStep, type ReasonDetail } from './types'
 
 /** The calculation of a quote: pure, the same input and facts give the same quote. */
 
 // The order reasons are listed in. A Record, so a new reason does not compile until it has a place.
 const REASON_ORDER: Record<IncompleteReason, number> = {
   no_lines: 0, no_address: 1, product_unavailable: 2, no_exchange_rate: 3, unsupported_rule: 4, unsupported_coupon: 5,
-  shipping_unavailable: 6, shipping_not_chosen: 7, tax_rate_missing: 8, duty_unavailable: 9, balance_unavailable: 10,
+  shipping_unavailable: 6, shipping_not_chosen: 7, shipping_option_unknown: 8,
+  tax_rate_missing: 9, duty_unavailable: 10, balance_unavailable: 11,
 }
 
 /** In the order they run; the number is the step of the trace. */
@@ -34,8 +35,8 @@ const STEPS: QuoteStep[] = [
 
 export function emptyState(): QuoteState {
   return {
-    fxRateToBase: null, lines: [], fees: [], shipping: null, shippingOptions: [], treatment: null, rejectedCodes: [], trace: [],
-    reasons: [], acceptedCoupons: [], ordinaryCouponAccepted: false, freeShippingByCoupon: false, spendNotJudged: false, feesComplete: false,
+    fxRateToBase: null, lines: [], fees: [], shipping: null, shippingOptions: [], treatment: null, rejectedCodes: [], businessIdUnverified: false,
+    trace: [], reasons: [], details: [], acceptedCoupons: [], ordinaryCouponAccepted: false, freeShippingByCoupon: false, spendNotJudged: false, feesComplete: false,
     totals: {}, shippingNotNeeded: false, credit: { applied: [], total: '0.00' }, amountDue: null,
   }
 }
@@ -63,7 +64,7 @@ export function finishQuote(input: QuoteInput, state: QuoteState): Quote {
   const body = {
     engineVersion: ENGINE_VERSION, currency: input.currency, pricedAt: input.pricedAt, fxRateToBase: state.fxRateToBase,
     lines: state.lines, fees: state.fees, shipping: state.shipping, shippingOptions: state.shippingOptions,
-    treatment: state.treatment, rejectedCodes: state.rejectedCodes, trace: state.trace,
+    treatment: state.treatment, rejectedCodes: state.rejectedCodes, businessIdUnverified: state.businessIdUnverified, trace: state.trace,
   }
   if (reasons.length === 0) {
     const missing = missingParts(state)
@@ -72,7 +73,10 @@ export function finishQuote(input: QuoteInput, state: QuoteState): Quote {
   }
   const totals = { ...state.totals }
   delete totals.grandTotal
-  return { ...body, status: 'incomplete', reasons, totals }
+  // A basket without a usable country lacks that part, wherever the reason was given.
+  const all: ReasonDetail[] = reasons.includes('no_address') ? [{ reason: 'no_address', missing: ['country'] }, ...state.details] : state.details
+  const details = all.filter((detail) => reasons.includes(detail.reason)).sort((a, b) => REASON_ORDER[a.reason] - REASON_ORDER[b.reason])
+  return { ...body, status: 'incomplete', reasons, details, totals }
 }
 
 /** The steps in their order, up to and including `through`: the gathering of the facts runs them this far to make a provider's request. */

@@ -94,7 +94,7 @@ test('no option chosen is incomplete', () => {
 test('a chosen id that is not offered is incomplete', () => {
   for (const shippingOptionId of ['C', 'free_shipping:127']) {
     const result = quote({ price: '10.00', input: { shippingOptionId } })
-    assert.deepEqual(result.reasons, ['shipping_not_chosen'], shippingOptionId)
+    assert.deepEqual(result.reasons, ['shipping_option_unknown'], shippingOptionId) // stale, or never offered: not the same as no choice
     assert.equal(result.shipping, null)
   }
 })

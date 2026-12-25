@@ -64,5 +64,9 @@ export const applyVat: QuoteStep = (state, input, facts) => {
     region.push(name ? { step: 7, code: 'special_vat_region', detail: { country, region: name } } : { step: 7, code: 'vat_region_not_judged', detail: { country } })
   }
   const reasons: QuoteState['reasons'] = missing.length > 0 && !state.reasons.includes('tax_rate_missing') ? [...state.reasons, 'tax_rate_missing'] : state.reasons
-  return { ...state, lines, shipping, fees, reasons, trace: [...state.trace, ...region, ...missing] }
+  // A Spanish or Portuguese address that does not show its region: a postcode settles it, and so does a listed state.
+  const details: QuoteState['details'] = vat.specialRegion && vat.specialRegion.region === null && reasons.includes('tax_rate_missing')
+    ? [...state.details, { reason: 'tax_rate_missing', missing: input.shipTo.state?.trim() ? ['postcode'] : ['state', 'postcode'] }]
+    : state.details
+  return { ...state, lines, shipping, fees, reasons, details, trace: [...state.trace, ...region, ...missing] }
 }

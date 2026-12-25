@@ -218,7 +218,7 @@ const fullFacts: QuoteFacts = {
   dutyConfig: { ddpCountries: ['US'], includeHandling: true, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' },
 }
 
-// Every trace code of a failure and the one or two reasons it can stand for. no_lines, no_address and shipping_not_chosen explain themselves.
+// Every trace code of a failure and the one or two reasons it can stand for. no_lines, no_address, shipping_not_chosen and shipping_option_unknown explain themselves.
 const EXPLAINS: Record<string, IncompleteReason[]> = {
   line_refused: ['product_unavailable', 'no_exchange_rate'],
   coupon_no_rate: ['no_exchange_rate'], free_shipping_no_rate: ['no_exchange_rate'], threshold_rate_missing: ['no_exchange_rate'], fee_rate_missing: ['no_exchange_rate'], balance_rate_missing: ['no_exchange_rate'],
@@ -296,7 +296,7 @@ test('every quote is complete with all its totals, or incomplete with reasons th
         assert.ok(result.reasons.length > 0, at)
         assert.equal('grandTotal' in result.totals, false, at)
         for (const reason of result.reasons) {
-          if (reason === 'no_lines' || reason === 'no_address' || reason === 'shipping_not_chosen') continue
+          if (reason === 'no_lines' || reason === 'no_address' || reason === 'shipping_not_chosen' || reason === 'shipping_option_unknown') continue
           assert.ok(codes.some((code) => Object.hasOwn(EXPLAINS, code) && EXPLAINS[code]!.includes(reason)), `${reason} is not explained: ${at} ${codes.join()}`)
         }
       }

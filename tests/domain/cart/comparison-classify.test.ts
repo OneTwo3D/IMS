@@ -170,7 +170,7 @@ test('an incomplete live quote fails with the cause of its reason, and its total
   const causes: Record<IncompleteReason, ComparisonCause> = {
     unsupported_rule: 'unsupported', unsupported_coupon: 'unsupported', balance_unavailable: 'unsupported', no_address: 'unsupported', no_lines: 'unsupported',
     product_unavailable: 'unsupported', no_exchange_rate: 'unsupported', tax_rate_missing: 'tax_treatment', shipping_unavailable: 'shipping_rate',
-    shipping_not_chosen: 'shipping_rate', duty_unavailable: 'duty_quote',
+    shipping_not_chosen: 'shipping_rate', shipping_option_unknown: 'shipping_rate', duty_unavailable: 'duty_quote',
   }
   for (const [reason, cause] of Object.entries(causes)) {
     const verdict = judge({ live: incomplete(reason as IncompleteReason), replays: MATCHING, evidence: evidence({ priceChangedSince: true }) })

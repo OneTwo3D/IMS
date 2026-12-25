@@ -54,8 +54,13 @@ export const applyLines: QuoteStep = (state, input, facts) => {
   const lines: QuoteLine[] = []
   const reasons: QuoteState['reasons'] = []
   const refused: QuoteTraceEntry[] = []
-  const refuse = (productId: string, why: LineRefusal, reason: QuoteState['reasons'][number]) => {
+  const details: QuoteState['details'] = []
+  const refuse = (productId: string, why: LineRefusal, reason: 'product_unavailable' | 'no_exchange_rate') => {
     reasons.push(reason)
+    // Each line of the basket that asked for the product: quantities are judged together.
+    input.lines.forEach((line, index) => {
+      if (line.productId === productId) details.push({ reason, line: index, productId, why })
+    })
     refused.push({ step: 1, code: 'line_refused', detail: { productId, why } })
   }
 
@@ -95,6 +100,7 @@ export const applyLines: QuoteStep = (state, input, facts) => {
     fxRateToBase: isBase ? '1' : fx?.rate ?? null,
     lines: [...state.lines, ...lines],
     reasons: [...state.reasons, ...reasons],
+    details: [...state.details, ...details],
     trace: [...state.trace, ...converted, ...refused],
   }
 }

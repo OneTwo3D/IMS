@@ -301,7 +301,7 @@ export function QuoteResultView({ quote, labels = {}, taxRateNames = {}, summary
       {quote.status === 'incomplete' && (
         <Card className="space-y-2 p-4">
           <h2 className="font-semibold">This quote is incomplete, so it has no total</h2>
-          <ul className="list-disc pl-5 text-sm">{quote.reasons.map((reason) => <li key={reason}>{reasonSentence(reason, quote.trace, labels)}</li>)}</ul>
+          <ul className="list-disc pl-5 text-sm">{quote.reasons.map((reason) => <li key={reason}>{reasonSentence(reason, quote.trace, labels, quote.details)}</li>)}</ul>
         </Card>
       )}
       {silent.length > 0 && (

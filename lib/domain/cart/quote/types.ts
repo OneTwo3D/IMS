@@ -3,7 +3,9 @@ import type { TaxRateCandidate } from '@/lib/tax/resolve-rate'
 import type { BalanceFact, DutyQuote, ShippingOption } from '../providers/types'
 import type { RulesFact } from '../rules/types'
 import type { FreeShippingFact } from './free-shipping'
+import type { CouponWhy } from './steps/coupons'
 import type { EuFeeConfigFact } from './steps/duty-fees' // through the step, the one importer of the fee module
+import type { LineRefusal } from './steps/lines'
 
 /** Types of the cart quote: input, facts, working state and result. See docs/cart-engine.md. */
 
@@ -33,7 +35,19 @@ export type ProviderResult<T> = { ok: true; value: T } | { ok: false; reason: 't
 
 export type IncompleteReason =
   | 'no_lines' | 'no_address' | 'product_unavailable' | 'no_exchange_rate' | 'unsupported_rule' | 'unsupported_coupon'
-  | 'shipping_unavailable' | 'shipping_not_chosen' | 'tax_rate_missing' | 'duty_unavailable' | 'balance_unavailable'
+  | 'shipping_unavailable' | 'shipping_not_chosen' | 'shipping_option_unknown' | 'tax_rate_missing' | 'duty_unavailable' | 'balance_unavailable'
+
+export type AddressPart = 'country' | 'state' | 'postcode'
+
+/**
+ * What a reason is about, for a program to act on; the reason stays the stable code. A reason without something to point at has none, and one reason
+ * can have several. Lines and codes are positions in `input.lines` and `input.codes`: a quote never holds an entered code.
+ */
+export type ReasonDetail =
+  | { reason: 'product_unavailable' | 'no_exchange_rate'; line: number; productId: string; why: LineRefusal }
+  | { reason: 'unsupported_coupon'; code: number; why: CouponWhy }
+  | { reason: 'no_address' | 'shipping_unavailable' | 'tax_rate_missing'; missing: AddressPart[] }
+  | { reason: 'shipping_option_unknown'; optionId: string }
 
 export type QuoteLine = {
   productId: string; sku: string; description: string; quantity: number
@@ -79,16 +93,18 @@ type QuoteBody = {
   shippingOptions: ShippingOption[]
   treatment: TaxTreatment | null
   rejectedCodes: { index: number; reason: CouponRejection }[] // position in input.codes, never the code itself
+  businessIdUnverified: boolean // VAT is removed for a business identifier that is accepted unchecked: a check by hand is owed
   trace: QuoteTraceEntry[]
 }
 
 export type CompleteQuote = QuoteBody & { status: 'complete'; totals: QuoteTotals & { grandTotal: Money }; credit: { applied: { index: number; amount: Money }[]; total: Money }; amountDue: Money }
-export type IncompleteQuote = QuoteBody & { status: 'incomplete'; reasons: IncompleteReason[]; totals: Partial<QuoteTotals> }
+export type IncompleteQuote = QuoteBody & { status: 'incomplete'; reasons: IncompleteReason[]; details: ReasonDetail[]; totals: Partial<QuoteTotals> }
 export type Quote = CompleteQuote | IncompleteQuote
 
 /** What the steps take and return. A step returns a new state and never changes the one it was given. */
 export type QuoteState = Omit<QuoteBody, 'engineVersion' | 'currency' | 'pricedAt'> & {
   reasons: IncompleteReason[] // may repeat and be in any order; the result lists each once, in a fixed order
+  details: ReasonDetail[] // in the order of the steps; the result keeps those of its reasons, in the order of the reasons
   acceptedCoupons: number[] // positions in input.codes, set when coupons are resolved; store credit among them is used as payment
   ordinaryCouponAccepted: boolean // set when coupons are resolved, before the discount rules run
   freeShippingByCoupon: boolean

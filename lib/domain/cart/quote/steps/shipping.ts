@@ -93,6 +93,7 @@ export const applyShipping: QuoteStep = (state, input, facts) => {
   const trace: QuoteTraceEntry[] = notAsked ? [{ step: 4, code: 'shipping_not_asked', detail: { why: 'quote_incomplete' } }] : [...providerTrace]
 
   let free: ShippingOption | null = null
+  let freeKnown = false // whether the free options on offer are all of them
   if (!facts.freeShipping?.ok) {
     reasons.push('shipping_unavailable')
     trace.push({ step: 4, code: 'free_shipping_unreadable', detail: { why: facts.freeShipping ? 'unreadable' : 'not_gathered' } })
@@ -116,6 +117,8 @@ export const applyShipping: QuoteStep = (state, input, facts) => {
     if (minimumDecides && subtotalRateUnknown(state, input, facts)) {
       reasons.push('tax_rate_missing')
       trace.push({ step: 4, code: 'free_shipping_minimum_not_judged', detail: {} })
+    } else {
+      freeKnown = true
     }
   }
 
@@ -124,7 +127,22 @@ export const applyShipping: QuoteStep = (state, input, facts) => {
 
   const shippingOptions = [...(free ? [free] : []), ...(provided ?? [])]
   const chosen = shippingOptions.find((option) => option.id === input.shippingOptionId)
-  if (!chosen && !notAsked) reasons.push(provided ? 'shipping_not_chosen' : 'shipping_unavailable')
+  const details: QuoteState['details'] = []
+  if (!chosen && !notAsked) {
+    const asked = input.shippingOptionId
+    if (!provided) {
+      reasons.push('shipping_unavailable')
+      const blank = (['country', 'postcode'] as const).filter((part) => !input.shipTo![part]?.trim())
+      if (facts.shipping && !facts.shipping.ok && facts.shipping.code === 'calcurates_no_address' && blank.length > 0) {
+        details.push({ reason: 'shipping_unavailable', missing: blank })
+      }
+    } else if (asked && (freeKnown || !isFreeShippingId(asked))) {
+      reasons.push('shipping_option_unknown') // stale or never offered: not the same as no choice
+      details.push({ reason: 'shipping_option_unknown', optionId: asked })
+    } else {
+      reasons.push('shipping_not_chosen')
+    }
+  }
   const net = chosen ? toMoney(chosen.net) : null
 
   // Which lines have no weight, where that is why there is no price: the provider's code says only that one has none.
@@ -143,6 +161,7 @@ export const applyShipping: QuoteStep = (state, input, facts) => {
     shipping: chosen ? { optionId: chosen.id, label: chosen.label, courierKey: chosen.courierKey, net: net!, taxRateId: null, taxRate: null, tax: null } : null,
     totals: net === null ? state.totals : { ...state.totals, shippingNet: net },
     reasons: [...state.reasons, ...reasons],
+    details: [...state.details, ...details],
     trace: [...state.trace, ...trace],
   }
 }

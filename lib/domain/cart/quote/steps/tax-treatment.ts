@@ -63,8 +63,9 @@ export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
 
   if (UK_VAT_AREA.includes(destination)) return treated({ scheme: 'domestic', deliveryTerms: null })
   if (businessVatRemoved(input, facts)) {
-    if (facts.businessId?.state === 'unverified') trace.push({ step: 5, code: 'business_id_unverified', detail: {} })
-    return treated({ scheme: 'eu_business', deliveryTerms: vouchersOnly ? null : 'DDU', vatRemoved: true })
+    const unverified = facts.businessId?.state === 'unverified'
+    if (unverified) trace.push({ step: 5, code: 'business_id_unverified', detail: {} })
+    return { ...treated({ scheme: 'eu_business', deliveryTerms: vouchersOnly ? null : 'DDU', vatRemoved: true }), businessIdUnverified: unverified }
   }
 
   const exportTerms = (): TaxTreatment['deliveryTerms'] | undefined =>

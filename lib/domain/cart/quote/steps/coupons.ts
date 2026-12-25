@@ -156,8 +156,10 @@ export const resolveCoupons: QuoteStep = (state, input, facts) => {
   let accepted: AcceptedCoupon[] = []
   let unsupported = false
   let notJudged = false
+  const details: QuoteState['details'] = []
   const incomplete = (index: number, why: CouponWhy) => {
     unsupported = true
+    details.push({ reason: 'unsupported_coupon', code: index, why })
     trace.push({ step: 3, code: 'coupon_unsupported', detail: { index, why } })
   }
 
@@ -205,6 +207,7 @@ export const resolveCoupons: QuoteStep = (state, input, facts) => {
     acceptedCoupons: accepted.map((a) => a.index).sort((a, b) => a - b),
     rejectedCodes: [...state.rejectedCodes, ...rejected].sort((a, b) => a.index - b.index),
     spendNotJudged: notJudged,
+    details: [...state.details, ...details],
     // A limit that could not be judged must never let the quote be complete.
     reasons: [...state.reasons, ...(unsupported ? ['unsupported_coupon' as const] : []), ...(notJudged ? ['tax_rate_missing' as const] : [])],
     trace: [...state.trace, ...trace],

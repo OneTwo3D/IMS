@@ -44,7 +44,7 @@ export type ClassifyArgs = {
 const REASON_CAUSES: Record<IncompleteReason, ComparisonCause> = {
   unsupported_rule: 'unsupported', unsupported_coupon: 'unsupported', balance_unavailable: 'unsupported', no_address: 'unsupported', no_lines: 'unsupported',
   product_unavailable: 'unsupported', no_exchange_rate: 'unsupported', tax_rate_missing: 'tax_treatment', shipping_unavailable: 'shipping_rate',
-  shipping_not_chosen: 'shipping_rate', duty_unavailable: 'duty_quote',
+  shipping_not_chosen: 'shipping_rate', shipping_option_unknown: 'shipping_rate', duty_unavailable: 'duty_quote',
 }
 /** Of several reasons of one quote, the cause that is named. */
 const CAUSE_ORDER: readonly ComparisonCause[] = ['unsupported', 'tax_treatment', 'shipping_rate', 'duty_quote']
