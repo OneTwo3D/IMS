@@ -7,7 +7,7 @@ import type { ProviderResult } from '../quote/types'
  *
  * - Equal requests made at the same moment share one call.
  * - A request that was sent and failed is not sent again for 120 seconds; the same failure is answered. At most 500, the oldest goes first.
- * - After 3 failures in a row that say the service is unwell it is left alone for 60 seconds (`provider_paused`), then one request is let through.
+ * - After 3 failures in a row that say the service is unwell, or refuses our key or quota, it is left alone for 60 seconds (`provider_paused`), then one request is let through.
  * - A success is not kept.
  *
  * It holds hashes and failure codes only, and logs one line when a pause begins and one when it ends.
@@ -22,7 +22,7 @@ const THREW_CODE = 'provider_threw'
 
 /**
  * `not_sent`: refused before anything was sent; neither kept nor counted, so that the completed request is asked at once. `unwell`: the service
- * itself is in trouble. `request`: this one request failed; kept, not counted, so that one odd address does not switch a provider off for all.
+ * itself is in trouble, or refuses our key or quota (HTTP 401, 402, 403), which hits every request. `request`: this one request failed; kept, not counted, so that one odd address does not switch a provider off for all.
  */
 export type FailureKind = 'not_sent' | 'unwell' | 'request'
 
@@ -40,19 +40,21 @@ export const FAILURE_CODES: Readonly<Record<string, FailureKind>> = {
   unreachable: 'unwell',
   dutify_network: 'unwell',
   dutify_rate_limited: 'unwell', // HTTP 429
+  dutify_auth: 'unwell', // HTTP 401, 403
+  dutify_quota: 'unwell', // HTTP 402
   unreadable: 'request',
   calcurates_unreadable: 'request',
   dutify_unreadable: 'request',
-  dutify_auth: 'request', // HTTP 401, 403
-  dutify_quota: 'request', // HTTP 402
   [THREW_CODE]: 'request',
 }
+
+const UNWELL_STATUSES = ['401', '402', '403', '429']
 
 /** A code that is not known is a failure of one request. */
 export function failureKind(code: string): FailureKind {
   if (Object.hasOwn(FAILURE_CODES, code)) return FAILURE_CODES[code]!
   const status = /^(?:dutify_)?http_(\d{3})$/.exec(code)?.[1]
-  return status !== undefined && (status === '429' || status.startsWith('5')) ? 'unwell' : 'request'
+  return status !== undefined && (UNWELL_STATUSES.includes(status) || status.startsWith('5')) ? 'unwell' : 'request'
 }
 
 /** Makes the client call, shares the one already under way, or answers `{ ok: false, code }` without calling. */

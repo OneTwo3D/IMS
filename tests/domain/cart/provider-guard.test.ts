@@ -13,8 +13,8 @@ test.beforeEach(() => { lines.length = 0 })
 
 // Every code the two providers and their clients can answer (calcurates-shipping.ts, rates-client.ts, dutify-duty.ts, landed-cost-client.ts).
 const NOT_SENT = ['unconfigured', 'budget_spent', 'calcurates_no_address', 'calcurates_bad_line', 'calcurates_weight_missing', 'product_terms_unknown', 'dutify_bad_request', 'provider_paused']
-const UNWELL = ['timeout', 'unreachable', 'dutify_network', 'dutify_rate_limited', 'http_429', 'http_500', 'http_502', 'http_503', 'dutify_http_500', 'dutify_http_504']
-const REQUEST = ['unreadable', 'calcurates_unreadable', 'dutify_unreadable', 'dutify_auth', 'dutify_quota', 'provider_threw', 'http_400', 'http_404', 'http_302', 'dutify_http_422', 'something_new']
+const UNWELL = ['timeout', 'unreachable', 'dutify_network', 'dutify_rate_limited', 'dutify_auth', 'dutify_quota', 'http_401', 'http_402', 'http_403', 'dutify_http_401', 'dutify_http_402', 'dutify_http_403', 'http_429', 'http_500', 'http_502', 'http_503', 'dutify_http_500', 'dutify_http_504']
+const REQUEST = ['unreadable', 'calcurates_unreadable', 'dutify_unreadable', 'provider_threw', 'http_400', 'http_404', 'http_405', 'http_302', 'dutify_http_422', 'something_new']
 
 test('every code of both providers and their clients has its kind; an unknown one is a failure of one request', () => {
   for (const [kind, codes] of [['not_sent', NOT_SENT], ['unwell', UNWELL], ['request', REQUEST]] as const) {
@@ -155,6 +155,15 @@ test('a probe that fails for its own request, or sends nothing, decides nothing:
   assert.equal(await s.code('e', bad('unconfigured')), 'unconfigured')
   assert.equal(await s.code('f', bad('timeout')), 'timeout')
   assert.equal(await s.code('g'), 'provider_paused')
+})
+
+test('a refused key or a used-up quota hits every request: three in a row pause the provider', async () => {
+  for (const codes of [['dutify_auth', 'dutify_quota', 'dutify_auth'], ['http_401', 'http_402', 'http_403']]) {
+    const s = setup()
+    for (const [i, code] of codes.entries()) assert.equal(await s.code(`k${i}`, bad(code)), code)
+    assert.equal(await s.code('other'), 'provider_paused', codes.join())
+    assert.equal(await s.code('k0'), codes[0])
+  }
 })
 
 test('a failure of one request does not count towards a pause, and a success breaks the row', async () => {
