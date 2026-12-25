@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { ENGINE_VERSION } from '@/lib/domain/cart/quote/types'
 import { connectedShopSettingsSources, readComparisonOrder, readComparisonSummary, readShopSettingsCheck, type ShopSettingsSources } from '@/lib/domain/cart/comparison/report'
 
 type Args = { where?: unknown; select?: Record<string, unknown>; take?: number }
@@ -183,4 +184,21 @@ test('amounts that are no list, or none on a compared order, are said to be unre
     return (await readComparisonOrder(client, 'so'))!.rows[0]!.partsUnreadable
   }
   assert.deepEqual([await of({}), await of({ parts: 'x' }), await of({ parts: [] }), await of({ parts: [], status: 'SKIPPED' })], [false, true, true, false])
+})
+
+test('the orders given up after an error are named, and the new orders judged by an older engine are counted and block nothing', async () => {
+  const rows = [
+    stored({ salesOrderId: 'broke', status: 'SKIPPED', skipReason: 'not_comparable_error', region: 'GB', engineVersion: ENGINE_VERSION }),
+    stored({ engineVersion: ENGINE_VERSION - 1 }), stored({ engineVersion: ENGINE_VERSION - 1, status: 'FAIL', tradeAccount: true }), stored({ engineVersion: ENGINE_VERSION }),
+    stored({ engineVersion: ENGINE_VERSION - 1, kind: 'REPLAY' }), stored({ engineVersion: ENGINE_VERSION - 1, status: 'SKIPPED', skipReason: 'cancelled' }),
+  ]
+  const view = await readComparisonSummary(holding(rows), NOW)
+  assert.deepEqual(view.gaveUpOnError, [{ salesOrderId: 'broke', orderNumber: 'broke' }])
+  assert.equal(view.olderEngine, 2)
+  assert.ok(view.gate.blockers.some((blocker) => /given up after an error/.test(blocker)))
+  assert.ok(!view.gate.blockers.some((blocker) => /engine/.test(blocker)))
+  const summaryReads: Args[] = []
+  const client = { cartComparisonResult: { findMany: async (args: Args) => { summaryReads.push(args); return [] }, findFirst: async () => null }, salesOrder: { findMany: async () => [], count: async () => 0 }, salesOrderLine: { findMany: async () => [] }, setting: { findUnique: async () => null } } as never
+  await readComparisonSummary(client, NOW)
+  assert.equal(summaryReads[0]!.select!.engineVersion, true)
 })

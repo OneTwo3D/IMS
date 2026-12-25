@@ -33,9 +33,9 @@ const emptySummary = {
   from: '2026-11-25', to: '2026-12-24',
   gate: {
     ready: false, cleanDays: 0, lastFailureDay: null, counts, uncomparedOlderThanTwoDays: 0, tradeAccount: { compared: 0, failed: 0 },
-    fixedCurrencyPrice: 0, surchargeMismatch: [], gaveUp: 0, blockers: ['30 days in a row without a failure are needed; 0 so far'], lastFailure: null, unreadable: [],
+    fixedCurrencyPrice: 0, surchargeMismatch: [], gaveUp: 0, gaveUpOnError: [], blockers: ['30 days in a row without a failure are needed; 0 so far'], lastFailure: null, unreadable: [],
   },
-  lastFailure: null, unreadable: [], unreadableTotal: 0, undated: 0,
+  lastFailure: null, unreadable: [], unreadableTotal: 0, undated: 0, gaveUpOnError: [], olderEngine: 0,
   notCompared: { live: { skipped: 0, total: 0, ebay: 0, reasons: [] }, replay: { skipped: 0, total: 0, ebay: 0, reasons: [] } },
   matchRate: { live: { matched: 0, failed: 0 }, replay: { matched: 0, failed: 0 } },
   causes: [], regions: [], failing: [], failingTotal: 0, fxRateDiffers: 0, surchargeUsed: [], fixedPriceProducts: [],
@@ -386,4 +386,18 @@ test('the share of orders not compared says what is in it, eBay alone is not "no
   assert.match(text, /Not compared: new orders eBay orders only, replayed orders no orders yet/)
   assert.match(text, /The share counts trade account orders, which the match rate leaves out\. Orders still waiting and results that cannot be read are in neither\./)
   assert.match(text, /Waiting more than two days to be compared, or dated in the future: 3/)
+})
+
+test('orders given up after an error are listed with the way to judge them again, and older engine versions are counted', async () => {
+  const gaveUpOnError = [{ salesOrderId: 'so-broke', orderNumber: 'WC-2001' }]
+  const html = await view({ gaveUpOnError, olderEngine: 4 })
+  assert.match(html, /href="[^"]*so-broke/)
+  const text = words(html)
+  assert.match(text, /Given up after an error/)
+  assert.match(text, /WC-2001/)
+  assert.match(text, /npm run cart:compare -- --live --order/)
+  assert.match(text, /only those given up after an error block/)
+  assert.match(text, /New orders judged by an older version of the engine: 4/)
+  const none = words(await view({ gaveUpOnError: [], olderEngine: 0 }))
+  assert.doesNotMatch(none, /npm run cart:compare|older version of the engine/)
 })

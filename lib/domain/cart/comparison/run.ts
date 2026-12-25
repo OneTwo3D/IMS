@@ -91,12 +91,23 @@ export type ComparisonPorts = {
    * (`wooCouponsSource` answers 'unsupported' then, which would be judged a failure). `dutyConfig` and `euFeeConfig` throw likewise.
    */
   liveDeps: () => Promise<QuoteDeps>
-  /** A LIVE row is final: a second one of the same order is dropped. A REPLAY row replaces the order's own REPLAY row. */
+  /**
+   * The orders of `ids` (IMS sales order ids or order numbers) whose LIVE row says they were given up after an error, and those of `ids` that are
+   * not such an order.
+   */
+  givenUpOrders: (ids: string[]) => Promise<{ refs: OrderRef[]; notGivenUp: string[] }>
+  /**
+   * A LIVE row is final: a second one of the same order is dropped. The one exception: a row given up after an error holds no verdict, and a row
+   * that is not itself a give-up takes its place. A REPLAY row replaces the order's own REPLAY row.
+   */
   save: (row: ComparisonRow) => Promise<void>
 }
 
-/** `lockLost`: whether the run no longer holds the lock that keeps a second run away; asked before each order. */
-export type ComparisonOptions = { kind: ComparisonKind; maxOrders: number; now: Date; selection?: OrderSelection; lockLost?: () => boolean }
+/**
+ * `lockLost`: whether the run no longer holds the lock that keeps a second run away; asked before each order. `orders`: a LIVE run that judges
+ * these given-up orders again instead of the waiting ones, and never gives one up.
+ */
+export type ComparisonOptions = { kind: ComparisonKind; maxOrders: number; now: Date; selection?: OrderSelection; lockLost?: () => boolean; orders?: string[] }
 
 /** A database or settings fault met through a port: ours, never a failed read of the shop. */
 export class OurFault extends Error {
@@ -115,6 +126,8 @@ export type ComparisonSummary = {
   /** REPLAY: orders read from the shop that are in none of the regions asked for, and whether orders never replayed were left untried. */
   outOfRegion: number; more: boolean
   stopped: StopReason | null; missing?: string
+  /** A run for named orders: those that are not given up after an error, so nothing was done with them. */
+  notGivenUp?: string[]
 }
 
 export type Retry = 'provider' | 'budget_spent' | 'unconfigured' | 'provider_refused' | 'business_id' | 'balances'
@@ -612,6 +625,7 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
   }
   const { selection } = options
   if (options.kind === 'REPLAY' && !selection) throw new Error('A replay run needs a selection of orders')
+  if (options.orders && options.kind !== 'LIVE') throw new Error('Named orders are judged by a LIVE run only')
   const missing = await ports.missingSetting(options.kind)
   if (missing !== null) return { ...summary, stopped: 'unconfigured', missing }
   const cap = Math.min(MAX_ORDERS_PER_RUN, Math.max(0, Math.floor(options.maxOrders) || 0))
@@ -640,6 +654,11 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
     if (live) {
       if (pendingRead) return []
       pendingRead = true
+      if (options.orders) {
+        const found = await ports.givenUpOrders(options.orders)
+        summary.notGivenUp = found.notGivenUp
+        return found.refs
+      }
       return ports.pendingOrders(Math.min(MAX_PENDING, PENDING_PER_CAP * cap))
     }
     // Page on: an order outside the regions saves no row and would otherwise come first for ever.
@@ -686,14 +705,15 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
     } catch (error) {
       const reason = error instanceof Retried ? error.reason : null
       // A verdict at hand is not turned into a give-up because it could not be saved, nor is an order given up for a fault of our own.
-      const row = seen.saveThrew || error instanceof OurFault ? null : givenUp(options, ref, seen.order, reason ?? 'error')
+      // Nor does a run for named orders give one up again: a give-up of another word would stop blocking without a verdict.
+      const row = seen.saveThrew || error instanceof OurFault || options.orders ? null : givenUp(options, ref, seen.order, reason ?? 'error')
       const saved = row !== null && (await ports.save(row).then(() => true, () => false))
       if (saved) {
         summary.skipped++
         summary.gaveUp++
       } else if (reason) summary.notCompared++
       else failedAt(seen.step)
-      if (live && reason === 'shop') shopFailed.push({ ref, order: seen.order })
+      if (live && !options.orders && reason === 'shop') shopFailed.push({ ref, order: seen.order })
       if (reason && ENDS_THE_RUN.has(reason)) summary.stopped = reason as StopReason
       event = eventOf(reason, row !== null && !saved, seen.step)
     }

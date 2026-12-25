@@ -246,7 +246,8 @@ from the stored copy.
    normally compares nothing**. The script prints the Dutify calls left today first.
 3. When a few new orders have been imported, run the same command again. Do this the same day or the next: a new order that
    waits more than two days blocks the count. One that is older than seven days **and cannot be judged at that try** (a provider,
-   the shop or a balance did not answer, or an error) is given up at once.
+   the shop or a balance did not answer, or an error) is given up at once. A give-up after an error
+   blocks the count until the order is judged: see [Go or no-go](#go-or-no-go).
 4. **Read all three results by hand** on **Cart comparison** (the order number of a failing order opens its parts) and beside
    the order in WooCommerce. A run that ends with `stopped` or with errors: see the table below. Do not go on until the three
    are understood.
@@ -341,7 +342,11 @@ creation date; the start and every result can be read; and the surcharge setting
 - **What resets the clean days:** a failure of a new order (on the day it was placed) or of a replay (on the day it was
   replayed).
 - **What blocks:** anything in the list above. The page names it under the heading.
-- **What does not block:** orders that were not compared (skipped), orders given up, and trade accounts (shown apart).
+- **Given up after an error:** a new order that was given up after an error of the comparison blocks, and is listed on the
+  page under **Given up after an error**. Put right what failed, then run `npm run cart:compare -- --live --order <id or order
+  number>` (repeatable; it uses providers, so it can be billed).
+- **What does not block:** orders that were not compared (skipped), orders given up for another reason (a provider, a balance or
+  the shop did not answer), and trade accounts (shown apart).
 - **eBay** orders are not meant to be compared and are named apart.
 - **Open decision:** whether a high share of skipped orders should block. The owner decides; look at the share and the reasons
   before saying go.
@@ -374,4 +379,5 @@ back before the next start.
 
 **The start of the comparison stays** (`cart_comparison_started_at`). Orders placed while it was off are waiting when it is
 switched on again: they are priced at the later day's prices, those for a duty country are billed, those older than two days
-block the count until compared, and those older than seven days that cannot be judged are given up.
+block the count until compared, and those older than seven days that cannot be judged are given up (those given up after an
+error block the count too).

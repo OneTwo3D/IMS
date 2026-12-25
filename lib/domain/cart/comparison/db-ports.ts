@@ -4,7 +4,7 @@ import { db } from '@/lib/db'
 import { EU27 } from '@/lib/domain/accounting/eu-vat-regime'
 import { CART_CURRENCY_SURCHARGES_KEY, parseSurcharges } from '../quote/shop-rate'
 import { BASE_CURRENCY } from './from-wc-order'
-import { JUDGED_STATUSES, type Pending } from './gate'
+import { GIVEN_UP_ERROR, GIVEN_UP_PREFIX, JUDGED_STATUSES, type Pending } from './gate'
 import { regionOf, type Region } from './region'
 import type { ComparisonPorts, ComparisonRow, OrderRef, PriceInForce } from './run'
 
@@ -17,7 +17,7 @@ export const CART_COMPARISON_STARTED_AT_KEY = 'cart_comparison_started_at'
 export const CART_COMPARISON_TRADE_ROLES_KEY = 'cart_comparison_trade_roles'
 
 export type ComparisonDbPorts = Pick<ComparisonPorts,
-  'startLiveComparison' | 'recordPriceObservations' | 'pricesInForce' | 'imsSurcharges' | 'imsFxRate' | 'tradeRoles' | 'pendingOrders' | 'olderOrders' | 'save'>
+  'startLiveComparison' | 'recordPriceObservations' | 'pricesInForce' | 'imsSurcharges' | 'imsFxRate' | 'tradeRoles' | 'pendingOrders' | 'olderOrders' | 'givenUpOrders' | 'save'>
 
 // An order a shop delivery updates: a hand-linked one is handled outside the import, and its IMS record is not the shop's order.
 const LINKED = { connector: 'woocommerce', handLinked: false } as const
@@ -170,10 +170,25 @@ export function comparisonDbPorts(client: typeof db = db): ComparisonDbPorts {
         .map((order) => ({ ...refOf(order), replayed: order.cartComparisonResults.length > 0 }))
     },
 
+    givenUpOrders: async (ids) => {
+      const found = await client.salesOrder.findMany({
+        where: {
+          OR: [{ id: { in: ids } }, { orderNumber: { in: ids } }], externalCreatedAt: { not: null }, shoppingLinks: { some: LINKED },
+          cartComparisonResults: { some: { kind: 'LIVE', status: 'SKIPPED', skipReason: GIVEN_UP_ERROR } },
+        },
+        select: { ...ORDER_FIELDS, orderNumber: true }, orderBy: [{ externalCreatedAt: 'asc' }, { id: 'asc' }],
+      })
+      return { refs: found.map(refOf), notGivenUp: ids.filter((id) => !found.some((order) => order.id === id || order.orderNumber === id)) }
+    },
+
     save: async (row) => {
       const data = rowData(row)
       if (row.kind === 'LIVE') {
-        await client.cartComparisonResult.createMany({ data: [data], skipDuplicates: true })
+        const inserted = await client.cartComparisonResult.createMany({ data: [data], skipDuplicates: true })
+        // A verdict is final. A row given up after an error holds none: what is not itself a give-up takes its place.
+        if (inserted.count === 0 && !row.skipReason?.startsWith(GIVEN_UP_PREFIX)) {
+          await client.cartComparisonResult.updateMany({ where: { salesOrderId: row.salesOrderId, kind: row.kind, status: 'SKIPPED', skipReason: GIVEN_UP_ERROR }, data })
+        }
         return
       }
       const key = { salesOrderId: row.salesOrderId, kind: row.kind }

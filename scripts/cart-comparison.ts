@@ -11,6 +11,7 @@ import { MAX_ORDERS_PER_RUN, runCartComparison, type ComparisonKind, type Compar
 
 /**
  * `npm run cart:compare -- --live [--max <n>]`
+ * `npm run cart:compare -- --live --order <sales order id or order number> [--order ...]`
  * `npm run cart:compare -- --replay --from <YYYY-MM-DD> --to <YYYY-MM-DD> [--regions <list>] [--max <n>]`
  *
  * One comparison run by hand (docs/cart-engine.md). Refused in maintenance mode, while either cart switch is off or while another run is going. It reads the connected
@@ -19,11 +20,12 @@ import { MAX_ORDERS_PER_RUN, runCartComparison, type ComparisonKind, type Compar
  */
 
 const USAGE = 'Usage: npm run cart:compare -- --live [--max <n>]\n'
+  + '       npm run cart:compare -- --live --order <sales order id or order number> [--order ...]   (orders given up after an error)\n'
   + '       npm run cart:compare -- --replay --from <YYYY-MM-DD> --to <YYYY-MM-DD> [--regions <list>] [--max <n>]\n'
   + `<n> is 1 to ${MAX_ORDERS_PER_RUN}. Regions, separated by commas (without --regions: all): GB, EU_PRIVATE, EU_BUSINESS, US, CH, NO, OTHER.`
 const REGIONS: readonly Region[] = ['GB', 'EU_PRIVATE', 'US', 'EU_BUSINESS', 'CH', 'NO', 'OTHER']
 
-type Arguments = { kind: ComparisonKind; max?: number; selection?: OrderSelection }
+type Arguments = { kind: ComparisonKind; max?: number; selection?: OrderSelection; orders?: string[] }
 
 /** A day of the calendar as its first instant in UTC, or null. */
 function dayOf(text: string | undefined): Date | null {
@@ -36,9 +38,11 @@ function dayOf(text: string | undefined): Date | null {
 function parseArguments(argv: readonly string[]): Arguments | { refused: string } | null {
   const values: Record<string, string> = {}
   const flags: ComparisonKind[] = []
+  const orders: string[] = []
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
     if (arg === '--live' || arg === '--replay') flags.push(arg === '--live' ? 'LIVE' : 'REPLAY')
+    else if (arg === '--order' && i + 1 < argv.length && !argv[i + 1]!.startsWith('--')) orders.push(argv[++i]!)
     else if (['--max', '--from', '--to', '--regions'].includes(arg) && i + 1 < argv.length && !Object.hasOwn(values, arg)) values[arg] = argv[++i]!
     else return null
   }
@@ -46,6 +50,11 @@ function parseArguments(argv: readonly string[]): Arguments | { refused: string 
   const max = values['--max'] === undefined ? undefined : wholeNumber(values['--max'])
   if (max === null || (max !== undefined && (max < 1 || max > MAX_ORDERS_PER_RUN))) return null
   const kind = flags[0]!
+  if (orders.length > 0) {
+    // Named orders are all judged, so there is no cap to give; only a new order can be given up.
+    const other = ['--max', '--from', '--to', '--regions'].some((key) => Object.hasOwn(values, key))
+    return kind !== 'LIVE' || other || orders.length > MAX_ORDERS_PER_RUN ? null : { kind, max: orders.length, orders }
+  }
   if (kind === 'LIVE') return ['--from', '--to', '--regions'].some((key) => Object.hasOwn(values, key)) ? null : { kind, max }
   const [from, to] = [dayOf(values['--from']), dayOf(values['--to'])]
   if (!from || !to || from > to) return null
@@ -103,7 +112,7 @@ export async function runCartCompareCli(options: CartCompareCliOptions = {}): Pr
         },
       }
       const maxOrders = args.max ?? (await (options.maxOrders ?? storedMaxOrders)())
-      return (options.run ?? runCartComparison)(printed, { kind: args.kind, maxOrders, now, selection: args.selection, lockLost })
+      return (options.run ?? runCartComparison)(printed, { kind: args.kind, maxOrders, now, selection: args.selection, lockLost, ...(args.orders && { orders: args.orders }) })
     })
     if (typeof result.skipped === 'string') {
       stderr.error(result.skipped === 'switch_off'
@@ -111,6 +120,7 @@ export async function runCartCompareCli(options: CartCompareCliOptions = {}): Pr
         : 'Refused: a comparison run is already going.')
       return 3
     }
+    for (const id of result.notGivenUp ?? []) stdout.log(`${id} is not an order given up after an error`)
     stdout.log(JSON.stringify(result))
     if (result.more) stdout.log('Orders of this selection that were never replayed are left.')
     return result.stopped !== null || result.errors > 0 ? 5 : 0

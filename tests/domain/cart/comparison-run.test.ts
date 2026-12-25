@@ -1244,3 +1244,37 @@ test('the row holds the markup of the shop it was judged against, none in the ba
   await gbp.run()
   assert.equal(only(gbp.rows).shopMarkup, null)
 })
+
+// --- Judging a given-up order again, by hand ---
+
+test('a run for named orders judges those given up after an error, and only those, whatever their age', async () => {
+  const asked: string[][] = []
+  const h = harness({ orders: many(3), ports: { givenUpOrders: async (ids) => { asked.push(ids); return { refs: [h.refs[1]!], notGivenUp: ['so-9'] } } } })
+  const summary = await h.run({ orders: ['so-2', 'so-9'] })
+  assert.deepEqual(asked, [['so-2', 'so-9']])
+  assert.deepEqual(h.rows.map((r) => [r.salesOrderId, r.status]), [['so-2', 'MATCH']])
+  assert.deepEqual([summary.compared, summary.matched, summary.notGivenUp], [1, 1, ['so-9']])
+})
+
+test('a run for named orders never writes a give-up: an order that fails again keeps the row it has', async () => {
+  for (const [name, ports] of [
+    ['a thrown quote', { catalogue: async () => { throw new OurFault() } }],
+    ['an error', { pricesInForce: async () => { throw new Error('x') }, readOrder: async () => ({ ok: true as const, order: wcOrder({ total: '130.00' }) }) }],
+    ['a failed provider', {}],
+    ['a failed shop read', { readOrder: async () => ({ ok: false as const, code: 'http_500' }) }],
+  ] as const) {
+    const h = harness({
+      orders: [wcOrder({ date_created_gmt: '2026-11-02T10:00:00' })],
+      ...(name === 'a failed provider' && { shipping: failingShipping('timeout') }),
+      ports: { ...ports, givenUpOrders: async () => ({ refs: h.refs, notGivenUp: [] }) },
+    })
+    const summary = await h.run({ orders: ['so-1'] })
+    assert.deepEqual([h.rows.length, summary.gaveUp, summary.compared], [0, 0, 0], name)
+    assert.ok(summary.notCompared + summary.errors === 1 || summary.stopped !== null, `${name}: ${JSON.stringify(summary)}`)
+  }
+})
+
+test('a run for named orders is a LIVE run only', async () => {
+  const h = harness()
+  await assert.rejects(h.run({ kind: 'REPLAY', orders: ['so-1'], selection: { from: new Date(0), to: NOW, regions: [] } }), /LIVE/)
+})

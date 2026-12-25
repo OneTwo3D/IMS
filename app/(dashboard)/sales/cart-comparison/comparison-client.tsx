@@ -82,8 +82,22 @@ function Gate({ summary }: { summary: ComparisonSummaryView }) {
       />
       <p>Waiting more than two days to be compared, or dated in the future: {gate.uncomparedOlderThanTwoDays ?? 'not known'}</p>
       {summary.undated > 0 && <p>Linked orders without a creation date, which cannot be placed in time: {summary.undated}</p>}
-      <p>Given up: {gate.gaveUp} (new orders that could not be compared; they do not block).</p>
+      <p>Given up: {gate.gaveUp} (new orders that could not be compared; only those given up after an error block).</p>
+      {summary.olderEngine > 0 && <p>New orders judged by an older version of the engine: {summary.olderEngine}. Their verdicts count as they are.</p>}
       <p>Trade account orders: {gate.tradeAccount.compared} compared, {gate.tradeAccount.failed} failed. They are not counted.</p>
+    </Section>
+  )
+}
+
+function GivenUpOnError({ summary }: { summary: ComparisonSummaryView }) {
+  if (summary.gaveUpOnError.length === 0) return null
+  return (
+    <Section title="Given up after an error">
+      <p>These new orders have no verdict because the comparison itself failed on them, and the count does not read Ready while one is listed.</p>
+      <ul className="list-disc pl-5">{summary.gaveUpOnError.map((order) => <li key={order.salesOrderId}>{orderLink(order)}</li>)}</ul>
+      <p>
+        One is judged again by <code>npm run cart:compare -- --live --order</code> with its number, once what failed has been put right. The verdict then takes the place of the give-up.
+      </p>
     </Section>
   )
 }
@@ -203,6 +217,7 @@ export function ComparisonSummary({ summary }: { summary: ComparisonSummaryView 
       </p>
       <Gate summary={summary} />
       <Unreadable summary={summary} />
+      <GivenUpOnError summary={summary} />
       <Section title={`Match rate, last ${summary.days} days`}>
         <p>New orders (live) {rateText(summary.matchRate.live)}</p>
         <p>Replayed orders {rateText(summary.matchRate.replay)}</p>

@@ -105,3 +105,16 @@ test('it refuses in maintenance mode, as the route does, before any port or numb
   assert.deepEqual([code, calls.ports, read, locked], [3, 0, 0, 0])
   assert.match(err, /maintenance/)
 })
+
+test('--order judges named orders again in a LIVE run, and says which of them are not to be judged', async () => {
+  const { code, out, calls } = await cli(['--live', '--order', 'WC-1001', '--order', 'so-7'], {}, { ...SUMMARY, notGivenUp: ['so-7'] })
+  assert.equal(code, 0)
+  const { lockLost, ...options } = calls.options as { lockLost?: () => boolean }
+  assert.deepEqual(options, { kind: 'LIVE', maxOrders: 2, now: NOW, selection: undefined, orders: ['WC-1001', 'so-7'] })
+  assert.match(out, /so-7 is not an order given up after an error/)
+  for (const argv of [['--order', 'WC-1'], ['--live', '--order'], ['--live', '--order', 'WC-1', '--max', '3'], ['--replay', '--from', '2026-11-01', '--to', '2026-11-30', '--order', 'WC-1'],
+    ['--live', ...Array.from({ length: 201 }, (_, i) => ['--order', `so-${i}`]).flat()]]) {
+    const refused = await cli(argv)
+    assert.deepEqual([refused.code, refused.calls.ports], [3, 0], argv.slice(0, 6).join(' '))
+  }
+})

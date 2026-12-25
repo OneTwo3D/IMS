@@ -19,14 +19,16 @@ export type GateRow = {
   tradeAccount: boolean; currency: string | null; surchargeDiffers: boolean; orderCreatedAt: Date; comparedAt: Date
 }
 /**
- * `uncomparedOlderThanTwoDays` is null where it is not known. `gaveUp`: LIVE orders of the window that were given up, which do not block.
+ * `uncomparedOlderThanTwoDays` is null where it is not known. `gaveUp`: LIVE orders of the window that were given up. They do not block, save
+ * those of `gaveUpOnError`, given up after an error of the comparison and not judged since.
  * `unreadable`: the rows that cannot be read, which block. The rows given have to hold, besides those of the window, the last failure of each
  * kind, the first LIVE row that `isFirstDayRow` takes and, where there is any LIVE row, one.
  */
 export type GateReport = {
   ready: boolean; cleanDays: number; lastFailureDay: string | null
   counts: Record<Region, { live: number; replay: number; needed: number; met: boolean }>
-  uncomparedOlderThanTwoDays: number | null; tradeAccount: { compared: number; failed: number }; fixedCurrencyPrice: number; surchargeMismatch: string[]; gaveUp: number; blockers: string[]
+  uncomparedOlderThanTwoDays: number | null; tradeAccount: { compared: number; failed: number }; fixedCurrencyPrice: number; surchargeMismatch: string[]; gaveUp: number
+  gaveUpOnError: { salesOrderId: string; kind: string }[]; blockers: string[]
   lastFailure: { salesOrderId: string; kind: string } | null; unreadable: { salesOrderId: string; kind: string }[]
 }
 /** A linked order not yet compared LIVE; `orderCreatedAt` is null where the IMS holds no creation date. */
@@ -37,6 +39,8 @@ export const ALL_REGIONS: readonly Region[] = [...GATE_LIVE_REGIONS, ...GATE_REP
 const TWO_DAYS_MS = 2 * UTC_DAY_MS
 /** The reason a LIVE row holds of an order that was given up (run.ts). */
 export const GIVEN_UP_PREFIX = 'not_comparable_'
+/** Given up after an error of the comparison itself: a fault of ours that no verdict stands for, so it blocks until the order is judged. */
+export const GIVEN_UP_ERROR = `${GIVEN_UP_PREFIX}error`
 
 export type GateWindow = { from: Date; toExclusive: Date; today: Date }
 
@@ -130,6 +134,7 @@ export function evaluateGate(rows: GateRow[], pending: Pending, now: Date): Gate
 
   const surchargeMismatch = [...surchargeRows(rows, window, now)].flatMap(([currency, row]) => (row.surchargeDiffers ? [currency] : [])).sort()
 
+  const named = (row: GateRow) => ({ salesOrderId: row.salesOrderId, kind: row.kind as string })
   const blockers: string[] = []
   const counted = (count: number, one: string, more: string) => {
     if (count > 0) blockers.push(`${count} ${count === 1 ? one : more}`)
@@ -158,14 +163,17 @@ export function evaluateGate(rows: GateRow[], pending: Pending, now: Date): Gate
   }
   counted(unreadable.length, 'result cannot be read', 'results cannot be read')
   for (const currency of surchargeMismatch) blockers.push(`the surcharge for ${currency} is not Aelia's markup`)
+  const broken = within.filter((row) => row.kind === 'LIVE' && row.skipReason === GIVEN_UP_ERROR)
+  counted(broken.length,
+    'order was given up after an error of the comparison and has not been judged; the report lists it under "Given up after an error"',
+    'orders were given up after an error of the comparison and have not been judged; the report lists them under "Given up after an error"')
 
-  const named = (row: GateRow) => ({ salesOrderId: row.salesOrderId, kind: row.kind as string })
   return {
     ready: blockers.length === 0, cleanDays, lastFailureDay: failed === null ? null : failed.toISOString().slice(0, 10), counts,
     uncomparedOlderThanTwoDays: uncompared,
     tradeAccount: { compared: orders(trade), failed: orders(trade.filter((row) => row.status === 'FAIL')) },
     fixedCurrencyPrice: orders(own.filter((row) => row.cause === 'fixed_currency_price')), surchargeMismatch,
-    gaveUp: orders(within.filter((row) => row.kind === 'LIVE' && row.skipReason?.startsWith(GIVEN_UP_PREFIX))), blockers,
+    gaveUp: orders(within.filter((row) => row.kind === 'LIVE' && row.skipReason?.startsWith(GIVEN_UP_PREFIX))), gaveUpOnError: broken.map(named), blockers,
     lastFailure: last && named(last), unreadable: unreadable.map(named),
   }
 }

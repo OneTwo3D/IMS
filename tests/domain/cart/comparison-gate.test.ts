@@ -270,3 +270,21 @@ test('an odd row older than the window blocks nothing', () => {
   const report = evaluateGate([...full(), row({ status: 'ODD' as never, orderCreatedAt: ago(40) })], [], NOW)
   assert.deepEqual([report.ready, report.unreadable], [true, []])
 })
+
+// --- An order given up after an error of the comparison itself ---
+
+test('an order given up after an error, inside the window, blocks with a reason of its own; the other words do not', () => {
+  const given = (word: string, over: Partial<GateRow> = {}) => row({ status: 'SKIPPED', skipReason: `not_comparable_${word}`, ...over })
+  const one = given('error')
+  const report = evaluateGate([...full(), one], [], NOW)
+  assert.deepEqual([report.ready, report.gaveUp, report.gaveUpOnError], [false, 1, [{ salesOrderId: one.salesOrderId, kind: 'LIVE' }]])
+  assert.deepEqual(report.blockers, ['1 order was given up after an error of the comparison and has not been judged; the report lists it under "Given up after an error"'])
+  assert.deepEqual(evaluateGate([...full(), given('error'), given('error')], [], NOW).blockers,
+    ['2 orders were given up after an error of the comparison and have not been judged; the report lists them under "Given up after an error"'])
+  const others = ['provider', 'balances', 'business_id', 'not_found', 'shop_read'].map((word) => given(word))
+  const passed = evaluateGate([...full(), ...others], [], NOW)
+  assert.deepEqual([passed.ready, passed.gaveUp, passed.gaveUpOnError], [true, 5, []])
+  // Outside the window it is gone.
+  const old = evaluateGate([...full(), given('error', { orderCreatedAt: ago(45), comparedAt: ago(40) })], [], NOW)
+  assert.deepEqual([old.ready, old.gaveUpOnError], [true, []])
+})

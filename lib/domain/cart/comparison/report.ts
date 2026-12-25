@@ -9,6 +9,7 @@ import { parseFreeShippingMethods, type FreeShippingFact } from '../quote/free-s
 import { CART_COMPARISON_SWITCH_KEY, CART_FREE_SHIPPING_METHODS_KEY } from '../settings'
 import { comparisonDbPorts, pendingOrderDates, undatedOrderCount } from './db-ports'
 import { BASE_CURRENCY } from './from-wc-order'
+import { ENGINE_VERSION } from '../quote/types'
 import { ALL_REGIONS, FIRST_DAY_ROW, GATE_DAYS, JUDGED_STATUSES, evaluateGate, gateWindow, inGateWindow, isCompared, isUnreadable, rowInstant, surchargeRows, type GateReport, type GateRow } from './gate'
 
 /**
@@ -31,6 +32,10 @@ export type ComparisonSummaryView = {
   regions: { region: string; matched: number; failed: number }[]
   failing: FailingOrder[]; failingTotal: number
   fxRateDiffers: number
+  /** New orders given up after an error and not judged since (`gate.gaveUpOnError`), by name. */
+  gaveUpOnError: { salesOrderId: string; orderNumber: string }[]
+  /** New orders of the window whose verdict is of an older engine version than the one running. Information only. */
+  olderEngine: number
   surchargeUsed: { currency: string; percent: string | null; markup: string | null; differs: boolean }[]
   fixedPriceProducts: { sku: string; name: string }[]
   lastFailure: { salesOrderId: string; orderNumber: string } | null
@@ -65,10 +70,10 @@ export const FAILING_LIST_CAP = 200
 /** The columns of a row the summary takes: never the trace or the amounts. */
 const SUMMARY_FIELDS = {
   salesOrderId: true, kind: true, status: true, cause: true, skipReason: true, region: true, tradeAccount: true, currency: true,
-  surchargeDiffers: true, surchargePercent: true, shopMarkup: true, fxRateDiffers: true, orderCreatedAt: true, comparedAt: true,
+  surchargeDiffers: true, surchargePercent: true, shopMarkup: true, fxRateDiffers: true, orderCreatedAt: true, comparedAt: true, engineVersion: true,
 } satisfies Prisma.CartComparisonResultSelect
 
-type SummaryRow = GateRow & { fxRateDiffers: boolean; surchargePercent: { toString: () => string } | null; shopMarkup: string | null }
+type SummaryRow = GateRow & { engineVersion: number; fxRateDiffers: boolean; surchargePercent: { toString: () => string } | null; shopMarkup: string | null }
 
 const day = (instant: Date) => businessDateYmd(instant)
 const rate = (rows: SummaryRow[]): MatchRate => ({
@@ -80,6 +85,7 @@ const NO_CAUSE = 'not_known'
 const causeOfRow = (row: SummaryRow): string | null => row.cause ?? (row.status === 'FAIL' ? NO_CAUSE : null)
 
 const EBAY_SKIP = 'other_channel'
+const orders = (rows: SummaryRow[]) => new Set(rows.map((row) => row.salesOrderId)).size
 function notComparedOf(rows: SummaryRow[]): NotCompared {
   const skipped = rows.filter((row) => row.status === 'SKIPPED')
   const own = skipped.filter((row) => row.skipReason !== EBAY_SKIP)
@@ -131,7 +137,8 @@ export async function readComparisonSummary(client: typeof db, now: Date): Promi
   const failures = within.filter((row) => row.status === 'FAIL').sort((a, b) => rowInstant(b).getTime() - rowInstant(a).getTime())
   const shown = failures.slice(0, FAILING_LIST_CAP)
   const unreadable = gate.unreadable.slice(0, FAILING_LIST_CAP)
-  const named = [...shown, ...unreadable, ...(gate.lastFailure ? [gate.lastFailure] : [])].map((row) => row.salesOrderId)
+  const broken = gate.gaveUpOnError.slice(0, FAILING_LIST_CAP)
+  const named = [...shown, ...unreadable, ...broken, ...(gate.lastFailure ? [gate.lastFailure] : [])].map((row) => row.salesOrderId)
   const numbers = named.length === 0 ? [] : await client.salesOrder.findMany({ where: { id: { in: named } }, select: { id: true, orderNumber: true } })
   const numberOf = new Map(numbers.map((order) => [order.id, order.orderNumber]))
   const orderNamed = (salesOrderId: string) => ({ salesOrderId, orderNumber: numberOf.get(salesOrderId) ?? salesOrderId })
@@ -157,6 +164,8 @@ export async function readComparisonSummary(client: typeof db, now: Date): Promi
     })),
     failingTotal: failures.length,
     fxRateDiffers: new Set(own.filter((row) => row.fxRateDiffers).map((row) => row.salesOrderId)).size,
+    gaveUpOnError: broken.map(({ salesOrderId }) => orderNamed(salesOrderId)),
+    olderEngine: orders(within.filter((row) => row.kind === 'LIVE' && row.engineVersion < ENGINE_VERSION)),
     surchargeUsed: used.sort(([a], [b]) => a.localeCompare(b)).map(([currency, row]) => ({
       currency, percent: row.surchargePercent === null ? null : toDecimal(row.surchargePercent.toString()).toFixed(), markup: row.shopMarkup,
       differs: row.surchargeDiffers,

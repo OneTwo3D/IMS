@@ -180,6 +180,36 @@ test('cart comparison in the database', { skip }, async (t) => {
     assert.deepEqual(await ports.pricesInForce([], at(2)), new Map())
   })
 
+  await t.test('only a LIVE row of an order given up after an error can be judged again, and a verdict is final', async () => {
+    const givenUp = { status: 'SKIPPED' as const, skipReason: 'not_comparable_error', parts: [], marks: [], trace: null }
+    const live = async (salesOrderId: string) => db.cartComparisonResult.findUniqueOrThrow({ where: { salesOrderId_kind: { salesOrderId, kind: 'LIVE' } } })
+    const [broke, other, judged, replay, unlinked] = [await order(), await order(), await order(), await order(), await order({ link: false })]
+    await ports.save(rowOf(broke.id, givenUp))
+    await ports.save(rowOf(other.id, { ...givenUp, skipReason: 'not_comparable_provider' }))
+    await ports.save(rowOf(judged.id))
+    await ports.save(rowOf(replay.id, { ...givenUp, kind: 'REPLAY' }))
+    await ports.save(rowOf(unlinked.id, givenUp))
+    const label = async (id: string) => (await db.salesOrder.findUniqueOrThrow({ where: { id }, select: { orderNumber: true } })).orderNumber!
+    const found = await ports.givenUpOrders([await label(broke.id), other.id, judged.id, replay.id, unlinked.id, 'no-such-order'])
+    assert.deepEqual(found.refs.map((ref) => ref.salesOrderId), [broke.id])
+    assert.deepEqual(found.notGivenUp, [other.id, judged.id, replay.id, unlinked.id, 'no-such-order'])
+    assert.deepEqual((await ports.givenUpOrders([broke.id])).refs, found.refs, 'by id as by number')
+    // Another give-up does not take the error's place: it would stop blocking without a verdict.
+    await ports.save(rowOf(broke.id, { ...givenUp, skipReason: 'not_comparable_provider' }))
+    assert.equal((await live(broke.id)).skipReason, 'not_comparable_error')
+    await ports.save(rowOf(broke.id, { status: 'FAIL', cause: 'unexplained', comparedAt: new Date('2026-12-29T09:00:00Z') }))
+    assert.deepEqual([(await live(broke.id)).status, (await live(broke.id)).skipReason], ['FAIL', null])
+    await ports.save(rowOf(broke.id))
+    await ports.save(rowOf(other.id))
+    await ports.save(rowOf(judged.id, { status: 'FAIL', cause: 'unexplained' }))
+    assert.deepEqual([(await live(broke.id)).status, (await live(other.id)).status, (await live(judged.id)).status], ['FAIL', 'SKIPPED', 'MATCH'])
+    // A skip that is a verdict on the order itself settles it too.
+    const gone = await order()
+    await ports.save(rowOf(gone.id, givenUp))
+    await ports.save(rowOf(gone.id, { ...givenUp, skipReason: 'cancelled' }))
+    assert.equal((await live(gone.id)).skipReason, 'cancelled')
+  })
+
   await t.test('a LIVE row is final, a REPLAY row replaces its own', async () => {
     const one = await order()
     await ports.save(rowOf(one.id))

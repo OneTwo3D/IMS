@@ -8,7 +8,7 @@ The page only reads. It starts no comparison, marks no failure as dealt with and
 
 ## Words used on the page
 
-- **New order (live):** an order placed after the comparison started, compared once, with the engine as it was at that time. The result is not worked out again.
+- **New order (live):** an order placed after the comparison started, compared once, with the engine as it was at that time. A result is not worked out again. Only an order that was given up after an error, and so has no result, can be compared again.
 - **Replayed order:** an older order, priced again with its own prices and shipping. Replaying it again replaces the earlier result.
 - **Same amounts:** lines, discounts, shipping, duty, fees, VAT and total are equal to the penny.
 - **Passed:** the amounts differ, and a price, discount rule or coupon has changed since the order. With the order's own prices and discounts the engine gets the same amounts.
@@ -27,16 +27,19 @@ The count looks at the last 30 days (London days, today included). It reads **Re
 - No order has waited more than two days to be compared, and none waiting is dated in the future.
 - No order of the shop that came into this system after the comparison started lacks its creation date.
 - The start of the comparison is recorded and can be read.
+- No new order of the last 30 days that was given up after an error of the comparison is still unjudged. Such orders are listed under **Given up after an error**.
 - Every result can be read. A result with an unknown status or kind, a compared order without a region, or a date ahead of now is listed under **Results that cannot be read**.
 - The currency surcharge setting of this system agrees with the currency plugin of the shop in the latest compared new order of each currency.
 
-What is not met is listed under the heading. Orders of trade accounts are shown separately and are not counted. New orders that were given up after seven days (for example because a provider did not answer) are counted on the page and do not stop the result from reading **Ready**.
+What is not met is listed under the heading. Orders of trade accounts are shown separately and are not counted. New orders that could not be compared and were given up (at once when they are more than seven days old) are counted on the page. Those given up because a provider or the shop did not answer, a balance could not be read or the shop no longer has the order do not stop the result from reading **Ready**.
+
+An order given up after an error of the comparison does stop it, because a difference could be hidden behind the error. Waiting does not clear it before the order is more than 30 days old. An administrator puts right what failed and compares the order again with `npm run cart:compare -- --live --order` and the order number; the result then takes the place of the give-up.
 
 **Ready** is information only. Nothing is switched on by it: the owner decides whether the engine is to be used.
 
 ## Limits
 
-- A new order's result stays as it is, even when a later version of the engine would price the order differently.
+- A new order's result stays as it is, even when a later version of the engine would price the order differently. Such results still count. The page says how many new orders of the last 30 days were judged by an older version of the engine.
 - A replayed order's failure disappears when a later replay of the same order passes, or when a later replay marks it as a trade account. A later replay that cannot compare the order leaves the earlier result as it is, and such an order is tried again by each later replay of its dates.
 - A surcharge difference leaves the list after 30 days even when no later order in that currency was compared.
 
