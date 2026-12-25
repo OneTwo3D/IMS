@@ -1,6 +1,6 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import type { SalesOrderLinePegEndReason } from '@/app/generated/prisma/client'
-import { loadPurchaseOrderLineLandedQty } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { loadPurchaseOrderLineLandedQty, purchaseOrderLineUngatedRemainderQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { loadRefundedUnitsByOrderLine } from '@/lib/domain/sales/refund-demand-netting'
 import { logActivityInTransaction } from '@/lib/activity-log'
 
@@ -549,7 +549,7 @@ export async function evaluatePegs(tx: Tx, pegs: LoadedPeg[], userId: string | n
       else if (po.status === 'CANCELLED' || po.status === 'CLOSED') reason = 'PURCHASE_ORDER_CANCELLED'
       else if (
         peg.receivedQty.lt(peg.qty.sub(EPSILON))
-        && (landed.get(peg.purchaseOrderLineId)?.qty ?? ZERO).gte(peg.purchaseOrderLine.qty.sub(EPSILON))
+        && purchaseOrderLineUngatedRemainderQty({ lineQty: peg.purchaseOrderLine.qty, landedQty: landed.get(peg.purchaseOrderLineId)?.qty ?? ZERO }).lte(EPSILON)
       ) reason = 'PURCHASE_LINE_RECEIVED_ELSEWHERE'
 
       if (reason) {
@@ -631,7 +631,8 @@ export async function reconcilePegsForPoLineRewrite(
     const want = requested.get(peg.purchaseOrderLineId)
     let survives = false
     if (want && want.productId === peg.purchaseOrderLine.productId) {
-      const room = Prisma.Decimal.max(ZERO, want.qty.sub(landed.get(peg.purchaseOrderLineId)?.qty ?? ZERO).sub(committed.get(peg.purchaseOrderLineId) ?? ZERO))
+      const unreceived = purchaseOrderLineUngatedRemainderQty({ lineQty: want.qty, landedQty: landed.get(peg.purchaseOrderLineId)?.qty ?? ZERO })
+      const room = Prisma.Decimal.max(ZERO, unreceived.sub(committed.get(peg.purchaseOrderLineId) ?? ZERO))
       if (peg.qty.sub(peg.receivedQty).lte(room.add(EPSILON))) {
         survives = true
         committed.set(peg.purchaseOrderLineId, (committed.get(peg.purchaseOrderLineId) ?? ZERO).add(peg.qty.sub(peg.receivedQty)))
@@ -728,7 +729,7 @@ export function decidePeg(input: {
   purchaseLineOtherPegRemaining: Decimal
 }): PegDecision {
   if (!input.qty.gt(ZERO)) return { ok: false, error: 'Peg quantity must be greater than zero' }
-  const unreceived = Prisma.Decimal.max(ZERO, input.purchaseLineQty.sub(input.purchaseLineLanded))
+  const unreceived = Prisma.Decimal.max(ZERO, purchaseOrderLineUngatedRemainderQty({ lineQty: input.purchaseLineQty, landedQty: input.purchaseLineLanded }))
   const pegPurchase = Prisma.Decimal.max(ZERO, unreceived.sub(input.purchaseLineOtherPegRemaining))
   if (input.qty.gt(pegPurchase.add(EPSILON))) {
     return { ok: false, error: `Only ${pegPurchase.toString()} of that purchase order line is still unreceived and not already pegged to another order` }

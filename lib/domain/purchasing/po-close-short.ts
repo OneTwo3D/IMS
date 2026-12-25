@@ -1,5 +1,5 @@
 import type { Prisma, PurchaseOrderStatus } from '@/app/generated/prisma/client'
-import { loadPurchaseOrderLineLandedQty, PO_LANDED_QTY_EPSILON } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { loadPurchaseOrderLineLandedQty, PO_LANDED_QTY_EPSILON, purchaseOrderLineUngatedRemainderNumber } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { findLiveAsnBlocks, type LiveAsnBlock } from '@/lib/domain/wms/po-receipt-asn-guard'
 import { validatePurchaseOrderStatusTransition } from '@/lib/domain/workflows/action-guards'
 import { roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
@@ -173,7 +173,7 @@ export async function retirePurchaseOrderLocked(
   const lineLanded = po.lines.map((line) => {
     const landed = landedByLine.get(line.id)?.qtyNumber ?? 0
     landedQty += landed
-    droppedQty += Math.max(0, Number(line.qty) - landed)
+    droppedQty += Math.max(0, purchaseOrderLineUngatedRemainderNumber({ lineQty: Number(line.qty), landedQty: landed }))
     return { id: line.id, sku: line.product?.sku ?? null, landedQty: landed }
   })
   const keptReceivedStock = landedQty > PO_LANDED_QTY_EPSILON

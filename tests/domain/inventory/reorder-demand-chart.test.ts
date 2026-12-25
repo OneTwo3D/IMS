@@ -22,7 +22,7 @@ function sale(at: string, qty: number) {
 }
 
 function poLine(expectedDelivery: string | null, qty: number) {
-  return { productId: 'product-1', qty: d(qty), qtyReceived: d(0), qtyReturned: d(0), po: { supplierId: 'supplier-1', expectedDelivery: expectedDelivery ? new Date(expectedDelivery) : null, destinationWarehouseId: 'wh-1', supplier } }
+  return { id: `pol-${expectedDelivery}-${qty}`, productId: 'product-1', qty: d(qty), qtyReceived: d(0), qtyReturned: d(0), po: { supplierId: 'supplier-1', expectedDelivery: expectedDelivery ? new Date(expectedDelivery) : null, destinationWarehouseId: 'wh-1', supplier } }
 }
 
 function build(options: { sales?: unknown[]; po?: unknown[]; stock?: number } = {}): { deps: ReorderDemandChartDeps; client: ReplenishmentReportClient; calls: Calls } {
@@ -39,7 +39,7 @@ function build(options: { sales?: unknown[]; po?: unknown[]; stock?: number } = 
     stockLevel: { findMany: async (args: unknown) => { calls.stockLevel.push(args); return [{ productId: 'product-1', warehouseId: 'wh-1', quantity: d(options.stock ?? 20), reservedQty: d(0), warehouse: { code: 'W1', name: 'Main' } }] } },
     stockMovement: { findMany: async (args: unknown) => { calls.stockMovement.push(args); return options.sales ?? [] } },
     purchaseOrderLine: { findMany: async (args: unknown) => { calls.purchaseOrderLine.push(args); return options.po ?? [] } },
-    purchaseReceipt: empty, salesOrderLine: empty, orderAllocation: empty, shipmentLine: empty, productionOrder: empty, bomItem: empty,
+    wmsAsnLineMap: empty, purchaseReceipt: empty, salesOrderLine: empty, orderAllocation: empty, shipmentLine: empty, productionOrder: empty, bomItem: empty,
     warehouse: { findUnique: async () => ({ name: 'Main Warehouse', code: 'W1' }) },
   } as unknown as ReplenishmentReportClient
   return { deps: { client: client as ReorderDemandChartDeps['client'], now: () => NOW, loadStockoutHistory: noStockoutHistory }, client, calls }

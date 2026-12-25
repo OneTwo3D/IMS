@@ -47,7 +47,7 @@ function client(stock = 20): ReplenishmentReportClient {
     },
     stockLevel: { findMany: async () => [{ productId: 'product-1', warehouseId: 'wh-1', quantity: d(stock), reservedQty: d(0), warehouse: { code: 'W1', name: 'Main' } }] },
     stockMovement: { findMany: async () => SALES },
-    purchaseOrderLine: empty, purchaseReceipt: empty, salesOrderLine: empty, orderAllocation: empty, shipmentLine: empty, productionOrder: empty, bomItem: empty,
+    purchaseOrderLine: empty, wmsAsnLineMap: empty, purchaseReceipt: empty, salesOrderLine: empty, orderAllocation: empty, shipmentLine: empty, productionOrder: empty, bomItem: empty,
     warehouse: { findUnique: async () => ({ name: 'Main Warehouse', code: 'W1' }) },
   } as unknown as ReplenishmentReportClient
 }

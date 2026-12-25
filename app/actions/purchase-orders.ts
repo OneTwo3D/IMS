@@ -66,6 +66,7 @@ import {
   loadPurchaseOrderLineOutstandingQty,
   requirePoLineLandedQty,
   requirePoLineOutstandingQty,
+  purchaseOrderLineUngatedRemainderQty,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { isShortNoteOver, loadCurrentShortNotes } from '@/lib/domain/purchasing/po-line-short-note'
 import { isPurchasableProductStatus } from '@/lib/products/lifecycle'
@@ -1141,7 +1142,7 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
     // Units already received were laid at the floored cost (past tense); units still to come will be (future).
     // The residue is split over the same two quantities, so the sentence never describes more units than it names.
     const received = Prisma.Decimal.min(new Prisma.Decimal(landedQtyByLine.get(floor.lineId)?.qty ?? poLine?.qtyReceived ?? 0), floor.qty)
-    const outstanding = floor.qty.sub(received)
+    const outstanding = purchaseOrderLineUngatedRemainderQty({ lineQty: floor.qty, landedQty: received })
     const entryFor = (qty: Prisma.Decimal): FlooredLandedCreditEntry => ({
       label,
       unabsorbedBase: unabsorbedBaseForQty(floor.unflooredGrossUnitCostBase, qty),

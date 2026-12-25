@@ -2032,7 +2032,7 @@ function RetirePoDialog({
   const [error, setError] = useState('')
   const received = po.lines.reduce((sum, l) => sum + l.qtyReceived, 0)
   const ordered = po.lines.reduce((sum, l) => sum + l.qty, 0)
-  const due = po.lines.reduce((sum, l) => sum + Math.max(0, l.qty - l.qtyReceived), 0)
+  const due = po.lines.reduce((sum, l) => sum + l.qtyToReceive, 0)
   const hasReceived = received > 0
   const fullyReceived = hasReceived && due <= 0.0001
 
@@ -2189,7 +2189,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
   const canCancel = ['DRAFT', 'RFQ_SENT', 'QUOTE_RECEIVED', 'PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'PARTIALLY_RETURNED'].includes(po.status)
   const receivedQtyTotal = po.lines.reduce((sum, l) => sum + l.qtyReceived, 0)
   const orderedQtyTotal = po.lines.reduce((sum, l) => sum + l.qty, 0)
-  const closedShort = po.status === 'CLOSED' && receivedQtyTotal > 0 && po.lines.some((l) => l.qty - l.qtyReceived > 0.0001)
+  const closedShort = po.status === 'CLOSED' && receivedQtyTotal > 0 && po.lines.some((l) => l.qtyToReceive > 0.0001)
   const hasRemaining = po.lines.some((l) => l.qtyToReceive > 0)
   const hasReturnable = po.lines.some((l) => l.qtyReceived - l.qtyReturned > 0)
 
