@@ -45,6 +45,7 @@ test('every refusal reads as operator wording, names its remedy and never carrie
     refundDeleteRefusals.accountingNotQueued('credit note void', 'shadowed'),
     refundDeleteRefusals.accountingNotQueued('credit note void', 'not-configured'),
     refundDeleteRefusals.accountingNotQueued('credit note void', 'refused'),
+    refundDeleteRefusals.awaitingPayment(),
     refundDeleteRefusals.accountingUnfinished(),
     refundDeleteRefusals.journalUnsupported('allocated inventory'),
     refundDeleteRefusals.inTransitReturn(),

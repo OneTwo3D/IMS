@@ -60,7 +60,8 @@ const RATE_LIMIT_WINDOW_MS = 60_000
 const MAX_BODY_BYTES = 4096
 const READ_TIMEOUT_MS = 5000
 
-async function findRefundOfOrder(orderId: string, externalRefundId: string): Promise<CreditNoteRefund | null> {
+/** @internal Exported as a test seam. */
+export async function findRefundOfOrder(orderId: string, externalRefundId: string): Promise<CreditNoteRefund | null> {
   // The storefront's refund id is a number; anything else names no refund.
   if (!/^\d{1,12}$/.test(externalRefundId)) return null
   const refund = await db.salesOrderRefund.findFirst({
