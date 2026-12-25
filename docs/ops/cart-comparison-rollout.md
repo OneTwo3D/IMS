@@ -322,6 +322,11 @@ Failures:
 | The cart engine cannot price this order | The rule, coupon or basket named in the order's detail | Owner: change the rule in the shop, or ask for it to be built |
 | The amounts differ and no reason is known | The order's detail | Developer |
 
+**An order whose shop catalogue does not say whether a product is virtual is not judged at all.** It is no failure and no pass:
+it waits and is tried again like an order a provider did not answer for, and after 7 days it is listed as given up ("the shop did
+not say whether a product is virtual"). Check that the helper plugin is **1.7.0** or newer (step 1) and that its catalogue can be
+read, and that the product is linked. Do this early: an order already older than 7 days is given up at its first try.
+
 A price, rule or coupon changed since the order, a fixed price in another currency and an order placed by staff in the shop's admin count as passed. An order whose channel is missing or unknown is not taken as a staff order.
 So does an order with a product on sale that also had a discount rule: the live shop drops the sale price there, the new engine
 keeps the lower price (the owner's decision). The shop itself is not changed by this.

@@ -128,6 +128,10 @@ test('the source that did not answer is named', async () => {
   assert.match(named('rule_unsupported', { ruleId: '*', why: 'rules_unreadable' }), /discount rules/i)
   assert.match(named('rule_unsupported', { ruleId: '*', why: 'maps_unreadable' }), /catalogue/i)
   assert.match(named('product_terms_unknown', {}), /catalogue/i)
+  // The flag of a virtual product is one of the things the code stands for, whatever the shipping choice.
+  assert.match(named('product_terms_unknown', {}), /virtual/)
+  assert.doesNotMatch(named('product_terms_unknown', {}), /for Calcurates shipping prices/)
+  assert.match((await texts()).traceText('product_terms_unknown'), /virtual/)
   assert.match(named('coupon_unsupported', { index: 0, why: 'other' }), /coupon/i)
   assert.equal(named('coupon_unsupported', { index: 0, why: 'not_readable' }), named('coupon_unsupported', { index: 0, why: 'other' }))
   assert.match(named('rule_unsupported', { ruleId: '1', why: 'customer_roles_unknown' }), /roles/i)

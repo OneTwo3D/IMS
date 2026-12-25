@@ -97,7 +97,7 @@ POST /api/shop/v1/carts/cm.../quote
 X-Cart-Token: <guestToken>
 {}
 200 { "cart": { ... },
-      "quote": { "status": "complete", "engineVersion": 2, "currency": "GBP", "pricedAt": "2026-12-25T09:20:39.764Z", "fxRateToBase": "1",
+      "quote": { "status": "complete", "engineVersion": 4, "currency": "GBP", "pricedAt": "2026-12-25T09:20:39.764Z", "fxRateToBase": "1",
         "lines": [{ "productId": "cm...", "sku": "PART-A", "description": "Part A", "quantity": 3, "unitPrice": "4.99", "priceSource": "base",
           "onSale": false, "regularUnitPrice": "4.99", "ruleDiscount": "0.00", "couponDiscount": "0.00", "net": "14.97", "rulePriceChange": "0.00",
           "taxRate": "0.2", "tax": "2.9940", "hsCodes": ["847790"], "countryOfOrigin": "GB", "weightKg": null }],

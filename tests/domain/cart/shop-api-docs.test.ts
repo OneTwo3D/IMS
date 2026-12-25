@@ -10,6 +10,7 @@ import { COUPON_WHY, LINE_WHY, REJECTIONS } from '../../../lib/domain/cart/compa
 import { SHOP_BODY_KEYS } from '../../../lib/domain/cart/http/dto'
 import { SHOP_ERROR_STATUS } from '../../../lib/domain/cart/http/shop-route'
 import { REASON_ORDER } from '../../../lib/domain/cart/quote/compute-quote'
+import { ENGINE_VERSION } from '../../../lib/domain/cart/quote/types'
 import { OPTION_SOURCES } from '../../../lib/domain/cart/providers/types'
 import { ADDRESS_PART_NAMES, DELIVERY_TERMS, FEE_KINDS, PRICE_SOURCES, TAX_SCHEMES } from '../../../lib/domain/cart/quote/types'
 
@@ -91,4 +92,10 @@ function namedFields(): string[] {
 
 test('every field a fault can name is listed', () => {
   same('Fault `field` paths', namedFields())
+})
+
+test('the example quote shows the engine version of the code', () => {
+  const shown = [...DOC.matchAll(/"engineVersion": (\d+)/g)].map((match) => Number(match[1]))
+  assert.ok(shown.length > 0)
+  assert.deepEqual(shown, shown.map(() => ENGINE_VERSION))
 })

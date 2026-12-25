@@ -66,9 +66,11 @@
 - Creating a sales order and queueing its sales invoice now live in the shared sales library, so that a webshop checkout can use them later. Nothing changes.
 - A product on sale that also has a discount rule now sells at the lower of the two prices in the cart engine (owner's decision): a rule counts on such a line only where it beats the sale. The live shop still does the old thing and drops the sale price; the cart comparison passes an order that differs for this reason alone as `sale_price_kept`. The engine version is now 3. The engine is switched off, so no customer sees a change.
 - The cart engine can start a checkout: the quote of a basket is frozen and stock is held for 15 minutes, seen by other baskets only (not by staff allocation or the live shop). Only domestic baskets and exports delivered duty unpaid can be checked out. Changing a basket cancels its started checkout. No route starts one yet and nothing takes payment. Adds two tables.
-
-Docs: none — internal refactor moving sales order creation and invoice queueing into lib/domain/sales; no behaviour changes.
 - A basket with a product that the shop does not say is virtual or not is no longer quoted complete: its shipping, customs value and voucher VAT would be a guess. Engine version 4.
 - A shipping quote no longer waits without end when the read of its own time limit hangs: after 1 second the default limit applies.
 - Cart comparison: only an order made in the shop admin is taken as a staff order. A price difference on an order of a missing or unknown channel now fails.
 - Checkout start corrections: virtual goods hold no stock in any basket; a kit that cannot be expanded is refused with its lines; the hold runs from the time the locks are had; a repeated call made while the first is still being answered gets that checkout; a refused basket change says the payment status.
+- Cart comparison: an order whose live quote cannot tell whether a product is virtual (helper plugin older than 1.7.0, or the product not in the catalogue) is no longer a shipping failure. It is left, tried again and after 7 days given up with its own reason, never passed.
+- Corrections from review: the staff test quote names the virtual flag, the trace names the product that lacks it, a kit read that fails once no longer refuses a checkout, a checkout start no longer answers a basket that became another's while it was priced, and a new shop recording stores an unanswered virtual flag as not known.
+
+Docs: none — internal refactor moving sales order creation and invoice queueing into lib/domain/sales; no behaviour changes.

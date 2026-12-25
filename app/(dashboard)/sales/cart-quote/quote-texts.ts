@@ -43,7 +43,7 @@ const TRACE: Record<string, string> = {
   shipping_provider_not_gathered: 'No shipping price was asked for',
   shipping_not_asked: 'No shipping price was asked for',
   shipping_provider_unreadable: 'The shipping answer cannot be read',
-  product_terms_unknown: "The shop's categories or origins of a product are not known",
+  product_terms_unknown: "The shop's categories or origins of a product, or whether it is virtual, are not known",
   shipping_price_no_rate: 'No exchange rate for the shipping prices',
   shipping_weight_missing: 'A product has no weight',
   provider_failed: 'A source did not answer',
@@ -124,7 +124,7 @@ export function silentSources(trace: QuoteTraceEntry[]): string[] {
   const sentences = trace.flatMap(({ code, detail }) => {
     if (detail.why === 'rules_unreadable') return ["The shop's discount rules did not answer (is the shop connected?)."]
     if (detail.why === 'maps_unreadable' || detail.why === 'product_terms_unknown' || code === 'product_terms_unknown') {
-      return ["The shop's catalogue did not give what is needed: the shop is not connected or did not answer, a product is not linked to it, or (for Calcurates shipping prices) the shop's helper plugin is older than 1.7.0 and does not tell where a product ships from."]
+      return ["The shop's catalogue did not give what is needed: the shop is not connected or did not answer, a product is not linked to it, or the shop's helper plugin is older than 1.7.0 and does not tell whether a product is virtual or where it ships from."]
     }
     if (detail.why === 'customer_roles_unknown') return ["The customer's roles could not be read from the shop."]
     if (code === 'coupon_unsupported' && (detail.why === 'other' || detail.why === 'not_readable')) return ["A code could not be read or judged from the shop's coupons."]
