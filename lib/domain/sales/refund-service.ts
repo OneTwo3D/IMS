@@ -37,7 +37,6 @@ import { addMoney, currencyMinorUnits, multiplyMoney, roundQuantity, subtractMon
 import { parseLateCostShares } from '@/lib/domain/accounting/group-b-late-cost-transit'
 import { groupBWillCostDispatched } from '@/lib/domain/accounting/daily-batch-group-b-lock'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
-import { isFullRefundAmount } from '@/lib/domain/sales/refund-thresholds'
 import { loadConfirmedJournalIds } from '@/lib/domain/accounting/asserted-journal-confirmation'
 import { resolveUnearnedReversal } from '@/lib/domain/sales/refund-unearned-remainder'
 import { refundDispositionForStatus } from '@/lib/domain/sales/refund-disposition'
@@ -48,7 +47,9 @@ import {
 } from '@/lib/domain/sales/refund-reversal-record'
 import { WAITING_REFUND_JOURNAL_UNSETTLED } from '@/lib/domain/sales/waiting-refund-text'
 import { isWaitingRefund } from '@/lib/domain/sales/refund-staging-pending'
-import { refundWouldExceedOrderTotal } from '@/lib/domain/sales/o2c-guards'
+import { refundLimits } from '@/lib/domain/sales/refund-limits'
+import { REFUND_PAYMENT_SETTLED, REFUND_PAYMENT_WAITING, isRefundAwaitingPayment, wasRefundHeldForPayment } from '@/lib/domain/sales/refund-payment-hold'
+import { REFUND_ORDER_STAMP_SELECT, heldUnearnedReversalKey, markRefundSettledTx, parseRefundHeldEntries, refundHeldEntries } from '@/lib/domain/sales/refund-held-entries'
 import { REFUND_PARK_MANUAL_RESOLUTION_HINT } from '@/lib/domain/sales/refund-manual-resolution'
 import { findGrossOverPaidBalance, findOverAllocatedRefundTarget, invalidQuantityRefusal, nonSaleRowRefusal, overAllocatedRefundTargetMessage, publicRefundLineRefusal } from '@/lib/domain/sales/refund-target-balances'
 import { orderDiscountReversal, refundableBase, refundableNet } from '@/lib/domain/sales/refund-line-net'
@@ -554,7 +555,8 @@ export type CreateSalesOrderRefundResult =
       refundFxRate: number
       createdRefund: { id: string }
       createdRefundLines: CreatedRefundLine[]
-      creditNoteNumber: string
+      /** Null for a refund that waits for its payment: it is numbered when the money is paid. */
+      creditNoteNumber: string | null
       newStatus: 'REFUNDED' | 'PARTIALLY_REFUNDED'
       refundOrderRef: string
       so: {
@@ -2297,10 +2299,13 @@ async function stageRefundAccountingReversals(
      * the order that can still post, throw (rolling everything back) instead of staging without it. The refund waits.
      */
     waitForUnsettledJournals?: boolean
+    /** A refund that waits for its payment: the DR Unearned Revenue / CR Sales pair is returned in `heldSyncs` instead of `accountingSyncs`. */
+    holdUnearned?: boolean
   },
 ): Promise<{
   accountingSyncs: RefundAccountingSyncRequest[]
   snapshotReturnRows: RefundReturnRow[] | null
+  heldSyncs: RefundAccountingSyncRequest[]
 }> {
   let snapshotReturnRows: RefundReturnRow[] | null = null
   const accountingSyncs: RefundAccountingSyncRequest[] = []
@@ -4674,7 +4679,26 @@ async function stageRefundAccountingReversals(
   }
 
   const journalLines: Array<{ accountCode: string; description: string; debit?: number; credit?: number }> = []
-  if (reversalAmounts.unearnedReversal > 0) {
+  // A refund that waits keeps the revenue pair back, as a journal of its own that is queued when the money is paid.
+  const heldSyncs: RefundAccountingSyncRequest[] = []
+  if (params.holdUnearned && reversalAmounts.unearnedReversal > 0) {
+    heldSyncs.push({
+      type: 'UNEARNED_REV_REVERSAL',
+      referenceType: 'SalesOrderRefund',
+      referenceId: params.refundId,
+      idempotencyKey: heldUnearnedReversalKey(params.refundId),
+      chartConnector: settings.connector,
+      payload: {
+        date: businessDateYmd(new Date()),
+        reference: `Unearned reversal: ${params.orderRef}`,
+        narration: `Unearned revenue reversal — refund on order ${params.orderRef}`,
+        lines: [
+          { accountCode: settings.unearnedRevenueAccount, description: `Unearned revenue reversal: ${params.orderRef}`, debit: reversalAmounts.unearnedReversal },
+          { accountCode: settings.salesAccount, description: `Unearned revenue reversal: ${params.orderRef}`, credit: reversalAmounts.unearnedReversal },
+        ],
+      },
+    })
+  } else if (reversalAmounts.unearnedReversal > 0) {
     journalLines.push(
       { accountCode: settings.unearnedRevenueAccount, description: `Unearned revenue reversal: ${params.orderRef}`, debit: reversalAmounts.unearnedReversal },
       { accountCode: settings.salesAccount, description: `Unearned revenue reversal: ${params.orderRef}`, credit: reversalAmounts.unearnedReversal },
@@ -4694,7 +4718,7 @@ async function stageRefundAccountingReversals(
     // full. Naming it "Unearned revenue + allocation reversal" would describe a debit to the
     // unearned account that this journal does not contain, so the label follows the lines.
     const hasInventoryReversal = reversalAmounts.allocationReversal > 0
-    const hasUnearnedReversal = reversalAmounts.unearnedReversal > 0
+    const hasUnearnedReversal = reversalAmounts.unearnedReversal > 0 && !params.holdUnearned
     const subject = hasUnearnedReversal && hasInventoryReversal
       ? 'Unearned revenue + allocation reversal'
       : hasUnearnedReversal
@@ -4763,7 +4787,7 @@ async function stageRefundAccountingReversals(
     })
   }
 
-  return { accountingSyncs, snapshotReturnRows }
+  return { accountingSyncs, snapshotReturnRows, heldSyncs }
 }
 
 /**
@@ -4886,7 +4910,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function parseRefundAccountingRetrySyncs(
+export function parseRefundAccountingRetrySyncs(
   value: Prisma.JsonValue | null | undefined,
 ): RefundAccountingSyncRequest[] {
   if (!Array.isArray(value)) return []
@@ -5026,7 +5050,7 @@ export function unserviceableRefundAccountingRetryError(pins: readonly string[])
  * promoting those to `[]` would be the database vouching for a write it never saw. Such rows stay
  * undecidable, and the retry treats them exactly as it did before.
  */
-function refundAccountingSyncsJson(
+export function refundAccountingSyncsJson(
   syncs: RefundAccountingSyncRequest[],
 ): Prisma.InputJsonValue {
   return JSON.parse(JSON.stringify(syncs)) as Prisma.InputJsonValue
@@ -5039,6 +5063,14 @@ function refundAccountingSyncsJson(
  * accounting evidence checks can distinguish a credit-note-only chargeback from one
  * that still owes reversal evidence.
  */
+/** Writes the staged revenue pair of a waiting refund into its held entries, keeping the order marks recorded at its creation. */
+async function storeHeldUnearnedTx(tx: Prisma.TransactionClient, refundId: string, heldSyncs: RefundAccountingSyncRequest[]): Promise<void> {
+  const row = await tx.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { heldEntries: true } })
+  const held = parseRefundHeldEntries(row.heldEntries)
+  if (!held) throw new Error(`Refund ${refundId} is waiting for payment but holds no readable entries`)
+  await tx.salesOrderRefund.update({ where: { id: refundId }, data: { heldEntries: refundHeldEntries({ unearned: heldSyncs, stampsBefore: held.stampsBefore }) } })
+}
+
 function stagedAReversal(syncs: RefundAccountingSyncRequest[]): boolean {
   return syncs.some((sync) => sync.type === 'COGS_REVERSAL' || sync.type === 'UNEARNED_REV_REVERSAL')
 }
@@ -5077,6 +5109,14 @@ export async function createSalesOrderRefund(
     refundParity?: RefundParityFacts
     creditNotePrefix: string
     accountingSettings?: AccountingSettings | null
+    /**
+     * THE MONEY IS NOT PAID BACK YET (lib/domain/sales/refund-payment-hold.ts). Off by default. The refund is recorded, its cancelled units are freed
+     * and DR Inventory / CR Allocated Inventory goes out as always; the credit note (not numbered) and DR Unearned Revenue / CR Sales wait until
+     * `settleRefund`. Only for a refund that is money and cancelled units: no returned stock, no storefront, chargeback, exchange or removal refund.
+     */
+    waitForPayment?: boolean
+    /** The customer is paid by store credit, made with this refund: nothing waits, and the refund is marked paid in the transaction that creates it. */
+    paidByStoreCredit?: boolean
     /**
      * scjz.70: revenue-only chargeback. The credit note still reverses recognised
      * revenue against AR, but COGS reversal and inventory restock are suppressed —
@@ -5193,6 +5233,12 @@ export async function createSalesOrderRefund(
   // reservation, post-refund-release.ts) and never restocked; only shipped units are restocked. An
   // operator-entered refund keeps its explicit "return this stock" contract and its refusals.
   const storefrontRefund = input.externalRefundId != null && !input.chargeback
+
+  const waits = input.waitForPayment === true
+  if (waits && input.paidByStoreCredit) return { success: false, error: 'A refund paid in store credit does not wait for a payment.' }
+  if (waits && (input.chargeback || input.externalRefundId != null || input.returnWarehouseId || input.exchange || input.paymentRemovalRecordId)) {
+    return { success: false, error: 'Only a refund of money and unshipped units can wait for its payment: not one with returned stock, an exchange, a chargeback, a storefront refund or a removed payment.' }
+  }
 
   let totalBase = refundLines.reduce((sum, line) => sum + line.totalBase, 0)
   const txResult = await runInTransaction(client, async (tx) => {
@@ -6075,7 +6121,6 @@ export async function createSalesOrderRefund(
     if (existingRefunds.some((refund) => refund.accountingRetryRequired)) {
       return { error: 'A previous refund on this order has unresolved accounting and must be retried before another refund can be created.' } as const
     }
-    const previouslyRefunded = existingRefunds.reduce((sum, refund) => sum + refundBoundaryNumber(refund.totalBase), 0)
     // o3d-w00 / o3d-n8p (Codex): the NET ceiling is only sound when EVERY existing refund on this order
     // stores NET totals (totalsBasis='NET'). A NULL-basis row is legacy/unknown — its stored total may be
     // GROSS, and it can't be summed with new NET totals safely: a gross ceiling would let the grossed-up
@@ -6094,11 +6139,11 @@ export async function createSalesOrderRefund(
         quarantine: true as const,
       } as const
     }
-    const netOrderTotal = Math.max(0, refundBoundaryNumber(so.totalBase) - refundBoundaryNumber(so.taxBase))
+    const limits = refundLimits(so, existingRefunds)
     // audit-M-o2c: cumulative refunded must not exceed the order total, with a
     // fixed rounding epsilon (not a 0.1% relative slack, which on a large order
     // is pounds of headroom) so N partial refunds can't creep over.
-    if (refundWouldExceedOrderTotal(totalBase, previouslyRefunded, netOrderTotal)) {
+    if (limits.wouldExceed(totalBase)) {
       return { error: 'Refund total would exceed order total', quarantine: true as const } as const
     }
 
@@ -6597,7 +6642,10 @@ export async function createSalesOrderRefund(
     // o3d-k26m.17: a store-credit refund's credit note is numbered in its own series, SC-<storefront refund id>, as the o3d-store-credit-refund plugin numbers
     // Xeroom's, so it is never mistaken for a cash refund awaiting a bank payment. Nothing is minted for it, so the credit note sequence is not advanced.
     const parity = input.externalRefundId != null ? input.refundParity : undefined
-    const creditNoteNumber = parity?.storeCreditRefund === true
+    // A refund that waits has no number yet, so a request that is withdrawn leaves no gap.
+    const creditNoteNumber = waits
+      ? null
+      : parity?.storeCreditRefund === true
       ? storeCreditCreditNoteNumber(input.externalRefundId!)
       : await mintRequiredDocumentNumber(tx, 'credit_note', {
         fallbackPrefix: input.creditNotePrefix,
@@ -6663,10 +6711,16 @@ export async function createSalesOrderRefund(
         return priced !== null && priced.ok ? priced.rate.toString() : null
       })
     }
+    // The order's marks as they are before this refund's staging: a full refund clears them, and a smaller payment has to put them back.
+    const stampsBefore = waits
+      ? await tx.salesOrder.findUniqueOrThrow({ where: { id: input.orderId }, select: REFUND_ORDER_STAMP_SELECT })
+      : null
     const createdRefund = await tx.salesOrderRefund.create({
       data: {
         orderId: input.orderId,
         creditNoteNumber,
+        // Written at INSERT: a refund that waits never exists without its state.
+        ...(stampsBefore ? { paymentState: REFUND_PAYMENT_WAITING, heldEntries: refundHeldEntries({ unearned: [], stampsBefore }) } : {}),
         externalRefundId: input.externalRefundId ?? null,
         refundedViaGateway: input.externalRefundId != null && typeof input.refundedViaGateway === 'boolean' ? input.refundedViaGateway : null,
         // o3d-k26m.17: written only from a storefront refund the parity switch examined; every other refund keeps the defaults.
@@ -6718,6 +6772,8 @@ export async function createSalesOrderRefund(
       },
       select: { id: true },
     })
+    // Store credit: the money is back with the customer in this very transaction, so nothing waits.
+    if (input.paidByStoreCredit) await markRefundSettledTx(tx, { refundId: createdRefund.id, how: 'STORE_CREDIT', at: new Date() })
     // o3d-hqvrp.395: the removal record is linked to the credit note in the SAME transaction (compare-and-set on the claim read above), so a second caller can never create another.
     if (input.paymentRemovalRecordId) {
       const linked = await tx.paymentRemovalReconciliation.updateMany({
@@ -6811,10 +6867,10 @@ export async function createSalesOrderRefund(
     // THE REPLACEMENT LINES GO ON THE ORDER NOW, before the refund is classified: a return that is replaced is a refund of a LARGER order. They are added (and the posted invoice's update queued) in this
     // transaction, so the refund, its credit note and the exchange commit together or not at all.
     const exchangeApplied = input.exchange
-      ? await input.exchange.apply(tx, { refundId: createdRefund.id, creditNoteNumber })
+      // Never a refund that waits (refused above), so it is numbered.
+      ? await input.exchange.apply(tx, { refundId: createdRefund.id, creditNoteNumber: creditNoteNumber! })
       : null
 
-    const totalRefundedNow = previouslyRefunded + totalBase
     // Chargebacks unwind recognised revenue on the NET (ex-VAT) basis: the refund
     // lines are stored net and the credit note grosses them back up via taxType to
     // reverse the full gross AR. Refund totals (here and in priorRefunded) are net,
@@ -6828,11 +6884,10 @@ export async function createSalesOrderRefund(
     // 0, so this is identical to the gross basis for them. Safe to use the net total unconditionally here:
     // an order with any legacy/unknown-basis refund was already blocked above (o3d-n8p), so at this point
     // every refund on the order is NET-basis.
-    const orderTotal = netOrderTotal + (exchangeApplied?.addedNetBase ?? 0)
     // `newStatus` is the refund *classification* (drives the accounting reversal
     // treatment), NOT the order's lifecycle status — refund state is now the
     // orthogonal refundStatus dimension.
-    const newStatus: 'REFUNDED' | 'PARTIALLY_REFUNDED' = isFullRefundAmount(totalRefundedNow, orderTotal)
+    const newStatus: 'REFUNDED' | 'PARTIALLY_REFUNDED' = limits.wouldBeFull(totalBase, exchangeApplied?.addedNetBase ?? 0)
       ? 'REFUNDED'
       : 'PARTIALLY_REFUNDED'
     // A cancelled order has nothing to refund — preserve the prior reject (the old
@@ -7188,6 +7243,7 @@ export async function createSalesOrderRefund(
           newStatus: txResult.newStatus,
           chargeback: input.chargeback,
           activeConnector: input.activeAccountingConnector ?? null,
+          holdUnearned: waits,
           // As on the retry: a journal of the order still on its way leaves the refund WAITING (the catch below), not finished short.
           waitForUnsettledJournals: Boolean(input.accountingSettings!.connector),
         })
@@ -7207,6 +7263,8 @@ export async function createSalesOrderRefund(
           })
           await persistReturnShipmentQty(tx, txResult.createdRefund.id, documentRows)
         }
+        // A refund that waits: the revenue pair is kept with it, in the commit that records the rest.
+        if (waits) await storeHeldUnearnedTx(tx, txResult.createdRefund.id, result.heldSyncs)
         await tx.salesOrderRefund.update({
           where: { id: txResult.createdRefund.id },
           data: {
@@ -7289,7 +7347,7 @@ export async function createSalesOrderRefund(
             // invariant/reconciliation evidence checks can tell a credit-note-only
             // chargeback from one that owes reversal evidence — independent of
             // accountingRetrySyncs, which is cleared once the syncs queue.
-            reversalStaged: stagedAReversal(result.accountingSyncs),
+            reversalStaged: stagedAReversal([...result.accountingSyncs, ...result.heldSyncs]),
           },
         })
         // The restock commits with the staged journals: if it fails, none of them is recorded and the retry redoes both.
@@ -7724,6 +7782,8 @@ export async function retrySalesOrderRefundAccounting(
           eas182StatedTaxForeign: true,
           accountingRetryRequired: true,
           accountingRetrySyncs: true,
+          paymentState: true,
+          heldEntries: true,
           // o3d-2sm1: the witness `stageRefundAccountingReversals` writes in the same transaction as
           // the un-stage, and `createSalesOrderRefund` writes at INSERT. Read here so the
           // short-circuit below can tell a refund whose staging committed from one that never
@@ -7819,7 +7879,8 @@ export async function retrySalesOrderRefundAccounting(
       // The same question on the retry: a staged credit note is never replayed against an order whose invoice shape cannot be established.
       const retryShape = input.creditNotePostingEnabled ? await resolveOrderCouponShape(tx, refund.order.id) : null
       const couponShapeRefusal = retryShape?.shape === 'unresolved' ? couponShapeUnresolvedRefusal('The credit note', retryShape.reason) : null
-      const postedTaxRefusal = couponShapeRefusal ?? (input.creditNotePostingEnabled && refund.eas182StatedTaxForeign == null
+      // A refund still waiting for its payment queues no credit note now, so nothing is fenced now: settling it comes back here and is fenced then.
+      const postedTaxRefusal = isRefundAwaitingPayment(refund) ? null : couponShapeRefusal ?? (input.creditNotePostingEnabled && refund.eas182StatedTaxForeign == null
         ? await fenceRetryPostedTax(
             tx,
             refund.order.id,
@@ -7838,6 +7899,19 @@ export async function retrySalesOrderRefundAccounting(
       }
 
       const persistedSyncs = parseRefundAccountingRetrySyncs(refund.accountingRetrySyncs)
+      // A REFUND THAT WAITED, OR STILL WAITS, IS NEVER STAGED TWICE. What is recorded on it is what is owed, even when that is nothing: an empty list
+      // is not "staging was lost" (which the branches below would answer by staging the reversals again).
+      if (wasRefundHeldForPayment(refund) && (refund.paymentState === REFUND_PAYMENT_SETTLED || (refund.accountingRetrySyncs != null && refund.reversalStagingState !== REVERSAL_STAGING_NOT_STAGED))) {
+        if (postedTaxRefusal) return { success: false, error: postedTaxRefusal }
+        return {
+          success: true,
+          orderId: refund.orderId,
+          refundId: refund.id,
+          refundOrderRef: getSalesOrderReference(refund.order),
+          accountingSyncs: persistedSyncs,
+          returnedRows: [],
+        }
+      }
       if (persistedSyncs.length > 0) {
         // Only a CREDIT NOTE can be re-grossed into the wrong total; a COGS/unearned reversal carries
         // no tax identity at all, so a retry that re-queues only those is not held up by the fence.
@@ -8018,6 +8092,7 @@ export async function retrySalesOrderRefundAccounting(
         chargeback: refund.chargeback,
         activeConnector: input.activeAccountingConnector ?? null,
         ...(costedOnlyRestage ? { costedShipmentsOnly: true } : {}),
+        holdUnearned: isRefundAwaitingPayment(refund),
         // Accounting off: nothing will ever post, so there is nothing to wait for. Sync merely switched off is not that:
         // the journal posts once it is on again.
         waitForUnsettledJournals: Boolean(input.accountingSettings.connector),
@@ -8069,11 +8144,12 @@ export async function retrySalesOrderRefundAccounting(
           })
         }
       }
+      if (isRefundAwaitingPayment(refund)) await storeHeldUnearnedTx(tx, refund.id, staged.heldSyncs)
       await tx.salesOrderRefund.update({
         where: { id: refund.id },
         data: {
           accountingRetrySyncs: refundAccountingSyncsJson(staged.accountingSyncs),
-          reversalStaged: stagedAReversal(staged.accountingSyncs),
+          reversalStaged: stagedAReversal([...staged.accountingSyncs, ...staged.heldSyncs]),
         },
       })
       // bcz9.4: the COGS subledger row is recorded by queueRefundAccountingActions when

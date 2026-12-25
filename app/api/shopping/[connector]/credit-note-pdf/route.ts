@@ -1,3 +1,4 @@
+import { refundPaymentHold } from '@/lib/domain/sales/refund-payment-hold'
 import { NextRequest, NextResponse } from 'next/server'
 
 import { db } from '@/lib/db'
@@ -66,7 +67,9 @@ async function findRefundOfOrder(orderId: string, externalRefundId: string): Pro
     where: { orderId, externalRefundId: Number(externalRefundId), deletedAt: null }, // a deleted (voided) credit note is not served to the storefront
     select: { id: true, creditNoteNumber: true },
   })
-  return refund ? { refundId: refund.id, creditNoteNumber: refund.creditNoteNumber } : null
+  // A refund that waits for its payment has no credit note: the storefront is told there is none.
+  if (!refund || await refundPaymentHold(db, refund.id)) return null
+  return { refundId: refund.id, creditNoteNumber: refund.creditNoteNumber }
 }
 
 async function requestCreditNoteOnDemand(orderId: string, refundId: string): Promise<OnDemandRequestOutcome> {

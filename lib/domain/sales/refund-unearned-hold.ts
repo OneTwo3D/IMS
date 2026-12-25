@@ -1,3 +1,4 @@
+import { refundPaymentHold } from '@/lib/domain/sales/refund-payment-hold'
 import { Prisma } from '@/app/generated/prisma/client'
 import type { StillParkedKind, StillParkedEntry } from '@/lib/domain/sales/refund-unearned-notice'
 import { businessDateYmd } from '@/lib/business-date'
@@ -230,6 +231,9 @@ async function releaseParkedRefund(
       where: { id: refundId },
       select: { id: true, unearnedReversalParkedAmount: true, deletedAt: true },
     })
+    // A refund that waits for its payment posts no revenue entry: its parked reversal stays parked until the money has been paid back.
+    const hold = await refundPaymentHold(tx, refundId)
+    if (hold) return { released: false as const, reason: `${hold.message} It stays parked; confirm again after the payment.`, kind: 'held' as const }
     // Another confirmation released it first (or it was deleted): nothing to do, and nothing queued twice.
     if (!refund || refund.deletedAt || refund.unearnedReversalParkedAmount == null) return { released: false as const, reason: 'already released', kind: 'released' as const }
     const parkedAmount = round2(Number(refund.unearnedReversalParkedAmount))
@@ -302,7 +306,7 @@ const RELEASE_TX_OPTIONS = { maxWait: 30_000, timeout: 60_000 } as const
  * is `held` (no figure) while another asserted journal on the order is unconfirmed, while a counted row is unreadable, or while an
  * earlier refund's reversal cannot be established: the same cases that stop the staging sweep.
  */
-async function openUnearnedBalance(
+export async function openUnearnedBalance(
   tx: Prisma.TransactionClient,
   orderId: string,
   refundId: string,

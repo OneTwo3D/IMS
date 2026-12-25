@@ -3026,6 +3026,16 @@ model SalesOrderRefund {
   // committed after it produced a row that looked legacy and was not. No writer sets this column;
   // it is decided by construction, not by a clock. See the migration and its verify.sql.
   reversalStagingStatePredatesColumn Boolean @default(false) @map("reversal_staging_state_predates_column")
+  /// A refund that waits for its payment. NULL: a refund on the old route, treated as paid (every refund before this column, and every one not asked to wait).
+  /// WAITING: the money has not been paid back yet: no credit note number, and the entries in heldEntries are not queued. SETTLED: paid (settledAt says when).
+  /// Ask lib/domain/sales/refund-payment-hold.ts, never this column alone. A database CHECK holds the four columns below to these combinations.
+  paymentState    String?    @map("payment_state")
+  /// When the money was paid back. "Paid" means this is set; written only by lib/domain/sales/refund-settlement.ts.
+  settledAt       DateTime?  @map("settled_at")
+  /// Which route paid: WOOCOMMERCE, PROVIDER, BY_HAND or STORE_CREDIT.
+  settledBy       String?    @map("settled_by")
+  /// The entries of a refund that waits, and the order marks as they were before it (lib/domain/sales/refund-settlement.ts). NULL: the refund never waited.
+  heldEntries     Json?      @map("held_entries")
   refundedAt      DateTime   @default(now())
   createdAt       DateTime   @default(now())
   /// SOFT DELETE (owner decision 2026-11-18): set when an operator deletes a refund recorded in error. The row and its credit note

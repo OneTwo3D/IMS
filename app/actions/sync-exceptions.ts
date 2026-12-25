@@ -9,6 +9,7 @@ import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { Prisma } from '@/app/generated/prisma/client'
 import { accountingPostingKeyForRow } from '@/lib/accounting/posting-key'
 import { revalidatePath } from 'next/cache'
+import { refundPaymentHold } from '@/lib/domain/sales/refund-payment-hold'
 import { db } from '@/lib/db'
 import { mergeStuckDispatchRows } from '@/lib/domain/wms/exception-inbox'
 import {
@@ -5932,6 +5933,9 @@ export async function confirmCreditNoteIsThisRefunds(refundId: string, creditNot
     const hold = Array.isArray(refund?.creditNoteDuplicateHold) ? refund!.creditNoteDuplicateHold as Array<Record<string, unknown>> : []
     const candidate = hold.find((cn) => typeof cn?.creditNoteId === 'string' && cn.creditNoteId.toLowerCase() === creditNoteId.trim().toLowerCase())
     if (!refund || !candidate || typeof candidate.rowId !== 'string') return { success: false, error: 'This credit note is no longer held for that refund. Reload the page.' }
+    // A refund still waiting for its payment owes no credit note yet, so none can be adopted as its own.
+    const paymentHold = await refundPaymentHold(db, refundId)
+    if (paymentHold) return { success: false, error: paymentHold.message }
     const candidateId = candidate.creditNoteId as string
     const row = await db.accountingSyncLog.findUnique({ where: { id: candidate.rowId }, select: { id: true, connector: true, type: true, status: true, attemptRevision: true } })
     if (!row) return { success: false, error: 'The sync row this hold named no longer exists. Reload the page.' }
