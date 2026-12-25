@@ -56,7 +56,7 @@ import { BookArrivalDialog } from '@/components/returns/book-arrival-dialog'
 import { CompletedOrderLeftoversPanel } from './completed-order-leftovers-panel'
 import { PeggedBadge, SoPegsCard } from '@/components/sales/so-pegs-card'
 import type { SalesOrderPegRow } from '@/app/actions/pegging'
-import { summariseFulfilment, FULFILMENT_TONE_CLASS, canMarkShipped, canRefundOrder, markShippedConfirmText, FINISH_WITHDRAWAL_REFUSAL, NOTHING_TO_ALLOCATE_NOTICE } from '@/lib/domain/sales/fulfilment-summary'
+import { summariseFulfilment, FULFILMENT_TONE_CLASS, canMarkShipped, canRefundOrder, markShippedConfirmText, FINISH_WITHDRAWAL_REFUSAL, NOTHING_TO_ALLOCATE_NOTICE, showWithdrawalHold } from '@/lib/domain/sales/fulfilment-summary'
 import { WAITING_REFUND_REFUSAL } from '@/lib/domain/sales/waiting-refund-text'
 import { nextStatusActions } from '@/lib/domain/sales/status-flow'
 import { orderPackingSlipAvailable, packingSlipUrl } from '@/lib/domain/sales/packing-slip-scope'
@@ -1432,6 +1432,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
   const canRefund = hasPermission(currentUserRole, 'sales.refund') && canRefundOrder({ status: so.status, refundStatus: so.refundStatus, partlyShipped: so.partlyShipped === true, exchangeOffered: exchangeOffer?.offered === true })
   const markShippedInput = { status: so.status, shipmentStatuses: shipments.map((shipment) => shipment.status), outstandingQty: so.shipmentOutstandingQty, archived: so.archived }
   const withdrawalUndecided = Boolean(so.withdrawalHoldAt) && !so.withdrawalApproved
+  const withdrawalHoldShown = showWithdrawalHold(so)
   const showMarkShipped = hasPermission(currentUserRole, 'sales.process') && canMarkShipped({ ...markShippedInput, withdrawalUndecided })
   // Said in place of the button when only the undecided request takes it away.
   const markShippedWithheld = hasPermission(currentUserRole, 'sales.process') && !showMarkShipped && canMarkShipped(markShippedInput)
@@ -1800,7 +1801,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
           </span>
         )}
 
-        {so.withdrawalHoldAt && (
+        {withdrawalHoldShown && so.withdrawalHoldAt && (
           <span
             className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-3 py-1 text-sm font-medium text-amber-700 dark:text-amber-400"
             title={`The customer filed an EU right-of-withdrawal request on ${new Date(so.withdrawalHoldAt).toLocaleString()}. This order will not be sent to or released back to the warehouse until the hold is released.`}
@@ -1813,7 +1814,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
         <div className="flex items-center gap-1.5 ml-auto flex-wrap">
           {/* Withdrawal hold release — before the workflow actions, because
               while it is set the workflow cannot move the order anyway. */}
-          {so.withdrawalHoldAt && hasPermission(currentUserRole, 'sales.process') && (
+          {withdrawalHoldShown && hasPermission(currentUserRole, 'sales.process') && (
             <Button
               size="sm"
               variant="outline"
