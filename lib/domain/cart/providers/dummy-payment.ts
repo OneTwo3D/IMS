@@ -28,12 +28,12 @@ export function dummyPaymentAllowed(env: Record<string, string | undefined>): bo
 type Payment = { state: PaymentState; amount: Money; currency: string; captured: Money | null; refunded: string }
 const payments = new Map<string, Payment>()
 
-const STATES: readonly unknown[] = ['authorised', 'failed', 'pending'] satisfies PaymentState[]
+const STATES: readonly unknown[] = ['authorised', 'failed', 'pending'] satisfies PaymentState[] // not PAYMENT_STATES: payment.ts imports this module
 const isAmount = (value: unknown): value is Money => typeof value === 'string' && /^\d{1,14}(\.\d{1,4})?$/.test(value)
 
-function signatureHolds(secret: string, rawBody: string, given: string | null): boolean {
+function signatureHolds(secret: string, rawBody: Uint8Array, given: string | null): boolean {
   if (given === null || !/^[0-9a-f]{64}$/i.test(given)) return false
-  const expected = createHmac('sha256', secret).update(rawBody, 'utf8').digest()
+  const expected = createHmac('sha256', secret).update(rawBody).digest()
   const signed = Buffer.from(given, 'hex')
   return signed.length === expected.length && timingSafeEqual(signed, expected)
 }
@@ -49,13 +49,13 @@ export function dummyPaymentProvider(env: Record<string, string | undefined> = p
       const reference = dummyReference(checkoutId)
       let payment = payments.get(reference)
       if (!payment) payments.set(reference, (payment = { state: hint === 'fail' ? 'failed' : hint === 'pending' ? 'pending' : 'authorised', amount, currency, captured: null, refunded: '0' }))
-      return { reference, state: payment.state, redirectUrl: null }
+      return { reference, state: payment.state, amount: payment.amount, currency: payment.currency, redirectUrl: null }
     },
     status: async (reference) => {
       guard()
       const payment = payments.get(reference)
       if (!payment) throw new Error('unknown_reference')
-      return { state: payment.state, amount: payment.amount, currency: payment.currency }
+      return { state: payment.state, amount: payment.amount, currency: payment.currency, redirectUrl: null }
     },
     capture: async (reference, amount) => {
       guard()
@@ -84,7 +84,7 @@ export function dummyPaymentProvider(env: Record<string, string | undefined> = p
       if (!secret || !signatureHolds(secret, rawBody, headers.get(DUMMY_SIGNATURE_HEADER))) return { ok: false }
       let body: unknown
       try {
-        body = JSON.parse(rawBody)
+        body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBody))
       } catch {
         return { ok: false }
       }

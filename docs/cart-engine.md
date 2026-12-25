@@ -565,60 +565,28 @@ A new basket's customer id must be one the `X-Cart-Customer` header can carry: 1
 - `frozen_quote` is kept. It holds no name, address, e-mail, phone, VAT number, EORI or coupon code.
 - `endCheckout` (`checkout/holds.ts`) is the one way a checkout ends without an order: `CANCELLED`, `EXPIRED` or `FAILED`, no `frozen_input`, no holds, only from the statuses the caller names.
 
-**The call.** It takes the basket and its owner, the amount the caller is about to pay (`expectedTotal`, compared with the quote's `amountDue` as money) and the currency. In this order:
+**The call.** `payCheckout` takes the checkout, its basket's owner, where the provider sends the customer back to (`returnUrl`), an optional `hint` for the provider and the time. In one transaction the basket's row and the checkout's row are locked, the checkout is judged (the hold by a clock read under the locks), moved to `PAYMENT_PENDING` and committed. The provider is then asked outside any transaction, and what it says is applied in a second transaction. So a call that dies in between loses nothing: the next call on a `PAYMENT_PENDING` checkout asks again, with `start` where no reference was stored (idempotent, so no second payment) and with `status` where one was. Such a call does not judge the hold or the basket's version, because money may have been taken. One `start` or `status` is waited for 20 seconds; no answer in time, a throw and a state other than `authorised`, `failed` and `pending` are all no answer.
 
-1. The basket must be the owner's, `ACTIVE` and not past its date.
-2. A `STARTED` checkout of the same basket version, with a live hold and the caller's amount and currency, is answered again (`resumed: true`) without pricing, and its hold is not extended. So a repeated call holds stock once.
-3. A checkout that is `PAYMENT_PENDING` or `PAID` stops the call.
-4. The basket is priced, outside any transaction. Before an `incomplete` or `total_changed` answer the basket's checkouts are looked at once more: of two calls at once, the other may have committed meanwhile (the price provider failed for this one, or answered another price), and its checkout is then answered as in points 2 and 3.
-5. One transaction locks the basket's row and its checkouts, checks the version and points 2 and 3 again, takes the product locks, reads the time again (it decides which holds still count and when the new hold ends; the pricing keeps its own instant), looks at the stock, ends an older `STARTED` checkout (`EXPIRED` if its hold had passed, else `CANCELLED`) and writes the new checkout with its holds. If the basket changed while it was priced, everything is done once more.
+**For jobs: `resumePayment({ checkoutId, provider, now })`** does the same without an owner, so that an interrupted payment of a guest can be finished (the IMS does not keep a guest's token). **It must never be reachable from a shop route:** it acts on any checkout by its id. It asks only about a `PAYMENT_PENDING` checkout whose provider is the one given, with `start` (`returnUrl` null, no `hint`) or `status`. It never moves a `STARTED` checkout (answered `STARTED`), and reports every other one without changing anything.
 
-Every answer but a checkout writes nothing; an older checkout stays as it was.
-
-| Answer | Meaning |
+| Answer with `ok` | Meaning |
 | --- | --- |
-| `not_found` | Not a basket of this owner that can be checked out. |
-| `incomplete` | The quote is incomplete; it is returned with its reasons. A basket that no longer qualifies for the free shipping it had chosen is `shipping_option_unknown`. |
-| `total_changed` | The amount or currency differs; the new quote is returned. |
-| `cross_border_not_supported` | Not `domestic` and not `export` delivered duty unpaid. `details`: `scheme`, `deliveryTerms`. Lifted when such sales can be invoiced (`CROSS_BORDER_INVOICING_READY`). |
-| `store_credit_not_supported` | Store credit is applied and there is no ledger to take it from. `details.creditTotal`. |
-| `no_exchange_rate` | A quote without an exchange rate. `details.currency`. |
-| `contact_missing` | `details.missing` names `contact.name`, `contact.email` or both. |
-| `out_of_stock` | `shortages`: for each short product its `productId`, what the basket can get (`available`) and the basket lines that need it (`lineIndexes`). |
-| `checkout_in_progress` | `details.status`. |
-| `kit_not_usable` | A kit of the basket cannot be expanded: it holds itself, nests too deep or its recipe keeps changing. `details.lineIndexes`. |
-| `basket_changed` | The basket changed twice while it was priced. `details.currentVersion`. |
+| `PAID` | Paid. |
+| `FAILED` | The payment failed. It answers so again and asks nobody. |
+| `PAYMENT_PENDING` | Not known yet, never to be read as failed. `pending` says why: `provider` (nothing is wrong: wait, or follow `redirectUrl`), `provider_unreachable` (no answer: call again), `other_provider` (the configured provider is not the one that was asked, or there is none) or `under_review` (flagged for staff). `redirectUrl` is set only with `provider`, where the provider gave one. |
 
-**Stock.** A kit needs its leaf components times the quantity; what several lines need of one product is added up. A product without stock keeping (`NON_INVENTORY`) gets no hold and is never short. A line of a virtual product (`lines[].virtual` of the quote) holds nothing and is never short, in any basket; a virtual product inside a kit follows the line of its kit.
-
-What a basket can get of a product is `quantity - reservedQty`, never below 0 per warehouse, over the warehouses a storefront order is allocated from (active, available for sale, synced to the store, and without quarantine while the return condition switch is on), less the holds of other checkouts that have not ended, never below 0. A product that may be oversold is never short but is held, so that the sums are right.
-
-**A hold lasts 15 minutes** (`STOCK_HOLD_MINUTES`). Only baskets see it: it changes no `reservedQty`, so staff allocation and the live shop do not know of it, and either can take the stock. A paid basket whose stock has gone still becomes an order, with the shortfall as a backorder.
-
-**Locks**, in this order for all code of the webshop: the customer's row, the basket's row, the checkout's row, then one advisory lock (`cart_hold:<productId>`) per product held, in the order of the lock keys (`hashtext` of that text), which is the same for every caller even where two products share a key.
-
-**Store credit** is taken from a `BalanceLedger` (`providers/balance-ledger.ts`) when a checkout is paid; starting one reserves nothing. The only ledger is the one in memory for tests (`testBalanceLedger`), which refuses an instance that is not declared non-production.
-
-## Payment
-
-`payCheckout` (`lib/domain/cart/checkout/pay.ts`) pays a started checkout and `applyPaymentNotification` applies what a payment provider reports. No route calls either yet, and no order is made yet. **The only provider is the dummy, which takes no money.**
-
-**Settings.** `cart_payment_provider` is empty (no provider, the default) or `dummy`, set with `npm run settings:set` and the administrator confirmation; any other value is no provider. The dummy signs its notifications with `cart_dummy_payment_secret`, stored encrypted with `npm run cart:secret:set -- --key cart_dummy_payment_secret --by <name> --reason "<text>"`, the value piped in.
-
-**The call.** It takes the checkout, its basket's owner, where the provider sends the customer back to (`returnUrl`), an optional `hint` for the provider and the time. In one transaction the basket's row and the checkout's row are locked, the checkout is judged, moved to `PAYMENT_PENDING` and committed. The provider is then asked outside any transaction, and what it says is applied in a second transaction. So a call that dies in between loses nothing: the next call on a `PAYMENT_PENDING` checkout asks again, with `start` where no reference was stored (idempotent, so no second payment) and with `status` where one was. Such a call does not judge the hold or the basket's version, because money may have been taken.
-
-| Answer | Meaning |
-| --- | --- |
-| `PAID`, `PAYMENT_PENDING`, `FAILED` (with `ok`) | The state of the checkout. `redirectUrl` is set where `start` gave one for a pending payment. A `FAILED` checkout answers `FAILED` again and asks nobody. |
-| `not_found` | Not a checkout of a basket of this owner that can be paid. |
-| `stale` | The basket has changed since the checkout was started (also a `CANCELLED` checkout). |
-| `expired` | The hold has ended and no payment was started. |
-| `payment_not_configured` | No provider, or store credit is applied and there is no ledger. The checkout stays `STARTED`. |
-| `already_paid` | `PAID` or `COMPLETED`, judged by the status. |
+| Refusal `code` | `details` | Meaning |
+| --- | --- | --- |
+| `not_found` | `{}` | Not a checkout of a basket of this owner that can be paid. |
+| `stale` | `{ checkoutVersion, currentVersion }` | The basket has changed since the checkout was started (also a `CANCELLED` checkout). `currentVersion` is null where the basket is gone. |
+| `expired` | `{ holdExpiresAt }` | The hold has ended and no payment was started. |
+| `payment_not_configured` | `{ reason }`: `no_provider` or `store_credit` | No provider, or store credit is applied. The checkout stays `STARTED`. |
+| `already_paid` | `{ checkoutId }` | `PAID` or `COMPLETED`, judged by the status. |
+| `payment_under_review` | `{ checkoutId }` | The checkout ended without an order and is flagged `duplicate_payment`: money is being checked, and the customer must not pay again. Never answered as `FAILED`. |
 
 A later stage can add codes. A caller treats a code it does not know as a refusal.
 
-**Nothing to pay** (`amountDue` 0) is `PAID` at once, with no provider. **Store credit** is refused without a ledger; nothing is reserved on a ledger yet. **The hold** is neither shortened nor extended by paying.
+**Nothing to pay** (`amountDue` 0) is `PAID` at once, with no provider. **Store credit** is always refused for now, also where it covers everything: nothing reserves or captures it yet. **The hold** is neither shortened nor extended by paying.
 
 **States.** Every change locks the basket's row and then the checkout's, and moves the status only from the status it read.
 
@@ -628,29 +596,31 @@ A later stage can add codes. A caller treats a code it does not know as a refusa
 | `STARTED` | Nothing to pay | `PAID` |
 | `PAYMENT_PENDING` | Authorised, amount and currency as the checkout's | `PAID`, `paidAt` set |
 | `PAYMENT_PENDING` | Failed | `FAILED`, no holds, no `frozen_input` |
-| `PAYMENT_PENDING` | The provider threw | unchanged, `lastErrorCode` `provider_unreachable` (never `FAILED`: nobody knows whether money was taken) |
+| `PAYMENT_PENDING` | No answer from `start` or `status` | unchanged, `lastErrorCode` `provider_unreachable` (never `FAILED`: nobody knows whether money was taken) |
+| `PAYMENT_PENDING` | `start` answers another reference than the stored one, or one another checkout holds | unchanged, the answer neither stored nor applied, flagged `duplicate_payment` |
 | `FAILED`, `EXPIRED`, `CANCELLED` | Authorised | `PAID`, see Late money |
 | `PAID`, `COMPLETED` | Authorised or pending | unchanged |
 | `PAID`, `COMPLETED` | Failed | unchanged, flagged `payment_reversed` |
-| any | Another amount (compared as money) or currency (compared exactly) | unchanged, flagged `payment_mismatch` |
+| any | Authorised with another amount (compared as money) or currency (compared exactly) | unchanged, flagged `payment_mismatch` |
 
-A flag is `needsAttentionAt` with `lastErrorCode`, for staff.
+A flag is `needsAttentionAt` with `lastErrorCode`, for staff. `duplicate_payment` is never written over by another code. Amount and currency are judged only for `authorised`. Where a call's own `failed` meets a checkout that became `PAID` while the provider was asked, `status` is asked once more and only that answer is applied, so an old answer does not flag a reversal.
 
 **Late money.** Money that arrives for a checkout that ended without an order marks it `PAID`, so that an order follows. A `STARTED` checkout of the same basket is cancelled first. Where the basket has become an order, or another checkout of it is `PAYMENT_PENDING` or `PAID`, the status is left alone and the checkout is flagged `duplicate_payment`, for staff to refund; once flagged so, a repeated report changes nothing. `frozen_input` is rebuilt from the basket where it is still active and at the same version; else the checkout is `PAID` and flagged `input_gone`. No hold is made again.
 
 Two cases are not covered: a checkout without an order that was deleted with its basket (by erasure, or 30 days after the basket expired) is not found any more, and a notification for a payment whose reference was never stored (the call died, and nobody called again) is answered 404.
 
-**Notifications.** The signature is checked over the body as received before anything in it is read. The answer is a status code and never says why: 400 for a signature or a shape that does not hold, 404 for a reference that no checkout of this provider has (also before `payCheckout` has stored it, so the provider sends it again), 200 for everything understood, also where it was flagged.
+**Notifications.** The signature is checked over the bytes as received before anything in them is read. The answer is a status code and never says why: 400 for a signature or a shape that does not hold and for a state nobody knows, 404 for a reference that no checkout of this provider has (also before it is stored, so the provider sends it again), 200 for everything understood, also where it was flagged.
 
 **Never stored and never logged:** the body, the headers, the signing secret and a provider's error text.
 
 **What every real provider must meet** (`PaymentProvider`, `providers/payment.ts`):
 
-- `start` is idempotent per `checkoutId`: a repeated start answers the same reference and takes no second payment. It answers the reference, the state (`authorised`, `failed` or `pending`) and, for a hosted page, a `redirectUrl`.
-- `status(reference)` answers the state, the amount and the currency of the payment.
+- `start` is idempotent by `checkoutId` alone, also for simultaneous calls and where `returnUrl` or `hint` differ: it answers the same reference and takes no second payment. A reference is never that of another checkout, at any provider. It answers the reference, the state (`authorised`, `failed` or `pending`), the amount, the currency and, for a hosted page, a `redirectUrl`.
+- `status(reference)` answers the state, the amount and the currency of the payment, and may answer a `redirectUrl` with which a customer can go back to a payment that is still pending.
+- The amount and currency of an `authorised` answer are what was authorised. In other states they are not judged.
 - `capture(reference, amount)` never takes more than was authorised, and repeated with the same amount takes nothing more.
 - `refund(reference, amount)` never returns more than was captured. It has no key against repeats: two calls are two refunds, so a caller records what it has asked for.
-- `verifyNotification` accepts only what the provider signed, compares in constant time, and answers the reference, state, amount and currency. A notification may be repeated, late or out of order.
+- `verifyNotification` takes the body as bytes, accepts only what the provider signed, compares in constant time, and answers the reference, state, amount and currency. A notification may be repeated, late or out of order.
 - A code, never free text, says why a `capture` or `refund` was refused.
 
 **The dummy** (`providers/dummy-payment.ts`) runs only where `IMS_INSTANCE_ROLE` names `stage`, `development` or `e2e`; on production, on a mistyped role and on an instance that declares none, every method throws, asked on every call. Without a `hint` it authorises, `fail` fails and `pending` stays pending. Its reference is `dummy_<checkoutId>`. A notification is JSON `{reference, state, amount, currency}` with the header `x-cart-payment-signature`: the HMAC-SHA256 of the body under the secret, in hex; without a secret every notification is refused. It remembers its payments in the process only, so after a restart `status` throws for an earlier one, which leaves that checkout `PAYMENT_PENDING`.

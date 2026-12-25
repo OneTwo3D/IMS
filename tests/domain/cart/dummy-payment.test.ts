@@ -19,7 +19,7 @@ const METHODS: [string, (provider: Provider) => Promise<unknown>][] = [
   ['status', (p) => p.status('dummy_refused')],
   ['capture', (p) => p.capture('dummy_refused', '1.00')],
   ['refund', (p) => p.refund('dummy_refused', '1.00')],
-  ['verifyNotification', (p) => p.verifyNotification({ headers: new Headers(), rawBody: '{}' })],
+  ['verifyNotification', (p) => p.verifyNotification({ headers: new Headers(), rawBody: Buffer.from('{}') })],
 ]
 
 const REFUSED: [string, Record<string, string | undefined>][] = [
@@ -67,7 +67,8 @@ test('the hint decides the outcome', async () => {
   for (const [hint, state] of [[undefined, 'authorised'], ['fail', 'failed'], ['pending', 'pending']] as const) {
     const started = await provider.start(request(randomUUID(), hint))
     assert.deepEqual([started.state, started.redirectUrl], [state, null], String(hint))
-    assert.deepEqual(await provider.status(started.reference), { state, amount: '37.69', currency: 'GBP' }, String(hint))
+    assert.deepEqual(await provider.status(started.reference), { state, amount: '37.69', currency: 'GBP', redirectUrl: null }, String(hint))
+    assert.deepEqual([started.amount, started.currency], ['37.69', 'GBP'], String(hint))
   }
 })
 
@@ -105,7 +106,7 @@ test('a notification is accepted only with the HMAC-SHA256 of the raw body under
   const body = JSON.stringify({ reference: 'dummy_abc', state: 'authorised', amount: '37.69', currency: 'GBP' })
   const sign = (raw: string, secret = SECRET) => createHmac('sha256', secret).update(raw).digest('hex')
   const verify = (rawBody: string, signature: string | null) =>
-    provider.verifyNotification({ headers: new Headers(signature === null ? {} : { [DUMMY_SIGNATURE_HEADER]: signature }), rawBody })
+    provider.verifyNotification({ headers: new Headers(signature === null ? {} : { [DUMMY_SIGNATURE_HEADER]: signature }), rawBody: Buffer.from(rawBody) })
 
   settings.set('cart_dummy_payment_secret', SECRET)
   assert.deepEqual(await verify(body, sign(body)), { ok: true, reference: 'dummy_abc', state: 'authorised', amount: '37.69', currency: 'GBP' })
@@ -123,6 +124,10 @@ test('a notification is accepted only with the HMAC-SHA256 of the raw body under
   ]) {
     assert.deepEqual(await verify(raw, sign(raw)), { ok: false }, raw)
   }
+  // The signature is over the bytes as received: a byte order mark is part of them, and bytes that are no UTF-8 are no notification.
+  const bytes = (raw: Uint8Array) => provider.verifyNotification({ headers: new Headers({ [DUMMY_SIGNATURE_HEADER]: createHmac('sha256', SECRET).update(raw).digest('hex') }), rawBody: raw })
+  assert.equal((await bytes(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(body)]))).ok, true, 'byte order mark')
+  assert.deepEqual(await bytes(Buffer.from(body.replace('dummy_abc', 'dummy_\u00ff'), 'latin1')), { ok: false }, 'not UTF-8')
   for (const stored of [undefined, '']) {
     settings.delete('cart_dummy_payment_secret')
     if (stored !== undefined) settings.set('cart_dummy_payment_secret', stored)

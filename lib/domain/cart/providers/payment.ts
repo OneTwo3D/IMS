@@ -7,17 +7,23 @@ import { dummyPaymentAllowed, dummyPaymentProvider } from './dummy-payment'
  * WHAT A PAYMENT PROVIDER IS TO THE WEBSHOP (docs/cart-engine.md, "Payment", which holds the contract every real one must meet). The only one is the
  * dummy, which takes no money.
  */
-export type PaymentState = 'authorised' | 'failed' | 'pending'
+/** `amount` and `currency` are judged only where the state is `authorised`: elsewhere a provider may answer 0. */
+export const PAYMENT_STATES = ['authorised', 'failed', 'pending'] as const
+export type PaymentState = (typeof PAYMENT_STATES)[number]
 
 export interface PaymentProvider {
   readonly id: string
-  /** Idempotent per `checkoutId`: a repeated start answers the same reference and takes no second payment. */
-  start(req: { checkoutId: string; amount: Money; currency: string; returnUrl: string | null; hint?: string }): Promise<{ reference: string; state: PaymentState; redirectUrl: string | null }>
-  status(reference: string): Promise<{ state: PaymentState; amount: Money; currency: string }>
+  /**
+   * Idempotent by `checkoutId` ALONE, also for simultaneous calls and where `returnUrl` or `hint` differ: it answers the same reference and takes no
+   * second payment. A reference is never that of another checkout, at any provider.
+   */
+  start(req: { checkoutId: string; amount: Money; currency: string; returnUrl: string | null; hint?: string }): Promise<{ reference: string; state: PaymentState; amount: Money; currency: string; redirectUrl: string | null }>
+  /** `redirectUrl`: where a customer goes to finish a payment that is still pending. */
+  status(reference: string): Promise<{ state: PaymentState; amount: Money; currency: string; redirectUrl?: string | null }>
   capture(reference: string, amount: Money): Promise<{ ok: boolean; code?: string }>
   refund(reference: string, amount: Money): Promise<{ ok: boolean; code?: string }>
-  /** `rawBody`: the body as received. Nothing in it is read before its signature holds. */
-  verifyNotification(req: { headers: Headers; rawBody: string }): Promise<{ ok: true; reference: string; state: PaymentState; amount: Money; currency: string } | { ok: false }>
+  /** `rawBody`: the bytes as received. Nothing in them is read before their signature holds. */
+  verifyNotification(req: { headers: Headers; rawBody: Uint8Array }): Promise<{ ok: true; reference: string; state: PaymentState; amount: Money; currency: string } | { ok: false }>
 }
 
 /** The provider the setting names, or none: no setting, an unknown value, or the dummy where it may not run. */

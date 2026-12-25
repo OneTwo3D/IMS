@@ -12,8 +12,8 @@ import { fakePaymentProvider } from '../helpers/cart-payment-fixtures'
  * PAYMENTS AT THE SAME MOMENT AS SOMETHING ELSE, ON A REAL POSTGRES (lib/domain/cart/checkout/pay).
  *
  *   arm 1  two equal notifications at once: one state change (20 times)
- *   arm 2  authorised and failed at once: always PAID in the end, in whichever order (20 times)
- *   arm 3  two calls to pay one checkout: one payment, PAID (20 times)
+ *   arm 2  authorised and failed at once, each order forced: PAID in the end (10 times each)
+ *   arm 3  two calls to pay one checkout: one payment, one reference, PAID once (20 times)
  *   arm 4  paying against the basket's expiry, each order forced
  *   arm 5  paying against the erasure of the person, each order forced
  *   arm 6  money for a failed checkout against a new start of the same basket: at most one live checkout (20 times)
@@ -59,7 +59,7 @@ async function started(): Promise<Started> {
 const start = (cart: Started['cart']) => startCheckout({ cartId: cart.id, owner: cart.owner, expectedTotal: ONE, expectedCurrency: 'GBP', deps: shop.deps(), now: new Date() })
 const payNow = (c: Started, provider: ReturnType<typeof fakePaymentProvider>, now = new Date()) => pay.payCheckout({ checkoutId: c.id, owner: c.cart.owner, returnUrl: null, now, provider })
 const notify = (provider: ReturnType<typeof fakePaymentProvider>, id: string, state: PaymentState) =>
-  pay.applyPaymentNotification(provider, { headers: new Headers({ 'x-fake-signature': 'good' }), rawBody: JSON.stringify({ reference: `fake_${id}`, state, amount: ONE, currency: 'GBP' }) }, new Date())
+  pay.applyPaymentNotification(provider, { headers: new Headers({ 'x-fake-signature': 'good' }), rawBody: Buffer.from(JSON.stringify({ reference: `fake_${id}`, state, amount: ONE, currency: 'GBP' })) }, new Date())
 const row = (id: string) => shop.db.cartCheckout.findUniqueOrThrow({ where: { id }, include: { holds: true } })
 async function pending() {
   const c = await started()
@@ -72,7 +72,8 @@ test('arm 1: the same notification twice at once', { skip: !RUN }, async () => {
   for (let i = 0; i < TIMES; i += 1) {
     const c = await pending()
     const stamps = () => shop.db.$queryRaw<{ xmin: string }[]>`SELECT xmin::text AS "xmin" FROM "cart_checkouts" WHERE "id" = ${c.id}`
-    assert.deepEqual(await Promise.all([notify(c.provider, c.id, 'authorised'), notify(c.provider, c.id, 'authorised')]), [{ status: 200 }, { status: 200 }], `round ${i}`)
+    const send = () => notify(c.provider, c.id, 'authorised')
+    assert.deepEqual(await inOrder(c.cart.id, send, send), [{ status: 200 }, { status: 200 }], `round ${i}`)
     const after = await row(c.id)
     assert.deepEqual([after.status, after.lastErrorCode, after.needsAttentionAt], ['PAID', null, null], `round ${i}`)
     // A further one writes nothing at all.
@@ -85,11 +86,12 @@ test('arm 1: the same notification twice at once', { skip: !RUN }, async () => {
 test('arm 2: authorised and failed at once', { skip: !RUN }, async () => {
   for (let i = 0; i < TIMES; i += 1) {
     const c = await pending()
-    const states: PaymentState[] = i % 2 === 0 ? ['authorised', 'failed'] : ['failed', 'authorised']
-    await Promise.all(states.map((state) => notify(c.provider, c.id, state)))
+    const authorisedFirst = i % 2 === 0
+    const [first, second]: PaymentState[] = authorisedFirst ? ['authorised', 'failed'] : ['failed', 'authorised']
+    await inOrder(c.cart.id, () => notify(c.provider, c.id, first!), () => notify(c.provider, c.id, second!))
     const after = await row(c.id)
-    assert.deepEqual([after.status, after.paidAt !== null], ['PAID', true], `round ${i}`)
-    assert.ok(after.lastErrorCode === null || after.lastErrorCode === 'payment_reversed', `round ${i}: ${after.lastErrorCode}`)
+    // Failed after paid is a reversal; authorised after failed is late money for an unchanged basket.
+    assert.deepEqual([after.status, after.paidAt !== null, after.lastErrorCode], ['PAID', true, authorisedFirst ? 'payment_reversed' : null], `round ${i}`)
   }
 })
 
@@ -97,11 +99,17 @@ test('arm 3: two calls to pay one checkout at once', { skip: !RUN }, async () =>
   for (let i = 0; i < TIMES; i += 1) {
     const c = await started()
     const provider = fakePaymentProvider()
-    const results = await Promise.all([payNow(c, provider), payNow(c, provider)])
-    for (const result of results) assert.ok(result.ok ? result.status !== 'FAILED' : result.code === 'already_paid', `round ${i}: ${JSON.stringify(results)}`)
-    assert.ok(results.some((result) => result.ok && result.status === 'PAID'), `round ${i}: ${JSON.stringify(results)}`)
-    assert.equal((await row(c.id)).status, 'PAID', `round ${i}`)
-    assert.equal(new Set(provider.starts.map((request) => request.checkoutId)).size, 1)
+    const at = [new Date(), new Date(Date.now() + 1)]
+    // The second waits for the basket before the first has asked anyone: both ask, and both apply.
+    const results = await inOrder(c.cart.id, () => payNow(c, provider, at[0]), () => payNow(c, provider, at[1]))
+    const paid = { ok: true, status: 'PAID', redirectUrl: null }
+    assert.deepEqual(results, [paid, paid], `round ${i}`)
+    const after = await row(c.id)
+    assert.deepEqual([provider.starts.length, provider.payments(), after.status, after.paymentReference, after.lastErrorCode], [2, 1, 'PAID', `fake_${c.id}`, null], `round ${i}`)
+    // Set once, by whichever applied first, and left by everything after.
+    assert.ok(at.some((instant) => instant.getTime() === after.paidAt?.getTime()), `round ${i}`)
+    await notify(provider, c.id, 'authorised')
+    assert.deepEqual((await row(c.id)).paidAt, after.paidAt, `round ${i}`)
   }
 })
 

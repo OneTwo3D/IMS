@@ -1,10 +1,10 @@
 import type { Prisma, CartCheckoutStatus } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
+import { atMost } from '@/lib/connectors/deadline'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { isStorableText } from '../basket/input'
 import { lockCart, lockCartForPayment, type CartOwner } from '../basket/service'
-import type { BalanceLedger } from '../providers/balance-ledger'
-import { resolvePaymentProvider, type PaymentProvider, type PaymentState } from '../providers/payment'
+import { PAYMENT_STATES, resolvePaymentProvider, type PaymentProvider, type PaymentState } from '../providers/payment'
 import type { CompleteQuote, Money } from '../quote/types'
 import { endCheckout, lockLiveCheckouts } from './holds'
 import { frozenInputOf } from './support'
@@ -18,12 +18,30 @@ import { frozenInputOf } from './support'
  * stored: never a body, a header or a provider's error text.
  */
 
+/**
+ * Why a payment is still pending. `provider`: nothing is wrong, wait or follow `redirectUrl`. `provider_unreachable`: it did not answer, call again.
+ * `other_provider`: the configured provider is not the one that was asked, or there is none. `under_review`: flagged for staff.
+ */
+export type PendingReason = 'provider' | 'provider_unreachable' | 'other_provider' | 'under_review'
+
+type Refusal =
+  | { code: 'not_found'; details: Record<string, never> }
+  | { code: 'stale'; details: { checkoutVersion: number; currentVersion: number | null } } // null: the basket is gone
+  | { code: 'expired'; details: { holdExpiresAt: string } }
+  | { code: 'payment_not_configured'; details: { reason: 'no_provider' | 'store_credit' } }
+  | { code: 'already_paid'; details: { checkoutId: string } }
+  | { code: 'payment_under_review'; details: { checkoutId: string } } // ended, with money for staff to look at: not to be paid again
+type PayRefusal = { ok: false; message: string } & Refusal
+
 // Plan of the engine: a later step adds { ok: false; code: 'total_changed' } where reserving credit or a coupon fails. A caller treats a code it does
 // not know as a refusal.
 export type PayResult =
-  | { ok: true; status: 'PAID' | 'PAYMENT_PENDING' | 'FAILED'; redirectUrl: string | null }
-  | { ok: false; code: 'not_found' | 'stale' | 'expired' | 'payment_not_configured' | 'already_paid'; message: string }
-type PayRefusal = Extract<PayResult, { ok: false }>
+  | { ok: true; status: 'PAID' | 'FAILED'; redirectUrl: string | null }
+  | { ok: true; status: 'PAYMENT_PENDING'; redirectUrl: string | null; pending: PendingReason }
+  | PayRefusal
+
+/** What `resumePayment` answers: also that nothing was ever started. */
+export type ResumeResult = PayResult | { ok: true; status: 'STARTED'; redirectUrl: null }
 
 export type PayArgs = {
   checkoutId: string
@@ -31,21 +49,26 @@ export type PayArgs = {
   returnUrl: string | null
   hint?: string
   now: Date
+  clock?: () => Date // read again under the locks, for whether the hold still counts
   provider?: PaymentProvider | null // not given: the one the setting names
-  ledger?: BalanceLedger // without one a checkout with credit applied is not paid
+  providerTimeoutMs?: number
 }
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 20_000 } as const
+/** How long one `start` or `status` is waited for; after it the provider counts as unanswered. */
+export const PROVIDER_TIMEOUT_MS = 20_000
 
-const MESSAGES: Record<PayRefusal['code'], string> = {
+const MESSAGES: Record<Refusal['code'], string> = {
   not_found: 'No such checkout.',
   stale: 'The basket has changed since this checkout was started.',
   expired: 'This checkout has expired.',
   payment_not_configured: 'Payment is not available for this checkout.',
   already_paid: 'This checkout is paid already.',
+  payment_under_review: 'Your payment is being checked.',
 }
-const refuse = (code: PayRefusal['code']): PayRefusal => ({ ok: false, code, message: MESSAGES[code] })
-const answer = (status: 'PAID' | 'PAYMENT_PENDING' | 'FAILED', redirectUrl: string | null = null): PayResult => ({ ok: true, status, redirectUrl })
+const refuse = <C extends Refusal['code']>(code: C, details: Extract<Refusal, { code: C }>['details']) => ({ ok: false, code, message: MESSAGES[code], details }) as PayRefusal
+const notFound = () => refuse('not_found', {})
+const answer = (status: 'PAID' | 'FAILED'): PayResult => ({ ok: true, status, redirectUrl: null })
 
 type Row = Prisma.CartCheckoutGetPayload<object>
 
@@ -55,22 +78,53 @@ async function lockCheckout(tx: Prisma.TransactionClient, id: string): Promise<R
   return tx.cartCheckout.findUnique({ where: { id } })
 }
 
+const underReview = (row: Row) => row.needsAttentionAt !== null
+const secondPayment = (row: Row) => underReview(row) && row.lastErrorCode === 'duplicate_payment'
+
+/** A pending payment as it is answered. A flagged one is staff's: the customer is not sent to the payment page again. */
+function stillPending(row: Row, why: Exclude<PendingReason, 'under_review'>, redirectUrl: string | null = null): PayResult {
+  return underReview(row)
+    ? { ok: true, status: 'PAYMENT_PENDING', redirectUrl: null, pending: 'under_review' }
+    : { ok: true, status: 'PAYMENT_PENDING', redirectUrl, pending: why }
+}
+
+/** The answer of a checkout that no call pays any more, when it is found so. `currentVersion`: the basket's. */
+function settledAnswer(row: Row, currentVersion: number | null): PayResult {
+  if (row.status === 'PAID' || row.status === 'COMPLETED') return refuse('already_paid', { checkoutId: row.id })
+  if (secondPayment(row)) return refuse('payment_under_review', { checkoutId: row.id })
+  if (row.status === 'CANCELLED') return refuse('stale', { checkoutVersion: row.cartVersion, currentVersion })
+  if (row.status === 'EXPIRED') return refuse('expired', { holdExpiresAt: row.holdExpiresAt.toISOString() })
+  return answer('FAILED')
+}
+
+/** The answer of a call that has asked the provider: the checkout as it is now. */
+function askedAnswer(row: Row, why: 'provider' | 'provider_unreachable', redirectUrl: string | null, currentVersion: number | null): PayResult {
+  if (row.status === 'PAID' || row.status === 'COMPLETED') return answer('PAID')
+  if (row.status === 'PAYMENT_PENDING') return stillPending(row, why, redirectUrl)
+  return settledAnswer(row, currentVersion)
+}
+
+/** `endCheckout` under the locks: that it does nothing is a fault, and undoes the transaction like a lost race of `move`. */
+async function end(tx: Prisma.TransactionClient, id: string, from: CartCheckoutStatus, to: 'CANCELLED' | 'FAILED') {
+  if (!(await endCheckout(tx, id, [from], to))) throw new Error('cart_checkout_status_moved')
+}
+
 /** Compare-and-set on the status. A lost race throws: the transaction is undone, and the caller or the provider asks again. */
 async function move(tx: Prisma.TransactionClient, id: string, from: CartCheckoutStatus, data: Prisma.CartCheckoutUpdateManyMutationInput) {
   const { count } = await tx.cartCheckout.updateMany({ where: { id, status: from }, data })
   if (count !== 1) throw new Error('cart_checkout_status_moved')
 }
 
-/** For staff: the first instant is kept, the code is the newest. An equal report writes nothing. */
+/** For staff: the first instant is kept, the code is the newest, but a second payment stays one. An equal report writes nothing. */
 async function flag(tx: Prisma.TransactionClient, row: Row, code: 'payment_mismatch' | 'payment_reversed' | 'duplicate_payment', now: Date) {
-  if (row.needsAttentionAt && row.lastErrorCode === code) return
+  if (secondPayment(row) || (underReview(row) && row.lastErrorCode === code)) return
   await tx.cartCheckout.update({ where: { id: row.id }, data: { needsAttentionAt: row.needsAttentionAt ?? now, lastErrorCode: code } })
 }
 
-type Report = { state: PaymentState; amount?: Money; currency?: string } // start answers no amount; a status and a notification do
+type Report = { state: PaymentState; amount: Money; currency: string }
 
-const sameMoney = (row: Row, { amount, currency }: Report) =>
-  (amount === undefined || (/^\d+(\.\d+)?$/.test(amount) && toDecimal(amount).eq(row.amountDue))) && (currency === undefined || currency === row.currency)
+const isKnownState = (state: unknown) => (PAYMENT_STATES as readonly unknown[]).includes(state)
+const sameMoney = (row: Row, { amount, currency }: Report) => /^\d+(\.\d+)?$/.test(amount) && toDecimal(amount).eq(row.amountDue) && currency === row.currency
 
 /** Another code than the one the unanswered question left, so that a settled checkout does not keep it. */
 const settled = (row: Row) => (row.lastErrorCode === 'provider_unreachable' ? { lastErrorCode: null } : {})
@@ -81,12 +135,12 @@ const settled = (row: Row) => (row.lastErrorCode === 'provider_unreachable' ? { 
  */
 async function takeLateMoney(tx: Prisma.TransactionClient, row: Row, now: Date) {
   // Once a second payment, it is staff's to refund: a repeated report must not turn it into an order behind their back.
-  if (row.needsAttentionAt && row.lastErrorCode === 'duplicate_payment') return
+  if (secondPayment(row)) return
   const cart = row.cartId === null ? null : await lockCartForPayment(tx, row.cartId)
   if (cart) {
     const others = (await lockLiveCheckouts(tx, cart.id)).filter((other) => other.id !== row.id)
     if (cart.status === 'CONVERTED' || others.some((other) => other.status !== 'STARTED')) return flag(tx, row, 'duplicate_payment', now)
-    for (const other of others) await endCheckout(tx, other.id, ['STARTED'], 'CANCELLED')
+    for (const other of others) await end(tx, other.id, 'STARTED', 'CANCELLED')
   }
   const rebuilt = cart && cart.status === 'ACTIVE' && cart.version === row.cartVersion
     ? frozenInputOf(cart, new Date((row.frozenQuote as unknown as CompleteQuote).pricedAt))
@@ -99,7 +153,8 @@ async function takeLateMoney(tx: Prisma.TransactionClient, row: Row, now: Date) 
 
 /** What the provider says of a payment, applied to the checkout as it is now. The basket's row and the checkout's row are locked. */
 async function apply(tx: Prisma.TransactionClient, row: Row, report: Report, now: Date): Promise<void> {
-  if (!sameMoney(row, report)) return flag(tx, row, 'payment_mismatch', now)
+  // A state nobody knows never comes here. Money is judged where it is said to be taken: a failed or unfinished payment may answer 0.
+  if (report.state === 'authorised' && !sameMoney(row, report)) return flag(tx, row, 'payment_mismatch', now)
   const paid = row.status === 'PAID' || row.status === 'COMPLETED' // by the status, never by the order: an order can be deleted
   if (paid) {
     if (report.state === 'failed') await flag(tx, row, 'payment_reversed', now)
@@ -108,7 +163,8 @@ async function apply(tx: Prisma.TransactionClient, row: Row, report: Report, now
   if (report.state === 'pending') return
   if (row.status === 'PAYMENT_PENDING') {
     if (report.state === 'authorised') return move(tx, row.id, 'PAYMENT_PENDING', { status: 'PAID', paidAt: now, ...settled(row) })
-    await endCheckout(tx, row.id, ['PAYMENT_PENDING'], 'FAILED')
+    if (report.state !== 'failed') return
+    await end(tx, row.id, 'PAYMENT_PENDING', 'FAILED')
     if (row.lastErrorCode === 'provider_unreachable') await tx.cartCheckout.update({ where: { id: row.id }, data: { lastErrorCode: null } })
     return
   }
@@ -126,90 +182,118 @@ function onCheckout<T>(checkoutId: string, cartId: string | null, change: (tx: P
 }
 
 type Ask = { provider: PaymentProvider; row: Row }
+type Question = Ask & { returnUrl: string | null; hint?: string; now: Date; timeoutMs?: number }
+
+/** The reference belongs to the start of this checkout, but not this one of it: another is stored, or another checkout holds it. */
+async function foreignReference(tx: Prisma.TransactionClient, row: Row, reference: string) {
+  if (row.paymentReference !== null) return row.paymentReference !== reference
+  return (await tx.cartCheckout.count({ where: { paymentReference: reference, id: { not: row.id } } })) > 0
+}
+
+/**
+ * Asks the provider of a PAYMENT_PENDING checkout and applies what it says; `payCheckout` and `resumePayment` both end here. `start` is asked while no
+ * reference is stored (idempotent per checkout, so a call that died before it stored one asks the same again), `status` once one is. No answer in
+ * time, or an unknown state, is no answer: nobody knows whether money was taken, so never FAILED.
+ */
+async function askAndApply({ provider, row, returnUrl, hint, now, timeoutMs = PROVIDER_TIMEOUT_MS }: Question): Promise<PayResult> {
+  const ask = async <T extends Report>(question: () => Promise<T>): Promise<T | null> => {
+    try {
+      const said = await atMost(question(), timeoutMs)
+      return isKnownState(said.state) ? said : null
+    } catch {
+      return null
+    }
+  }
+  const reread = () => db.cartCheckout.findUnique({ where: { id: row.id }, include: { cart: { select: { version: true } } } })
+
+  // Outside any transaction.
+  const said = row.paymentReference === null
+    ? await ask(() => provider.start({ checkoutId: row.id, amount: (row.frozenQuote as unknown as CompleteQuote).amountDue, currency: row.currency, returnUrl, hint }))
+    : await ask(async () => ({ ...(await provider.status(row.paymentReference!)), reference: row.paymentReference! }))
+  if (!said) {
+    await db.cartCheckout.updateMany({ where: { id: row.id, status: 'PAYMENT_PENDING', needsAttentionAt: null }, data: { lastErrorCode: 'provider_unreachable' } })
+    const current = await reread()
+    return current ? askedAnswer(current, 'provider_unreachable', null, current.cart?.version ?? null) : notFound()
+  }
+
+  const applied = await onCheckout(row.id, row.cartId, async (tx, current) => {
+    if (await foreignReference(tx, current, said.reference)) return flag(tx, current, 'duplicate_payment', now).then(() => 'done' as const)
+    if (current.paymentReference === null) await tx.cartCheckout.update({ where: { id: current.id }, data: { paymentReference: said.reference } })
+    // Paid since the question was asked: this `failed` may be older than the money.
+    if (said.state === 'failed' && (current.status === 'PAID' || current.status === 'COMPLETED')) return 'ask_again' as const
+    await apply(tx, current, said, now)
+    return 'done' as const
+  })
+  if (applied === 'ask_again') {
+    const again = await ask(() => provider.status(said.reference))
+    if (again) await onCheckout(row.id, row.cartId, (tx, current) => apply(tx, current, again, now).then(() => true))
+  }
+  const current = await reread()
+  return current ? askedAnswer(current, 'provider', said.redirectUrl ?? null, current.cart?.version ?? null) : notFound()
+}
 
 /** The first transaction: whether this call pays, and if so PAYMENT_PENDING, committed before anyone is asked. */
 async function begin(args: PayArgs, cartId: string, provider: PaymentProvider | null): Promise<PayResult | Ask> {
+  const clock = args.clock ?? (() => new Date())
   return db.$transaction(async (tx): Promise<PayResult | Ask> => {
     const cart = await lockCart(tx, cartId, args.owner, args.now)
-    if (!cart) return refuse('not_found')
+    if (!cart) return notFound()
     const row = await lockCheckout(tx, args.checkoutId)
-    if (!row || row.cartId !== cart.id) return refuse('not_found')
-    switch (row.status) {
-      case 'PAID':
-      case 'COMPLETED':
-        return refuse('already_paid')
-      case 'FAILED':
-        return answer('FAILED')
-      case 'CANCELLED':
-        return refuse('stale')
-      case 'EXPIRED':
-        return refuse('expired')
-      case 'PAYMENT_PENDING':
-        // Asked again whatever the hold and the basket say: money may have been taken. Only the provider that was asked can say.
-        return provider && provider.id === row.paymentProvider ? { provider, row } : answer('PAYMENT_PENDING')
-      case 'STARTED':
-        break
+    if (!row || row.cartId !== cart.id) return notFound()
+    if (row.status === 'PAYMENT_PENDING') {
+      // Asked again whatever the hold and the basket say: money may have been taken. Only the provider that was asked can say.
+      return provider && provider.id === row.paymentProvider ? { provider, row } : stillPending(row, 'other_provider')
     }
-    if (cart.status !== 'ACTIVE') return refuse('not_found')
-    if (row.cartVersion !== cart.version) return refuse('stale')
-    if (row.holdExpiresAt <= args.now) return refuse('expired')
+    if (row.status !== 'STARTED') return settledAnswer(row, cart.version)
+    if (cart.status !== 'ACTIVE') return notFound()
+    if (row.cartVersion !== cart.version) return refuse('stale', { checkoutVersion: row.cartVersion, currentVersion: cart.version })
+    if (row.holdExpiresAt <= clock()) return refuse('expired', { holdExpiresAt: row.holdExpiresAt.toISOString() })
+    // Nothing reserves or captures credit yet, so a checkout with credit applied is not paid, however much is left to pay.
     const quoted = row.frozenQuote as unknown as CompleteQuote
-    if (!args.ledger && toDecimal(quoted.credit.total).gt(0)) return refuse('payment_not_configured')
+    if (toDecimal(quoted.credit.total).gt(0)) return refuse('payment_not_configured', { reason: 'store_credit' })
     if (row.amountDue.isZero()) {
       await move(tx, row.id, 'STARTED', { status: 'PAID', paidAt: args.now })
       return answer('PAID')
     }
-    if (!provider) return refuse('payment_not_configured')
+    if (!provider) return refuse('payment_not_configured', { reason: 'no_provider' })
     await move(tx, row.id, 'STARTED', { status: 'PAYMENT_PENDING', paymentProvider: provider.id })
     return { provider, row }
   }, TX_OPTIONS)
 }
 
 export async function payCheckout(args: PayArgs): Promise<PayResult> {
-  if (!isStorableText(args.checkoutId)) return refuse('not_found')
+  if (!isStorableText(args.checkoutId)) return notFound()
   const found = await db.cartCheckout.findUnique({ where: { id: args.checkoutId }, select: { cartId: true } })
-  if (!found?.cartId) return refuse('not_found')
+  if (!found?.cartId) return notFound()
   const provider = args.provider === undefined ? await resolvePaymentProvider() : args.provider
   const begun = await begin(args, found.cartId, provider)
   if (!('row' in begun)) return begun
-
-  // Outside any transaction. A start is idempotent per checkout, so a call that died before it stored the reference asks the same again.
-  const { row } = begun
-  let reference = row.paymentReference
-  let report: Report
-  let redirectUrl: string | null = null
-  try {
-    if (reference === null) {
-      const started = await begun.provider.start({ checkoutId: row.id, amount: (row.frozenQuote as unknown as CompleteQuote).amountDue, currency: row.currency, returnUrl: args.returnUrl, hint: args.hint })
-      reference = started.reference
-      redirectUrl = started.redirectUrl
-      report = { state: started.state }
-    } else {
-      report = await begun.provider.status(reference)
-    }
-  } catch {
-    // Nobody knows whether money was taken: not FAILED.
-    await db.cartCheckout.updateMany({ where: { id: row.id, status: 'PAYMENT_PENDING', needsAttentionAt: null }, data: { lastErrorCode: 'provider_unreachable' } })
-    return answer('PAYMENT_PENDING')
-  }
-
-  const status = await onCheckout(row.id, found.cartId, async (tx, current) => {
-    if (current.paymentReference === null) await tx.cartCheckout.update({ where: { id: current.id }, data: { paymentReference: reference } })
-    await apply(tx, current, report, args.now)
-    return (await tx.cartCheckout.findUniqueOrThrow({ where: { id: current.id }, select: { status: true } })).status
-  })
-  if (status === 'PAID' || status === 'COMPLETED') return answer('PAID')
-  if (status === 'PAYMENT_PENDING') return answer('PAYMENT_PENDING', redirectUrl)
-  return status === null ? refuse('not_found') : answer('FAILED')
+  return askAndApply({ ...begun, returnUrl: args.returnUrl, hint: args.hint, now: args.now, timeoutMs: args.providerTimeoutMs })
 }
 
 /**
- * A notification of `provider`. 400: its signature or shape does not hold. 404: no checkout of this provider has the reference, which also happens
- * before `payCheckout` has stored it: the provider sends it again. 200: understood, also where it was flagged for staff. The answer never says why.
+ * FOR JOBS ONLY, AND NEVER REACHABLE FROM A SHOP ROUTE: it takes no owner, so whoever calls it acts on any checkout by its id. It finishes a payment
+ * that was interrupted, for a guest too, whose token the IMS does not keep. It asks only about a PAYMENT_PENDING checkout of the provider given,
+ * never moves a STARTED one, and for every other checkout reports without changing anything.
  */
-export async function applyPaymentNotification(provider: PaymentProvider, req: { headers: Headers; rawBody: string }, now: Date): Promise<{ status: 200 | 404 | 400 }> {
+export async function resumePayment(args: { checkoutId: string; provider: PaymentProvider; now: Date; providerTimeoutMs?: number }): Promise<ResumeResult> {
+  if (!isStorableText(args.checkoutId)) return notFound()
+  const row = await db.cartCheckout.findUnique({ where: { id: args.checkoutId }, include: { cart: { select: { version: true } } } })
+  if (!row) return notFound()
+  if (row.status === 'STARTED') return { ok: true, status: 'STARTED', redirectUrl: null }
+  if (row.status !== 'PAYMENT_PENDING') return settledAnswer(row, row.cart?.version ?? null)
+  if (row.paymentProvider !== args.provider.id) return stillPending(row, 'other_provider')
+  return askAndApply({ provider: args.provider, row, returnUrl: null, now: args.now, timeoutMs: args.providerTimeoutMs })
+}
+
+/**
+ * A notification of `provider`. 400: its signature or shape does not hold, or it names a state nobody knows. 404: no checkout of this provider has
+ * the reference, which also happens before it is stored: the provider sends it again. 200: understood, also where it was flagged for staff. The
+ * answer never says why.
+ */
+export async function applyPaymentNotification(provider: PaymentProvider, req: { headers: Headers; rawBody: Uint8Array }, now: Date): Promise<{ status: 200 | 404 | 400 }> {
   const notification = await provider.verifyNotification(req)
-  if (!notification.ok) return { status: 400 }
+  if (!notification.ok || !isKnownState(notification.state)) return { status: 400 }
   if (!isStorableText(notification.reference)) return { status: 404 }
   const found = await db.cartCheckout.findFirst({ where: { paymentReference: notification.reference, paymentProvider: provider.id }, select: { id: true, cartId: true } })
   if (!found) return { status: 404 }
