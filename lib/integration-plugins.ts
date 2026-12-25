@@ -22,9 +22,14 @@ export type { IntegrationPluginId, IntegrationPluginState }
  */
 const DEFAULT_PLUGIN_STATE: IntegrationPluginState = buildIntegrationPluginState(() => false)
 
+/** The plugin state and, from the same read, the values of further settings a caller needs beside it. */
+export async function getIntegrationPluginStateWith(extraKeys: string[]): Promise<{ pluginState: IntegrationPluginState; values: Map<string, string> }> {
+  const values = await getSettingValues([...Object.values(PLUGIN_SETTING_KEYS), ...extraKeys])
+  return { pluginState: buildIntegrationPluginState((id) => parseEnabled(values.get(PLUGIN_SETTING_KEYS[id]))), values }
+}
+
 export async function getIntegrationPluginState(): Promise<IntegrationPluginState> {
-  const values = await getSettingValues(Object.values(PLUGIN_SETTING_KEYS))
-  return buildIntegrationPluginState((id) => parseEnabled(values.get(PLUGIN_SETTING_KEYS[id])))
+  return (await getIntegrationPluginStateWith([])).pluginState
 }
 
 export async function isIntegrationPluginEnabled(id: IntegrationPluginId): Promise<boolean> {
