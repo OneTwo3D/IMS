@@ -17,6 +17,7 @@ import { buildOutboxIdempotencyKey } from '@/lib/domain/integrations/outbox'
 import { lockPostingKey } from '@/lib/domain/accounting/posting-suppression'
 import { ADOPTION_RECLASS_POSTING_SCOPE } from '@/lib/domain/accounting/posting-refusal-kinds'
 import { toDecimal } from '@/lib/domain/math/decimal'
+import { refundCreditNotePostingKey } from '@/lib/domain/accounting/refund-credit-note-refusal'
 import {
   IMS_RECORDED_REFUND_SOURCE,
   REFUND_DELETE_SETTING,
@@ -622,6 +623,14 @@ export async function deleteSalesOrderRefund(
           },
         })
       }
+
+      // A credit note IMS refused to queue (an earlier attempt may have reached the ledger) is no longer wanted: close its inbox row, unless somebody
+      // is settling it by hand.
+      await lockPostingKey(tx as never, refundCreditNotePostingKey(refund.id))
+      await tx.accountingPostingRefusal.updateMany({
+        where: { ...refundCreditNotePostingKey(refund.id), resolvedAt: null, handPostClaimedAt: null },
+        data: { resolvedAt: now, resolution: 'refund_deleted', resolvedBy: input.actorUserId },
+      })
 
       // ---- 5. THE RECORD: SOFT DELETE (owner decision 2026-11-18). The refund row is KEPT for audit and marked deleted (readers skip it); its LINES are hard-deleted below and live on in the tombstone. ----
       // PDF evidence is withdrawn (kept, still attached) and the credit note's fetch state is closed (DONE, nothing scheduled), not removed.

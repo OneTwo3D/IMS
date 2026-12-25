@@ -83,7 +83,7 @@ export const POSTING_REFUSAL_KINDS = {
   },
   refund_credit_note: {
     type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', clearing: 'retried',
-    how: 'The Retry button on refund accounting queues it again, but always for the connector the refund was staged for — after a connector switch it is refused every time.',
+    how: 'The Retry button on refund accounting queues it again, but always for the connector the refund was staged for — after a connector switch it is refused every time, and while an earlier attempt FAILED, was cancelled without proof or was recorded as not posted it is refused too (the row then says what to do). The row leaves the list when that button finds the credit note queued or posted, when it is marked handled, or when the refund is deleted.',
   },
   refund_cogs_reversal: {
     type: 'COGS_REVERSAL', referenceType: 'SalesOrderRefund', clearing: 'retried',
