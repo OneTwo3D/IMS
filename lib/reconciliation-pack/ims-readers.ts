@@ -206,7 +206,7 @@ export type TransitOrderRow = { id: string; reference: string; status: string; t
  * balance and records only postings after W, so any of these makes the whole-ledger total incomplete. EVERY check rests on a DURABLE DOMAIN RECORD, never on a log: the retention
  * job (lib/data-retention.ts purgeExpiredData) prunes only shopping_sync_logs, accounting_sync_logs, wms_sync_jobs, cogs_entries and stock_movements (the activity log has its own
  * sweep, lib/activity-log-cleanup.ts), and none of the tables below; the only code that deletes a row of any of them is the operator's reset action (app/actions/reset.ts), which
- * wipes the whole estate, ledger included. One count per source document kind (TRANSIT_SOURCE_DOCUMENTS, each the document behind one or more transit source types), plus the
+ * wipes the whole estate, ledger included, and the discard of a DRAFT supplier credit note, which never reached the ledger. One count per source document kind (TRANSIT_SOURCE_DOCUMENTS, each the document behind one or more transit source types), plus the
  * ledger's own rows dated before W. A count is of documents created on or before W's day (a ledger row: dated before W).
  */
 export type TransitPreWatermark = Record<string, number>

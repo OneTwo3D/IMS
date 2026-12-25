@@ -74,14 +74,19 @@ export function validateRecordSupplierCreditNote(params: {
   return null
 }
 
+/** What an operator can do about a draft that no longer fits its bill. */
+export const supplierCreditDraftRemedy = (isReturnGenerated: boolean) => (isReturnGenerated
+  ? 'It was drafted by a supplier return, so it cannot be discarded. If the supplier has already lowered the bill for the returned goods, leave the draft unposted; otherwise, if the bill is wrong, correct the bill.'
+  : 'Discard the draft on this purchase order, then record a credit note for an amount that fits.')
+
 /**
  * A supplier credit against a bill with REVERSE-CHARGE lines is raised against the bill's NET PAYABLE: what is actually owed to the supplier, which is each reverse-charge line's net
  * (the self-accounted VAT is never paid to the supplier) plus each standard line's net and VAT. IMS stores the bill's total WITH the self-accounted VAT, so the total is not the figure
  * to credit: the credit is capped at the net payable, and that one amount is the Xero credit lines, the allocation to the bill and the transit movement.
  */
-export const SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE = (payable: string, available: string) => withLedgerCheck(
+export const SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE = (payable: string, available: string, isReturnGenerated: boolean) => withLedgerCheck(
   `This bill has reverse-charge lines, so a credit against it is limited to what is owed to the supplier (${payable}, excluding the VAT the bill accounts for itself); `
-  + `${available} is still creditable. The credit note was not posted and is still a draft: record it again for no more than that amount.`,
+  + `${available} is still creditable. The credit note was not posted and is still a draft. ${supplierCreditDraftRemedy(isReturnGenerated)}`,
 )
 
 /** One bill line's booked treatment, as the net-payable planner reads it. */
