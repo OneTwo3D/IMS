@@ -7,7 +7,7 @@ import type { Breadcrumb, Event } from '@sentry/nextjs'
  * process unscrubbed. Two layers:
  *  - KEY rule: any object key matching SENSITIVE_KEY has its whole value replaced by "[Filtered]";
  *  - STRING rule: credentials embedded in free text (URL userinfo, `key=value` pairs, Authorization /
- *    Bearer / Basic header text) are removed and e-mail addresses become "[email]".
+ *    Bearer / Basic header text, WooCommerce consumer keys) are removed and e-mail addresses become "[email]".
  * URLs lose their WHOLE query string and fragment (kept as `?[Filtered]` / `#[Filtered]`): OAuth callbacks put `code`/`state` there,
  * and no list of parameter names is safe enough. Order ids, SKUs and ordinary prose are left alone. The functions never throw: on an internal
  * failure the event is reduced to a minimal "[scrub failed]" shell instead of leaking or vanishing.
@@ -56,10 +56,14 @@ const BASIC = /\b(Basic)\s+[A-Za-z0-9+/]{8,}={0,2}/g
 // The separator group never consumes an opening quote, so a quoted value is never cut at its first space.
 const KEY_VALUE =
   /\b([\w.-]*?(?:password|passwd|pass|token|secret|api[-_]?key|apikey|auth|dsn|credentials?|session(?:[-_]?id)?))(\\?["'`]?\s*[=:]\s*)(?:\\"(?:(?!\\").)*\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|[^\s&;,"'`}\]]+)/gi
+// WooCommerce REST consumer key / secret (`ck_` / `cs_` + 40 hex) quoted anywhere in text. 20 is far longer than a word or SKU part
+// that follows those letters. The prefix must not end a longer word ("Stock_..."), except after a JSON or percent escape.
+const WOO_KEY = /(?:(?<![A-Za-z0-9])|(?<=\\[bfnrt]|\\u[0-9A-Fa-f]{4}|%[0-9A-Fa-f]{2}))c[ks]_[A-Za-z0-9]{20,}/g
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g
 
 export function scrubString(input: string): string {
   return input
+    .replace(WOO_KEY, FILTERED)
     // First: credentials containing spaces (quoted values, header text) must go before a URL's query is cut at the space.
     .replace(AUTH_HEADER, `$1$2${FILTERED}`)
     .replace(BEARER, `$1 ${FILTERED}`)

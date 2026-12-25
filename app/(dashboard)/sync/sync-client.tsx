@@ -1081,7 +1081,11 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
           </p>
           <EnvOverrideNotice overrides={shoppingCredentials.envOverrides} />
           {!canManageConnection && (
-            <p className="text-sm">Store URL: <span className="font-mono">{wcUrl || 'not set'}</span></p>
+            <div className="space-y-1 text-sm">
+              <p>Store URL: <span className="font-mono">{wcUrl || 'not set'}</span></p>
+              <p>Consumer Key: {wcKey ? 'Configured' : 'Not set'}</p>
+              <p>Consumer Secret: {wcSecret ? 'Configured' : 'Not set'}</p>
+            </div>
           )}
           {canManageConnection && <div className="grid grid-cols-1 gap-3 max-w-lg">
             <div className="space-y-1.5">

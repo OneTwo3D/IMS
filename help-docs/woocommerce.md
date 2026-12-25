@@ -4,7 +4,7 @@ One Two Inventory connects to your WooCommerce store to automatically import ord
 
 ## Getting Connected
 
-> **Only an administrator can set up or change the connection.** Entering or replacing the store URL, consumer key and secret, testing the connection, generating, replacing or revoking the webhook secret, and changing the erasure user name and application password need the **Administrator** role and a recent sign-in. A Manager sees the store URL and the connection status, and can still run syncs, change sync settings, set up webhooks with the saved secret and reset the cached product IDs.
+> **Only an administrator can set up or change the connection.** Entering or replacing the store URL, consumer key and secret, testing the connection, generating, replacing or revoking the webhook secret, and changing the erasure user name and application password need the **Administrator** role and a recent sign-in. A Manager sees the store URL, whether the consumer key and secret are each **Configured** or **Not set** (never any characters of them), and the connection status, and can still run syncs, change sync settings, set up webhooks with the saved secret and reset the cached product IDs.
 
 1. Enable the WooCommerce plugin under **Settings > System > Plugins** if it is not already enabled
 2. Navigate to **Integrations** in the sidebar and click the **WooCommerce** connector card
