@@ -1585,10 +1585,10 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
     // order is finalised later (e.g. moved to PENDING_PAYMENT), the invoice
     // will be queued via updateSalesOrderStatus.
     const initialStatus = input.isDraft ? 'DRAFT' : 'PENDING_PAYMENT'
-    // The number is minted in a transaction of its own, committed first, so the numbering lock is never held while this order's transaction queues its invoice through pooled connections.
-    // A failed create leaves a gap in the sequence (see mintCommittedDocumentNumber).
     // A line written outside the storefront import records NO coupon part (0, never NULL: NULL reads as "the whole discount is the coupon's"), so its hand discount stays netted.
     const lines = lineData.map((l) => ({ ...l, couponDiscountAmount: 0 }))
+    // The number is minted in a transaction of its own, committed first, so the numbering lock is never held while this order's transaction queues its invoice through pooled connections.
+    // A failed create leaves a gap in the sequence (see mintCommittedDocumentNumber).
     const so = await retryWhenNumberTaken(async () => {
     const orderNumber = await mintCommittedDocumentNumber((run) => db.$transaction(run), 'sales_order', { fallbackPrefix: numbering.so_prefix })
     return db.$transaction((tx) => createSalesOrderInTx(tx, {

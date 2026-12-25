@@ -21,25 +21,89 @@ import { lockOrderNamedTaxRate, NamedTaxRateGoneError } from '../../lib/tax/writ
 type Site = { file: string; line: number; op: string; receiver: string; data: string | null; name: string | null; locked: boolean; inTx: string | null }
 
 /**
- * A SHARED WRITER THAT RUNS IN ITS CALLER'S TRANSACTION (`export async function <name>InTx(tx: Prisma.TransactionClient, …)`) opens none of its own: its body is the transaction callback, from its
- * declaration. Only when it is the last top-level declaration before the write, so a lock in an earlier function never counts. Its callers are held to a transaction by the caller census below.
+ * A SHARED WRITER THAT RUNS IN ITS CALLER'S TRANSACTION (`export async function <name>InTx(tx: Prisma.TransactionClient, …)`) opens none of its own: its body is the transaction callback. A write
+ * counts only INSIDE the balanced braces of that body, so a lock in an earlier function never counts, whatever shape the later declaration takes. Its callers are held to a transaction by the caller census below.
  */
 function inTxWriter(code: string, before: number): { name: string; at: number } | null {
-  const last = [...code.slice(0, before).matchAll(/^(?:export )?(?:async )?(?:function|const|let|class) /gm)].pop()
-  const decl = last && code.slice(last.index).match(/^export async function ([\w$]+InTx)\b[^(]*\(\s*tx: Prisma\.TransactionClient\b/)
-  return last && decl ? { name: decl[1]!, at: last.index! } : null
+  for (const decl of code.matchAll(/^export async function ([\w$]+InTx)\b[^(]*\(\s*tx: Prisma\.TransactionClient\b/gm)) {
+    const open = code.indexOf('(', decl.index)
+    const body = bodyBrace(code, open + balancedFrom(code, open).length)
+    if (body !== -1 && before > body && before < body + balancedFrom(code, body).length) return { name: decl[1]!, at: decl.index }
+  }
+  return null
 }
 
-/** The calls of `name` in one source that are not inside a `$transaction((tx) => …)` callback with `tx` as their first argument. */
+/** The `{` that opens a function body, from just after its parameter list: the braces of a return type (inside `<…>`, or straight after the `:`) are passed over. */
+function bodyBrace(code: string, from: number): number {
+  let angle = 0
+  let last = ''
+  for (let i = from; i < code.length; i++) {
+    const ch = code[i]!
+    if (ch === '<') angle++
+    else if (ch === '>' && code[i - 1] !== '=') angle--
+    else if (ch === '{') {
+      if (angle === 0 && last !== ':') return i
+      i += balancedFrom(code, i).length - 1
+    }
+    if (!/\s/.test(ch)) last = code[i]!
+  }
+  return -1
+}
+
+/** Where the body of a function ends whose parameter list ends at `from` (just after its `=>`, or after the `)` of a `function`): the braces, or the expression up to what closes it. */
+function functionEnd(code: string, from: number): number {
+  const start = from + code.slice(from).search(/\S/)
+  if (code[start] === '{') return start + balancedFrom(code, start).length
+  let depth = 0
+  for (let i = start; i < code.length; i++) {
+    const ch = code[i]!
+    if ('([{'.includes(ch)) depth++
+    else if (')]}'.includes(ch)) { if (depth === 0) return i; depth-- }
+    else if (depth === 0 && (ch === ',' || ch === ';')) return i
+  }
+  return code.length
+}
+
+/** The stretches of code in which `tx` is a function's own parameter (the transaction callbacks among them). */
+function txParameterScopes(code: string): Array<{ at: number; end: number }> {
+  const bindings = [
+    /(?<![\w$.])tx\s*=>/g,
+    /\((?:[^()]*,)?\s*tx\b\s*(?::[^,()]*)?(?:,[^()]*)?\)\s*(?::[^=(){}]*)?=>/g,
+    /\bfunction\b[^(]*\((?:[^()]*,)?\s*tx\b[^()]*\)\s*(?::[^=(){}]*)?(?=\{)/g,
+  ]
+  return bindings.flatMap((binding) => [...code.matchAll(binding)].map((m) => ({ at: m.index, end: functionEnd(code, m.index + m[0].length) })))
+}
+
+/**
+ * The calls of `name` in one source that are not inside a `$transaction((tx) => …)` callback with `tx` as their first argument, and every other mention of the name that is neither its declaration
+ * nor a plain import: an alias or a handed-on value could be called with anything.
+ */
 export function callsOutsideTransaction(source: string, name: string): { calls: number; outside: number[] } {
   const code = blankNonCode(source)
   const spans = [...code.matchAll(/\$transaction\s*\(\s*(?:async\s*)?\(?\s*tx\b/g)].map((t) => {
     const open = code.indexOf('(', t.index)
     return [open, open + balancedFrom(code, open).length] as const
   })
-  const calls = [...code.matchAll(new RegExp(`(?<!function\\s)\\b${name}\\s*(?:<[^()]*>)?\\s*\\(`, 'g'))]
-  const outside = calls.filter((c) => !(spans.some(([from, to]) => c.index > from && c.index < to) && /^[^(]*\(\s*tx\s*,/.test(code.slice(c.index))))
-  return { calls: calls.length, outside: outside.map((c) => source.slice(0, c.index).split('\n').length) }
+  const scopes = txParameterScopes(code)
+  const imports = [...code.matchAll(/\bimport\s+(?:type\s+)?\{[^}]*\}/g)].map((m) => [m.index, m.index + m[0].length] as const)
+  let calls = 0
+  const outside: number[] = []
+  for (const mention of code.matchAll(new RegExp(`(?<![\\w$])${name}(?![\\w$])`, 'g'))) {
+    const at = mention.index
+    const rest = code.slice(at + name.length)
+    if (/\bfunction\s+$/.test(code.slice(0, at))) continue
+    if (imports.some(([from, to]) => at > from && at < to) && !/^\s+as\b/.test(rest)) continue
+    const call = /^\s*(?:<[^()]*>)?\s*\(/.exec(rest)
+    if (call) {
+      calls++
+      // The innermost function that names a parameter `tx` around the call must be the transaction callback itself: the first one inside a span.
+      const span = spans.filter(([from, to]) => at > from && at < to).pop()
+      const own = span && scopes.filter((s) => s.at >= span[0] && s.at < at && at < s.end)
+      if (own && own.length === 1 && /^\s*tx\s*,/.test(rest.slice(call[0].length))) continue
+    }
+    outside.push(source.slice(0, at).split('\n').length)
+  }
+  return { calls, outside }
 }
 
 /** The `taxRateName` write sites of one source (every salesOrder write whose data names the column, plus any whose data cannot be read in a file that mentions the column). */
@@ -111,7 +175,7 @@ const EXPECTED_LOCKED = [
   'app/actions/sales.ts',                                // updateSalesOrder (the draft edit)
   'app/actions/sales.ts',                                // cloneSalesOrder
   'lib/connectors/woocommerce/sync/order-import.ts',     // the WooCommerce order import
-  'lib/domain/sales/order-creation.ts',             // createSalesOrderInTx, for createSalesOrder (the form, the CSV import and the API go through it)
+  'lib/domain/sales/order-creation.ts',                  // createSalesOrderInTx, for createSalesOrder (the form, the CSV import and the API go through it)
 ]
 
 function censusSites(): Site[] {
@@ -142,7 +206,7 @@ test('every caller of a shared in-transaction writer of the column hands it the 
     for (const [file, source] of allSources()) {
       const found = callsOutsideTransaction(source, name)
       calls += found.calls
-      assert.deepEqual(found.outside, [], `${file}: ${name} must be called with the tx of a $transaction callback, or its locks are released before the write`)
+      assert.deepEqual(found.outside, [], `${file}: ${name} may only be imported plainly and called with the tx of a $transaction callback, or its locks are released before the write`)
     }
     assert.ok(calls > 0, `${name} has no caller: the check above would be vacuous`)
   }
@@ -219,6 +283,38 @@ test('the detector accepts a locked writer and reports each unlocked shape', () 
   assert.deepEqual(sitesOf(`export async function otherInTx(tx: Prisma.TransactionClient, write: W) {\n${lockLine}}\n${shared('makeInTx', '')}`).map((s) => s.locked), [false], 'the lock of an earlier function')
   assert.deepEqual(sitesOf(shared('make', lockLine)).map((s) => s.locked), [false], 'a function that is not named as an in-transaction writer')
   assert.deepEqual(callsOutsideTransaction(`await db.$transaction((tx) => makeInTx(tx, w), O)\nawait makeInTx(db, w)\nawait makeInTx(tx, w)`, 'makeInTx'), { calls: 3, outside: [2, 3] })
+  // The lock and the write count only INSIDE the body of the InTx function: a later declaration the start-of-declaration scan does not know is not part of it.
+  const unlockedWrite = `  async run(tx, write) {\n    return tx.salesOrder.create({ data: { taxRateName: write.taxRateName } })\n  }\n`
+  for (const [label, after] of [
+    ['export default', `export default async function later(tx: Prisma.TransactionClient, write: W) {\n  return tx.salesOrder.create({ data: { taxRateName: write.taxRateName } })\n}\n`],
+    ['abstract class', `export abstract class Later {\n${unlockedWrite}}\n`],
+  ] as const) {
+    assert.deepEqual(sitesOf(`${shared('makeInTx', lockLine)}${after}`).map((s) => [s.locked, s.inTx]), [[true, 'makeInTx'], [false, null]], label)
+  }
+  // A return type with braces in it does not hide the body.
+  const typed = `export async function typedInTx(tx: Prisma.TransactionClient, write: W): Promise<Row<{ select: S }>> {\n${lockLine}  return tx.salesOrder.create({ data: { taxRateName: write.taxRateName } })\n}\n`
+  assert.deepEqual(sitesOf(typed).map((s) => [s.locked, s.inTx]), [[true, 'typedInTx']])
+  // The caller census: a plain import and a direct call are the only mentions allowed besides the declaration.
+  assert.deepEqual(callsOutsideTransaction(`import { other, makeInTx } from './m'\nawait db.$transaction(async (tx) => { await makeInTx(tx, w) })`, 'makeInTx'), { calls: 1, outside: [] })
+  assert.deepEqual(callsOutsideTransaction(`export async function makeInTx(tx: T, w: W) {}`, 'makeInTx'), { calls: 0, outside: [] })
+  for (const [label, src] of [
+    ['an import alias', `import { makeInTx as make } from './m'`],
+    ['a local alias', `const make = makeInTx`],
+    ['handed on as a value', `await run(makeInTx)`],
+  ] as const) {
+    assert.deepEqual(callsOutsideTransaction(src, 'makeInTx'), { calls: 0, outside: [1] }, label)
+  }
+  // A callback inside the span with its own parameter `tx` is not the transaction.
+  for (const [label, inner] of [
+    ['a braced arrow', `rows.map(async (tx) => { await makeInTx(tx, w) })`],
+    ['an expression arrow', `rows.map(tx => makeInTx(tx, w))`],
+    ['a second parameter', `rows.map((row, tx) => makeInTx(tx, w))`],
+    ['a function expression', `rows.map(async function (tx: T) { await makeInTx(tx, w) })`],
+  ] as const) {
+    assert.deepEqual(callsOutsideTransaction(`await db.$transaction(async (tx) => {\n  ${inner}\n})`, 'makeInTx'), { calls: 1, outside: [2] }, label)
+  }
+  assert.deepEqual(callsOutsideTransaction(`await db.$transaction(async (tx) => {\n  rows.map((tx) => tx.id)\n  await makeInTx(tx, w)\n})`, 'makeInTx'), { calls: 1, outside: [] }, 'a shadowing callback that has ended')
+
   // A write that does not set the column is not a writer.
   assert.deepEqual(sitesOf(wrap(`    return tx.salesOrder.update({ where: { id: 'a' }, data: { status: 'DRAFT' } })`)), [])
   // Raw SQL is found by its own scan.

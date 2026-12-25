@@ -42,6 +42,10 @@ export async function createSalesOrderInTx<S extends Prisma.SalesOrderSelect>(
   select: S,
 ): Promise<Prisma.SalesOrderGetPayload<{ select: S }>> {
   const { orderNumber, externalOrderNumber } = write
+  // The type of `data` leaves the paid columns out, but it can't see keys that arrive from a spread; this check does. A paid date without provenance can later read as a removed payment.
+  for (const key of ['paidAt', 'unregisteredPaidAt']) {
+    if (Object.hasOwn(write.data, key)) throw new Error(`A new order's data may not set ${key}: a paid date is written only beside recordPaidStateChange`)
+  }
   await claimDocumentNumber(tx, 'sales_order', orderNumber)
   if (externalOrderNumber) {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`sales_orders.external_order_number:${externalOrderNumber}`}))`
