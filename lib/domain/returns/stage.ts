@@ -1,6 +1,6 @@
 /**
  * THE STAGE OF A RETURN CASE. A stage is never set by hand: `deriveReturnCaseStage` works it out from the facts, and
- * `restageReturnCase` is the only code that writes `stage`, `outcome` and `closedAt` (tests/returns/stage-writer.test.ts).
+ * `restageReturnCase` is the only code that writes `stage`, `outcome` and `closedAt` (tests/returns/boundaries.test.ts).
  * Every change to a case, its lines, amounts, receipts or refunds calls `restageReturnCase` in the same transaction.
  *
  * Five stages. When several apply, the first in this order wins: TO_DECIDE, STOPPING, REFUND_DUE, WAITING_GOODS, CLOSED.
@@ -21,6 +21,8 @@ export type StageLineFacts = {
   scrappedQty: Decimal
   notArrivedQty: Decimal
   payBeforeGoods: boolean
+  /** Agreed at 0, or a line that cost nothing: no money is ever owed for it. */
+  nothingToPay: boolean
 }
 
 export type StageFacts = {
@@ -60,6 +62,7 @@ export function outstandingGoodsQty(line: StageLineFacts): Decimal {
 
 /** Units that can be paid back now and that no refund covers yet. */
 export function payableQty(line: StageLineFacts): Decimal {
+  if (line.nothingToPay) return ZERO
   if (line.route === 'CANCEL') {
     const stopped = line.stoppedQty.lt(line.approvedQty) ? line.stoppedQty : line.approvedQty
     return atLeastZero(stopped.sub(line.refundedQty))
@@ -103,11 +106,12 @@ export const RETURN_CASE_FACTS_SELECT = {
   withdrawnAt: true,
   replacementOrderId: true,
   closedAt: true,
-  order: { select: { taxForeign: true } },
+  order: { select: { taxForeign: true, status: true } },
   lines: {
     select: {
       id: true, salesOrderLineId: true, route: true, approvedQty: true, receivedQty: true, scrappedQty: true,
-      notArrivedQty: true, payBeforeGoods: true,
+      notArrivedQty: true, payBeforeGoods: true, agreedNet: true,
+      salesOrderLine: { select: { totalForeign: true } },
     },
   },
   amounts: { select: { id: true } },
@@ -136,12 +140,13 @@ export async function neverShippingLineIds(client: Prisma.TransactionClient, ord
 /**
  * The stored rows as stage facts. UNTIL LATER STEPS RECORD THEM:
  *  - a CANCEL unit of goods is "stopped" only once a refund covers it (there is no stop confirmation yet); a line that
- *    never ships needs no stopping;
+ *    never ships needs no stopping, and nothing on a CANCELLED order can still ship;
  *  - money without an item is never marked as covered by a refund (no rule yet says which refund line pays it);
  *  - there is no open question and no "never charged";
  *  - every linked refund counts as paid (refund-payment.ts).
  */
 export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<string>): StageFacts {
+  const cancelledOrder = row.order.status === 'CANCELLED'
   const refundLines = row.refunds.flatMap((refund) => refund.lines)
   return {
     decided: row.decidedAt !== null,
@@ -156,12 +161,13 @@ export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<st
       return {
         route: line.route,
         approvedQty,
-        stoppedQty: neverShips.has(line.salesOrderLineId) ? approvedQty : ZERO,
+        stoppedQty: cancelledOrder || neverShips.has(line.salesOrderLineId) ? approvedQty : ZERO,
         refundedQty: covered.reduce((sum, refundLine) => sum.add(toDecimal((line.route === 'CANCEL' ? refundLine.qty : refundLine.paidForQty) ?? 0)), ZERO),
         receivedQty: toDecimal(line.receivedQty),
         scrappedQty: toDecimal(line.scrappedQty),
         notArrivedQty: toDecimal(line.notArrivedQty),
         payBeforeGoods: line.payBeforeGoods,
+        nothingToPay: toDecimal(line.agreedNet ?? line.salesOrderLine.totalForeign).isZero(),
       }
     }),
     amountsOutstanding: row.amounts.length > 0,

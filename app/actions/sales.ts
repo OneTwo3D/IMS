@@ -165,6 +165,7 @@ import {
 import { NO_TAX_TYPE, connectorEmitsDiscount, connectorEmitsShipping, droppedExtraMapping, findSalesDocumentTaxTypeProblems, isNoTaxType } from '@/lib/domain/accounting/sales-document-tax-types'
 import { describeAllocationAttempt } from '@/lib/domain/sales/allocation-activity'
 import { matchContinuedOrderLines } from '@/lib/domain/sales/order-edit-lines'
+import { returnCaseOrderEditRefusal } from '@/lib/domain/returns/order-edit-guard'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
 import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import {
@@ -1998,6 +1999,15 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
         totalAfter: prepared.model.totals.totalForeign,
       })
       if (moneyRefusal) return { error: moneyRefusal } as const
+
+      // A RETURN CASE points at order lines. Asked before anything is written (a refusal here commits an empty transaction): a draft replaces every line, a confirmed order keeps the ones that continue.
+      const linesBefore = await tx.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true }, orderBy: { id: 'asc' } })
+      const staying = isDraft ? input.lines.map(() => null) : matchContinuedOrderLines(linesBefore, input.lines)
+      const caseRefusal = await returnCaseOrderEditRefusal(tx, id, {
+        removedLineIds: linesBefore.filter((line) => !staying.includes(line.id)).map((line) => line.id),
+        kept: staying.flatMap((lineId, index) => (lineId === null ? [] : [{ lineId, productId: lineData[index]!.productId ?? null, qty: lineData[index]!.qty as never }])),
+      })
+      if (caseRefusal) return { error: caseRefusal } as const
 
       // Same locks as create: the rates the order rests on (lines and the header's named rate), then the customer link.
       await lockOrderNamedTaxRate(tx, prepared.taxRateName, { lineRateIds: lineData.map((l) => l.taxRateId), allowMissing: prepared.orderDefaultRate === null })
