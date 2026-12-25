@@ -310,6 +310,36 @@ for (const batchFirst of [true, false]) {
   })
 }
 
+for (const [paid, released] of [[8, true], [12, true], [10, true], [8, false], [12, false]] as const) {
+  test(`${paid} paid for a service unit of 10 on an order with nothing to ship, ${released ? 'after' : 'before'} the batch released the rest`, { skip, timeout: 300_000 }, async () => {
+    await withOrder({}, async (w) => {
+      const { db, s } = w
+      await db.orderAllocation.deleteMany({ where: { orderId: s.orderId } })
+      await db.stockLevel.updateMany({ where: { productId: s.productId }, data: { reservedQty: w.D(0) } })
+      await db.product.update({ where: { id: s.productId }, data: { type: 'NON_INVENTORY' } })
+      await w.batch()
+      assert.equal((await w.books()).unearned, -40)
+      const id = await w.request(1)
+      const complete = async () => {
+        await db.salesOrder.update({ where: { id: s.orderId }, data: { status: 'SHIPPED', shippedAt: new Date() } })
+        await w.batch()
+        assert.equal(await db.shipment.count({ where: { orderId: s.orderId, releaseOnly: true } }), 1, 'the batch released the order')
+      }
+      if (released) {
+        await complete()
+        assert.equal((await w.books()).unearned, -10, 'only the unpaid money stays deferred')
+      }
+      await w.settle(id, paid)
+      if (!released) {
+        assert.equal((await w.books()).unearned, paid - 40)
+        await complete()
+      }
+      assert.equal((await w.books()).unearned, 0)
+      await w.cleanRefunds()
+    })
+  })
+}
+
 test('foreign currency: the held entries post at the order rate, also for a different amount', { skip, timeout: 300_000 }, async () => {
   for (const paid of [12, 9]) {
     await withOrder({ currency: { code: 'EUR', rate: 1.2 } }, async (w) => {

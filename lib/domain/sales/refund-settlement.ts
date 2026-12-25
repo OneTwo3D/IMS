@@ -248,7 +248,10 @@ function unearnedDebit(sync: RefundAccountingSyncRequest): Decimal {
   return lines.reduce((sum, line) => addMoney(sum, line.debit ?? 0), toDecimal(0))
 }
 
-/** Whether a unit of the order that ships is still neither shipped nor refunded. */
+/**
+ * Whether a unit of the order that ships is still neither shipped nor refunded. An order with nothing that ships counts as open until the
+ * nightly batch has recorded its release (`releaseOnly`): that takes the deferred rest once, so a later difference would stay deferred.
+ */
 async function anythingStillToShip(tx: Parameters<Parameters<typeof appDb.$transaction>[0]>[0], orderId: string): Promise<boolean> {
   const order = await tx.salesOrder.findUniqueOrThrow({
     where: { id: orderId },
@@ -260,7 +263,7 @@ async function anythingStillToShip(tx: Parameters<Parameters<typeof appDb.$trans
   })
   const graph = await loadFulfillmentProductGraph(tx, order.lines.flatMap((line) => (line.productId ? [line.productId] : [])))
   const shippable = order.lines.filter((line) => !!line.productId && graph.get(line.productId)?.type !== 'NON_INVENTORY')
-  if (shippable.length === 0) return true
+  if (shippable.length === 0) return (await tx.shipment.count({ where: { orderId, status: 'SHIPPED', releaseOnly: true } })) === 0
   const requirements = new Map(shippable.map((line) => [line.id, lineFulfillmentRequirements({ ...line, productId: line.productId!, qty: Number(line.qty) } as never, graph)
     .map((requirement) => ({ productId: requirement.productId, factor: requirement.factor.toNumber() }))]))
   const shipped = calculateCoverageByLine(requirements, order.shipments.flatMap((shipment) => shipment.lines.map((line) => ({ lineId: line.lineId, productId: line.productId, qty: Number(line.qty) }))))
