@@ -97,7 +97,7 @@ test.describe.serial('supplier returns', () => {
     await expect(dialog).toBeHidden()
 
     await page.getByRole('button', { name: 'Returns (1)' }).click()
-    await expect(page.getByText('2 awaiting replacement', { exact: true })).toBeVisible()
+    await expect(page.locator('span').filter({ hasText: /^2 awaiting replacement$/ })).toBeVisible()
     await page.getByRole('button', { name: 'Supplier will credit instead' }).click()
     const confirm = page.getByRole('dialog')
     await expect(confirm).toContainText('will be treated as returned for credit')
