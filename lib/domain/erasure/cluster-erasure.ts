@@ -30,7 +30,7 @@ import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { clusterForErasure, MAX_CLUSTER_MEMBERS, liveCustomersByIdentityDigest } from '@/lib/domain/crm/cluster-resolver'
 import { looseIdentityEmail } from '@/lib/domain/crm/identity-key'
 import { lockCrmIdentity } from '@/lib/domain/crm/identity-lock'
-import { cartErasureRefusalInTx } from './cart-erasure'
+import { CART_ERASURE_REFUSED_CODE, cartErasureRefusalInTx } from './cart-erasure'
 import { eraseCustomerPersonalData } from './erase-personal-data'
 import { emailHash, HELD_EMAIL_PREFIX, savedHeldIds } from './spared-identity'
 import { CustomerKeysChanged, lockStorefrontCustomerKeys, readStorefrontCustomerIds } from './customer-key-lock'
@@ -38,7 +38,7 @@ import { EMPTY_WAREHOUSE_SUMMARY, ERASURE_FAILURE_ACTION, ERASURE_FAILURE_DESCRI
 
 export type EraseClusterResult =
   | { success: true; requestId: string; erasedCustomerIds: string[]; warehouse: ErasureWarehouseSummary; heldBackCustomerIds?: string[]; heldBackIncomplete?: true }
-  | { success: false; error: string; erasedCustomerIds: string[]; heldBackCustomerIds?: string[]; heldBackIncomplete?: true }
+  | { success: false; error: string; code?: typeof CART_ERASURE_REFUSED_CODE; erasedCustomerIds: string[]; heldBackCustomerIds?: string[]; heldBackIncomplete?: true }
 
 export const CLUSTER_CHANGED_ERROR = 'The merged records of this person changed since this page was opened. Nothing was erased; reload the page and check the list again.'
 
@@ -67,7 +67,18 @@ type Options = {
   storefrontVerdictFor?: (memberId: string) => StorefrontVerdict | undefined
 }
 
-type Plan = { ok: true; requestId: string; members: string[] } | { ok: false; error: string }
+type Plan = { ok: true; requestId: string; members: string[] } | { ok: false; error: string; code?: typeof CART_ERASURE_REFUSED_CODE }
+
+/**
+ * AN OPEN WEBSHOP PAYMENT met by a saved request: how many of its records have been erased, by this run or an earlier one, then the reason. The
+ * reason itself claims nothing about that (cart-erasure.ts).
+ */
+async function paymentOpenError(tx: Tx, requestId: string, reason: string): Promise<string> {
+  const request = await tx.customerClusterErasure.findUnique({ where: { id: requestId }, select: { memberIds: true, excludedMemberIds: true } })
+  const members = (request?.memberIds ?? []).filter((id) => !request!.excludedMemberIds.includes(id))
+  const erased = await tx.customer.count({ where: { id: { in: members }, gdprAnonymisedAt: { not: null } } })
+  return `Erased so far under this request: ${erased} of ${members.length} customer records. ${reason}`
+}
 
 /** Operator notice (activity log, WARNING) when the request cannot be completed because the cluster keeps growing or is too large to re-resolve. */
 export const ERASURE_MEMBERS_GREW_ACTION = 'customer_erasure_members_grew'
@@ -219,7 +230,7 @@ async function planErasure(customerId: string, options: Options, held: HeldSet):
       const members = [...grown.added, ...open.memberIds]
       // An open webshop payment of ANY record refuses the run here, before the storefront is asked about any of them.
       const unpaid = await cartErasureRefusalInTx(tx, members.filter((id) => !open.excludedMemberIds.includes(id)))
-      return unpaid ? { ok: false, error: unpaid } : { ok: true, requestId: open.id, members }
+      return unpaid ? { ok: false, error: await paymentOpenError(tx, open.id, unpaid), code: CART_ERASURE_REFUSED_CODE } : { ok: true, requestId: open.id, members }
     }
     // The customer asked about is checked FIRST, so a refusal about it is reported before anything is touched.
     const self = await tx.customer.findUnique({ where: { id: customerId }, select: { gdprAnonymisedAt: true } })
@@ -234,7 +245,7 @@ async function planErasure(customerId: string, options: Options, held: HeldSet):
     if ([...(options.expectedMemberIds ?? [])].sort().join('|') !== cluster.ids.join('|')) return { ok: false, error: CLUSTER_CHANGED_ERROR }
     // An open webshop payment of ANY record refuses here: no request is saved and the storefront is not asked, so nothing at all has been done.
     const unpaid = await cartErasureRefusalInTx(tx, cluster.order)
-    if (unpaid) return { ok: false, error: unpaid }
+    if (unpaid) return { ok: false, error: `Nothing was erased and the storefront was not asked. ${unpaid}`, code: CART_ERASURE_REFUSED_CODE }
     const request = await tx.customerClusterErasure.create({ data: { requestedCustomerId: customerId, memberIds: cluster.order, requestedByUserId: options.userId, memberIdentityKeys: await identityDigests(tx, cluster.order) }, select: { id: true } })
     return { ok: true, requestId: request.id, members: cluster.order }
   }, { maxWait: 10_000, timeout: 30_000 })
@@ -247,7 +258,7 @@ type FinalPhase =
   | { kind: 'complete'; last: Awaited<ReturnType<EraseCustomerFn>> | null }
   /** `joined`: records that joined the person after the request was saved; otherwise records already on the saved list that are still live. */
   | { kind: 'extra'; extra: string[]; joined: boolean }
-  | { kind: 'failed'; error: string }
+  | { kind: 'failed'; error: string; code?: typeof CART_ERASURE_REFUSED_CODE }
   | { kind: 'stop'; reason: 'truncated' | 'cancelled' | 'complete' }
 
 export const ERASURE_CANCELLED_DURING_RUN_ERROR = 'This erasure request was cancelled while it was running. The records erased before that stay erased; nothing more was erased.'
@@ -278,7 +289,7 @@ type MemberOutcome =
   | { kind: 'erased'; result: Extract<Awaited<ReturnType<EraseCustomerFn>>, { success: true }>; finish: () => Promise<void> }
   | { kind: 'skipped' }
   | { kind: 'cancelled' }
-  | { kind: 'failed'; error: string }
+  | { kind: 'failed'; error: string; code?: typeof CART_ERASURE_REFUSED_CODE }
 
 /**
  * ONE MEMBER, CHECKED AND ERASED IN ONE TRANSACTION under the exclusive CRM lock, the lock cancel and exclude take. The request is re-read first: if it is no longer PENDING
@@ -295,7 +306,7 @@ async function eraseMemberGuarded(requestId: string, memberId: string, options: 
         if (!request || request.status !== 'PENDING') return { kind: 'cancelled' }
         if (!request.memberIds.includes(memberId) || request.excludedMemberIds.includes(memberId)) return { kind: 'skipped' }
         const result = await eraseCustomer(memberId, { trigger: options.trigger, userId: options.userId, tx, storefrontVerdict: options.storefrontVerdictFor?.(memberId) })
-        if (!result.success) return result.error === 'Customer already anonymised' ? { kind: 'skipped' } : { kind: 'failed', error: result.error }
+        if (!result.success) return result.error === 'Customer already anonymised' ? { kind: 'skipped' } : { kind: 'failed', error: result.error, code: result.code }
         return { kind: 'erased', result, finish: result.afterCommit ?? (async () => {}) }
       }, { maxWait: 10_000, timeout: 120_000 })
     } catch (e) {
@@ -336,7 +347,7 @@ async function finalPhase(requestId: string, finalId: string, options: Options, 
         if (row && !row.gdprAnonymisedAt) {
           last = await eraseCustomer(finalId, { trigger: options.trigger, userId: options.userId, tx, storefrontVerdict: options.storefrontVerdictFor?.(finalId) })
           // already anonymised by someone else since: done; anything else leaves the request PENDING
-          if (!last.success && last.error !== 'Customer already anonymised') return { kind: 'failed', error: last.error }
+          if (!last.success && last.error !== 'Customer already anonymised') return { kind: 'failed', error: last.error, code: last.code }
           if (last.success && last.afterCommit) finish = last.afterCommit
         }
         await tx.customerClusterErasure.update({ where: { id: requestId }, data: { status: 'COMPLETE', completedAt: new Date(), memberIdentityKeys: {} } })
@@ -397,7 +408,7 @@ export async function eraseCustomerClusterPersonalData(
 
 async function eraseClusterRun(customerId: string, options: Options, deps: ClusterErasureDeps, held: HeldSet): Promise<EraseClusterResult> {
   const plan = await planErasure(customerId, options, held)
-  if (!plan.ok) return { success: false, error: plan.error, erasedCustomerIds: [] }
+  if (!plan.ok) return { success: false, error: plan.error, ...(plan.code ? { code: plan.code } : {}), erasedCustomerIds: [] }
   const finalId = plan.members[plan.members.length - 1]!
   const erased: string[] = []
   let requestId = ''
@@ -413,14 +424,21 @@ async function eraseClusterRun(customerId: string, options: Options, deps: Clust
     if (refusal === STOREFRONT_STOP_COMPLETE && (await requestIsComplete(plan.requestId))) return { success: true, requestId: plan.requestId, erasedCustomerIds: erased, warehouse }
     if (refusal) return { success: false, error: refusal, erasedCustomerIds: [] }
   }
+  // A member refused for an open payment is reported with what the whole request has erased, not with the count of this list of members.
+  const paymentRefused = async (reason: string): Promise<EraseClusterResult> => ({ success: false, code: CART_ERASURE_REFUSED_CODE, error: await db.$transaction((tx) => paymentOpenError(tx, plan.requestId, reason)), erasedCustomerIds: erased })
   const head = await eraseMembers(plan.requestId, plan.members.slice(0, -1), options, deps)
-  if (!head.success) return head
+  if (!head.success) {
+    if (!head.code) return head
+    erased.push(...head.erasedCustomerIds)
+    return paymentRefused(head.error)
+  }
   absorb(head)
   // Rounds that found records which JOINED the person, and rounds that only found listed records another run had not erased yet, are bounded separately: the second kind is not growth.
   let joinedRounds = 0
   let listedRounds = 0
   for (;;) {
     const phase = await finalPhase(plan.requestId, finalId, options, deps.eraseCustomer, held)
+    if (phase.kind === 'failed' && phase.code) return paymentRefused(phase.error)
     if (phase.kind === 'failed') return { success: false, error: `${erased.length} of ${plan.members.length} customer records were erased before this one failed: ${phase.error}. Run the erasure again to finish.`, erasedCustomerIds: erased }
     if (phase.kind === 'complete') {
       if (phase.last?.success) {
@@ -443,7 +461,7 @@ async function eraseClusterRun(customerId: string, options: Options, deps: Clust
     await recordNotice(phase.joined ? 'grew' : 'listed-live', customerId, plan.requestId, phase.extra.length, options.userId)
     // The same for a record that joined while the run was under way, before the storefront is asked about it.
     const unpaid = await db.$transaction((tx) => cartErasureRefusalInTx(tx, phase.extra))
-    if (unpaid) return { success: false, error: unpaid, erasedCustomerIds: erased }
+    if (unpaid) return paymentRefused(unpaid)
     if (options.beforeMembers) {
       const refusal = await options.beforeMembers(phase.extra, plan.requestId, erased.length, [...held])
       // The step's own text already says what was erased earlier and whether the request resumes (it is told the count), so it is passed through whole: a prefix repeated it, and for a cancel it was wrong.
@@ -451,6 +469,10 @@ async function eraseClusterRun(customerId: string, options: Options, deps: Clust
       if (refusal) return { success: false, error: refusal, erasedCustomerIds: erased }
     }
     const next = await eraseMembers(plan.requestId, phase.extra, options, deps)
+    if (!next.success && next.code) {
+      erased.push(...next.erasedCustomerIds)
+      return paymentRefused(next.error)
+    }
     if (!next.success) return { ...next, erasedCustomerIds: [...erased, ...next.erasedCustomerIds] }
     absorb(next)
   }
@@ -474,6 +496,7 @@ async function eraseMembers(requestId: string, members: string[], options: Optio
     // Excluded or removed from the list, or erased by someone else since the cluster was read: nothing to do.
     if (outcome.kind === 'skipped') continue
     // anything else stops the loop and is reported
+    if (outcome.kind === 'failed' && outcome.code) return { success: false, code: outcome.code, error: outcome.error, erasedCustomerIds: erased }
     if (outcome.kind === 'failed') return { success: false, error: `${erased.length} of ${members.length} customer records were erased before this one failed: ${outcome.error}. Run the erasure again to finish.`, erasedCustomerIds: erased }
     await outcome.finish()
     const result = outcome.result

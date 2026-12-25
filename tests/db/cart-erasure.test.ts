@@ -124,8 +124,8 @@ test('erasure covers baskets and checkouts', { skip }, async (t) => {
     const stem = randomUUID().slice(0, 8)
     const lookalike = await cart(null, `aXb.${stem}@example.test`)
     const blank = await cart(null, '   ')
-    const result = await db.$transaction((tx) => eraseCartsInTx(tx, { customerId: null, emails: [`a_b.${stem}@example.test`, `%.${stem}@example.test`, '', '   '] }))
-    assert.deepEqual(result, { refused: null, cartsErased: 0 })
+    const result = await db.$transaction((tx) => eraseCartsInTx(tx, { customerId: null, orderIds: [], emails: [`a_b.${stem}@example.test`, `%.${stem}@example.test`, '', '   '] }))
+    assert.deepEqual(result, { refused: null, code: null, cartsErased: 0 })
     assert.ok(await read(lookalike))
     assert.ok(await read(blank))
   })
@@ -144,7 +144,7 @@ test('erasure covers baskets and checkouts', { skip }, async (t) => {
       const held = await checkout(paying, status, data)
       const before = [await snapshot(open), await snapshot(paying)]
       const result = await erase(id)
-      assert.deepEqual(result, { success: false, error: CART_ERASURE_REFUSED })
+      assert.deepEqual(result, { success: false, error: CART_ERASURE_REFUSED, code: 'webshop_payment_open' })
       assert.ok(!/Quillfeather|Zebediah|@/.test(CART_ERASURE_REFUSED))
       assert.equal(await erased(id), false)
       assert.deepEqual([await snapshot(open), await snapshot(paying)], before)
@@ -169,7 +169,7 @@ test('erasure covers baskets and checkouts', { skip }, async (t) => {
     const id = await customer(address)
     const guest = await cart(null, address.toUpperCase())
     await checkout(guest, 'PAID', { paidAt: new Date() })
-    assert.deepEqual(await erase(id), { success: false, error: CART_ERASURE_REFUSED })
+    assert.deepEqual(await erase(id), { success: false, error: CART_ERASURE_REFUSED, code: 'webshop_payment_open' })
     assert.ok(await read(guest))
     assert.equal(await erased(id), false)
   })
@@ -192,7 +192,7 @@ test('erasure covers baskets and checkouts', { skip }, async (t) => {
     const orderId = await order({ customerEmail: address })
     const guest = await cart(null, address)
     await checkout(guest, 'PAYMENT_PENDING')
-    assert.deepEqual(await eraseOrderPersonalData(orderId, { trigger: 'ON_REQUEST', userId: null }), { success: false, error: CART_ERASURE_REFUSED })
+    assert.deepEqual(await eraseOrderPersonalData(orderId, { trigger: 'ON_REQUEST', userId: null }), { success: false, error: CART_ERASURE_REFUSED, code: 'webshop_payment_open' })
     assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: orderId } })).erasedAt, null)
   })
 
@@ -209,13 +209,94 @@ test('erasure covers baskets and checkouts', { skip }, async (t) => {
     const asked: string[][] = []
     const options = { trigger: 'ON_REQUEST' as const, userId: null, expectedMemberIds: members, beforeMembers: async (ids: string[]) => { asked.push(ids); return null } }
     const result = await eraseCustomerClusterPersonalData(first, options)
-    assert.deepEqual(result, { success: false, error: CART_ERASURE_REFUSED, erasedCustomerIds: [] })
+    assert.deepEqual(result, { success: false, code: 'webshop_payment_open', error: `Nothing was erased and the storefront was not asked. ${CART_ERASURE_REFUSED}`, erasedCustomerIds: [] })
     assert.deepEqual(asked, [])
     assert.equal(await db.customerClusterErasure.count({ where: { memberIds: { hasSome: members } } }), 0)
     assert.ok(await read(open))
     await db.cartCheckout.deleteMany({ where: { cartId: paying } })
     const again = await eraseCustomerClusterPersonalData(first, options)
     assert.ok(again.success, JSON.stringify(again))
+    assert.equal(asked.length, 1)
+  })
+
+  /** A converted basket whose completed checkout names the order. */
+  async function ordered(owner: string | null, address: string | null, orderId: string, data: object = {}) {
+    const id = await cart(owner, address, { status: 'CONVERTED', ...data })
+    const checkoutId = await checkout(id, 'COMPLETED', { salesOrderId: orderId })
+    return { id, checkoutId }
+  }
+  const nameless = async (id: string) => {
+    const row = (await read(id))!
+    return [row.customerId, row.contactName, row.contactEmail, row.contactPhone, row.shipTo, row.billTo, row.vatNumber, row.eori, row.codes]
+  }
+  const NAMELESS = [null, null, null, null, null, null, null, null, []]
+  const frozen = async (id: string) => (await db.cartCheckout.findUniqueOrThrow({ where: { id } })).frozenInput
+
+  await t.test("erasing one order of a customer who stays blanks the basket that became that order, and no other", async () => {
+    const address = email()
+    const id = await customer(address)
+    const orderId = await order({ customerId: id, customerEmail: address })
+    const otherOrder = await order({ customerId: id, customerEmail: address })
+    const gone = await ordered(id, address, orderId)
+    const kept = await ordered(id, address, otherOrder)
+    const own = await cart(id, address)
+    const before = [await snapshot(kept.id), await snapshot(own)]
+    const result = await eraseOrderPersonalData(orderId, { trigger: 'ON_REQUEST', userId: null })
+    assert.ok(result.success && !result.already && !result.customerErased, JSON.stringify(result))
+    assert.deepEqual(await nameless(gone.id), NAMELESS)
+    assert.ok((await read(gone.id))!.guestTokenHash!.startsWith('erased:'))
+    assert.equal(await frozen(gone.checkoutId), null)
+    assert.deepEqual([await snapshot(kept.id), await snapshot(own)], before)
+  })
+
+  await t.test('the basket of a guest order is found by the order when its e-mail was changed or emptied', async () => {
+    const id = await customer(email())
+    const linked = await order({ customerId: id, customerEmail: email() }) // the order's e-mail is no longer the basket's
+    const changed = await ordered(null, email(), linked)
+    const result = await erase(id)
+    assert.ok(result.success, JSON.stringify(result))
+    assert.deepEqual(await nameless(changed.id), NAMELESS)
+    assert.equal(await frozen(changed.checkoutId), null)
+
+    const emptied = await order({ customerEmail: '' })
+    const guest = await ordered(null, email(), emptied)
+    const unconverted = await cart(null, email()) // not CONVERTED, though it has an order: deleted, as its status says
+    const stray = await checkout(unconverted, 'COMPLETED', { salesOrderId: await order({ customerEmail: '' }) })
+    const strayOrder = (await db.cartCheckout.findUniqueOrThrow({ where: { id: stray } })).salesOrderId!
+    for (const orderId of [emptied, strayOrder]) {
+      const one = await eraseOrderPersonalData(orderId, { trigger: 'ON_REQUEST', userId: null })
+      assert.ok(one.success, JSON.stringify(one))
+    }
+    assert.deepEqual(await nameless(guest.id), NAMELESS)
+    assert.equal(await frozen(guest.checkoutId), null)
+    assert.equal(await read(unconverted), null)
+    assert.equal(await frozen(stray), null)
+  })
+
+  await t.test('a payment that opens between two records of a person stops the run, which says what was erased; resumed, it says the same', async () => {
+    const address = email()
+    const first = await customer(address)
+    const second = await customer(address.toUpperCase())
+    const carted = new Map([[first, await cart(first, address)], [second, await cart(second, address)]])
+    const { clusterForErasure } = await import('@/lib/domain/crm/cluster-resolver')
+    const members = (await db.$transaction((tx) => clusterForErasure(tx, first))).ids
+    let opened: string | null = null
+    const asked: string[][] = []
+    const options = { trigger: 'ON_REQUEST' as const, userId: null, expectedMemberIds: members, beforeMembers: async (ids: string[]) => { asked.push(ids); return null } }
+    const result = await eraseCustomerClusterPersonalData(first, options, {
+      eraseCustomer: async (memberId, eraseOptions) => {
+        const done = await eraseCustomerPersonalData(memberId, eraseOptions)
+        // A second connection: the other record's basket starts paying while the first record is being erased.
+        opened ??= await checkout(carted.get(memberId === first ? second : first)!, 'PAYMENT_PENDING')
+        return done
+      },
+    })
+    const expected = { success: false, code: 'webshop_payment_open', error: `Erased so far under this request: 1 of 2 customer records. ${CART_ERASURE_REFUSED}` }
+    assert.ok(!result.success)
+    const [done] = result.erasedCustomerIds
+    assert.deepEqual(result, { ...expected, erasedCustomerIds: [done] })
+    assert.deepEqual([await erased(done!), await erased(done === first ? second : first)], [true, false])
+    assert.deepEqual(await eraseCustomerClusterPersonalData(first, options), { ...expected, erasedCustomerIds: [] })
     assert.equal(asked.length, 1)
   })
 
@@ -227,7 +308,7 @@ test('erasure covers baskets and checkouts', { skip }, async (t) => {
     const options = { trigger: 'ON_REQUEST' as const, userId: null, expectedMemberIds: [id], beforeMembers: async (ids: string[]) => { asked.push(ids); return 'the storefront is away' } }
     assert.deepEqual(await eraseCustomerClusterPersonalData(id, options), { success: false, error: 'the storefront is away', erasedCustomerIds: [] })
     await checkout(paying, 'PAYMENT_PENDING')
-    assert.deepEqual(await eraseCustomerClusterPersonalData(id, options), { success: false, error: CART_ERASURE_REFUSED, erasedCustomerIds: [] })
+    assert.deepEqual(await eraseCustomerClusterPersonalData(id, options), { success: false, code: 'webshop_payment_open', error: `Erased so far under this request: 0 of 1 customer records. ${CART_ERASURE_REFUSED}`, erasedCustomerIds: [] })
     assert.equal(asked.length, 1)
   })
 
@@ -240,7 +321,7 @@ test('erasure covers baskets and checkouts', { skip }, async (t) => {
     const started = await startCheckout({ cartId: own.id, owner: own.owner, expectedTotal: quote.value.quote.amountDue, expectedCurrency: 'GBP', deps: deps(), now: new Date() })
     assert.ok(started.ok, JSON.stringify(started))
     assert.equal(await available(), '6')
-    await db.$transaction((tx) => eraseCartsInTx(tx, { customerId: null, emails: [address] }))
+    await db.$transaction((tx) => eraseCartsInTx(tx, { customerId: null, orderIds: [], emails: [address] }))
     assert.equal(await read(own.id), null)
     assert.equal(await available(), '10')
   })

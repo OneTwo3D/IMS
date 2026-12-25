@@ -83,7 +83,7 @@ async function basketWithEmail() {
   const cart = await shop.basket([{ productId: item, quantity: 1 }], { contact: { name: 'Zebediah Quillfeather', email: address, phone: null } })
   return { cart, address }
 }
-const erase = (address: string) => shop.db.$transaction((tx) => eraseCartsInTx(tx, { customerId: null, emails: [address] }), { timeout: 30_000 })
+const erase = (address: string) => shop.db.$transaction((tx) => eraseCartsInTx(tx, { customerId: null, orderIds: [], emails: [address] }), { timeout: 30_000 })
 
 type Basket = Awaited<ReturnType<Shop['basket']>>
 const WRITES: [string, (cart: Basket) => Promise<{ ok: boolean; code?: string }>][] = [
@@ -101,7 +101,7 @@ for (const [name, write] of WRITES) {
   test(`erasure first: ${name} waiting on the basket answers not_found`, { skip: !RUN }, async () => {
     const { cart, address } = await basketWithEmail()
     const [erasure, result] = await inOrder(cart.id, () => erase(address), () => write(cart))
-    assert.deepEqual(erasure, { refused: null, cartsErased: 1 })
+    assert.deepEqual(erasure, { refused: null, code: null, cartsErased: 1 })
     assert.deepEqual([result.ok, result.code], [false, 'not_found'])
     assert.equal(await shop.db.cart.findUnique({ where: { id: cart.id } }), null)
     assert.equal(await shop.db.cartCheckout.count({ where: { cartId: cart.id } }), 0)
@@ -112,7 +112,7 @@ for (const [name, write] of WRITES) {
     const { cart, address } = await basketWithEmail()
     const [result, erasure] = await inOrder(cart.id, () => write(cart), () => erase(address))
     assert.equal(result.ok, true, JSON.stringify(result))
-    assert.deepEqual(erasure, { refused: null, cartsErased: 1 })
+    assert.deepEqual(erasure, { refused: null, code: null, cartsErased: 1 })
     assert.equal(await shop.db.cart.findUnique({ where: { id: cart.id } }), null)
     assert.equal(await shop.db.cartStockHold.count({ where: { productId: item } }), 0)
   })

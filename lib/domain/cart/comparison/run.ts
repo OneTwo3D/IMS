@@ -310,13 +310,18 @@ export function remembered<A extends unknown[], R>(call: (...args: A) => Promise
 }
 
 /**
- * Whether the live quote lacks what only the shop's catalogue can say: that a product is virtual or not (its helper plugin is older than 1.7.0, or
- * the catalogue does not hold the product). Such a quote says nothing about the engine, so the order is left, as for a provider that did not answer;
- * it is no shipping difference. A rule or coupon the engine cannot reproduce is a verdict all the same.
+ * Whether the live quote lacks only what only the shop's catalogue can say: that a product is virtual or not (its helper plugin is older than 1.7.0,
+ * or the catalogue does not hold the product), so that no shipping was asked. Such a quote says nothing about the engine, so the order is left, as
+ * for a provider that did not answer. Not where the quote is incomplete for anything else too, nor where the goods, which do not depend on the flag,
+ * already differ from the order's (read also the shop's way with a sale item): that order is judged, and fails, as any other.
  */
-function notJudgeableTerms({ facts, quote }: Quoted): boolean {
-  if (quote.status !== 'incomplete' || quote.reasons.includes('unsupported_rule') || quote.reasons.includes('unsupported_coupon')) return false
-  return hasUnknownVirtual(facts, quote.lines)
+function notJudgeableTerms({ input, facts, quote }: Quoted, woo: WooParts): boolean {
+  if (quote.status !== 'incomplete' || !quote.reasons.every((reason) => reason === 'shipping_unavailable') || !hasUnknownVirtual(facts, quote.lines)) return false
+  const agrees = (lines: Quote['lines']) => {
+    const goods = goodsPartsOf(lines)
+    return goods.linePrices === woo.linePrices && goods.discounts === woo.discounts
+  }
+  return agrees(quote.lines) || agrees(computeQuote(input, { ...facts, saleAgainstRule: 'shop' }).lines)
 }
 
 type Sources = { deps: QuoteDeps; refused: () => 'ours' | 'shop' | 'source' | null }
@@ -464,7 +469,7 @@ async function judgeLive(ports: ComparisonPorts, run: RunWide, order: WcFullOrde
   if (chosen) live = judgeable(await ask(chosen.id), sources, needsShipping)
   const legacy = legacyDutySkip(order, live.quote.treatment)
   if (legacy) return skipped(legacy)
-  if (notJudgeableTerms(live)) throw new Retried('product_terms')
+  if (notJudgeableTerms(live, wooPartsOf(order))) throw new Retried('product_terms')
 
   const replays: Judged['replays'] = {}
   if (!differs(wooPartsOf(order), live.quote)) return { live, replays, evidence: NO_EVIDENCE, skip: null, marks: facts.marks }

@@ -361,6 +361,36 @@ test('a live quote of a product not known to be virtual or not is not judged: no
   assert.deepEqual(verdictOf(only(old.rows)), ['SKIPPED', null, 'not_comparable_product_terms'])
 })
 
+test('an unknown flag hides no difference of the goods: a wrong unit price fails', async () => {
+  const order = wcOrder({ total: '102.00', total_tax: '17.00', line_items: [{ subtotal: '80.00', total: '80.00', product_id: 1, quantity: 1 }] })
+  const h = harness({ orders: [order], deps: virtualUnknown })
+  const summary = await h.run()
+  assert.deepEqual([summary.failed, summary.notCompared], [1, 0], JSON.stringify(summary))
+  assert.deepEqual(verdictOf(only(h.rows)), ['FAIL', 'shipping_rate', null])
+})
+
+test('an unknown flag beside another reason is judged as without the flag', async () => {
+  const two = { line_items: [{ subtotal: '100.00', total: '100.00', product_id: 1, quantity: 1 }, { subtotal: '100.00', total: '100.00', product_id: 2, quantity: 1 }] }
+  const cases: [string, Setup, string][] = [
+    ['no_exchange_rate', { orders: [wcOrder({ currency: 'EUR' })] }, 'no_exchange_rate'],
+    ['product_unavailable', { orders: [wcOrder(two)], products: [productRow('p1'), productRow('p2', { salesPriceBase: null })] }, 'product_unavailable'],
+    ['tax_rate_missing', { orders: [wcOrder()], products: [productRow('p1', { taxCategory: 'REDUCED' })] }, 'tax_rate_missing'],
+  ]
+  for (const [name, setup, reason] of cases) {
+    const reasons: string[] = []
+    const run = async (deps?: Partial<QuoteDeps>) => {
+      const h = harness({ ...setup, deps })
+      const summary = await h.run()
+      for (const row of h.rows) reasons.push(JSON.stringify(row))
+      return [summary.notCompared, summary.failed, h.rows.map(verdictOf)]
+    }
+    const without = await run()
+    assert.deepEqual(await run(virtualUnknown), without, name)
+    assert.equal(without[0], 0, name)
+    if (name !== 'no_exchange_rate') assert.ok(reasons.every((text) => text.includes(reason)), `${name}: ${reasons.join()}`)
+  }
+})
+
 test('a provider that did not answer is retried, not failed', async () => {
   for (const reason of ['timeout', 'error'] as const) {
     const h = harness({ shipping: failingShipping(reason) })

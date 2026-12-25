@@ -5,7 +5,8 @@ import { Prisma } from '@/app/generated/prisma/client'
  * WHAT ERASURE DOES TO THE WEBSHOP'S BASKETS AND CHECKOUTS (docs/erasure.md). Prisma calls only, on the erasure's own transaction: code here does not
  * import the cart engine.
  *
- * A basket is the subject's when it is the erased customer's, or a GUEST basket (no customer) whose contact e-mail is one of the subject's. Its ACTIVE
+ * A basket is the subject's when it is the erased customer's, a GUEST basket (no customer) whose contact e-mail is one of the subject's, or one
+ * whose checkout names an order being erased, whoever it now belongs to and whatever e-mail it holds. Its ACTIVE
  * and EXPIRED baskets are deleted, with their lines and their checkouts that have no order; a CONVERTED one stays, without anything that names anyone.
  * While money may still arrive for a matching basket, or has arrived and no order exists, nothing at all is erased.
  *
@@ -13,7 +14,12 @@ import { Prisma } from '@/app/generated/prisma/client'
  * checkouts' rows.
  */
 
-export const CART_ERASURE_REFUSED = 'A webshop payment of this person is still open, so nothing was erased: finish or refund the open webshop payment, then try again'
+/**
+ * The refusal: a stable code, and a reason that says nothing about what was or was not erased. An erasure of several records may have erased some
+ * before it met an open payment, so what was erased is said by the caller (cluster-erasure.ts).
+ */
+export const CART_ERASURE_REFUSED_CODE = 'webshop_payment_open'
+export const CART_ERASURE_REFUSED = 'A webshop payment of this person is still open: finish or refund the open webshop payment, then try again'
 
 /** A CONVERTED basket of an erased customer: a row has exactly one owner, and no token hashes to this. */
 const ERASED_OWNER_PREFIX = 'erased:'
@@ -21,6 +27,8 @@ const ERASED_OWNER_PREFIX = 'erased:'
 export type CartErasureSubject = {
   /** The customer being erased, or null where only orders are (the customer stays, and so do that customer's own baskets). */
   customerId: string | null
+  /** The orders being erased: the baskets that became them are erased with them. */
+  orderIds: string[]
   /** The e-mails of the customer and of the orders being erased, as stored. */
   emails: (string | null | undefined)[]
 }
@@ -38,10 +46,11 @@ const OPEN_PAYMENT: Prisma.CartCheckoutWhereInput[] = [
 /** The subject's baskets, their rows locked in id order. E-mails are compared trimmed and in lower case, as values and never as patterns; an empty one matches nothing. */
 async function matchingCartIds(tx: Prisma.TransactionClient, subject: CartErasureSubject): Promise<string[]> {
   const emails = [...new Set(subject.emails.map((email) => email?.trim().toLowerCase()).filter((email): email is string => Boolean(email)))]
-  if (!subject.customerId && emails.length === 0) return []
+  if (!subject.customerId && emails.length === 0 && subject.orderIds.length === 0) return []
   const conditions: Prisma.Sql[] = []
   if (subject.customerId) conditions.push(Prisma.sql`"customer_id" = ${subject.customerId}`)
   if (emails.length > 0) conditions.push(Prisma.sql`("customer_id" IS NULL AND lower(btrim("contact_email", E' \t\r\n')) IN (${Prisma.join(emails)}))`)
+  if (subject.orderIds.length > 0) conditions.push(Prisma.sql`"id" IN (SELECT "cart_id" FROM "cart_checkouts" WHERE "sales_order_id" = ANY(${subject.orderIds}::text[]) AND "cart_id" IS NOT NULL)`)
   const rows = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "carts" WHERE ${Prisma.join(conditions, ' OR ')} ORDER BY "id" FOR UPDATE`
   return rows.map((row) => row.id)
 }
@@ -49,14 +58,17 @@ async function matchingCartIds(tx: Prisma.TransactionClient, subject: CartErasur
 const openPayment = async (tx: Prisma.TransactionClient, cartIds: string[]) => (await tx.cartCheckout.count({ where: { cartId: { in: cartIds }, OR: OPEN_PAYMENT } })) > 0
 
 /**
- * Erases the subject from the baskets. `refused` is the reason nothing was written; the caller then writes nothing either. `cartsErased` counts the
- * baskets deleted and those blanked.
+ * Erases the subject from the baskets. `refused` is the reason this call wrote nothing, with `code`; the caller then writes nothing either.
+ * `cartsErased` counts the baskets deleted and those blanked.
  */
-export async function eraseCartsInTx(tx: Prisma.TransactionClient, subject: CartErasureSubject): Promise<{ refused: string | null; cartsErased: number }> {
+export async function eraseCartsInTx(
+  tx: Prisma.TransactionClient,
+  subject: CartErasureSubject,
+): Promise<{ refused: string | null; code: typeof CART_ERASURE_REFUSED_CODE | null; cartsErased: number }> {
   const ids = await matchingCartIds(tx, subject)
-  if (ids.length === 0) return { refused: null, cartsErased: 0 }
+  if (ids.length === 0) return { refused: null, code: null, cartsErased: 0 }
   await tx.$queryRaw`SELECT "id" FROM "cart_checkouts" WHERE "cart_id" IN (${Prisma.join(ids)}) ORDER BY "id" FOR UPDATE`
-  if (await openPayment(tx, ids)) return { refused: CART_ERASURE_REFUSED, cartsErased: 0 }
+  if (await openPayment(tx, ids)) return { refused: CART_ERASURE_REFUSED, code: CART_ERASURE_REFUSED_CODE, cartsErased: 0 }
 
   const carts = await tx.cart.findMany({ where: { id: { in: ids } }, select: { id: true, status: true, customerId: true } })
   const open = carts.filter((cart) => cart.status !== 'CONVERTED').map((cart) => cart.id)
@@ -76,7 +88,7 @@ export async function eraseCartsInTx(tx: Prisma.TransactionClient, subject: Cart
       },
     })
   }
-  return { refused: null, cartsErased: carts.length }
+  return { refused: null, code: null, cartsErased: carts.length }
 }
 
 /**
@@ -86,8 +98,8 @@ export async function eraseCartsInTx(tx: Prisma.TransactionClient, subject: Cart
 export async function cartErasureRefusalInTx(tx: Prisma.TransactionClient, customerIds: string[]): Promise<string | null> {
   const customers = await tx.customer.findMany({ where: { id: { in: customerIds }, gdprAnonymisedAt: null }, select: { id: true, email: true } })
   for (const customer of customers) {
-    const orders = await tx.salesOrder.findMany({ where: { customerId: customer.id }, select: { customerEmail: true } })
-    const ids = await matchingCartIds(tx, { customerId: customer.id, emails: [customer.email, ...orders.map((order) => order.customerEmail)] })
+    const orders = await tx.salesOrder.findMany({ where: { customerId: customer.id }, select: { id: true, customerEmail: true } })
+    const ids = await matchingCartIds(tx, { customerId: customer.id, orderIds: orders.map((order) => order.id), emails: [customer.email, ...orders.map((order) => order.customerEmail)] })
     if (ids.length > 0 && (await openPayment(tx, ids))) return CART_ERASURE_REFUSED
   }
   return null

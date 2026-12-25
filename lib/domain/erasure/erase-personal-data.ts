@@ -7,7 +7,7 @@ import { EMAIL_RECIPIENT_ERASED_REASON } from './email-recipient'
 import { scrubContactBlock } from './contact-gate'
 import { CustomerKeysChanged, lockStorefrontCustomerKeys, readStorefrontCustomerIds } from './customer-key-lock'
 import { scrubReturnInboxEvents } from './return-events'
-import { eraseCartsInTx } from './cart-erasure'
+import { eraseCartsInTx, type CART_ERASURE_REFUSED_CODE } from './cart-erasure'
 import { loadRawPayloadSubject, scrubRawPayloadsInTx, type RawPayloadCounts } from './raw-payloads'
 import { accountingRetentionInTx, hasStorefrontHistory, postedLedgerDocumentsInTx } from './accounting-retention'
 import { summariseWarehouseOrdersInTx, decideSystemVerdicts, recordOpenWarehouseOrdersNoticeInTx } from './warehouse-obligations'
@@ -403,7 +403,7 @@ export async function scrubLinkedFreeText(tx: Prisma.TransactionClient, orderIds
 }
 
 /** What an erasure transaction reports to its caller: the warehouse verdicts, and the attachment files to remove once the transaction has committed. */
-export type ErasureOutcome = { warehouse: ErasureWarehouseSummary; attachmentStoredNames: string[] }
+export type ErasureOutcome = { warehouse: ErasureWarehouseSummary; attachmentStoredNames: string[]; refusalCode?: typeof CART_ERASURE_REFUSED_CODE }
 
 export const emptyOutcome = (): ErasureOutcome => ({ warehouse: { ...EMPTY_WAREHOUSE_SUMMARY, openOrders: [], ambiguousOrders: [] }, attachmentStoredNames: [] })
 
@@ -432,9 +432,12 @@ async function removeErasedAttachmentFiles(storedNames: string[], requestId: str
   })
 }
 
+/** The code of a refusal that has one, for the failed result. */
+const codeOf = (outcome: ErasureOutcome) => (outcome.refusalCode ? { code: outcome.refusalCode } : {})
+
 export type EraseCustomerResult =
   | { success: true; requestId: string; warehouse: ErasureWarehouseSummary; /** Only on a run with options.tx: remove the erased attachment files once the caller's transaction has committed. */ afterCommit?: () => Promise<void> }
-  | { success: false; error: string }
+  | { success: false; error: string; code?: typeof CART_ERASURE_REFUSED_CODE }
 
 /**
  * THE SHARED BODY OF EVERY ERASURE, run inside a transaction whose caller has ALREADY taken the locks (customer row first when there is
@@ -459,8 +462,11 @@ async function eraseUnderLocksInTx(
   const shipmentRows = await tx.shipment.findMany({ where: { orderId: { in: orderIds } }, select: { trackingNumber: true } })
   // The webshop's baskets and checkouts, BEFORE the first write: while a payment is open the whole erasure is refused (cart-erasure.ts). A customer
   // who stays keeps their own baskets; guest baskets with an erased order's e-mail go either way.
-  const carts = await eraseCartsInTx(tx, { customerId: eraseCustomer ? customerId : null, emails: [before?.email, ...orderRows.map((o) => o.customerEmail)] })
-  if (carts.refused) return carts.refused
+  const carts = await eraseCartsInTx(tx, { customerId: eraseCustomer ? customerId : null, orderIds, emails: [before?.email, ...orderRows.map((o) => o.customerEmail)] })
+  if (carts.refused) {
+    input.outcome.refusalCode = carts.code!
+    return carts.refused
+  }
   if (eraseCustomer && customerId) {
     const claimed = await tx.customer.updateMany({
       where: { id: customerId, gdprAnonymisedAt: null },
@@ -614,7 +620,7 @@ export async function eraseCustomerPersonalData(
   if (options.tx) {
     const outcome = emptyOutcome()
     const refusal = await eraseCustomerInTx(options.tx, customerId, { requestId, erasedAt, trigger: options.trigger, userId: options.userId, outcome, storefrontVerdict: options.storefrontVerdict })
-    if (refusal) return { success: false, error: refusal }
+    if (refusal) return { success: false, error: refusal, ...codeOf(outcome) }
     return { success: true, requestId, warehouse: outcome.warehouse, afterCommit: () => removeErasedAttachmentFiles(outcome.attachmentStoredNames, requestId, options.userId) }
   }
   try {
@@ -631,7 +637,7 @@ export async function eraseCustomerPersonalData(
         throw e
       }
     }
-    if (refusal) return { success: false, error: refusal }
+    if (refusal) return { success: false, error: refusal, ...codeOf(outcome) }
     await removeErasedAttachmentFiles(outcome.attachmentStoredNames, requestId, options.userId)
     return { success: true, requestId, warehouse: outcome.warehouse }
   } catch (e) {
@@ -654,7 +660,7 @@ export async function eraseCustomerPersonalData(
 export type EraseOrderResult =
   | { success: true; already: true }
   | { success: true; already: false; requestId: string; customerErased: boolean; warehouse: ErasureWarehouseSummary }
-  | { success: false; error: string }
+  | { success: false; error: string; code?: typeof CART_ERASURE_REFUSED_CODE }
 
 /** Thrown inside the transaction when the order was relinked to another customer between the unlocked read and the locks: roll back and retry. */
 class OrderRelinkedDuringErasure extends Error {}
@@ -707,7 +713,7 @@ export async function eraseOrderPersonalData(
           const eraseCustomer = Boolean(peek.customerId) && customerLive && liveOthers === 0
           const outcome = emptyOutcome()
           const refusal = await eraseUnderLocksInTx(tx, { customerId: peek.customerId, eraseCustomer, targetOrderIds: [orderId], requestId, erasedAt, trigger: options.trigger, userId: options.userId, outcome })
-          if (refusal) return { success: false, error: refusal }
+          if (refusal) return { success: false, error: refusal, ...codeOf(outcome) }
           attachmentStoredNames = outcome.attachmentStoredNames
           return { success: true, already: false, requestId, customerErased: eraseCustomer, warehouse: outcome.warehouse }
         }, ERASURE_TRANSACTION_OPTIONS)

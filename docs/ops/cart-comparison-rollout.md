@@ -322,7 +322,9 @@ Failures:
 | The cart engine cannot price this order | The rule, coupon or basket named in the order's detail | Owner: change the rule in the shop, or ask for it to be built |
 | The amounts differ and no reason is known | The order's detail | Developer |
 
-**An order whose shop catalogue does not say whether a product is virtual is not judged at all.** It is no failure and no pass:
+**An order is not judged where the only thing missing is that the shop catalogue does not say whether a product is virtual**
+and the goods prices and discounts agree with the order's. Where they differ, or the engine cannot price the order for another
+reason too, it is judged and fails as any other order. An order that is not judged is no failure and no pass:
 it waits and is tried again like an order a provider did not answer for, and after 7 days it is listed as given up ("the shop did
 not say whether a product is virtual"). Check that the helper plugin is **1.7.0** or newer (step 1) and that its catalogue can be
 read, and that the product is linked. Do this early: an order already older than 7 days is given up at its first try.
