@@ -1,3 +1,4 @@
+import { WAITING_REFUND_JOURNAL_UNSETTLED } from '@/lib/domain/sales/waiting-refund-text'
 import { Prisma } from '@/app/generated/prisma/client'
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -663,6 +664,25 @@ test('posted-shipment refunds require visible credit note and reversal state', (
   assert.ok(codes.includes('refund_missing_credit_note_sync'))
   assert.ok(codes.includes('refund_missing_reversal_sync'))
   assert.ok(codes.includes('refund_accounting_retry_not_visible'))
+})
+
+test('a waiting refund whose credit note was marked handled is no hidden retry', () => {
+  const rows = cleanRows()
+  rows.salesOrders[0].refunds = [{
+    id: 'refund-handled',
+    creditNoteNumber: 'CN-HANDLED',
+    accountingCreditNoteId: null,
+    totalBase: 25,
+    accountingRetryRequired: true,
+    accountingWarning: WAITING_REFUND_JOURNAL_UNSETTLED,
+    accountingRetrySyncs: null,
+  }]
+  const notVisible = () => evaluateAccountingInvariantRows(rows).filter((finding) => finding.code === 'refund_accounting_retry_not_visible').length
+  assert.equal(notVisible(), 1, 'nothing shows its credit note was handed off')
+  rows.markedHandledCreditNoteRefundIds = new Set(['another-refund'])
+  assert.equal(notVisible(), 1, 'another refund\'s mark proves nothing')
+  rows.markedHandledCreditNoteRefundIds = new Set(['refund-handled'])
+  assert.equal(notVisible(), 0)
 })
 
 test('refund accounting retry sync payload counts as visible refund sync evidence', () => {

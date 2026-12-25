@@ -1235,6 +1235,7 @@ test('[o3d-j625 r26] every writer to a refusal row accounts for the hand-post cl
     'lib/domain/accounting/posting-mark-handled.ts',
     'lib/domain/accounting/posting-refusal-inbox.ts',
     'lib/domain/accounting/posting-suppression.ts',
+    'lib/domain/accounting/refund-credit-note-refusal.ts',
     'lib/domain/sales/refund-delete-service.ts',
   ]
   for (const file of expected) {
@@ -1299,6 +1300,12 @@ test('[o3d-j625 r26] every writer to a refusal row accounts for the hand-post cl
     'and only while that claim is the automatic one taken at the unmark')
   assert.match(refundDelete, /accountingPostingRefusal\.updateMany\(\{\s*\n\s*where: \{[^\n]*resolvedAt: null, handPostClaimedAt: null \}/,
     'the refund delete closes only an unresolved, UNCLAIMED row')
+
+  // "CLOSE THIS ROW" on a refund credit note: one write, only over an unresolved and UNCLAIMED row.
+  const creditNoteRow = await readFile(path.join(root, 'lib/domain/accounting/refund-credit-note-refusal.ts'), 'utf8')
+  assert.equal((creditNoteRow.match(/accountingPostingRefusal\.(update|updateMany|upsert|delete|deleteMany|create)\(/g) ?? []).length, 1)
+  assert.match(creditNoteRow, /where: \{ id: refusalId, resolvedAt: null, handPostClaimedAt: null \}/,
+    'closing a recorded credit note never resolves a row from under somebody who holds it')
 
   // AND NOTHING DELETES A REFUSAL ROW in production, which is what lets the census reason about lifecycles.
   for (const file of expected) {
