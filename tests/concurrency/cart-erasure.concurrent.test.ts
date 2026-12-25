@@ -135,7 +135,7 @@ test('a basket written while the expiry waits for it is judged again and stays',
   await until(1)
   release.open()
   await writer
-  assert.deepEqual(await run, { expired: 0, deleted: 0, failed: 0 })
+  assert.deepEqual(await run, { expired: 0, deleted: 0, failed: 0, more: false })
   const row = await shop.db.cart.findUniqueOrThrow({ where: { id: cart.id } })
   assert.deepEqual([row.status, row.contactName], ['ACTIVE', 'Zebediah Quillfeather'])
 })
