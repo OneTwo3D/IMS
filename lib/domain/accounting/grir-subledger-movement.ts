@@ -470,7 +470,7 @@ export async function returnCreditAllocation(
 
 /**
  * Per-event FX (o3d-ygc2x): THE LINES A RETURN CREDIT MAY CLEAR. A return-generated credit carries its return's reference; it clears only that return's
- * lines, at most the quantity that return took back, and only lines its own bill billed. A credit whose return cannot be found (recorded before the
+ * lines, at most the quantity that return took back (for a return to be replaced, the quantity changed to a credit), and only lines its own bill billed. A credit whose return cannot be found (recorded before the
  * reference was relied on) is limited to its bill's lines. Read-only.
  */
 export async function returnCreditScope(
@@ -480,7 +480,10 @@ export async function returnCreditScope(
   const billLines = new Set(params.billLineIds)
   const out = new Map<string, Decimal>()
   const purchaseReturn = params.creditReference
-    ? await client.purchaseReturn.findFirst({ where: { poId: params.poId, reference: params.creditReference }, select: { lines: { select: { poLineId: true, qtyReturned: true } } } })
+    ? await client.purchaseReturn.findFirst({
+        where: { poId: params.poId, reference: params.creditReference },
+        select: { outcome: true, lines: { select: { poLineId: true, qtyReturned: true, replacementValues: { select: { qtyCancelled: true } } } } },
+      })
     : null
   if (!purchaseReturn) {
     for (const lineId of billLines) out.set(lineId, new Prisma.Decimal('1e12'))
@@ -488,7 +491,11 @@ export async function returnCreditScope(
   }
   for (const line of purchaseReturn.lines) {
     if (!billLines.has(line.poLineId)) continue
-    out.set(line.poLineId, (out.get(line.poLineId) ?? new Prisma.Decimal(0)).add(toDecimal(line.qtyReturned)))
+    // A return to be replaced took money back only for the units the supplier is to credit instead.
+    const qty = purchaseReturn.outcome === 'REPLACEMENT'
+      ? line.replacementValues.reduce((sum, row) => sum.add(row.qtyCancelled), new Prisma.Decimal(0))
+      : toDecimal(line.qtyReturned)
+    out.set(line.poLineId, (out.get(line.poLineId) ?? new Prisma.Decimal(0)).add(qty))
   }
   return out
 }

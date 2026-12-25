@@ -198,4 +198,66 @@ test('a supplier replacement at the same time as other writes', SKIP, async (t) 
     assert.deepEqual(await state(po), [4, 0, 0, 4])
     assert.equal(await status(po), 'CLOSED')
   })
+
+  // ── "Supplier will credit instead" against a receipt, a close and itself ──
+  const ROUNDS = 10
+  const convert = async (po: Po) => {
+    const row = await db.purchaseReturn.findFirstOrThrow({ where: { poId: po.poId } })
+    return () => asIms(() => actions.convertReplacementToCredit(po.poId, row.id, randomUUID()))
+  }
+  const cancelled = async (po: Po) => (await db.purchaseReturnReplacementValue.findMany({ where: { poLineId: po.lineId } }))
+    .reduce((sum, row) => sum + Number(row.qtyCancelled), 0)
+
+  await t.test(`credit instead first, then the receipt of a replacement, ${ROUNDS} rounds: the receipt is refused`, async () => {
+    for (let round = 0; round < ROUNDS; round++) {
+      const po = await seed(10, 3)
+      const [converted, received] = await race(po, await convert(po), () => receive(po, 1))
+      assert.deepEqual([converted.success, received.success], [true, false], `${converted.error} / ${received.error}`)
+      assert.deepEqual(await state(po), [10, 0, 0, 7])
+      assert.equal(await cancelled(po), 3)
+      assert.equal(await status(po), 'PARTIALLY_RETURNED')
+    }
+  })
+
+  await t.test(`the receipt first, then credit instead, ${ROUNDS} rounds: only what has not arrived is credited`, async () => {
+    for (let round = 0; round < ROUNDS; round++) {
+      const po = await seed(10, 3)
+      const [received, converted] = await race(po, () => receive(po, 1), await convert(po))
+      assert.deepEqual([received.success, converted.success], [true, true], `${received.error} / ${converted.error}`)
+      assert.deepEqual(await state(po), [11, 1, 1, 8])
+      assert.equal(await cancelled(po), 2)
+    }
+  })
+
+  await t.test(`credit instead first, then close, ${ROUNDS} rounds: both succeed`, async () => {
+    for (let round = 0; round < ROUNDS; round++) {
+      const po = await seed(4, 2)
+      const [converted, closed] = await race(po, await convert(po), () => close(po))
+      assert.deepEqual([converted.success, closed.success], [true, true], `${converted.error} / ${closed.error}`)
+      assert.equal(await status(po), 'CLOSED')
+      assert.equal(await cancelled(po), 2)
+    }
+  })
+
+  await t.test(`close first, then credit instead, ${ROUNDS} rounds: the close is refused and the conversion books`, async () => {
+    for (let round = 0; round < ROUNDS; round++) {
+      const po = await seed(4, 2)
+      const [closed, converted] = await race(po, () => close(po), await convert(po))
+      assert.deepEqual([closed.success, converted.success], [false, true], `${closed.error} / ${converted.error}`)
+      assert.equal(await status(po), 'PARTIALLY_RECEIVED')
+      assert.equal(await cancelled(po), 2)
+    }
+  })
+
+  await t.test(`a double click, ${ROUNDS} rounds: one conversion`, async () => {
+    for (let round = 0; round < ROUNDS; round++) {
+      const po = await seed(10, 2)
+      const click = await convert(po)
+      const [a, b] = await race(po, click, click)
+      assert.deepEqual([a.success, b.success], [true, true], `${a.error} / ${b.error}`)
+      assert.deepEqual(await state(po), [10, 0, 0, 8])
+      assert.equal(await cancelled(po), 2)
+      assert.equal(await db.activityLog.count({ where: { entityId: po.poId, action: 'replacement_converted_to_credit' } }), 1)
+    }
+  })
 })

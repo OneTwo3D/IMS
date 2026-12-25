@@ -2,6 +2,7 @@ import { db } from '@/lib/db'
 import { createPdfDocument, drawFooter, drawHeader, drawTable, getBranding, pdfToBuffer, tablePageBottom, type PdfTableColumn } from '@/lib/pdf'
 import { formatCountryDisplay } from '@/lib/countries'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
+import { supplierReturnAsks } from '@/lib/domain/purchasing/supplier-return-list'
 import { formatDateTime } from '@/lib/format-datetime'
 
 /**
@@ -35,7 +36,13 @@ export async function loadReturnsNote(ids: string[]): Promise<{ ok: true; data: 
           supplier: { select: { id: true, name: true, contactName: true, addressLine1: true, addressLine2: true, city: true, county: true, postcode: true, country: true } },
         },
       },
-      lines: { select: { qtyReturned: true, poLine: { select: { productId: true, description: true, product: { select: { sku: true, name: true } } } } }, orderBy: { id: 'asc' } },
+      lines: {
+        select: {
+          qtyReturned: true, poLine: { select: { productId: true, description: true, product: { select: { sku: true, name: true } } } },
+          replacementValues: { select: { qtyCancelled: true } },
+        },
+        orderBy: { id: 'asc' },
+      },
     },
     orderBy: [{ returnedAt: 'asc' }, { id: 'asc' }],
   })
@@ -60,7 +67,7 @@ export async function loadReturnsNote(ids: string[]): Promise<{ ok: true; data: 
         reference: row.reference ?? row.id,
         poReference: row.po.reference,
         returnedAt: row.returnedAt,
-        outcome: row.outcome,
+        outcome: supplierReturnAsks(row),
         reason: row.reason,
         notes: row.notes,
         carrier: row.carrier,

@@ -940,6 +940,38 @@ test('o3d-8f0p6: a book-in of goods already received by hand adds no second jour
 })
 
 /**
+ * The order's received date is when the ORDERED goods were in: a replacement still awaited does not put it off, by book-in as by hand.
+ */
+test('a book-in that completes the ordered goods of an order awaiting a replacement sets the received date, which then stays', SKIP, async () => {
+  loadEnv()
+  const { db } = await import('@/lib/db')
+  await enableStockReceiptPosting()
+  const seeded = await seedPurchaseBackedAsn('R', 10)
+  const { receivePurchaseOrder, returnPurchaseOrder } = await import('@/app/actions/purchase-orders')
+  const byHand = async (qty: number) => {
+    const result = await withLiveAsnsSetAside(seeded.poId, () => receivePurchaseOrder(seeded.poId, [
+      { poLineId: seeded.poLineId, qtyReceived: qty, warehouseId: seeded.warehouseId },
+    ]))
+    assert.equal(result.success, true, result.error)
+  }
+  const order = () => db.purchaseOrder.findUniqueOrThrow({ where: { id: seeded.poId }, select: { status: true, receivedAt: true } })
+  await byHand(4)
+  const returned = await returnPurchaseOrder(seeded.poId, [{ poLineId: seeded.poLineId, qtyReturned: 1, warehouseId: seeded.warehouseId }], 'faulty', undefined, randomUUID(), 'REPLACEMENT')
+  assert.equal(returned.success, true, returned.error)
+  assert.equal((await order()).receivedAt, null)
+
+  assert.equal((await runBookedIn(seeded, seeded.poLineId)).status, 'processed')
+  const bookedIn = await order()
+  assert.equal(bookedIn.status, 'PARTIALLY_RECEIVED')
+  assert.ok(bookedIn.receivedAt, 'the ordered goods are all in')
+
+  await byHand(1)
+  const done = await order()
+  assert.equal(done.status, 'RECEIVED')
+  assert.equal(done.receivedAt!.getTime(), bookedIn.receivedAt!.getTime())
+})
+
+/**
  * ARM 4 — A TRANSFER-BACKED BOOK-IN POSTS NOTHING, AND THAT IS THE RIGHT ANSWER.
  *
  * A stock transfer moves units the business ALREADY OWNS between its own warehouses.

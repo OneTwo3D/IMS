@@ -72,6 +72,7 @@ import { PoFormDialog } from '../po-form'
 import { MARGIN_BLOCK_ERROR_PREFIX, marginBlockMessageForDisplay } from '@/lib/domain/purchasing/margin-threshold-constants'
 import { PoLineNote } from '../po-line-note'
 import { SupplierCreditNotesCard } from './supplier-credit-notes-card'
+import { ReplacementCreditButton } from './replacement-credit-button'
 import { businessDateYmd } from '@/lib/business-date'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 import { StatusBadge } from '@/components/ui/status-badge'
@@ -3056,6 +3057,13 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                     </p>
                   )}
                   {r.notes && <p className="text-muted-foreground text-xs">{r.notes}</p>}
+                  {r.creditedInstead > 0 && <p className="text-xs">Supplier to credit {r.creditedInstead} instead of replacing</p>}
+                  {r.awaitingReplacement > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span>{r.awaitingReplacement} awaiting replacement</span>
+                      <ReplacementCreditButton poId={po.id} returnId={r.id} reference={r.reference ?? r.id} units={r.awaitingReplacement} />
+                    </div>
+                  )}
                   {r.state && (
                     <p className="text-xs">
                       {r.state === 'AWAITING_SHIPMENT'

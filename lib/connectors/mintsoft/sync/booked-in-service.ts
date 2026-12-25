@@ -55,7 +55,7 @@ import {
 import { addMoney, multiplyMoney, toDecimal } from '@/lib/domain/math/decimal'
 import { validatePurchaseOrderStatusTransition } from '@/lib/domain/workflows/action-guards'
 import {
-  derivePurchaseOrderReceiptStatus,
+  derivePurchaseOrderReceiptStatus, purchaseOrderOrderedGoodsIn,
   isPurchaseOrderUsableForWmsReceipt,
   loadPurchaseOrderLineLandedQty,
   requirePoLineLandedQty,
@@ -1316,6 +1316,7 @@ export async function processBookedInEvent(
             id: true,
             reference: true,
             status: true,
+            receivedAt: true,
             destinationWarehouseId: true,
             subtotalBase: true,
             lines: {
@@ -1711,12 +1712,13 @@ export async function processBookedInEvent(
         // PARTIALLY_RECEIVED for ever. Read on this transaction, under the purchase_orders row lock taken
         // above, after this book-in's own qtyReceived and qtyAccountedViaReceipt writes in the loop.
         const updatedLanded = await loadPurchaseOrderLineLandedQty(tx, updatedLines)
-        const newStatus = derivePurchaseOrderReceiptStatus(updatedLines.map((line) => ({
+        const receiptFacts = updatedLines.map((line) => ({
           qty: line.qty,
           qtyReopened: line.qtyReopened,
           qtyReplaced: line.qtyReplaced,
           landed: requirePoLineLandedQty(updatedLanded, line.id),
-        })))
+        }))
+        const newStatus = derivePurchaseOrderReceiptStatus(receiptFacts)
         const allReceived = newStatus === 'RECEIVED'
         // o3d-papk (Codex round 2): a status is only ever WRITTEN along the purchase-order workflow, never over a status
         // the workflow does not allow it from (it used to overwrite INVOICED, RETURNED and, with no review step,
@@ -1726,7 +1728,8 @@ export async function processBookedInEvent(
             where: { id: poId },
             data: {
               status: newStatus,
-              ...(allReceived && newStatus !== po.status ? { receivedAt: now } : {}),
+              // As the manual receipt: the date the ordered goods were in, and the first such date stays.
+              ...(((allReceived && newStatus !== po.status) || purchaseOrderOrderedGoodsIn(receiptFacts)) && !po.receivedAt ? { receivedAt: now } : {}),
             },
           })
         }

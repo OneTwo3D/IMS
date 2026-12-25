@@ -31,12 +31,27 @@ export type SupplierReturnGroup = { supplierId: string; supplierName: string; re
 
 export type SupplierReturnList = { waiting: SupplierReturnGroup[]; shipped: SupplierReturnGroup[]; shippedCapped: boolean }
 
+/**
+ * What the supplier is being asked for now. A return that asked for a replacement and was then changed to a credit
+ * ("Supplier will credit instead") asks for a credit: nothing of it is awaited any more.
+ */
+export function supplierReturnAsks(row: {
+  outcome: SupplierReturnListItem['outcome']
+  lines: ReadonlyArray<{ replacementValues: ReadonlyArray<{ qtyCancelled: unknown }> }>
+}): SupplierReturnListItem['outcome'] {
+  const credited = row.lines.some((line) => line.replacementValues.some((value) => Number(value.qtyCancelled) > 0))
+  return credited ? 'CREDIT' : row.outcome
+}
+
 const SELECT = {
   id: true, reference: true, poId: true, returnedAt: true, reason: true, notes: true, state: true, outcome: true,
   shippedAt: true, shippedById: true, carrier: true, trackingNumber: true,
   po: { select: { reference: true, supplierId: true, supplier: { select: { name: true } } } },
   lines: {
-    select: { id: true, qtyReturned: true, warehouseId: true, poLine: { select: { description: true, product: { select: { sku: true, name: true } } } } },
+    select: {
+      id: true, qtyReturned: true, warehouseId: true, poLine: { select: { description: true, product: { select: { sku: true, name: true } } } },
+      replacementValues: { select: { qtyCancelled: true } },
+    },
     orderBy: { id: 'asc' },
   },
 } as const
@@ -71,7 +86,7 @@ export async function loadSupplierReturnList(now: Date = new Date()): Promise<Su
         poId: row.poId,
         poReference: row.po.reference,
         returnedAt: row.returnedAt.toISOString(),
-        outcome: row.outcome,
+        outcome: supplierReturnAsks(row),
         reason: row.reason,
         notes: row.notes,
         shippedAt: row.shippedAt?.toISOString() ?? null,

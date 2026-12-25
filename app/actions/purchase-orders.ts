@@ -61,6 +61,7 @@ import { toInventoryConstraintMessage } from '@/lib/domain/inventory/prisma-erro
 // alignment lands units by crediting wms_asn_line_maps.qtyAccountedViaSnapshot and never writes qtyReceived.
 import {
   derivePurchaseOrderReceiptStatus,
+  purchaseOrderOrderedGoodsIn,
   hasPoOutstandingQty,
   loadPurchaseOrderLineLandedQty,
   loadPurchaseOrderLineOutstandingQty,
@@ -208,12 +209,13 @@ import {
   type RetireOutcome,
 } from '@/lib/domain/purchasing/po-close-short'
 import { loadReplacementRows, markReplacementRowReplaced } from '@/lib/domain/purchasing/replacement-receipt'
-import { drawFromReplacementRows, splitReceiptQuantity, type ReplacementDraw } from '@/lib/domain/purchasing/replacement-value'
+import { drawFromReplacementRows, openReplacementQty, splitReceiptQuantity, type ReplacementDraw } from '@/lib/domain/purchasing/replacement-value'
 import { assertFinitePurchaseReceiptUnitCost } from '@/lib/domain/purchasing/purchase-receipt-cost'
 import { sumReceiptQtyByPoLine } from '@/lib/domain/purchasing/receipt-quantities'
 import { billNetPayableBase, billNetPayableForeign } from '@/lib/domain/purchasing/bill-net-payable'
 import {
   finishPurchaseReturn,
+  logReturnCreditWarnings,
   matchPurchaseReturnSubmit,
   PURCHASE_RETURN_KEY_REUSED_MESSAGE,
   PURCHASE_RETURN_TX_OPTIONS,
@@ -221,6 +223,7 @@ import {
   returnPurchaseOrderInTx,
   type ReturnLineInput,
 } from '@/lib/domain/purchasing/purchase-return'
+import { convertReplacementToCreditInTx, ReplacementConversionRefusal } from '@/lib/domain/purchasing/replacement-conversion'
 import { findDivergentReceiptLines } from '@/lib/domain/purchasing/receipt-warehouse-divergence'
 import { checkReceiptLocations, refuseRestrictedDestination } from '@/lib/domain/purchasing/po-warehouse-eligibility'
 import {
@@ -382,6 +385,10 @@ export type PoReturn = {
   returnedAt: string
   /** Null on a return booked before shipping was recorded. */
   state: 'AWAITING_SHIPMENT' | 'SHIPPED' | null
+  /** Units of this return still awaited as a replacement; 0 for a credit return. */
+  awaitingReplacement: number
+  /** Units of this return the supplier is to credit instead of replacing. */
+  creditedInstead: number
   shippedAt: string | null
   carrier: string | null
   trackingNumber: string | null
@@ -1020,6 +1027,7 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
               poLineId: true,
               qtyReturned: true,
               warehouseId: true,
+              replacementValues: { select: { qty: true, qtyReplaced: true, qtyCancelled: true } },
               poLine: {
                 select: {
                   productId: true,
@@ -1275,6 +1283,9 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
       shippedAt: r.shippedAt?.toISOString() ?? null,
       carrier: r.carrier,
       trackingNumber: r.trackingNumber,
+      // Of a return the supplier is to replace: the units still awaited, and those changed to a credit.
+      awaitingReplacement: roundQuantity(r.lines.reduce((sum, rl) => (rl.replacementValues ?? []).reduce((s2, row) => s2.add(openReplacementQty(row)), sum), toDecimal(0)), 4).toNumber(),
+      creditedInstead: roundQuantity(r.lines.reduce((sum, rl) => (rl.replacementValues ?? []).reduce((s2, row) => s2.add(row.qtyCancelled), sum), toDecimal(0)), 4).toNumber(),
       lines: r.lines.map((rl) => ({
         id: rl.id,
         poLineId: rl.poLineId,
@@ -3576,18 +3587,17 @@ export async function receivePurchaseOrder(
       // qtyReceived of 0, so the old `qtyReceived >= qty` left such an order PARTIALLY_RECEIVED for ever.
       // Read under the same purchase_orders row lock, after this receipt's own qtyReceived increments.
       const updatedLanded = await loadPurchaseOrderLineLandedQty(tx, updatedLines)
-      const newStatus = derivePurchaseOrderReceiptStatus(updatedLines.map((line) => ({
+      const receiptFacts = updatedLines.map((line) => ({
         qty: line.qty,
         qtyReopened: line.qtyReopened,
         qtyReplaced: line.qtyReplaced,
         landed: requirePoLineLandedQty(updatedLanded, line.id),
-      })))
+      }))
+      const newStatus = derivePurchaseOrderReceiptStatus(receiptFacts)
       const allReceived = newStatus === 'RECEIVED'
       const receiptTransition = validatePurchaseReceiptStatusUpdate(currentPo.status, newStatus)
       if (!receiptTransition.success) throw new Error(receiptTransition.error)
-      // The order's received date is when the ORDERED goods were in, which awaited replacements do not put off (supplier lead times read it).
-      const orderedGoodsIn = updatedLines.some((line) => toDecimal(line.qtyReopened).gt(0)) && updatedLines.every((line) =>
-        purchaseOrderLineRemainder(line, requirePoLineLandedQty(updatedLanded, line.id).qty).ordinarySigned.lte(0))
+      const orderedGoodsIn = purchaseOrderOrderedGoodsIn(receiptFacts)
       await tx.purchaseOrder.update({
         where: { id },
         data: {
@@ -4028,6 +4038,48 @@ export async function returnPurchaseOrder(
       tag: 'purchase',
       level: 'ERROR',
       description: `Failed to return PO ${id}: ${message}`,
+      metadata: null,
+    })
+    return { success: false, error: message }
+  }
+}
+
+/**
+ * "Supplier will credit instead": the units of a replacement return that have not arrived stop being awaited and are treated as
+ * returned for credit (lib/domain/purchasing/replacement-conversion.ts). Same permission as booking a return. A repeat answers
+ * success and changes nothing.
+ */
+export async function convertReplacementToCredit(poId: string, returnId: string, requestId: string): Promise<{ success: boolean; error?: string }> {
+  try {
+    const session = await requirePermission('purchasing.receive')
+    const input = z.object({ poId: z.string().min(1), returnId: z.string().min(1), requestId: z.string().min(1).max(100) }).parse({ poId, returnId, requestId })
+    const accountingSettings = await getAccountingSettings()
+    const done = await db.$transaction(
+      async (tx) => convertReplacementToCreditInTx(tx, { ...input, userId: session.user.id, accountingSettings }),
+      PURCHASE_RETURN_TX_OPTIONS,
+    )
+    revalidatePath('/purchase-orders')
+    revalidatePath(`/purchase-orders/${input.poId}`)
+    if (!done.converted) return { success: true }
+    await reportPurchaseFxVarianceNotQueued(input.poId, done.po.reference, done.billFx)
+    await logReturnCreditWarnings(done.po, done.credit)
+    // What is still coming changed, which the shop's stock figures follow.
+    try {
+      await enqueueStockSync(done.productIds, 'IMS_CHANGE')
+    } catch (syncError) {
+      console.error(syncError)
+    }
+    return { success: true }
+  } catch (e) {
+    if (e instanceof ReplacementConversionRefusal || e instanceof PendingDocumentDeletionError) return { success: false, error: e.message }
+    const message = toInventoryConstraintMessage(e, 'Failed to change the replacement to a credit.')
+    await logActivity({
+      entityType: 'PURCHASE_ORDER',
+      entityId: poId,
+      action: 'replacement_converted_to_credit',
+      tag: 'purchase',
+      level: 'ERROR',
+      description: `Failed to change a replacement to a credit on PO ${poId}: ${message}`,
       metadata: null,
     })
     return { success: false, error: message }

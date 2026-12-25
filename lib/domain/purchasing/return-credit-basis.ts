@@ -40,11 +40,14 @@
 export function headerDiscountedReturnCreditBase(po: {
   subtotalBase: unknown
   lines: { totalBase: unknown }[]
-  returns: { outcome: string | null; lines: { qtyReturned: unknown; poLine: { unitCostBase: unknown } }[] }[]
+  returns: { outcome: string | null; lines: { qtyReturned: unknown; poLine: { unitCostBase: unknown }; replacementValues: { qtyCancelled: unknown }[] }[] }[]
 }): number {
-  // A return the supplier is to replace produces no credit.
-  const creditAtLineCost = po.returns.filter((r) => r.outcome !== 'REPLACEMENT').reduce(
-    (sum, r) => sum + r.lines.reduce((s2, rl) => s2 + Number(rl.qtyReturned) * Number(rl.poLine.unitCostBase), 0),
+  // A return the supplier is to replace produces no credit, except for the units it is to credit instead after all.
+  const creditedQty = (outcome: string | null, line: (typeof po.returns)[number]['lines'][number]) => outcome === 'REPLACEMENT'
+    ? line.replacementValues.reduce((sum, row) => sum + Number(row.qtyCancelled), 0)
+    : Number(line.qtyReturned)
+  const creditAtLineCost = po.returns.reduce(
+    (sum, r) => sum + r.lines.reduce((s2, rl) => s2 + creditedQty(r.outcome, rl) * Number(rl.poLine.unitCostBase), 0),
     0,
   )
   if (creditAtLineCost === 0) return 0
