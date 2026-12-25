@@ -113,6 +113,7 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   purchase_orders: { kind: 'RUNNER_WRITES', reason: 'the purchase orders the runner may load' },
   purchase_receipt_lines: { kind: 'MUST_BE_EMPTY', reason: 'purchase invoices, receipts and returns' },
   purchase_receipts: { kind: 'MUST_BE_EMPTY', reason: 'purchase invoices, receipts and returns' },
+  purchase_return_replacement_values: { kind: 'MUST_BE_EMPTY', reason: 'purchase invoices, receipts and returns' },
   purchase_return_lines: { kind: 'MUST_BE_EMPTY', reason: 'purchase invoices, receipts and returns' },
   purchase_returns: { kind: 'MUST_BE_EMPTY', reason: 'purchase invoices, receipts and returns' },
   purchase_units: { kind: 'CONFIG_ALLOWED', reason: 'configured units of measure' },

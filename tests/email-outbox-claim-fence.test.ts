@@ -51,6 +51,8 @@ import {
  */
 const drain = (harness: EmailOutboxHarness) => processPendingEmailOutbox({ harness })
 import { adapterUniqueViolation, legacyUniqueViolation } from '@/tests/helpers/prisma-unique-error'
+import { sendEmailWithSmtpSettings } from '@/lib/mailer'
+import { startFakeSmtpServer } from './helpers/fake-smtp-server.ts'
 
 // ---------------------------------------------------------------------------
 // The in-memory double.
@@ -318,12 +320,14 @@ async function makeClient(rows: EmailOutboxRow[], options: MakeClientOptions = {
         }
         return (suppressionStore.find((row) => row.email === where.email) ?? null) as never
       },
-      async upsert() {
+      async upsert(args: unknown) {
         if (options.throwOnFirstSuppressionUpsert && !suppressionUpsertFailed) {
           suppressionUpsertFailed = true
           options.throwOnFirstSuppressionUpsert()
           throw new Error('the suppression upsert could not reach the database')
         }
+        const { where, create } = args as { where: { email: string }; create: Record<string, unknown> }
+        if (!suppressionStore.some((row) => row.email === where.email)) suppressionStore.push({ ...create })
         return {}
       },
       [EMAIL_OUTBOX_IN_MEMORY_ROWS]: () => suppressionStore,
@@ -3917,3 +3921,28 @@ test('attempt history: on the purchase-order send-guard path the history is writ
   assert.equal(insideGuardAfterSend, 1, 'only CLAIMED may exist while the guard (its transaction and backstop race) is open')
   assert.deepEqual(attemptEvents(world.attempts), ['CLAIMED', 'SEND_ENTERED', 'ACCEPTED'])
 })
+
+// REAL nodemailer against a loopback fake server, so the drain acts on the mailer's own classification of a temporary refusal.
+for (const [name, rcpt, expected] of [
+  ['a temporary (450) recipient refusal leaves the row PENDING with a backoff and suppresses nothing', '450 4.2.0 greylisted', { status: 'PENDING', suppressed: false }],
+  ['a permanent (550) recipient refusal fails the row and suppresses the address', '550 5.1.1 no such user', { status: 'FAILED', suppressed: true }],
+] as const) {
+  test(name, async () => {
+    const server = await startFakeSmtpServer({ replies: { RCPT: rcpt } })
+    try {
+      const world = await makeClient([makeRow()])
+      const smtp = { host: server.host, port: server.port, user: '', pass: '', secure: 'none', fromName: 'X', fromEmail: 'from@example.test', replyTo: '' }
+      await drain({ client: world.client, sendEmail: (message) => sendEmailWithSmtpSettings(smtp, message), prepareQueuedEmail: noPrepare, logActivity: noLog, now: () => T0 })
+      const [row] = world.rows
+      assert.equal(row.status, expected.status)
+      assert.equal(row.attempts, 1)
+      assert.equal(row.availableAt.getTime() > T0.getTime(), expected.status === 'PENDING')
+      assert.equal(attemptEvents(world.attempts).at(-1), 'REJECTED')
+      assert.equal(world.attempts.at(-1)?.errorKind, expected.suppressed ? 'INVALID_RECIPIENT' : 'TRANSIENT')
+      const suppression = await world.client.emailSuppression.findUnique({ where: { email: 'customer@example.test' }, select: { id: true, reason: true } })
+      assert.equal(suppression !== null, expected.suppressed)
+    } finally {
+      await server.close()
+    }
+  })
+}

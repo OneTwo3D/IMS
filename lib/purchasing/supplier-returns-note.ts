@@ -15,6 +15,7 @@ export type ReturnsNoteData = {
     reference: string
     poReference: string
     returnedAt: Date
+    outcome: 'CREDIT' | 'REPLACEMENT' | null
     reason: string | null
     notes: string | null
     carrier: string | null
@@ -27,7 +28,7 @@ export async function loadReturnsNote(ids: string[]): Promise<{ ok: true; data: 
   const rows = await db.purchaseReturn.findMany({
     where: { id: { in: ids } },
     select: {
-      id: true, reference: true, returnedAt: true, reason: true, notes: true, carrier: true, trackingNumber: true,
+      id: true, reference: true, returnedAt: true, outcome: true, reason: true, notes: true, carrier: true, trackingNumber: true,
       po: {
         select: {
           reference: true,
@@ -59,6 +60,7 @@ export async function loadReturnsNote(ids: string[]): Promise<{ ok: true; data: 
         reference: row.reference ?? row.id,
         poReference: row.po.reference,
         returnedAt: row.returnedAt,
+        outcome: row.outcome,
         reason: row.reason,
         notes: row.notes,
         carrier: row.carrier,
@@ -95,7 +97,8 @@ export async function renderReturnsNote(data: ReturnsNoteData): Promise<Buffer> 
   for (const item of data.returns) {
     const heading = `Purchase order ${item.poReference} - return ${item.reference} (${day(item.returnedAt)})`
     const tracking = [item.carrier, item.trackingNumber].filter(Boolean).join(' ')
-    const details = [item.reason && `Reason: ${item.reason}`, item.notes && `Note: ${item.notes}`, tracking && `Tracking: ${tracking}`]
+    const asked = item.outcome === 'REPLACEMENT' ? 'Replacement requested' : item.outcome === 'CREDIT' ? 'Credit requested' : null
+    const details = [asked, item.reason && `Reason: ${item.reason}`, item.notes && `Note: ${item.notes}`, tracking && `Tracking: ${tracking}`]
       .filter((text): text is string => Boolean(text))
     // Keep a return together with its heading: when it does not fit on the rest of the page, it starts on a new one.
     let height = 6 + 22 + item.lines.length * 20

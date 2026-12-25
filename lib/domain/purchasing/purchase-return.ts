@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+
 import { Prisma, type PurchaseOrderStatus, type SupplierReturnOutcome } from '@/app/generated/prisma/client'
 import { getAccountingSettings, queueAccountingSyncTx, readStockReceiptAccountsTx } from '@/lib/accounting'
 import { accountingPayloadKey } from '@/lib/accounting/payload-key'
@@ -6,7 +8,7 @@ import { businessDateYmd } from '@/lib/business-date'
 import { cogsEntryDataFromConsumed, consumeFifoLayersStrict, getPoLineAttributableLayerQty } from '@/lib/cost-layers'
 import { assertNoPendingDeletion } from '@/lib/domain/accounting/document-delete-pending'
 import { postingIsOwed, reportPostingNotQueued, type EnqueueOutcomeLike } from '@/lib/domain/accounting/enqueue-outcome'
-import { recordGrirSupplierReturn, returnGoodsValueByLine } from '@/lib/domain/accounting/grir-subledger-movement'
+import { loadGrirPoValuation, recordGrirSupplierReturn, returnGoodsValueByLine } from '@/lib/domain/accounting/grir-subledger-movement'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { recordTransitSubledgerMovement } from '@/lib/domain/accounting/transit-subledger-movement'
 import {
@@ -15,6 +17,7 @@ import {
   requirePoLineLandedQty,
   purchaseOrderLineRemainderNumber,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { buildReplacementValueRows, type ReplacementReturnLine } from '@/lib/domain/purchasing/replacement-value'
 import { buildStockMovementValueFieldsFromConsumed } from '@/lib/domain/inventory/stock-movement-value'
 import { addMoney, multiplyMoney, roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import { supplierCreditCeilingForeign } from '@/lib/domain/purchasing/supplier-credit-cap'
@@ -28,7 +31,7 @@ import {
 } from '@/lib/domain/purchasing/purchase-bill-fx'
 import { computePurchaseOrderOverBilling, type PurchaseOrderOverBillingSummary } from '@/lib/domain/purchasing/purchasing-reversal-alerts'
 import { computeReturnCreditNoteDraft } from '@/lib/domain/purchasing/return-credit-note'
-import { validatePurchaseOrderStatusTransition } from '@/lib/domain/workflows/action-guards'
+import { validatePurchaseOrderStatusTransition, validateReplacementReopen } from '@/lib/domain/workflows/action-guards'
 import { lockPurchaseOrders } from '@/lib/domain/wms/transfer-asn-lock-order'
 import { releaseOverallocations } from '@/lib/fulfillment/overallocation-rebalancer'
 import { lockAccountingMappingSelection } from '@/lib/integration-plugin-selection-lock'
@@ -97,6 +100,11 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
   const { po, lines: linesWithQty, reason, notes, idempotencyKey, accountingSettings } = input
   const id = po.id
   const returnable = RETURNABLE_PO_STATUSES
+  const forReplacement = input.outcome === 'REPLACEMENT'
+  // The line's quantities are kept at 4dp; the value rows must add up to them exactly.
+  if (forReplacement && linesWithQty.some((rl) => toDecimal(rl.qtyReturned).decimalPlaces() > 4)) {
+    throw new PurchaseReturnRefusal('A quantity to be replaced can have at most 4 decimal places', 'quantity')
+  }
   const returnRef = `RTN-${po.reference}-${Date.now().toString(36).toUpperCase()}`
   let totalReturnedCostBase = toDecimal(0)
   // o3d-j625 r3 (Codex HIGH 1 family): what the accounting enqueue inside the transaction answered,
@@ -206,6 +214,7 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
   // The caller's own limits, read under every lock taken above. Nothing has been written yet.
   await input.check?.()
 
+  const returnLineIds = forReplacement ? linesWithQty.map(() => randomUUID()) : []
   const purchaseReturn = await tx.purchaseReturn.create({
     data: {
       poId: id,
@@ -218,7 +227,8 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
       // Booked is not posted: the return is listed as waiting until someone marks the parcel as sent.
       state: 'AWAITING_SHIPMENT',
       lines: {
-        create: linesWithQty.map((rl) => ({
+        create: linesWithQty.map((rl, index) => ({
+          ...(forReplacement ? { id: returnLineIds[index] } : {}),
           poLineId: rl.poLineId,
           qtyReturned: rl.qtyReturned,
           warehouseId: rl.warehouseId || null,
@@ -227,6 +237,8 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
     },
     select: { id: true },
   })
+  /** What each line consumed, layer by layer: the value a replacement has to bring back. */
+  const consumedByReturnLine: Array<Awaited<ReturnType<typeof consumeFifoLayersStrict>>['consumed']> = []
   // Per-event FX (step 3b): the layers each line's return consumed, so GR/IR takes back their own goods cost.
   const returnConsumed: Array<{ poLineId: string; costLayerId: string; qty: Prisma.Decimal }> = []
 
@@ -270,6 +282,7 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
       throw new PurchaseReturnRefusal(`Cannot return ${rl.qtyReturned} against this order's line: only ${roundQuantity(attributableQty, 6).toNumber()} of the stock in this warehouse is still attributable to it (the rest has been sold, used or came from other orders). Return no more than ${roundQuantity(attributableQty, 6).toNumber()}.`, 'quantity')
     }
     const { consumed } = await consumeFifoLayersStrict(tx, poLine.productId, rl.warehouseId, rl.qtyReturned, { onlyPoLineId: rl.poLineId })
+    consumedByReturnLine.push(consumed)
     for (const entry of consumed) returnConsumed.push({ poLineId: rl.poLineId, costLayerId: entry.costLayerId, qty: entry.qty })
     await tx.stockMovement.update({
       where: { id: movement.id },
@@ -290,18 +303,54 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
     })
     await tx.purchaseOrderLine.update({
       where: { id: rl.poLineId },
-      data: { qtyReturned: { increment: rl.qtyReturned } },
+      data: {
+        qtyReturned: { increment: rl.qtyReturned },
+        // The line is to be sent this many again: it expects them, and keeps them in what the supplier may bill.
+        ...(forReplacement ? { qtyReopened: { increment: rl.qtyReturned } } : {}),
+      },
     })
   }
   // GR/IR accrual: a return reverses the receipt portion, the returned quantity at the PO goods unit cost (same transaction, always recorded).
   // Per-event FX (step 3b): a line whose consumed layers were valued under the switch is reversed at those layers' own goods cost instead.
-  await recordGrirSupplierReturn(tx, {
+  const grirByLine = await recordGrirSupplierReturn(tx, {
     poId: id,
     returnId: purchaseReturn.id,
     at: new Date(),
     lines: linesWithQty.map((rl) => ({ poLineId: rl.poLineId, qty: rl.qtyReturned })),
     goodsValueByLine: await returnGoodsValueByLine(tx, id, returnConsumed),
   })
+  if (forReplacement) {
+    const layers = await tx.costLayer.findMany({
+      where: { id: { in: [...new Set(returnConsumed.map((entry) => entry.costLayerId))] } },
+      select: { id: true, goodsUnitCostBase: true, fxRateToBase: true, fxRateSource: true },
+    })
+    const layerById = new Map(layers.map((layer) => [layer.id, layer]))
+    const lines: ReplacementReturnLine[] = linesWithQty.map((rl, index) => ({
+      returnLineId: returnLineIds[index]!,
+      poLineId: rl.poLineId,
+      qtyReturned: toDecimal(rl.qtyReturned),
+      consumed: consumedByReturnLine[index]!.map((entry) => {
+        const layer = layerById.get(entry.costLayerId)!
+        return {
+          costLayerId: entry.costLayerId,
+          qty: entry.qty,
+          unitCostBase: toDecimal(entry.unitCostBase),
+          goodsUnitCostBase: layer.goodsUnitCostBase,
+          fxRateToBase: layer.fxRateToBase,
+          fxRateSource: layer.fxRateSource,
+        }
+      }),
+    }))
+    await tx.purchaseReturnReplacementValue.createMany({
+      data: buildReplacementValueRows({
+        lines,
+        // The same rounding the journal below posts.
+        journalAmount: roundQuantity(totalReturnedCostBase, 2),
+        grirByLine,
+        poUnitCostByLine: (await loadGrirPoValuation(tx, id)).goodsUnitCostByLine,
+      }),
+    })
+  }
   const updatedLines = await tx.purchaseOrderLine.findMany({
     where: { poId: id },
     select: { id: true, qty: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true },
@@ -316,16 +365,21 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
     // receipt, edit, close and cancel: PARTIALLY_RECEIVED. Only an order with nothing left to receive moves to
     // PARTIALLY_RETURNED / RETURNED. A RECEIVED / INVOICED order has nothing outstanding by definition.
     const landedAfterReturn = await loadPurchaseOrderLineLandedQty(tx, updatedLines)
-    const hasOutstanding = ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'PARTIALLY_RETURNED'].includes(statusBeforeReturn)
-      && updatedLines.some((line) => purchaseOrderLineRemainderNumber(
-        { qty: Number(line.qty), qtyReopened: Number(line.qtyReopened), qtyReplaced: Number(line.qtyReplaced) },
-        requirePoLineLandedQty(landedAfterReturn, line.id).qtyNumber,
-      ).total > PO_LANDED_QTY_EPSILON)
+    const remainders = updatedLines.map((line) => purchaseOrderLineRemainderNumber(
+      { qty: Number(line.qty), qtyReopened: Number(line.qtyReopened), qtyReplaced: Number(line.qtyReplaced) },
+      requirePoLineLandedQty(landedAfterReturn, line.id).qtyNumber,
+    ))
+    // Replacements awaited keep the order open whatever it was; an ordinary balance only on an order that was not yet fully received.
+    const hasOutstanding = remainders.some((remainder) => remainder.awaitingReplacement > PO_LANDED_QTY_EPSILON)
+      || (['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'PARTIALLY_RETURNED'].includes(statusBeforeReturn)
+        && remainders.some((remainder) => remainder.total > PO_LANDED_QTY_EPSILON))
     const statusAfterReturn: PurchaseOrderStatus = hasOutstanding
       ? (statusBeforeReturn === 'PO_SENT' || statusBeforeReturn === 'SHIPPED' ? statusBeforeReturn : 'PARTIALLY_RECEIVED')
       : (allReceivedReturned ? 'RETURNED' : 'PARTIALLY_RETURNED')
     if (statusAfterReturn !== statusBeforeReturn) {
-      const returnTransition = validatePurchaseOrderStatusTransition(statusBeforeReturn, statusAfterReturn)
+      const returnTransition = statusAfterReturn === 'PARTIALLY_RECEIVED' && (statusBeforeReturn === 'RECEIVED' || statusBeforeReturn === 'INVOICED')
+        ? validateReplacementReopen(statusBeforeReturn)
+        : validatePurchaseOrderStatusTransition(statusBeforeReturn, statusAfterReturn)
       if (!returnTransition.success) throw new Error(returnTransition.error)
       await tx.purchaseOrder.update({ where: { id }, data: { status: statusAfterReturn } })
     }
@@ -337,7 +391,8 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
     where: { poId: id },
     select: { id: true, productId: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true, product: { select: { sku: true } } },
   })
-  const billingInvoices = await tx.purchaseInvoice.findMany({
+  // A return to be replaced is owed no money back: no draft credit and no over-billing warning.
+  const billingInvoices = forReplacement ? [] : await tx.purchaseInvoice.findMany({
     where: { poId: id },
     select: {
       id: true, invoiceNumber: true, totalBase: true,
@@ -536,6 +591,7 @@ export async function finishPurchaseReturn(input: {
   chartConnector: AccountingSettings['connector']
   /** The caller wrote the "returned" entry inside its transaction. */
   bookingLogged?: boolean
+  outcome?: SupplierReturnOutcome | null
 }): Promise<void> {
   const { po, lines: linesWithQty, reason, booked } = input
   const id = po.id
@@ -567,8 +623,10 @@ export async function finishPurchaseReturn(input: {
       action: 'returned',
       tag: 'purchase',
       level: 'INFO',
-      description: `Created return for PO ${po.reference}`,
-      metadata: { reference: po.reference, lineCount: linesWithQty.length, reason },
+      description: input.outcome === 'REPLACEMENT'
+        ? `Created return for PO ${po.reference}; the supplier is to send a replacement`
+        : `Created return for PO ${po.reference}`,
+      metadata: { reference: po.reference, lineCount: linesWithQty.length, reason, ...(input.outcome === 'REPLACEMENT' ? { outcome: input.outcome } : {}) },
     })
 
     // Log stock movement for the return
@@ -641,7 +699,7 @@ export async function finishPurchaseReturn(input: {
 export const PURCHASE_RETURN_KEY_REUSED_MESSAGE =
   'This return was already booked with other figures. Reload the page and check the order\'s returns before booking anything more.'
 
-type SubmittedReturn = { poId: string; lines: ReturnLineInput[]; reason: string; notes?: string | null }
+type SubmittedReturn = { poId: string; lines: ReturnLineInput[]; reason: string; notes?: string | null; outcome?: SupplierReturnOutcome | null }
 
 /** What is stored under a page return's key, against what is submitted now: nothing, the same return, or another one. */
 export async function matchPurchaseReturnSubmit(
@@ -659,7 +717,8 @@ export async function matchPurchaseReturnSubmit(
     `${poLineId}|${warehouseId ?? ''}|${toDecimal(qty).toFixed(4)}`
   const was = stored.lines.map((line) => row(line.poLineId, line.warehouseId, line.qtyReturned)).sort().join(',')
   const now = submitted.lines.map((line) => row(line.poLineId, line.warehouseId || null, line.qtyReturned)).sort().join(',')
-  const same = stored.outcome === null && stored.poId === submitted.poId && was === now
+  // A page return keeps a credit as NULL (as every return before replacements did), a replacement as REPLACEMENT.
+  const same = stored.outcome === (submitted.outcome === 'REPLACEMENT' ? 'REPLACEMENT' : null) && stored.poId === submitted.poId && was === now
     && (stored.reason ?? '') === (submitted.reason || '') && (stored.notes ?? '') === (submitted.notes || '')
   return same ? 'same' : 'other'
 }

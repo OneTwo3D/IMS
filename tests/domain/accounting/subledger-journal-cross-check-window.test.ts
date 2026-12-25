@@ -6,7 +6,7 @@ import test, { mock } from 'node:test'
  * cancelled journals are reported apart (their sub-ledger rows remain), a reclass queued before its row existed is out of the window,
  * a compacted journal is counted as unreadable, and a probable chart re-bind makes the comparison inconclusive, not a false warning.
  */
-type Log = { type: string; status: string; createdAt: Date; payload: unknown; payloadAccountNets: unknown }
+type Log = { type: string; status: string; createdAt: Date; payload: unknown; payloadAccountNets: unknown; backReferenceEvidenceCompactedAt?: Date }
 let logs: Log[] = []
 let ledgerSum = 0
 let ledgerCount = 0
@@ -85,4 +85,9 @@ test('journals that moved the account before it was re-bound make the comparison
   assert.equal(r.otherAccountJournalCount, 1)
   assert.equal(r.inconclusive, true)
   assert.equal(r.agrees, true)
+})
+
+test('a compacted journal that kept its identity fields is still counted as compacted, by its retention stamp', async () => {
+  reset(); logs = [{ type: 'DAILY_BATCH_GROUP_B', status: 'SYNCED', createdAt: NOW, payload: { _idempotencyKey: 'k' }, payloadAccountNets: null, backReferenceEvidenceCompactedAt: NOW }]
+  assert.equal((await run()).compactedJournalCount, 1)
 })

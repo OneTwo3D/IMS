@@ -63,7 +63,9 @@ function fakeClient(w: World) {
   const matches = (row: SyncRow, where: Record<string, unknown>): boolean => {
     if (where.type != null && row.type !== where.type) return false
     if (where.connector != null && row.connector !== where.connector) return false
-    const keyPath = (where.payload as { equals?: string } | undefined)?.equals
+    // priorAttemptsWhere: the key, or (second arm) a row retention emptied before it kept the key, which this world has none of.
+    const byKey = (Array.isArray(where.OR) ? (where.OR[0] as { payload?: unknown }).payload : undefined) ?? where.payload
+    const keyPath = (byKey as { equals?: string } | undefined)?.equals
     if (keyPath != null) return row.referenceType === where.referenceType && row.referenceId === where.referenceId && (row.payload as { _idempotencyKey?: string })._idempotencyKey === keyPath
     const or = where.OR as Array<{ referenceType: string; referenceId: string | { in: string[] } }> | undefined
     if (or) {

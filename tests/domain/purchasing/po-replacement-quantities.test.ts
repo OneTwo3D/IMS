@@ -20,7 +20,7 @@ import { outstandingPoValueBase } from '@/lib/domain/purchasing/outstanding-po-v
 import { lineQtyFloor } from '@/lib/domain/purchasing/po-edit-plan'
 import { computePrepaidReconciliation } from '@/lib/domain/purchasing/prepaid-reconciliation'
 import { validatePurchaseInvoiceLineLimits } from '@/lib/domain/purchasing/purchase-invoice-edit'
-import { getOpenPurchaseOrdersReport, getSupplierPerformanceReport, type PurchasingAnalyticsClient } from '@/lib/domain/purchasing/purchasing-analytics'
+import { getLeadTimeReport, getObservedLeadTimeP95ByProduct, getOpenPurchaseOrdersReport, getSupplierPerformanceReport, type PurchasingAnalyticsClient } from '@/lib/domain/purchasing/purchasing-analytics'
 import { computePurchaseOrderOverBilling } from '@/lib/domain/purchasing/purchasing-reversal-alerts'
 import { headerDiscountedReturnCreditBase } from '@/lib/domain/purchasing/return-credit-basis'
 import { computeReturnCreditNoteDraft } from '@/lib/domain/purchasing/return-credit-note'
@@ -225,11 +225,50 @@ test('the supplier score does not read a replacement as over-delivery', async ()
       findMany: async () => [{
         id: 'r1', receivedAt: NOW(),
         po: { id: 'po', reference: 'PO', supplierId: 's', expectedDelivery: null, poSentAt: null, createdAt: NOW(), supplier: { name: 'S' } },
-        lines: [{ poLineId: 'l1', qtyReceived: 12, poLine: { ...ARRIVED, productId: 'p', product: { sku: 'SKU', name: 'P', category: null } } }],
+        lines: [{ poLineId: 'l1', qtyReceived: 12, qtyReplacement: 2, poLine: { ...ARRIVED, productId: 'p', product: { sku: 'SKU', name: 'P', category: null } } }],
       }],
     },
   }
   const report = await getSupplierPerformanceReport({ dateFrom: '2026-05-01', dateTo: '2026-06-30' }, { paginate: false, deps: { client, now: NOW } })
   assert.equal(Number(report.rows[0]!.receivedQty), 10)
   assert.equal(Number(report.rows[0]!.qtyVariance), 0)
+})
+
+/** 10 received 10 days after the order was sent; a later receipt 90 days after that, by default 1 unit which is a replacement. */
+function replacedLaterClient(later = { qtyReceived: 1, qtyReplacement: 1 }): PurchasingAnalyticsClient {
+  const po = { id: 'po', reference: 'PO', supplierId: 's', expectedDelivery: new Date('2026-05-12T00:00:00Z'), poSentAt: new Date('2026-05-01T00:00:00Z'), createdAt: new Date('2026-05-01T00:00:00Z'), supplier: { name: 'S' } }
+  const line = (qtyReceived: number, qtyReplacement: number) => ({ poLineId: 'l1', qtyReceived, qtyReplacement, poLine: { ...ARRIVED, productId: 'p', product: { sku: 'SKU', name: 'P', category: null } } })
+  return {
+    purchaseOrderLine: none, purchaseReturnLine: { findMany: async () => [] }, supplierProduct: { findMany: async () => [] }, wmsAsnLineMap: none,
+    purchaseOrder: { findMany: async () => [] },
+    purchaseReceipt: {
+      findMany: async () => [
+        { id: 'r1', receivedAt: new Date('2026-05-11T00:00:00Z'), po, lines: [line(10, 0)] },
+        { id: 'r2', receivedAt: new Date('2026-08-09T00:00:00Z'), po, lines: [line(later.qtyReceived, later.qtyReplacement)] },
+      ],
+    },
+  }
+}
+const WIDE = { dateFrom: '2026-05-01', dateTo: '2026-09-30' }
+const score = async (client: PurchasingAnalyticsClient) => {
+  const row = (await getSupplierPerformanceReport(WIDE, { paginate: false, deps: { client, now: NOW } })).rows[0]!
+  return [row.receiptCount, Number(row.receivedQty), Number(row.averageActualLeadTimeDays), Number(row.onTimeRatePct)]
+}
+
+test('the supplier score counts no replacement in its quantities, lead time or on-time rate', async () => {
+  assert.deepEqual(await score(replacedLaterClient()), [1, 10, 10, 100])
+})
+
+test('a receipt of ordered units and a replacement together stays, with the ordered units only', async () => {
+  assert.deepEqual(await score(replacedLaterClient({ qtyReceived: 3, qtyReplacement: 1 })), [2, 12, 55, 50])
+})
+
+test('the lead time report leaves a replacement receipt out', async () => {
+  const report = await getLeadTimeReport(WIDE, { paginate: false, deps: { client: replacedLaterClient(), now: NOW } })
+  assert.deepEqual([report.rows[0]!.receiptCount, Number(report.rows[0]!.p95LeadTimeDays)], [1, 10])
+})
+
+test('the observed P95 lead time leaves a replacement receipt out', async () => {
+  const observed = await getObservedLeadTimeP95ByProduct({ client: replacedLaterClient(), now: () => new Date('2026-09-30T00:00:00Z') })
+  assert.equal(observed.get('p'), 10)
 })

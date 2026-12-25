@@ -150,9 +150,11 @@ the job's next run, not immediately.
   (below) also holds its place: nothing new is queued for that document until an operator resolves
   it.
 - **Retries.** A temporary SMTP failure is retried with a growing delay, up to five attempts,
-  after which the email is marked failed with the last error.
+  after which the email is marked failed with the last error. Any 4xx reply from the mail server is
+  temporary (greylisting, a busy mailbox, a server closing the connection).
 - **Suppression.** A recipient the SMTP provider rejects as invalid is added to the suppression
-  list, and later emails to that address fail immediately instead of being retried.
+  list, and later emails to that address fail immediately instead of being retried. A temporary
+  (4xx) refusal never adds an address to the list.
 - **A row the database would not let the run settle.** If even the write that settles a row is refused, the run logs a warning for that row, carries on with the rest of the batch and still writes its activity line, whose details carry a `settlementWriteFailed` count. The row stays *processing* and is picked up by the stale-row reclaim, so for such a run the counts on the line will not add up to the number processed.
 - **What the four contention counts in the activity log mean.** Each run logs a line like
   `Email outbox: 3 sent, 0 failed, 0 reclaimed after a send, 0 reclaimed before one, 0 unresolved

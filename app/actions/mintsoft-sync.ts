@@ -4724,8 +4724,8 @@ export async function createMintsoftPurchaseOrderAsn(
             sourceLineId: line.sourceLineId,
             externalProductId: line.externalProductId,
             sku: line.sku,
-            // THE OUTPUT BOUNDARY, and the only `.qtyNumber` on this path: what a LIVE warehouse is told to
-            // expect (o3d-papk).
+            // THE OUTPUT BOUNDARY, and the only conversion to a number on this path: what a LIVE warehouse is told to
+            // expect (o3d-papk). Ordinary units only; a supplier replacement is never announced.
             quantity: line.outstanding.ordinary.toNumber(),
           })),
         }, asnSeam.clearance)

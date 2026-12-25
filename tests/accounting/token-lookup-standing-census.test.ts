@@ -25,6 +25,7 @@ const EXPECTED = [
   'lib/connectors/woocommerce/sync/order-import.ts', // confirms the held-invoice release through releasedSalesInvoiceQueueWhere (standing-aware; a shadow is answered earlier)
   'lib/connectors/woocommerce/sync/held-sales-invoice.ts', // releasedSalesInvoiceQueueWhere: live statuses or a document id
   'lib/domain/accounting/prior-posting-evidence.ts', // priorAttemptsWhere + PRIOR_ATTEMPT_SELECT, classified by classifyPriorAttempts
+  'lib/domain/accounting/retained-payload-evidence.ts', // the arm priorAttemptsWhere adds for a row retention emptied of its key: same select, same classifyPriorAttempts
   'lib/domain/accounting/refund-credit-note-refusal.ts', // a refund's own credit-note rows: priorAttemptsWhere + PRIOR_ATTEMPT_SELECT, classified by classifyPriorAttempts (the facade's refusal verdicts only)
   'lib/domain/sales/allocation-service.ts', // assertAllocationReversalQueued: live, unasserted work slot only
   'lib/domain/sales/refund-unearned-hold.ts', // releaseParkedRefund: the release journal under its own key, kept only when workSlotStanding is OCCUPIED (a shadow or cancelled row is not a queued release)

@@ -2,6 +2,8 @@ import './scratch-database-setup' // FIRST: refuses to load unless the scratch D
 import assert from 'node:assert/strict'
 import test, { after, before, mock } from 'node:test'
 
+import type { Prisma } from '@/app/generated/prisma/client'
+
 import { loadEnv, uid } from './po-landed-fixtures'
 
 /**
@@ -188,4 +190,118 @@ test('a supplier return after a posted credit still books, drafts only what is l
   assert.equal(Number(returnDraft.amountForeign), 20, '60 was returned but only 20 is left on the bill')
   const result = await postSupplierCreditNote(returnDraft.id)
   assert.equal(result.success, true, String(result.error))
+})
+
+/**
+ * A CREDIT IS NOT POSTED ON A BILL THAT CHANGED WHILE THE POST WAITED. The payload (VAT code, net/VAT split, allocation) is built from the bill
+ * read before the transaction, so another transaction takes the locks a bill edit takes (the order, then the bill), waits for the post to block
+ * (so the unlocked read is done), changes the bill and commits.
+ *
+ * [mutation: compare the bill only for a return credit on an FX-managed bill, in postSupplierCreditNote]
+ */
+async function whileThePostWaitsForTheBill<T>(order: Order, post: () => Promise<T>, change: (tx: Prisma.TransactionClient) => Promise<unknown>): Promise<T> {
+  const { db } = await import('@/lib/db')
+  let waiting: Promise<T> | undefined
+  await db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM purchase_orders WHERE id = ${order.poId} FOR UPDATE`
+    await tx.$queryRaw`SELECT id FROM purchase_invoices WHERE id = ${order.invoiceId} FOR UPDATE`
+    waiting = post()
+    const deadline = Date.now() + 10_000
+    for (;;) {
+      const [row] = await db.$queryRaw<Array<{ n: number }>>`
+        SELECT count(*)::int AS n FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%purchase_orders%FOR UPDATE%'`
+      if (row!.n >= 1) break
+      if (Date.now() > deadline) throw new Error('the post never waited for the lock')
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    await change(tx)
+  }, { timeout: 20_000 })
+  return waiting!
+}
+
+/** The bill re-priced from 10 x 12.00 zero-rated (120.00) to 10 x 15.00 at 20% (150.00 + 30.00). */
+async function repriceAt20(order: Order) {
+  const { db } = await import('@/lib/db')
+  const rate = await db.taxRate.create({ data: { name: `${order.tag} std`, rate: '0.2', usedFor: 'PURCHASE', accountingTaxType: 'INPUT2', active: true }, select: { id: true } })
+  fixtureRateIds.push(rate.id)
+  return async (tx: Prisma.TransactionClient) => {
+    await tx.purchaseInvoiceLine.update({ where: { id: order.invoiceLineId }, data: { totalForeign: 150, taxType: 'INPUT2', taxRateValue: '0.2', taxRateId: rate.id } })
+    await tx.purchaseInvoice.update({ where: { id: order.invoiceId }, data: { subtotalForeign: 150, taxForeign: 30, totalForeign: 180 } })
+  }
+}
+
+async function assertNothingPosted(creditId: string) {
+  const { db } = await import('@/lib/db')
+  const row = await db.supplierCreditNote.findUniqueOrThrow({ where: { id: creditId }, select: { status: true, postedAt: true } })
+  assert.deepEqual(row, { status: 'DRAFT', postedAt: null })
+  assert.equal(await queuedCredits([creditId]), 0)
+  assert.equal(await db.transitSubledgerMovement.count({ where: { sourceRef: creditId } }), 0)
+  assert.equal(await db.grirSubledgerMovement.count({ where: { sourceRef: creditId } }), 0)
+}
+
+async function queuedPayload(creditId: string) {
+  const { db } = await import('@/lib/db')
+  const row = await db.accountingSyncLog.findFirstOrThrow({ where: { type: 'PURCHASE_CREDIT_NOTE', referenceId: creditId }, select: { payload: true } })
+  return row.payload as { allocateToInvoiceId?: string; lines: Array<{ taxType?: string }> }
+}
+
+for (const isReturnGenerated of [false, true]) {
+  const kind = isReturnGenerated ? 'return credit on a bill that is not FX-managed' : 'manual credit'
+  test(`a ${kind} is refused when the bill is edited while the post waits, and posting again uses the new split`, SKIP, async () => {
+    const { db } = await import('@/lib/db')
+    const { postSupplierCreditNote } = await import('@/app/actions/purchase-orders')
+    for (let round = 0; round < ROUNDS; round++) {
+      const order = await billedOrder()
+      const id = await draft(order, 60)
+      if (isReturnGenerated) await db.supplierCreditNote.update({ where: { id }, data: { isReturnGenerated: true } })
+      const result = await whileThePostWaitsForTheBill(order, () => postSupplierCreditNote(id), await repriceAt20(order))
+      assert.equal(result.success, false, 'posted on the split of the bill as it was before the edit')
+      assert.match(String(result.error), /changed while it was being posted/)
+      await assertNothingPosted(id)
+
+      const again = await postSupplierCreditNote(id)
+      assert.equal(again.success, true, String(again.error))
+      assert.equal((await queuedPayload(id)).lines[0]!.taxType, 'INPUT2')
+      const transit = await db.transitSubledgerMovement.findFirstOrThrow({ where: { sourceRef: id }, select: { baseDelta: true } })
+      assert.equal(Number(transit.baseDelta), -50, '60.00 gross at 20% takes 50.00 net off transit')
+      assert.equal(await db.grirSubledgerMovement.count({ where: { sourceRef: id } }) > 0, isReturnGenerated)
+    }
+  })
+}
+
+test('a manual credit is refused when the bill reaches the ledger while the post waits, and posting again allocates to it', SKIP, async () => {
+  const { postSupplierCreditNote } = await import('@/app/actions/purchase-orders')
+  const order = await billedOrder()
+  const id = await draft(order, 60)
+  const externalId = `${order.tag}-ext`
+  const result = await whileThePostWaitsForTheBill(order, () => postSupplierCreditNote(id),
+    (tx) => tx.purchaseInvoice.update({ where: { id: order.invoiceId }, data: { accountingInvoiceId: externalId, accountingInvoiceConnector: 'xero' } }))
+  assert.equal(result.success, false, 'queued without the allocation to the bill')
+  assert.match(String(result.error), /changed while it was being posted/)
+  await assertNothingPosted(id)
+  const again = await postSupplierCreditNote(id)
+  assert.equal(again.success, true, String(again.error))
+  assert.equal((await queuedPayload(id)).allocateToInvoiceId, externalId)
+})
+
+test('a manual credit still posts after waiting when the bill is unchanged, even if another draft appeared on it meanwhile', SKIP, async () => {
+  const { postSupplierCreditNote } = await import('@/app/actions/purchase-orders')
+  for (let round = 0; round < ROUNDS; round++) {
+    const order = await billedOrder()
+    const unchanged = await draft(order, 60)
+    const first = await whileThePostWaitsForTheBill(order, () => postSupplierCreditNote(unchanged), async () => {})
+    assert.equal(first.success, true, String(first.error))
+
+    const beside = await draft(order, 30)
+    const second = await whileThePostWaitsForTheBill(order, () => postSupplierCreditNote(beside), async (tx) => {
+      const row = await tx.supplierCreditNote.create({
+        data: { poId: order.poId, purchaseInvoiceId: order.invoiceId, supplierId: order.supplierId, reference: order.tag, amountForeign: 10, amountBase: 10, currency: 'GBP', fxRateToBase: 1, status: 'DRAFT' },
+        select: { id: true },
+      })
+      draftIds.push(row.id)
+    })
+    assert.equal(second.success, true, String(second.error))
+    assert.equal(await queuedCredits([unchanged, beside]), 2)
+  }
 })
