@@ -54,6 +54,7 @@ import { resolveStagedAllocationDebit } from '@/lib/domain/accounting/allocated-
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { isInvoiceGoneDeferral } from '@/lib/domain/accounting/invoice-basis-deferral'
+import { ALLOCATION_ROUNDED_AWAY_ACTION } from '@/lib/domain/accounting/allocation-rounding-record'
 import { NO_REFUND_CLOSE_ACTION, assessNoRefundClose, warehouseScopeOpen, type NoRefundCloseFacts } from '@/lib/domain/sales/no-refund-close'
 import { allocationOpenBalanceFromSources, proveAllocationDebitPosting } from '@/lib/domain/accounting/allocation-debit-posting-proof'
 import {
@@ -1197,9 +1198,6 @@ export function sumRecordedAllocatedRelief(
   return { groupB, refunds: refundTotal, unreadable }
 }
 
-/** The activity record of a reversal too small to post: its `metadata.postedAmount` stays on Allocated Inventory until the closing sweep. */
-const ROUNDED_AWAY_ACTION = 'allocation_reversal_rounded_away'
-
 /**
  * How much of the open balance can be nothing but rounding: half a penny for every amount against this order's debit that
  * was rounded on its own (each Group A2 pass, reversal, journaled shipment and refund), plus, in full, every reversal that
@@ -1211,7 +1209,7 @@ async function allocatedRoundingAllowance(tx: Prisma.TransactionClient, orderId:
     tx.accountingSyncLog.count({ where: { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: orderId } }),
     tx.shipment.count({ where: { orderId, shipmentJournalDate: { not: null } } }),
     tx.salesOrderRefund.count({ where: { orderId } }),
-    tx.activityLog.findMany({ where: { entityType: 'SALES_ORDER', entityId: orderId, action: ROUNDED_AWAY_ACTION }, select: { metadata: true } }),
+    tx.activityLog.findMany({ where: { entityType: 'SALES_ORDER', entityId: orderId, action: ALLOCATION_ROUNDED_AWAY_ACTION }, select: { metadata: true } }),
   ])
   const passes = parseAllocationDebitPasses(order?.allocationBatchPasses)?.length || 1
   return roundedAway.reduce(
@@ -1561,12 +1559,13 @@ async function reverseOrphanedAllocationPostingInner(
       data: withScannerActivity({
         entityType: 'SALES_ORDER',
         entityId: orderId,
-        action: ROUNDED_AWAY_ACTION,
+        action: ALLOCATION_ROUNDED_AWAY_ACTION,
         tag: 'accounting',
         level: 'INFO',
         description:
           `Re-allocation removed ${sumCostLayerSnapshotQty(orphaned).toString()} recorded unit(s) from order ${orderId} worth less than half a penny `
-          + 'of Allocated Inventory: nothing was posted for them by themselves. It is included when the order\'s balance is closed.',
+          + 'of Allocated Inventory: no reversal was posted for them by themselves. If the order\'s balance is closed later, this amount counts '
+          + 'as rounding; it may stay on Allocated Inventory, for example when the balance cannot be proved.',
         metadata: { postedAmount: posted.toString() },
       }),
     })
@@ -3522,6 +3521,7 @@ export function subtractShippedLayers(pinned: CostLayerSnapshotEntry[], shipped:
 /** The columns {@link isInvoiceGoneDeferral} and {@link assessNoRefundClose} read, selected together. */
 export const NO_REFUND_CLOSE_ORDER_SELECT = {
   status: true, archived: true, refundStatus: true, orderNumber: true, externalOrderNumber: true, noRefundClosedAt: true,
+  withdrawalHoldAt: true, withdrawalApprovedAt: true,
   wmsOrderPush: {
     select: {
       id: true, state: true, externalOrderId: true, dispatchedCallFloor: true, pushedAt: true, despatchSettledAt: true, sentLineSkus: true,
@@ -3636,6 +3636,7 @@ export async function wmsSentScopeDespatched(
 /** The facts {@link assessNoRefundClose} judges, from a row read with {@link NO_REFUND_CLOSE_ORDER_SELECT} (and, for a warehouse link, {@link wmsSentScopeDespatched}). */
 export function noRefundCloseFacts(order: {
   status: string; archived: boolean; refundStatus: string
+  withdrawalHoldAt: Date | null; withdrawalApprovedAt: Date | null
   accountingInvoiceId: string | null; revenueDeferralBasis: string | null; revenueDeferredDate: Date | null
   revenueDeferralUnwindOwedAt: Date | null; revenueDeferralUnwoundAmount: unknown; revenueDeferralUnwindInvoiceId: string | null
   shipments: ReadonlyArray<{ status: string; shipmentJournalDate: Date | null }>
@@ -3650,6 +3651,8 @@ export function noRefundCloseFacts(order: {
     status: order.status,
     archived: order.archived,
     refundStatus: order.refundStatus,
+    // Approval keeps the hold marker when its cancellation is refused (a parcel has left): only an undecided request refuses.
+    withdrawalUndecided: order.withdrawalHoldAt !== null && order.withdrawalApprovedAt === null,
     invoiceGone: isInvoiceGoneDeferral(order),
     shipments: order.shipments,
     wmsLink: link
