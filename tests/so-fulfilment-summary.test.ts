@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { canMarkShipped, canRefundOrder, describeOwedUnits, markShippedConfirmText, owedUnitsRefusal, parcelCompletionFields, summariseFulfilment } from '../lib/domain/sales/fulfilment-summary'
+import { canMarkShipped, canRefundOrder, describeOwedUnits, markShippedConfirmText, owedUnitsRefusal, parcelCompletionFields, showWithdrawalHold, summariseFulfilment, FINISH_WITHDRAWAL_REFUSAL } from '../lib/domain/sales/fulfilment-summary'
 import { readFileSync } from 'node:fs'
 import { packingSlipRefusal, orderPackingSlipAvailable, packingSlipUrl, selectShipmentsForSlip } from '../lib/domain/sales/packing-slip-scope'
 
@@ -66,8 +66,7 @@ test('Mark as shipped needs every parcel dispatched and nothing owed', () => {
     for (const [name, shipmentStatuses] of parcels) {
       for (const outstandingQty of [null, 0, 3]) {
         const expected = ['ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING'].includes(status) && name === 'all' && outstandingQty === 0
-        const withdrawn = expected && !['ON_HOLD', 'PROCESSING'].includes(status)
-        assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty, archived: false, withdrawalUndecided: true }), withdrawn, `withdrawal ${status} ${name} ${outstandingQty}`)
+        assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty, archived: false, withdrawalUndecided: true }), false, `withdrawal ${status} ${name} ${outstandingQty}`)
         assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty, archived: false }), expected, `${status} ${name} ${outstandingQty}`)
         assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty, archived: true }), false, 'an archived order cannot change status')
       }
@@ -122,4 +121,21 @@ test('the confirm of Mark as shipped promises no WooCommerce completion after an
   assert.doesNotMatch(approved, /IMS also asks WooCommerce/)
   assert.match(markShippedConfirmText(true, 'ON_HOLD'), /IMS also asks WooCommerce to complete it/)
   assert.doesNotMatch(markShippedConfirmText(false, 'ON_HOLD', true), /WooCommerce/)
+})
+
+test('the withdrawal hold badge and its release button go only from a finished order whose request was approved', () => {
+  for (const status of ['ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED']) {
+    const finished = ['SHIPPED', 'COMPLETED', 'DELIVERED'].includes(status)
+    assert.equal(showWithdrawalHold({ status, withdrawalHoldAt: 'x', withdrawalApproved: true }), !finished, `approved ${status}`)
+    assert.equal(showWithdrawalHold({ status, withdrawalHoldAt: 'x', withdrawalApproved: false }), true, `not approved ${status}`)
+    assert.equal(showWithdrawalHold({ status, withdrawalHoldAt: null, withdrawalApproved: false }), false, `no hold ${status}`)
+  }
+  const page = readFileSync('app/(dashboard)/sales/[id]/so-detail-client.tsx', 'utf8')
+  assert.equal(page.match(/\{withdrawalHoldShown && /g)?.length, 2, 'the badge and the release button both ask')
+})
+
+test('the refusal under a withdrawal hold names the release, which is the remedy after a rejected request', () => {
+  assert.match(FINISH_WITHDRAWAL_REFUSAL, /rejected.*Release withdrawal hold/)
+  assert.doesNotMatch(FINISH_WITHDRAWAL_REFUSAL, /request that is not decided yet/)
+  assert.match(FINISH_WITHDRAWAL_REFUSAL, /decide it in WooCommerce/)
 })

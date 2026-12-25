@@ -694,3 +694,106 @@ test('an order with an order-level unearned reversal is not closed by its finish
   }
   assert.equal(taken[0], r2(taken[1]! + 1))
 })
+
+/** Reprice warehouse A's layers: the fixture rounds costs to pence, these tests need units under half a penny. */
+async function cheapWarehouseA(w: World, unitCost: number) {
+  await w.db.costLayer.updateMany({ where: { warehouseId: w.whId.A, productId: { in: w.s.parts.map((part) => part.productId) } }, data: { unitCostBase: w.D(unitCost) } })
+}
+async function addFromWarehouseB(w: World, units: number) {
+  const result = await (await import('@/app/actions/allocation')).addAllocation(w.s.orderId, w.lines[0]!, w.s.productId, w.whId.B, units)
+  assert.equal(result.success, true, result.success ? '' : result.error)
+}
+/** A removal the sweep must not act on posts no journal at all, not an empty one. */
+const assertNoEmptyReversal = async (w: World) => assert.deepEqual(
+  (await w.journals()).filter((row) => row.type === 'ALLOCATION_REVERSAL' && row.lines.every((line) => !line.debit && !line.credit)),
+  [],
+)
+const stampOf = async (w: World) => (await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { inventoryAllocatedDate: true } })).inventoryAllocatedDate
+
+for (const [units, unitCost] of [[2, 0.004], [10, 0.0049]] as const) {
+  test(`${units} units at ${unitCost} taken off one at a time: the balance is closed and later units are reclassified`, { skip }, async () => {
+    await withWorld({ lines: [units], layers: [{ wh: 'A', qty: units, cost: 4 }, { wh: 'B', qty: units, cost: 4 }] }, async (w) => {
+      await cheapWarehouseA(w, unitCost)
+      await w.batch()
+      const debited = await w.net('1210')
+      assert.ok(debited > 0, 'the cheap units were debited')
+      for (let left = units - 1; left >= 0; left -= 1) {
+        await reduceReservation(w, left)
+        await w.post()
+        if (left > 0) assert.equal(await w.net('1210'), debited, `nothing is taken while ${left} unit(s) are still reserved`)
+      }
+      const emptied = await w.net('1210')
+      await assertNoEmptyReversal(w)
+      await addFromWarehouseB(w, units)
+      const handedBack = (await stampOf(w)) === null
+      await w.batch()
+      const debitedAgain = await w.net('1210')
+      await w.finish()
+      // Inventory moved by the units that shipped from the second warehouse (the layer value at the start predates the repricing).
+      assert.deepEqual(
+        { emptied, handedBack, debitedAgain, end: await w.net('1210'), inventory: await w.net('1200') },
+        { emptied: 0, handedBack: true, debitedAgain: units * 4, end: 0, inventory: -units * 4 },
+      )
+    })
+  })
+}
+
+test('one re-allocation that swaps the accounted product for another: the new product is reclassified', { skip }, async () => {
+  await withWorld({ lines: [5], layers: [{ wh: 'A', qty: 5, cost: 3 }] }, async (w) => {
+    await w.batch()
+    const other = await w.db.product.create({ data: { sku: `SWAP-${randomUUID().slice(0, 8)}`, name: 'other', type: 'SIMPLE', oversellAllowed: false }, select: { id: true } })
+    try {
+      await w.db.costLayer.create({ data: { productId: other.id, warehouseId: w.whId.A, receivedQty: w.D(5), remainingQty: w.D(5), unitCostBase: w.D(3) } })
+      await w.db.stockLevel.create({ data: { productId: other.id, warehouseId: w.whId.A, quantity: w.D(5), reservedQty: w.D(0) } })
+      // Not a path the app takes (both line rewriters release first): the line's product changes under its reservation.
+      await w.db.salesOrderLine.update({ where: { id: w.lines[0]! }, data: { productId: other.id, fulfillmentRequirements: w.s.rig.Prisma.DbNull } })
+      await w.s.allocate()
+      const handedBack = (await stampOf(w)) === null
+      const retained = (await w.s.activity('allocation_accounting_stage_retained')).length
+      await w.batch()
+      assert.deepEqual({ handedBack, retained, debited: await w.net('1210') }, { handedBack: true, retained: 0, debited: 15 })
+    } finally {
+      await w.db.orderAllocation.deleteMany({ where: { productId: other.id } })
+      await w.db.salesOrderLine.updateMany({ where: { productId: other.id }, data: { productId: w.s.productId } })
+      await w.db.costLayer.deleteMany({ where: { productId: other.id } })
+      await w.db.stockLevel.deleteMany({ where: { productId: other.id } })
+      await w.db.product.delete({ where: { id: other.id } }).catch(() => {})
+    }
+  })
+})
+
+test('a line refunded before shipping while the waiting line takes its stock: the waiting line is reclassified', { skip }, async () => {
+  await withWorld({ lines: [3, 2], layers: [{ wh: 'A', qty: 3, cost: 4 }] }, async (w) => {
+    await w.batch()
+    const held = await w.db.orderAllocation.findMany({ where: { orderId: w.s.orderId }, select: { lineId: true, qty: true } })
+    assert.equal(held.length, 1, 'one line is reserved, the other waits')
+    const first = w.lines.indexOf(held[0]!.lineId)
+    assert.equal(Number(held[0]!.qty), [3, 2][first], 'the reserved line is reserved in full')
+    const waiting = [3, 2][1 - first]!
+    await w.refund(w.lines.map((id) => (id === held[0]!.lineId ? Number(held[0]!.qty) : 0)))
+    const handedBack = (await stampOf(w)) === null
+    await w.batch()
+    const debitedAgain = await w.net('1210')
+    await w.ship(w.lines.map((id) => (id === held[0]!.lineId ? 0 : 1)))
+    await w.batch()
+    const afterOne = await w.net('1210')
+    assert.deepEqual({ handedBack, debitedAgain, afterOne }, { handedBack: true, debitedAgain: waiting * 4, afterOne: (waiting - 1) * 4 })
+    await w.finish()
+    await w.assertClosed('the waiting line shipped')
+  })
+})
+
+test('removing the last cheap units does not sweep up what a refused reversal left open', { skip }, async () => {
+  await withWorld({ lines: [3], layers: [{ wh: 'A', qty: 2, cost: 6 }, { wh: 'A', qty: 1, cost: 4 }] }, async (w) => {
+    await w.db.costLayer.updateMany({ where: { warehouseId: w.whId.A, unitCostBase: w.D(6), productId: w.s.productId }, data: { unitCostBase: w.D(0.004) } })
+    // The allocation journal is still queued, so the reversal of the 4.00 unit is refused and left to the operator.
+    await w.nightly()
+    await reduceReservation(w, 2)
+    assert.equal((await w.s.activity('allocation_reversal_unproved')).length + (await w.s.activity('allocation_reversal_unqueued')).length, 1)
+    await w.post()
+    await reduceReservation(w, 1)
+    await reduceReservation(w, 0)
+    assert.equal(await w.net('1210'), 4.01, 'still standing for the hand posting the operator was told about')
+    await assertNoEmptyReversal(w)
+  })
+})
