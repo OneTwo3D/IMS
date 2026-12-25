@@ -20,7 +20,7 @@ import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { businessDay } from '@/lib/domain/accounting/daily-batch-event-date'
 import { openInvoiceBasisDeferral, type OpenDeferralInputs } from '@/lib/domain/accounting/invoice-basis-deferral'
 import { chunkOrderIds } from '@/lib/domain/accounting/daily-batch-discount-fence'
-import { NOTHING_TO_SHIP_ORDER_WHERE } from '@/lib/domain/accounting/no-shipment-release'
+import { findNothingToShipOrderIds, NOTHING_TO_SHIP_CANDIDATE_WHERE } from '@/lib/domain/accounting/no-shipment-release'
 import { reversalRecordVerdict } from '@/lib/domain/sales/refund-reversal-record'
 import { findDurableShadowRecords, type ShadowEvidenceClient } from '@/lib/domain/outbound-shadow/durable-evidence'
 
@@ -1999,8 +1999,7 @@ export async function collectAccountingInvariantRows(
     .map((order) => order.id)
   const nothingToShipOrderIds: string[] = []
   for (const ids of chunkOrderIds(zeroAmountStampedIds)) {
-    const found = await client.salesOrder.findMany({ where: { ...NOTHING_TO_SHIP_ORDER_WHERE, id: { in: ids } }, select: { id: true } })
-    nothingToShipOrderIds.push(...found.map((order) => order.id))
+    nothingToShipOrderIds.push(...await findNothingToShipOrderIds(client as unknown as Prisma.TransactionClient, { ...NOTHING_TO_SHIP_CANDIDATE_WHERE, id: { in: ids } }))
   }
 
   // Only the unpaid orders can raise revenue_posted_without_payment, so only their stamped batches are asked about. "Could not ask"

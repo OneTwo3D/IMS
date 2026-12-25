@@ -641,7 +641,38 @@ test('a balance that cannot be closed because the allocation journal failed is r
     const warnings = await w.s.activity('allocated_inventory_close_unproven')
     assert.equal(warnings.length, 1)
     assert.equal(warnings[0]!.level, 'WARNING')
-    assert.match(warnings[0]!.description, /FAILED/)
+    assert.match(warnings[0]!.description, /the allocation journal is FAILED\./)
+    assert.match(warnings[0]!.description, /Retry the failed journal on the Sync page first/)
+    assert.match(warnings[0]!.description, /check whether the order has been refunded since: a later refund clears the balance itself/)
+    // The proof's own reason talks about reversing the debit by hand, which is not what is being asked here.
+    assert.doesNotMatch(warnings[0]!.description, /revers|nothing to undo/i)
+  })
+})
+
+test('a cancelled allocation journal is not described as one that can be retried', { skip }, async () => {
+  await withSecondPassQueued(async (w, journalId, ask) => {
+    await w.db.accountingSyncLog.update({ where: { id: journalId }, data: { status: 'CANCELLED' } })
+    assert.equal(await ask(), null)
+    const [warning] = await w.s.activity('allocated_inventory_close_unproven')
+    assert.match(warning!.description, /the allocation journal is CANCELLED\./)
+    assert.match(warning!.description, /A cancelled journal cannot be retried/)
+    assert.doesNotMatch(warning!.description, /Retry the failed journal/)
+  })
+})
+
+test('the amount warned about is what would be left after the closing shipment\'s own credit', { skip }, async () => {
+  await withSecondPassQueued(async (w, journalId) => {
+    await w.db.accountingSyncLog.update({ where: { id: journalId }, data: { status: 'FAILED' } })
+    const order = await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { allocationBatchAmount: true, shipments: { select: { allocatedReliefAmount: true } } } })
+    const relieved = order.shipments.reduce((sum, shipment) => sum + Number(shipment.allocatedReliefAmount ?? 0), 0)
+    const { openAllocatedBalanceForClosing } = await import('@/lib/domain/accounting/allocated-close')
+    const last = await w.db.shipment.findMany({ where: { orderId: w.s.orderId, shipmentJournalDate: null }, select: { id: true } })
+    await w.db.$transaction((tx) => openAllocatedBalanceForClosing(tx, { orderId: w.s.orderId, batchShipmentIds: new Set(last.map((row) => row.id)), otherBatchRelief: w.D(0), closingRelief: w.D(7), activeConnector: 'xero', allocatedInventoryAccount: '1210' }))
+    const [warning] = await w.s.activity('allocated_inventory_close_unproven')
+    const expected = r2(Number(order.allocationBatchAmount) - relieved - 7)
+    assert.ok(Math.abs(expected) > 0.005)
+    assert.equal((warning!.metadata as { balance: number }).balance, expected)
+    assert.match(warning!.description, new RegExp(`£${Math.abs(expected).toFixed(2).replace('.', '\\.')} would be left`))
   })
 })
 
