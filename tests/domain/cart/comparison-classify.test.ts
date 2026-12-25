@@ -16,7 +16,7 @@ type Q = { unit?: string; discount?: string; shipping?: string; duty?: string; v
 function quoteOf(over: Q = {}): CompleteQuote {
   const { unit = '10.00', discount = '0.00', shipping = '5.00', duty = '3.00', vat = '3.60', total = '21.60', scheme = 'eu_ioss' } = over
   return {
-    status: 'complete', engineVersion: 1, currency: 'EUR', pricedAt: '2026-11-02T10:00:00Z', fxRateToBase: '1.2',
+    status: 'complete', engineVersion: 1, currency: 'EUR', pricedAt: '2026-11-02T10:00:00Z', fxRateToBase: '1.2', businessIdUnverified: false,
     lines: [{
       productId: 'p1', sku: 'SKU-1', description: 'Widget', quantity: 1, unitPrice: unit, priceSource: 'converted', onSale: false, regularUnitPrice: unit,
       ruleDiscount: '0.00', couponDiscount: discount, net: unit, rulePriceChange: '0.00', taxRateId: 't', taxRate: '0.2', tax: '2.0000',
@@ -37,7 +37,7 @@ function incomplete(...reasons: IncompleteReason[]): IncompleteQuote {
   const body: Partial<CompleteQuote> = quoteOf()
   delete body.credit
   delete body.amountDue
-  return { ...(body as CompleteQuote), status: 'incomplete', reasons, totals: { goodsNet: body.totals!.goodsNet } }
+  return { ...(body as CompleteQuote), status: 'incomplete', reasons, details: [], totals: { goodsNet: body.totals!.goodsNet } }
 }
 
 const NONE: ChangeEvidence = { priceChangedSince: false, ruleOrCouponChangedSince: false, manualEdit: false, fixedCurrencyPrice: false }

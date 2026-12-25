@@ -161,6 +161,8 @@ export type CartComparisonCronSummary = {
   compared: number; matched: number; passed: number; failed: number; skipped: number; notCompared: number; errors: number
   errorsBy: Record<'read' | 'catalogue' | 'quote' | 'save', number>
   gaveUp: number; outOfRegion: number; more: boolean; stopped: string | null; missing?: string
+  // order ids an operator named that were not given-up orders; the job names none, and they are not failures of a run
+  notGivenUp?: string[]
 }
 type CartComparisonCronResult = CartComparisonCronSummary | { skipped: 'switch_off' | 'already_running' } | { aborted: 'run_failed' }
 type InvoiceDocumentsCronResult = Ret<typeof runInvoiceDocumentSweep> & { health: Ret<typeof getInvoiceDocumentHealth> }

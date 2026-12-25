@@ -110,6 +110,7 @@ test('--order judges named orders again in a LIVE run, and says which of them ar
   const { code, out, calls } = await cli(['--live', '--order', 'WC-1001', '--order', 'so-7'], {}, { ...SUMMARY, notGivenUp: ['so-7'] })
   assert.equal(code, 0)
   const { lockLost, ...options } = calls.options as { lockLost?: () => boolean }
+  assert.equal(lockLost?.(), false)
   assert.deepEqual(options, { kind: 'LIVE', maxOrders: 2, now: NOW, selection: undefined, orders: ['WC-1001', 'so-7'] })
   assert.match(out, /so-7 is not an order given up after an error/)
   for (const argv of [['--order', 'WC-1'], ['--live', '--order'], ['--live', '--order', 'WC-1', '--max', '3'], ['--replay', '--from', '2026-11-01', '--to', '2026-11-30', '--order', 'WC-1'],

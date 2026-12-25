@@ -7,7 +7,7 @@ import { toDecimal } from '../../../lib/domain/math/decimal'
 import type { CompleteQuote } from '../../../lib/domain/cart/quote/types'
 
 const quote: CompleteQuote = {
-  status: 'complete', engineVersion: 1, currency: 'GBP', pricedAt: '2026-12-24T10:00:00.000Z', fxRateToBase: null,
+  status: 'complete', engineVersion: 1, currency: 'GBP', pricedAt: '2026-12-24T10:00:00.000Z', fxRateToBase: null, businessIdUnverified: false,
   lines: [{
     productId: 'p1', sku: 'SKU-1', description: 'Part', quantity: 3, unitPrice: '4.99', priceSource: 'base', onSale: false,
     regularUnitPrice: '4.99', ruleDiscount: '1.497', couponDiscount: '0.00', net: '13.473', rulePriceChange: '1.497',
@@ -41,7 +41,7 @@ test('quoteHash ignores the trace and key order', () => {
 })
 
 test('quoteHash of a fixed quote does not move', () => {
-  assert.equal(quoteHash(quote), '05e28264468c814dc1101292f80f7acdd1f49e7505f17ffad96884b08a5cc04e')
+  assert.equal(quoteHash(quote), '5ada9ddd4c76c151dd3dfc1166b24825cbd1efacc4fd83c52b11bbbb7e08cc25')
 })
 
 test('quoteHash changes when any amount changes by 0.01', () => {

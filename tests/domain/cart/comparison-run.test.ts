@@ -129,6 +129,7 @@ function harness(setup: Setup = {}) {
     imsFxRate: async () => null,
     tradeRoles: async () => [],
     pendingOrders: async (limit) => refs.slice(0, limit),
+    givenUpOrders: async () => ({ refs: [], notGivenUp: [] }),
     olderOrders: async (_selection, limit, tried) => refs.filter((ref) => !tried.includes(ref.salesOrderId)).slice(0, limit).map((ref) => ({ ...ref, replayed: false })),
     readOrder: async (externalOrderId) => { calls.readOrder++; return { ok: true, order: orders[Number(externalOrderId) - 1]! } },
     catalogue: async () => ({ ok: true, value: setup.catalogue ?? catalogueOf() }),
