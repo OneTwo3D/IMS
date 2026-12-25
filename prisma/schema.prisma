@@ -2051,6 +2051,13 @@ model PurchaseReturn {
   /// The chosen supplier return reason and what was asked of the supplier. Set by the handheld scanner; null on returns made on the IMS page and on older rows.
   reasonId    String?
   outcome     SupplierReturnOutcome?
+  /// Whether the parcel has left for the supplier. Set to AWAITING_SHIPMENT when the return is booked; null on returns booked before this was recorded, which are never listed as waiting. It records only: the stock left when the return was booked.
+  state          SupplierReturnState?
+  shippedAt      DateTime?
+  carrier        String?
+  trackingNumber String?
+  /// Who marked the return as shipped (user id).
+  shippedById    String?
   createdAt   DateTime  @default(now())
 
   po          PurchaseOrder      @relation(fields: [poId], references: [id])
@@ -2058,8 +2065,14 @@ model PurchaseReturn {
   lines       PurchaseReturnLine[]
 
   @@index([reasonId])
+  @@index([state, shippedAt])
 
   @@map("purchase_returns")
+}
+
+enum SupplierReturnState {
+  AWAITING_SHIPMENT
+  SHIPPED
 }
 
 enum SupplierReturnOutcome {

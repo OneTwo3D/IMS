@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { canMarkShipped, canRefundOrder, describeOwedUnits, markShippedConfirmText, owedUnitsRefusal, summariseFulfilment } from '../lib/domain/sales/fulfilment-summary'
+import { canMarkShipped, canRefundOrder, describeOwedUnits, markShippedConfirmText, owedUnitsRefusal, parcelCompletionFields, summariseFulfilment } from '../lib/domain/sales/fulfilment-summary'
+import { readFileSync } from 'node:fs'
 import { packingSlipRefusal, orderPackingSlipAvailable, packingSlipUrl, selectShipmentsForSlip } from '../lib/domain/sales/packing-slip-scope'
 
 test('no summary for statuses that already say it, or with no shipments', () => {
@@ -43,13 +44,13 @@ test('cancelled orders get no packing slip (route refusal and button rule agree)
   assert.equal(orderPackingSlipAvailable('CANCELLED'), false)
 })
 
-test('Refund is offered from Shipped on, on a partly shipped order in fulfilment, and to top up a partial refund', () => {
+test('Refund is offered from Shipped on, on a partly shipped order not yet Shipped, and to top up a partial refund', () => {
   const statuses = ['DRAFT', 'PENDING_PAYMENT', 'ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED']
   for (const status of statuses) {
     for (const refundStatus of ['NONE', 'PARTIAL', 'FULL']) {
       for (const partlyShipped of [false, true]) {
         const dispatched = ['SHIPPED', 'COMPLETED', 'DELIVERED'].includes(status)
-        const working = ['ALLOCATED', 'PICKING', 'PACKING'].includes(status)
+        const working = ['ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING'].includes(status)
         const expected = refundStatus === 'PARTIAL' || (refundStatus === 'NONE' && (dispatched || (working && partlyShipped)))
         assert.equal(canRefundOrder({ status, refundStatus, partlyShipped, exchangeOffered: false }), expected, `${status} ${refundStatus} partly=${partlyShipped}`)
         assert.equal(canRefundOrder({ status, refundStatus, partlyShipped, exchangeOffered: true }), true, 'an offered exchange opens the dialog')
@@ -64,7 +65,9 @@ test('Mark as shipped needs every parcel dispatched and nothing owed', () => {
   for (const status of statuses) {
     for (const [name, shipmentStatuses] of parcels) {
       for (const outstandingQty of [null, 0, 3]) {
-        const expected = ['ALLOCATED', 'PICKING', 'PACKING'].includes(status) && name === 'all' && outstandingQty === 0
+        const expected = ['ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING'].includes(status) && name === 'all' && outstandingQty === 0
+        const withdrawn = expected && !['ON_HOLD', 'PROCESSING'].includes(status)
+        assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty, archived: false, withdrawalRequest: true }), withdrawn, `withdrawal ${status} ${name} ${outstandingQty}`)
         assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty, archived: false }), expected, `${status} ${name} ${outstandingQty}`)
         assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty, archived: true }), false, 'an archived order cannot change status')
       }
@@ -92,4 +95,23 @@ test('the confirm of Mark as shipped promises neither an e-mail nor a completion
   assert.match(markShippedConfirmText(false), /may get a dispatch e-mail\.$/)
   assert.doesNotMatch(markShippedConfirmText(false), /WooCommerce/)
   assert.match(markShippedConfirmText(true), /may get a dispatch e-mail\. For a shop order IMS also asks WooCommerce to complete it\./)
+})
+
+test('a kit line with exactly one short part names kits, not a part count', () => {
+  assert.equal(describeOwedUnits([{ lineId: 'k', label: 'KIT', outstandingQty: 10, isKitPart: true }]), 'KIT (kit parts outstanding)')
+})
+
+test('the order page gates Refund on the refund permission', () => {
+  const page = readFileSync('app/(dashboard)/sales/[id]/so-detail-client.tsx', 'utf8')
+  assert.match(page, /const canRefund = hasPermission\(currentUserRole, 'sales\.refund'\) && canRefundOrder\(/)
+})
+
+test('the parcels give the order their tracking numbers in despatch order, once each, and the latest despatch', () => {
+  const day = (n: number) => new Date(Date.UTC(2026, 0, n))
+  assert.deepEqual(
+    parcelCompletionFields([{ trackingNumber: 'B', shippedAt: day(3) }, { trackingNumber: 'A', shippedAt: day(1) }, { trackingNumber: null, shippedAt: day(5) }, { trackingNumber: 'B', shippedAt: null }]),
+    { trackingNumber: 'B, A', shippedAt: day(5) },
+  )
+  assert.deepEqual(parcelCompletionFields([{ trackingNumber: null, shippedAt: null }]), { trackingNumber: null, shippedAt: null })
+  assert.match(markShippedConfirmText(false, 'ON_HOLD'), /This releases the hold\.$/)
 })

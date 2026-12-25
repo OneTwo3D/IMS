@@ -790,6 +790,19 @@ test('copyCostLayerSourceLinesProportionally copies a proportional slice when co
   }])
 })
 
+test('copyCostLayerSourceLinesProportionally carries the source layer goods cost and rate, and nothing when the source has none', async () => {
+  for (const source of [
+    { goodsUnitCostBase: '3.90625', fxRateToBase: '1.6', fxRateSource: 'FX_TABLE' },
+    { goodsUnitCostBase: null, fxRateToBase: null, fxRateSource: null },
+  ]) {
+    const updates: unknown[] = []
+    const tx = copySourceLinesTx({ receivedQty: '10', sourceLines: [], ...source }, [])
+    Object.assign(tx.costLayer, { update: async (args: unknown) => { updates.push(args) } })
+    assert.equal(await copyCostLayerSourceLinesProportionally(tx as never, 'from-1', 'to-1', 4), 0)
+    assert.deepEqual(updates, source.goodsUnitCostBase === null ? [] : [{ where: { id: 'to-1' }, data: source }])
+  }
+})
+
 test('copyCostLayerSourceLinesProportionally throws when copiedQty exceeds source receivedQty (no silent cost leak)', async () => {
   const createdRows: unknown[] = []
   const tx = copySourceLinesTx({

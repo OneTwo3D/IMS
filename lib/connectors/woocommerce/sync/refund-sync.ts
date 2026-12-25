@@ -75,7 +75,7 @@ export function refundSyncedNote(hasQtyRefund: boolean, hasReturnWarehouse: bool
   const unmatched = returnStock?.unmatchedUnits ?? 0
   const noWarehouse = 'NO default return warehouse is set, so nothing was restocked and no cost of goods sold was reversed'
   if (returnStock?.notBooked && returnStock.waiting) parts.push('the returned goods are not in stock yet: IMS books them when it finishes the refund\'s accounting')
-  else if (returnStock?.notBooked) parts.push('the returned goods are NOT in stock yet: booking them failed. Use "Retry Accounting" on the order')
+  else if (returnStock?.notBooked) parts.push('the returned goods are NOT in stock yet: booking them failed. Use "Retry Accounting" on the order (this needs the permission to refund)')
   else if (uncovered !== 0) {
     if (!hasReturnWarehouse) parts.push(uncovered === undefined ? noWarehouse : `for ${uncovered} returned unit(s), ${noWarehouse}`)
     else if (!returnStock) parts.push('check the order for the stock it booked')

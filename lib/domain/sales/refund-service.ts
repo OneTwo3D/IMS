@@ -30,6 +30,7 @@ import {
 } from '@/lib/cost-layer-snapshots'
 import { eas182RefundFigures } from '@/lib/domain/accounting/eu-vat-credit-note'
 import { unstampedOrderIsScheme } from '@/lib/domain/sales/eu-vat-scheme-evidence'
+import { CANCELLED_REFUND_REFUSAL, manualRefundStatusRefusal } from '@/lib/domain/sales/refund-status-rule'
 import { priorRefundedTax } from '@/lib/domain/sales/refund-182-prior-tax'
 import { addMoney, currencyMinorUnits, multiplyMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { parseLateCostShares } from '@/lib/domain/accounting/group-b-late-cost-transit'
@@ -5024,20 +5025,7 @@ function stagedAReversal(syncs: RefundAccountingSyncRequest[]): boolean {
   return syncs.some((sync) => sync.type === 'COGS_REVERSAL' || sync.type === 'UNEARNED_REV_REVERSAL')
 }
 
-/**
- * An operator-typed refund needs a booked sale. A DRAFT never has one. A PENDING_PAYMENT order is refused only while it carries no recorded payment, receipt (`paidAt`) or invoice:
- * `addPayment` never moves an order's status, so a confirmed order can hold real money while still PENDING_PAYMENT, and that money must stay refundable (cancelling it would be terminal and unrefundable).
- */
-export function manualRefundStatusRefusal(
-  status: string,
-  booked: { hasPayment: boolean; hasInvoice?: boolean; paidAt?: Date | null } = { hasPayment: false },
-): string | null {
-  if (status === 'DRAFT') return 'A draft order has not been booked, so it cannot be refunded. Delete the draft instead.'
-  if (status === 'PENDING_PAYMENT' && !booked.hasPayment && !booked.hasInvoice && !booked.paidAt) {
-    return 'This order is still waiting for payment and has no recorded payment or receipt, so there is nothing to refund. Delete the order if it was created in error; if a payment has been received, record it first.'
-  }
-  return null
-}
+export { manualRefundStatusRefusal }
 
 /** The first refund line whose order-line id is not one of the order's own lines, or null. */
 export function refundLinesNotOnOrder<T extends { lineId?: string | null; description?: string | null }>(
@@ -6832,8 +6820,8 @@ export async function createSalesOrderRefund(
     // A cancelled order has nothing to refund — preserve the prior reject (the old
     // status machine blocked CANCELLED → REFUNDED/PARTIALLY_REFUNDED).
     if (so.status === 'CANCELLED') {
-      if (exchangeApplied) throw new ReturnExchangeRefusedError('Cannot refund a cancelled order')
-      return { error: 'Cannot refund a cancelled order' } as const
+      if (exchangeApplied) throw new ReturnExchangeRefusedError(CANCELLED_REFUND_REFUSAL)
+      return { error: CANCELLED_REFUND_REFUSAL } as const
     }
     // A replaced return that STILL refunds the whole order (replacement worth nothing) would leave the order fully refunded: it would hold no demand and the replacement lines could not be shipped.
     if (exchangeApplied && newStatus === 'REFUNDED') {
@@ -7321,7 +7309,7 @@ export async function createSalesOrderRefund(
         if (marked.count === 0) { stagedElsewhere = true; accountingWaiting = false; accountingWarning = undefined; returnStockNotBooked = false }
       } else {
         accountingWarning = accountingWarningMessage(error)
-        if (returnStockNotBooked) accountingWarning += ' The returned goods are NOT in stock yet: use "Retry Accounting" on the order to book them.'
+        if (returnStockNotBooked) accountingWarning += ' The returned goods are NOT in stock yet: use "Retry Accounting" on the order to book them (this needs the permission to refund).'
         await client.salesOrderRefund.update({
           where: { id: txResult.createdRefund.id },
           data: {

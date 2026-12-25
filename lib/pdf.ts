@@ -154,7 +154,7 @@ export function registerUnicodeFonts(doc: PDFKit.PDFDocument): boolean {
 const reservedFooters = new WeakMap<object, string>()
 
 /** y below which a table row must start a new page: 780 without a custom footer, else just above the footer block. */
-function tablePageBottom(doc: PDFKit.PDFDocument): number {
+export function tablePageBottom(doc: PDFKit.PDFDocument): number {
   const footer = reservedFooters.get(doc)
   if (!footer) return 780
   const { top } = customFooterBox(doc, footer)
@@ -323,6 +323,8 @@ export function drawTable(
   columns: PdfTableColumn[],
   rows: PdfTableRow[],
   branding: Branding,
+  /** startHere: the caller has made room and drawn a heading, so the table must begin right below it. */
+  options: { startHere?: boolean } = {},
 ) {
   const accentRgb = hexToRgb(branding.accentColor)
   const startX = 50
@@ -331,7 +333,7 @@ export function drawTable(
 
   // Check if we need a new page
   const estimatedHeight = headerHeight + rows.length * rowHeight
-  if (doc.y + estimatedHeight > tablePageBottom(doc)) doc.addPage()
+  if (!options.startHere && doc.y + estimatedHeight > tablePageBottom(doc)) doc.addPage()
 
   let y = doc.y
 

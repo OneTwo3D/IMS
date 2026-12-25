@@ -332,11 +332,21 @@ A return does not strand the rest of the order. While quantity is still due on a
 
 A return dialog that is submitted twice books once. If the same submission arrives again with different lines, quantities, reason or notes, it is refused: reload the page and look at the order's returns before booking more. **Return Items** is offered only in the statuses a return can be booked in, so not on a **Shipped** order, where nothing has been received.
 
+### Sending the parcel: Supplier Returns
+
+Booking a return takes the stock out of IMS at once; the parcel usually leaves later. **Purchases > Supplier Returns** lists what still has to be posted, grouped by supplier: every return booked (on the order page or with a scanner) starts as **waiting to be shipped**. Each shows its reference, a link to the order, date, reason, note and the lines with SKU, name, quantity and warehouse. No costs are shown. It needs the same permission as booking a return (receiving purchase orders).
+
+- **Returns note.** Select returns of one supplier and press **Returns note** for a PDF to put in the parcel: your company and address, the supplier and address, the purchase order references, your SKU and the supplier's SKU where one is held, description, quantity, reason, note and, if recorded, tracking. It has no prices or costs. The note field of the return is printed, so do not write anything in it that the supplier should not read. Up to 50 returns go on one note.
+- **Mark as shipped.** Select returns of one supplier, press **Mark as shipped** and, if you have them, give the carrier and tracking number. This only records that the parcel was sent: it moves no stock and posts nothing. If any selected return has meanwhile been marked by someone else, nothing is changed; reload and try again.
+- **Edit tracking** corrects the carrier or tracking number of a shipped return. **Not shipped yet** puts it back in the waiting list and clears its shipped date, carrier and tracking. Each change is recorded in the Activity log.
+
+Returns shipped in the last 90 days are listed under **Recently shipped** (at most 200); older ones are shown on their purchase order, which also shows the state and tracking of each return. Returns booked before this list existed have no state and are never listed as waiting.
+
 ### Returning to the supplier with a scanner
 
 A paired scanner can send goods back from the **goods-in** or **quarantine** warehouse: the operator picks the order the product came from, a reason (Settings > Inventory > Supplier Return Reasons) and, for now, "credit". It books the same return as this page, including the draft supplier credit note where IMS can work one out; otherwise Finance enters the credit. It needs a role that may receive purchase orders, and the operator's PIN while the scanner asks for one.
 
-The scanner is stricter than this page: it returns no more than is received on the order line, free in that warehouse (not reserved for a customer order and not on a quarantine hold) and still attributable to the line. The stock leaves IMS when the return is booked, not when the parcel is posted. **A scanner return cannot be undone.**
+The scanner is stricter than this page: it returns no more than is received on the order line, free in that warehouse (not reserved for a customer order and not on a quarantine hold) and still attributable to the line. The stock leaves IMS when the return is booked, not when the parcel is posted. **A scanner return cannot be undone.** It then waits under [Supplier Returns](#sending-the-parcel-supplier-returns), where the returns note for the parcel is printed and the return is marked as shipped on the IMS, not on the scanner.
 
 ## Purchase Invoicing
 
