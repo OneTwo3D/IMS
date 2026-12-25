@@ -26,12 +26,23 @@ type Line = { accountCode?: string; debit?: number; credit?: number }
 async function withOrder(options: { ordered?: number; currency?: { code: string; rate: number } }, body: (w: World) => Promise<void>) {
   const rig = await openShopRefundRig()
   const s = await shopRefundScenario(rig, { ordered: options.ordered ?? 4 })
+  let failure: unknown
   try {
     await body(await world(s, options.currency))
-  } finally {
-    await s.clean()
+  } catch (error) {
+    failure = error
   }
+  // The body's own failure is the one to report: a half-run test leaves rows that the clean-up then trips over.
+  await db().then((db) => db.invoiceDocumentFetchState.deleteMany({ where: { orderId: s.orderId } }))
+  await db().then((db) => db.payment.deleteMany({ where: { orderId: s.orderId } }))
+  try {
+    await s.clean()
+  } catch (error) {
+    throw failure ?? error
+  }
+  if (failure) throw failure
 }
+const db = async () => (await import('@/lib/db')).db
 type World = Awaited<ReturnType<typeof world>>
 
 async function world(s: ShopRefundScenario, currency?: { code: string; rate: number }) {
@@ -396,7 +407,8 @@ test('every way out leaves a waiting refund alone, and works once it is paid', {
     const { deleteSalesOrderRefund } = await import('@/lib/domain/sales/refund-delete-service')
     const deleted = await deleteSalesOrderRefund(db, { refundId: id, actorUserId: session.user.id, reason: 'x' })
     assert.equal(deleted.success, false)
-    assert.deepEqual(deleted.success ? [] : deleted.refusals.map((refusal) => refusal.code), ['awaiting_payment'])
+    // (The switch is off here, so there are other refusals too.)
+    assert.ok(!deleted.success && deleted.refusals.some((refusal) => refusal.code === 'awaiting_payment'))
     await assertHeld('all of them')
 
     await w.settle(id, 10)
@@ -415,8 +427,6 @@ test('every way out leaves a waiting refund alone, and works once it is paid', {
     const paidOut = await w.actions.addPayment({ orderId: s.orderId, refundId: id, amount: 10, currency: 'GBP' })
     assert.doesNotMatch(paidOut.error ?? '', /waiting/i)
     for (const key of [INVOICE_DOCUMENTS_LAZY_FETCH_SETTING, INVOICE_DOCUMENTS_CREDIT_NOTES_SETTING]) await db.setting.delete({ where: { key } })
-    await db.payment.deleteMany({ where: { orderId: s.orderId } })
-    await db.invoiceDocumentFetchState.deleteMany({ where: { orderId: s.orderId } })
     await w.cleanRefunds()
   })
 })
