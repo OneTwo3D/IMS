@@ -286,6 +286,7 @@ const tx = {
   // wrote and really honours the `_reversalToken` JSON-path filter, so the answer is decided in
   // production rather than hardcoded here.
   accountingSyncLog: {
+    count: async () => 0,
     findFirst: async ({ where }: {
       where: {
         connector?: string
@@ -320,6 +321,7 @@ const tx = {
     },
   },
   activityLog: {
+    findMany: async () => [],
     create: async ({ data }: { data: Record<string, unknown> }) => {
       state.txActivity.push(data)
       return data
@@ -340,8 +342,9 @@ const tx = {
     },
   },
   salesOrderRefundLine: { findMany: async () => [] },
-  salesOrderRefund: { findMany: async () => [] },
+  salesOrderRefund: { findMany: async () => [], count: async () => 0 },
   shipment: {
+    count: async () => 0,
     findFirst: async () => null,
     // Honours the PENDING equality predicate and returns each draft's own lines plus its label
     // metadata, because that is exactly what `reconcilePendingShipments` reads. A double that
