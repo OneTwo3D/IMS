@@ -61,8 +61,8 @@ for (const pipelining of [true, false]) {
     } finally { await server.close() }
   })
 
-  // A MAIL FROM / RCPT TO REFUSAL is an EENVELOPE error, which classifySendFailure has always treated as invalidRecipient (permanent) whatever the 4xx/5xx;
-  // what matters here is that the tracker never calls it an unknown outcome: the server refused, nothing was handed over.
+  // A MAIL FROM / RCPT TO REFUSAL is an EENVELOPE error; the classification by reply code is asserted further down. What matters here is that the
+  // tracker never calls it an unknown outcome: the server refused, nothing was handed over.
   test(`real transport (${mode}): a MAIL FROM or RCPT TO refusal is an ordinary failure (no body sent), never an unknown outcome`, async () => {
     for (const replies of [
       { MAIL: '451 4.3.0 try again later', RCPT: '503 5.5.1 need MAIL first', DATA: '503 5.5.1 need MAIL first' },
@@ -77,6 +77,38 @@ for (const pipelining of [true, false]) {
         assert.ok(!server.events.some((e) => e.kind === 'body-start'), 'no body was sent')
       } finally { await server.close() }
     }
+  })
+
+  // A 4xx reply is TEMPORARY (greylisting, a server closing, a busy mailbox): retried, and never a reason to suppress the address.
+  const temporary: Array<[string, FakeSmtpOptions]> = [
+    ['450 on RCPT TO, connection open', { replies: { RCPT: '450 4.2.0 greylisted, try again later' } }],
+    ['450 on RCPT TO, then close', { replies: { RCPT: '450 4.2.0 greylisted, try again later' }, closeAfter: 'RCPT' }],
+    ['421 on RCPT TO, then close', { replies: { RCPT: '421 4.7.0 closing transmission channel' }, closeAfter: 'RCPT' }],
+    ['451 on MAIL FROM', { replies: { MAIL: '451 4.3.0 try again later', RCPT: '503 5.5.1 need MAIL first', DATA: '503 5.5.1 need MAIL first' } }],
+    ['451 on the DATA command', { replies: { DATA: '451 4.3.0 try again later' } }],
+    ['a final 450 after the body whose text reads like a recipient fault', { replies: { BODY: '450 4.2.1 recipient mailbox unavailable' } }],
+  ]
+  for (const [name, options] of temporary) {
+    test(`real transport (${mode}): ${name} is retryable and not an invalid recipient`, async () => {
+      const { result, server } = await run({ pipelining, ...options })
+      try {
+        assert.equal(result.success, false)
+        assert.equal(result.permanent, false, result.error)
+        assert.equal(result.invalidRecipient, false, result.error)
+        assert.equal(result.unknownOutcome, undefined, result.error)
+        assert.match(result.error ?? '', new RegExp(Object.values(options.replies ?? {})[0] as string))
+      } finally { await server.close() }
+    })
+  }
+
+  test(`real transport (${mode}): 550 on RCPT TO stays permanent and an invalid recipient`, async () => {
+    const { result, server } = await run({ pipelining, replies: { RCPT: '550 5.1.1 no such user' } })
+    try {
+      assert.equal(result.success, false)
+      assert.equal(result.permanent, true)
+      assert.equal(result.invalidRecipient, true)
+      assert.equal(result.unknownOutcome, undefined)
+    } finally { await server.close() }
   })
 
   test(`real transport (${mode}): a drop before the MAIL FROM or RCPT TO reply is retryable`, async () => {

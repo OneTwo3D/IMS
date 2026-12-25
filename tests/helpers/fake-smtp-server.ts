@@ -19,6 +19,8 @@ export interface FakeSmtpOptions {
   stallOn?: FakeSmtpCommandName
   /** Destroy the socket instead of answering this command. For 'BODY': as soon as the first byte of the message body arrives. */
   dropOn?: FakeSmtpCommandName
+  /** Answer this command, then end the connection (a server that refuses and hangs up, e.g. a 421). Nothing after it is read or answered. */
+  closeAfter?: FakeSmtpCommandName
   /** Delay every reply (greeting included) by this many ms, so each reply lands inside the client's socket timeout while the whole conversation outlasts a shorter deadline. */
   replyDelayMs?: number
   /** Text added to the EHLO / greeting banner (e.g. to try to confuse a client that sniffs it). */
@@ -73,6 +75,11 @@ export async function startFakeSmtpServer(options: FakeSmtpOptions = {}): Promis
       const text = typeof custom === 'function' ? custom(line) : custom ?? fallback
       events.push({ socket: id, kind: 'server', line: text })
       send(`${text}\r\n`)
+      if (options.closeAfter === name) {
+        stalled = true
+        setTimeout(() => socket.end(), options.replyDelayMs ?? 0)
+        return false
+      }
       return true
     }
 
