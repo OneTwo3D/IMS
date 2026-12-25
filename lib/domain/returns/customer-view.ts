@@ -72,7 +72,8 @@ export function customerStates(input: {
       : null
     states.push({
       code,
-      text: returnStateText(code, language, { rma: input.number, amount: money, date }),
+      // Nothing stores a return address yet, so no text may point at one.
+      text: returnStateText(code, language, { rma: input.number, amount: money, date }, { hasReturnAddress: false }),
       items: [...items],
       amount: paid?.amount ? paid.amount.toFixed(2) : null,
       currency: paid ? input.currency : null,
@@ -136,14 +137,14 @@ export async function customerReturnCases(
       receivedAt: true,
       refundDueAt: true,
       customerReason: true,
-      order: { select: { taxForeign: true, currency: true } },
+      order: { select: { ...RETURN_CASE_FACTS_SELECT.order.select, currency: true } },
       lines: {
         orderBy: [{ salesOrderLineId: 'asc' }, { id: 'asc' }],
         select: {
           ...RETURN_CASE_FACTS_SELECT.lines.select,
           requestedQty: true,
           componentProductId: true,
-          salesOrderLine: { select: { sku: true, description: true } },
+          salesOrderLine: { select: { ...RETURN_CASE_FACTS_SELECT.lines.select.salesOrderLine.select, sku: true, description: true } },
         },
       },
     },

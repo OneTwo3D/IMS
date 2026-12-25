@@ -3,7 +3,7 @@ import test from 'node:test'
 
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { customerStates } from '@/lib/domain/returns/customer-view'
-import { RETURN_STATE_CODES, RETURN_STATE_LANGUAGES, RETURN_STATE_TEXTS, returnStateLanguage, returnStateText } from '@/lib/domain/returns/state-text'
+import { RETURN_STATE_CODES, RETURN_STATE_LANGUAGES, RETURN_STATE_TEXTS, RETURN_STATE_TEXTS_WITHOUT_ADDRESS, returnStateLanguage, returnStateText } from '@/lib/domain/returns/state-text'
 import type { StageFacts, StageLineFacts } from '@/lib/domain/returns/stage'
 
 const PLACEHOLDERS = /\{[a-z]+\}/g
@@ -23,6 +23,18 @@ test('every state has a staff label and a text in all four languages, with the s
   }
 })
 
+test('with no return address, no text points at one, in any language', () => {
+  const pointsAtAddress: Record<(typeof RETURN_STATE_LANGUAGES)[number], RegExp> = { en: /below/, de: /unten/, fr: /ci-dessous/, es: /abajo/ }
+  for (const code of RETURN_STATE_CODES) for (const language of RETURN_STATE_LANGUAGES) {
+    const text = returnStateText(code, language, { rma: 'RMA1', amount: 'X', date: 'Y' }, { hasReturnAddress: false })!
+    assert.doesNotMatch(text, pointsAtAddress[language], `${code}.${language}`)
+  }
+  for (const language of RETURN_STATE_LANGUAGES) {
+    assert.match(RETURN_STATE_TEXTS.send_back[language], pointsAtAddress[language])
+    assert.match(RETURN_STATE_TEXTS_WITHOUT_ADDRESS.send_back![language], /\{rma\}/)
+  }
+})
+
 test('a text whose placeholder has no value is not shown half-filled', () => {
   assert.equal(returnStateText('refunded', 'en', { date: '1 May 2027' }), null)
   assert.equal(returnStateLanguage('de-AT'), 'de')
@@ -31,7 +43,7 @@ test('a text whose placeholder has no value is not shown half-filled', () => {
 
 const d = toDecimal
 const lineFacts = (over: Partial<StageLineFacts>): StageLineFacts => ({
-  route: 'RETURN', approvedQty: d(2), stoppedQty: d(0), refundedQty: d(0), receivedQty: d(0), scrappedQty: d(0), notArrivedQty: d(0), payBeforeGoods: false, ...over,
+  route: 'RETURN', approvedQty: d(2), stoppedQty: d(0), refundedQty: d(0), receivedQty: d(0), scrappedQty: d(0), notArrivedQty: d(0), payBeforeGoods: false, nothingToPay: false, ...over,
 })
 const item = { salesOrderLineId: 'l1', sku: 'ABC-1', description: 'Widget', qty: '0' }
 
@@ -52,7 +64,7 @@ const codes = (result: ReturnType<typeof states>) => result.map((state) => state
 test('the customer state follows the facts of the items', () => {
   assert.deepEqual(codes(states({ stage: 'TO_DECIDE' })), ['received'])
   assert.deepEqual(codes(states({})), ['send_back'])
-  assert.match(states({})[0]!.text!, /write RMA184914 on the parcel/)
+  assert.match(states({})[0]!.text!, /contact us for the return address and write RMA184914 on the parcel/)
   assert.deepEqual(codes(states({ lines: [lineFacts({ receivedQty: d(1), refundedQty: d(0) })], stage: 'REFUND_DUE' })), ['partly_arrived'])
   assert.deepEqual(codes(states({ lines: [lineFacts({ receivedQty: d(2) })], stage: 'REFUND_DUE' })), ['arrived'])
   assert.deepEqual(codes(states({ lines: [lineFacts({ route: 'CANCEL' }), lineFacts({})], stage: 'STOPPING' })), ['stopping', 'send_back'])
