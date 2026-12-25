@@ -107,7 +107,8 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
         const msg = result.created > 0
           ? `Created ${result.created} variant${result.created !== 1 ? 's' : ''}${result.skipped > 0 ? `, ${result.skipped} skipped (already exist)` : ''}.`
           : `All ${result.skipped} combinations already exist.`
-        setGenMsg(msg)
+        const check = result.unmatched ? ` Check for duplicates, these variant names do not match the attributes: ${result.unmatched.join(', ')}.` : ''
+        setGenMsg(msg + check)
         router.refresh()
       }
     })

@@ -25,7 +25,8 @@ mock.module('@/lib/db', {
       product: { findUnique: async () => ({ sku: 'P', name: 'Parent', type: 'VARIABLE' }), findMany: async () => [] },
       productOption: { findMany: async () => state.options },
       $transaction: async (run: (tx: unknown) => Promise<unknown>) => run({
-        product: { findUnique: async () => null, create: async () => ({ id: `c${++state.created}` }) },
+        product: { findUnique: async () => null, findMany: async () => [], create: async () => ({ id: `c${++state.created}` }) },
+        $queryRaw: async () => [],
       }),
     },
   },
