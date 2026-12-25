@@ -108,7 +108,7 @@ function connectedShop({ catalogue: read = wooCatalogueSource(), rows, roles }: 
 }
 
 /**
- * The sources of a comparison run or of live checkout. `useDailyBudget`: true for the comparison run. Business identifiers have no live check
+ * The sources of a comparison run, or behind those of the shop's baskets (`shopQuoteDeps`). `useDailyBudget`: true for the comparison run. Business identifiers have no live check
  * yet and answer `not_checked`.
  */
 export async function liveQuoteDeps(options: { useDailyBudget: boolean }, seams: LiveQuoteSeams = {}): Promise<QuoteDeps> {

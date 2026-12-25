@@ -244,3 +244,18 @@ test('a remembered value cannot be changed by a caller, maps and sets included',
   const held = await s.get()
   assert.throws(() => held.list.push('b'), TypeError)
 })
+
+test('a kept failure that is over takes no place, so it cannot push out a good value', async () => {
+  const s = setup(2)
+  await read(s, 'a')
+  const failing = s.get('x')
+  await settled()
+  s.reads.at(-1)!.reject()
+  await assert.rejects(failing)
+  s.clock.at = FAILED_MS
+  await read(s, 'b')
+  const reads = s.reads.length
+  await read(s, 'a')
+  await read(s, 'b')
+  assert.equal(s.reads.length, reads, 'a and b are both held')
+})

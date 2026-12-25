@@ -65,7 +65,7 @@ export class Remembered<T> {
           if (this.good(value)) {
             entry.failed = undefined
             entry.held = { value: freeze(value), readAt }
-            this.keep(key, entry)
+            this.keep(key, entry, now())
           } else {
             this.fail(key, entry, now(), () => Promise.resolve(freeze(value)))
           }
@@ -85,16 +85,17 @@ export class Remembered<T> {
   /** The age of a value that is still held is not renewed by a failure, so neither is its place. */
   private fail(key: string, entry: Entry<T>, at: number, again: () => Promise<T>): void {
     entry.failed = { at, again }
-    if (!entry.held) this.keep(key, entry)
+    if (!entry.held) this.keep(key, entry, at)
   }
 
   /** Puts the key at the end of the line and lets the first ones go while there are too many. */
-  private keep(key: string, entry: Entry<T>): void {
+  private keep(key: string, entry: Entry<T>, at: number): void {
     if (this.entries.get(key) !== entry) return // pushed out while it was read
     this.entries.delete(key)
     this.entries.set(key, entry)
-    // A key whose first read still runs holds nothing and pushes nothing out.
-    const holds = (other: Entry<T>) => other.held !== undefined || other.failed !== undefined
+    // A key whose failure is over holds nothing and is let go; one whose first read still runs holds nothing and pushes nothing out.
+    const holds = (other: Entry<T>) => other.held !== undefined || (other.failed !== undefined && young(other.failed.at, FAILED_MS, at))
+    for (const [name, other] of this.entries) if (!other.pending && !holds(other)) this.entries.delete(name)
     let over = [...this.entries.values()].filter(holds).length - this.maxKeys
     for (const [oldest, other] of this.entries) {
       if (over <= 0) break

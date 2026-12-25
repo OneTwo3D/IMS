@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test, { mock } from 'node:test'
 import { format } from 'node:util'
 
@@ -23,6 +24,23 @@ test('every code of both providers and their clients has its kind; an unknown on
   const named = [...NOT_SENT, ...UNWELL, ...REQUEST].filter((code) => !/http_\d/.test(code) && code !== 'something_new')
   assert.deepEqual(Object.keys(FAILURE_CODES).sort(), named.sort())
   assert.equal(failureKind('toString'), 'request')
+})
+
+test('every failure code written in the providers and their clients has a place in the table', () => {
+  const sources = [
+    'lib/connectors/calcurates/rates-client.ts', 'lib/connectors/dutify/landed-cost-client.ts',
+    'lib/domain/cart/providers/calcurates-shipping.ts', 'lib/domain/cart/providers/dutify-duty.ts',
+  ].map((file) => readFileSync(file, 'utf8').replace(/^.*_SETTING = .*$/gm, '')).join('\n')
+  const found = new Set<string>()
+  // `code: 'x'`, `failed('x')`, `failed(reason, 'x')`, any literal under a provider's own name, and the members of a code type.
+  for (const pattern of [/\bcode: '([a-z_]+)'/g, /\bfailed\((?:'[a-z_]+', )?'([a-z_]+)'\)/g, /'((?:dutify|calcurates)_[a-z_]+)'/g]) {
+    for (const match of sources.matchAll(pattern)) found.add(match[1]!)
+  }
+  for (const union of sources.matchAll(/type \w*FailureCode = (.*)$/gm)) {
+    for (const match of union[1]!.matchAll(/'([a-z_]+)'/g)) found.add(match[1]!)
+  }
+  assert.ok(found.size >= 14, `the reading must find the codes: ${[...found].join(', ')}`)
+  assert.deepEqual([...found].filter((code) => !Object.hasOwn(FAILURE_CODES, code)), [])
 })
 
 type Answer = ProviderResult<string>

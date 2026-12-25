@@ -217,17 +217,26 @@ export function dutifyDutyProvider(options: { useDailyBudget: boolean }, deps: D
   async function ask(req: DutyRequest, hash: string): Promise<ProviderResult<DutyQuote>> {
     // Read before the store, so that no wait lies between a miss there and the call.
     const timeoutMs = await bounded((deps.timeoutMs ?? storedTimeoutMs)()).catch(() => DEFAULT_TIMEOUT_MS)
-    const now = (deps.now ?? (() => new Date()))()
+    const clock = deps.now ?? (() => new Date())
+    const now = clock()
+    // Each look takes its own now: a row stored a moment after this quote began must not read as from the future.
     const stored = async () => {
-      const kept = await bounded(cache().read(hash, now)).catch(() => null)
+      const kept = await bounded(cache().read(hash, clock())).catch(() => null)
       return kept && fits(kept, req.currency) ? { ok: true as const, kept } : null
     }
     const before = await stored()
     if (before) return { ok: true, value: before.kept }
+    // Before anything is sent: a payload that cannot be built says nothing of the service.
+    let payload: unknown
+    try {
+      payload = buildDutifyPayload(req)
+    } catch {
+      return failed('dutify_bad_request')
+    }
     let answer: DutifyResult | { ok: true; kept: DutyQuote }
     try {
       const call = async (): Promise<DutifyResult | { ok: true; kept: DutyQuote }> =>
-        (deps.quote ?? fetchDutifyQuote)(buildDutifyPayload(req), { timeoutMs, useDailyBudget: options.useDailyBudget })
+        (deps.quote ?? fetchDutifyQuote)(payload, { timeoutMs, useDailyBudget: options.useDailyBudget })
       answer = await (deps.share ? deps.share(call, stored) : call())
     } catch {
       return failed('dutify_network')

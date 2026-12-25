@@ -212,3 +212,20 @@ test('without a database address nothing is attempted', async () => {
     if (url !== undefined) process.env.DATABASE_URL = url
   }
 })
+
+test('--by and --reason take the characters a name takes, and no value may hold a token', async () => {
+  const pasted = `o3dshop_${'a'.repeat(64)}`
+  const { rows, log, run } = setup()
+  await run(create('Webshop'))
+  for (const [option, value] of [['--by', 'two\nlines'], ['--reason', 'bell\u0007'], ['--reason', 'pohs\u202eweb'], ['--by', 'two\u2028lines']]) {
+    const argv = ['revoke', '--id', 'id-1', ...WHO]
+    argv[argv.indexOf(option!) + 1] = value!
+    assert.equal((await run(argv)).code, 3, JSON.stringify([option, value]))
+  }
+  for (const argv of [create(pasted), ['create', '--name', 'B', '--by', pasted, '--reason', 'r'], ['revoke', '--id', 'id-1', '--by', 'Op', '--reason', `old ${pasted}`]]) {
+    const result = await run(argv)
+    assert.equal(result.code, 3, argv.join(' '))
+    assert.ok(!result.all.includes('o3dshop_a'), result.all)
+  }
+  assert.deepEqual([rows.length, rows[0]!.revokedAt, log.length], [1, null, 1])
+})

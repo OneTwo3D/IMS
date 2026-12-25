@@ -4,7 +4,7 @@ import path from 'node:path'
 import test from 'node:test'
 
 import { fetchDutifyQuote, type DutifyResult } from '../../../lib/connectors/dutify/landed-cost-client'
-import { buildDutifyPayload, dutifyDutyProvider, type DutyCache } from '../../../lib/domain/cart/providers/dutify-duty'
+import { buildDutifyPayload, consignmentKey, dutifyDutyProvider, type DutyCache } from '../../../lib/domain/cart/providers/dutify-duty'
 import { runSteps } from '../../../lib/domain/cart/quote/compute-quote'
 import { buildDutyRequest } from '../../../lib/domain/cart/quote/steps/duty-fees'
 import { applyTaxTreatment } from '../../../lib/domain/cart/quote/steps/tax-treatment'
@@ -327,4 +327,46 @@ test('the time limit is read before the store, so that no wait lies between a mi
     quote: async (payload, options) => { order.push('quote'); return quote(payload, options) },
   }).quote(request())
   assert.deepEqual(order, ['timeout', 'read', 'quote'])
+})
+
+test('the second look takes its own now: an answer stored a moment after this quote began is taken, not paid for again', async () => {
+  const s = setup()
+  const clock = { at: Date.parse('2031-05-01T00:00:00Z') }
+  const rows = new Map<string, { quote: DutyQuote; at: number }>()
+  // As the real store, a row from the future of the reader is no answer.
+  const cache: DutyCache = {
+    read: async (hash, now) => {
+      const row = rows.get(hash)
+      return row && now.getTime() >= row.at ? row.quote : null
+    },
+    write: async () => {},
+  }
+  const paid = await s.ask()
+  assert.ok(paid.ok)
+  s.sent.length = 0
+  const got = await dutifyDutyProvider({ useDailyBudget: false }, {
+    ...s.deps,
+    cache,
+    now: () => new Date((clock.at += 1000)),
+    share: async (call, already) => {
+      // An equal request of another quote pays and stores its answer between the two looks.
+      clock.at += 5000
+      rows.set(consignmentKey(request()), { quote: paid.value, at: clock.at })
+      return (await already!()) ?? call()
+    },
+  }).quote(request())
+  assert.deepEqual(got, paid)
+  assert.deepEqual(s.sent, [], 'not sent again')
+})
+
+test('a payload that cannot be built is a refusal before sending: not guarded, not counted', async () => {
+  const s = setup()
+  let guarded = 0
+  const got = await dutifyDutyProvider({ useDailyBudget: false }, {
+    ...s.deps,
+    share: async (call) => { guarded += 1; return call() },
+    // A title that is no text: the key never reads it where there is an HS code, the payload does.
+  }).quote(request({ lines: [line({ hsCode: '847989', title: null as unknown as string })] }))
+  assert.deepEqual(got, { ok: false, reason: 'error', code: 'dutify_bad_request' })
+  assert.deepEqual([guarded, s.sent.length], [0, 0])
 })

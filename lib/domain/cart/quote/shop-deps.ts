@@ -16,7 +16,8 @@ import { liveQuoteDeps, type LiveQuoteSeams } from './live-deps'
  * THE LIVE SOURCES OF THE SHOP'S BASKETS (docs/cart-engine.md, "Shared sources for baskets"): those of `liveQuoteDeps` without the daily call
  * budgets, with the catalogue, the discount rule rows and customers' roles remembered in this process and both providers behind a guard
  * (providers/provider-guard.ts). Rows are remembered, not parsed rules: those depend on the instant of the quote. Coupons, balances and the fee
- * settings are read for each quote. A comparison run and the staff test quote do not use this.
+ * settings are read for each quote. A comparison run and the staff test quote do not use this. Call `shopQuoteDeps()` for each quote: a kept
+ * result would freeze prices.
  */
 
 /** Test seams: what is shared stands around these. */

@@ -21,6 +21,8 @@ import type { logActivityInTransaction } from '@/lib/activity-log'
 const NAME_MAX = 60
 const BY_MAX = 80
 const REASON_MAX = 500
+/** How every shop token begins (lib/domain/cart/http/service-auth.ts, not loaded before the database is known to be there). */
+const TOKEN_PREFIX = 'o3dshop_'
 /** Characters a name may not hold: control, format (invisible, direction-changing), unpaired surrogate, line and paragraph separators. */
 const NOT_ON_ONE_LINE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u
 const USAGE = 'Usage: npm run --silent shop-api:credential -- create --name <name> --by <who> --reason "<why>"\n'
@@ -84,12 +86,17 @@ export async function runShopApiCredentialCli(options: ShopApiCredentialCliOptio
   const refuse = (message: string) => { stderr.error(message); return 3 }
   const command = parse(options.argv ?? process.argv.slice(2))
   if (!command) return refuse(USAGE)
+  // Each of these is stored and printed again: a token pasted into one would end up in the activity log.
+  const written = command.kind === 'list' ? [] : [command.by, command.reason, command.kind === 'create' ? command.name : '']
+  if (written.some((value) => value.toLowerCase().includes(TOKEN_PREFIX))) return refuse('A value holds a shop token. Give --name, --by and --reason without it.')
   if (command.kind === 'create' && (command.name === '' || [...command.name].length > NAME_MAX || NOT_ON_ONE_LINE.test(command.name))) {
     return refuse(`--name must be 1 to ${NAME_MAX} characters on one line.`)
   }
   if (command.kind !== 'list') {
-    if (!command.by || command.by.length > BY_MAX || command.by.includes('@')) return refuse(`--by must be a name (1-${BY_MAX} characters, not an e-mail address).`)
-    if (!command.reason || command.reason.length > REASON_MAX) return refuse(`--reason is required (1-${REASON_MAX} characters).`)
+    if (!command.by || command.by.length > BY_MAX || command.by.includes('@') || NOT_ON_ONE_LINE.test(command.by)) {
+      return refuse(`--by must be a name (1-${BY_MAX} characters on one line, not an e-mail address).`)
+    }
+    if (!command.reason || command.reason.length > REASON_MAX || NOT_ON_ONE_LINE.test(command.reason)) return refuse(`--reason is required (1-${REASON_MAX} characters on one line).`)
   }
   if (!options.db && !process.env.DATABASE_URL) return refuse('DATABASE_URL is not set in this command\'s environment. Nothing was read or written.')
 
