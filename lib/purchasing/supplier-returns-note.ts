@@ -1,5 +1,5 @@
 import { db } from '@/lib/db'
-import { createPdfDocument, drawFooter, drawHeader, drawTable, getBranding, pdfToBuffer, type PdfTableColumn } from '@/lib/pdf'
+import { createPdfDocument, drawFooter, drawHeader, drawTable, getBranding, pdfToBuffer, tablePageBottom, type PdfTableColumn } from '@/lib/pdf'
 import { formatCountryDisplay } from '@/lib/countries'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { formatDateTime } from '@/lib/format-datetime'
@@ -93,17 +93,22 @@ export async function renderReturnsNote(data: ReturnsNoteData): Promise<Buffer> 
   })
 
   for (const item of data.returns) {
-    // Keep a return's heading with the start of its table.
-    if (doc.y > 660) doc.addPage()
-    doc.font('Helvetica-Bold').fontSize(10).fillColor('#333')
-      .text(`Purchase order ${item.poReference} - return ${item.reference} (${day(item.returnedAt)})`, 50, doc.y, { width: pageWidth })
-    doc.font('Helvetica').fontSize(9)
-    if (item.reason) doc.text(`Reason: ${item.reason}`, 50, doc.y, { width: pageWidth })
-    if (item.notes) doc.text(`Note: ${item.notes}`, 50, doc.y, { width: pageWidth })
+    const heading = `Purchase order ${item.poReference} - return ${item.reference} (${day(item.returnedAt)})`
     const tracking = [item.carrier, item.trackingNumber].filter(Boolean).join(' ')
-    if (tracking) doc.text(`Tracking: ${tracking}`, 50, doc.y, { width: pageWidth })
+    const details = [item.reason && `Reason: ${item.reason}`, item.notes && `Note: ${item.notes}`, tracking && `Tracking: ${tracking}`]
+      .filter((text): text is string => Boolean(text))
+    // Keep a return together with its heading: when it does not fit on the rest of the page, it starts on a new one.
+    let height = 6 + 22 + item.lines.length * 20
+    height += doc.font('Helvetica-Bold').fontSize(10).heightOfString(heading, { width: pageWidth })
+    doc.font('Helvetica').fontSize(9)
+    for (const text of details) height += doc.heightOfString(text, { width: pageWidth })
+    if (doc.y > 60 && doc.y + height > tablePageBottom(doc)) doc.addPage()
+
+    doc.font('Helvetica-Bold').fontSize(10).fillColor('#333').text(heading, 50, doc.y, { width: pageWidth })
+    doc.font('Helvetica').fontSize(9)
+    for (const text of details) doc.text(text, 50, doc.y, { width: pageWidth })
     doc.y += 6
-    drawTable(doc, COLUMNS, item.lines.map((line) => [line.sku, line.supplierSku, line.description, String(line.qty)]), branding)
+    drawTable(doc, COLUMNS, item.lines.map((line) => [line.sku, line.supplierSku, line.description, String(line.qty)]), branding, { startHere: true })
     doc.y += 10
   }
 

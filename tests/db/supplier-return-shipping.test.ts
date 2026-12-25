@@ -287,4 +287,25 @@ test('supplier returns still to be shipped', { skip }, async (t) => {
     assert.equal((await note('a%20b')).status, 400)
     assert.equal((await note(Array.from({ length: 51 }, (_, i) => `i${i}`).join(','))).status, 400)
   })
+
+  await t.test('a return stays on one page with its heading when it fits on a page', async () => {
+    const { renderReturnsNote } = await import('../../lib/purchasing/supplier-returns-note.ts')
+    const pages = new Map<string, Set<unknown>>()
+    const recording = PDFDocument.prototype.text
+    PDFDocument.prototype.text = function (this: any, value: unknown, ...rest: unknown[]) {
+      const key = /RTN-(\d+)|^L(\d+)-/.exec(String(value))
+      if (key) { const n = key[1] ?? key[2]!; pages.set(n, (pages.get(n) ?? new Set()).add(this.page)) }
+      return (recording as any).call(this, value, ...rest)
+    }
+    try {
+      await renderReturnsNote({
+        supplier: { id: 's', name: 'Supplier', contactName: null, address: '1 Road' },
+        returns: [8, 9, 10, 11, 12, 13].map((count, n) => ({
+          reference: `RTN-${n}`, poReference: `PO-${n}`, returnedAt: new Date(), reason: 'Damaged', notes: 'box crushed', carrier: null, trackingNumber: null,
+          lines: Array.from({ length: count }, (_, i) => ({ sku: `L${n}-${i}`, supplierSku: '', description: 'Part', qty: 1 })),
+        })),
+      })
+    } finally { PDFDocument.prototype.text = recording }
+    assert.deepEqual([...pages].map(([n, on]) => [n, on.size]), ['0', '1', '2', '3', '4', '5'].map((n) => [n, 1]))
+  })
 })

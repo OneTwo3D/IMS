@@ -583,6 +583,7 @@ function ReturnDialog({
               placeholder="Optional — e.g. RMA number, return shipment details…"
               className="text-sm resize-none"
             />
+            <p className="text-xs text-muted-foreground">Printed on the returns note the supplier gets.</p>
           </div>
 
           {error && <p className="text-sm text-destructive">{error}</p>}
