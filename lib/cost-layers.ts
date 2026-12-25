@@ -1023,6 +1023,15 @@ export async function addCostLayerSourceLines(
   return result.count
 }
 
+/**
+ * Copies the provenance of a slice of `fromCostLayerId` onto the layer recreated from it (a stock transfer, a refund restock): its source lines,
+ * pro rata, and its own purchase goods cost. Returns the number of source lines written (0 for a layer that has none, e.g. a PO-derived one).
+ *
+ * THE GOODS COST is carried whether or not there are source lines. A layer laid under per-event FX holds the goods part of its unit cost and the
+ * rate it was locked at (`goodsUnitCostBase`, `fxRateToBase`, `fxRateSource`); a supplier return takes exactly that out of GR/IR and a landed-cost
+ * recalculation keeps it. The new layer comes from this ONE source layer, so the values are copied as they stand (they are per unit, so no
+ * pro-rating). A source layer without them leaves the new layer NULL: valued at the PO rate, never at an invented one.
+ */
 export async function copyCostLayerSourceLinesProportionally(
   tx: TxClient,
   fromCostLayerId: string,
@@ -1036,6 +1045,9 @@ export async function copyCostLayerSourceLinesProportionally(
     where: { id: fromCostLayerId },
     select: {
       receivedQty: true,
+      goodsUnitCostBase: true,
+      fxRateToBase: true,
+      fxRateSource: true,
       sourceLines: {
         select: {
           sourceProductId: true,
@@ -1047,7 +1059,18 @@ export async function copyCostLayerSourceLinesProportionally(
       },
     },
   })
-  if (!sourceLayer || sourceLayer.sourceLines.length === 0) return 0
+  if (!sourceLayer) return 0
+  if (sourceLayer.goodsUnitCostBase != null && sourceLayer.fxRateToBase != null) {
+    await tx.costLayer.update({
+      where: { id: toCostLayerId },
+      data: {
+        goodsUnitCostBase: sourceLayer.goodsUnitCostBase,
+        fxRateToBase: sourceLayer.fxRateToBase,
+        fxRateSource: sourceLayer.fxRateSource,
+      },
+    })
+  }
+  if (sourceLayer.sourceLines.length === 0) return 0
 
   const sourceReceivedQty = toDecimal(sourceLayer.receivedQty)
   if (sourceReceivedQty.lte(0)) return 0
