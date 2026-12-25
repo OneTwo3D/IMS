@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import { decideManualShippingRate, type ShippingRateCandidate, type ShippingRateLine } from '@/lib/tax/manual-order-shipping-rate'
+
+const rate = (id: string, over: Partial<ShippingRateCandidate> = {}): ShippingRateCandidate =>
+  ({ id, name: id, rate: 0.2, accountingTaxType: 'OUTPUT2', reverseCharge: false, countryCode: 'GB', usedFor: 'SALES', active: true, ...over })
+const line = (over: Partial<ShippingRateLine> = {}): ShippingRateLine =>
+  ({ charged: true, taxRateId: 'std', rate: 0.2, accountingTaxType: 'OUTPUT2', reverseCharge: false, ...over })
+const decide = (over: Partial<Parameters<typeof decideManualShippingRate>[0]> = {}) =>
+  decideManualShippingRate({ orderRateChosen: false, shippingAmount: 5, destinationCountry: 'GB', lines: [line()], rates: [rate('std')], ...over })
+const refusal = (over: Parameters<typeof decide>[0]) => {
+  const decision = decide(over)
+  assert.equal(decision.kind, 'refused')
+  return decision.kind === 'refused' ? decision.message : ''
+}
+
+test('shipping takes the one rate of the charged lines; an uncharged line does not count', () => {
+  assert.deepEqual(decide({ lines: [line(), line({ charged: false, taxRateId: null, rate: 0.05 })] }), { kind: 'goods-rate', taxRateId: 'std', name: 'std', rate: 0.2 })
+})
+
+test('nothing to decide with a chosen rate or without shipping', () => {
+  assert.equal(decide({ orderRateChosen: true, lines: [] }).kind, 'not-needed')
+  assert.equal(decide({ shippingAmount: 0, lines: [] }).kind, 'not-needed')
+})
+
+test('no charged line, a line without a rate, different rates and reverse charge are refused', () => {
+  assert.match(refusal({ lines: [line({ charged: false })] }), /no product line on this order charges anything/)
+  assert.match(refusal({ lines: [line(), line({ taxRateId: null })] }), /a product line has no VAT rate/)
+  assert.match(refusal({ lines: [line(), line({ taxRateId: 'low', rate: 0.05 })], rates: [rate('std'), rate('low', { rate: 0.05 })] }), /different VAT rates/)
+  assert.match(refusal({ lines: [line({ reverseCharge: true })], rates: [rate('std', { reverseCharge: true })] }), /reverse-charge order/)
+})
+
+test('a goods rate that is no longer active is not taken', () => {
+  assert.match(refusal({ rates: [rate('std', { active: false })] }), /no longer active/)
+})
+
+test('a name shared by two active rates that differ cannot be stored for shipping', () => {
+  assert.match(refusal({ rates: [rate('std'), rate('other', { name: 'std', accountingTaxType: 'OUTPUT' })] }), /more than one active VAT rate is named "std"/)
+})
+
+test('a covered export needs no order rate', () => {
+  const zero = rate('zero', { rate: 0, accountingTaxType: 'ZERORATEDOUTPUT', countryCode: null })
+  const zeroLine = line({ taxRateId: 'zero', rate: 0, accountingTaxType: 'ZERORATEDOUTPUT' })
+  assert.equal(decide({ destinationCountry: 'US', lines: [zeroLine], rates: [zero] }).kind, 'not-needed')
+})
