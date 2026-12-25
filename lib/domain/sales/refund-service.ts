@@ -1,5 +1,5 @@
 import { businessDateYmd } from '@/lib/business-date'
-import { reportAllocatedBelowZero } from '@/lib/domain/accounting/allocated-close'
+import { ordersWithOrderLevelUnearnedReversal, reportAllocatedBelowZero } from '@/lib/domain/accounting/allocated-close'
 import { shareLockOrderTaxRates } from '@/lib/tax/writable-tax-rate'
 import { mintRequiredDocumentNumber } from '@/lib/domain/numbering/mint'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
@@ -4346,6 +4346,8 @@ async function stageRefundAccountingReversals(
       && unjournaledDispatched.length === 0
       && !(orderAccounting?.shipments ?? []).some((shipment) => shipment.cogsRelievedFromInventoryAt)
       && !(orderAccounting?.refunds ?? []).some((refund) => refund.accountingRetryRequired)
+      // The same gate as Group B's: an order-level reversal from before per-refund ones.
+      && !(await ordersWithOrderLevelUnearnedReversal(tx, [params.orderId])).has(params.orderId)
     // A balance already below zero is never written back: said out loud and left for a person.
     const signedOpenBalance = subtractMoney(toDecimal(provedAllocationDebit), relieved).toDecimalPlaces(2)
     if (closesAllocatedBalance && signedOpenBalance.lt(-0.005)) {

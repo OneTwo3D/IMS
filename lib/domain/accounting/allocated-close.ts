@@ -1,7 +1,10 @@
 import type { Prisma } from '@/app/generated/prisma/client'
+import { ACCOUNTING_CONNECTORS } from '@/lib/connectors/accounting-registry'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
-import { proveAllocationDebitPosting } from '@/lib/domain/accounting/allocation-debit-posting-proof'
-import { recordedAllocatedRelief } from '@/lib/domain/sales/allocation-service'
+import { parseAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
+import { proveAllocationDebitPosting, type AllocationDebitPostingProofClient } from '@/lib/domain/accounting/allocation-debit-posting-proof'
+import { LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
+import { shadowedA2JournalIds, sumRecordedAllocatedRelief } from '@/lib/domain/sales/allocation-service'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 
 /**
@@ -13,29 +16,59 @@ import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
  * credits the whole open balance instead, and books the difference to Inventory.
  *
  * The caller has already established that nothing is left to ship and that this run journals the last dispatched
- * shipment. Everything else is decided here from what is stored, under the order lock; `null` means "do not close",
- * and the journal is then what it always was.
+ * shipment. Everything else is decided here from what is stored, under the order lock; an order with no figure in the
+ * result is not closed, and its journal is then what it always was. All the finishing orders of a run are read
+ * together, so the batch's transaction does not pay several queries for each of them.
  */
 export const INVENTORY_CLOSING_DESCRIPTION = 'Allocated Inventory closed on the last shipment'
 export const INVENTORY_CLOSING_WITH_LATE_COST_DESCRIPTION = 'Late landed cost on sold units (with any Allocated Inventory closing difference)'
 
 const PENNY = 0.005
 
-export async function openAllocatedBalanceForClosing(
+/**
+ * An order-level unearned reversal from before per-refund reversals may have credited the account too: such an order is
+ * not closed, whether Group B or a refund would be closing it. The connector list is what lets the index serve the read.
+ */
+export async function ordersWithOrderLevelUnearnedReversal(
   tx: Prisma.TransactionClient,
-  input: {
-    orderId: string
-    /** This order's shipments that this run is journaling: their relief is not recorded yet. */
-    batchShipmentIds: ReadonlySet<string>
-    /** What this run is about to credit for those of them other than the closing one. */
-    otherBatchRelief: Decimal
-    activeConnector: string
-    allocatedInventoryAccount: string
-  },
-): Promise<Decimal | null> {
-  const order = await tx.salesOrder.findUnique({
-    where: { id: input.orderId },
+  orderIds: readonly string[],
+): Promise<Set<string>> {
+  const rows = await tx.accountingSyncLog.findMany({
+    where: {
+      connector: { in: ACCOUNTING_CONNECTORS.map((connector) => connector.id) },
+      type: 'UNEARNED_REV_REVERSAL',
+      referenceType: 'SalesOrder',
+      referenceId: { in: [...orderIds] },
+    },
+    select: { referenceId: true },
+  })
+  return new Set(rows.map((row) => row.referenceId))
+}
+
+export type ClosingOrderInput = {
+  orderId: string
+  /** This order's shipments that this run is journaling: their relief is not recorded yet. */
+  batchShipmentIds: ReadonlySet<string>
+  /** What this run is about to credit for those of them other than the closing one. */
+  otherBatchRelief: Decimal
+  /** What the closing shipment's own journal line would credit if the order is not closed. */
+  closingRelief: Decimal
+}
+
+type ClosingTarget = { activeConnector: string; allocatedInventoryAccount: string }
+
+export async function openAllocatedBalancesForClosing(
+  tx: Prisma.TransactionClient,
+  inputs: readonly ClosingOrderInput[],
+  target: ClosingTarget,
+): Promise<Map<string, Decimal>> {
+  const balances = new Map<string, Decimal>()
+  if (inputs.length === 0) return balances
+  const ids = inputs.map((input) => input.orderId)
+  const orders = await tx.salesOrder.findMany({
+    where: { id: { in: ids } },
     select: {
+      id: true,
       refundStatus: true,
       inventoryAllocatedDate: true,
       allocationBatchAmount: true,
@@ -44,49 +77,95 @@ export async function openAllocatedBalanceForClosing(
       allocationBatchConnector: true,
       allocationBatchAccountCode: true,
       allocationReversalAmount: true,
-      shipments: { select: { cogsRelievedFromInventoryAt: true } },
+      shipments: { select: { id: true, status: true, shipmentJournalDate: true, allocatedReliefAmount: true, cogsRelievedFromInventoryAt: true } },
+      refunds: { select: { id: true, allocatedReliefAmount: true, accountingRetryRequired: true, reversalStagingState: true } },
     },
   })
-  // A full refund has swept the balance itself, less what Group B still relieves at cost: nothing more is taken.
-  if (!order || order.refundStatus === 'FULL') return null
-  // No stamp: Group A2 has not run, or still owes a further pass for units allocated since.
-  if (order.inventoryAllocatedDate == null) return null
-  // Some of this order's cost went straight from Inventory to COGS, outside the A2 debit.
-  if (order.shipments.some((shipment) => shipment.cogsRelievedFromInventoryAt != null)) return null
-
-  const basis = await proveAllocationDebitPosting(tx, { ...order, orderId: input.orderId }, {
-    activeConnector: input.activeConnector,
-    allocatedInventoryAccount: input.allocatedInventoryAccount,
+  const orderById = new Map(orders.map((order) => [order.id, order]))
+  const orderLevelReversals = await ordersWithOrderLevelUnearnedReversal(tx, ids)
+  const journalIds = [...new Set(orders.flatMap((order) => (
+    (parseAllocationDebitPasses(order.allocationBatchPasses) ?? []).flatMap((pass) => (pass.syncLogId ? [pass.syncLogId] : []))
+  )))]
+  const journals = journalIds.length === 0 ? [] : await tx.accountingSyncLog.findMany({
+    where: { id: { in: journalIds } },
+    select: { id: true, connector: true, payload: true, payloadAccountNets: true, ...LEDGER_STANDING_SELECT },
   })
-  if (basis.kind !== 'posted') return null
-
-  // Refuses a waiting refund, a shipment or refund with no recorded relief, and a dispatch this run does not journal.
-  const relief = await recordedAllocatedRelief(tx, input.orderId, input.batchShipmentIds)
-  if (relief.unreadable) return null
-  // An order-level unearned reversal from before per-refund reversals may have credited the account too.
-  const orderLevelReversals = await tx.accountingSyncLog.count({
-    where: { type: 'UNEARNED_REV_REVERSAL', referenceType: 'SalesOrder', referenceId: input.orderId },
-  })
-  if (orderLevelReversals > 0) return null
-
-  const open = toDecimal(basis.recordedDebit)
-    .sub(relief.groupB)
-    .sub(relief.refunds)
-    .sub(toDecimal(order.allocationReversalAmount ?? 0))
-    .sub(input.otherBatchRelief)
-    .toDecimalPlaces(2)
-  // Already below zero: debiting it back would rest on every credit counted having posted. Left as it is, and said.
-  if (open.lt(-PENNY)) {
-    await reportAllocatedBelowZero(tx, input.orderId, open.toNumber())
-    return null
+  const journalById = new Map(journals.map((journal) => [journal.id, journal]))
+  // The proof asks for one journal at a time: answered from the rows just read.
+  const proofClient: AllocationDebitPostingProofClient = {
+    allocatedOpeningCoverage: tx.allocatedOpeningCoverage,
+    accountingSyncLog: {
+      findUnique: async (args) => journalById.get(args.where.id) ?? tx.accountingSyncLog.findUnique(args),
+    },
   }
-  return open
+
+  for (const input of inputs) {
+    const order = orderById.get(input.orderId)
+    // A full refund has swept the balance itself, less what Group B still relieves at cost: nothing more is taken.
+    if (!order || order.refundStatus === 'FULL') continue
+    // No stamp: Group A2 has not run, or still owes a further pass for units allocated since.
+    if (order.inventoryAllocatedDate == null) continue
+    // Some of this order's cost went straight from Inventory to COGS, outside the A2 debit.
+    if (order.shipments.some((shipment) => shipment.cogsRelievedFromInventoryAt != null)) continue
+    // Refuses a waiting refund, a shipment or refund with no recorded relief, and a dispatch this run does not journal.
+    const relief = sumRecordedAllocatedRelief(
+      order.shipments.filter((shipment) => shipment.shipmentJournalDate != null || shipment.status === 'SHIPPED'),
+      order.refunds,
+      input.batchShipmentIds,
+    )
+    if (relief.unreadable) continue
+    if (orderLevelReversals.has(input.orderId)) continue
+    const relieved = relief.groupB.add(relief.refunds).add(toDecimal(order.allocationReversalAmount ?? 0)).add(input.otherBatchRelief)
+
+    const basis = await proveAllocationDebitPosting(proofClient, { ...order, orderId: input.orderId }, {
+      ...target,
+      // Group A2's journal for a second pass is raised in this same run and is still queued; the shipment's own credit
+      // already rests on it.
+      acceptQueuedJournals: true,
+    })
+    if (basis.kind !== 'posted') {
+      // Not proved (a failed or cancelled journal, another ledger): not closed, and nothing comes back for it later.
+      if (basis.kind !== 'none') {
+        const left = toDecimal(order.allocationBatchAmount ?? 0).sub(relieved).sub(input.closingRelief).toDecimalPlaces(2)
+        if (left.abs().gt(PENNY) && !(await shadowedA2JournalIds(tx, order, target.activeConnector))) {
+          await reportAllocatedNotClosed(tx, input.orderId, left.toNumber(), basis.reason)
+        }
+      }
+      continue
+    }
+
+    const open = toDecimal(basis.recordedDebit).sub(relieved).toDecimalPlaces(2)
+    // Already below zero: debiting it back would rest on every credit counted having posted. Left as it is, and said.
+    if (open.lt(-PENNY)) {
+      await reportAllocatedBelowZero(tx, input.orderId, open.sub(input.closingRelief).toDecimalPlaces(2).toNumber())
+      continue
+    }
+    balances.set(input.orderId, open)
+  }
+  return balances
+}
+
+/** {@link openAllocatedBalancesForClosing} for one order; `null` means "do not close". */
+export async function openAllocatedBalanceForClosing(
+  tx: Prisma.TransactionClient,
+  input: ClosingOrderInput & ClosingTarget,
+): Promise<Decimal | null> {
+  const balances = await openAllocatedBalancesForClosing(tx, [input], input)
+  return balances.get(input.orderId) ?? null
 }
 
 export const ALLOCATED_BELOW_ZERO_ACTION = 'allocated_inventory_close_below_zero'
+export const ALLOCATED_NOT_CLOSED_ACTION = 'allocated_inventory_close_unproven'
+
+/** Has this been said about this order for this figure already? An operator told twice would correct twice. */
+async function alreadyReported(tx: Prisma.TransactionClient, orderId: string, action: string, balance: number): Promise<boolean> {
+  const said = await tx.activityLog.findMany({ where: { entityType: 'SALES_ORDER', entityId: orderId, action }, select: { metadata: true } })
+  return said.some((row) => Math.abs(Number((row.metadata as { balance?: unknown } | null)?.balance) - balance) < PENNY)
+}
 
 /** A finished order whose Allocated Inventory has been credited beyond its debit: IMS does not correct it itself. */
 export async function reportAllocatedBelowZero(tx: Prisma.TransactionClient, orderId: string, balance: number): Promise<void> {
+  if (await alreadyReported(tx, orderId, ALLOCATED_BELOW_ZERO_ACTION, balance)) return
   await tx.activityLog.create({
     data: {
       entityType: 'SALES_ORDER',
@@ -94,7 +173,24 @@ export async function reportAllocatedBelowZero(tx: Prisma.TransactionClient, ord
       action: ALLOCATED_BELOW_ZERO_ACTION,
       tag: 'accounting',
       level: 'WARNING',
-      description: withLedgerCheck(`Nothing is left to ship on this order, but £${(-balance).toFixed(2)} more has been credited out of Allocated Inventory than was debited for it (before today's journal). IMS has not corrected this. Check the order's journals, then post DR Allocated Inventory / CR Inventory by hand if the difference is real.`),
+      description: withLedgerCheck(`Nothing is left to ship on this order, but £${(-balance).toFixed(2)} more has been credited out of Allocated Inventory than was debited for it (counting the journals IMS is raising now). IMS has not corrected this. Check the order's journals, then post DR Allocated Inventory / CR Inventory by hand if the difference is real. If you have already posted this correction, ignore this; if you have corrected an earlier figure for this order, post only the difference.`),
+      metadata: { orderId, balance },
+    },
+  })
+}
+
+/** A finished order whose Allocated Inventory was left open because the allocation journal is not proved to have posted. */
+async function reportAllocatedNotClosed(tx: Prisma.TransactionClient, orderId: string, balance: number, reason: string): Promise<void> {
+  if (await alreadyReported(tx, orderId, ALLOCATED_NOT_CLOSED_ACTION, balance)) return
+  const entry = balance > 0 ? 'DR Inventory / CR Allocated Inventory' : 'DR Allocated Inventory / CR Inventory'
+  await tx.activityLog.create({
+    data: {
+      entityType: 'SALES_ORDER',
+      entityId: orderId,
+      action: ALLOCATED_NOT_CLOSED_ACTION,
+      tag: 'accounting',
+      level: 'WARNING',
+      description: withLedgerCheck(`Nothing is left to ship on this order, but IMS did not close its Allocated Inventory: ${reason}. By IMS's records £${Math.abs(balance).toFixed(2)} would be left ${balance > 0 ? 'in' : 'overdrawn on'} the account even once the allocation journal has posted. IMS does not come back to this by itself. Get the allocation journal posted first (retry it on the Sync page), then check the order's journals and post ${entry} by hand if the difference is real. Ignore this if you have already posted it.`),
       metadata: { orderId, balance },
     },
   })

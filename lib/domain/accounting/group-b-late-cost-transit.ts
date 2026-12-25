@@ -29,8 +29,11 @@ import {
  * not a guess made at revaluation time. When the units cannot be fully resolved against the entries, relief falls
  * back to cogs - transit (A2 valued them at the old cost), which is the unchanged-restore case.
  *
- * A shipment with nothing recorded (or whose split would relieve a negative amount) keeps the journal exactly as it
- * was: relief = cogs, nothing else.
+ * A shipment with nothing recorded (or whose split would relieve a negative amount) is left unsplit here:
+ * relief = cogs, nothing else.
+ *
+ * On the LAST shipment of a finished order the batch then replaces `relief` with the order's whole open Allocated
+ * Inventory balance and adds the difference to `inventoryRestore` (see allocated-close.ts), with or without a late cost.
  */
 
 export type LateCostShare = { costLayerId: string; purchaseOrderId: string; amount: number }

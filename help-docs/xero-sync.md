@@ -709,9 +709,10 @@ count shipped units first.
 
 ### Allocated Inventory is closed when an order finishes
 
-An order that has been refunded in part can leave a small amount on Allocated Inventory: the refund takes one unit's cost
-and a later shipment another, when the units were bought at different prices. Once nothing is left to ship on the order,
-IMS closes what it put on Allocated Inventory for it:
+An order can leave a small amount on Allocated Inventory when the units were bought at different prices: a part refund
+takes one unit's cost and a later shipment another, or the goods shipped are not the ones priced when they were set aside
+(a backorder filled later, a reservation changed). This applies to **every order**, refunded or not, backorders included.
+Once nothing is left to ship on the order, IMS closes what it put on Allocated Inventory for it:
 
 - **On the last shipment**, the daily batch takes the whole amount still open off Allocated Inventory. COGS is still the
   cost of the goods shipped; the difference is posted to Inventory in the same journal, on the line *Allocated Inventory
@@ -720,14 +721,24 @@ IMS closes what it put on Allocated Inventory for it:
 - **On a refund that finishes the order** (everything else is already journaled), the refund's journal moves what is left
   from Allocated Inventory back to Inventory. A refund that has done this cannot be deleted in IMS.
 
-IMS leaves the balance as it is, as before, when it cannot prove from its own records what is open: the allocation journal
-is not confirmed as posted (for example it is still waiting in the sync queue when the last shipment is journaled), a
-refund of the order is still waiting for its accounting, the order shipped before it was paid, or a unit is still owed.
-Fully refunded orders are handled by the refund itself. Orders that finished before this change are not repaired.
+Goods that arrive for a backorder and ship the same day are closed too: the allocation journal raised by that night's
+run is still waiting in the sync queue, and IMS counts it. A refund does not count a queued journal: it waits for it.
+
+IMS leaves the balance as it is, as before, when it cannot prove from its own records what is open: an allocation journal
+has failed or been cancelled, or was posted to another accounting connector, or is only an operator's assertion that it
+posted; a refund of the order is still waiting for its accounting; the order shipped before it was paid; the order has an
+unearned revenue reversal from before refunds had their own; or a unit is still owed. Fully refunded orders are handled
+by the refund itself. Orders that finished before this change are not repaired.
+
+Where the allocation journal is the reason and IMS's records show an amount that would stay behind, the activity log says
+so (*allocated_inventory_close_unproven*), with the amount and the journal entry to post. IMS does not try again by itself,
+even when the journal is posted later: get the journal posted first, check the order in Xero, then post the entry by hand.
 
 If the amount taken off the order is already **more** than was put on it, IMS posts nothing to put it back and writes a
-warning in the activity log (*allocated_inventory_close_below_zero*) naming the order and the amount. Check the order's
-journals in Xero and, if it is right, post DR Allocated Inventory / CR Inventory for that amount by hand.
+warning in the activity log (*allocated_inventory_close_below_zero*) naming the order and the amount, counting the journals
+raised that day. Check the order's journals in Xero and, if it is right, post DR Allocated Inventory / CR Inventory for that
+amount by hand. The warning is not repeated for the same amount; ignore it if you have already made the correction, and if
+you corrected a smaller figure earlier, post only the difference.
 
 ### Settling a credit note: allocate it, or refund it (switch off by default)
 

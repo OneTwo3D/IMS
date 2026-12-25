@@ -423,6 +423,12 @@ export type AllocationDebitCreditTarget<C extends string = string> = {
   activeConnector: C | null
   /** The Allocated Inventory account the credit would be raised against, as configured NOW. */
   allocatedInventoryAccount: string
+  /**
+   * Count a journal that is still queued or in flight (PENDING/PROCESSING, nobody's settlement on it) as carrying its pounds, where its own lines do.
+   * ONLY for closing Allocated Inventory on a last shipment, whose journal is raised in the same nightly run as a second A2 pass and already credits
+   * the account against that queued debit. A FAILED, cancelled or shadowed journal is still refused.
+   */
+  acceptQueuedJournals?: boolean
 }
 
 export type AllocationDebitPostingProof<C extends string = string> =
@@ -725,6 +731,10 @@ export async function proveAllocationDebitPosting<C extends string = string>(
       }
       // No confirmed coverage: fall through to the shadow refusal below.
     }
+    if (target.acceptQueuedJournals && ledgerStanding(journal) === 'LIVE_WORK'
+      && journalNetsReadable(journal) && (journalNetMovement(journal, target.allocatedInventoryAccount, 'debit') ?? 0) + 0.005 >= share) {
+      continue
+    }
     // o3d-3la07 (M9): THIS IS THE EXISTENCE QUESTION ("is there a journal at all?") and an
     // operator-asserted one answers it (D2): the journal is claimed to exist, so the refusal below is
     // not "nothing was debited" - it is the AMOUNT proof's, which never counts an assertion. Anything
@@ -826,7 +836,7 @@ export async function proveAllocationDebitPosting<C extends string = string>(
     connector: contributing[0]?.connector ?? null,
     accountCode: contributing[0]?.accountCode ?? null,
     reason: journalIds.length === 1
-      ? `Group A2 debited Allocated Inventory £${recorded.toFixed(2)} for this order under journal ${journalIds[0]} (SYNCED)`
-      : `Group A2 debited Allocated Inventory £${recorded.toFixed(2)} for this order across ${journalIds.length} passes, under journals ${journalIds.join(', ')} (all SYNCED)`,
+      ? `Group A2 debited Allocated Inventory £${recorded.toFixed(2)} for this order under journal ${journalIds[0]} (${target.acceptQueuedJournals ? 'SYNCED or queued' : 'SYNCED'})`
+      : `Group A2 debited Allocated Inventory £${recorded.toFixed(2)} for this order across ${journalIds.length} passes, under journals ${journalIds.join(', ')} (all ${target.acceptQueuedJournals ? 'SYNCED or queued' : 'SYNCED'})`,
   }
 }
