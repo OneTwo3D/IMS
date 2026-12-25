@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   readRefundCreditNoteBlocker, recordRefundCreditNoteRefusal, refundCreditNoteBlocker, refundCreditNotePostingKey,
+  refundCreditNoteRowState, refundCreditNoteRowText,
 } from '@/lib/domain/accounting/refund-credit-note-refusal'
+import { refundRowLabelSuffix } from '@/lib/domain/accounting/posting-refusal-copy'
 import type { PriorAttemptRow } from '@/lib/domain/accounting/prior-posting-evidence'
 
 const row = (id: string, over: Partial<PriorAttemptRow>): PriorAttemptRow => ({
@@ -35,4 +37,42 @@ test('a credit note marked as handled is no longer a problem to report', async (
   }) as never
   assert.deepEqual(await readRefundCreditNoteBlocker(db(null), 'refund-1'), { syncLogId: 'gone', failed: false })
   assert.equal(await readRefundCreditNoteBlocker(db(new Date()), 'refund-1'), null)
+})
+
+test('where the credit note stands, as the inbox row reads it when the page loads', () => {
+  const state = (rows: PriorAttemptRow[], storedId: string | null = null) => refundCreditNoteRowState(rows, storedId)
+  assert.deepEqual(state([row('f', { status: 'FAILED' })]), { kind: 'failed', syncLogId: 'f' })
+  assert.deepEqual(state([row('c', {})]), { kind: 'dead', syncLogId: 'c' })
+  assert.deepEqual(state([]), { kind: 'dead', syncLogId: null })
+  assert.deepEqual(state([row('p', { status: 'PENDING' })]), { kind: 'queued', syncLogId: 'p' })
+  assert.deepEqual(state([row('s', { status: 'SYNCED', externalTransactionId: 'CN-X' })]), { kind: 'posted' })
+  assert.deepEqual(state([row('c', {})], 'CN-STORED'), { kind: 'posted' })
+  assert.deepEqual(state([row('p', { status: 'PENDING' })], 'CN-STORED'), { kind: 'queued', syncLogId: 'p' }, 'a row still on its way is not recorded as posted')
+})
+
+test('the stored remedy stands only while posting is on and the refund still shows "Retry Accounting"', () => {
+  assert.equal(refundCreditNoteRowText({ kind: 'failed', syncLogId: 'f' }, { postingEnabled: true, retryShown: true }), null)
+  for (const state of [{ kind: 'failed', syncLogId: 'f' }, { kind: 'dead', syncLogId: 'c' }, { kind: 'queued', syncLogId: 'p' }, { kind: 'posted' }] as const) {
+    for (const postingEnabled of [true, false]) {
+      const text = refundCreditNoteRowText(state, { postingEnabled, retryShown: false })!
+      assert.match(text, /already finished, so its order shows no "Retry Accounting" button/)
+      assert.doesNotMatch(text, /(Use|press) "Retry Accounting"/i, 'never names the button that is not there')
+    }
+    assert.match(refundCreditNoteRowText(state, { postingEnabled: false, retryShown: true })!, /switched off/)
+  }
+  const off = { postingEnabled: false, retryShown: false }
+  assert.match(refundCreditNoteRowText({ kind: 'failed', syncLogId: 'f' }, off)!, /It did NOT post/)
+  assert.match(refundCreditNoteRowText({ kind: 'failed', syncLogId: 'f' }, off)!, /Do not use "Retry this entry"/)
+  assert.match(refundCreditNoteRowText({ kind: 'failed', syncLogId: 'f' }, { postingEnabled: true, retryShown: false })!, /use "Retry this entry"/)
+  assert.match(refundCreditNoteRowText({ kind: 'posted' }, off)!, /"Close this row"/)
+  assert.doesNotMatch(refundCreditNoteRowText({ kind: 'queued', syncLogId: 'p' }, { postingEnabled: false, retryShown: true })!, /Retry Accounting/,
+    'the refund must not be finished while a posting may still be on its way')
+})
+
+test('a refund row is named by its credit note number and order number, whichever of them exist', () => {
+  assert.equal(refundRowLabelSuffix({ creditNoteNumber: 'CN-1', orderNumber: 'SO-2', orderId: 'o' }), ' (credit note CN-1, order SO-2)')
+  assert.equal(refundRowLabelSuffix({ creditNoteNumber: null, orderNumber: 'SO-2', orderId: 'o' }), ' (order SO-2)')
+  assert.equal(refundRowLabelSuffix({ creditNoteNumber: 'CN-1', orderNumber: null, orderId: 'o' }), ' (credit note CN-1)')
+  assert.equal(refundRowLabelSuffix({ creditNoteNumber: null, orderNumber: null, orderId: 'o' }), '')
+  assert.equal(refundRowLabelSuffix(null), '')
 })

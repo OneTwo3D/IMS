@@ -141,3 +141,15 @@ export const UNMARK_HANDLED_WARNING = withLedgerCheck(
   + 'Check the ledger first: if the posting IS in the ledger, leave it marked.',
 )
 export const UNMARKED_TOAST = withLedgerCheck('Unmarked. The posting is taken for hand posting by you again, and IMS does not post it while you hold it. Cancelled sync entries were not revived, and releasing it does not make IMS post it by itself: if it is missing from the ledger, post it by hand and mark it handled again.')
+
+/** The refund behind a `SalesOrderRefund` row, read when the page loads. `null`: not a refund row, or the refund no longer exists. */
+export type RefundRowRef = { creditNoteNumber: string | null; orderNumber: string | null; orderId: string }
+
+/** What names a refund row in a confirmation, after its internal reference. */
+export function refundRowLabelSuffix(ref: RefundRowRef | null | undefined): string {
+  const parts = [
+    ...(ref?.creditNoteNumber ? [`credit note ${ref.creditNoteNumber}`] : []),
+    ...(ref?.orderNumber ? [`order ${ref.orderNumber}`] : []),
+  ]
+  return parts.length > 0 ? ` (${parts.join(', ')})` : ''
+}

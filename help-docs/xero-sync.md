@@ -3301,7 +3301,12 @@ recorded as **not posted**, IMS cannot tell whether Xero already has it, and a s
 It does not queue it again. The refund stays marked **accounting retry required**, further refunds on the order are
 refused until it is finished, and **Retry Accounting** answers **CREDIT NOTE NOT SENT** with what to do (a refund that is
 still waiting for a journal shows this after its waiting text). One row for the refund's credit note also appears under
-*Accounting postings IMS refused to queue* on **Sync > Exceptions**. Look for the credit note in Xero first.
+*Accounting postings IMS refused to queue* on **Sync > Exceptions**, showing the credit note number and the order number
+(with a link to the order), which the confirmation dialogs repeat. Look for the credit note in Xero first.
+
+You need **both permissions**: the Sync permission for **Sync > Exceptions** and the sync log, and the permission to
+refund (`sales.refund`) for **Retry Accounting** on the sales order. Somebody with only one of them cannot finish this
+alone.
 
 - **The row in the sync log is Failed.** The exceptions row cannot be taken while it stands. In the sync log under
   **Integrations > Xero**: if Xero has the credit note, settle the row, choose **It DID post** and give the Xero credit
@@ -3311,8 +3316,27 @@ still waiting for a journal shows this after its waiting text). One row for the 
   the refund.
 
 The exceptions row leaves the list when **Retry Accounting** (or IMS's own retry of a waiting refund) finds the credit
-note queued or posted, when it is marked as handled, or when the refund is deleted. For a refund that is still waiting for
-an earlier posting, that happens only once the refund can finish. Until then, it stays listed.
+note queued or posted, when it is marked as handled, when it is closed with **Close this row**, or when the refund is
+deleted. For a refund that is still waiting for an earlier posting, that happens only once the refund can finish. Until
+then, it stays listed.
+
+**Credit note posting switched off, or the refund already finished.** With posting off, **Retry Accounting** finishes the
+refund without queueing a credit note, and the order then shows no **Retry Accounting** button. The exceptions row stays,
+and its text changes to say what to do now:
+
+- **Cancelled or recorded as not posted:** **Take for hand posting**, add the credit note in Xero only if it is missing,
+  **Mark as handled**. Nothing else is needed once the refund is finished.
+- **Failed, and Xero has the credit note:** settle the sync log row as **It DID post**. The take for hand posting is
+  refused for a posted row, so the exceptions row offers **Close this row** instead. It queues and posts nothing.
+- **Failed, and Xero does not have it:** while posting is off, settle the sync log row as **It did NOT post**, then take
+  the exceptions row, add the credit note in Xero and mark it handled. Do not use **Retry this entry**, which would send a
+  credit note although posting is off.
+
+**Close this row** is offered only for a finished refund whose credit note IMS records as posted, with no attempt still
+queued and nobody holding the row. It needs the Sync permission and a recently re-verified session.
+
+Once the row is **marked as handled**, a waiting refund counts its credit note as dealt with: a reversed payment on that
+order reads as an existing chargeback, and the accounting checks raise no hidden-retry finding for it.
 
 ### Payments and updates refused because IMS cannot tell which connector holds the document
 
