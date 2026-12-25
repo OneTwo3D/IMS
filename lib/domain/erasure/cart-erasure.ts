@@ -47,7 +47,7 @@ const OPEN_PAYMENT: Prisma.CartCheckoutWhereInput[] = [
 ]
 
 /** What may surround an address, in and outside ASCII. Passed as a value, so that no database encoding has to read an escape. */
-const AROUND_EMAIL = ` \t\n\v\f\r\u00a0\u1680${Array.from({ length: 11 }, (_, i) => String.fromCharCode(0x2000 + i)).join('')}\u2028\u2029\u202f\u205f\u3000\ufeff`
+const AROUND_EMAIL = ' \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
 
 /**
  * The subject's baskets, in id order; with `lock` their rows are locked. E-mails are compared trimmed and in lower case, both sides by the database
