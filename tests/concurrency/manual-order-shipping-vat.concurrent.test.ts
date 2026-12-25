@@ -72,9 +72,14 @@ test('the invoice totals the order to the penny: with and without VAT in the pri
   process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
   const w = await seedWorld()
   t.after(() => w.teardown())
-  await w.db.currency.upsert({ where: { code: 'EUR' }, create: { code: 'EUR', name: 'Euro', symbol: 'E' }, update: {} })
+  // A currencies row left behind makes the scratch guard refuse every later test file: remove the one made here.
+  const made = !(await w.db.currency.findUnique({ where: { code: 'EUR' } }))
+  if (made) await w.db.currency.create({ data: { code: 'EUR', name: 'Euro', symbol: 'E' } })
   const fx = await w.db.fxRate.create({ data: { fromCurrency: 'GBP', toCurrency: 'EUR', rate: 1.3, fetchedAt: new Date('2026-01-01T00:00:00Z'), source: 'manual', manualOverride: true }, select: { id: true } })
-  t.after(() => w.db.fxRate.deleteMany({ where: { id: fx.id } }))
+  t.after(async () => {
+    await w.db.fxRate.deleteMany({ where: { id: fx.id } })
+    if (made) await w.db.currency.deleteMany({ where: { code: 'EUR' } })
+  })
   for (const [country, code, rate] of [['GB', 'OUTPUT2', 0.2], ['DE', 'OSSOUTPUT', 0.19], ['NO', 'OUTPUT', 0.25], ['MC', 'OUTPUT', 0.2], ['US', 'ZERORATEDOUTPUT', 0]] as const) {
     for (const [label, extra] of [
       ['excl', {}],
