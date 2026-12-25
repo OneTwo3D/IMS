@@ -45,6 +45,20 @@ test('the basket tables in the database', { skip }, async (t) => {
     await assert.rejects(cart({ customerId: 'no-such-customer' }), /carts_one_owner_check/, 'two owners')
   })
 
+  await t.test('a customer type is private or business', async () => {
+    assert.equal((await cart({ customerType: 'business' })).customerType, 'business')
+    for (const customerType of ['', 'Private', 'trade']) await assert.rejects(cart({ customerType }), /carts_customer_type_check/, JSON.stringify(customerType))
+  })
+
+  await t.test('the codes of a basket are a list, also where a row is written without them', async () => {
+    const id = `${RUN}-raw`
+    made.push(id)
+    await db.$executeRaw`INSERT INTO "carts" ("id", "guest_token_hash", "currency", "expires_at", "updated_at") VALUES (${id}, ${`${id}-token`}, 'GBP', now(), now())`
+    const stored = await db.$queryRaw<{ codes: string[] | null }[]>`SELECT "codes" FROM "carts" WHERE "id" = ${id}`
+    assert.deepEqual(stored, [{ codes: [] }])
+    await assert.rejects(db.$executeRaw`UPDATE "carts" SET "codes" = NULL WHERE "id" = ${id}`, /codes/)
+  })
+
   await t.test('a channel is a short lower-case word', async () => {
     for (const channel of ['', 'Web', '1web', 'web shop', 'w'.repeat(33), 'web\n']) await assert.rejects(cart({ channel }), /carts_channel_check/, JSON.stringify(channel))
     assert.equal((await cart({ channel: 'w'.repeat(32) })).channel.length, 32)

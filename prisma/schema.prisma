@@ -7547,7 +7547,7 @@ model Cart {
   contactPhone     String?    @map("contact_phone")
   shipTo           Json?      @map("ship_to")
   billTo           Json?      @map("bill_to")
-  codes            String[]
+  codes            String[]   @default([])
   shippingOptionId String?    @map("shipping_option_id")
   status           CartStatus @default(ACTIVE)
   version          Int        @default(1)
@@ -7568,11 +7568,10 @@ model CartLine {
   cartId    String @map("cart_id")
   productId String @map("product_id")
   quantity  Int
-  position  Int // 0-based place in the basket: reads order by it, and a quote names a line by it
+  position  Int // 0-based place in the basket, and reads order by it. The service keeps positions 0..n-1 without gaps: a quote names a line by its index
 
   cart Cart @relation(fields: [cartId], references: [id], onDelete: Cascade)
 
   @@unique([cartId, position])
-  @@index([cartId])
   @@map("cart_lines")
 }

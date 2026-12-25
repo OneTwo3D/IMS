@@ -163,6 +163,7 @@ export type CartComparisonCronSummary = {
   gaveUp: number; outOfRegion: number; more: boolean; stopped: string | null; missing?: string
   // order ids an operator named that were not given-up orders; the job names none, and they are not failures of a run
   notGivenUp?: string[]
+  // given-up orders an operator named that lack their shop link or creation date, so were not judged; likewise not a failure of a run
   cannotCompare?: { id: string; missing: ('shop_link' | 'creation_date')[] }[]
 }
 type CartComparisonCronResult = CartComparisonCronSummary | { skipped: 'switch_off' | 'already_running' } | { aborted: 'run_failed' }

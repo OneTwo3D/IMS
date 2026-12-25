@@ -92,8 +92,8 @@ export type ComparisonPorts = {
    */
   liveDeps: () => Promise<QuoteDeps>
   /**
-   * The orders of `ids` (IMS sales order ids or order numbers) whose LIVE row says they were given up after an error, and those of `ids` that are
-   * not such an order.
+   * The orders of `ids` (IMS sales order ids or order numbers) whose LIVE row says they were given up after an error: `refs` can be read from the
+   * shop again, `cannotCompare` lack their shop link or creation date. `notGivenUp` are those of `ids` that name no such order.
    */
   givenUpOrders: (ids: string[]) => Promise<{ refs: OrderRef[]; notGivenUp: string[]; cannotCompare: CannotCompare[] }>
   /**

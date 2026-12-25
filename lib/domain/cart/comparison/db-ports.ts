@@ -180,11 +180,12 @@ export function comparisonDbPorts(client: typeof db = db): ComparisonDbPorts {
       })
       const lacks = (order: (typeof givenUp)[number]): CannotCompare['missing'] =>
         [...(order.shoppingLinks.length === 0 ? ['shop_link' as const] : []), ...(order.externalCreatedAt === null ? ['creation_date' as const] : [])]
-      const named = ids.map((id) => ({ id, order: givenUp.find((order) => order.id === id || order.orderNumber === id) }))
+      // An order number is not unique: every order it names is answered for.
+      const named = ids.map((id) => ({ id, orders: givenUp.filter((order) => order.id === id || order.orderNumber === id) }))
       return {
         refs: givenUp.filter((order) => lacks(order).length === 0).map(refOf),
-        notGivenUp: named.flatMap(({ id, order }) => (order ? [] : [id])),
-        cannotCompare: named.flatMap(({ id, order }) => (order && lacks(order).length > 0 ? [{ id, missing: lacks(order) }] : [])),
+        notGivenUp: named.flatMap(({ id, orders }) => (orders.length > 0 ? [] : [id])),
+        cannotCompare: named.flatMap(({ id, orders }) => orders.filter((order) => lacks(order).length > 0).map((order) => ({ id, missing: lacks(order) }))),
       }
     },
 

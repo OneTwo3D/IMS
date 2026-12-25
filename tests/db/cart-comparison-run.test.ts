@@ -201,6 +201,13 @@ test('cart comparison in the database', { skip }, async (t) => {
       { id: await label(undated.id), missing: ['creation_date'] }, { id: lost.id, missing: ['shop_link', 'creation_date'] },
     ])
     assert.deepEqual((await ports.givenUpOrders([broke.id])).refs, found.refs, 'by id as by number')
+    // Two orders may carry one number: a complete one does not hide one that cannot be judged.
+    const [whole, broken] = [await order(), await order({ link: false })]
+    for (const { id } of [whole, broken]) await ports.save(rowOf(id, givenUp))
+    const shared = await label(whole.id)
+    await db.salesOrder.update({ where: { id: broken.id }, data: { orderNumber: shared } })
+    const both = await ports.givenUpOrders([shared])
+    assert.deepEqual([both.refs.map((ref) => ref.salesOrderId), both.notGivenUp, both.cannotCompare], [[whole.id], [], [{ id: shared, missing: ['shop_link'] }]])
     // Another give-up does not take the error's place: it would stop blocking without a verdict.
     await ports.save(rowOf(broke.id, { ...givenUp, skipReason: 'not_comparable_provider' }))
     assert.equal((await live(broke.id)).skipReason, 'not_comparable_error')

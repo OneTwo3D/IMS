@@ -18,7 +18,7 @@ CREATE TABLE "carts" (
     "contact_phone" TEXT,
     "ship_to" JSONB,
     "bill_to" JSONB,
-    "codes" TEXT[],
+    "codes" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
     "shipping_option_id" TEXT,
     "status" "CartStatus" NOT NULL DEFAULT 'ACTIVE',
     "version" INTEGER NOT NULL DEFAULT 1,
@@ -50,9 +50,6 @@ CREATE INDEX "carts_customer_id_idx" ON "carts"("customer_id");
 CREATE INDEX "carts_status_expires_at_idx" ON "carts"("status", "expires_at");
 
 -- CreateIndex
-CREATE INDEX "cart_lines_cart_id_idx" ON "cart_lines"("cart_id");
-
--- CreateIndex
 CREATE UNIQUE INDEX "cart_lines_cart_id_position_key" ON "cart_lines"("cart_id", "position");
 
 -- AddForeignKey
@@ -61,6 +58,7 @@ ALTER TABLE "cart_lines" ADD CONSTRAINT "cart_lines_cart_id_fkey" FOREIGN KEY ("
 
 -- Exactly one owner: a customer or a guest token.
 ALTER TABLE "carts" ADD CONSTRAINT "carts_one_owner_check" CHECK (("customer_id" IS NULL) <> ("guest_token_hash" IS NULL));
+ALTER TABLE "carts" ADD CONSTRAINT "carts_customer_type_check" CHECK ("customer_type" IN ('private', 'business'));
 ALTER TABLE "carts" ADD CONSTRAINT "carts_channel_check" CHECK ("channel" ~ '^[a-z][a-z0-9_-]{0,31}$');
 ALTER TABLE "cart_lines" ADD CONSTRAINT "cart_lines_quantity_check" CHECK ("quantity" BETWEEN 1 AND 9999);
 ALTER TABLE "cart_lines" ADD CONSTRAINT "cart_lines_position_check" CHECK ("position" >= 0);
