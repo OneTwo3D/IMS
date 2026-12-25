@@ -182,10 +182,20 @@ export function comparisonDbPorts(client: typeof db = db): ComparisonDbPorts {
         [...(order.shoppingLinks.length === 0 ? ['shop_link' as const] : []), ...(order.externalCreatedAt === null ? ['creation_date' as const] : [])]
       // An order number is not unique: every order it names is answered for.
       const named = ids.map((id) => ({ id, orders: givenUp.filter((order) => order.id === id || order.orderNumber === id) }))
+      // Where a number names several orders, one that cannot be judged is named by its own id: the number is not said of it, since another may be judged.
+      const numbers = givenUp.flatMap((order) => (lacks(order).length > 0 && order.orderNumber !== null ? [order.orderNumber] : []))
+      const ofNumbers = await client.salesOrder.findMany({ where: { orderNumber: { in: numbers } }, select: { orderNumber: true } })
+      const shared = new Set(ofNumbers.map((row) => row.orderNumber).filter((number, index, all) => all.indexOf(number) !== index))
+      const cannotCompare = new Map<string, CannotCompare>()
+      for (const { id, orders } of named) {
+        for (const order of orders.filter((found) => lacks(found).length > 0)) {
+          cannotCompare.set(order.id, { id: shared.has(order.orderNumber) ? order.id : id, missing: lacks(order) })
+        }
+      }
       return {
         refs: givenUp.filter((order) => lacks(order).length === 0).map(refOf),
         notGivenUp: named.flatMap(({ id, orders }) => (orders.length > 0 ? [] : [id])),
-        cannotCompare: named.flatMap(({ id, orders }) => orders.filter((order) => lacks(order).length > 0).map((order) => ({ id, missing: lacks(order) }))),
+        cannotCompare: [...cannotCompare.values()],
       }
     },
 

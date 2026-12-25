@@ -207,7 +207,16 @@ test('cart comparison in the database', { skip }, async (t) => {
     const shared = await label(whole.id)
     await db.salesOrder.update({ where: { id: broken.id }, data: { orderNumber: shared } })
     const both = await ports.givenUpOrders([shared])
-    assert.deepEqual([both.refs.map((ref) => ref.salesOrderId), both.notGivenUp, both.cannotCompare], [[whole.id], [], [{ id: shared, missing: ['shop_link'] }]])
+    // Each is named by its own id, so the number is never said to be beyond judging while one of its orders is judged.
+    assert.deepEqual([both.refs.map((ref) => ref.salesOrderId), both.notGivenUp, both.cannotCompare], [[whole.id], [], [{ id: broken.id, missing: ['shop_link'] }]])
+    assert.deepEqual((await ports.givenUpOrders([shared, broken.id])).cannotCompare, [{ id: broken.id, missing: ['shop_link'] }], 'one order, named once')
+    // The same where the other order of the number has its verdict already and was never given up.
+    const [settled, stuck] = [await order(), await order({ link: false })]
+    await ports.save(rowOf(settled.id))
+    await ports.save(rowOf(stuck.id, givenUp))
+    const twice = await label(settled.id)
+    await db.salesOrder.update({ where: { id: stuck.id }, data: { orderNumber: twice } })
+    assert.deepEqual((await ports.givenUpOrders([twice])).cannotCompare, [{ id: stuck.id, missing: ['shop_link'] }])
     // Another give-up does not take the error's place: it would stop blocking without a verdict.
     await ports.save(rowOf(broke.id, { ...givenUp, skipReason: 'not_comparable_provider' }))
     assert.equal((await live(broke.id)).skipReason, 'not_comparable_error')

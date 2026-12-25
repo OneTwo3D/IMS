@@ -55,3 +55,4 @@
 - The cart comparison page and its help say that judging a given-up order again asks the shipping and duty providers, and that a duty request is billed.
 - `npm run cart:compare -- --live --order` says what a given-up order lacks (shop link, creation date) when it cannot be judged again, instead of saying it was not given up.
 - Two new, empty tables for shop baskets and their lines (expand-only). Nothing uses them yet.
+- `npm run cart:compare -- --live --order` names by its sales order id an order that cannot be judged again where its number names more than one order. The WooCommerce help says that cancellations and trashing reach only orders not yet despatched.
