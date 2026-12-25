@@ -80,7 +80,7 @@ test('the hold reads the IMS-side receipt, not what has landed: units booked in 
   }
   // 10 ordered, 6 received in IMS, 4 booked in by the stock sync: fully landed, yet the 6 may still be unknown to the warehouse.
   const landed = resolvePurchaseOrderLineLandedQty({ poLineId: 'l', qtyReceived: 6, wmsAsnLines: [{ qtyAccountedViaSnapshot: 4, qtyAccountedViaReceipt: 0 }] })
-  assert.equal(isPurchaseOrderLineFullyLanded(10, landed), true)
+  assert.equal(isPurchaseOrderLineFullyLanded({ qty: 10, qtyReopened: 0, qtyReplaced: 0 }, landed), true)
   assert.equal(await held(10, 6), true, 'partly sync-booked')
   assert.equal(await held(10, 0, 'PO_SENT'), false, 'only sync-booked units: no IMS-side receipt')
   assert.equal(await held(10, 10), false, 'received in full')

@@ -66,8 +66,12 @@ import {
   loadPurchaseOrderLineOutstandingQty,
   requirePoLineLandedQty,
   requirePoLineOutstandingQty,
-  purchaseOrderLineUngatedRemainderQty,
-  purchaseOrderLineUngatedRemainderNumber,
+  purchaseOrderLineRemainder,
+  purchaseOrderLineRemainderNumber,
+  purchaseOrderLineKeptQty,
+  purchaseOrderLineOrdinaryLandedQty,
+  purchaseOrderLineCreditableReturnedQty,
+  type PoLineQty,
   resolvePurchaseOrderLineOutstandingQty,
   type PurchaseOrderLineLandedQty,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
@@ -288,6 +292,11 @@ export type PoLineRow = {
   qtyNotArrived: number // ordered less arrived, never negative, whatever the order's status
   qtyToReceive: number  // what a receipt will accept: qtyNotArrived, and 0 on a cancelled or closed order
   qtyRemaining: number  // qtyReceived - qtyReturned (net on hand)
+  qtyReopened: number   // returned units the supplier is to replace
+  qtyReplaced: number   // of those, how many have arrived again
+  qtyKept: number       // what the supplier may bill (purchaseOrderLineKeptQty)
+  qtyOrdinaryReceived: number    // received, replacements left out
+  qtyCreditableReturned: number  // returned units the supplier is to credit
   sortOrder: number
   /** The line's own estimated delivery (ISO), or null when it inherits the order's. */
   expectedDelivery: string | null
@@ -603,6 +612,8 @@ const PO_SELECT = {
       purchaseUnit: { select: { name: true, abbreviation: true, conversionFactor: true, stockUnitName: true } },
       qtyReceived: true,
       qtyReturned: true,
+      qtyReopened: true,
+      qtyReplaced: true,
       sortOrder: true,
       expectedDelivery: true,
       taxRateId: true,
@@ -734,6 +745,8 @@ function mapLine(l: {
   purchaseUnit: { name: string; abbreviation: string; conversionFactor: unknown; stockUnitName: string } | null
   qtyReceived: unknown
   qtyReturned: unknown
+  qtyReopened: PoLineQty
+  qtyReplaced: PoLineQty
   sortOrder: number
   expectedDelivery?: Date | null
   taxRateId?: string | null
@@ -768,9 +781,16 @@ function mapLine(l: {
     qtyBilled: 0, // overridden by getPurchaseOrder with sum across invoices
     qtyReturned,
     qtyArrived: landed.qtyNumber,
-    qtyNotArrived: Math.max(0, purchaseOrderLineUngatedRemainderNumber({ lineQty: qty, landedQty: landed.qtyNumber })),
-    qtyToReceive: resolvePurchaseOrderLineOutstandingQty({ lineQty: qty, landed, poStatus }).qtyNumber,
+    // Ordered units only: what a close would drop.
+    qtyNotArrived: Math.max(0, purchaseOrderLineRemainderNumber({ qty, qtyReopened: Number(l.qtyReopened), qtyReplaced: Number(l.qtyReplaced) }, landed.qtyNumber).ordinarySigned),
+    // What a receipt takes: replacements included.
+    qtyToReceive: resolvePurchaseOrderLineOutstandingQty({ qty, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced, landed, poStatus }).total.toNumber(),
     qtyRemaining: Math.max(0, qtyReceived - qtyReturned),
+    qtyReopened: Number(l.qtyReopened),
+    qtyReplaced: Number(l.qtyReplaced),
+    qtyKept: purchaseOrderLineKeptQty({ qtyReceived, qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced }).toNumber(),
+    qtyOrdinaryReceived: purchaseOrderLineOrdinaryLandedQty(l, qtyReceived).toNumber(),
+    qtyCreditableReturned: purchaseOrderLineCreditableReturnedQty({ qtyReturned, qtyReopened: l.qtyReopened }).toNumber(),
     sortOrder: l.sortOrder,
     expectedDelivery: l.expectedDelivery?.toISOString() ?? null,
     effectiveDelivery: effectiveLineEta(l.expectedDelivery, headerEta)?.toISOString() ?? null,
@@ -921,13 +941,13 @@ async function latestBillPaymentSyncRows(
 /** The scanner's "coming later" notes of an order's lines that still have something outstanding. */
 async function loadComingLaterForDetail(
   poStatus: string,
-  lines: ReadonlyArray<{ id: string; qty: Prisma.Decimal; qtyReceived: Prisma.Decimal }>,
+  lines: ReadonlyArray<{ id: string; qty: Prisma.Decimal; qtyReopened: Prisma.Decimal; qtyReplaced: Prisma.Decimal; qtyReceived: Prisma.Decimal }>,
 ): Promise<Map<string, NonNullable<PoLineRow['comingLater']>>> {
   const notes = await loadCurrentShortNotes(db, lines.map((line) => line.id))
   if (notes.size === 0) return new Map()
   const noted = lines.filter((line) => notes.has(line.id))
   const [outstanding, users] = await Promise.all([
-    loadPurchaseOrderLineOutstandingQty(db, noted.map((line) => ({ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, poStatus }))),
+    loadPurchaseOrderLineOutstandingQty(db, noted.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus }))),
     db.user.findMany({ where: { id: { in: [...new Set([...notes.values()].map((note) => note.createdById))] } }, select: { id: true, name: true } }),
   ])
   const names = new Map(users.map((user) => [user.id, user.name]))
@@ -1146,8 +1166,13 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
     const label = poLine?.product?.sku ?? floor.lineId
     // Units already received were laid at the floored cost (past tense); units still to come will be (future).
     // The residue is split over the same two quantities, so the sentence never describes more units than it names.
-    const received = Prisma.Decimal.min(new Prisma.Decimal(landedQtyByLine.get(floor.lineId)?.qty ?? poLine?.qtyReceived ?? 0), floor.qty)
-    const outstanding = purchaseOrderLineUngatedRemainderQty({ lineQty: floor.qty, landedQty: received })
+    // Ordered units only: a replacement comes back at the value that left, so the floor does not apply to it.
+    const replaced = poLine?.qtyReplaced ?? 0
+    const received = Prisma.Decimal.min(purchaseOrderLineOrdinaryLandedQty(
+      { qtyReplaced: replaced },
+      landedQtyByLine.get(floor.lineId)?.qty ?? poLine?.qtyReceived ?? 0,
+    ), floor.qty)
+    const outstanding = purchaseOrderLineRemainder({ qty: floor.qty, qtyReopened: 0, qtyReplaced: 0 }, received).ordinarySigned
     const entryFor = (qty: Prisma.Decimal): FlooredLandedCreditEntry => ({
       label,
       unabsorbedBase: unabsorbedBaseForQty(floor.unflooredGrossUnitCostBase, qty),
@@ -2991,6 +3016,8 @@ export async function receivePurchaseOrder(
             productId: true,
             qty: true,
             qtyReceived: true,
+            qtyReopened: true,
+            qtyReplaced: true,
             unitCostBase: true,
             landedUnitCostBase: true,
             totalBase: true,
@@ -3127,10 +3154,10 @@ export async function receivePurchaseOrder(
     const receiveByPoLine = sumReceiptQtyByPoLine(linesWithQty)
     const earlyOutstanding = await loadPurchaseOrderLineOutstandingQty(
       db,
-      po.lines.map((l) => ({ id: l.id, qty: l.qty, qtyReceived: l.qtyReceived, poStatus: po.status })),
+      po.lines.map((l) => ({ id: l.id, qty: l.qty, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced, qtyReceived: l.qtyReceived, poStatus: po.status })),
     )
     for (const [poLineId, totalQty] of receiveByPoLine) {
-      const outstanding = requirePoLineOutstandingQty(earlyOutstanding, poLineId).qty
+      const outstanding = requirePoLineOutstandingQty(earlyOutstanding, poLineId).total
       if (roundQuantity(totalQty, 6).greaterThan(roundQuantity(outstanding, 6))) {
         return { success: false, error: `Cannot receive more than outstanding qty (${roundQuantity(outstanding, 6).toNumber()})` }
       }
@@ -3236,6 +3263,8 @@ export async function receivePurchaseOrder(
               productId: true,
               qty: true,
               qtyReceived: true,
+              qtyReopened: true,
+              qtyReplaced: true,
               unitCostBase: true,
               landedUnitCostBase: true,
               totalBase: true,
@@ -3327,14 +3356,14 @@ export async function receivePurchaseOrder(
       const lockedLineMap = new Map(currentPo.lines.map((line) => [line.id, line]))
       const lockedOutstanding = await loadPurchaseOrderLineOutstandingQty(
         tx,
-        currentPo.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, poStatus: currentPo.status })),
+        currentPo.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: currentPo.status })),
       )
       for (const [poLineId, totalQty] of sumReceiptQtyByPoLine(linesWithQty)) {
         const poLine = lockedLineMap.get(poLineId)
         // An edit that committed between the page load and this lock can have rebuilt the line set (an edit before the first
         // receipt does): the receipt is refused plainly, with nothing written.
         if (!poLine) throw new Error('Invalid PO line: this order was changed while you were receiving. Reload the page and try again.')
-        const outstanding = requirePoLineOutstandingQty(lockedOutstanding, poLineId).qty
+        const outstanding = requirePoLineOutstandingQty(lockedOutstanding, poLineId).total
         if (roundQuantity(totalQty, 6).greaterThan(roundQuantity(outstanding, 6))) {
           throw new Error(`Cannot receive more than outstanding qty (${roundQuantity(outstanding, 6).toNumber()}) for line ${poLineId}`)
         }
@@ -3465,7 +3494,7 @@ export async function receivePurchaseOrder(
 
       const updatedLines = await tx.purchaseOrderLine.findMany({
         where: { poId: id },
-        select: { id: true, qty: true, qtyReceived: true },
+        select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true },
       })
       // o3d-papk (D1): "all received" means LANDED >= qty. A line the WMS alignment brought in has a
       // qtyReceived of 0, so the old `qtyReceived >= qty` left such an order PARTIALLY_RECEIVED for ever.
@@ -3473,6 +3502,8 @@ export async function receivePurchaseOrder(
       const updatedLanded = await loadPurchaseOrderLineLandedQty(tx, updatedLines)
       const newStatus = derivePurchaseOrderReceiptStatus(updatedLines.map((line) => ({
         qty: line.qty,
+        qtyReopened: line.qtyReopened,
+        qtyReplaced: line.qtyReplaced,
         landed: requirePoLineLandedQty(updatedLanded, line.id),
       })))
       const allReceived = newStatus === 'RECEIVED'
@@ -4064,6 +4095,8 @@ export async function createInvoice(
             qty: true,
             qtyReceived: true,
             qtyReturned: true,
+            qtyReopened: true,
+            qtyReplaced: true,
             // What the order line recorded when it was priced: a new bill bills at the RECORDED rate, not the linked rate's current value.
             taxForeign: true,
             totalForeign: true,
@@ -4268,6 +4301,8 @@ export async function createInvoice(
               qty: true,
               qtyReceived: true,
               qtyReturned: true,
+              qtyReopened: true,
+              qtyReplaced: true,
               product: { select: { sku: true } },
             },
           },
@@ -4579,6 +4614,8 @@ export async function updateInvoice(
                 qty: true,
                 qtyReceived: true,
                 qtyReturned: true,
+                qtyReopened: true,
+                qtyReplaced: true,
                 taxForeign: true,
                 totalForeign: true,
                 unitCostForeign: true,
@@ -4905,6 +4942,8 @@ export async function updateInvoice(
               qty: true,
               qtyReceived: true,
               qtyReturned: true,
+              qtyReopened: true,
+              qtyReplaced: true,
               product: { select: { sku: true } },
             },
           },

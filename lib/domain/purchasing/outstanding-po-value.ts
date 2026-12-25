@@ -41,7 +41,8 @@ export function outstandingPoValueBase(
       const qty = Number(l.qty)
       const lineCost = Number(l.unitCostBase)
       grossGoods += qty * lineCost
-      outstandingGoods += requirePoLineOutstandingQty(outstandingByLineId, l.id).qtyNumber * lineCost
+      // Money still to be paid: ordered units only. A replacement is free.
+      outstandingGoods += requirePoLineOutstandingQty(outstandingByLineId, l.id).ordinary.toNumber() * lineCost
     }
     if (grossGoods <= 0 || outstandingGoods <= 0) continue
     // Net goods after the header discount is the stored subtotalBase; fall back to the line gross when

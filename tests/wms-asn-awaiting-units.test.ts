@@ -79,7 +79,7 @@ test('isWmsAsnAwaitingUnits: one rule over a loaded row', () => {
 
 test('back-in-stock dating uses the ETA of a BOOKED_IN ASN that is not yet closed', () => {
   const eta = new Date('2099-01-05T00:00:00Z')
-  const po = { id: 'l1', productId: 'p', qty: 10, qtyReceived: 0, expectedDelivery: null, po: { expectedDelivery: null } }
+  const po = { id: 'l1', productId: 'p', qty: 10, qtyReceived: 0, qtyReopened: 0, qtyReplaced: 0, expectedDelivery: null, po: { expectedDelivery: null } }
   const asnLine = (closedAt: Date | null) => ({
     sourceLineId: 'l1', expectedQty: 10, qtyAccountedViaSnapshot: 0, qtyAccountedViaReceipt: 0,
     asn: { eta, status: 'BOOKED_IN', closedAt },

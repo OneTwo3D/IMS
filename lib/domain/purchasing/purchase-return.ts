@@ -13,7 +13,7 @@ import {
   loadPurchaseOrderLineLandedQty,
   PO_LANDED_QTY_EPSILON,
   requirePoLineLandedQty,
-  purchaseOrderLineUngatedRemainderNumber,
+  purchaseOrderLineRemainderNumber,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { buildStockMovementValueFieldsFromConsumed } from '@/lib/domain/inventory/stock-movement-value'
 import { addMoney, multiplyMoney, roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
@@ -304,7 +304,7 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
   })
   const updatedLines = await tx.purchaseOrderLine.findMany({
     where: { poId: id },
-    select: { id: true, qty: true, qtyReceived: true, qtyReturned: true },
+    select: { id: true, qty: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true },
   })
   const anyReturned = updatedLines.some((line) => Number(line.qtyReturned) > 0)
   const allReceivedReturned = updatedLines
@@ -317,7 +317,10 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
     // PARTIALLY_RETURNED / RETURNED. A RECEIVED / INVOICED order has nothing outstanding by definition.
     const landedAfterReturn = await loadPurchaseOrderLineLandedQty(tx, updatedLines)
     const hasOutstanding = ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'PARTIALLY_RETURNED'].includes(statusBeforeReturn)
-      && updatedLines.some((line) => purchaseOrderLineUngatedRemainderNumber({ lineQty: Number(line.qty), landedQty: requirePoLineLandedQty(landedAfterReturn, line.id).qtyNumber }) > PO_LANDED_QTY_EPSILON)
+      && updatedLines.some((line) => purchaseOrderLineRemainderNumber(
+        { qty: Number(line.qty), qtyReopened: Number(line.qtyReopened), qtyReplaced: Number(line.qtyReplaced) },
+        requirePoLineLandedQty(landedAfterReturn, line.id).qtyNumber,
+      ).total > PO_LANDED_QTY_EPSILON)
     const statusAfterReturn: PurchaseOrderStatus = hasOutstanding
       ? (statusBeforeReturn === 'PO_SENT' || statusBeforeReturn === 'SHIPPED' ? statusBeforeReturn : 'PARTIALLY_RECEIVED')
       : (allReceivedReturned ? 'RETURNED' : 'PARTIALLY_RETURNED')
@@ -332,7 +335,7 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
   // exactly this return (a concurrent return cannot inflate the figure).
   const billingLines = await tx.purchaseOrderLine.findMany({
     where: { poId: id },
-    select: { id: true, productId: true, qtyReceived: true, qtyReturned: true, product: { select: { sku: true } } },
+    select: { id: true, productId: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true, product: { select: { sku: true } } },
   })
   const billingInvoices = await tx.purchaseInvoice.findMany({
     where: { poId: id },
@@ -343,7 +346,7 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
     },
   })
   const overBillingComputed = computePurchaseOrderOverBilling({
-    lines: billingLines.map((l) => ({ id: l.id, productId: l.productId, sku: l.product?.sku ?? null, qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned })),
+    lines: billingLines.map((l) => ({ id: l.id, productId: l.productId, sku: l.product?.sku ?? null, qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced })),
     invoices: billingInvoices.map((inv) => ({ id: inv.id, invoiceNumber: inv.invoiceNumber, totalBase: inv.totalBase, lines: inv.lines })),
   })
 
@@ -374,7 +377,7 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
       }
     }
     const { draft, suppressedForeign } = computeReturnCreditNoteDraft({
-      poLines: billingLines.map((l) => ({ poLineId: l.id, qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned })),
+      poLines: billingLines.map((l) => ({ poLineId: l.id, qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced })),
       bills: billingInvoices.map((inv) => ({
         invoiceId: inv.id,
         subtotalForeign: inv.subtotalForeign,

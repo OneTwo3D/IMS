@@ -1,6 +1,6 @@
 import type { Prisma, PurchaseOrderStatus } from '@/app/generated/prisma/client'
 import { CONTRIBUTING_LANDED_COST_LINK_WHERE } from '@/lib/domain/purchasing/landed-cost-service'
-import { loadPurchaseOrderLineLandedQty, PO_LANDED_QTY_EPSILON, purchaseOrderLineUngatedRemainderNumber } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { loadPurchaseOrderLineLandedQty, PO_LANDED_QTY_EPSILON, purchaseOrderLineRemainderNumber, purchaseOrderLineOrdinaryLandedQty, purchaseOrderLineCreditableReturnedQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { findLiveAsnBlocks, type LiveAsnBlock } from '@/lib/domain/wms/po-receipt-asn-guard'
 
 /**
@@ -76,6 +76,9 @@ export type PoEditLineFact = {
   landedQty: number
   billedQty: number
   returnedQty: number
+  /** Returned units the supplier is to replace, and how many of those have arrived again. */
+  qtyReopened: number
+  qtyReplaced: number
   receiptLineCount: number
   liveAsn: LiveAsnBlock[]
 }
@@ -113,9 +116,17 @@ export function lineIsTouched(line: Pick<PoEditLineFact, 'landedQty' | 'billedQt
     || line.receiptLineCount > 0
 }
 
-/** The lowest quantity a line may be edited down to: what has landed, been billed or been returned. */
-export function lineQtyFloor(line: Pick<PoEditLineFact, 'landedQty' | 'billedQty' | 'returnedQty'>): number {
-  return Math.max(line.landedQty, line.billedQty, line.returnedQty, 0)
+/**
+ * The lowest quantity a line may be edited down to: what has landed, been billed or been returned. Replacements are
+ * not counted again: not as landed, and a unit returned to be replaced is not one the order gives up.
+ */
+export function lineQtyFloor(line: Pick<PoEditLineFact, 'landedQty' | 'billedQty' | 'returnedQty' | 'qtyReopened' | 'qtyReplaced'>): number {
+  return Math.max(
+    purchaseOrderLineOrdinaryLandedQty(line, line.landedQty).toNumber(),
+    line.billedQty,
+    purchaseOrderLineCreditableReturnedQty({ qtyReturned: line.returnedQty, qtyReopened: line.qtyReopened }).toNumber(),
+    0,
+  )
 }
 
 export async function readPoEditFacts(tx: Prisma.TransactionClient, id: string): Promise<PoEditFacts | null> {
@@ -131,6 +142,8 @@ export async function readPoEditFacts(tx: Prisma.TransactionClient, id: string):
           qty: true,
           qtyReceived: true,
           qtyReturned: true,
+          qtyReopened: true,
+          qtyReplaced: true,
           unitCostForeign: true,
           unitCostBase: true,
           totalForeign: true,
@@ -181,6 +194,8 @@ export async function readPoEditFacts(tx: Prisma.TransactionClient, id: string):
     landedQty: landed.get(l.id)?.qtyNumber ?? Number(l.qtyReceived),
     billedQty: l.invoiceLines.reduce((sum, il) => sum + Number(il.qtyBilled), 0),
     returnedQty: Number(l.qtyReturned),
+    qtyReopened: Number(l.qtyReopened),
+    qtyReplaced: Number(l.qtyReplaced),
     receiptLineCount: l._count.receiptLines,
     liveAsn: liveBlocks.filter((b) => b.poLineId === l.id),
   }))
@@ -295,7 +310,10 @@ export function planLineAmend(facts: PoEditFacts, requested: readonly RequestedE
     const finalQtyByLine = new Map<string, number>()
     for (const k of keep) finalQtyByLine.set(k.fact.id, requested[k.requestIndex]!.qty)
     const outstandingLeft = create.length > 0
-      || [...finalQtyByLine.entries()].some(([lineId, qty]) => purchaseOrderLineUngatedRemainderNumber({ lineQty: qty, landedQty: byId.get(lineId)?.landedQty ?? 0 }) > PO_LANDED_QTY_EPSILON)
+      || [...finalQtyByLine.entries()].some(([lineId, qty]) => purchaseOrderLineRemainderNumber(
+        { qty, qtyReopened: byId.get(lineId)?.qtyReopened ?? 0, qtyReplaced: byId.get(lineId)?.qtyReplaced ?? 0 },
+        byId.get(lineId)?.landedQty ?? 0,
+      ).total > PO_LANDED_QTY_EPSILON)
     if (!outstandingLeft) {
       return { ok: false, error: 'This edit would leave nothing outstanding on the order. To drop the unreceived balance, use Close instead.' }
     }

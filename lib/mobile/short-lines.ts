@@ -48,6 +48,8 @@ export async function loadIncompleteLines(): Promise<ShortLine[]> {
           productId: true,
           qty: true,
           qtyReceived: true,
+          qtyReopened: true,
+          qtyReplaced: true,
           description: true,
           product: { select: { sku: true, name: true, barcode: true, imageUrl: true } },
         },
@@ -57,7 +59,7 @@ export async function loadIncompleteLines(): Promise<ShortLine[]> {
   })
   const lines = orders.flatMap((po) => po.lines.map((line) => ({ po, line })))
   const [outstanding, notes] = await Promise.all([
-    loadPurchaseOrderLineOutstandingQty(db, lines.map(({ po, line }) => ({ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, poStatus: po.status }))),
+    loadPurchaseOrderLineOutstandingQty(db, lines.map(({ po, line }) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: po.status }))),
     loadCurrentShortNotes(db, lines.map(({ line }) => line.id)),
   ])
   const time = (value: string | null) => (value ? Date.parse(value) : Number.POSITIVE_INFINITY)
@@ -79,7 +81,7 @@ export async function loadIncompleteLines(): Promise<ShortLine[]> {
         imageUrl: line.product.imageUrl,
         qtyOrdered: line.qty.toString(),
         qtyReceived: line.qtyReceived.toString(),
-        qtyShort: floorQuantity(short.qty, 4).toString(),
+        qtyShort: floorQuantity(short.total, 4).toString(),
         since: po.receipts[0]?.receivedAt.toISOString() ?? null,
         comingLater: note ? { qty: note.qty.toString(), note: note.note, at: note.createdAt.toISOString() } : null,
       }]
@@ -131,6 +133,8 @@ export async function saveComingLater(poLineId: string, input: ShortNoteInput, u
           id: true,
           qty: true,
           qtyReceived: true,
+          qtyReopened: true,
+          qtyReplaced: true,
           product: { select: { sku: true } },
           po: { select: { id: true, reference: true, type: true, status: true, destinationWarehouseId: true, destinationWarehouse: { select: { active: true } } } },
         },
@@ -141,10 +145,10 @@ export async function saveComingLater(poLineId: string, input: ShortNoteInput, u
         throw new MobileApiError(422, 'refused', DESTINATION_EXTERNAL)
       }
       const outstanding = requirePoLineOutstandingQty(
-        await loadPurchaseOrderLineOutstandingQty(tx, [{ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, poStatus: po.status }]),
+        await loadPurchaseOrderLineOutstandingQty(tx, [{ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: po.status }]),
         line.id,
       )
-      if (!hasPoOutstandingQty(outstanding) || !toDecimal(qty).equals(floorQuantity(outstanding.qty, 4))) {
+      if (!hasPoOutstandingQty(outstanding) || !toDecimal(qty).equals(floorQuantity(outstanding.total, 4))) {
         throw new MobileApiError(409, 'changed', 'What is short on this line has changed. Look again.')
       }
       if (po.type !== 'GOODS' || po.status !== 'PARTIALLY_RECEIVED') {
