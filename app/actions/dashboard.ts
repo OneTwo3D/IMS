@@ -10,6 +10,8 @@ import { canViewDashboardCostFigures, projectTopProduct, redactDashboardCostFigu
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder } from '@/lib/analytics/historical-orders'
 import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
+import { mergeDateWindows, type DateWindow } from '@/lib/domain/dashboard/order-windows'
+import { dashboardCustomRangeError } from '@/lib/domain/dashboard/custom-range'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { normalizeLineDiscountBase, normalizeOrderDiscountBase } from '@/lib/sales-currency'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
@@ -282,6 +284,11 @@ export async function getDashboardData(
 }> {
   const session = await requirePermission('dashboard')
   const costFiguresVisible = canViewDashboardCostFigures(session.user.role)
+  // Before any read: the chart builds one bucket per month of the range.
+  if (period === 'custom') {
+    const rangeError = dashboardCustomRangeError(customFrom, customTo)
+    if (rangeError) throw new Error(rangeError)
+  }
   const tz = await getDisplayTimeZone()
   const fyStartStr = await getSetting('financial_year_start') ?? '04-06'
   const [fyMonth, fyDay] = fyStartStr.split('-').map(Number)
@@ -290,17 +297,67 @@ export async function getDashboardData(
   const [periodFrom, periodTo] = getPeriodRange(period, now, fyMonth, fyDay, customFrom, customTo)
   const [compFrom, compTo] = getComparisonRange(periodFrom, periodTo, compareMode, fyMonth, fyDay)
 
-  // Fetch all data needed — go back far enough to cover comparison range
-  const fetchFrom = new Date(Math.min(compFrom.getTime(), periodFrom.getTime(), now.getTime() - 2 * 365 * 86400000))
+  // Chart buckets, auto-selecting granularity based on period length. Built before the read: the monthly ones are whole months, which
+  // reach outside the period and the comparison period, so they decide part of what is loaded.
+  const durationDays = Math.round((periodTo.getTime() - periodFrom.getTime()) / 86400000)
+  const compDurationDays = Math.round((compTo.getTime() - compFrom.getTime()) / 86400000)
+  const buckets: { label: string; current: DateWindow; comparison: DateWindow }[] = []
+  if (durationDays <= 1) {
+    for (let h = 0; h < 24; h++) {
+      const hStart = new Date(periodFrom.getFullYear(), periodFrom.getMonth(), periodFrom.getDate(), h)
+      const hEnd = new Date(periodFrom.getFullYear(), periodFrom.getMonth(), periodFrom.getDate(), h, 59, 59, 999)
+      const chStart = new Date(compFrom.getFullYear(), compFrom.getMonth(), compFrom.getDate(), h)
+      const chEnd = new Date(compFrom.getFullYear(), compFrom.getMonth(), compFrom.getDate(), h, 59, 59, 999)
+      buckets.push({ label: `${h}:00`, current: [hStart, hEnd], comparison: [chStart, chEnd] })
+    }
+  } else if (durationDays <= 90) {
+    for (let i = 0; i < durationDays; i++) {
+      const d = addDays(periodFrom, i)
+      const cd = addDays(compFrom, Math.min(i, compDurationDays - 1))
+      buckets.push({ label: `${d.getDate()} ${MONTH_NAMES[d.getMonth()]}`, current: [d, endOfDay(d)], comparison: [cd, endOfDay(cd)] })
+    }
+  } else {
+    const startMonth = new Date(periodFrom.getFullYear(), periodFrom.getMonth(), 1)
+    const endMonth = new Date(periodTo.getFullYear(), periodTo.getMonth() + 1, 0)
+    let cursor = startMonth
+    while (cursor <= endMonth) {
+      const mEnd = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0, 23, 59, 59, 999)
+      let cm: Date
+      if (compareMode === 'previous_year' || compareMode === 'previous_fy') {
+        cm = new Date(cursor.getFullYear() - 1, cursor.getMonth(), 1)
+      } else {
+        const monthsOffset = (periodFrom.getFullYear() - compFrom.getFullYear()) * 12 + (periodFrom.getMonth() - compFrom.getMonth())
+        cm = new Date(cursor.getFullYear(), cursor.getMonth() - monthsOffset, 1)
+      }
+      const cmEnd = new Date(cm.getFullYear(), cm.getMonth() + 1, 0, 23, 59, 59, 999)
+      buckets.push({ label: `${MONTH_NAMES[cursor.getMonth()]} ${String(cursor.getFullYear()).slice(2)}`, current: [cursor, mEnd], comparison: [cm, cmEnd] })
+      cursor = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1)
+    }
+  }
+
+  // Only the orders inside a window shown here: the period, its comparison, the recent two years and the chart buckets. Nothing before
+  // the earliest of the first three is read, which also cuts a first monthly bucket off at that date.
+  const recentFrom = new Date(now.getTime() - 2 * 365 * 86400000)
+  const fetchFrom = new Date(Math.min(compFrom.getTime(), periodFrom.getTime(), recentFrom.getTime()))
+  const orderWindows = mergeDateWindows([
+    [periodFrom, periodTo],
+    [compFrom, compTo],
+    [recentFrom, endOfDay(now)],
+    ...buckets.flatMap((bucket) => [bucket.current, bucket.comparison]),
+  ], fetchFrom)
 
   // Switch return_condition_check_enabled: stock in a quarantine warehouse is not sellable, so the stock KPIs leave it out (an empty filter with the switch off).
   const sellableLevels = sellableStockLevelWhere(await readReturnConditionCheckEnabled(db))
   const [orders, products, openPOs, pendingSales, , costLayers, incomingPOData, allRecent] = await Promise.all([
     db.salesOrder.findMany({
       where: {
-        createdAt: { gte: fetchFrom },
         // Invoiced revenue basis, shared with Sales Stats, Sales Analytics and AR Aging.
         ...INVOICED_ORDER_WHERE,
+        // Added to any AND of its own, so neither replaces the other.
+        AND: [
+          ...[INVOICED_ORDER_WHERE.AND ?? []].flat(),
+          { OR: orderWindows.map(({ from, to }) => ({ createdAt: { gte: from, lte: to } })) },
+        ],
       },
       select: {
         id: true, externalOrderNumber: true, customerName: true, status: true, createdAt: true,
@@ -506,8 +563,6 @@ export async function getDashboardData(
   // ---------------------------------------------------------------------------
   // Chart data — auto-select granularity based on period length
   // ---------------------------------------------------------------------------
-  const durationDays = Math.round((periodTo.getTime() - periodFrom.getTime()) / 86400000)
-  const compDurationDays = Math.round((compTo.getTime() - compFrom.getTime()) / 86400000)
   const chartData: ChartPoint[] = []
 
   function makePoint(label: string, curOrders: typeof orders, compOrders: typeof orders): ChartPoint {
@@ -541,37 +596,8 @@ export async function getDashboardData(
     }
   }
 
-  if (durationDays <= 1) {
-    for (let h = 0; h < 24; h++) {
-      const hStart = new Date(periodFrom.getFullYear(), periodFrom.getMonth(), periodFrom.getDate(), h)
-      const hEnd = new Date(periodFrom.getFullYear(), periodFrom.getMonth(), periodFrom.getDate(), h, 59, 59, 999)
-      const chStart = new Date(compFrom.getFullYear(), compFrom.getMonth(), compFrom.getDate(), h)
-      const chEnd = new Date(compFrom.getFullYear(), compFrom.getMonth(), compFrom.getDate(), h, 59, 59, 999)
-      chartData.push(makePoint(`${h}:00`, ordersInRange(hStart, hEnd), ordersInRange(chStart, chEnd)))
-    }
-  } else if (durationDays <= 90) {
-    for (let i = 0; i < durationDays; i++) {
-      const d = addDays(periodFrom, i)
-      const cd = addDays(compFrom, Math.min(i, compDurationDays - 1))
-      chartData.push(makePoint(`${d.getDate()} ${MONTH_NAMES[d.getMonth()]}`, ordersInRange(d, endOfDay(d)), ordersInRange(cd, endOfDay(cd))))
-    }
-  } else {
-    const startMonth = new Date(periodFrom.getFullYear(), periodFrom.getMonth(), 1)
-    const endMonth = new Date(periodTo.getFullYear(), periodTo.getMonth() + 1, 0)
-    let cursor = startMonth
-    while (cursor <= endMonth) {
-      const mEnd = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0, 23, 59, 59, 999)
-      let cm: Date
-      if (compareMode === 'previous_year' || compareMode === 'previous_fy') {
-        cm = new Date(cursor.getFullYear() - 1, cursor.getMonth(), 1)
-      } else {
-        const monthsOffset = (periodFrom.getFullYear() - compFrom.getFullYear()) * 12 + (periodFrom.getMonth() - compFrom.getMonth())
-        cm = new Date(cursor.getFullYear(), cursor.getMonth() - monthsOffset, 1)
-      }
-      const cmEnd = new Date(cm.getFullYear(), cm.getMonth() + 1, 0, 23, 59, 59, 999)
-      chartData.push(makePoint(`${MONTH_NAMES[cursor.getMonth()]} ${String(cursor.getFullYear()).slice(2)}`, ordersInRange(cursor, mEnd), ordersInRange(cm, cmEnd)))
-      cursor = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1)
-    }
+  for (const bucket of buckets) {
+    chartData.push(makePoint(bucket.label, ordersInRange(...bucket.current), ordersInRange(...bucket.comparison)))
   }
 
   // ---------------------------------------------------------------------------

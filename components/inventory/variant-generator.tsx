@@ -16,6 +16,7 @@ import { saveProductOptions, generateVariantsFromOptions, deleteOrDeactivateVari
 import type { ProductOptionRow, ProductRow } from '@/app/actions/products'
 import type { ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
+import { MAX_VARIANT_COMBINATIONS, countVariantCombinations, parseOptionValues, variantCombinationLimitMessage } from '@/lib/products/variant-combinations'
 import { formatMoney } from '@/lib/utils'
 
 type Option = { name: string; values: string }
@@ -112,18 +113,18 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
     })
   }
 
-  // Compute preview combinations from current options
-  const preview: string[] = (() => {
-    const valid = options.filter((o) => o.name.trim() && o.values.trim())
-    if (valid.length === 0) return []
-    const arrays = valid.map((o) => o.values.split(',').map((v) => v.trim()).filter(Boolean))
-    return arrays
+  // Compute preview combinations from current options, counting them first so an oversized set is never built
+  const previewValues = options.filter((o) => o.name.trim() && o.values.trim()).map((o) => parseOptionValues(o.values))
+  const combinationCount = previewValues.length === 0 ? 0 : countVariantCombinations(previewValues)
+  const isOverLimit = combinationCount > MAX_VARIANT_COMBINATIONS
+  const preview: string[] = combinationCount === 0 || isOverLimit
+    ? []
+    : previewValues
       .reduce<string[][]>(
         (acc, arr) => acc.flatMap((combo) => arr.map((v) => [...combo, v])),
         [[]]
       )
       .map((combo) => combo.join(' / '))
-  })()
 
   return (
     <div className="space-y-5">
@@ -172,6 +173,10 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
           {saveMsg && <span className="text-xs text-muted-foreground">{saveMsg}</span>}
         </div>
       </div>
+
+      {isOverLimit && (
+        <p role="alert" className="text-xs text-destructive">{variantCombinationLimitMessage(combinationCount)}</p>
+      )}
 
       {/* Combination preview + generate button */}
       {preview.length > 0 && (
@@ -306,7 +311,7 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
           </Table>
         </div>
       ) : (
-        preview.length === 0 && (
+        combinationCount === 0 && (
           <p className="text-sm text-muted-foreground">
             No variants yet. Define attributes above and generate variants.
           </p>

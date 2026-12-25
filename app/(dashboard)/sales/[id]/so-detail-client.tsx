@@ -56,7 +56,7 @@ import { BookArrivalDialog } from '@/components/returns/book-arrival-dialog'
 import { CompletedOrderLeftoversPanel } from './completed-order-leftovers-panel'
 import { PeggedBadge, SoPegsCard } from '@/components/sales/so-pegs-card'
 import type { SalesOrderPegRow } from '@/app/actions/pegging'
-import { summariseFulfilment, FULFILMENT_TONE_CLASS, canMarkShipped, canRefundOrder, markShippedConfirmText, NOTHING_TO_ALLOCATE_NOTICE } from '@/lib/domain/sales/fulfilment-summary'
+import { summariseFulfilment, FULFILMENT_TONE_CLASS, canMarkShipped, canRefundOrder, markShippedConfirmText, FINISH_WITHDRAWAL_REFUSAL, NOTHING_TO_ALLOCATE_NOTICE } from '@/lib/domain/sales/fulfilment-summary'
 import { WAITING_REFUND_REFUSAL } from '@/lib/domain/sales/waiting-refund-text'
 import { nextStatusActions } from '@/lib/domain/sales/status-flow'
 import { orderPackingSlipAvailable, packingSlipUrl } from '@/lib/domain/sales/packing-slip-scope'
@@ -1430,8 +1430,11 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
   // An undispatched order is refundable here only to record an exchange (the one return that keeps the order alive), and only when the exchange is offered for it.
   // A partly shipped order is refundable too: refunding the units that will not be sent is how it gets finished.
   const canRefund = hasPermission(currentUserRole, 'sales.refund') && canRefundOrder({ status: so.status, refundStatus: so.refundStatus, partlyShipped: so.partlyShipped === true, exchangeOffered: exchangeOffer?.offered === true })
-  const showMarkShipped = hasPermission(currentUserRole, 'sales.process')
-    && canMarkShipped({ status: so.status, shipmentStatuses: shipments.map((shipment) => shipment.status), outstandingQty: so.shipmentOutstandingQty, archived: so.archived, withdrawalRequest: Boolean(so.withdrawalHoldAt) })
+  const markShippedInput = { status: so.status, shipmentStatuses: shipments.map((shipment) => shipment.status), outstandingQty: so.shipmentOutstandingQty, archived: so.archived }
+  const withdrawalUndecided = Boolean(so.withdrawalHoldAt) && !so.withdrawalApproved
+  const showMarkShipped = hasPermission(currentUserRole, 'sales.process') && canMarkShipped({ ...markShippedInput, withdrawalUndecided })
+  // Said in place of the button when only the undecided request takes it away.
+  const markShippedWithheld = hasPermission(currentUserRole, 'sales.process') && !showMarkShipped && canMarkShipped(markShippedInput)
   const markShippedBlock = so.awaitingPayment ? AWAITING_PAYMENT_HINT : so.refundWaitingAccounting ? WAITING_REFUND_REFUSAL : null
   const canRetryRefundAccounting = hasPermission(currentUserRole, 'sales.refund')
   // Only goods that left can come back; also after a full refund, whose parcel may still be on its way.
@@ -1527,7 +1530,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
 
   // Not a STATUS_FLOW action: that would offer it in bulk too.
   function handleMarkShipped() {
-    if (!confirm(markShippedConfirmText(so.hasExternalSource, so.status))) return
+    if (!confirm(markShippedConfirmText(so.hasExternalSource, so.status, so.withdrawalApproved))) return
     setError('')
     setNotice('')
     startTransition(async () => {
@@ -1872,6 +1875,8 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
               {markShippedBlock && <span className="sr-only">{markShippedBlock}</span>}
             </span>
           )}
+
+          {markShippedWithheld && <span className="text-xs text-muted-foreground">{FINISH_WITHDRAWAL_REFUSAL}</span>}
 
           {/* Invoice. audit-H2: when the order is paid without an invoice on a
               manual/unset trigger (paidWithoutInvoice), show ONLY the amber chip

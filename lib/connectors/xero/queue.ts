@@ -5,6 +5,7 @@
 
 import type { AccountingConnectorId } from '@/lib/connectors/accounting-registry'
 import { recordHeldShadowRefusal } from '@/lib/domain/accounting/held-shadow-refusal'
+import { recordRefundCreditNoteRefusal, refundCreditNoteBlocker, type RefundCreditNoteBlocker } from '@/lib/domain/accounting/refund-credit-note-refusal'
 import type { PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { accountingPostingKey } from '@/lib/accounting/posting-key'
 import { createAccountingSyncLogRow, HeldShadowOccupiedError } from '@/lib/domain/accounting/sync-log-row'
@@ -160,6 +161,7 @@ export async function queueXeroSync(params: {
     let shadowed = false
     let staleDiscount: { payloadDiscount: number; liveDiscount: number } | null = null
     let priorVerdict: ReturnType<typeof classifyPriorAttempts> | null = null
+    let creditNoteBlocker: RefundCreditNoteBlocker | null = null
     // A prior HELD_SHADOW row: the repeat may still be recorded as a shadow; a verdict that would send refuses.
     let priorShadowSyncLogId: string | undefined
     await db.$transaction(async (tx) => {
@@ -257,6 +259,8 @@ export async function queueXeroSync(params: {
           // Nothing is written: the answer is given after the transaction, where the logging is
           // best-effort exactly as it was.
           priorVerdict = verdict
+          // A refund's credit note refused over a dead attempt gets an inbox row (below, outside this transaction).
+          creditNoteBlocker = refundCreditNoteBlocker(priorAttempts)
           return
         }
       }
@@ -365,6 +369,7 @@ export async function queueXeroSync(params: {
             referenceId: params.referenceId, blockingSyncLogId: verdict.syncLogId,
           },
         }).catch(() => { /* logging must never turn a refusal into a throw */ })
+        if (creditNoteBlocker) await recordRefundCreditNoteRefusal(db as unknown as PostingRefusalClient, accountingPostingKey(params), creditNoteBlocker)
         return { queued: false, reason: 'refused' }
       }
       // A shadow holds this posting and the hold no longer shadows it: REFUSED, nothing sent. The incumbent owns the posting.
@@ -401,6 +406,7 @@ export async function queueXeroSync(params: {
             referenceId: params.referenceId, blockingSyncLogId: verdict.syncLogId,
           },
         }).catch(() => { /* logging must never turn a refusal into a throw */ })
+        if (creditNoteBlocker) await recordRefundCreditNoteRefusal(db as unknown as PostingRefusalClient, accountingPostingKey(params), creditNoteBlocker)
         return { queued: false, reason: 'refused' }
       }
 

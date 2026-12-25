@@ -103,6 +103,14 @@ Add an extra layer of security by enabling time-based one-time passwords (TOTP).
 2. Scan the QR code with your authenticator app (Google Authenticator, Authy, 1Password, or any TOTP-compatible app)
 3. Enter the six-digit code from your app to confirm setup
 
+Turning two-factor authentication on signs out your existing sessions, so sign in again with a code.
+
+### Replacing your authenticator
+
+To move to a new phone or app, click **Replace authenticator** on your profile. You may be asked to **Confirm it's you** first. Scan the new QR code, then enter a code from your **current** authenticator and a code from the **new** one. The current authenticator keeps working until both are accepted; then only the new one works and you sign in again.
+
+The current code cannot be one you have just used, for example in the **Confirm it's you** box: wait for the app to show the next one. A recent sign-in on its own is not enough, so someone at your open session cannot swap in their own authenticator.
+
 ### Signing In with TOTP
 
 When two-factor authentication is enabled, you will be prompted for a code from your authenticator app after entering your email and password.
@@ -111,7 +119,7 @@ Each code works **once**. If you sign in and then, within the same 30 seconds, a
 
 ### Turning it off, or losing your authenticator
 
-You can turn it off yourself: click **Disable 2FA** on your profile and enter a current code from the app. There is no button for an administrator to turn it off for someone else on **Settings > Users** (the **2FA** column there only shows whether it is on). If you lost your device and cannot produce a code, ask your system administrator to reset your two-factor setting.
+You can turn it off yourself: click **Disable 2FA** on your profile and enter a current code from the app. There is no button for an administrator to turn it off for someone else on **Settings > Users** (the **2FA** column there only shows whether it is on). If you lost your device and cannot produce a code, you can neither turn it off nor replace it: ask your system administrator to reset your two-factor setting.
 
 
 ## Passkeys (WebAuthn)

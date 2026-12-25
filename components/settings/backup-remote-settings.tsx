@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useTransition } from 'react'
+import { useRef, useState, useTransition } from 'react'
 import { Loader2, Check, Cloud, Server } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -40,6 +40,26 @@ export function BackupRemoteSettings({ s3, sftp, encryptionEnabled = false }: Pr
 
   function isMasked(value: string): boolean {
     return value.includes('****')
+  }
+
+  // Focusing a masked secret empties the field. Leaving it again without typing puts the mask back,
+  // so that tabbing through does not save an empty value over the stored secret.
+  const untouchedMasks = useRef<Record<string, string>>({})
+
+  function clearMask(field: string, value: string, set: (next: string) => void) {
+    if (!isMasked(value)) return
+    untouchedMasks.current[field] = value
+    set('')
+  }
+
+  function restoreMask(field: string, set: (next: string) => void) {
+    const mask = untouchedMasks.current[field]
+    delete untouchedMasks.current[field]
+    if (mask) set(mask)
+  }
+
+  function typed(field: string) {
+    delete untouchedMasks.current[field]
   }
 
   function hasCustomS3Endpoint(endpoint: string): boolean {
@@ -172,8 +192,9 @@ export function BackupRemoteSettings({ s3, sftp, encryptionEnabled = false }: Pr
             <Input
               type="password"
               value={s3State.secretKey}
-              onChange={(e) => setS3((p) => ({ ...p, secretKey: e.target.value }))}
-              onFocus={(e) => { if (isMasked(e.target.value)) setS3((p) => ({ ...p, secretKey: '' })) }}
+              onChange={(e) => { typed('s3Secret'); setS3((p) => ({ ...p, secretKey: e.target.value })) }}
+              onFocus={(e) => clearMask('s3Secret', e.target.value, (v) => setS3((p) => ({ ...p, secretKey: v })))}
+              onBlur={() => restoreMask('s3Secret', (v) => setS3((p) => ({ ...p, secretKey: v })))}
               placeholder={s3.secretKeyConfigured ? 'Configured — enter new value to change' : ''}
               className="h-9"
               autoComplete="off"
@@ -224,8 +245,9 @@ export function BackupRemoteSettings({ s3, sftp, encryptionEnabled = false }: Pr
             <Input
               type="password"
               value={sftpState.password}
-              onChange={(e) => setSftp((p) => ({ ...p, password: e.target.value }))}
-              onFocus={(e) => { if (isMasked(e.target.value)) setSftp((p) => ({ ...p, password: '' })) }}
+              onChange={(e) => { typed('sftpPassword'); setSftp((p) => ({ ...p, password: e.target.value })) }}
+              onFocus={(e) => clearMask('sftpPassword', e.target.value, (v) => setSftp((p) => ({ ...p, password: v })))}
+              onBlur={() => restoreMask('sftpPassword', (v) => setSftp((p) => ({ ...p, password: v })))}
               placeholder={sftp.passwordConfigured ? 'Configured — enter new value to change' : ''}
               className="h-9"
               autoComplete="off"
@@ -235,8 +257,9 @@ export function BackupRemoteSettings({ s3, sftp, encryptionEnabled = false }: Pr
             <Label className="text-xs">Private Key (PEM format — paste the full key including BEGIN/END lines)</Label>
             <Textarea
               value={sftpState.privateKey}
-              onChange={(e) => setSftp((p) => ({ ...p, privateKey: e.target.value }))}
-              onFocus={(e) => { if (isMasked(e.currentTarget.value)) setSftp((p) => ({ ...p, privateKey: '' })) }}
+              onChange={(e) => { typed('sftpKey'); setSftp((p) => ({ ...p, privateKey: e.target.value })) }}
+              onFocus={(e) => clearMask('sftpKey', e.currentTarget.value, (v) => setSftp((p) => ({ ...p, privateKey: v })))}
+              onBlur={() => restoreMask('sftpKey', (v) => setSftp((p) => ({ ...p, privateKey: v })))}
               className="text-xs font-mono min-h-[80px]"
               placeholder={sftp.privateKeyConfigured ? 'Configured — paste new key to change' : '-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----'}
             />

@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, useTransition } from 'react'
+import { useEffect, useRef, useState, useTransition } from 'react'
 import Link from 'next/link'
 import { BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, Cell, ReferenceLine } from 'recharts'
 import { TrendingUp, TrendingDown, Minus, Loader2 } from 'lucide-react'
@@ -20,6 +20,7 @@ import type { NeedsAttentionView } from '@/lib/domain/needs-attention/categories
 import { formatCompactMoney, formatMoney } from '@/lib/utils'
 import { StatusBadge } from '@/components/ui/status-badge'
 import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
+import { dashboardCustomRangeError } from '@/lib/domain/dashboard/custom-range'
 
 type Props = {
   kpi: KpiSummary; chartData: ChartPoint[]; topProducts: TopProduct[]
@@ -314,6 +315,10 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
   const [compare, setCompare] = useState<CompareMode>(initialCompare)
   const [customFrom, setCustomFrom] = useState('')
   const [customTo, setCustomTo] = useState('')
+  const [rangeError, setRangeError] = useState<string | null>(null)
+  // Only the newest selection may change the figures or the message. `shownCompare` is the comparison the figures on screen were made with.
+  const latestRequest = useRef(0)
+  const shownCompare = useRef(initialCompare)
   const [kpi, setKpi] = useState(initKpi)
   const [chartData, setChartData] = useState(initChart)
   const [topProducts, setTopProducts] = useState(initTop)
@@ -329,14 +334,38 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
   }, [])
 
   function refresh(p: Period, c: CompareMode, cf?: string, ct?: string) {
+    const request = ++latestRequest.current
+    const invalid = p === 'custom' ? dashboardCustomRangeError(cf, ct) : null
+    setRangeError(invalid)
+    if (invalid) {
+      setCompare(shownCompare.current)
+      return
+    }
     startTransition(async () => {
-      const d = await getDashboardData(p, c, cf, ct)
-      setKpi(d.kpi); setChartData(d.chartData); setTopProducts(d.topProducts)
-      setPeriodLabel(d.periodLabel); setCompLabel(d.compLabel)
+      try {
+        const d = await getDashboardData(p, c, cf, ct)
+        if (request !== latestRequest.current) return
+        shownCompare.current = c
+        setRangeError(null)
+        setKpi(d.kpi); setChartData(d.chartData); setTopProducts(d.topProducts)
+        setPeriodLabel(d.periodLabel); setCompLabel(d.compLabel)
+      } catch (error) {
+        console.error('[dashboard] could not load the chosen period:', error)
+        if (request !== latestRequest.current) return
+        setCompare(shownCompare.current)
+        setRangeError('The dashboard could not be loaded for this period. The figures shown are for the previous selection.')
+      }
     })
   }
 
-  function handlePeriodChange(p: Period) { setPeriod(p); if (p !== 'custom') refresh(p, compare) }
+  function handlePeriodChange(p: Period) {
+    setPeriod(p)
+    setRangeError(null)
+    if (p !== 'custom') return refresh(p, compare)
+    // Nothing is loaded until Apply, but an answer still on its way belongs to the selection just left.
+    latestRequest.current++
+    setCompare(shownCompare.current)
+  }
   function handleCompareChange(c: CompareMode) { setCompare(c); refresh(period, c, period === 'custom' ? customFrom : undefined, period === 'custom' ? customTo : undefined) }
   function handleCustomApply() { if (customFrom && customTo) refresh('custom', compare, customFrom, customTo) }
 
@@ -390,6 +419,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
           )}
         </div>
       </div>
+      {rangeError && <p role="alert" className="text-sm text-destructive">{rangeError}</p>}
 
       {/* KPI cards — 2 cols mobile, 4 cols desktop */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">

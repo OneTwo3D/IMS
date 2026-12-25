@@ -11,6 +11,7 @@ import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { freshAuthFailureResult, requireFreshAdmin, requireFreshPermission, requirePermission } from '@/lib/auth/server'
 import { decryptSettingValue } from '@/lib/security/encrypted-settings'
 import { isMaskedSecret, shouldFreshGateSecretWrite } from '@/lib/security/secret-mask'
+import { isAdmin } from '@/lib/permissions'
 import {
   getActiveSettingEnvOverrides,
   getSettingValue,
@@ -860,7 +861,10 @@ export async function testWcCredentials(url: string, key: string, secret: string
 }
 
 export async function getWcCredentials(): Promise<{ url: string; key: string; secret: string; secretMasked: boolean; envOverrides: Record<string, string>; connectionTest: IntegrationConnectionTestState }> {
-  await requireSyncPermission()
+  const session = await requireSyncPermission()
+  // Only an administrator may see any character of the key or secret. Everyone else gets the bare mask, which says only that one is set.
+  const canSeeCredentials = isAdmin(session.user.role)
+  const visibleChars = canSeeCredentials ? 7 : 0
   const [map, connectionTest] = await Promise.all([
     getSettingValues(['wc_url', 'wc_consumer_key', 'wc_consumer_secret']),
     getIntegrationConnectionTestState('woocommerce'),
@@ -873,8 +877,8 @@ export async function getWcCredentials(): Promise<{ url: string; key: string; se
     // maskSettingSecret (not maskSecret) so the key each mask covers is declared
     // against SENSITIVE_SETTING_KEYS: masking here IS the statement that the value
     // is a credential, and it must reach the gate on getSetting too (o3d-512h).
-    key: maskSettingSecret('wc_consumer_key', key, 7),
-    secret: maskSettingSecret('wc_consumer_secret', secret, 7),
+    key: maskSettingSecret('wc_consumer_key', key, visibleChars),
+    secret: maskSettingSecret('wc_consumer_secret', secret, visibleChars),
     secretMasked: !!secret,
     // Deliberately computed rather than hardcoded to `{}`: WC_CONSUMER_KEY / WC_CONSUMER_SECRET are
     // install-time SEEDS, not overrides (o3d-ecbj), so this is normally empty — but if either is ever
@@ -885,7 +889,8 @@ export async function getWcCredentials(): Promise<{ url: string; key: string; se
     // WC_STORE_URL seeds the setting at install time and never overrides it, so there is no override
     // to warn about. Round 1 of this branch briefly wired it up and round 2 took it back out.
     envOverrides: getActiveSettingEnvOverrides(['wc_consumer_key', 'wc_consumer_secret']),
-    connectionTest,
+    // The fingerprint is a digest over the credentials, and only the server compares it.
+    connectionTest: canSeeCredentials ? connectionTest : { ...connectionTest, fingerprint: null },
   }
 }
 
