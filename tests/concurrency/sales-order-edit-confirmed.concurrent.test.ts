@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto'
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified
+import { randomUUID } from 'node:crypto'
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 import { loadEnv, uid } from './po-landed-fixtures'
