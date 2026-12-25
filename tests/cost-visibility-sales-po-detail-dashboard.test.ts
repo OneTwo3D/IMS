@@ -159,7 +159,7 @@ function fullPoFixture() {
       paymentReference: null, createdAt: new Date('2026-01-03'),
       lines: [{ id: 'il1', poLineId: 'l1', costLineId: null, description: null, qtyBilled: '4', unitCostForeign: money, totalForeign: money, totalBase: money, taxRateValue: '0.2', taxReverseCharge: false, poLine: { productId: 'p1', product: productRef, taxRate: null }, costLine: null }],
     }],
-    supplierCreditNotes: [{ id: 'c1', creditNoteNumber: 'CN-1', reference: null, amountForeign: money, currency: 'EUR', reason: null, status: 'DRAFT', accountingCreditNoteId: null, recordedAt: new Date('2026-01-04'), postedAt: null }],
+    supplierCreditNotes: [{ id: 'c1', creditNoteNumber: 'CN-1', reference: null, amountForeign: money, currency: 'EUR', reason: null, status: 'DRAFT', isReturnGenerated: false, accountingCreditNoteId: null, recordedAt: new Date('2026-01-04'), postedAt: null }],
     freightCostLines: [{ id: 'f1', description: 'Freight', amountForeign: money, amountBase: money, vatable: false, distributionMethod: 'BY_VALUE', kind: null }],
   }
 }
