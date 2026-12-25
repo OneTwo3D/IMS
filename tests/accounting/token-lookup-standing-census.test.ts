@@ -27,6 +27,7 @@ const EXPECTED = [
   'lib/domain/accounting/prior-posting-evidence.ts', // priorAttemptsWhere + PRIOR_ATTEMPT_SELECT, classified by classifyPriorAttempts
   'lib/domain/accounting/refund-credit-note-refusal.ts', // a refund's own credit-note rows: priorAttemptsWhere + PRIOR_ATTEMPT_SELECT, classified by classifyPriorAttempts (the facade's refusal verdicts only)
   'lib/domain/sales/allocation-service.ts', // assertAllocationReversalQueued: live, unasserted work slot only
+  'lib/domain/sales/refund-accounting-discharge.ts', // a refund that waited for its payment: finds its held revenue journal by key, only to tell that journal's lines from the stock entry's; the discharge decides on the hand-off's own answer, not on this row's standing
   'lib/domain/sales/refund-unearned-hold.ts', // releaseParkedRefund: the release journal under its own key, kept only when workSlotStanding is OCCUPIED (a shadow or cancelled row is not a queued release)
   'lib/domain/sales/return-expectation-receipt.ts', // resolveClearingMode: reads the refund's COGS_REVERSAL row by key and judges it via ledgerStanding
 ]

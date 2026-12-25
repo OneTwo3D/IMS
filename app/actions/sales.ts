@@ -3719,9 +3719,8 @@ async function queueRefundAccountingActions(input: {
         chartConnector: settings.connector,
         payload,
       }
-      return tx
-        ? await queueAccountingSyncTxWithOutcome(tx, { ...row, chartConnector: settings.connector })
-        : await queueAccountingSync({ ...row, chartConnector: settings.connector })
+      if (tx) return await queueAccountingSyncTxWithOutcome(tx, { ...row, chartConnector: settings.connector })
+      return await queueAccountingSync({ ...row, chartConnector: settings.connector })
     }
     const uncheckedVatReason = 'The credit note was not queued: credit note posting was switched on while this refund was being recorded, so its VAT was not checked against the invoice. Use Retry Accounting to check and queue it.'
     const recordUncheckedVat = async () => {
