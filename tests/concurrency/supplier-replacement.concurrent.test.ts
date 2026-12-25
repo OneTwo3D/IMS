@@ -131,12 +131,17 @@ test('a supplier replacement at the same time as other writes', SKIP, async (t) 
       await held
     }, { timeout: 30_000 })
     await taken
-    const a = first()
-    await waiting(1)
-    const b = second()
-    await waiting(2)
-    release()
-    await holder
+    let a: Promise<A>
+    let b: Promise<B>
+    try {
+      a = first()
+      await waiting(1)
+      b = second()
+      await waiting(2)
+    } finally {
+      release()
+      await holder
+    }
     return [await a, await b]
   }
 
@@ -156,20 +161,25 @@ test('a supplier replacement at the same time as other writes', SKIP, async (t) 
     assert.deepEqual(await state(po), [11, 2, 1, 9])
   })
 
-  await t.test('a replacement return first, then a receipt that counts on it: ordinary units first, then the replacements', async () => {
-    const po = await seed(4)
-    const [returned, received] = await race(po, () => giveBack(po, 3), () => receive(po, 9))
-    assert.deepEqual([returned.success, received.success], [true, true], `${returned.error} / ${received.error}`)
-    assert.deepEqual(await state(po), [13, 3, 3, 10])
-    assert.equal(await status(po), 'RECEIVED')
-  })
+  for (const order of ['return', 'receipt'] as const) {
+    await t.test(`a replacement return against an ordinary receipt, ${order} first: the receipt is of ordered units, the replacements stay awaited`, async () => {
+      const po = await seed(4)
+      const [a, b] = order === 'return'
+        ? await race(po, () => giveBack(po, 3), () => receive(po, 6))
+        : await race(po, () => receive(po, 6), () => giveBack(po, 3))
+      assert.deepEqual([a.success, b.success], [true, true], `${a.error} / ${b.error}`)
+      assert.deepEqual(await state(po), [10, 3, 0, 7])
+      assert.equal(await status(po), 'PARTIALLY_RECEIVED')
+    })
+  }
 
-  await t.test('a receipt first, then the replacement return: the receipt cannot count on it', async () => {
-    const po = await seed(4)
-    const [received, returned] = await race(po, () => receive(po, 9), () => giveBack(po, 3))
-    assert.deepEqual([received.success, returned.success], [false, true], `${received.error} / ${returned.error}`)
-    assert.deepEqual(await state(po), [4, 3, 0, 1])
-    assert.equal(await status(po), 'PARTIALLY_RECEIVED')
+  await t.test('a second replacement return ahead of the receipt of the first: the oldest return is filled', async () => {
+    const po = await seed(10, 1)
+    const [returned, received] = await race(po, () => giveBack(po, 2), () => receive(po, 1))
+    assert.deepEqual([returned.success, received.success], [true, true], `${returned.error} / ${received.error}`)
+    assert.deepEqual(await state(po), [11, 3, 1, 8])
+    const rows = await db.purchaseReturnReplacementValue.findMany({ where: { poLineId: po.lineId }, orderBy: { createdAt: 'asc' } })
+    assert.deepEqual(rows.map((row) => Number(row.qtyReplaced)), [1, 0])
   })
 
   await t.test('a replacement return first, then close: the close is refused', async () => {
