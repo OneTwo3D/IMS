@@ -552,6 +552,10 @@ export const apiRouteAuthPolicy = {
     access: 'authenticated',
     reason: 'Requires an authenticated user with sales permission; prints only the orders named in the request (capped).',
   },
+  '/api/supplier-returns/note': {
+    access: 'authenticated',
+    reason: 'Requires an authenticated user with the permission to book supplier returns (purchasing.receive); prints only the returns named in the request (capped), of one supplier, without prices or costs.',
+  },
   '/api/order-attachments/[kind]/[orderId]': {
     access: 'authenticated',
     reason: 'Requires an authenticated session holding the edit permission for the order type (purchasing for purchase orders, sales for sales orders) before accepting a supporting document; type and size are validated from the bytes.',

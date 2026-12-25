@@ -35,6 +35,9 @@ const PURCHASES_CHILDREN = [
   { href: '/purchase-orders/suppliers', label: 'Suppliers' },
 ]
 
+/** Added for a role that may book supplier returns. */
+const SUPPLIER_RETURNS_CHILD = { href: '/purchase-orders/supplier-returns', label: 'Supplier Returns' }
+
 const SALES_CHILDREN = [
   { href: '/sales',          label: 'Sales Orders' },
   { href: '/sales/contacts', label: 'Customers' },
@@ -117,7 +120,7 @@ export function Sidebar({
         <NavGroup label="Stock Control" icon={Warehouse} items={RETURNS_ONLY_CHILDREN} onNavigate={onNavigate} />
       )}
       {can('purchasing') && (
-        <NavGroup label="Purchases" icon={ShoppingCart} items={PURCHASES_CHILDREN} onNavigate={onNavigate} />
+        <NavGroup label="Purchases" icon={ShoppingCart} items={can('purchasing.receive') ? [...PURCHASES_CHILDREN, SUPPLIER_RETURNS_CHILD] : PURCHASES_CHILDREN} onNavigate={onNavigate} />
       )}
       {can('sales') && (
         <NavGroup label="Sales" icon={TrendingUp} items={can('sales.refund') ? [...SALES_CHILDREN, STORE_CREDIT_WARNINGS_CHILD] : SALES_CHILDREN} onNavigate={onNavigate} />

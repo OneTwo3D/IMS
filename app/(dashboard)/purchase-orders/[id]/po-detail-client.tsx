@@ -110,6 +110,8 @@ type Props = {
   savedColumns?: string | null
   /** May this user write the internal per-line notes (purchasing.create). */
   canEditLineNotes?: boolean
+  /** May open the Supplier Returns list (the permission that books a supplier return). */
+  canListSupplierReturns?: boolean
   /** The signed-in user holds `purchasing.approve` (the server re-checks it, and that they are not the order's creator). */
   canApprove?: boolean
   /** purchasing.create: the Edit and Edit Costs buttons. The server re-checks; this only stops offering a button that would be refused. */
@@ -2111,7 +2113,7 @@ function RetirePoDialog({
 // Main detail component
 // ---------------------------------------------------------------------------
 
-export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, lineProducts, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canApprove = false, canCreate = false, canInvoice = false, isAdmin = false, currentUserId, billDeleteStates, billUnitPrefillForeign, savedColumns = null }: Props) {
+export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, lineProducts, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canListSupplierReturns = false, canApprove = false, canCreate = false, canInvoice = false, isAdmin = false, currentUserId, billDeleteStates, billUnitPrefillForeign, savedColumns = null }: Props) {
   // The ASN table's action column: the viewer's own actions, or a retire offer on a row of another connector (no ASN support needed).
   const showAsnActions = wmsAsnState.canManage || wmsAsnState.existingAsns.some((asn) => asn.canRetireReservation)
   const baseCurrency = useBaseCurrency()
@@ -3026,6 +3028,19 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                     </p>
                   )}
                   {r.notes && <p className="text-muted-foreground text-xs">{r.notes}</p>}
+                  {r.state && (
+                    <p className="text-xs">
+                      {r.state === 'AWAITING_SHIPMENT'
+                        ? 'Waiting to be shipped to the supplier'
+                        : `Shipped${r.shippedAt ? ` ${formatDateTime(r.shippedAt, { day: 'numeric', month: 'short', year: 'numeric' })}` : ''}${r.carrier || r.trackingNumber ? ` · ${[r.carrier, r.trackingNumber].filter(Boolean).join(' ')}` : ''}`}
+                      {canListSupplierReturns && (
+                        <>
+                          {' · '}
+                          <Link href="/purchase-orders/supplier-returns" className="text-primary underline">Supplier Returns</Link>
+                        </>
+                      )}
+                    </p>
+                  )}
                   <Table className="text-xs">
                     <TableBody>
                       {r.lines.map((rl) => (
