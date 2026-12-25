@@ -22,6 +22,8 @@ const fakeDb: Record<string, unknown> = {
   $transaction: async <T,>(fn: (tx: unknown) => Promise<T>): Promise<T> => fn(dbProxy),
   $queryRaw: async () => [],
   accountingDocumentDeletion: { findFirst: async () => null },
+  // The bill re-read under the lock for the credit cap: the one the order fixture holds.
+  purchaseInvoice: { findUnique: async ({ where }: { where: { id: string } }) => (poFixture.invoices as Array<{ id: string }>).find((i) => i.id === where.id) ?? null },
   supplierCreditNote: {
     aggregate: async () => ({ _sum: { amountForeign: null } }),
     create: async (args: { data: Record<string, unknown> }) => { captured.created.push(args.data); return { id: 'cn-1' } },
