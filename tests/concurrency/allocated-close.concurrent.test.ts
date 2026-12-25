@@ -460,6 +460,11 @@ async function addFromWarehouseB(w: World, units: number) {
   const result = await (await import('@/app/actions/allocation')).addAllocation(w.s.orderId, w.lines[0]!, w.s.productId, w.whId.B, units)
   assert.equal(result.success, true, result.success ? '' : result.error)
 }
+/** A removal the sweep must not act on posts no journal at all, not an empty one. */
+const assertNoEmptyReversal = async (w: World) => assert.deepEqual(
+  (await w.journals()).filter((row) => row.type === 'ALLOCATION_REVERSAL' && row.lines.every((line) => !line.debit && !line.credit)),
+  [],
+)
 const stampOf = async (w: World) => (await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { inventoryAllocatedDate: true } })).inventoryAllocatedDate
 
 for (const [units, unitCost] of [[2, 0.004], [10, 0.0049]] as const) {
@@ -472,8 +477,10 @@ for (const [units, unitCost] of [[2, 0.004], [10, 0.0049]] as const) {
       for (let left = units - 1; left >= 0; left -= 1) {
         await reduceReservation(w, left)
         await w.post()
+        if (left > 0) assert.equal(await w.net('1210'), debited, `nothing is taken while ${left} unit(s) are still reserved`)
       }
       const emptied = await w.net('1210')
+      await assertNoEmptyReversal(w)
       await addFromWarehouseB(w, units)
       const handedBack = (await stampOf(w)) === null
       await w.batch()
@@ -530,5 +537,20 @@ test('a line refunded before shipping while the waiting line takes its stock: th
     assert.deepEqual({ handedBack, debitedAgain, afterOne }, { handedBack: true, debitedAgain: waiting * 4, afterOne: (waiting - 1) * 4 })
     await w.finish()
     await w.assertClosed('the waiting line shipped')
+  })
+})
+
+test('removing the last cheap units does not sweep up what a refused reversal left open', { skip }, async () => {
+  await withWorld({ lines: [3], layers: [{ wh: 'A', qty: 2, cost: 6 }, { wh: 'A', qty: 1, cost: 4 }] }, async (w) => {
+    await w.db.costLayer.updateMany({ where: { warehouseId: w.whId.A, unitCostBase: w.D(6), productId: w.s.productId }, data: { unitCostBase: w.D(0.004) } })
+    // The allocation journal is still queued, so the reversal of the 4.00 unit is refused and left to the operator.
+    await w.nightly()
+    await reduceReservation(w, 2)
+    assert.equal((await w.s.activity('allocation_reversal_unproved')).length + (await w.s.activity('allocation_reversal_unqueued')).length, 1)
+    await w.post()
+    await reduceReservation(w, 1)
+    await reduceReservation(w, 0)
+    assert.equal(await w.net('1210'), 4.01, 'still standing for the hand posting the operator was told about')
+    await assertNoEmptyReversal(w)
   })
 })
