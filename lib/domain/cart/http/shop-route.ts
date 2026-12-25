@@ -1,5 +1,6 @@
 import { readLimitedRequestBody } from '@/lib/security/read-limited-request-body'
 import { checkRateLimit } from '@/lib/security/rate-limit'
+import { CUSTOMER_ID } from '../basket/input'
 import type { CartOwner, CartResult } from '../basket/service'
 import { isCartEngineEnabled } from '../settings'
 import { authenticateShopClient, type ShopClientContext } from './service-auth'
@@ -62,12 +63,12 @@ export function cartValue<T>(result: CartResult<T>): T {
     case 'checkout_in_progress':
       throw refusal('checkout_in_progress', result.message)
     case 'invalid':
-      throw refusal('invalid', result.message, { faults: result.details })
+      // The service names its argument; the shop sends it as `version`.
+      throw refusal('invalid', result.message, { faults: result.details?.map(({ field, why }) => ({ field: field === 'expectedVersion' ? 'version' : field, why })) })
   }
 }
 
 const GUEST_TOKEN = /^[0-9a-f]{64}$/
-const CUSTOMER_ID = /^[\x21-\x7e]{1,200}$/
 
 /**
  * Whose basket an existing basket is asked for as, from headers alone: X-Cart-Token (a guest) or X-Cart-Customer (a customer id). Both,
@@ -79,6 +80,13 @@ export function cartOwnerFrom(req: Request): CartOwner | null {
   if (token !== null && customerId === null) return GUEST_TOKEN.test(token) ? { kind: 'guest', token } : null
   if (customerId !== null && token === null) return CUSTOMER_ID.test(customerId) ? { kind: 'customer', customerId } : null
   return null
+}
+
+/** The owner of the basket a route is asked for, or the one 404. */
+export function requireCartOwner(req: Request): CartOwner {
+  const owner = cartOwnerFrom(req)
+  if (!owner) throw noSuchBasket()
+  return owner
 }
 
 class ShopReply {

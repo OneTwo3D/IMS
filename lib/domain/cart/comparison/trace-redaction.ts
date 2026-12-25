@@ -51,10 +51,10 @@ const RULE_WHY: Record<RuleRefusal, true> = {
   extra_adjustment: true, apply_as_cart_rule: true, operator: true, range: true, buy_x_get_y: true, exclusive_products: true, same_cart_label: true,
   date: true, rules_unreadable: true, maps_unreadable: true, product_terms_unknown: true,
 }
-const LINE_WHY: Record<LineRefusal, true> = {
+export const LINE_WHY: Record<LineRefusal, true> = {
   quantity: true, unknown_product: true, variable_parent: true, not_sellable: true, tax_inclusive_price: true, no_price: true, no_exchange_rate: true,
 }
-const COUPON_WHY: Record<CouponWhy, true> = {
+export const COUPON_WHY: Record<CouponWhy, true> = {
   discount_type: true, item_limit: true, per_user_limit: true, other: true, 'not gathered': true, 'usage limit reached': true, 'unreadable date': true,
   'email restricted': true,
 }
@@ -66,7 +66,7 @@ const DUTY_WHY: Record<DutyWhy, true> = {
 const OTHER_WHY = { customer_roles_unknown: true, 'unreadable date': true, no_rule_named: true, not_gathered: true, unreadable: true, empty: true } as const
 const why = oneOf({ ...RULE_WHY, ...LINE_WHY, ...COUPON_WHY, ...DUTY_WHY, ...OTHER_WHY })
 
-const REJECTIONS: Record<CouponRejection, true> = {
+export const REJECTIONS: Record<CouponRejection, true> = {
   not_found: true, expired: true, minimum_spend: true, maximum_spend: true, not_applicable: true, already_applied: true, individual_use: true,
 }
 const FAILURES: Record<ProviderFailureReason, true> = { timeout: true, error: true, unconfigured: true, not_requested: true, other: true }

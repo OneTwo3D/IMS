@@ -625,6 +625,22 @@ export const apiRouteAuthPolicy = {
     access: 'authenticated',
     reason: 'Requires an authenticated admin, finance, or manager role before serving uploaded invoice PDFs.',
   },
+  '/api/shop/v1/carts': {
+    access: 'shop-service',
+    reason: 'Shop API: authenticated by the shop service credential (shopRoute), 404 while cart_engine_enabled is off; creates a basket, for a guest or for the customer the webshop names.',
+  },
+  '/api/shop/v1/carts/[id]': {
+    access: 'shop-service',
+    reason: 'Shop API: shop service credential (shopRoute) and the basket owner header, else 404; reads and changes one basket with its contact data and addresses.',
+  },
+  '/api/shop/v1/carts/[id]/lines': {
+    access: 'shop-service',
+    reason: 'Shop API: shop service credential (shopRoute) and the basket owner header, else 404; replaces the lines of one basket.',
+  },
+  '/api/shop/v1/carts/[id]/quote': {
+    access: 'shop-service',
+    reason: 'Shop API: shop service credential (shopRoute) and the basket owner header, else 404; prices one basket, which can ask billed providers, and writes nothing.',
+  },
   '/api/shop/v1/meta': {
     access: 'shop-service',
     reason: 'Shop API: authenticated by the shop service credential (shopRoute), 404 while cart_engine_enabled is off; the enabled currencies and the hold time, no customer data.',

@@ -37,7 +37,8 @@ export type IncompleteReason =
   | 'no_lines' | 'no_address' | 'product_unavailable' | 'no_exchange_rate' | 'unsupported_rule' | 'unsupported_coupon'
   | 'shipping_unavailable' | 'shipping_not_chosen' | 'shipping_option_unknown' | 'tax_rate_missing' | 'duty_unavailable' | 'balance_unavailable'
 
-export type AddressPart = 'country' | 'state' | 'postcode'
+export const ADDRESS_PART_NAMES = ['country', 'state', 'postcode'] as const
+export type AddressPart = (typeof ADDRESS_PART_NAMES)[number]
 
 /**
  * What a reason is about, for a program to act on; the reason stays the stable code. A reason without something to point at has none, and one reason

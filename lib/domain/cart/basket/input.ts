@@ -6,16 +6,18 @@ import type { QuoteAddress } from '../quote/types'
  * names everything that is wrong. A fault holds a path and a code, never the entered value: not even an unknown key, which is caller text too.
  */
 
-export type CartFaultWhy =
-  | 'required' // absent, null or empty where a value is needed
-  | 'format' // the wrong type, a form that is not accepted, a control character or half of a surrogate pair
-  | 'not_whole' // a number with a fraction
-  | 'out_of_range'
-  | 'too_long'
-  | 'too_many'
-  | 'unknown_key' // the object at `field` has a key that is not one of its own
-  | 'unknown' // no record of that id can own a basket
-  | 'not_enabled' // a currency that is not active
+export const CART_FAULT_WHYS = [
+  'required', // absent, null or empty where a value is needed
+  'format', // the wrong type, a form that is not accepted, a control character or half of a surrogate pair
+  'not_whole', // a number with a fraction
+  'out_of_range',
+  'too_long',
+  'too_many',
+  'unknown_key', // the object at `field` has a key that is not one of its own
+  'unknown', // no record of that id can own a basket
+  'not_enabled', // a currency that is not active
+] as const
+export type CartFaultWhy = (typeof CART_FAULT_WHYS)[number]
 
 export type CartFault = { field: string; why: CartFaultWhy }
 
@@ -24,13 +26,18 @@ export const MAX_LINE_QUANTITY = 9999
 export const MAX_CART_CODES = 20
 /** The greatest length of a list as it is given: over it the list is refused as a whole, so that the faults of one call stay few. */
 const MAX_GIVEN = { lines: 1000, codes: 200 }
-const MAX = { code: 64, name: 200, email: 254, phone: 50, businessId: 40, addressPart: 200, optionId: 200, productId: 200 }
+const MAX = { code: 64, name: 200, email: 254, phone: 50, businessId: 40, addressPart: 200, optionId: 200, productId: 200, customerId: 200 }
+export { MAX as CART_TEXT_LIMITS }
+/** A customer id that can be sent in the X-Cart-Customer header: visible ASCII, at most `MAX.customerId` characters. */
+export const CUSTOMER_ID = new RegExp(`^[\\x21-\\x7e]{1,${MAX.customerId}}$`)
 
 // Control characters, and a lone surrogate (with /u a whole pair is one character and does not match): the database refuses it or changes it.
 const UNSTORABLE = /[\p{Cc}\p{Cs}]/u
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const CHANNEL = /^[a-z][a-z0-9_-]{0,31}$/
 const ADDRESS_PARTS = ['state', 'postcode', 'city', 'line1', 'line2', 'company'] as const
+export const ADDRESS_KEYS = ['country', ...ADDRESS_PARTS]
+export const CONTACT_KEYS = ['name', 'email', 'phone']
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 
@@ -86,8 +93,9 @@ export function checkNewOwner(value: unknown, faults: CartFault[]): { customerId
     return null
   }
   const id = owner.customerId
-  if (id !== '' && isStorableText(id)) return { customerId: id }
-  faults.push({ field: 'customerId', why: id === undefined || id === null || id === '' ? 'required' : 'format' })
+  if (typeof id === 'string' && CUSTOMER_ID.test(id)) return { customerId: id }
+  const why: CartFaultWhy = id === undefined || id === null || id === '' ? 'required' : typeof id === 'string' && id.length > MAX.customerId ? 'too_long' : 'format'
+  faults.push({ field: 'customerId', why })
   return null
 }
 
@@ -150,7 +158,7 @@ function checkAddress(value: unknown, field: string, faults: CartFault[]): Prism
     faults.push({ field, why: 'format' })
     return Prisma.DbNull
   }
-  keysAreOf(value, ['country', ...ADDRESS_PARTS], field, faults)
+  keysAreOf(value, ADDRESS_KEYS, field, faults)
   const before = faults.length
   const country = requiredText(value.country, `${field}.country`, MAX.addressPart, faults)
   if (faults.length === before && !/^[A-Z]{2}$/.test(country!)) faults.push({ field: `${field}.country`, why: 'format' })
@@ -174,7 +182,7 @@ function checkContact(value: unknown, faults: CartFault[]) {
     faults.push({ field: 'contact', why: 'format' })
     return {}
   }
-  keysAreOf(value, ['name', 'email', 'phone'], 'contact', faults)
+  keysAreOf(value, CONTACT_KEYS, 'contact', faults)
   const contactName = optionalText(value.name, 'contact.name', MAX.name, faults)
   const contactEmail = optionalText(value.email, 'contact.email', MAX.email, faults)
   if (contactEmail !== null && !EMAIL.test(contactEmail)) faults.push({ field: 'contact.email', why: 'format' })
@@ -182,7 +190,7 @@ function checkContact(value: unknown, faults: CartFault[]) {
   return { contactName, contactEmail, contactPhone }
 }
 
-const PATCH_KEYS = ['currency', 'customerType', 'vatNumber', 'eori', 'contact', 'shipTo', 'billTo', 'codes', 'shippingOptionId']
+export const PATCH_KEYS = ['currency', 'customerType', 'vatNumber', 'eori', 'contact', 'shipTo', 'billTo', 'codes', 'shippingOptionId']
 
 /** The columns a patch of `updateCart` writes. A key that is absent or undefined is left as it is. */
 export function checkPatch(value: unknown, faults: CartFault[]): Prisma.CartUpdateInput {

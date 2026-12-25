@@ -13,7 +13,7 @@ import { ENGINE_VERSION, type CompleteQuote, type IncompleteReason, type Quote, 
 /** The calculation of a quote: pure, the same input and facts give the same quote. */
 
 // The order reasons are listed in. A Record, so a new reason does not compile until it has a place.
-const REASON_ORDER: Record<IncompleteReason, number> = {
+export const REASON_ORDER: Record<IncompleteReason, number> = {
   no_lines: 0, no_address: 1, product_unavailable: 2, no_exchange_rate: 3, unsupported_rule: 4, unsupported_coupon: 5,
   shipping_unavailable: 6, shipping_not_chosen: 7, shipping_option_unknown: 8,
   tax_rate_missing: 9, duty_unavailable: 10, balance_unavailable: 11,

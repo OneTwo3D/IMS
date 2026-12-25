@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. All nine steps of the calculation and the gathering of their facts are written. The callers are the staff test quote (see The staff test quote) and the comparison of the engine's quotes with shop orders (see The comparison run: an hourly job and a command); neither runs or is reachable while the engine is off. The live providers are Calcurates for shipping prices and Dutify for duty, used by the comparison run and, where staff ask for them, by the test quote. No checkout or shop uses the engine.
+The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. All nine steps of the calculation and the gathering of their facts are written. The callers are the staff test quote (see The staff test quote) and the comparison of the engine's quotes with shop orders (see The comparison run: an hourly job and a command); neither runs or is reachable while the engine is off. The live providers are Calcurates for shipping prices and Dutify for duty, used by the comparison run and, where staff ask for them, by the test quote. The shop API's basket routes (`shop-api.md`) price baskets with it; no checkout exists, and no shop calls them while the switch is off.
 
 Code is in `lib/domain/cart/`. It may import IMS domain code; no other code under `lib/` may import it (lint and a test enforce this).
 
@@ -495,7 +495,7 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 
 ## Basket service
 
-`lib/domain/cart/basket/service.ts` creates, reads, changes and quotes baskets (`createCart`, `getCart`, `replaceCartLines`, `updateCart`, `quoteCart`); `cartToQuoteInput` turns a basket into the input of `quote`. Nothing calls it yet. It logs nothing.
+`lib/domain/cart/basket/service.ts` creates, reads, changes and quotes baskets (`createCart`, `getCart`, `replaceCartLines`, `updateCart`, `quoteCart`); `cartToQuoteInput` turns a basket into the input of `quote`. The shop API's basket routes call it (`shop-api.md`). It logs nothing.
 
 **Ownership.** A basket is a customer's or a guest's, as `owner.kind` says. A guest gets a random token of 64 hex characters once, from `createCart`; only its SHA-256 is stored. A wrong token, another customer, a guest asking for a customer's basket and an id that does not exist all get the same `not_found`. A customer who does not exist and one who was anonymised cannot open a basket, and get the same answer.
 
@@ -533,9 +533,11 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 | `unknown` | No record of that id can own a basket. |
 | `not_enabled` | The currency is not active. |
 
+A new basket's customer id must be one the `X-Cart-Customer` header can carry: 1 to 200 visible ASCII characters (`too_long`, `format`).
+
 ## Shared sources for baskets
 
-`shopQuoteDeps()` (`lib/domain/cart/quote/shop-deps.ts`) gives the sources that price a shop basket. They are those of `liveQuoteDeps` without the daily call budgets (a basket is never refused because a comparison used them up), and what they share is one for the whole process. No route uses them yet. The comparison run and the staff test quote keep their own sources, made new each time.
+`shopQuoteDeps()` (`lib/domain/cart/quote/shop-deps.ts`) gives the sources that price a shop basket. They are those of `liveQuoteDeps` without the daily call budgets (a basket is never refused because a comparison used them up), and what they share is one for the whole process. The shop API's quote route uses them. The comparison run and the staff test quote keep their own sources, made new each time.
 
 **Remembered** (`providers/remembered.ts`):
 
@@ -559,7 +561,7 @@ So **a changed discount rule, product category or customer role is seen after at
 
 ## Shop API: access
 
-The webshop talks to the IMS under `/api/shop/v1/`. So far the only route is `GET /api/shop/v1/meta`, which answers `{ "apiVersion": 1, "currencies": [...], "holdMinutes": 15 }` (the enabled currencies, the base currency first).
+The webshop talks to the IMS under `/api/shop/v1/`. The routes, their bodies, answers and error codes are in `shop-api.md`.
 
 **The switch.** While `cart_engine_enabled` is off, every route answers 404, with or without a credential, and our code looks at nothing of the request. (A path or method that no route has keeps the framework's own answer.)
 
