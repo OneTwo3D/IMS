@@ -57,18 +57,43 @@ export async function pushShipmentCompletionToShopping(input: ShipmentCompletion
     return
   }
   let failure: string | null = null
+  const startedAt = new Date()
   try {
     const result = await pushOrderDeliveryMetadata(input.orderId)
-    if (!result.success && !result.skipped) failure = result.error ?? 'unknown error'
+    // Shadowed by the outbound write hold is not a failure: nothing was to be sent.
+    if (!result.success && !result.skipped && !result.shadowed) failure = result.error ?? 'unknown error'
   } catch (syncError) {
     console.error(syncError)
     failure = syncError instanceof Error ? syncError.message : String(syncError)
   }
   if (failure === null || !input.reportTrackingFailure) return
+  await reportTrackingNotSent(input.orderId, failure, startedAt)
+}
+
+async function reportTrackingNotSent(orderId: string, failure: string, startedAt: Date): Promise<void> {
+  let orderRef = orderId
+  try {
+    const { db } = await import('@/lib/db')
+    // The WooCommerce connector writes its own warning when reading or writing the shop order fails.
+    const said = await db.activityLog.findFirst({
+      where: { entityType: 'SALES_ORDER', entityId: orderId, action: 'wc_tracking_push_failed', createdAt: { gte: startedAt } },
+      select: { id: true },
+    })
+    if (said) return
+    const order = await db.salesOrder.findUnique({
+      where: { id: orderId },
+      select: { orderNumber: true, externalOrderNumber: true, trackingNumber: true, shipments: { where: { status: 'SHIPPED' }, select: { trackingNumber: true } } },
+    })
+    // Some refusals come before the tracking is looked at (no connector): with no number there was nothing to send.
+    if (order && !order.trackingNumber && !order.shipments.some((shipment) => shipment.trackingNumber)) return
+    orderRef = order?.orderNumber ?? order?.externalOrderNumber ?? orderId
+  } catch (error) {
+    console.error(error)
+  }
   await logActivity({
-    entityType: 'SALES_ORDER', entityId: input.orderId, action: 'withdrawal_tracking_not_sent',
+    entityType: 'SALES_ORDER', entityId: orderId, action: 'withdrawal_tracking_not_sent',
     tag: 'sync', level: 'WARNING',
-    description: `The tracking numbers of order ${input.orderId} were not sent to WooCommerce (${failure}). IMS may not try again for this order: add them to the shop order in WooCommerce if they are missing there.`,
+    description: `The tracking numbers of order ${orderRef} were not sent to WooCommerce (${failure}). IMS may not try again for this order: add them to the shop order in WooCommerce if they are missing there.`,
     resolveUser: false,
   }).catch(() => {})
 }

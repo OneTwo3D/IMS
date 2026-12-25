@@ -93,7 +93,7 @@ export function canRefundOrder(input: {
 export const FINISH_THROUGH_ALLOCATED_STATUSES: ReadonlySet<string> = new Set(['PROCESSING', 'ON_HOLD'])
 
 export const FINISH_WITHDRAWAL_REFUSAL =
-  'This order is under an EU withdrawal hold, so it cannot be marked as shipped. If the request was rejected or otherwise resolved, use Release withdrawal hold on the order, then mark it as shipped. If it is not decided yet, decide it first.'
+  'This order is under an EU withdrawal hold, so it cannot be marked as shipped. If the request was rejected or otherwise resolved, use Release withdrawal hold on the order, then mark it as shipped. If it is not decided yet, decide it in WooCommerce first.'
 
 /** Finished statuses, in which an approved withdrawal's hold marker has nothing left to hold. */
 const FINISHED_STATUSES: ReadonlySet<string> = new Set(['SHIPPED', 'COMPLETED', 'DELIVERED'])

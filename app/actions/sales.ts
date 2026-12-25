@@ -109,6 +109,7 @@ import { multiComponentTaxRateNames } from '@/lib/accounting/multi-component-war
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { enqueueStockSync } from '@/lib/shopping'
 import { pushShipmentCompletionToShopping, scheduleManualShipCompletion } from '@/lib/fulfillment/shipment-completion-push'
+import { warnShopStatusAfterApprovedWithdrawal } from '@/lib/domain/sales/withdrawal-shop-warning'
 import { attemptShoppingStatusPushAfterCommit, scheduleManualStatusPush, type ShoppingStatusPushRef } from '@/lib/fulfillment/order-status-push'
 import { isSellableProductStatus } from '@/lib/products/lifecycle'
 import {
@@ -3310,17 +3311,8 @@ export async function applySalesOrderStatusTransition(
       description: `Updated sales order ${statusOrderRef} status to ${targetStatus}`,
       metadata: { orderNumber: statusOrderRef, previousStatus: previousStatusForLog, newStatus: targetStatus },
     })
-    // No completion or hold release was queued for this shop order, so it can still read On Hold or Processing there.
-    if (targetStatus === 'SHIPPED' && withdrawalApproved && pushStatusToShopping && previousStatusForLog !== 'SHIPPED') {
-      await logActivity({
-        entityType: 'SALES_ORDER',
-        entityId: id,
-        action: 'withdrawal_finished_check_shop_status',
-        tag: 'sync',
-        level: 'WARNING',
-        description: `Order ${statusOrderRef} was marked as shipped after its EU withdrawal request was approved. IMS did not ask WooCommerce to change the shop order. Check the status of the order in WooCommerce and correct it there if needed.`,
-        metadata: { orderNumber: statusOrderRef },
-      })
+    if (targetStatus === 'SHIPPED' && withdrawalApproved && pushStatusToShopping) {
+      await warnShopStatusAfterApprovedWithdrawal(id, statusOrderRef)
     }
 
     // Push status back to the order's shopping connector(s) (fire-and-forget).

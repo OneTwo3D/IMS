@@ -137,4 +137,5 @@ test('the withdrawal hold badge and its release button go only from a finished o
 test('the refusal under a withdrawal hold names the release, which is the remedy after a rejected request', () => {
   assert.match(FINISH_WITHDRAWAL_REFUSAL, /rejected.*Release withdrawal hold/)
   assert.doesNotMatch(FINISH_WITHDRAWAL_REFUSAL, /request that is not decided yet/)
+  assert.match(FINISH_WITHDRAWAL_REFUSAL, /decide it in WooCommerce/)
 })
