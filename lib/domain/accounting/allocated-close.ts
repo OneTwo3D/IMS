@@ -2,6 +2,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { proveAllocationDebitPosting } from '@/lib/domain/accounting/allocation-debit-posting-proof'
 import { recordedAllocatedRelief } from '@/lib/domain/sales/allocation-service'
+import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 
 /**
  * CLOSING ALLOCATED INVENTORY ON AN ORDER'S LAST SHIPMENT.
@@ -93,7 +94,7 @@ export async function reportAllocatedBelowZero(tx: Prisma.TransactionClient, ord
       action: ALLOCATED_BELOW_ZERO_ACTION,
       tag: 'accounting',
       level: 'WARNING',
-      description: `Nothing is left to ship on this order, but £${(-balance).toFixed(2)} more has been credited out of Allocated Inventory than was debited for it (before today's journal). IMS has not corrected this. Check the order's journals, then post DR Allocated Inventory / CR Inventory by hand if the difference is real.`,
+      description: withLedgerCheck(`Nothing is left to ship on this order, but £${(-balance).toFixed(2)} more has been credited out of Allocated Inventory than was debited for it (before today's journal). IMS has not corrected this. Check the order's journals, then post DR Allocated Inventory / CR Inventory by hand if the difference is real.`),
       metadata: { orderId, balance },
     },
   })
