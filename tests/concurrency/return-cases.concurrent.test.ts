@@ -186,9 +186,15 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
 
       const p = await order('lock-approve', [{ productId: widget, qty: 1 }])
       const opened = await open(p.id, [{ salesOrderLineId: p.lineIds[0]!, qty: 1 }])
-      const approved = await whileLocked(p.id, async () => undefined, () => service.approveReturnCase(opened.id, { actorId: null }, now))
+      const approved = await whileLocked(
+        p.id,
+        (tx) => tx.shipment.create({ data: { orderId: p.id, warehouseId, status: 'SHIPPED', shippedAt: now, lines: { create: [{ lineId: p.lineIds[0]!, productId: widget, qty: '1' }] } } }),
+        () => service.approveReturnCase(opened.id, { actorId: null }, now),
+      )
       assert.equal(approved.early, false, 'the approval waited for the order lock')
       assert.equal(approved.error, null)
+      // The approval saw the dispatch its holder committed: send it back, do not cancel it.
+      assert.deepEqual(await routes(opened.id), ['RETURN:1'])
     })
 
     await t.test('two cases opened at once on one order get different numbers', async () => {
