@@ -82,6 +82,7 @@ export async function loadIncompleteLines(): Promise<ShortLine[]> {
         qtyOrdered: line.qty.toString(),
         qtyReceived: line.qtyReceived.toString(),
         qtyShort: floorQuantity(short.total, 4).toString(),
+        qtyAwaitingReplacement: floorQuantity(short.awaitingReplacement, 4).toString(),
         since: po.receipts[0]?.receivedAt.toISOString() ?? null,
         comingLater: note ? { qty: note.qty.toString(), note: note.note, at: note.createdAt.toISOString() } : null,
       }]

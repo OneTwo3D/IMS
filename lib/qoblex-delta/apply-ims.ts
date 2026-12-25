@@ -156,8 +156,15 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
     if (booked.length === 0) return 'none'
     if (booked.some((m) => m.referenceId !== poId)) return 'other-order'
     // Compared as sets of lines: Qoblex may list the same lines in another order. A quantity of zero at the stock scale books no movement.
-    const signature = (rows: Array<{ productId: string; warehouseId: string | null; qty: Parameters<typeof toDecimal>[0] }>) =>
-      rows.map((r) => ({ ...r, qty: roundQuantity(toDecimal(r.qty), 6) })).filter((r) => r.qty.gt(0)).map((r) => `${r.productId}@${r.warehouseId}=${r.qty.toString()}`).sort().join(',')
+    // Added up per product and warehouse: one line can be booked as several movements (a receipt that includes supplier replacements).
+    const signature = (rows: Array<{ productId: string; warehouseId: string | null; qty: Parameters<typeof toDecimal>[0] }>) => {
+      const sums = new Map<string, ReturnType<typeof toDecimal>>()
+      for (const row of rows) {
+        const key = `${row.productId}@${row.warehouseId}`
+        sums.set(key, (sums.get(key) ?? toDecimal(0)).add(roundQuantity(toDecimal(row.qty), 6)))
+      }
+      return [...sums].filter(([, qty]) => qty.gt(0)).map(([key, qty]) => `${key}=${qty.toString()}`).sort().join(',')
+    }
     if (signature(booked.map((m) => ({ productId: m.productId, warehouseId: m.toWarehouseId, qty: m.qty }))) !== signature(wanted)) return 'other-content'
     // Movements name no order line, so two lines of one product are told apart by the receipt record. A receipt booked before receipts carried the token has none.
     const receipt = await db.purchaseReceipt.findUnique({ where: { externalKey: manualReceiptKey(token) }, select: { lines: { select: { poLineId: true, warehouseId: true, qtyReceived: true } } } })

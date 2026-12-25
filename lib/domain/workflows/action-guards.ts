@@ -116,6 +116,18 @@ export function validatePurchaseReceiptStatusUpdate(
   return validatePurchaseOrderStatusTransition(from, to)
 }
 
+/** The order statuses a supplier replacement may reopen for receiving although the transition table gives them no way back. */
+const REPLACEMENT_REOPENABLE_PO_STATUSES: ReadonlySet<string> = new Set(['RECEIVED', 'INVOICED'])
+
+/**
+ * A SUPPLIER REPLACEMENT RETURN ONLY: a fully received order expects goods again. Deliberately not in the transition table, which the WMS
+ * book-in and the alignment write through: nothing else may take a RECEIVED or INVOICED order back to PARTIALLY_RECEIVED.
+ */
+export function validateReplacementReopen(from: string): WorkflowTransitionGuardResult {
+  if (REPLACEMENT_REOPENABLE_PO_STATUSES.has(from)) return { success: true }
+  return { success: false, error: `Cannot reopen a purchase order for a supplier replacement from ${from}` }
+}
+
 export function validateShipmentStatusTransition(
   from: string,
   to: string,

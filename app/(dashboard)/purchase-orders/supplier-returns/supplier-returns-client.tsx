@@ -76,6 +76,7 @@ export function SupplierReturnsClient({ list }: { list: SupplierReturnList }) {
           </span>
         )}
       </div>
+      {item.outcome && <p className="text-xs">{item.outcome === 'REPLACEMENT' ? 'Replacement requested' : 'Credit requested'}</p>}
       {item.reason && <p className="text-xs"><span className="text-muted-foreground">Reason: </span>{item.reason}</p>}
       {item.notes && <p className="text-xs text-muted-foreground">{item.notes}</p>}
       <div className="overflow-x-auto">

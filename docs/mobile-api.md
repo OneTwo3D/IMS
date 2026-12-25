@@ -133,6 +133,7 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 
 - One item per line. The order with the oldest last receipt comes first, one without a receipt last; the lines of an order are in its own line order.
 - `qtyShort` is the outstanding quantity, as `qtyOutstanding` in `GET /pos/:id` (cut to 4 decimals; a line with 0.0001 or less is not listed). It is not always `qtyOrdered - qtyReceived`: `qtyReceived` is what is booked as received on the line, and units a warehouse connector brought in another way are not in it, while `qtyShort` allows for them.
+- `qtyAwaitingReplacement` (decimal string) is the part of `qtyShort` that is returned goods the supplier still has to send again; `"0"` when there are none. `GET /pos/:id` lines carry the same field beside `qtyOutstanding`. A replacement can be outstanding on an order whose lines were all received before.
 - `since` is the last receipt on the order, `null` when there is none.
 - `name` is the line's own description where it has one, else the product's name, as in `GET /pos/:id`.
 - `comingLater` is the newest note on the line, or `null`. `note` may be `null`. `qty` (decimal string) is the quantity that was short when the note was written; after a part receipt it can be more than `qtyShort`.
@@ -147,13 +148,14 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 
 ## Returning to the supplier
 
-`GET /meta` has `supplierReturnOutcomes: ('CREDIT' | 'REPLACEMENT')[]` (what can be asked of the supplier; empty = off, show only what is listed) and `supplierReturnReasons: { id, name }[]` (the active reasons, in their order, from Settings > Inventory). They are `["CREDIT"]` and the reasons when the role may receive purchase orders (`purchasing.receive`, which the Warehouse role has) and at least one reason is active, else both `[]`. `REPLACEMENT` is not offered yet. A server without these fields has neither route. No response carries a cost, a price or customer data.
+`GET /meta` has `supplierReturnOutcomes: ('CREDIT' | 'REPLACEMENT')[]` (what can be asked of the supplier; empty = off, show only what is listed) and `supplierReturnReasons: { id, name }[]` (the active reasons, in their order, from Settings > Inventory). They are `["CREDIT", "REPLACEMENT"]` and the reasons when the role may receive purchase orders (`purchasing.receive`, which the Warehouse role has) and at least one reason is active, else both `[]`. A server without these fields has neither route. No response carries a cost, a price or customer data.
 
 - Both routes need `purchasing.receive` (`403 forbidden`). `warehouseId` is the goods-in warehouse or the quarantine warehouse the IMS runs itself; any other is `422 refused`.
 - `GET /supplier-returns/sources` needs no PIN. It lists the purchase order lines the product can be returned from, out of that warehouse, newest receipt first. `returnable` (decimal string, at most 4 decimals) is the smallest of: received minus returned on the line; on hand minus reserved minus open quarantine holds in that warehouse; and the stock there that is still attributable to the line. A line with nothing is left out, and so are orders that are cancelled, closed or fully returned. Stock without a purchase order (opening stock, adjustments) gives an empty list. The IMS moves and consumes the oldest stock first, so with several orders in stock the order shown need not be the one on the parcel: let the operator choose by the supplier's paperwork.
 - `POST /supplier-returns` needs a PIN sign-in while the scanner asks for one (`403 pin_required`). Body: `requestId`, `poLineId`, `warehouseId`, `qty` (at least 0.0001, at most 4 decimals), `outcome`, `reasonId`, and an optional `note` (plain text, at most 500 characters after trimming). Anything else is `400 invalid`.
-- The same limits are applied again inside the booking: `422 refused` when the quantity is no longer returnable. It never releases stock reserved for orders and never takes held stock (end the hold first). `422 refused` also: `outcome` `REPLACEMENT`, a reason that is not active, an order in a status that takes no returns. `404 not_found`: unknown line.
-- It books the purchase order page's return: the stock leaves when this is booked (not when the parcel is posted), a draft supplier credit note is made where the IMS can work one out (otherwise Finance enters it), and `reference` is the return's. The reason's name and the note are kept on the return, and the reason's name goes into the credit note's reason.
+- The same limits are applied again inside the booking: `422 refused` when the quantity is no longer returnable. It never releases stock reserved for orders and never takes held stock (end the hold first). `422 refused` also: a reason that is not active, an order in a status that takes no returns. `404 not_found`: unknown line.
+- `outcome` `CREDIT` asks the supplier to credit the goods. `outcome` `REPLACEMENT` asks for them to be sent again: the order line reopens, the order stays open until they arrive, no supplier credit note is made, and they are received like any other goods on the order, at the value they left at.
+- It books the purchase order page's return: the stock leaves when this is booked (not when the parcel is posted), for a credit, a draft supplier credit note is made where the IMS can work one out (otherwise Finance enters it), and `reference` is the return's. The reason's name and the note are kept on the return, and the reason's name goes into the credit note's reason.
 - A scanner return cannot be undone.
 
 ## App update
@@ -363,7 +365,7 @@ type TransferForReceipt = ExpectedTransfer & {
 }
 type ShortLine = {
   poId: string; poLineId: string; reference: string; supplier: string; productId: string; sku: string; name: string
-  barcode: string | null; imageUrl: string | null; qtyOrdered: string; qtyReceived: string; qtyShort: string
+  barcode: string | null; imageUrl: string | null; qtyOrdered: string; qtyReceived: string; qtyShort: string; qtyAwaitingReplacement: string
   since: string | null; comingLater: { qty: string; note: string | null; at: string } | null
 }
 type SupplierReturnSource = { poId: string; poLineId: string; reference: string; supplier: string; receivedAt: string | null; returnable: string }
@@ -383,6 +385,6 @@ type GoodsInItem = { productId: string; sku: string; name: string; barcode: stri
 type ExpectedPo = { id: string; reference: string; supplier: string; status: string; expectedDelivery: string | null; trackingNumber: string | null; linesOpen: number }
 type PoForReceipt = ExpectedPo & {
   destinationWarehouseId: string
-  lines: { id: string; productId: string; sku: string; name: string; barcode: string | null; qtyOrdered: string; qtyOutstanding: string }[]
+  lines: { id: string; productId: string; sku: string; name: string; barcode: string | null; qtyOrdered: string; qtyOutstanding: string; qtyAwaitingReplacement: string }[]
 }
 ```
