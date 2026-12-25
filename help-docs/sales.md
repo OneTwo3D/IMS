@@ -270,10 +270,14 @@ Services and fees on an order (a delivery charge, for example) never need a ship
 **Finishing an order that was only partly shipped.** An order that still owes units cannot be set to **Shipped**: IMS refuses and names the units. Doing it would leave their allocated stock value and deferred revenue open in the accounts.
 
 1. If the rest will be sent, ship it (**Create Shipments**, then **Ship**). The order moves to Shipped by itself.
-2. If the rest will never be sent, use **Refund** on the order for those units and answer that the goods did **not** come back. This creates a credit note and releases the stock.
+2. If the rest will never be sent, use **Refund** on the order for those units (it is offered on a partly shipped order that is Processing, On Hold, Allocated, Picking or Packing, and needs the permission to refund) and answer that the goods did **not** come back. This creates a credit note and releases the stock.
 3. Then press **Mark as shipped**. The button appears once every shipment has left and nothing is owed. It needs the permission to process sales. The customer may get a dispatch e-mail. For a shop order IMS also asks WooCommerce to complete it; nothing is sent while sending to WooCommerce is on hold, and an order that is cancelled or fully refunded there is left as it is. The button is not shown on an archived order.
 
-If a refund on the order still has accounting to finish, the order cannot be marked as shipped yet. IMS retries it by itself every 15 minutes while accounting sync is on; **Retry Accounting** does the same at once (it needs the permission to refund).
+**Mark as shipped** is also offered when such an order is **Processing** or **On Hold**, under the same checks. There is no direct step from those statuses, so IMS moves the order to Allocated and then to Shipped in one go; if the second step is refused, nothing changes. On an On Hold order this **releases the hold**. For a shop order IMS first asks WooCommerce to take the order off hold, which it does only for a hold IMS put there: an order WooCommerce holds by itself (for example an unpaid bank transfer) stays On Hold there and the completion appears under *Sync exceptions*. It is not offered while the order is held for an EU withdrawal request. On a **Processing** order in this state **Allocate** has nothing to do, and the page says so.
+
+Marking an order as shipped copies the tracking numbers of its parcels to the order (several are separated by commas; a number the order already holds is kept) and dates the order's despatch with the latest parcel's.
+
+If a refund on the order still has accounting to finish, the order cannot be marked as shipped yet. IMS retries it by itself every 15 minutes while accounting sync is on; **Retry Accounting** does the same at once (the button needs the permission to refund and an accounting connector).
 
 A partial refund of an amount only (no quantities) does not reduce what is owed.
 
@@ -389,7 +393,7 @@ shipment can never go back to being a draft. So **Reopen for repack** is offered
 packed shipment that holds units a refund removed, which could not be dispatched anyway. Reopening it
 turns it back into a draft and, in the same step, releases the refunded units' reservation. Then unpack
 the parcel and use **Create Shipments** to build what is still owed. It is refused while a refund on the order still has accounting to
-finish: IMS retries it every 15 minutes while accounting sync is on, or use **Retry Accounting** first. Any other shipment on such an order
+finish: IMS retries it every 15 minutes while accounting sync is on, or use **Retry Accounting** first (the button needs the permission to refund and an accounting connector). Any other shipment on such an order
 is not offered the button: it can be dispatched as it is.
 
 Once nothing committed is left, the draft shows a **Finish repack recovery** button, which runs the
@@ -577,7 +581,7 @@ chargeback, shipped units are counted first. A refund from the shop follows its 
 they were booked. A refund whose accounting released Allocated Inventory cannot be deleted afterwards, and that now includes a refund
 without a return on a partly shipped line.
 
-A refund of units that never shipped only releases the demand: the stock was never taken out of the warehouse, so there is nothing to put back and no stock is returned for those units. For a WooCommerce refund see *Which units a WooCommerce refund cancels*. The refund button is available once an order has shipped, on a partly shipped order that is still Allocated, Picking or Packing, or to top up an order that is already partly refunded.
+A refund of units that never shipped only releases the demand: the stock was never taken out of the warehouse, so there is nothing to put back and no stock is returned for those units. For a WooCommerce refund see *Which units a WooCommerce refund cancels*. The refund button is available, to a user with the permission to refund, once an order has shipped, on a partly shipped order that is still Processing, On Hold, Allocated, Picking or Packing, or to top up an order that is already partly refunded.
 
 #### Which units a WooCommerce refund cancels
 

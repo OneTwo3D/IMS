@@ -29,7 +29,7 @@ import type { WmsOrderStatusView } from '@/app/actions/wms-order-status'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
 import { enabledWmsConnectorId } from '@/lib/connectors/wms/enabled-connector'
 import { findOrderShipmentShortfall } from '@/lib/domain/sales/shipment-service'
-import { owedUnitsRefusal } from '@/lib/domain/sales/fulfilment-summary'
+import { FINISH_THROUGH_ALLOCATED_STATUSES, FINISH_WITHDRAWAL_REFUSAL, owedUnitsRefusal, parcelCompletionFields } from '@/lib/domain/sales/fulfilment-summary'
 import { findWaitingRefund, isWaitingRefund } from '@/lib/domain/sales/refund-staging-pending'
 import { WAITING_REFUND_JOURNAL_UNSETTLED, WAITING_REFUND_REFUSAL } from '@/lib/domain/sales/waiting-refund-text'
 import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
@@ -955,7 +955,7 @@ export type SoListResult = ListPage & {
  */
 /** The fulfilment chip needs the order's remaining quantity only when every parcel has left yet the order has not advanced. */
 async function attachShipmentOutstanding(row: SoRow): Promise<void> {
-  if (!['ALLOCATED', 'PICKING', 'PACKING'].includes(row.status)) return
+  if (!['ALLOCATED', 'PICKING', 'PACKING'].includes(row.status) && !FINISH_THROUGH_ALLOCATED_STATUSES.has(row.status)) return
   if (row.shipmentStatuses.length === 0 || row.shipmentStatuses.some((st) => st !== 'SHIPPED')) return
   const shortfall = await findOrderShipmentShortfall(db, row.id)
   row.shipmentOutstandingQty = (shortfall ?? []).reduce((sum, l) => sum + l.outstandingQty, 0)
@@ -2742,6 +2742,18 @@ export async function updateSalesOrderStatus(
 }
 
 /**
+ * The order page's "Mark as shipped": every parcel has left and nothing is owed. From ALLOCATED, PICKING or PACKING it is the
+ * ordinary move to SHIPPED. From PROCESSING or ON_HOLD, which have no direct step, the order goes through ALLOCATED in the
+ * same transaction, so a refusal of the second step leaves it (and a hold) exactly as it was.
+ */
+export async function markSalesOrderShipped(id: string): Promise<{ success: boolean; error?: string }> {
+  return applySalesOrderStatusTransition(id, 'SHIPPED', undefined, {
+    pushStatusToWooCommerce: true,
+    throughAllocated: true,
+  })
+}
+
+/**
  * Close a PARTLY SHIPPED order WITHOUT a refund once its accounting invoice has been voided or deleted: status COMPLETED, the
  * unshipped reservation released, the open Allocated Inventory debit of the unshipped part reversed (see
  * `closeOrderWithoutRefundInTx` and lib/domain/sales/no-refund-close.ts for who qualifies). No refund and no credit note is
@@ -2791,7 +2803,9 @@ export async function applySalesOrderStatusTransition(
   // CURRENT status under the order lock and a non-null answer fails the transition (see updateSalesOrderStatusUnderLock).
   // `releasedAt` (honoured only with the full bypass token, like every system-only option here): when the storefront moved the order to processing (its paid time), so
   // the confirmation of an order that was imported held is judged on the release and never on a later observation of it.
-  options?: { pushStatusToWooCommerce?: boolean; internalBypassToken?: symbol; guardUnderLock?: (currentStatus: string, current: { paidAt: Date | null; demotionBlocker: string | null }) => string | null; releasedAt?: Date },
+  // `throughAllocated` (SHIPPED only): a PROCESSING / ON_HOLD order takes the legal step to ALLOCATED first, in the same
+  // transaction. It adds no permission and skips no check, so it is safe to arrive over RPC.
+  options?: { pushStatusToWooCommerce?: boolean; internalBypassToken?: symbol; guardUnderLock?: (currentStatus: string, current: { paidAt: Date | null; demotionBlocker: string | null }) => string | null; releasedAt?: Date; throughAllocated?: boolean },
   // `permanent: true` marks a failure a stable business rule refused, so a caller driving this from a
   // retrying transport (the Woo webhook inbox) can acknowledge it instead of retrying forever (o3d-bx9).
 ): Promise<{ success: boolean; error?: string; permanent?: boolean }> {
@@ -2879,7 +2893,9 @@ export async function applySalesOrderStatusTransition(
       }
     }
 
-    const transition = validateManualSalesOrderStatusTransition(so.status, targetStatus, {
+    const throughAllocated = options?.throughAllocated === true && targetStatus === 'SHIPPED'
+      && FINISH_THROUGH_ALLOCATED_STATUSES.has(so.status)
+    const transition = validateManualSalesOrderStatusTransition(so.status, throughAllocated ? 'ALLOCATED' : targetStatus, {
       bypass: bypassPermission,
     })
     if (!transition.success) {
@@ -3021,7 +3037,8 @@ export async function applySalesOrderStatusTransition(
     // partially-allocated order will ever be retried, and its one-shot replenishment trigger
     // has already been consumed. Runs before the lock because autoAllocateOrder opens its own
     // transaction; see the module docstring for why this is a backstop rather than a gate.
-    if (!orderUpdated && entersFulfilment(so.status, targetStatus)) {
+    // Not for `throughAllocated`: nothing may be owed, so there is nothing to allocate.
+    if (!orderUpdated && !throughAllocated && entersFulfilment(so.status, targetStatus)) {
       await reconcileAllocationBeforeFulfilment(id)
     }
 
@@ -3033,6 +3050,17 @@ export async function applySalesOrderStatusTransition(
         storefrontCompletionKey = null // a retried callback must not inherit an aborted attempt's key
         storefrontStatusPush = null
         finalisationAllocation = null
+        // Where a `throughAllocated` move started, decided on the status read under the order lock.
+        let startedFrom: string | null = null
+        if (throughAllocated) {
+          await lockSalesOrder(tx, id)
+          const held = await tx.salesOrder.findUnique({ where: { id }, select: { status: true, withdrawalHoldAt: true, withdrawalApprovedAt: true } })
+          if (held && FINISH_THROUGH_ALLOCATED_STATUSES.has(held.status)) {
+            if (held.withdrawalHoldAt || held.withdrawalApprovedAt) throw new Error(FINISH_WITHDRAWAL_REFUSAL)
+            await updateSalesOrderStatusUnderLock(tx, { orderId: id, targetStatus: 'ALLOCATED' })
+            startedFrom = held.status
+          }
+        }
         const moved = await updateSalesOrderStatusUnderLock(tx, {
           orderId: id,
           targetStatus,
@@ -3096,9 +3124,11 @@ export async function applySalesOrderStatusTransition(
             // Releasing a hold: the IMS order leaves ON_HOLD for a despatch-pending status. A hold that already landed in
             // WooCommerce would otherwise stay on-hold in the store. The job is limited to moving an `on-hold` store order to
             // `processing` (never over a completed, refunded or cancelled one), and is dropped if the order is held again.
+            // A finish from On Hold (`throughAllocated`) releases the hold too: the shop order must leave on-hold before it can be completed.
             if (
-              beforeStatus === 'ON_HOLD'
-              && (targetStatus === 'PROCESSING' || targetStatus === 'ALLOCATED' || targetStatus === 'PICKING' || targetStatus === 'PACKING')
+              startedFrom === 'ON_HOLD'
+              || (beforeStatus === 'ON_HOLD'
+                && (targetStatus === 'PROCESSING' || targetStatus === 'ALLOCATED' || targetStatus === 'PICKING' || targetStatus === 'PACKING'))
             ) {
               storefrontStatusPush = await scheduleManualStatusPush(lockedTx as never, {
                 orderId: id, target: 'RELEASED_FROM_HOLD', enabled: ownsStorefrontStatus,
@@ -3137,7 +3167,19 @@ export async function applySalesOrderStatusTransition(
               // Closing a short order would leave the accounting of the unshipped units open (Allocated Inventory,
               // Unearned Revenue). Not permanent: it clears once the rest is shipped or refunded.
               const owed = await findOrderShipmentShortfall(lockedTx, id)
-              if (owed) throw new Error(owedUnitsRefusal(owed, beforeStatus))
+              if (owed) throw new Error(owedUnitsRefusal(owed, startedFrom ?? beforeStatus))
+              // The order's own tracking number and despatch date come from its parcels. A number the order already holds stays.
+              const parcels = parcelCompletionFields(await lockedTx.shipment.findMany({
+                where: { orderId: id, status: 'SHIPPED' },
+                select: { trackingNumber: true, shippedAt: true },
+                orderBy: { createdAt: 'asc' },
+              }))
+              if (parcels.shippedAt) data.shippedAt = parcels.shippedAt
+              if (!data.trackingNumber && parcels.trackingNumber) {
+                // Read under the order lock: an erased order is not given a tracking number again.
+                const own = await lockedTx.salesOrder.findUnique({ where: { id }, select: { trackingNumber: true, erasedAt: true } })
+                if (own && !own.trackingNumber && !own.erasedAt) data.trackingNumber = parcels.trackingNumber
+              }
               // o3d-zvec.15: the durable storefront completion commits WITH the SHIPPED flip (order row
               // already locked by updateSalesOrderStatusUnderLock; the outbox row is a leaf), and the push
               // itself happens after the commit.
@@ -3181,7 +3223,7 @@ export async function applySalesOrderStatusTransition(
           if (!allocation.success) throw new DraftFinalisationAllocationError(allocation.error ?? 'Could not allocate stock for this order')
           await queueSalesInvoiceForOrder(id, { client: tx as unknown as typeof db, enqueueInTx: true })
         }
-        return moved
+        return startedFrom ? { ...moved, previousStatus: startedFrom } : moved
       }, STOCK_TX_OPTIONS)
       previousStatusForLog = transitionResult.previousStatus
       orderUpdated = true
@@ -3250,6 +3292,12 @@ export async function applySalesOrderStatusTransition(
     // Push status back to the order's shopping connector(s) (fire-and-forget).
     // b8i6.1: routed through the facade so it dispatches to the order's actual
     // connector (WooCommerce pushes; a connector without a push port is skipped).
+    // o3d-6ldlj: CANCELLED / ON_HOLD / a released hold. The push is a durable job enqueued in the transaction above (null when
+    // this transition does not own the storefront status, the order has no link, or the status has no storefront
+    // equivalent); this is the immediate, un-awaited post-commit attempt. This used to be a fire-and-forget status push
+    // whose failure was only logged and never retried. A shipped order only has one when its hold was released on the
+    // way (`throughAllocated`), and it goes first, as the completion waits for it.
+    attemptShoppingStatusPushAfterCommit({ orderId: id, job: storefrontStatusPush })
     if (targetStatus === 'SHIPPED') {
       // o3d-zvec.15: SHIPPED goes through the one completion helper. The durable completion job was
       // enqueued inside the transaction above (tracking first, THEN the status, when it runs); this is the
@@ -3258,12 +3306,6 @@ export async function applySalesOrderStatusTransition(
         orderId: id,
         completionKey: storefrontCompletionKey,
       })
-    } else {
-      // o3d-6ldlj: CANCELLED / ON_HOLD. The push is a durable job enqueued in the transaction above (null when
-      // this transition does not own the storefront status, the order has no link, or the status has no
-      // storefront equivalent); this is the immediate, un-awaited post-commit attempt. This used to be a
-      // fire-and-forget status push whose failure was only logged and never retried.
-      attemptShoppingStatusPushAfterCommit({ orderId: id, job: storefrontStatusPush })
     }
 
     return { success: true }

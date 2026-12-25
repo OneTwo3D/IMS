@@ -1,6 +1,7 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified
 import assert from 'node:assert/strict'
 import test, { mock, type TestContext } from 'node:test'
+import { AWAITING_PAYMENT_ACTION_REFUSAL } from '@/lib/domain/sales/awaiting-payment'
 import { canMarkShipped, canRefundOrder } from '@/lib/domain/sales/fulfilment-summary'
 import { WAITING_REFUND_REFUSAL } from '@/lib/domain/sales/waiting-refund-text'
 import { BATCH_TYPES, withShopOrder, type ShopRefundScenario } from './shop-refund-fixtures'
@@ -30,6 +31,7 @@ const NOT_SHIPPED = 'An order can be completed only after it has shipped'
 const CLOSED_BOOKS = { unearned: 0, allocated: 0, cogs: 8, sales: 20 }
 
 const actions = () => import('@/app/actions/sales')
+const finish = async (s: ShopRefundScenario) => (await actions()).markSalesOrderShipped(s.orderId)
 const markShipped = async (s: ShopRefundScenario) => (await actions()).updateSalesOrderStatus(s.orderId, 'SHIPPED')
 const statusOf = async (s: ShopRefundScenario) => (await s.db.salesOrder.findUniqueOrThrow({ where: { id: s.orderId }, select: { status: true } })).status
 
@@ -47,7 +49,7 @@ async function buttons(s: ShopRefundScenario) {
   const shipments = await s.db.shipment.findMany({ where: { orderId: s.orderId }, select: { status: true } })
   return {
     refund: canRefundOrder({ status: order.status, refundStatus: order.refundStatus, partlyShipped: order.partlyShipped === true, exchangeOffered: false }),
-    markShipped: canMarkShipped({ status: order.status, shipmentStatuses: shipments.map((row) => row.status), outstandingQty: order.shipmentOutstandingQty, archived: order.archived }),
+    markShipped: canMarkShipped({ status: order.status, shipmentStatuses: shipments.map((row) => row.status), outstandingQty: order.shipmentOutstandingQty, archived: order.archived, withdrawalRequest: Boolean(order.withdrawalHoldAt) }),
   }
 }
 
@@ -68,6 +70,18 @@ async function closeAndBatch(s: ShopRefundScenario) {
   assert.equal(completed.success, true, completed.error)
   await s.batch()
   assert.equal(await statusOf(s), 'COMPLETED')
+}
+
+/** The closed books of an order refunded in IMS: its journals are sync-log rows, not the fixture's own list. */
+async function ledgerWithImsRefunds(s: ShopRefundScenario) {
+  const refunds = await s.db.salesOrderRefund.findMany({ where: { orderId: s.orderId }, select: { id: true } })
+  const rows = await s.db.accountingSyncLog.findMany({
+    where: { type: { not: 'CREDIT_NOTE' }, OR: [{ type: { in: [...BATCH_TYPES] } }, { referenceId: { in: [s.orderId, ...refunds.map((r) => r.id)] } }] },
+    select: { payload: true },
+  })
+  const lines = rows.flatMap((row) => (row.payload as { lines?: Array<{ accountCode: string; debit?: number; credit?: number }> }).lines ?? [])
+  const net = (code: string) => Math.round(lines.filter((l) => l.accountCode === code).reduce((sum, l) => sum + (l.debit ?? 0) - (l.credit ?? 0), 0) * 100) / 100
+  return { unearned: net('2100'), allocated: net('1210'), cogs: net('5000'), sales: 50 - 30 - net('4000') }
 }
 
 for (const kit of [false, true]) {
@@ -121,14 +135,7 @@ for (const kit of [false, true]) {
         assert.equal(refunded.success, true, JSON.stringify(refunded))
         assert.deepEqual(await buttons(s), { refund: true, markShipped: true })
         await closeAndBatch(s)
-        const refunds = await s.db.salesOrderRefund.findMany({ where: { orderId: s.orderId }, select: { id: true } })
-        const rows = await s.db.accountingSyncLog.findMany({
-          where: { type: { not: 'CREDIT_NOTE' }, OR: [{ type: { in: [...BATCH_TYPES] } }, { referenceId: { in: [s.orderId, ...refunds.map((r) => r.id)] } }] },
-          select: { payload: true },
-        })
-        const lines = rows.flatMap((row) => (row.payload as { lines?: Array<{ accountCode: string; debit?: number; credit?: number }> }).lines ?? [])
-        const net = (code: string) => Math.round(lines.filter((l) => l.accountCode === code).reduce((sum, l) => sum + (l.debit ?? 0) - (l.credit ?? 0), 0) * 100) / 100
-        assert.deepEqual({ unearned: net('2100'), allocated: net('1210'), cogs: net('5000'), sales: 50 - 30 - net('4000') }, CLOSED_BOOKS)
+        assert.deepEqual(await ledgerWithImsRefunds(s), CLOSED_BOOKS)
         assert.equal((await s.stockOf()).reserved, 0)
       })
     })
@@ -301,6 +308,179 @@ test('a refund whose credit note alone is held does not block Shipped', { skip }
     assert.equal(accepted.success, true, accepted.error)
     await s.batch()
     assert.deepEqual(await s.balances(), CLOSED_BOOKS)
+    assert.equal((await s.stockOf()).reserved, 0)
+  })
+})
+
+/** The IMS refund of `qty` unshipped units, priced from a zero VAT rate on the line (the order carries no tax). */
+async function refundInIms(t: TestContext, s: ShopRefundScenario, qty: number) {
+  const zero = await s.db.taxRate.create({ data: { name: `zero ${s.orderId}`, rate: 0, accountingTaxType: 'ZERORATEDOUTPUT' }, select: { id: true } })
+  t.after(() => s.db.taxRate.delete({ where: { id: zero.id } }))
+  await s.db.salesOrderLine.update({ where: { id: s.lineId }, data: { taxRateId: zero.id } })
+  return (await actions()).createRefund(s.orderId, [{ lineId: s.lineId, productId: s.productId, description: 'sh', qty, totalBase: qty * 10 }], 'Not sending the rest', undefined, { goodsCameBack: false })
+}
+
+/** A storefront link the import wrote; removed with the order's outbox rows. */
+async function shopLink(t: TestContext, s: ShopRefundScenario) {
+  const link = await s.db.shoppingOrderLink.create({ data: { orderId: s.orderId, connector: 'woocommerce', externalOrderId: `wc-${s.orderId}` }, select: { id: true } })
+  t.after(() => s.db.shoppingOrderLink.deleteMany({ where: { id: link.id } }))
+  // A shop order allocates only from storefront-synced warehouses.
+  await s.db.warehouse.update({ where: { id: s.mainId }, data: { syncToStore: true } })
+}
+
+const outboxOperations = async (s: ShopRefundScenario) =>
+  (await s.db.integrationOutbox.findMany({ where: { payloadJson: { path: ['orderId'], equals: s.orderId } }, select: { operation: true } })).map((row) => row.operation).sort()
+
+for (const held of ['PROCESSING', 'ON_HOLD'] as const) {
+  for (const kit of [false, true]) {
+    test(`${held}, partly shipped (${kit ? 'kit' : 'product'}): Refund is offered, the rest is refunded, Mark as shipped goes through Allocated`, { skip }, async (t) => {
+      await withShopOrder({ kit }, async (s) => {
+        await shopLink(t, s)
+        await twoShipped(s, true)
+        const { updateSalesOrderStatus } = await actions()
+        const moved = await updateSalesOrderStatus(s.orderId, held)
+        assert.equal(moved.success, true, moved.error)
+        assert.deepEqual(await buttons(s), { refund: true, markShipped: false })
+
+        // Still owed: the finish is refused and the order, its hold included, is left exactly as it was.
+        const before = await snapshot(s)
+        const outboxBefore = await outboxOperations(s)
+        const short = await finish(s)
+        assert.equal(short.success, false)
+        assert.match(String(short.error), /^This order still owes units .+ It cannot be marked as shipped until they are shipped or refunded\.$/)
+        assert.deepEqual(await snapshot(s), before)
+        assert.deepEqual(await outboxOperations(s), outboxBefore, 'no release was queued')
+
+        const refunded = await refundInIms(t, s, 3)
+        assert.equal(refunded.success, true, JSON.stringify(refunded))
+        assert.deepEqual(await buttons(s), { refund: true, markShipped: true })
+        assert.equal(await statusOf(s), held)
+
+        // Allocate succeeds and changes nothing (what the order page now says), and the direct move still does not exist.
+        const { autoAllocateOrder } = await import('@/app/actions/allocation')
+        const allocation = await autoAllocateOrder(s.orderId)
+        assert.deepEqual([allocation.success, allocation.allocationCount, allocation.unallocatedQty, await statusOf(s)], [true, 0, 0, held])
+        const direct = await updateSalesOrderStatus(s.orderId, 'SHIPPED')
+        assert.equal(direct.error, `Cannot transition sales order from ${held} to SHIPPED`)
+
+        const shipped = await finish(s)
+        assert.equal(shipped.success, true, shipped.error)
+        assert.equal(await statusOf(s), 'SHIPPED')
+        const logged = (await s.activity('status_changed')).filter((row) => row.level === 'INFO').map((row) => row.metadata as { previousStatus: string; newStatus: string })
+        assert.ok(logged.some((row) => row.previousStatus === held && row.newStatus === 'SHIPPED'), JSON.stringify(logged))
+        const queued = await outboxOperations(s)
+        assert.equal(queued.includes('order.complete'), true, JSON.stringify(queued))
+        assert.equal(queued.includes('order.release-hold'), held === 'ON_HOLD', JSON.stringify(queued))
+        await s.batch()
+        assert.equal((await s.stockOf()).reserved, 0)
+        assert.deepEqual(await ledgerWithImsRefunds(s), CLOSED_BOOKS)
+      })
+    })
+  }
+
+  test(`${held}: the finish keeps the refusals of Mark as shipped`, { skip }, async (t) => {
+    await withShopOrder({}, async (s) => {
+      await twoShipped(s, true)
+      await s.db.salesOrder.update({ where: { id: s.orderId }, data: { status: held } })
+      const refusedUnchanged = async (expected: string | RegExp) => {
+        const before = await snapshot(s)
+        const refused = await finish(s)
+        assert.equal(refused.success, false)
+        if (typeof expected === 'string') assert.equal(refused.error, expected)
+        else assert.match(String(refused.error), expected)
+        assert.deepEqual(await snapshot(s), before)
+      }
+      await s.refundWaiting(3, { noWarehouse: true })
+      await refusedUnchanged(WAITING_REFUND_REFUSAL)
+      await s.db.salesOrderRefund.updateMany({ where: { orderId: s.orderId }, data: { accountingRetryRequired: false } })
+
+      await s.db.salesOrder.update({ where: { id: s.orderId }, data: { withdrawalHoldAt: new Date() } })
+      assert.equal((await buttons(s)).markShipped, false)
+      await refusedUnchanged(/EU withdrawal request/)
+      await s.db.salesOrder.update({ where: { id: s.orderId }, data: { withdrawalHoldAt: null } })
+
+      await shopLink(t, s)
+      await s.db.salesOrder.update({ where: { id: s.orderId }, data: { paidAt: null } })
+      await refusedUnchanged(AWAITING_PAYMENT_ACTION_REFUSAL)
+      await s.db.salesOrder.update({ where: { id: s.orderId }, data: { paidAt: new Date() } })
+      const shipped = await finish(s)
+      assert.equal(shipped.success, true, shipped.error)
+    })
+  })
+}
+
+test('Mark as shipped copies the parcels tracking numbers and the latest despatch date to the order', { skip }, async () => {
+  await withShopOrder({}, async (s) => {
+    const first = await s.draft(1)
+    await s.dispatch(first)
+    const second = await s.draft(1)
+    await s.dispatch(second)
+    const [early, late] = [new Date('2026-01-02T10:00:00Z'), new Date('2026-01-05T10:00:00Z')]
+    await s.db.shipment.update({ where: { id: first }, data: { trackingNumber: 'TRK-LATE', shippedAt: late } })
+    await s.db.shipment.update({ where: { id: second }, data: { trackingNumber: 'TRK-EARLY', shippedAt: early } })
+    await s.refund(3)
+    const shipped = await finish(s)
+    assert.equal(shipped.success, true, shipped.error)
+    const order = await s.db.salesOrder.findUniqueOrThrow({ where: { id: s.orderId }, select: { trackingNumber: true, shippedAt: true } })
+    assert.deepEqual(order, { trackingNumber: 'TRK-EARLY, TRK-LATE', shippedAt: late })
+  })
+})
+
+test('Mark as shipped gives an erased order no tracking number', { skip }, async () => {
+  await withShopOrder({}, async (s) => {
+    const parcel = await s.draft(2)
+    await s.dispatch(parcel)
+    await s.db.shipment.update({ where: { id: parcel }, data: { trackingNumber: 'TRK-PARCEL' } })
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { erasedAt: new Date() } })
+    await s.refund(3)
+    const shipped = await finish(s)
+    assert.equal(shipped.success, true, shipped.error)
+    assert.equal((await s.db.salesOrder.findUniqueOrThrow({ where: { id: s.orderId }, select: { trackingNumber: true } })).trackingNumber, null)
+  })
+})
+
+test('Mark as shipped keeps a tracking number the order already holds', { skip }, async () => {
+  await withShopOrder({}, async (s) => {
+    const parcel = await s.draft(2)
+    await s.dispatch(parcel)
+    await s.db.shipment.update({ where: { id: parcel }, data: { trackingNumber: 'TRK-PARCEL' } })
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { trackingNumber: 'TRK-OWN' } })
+    await s.refund(3)
+    const shipped = await finish(s)
+    assert.equal(shipped.success, true, shipped.error)
+    assert.equal((await s.db.salesOrder.findUniqueOrThrow({ where: { id: s.orderId }, select: { trackingNumber: true } })).trackingNumber, 'TRK-OWN')
+  })
+})
+
+test('a kit with one part short is refused by naming kits, not a part count', { skip }, async () => {
+  await withShopOrder({ kit: true }, async (s) => {
+    const parcel = await s.draft()
+    await s.db.shipmentLine.deleteMany({ where: { shipmentId: parcel, productId: s.parts[1]!.productId } })
+    await s.db.shipment.update({ where: { id: parcel }, data: { status: 'SHIPPED', shippedAt: new Date() } })
+    const refused = await markShipped(s)
+    assert.match(String(refused.error), /: sh \(kit parts outstanding\)\./)
+  })
+})
+
+test('one line split over two warehouses: what is owed is counted across both', { skip }, async (t) => {
+  await withShopOrder({ lines: [2, 3] }, async (s) => {
+    await s.batch()
+    const [, lineB] = s.lines
+    await splitOverTwoWarehouses(t, s, lineB!)
+    const { createdShipments } = await s.rig.confirmSalesOrderShipments(s.db, s.orderId)
+    const parcels = await s.db.shipment.findMany({ where: { id: { in: createdShipments.map((row) => row.id) } }, select: { id: true, warehouseId: true } })
+    assert.equal(parcels.length, 2, 'one parcel per warehouse')
+    await s.db.shipment.delete({ where: { id: parcels.find((row) => row.warehouseId !== s.mainId)!.id } })
+    await s.dispatch(parcels.find((row) => row.warehouseId === s.mainId)!.id)
+    await s.batch()
+    const short = await markShipped(s)
+    assert.match(String(short.error), /: sh \(1 outstanding\)\./)
+    await s.refund(1, { lines: [{ lineId: lineB!, qty: 1 }] })
+    assert.deepEqual(await buttons(s), { refund: true, markShipped: true })
+    const shipped = await finish(s)
+    assert.equal(shipped.success, true, shipped.error)
+    await s.batch()
+    assert.equal((await s.balances()).allocated, 0)
     assert.equal((await s.stockOf()).reserved, 0)
   })
 })

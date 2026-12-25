@@ -1426,6 +1426,7 @@ test('o3d-0i5y: an order that shipped short is NOT promoted to SHIPPED', async (
     refundedQty: 0,
     shippedQty: 4,
     outstandingQty: 6,
+    isKitPart: false,
   }])
 })
 
