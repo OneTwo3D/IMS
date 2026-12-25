@@ -84,6 +84,7 @@ test('supplier replacements', { skip }, async (t) => {
     await db.purchaseOrder.deleteMany({ where: { id: { in: allPos } } })
     await db.supplierProduct.deleteMany({ where: { supplierId: { in: supplierIds } } })
     await db.supplier.deleteMany({ where: { id: { in: supplierIds } } })
+    await db.taxRate.deleteMany({ where: { name: { startsWith: run } } })
     await db.stockLevel.deleteMany({ where: byProduct })
     await db.productSyncMark.deleteMany({ where: byProduct })
     await db.product.deleteMany({ where: { id: { in: products } } })
@@ -101,13 +102,15 @@ test('supplier replacements', { skip }, async (t) => {
   for (const [key, value] of SETTINGS) await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
 
   let serial = 0
+  // A bill needs a rate with a ledger code; with a country, and deleted afterwards, so no other file sees a global active rate.
+  const taxRate = await db.taxRate.create({ data: { name: `${run} zero`, rate: 0, usedFor: 'PURCHASE', accountingTaxType: 'NONE', countryCode: 'GB' } })
   async function mkOrder(options: { qty?: number; unit?: number; currency?: string; rate?: number; lines?: number } = {}) {
     serial += 1
     const qty = options.qty ?? 10
     const unit = options.unit ?? 100
     const rate = options.rate ?? 1
     const unitBase = Number((unit / rate).toFixed(6))
-    const supplier = await db.supplier.create({ data: { name: `${run} s${serial}`, currency: options.currency ?? 'GBP' } })
+    const supplier = await db.supplier.create({ data: { name: `${run} s${serial}`, currency: options.currency ?? 'GBP', taxRateId: taxRate.id } })
     supplierIds.push(supplier.id)
     const product = await mkProduct(`p${serial}`)
     const total = Number((unit * qty).toFixed(4))
@@ -146,6 +149,7 @@ test('supplier replacements', { skip }, async (t) => {
   const freight = async (po: Order, amount: number) => {
     const created = await orders.createFreightPo({ supplierId: po.supplierId, currency: 'GBP', primaryPoIds: [po.id], taxRateValue: 0, costLines: [{ description: 'freight', amountForeign: amount, vatable: false, distributionMethod: 'BY_VALUE' }] })
     assert.equal(created.success, true, created.error)
+    await db.purchaseOrder.update({ where: { id: created.po!.id }, data: { status: 'PO_SENT' } })
     const line = await db.freightCostLine.findFirstOrThrow({ where: { poId: created.po!.id } })
     const billed = await orders.createInvoice(created.po!.id, { invoiceDate: new Date().toISOString().slice(0, 10), invoiceNumber: `F-${randomUUID().slice(0, 8)}`, lines: [{ kind: 'cost', costLineId: line.id, description: 'freight', amountForeign: amount }] })
     assert.equal(billed.success, true, billed.error)
@@ -217,7 +221,9 @@ test('supplier replacements', { skip }, async (t) => {
     const po = await mkOrder()
     const start = await sit()
     await receive(po, 5)
-    await db.purchaseOrderLine.update({ where: { id: po.lineId }, data: { unitCostBase: 130, totalBase: 1300 } })
+    // The second delivery is valued at 130: the line and the order's subtotal, or the difference reads as a header discount.
+    await db.purchaseOrderLine.update({ where: { id: po.lineId }, data: { unitCostForeign: 130, unitCostBase: 130, totalForeign: 1300, totalBase: 1300 } })
+    await db.purchaseOrder.update({ where: { id: po.id }, data: { subtotalForeign: 1300, subtotalBase: 1300, totalForeign: 1300, totalBase: 1300 } })
     await receive(po, 5)
     await giveBack(po, 7) // 5 at 100 and 2 at 130
     await giveBack(po, 2) // 2 at 130

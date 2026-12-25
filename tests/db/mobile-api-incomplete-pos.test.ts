@@ -150,7 +150,7 @@ test('scanner API: incomplete purchase orders', { skip }, async (t) => {
     assert.deepEqual(items[0], {
       poId: older.id, poLineId: older.lineIds[0], reference: older.reference, supplier: supplier.name,
       productId: older.products[0].id, sku: older.products[0].sku, name: 'Red one', barcode: `${run}-p${serial}-0`, imageUrl: null,
-      qtyOrdered: '10', qtyReceived: '6', qtyShort: '4', since: '2026-01-01T10:00:00.000Z', comingLater: null,
+      qtyOrdered: '10', qtyReceived: '6', qtyShort: '4', qtyAwaitingReplacement: '0', since: '2026-01-01T10:00:00.000Z', comingLater: null,
     })
     assert.deepEqual([items[1].qtyReceived, items[1].qtyShort], ['0', '2'])
     assert.equal((await list(warehouseRole.token)).length, 3)
