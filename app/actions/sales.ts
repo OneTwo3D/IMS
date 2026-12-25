@@ -3713,14 +3713,9 @@ async function queueRefundAccountingActions(input: {
     // which the ledger records as an unmet obligation — `accountingRetryRequired` stays set and the
     // caller reports the warning — instead of committing a credit note to books it does not describe.
     const sendCreditNoteRow = async (payload: Record<string, unknown>, tx: Prisma.TransactionClient | null = null) => {
-      const row = {
-        ...creditNote,
-        idempotencyKey: `sales-order-refund:${input.refundId}:credit-note`,
-        chartConnector: settings.connector,
-        payload,
-      }
-      if (tx) return await queueAccountingSyncTxWithOutcome(tx, { ...row, chartConnector: settings.connector })
-      return await queueAccountingSync({ ...row, chartConnector: settings.connector })
+      const key = `sales-order-refund:${input.refundId}`
+      if (tx) return await queueAccountingSyncTxWithOutcome(tx, { ...creditNote, idempotencyKey: `${key}:credit-note`, chartConnector: settings.connector, payload })
+      return await queueAccountingSync({ ...creditNote, idempotencyKey: `sales-order-refund:${input.refundId}:credit-note`, chartConnector: settings.connector, payload })
     }
     const uncheckedVatReason = 'The credit note was not queued: credit note posting was switched on while this refund was being recorded, so its VAT was not checked against the invoice. Use Retry Accounting to check and queue it.'
     const recordUncheckedVat = async () => {
