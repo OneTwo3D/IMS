@@ -1,0 +1,216 @@
+/**
+ * THE ONE PLACE GOODS BOOKED IN ON A RETURN CASE ARE POSTED: DR Inventory / CR Cost of goods sold (a warranty
+ * replacement's cost back to its own account), dated the booking day, one journal per booking, keyed on the booking.
+ * Taking a booking back posts the same lines the other way round.
+ *
+ * A journal that cannot be queued never stops the stock: it is recorded as owed, in the same transaction.
+ */
+import type { Prisma } from '@/app/generated/prisma/client'
+import { queueAccountingSyncTxWithOutcome, readCogsAccountTx, readStockReceiptAccountsTx, type AccountingSettings } from '@/lib/accounting'
+import { businessDateYmd } from '@/lib/business-date'
+import { withSavepoint } from '@/lib/db/savepoint'
+import { recordCogsSubledgerMovement } from '@/lib/domain/accounting/cogs-subledger-movement'
+import { isShadowedOutcome, postingIsOwed, reportPostingNotQueued, type EnqueueOutcomeLike } from '@/lib/domain/accounting/enqueue-outcome'
+import { clearAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
+import { resolveWarrantyCostAccount } from '@/lib/domain/accounting/warranty-coupons'
+import { roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { lockAccountingMappingSelection } from '@/lib/integration-plugin-selection-lock'
+
+export const RETURN_CASE_GOODS_IN_REFERENCE = 'ReturnCaseReceipt'
+export const RETURN_CASE_UNDO_REFERENCE = 'ReturnCaseReceiptReversal'
+export const RETURN_CASE_COGS_SOURCE = 'RETURN_CASE' as const
+
+export const goodsInPostingKey = (receiptId: string): string => `return-case-receipt:${receiptId}:cogs-reversal`
+export const goodsInUndoPostingKey = (receiptId: string): string => `return-case-receipt:${receiptId}:undo`
+
+type Line = { accountCode: string; description: string; debit?: number; credit?: number; _warranty?: true }
+
+/** What a booking did about its journal; kept on the receipt so that taking it back answers it exactly. */
+export type GoodsInPosting = {
+  /** `not_costed`: no batch will ever put these units in COGS, so nothing is reversed. `none`: no value. */
+  state: 'queued' | 'shadowed' | 'owed' | 'not_connected' | 'not_costed' | 'none'
+  /** 2dp journal total, and the warranty part of it. */
+  amount: string
+  warrantyAmount: string
+  connector: AccountingSettings['connector'] | null
+  /** The cost value at 6dp that left COGS (without the warranty part): the sub-ledger figure. */
+  cogsBase: string
+  lines?: Line[]
+}
+
+type Booking = { receiptId: string; caseId: string; caseNumber: string; sku: string; now: Date }
+
+const nothing = (state: GoodsInPosting['state']): GoodsInPosting => ({ state, amount: '0', warrantyAmount: '0', connector: null, cogsBase: '0' })
+
+async function report(
+  tx: Prisma.TransactionClient,
+  booking: Booking,
+  params: { referenceType: string; undo: boolean; amount: string; outcome: EnqueueOutcomeLike; remedy: string },
+): Promise<void> {
+  await reportPostingNotQueued({
+    entityType: 'STOCK_ADJUSTMENT',
+    entityId: booking.receiptId,
+    action: 'return_case_goods_in_journal_not_queued',
+    kind: params.undo ? 'return_case_goods_in_undo_journal' : 'return_case_goods_in_journal',
+    posting: `the ${params.undo ? 'journal taking back ' : ''}COGS reversal of ${params.amount} for ${booking.sku} booked in on return case ${booking.caseNumber}`,
+    committed: params.undo ? 'the booking has been taken back out of stock in IMS' : 'the returned stock and its cost layers are written in IMS',
+    remedy: params.remedy,
+    outcome: {
+      ...params.outcome,
+      posting: params.outcome.posting ?? { type: 'COGS_REVERSAL', referenceType: params.referenceType, referenceId: booking.receiptId, scope: '' },
+    },
+    metadata: { caseId: booking.caseId, receiptId: booking.receiptId, amount: params.amount },
+    inTransaction: { client: tx as unknown as PostingRefusalClient, withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) },
+  })
+}
+
+/**
+ * Posts one booking. `cost` and `warrantyCost` are exact values (not rounded) of the units whose cost is, or will be,
+ * in COGS; `notCostedValue` is the value of units no batch will ever cost, which is reported and never posted.
+ */
+export async function postGoodsInTx(
+  tx: Prisma.TransactionClient,
+  booking: Booking,
+  params: { cost: Decimal; notCostedValue: Decimal; warranty: boolean; settings: AccountingSettings },
+): Promise<GoodsInPosting> {
+  const amount = roundQuantity(params.cost, 2)
+  const connector = params.settings.connector
+  if (params.notCostedValue.gt(0) && connector && params.settings.syncEnabled) {
+    await report(tx, booking, {
+      referenceType: RETURN_CASE_GOODS_IN_REFERENCE,
+      undo: false,
+      amount: roundQuantity(params.notCostedValue, 2).toFixed(2),
+      outcome: { queued: false, reason: 'refused', connector },
+      remedy: 'The order was neither invoiced nor had its revenue deferred, so no daily batch has put these units in Cost of goods sold and IMS posted nothing for them. If their cost does reach Cost of goods sold later, post DR Inventory / CR Cost of goods sold by hand.',
+    })
+  }
+  if (!amount.gt(0)) return nothing(params.notCostedValue.gt(0) ? 'not_costed' : 'none')
+  const warrantyAmount = params.warranty ? amount : toDecimal(0)
+  const cogsBase = params.warranty ? toDecimal(0) : roundQuantity(params.cost, 6)
+  const figures = { amount: amount.toFixed(2), warrantyAmount: warrantyAmount.toFixed(2), cogsBase: cogsBase.toFixed(6) }
+  if (!connector) return { ...figures, state: 'not_connected', connector: null }
+
+  await lockAccountingMappingSelection(tx, connector)
+  const [{ inventoryAccount }, cogsAccount] = await Promise.all([readStockReceiptAccountsTx(tx, connector), readCogsAccountTx(tx, connector)])
+  const creditAccount = params.warranty ? resolveWarrantyCostAccount(params.settings.warrantyCostAccount) : cogsAccount
+  const reference = `Return ${booking.caseNumber}: ${booking.sku}`
+  const lines: Line[] = [
+    { accountCode: inventoryAccount, description: reference, debit: amount.toNumber() },
+    { accountCode: creditAccount, description: reference, credit: amount.toNumber(), ...(params.warranty ? { _warranty: true as const } : {}) },
+  ]
+  if (!inventoryAccount || !creditAccount) {
+    if (!params.settings.syncEnabled) return { ...figures, state: 'not_connected', connector }
+    await report(tx, booking, {
+      referenceType: RETURN_CASE_GOODS_IN_REFERENCE,
+      undo: false,
+      amount: figures.amount,
+      outcome: { queued: false, reason: 'refused', connector },
+      remedy: 'The Inventory or Cost of goods sold account is not mapped. Map it, then post DR Inventory / CR Cost of goods sold by hand for this booking.',
+    })
+    return { ...figures, state: 'owed', connector, lines }
+  }
+  const date = businessDateYmd(booking.now)
+  const key = goodsInPostingKey(booking.receiptId)
+  const outcome = await queueAccountingSyncTxWithOutcome(tx, {
+    type: 'COGS_REVERSAL',
+    referenceType: RETURN_CASE_GOODS_IN_REFERENCE,
+    referenceId: booking.receiptId,
+    idempotencyKey: key,
+    connector,
+    chartConnector: connector,
+    recordRefusalAsOutstanding: true,
+    payload: {
+      date,
+      reference,
+      narration: `Returned goods booked in on return case ${booking.caseNumber}`,
+      _cogsReversalBase: roundQuantity(params.cost, 6).toNumber(),
+      ...(params.warranty ? { _cogsReversalWarrantyBase: roundQuantity(params.cost, 6).toNumber() } : {}),
+      lines,
+    },
+  })
+  if (outcome.queued) {
+    if (cogsBase.gt(0)) {
+      await recordCogsSubledgerMovement(tx, { sourceType: RETURN_CASE_COGS_SOURCE, sourceRef: booking.receiptId, idempotencyKey: key, baseDelta: cogsBase.neg(), journalDate: date })
+    }
+    return { ...figures, state: 'queued', connector, lines }
+  }
+  if (isShadowedOutcome(outcome)) return { ...figures, state: 'shadowed', connector, lines }
+  if (!postingIsOwed(outcome)) return { ...figures, state: 'not_connected', connector }
+  await report(tx, booking, {
+    referenceType: RETURN_CASE_GOODS_IN_REFERENCE,
+    undo: false,
+    amount: figures.amount,
+    outcome,
+    remedy: 'Post DR Inventory / CR Cost of goods sold by hand for this booking.',
+  })
+  return { ...figures, state: 'owed', connector, lines }
+}
+
+/** Answers the journal of a booking that is being taken back: the mirror of what was posted, or the end of what was owed. */
+export async function postGoodsInUndoTx(
+  tx: Prisma.TransactionClient,
+  booking: Booking,
+  original: GoodsInPosting,
+): Promise<GoodsInPosting> {
+  if (original.state === 'none' || original.state === 'not_connected') return nothing(original.state)
+  const owedKey = { type: 'COGS_REVERSAL', referenceType: RETURN_CASE_GOODS_IN_REFERENCE, referenceId: booking.receiptId, scope: '' }
+  const owed = await tx.accountingPostingRefusal.findUnique({
+    where: { type_referenceType_referenceId_scope: owedKey },
+    select: { resolvedAt: true },
+  })
+  if (original.state === 'owed' || original.state === 'not_costed') {
+    // Never sent. Unless a person has marked it done (they may have posted it by hand), the debt simply ends.
+    if (owed && !owed.resolvedAt) {
+      await clearAccountingPostingRefusal(tx as unknown as PostingRefusalClient, owedKey)
+      return nothing('none')
+    }
+    if (!owed) return nothing('none')
+    await report(tx, booking, {
+      referenceType: RETURN_CASE_UNDO_REFERENCE,
+      undo: true,
+      amount: original.amount,
+      outcome: { queued: false, reason: 'refused', connector: original.connector ?? null },
+      remedy: 'The journal of this booking was owed and has been marked handled. If it was posted by hand, post DR Cost of goods sold / CR Inventory by hand.',
+    })
+    return { ...original, state: 'owed' }
+  }
+  if (original.state === 'shadowed' || !original.connector || !original.lines) return nothing('none')
+  const date = businessDateYmd(booking.now)
+  const key = goodsInUndoPostingKey(booking.receiptId)
+  const lines = original.lines.map(({ debit, credit, ...line }) => ({
+    ...line,
+    ...(debit === undefined ? {} : { credit: debit }),
+    ...(credit === undefined ? {} : { debit: credit }),
+  }))
+  const outcome = await queueAccountingSyncTxWithOutcome(tx, {
+    type: 'COGS_REVERSAL',
+    referenceType: RETURN_CASE_UNDO_REFERENCE,
+    referenceId: booking.receiptId,
+    idempotencyKey: key,
+    connector: original.connector,
+    chartConnector: original.connector,
+    recordRefusalAsOutstanding: true,
+    payload: {
+      date,
+      reference: `Return ${booking.caseNumber}: ${booking.sku} (booking taken back)`,
+      narration: `A booking of returned goods on return case ${booking.caseNumber} was taken back`,
+      lines,
+    },
+  })
+  const figures = { amount: original.amount, warrantyAmount: original.warrantyAmount, cogsBase: original.cogsBase, connector: original.connector }
+  if (outcome.queued) {
+    if (toDecimal(original.cogsBase).gt(0)) {
+      await recordCogsSubledgerMovement(tx, { sourceType: RETURN_CASE_COGS_SOURCE, sourceRef: booking.receiptId, idempotencyKey: key, baseDelta: toDecimal(original.cogsBase), journalDate: date })
+    }
+    return { ...figures, state: 'queued', lines }
+  }
+  if (isShadowedOutcome(outcome)) return { ...figures, state: 'shadowed' }
+  await report(tx, booking, {
+    referenceType: RETURN_CASE_UNDO_REFERENCE,
+    undo: true,
+    amount: original.amount,
+    outcome,
+    remedy: 'Post DR Cost of goods sold / CR Inventory by hand for this booking that was taken back.',
+  })
+  return { ...figures, state: 'owed' }
+}

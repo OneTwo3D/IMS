@@ -1601,7 +1601,7 @@ type ReturnCostPoolEntry = { shipmentId: string; costLayerId: string; qty: numbe
  * The issued cost of every shipped unit, per (order line, component product): the dispatch snapshot of each
  * shipment line (falling back to its dispatch CogsEntry rows), valued at the originally posted unit cost.
  */
-async function loadReturnCostPool(
+export async function loadReturnCostPool(
   client: RefundServiceClient,
   shipments: ReadonlyArray<{ id: string; lines: ReadonlyArray<{ id: string; lineId: string; productId: string; costLayerSnapshot: Prisma.JsonValue | null }> }>,
 ): Promise<Map<string, ReturnCostPoolEntry[]>> {

@@ -7652,6 +7652,8 @@ model ReturnCase {
   holdSetAt          DateTime?
   holdReleasedAt     DateTime?
   statusBeforeHold   SalesOrderStatus?
+  /// Something the case is asking staff about (goods that arrived after "never arrived", or on a closed case). While set, the case is to decide.
+  openQuestion       String?
   closedAt           DateTime?
   createdAt          DateTime               @default(now())
   updatedAt          DateTime               @updatedAt
@@ -7684,6 +7686,8 @@ model ReturnCaseLine {
   receivedQty        Decimal          @default(0) @db.Decimal(12, 4)
   scrappedQty        Decimal          @default(0) @db.Decimal(12, 4)
   notArrivedQty      Decimal          @default(0) @db.Decimal(12, 4)
+  /// Why staff recorded units as never arrived. Staff text, erased with the customer.
+  notArrivedReason   String?
   payBeforeGoods     Boolean          @default(false)
   /// Order currency, excluding VAT.
   agreedNet          Decimal?         @db.Decimal(18, 4)
@@ -7731,6 +7735,12 @@ model ReturnCaseReceipt {
   unitCosts   Json?
   bookedAt    DateTime @default(now())
   bookedById  String?
+  /// What the request asked for. A retry with the same `requestId` and other content is refused.
+  requestFingerprint String    @default("")
+  /// A wrong booking taken back: the row stays as history and counts for nothing.
+  reversedAt         DateTime?
+  reversedById       String?
+  reversalRequestId  String?   @unique
 
   caseLine ReturnCaseLine @relation(fields: [caseLineId], references: [id], onDelete: Cascade)
 

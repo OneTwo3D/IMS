@@ -1,3 +1,4 @@
+import { readLiveCaseReceipts } from '@/lib/domain/returns/case-receipts'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
@@ -94,11 +95,17 @@ async function loadShipped(client: Prisma.TransactionClient, orderId: string, st
 export async function loadReturnQuantities(
   client: Prisma.TransactionClient,
   order: { id: string; status: string },
+  /** Goods booked in on a return case are back too. Left out only by the case booking itself, which counts them unit by unit. */
+  options: { includeCaseReceipts?: boolean } = {},
 ): Promise<Map<string, ReturnQuantities>> {
   const shipped = await loadShipped(client, order.id, order.status)
   const zero = toDecimal(0)
   const none = (): Map<string, Decimal> => new Map()
   const result = new Map<string, ReturnQuantities>([...shipped].map(([productId, qty]) => [productId, { shipped: qty, returned: zero, restockedByRefund: zero, arrivedByWarehouse: none() }]))
+  for (const receipt of options.includeCaseReceipts === false ? [] : await readLiveCaseReceipts(client, order.id)) {
+    const entry = result.get(receipt.productId) ?? { shipped: zero, returned: zero, restockedByRefund: zero, arrivedByWarehouse: none() }
+    result.set(receipt.productId, { ...entry, returned: entry.returned.add(receipt.qty) })
+  }
   const rows = await client.wmsReturnsInbox.findMany({ where: { orderId: order.id }, select: { id: true, clearedLines: true } })
   const refunds = await client.salesOrderRefund.findMany({ where: { orderId: order.id, deletedAt: null }, select: { id: true, createdAt: true } })
   if (rows.length === 0 && refunds.length === 0) return result

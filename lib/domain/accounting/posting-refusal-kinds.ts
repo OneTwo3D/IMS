@@ -114,6 +114,14 @@ export const POSTING_REFUSAL_KINDS = {
     type: 'INVENTORY_ADJUSTMENT', referenceType: 'ReturnExpectationWriteOff', clearing: 'manual',
     how: 'The journal (DR Cost of goods sold / CR Stock in Transit) is queued once, with the write-off, and IMS does not queue it again if the accounting system rejects it afterwards; the write-off itself cannot be repeated.',
   },
+  return_case_goods_in_journal: {
+    type: 'COGS_REVERSAL', referenceType: 'ReturnCaseReceipt', clearing: 'manual',
+    how: 'The journal (DR Inventory / CR Cost of goods sold) is queued once, with the booking of the returned goods; booking them again is not possible. Taking the booking back ends the debt.',
+  },
+  return_case_goods_in_undo_journal: {
+    type: 'COGS_REVERSAL', referenceType: 'ReturnCaseReceiptReversal', clearing: 'manual',
+    how: 'The journal (DR Cost of goods sold / CR Inventory) is queued once, when a booking of returned goods is taken back; nothing queues it again.',
+  },
   refund_adoption_reclass_journal: {
     type: 'INVENTORY_ADJUSTMENT', referenceType: 'SalesOrderRefund', clearing: 'manual',
     how: 'IMS queues no journal for this: a refund that adopts an already restocked arrival raises this owed-posting record once, and it stays in the inbox until it is marked handled. Deleting the refund closes the record.',
