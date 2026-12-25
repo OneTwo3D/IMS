@@ -1,3 +1,5 @@
+import { atMost, TooSlow } from '@/lib/connectors/deadline'
+
 import type { ProviderResult } from '../quote/types'
 
 /**
@@ -8,7 +10,8 @@ import type { ProviderResult } from '../quote/types'
  * - Equal requests made at the same moment share one call.
  * - A request that was sent and failed is not sent again for 120 seconds; the same failure is answered. At most 500, the oldest goes first.
  * - After 3 failures in a row that say the service is unwell, or refuses our key or quota, it is left alone for 60 seconds (`provider_paused`), then one request is let through.
- * - A success is not kept.
+ * - A call that has not answered after 75 seconds is given up as `timeout`, so that it holds neither its request nor the one let through.
+ * - A success is not kept. An age below zero (a clock set back) counts as over.
  *
  * It holds hashes and failure codes only, and logs one line when a pause begins and one when it ends.
  */
@@ -17,6 +20,8 @@ export const REPEAT_BLOCK_MS = 120_000
 export const MAX_FAILED_REQUESTS = 500
 export const FAILURES_BEFORE_PAUSE = 3
 export const PAUSE_MS = 60_000
+/** Above the longest time limit a client can have: 60 seconds (`cart_shipping_timeout_ms`; Dutify's is at most 30). */
+export const CALL_LIMIT_MS = 75_000
 export const PAUSED_CODE = 'provider_paused'
 const THREW_CODE = 'provider_threw'
 
@@ -57,15 +62,20 @@ export function failureKind(code: string): FailureKind {
   return status !== undefined && (UNWELL_STATUSES.includes(status) || status.startsWith('5')) ? 'unwell' : 'request'
 }
 
-/** Makes the client call, shares the one already under way, or answers `{ ok: false, code }` without calling. */
-export type GuardedSend = <A>(call: () => Promise<A>) => Promise<A | { ok: false; code: string }>
+/**
+ * Makes the client call, shares the one already under way, or answers `{ ok: false, code }` without calling. `already` is looked at first inside
+ * the shared call: an answer from there (not null) is given without calling, and says nothing of the service.
+ */
+export type GuardedSend = <A>(call: () => Promise<A>, already?: () => Promise<A | null>) => Promise<A | { ok: false; code: string }>
+
+const young = (since: number, limit: number, at: number) => at >= since && at - since < limit
 
 export class ProviderGuard {
-  private readonly failed = new Map<string, { code: string; until: number }>()
+  private readonly failed = new Map<string, { code: string; at: number }>()
   private readonly underWay = new Map<string, Promise<unknown>>()
   private unwellInARow = 0
   /** `probe`: the key of the one request let through after the 60 seconds, while it is under way. */
-  private pause: { code: string; until: number; probe: string | null } | null = null
+  private pause: { code: string; since: number; probe: string | null } | null = null
 
   constructor(readonly provider: 'shipping' | 'duty') {}
 
@@ -74,15 +84,25 @@ export class ProviderGuard {
    * provider's, which can refuse what the client took. The call stays shared until the provider that made it is done with it.
    */
   async ask<T>(key: string, now: () => number, run: (send: GuardedSend) => Promise<ProviderResult<T>>): Promise<ProviderResult<T>> {
-    let sent: Promise<unknown> | undefined
-    const send = <A>(call: () => Promise<A>): Promise<A | { ok: false; code: string }> => {
+    let mine: Promise<unknown> | undefined
+    let asked = false // whether this request's call reached the client
+    const send = <A>(call: () => Promise<A>, already?: () => Promise<A | null>): Promise<A | { ok: false; code: string }> => {
       const shared = this.underWay.get(key)
       if (shared) return shared as Promise<A>
       const code = this.refusal(key, now())
       if (code !== null) return Promise.resolve({ ok: false, code })
-      const flight = (async () => call())()
+      const flight = (async (): Promise<A | { ok: false; code: string }> => {
+        // Nothing is awaited where there is nothing to look at: the call starts at once.
+        const found = already ? await already() : null
+        if (found !== null) return found
+        asked = true
+        return atMost((async () => call())(), CALL_LIMIT_MS).catch((error: unknown) => {
+          if (!(error instanceof TooSlow)) throw error
+          return { ok: false as const, code: 'timeout' }
+        })
+      })()
       this.underWay.set(key, flight)
-      sent = flight
+      mine = flight
       return flight
     }
     try {
@@ -93,20 +113,22 @@ export class ProviderGuard {
         // What was thrown is not read: it can hold an address.
         result = { ok: false, reason: 'error', code: THREW_CODE }
       }
-      if (sent) this.judge(key, result, now())
+      if (asked) this.judge(key, result, now())
+      // The one let through was answered without asking: the next request is the one.
+      else if (mine && this.pause?.probe === key) this.pause.probe = null
       return result
     } finally {
-      if (sent && this.underWay.get(key) === sent) this.underWay.delete(key)
+      if (mine && this.underWay.get(key) === mine) this.underWay.delete(key)
     }
   }
 
   /** The code a request is answered with instead of being sent, or null: send it. */
   private refusal(key: string, at: number): string | null {
     const known = this.failed.get(key)
-    if (known && at < known.until) return known.code
+    if (known && young(known.at, REPEAT_BLOCK_MS, at)) return known.code
     this.failed.delete(key)
     if (!this.pause) return null
-    if (at < this.pause.until || this.pause.probe !== null) return PAUSED_CODE
+    if (young(this.pause.since, PAUSE_MS, at) || this.pause.probe !== null) return PAUSED_CODE
     this.pause.probe = key
     return null
   }
@@ -123,13 +145,13 @@ export class ProviderGuard {
     const kind = failureKind(result.code)
     if (kind === 'not_sent') return
     this.failed.delete(key)
-    this.failed.set(key, { code: result.code, until: at + REPEAT_BLOCK_MS })
+    this.failed.set(key, { code: result.code, at })
     if (this.failed.size > MAX_FAILED_REQUESTS) this.failed.delete(this.failed.keys().next().value!)
     if (kind !== 'unwell') return
     this.unwellInARow += 1
-    if (probe) this.pause!.until = at + PAUSE_MS
+    if (probe) this.pause!.since = at
     else if (!this.pause && this.unwellInARow >= FAILURES_BEFORE_PAUSE) {
-      this.pause = { code: result.code, until: at + PAUSE_MS, probe: null }
+      this.pause = { code: result.code, since: at, probe: null }
       console.warn(`[cart] ${this.provider} provider paused: ${result.code}`)
     }
   }

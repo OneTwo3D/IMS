@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 import { format } from 'node:util'
 
-import { FAILURE_CODES, failureKind, ProviderGuard } from '../../../lib/domain/cart/providers/provider-guard'
+import { CALL_LIMIT_MS, FAILURE_CODES, failureKind, ProviderGuard } from '../../../lib/domain/cart/providers/provider-guard'
 import type { ProviderResult } from '../../../lib/domain/cart/quote/types'
 
 /** The protection of the shop's baskets against a provider that fails: what is sent again, when it is left alone, what is kept of it. */
@@ -201,4 +201,61 @@ test('a sent call that throws is one failed request; a provider that fails befor
   const before = await s.guard.ask<string>('b', () => 0, async () => { throw new Error('settings') })
   assert.deepEqual(before, bad('provider_threw'))
   assert.equal(await s.code('b'), 'ok')
+})
+
+const tick = () => new Promise((resolve) => setImmediate(resolve))
+const never = () => new Promise<Answer>(() => {})
+
+test('a call that never settles is given up at the limit, as a timeout of the service', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  assert.ok(CALL_LIMIT_MS > 60_000, 'above the longest time limit a client can have (cart_shipping_timeout_ms)')
+  const s = setup()
+  const asked = [s.ask('a', never()), s.ask('a')]
+  await tick()
+  t.mock.timers.tick(CALL_LIMIT_MS)
+  assert.deepEqual(await Promise.all(asked), [{ ok: false, code: 'timeout' }, { ok: false, code: 'timeout' }])
+  assert.equal(await s.code('a'), 'timeout', 'remembered like any failure')
+  assert.deepEqual(s.sent, ['a'])
+  s.clock.at = 120_000
+  assert.equal(await s.code('a'), 'ok', 'the key was let go')
+})
+
+test('a probe that never settles frees its slot at the limit and the 60 seconds start again', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const s = setup()
+  for (const key of ['a', 'b', 'c']) await s.code(key, bad('timeout'))
+  s.clock.at = 60_000
+  const probe = s.ask('d', never())
+  await tick()
+  assert.equal(await s.code('e'), 'provider_paused')
+  s.clock.at = 135_000
+  t.mock.timers.tick(CALL_LIMIT_MS)
+  assert.equal((await probe).ok, false)
+  assert.equal(await s.code('e'), 'provider_paused')
+  s.clock.at = 195_000
+  assert.equal(await s.code('e'), 'ok')
+})
+
+test('an answer found in the shared call, with nothing sent, is not judged as the service’s', async () => {
+  const s = setup()
+  for (const key of ['a', 'b', 'c']) await s.code(key, bad('timeout'))
+  s.clock.at = 60_000
+  lines.length = 0
+  const found = await s.guard.ask<string>('d', () => s.clock.at, (send) => send(async () => { s.sent.push('sent'); return good }, async () => good) as Promise<Answer>)
+  assert.deepEqual(found, good)
+  assert.ok(!s.sent.includes('sent'))
+  assert.deepEqual(lines, [], 'the pause has not ended')
+  assert.equal(await s.code('e', bad('timeout')), 'timeout', 'the next request is the probe')
+  assert.equal(await s.code('f'), 'provider_paused')
+})
+
+test('a negative age counts as expired: a remembered failure and a pause do not outlast a clock set back', async () => {
+  const s = setup()
+  s.clock.at = 1_000_000
+  await s.code('a', bad('http_400'))
+  s.clock.at = 999_999
+  assert.equal(await s.code('a'), 'ok')
+  for (const key of ['x', 'y', 'z']) await s.code(key, bad('timeout'))
+  s.clock.at = 0
+  assert.equal(await s.code('other'), 'ok')
 })

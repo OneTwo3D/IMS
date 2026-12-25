@@ -315,3 +315,16 @@ test('the fixtures hold no address, telephone number, ticket id or key', () => {
     for (const banned of ['@', '+44', 'o3d-', 'X-API-KEY']) assert.ok(!text.includes(banned), `${name}: ${banned}`)
   }
 })
+
+test('the time limit is read before the store, so that no wait lies between a miss and the call', async () => {
+  const s = setup()
+  const order: string[] = []
+  const { cache, timeoutMs, quote } = s.deps
+  await dutifyDutyProvider({ useDailyBudget: true }, {
+    ...s.deps,
+    timeoutMs: async () => { order.push('timeout'); return timeoutMs() },
+    cache: { read: async (hash, now) => { order.push('read'); return cache.read(hash, now) }, write: cache.write },
+    quote: async (payload, options) => { order.push('quote'); return quote(payload, options) },
+  }).quote(request())
+  assert.deepEqual(order, ['timeout', 'read', 'quote'])
+})

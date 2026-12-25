@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { mock } from 'node:test'
 
-import { freeze, Remembered, REMEMBERED_MS, REFRESH_AFTER_MS } from '../../../lib/domain/cart/providers/remembered'
+import { FAILED_MS, freeze, READ_LIMIT_MS, Remembered, REMEMBERED_MS, REFRESH_AFTER_MS } from '../../../lib/domain/cart/providers/remembered'
 
 /** What the shop's baskets remember of a read: for how long, one read for all who ask at once, and never a failure. */
 
 type Answer = { ok: boolean; n: number; list: string[] }
+
+const warnings: string[] = []
+mock.method(console, 'warn', (line: string) => void warnings.push(line))
+test.beforeEach(() => { warnings.length = 0 })
 
 function setup(maxKeys = 1) {
   const clock = { at: 0 }
@@ -80,20 +84,41 @@ test('from 5 minutes callers wait for the one read, also for one already running
   assert.deepEqual((await Promise.all(asked)).map((a) => a.n), [2, 2])
 })
 
-test('a failed read, thrown or not ok, is never remembered', async () => {
+test('a failed read, thrown or not ok, is answered again for 10 seconds, then asked again', async () => {
+  assert.equal(FAILED_MS, 10_000)
   const s = setup()
   const thrown = s.get()
   await settled()
   s.reads[0]!.reject()
   await assert.rejects(thrown, /down/)
+  s.clock.at = FAILED_MS - 1
+  await assert.rejects(s.get(), /down/)
+  assert.equal(s.reads.length, 1)
+  s.clock.at = FAILED_MS
   const refused = s.get()
   await settled()
   s.reads[1]!.resolve(false)
   assert.equal((await refused).ok, false)
+  s.clock.at = 2 * FAILED_MS - 1
+  assert.equal((await s.get()).ok, false)
+  assert.equal(s.reads.length, 2)
+  s.clock.at = 2 * FAILED_MS
   assert.equal(await read(s), 3)
 })
 
-test('a failed background refresh keeps the old value until its 5 minutes are over, never longer', async () => {
+test('the 10 seconds count from the failure, not from the asking', async () => {
+  const s = setup()
+  const thrown = s.get()
+  await settled()
+  s.clock.at = 60_000
+  s.reads[0]!.reject()
+  await assert.rejects(thrown)
+  s.clock.at = 60_000 + FAILED_MS - 1
+  await assert.rejects(s.get())
+  assert.equal(s.reads.length, 1)
+})
+
+test('a failed background refresh keeps the old value until its 5 minutes are over, never longer, and is not asked again for 10 seconds', async () => {
   for (const fail of ['reject', 'resolve'] as const) {
     const s = setup()
     await read(s)
@@ -103,36 +128,105 @@ test('a failed background refresh keeps the old value until its 5 minutes are ov
     if (fail === 'reject') s.reads[1]!.reject()
     else s.reads[1]!.resolve(false)
     await settled()
+    s.clock.at = REFRESH_AFTER_MS + FAILED_MS - 1
+    assert.equal((await s.get()).n, 1, fail)
+    await settled()
+    assert.equal(s.reads.length, 2, 'not asked again')
     s.clock.at = REMEMBERED_MS - 1
     assert.equal((await s.get()).n, 1, fail)
     await settled()
-    s.reads.at(-1)!.reject() // the refresh that this caller started
+    assert.equal(s.reads.length, 3)
+    s.reads[2]!.reject()
     await settled()
+    // The value is over: what is answered now is the failure, and the old value never.
     s.clock.at = REMEMBERED_MS
-    const waiting = s.get()
-    await settled()
-    s.reads.at(-1)!.reject()
-    await assert.rejects(waiting, /down/, fail)
+    await assert.rejects(s.get(), /down/, fail)
+    s.clock.at = REMEMBERED_MS - 1 + FAILED_MS
+    assert.equal(await read(s), 4)
   }
 })
 
-test('at most so many keys are remembered and the oldest goes first; a failed read takes no place', async () => {
+test('a read that hangs is given up at the limit like one that threw; the next caller asks again after the 10 seconds', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  assert.equal(READ_LIMIT_MS, 75_000)
+  const s = setup()
+  const asked = [s.get(), s.get()]
+  const outcomes = Promise.allSettled(asked)
+  await settled()
+  t.mock.timers.tick(READ_LIMIT_MS)
+  assert.deepEqual((await outcomes).map((o) => o.status), ['rejected', 'rejected'])
+  assert.deepEqual(warnings, ['[cart] a remembered read did not answer in time'])
+  await assert.rejects(s.get())
+  assert.equal(s.reads.length, 1)
+  s.clock.at = FAILED_MS
+  assert.equal(await read(s), 2)
+})
+
+test('a background refresh that hangs leaves the old value to its 5 minutes, then a new read starts', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const s = setup()
+  await read(s)
+  s.clock.at = REFRESH_AFTER_MS
+  await s.get()
+  await settled()
+  t.mock.timers.tick(READ_LIMIT_MS)
+  await settled()
+  assert.equal(warnings.length, 1)
+  s.clock.at = REFRESH_AFTER_MS + 5000
+  assert.equal((await s.get()).n, 1)
+  assert.equal(s.reads.length, 2)
+  s.clock.at = REMEMBERED_MS
+  assert.equal(await read(s), 3)
+})
+
+test('an answer that comes after the limit is dropped and replaces nothing', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const s = setup()
+  const first = assert.rejects(s.get())
+  await settled()
+  t.mock.timers.tick(READ_LIMIT_MS)
+  await first
+  s.clock.at = FAILED_MS
+  assert.equal(await read(s), 2)
+  s.reads[0]!.resolve()
+  await settled()
+  assert.equal((await s.get()).n, 2)
+  assert.equal(s.reads.length, 2)
+})
+
+test('a negative age counts as expired, for a value and for a failure', async () => {
+  const s = setup()
+  s.clock.at = 100_000
+  await read(s)
+  s.clock.at = 99_999
+  assert.equal(await read(s), 2)
+  const t = setup()
+  t.clock.at = 100_000
+  const failing = t.get()
+  await settled()
+  t.reads[0]!.reject()
+  await assert.rejects(failing)
+  t.clock.at = 99_999
+  assert.equal(await read(t), 2)
+})
+
+test('at most so many keys are remembered, failures among them, and the oldest goes first', async () => {
   const s = setup(2)
   await read(s, 'a')
   await read(s, 'b')
   const failing = s.get('x')
   await settled()
   s.reads.at(-1)!.reject()
-  await assert.rejects(failing)
+  await assert.rejects(failing) // takes a place: 'a' goes
   const reads = s.reads.length
-  await read(s, 'a')
   await read(s, 'b')
-  assert.equal(s.reads.length, reads, 'the failed one pushed nothing out')
-  await read(s, 'c')
-  await read(s, 'b')
-  assert.equal(s.reads.length, reads + 1, 'b is still there')
-  await read(s, 'a')
-  assert.equal(s.reads.length, reads + 2, 'a, the oldest, was gone')
+  await assert.rejects(s.get('x'))
+  assert.equal(s.reads.length, reads, 'b and the failure of x are held')
+  await read(s, 'a') // 'b', now the oldest, goes
+  assert.equal(s.reads.length, reads + 1)
+  await read(s, 'c') // the failure of x goes
+  s.clock.at = 1
+  assert.equal(await read(s, 'x'), reads + 3)
 })
 
 test('a remembered value cannot be changed by a caller, maps and sets included', async () => {

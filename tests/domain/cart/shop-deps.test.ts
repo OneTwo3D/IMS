@@ -156,14 +156,17 @@ test('two quotes in a row read the catalogue once', async () => {
   assert.deepEqual([w.calls.catalogue, w.calls.rows], [2, 2])
 })
 
-test('a failed catalogue read is not remembered for the next quote', async () => {
+test('a failed catalogue read is answered again for 10 seconds, so that not every quote waits for a shop that is down', async () => {
   const w = world()
   w.answers.catalogue = () => ({ ok: false, code: 'unreachable' })
   await price(w)
-  const failed = w.calls.catalogue // a refused read is asked again within the quote, as for a comparison
   w.answers.catalogue = catalogueRead
+  w.clock.at += 9_999
+  assert.equal((await price(w)).status, 'incomplete')
+  assert.equal(w.calls.catalogue, 1)
+  w.clock.at += 1
   assert.equal((await price(w)).status, 'complete')
-  assert.equal(w.calls.catalogue, failed + 1)
+  assert.equal(w.calls.catalogue, 2)
 })
 
 // Next bundles routes separately, each with its own copy of the module: what they share is on globalThis.
@@ -318,6 +321,30 @@ test('twenty equal duty requests at once make one call', async () => {
   const answers = await Promise.all(quotes.map((deps) => deps.duty.quote(dutyRequest())))
   assert.equal(w.calls.duty, 1)
   assert.ok(answers.every((answer) => answer.ok && answer.value.duty === '12.00'))
+})
+
+test('a quote that missed the store while an equal one was under way finds the answer there and sends nothing', async () => {
+  const w = world()
+  const cache = w.seams.duty!.cache!
+  let reads = 0
+  let release!: () => void
+  const late = new Promise<void>((resolve) => { release = resolve })
+  w.seams.duty!.cache = {
+    write: cache.write,
+    // The second read is the other quote's: it misses, and its answer arrives when the first quote is over.
+    read: async (hash, now) => {
+      if (++reads !== 2) return cache.read(hash, now)
+      await late
+      return null
+    },
+  }
+  const [first, second] = [await freshDeps(w), await freshDeps(w)]
+  const a = first.duty.quote(dutyRequest())
+  const b = second.duty.quote(dutyRequest())
+  const paid = await a
+  release()
+  assert.deepEqual(await b, paid)
+  assert.equal(w.calls.duty, 1)
 })
 
 test('a paused duty provider gives duty_unavailable, never a total without duty; a stored answer is still given', async () => {

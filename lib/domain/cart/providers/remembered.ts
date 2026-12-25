@@ -1,13 +1,24 @@
+import { atMost, TooSlow } from '@/lib/connectors/deadline'
+
 /**
  * WHAT THIS PROCESS REMEMBERS OF A READ, by key: for 5 minutes from the moment the read was asked. From 4 minutes on a caller gets the value at
- * once while one read runs behind it; from 5 minutes on callers wait for the one read. All who ask at the same moment share one read. A read
- * that threw, or whose answer is not good, is never remembered. A remembered value is frozen: no caller can change it for the others.
+ * once while one read runs behind it; from 5 minutes on callers wait for the one read. All who ask at the same moment share one read. A remembered
+ * value is frozen: no caller can change it for the others.
+ *
+ * A read that fails (it throws, its answer is not good, or it has not answered after 75 seconds) is answered again for 10 seconds instead of being
+ * asked again, so that not every caller starts a new wait while its source is down. It never takes the place of a value inside its 5 minutes. An
+ * answer that comes after the 75 seconds is dropped. An age below zero (a clock set back) counts as over.
  */
 
 export const REMEMBERED_MS = 5 * 60_000
 export const REFRESH_AFTER_MS = 4 * 60_000
+export const FAILED_MS = 10_000
+/** How long a read is waited for: above the longest limit of a read behind it (the catalogue's 60 seconds). */
+export const READ_LIMIT_MS = 75_000
 
-type Entry<T> = { held?: { value: T; readAt: number }; pending?: Promise<T> }
+type Entry<T> = { held?: { value: T; readAt: number }; failed?: { at: number; again: () => Promise<T> }; pending?: Promise<T> }
+
+const young = (since: number, limit: number, at: number) => at >= since && at - since < limit
 
 const refuseChange = (): never => { throw new TypeError('A remembered value cannot be changed') }
 
@@ -26,50 +37,68 @@ export function freeze<T>(value: T): T {
 export class Remembered<T> {
   private readonly entries = new Map<string, Entry<T>>()
 
-  /** `maxKeys`: past it the key read longest ago goes. `good`: whether an answer may be remembered. */
+  /** `maxKeys`: past it the key read, or failed, longest ago goes. `good`: whether an answer may be remembered as a value. */
   constructor(private readonly maxKeys = 1, private readonly good: (value: T) => boolean = () => true) {}
 
   get(key: string, read: () => Promise<T>, now: () => number): Promise<T> {
     let entry = this.entries.get(key)
     if (!entry) this.entries.set(key, (entry = {}))
+    const at = now()
+    const failed = entry.failed && young(entry.failed.at, FAILED_MS, at) ? entry.failed : undefined
     const { held } = entry
     if (held) {
-      const age = now() - held.readAt
-      if (age < REMEMBERED_MS) {
+      if (young(held.readAt, REMEMBERED_MS, at)) {
         // A refresh that fails leaves the value to the end of its time.
-        if (age >= REFRESH_AFTER_MS && !entry.pending) this.start(key, entry, read, now).catch(() => {})
+        if (!young(held.readAt, REFRESH_AFTER_MS, at) && !entry.pending && !failed) this.start(key, entry, read, now).catch(() => {})
         return Promise.resolve(held.value)
       }
       entry.held = undefined
     }
-    return entry.pending ?? this.start(key, entry, read, now)
+    return entry.pending ?? failed?.again() ?? this.start(key, entry, read, now)
   }
 
   private start(key: string, entry: Entry<T>, read: () => Promise<T>, now: () => number): Promise<T> {
     const readAt = now() // the age is that of the asking: the data is at least that old
-    const pending = (async () => read())()
-      .then((value) => {
-        if (this.good(value)) this.keep(key, entry, { value: freeze(value), readAt })
-        return value
-      })
-      .finally(() => {
-        entry.pending = undefined
-        if (!entry.held && this.entries.get(key) === entry) this.entries.delete(key)
-      })
+    const pending = atMost((async () => read())(), READ_LIMIT_MS)
+      .then(
+        (value) => {
+          if (this.good(value)) {
+            entry.failed = undefined
+            entry.held = { value: freeze(value), readAt }
+            this.keep(key, entry)
+          } else {
+            this.fail(key, entry, now(), () => Promise.resolve(freeze(value)))
+          }
+          return value
+        },
+        (error: unknown) => {
+          if (error instanceof TooSlow) console.warn('[cart] a remembered read did not answer in time')
+          this.fail(key, entry, now(), () => Promise.reject(error))
+          throw error
+        },
+      )
+      .finally(() => { entry.pending = undefined })
     entry.pending = pending
     return pending
   }
 
-  private keep(key: string, entry: Entry<T>, held: Entry<T>['held']): void {
-    entry.held = held
+  /** The age of a value that is still held is not renewed by a failure, so neither is its place. */
+  private fail(key: string, entry: Entry<T>, at: number, again: () => Promise<T>): void {
+    entry.failed = { at, again }
+    if (!entry.held) this.keep(key, entry)
+  }
+
+  /** Puts the key at the end of the line and lets the first ones go while there are too many. */
+  private keep(key: string, entry: Entry<T>): void {
     if (this.entries.get(key) !== entry) return // pushed out while it was read
     this.entries.delete(key)
     this.entries.set(key, entry)
-    // Only what holds a value counts: a read still running, or one that fails, pushes nothing out.
-    let over = [...this.entries.values()].filter((other) => other.held).length - this.maxKeys
+    // A key whose first read still runs holds nothing and pushes nothing out.
+    const holds = (other: Entry<T>) => other.held !== undefined || other.failed !== undefined
+    let over = [...this.entries.values()].filter(holds).length - this.maxKeys
     for (const [oldest, other] of this.entries) {
       if (over <= 0) break
-      if (!other.held) continue
+      if (!holds(other)) continue
       this.entries.delete(oldest)
       over -= 1
     }

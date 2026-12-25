@@ -26,6 +26,7 @@ import { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { toMoney } from '../quote/money'
 import type { Money, ProviderResult } from '../quote/types'
+import type { GuardedSend } from './provider-guard'
 import type { DutyProvider, DutyQuote, DutyRequest } from './types'
 
 export const DUTY_TIMEOUT_SETTING = 'cart_duty_timeout_ms'
@@ -46,6 +47,8 @@ export type DutifyProviderDeps = {
   timeoutMs?: () => Promise<number>
   now?: () => Date
   storeLimitMs?: number
+  /** Shares and guards the call (the shop's baskets). The store is then looked at again inside it, as an equal request may just have paid. */
+  share?: GuardedSend
 }
 
 const number = (value: string): number => toDecimal(value).toNumber()
@@ -212,17 +215,25 @@ export function dutifyDutyProvider(options: { useDailyBudget: boolean }, deps: D
   const bounded = <T>(work: Promise<T>) => atMost(work, deps.storeLimitMs ?? STORE_LIMIT_MS)
 
   async function ask(req: DutyRequest, hash: string): Promise<ProviderResult<DutyQuote>> {
+    // Read before the store, so that no wait lies between a miss there and the call.
+    const timeoutMs = await bounded((deps.timeoutMs ?? storedTimeoutMs)()).catch(() => DEFAULT_TIMEOUT_MS)
     const now = (deps.now ?? (() => new Date()))()
-    const kept = await bounded(cache().read(hash, now)).catch(() => null)
-    if (kept && fits(kept, req.currency)) return { ok: true, value: kept }
-    let answer: DutifyResult
+    const stored = async () => {
+      const kept = await bounded(cache().read(hash, now)).catch(() => null)
+      return kept && fits(kept, req.currency) ? { ok: true as const, kept } : null
+    }
+    const before = await stored()
+    if (before) return { ok: true, value: before.kept }
+    let answer: DutifyResult | { ok: true; kept: DutyQuote }
     try {
-      const timeoutMs = await bounded((deps.timeoutMs ?? storedTimeoutMs)()).catch(() => DEFAULT_TIMEOUT_MS)
-      answer = await (deps.quote ?? fetchDutifyQuote)(buildDutifyPayload(req), { timeoutMs, useDailyBudget: options.useDailyBudget })
+      const call = async (): Promise<DutifyResult | { ok: true; kept: DutyQuote }> =>
+        (deps.quote ?? fetchDutifyQuote)(buildDutifyPayload(req), { timeoutMs, useDailyBudget: options.useDailyBudget })
+      answer = await (deps.share ? deps.share(call, stored) : call())
     } catch {
       return failed('dutify_network')
     }
     if (!answer.ok) return failed(answer.code)
+    if ('kept' in answer) return { ok: true, value: answer.kept }
     const value = readAnswer(answer.attributes, answer.included, req.currency)
     if (!value) return failed('dutify_unreadable')
     await bounded(cache().write(hash, value, now)).catch(() => console.warn('[dutify] cache_write_failed'))

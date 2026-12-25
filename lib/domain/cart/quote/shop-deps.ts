@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto'
 
 import { fetchCalcuratesRates } from '@/lib/connectors/calcurates/rates-client'
-import { fetchDutifyQuote } from '@/lib/connectors/dutify/landed-cost-client'
 import { fetchWooDiscountRuleRows } from '@/lib/connectors/woocommerce/cart-reference'
 
 import { calcuratesShippingProvider } from '../providers/calcurates-shipping'
@@ -41,7 +40,6 @@ export async function shopQuoteDeps(seams: ShopQuoteSeams = {}): Promise<QuoteDe
   const readRows = seams.rows ?? (() => fetchWooDiscountRuleRows())
   const readRoles = seams.roles ?? wooRolesSource()
   const rates = seams.shipping?.rates ?? fetchCalcuratesRates
-  const askDuty = seams.duty?.quote ?? fetchDutifyQuote
 
   return liveQuoteDeps({ useDailyBudget: false }, {
     catalogue: () => state.catalogue.get('', readCatalogue, now),
@@ -57,7 +55,7 @@ export async function shopQuoteDeps(seams: ShopQuoteSeams = {}): Promise<QuoteDe
     duty: (options) => ({
       quote: (req) => state.duty.ask(consignmentKey(req), now, (send) => dutifyDutyProvider(options, {
         ...seams.duty,
-        quote: (payload, call) => send(() => askDuty(payload, call)),
+        share: send,
       }).quote(req)),
     }),
     stored: seams.stored,

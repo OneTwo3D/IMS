@@ -1,9 +1,14 @@
 /** Time limits for a provider call and for what the cart engine reads around it. A limit stops the WAITING: what `work` does later is ignored. */
 
-/** `work`, or a rejection after `ms`. A later rejection of `work` is ignored too. */
+/** The rejection of `atMost` at its limit, to be told apart from a failure of `work`. */
+export class TooSlow extends Error {
+  constructor() { super('slow') }
+}
+
+/** `work`, or a `TooSlow` rejection after `ms`. A later rejection of `work` is ignored too. */
 export function atMost<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
-  const slow = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('slow')), ms) })
+  const slow = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new TooSlow()), ms) })
   return Promise.race([work, slow]).finally(() => clearTimeout(timer))
 }
 
