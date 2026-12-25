@@ -13,6 +13,7 @@ const state = {
   activity: [] as Array<Record<string, unknown>>,
   attempt: 'ok' as 'ok' | 'reject' | 'hang',
   trackingThrows: false,
+  trackingResult: { success: true } as { success: boolean; skipped?: boolean; error?: string },
 }
 
 mock.module('@/lib/activity-log', {
@@ -23,7 +24,7 @@ mock.module('@/lib/shopping', {
     pushOrderDeliveryMetadata: async (id: string) => {
       state.calls.push(`tracking:${id}`)
       if (state.trackingThrows) throw new Error('boom')
-      return { success: true }
+      return state.trackingResult
     },
     processShoppingOrderCompletions: async (o: { idempotencyKeys?: string[] }) => {
       state.calls.push(`attempt:${o.idempotencyKeys?.join(',')}`)
@@ -45,6 +46,7 @@ beforeEach(() => {
   state.activity.length = 0
   state.attempt = 'ok'
   state.trackingThrows = false
+  state.trackingResult = { success: true }
 })
 
 const settle = () => new Promise((resolve) => setImmediate(resolve))
@@ -99,4 +101,30 @@ test('o3d-zvec.15 (arm 13): the manual SHIPPED path enqueues on the TRANSACTION 
   const off = await scheduleManualShipCompletion(tx as never, { orderId: 'so-1', enabled: false })
   assert.equal(off, null)
   assert.deepEqual(state.scheduled, [], 'pushStatusToWooCommerce:false / unlinked: no row')
+})
+
+test('tracking that was not sent is said on the order only when the caller asks for it', async () => {
+  const { pushShipmentCompletionToShopping } = await import('@/lib/fulfillment/shipment-completion-push')
+  const push = (reportTrackingFailure?: boolean) => pushShipmentCompletionToShopping({ orderId: 'so-1', completionKey: null, reportTrackingFailure })
+  const warned = () => state.activity.filter((a) => a.action === 'withdrawal_tracking_not_sent')
+
+  state.trackingResult = { success: false, error: 'the shop is away' }
+  await push()
+  assert.equal(warned().length, 0)
+  await push(true)
+  assert.equal(warned().length, 1)
+  assert.equal(warned()[0]!.level, 'WARNING')
+  assert.match(String(warned()[0]!.description), /the shop is away/)
+
+  state.trackingThrows = true
+  await push(true)
+  assert.equal(warned().length, 2)
+
+  state.trackingThrows = false
+  for (const result of [{ success: true }, { success: true, skipped: true }]) {
+    state.trackingResult = result
+    await push(true)
+  }
+  assert.equal(warned().length, 2)
+  assert.equal(state.calls.length, 5, 'one attempt each, no retry')
 })

@@ -93,7 +93,18 @@ export function canRefundOrder(input: {
 export const FINISH_THROUGH_ALLOCATED_STATUSES: ReadonlySet<string> = new Set(['PROCESSING', 'ON_HOLD'])
 
 export const FINISH_WITHDRAWAL_REFUSAL =
-  'This order carries an EU withdrawal request that is not decided yet, so it cannot be marked as shipped from here. Deal with the request first.'
+  'This order is under an EU withdrawal hold, so it cannot be marked as shipped. If the request was rejected or otherwise resolved, use Release withdrawal hold on the order, then mark it as shipped. If it is not decided yet, decide it first.'
+
+/** Finished statuses, in which an approved withdrawal's hold marker has nothing left to hold. */
+const FINISHED_STATUSES: ReadonlySet<string> = new Set(['SHIPPED', 'COMPLETED', 'DELIVERED'])
+
+/**
+ * Whether the order page shows the withdrawal hold badge and its release button. Only the page: the marker stays on the
+ * order. A request that is not approved still needs its release, whatever the status.
+ */
+export function showWithdrawalHold(input: { status: string; withdrawalHoldAt: string | null; withdrawalApproved: boolean }): boolean {
+  return Boolean(input.withdrawalHoldAt) && !(input.withdrawalApproved && FINISHED_STATUSES.has(input.status))
+}
 
 /**
  * Whether the order page offers "Mark as shipped": every parcel has left, nothing is still owed, and the order has not
@@ -105,11 +116,12 @@ export function canMarkShipped(input: {
   outstandingQty: number | null
   /** The server refuses a status change on an archived order. */
   archived: boolean
-  /** A withdrawal hold whose request is not approved: the server does not take such an order through ALLOCATED. */
+  /** A withdrawal hold whose request is not approved: the server takes no staff move of such an order to SHIPPED. */
   withdrawalUndecided?: boolean
 }): boolean {
   return !input.archived
-    && (IN_FULFILMENT.has(input.status) || (FINISH_THROUGH_ALLOCATED_STATUSES.has(input.status) && !input.withdrawalUndecided))
+    && !input.withdrawalUndecided
+    && (IN_FULFILMENT.has(input.status) || FINISH_THROUGH_ALLOCATED_STATUSES.has(input.status))
     && input.shipmentStatuses.length > 0
     && input.shipmentStatuses.every((status) => status === 'SHIPPED')
     && input.outstandingQty === 0

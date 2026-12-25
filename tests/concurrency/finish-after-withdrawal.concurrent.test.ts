@@ -20,6 +20,8 @@ mock.module('@/lib/auth', { namedExports: { auth: signedIn } })
 /** The immediate storefront attempts, recorded instead of made. `gate` holds the status push open. */
 const attempts: Array<{ kind: 'status' | 'completion'; keys: string[] }> = []
 let gate: Promise<void> = Promise.resolve()
+/** What the immediate tracking attempt answers. */
+let tracking: { success: boolean; skipped?: boolean; error?: string } = { success: true }
 
 test.before(async () => {
   if (skip) return
@@ -29,7 +31,7 @@ test.before(async () => {
     if (kind === 'status') await gate
   }
   mock.module('@/lib/shopping', {
-    namedExports: { ...real, processShoppingOrderStatusPushes: record('status'), processShoppingOrderCompletions: record('completion') },
+    namedExports: { ...real, processShoppingOrderStatusPushes: record('status'), processShoppingOrderCompletions: record('completion'), pushOrderDeliveryMetadata: async () => tracking },
   })
 })
 
@@ -52,10 +54,16 @@ const outbox = async (s: ShopRefundScenario) => s.db.integrationOutbox.findMany(
 const operations = async (s: ShopRefundScenario) => (await outbox(s)).map((row) => row.operation).sort()
 const tick = () => new Promise((resolve) => setTimeout(resolve, 50))
 
-/** A linked shop order, 2 of 5 shipped, put into `status`, with the other 3 refunded. */
-async function partShippedRestRefunded(t: TestContext, s: ShopRefundScenario, status: 'PROCESSING' | 'ON_HOLD' | 'ALLOCATED') {
-  const link = await s.db.shoppingOrderLink.create({ data: { orderId: s.orderId, connector: 'woocommerce', externalOrderId: `wc-${s.orderId}` }, select: { id: true } })
-  t.after(() => s.db.shoppingOrderLink.deleteMany({ where: { id: link.id } }))
+type Waiting = 'PROCESSING' | 'ON_HOLD' | 'ALLOCATED'
+
+const forgetOutbox = (s: ShopRefundScenario) => s.db.integrationOutbox.deleteMany({ where: { payloadJson: { path: ['orderId'], equals: s.orderId } } })
+
+/** An order (linked to the shop unless `manual`), 2 of 5 shipped, put into `status`. */
+async function partShipped(t: TestContext, s: ShopRefundScenario, status: Waiting, manual = false) {
+  if (!manual) {
+    const link = await s.db.shoppingOrderLink.create({ data: { orderId: s.orderId, connector: 'woocommerce', externalOrderId: `wc-${s.orderId}` }, select: { id: true } })
+    t.after(() => s.db.shoppingOrderLink.deleteMany({ where: { id: link.id } }))
+  }
   // A shop order allocates only from storefront-synced warehouses.
   await s.db.warehouse.update({ where: { id: s.mainId }, data: { syncToStore: true } })
   await s.batch()
@@ -65,12 +73,26 @@ async function partShippedRestRefunded(t: TestContext, s: ShopRefundScenario, st
     const moved = await (await actions()).updateSalesOrderStatus(s.orderId, status)
     assert.equal(moved.success, true, moved.error)
   }
-  await s.refund(3)
   assert.equal((await orderOf(s)).status, status)
-  await s.db.integrationOutbox.deleteMany({ where: { payloadJson: { path: ['orderId'], equals: s.orderId } } })
+  await forgetOutbox(s)
   attempts.length = 0
   gate = Promise.resolve()
+  tracking = { success: true }
 }
+
+/** ...with the other 3 refunded. */
+async function partShippedRestRefunded(t: TestContext, s: ShopRefundScenario, status: Waiting, manual = false) {
+  await partShipped(t, s, status, manual)
+  await s.refund(3)
+  assert.equal((await orderOf(s)).status, status)
+  await forgetOutbox(s)
+}
+
+const approve = (s: ShopRefundScenario) => s.db.salesOrder.update({
+  where: { id: s.orderId },
+  data: { withdrawalHoldAt: new Date('2026-01-02T00:00:00Z'), withdrawalApprovedAt: new Date('2026-01-03T00:00:00Z') },
+})
+const checkShopWarnings = (s: ShopRefundScenario) => s.activity('withdrawal_finished_check_shop_status')
 
 async function buttonShown(s: ShopRefundScenario) {
   const order = (await (await actions()).getSalesOrder(s.orderId))!
@@ -104,6 +126,12 @@ for (const status of ['PROCESSING', 'ON_HOLD', 'ALLOCATED'] as const) {
         await tick()
         assert.deepEqual(attempts, [])
         assert.equal((await s.stockOf()).reserved, 0)
+        const warnings = await checkShopWarnings(s)
+        assert.deepEqual(warnings.map((row) => row.level), ['WARNING'])
+        assert.match(warnings[0]!.description, /Check the status of the order in WooCommerce/)
+        await finish(s)
+        assert.equal((await checkShopWarnings(s)).length, 1, 'once per finish, not on a repeat')
+        assert.deepEqual(await s.activity('withdrawal_tracking_not_sent'), [])
       })
     })
   }
@@ -117,7 +145,7 @@ for (const status of ['PROCESSING', 'ON_HOLD'] as const) {
       assert.equal(await buttonShown(s), false)
       const refused = await finish(s)
       assert.equal(refused.success, false)
-      assert.match(String(refused.error), /EU withdrawal request that is not decided yet/)
+      assert.match(String(refused.error), /EU withdrawal hold.*Release withdrawal hold/)
       assert.equal((await orderOf(s)).status, status)
     })
   })
@@ -141,7 +169,7 @@ for (const status of ['PROCESSING', 'ON_HOLD'] as const) {
       }, { timeout: 20_000 })
       const refused = await pending!
       assert.equal(refused.success, false)
-      assert.match(String(refused.error), /EU withdrawal request/)
+      assert.match(String(refused.error), /EU withdrawal hold/)
       assert.equal((await orderOf(s)).status, status)
     })
   })
@@ -174,6 +202,86 @@ for (const status of ['ON_HOLD', 'ALLOCATED'] as const) {
       assert.equal((await orderOf(s)).confirmationOnReleasePendingAt, null)
       const { STOREFRONT_CONFIRMATION_KIND } = await import('@/lib/domain/storefront-customer-email/constants')
       assert.equal(await s.db.emailOutbox.count({ where: { kind: STOREFRONT_CONFIRMATION_KIND, referenceId: s.orderId } }), 0)
+    })
+  })
+}
+
+test('approved withdrawal on a manual order: finished without a shop-status warning', { skip }, async (t) => {
+  await withShopOrder({}, async (s) => {
+    await partShippedRestRefunded(t, s, 'ALLOCATED', true)
+    await approve(s)
+    const shipped = await finish(s)
+    assert.equal(shipped.success, true, shipped.error)
+    assert.deepEqual(await checkShopWarnings(s), [])
+  })
+})
+
+test('a shop order with no withdrawal: finished without a shop-status warning', { skip }, async (t) => {
+  await withShopOrder({}, async (s) => {
+    await partShippedRestRefunded(t, s, 'ALLOCATED')
+    const shipped = await finish(s)
+    assert.equal(shipped.success, true, shipped.error)
+    assert.deepEqual(await checkShopWarnings(s), [])
+  })
+})
+
+test('approved withdrawal: tracking the shop did not take is said on the order', { skip }, async (t) => {
+  await withShopOrder({}, async (s) => {
+    await partShippedRestRefunded(t, s, 'ALLOCATED')
+    await approve(s)
+    tracking = { success: false, error: 'the shop is away' }
+    const shipped = await finish(s)
+    assert.equal(shipped.success, true, shipped.error)
+    const warnings = await s.activity('withdrawal_tracking_not_sent')
+    assert.deepEqual(warnings.map((row) => row.level), ['WARNING'])
+    assert.match(warnings[0]!.description, /the shop is away/)
+  })
+})
+
+// Every staff move to SHIPPED, not only the finish through ALLOCATED.
+for (const through of ['finish', 'status change'] as const) {
+  test(`undecided withdrawal, On Hold, then Allocated, then Shipped by ${through}: refused`, { skip }, async (t) => {
+    await withShopOrder({}, async (s) => {
+      await partShippedRestRefunded(t, s, 'ON_HOLD')
+      await s.db.salesOrder.update({ where: { id: s.orderId }, data: { withdrawalHoldAt: new Date() } })
+      const allocated = await (await actions()).updateSalesOrderStatus(s.orderId, 'ALLOCATED')
+      assert.equal(allocated.success, true, allocated.error)
+      assert.equal(await buttonShown(s), false)
+      const refused = through === 'finish' ? await finish(s) : await (await actions()).updateSalesOrderStatus(s.orderId, 'SHIPPED')
+      assert.equal(refused.success, false)
+      assert.match(String(refused.error), /EU withdrawal hold/)
+      assert.equal((await orderOf(s)).status, 'ALLOCATED')
+    })
+  })
+}
+
+test('undecided withdrawal: an order whose units have all physically left is still closed by the dispatch path', { skip }, async (t) => {
+  await withShopOrder({}, async (s) => {
+    await partShippedRestRefunded(t, s, 'ALLOCATED')
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { withdrawalHoldAt: new Date() } })
+    const { reconcileOrderAfterShipment } = await import('@/lib/domain/sales/shipment-service')
+    await reconcileOrderAfterShipment(s.db, { orderId: s.orderId })
+    assert.equal((await orderOf(s)).status, 'SHIPPED')
+  })
+})
+
+/** The guards of the SHIPPED step hold for an APPROVED order as for any other. */
+const APPROVED_GUARDS: Array<{ name: string; arrange: (s: ShopRefundScenario) => Promise<unknown>; refusal: RegExp }> = [
+  { name: 'units still owed', arrange: (s) => s.refund(2), refusal: /still owes units that have not shipped/ },
+  { name: 'a parcel not yet shipped', arrange: async (s) => { await s.draft(1); await s.refund(2) }, refusal: /Ship individual shipments first/ },
+  { name: 'a refund waiting for its accounting', arrange: (s) => s.refundWaiting(3), refusal: /still has accounting to finish/ },
+]
+for (const guard of APPROVED_GUARDS) {
+  test(`approved withdrawal, ${guard.name}: the finish is refused`, { skip }, async (t) => {
+    await withShopOrder({}, async (s) => {
+      await partShipped(t, s, 'ALLOCATED')
+      await guard.arrange(s)
+      await approve(s)
+      const refused = await finish(s)
+      assert.equal(refused.success, false)
+      assert.match(String(refused.error), guard.refusal)
+      assert.equal((await orderOf(s)).status, 'ALLOCATED')
+      assert.deepEqual(await checkShopWarnings(s), [])
     })
   })
 }

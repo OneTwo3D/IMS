@@ -11,7 +11,8 @@
  *     shipment — already committed — is never failed or held up by a slow storefront (each WooCommerce
  *     request can take up to 120 s);
  *   - without a key (a partial shipment, an EXTERNAL-authority dispatch, an unlinked order, a WooCommerce-
- *     driven transition): tracking only, as before.
+ *     driven transition): tracking only, as before. It is not retried here; with `reportTrackingFailure` a failure is
+ *     written on the order.
  *
  * Never throws. NOT 'use server', so it may export freely.
  */
@@ -36,6 +37,8 @@ export type ShipmentCompletionPushInput = {
   orderId: string
   /** The idempotency key of the completion job enqueued with the flip, or null when there is none. */
   completionKey: string | null
+  /** Say on the order when the tracking-only attempt did not send (there is no completion job to retry it). */
+  reportTrackingFailure?: boolean
 }
 
 export async function pushShipmentCompletionToShopping(input: ShipmentCompletionPushInput): Promise<void> {
@@ -53,9 +56,19 @@ export async function pushShipmentCompletionToShopping(input: ShipmentCompletion
       })
     return
   }
+  let failure: string | null = null
   try {
-    await pushOrderDeliveryMetadata(input.orderId)
+    const result = await pushOrderDeliveryMetadata(input.orderId)
+    if (!result.success && !result.skipped) failure = result.error ?? 'unknown error'
   } catch (syncError) {
     console.error(syncError)
+    failure = syncError instanceof Error ? syncError.message : String(syncError)
   }
+  if (failure === null || !input.reportTrackingFailure) return
+  await logActivity({
+    entityType: 'SALES_ORDER', entityId: input.orderId, action: 'withdrawal_tracking_not_sent',
+    tag: 'sync', level: 'WARNING',
+    description: `The tracking numbers of order ${input.orderId} were not sent to WooCommerce (${failure}). IMS may not try again for this order: add them to the shop order in WooCommerce if they are missing there.`,
+    resolveUser: false,
+  }).catch(() => {})
 }
