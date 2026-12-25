@@ -81,13 +81,20 @@ store, never typed as an argument or pasted into a chat:
 | `calcurates_website_key` | A LIVE run stops as `unconfigured` before the first order; the test page says Calcurates is not set up |
 | `dutify_api_key` | Every run stops as `unconfigured`; the test page says Dutify is not set up |
 
-**The plain settings** have no screen either (the two switches of steps 3 and 5 included). Each is set with:
+**The plain settings** have no screen either, the two switches included. Each is set with:
 
 ```bash
 npm run settings:set -- --key <key> --value '<value>' --by <name> --reason "<text>"                        # shows the change, writes nothing
 npm run settings:set -- --key <key> --value '<value>' --by <name> --reason "<text>" --confirm-admin --yes  # [writes IMS]
 npm run settings:get -- --key <key>                                                                       # reads it back
 ```
+
+The switches. Both are off until a step below turns them on:
+
+| Key | Form | While it is not `true` |
+|---|---|---|
+| `cart_engine_enabled` | `true` or `false` | The two cart pages do not exist, and nothing runs |
+| `cart_comparison_enabled` | `true` or `false`; `true` only while the engine is on | The job answers `switch_off` and `cart:compare` refuses; the pages still work |
 
 Required before a run (a run refuses, naming the key, even where the value would be the default):
 
@@ -127,25 +134,32 @@ On the test installation.
 
 1. `cart_engine_enabled` to `true` (with `settings:set`, as above). The pages **Sales → Cart test quote** and
    **Sales → Cart comparison** appear.
-2. On **Cart comparison**, under **Shop settings now**, press **Check the shop settings now**. No surcharge and no free shipping
-   method should differ. Correct the settings until none does. A method named as not checked belongs to the shop's
+2. On **Cart comparison**, under **Shop settings now**, press **Check the shop settings now**. No currency should read
+   **Differs** and no free shipping difference should be listed; correct the settings until that is so. **Not in the shop** is a
+   currency set here that the shop does not have: remove it unless it is meant. **Not known: no exchange rate** is not put right
+   by a setting: the IMS needs a current exchange rate for that currency. A method named as not checked belongs to the shop's
    rest-of-world zone.
 3. On **Cart test quote** press **New test quote**, add a product, give a UK address with a postcode, leave **Shipping prices
-   from** on **Typed here (test values)**, and press **Calculate**. This reads the shop and calls no other service.
-4. The same basket with **Calcurates, with duty from Dutify**. A UK quote asks Calcurates only. Choose one of the options under
-   **Chosen shipping option** and press **Calculate** again; compare with the shop's checkout.
+   from** on **Typed here (test values)**, type a price in **Shipping price 1** (without one there is no shipping option and the
+   quote is incomplete) and press **Calculate**. The form closes; press **New test quote** again (what was typed is kept), choose
+   your price under **Chosen shipping option** and press **Calculate**. This reads the shop and calls no other service.
+4. Press **New test quote**, choose **Calcurates, with duty from Dutify** and press **Calculate**. A UK quote asks Calcurates
+   only. Press **New test quote** again, choose one of the options under **Chosen shipping option**, press **Calculate** and
+   compare with the shop's checkout.
+
+Each live test quote uses Calcurates calls of the day's 50, which the comparison run draws on too.
 
 ## 4. One billed duty call [billed]
 
-**Only with the owner's OK.** On the test installation, make one test quote to a destination that `cart_duty_ddp_countries` names, for example the United
-States, with **Calcurates, with duty from Dutify**. The first **Calculate** lists the shipping options and asks no duty. Choosing
-an option and pressing **Calculate** again sends **one** request to Dutify. Check the duty line against the shop's checkout for
-the same basket. The same consignment again within a day is answered from the stored copy.
+**Only with the owner's OK.** On the test installation, make one test quote to a destination that `cart_duty_ddp_countries`
+names, for example the United States, with **Calcurates, with duty from Dutify**. The first **Calculate** lists the shipping
+options and asks no duty. Press **New test quote** again, choose an option and press **Calculate**: that sends **one** request to
+Dutify. Check the duty line against the shop's checkout for the same basket. The same consignment again within a day is answered
+from the stored copy.
 
 ## 5. The first run [writes IMS] [billed]
 
-On the test installation now, and again on the live one in step 6. A test installation that gets no new orders can replay
-three older ones instead (step 7's command with `--max 3`).
+On the test installation now, and again on the live one in step 6.
 
 1. `cart_comparison_enabled` to `true`. It is refused unless the engine is on.
 2. Run a first LIVE run with a small cap:
@@ -157,13 +171,17 @@ three older ones instead (step 7's command with `--max 3`).
    It records the start of the comparison. Only orders created from that moment on are compared as new orders, so **this run
    normally compares nothing**. The script prints the Dutify calls left today first.
 3. When a few new orders have been imported, run the same command again. Do this the same day or the next: a new order that
-   waits more than two days blocks the count, and one older than seven days is given up at its first try.
+   waits more than two days blocks the count. One that is older than seven days **and cannot be judged at that try** (a provider,
+   the shop or a balance did not answer, or an error) is given up at once. A test installation that gets no new orders can
+   replay three older ones instead (step 7's command with `--max 3`).
 4. **Read all three results by hand** on **Cart comparison** (the order number of a failing order opens its parts) and beside
    the order in WooCommerce. A run that ends with `stopped` or with errors: see the table below. Do not go on until the three
    are understood.
 
-A run that asks duty is billed by Dutify (25 calls a day, then it stops as `budget_spent`). Calcurates is asked for each new
-order (50 calls a day).
+**`--max` is not a limit on paid calls.** It counts the orders judged or skipped. An order left for a later run does not count:
+a LIVE run tries up to four times the cap, a replay reads up to 1000 orders, and while a provider does not answer each order can
+cost up to three failed paid calls. Only the daily budget limits the cost (25 Dutify calls, then the run stops as
+`budget_spent`; 50 Calcurates calls).
 
 ## 6. Move to the live installation [writes IMS] [billed]
 
@@ -221,13 +239,14 @@ Failures:
 | The amounts differ and no reason is known | The order's detail | Developer |
 
 A price, rule or coupon changed since the order, a fixed price in another currency and an order placed by staff count as passed.
-Where the page lists fixed-price products, the owner can decide to remove the fixed price in WooCommerce.
+For orders that differ because of a fixed price the page lists **all** their products, not only the ones with a fixed price:
+look in the shop which of them has one. The owner can decide to remove it.
 
 A run that stops:
 
 | `stopped` | What to do |
 |---|---|
-| `unconfigured` | Enter the setting or key it names |
+| `unconfigured` | Enter the setting or key it names. Where it names `cart_comparison_started_at`, the stored start cannot be read or lies ahead: no command sets it, so ask a developer |
 | `budget_spent` | Wait for the next UTC day, or raise the budget |
 | `provider_refused` | Check the key and the account of Calcurates or Dutify |
 | `provider_unavailable`, `shop_unreadable`, `errors` | Check the provider, the shop connection, the helper plugin and the sync log; run again |
@@ -242,6 +261,8 @@ orders each for the United Kingdom, EU private customers and the United States, 
 business, Switzerland and Norway, were compared; no order waits more than two days or is dated ahead; no linked order lacks its
 creation date; the start and every result can be read; and the surcharge setting agrees with the currency plugin.
 
+- **Where the clean days start:** never before the first new order that was compared. Skipped orders and trade accounts do not
+  start them, and neither do replays or days without any order before it.
 - **What resets the clean days:** a failure of a new order (on the day it was placed) or of a replay (on the day it was
   replayed).
 - **What blocks:** anything in the list above. The page names it under the heading.
@@ -271,5 +292,11 @@ on WooCommerce, with nothing further switched on.
 Stored results may stay; there is no data to undo. The helper plugin may stay installed: its cart reads change nothing.
 
 **A run already in progress is not stopped** by the switches: they are read when a run starts, so it goes on to its end or its
-cap. To stop further calls at once, set `cart_duty_daily_call_budget` and `cart_shipping_daily_call_budget` to `0`; the run then
-stops as `budget_spent` at its next call. Put the values back before the next start.
+cap. To stop further provider calls at once, set `cart_duty_daily_call_budget` and `cart_shipping_daily_call_budget` to `0`; the
+run stops as `budget_spent` at its next call that would be counted. A run that needs no further call (a replay of orders that owe
+no duty, or answers already stored) goes on to its cap: it costs nothing, but reads the shop and stores results. Put the values
+back before the next start.
+
+**The start of the comparison stays** (`cart_comparison_started_at`). Orders placed while it was off are waiting when it is
+switched on again: they are priced at the later day's prices, those for a duty country are billed, those older than two days
+block the count until compared, and those older than seven days that cannot be judged are given up.

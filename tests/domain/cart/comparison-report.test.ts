@@ -160,7 +160,7 @@ test('the products of the fixed-price orders are read for all of them', async ()
 test('the summary says how many days it takes, whether the comparison is on and when it last compared a new order', async () => {
   const client = holding([]) as unknown as { cartComparisonResult: { findFirst: unknown }; setting: { findUnique: unknown } }
   client.cartComparisonResult.findFirst = async (args: { orderBy: { comparedAt?: string }; where: { kind?: string; status?: string } }) =>
-    (args.orderBy.comparedAt === 'desc' && args.where.status === undefined && args.where.kind === 'LIVE' ? { comparedAt: new Date('2026-10-02T23:30:00Z') } : null)
+    (args.orderBy.comparedAt === 'desc' && String((args.where.status as unknown as { in?: string[] })?.in) === 'MATCH,PASS_INPUT_CHANGED,FAIL' && args.where.kind === 'LIVE' ? { comparedAt: new Date('2026-10-02T23:30:00Z') } : null)
   client.setting.findUnique = async ({ where }: { where: { key: string } }) => (where.key === 'cart_comparison_enabled' ? { value: 'true' } : null)
   const on = await readComparisonSummary(client as never, NOW)
   assert.deepEqual([on.days, on.comparisonOn, on.latestComparison], [30, true, '2026-10-03'])

@@ -140,7 +140,8 @@ export async function readComparisonSummary(client: typeof db, now: Date): Promi
   const products = fixed.length === 0 ? [] : await client.product.findMany({
     where: { salesOrderLines: { some: { orderId: { in: fixed } } } }, select: { sku: true, name: true },
   })
-  const latest = await client.cartComparisonResult.findFirst({ where: { kind: 'LIVE' }, orderBy: { comparedAt: 'desc' }, select: { comparedAt: true } })
+  // A skipped or given-up order was not compared, so it does not show that the comparison is working.
+  const latest = await client.cartComparisonResult.findFirst({ where: { kind: 'LIVE', status: { in: [...JUDGED_STATUSES] } }, orderBy: { comparedAt: 'desc' }, select: { comparedAt: true } })
   const switchRow = await client.setting.findUnique({ where: { key: CART_COMPARISON_SWITCH_KEY } })
   const used = [...surchargeRows(rows, window, now)].filter(([currency]) => currency !== BASE_CURRENCY)
 

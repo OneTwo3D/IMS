@@ -107,5 +107,8 @@ export function shareText(skipped: number, total: number, ebay = 0): string {
 
 export const surchargeStateText = textOf({ same: 'Same', differs: 'Differs', not_in_shop: 'Not in the shop', no_rate: 'Not known: no exchange rate' })
 
-/** The shop's markup as it is stored: null where it states none. */
-export const markupText = (markup: string | null) => (markup === null ? 'none' : markup === 'unreadable' ? 'cannot be read' : markup)
+/** The shop's markup: null or `none` where the shop states none. */
+export const markupText = (markup: string | null) => (markup === null || markup === 'none' ? 'none' : markup === 'unreadable' ? 'cannot be read' : markup)
+
+/** The markup a result holds. A result without one was saved before the markup was recorded: that says nothing about the shop. */
+export const storedMarkupText = (markup: string | null) => (markup === null ? 'not recorded' : markupText(markup))

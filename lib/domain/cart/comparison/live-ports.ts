@@ -48,6 +48,8 @@ export type LivePortsDeps = {
   configured?: (key: string) => Promise<boolean>
   stored?: () => Promise<ReadonlyMap<string, string>>
   liveDeps?: typeof liveQuoteDeps
+  /** Asked after a failed read through a port, which does not say why it failed. */
+  credentials?: typeof readShadowWcCredentials
 }
 
 const WC_KEYS = ['wc_url', 'wc_consumer_key', 'wc_consumer_secret', 'wc_webhook_secret'] as const
@@ -170,6 +172,10 @@ export function comparisonLivePorts(deps: LivePortsDeps = {}): ComparisonPorts {
     const reads = await (deps.shop ?? connectedShop)()
     return { ...reads, port: renewing(reads.openPort) }
   })
+  // The port gives no reason for a failure: where the stored connection can no longer be read, the fault is ours and not the shop's.
+  const stillConnected = async () => {
+    if (!(await (deps.credentials ?? readShadowWcCredentials)()).ok) throw new OurFault()
+  }
   const catalogue = shared(async () => (await shop()).catalogue(), isOk)
   const ruleRows = shared(async () => (await shop()).ruleRows(), isOk)
   const taxes = shared(async () => readTaxes((await shop()).port), isOk)
@@ -204,7 +210,10 @@ export function comparisonLivePorts(deps: LivePortsDeps = {}): ComparisonPorts {
       notOurs(rows.code)
       throw new NotRead(`rules_${rows.code}`)
     }
-    if (!rates.ok) throw new NotRead('taxes_unreadable')
+    if (!rates.ok) {
+      await stillConnected()
+      throw new NotRead('taxes_unreadable')
+    }
     const { productIdByExternal, categoryIdByExternal, brandIdByExternal, sellableProductIds } = read.value.maps
 
     const lines = (order.line_items ?? []).map((line) => ({ productId: Number(line.product_id) || 0, variationId: Number(line.variation_id) || 0 }))
@@ -247,7 +256,10 @@ export function comparisonLivePorts(deps: LivePortsDeps = {}): ComparisonPorts {
     const ruleList = rows.value as ReplayCatalogue['ruleRows']
     const codes = orderCouponCodes(order, ruleList)
     const found = await readWooCoupons(reads.port, codes)
-    if (!found.ok) throw new NotRead('coupons_unreadable')
+    if (!found.ok) {
+      await stillConnected()
+      throw new NotRead('coupons_unreadable')
+    }
     const coupons = Object.fromEntries(codes.flatMap((code, i) => (found.value[i] ? [[couponKeyOf(code), found.value[i] as Record<string, unknown>]] : [])))
 
     let roles: Record<string, string[]> = {}
@@ -272,10 +284,14 @@ export function comparisonLivePorts(deps: LivePortsDeps = {}): ComparisonPorts {
 
   const liveDeps = shared(async () => {
     const { port } = await shop()
+    const coupons = liveCouponsSource(port, maps)
     return (deps.liveDeps ?? liveQuoteDeps)({ useDailyBudget: true }, {
       stored: deps.stored,
       shop: () => ({
-        catalogue, rules: wooRulesSource({ maps, rows: ruleRows }), coupons: liveCouponsSource(port, maps),
+        catalogue, rules: wooRulesSource({ maps, rows: ruleRows }), coupons: async (codes) => coupons(codes).catch(async (error: unknown) => {
+          await stillConnected()
+          throw error
+        }),
         roles: wooRolesSource(), balances: wooBalanceProvider(port),
       }),
     })

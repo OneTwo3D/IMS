@@ -60,7 +60,7 @@ const fullSummary = {
   regions: [{ region: 'GB', matched: 21, failed: 1 }],
   failing: [{ salesOrderId: 'so/1', orderNumber: 'WC-1001', kind: 'LIVE', region: 'GB', cause: 'shipping_rate', currency: 'GBP', day: '2026-12-12', tradeAccount: false }],
   failingTotal: 1, fxRateDiffers: 2,
-  surchargeUsed: [{ currency: 'EUR', percent: '2.5', markup: '2.5%', differs: false }, { currency: 'NOK', percent: '3', markup: '2%', differs: true }, { currency: 'USD', percent: null, markup: null, differs: true }],
+  surchargeUsed: [{ currency: 'EUR', percent: '2.5', markup: '2.5%', differs: false }, { currency: 'NOK', percent: '3', markup: '2%', differs: true }, { currency: 'USD', percent: null, markup: null, differs: true }, { currency: 'SEK', percent: null, markup: 'none', differs: false }, { currency: 'DKK', percent: '2', markup: null, differs: false }],
   fixedPriceProducts: [{ sku: 'SKU-7', name: 'Fixed thing' }],
 }
 const row = {
@@ -171,7 +171,10 @@ test('causes, failing orders, the order view link and the notices are shown', as
   assert.match(text, /2 orders were compared with another exchange rate/)
   assert.match(text, /EUR 2\.5% 2\.5% The same as Aelia's markup/)
   assert.match(text, /NOK 3% 2% Not Aelia's markup/)
-  assert.match(text, /USD none none Not Aelia's markup/)
+  // Nothing was recorded where a row holds no markup: that is never read as "the shop states none".
+  assert.match(text, /USD none not recorded Not Aelia's markup/)
+  assert.match(text, /DKK 2% not recorded The same as Aelia's markup/)
+  assert.match(text, /SEK none none The same as Aelia's markup/)
   assert.match(text, /4 orders differ because of a fixed price/)
   assert.match(text, /SKU-7 Fixed thing/)
   assert.doesNotMatch(text, /more failing orders/)

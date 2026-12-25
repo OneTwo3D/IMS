@@ -57,8 +57,9 @@ function fakeShop(over: Partial<ShopReads> = {}, taxes: unknown[] = [{ id: 1, co
   }
   return { shop, calls }
 }
+const connected = async () => ({ ok: true as const, url: 'https://shop.test', key: 'k', secret: 's' })
 const portsOf = (shop: ShopReads, deps: Partial<LivePortsDeps> = {}) => comparisonLivePorts({
-  client: client(), shop: async () => shop, stored: async () => STORED, configured: async () => true, ...deps,
+  client: client(), shop: async () => shop, stored: async () => STORED, configured: async () => true, credentials: connected, ...deps,
 })
 
 const order = (over: Record<string, unknown> = {}) => ({
@@ -345,4 +346,17 @@ test('credentials that cannot be read, or are not there, are our fault and not t
   for (const read of [() => ports.fixedPriceProducts(), () => ports.aeliaMarkups()]) await assert.rejects(read(), (error: unknown) => error instanceof OurFault)
   const unreachable = portsOf(fakeShop({ markups: async () => { throw new Error('woo_markups_unreachable') } }).shop)
   await assert.rejects(unreachable.aeliaMarkups(), (error: unknown) => !(error instanceof OurFault))
+})
+
+test('a failed VAT rate or coupon read is our fault where the stored connection can no longer be read', async () => {
+  const unreadablePort = (route: string) => () => ({ get: async (asked: string) => (asked === route ? { ok: false as const } : { ok: true as const, status: 200, total: null, totalPages: null, body: [] }) })
+  const lost = async () => ({ ok: false as const, code: 'wc_credentials_unreadable' as const })
+  const withCoupon = order({ coupon_lines: [{ code: 'ten', discount: '0', discount_tax: '0' }] })
+  for (const route of ['taxes', 'coupons']) {
+    const ports = portsOf(fakeShop({ openPort: unreadablePort(route) }).shop, { credentials: lost })
+    await assert.rejects(ports.catalogue(withCoupon), (error: unknown) => error instanceof OurFault, route)
+  }
+  const coupons = (credentials: LivePortsDeps['credentials']) => portsOf(fakeShop({ openPort: unreadablePort('coupons') }).shop, { credentials }).liveDeps().then((deps) => deps.coupons(['ten']))
+  await assert.rejects(coupons(lost), (error: unknown) => error instanceof OurFault)
+  await assert.rejects(coupons(connected), (error: unknown) => !(error instanceof OurFault))
 })

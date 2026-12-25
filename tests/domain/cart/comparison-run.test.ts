@@ -4,7 +4,7 @@ import test from 'node:test'
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
 import type { ReplayCatalogue, ReplayProduct } from '@/lib/domain/cart/comparison/from-wc-order'
 import {
-  chooseShippingOption, priceEvidenceOf, remembered, replayOverlay, retryReasonOf, ruleChangedSince, runCartComparison, sealedFrom,
+  chooseShippingOption, OurFault, priceEvidenceOf, remembered, replayOverlay, retryReasonOf, ruleChangedSince, runCartComparison, sealedFrom,
   type ComparisonOptions, type ComparisonPorts, type ComparisonRow, type OrderRef, type PriceInForce,
 } from '@/lib/domain/cart/comparison/run'
 import { fixedBalances, fixedBusinessId, fixedDuty, fixedShipping, failingDuty, failingShipping } from '@/lib/domain/cart/providers/test-providers'
@@ -1195,6 +1195,36 @@ test('an order outside the regions reads no catalogue and ends no streak of fail
   const h = harness({ orders, ports: { catalogue: async () => ({ ok: false, code: 'http_500' }) } })
   const summary = await h.run({ kind: 'REPLAY', selection: { from: new Date('2026-12-01T00:00:00Z'), to: NOW, regions: ['GB'] } })
   assert.deepEqual([summary.stopped, summary.outOfRegion], ['shop_unreadable', 2], JSON.stringify(summary))
+})
+
+test('a foreign row says the shop stated no markup, which is not the same as none recorded', async () => {
+  for (const markups of [{}, { EUR: null }]) {
+    const h = harness({ orders: [wcOrder({ currency: 'EUR' })], ports: { aeliaMarkups: async () => markups } })
+    await h.run()
+    assert.equal(only(h.rows).shopMarkup, 'none', JSON.stringify(markups))
+  }
+})
+
+test('the reason a run stopped is kept when the lock is lost as well, and nothing is given up then', async () => {
+  const orders = [wcOrder({ date_created_gmt: OLD }), wcOrder(), wcOrder()]
+  let reads = 0
+  let asked = 0
+  let shipped = 0
+  const fixed = fixedShipping([option()])
+  const spent = { options: async (request: Parameters<typeof fixed.options>[0]) => (shipped++ === 0 ? fixed.options(request) : { ok: false as const, reason: 'error' as const, code: 'budget_spent' }) }
+  const h: ReturnType<typeof harness> = harness({ orders, deps: { shipping: spent }, ports: {
+    pendingOrders: async () => h.refs.map((ref, i) => ({ ...ref, orderCreatedAt: i === 0 ? `${OLD}Z` : CREATED_Z })),
+    catalogue: async () => (reads++ === 0 ? { ok: false, code: 'http_500' } : { ok: true, value: catalogueOf() }),
+  } })
+  const summary = await h.run({ lockLost: () => asked++ >= 3 })
+  assert.deepEqual([summary.stopped, summary.gaveUp, summary.compared, h.rows.length], ['budget_spent', 0, 1, 1], JSON.stringify(summary))
+})
+
+test('a fault of our own inside a source of the engine is an error, not the shop\'s', async () => {
+  const order = wcOrder({ coupon_lines: [{ code: 'saveten', discount: '0.00', discount_tax: '0.00', meta_data: [{ key: 'coupon_data', value: { discount_type: 'percent' } }] }] })
+  const h = harness({ orders: [order], deps: { coupons: async () => { throw new OurFault() } } })
+  const summary = await h.run()
+  assert.deepEqual([summary.errors, summary.notCompared, h.rows.length], [1, 0, 0], JSON.stringify(summary))
 })
 
 test('the row holds the markup of the shop it was judged against, none in the base currency', async () => {

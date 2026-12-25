@@ -46,7 +46,7 @@ export type ComparisonRow = {
   parts: PartDiff[]; marks: string[]
   recordedFxRate: string | null; imsFxRate: string | null; fxRateDiffers: boolean
   surchargePercent: string | null; surchargeDiffers: boolean
-  /** The shop's markup of the currency as this run read it; null in the base currency and where the shop states none. */
+  /** The shop's markup of the currency as this run read it, `none` where the shop states none; null in the base currency and where nothing was compared. */
   shopMarkup: string | null
   wooScheme: string | null; imsScheme: string | null
   trace: unknown; engineVersion: number; comparedAt: Date
@@ -272,16 +272,16 @@ export function remembered<A extends unknown[], R>(call: (...args: A) => Promise
   }
 }
 
-type Sources = { deps: QuoteDeps; refused: () => 'shop' | 'source' | null }
+type Sources = { deps: QuoteDeps; refused: () => 'ours' | 'shop' | 'source' | null }
 
 /** The order's sources, shared by its passes and replays. `refused()`: a read was refused, which the quote itself may not show. */
 function sourcesOf(live: QuoteDeps): Sources {
-  const refused = new Set<'shop' | 'source'>()
+  const refused = new Set<'ours' | 'shop' | 'source'>()
   const noted = <A extends unknown[], R>(kind: 'shop' | 'source', call: (...args: A) => Promise<R>) => remembered(async (...args: A) => {
     try {
       return await call(...args)
     } catch (error) {
-      refused.add(kind)
+      refused.add(error instanceof OurFault ? 'ours' : kind)
       throw error
     }
   })
@@ -301,7 +301,7 @@ function sourcesOf(live: QuoteDeps): Sources {
     rules: noted('shop', live.rules), coupons: noted('shop', live.coupons), roles: live.roles,
     ...(dutyConfig && { dutyConfig }), ...(euFeeConfig && { euFeeConfig }),
   }
-  return { deps, refused: () => (refused.has('shop') ? 'shop' : refused.has('source') ? 'source' : null) }
+  return { deps, refused: () => (['ours', 'shop', 'source'] as const).find((kind) => refused.has(kind)) ?? null }
 }
 
 /** For a REPLAY: every source of the shop, and the shipping and identifier services, throw; `ask` throws where one was reached, caught or not. */
@@ -352,6 +352,8 @@ async function quoted(input: QuoteInput, deps: QuoteDeps, overrides: Partial<Quo
 function judgeable(result: Quoted, sources: Sources, shipping: boolean): Quoted {
   const reason = retryReasonOf(result.facts, { shipping })
   if (reason && ENDS_THE_RUN.has(reason)) throw new Retried(reason)
+  // The engine takes a source that threw as one that did not answer: a fault of our own is thrown again here.
+  if (sources.refused() === 'ours') throw new OurFault()
   const refused = rulesUnread(result.facts) ? 'shop' : sources.refused()
   if (refused === 'shop') throw new Retried('shop')
   if (reason ?? refused) throw new Retried((reason ?? refused)!)
@@ -514,7 +516,7 @@ async function rowOf(ports: ComparisonPorts, run: RunWide, options: ComparisonOp
     ] : [],
     recordedFxRate: fx?.rate ?? null, imsFxRate, fxRateDiffers: foreign && !sameRate,
     surchargePercent: fx ? toDecimal(fx.surchargePercent).toFixed(2) : null, surchargeDiffers,
-    shopMarkup: foreign ? run.markups[order.currency] ?? null : null,
+    shopMarkup: foreign ? run.markups[order.currency] ?? 'none' : null,
     wooScheme, imsScheme: live?.quote.treatment?.scheme ?? null,
     trace: live ? redactTrace(live.quote) : null, engineVersion: ENGINE_VERSION, comparedAt: options.now,
   }
@@ -703,12 +705,17 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
   // An old order whose shop read failed is given up only where the shop gave another in this run, and not where the run stopped because the
   // shop could not be read: else it may be the shop that is down.
   // The lock can be lost during the last order, or between two of these rows.
+  // A run that had already stopped keeps its reason: that is what has to be put right.
+  let lost = summary.stopped === 'lock_lost'
   const lockGone = () => {
-    if (options.lockLost?.()) summary.stopped = 'lock_lost'
-    return summary.stopped === 'lock_lost'
+    if (options.lockLost?.()) {
+      lost = true
+      summary.stopped ??= 'lock_lost'
+    }
+    return lost
   }
   lockGone()
-  for (const { ref, order } of oneReadWell && summary.stopped !== 'shop_unreadable' && summary.stopped !== 'lock_lost' ? shopFailed : []) {
+  for (const { ref, order } of oneReadWell && summary.stopped !== 'shop_unreadable' && !lost ? shopFailed : []) {
     if (lockGone()) break
     const row = givenUp(options, ref, order, 'shop_read')
     if (!row) continue

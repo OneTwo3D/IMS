@@ -171,6 +171,14 @@ test('cart comparison report actions', { skip }, async (t) => {
 
   const clear = () => db.cartComparisonResult.deleteMany({ where: { salesOrderId: { in: made.orders } } })
 
+  await t.test('an order that was not compared does not count as the last comparison', async () => {
+    await clear()
+    const [compared, skipped] = [await order(80), await order(3)]
+    await result(compared)
+    await result(skipped, { status: 'SKIPPED', skipReason: 'not_comparable_provider' })
+    assert.equal((await actions.getCartComparisonSummary()).latestComparison, businessDateYmd(new Date(compared.createdAt.getTime() + HOUR)))
+  })
+
   await t.test('the last failure and the first new order are found however old they are', async () => {
     await clear()
     assert.equal(await db.cartComparisonResult.count(), 0, 'the scratch database holds no other comparison')

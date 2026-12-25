@@ -9,7 +9,7 @@ import { Table, TableBody, TableCaption, TableCell, TableHead, TableHeader, Tabl
 import type { ComparisonOrderView, ComparisonRowView, ComparisonSummaryView, ShopSettingsCheck } from '@/lib/domain/cart/comparison/report'
 
 import { STEP_NAMES, money, traceText } from '../cart-quote/quote-texts'
-import { blockerText, causeText, differenceText, kindText, markText, markupText, partText, rateText, regionText, shareText, skipText, statusText, surchargeStateText } from './comparison-texts'
+import { blockerText, causeText, differenceText, kindText, markText, markupText, partText, rateText, regionText, shareText, skipText, statusText, storedMarkupText, surchargeStateText } from './comparison-texts'
 
 const PAGE = '/sales/cart-comparison'
 /** A day written `2026-12-24`, in words. */
@@ -229,7 +229,7 @@ export function ComparisonSummary({ summary }: { summary: ComparisonSummaryView 
             head={['Currency', 'Surcharge used', "Shop's markup", 'State']}
             rows={summary.surchargeUsed.map((row) => ({
               key: row.currency,
-              cells: [row.currency, row.percent === null ? 'none' : `${row.percent}%`, markupText(row.markup), row.differs ? "Not Aelia's markup" : "The same as Aelia's markup"],
+              cells: [row.currency, row.percent === null ? 'none' : `${row.percent}%`, storedMarkupText(row.markup), row.differs ? "Not Aelia's markup" : "The same as Aelia's markup"],
             }))}
           />
         )}
