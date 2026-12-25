@@ -3645,6 +3645,30 @@ async function queueRefundAccountingActions(input: {
     isTypeEnabledFor: isAccountingSyncTypeEnabledFor,
   })
 
+  // The one enqueue of this hand-off's credit-note row (the treated, plain or REFUSED payload alike).
+  // o3d-j625: every `accountCode` below is `settings.*`, so the row is routed by the same resolution
+  // those codes came from. Where the chart's connector has since been retired the enqueue refuses,
+  // which the ledger records as an unmet obligation — `accountingRetryRequired` stays set and the
+  // caller reports the warning — instead of committing a credit note to books it does not describe.
+  const sendCreditNoteRow = async (payload: Record<string, unknown>) => await queueAccountingSync({ ...creditNote, idempotencyKey: `sales-order-refund:${input.refundId}:credit-note`, chartConnector: settings.connector, payload })
+  // The same row inside a transaction: a rate-182 hold's, and a paid refund's (queued beside its held revenue entry).
+  const sendCreditNoteRowInTx = async (payload: Record<string, unknown>, tx: Prisma.TransactionClient) => await queueAccountingSyncTxWithOutcome(tx, { ...creditNote, idempotencyKey: `sales-order-refund:${input.refundId}:credit-note`, chartConnector: settings.connector, payload })
+  const uncheckedVatReason = 'The credit note was not queued: credit note posting was switched on while this refund was being recorded, so its VAT was not checked against the invoice. Use Retry Accounting to check and queue it.'
+  const recordUncheckedVat = async () => {
+    await logActivity({ entityType: 'SALES_ORDER', entityId: input.orderId, action: 'refund_credit_note_vat_unchecked', tag: 'accounting', level: 'WARNING', description: uncheckedVatReason, metadata: { refundId: input.refundId } })
+      .catch(() => { /* the unmet obligation is what the ledger acts on; logging must not throw */ })
+  }
+  // The ONE way the credit-note row is queued here. With the posted-VAT fence skipped nothing is sent, whatever the settings say by now. They are read once more at the point a row would have been queued:
+  // switched on since the ledger's own reading, the credit note is owed, so the outcome is a refusal (the obligation stays unmet and Retry Accounting picks it up), never the no-op that settles it.
+  const enqueueCreditNoteRow = async (payload: Record<string, unknown>, tx: Prisma.TransactionClient | null = null): Promise<AccountingEnqueueOutcome> => {
+    if (!input.creditNoteFenceSkipped) return tx ? await sendCreditNoteRowInTx(payload, tx) : await sendCreditNoteRow(payload)
+    if (settings.connector && await isAccountingSyncTypeEnabledFor(settings.connector, 'CREDIT_NOTE')) {
+      await recordUncheckedVat()
+      return { queued: false, reason: 'refused', connector: settings.connector }
+    }
+    return { queued: false, reason: 'not-configured', connector: settings.connector }
+  }
+
   // THE COUPON DISCOUNT SHAPE of the order's invoice (queued, held or posted): a credit note takes it. With the new shape each refunded line hands back its share of the coupon discount (planRefundCouponShares),
   // which the connector returns on the invoice's discount account at the line's own tax type, the document's total and tax unchanged. An invoice shape that cannot be established refuses the credit note (below).
   const handOffCreditNote = async () => {
@@ -3707,31 +3731,6 @@ async function queueRefundAccountingActions(input: {
       ...(couponShape.shape === 'new' ? { [COUPON_DISCOUNT_PAYLOAD_KEY]: true, discountAccountCode: couponShape.discountAccountCode } : {}),
     }
 
-    // The one enqueue of this hand-off's credit-note row (the treated, plain or REFUSED payload alike).
-    // o3d-j625: every `accountCode` below is `settings.*`, so the row is routed by the same resolution
-    // those codes came from. Where the chart's connector has since been retired the enqueue refuses,
-    // which the ledger records as an unmet obligation — `accountingRetryRequired` stays set and the
-    // caller reports the warning — instead of committing a credit note to books it does not describe.
-    const sendCreditNoteRow = async (payload: Record<string, unknown>, tx: Prisma.TransactionClient | null = null) => {
-      const key = `sales-order-refund:${input.refundId}`
-      if (tx) return await queueAccountingSyncTxWithOutcome(tx, { ...creditNote, idempotencyKey: `${key}:credit-note`, chartConnector: settings.connector, payload })
-      return await queueAccountingSync({ ...creditNote, idempotencyKey: `sales-order-refund:${input.refundId}:credit-note`, chartConnector: settings.connector, payload })
-    }
-    const uncheckedVatReason = 'The credit note was not queued: credit note posting was switched on while this refund was being recorded, so its VAT was not checked against the invoice. Use Retry Accounting to check and queue it.'
-    const recordUncheckedVat = async () => {
-      await logActivity({ entityType: 'SALES_ORDER', entityId: input.orderId, action: 'refund_credit_note_vat_unchecked', tag: 'accounting', level: 'WARNING', description: uncheckedVatReason, metadata: { refundId: input.refundId } })
-        .catch(() => { /* the unmet obligation is what the ledger acts on; logging must not throw */ })
-    }
-    // The ONE way the credit-note row is queued here. With the posted-VAT fence skipped nothing is sent, whatever the settings say by now. They are read once more at the point a row would have been queued:
-    // switched on since the ledger's own reading, the credit note is owed, so the outcome is a refusal (the obligation stays unmet and Retry Accounting picks it up), never the no-op that settles it.
-    const enqueueCreditNoteRow = async (payload: Record<string, unknown>, tx: Prisma.TransactionClient | null = null): Promise<AccountingEnqueueOutcome> => {
-      if (!input.creditNoteFenceSkipped) return await sendCreditNoteRow(payload, tx)
-      if (settings.connector && await isAccountingSyncTypeEnabledFor(settings.connector, 'CREDIT_NOTE')) {
-        await recordUncheckedVat()
-        return { queued: false, reason: 'refused', connector: settings.connector }
-      }
-      return { queued: false, reason: 'not-configured', connector: settings.connector }
-    }
     const switchedOnAfterFenceSkipped = input.creditNoteFenceSkipped === true && ledger.willPost('CREDIT_NOTE')
 
     // IOSS credit notes (behind the Sales Invoices switch): a credit note on an order stamped as an IOSS/VOEC/DDP scheme order is rebuilt on the stamped regime. Off, nothing is read and the payload above is queued exactly as built.
@@ -3768,27 +3767,21 @@ async function queueRefundAccountingActions(input: {
       }
       ledger.account(creditNote, { queued: false, reason: 'refused', connector: settings.connector })
     } else {
-      preparedCreditNote = {
-        send: async (tx) => await enqueueCreditNoteRow(
-          creditNoteTreatment.kind === 'treated'
-            ? creditNoteTreatment.payload
-            : creditNoteTreatment.kind === 'refused'
-              ? refusedCreditNotePayload({ creditNoteNumber: builtCreditNotePayload.creditNoteNumber, currency: builtCreditNotePayload.currency, reference: builtCreditNotePayload.reference, date: builtCreditNotePayload.date, refundId: input.refundId, orderId: input.orderId, lines: builtCreditNotePayload.lines, reason: creditNoteTreatment.reason })
-              : builtCreditNotePayload,
-          tx,
-        ),
-      }
+      preparedCreditNote = creditNoteTreatment.kind === 'treated'
+        ? creditNoteTreatment.payload
+        : creditNoteTreatment.kind === 'refused'
+          ? refusedCreditNotePayload({ creditNoteNumber: builtCreditNotePayload.creditNoteNumber, currency: builtCreditNotePayload.currency, reference: builtCreditNotePayload.reference, date: builtCreditNotePayload.date, refundId: input.refundId, orderId: input.orderId, lines: builtCreditNotePayload.lines, reason: creditNoteTreatment.reason })
+          : builtCreditNotePayload
     }
   }
   // The credit note row, built and checked above; queued below beside the journals.
-  let preparedCreditNote: { send: (tx: Prisma.TransactionClient | null) => Promise<AccountingEnqueueOutcome> } | null = null
+  let preparedCreditNote: Record<string, unknown> | null = null
   if (!awaitingPayment) await handOffCreditNote()
 
   const queueAll = async (ownTx: Prisma.TransactionClient | null): Promise<RefundAccountingSettlement> => {
     if (preparedCreditNote) {
-      const outcome = await preparedCreditNote.send(ownTx)
-      if (ownTx) ledger.accountInTransaction(creditNote, outcome)
-      else ledger.account(creditNote, outcome)
+      if (ownTx) ledger.accountInTransaction(creditNote, await enqueueCreditNoteRow(preparedCreditNote, ownTx))
+      else ledger.account(creditNote, await enqueueCreditNoteRow(preparedCreditNote))
     }
 
     for (const sync of input.accountingSyncs) {

@@ -6725,8 +6725,6 @@ export async function createSalesOrderRefund(
       data: {
         orderId: input.orderId,
         creditNoteNumber,
-        // Written at INSERT: a refund that waits never exists without its state.
-        ...(stampsBefore ? { paymentState: REFUND_PAYMENT_WAITING, heldEntries: refundHeldEntries({ unearned: [], stampsBefore }) } : {}),
         externalRefundId: input.externalRefundId ?? null,
         refundedViaGateway: input.externalRefundId != null && typeof input.refundedViaGateway === 'boolean' ? input.refundedViaGateway : null,
         // o3d-k26m.17: written only from a storefront refund the parity switch examined; every other refund keeps the defaults.
@@ -6738,6 +6736,8 @@ export async function createSalesOrderRefund(
         // by lib/connectors/woocommerce/sync/refund-stock-correction.ts once the stock job is durably recorded.
         stockCorrectionRequired: storefrontRefund && refundLines.some((line) => line.qty > 0 && Boolean(line.productId)),
         reason: input.reason || null,
+        // Written at INSERT: a refund that waits never exists without its state.
+        ...(stampsBefore ? { paymentState: REFUND_PAYMENT_WAITING, heldEntries: refundHeldEntries({ unearned: [], stampsBefore }) } : {}),
         returnReasonId: input.returnReasonId ?? null,
         totalForeign,
         totalBase: headerTotalBase,
