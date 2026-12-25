@@ -678,7 +678,7 @@ function createClient(state: MemoryState): AllocationServiceClient {
     },
     // The whole-open-debit reversal reads every refund's recorded relief (none in these fixtures).
     // No refund of these fixtures is waiting for its accounting (the allocator asks before it writes).
-    salesOrderRefund: { findMany: async () => [], findFirst: async () => null },
+    salesOrderRefund: { findMany: async () => [], findFirst: async () => null, count: async () => 0 },
     shipment: {
       // The DEALLOCATION guard's read (releaseOrderAllocationsForDeallocationInTx): every
       // non-PENDING shipment on the order. Honours the `not` predicate, so a PENDING shipment
@@ -688,6 +688,7 @@ function createClient(state: MemoryState): AllocationServiceClient {
       // shape and a plain string, and the rows carry their lines. A double that answered the
       // equality shape with the `not` shape's row set would hand the sweep every shipment on the
       // order (o3d-4kfh r3).
+      count: async () => 0,
       findMany: async ({ where }: { where: { orderId: string; status?: string | { not?: string } } }) => shipments
         .filter((shipment) => shipment.orderId === where.orderId)
         .filter((shipment) => {
@@ -915,6 +916,7 @@ function createClient(state: MemoryState): AllocationServiceClient {
       // own `findFirst` is deliberately NOT re-added beside it — development's dispatching one below
       // answers the same probe better, and a second key in this literal would silently shadow it.
       updateManyAndReturn: async () => [],
+      count: async () => 0,
       updateMany: async () => ({ count: 0 }),
       // The cancel check reads the posted-invoice probe with findMany (it filters out parallel-phase drafts in code).
       findMany: async () => (state.postedInvoiceSync ? [state.postedInvoiceSync] : []),
@@ -991,6 +993,7 @@ function createClient(state: MemoryState): AllocationServiceClient {
       createMany: async () => ({ count: 0 }),
     },
     activityLog: {
+      findMany: async () => [],
       create: async ({ data }: { data: Record<string, unknown> }) => {
         activityLogWrites.push(data)
         txWriteOrder.push('activityLog.create')
@@ -3429,13 +3432,19 @@ function createResetTx(options: {
         return {}
       },
     },
+    // The open-balance reads of the stamp test: no refund and no journaled shipment in these fixtures.
     shipment: {
       findFirst: async () => (options.journaledShipmentId ? { id: options.journaledShipmentId } : null),
+      findMany: async () => [],
+      count: async () => 0,
     },
+    salesOrderRefund: { findMany: async () => [], count: async () => 0 },
     accountingSyncLog: {
+      count: async () => 0,
       findUnique: async () => (options.a2JournalStatus ? { status: options.a2JournalStatus, settlementBasis: null, abandonedBeforeRemoteCall: null, externalTransactionId: null } : null),
     },
     activityLog: {
+      findMany: async () => [],
       create: async ({ data }: { data: Record<string, unknown> }) => {
         activityLogs.push(data)
         return data
