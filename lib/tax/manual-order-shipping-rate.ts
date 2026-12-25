@@ -74,6 +74,9 @@ export function decideManualShippingRate(args: {
     return { kind: 'refused', message: `Shipping has no VAT rate: the goods are on different VAT rates (${found.join(', ')}). ${CHOOSE}` }
   }
 
+  // Reverse charge: a goods line is sent on the reverse-charge tax type, shipping on the order rate's own type. Taking the goods' rate would not treat shipping as the goods are treated, so it is not taken.
+  if (first.reverseCharge) return { kind: 'refused', message: 'Shipping cannot take the goods\' rate on a reverse-charge order: it would not be sent on the reverse-charge tax type as the goods are. Charge shipping as a product line on the reverse-charge VAT rate and leave Shipping at 0, or choose the order\'s VAT Rate and check the tax type on the shipping. Nothing was saved.' }
+
   const row = named.flatMap((n) => (n.row && sameRate(n.row, first) ? [n.row] : [])).sort((a, b) => compareText(a.name, b.name) || compareText(a.id, b.id))[0]
   if (!row) return { kind: 'refused', message: `Shipping has no VAT rate: the VAT rate on the goods lines is no longer active, so shipping cannot take it. ${CHOOSE}` }
   // The order stores its VAT rate by NAME, and the invoice reads the code back by that name: every active rate of the name must say the same.
