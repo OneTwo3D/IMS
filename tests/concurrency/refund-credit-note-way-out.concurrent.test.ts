@@ -159,7 +159,7 @@ test('FAILED, and the credit note is in Xero: the take is refused, "It DID post"
 
     const [creditNote] = await creditNotes(s, refundId)
     const { settleAccountingSyncRow } = await import('@/app/actions/accounting-settlement')
-    const settled = await settleAccountingSyncRow(creditNote!.id, { outcome: 'POSTED', externalTransactionId: 'xero-cn-1', observedStatus: 'FAILED', observedAttemptRevision: creditNote!.attemptRevision } as never)
+    const settled = await settleAccountingSyncRow(creditNote!.id, { outcome: 'POSTED', externalTransactionId: `xero-cn-${creditNote!.id}`, observedStatus: 'FAILED', observedAttemptRevision: creditNote!.attemptRevision } as never)
     assert.equal(settled.success, true, JSON.stringify(settled))
     await assertSettled(s, refundId, 'queued')
   })
@@ -213,7 +213,7 @@ test('a waiting refund shows the credit note problem beside its waiting text, an
 
     const [creditNote] = await creditNotes(s, refundId)
     const { settleAccountingSyncRow } = await import('@/app/actions/accounting-settlement')
-    const settled = await settleAccountingSyncRow(creditNote!.id, { outcome: 'POSTED', externalTransactionId: 'xero-cn-2', observedStatus: 'FAILED', observedAttemptRevision: creditNote!.attemptRevision } as never)
+    const settled = await settleAccountingSyncRow(creditNote!.id, { outcome: 'POSTED', externalTransactionId: `xero-cn-${creditNote!.id}`, observedStatus: 'FAILED', observedAttemptRevision: creditNote!.attemptRevision } as never)
     assert.equal(settled.success, true, JSON.stringify(settled))
     const still = await retry(refundId)
     assert.equal(still.error, UNSETTLED, 'only the waiting text is left')

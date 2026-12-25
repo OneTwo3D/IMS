@@ -18,11 +18,14 @@ test('a FAILED row is the one named, whatever else stands beside it: the take fo
 })
 
 test('only a refund credit note is written to the inbox here', async () => {
-  const untouchable = new Proxy({}, { get: (_target, name) => { throw new Error(`the client was used: ${String(name)}`) } })
+  // The record swallows its own write errors, so the client notes being touched instead of only throwing.
+  const touched: string[] = []
+  const untouchable = new Proxy({}, { get: (_target, name) => { touched.push(String(name)); throw new Error('not to be used') } })
   const key = refundCreditNotePostingKey('refund-1')
   for (const other of [{ ...key, type: 'COGS_REVERSAL' as const }, { ...key, referenceType: 'SalesOrder' }]) {
     await recordRefundCreditNoteRefusal(untouchable as never, other, { syncLogId: 'x', failed: false })
   }
+  assert.deepEqual(touched, [])
 })
 
 test('a credit note marked as handled is no longer a problem to report', async () => {
