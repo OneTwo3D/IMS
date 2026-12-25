@@ -645,6 +645,22 @@ test('a balance that cannot be closed because the allocation journal failed is r
   })
 })
 
+test('a debit that was wholly a shadow is not reported: it is not IMS\'s to correct', { skip }, async () => {
+  await withSecondPassQueued(async (w, _journalId, ask) => {
+    const order = await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { allocationBatchPasses: true } })
+    const ids = (order.allocationBatchPasses as Array<{ syncLogId: string }>).map((pass) => pass.syncLogId)
+    assert.equal(ids.length, 2)
+    await w.db.accountingSyncLog.updateMany({ where: { id: { in: ids } }, data: { status: 'CANCELLED' } })
+    for (const id of ids) await w.db.outboundShadowWrite.create({ data: { destination: 'xero', operation: 'inventory.journals', subjectType: 'DailyBatch', subjectId: id, payloadDigest: 'a'.repeat(64), reason: 'no_grant', owner: 'xeroom', phase: 'P1', grantState: 'absent', accountingSyncLogId: id } })
+    try {
+      assert.equal(await ask(), null)
+      assert.equal((await w.s.activity('allocated_inventory_close_unproven')).length, 0)
+    } finally {
+      await w.db.outboundShadowWrite.deleteMany({ where: { accountingSyncLogId: { in: ids } } })
+    }
+  })
+})
+
 test('the below-zero warning states the balance after the journal, once, and says so if already corrected', { skip }, async () => {
   await withWorld(TWO_WAREHOUSES, async (w) => {
     await w.batch()
