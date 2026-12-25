@@ -3,7 +3,7 @@ import test, { before, mock } from 'node:test'
 
 import { AccessDenied } from '@/components/auth/access-denied'
 
-import { createRecordingDb } from './recording-db'
+import { createRecordingDb, type QueryContext } from './recording-db'
 
 /**
  * The Stock Adjustments page and its history read need `stock_control`, the permission the sidebar shows the entry under. Without
@@ -16,7 +16,7 @@ let currentRole: Role = 'ADMIN'
 mock.module('@/lib/auth', {
   namedExports: { auth: async () => ({ user: { id: 'u1', email: 'u@example.test', name: 'U', role: currentRole } }) },
 })
-const recorder = createRecordingDb(({ op }) => (op === 'findMany' ? [] : null))
+const recorder = createRecordingDb(({ op }: QueryContext) => (op === 'findMany' ? [] : null))
 mock.module('@/lib/db', { namedExports: { db: recorder.db } })
 
 before(async () => {
