@@ -1372,6 +1372,25 @@ test('no-refund close: partly shipped, invoice deleted: COMPLETED, reservation r
   }
 })
 
+test('no-refund close: refused while an EU withdrawal request is undecided, and allowed once it is approved', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'deleted-and-unwound')
+    const before = (await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId }, select: { status: true } })).status
+    await rig.db.salesOrder.update({ where: { id: fx.orderId }, data: { withdrawalHoldAt: new Date() } })
+    await assert.rejects(closeOrder(rig, fx.orderId), /EU withdrawal hold.*cannot be closed without a refund/)
+    const order = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId }, select: { status: true, noRefundClosedAt: true } })
+    assert.deepEqual(order, { status: before, noRefundClosedAt: null })
+    assert.equal(Number((await rig.db.stockLevel.findFirstOrThrow({ where: { productId: fx.productId } })).reservedQty), 2, 'nothing was released')
+    await rig.db.salesOrder.update({ where: { id: fx.orderId }, data: { withdrawalApprovedAt: new Date() } })
+    assert.equal((await closeOrder(rig, fx.orderId)).outcome, 'closed')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
 test('no-refund close: two concurrent closes and a repeat: exactly one closes, one reversal is raised, the rest are no-ops', { skip }, async () => {
   const rig = await openRig()
   const fixtures: Fixture[] = []
