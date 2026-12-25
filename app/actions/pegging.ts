@@ -6,7 +6,7 @@ import { Prisma } from '@/app/generated/prisma/client'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
-import { loadPurchaseOrderLineLandedQty } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { loadPurchaseOrderLineLandedQty, purchaseOrderLineUngatedRemainderQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { loadRefundedUnitsByOrderLine } from '@/lib/domain/sales/refund-demand-netting'
 import {
   PEGGABLE_PURCHASE_ORDER_STATUSES, PEG_OPEN_ORDER_STATUSES, decidePeg, endPegInTx, loadLineAllocations, loadLivePegs,
@@ -70,7 +70,7 @@ export async function getPegCandidatesForSalesLine(salesOrderLineId: string): Pr
   const out: PegCandidate[] = []
   for (const l of poLines) {
     const landedQty = landed.get(l.id)?.qty ?? ZERO
-    const unreceived = Prisma.Decimal.max(ZERO, l.qty.sub(landedQty))
+    const unreceived = Prisma.Decimal.max(ZERO, purchaseOrderLineUngatedRemainderQty({ lineQty: l.qty, landedQty }))
     const pegged = l.pegs.reduce((sum, p) => sum.add(p.qty.sub(p.receivedQty)), ZERO)
     const available = Prisma.Decimal.max(ZERO, unreceived.sub(pegged))
     if (!available.gt(ZERO)) continue

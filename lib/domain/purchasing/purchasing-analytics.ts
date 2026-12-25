@@ -1,4 +1,9 @@
 import { effectiveLineEta } from '@/lib/domain/purchasing/line-eta'
+import {
+  loadPurchaseOrderLineOutstandingQty,
+  requirePoLineOutstandingQty,
+  type PurchaseOrderLandedQtyClient,
+} from '@/lib/domain/inventory/po-line-landed-quantity'
 import { Prisma, PurchaseOrderStatus } from '@/app/generated/prisma/client'
 import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 import { DEFAULT_BASE_CURRENCY, getBaseCurrencyCode } from '@/lib/base-currency'
@@ -41,6 +46,8 @@ type FindManyDelegate = {
 }
 
 export type PurchasingAnalyticsClient = {
+  /** The units the warehouse stock sync booked in against a PO line without writing its `qtyReceived`. */
+  wmsAsnLineMap: PurchaseOrderLandedQtyClient['wmsAsnLineMap']
   purchaseOrder: FindManyDelegate
   purchaseOrderLine: FindManyDelegate
   purchaseReceipt: FindManyDelegate
@@ -156,9 +163,9 @@ type OpenPoRow = {
   supplierId: string
   supplier: { name: string }
   lines: Array<{
+    id: string
     qty: DecimalInput
     qtyReceived: DecimalInput
-    qtyReturned: DecimalInput
     unitCostBase: DecimalInput
     landedUnitCostBase?: DecimalInput
     expectedDelivery?: Date | null
@@ -393,9 +400,9 @@ export async function getOpenPurchaseOrdersReport(
       supplier: { select: { name: true } },
       lines: {
         select: {
+          id: true,
           qty: true,
           qtyReceived: true,
-          qtyReturned: true,
           unitCostBase: true,
           landedUnitCostBase: true,
           expectedDelivery: true,
@@ -406,6 +413,10 @@ export async function getOpenPurchaseOrdersReport(
     take: SOURCE_ROW_LIMIT + 1,
   }) as OpenPoRow[]
   assertSourceLimit(orders.length, SOURCE_ROW_LIMIT, 'Open purchase order source rows')
+  const outstandingByLineId = await loadPurchaseOrderLineOutstandingQty(
+    client,
+    orders.flatMap((order) => order.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, poStatus: order.status }))),
+  )
 
   const rows = orders.map<OpenPurchaseOrderReportRow>((order) => {
     let outstandingQty = new Prisma.Decimal(0)
@@ -413,7 +424,7 @@ export async function getOpenPurchaseOrdersReport(
     // The order's date is the earliest effective date (line's own, else the header's) among lines still to come.
     let earliestEta: Date | null = null
     for (const line of order.lines) {
-      const outstanding = Prisma.Decimal.max(new Prisma.Decimal(0), toDecimal(line.qty).sub(toDecimal(line.qtyReceived)).sub(toDecimal(line.qtyReturned)))
+      const outstanding = requirePoLineOutstandingQty(outstandingByLineId, line.id).qty
       outstandingQty = outstandingQty.add(outstanding)
       if (outstanding.gt(0)) {
         const eta = effectiveLineEta(line.expectedDelivery, order.expectedDelivery)
@@ -454,7 +465,7 @@ export async function getOpenPurchaseOrdersReport(
     outstandingValueBase: moneyString(totals.outstandingValueBase, baseCurrency),
     overdue: String(totals.overdue),
   }, [
-    'Open POs are PurchaseOrder.status in PO_SENT, PARTIALLY_RECEIVED, or SHIPPED, with poSentAt/createdAt inside the selected period; outstanding quantity nets qtyReceived and qtyReturned from PO lines and values open qty with landed unit cost when present.',
+    'Open POs are PurchaseOrder.status in PO_SENT, PARTIALLY_RECEIVED, or SHIPPED, with poSentAt/createdAt inside the selected period; outstanding quantity is ordered less arrived per PO line (received, or booked in by the warehouse stock sync; a supplier return does not reopen it) and values open qty with landed unit cost when present.',
   ], options.paginate !== false)
 }
 

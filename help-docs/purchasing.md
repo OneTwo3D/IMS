@@ -203,7 +203,7 @@ Every purchase order page has an **Attachments** card under the order, for the s
 
 ## Receiving a Purchase Order
 
-When goods arrive, open the PO and click **Receive Goods**. You can receive all lines at once or partially receive individual lines. You cannot receive more than the line's ordered quantity less what has already landed (including anything the warehouse has booked in or aligned).
+When goods arrive, open the PO and click **Receive Goods**. You can receive all lines at once or partially receive individual lines. You cannot receive more than the line's ordered quantity less what has already landed (including anything the warehouse has booked in or aligned). The **Received** and **Remaining** columns of the dialog use the same figures, so units the warehouse stock sync booked in show as received and are not offered again.
 
 The warehouse list in **Receive Goods** leaves out warehouses marked **Restricted** ("Available in Purchase Orders" off), and the server refuses them. The one exception is the order's own destination: an order that was placed before its warehouse was restricted can still be received into it, with a warning. Receipts booked in by the warehouse system (ASN book-in) are not affected by this setting.
 
@@ -269,7 +269,7 @@ When a sales order line has been **pegged** to a line of this purchase order (fr
 
 ## Closing and Cancelling a Purchase Order
 
-**Close PO** and **Cancel PO** are available at every stage from RFQ Sent to Partially Received (a Draft can only be cancelled; a fully **Received** or **Invoiced** order can only be closed; an order in **Partially Returned** can be closed or cancelled). On a part-received order the buttons read **Close short** and **Cancel balance**. A confirmation dialog states exactly what will happen, with the quantities. Which one you use depends on what you want the order to say, not on what happens to stock:
+**Close PO** and **Cancel PO** are available at every stage from RFQ Sent to Partially Received (a Draft can only be cancelled; a fully **Received** or **Invoiced** order can only be closed; an order in **Partially Returned** can be closed or cancelled). On a part-received order the buttons read **Close short** and **Cancel balance**. A confirmation dialog states exactly what will happen, with the quantities. Units the warehouse stock sync has booked in count as received in these quantities and in the **Closed short** badge (if the order has not recorded them yet, closing short asks you to reconcile the warehouse receipt first). Which one you use depends on what you want the order to say, not on what happens to stock:
 
 | Situation | Close | Cancel PO |
 |---|---|---|

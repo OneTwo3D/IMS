@@ -36,7 +36,7 @@
  * order expects nothing more, so its outstanding is 0 whatever its lines say.
  *
  * RETURNS ARE NOT SUBTRACTED: a returned unit did land. (The returns, invoicing and statistics readers stay
- * on `qtyReceived` for now: bead o3d-nnics.)
+ * on `qtyReceived`: they ask a different question. The census test named below lists each of them.)
  */
 
 import type { Decimal, DecimalInput } from '@/lib/domain/math/decimal'
@@ -347,6 +347,29 @@ export function requirePurchaseOrderLineResidualQty(
     )
   }
   return residual
+}
+
+// ---------------------------------------------------------------------------
+// THE UNGATED REMAINDER: "ORDERED LESS LANDED", WHATEVER THE ORDER'S STATUS
+// ---------------------------------------------------------------------------
+
+/**
+ * `lineQty - landed`, SIGNED (negative when over-received), UNROUNDED and NOT gated by the order's status. For
+ * callers that already decide which orders count, or that judge a proposed quantity: close-short, the edit
+ * plan, the status after a return, pegging. A screen or report asking "how much is still coming?" wants
+ * `PurchaseOrderLineOutstandingQty` instead.
+ *
+ * Any new part of a line that stops or restarts it expecting goods belongs HERE and in the functions above,
+ * not in a caller: tests/domain/purchasing/po-outstanding-arithmetic-census.test.ts fails on arithmetic of this
+ * kind written elsewhere.
+ */
+export function purchaseOrderLineUngatedRemainderQty(input: { lineQty: DecimalInput; landedQty: DecimalInput }): Decimal {
+  return subtractMoney(toDecimal(input.lineQty), toDecimal(input.landedQty))
+}
+
+/** As `purchaseOrderLineUngatedRemainderQty`, for the callers that work in plain numbers. */
+export function purchaseOrderLineUngatedRemainderNumber(input: { lineQty: number; landedQty: number }): number {
+  return input.lineQty - input.landedQty
 }
 
 // ---------------------------------------------------------------------------

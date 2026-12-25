@@ -24,6 +24,7 @@ function unusedClient(): ReplenishmentReportClient {
     stockLevel: unused,
     stockMovement: unused,
     purchaseOrderLine: unused,
+    wmsAsnLineMap: unused,
     purchaseReceipt: unused,
     salesOrderLine: unused,
     orderAllocation: unused,
@@ -90,6 +91,7 @@ test('reorder report nets available and inbound open PO against lead-time demand
     },
     purchaseOrderLine: {
       findMany: async () => [{
+        id: 'pol-4',
         productId: 'product-1',
         qty: decimal('10'),
         qtyReceived: decimal('4'),
@@ -151,8 +153,8 @@ test('reorder timing steps dated open POs in, excludes undated ones and says so 
     },
     purchaseOrderLine: {
       findMany: async () => [
-        { productId: 'product-1', qty: decimal('50'), qtyReceived: decimal('0'), qtyReturned: decimal('0'), po: { supplierId: 'supplier-1', expectedDelivery: new Date('2026-06-21T00:00:00.000Z'), destinationWarehouseId: 'warehouse-1', supplier } },
-        { productId: 'product-1', qty: decimal('30'), qtyReceived: decimal('0'), qtyReturned: decimal('0'), po: { supplierId: 'supplier-1', expectedDelivery: null, destinationWarehouseId: 'warehouse-1', supplier } },
+        { id: 'pol-1', productId: 'product-1', qty: decimal('50'), qtyReceived: decimal('0'), qtyReturned: decimal('0'), po: { supplierId: 'supplier-1', expectedDelivery: new Date('2026-06-21T00:00:00.000Z'), destinationWarehouseId: 'warehouse-1', supplier } },
+        { id: 'pol-2', productId: 'product-1', qty: decimal('30'), qtyReceived: decimal('0'), qtyReturned: decimal('0'), po: { supplierId: 'supplier-1', expectedDelivery: null, destinationWarehouseId: 'warehouse-1', supplier } },
       ],
     },
   }
@@ -190,6 +192,7 @@ test('reorder timing: a late PO is not assured stock, a PO due today is (o3d-s8n
     product: { sku, name: sku, category, supplierProducts: [{ supplier }] },
   })
   const poLine = (productId: string, expected: string) => ({
+    id: `pol-${productId}`,
     productId, qty: decimal('500'), qtyReceived: decimal('0'), qtyReturned: decimal('0'),
     po: { supplierId: 'supplier-1', expectedDelivery: new Date(expected), destinationWarehouseId: 'warehouse-1', supplier },
   })
@@ -242,6 +245,7 @@ test('default report keeps an overdue row covered only by a late PO: quantity 0,
     },
     purchaseOrderLine: {
       findMany: async () => [{
+        id: 'pol-5',
         productId: 'late', qty: decimal('500'), qtyReceived: decimal('0'), qtyReturned: decimal('0'),
         po: { supplierId: 'supplier-1', expectedDelivery: new Date('2026-05-25T00:00:00.000Z'), destinationWarehouseId: 'warehouse-1', supplier },
       }],
@@ -887,6 +891,7 @@ test('reorder report suppresses critical urgency when inbound covers a zero-stoc
     },
     purchaseOrderLine: {
       findMany: async () => [{
+        id: 'pol-6',
         productId: 'product-1',
         qty: decimal('100'),
         qtyReceived: decimal('0'),
@@ -1142,6 +1147,7 @@ test('backorder report aggregates active sales demand not covered by committed s
     },
     purchaseOrderLine: {
       findMany: async () => [{
+        id: 'pol-7',
         productId: 'product-1',
         qty: decimal('20'),
         qtyReceived: decimal('5'),
@@ -1225,6 +1231,7 @@ test('component shortage report includes draft and in-progress production demand
     },
     purchaseOrderLine: {
       findMany: async () => [{
+        id: 'pol-8',
         productId: 'component-1',
         qty: decimal('4'),
         qtyReceived: decimal('1'),
@@ -1713,13 +1720,13 @@ test('component shortage has no no-claimed-recipe notice when every draft has a 
 })
 
 test('earliestInboundDateByProduct uses the line date over the order date and ignores fully received lines', () => {
-  const po = { supplierId: 'supplier-1', expectedDelivery: new Date('2026-06-20T00:00:00.000Z'), destinationWarehouseId: null, supplier }
-  const base = { productId: 'product-1', qty: decimal('10'), qtyReceived: decimal('0'), qtyReturned: decimal('0'), po }
+  const po = { supplierId: 'supplier-1', expectedDelivery: new Date('2026-06-20T00:00:00.000Z'), destinationWarehouseId: null, status: 'PO_SENT', supplier }
+  const base = { productId: 'product-1', outstandingQty: decimal('10'), po }
   const dates = earliestInboundDateByProduct([
     { ...base, expectedDelivery: new Date('2026-06-05T00:00:00.000Z') },
     { ...base, expectedDelivery: null },
     { ...base, productId: 'product-2', expectedDelivery: new Date('2026-06-25T00:00:00.000Z') },
-    { ...base, productId: 'product-3', expectedDelivery: new Date('2026-06-01T00:00:00.000Z'), qtyReceived: decimal('10') },
+    { ...base, productId: 'product-3', expectedDelivery: new Date('2026-06-01T00:00:00.000Z'), outstandingQty: decimal('0') },
     { ...base, productId: 'product-3', expectedDelivery: null },
   ])
   assert.equal(dates.get('product-1'), '2026-06-05', 'the line date beats the later order date')
@@ -1728,8 +1735,8 @@ test('earliestInboundDateByProduct uses the line date over the order date and ig
 })
 
 test('inbound arrivals and the late-PO logic use the effective line date (line date, else the order date)', async () => {
-  const po = { supplierId: 'supplier-1', expectedDelivery: new Date('2026-05-25T00:00:00.000Z'), destinationWarehouseId: null, supplier }
-  const base = { qty: decimal('10'), qtyReceived: decimal('0'), qtyReturned: decimal('0'), po }
+  const po = { supplierId: 'supplier-1', expectedDelivery: new Date('2026-05-25T00:00:00.000Z'), destinationWarehouseId: null, status: 'PO_SENT', supplier }
+  const base = { outstandingQty: decimal('10'), po }
   const lines = [
     { ...base, productId: 'a', expectedDelivery: new Date('2026-06-10T00:00:00.000Z') }, // order date is past, the line date is not
     { ...base, productId: 'a', expectedDelivery: null },
@@ -1749,7 +1756,7 @@ test('inbound arrivals and the late-PO logic use the effective line date (line d
     product: { findMany: async () => [mk] },
     stockLevel: { findMany: async () => [{ productId: 'p1', warehouseId: 'warehouse-1', quantity: decimal('15'), reservedQty: decimal('0'), warehouse: { code: 'WH1', name: 'Main' } }] },
     stockMovement: { findMany: async () => [{ productId: 'p1', qty: decimal('900'), totalValueBase: decimal('1800'), createdAt: new Date('2026-05-20T12:00:00.000Z'), product: { sku: 'P1', name: 'P1', category, supplierProducts: [{ supplier }] } }] },
-    purchaseOrderLine: { findMany: async () => [{ productId: 'p1', qty: decimal('500'), qtyReceived: decimal('0'), qtyReturned: decimal('0'), expectedDelivery: lineDate, po: { ...po, destinationWarehouseId: 'warehouse-1' } }] },
+    purchaseOrderLine: { findMany: async () => [{ id: 'pol-3', productId: 'p1', qty: decimal('500'), qtyReceived: decimal('0'), qtyReturned: decimal('0'), expectedDelivery: lineDate, po: { ...po, destinationWarehouseId: 'warehouse-1' } }] },
   })
   const run = (c: ReplenishmentReportClient) => getReorderReport({ thresholdDays: 90, includeZero: true }, { deps: { client: c, now: () => new Date('2026-06-01T18:00:00.000Z') } })
   const followsOrder = (await run(client(null))).rows[0]
@@ -1843,8 +1850,8 @@ test('Ignore stockouts on with no snapshot coverage at all: demand is unchanged 
 })
 
 test('a mixed-date draft PO gives every product its own date (an undated line cannot borrow the earliest line date)', () => {
-  const po = { supplierId: 'supplier-1', expectedDelivery: new Date('2026-12-05T00:00:00.000Z'), destinationWarehouseId: null, supplier }
-  const base = { qty: decimal('10'), qtyReceived: decimal('0'), qtyReturned: decimal('0') }
+  const po = { supplierId: 'supplier-1', expectedDelivery: new Date('2026-12-05T00:00:00.000Z'), destinationWarehouseId: null, status: 'PO_SENT', supplier }
+  const base = { outstandingQty: decimal('10') }
   // As generated: every line dated (floor for the undated row), header = earliest line date.
   const dated = [
     { ...base, productId: 'a', expectedDelivery: new Date('2026-12-05T00:00:00.000Z'), po },

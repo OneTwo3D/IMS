@@ -21,6 +21,7 @@ function unusedClient(): PurchasingAnalyticsClient {
   return {
     purchaseOrder: unused,
     purchaseOrderLine: unused,
+    wmsAsnLineMap: unused,
     purchaseReceipt: unused,
     purchaseReturnLine: unused,
     supplierProduct: unused,
@@ -45,7 +46,7 @@ test('open purchase order report throws a typed source-scan error at the source 
   )
 })
 
-test('open purchase order report uses only open statuses and nets received and returned quantities', async () => {
+test('open purchase order report uses only open statuses and nets what has arrived, and a supplier return does not reopen or reduce the line', async () => {
   const client: PurchasingAnalyticsClient = {
     ...unusedClient(),
     purchaseOrder: {
@@ -67,7 +68,7 @@ test('open purchase order report uses only open statuses and nets received and r
           createdAt: new Date('2026-05-01T00:00:00.000Z'),
           supplierId: 'supplier-1',
           supplier,
-          lines: [{ qty: decimal('10'), qtyReceived: decimal('4'), qtyReturned: decimal('1'), unitCostBase: decimal('2'), landedUnitCostBase: decimal('3') }],
+          lines: [{ id: 'pol-1', qty: decimal('10'), qtyReceived: decimal('4'), qtyReturned: decimal('1'), unitCostBase: decimal('2'), landedUnitCostBase: decimal('3') }],
         }]
       },
     },
@@ -75,8 +76,9 @@ test('open purchase order report uses only open statuses and nets received and r
 
   const report = await getOpenPurchaseOrdersReport({}, { deps: { client, now: () => new Date('2026-06-01T00:00:00.000Z') } })
 
-  assert.equal(report.rows[0]?.outstandingQty, '5')
-  assert.equal(report.rows[0]?.outstandingValueBase, '15')
+  // Before the shared rule: 5 and 15 (the returned unit was subtracted a second time from what is still to come).
+  assert.equal(report.rows[0]?.outstandingQty, '6')
+  assert.equal(report.rows[0]?.outstandingValueBase, '18')
   assert.equal(report.rows[0]?.overdue, true)
 })
 
@@ -93,7 +95,7 @@ test('purchasing analytics formats base amounts with the configured base currenc
         createdAt: new Date('2026-06-01T00:00:00.000Z'),
         supplierId: 'supplier-1',
         supplier,
-        lines: [{ qty: decimal('1'), qtyReceived: decimal('0'), qtyReturned: decimal('0'), unitCostBase: decimal('10.5'), landedUnitCostBase: decimal('10.5') }],
+        lines: [{ id: 'pol-2', qty: decimal('1'), qtyReceived: decimal('0'), qtyReturned: decimal('0'), unitCostBase: decimal('10.5'), landedUnitCostBase: decimal('10.5') }],
       }],
     },
   }
@@ -277,7 +279,7 @@ test('open purchase order report windows poSentAt/createdAt on LONDON days (BST 
           // 2026-06-30T23:30Z is London 1 July: inside July.
           poSentAt: new Date('2026-06-30T23:30:00.000Z'), expectedDelivery: null, createdAt: new Date('2026-06-30T23:30:00.000Z'),
           supplierId: 'supplier-1', supplier,
-          lines: [{ qty: decimal('1'), qtyReceived: decimal('0'), qtyReturned: decimal('0'), unitCostBase: decimal('10'), landedUnitCostBase: decimal('10') }],
+          lines: [{ id: 'pol-3', qty: decimal('1'), qtyReceived: decimal('0'), qtyReturned: decimal('0'), unitCostBase: decimal('10'), landedUnitCostBase: decimal('10') }],
         }]
       },
     },
