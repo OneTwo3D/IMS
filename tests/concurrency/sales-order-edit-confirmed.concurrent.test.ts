@@ -998,7 +998,7 @@ test('a return case on a line: a confirmed edit that removes it, and a draft edi
   })
   const caseData = (orderId: string, lineId: string) => {
     const tag = randomUUID()
-    return { number: `RMA-ZZ-${tag}`, orderId, kind: 'RETURN' as const, source: 'SUPPORT' as const, idempotencyKey: tag, requestFingerprint: tag, lines: { create: [{ salesOrderLineId: lineId, requestedQty: '1' }] } }
+    return { number: `RMA-ZZ-${tag}`, orderId, kind: 'RETURN' as const, source: 'SUPPORT' as const, receivedAt: new Date(), idempotencyKey: tag, requestFingerprint: tag, lines: { create: [{ salesOrderLineId: lineId, requestedQty: '1' }] } }
   }
   const lineOf = async (orderId: string, productId: string) => (await db.salesOrderLine.findFirstOrThrow({ where: { orderId, productId } })).id
 

@@ -68,7 +68,7 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
     })
   }
 
-  const open = (orderId: string, lines: Array<{ salesOrderLineId: string; qty: number; componentProductId?: string }>, extra: Partial<Parameters<typeof service.openReturnCase>[0]> = {}) =>
+  const open = (orderId: string, lines: Array<{ salesOrderLineId: string; qty: number; componentProductId?: string; requestedRoute?: 'CANCEL' | 'RETURN' }>, extra: Partial<Parameters<typeof service.openReturnCase>[0]> = {}) =>
     service.openReturnCase({ orderId, kind: 'RETURN', idempotencyKey: randomUUID(), lines, ...extra }, 'SUPPORT', now)
   const caseRow = (id: string) => db.returnCase.findUniqueOrThrow({
     where: { id },

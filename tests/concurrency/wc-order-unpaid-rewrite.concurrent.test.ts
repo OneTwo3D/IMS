@@ -720,7 +720,7 @@ test('[rewrite] a return case on a line WooCommerce removed: refused with the ca
   await f.deliver({ specs: [{ id: 1, sku: a, qty: 2, unit: 10 }, { id: 2, sku: b, qty: 1, unit: 5 }], at: T1 })
   const held = (await f.lines()).find((line) => line.externalLineItemId === 2)!
   const tag = randomUUID()
-  const row = await f.db.returnCase.create({ data: { number: `RMA-ZZ-${tag}`, orderId: f.orderId, kind: 'RETURN', source: 'SUPPORT', idempotencyKey: tag, requestFingerprint: tag, lines: { create: [{ salesOrderLineId: held.id, requestedQty: '1' }] } } })
+  const row = await f.db.returnCase.create({ data: { number: `RMA-ZZ-${tag}`, orderId: f.orderId, kind: 'RETURN', source: 'SUPPORT', receivedAt: new Date(), idempotencyKey: tag, requestFingerprint: tag, lines: { create: [{ salesOrderLineId: held.id, requestedQty: '1' }] } } })
   try {
     const removed = { specs: [{ id: 1, sku: a, qty: 2, unit: 10 }], at: T2 }
     const out = await f.rewriteMod.rewriteUnpaidOrderFromWc(f.orderId, f.payload(removed) as never, null)
