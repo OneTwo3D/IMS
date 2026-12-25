@@ -31,7 +31,8 @@ export type ShippingRateCandidate = {
 }
 
 export type ShippingRateDecision =
-  | { kind: 'not-needed' }
+  /** `exportCovered`: there is shipping and no chosen rate, and the zero-rated export rule codes it. */
+  | { kind: 'not-needed'; exportCovered?: true }
   | { kind: 'goods-rate'; taxRateId: string; name: string; rate: number }
   | { kind: 'refused'; message: string }
 
@@ -61,7 +62,7 @@ export function decideManualShippingRate(args: {
   const exportCovered = args.lines.length > 0
     && args.lines.every((l) => l.rate === 0 && !l.reverseCharge && code(l.accountingTaxType) === EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE)
     && pickExportZeroRateFor(args.destinationCountry, rates) !== null
-  if (exportCovered) return { kind: 'not-needed' }
+  if (exportCovered) return { kind: 'not-needed', exportCovered: true }
 
   const charged = args.lines.filter((l) => l.charged)
   if (charged.length === 0) return { kind: 'refused', message: `Shipping has no VAT rate: no product line on this order charges anything, so there is no goods rate for it to take. ${CHOOSE}` }
@@ -126,12 +127,13 @@ export function previewShippingRate(args: {
   })
 }
 
-/** A short note, never a block, when the chosen VAT Rate (which shipping uses) is not the one rate all charged products share. */
+/** A short note, never a block, when the chosen VAT Rate (which shipping uses) is not the one rate all charged products share, or charges VAT on the shipping of a zero-rated export. */
 export function shippingRateDifferenceNote(
   chosen: { name: string; rate: number; accountingTaxType: string | null } | undefined,
   goods: ShippingRateDecision | { kind: 'server-decides' } | null,
   rates: ReadonlyArray<ShippingRateCandidate>,
 ): string | null {
+  if (chosen && goods?.kind === 'not-needed' && goods.exportCovered && chosen.rate > 0) return `The goods are zero-rated, shipping still has ${chosen.name} (${percent(chosen.rate)}). Choose "From the products" to zero-rate it.`
   if (!chosen || goods?.kind !== 'goods-rate') return null
   const row = rates.find((r) => r.id === goods.taxRateId)
   if (Math.abs(chosen.rate - goods.rate) < 1e-9 && code(chosen.accountingTaxType) === code(row?.accountingTaxType ?? null)) return null

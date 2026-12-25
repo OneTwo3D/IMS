@@ -66,3 +66,12 @@ test('a chosen rate that is not the products\' one is noted, not blocked', () =>
   assert.equal(shippingRateDifferenceNote(rates[0], decide({ lines: [line(), line({ taxRateId: 'low', rate: 0.05 })], rates }), rates), null)
 })
 
+test('a chosen rate on the shipping of a zero-rated export is noted', () => {
+  const zero = rate('zero', { rate: 0, accountingTaxType: 'ZERORATEDOUTPUT', countryCode: null })
+  const rates = [rate('std'), zero]
+  const goodsRate = decide({ destinationCountry: 'US', lines: [line({ taxRateId: 'zero', rate: 0, accountingTaxType: 'ZERORATEDOUTPUT' })], rates })
+  assert.equal(shippingRateDifferenceNote(rates[0], goodsRate, rates), 'The goods are zero-rated, shipping still has std (20%). Choose "From the products" to zero-rate it.')
+  assert.equal(shippingRateDifferenceNote(zero, goodsRate, rates), null)
+  assert.equal(shippingRateDifferenceNote(rates[0], decide({ shippingAmount: 0 }), rates), null)
+})
+

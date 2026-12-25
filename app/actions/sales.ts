@@ -502,6 +502,8 @@ export type CreateSoInput = {
   shippingForeign?: number
   taxRateName?: string
   taxRateValue?: number
+  /** "From the products" was PICKED in this edit (no `taxRateName`), as against nothing being picked. Only an edit of an order whose stored rate is no longer available asks. */
+  shippingRateFromProducts?: boolean
   pricesIncludeVat?: boolean
   fees?: { description: string; amount: number }[]
   orderDiscountForeign?: number
@@ -1893,7 +1895,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
     if (inputError) return { success: false, error: inputError }
 
     // The status decides which rate prices the edit: read it here only to choose (the order is re-read under its lock below, and a status that moved since makes the edit stale there).
-    const preRead = await db.salesOrder.findUnique({ where: { id }, select: { status: true, currency: true, fxRateToBase: true, customerId: true, customerEmail: true, taxRateName: true, shippingForeign: true, accountingInvoiceId: true, shoppingLinks: { select: { handLinked: true } } } })
+    const preRead = await db.salesOrder.findUnique({ where: { id }, select: { status: true, currency: true, fxRateToBase: true, customerId: true, customerEmail: true, taxRateName: true, taxRatePercent: true, shippingForeign: true, accountingInvoiceId: true, shoppingLinks: { select: { handLinked: true } } } })
     if (!preRead) return { success: false, error: 'Order not found' }
     const confirmedEdit = preRead.status !== 'DRAFT'
     if (confirmedEdit) {
@@ -1910,6 +1912,14 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
     const sentLineTaxType = posted ? (rateId: string | null, current: string | null) => updateLineTaxType(posted, rateId, current ?? undefined) ?? null : undefined
     const prepared = await prepareSalesOrderWrite(input, { ...(confirmedEdit ? { pinnedFxRate: Number(preRead.fxRateToBase), liveOrder: true } : {}), manualOrder, sentLineTaxType })
     if (!prepared.ok) return { success: false, error: prepared.error }
+    // THE STORED RATE IS GONE (renamed or switched off), shipping is charged and nothing was picked: taking the products' rate must not move the shipping VAT unseen. The same percentage (a rename) saves as ever; a
+    // different one is refused on a posted invoice and said on an order without one.
+    const chargesShipping = (input.fees ?? []).reduce((sum, f) => sum.add(f.amount), toDecimal(input.shippingForeign ?? 0)).gt(0)
+    const goneRateName = manualOrder && preRead.taxRateName && !input.taxRateName && !input.shippingRateFromProducts && chargesShipping
+      && Math.abs(prepared.vatRate - Number(preRead.taxRatePercent ?? 0)) > 1e-9
+      && !(await db.taxRate.findFirst({ where: { active: true, name: preRead.taxRateName }, select: { id: true } }))
+      ? preRead.taxRateName : null
+    if (goneRateName && preRead.accountingInvoiceId) return { success: false, error: `The VAT rate "${goneRateName}" is no longer available, choose the VAT rate for shipping. Nothing was saved.` }
     const lineData = prepared.model.lines
     const editToday = await quoteTodayYmd()
     const actingUserId = session.user.id ?? null
@@ -2092,6 +2102,10 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
     const derived = prepared.shippingRateFromGoods
     if (derived && derived.rate > 0 && !preRead.taxRateName && Number(preRead.shippingForeign) > 0 && previous.totalForeign !== prepared.model.totals.totalForeign) {
       postCommitWarnings.push(`this order had no VAT on its shipping before; shipping is now taxed at the goods' rate, ${derived.name}, and the order total went from ${previous.totalForeign.toFixed(2)} to ${prepared.model.totals.totalForeign.toFixed(2)} ${previous.currency}`)
+    }
+    if (goneRateName) {
+      const now = prepared.shippingRateFromGoods ? `taxed at the goods' rate, ${prepared.shippingRateFromGoods.name}` : 'zero-rated as the goods are'
+      postCommitWarnings.push(`the VAT rate "${goneRateName}" is no longer available; shipping is now ${now}, and the order total went from ${previous.totalForeign.toFixed(2)} to ${prepared.model.totals.totalForeign.toFixed(2)} ${previous.currency}`)
     }
     const committedAllocation = allocationResult as Awaited<ReturnType<typeof allocateSalesOrder>> | null
     if (committedAllocation) {

@@ -323,3 +323,96 @@ test('the CSV import dry run reports the refusal that saving would give', SKIP, 
   }
   assert.equal(await w.db.salesOrder.count({ where: { externalOrderNumber: `SHIPVAT-${w.tag}` } }), 0)
 })
+
+/** An order with 20% chosen on shipping over goods of the given category, draft or posted. */
+async function chosenStandard(w: World, args: { incl: boolean; isPosted: boolean; product?: 'standard' | 'reduced' }) {
+  const extra = { lines: [goods(w, args.product ?? 'reduced')], taxRateName: w.rates.gbStandard.name, taxRateValue: 0.2, pricesIncludeVat: args.incl, shippingForeign: args.incl ? 6 : 5 }
+  return { id: args.isPosted ? await posted(w, 'GB', extra) : await created(w, 'GB', { ...extra, isDraft: true }), extra }
+}
+/** What the form sends when the stored rate is gone and nothing was picked: no rate name, the shipping figure it opened with. */
+const unpicked = (extra: { lines: Array<Record<string, unknown>>; pricesIncludeVat: boolean; shippingForeign: number }) => ({ lines: extra.lines, pricesIncludeVat: extra.pricesIncludeVat, shippingForeign: extra.shippingForeign, taxRateValue: 0 })
+const updates = (w: World, id: string) => w.db.accountingSyncLog.count({ where: { referenceId: id, type: 'SALES_INVOICE_UPDATE' } })
+const BASES = [false, true].flatMap((incl) => [false, true].map((isPosted) => ({ incl, isPosted, label: `${incl ? 'VAT inclusive' : 'net'}, ${isPosted ? 'posted' : 'draft'}` })))
+
+test('a stored rate that was renamed or switched off never moves the shipping VAT unseen', SKIP, async (t) => {
+  process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
+  const w = await seedWorld()
+  t.after(() => w.teardown())
+  const restore = () => w.db.taxRate.update({ where: { id: w.rates.gbStandard.id }, data: { active: true, name: w.rates.gbStandard.name } })
+  for (const gone of [{ name: `GB Standard renamed ${w.tag}` }, { active: false }]) {
+    for (const { incl, isPosted, label } of BASES) {
+      const where = `${label}, ${'name' in gone ? 'renamed' : 'switched off'}`
+      await restore()
+      const { id, extra } = await chosenStandard(w, { incl, isPosted })
+      const before = await stored(w, id)
+      await w.db.taxRate.update({ where: { id: w.rates.gbStandard.id }, data: gone })
+      const r = await edit(w, id, 'GB', unpicked(extra))
+      const after = await stored(w, id)
+      // Net: 16.50 becomes 15.75. Inclusive: the typed figures stay and only the VAT in them changes.
+      const rederived = incl ? 16 : 15.75
+      if (isPosted) {
+        assert.equal(r.success, false, where)
+        assert.match(r.error!, /The VAT rate "GB Standard .*" is no longer available, choose the VAT rate for shipping/, where)
+        assert.deepEqual(after, before, where)
+        assert.equal(await updates(w, id), 0, `${where}: nothing queued`)
+        // "From the products", picked, saves.
+        const picked = await edit(w, id, 'GB', { ...unpicked(extra), shippingRateFromProducts: true })
+        assert.equal(picked.success, true, `${where}: ${picked.error}`)
+        assert.deepEqual([(await stored(w, id)).rate, (await stored(w, id)).total, await updates(w, id)], ['GB Reduced', rederived, 1], where)
+        assert.equal(picked.postCommitWarnings, undefined, where)
+      } else {
+        assert.equal(r.success, true, `${where}: ${r.error}`)
+        assert.deepEqual([after.rate, after.total], ['GB Reduced', rederived], where)
+        assert.match((r.postCommitWarnings ?? []).join(' '), /is no longer available; shipping is now taxed at the goods' rate, GB Reduced/, where)
+      }
+    }
+  }
+})
+
+test('a renamed rate with the goods on the same percentage, a picked rate and unshipped orders save without a word', SKIP, async (t) => {
+  process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
+  const w = await seedWorld()
+  t.after(() => w.teardown())
+  for (const { incl, isPosted, label } of BASES) {
+    await w.db.taxRate.update({ where: { id: w.rates.gbStandard.id }, data: { name: w.rates.gbStandard.name } })
+    const same = await chosenStandard(w, { incl, isPosted, product: 'standard' })
+    const other = await chosenStandard(w, { incl, isPosted })
+    const unshippedExtra = { ...other.extra, shippingForeign: 0 }
+    const unshipped = isPosted ? await posted(w, 'GB', unshippedExtra) : await created(w, 'GB', { ...unshippedExtra, isDraft: true })
+    const before = await stored(w, same.id)
+    await w.db.taxRate.update({ where: { id: w.rates.gbStandard.id }, data: { name: `GB Standard again ${w.tag}` } })
+    const r = await edit(w, same.id, 'GB', unpicked(same.extra))
+    assert.equal(r.success, true, `${label}: ${r.error}`)
+    assert.equal(r.postCommitWarnings, undefined, label)
+    assert.deepEqual(await stored(w, same.id), { ...before, rate: 'GB Standard again' }, label)
+    // With prices including VAT an unshipped order with no rate selected is refused as it always was (it has no rate to take the VAT out with).
+    if (!incl) {
+      const none = await edit(w, unshipped, 'GB', unpicked(unshippedExtra))
+      assert.equal(none.success, true, `${label}: ${none.error}`)
+      assert.equal(none.postCommitWarnings, undefined, label)
+    }
+    const chosen = await edit(w, other.id, 'GB', { ...other.extra, taxRateName: `GB Standard again ${w.tag}` })
+    assert.equal(chosen.success, true, `${label}: ${chosen.error}`)
+    assert.equal((await stored(w, other.id)).total, incl ? 16 : 16.5, label)
+  }
+})
+
+test('a saved rate stays on the shipping of an order moved to an export destination until "From the products" is picked', SKIP, async (t) => {
+  process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
+  const w = await seedWorld()
+  t.after(() => w.teardown())
+  for (const { incl, isPosted, label } of BASES) {
+    const extra = { pricesIncludeVat: incl, shippingForeign: incl ? 6 : 5 }
+    const id = isPosted ? await posted(w, 'GB', extra) : await created(w, 'GB', { ...extra, isDraft: true })
+    assert.equal((await stored(w, id)).rate, 'GB Standard', label)
+    // The form has restated the goods price for the US; shipping keeps its figure under the selected rate.
+    const kept = await edit(w, id, 'US', { ...extra, taxRateName: w.rates.gbStandard.name, taxRateValue: 0.2 })
+    assert.equal(kept.success, true, `${label}: ${kept.error}`)
+    assert.deepEqual([(await stored(w, id)).rate, (await stored(w, id)).total], ['GB Standard', 16], label)
+    const picked = await edit(w, id, 'US', { pricesIncludeVat: incl, shippingForeign: 5, taxRateValue: 0, shippingRateFromProducts: true })
+    assert.equal(picked.success, true, `${label}: ${picked.error}`)
+    assert.deepEqual([(await stored(w, id)).rate, (await stored(w, id)).total], [null, 15], label)
+    if (isPosted) assert.equal((await payloadOf(w, id, 'SALES_INVOICE_UPDATE')).shippingTaxType, 'ZERORATEDOUTPUT', label)
+  }
+})
+

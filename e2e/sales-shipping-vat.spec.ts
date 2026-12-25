@@ -60,6 +60,25 @@ test('shipping on a manual order with no VAT Rate chosen takes the products\' ra
     await expect(edit.getByTestId('shipping-vat-differs')).toHaveText(`Shipping uses ${standard.name} (20%), the products use ${reduced.name} (5%).`)
     await vatRate.selectOption('')
     await expect(edit.getByTestId('shipping-vat-rate')).toHaveText(`VAT on shipping: ${reduced.name} (5%), from the products.`)
+
+    // The stored rate is no longer available and the products give another percentage: the form says so on opening, and "From the products" can be picked (which is then not warned about after saving).
+    await page.reload()
+    const orderId = page.url().split('/sales/')[1]!.split(/[?#]/)[0]!
+    await db.salesOrder.update({ where: { id: orderId }, data: { taxRateName: `E2E gone ${stamp}`, taxRatePercent: 0.05 } })
+    await page.reload()
+    const alerts: string[] = []
+    page.on('dialog', (shown) => { alerts.push(shown.message()); void shown.accept() })
+    await page.getByRole('button', { name: 'Edit order' }).click()
+    const reopened = page.getByRole('dialog', { name: 'Edit Draft Order' })
+    const gone = reopened.locator('select').filter({ has: page.locator('option', { hasText: 'From the products' }) })
+    await expect(gone.locator('option:checked')).toHaveText(`E2E gone ${stamp} (no longer available)`)
+    await expect(reopened.getByTestId('shipping-vat-gone')).toContainText('Saving taxes shipping at 20% instead of 5%')
+    await gone.selectOption('')
+    await expect(reopened.getByTestId('shipping-vat-gone')).toHaveCount(0)
+    await reopened.getByRole('button', { name: 'Save changes' }).click()
+    await expect(reopened).toHaveCount(0)
+    await expect.poll(async () => (await db.salesOrder.findUniqueOrThrow({ where: { id: orderId } })).taxRateName).toBe(standard.name)
+    expect(alerts).toEqual([])
   } finally {
     await db.taxRate.updateMany({ where: { id: { in: [standard.id, reduced.id] } }, data: { active: false } })
     await db.$disconnect()
