@@ -58,7 +58,7 @@ export async function getPurchaseProductStats(dateFrom?: string, dateTo?: string
       supplier: { select: { name: true } },
       lines: {
         select: {
-          id: true, productId: true, qty: true, qtyReceived: true, qtyReturned: true,
+          id: true, productId: true, qty: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true,
           totalBase: true, landedUnitCostBase: true,
           product: { select: { sku: true, name: true, type: true, stockUnit: true, barcode: true, mpn: true } },
         },
@@ -69,7 +69,7 @@ export async function getPurchaseProductStats(dateFrom?: string, dateTo?: string
   const incomingOutstanding = await loadPurchaseOrderLineOutstandingQty(
     db,
     pos.filter((po) => incomingStatuses.has(po.status))
-      .flatMap((po) => po.lines.map((l) => ({ id: l.id, qty: l.qty, qtyReceived: l.qtyReceived, poStatus: po.status }))),
+      .flatMap((po) => po.lines.map((l) => ({ id: l.id, qty: l.qty, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced, qtyReceived: l.qtyReceived, poStatus: po.status }))),
   )
 
   const map = new Map<string, PurchaseProductRow>()
@@ -100,7 +100,7 @@ export async function getPurchaseProductStats(dateFrom?: string, dateTo?: string
       // closed after a short delivery — is committed history but NOT incoming, so it must not carry a
       // phantom balance here even though its ordered/received qty still counts above.
       if (incomingStatuses.has(po.status)) {
-        row.incomingQty += requirePoLineOutstandingQty(incomingOutstanding, l.id).qtyNumber
+        row.incomingQty += requirePoLineOutstandingQty(incomingOutstanding, l.id).total.toNumber()
       }
       row.totalBase += Number(l.totalBase)
       const landed = Number(l.landedUnitCostBase)
@@ -367,7 +367,7 @@ export async function getSupplierAging(): Promise<SupplierAgingRow[]> {
           invoices: { select: { totalBase: true, invoiceDate: true, paidAt: true } },
           // o3d-tomf: only POSTED credit notes reduce what is owed; a DRAFT is not a document yet.
           supplierCreditNotes: { where: { status: 'POSTED' }, select: { amountBase: true } },
-          returns: { select: { lines: { select: { qtyReturned: true, poLine: { select: { unitCostBase: true } } } } } },
+          returns: { select: { outcome: true, lines: { select: { qtyReturned: true, poLine: { select: { unitCostBase: true } } } } } },
         },
       },
     },

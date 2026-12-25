@@ -169,7 +169,7 @@ export type ImsVat = {
  * quantity is qty - qtyReceived; `unitCostBase` is the stored net cost per stock unit in the base currency (the rate was fixed when the order
  * was created). `currency` is the order's own currency. Read whole (a cap is CAP_EXCEEDED), in the snapshot of the other sections.
  */
-export type PoLineRow = { id: string; sku: string; qty: string; qtyReceived: string; unitCostBase: string }
+export type PoLineRow = { id: string; sku: string; qty: string; qtyReceived: string; qtyReopened: string; qtyReplaced: string; unitCostBase: string }
 export type PoRow = { id: string; reference: string; status: string; currency: string; createdAt: string; /** The order-level discount (PurchaseOrder.discountAmount, in the order's currency; 0 when none). */ discount: string; lines: PoLineRow[] }
 /**
  * WHICH PURCHASE ORDERS THE FIRST LOAD CREATED, from what IMS RECORDED (never from a reference's prefix, never from the export). The first-load apply runner
@@ -704,12 +704,12 @@ const READERS: { [K in ImsSectionId]: Reader<K> } = {
     unique(orders, (order) => order.id)
     unique(orders, (order) => order.reference)
     const byId = new Map(orders.map((order) => [order.id, order]))
-    const lines = await readCapped(tx, `SELECT l.id, l."poId" AS po_id, p.sku, l.qty::text AS qty, l."qtyReceived"::text AS received, l."unitCostBase"::text AS cost FROM purchase_order_lines l JOIN purchase_orders po ON po.id = l."poId" JOIN products p ON p.id = l."productId" WHERE po.type::text = 'GOODS' AND po.status::text = ANY($1::text[]) ORDER BY l.id`, [statuses])
+    const lines = await readCapped(tx, `SELECT l.id, l."poId" AS po_id, p.sku, l.qty::text AS qty, l."qtyReceived"::text AS received, l."qtyReopened"::text AS reopened, l."qtyReplaced"::text AS replaced, l."unitCostBase"::text AS cost FROM purchase_order_lines l JOIN purchase_orders po ON po.id = l."poId" JOIN products p ON p.id = l."productId" WHERE po.type::text = 'GOODS' AND po.status::text = ANY($1::text[]) ORDER BY l.id`, [statuses])
     const seen = new Set<string>()
     for (const row of lines) {
       const order = byId.get(text(row.po_id))
       if (!order) throw new Unreadable('SOURCE_UNREADABLE')
-      const line: PoLineRow = { id: text(row.id), sku: text(row.sku), qty: decimal(row.qty), qtyReceived: decimal(row.received), unitCostBase: decimal(row.cost) }
+      const line: PoLineRow = { id: text(row.id), sku: text(row.sku), qty: decimal(row.qty), qtyReceived: decimal(row.received), qtyReopened: decimal(row.reopened), qtyReplaced: decimal(row.replaced), unitCostBase: decimal(row.cost) }
       if (seen.has(line.id)) throw new Unreadable('DUPLICATE_KEY')
       seen.add(line.id)
       order.lines.push(line)

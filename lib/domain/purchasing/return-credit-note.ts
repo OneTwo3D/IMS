@@ -7,6 +7,7 @@ import {
   type Decimal,
   type DecimalInput,
 } from '@/lib/domain/math/decimal'
+import { purchaseOrderLineKeptQty, type PoLineQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { supplierCreditNoteAmountBase } from '@/lib/domain/purchasing/supplier-credit-note-amount'
 
 // ---------------------------------------------------------------------------
@@ -65,6 +66,8 @@ export type ReturnCreditNotePoLine = {
   qtyReceived: DecimalInput
   /** Cumulative returned quantity AFTER the current return is applied. */
   qtyReturned: DecimalInput
+  qtyReopened: PoLineQty
+  qtyReplaced: PoLineQty
 }
 
 export type ReturnCreditNoteDraft = {
@@ -112,8 +115,7 @@ export function computeReturnCreditNoteDraft(input: {
 
   const netReceivedByLine = new Map<string, Decimal>()
   for (const l of input.poLines) {
-    const net = subtractMoney(l.qtyReceived, l.qtyReturned)
-    netReceivedByLine.set(l.poLineId, net.lt(0) ? toDecimal(0) : net)
+    netReceivedByLine.set(l.poLineId, purchaseOrderLineKeptQty({ ...l, qtyReceived: toDecimal(l.qtyReceived), qtyReturned: toDecimal(l.qtyReturned) }))
   }
 
   // Sum billed qty + net value per PO line across ALL bills, and remember which

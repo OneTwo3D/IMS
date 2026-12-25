@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { Prisma } from '@/app/generated/prisma/client'
 import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { roundMoney, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { purchaseOrderLineKeptQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import {
   nonImsApprovalStanding, nonImsBillFingerprint, purchaseFxOrdersToReconcile, reconcilePurchaseBillFx, reportPurchaseFxVarianceNotQueued, stockUnitsForeign, type PurchaseBillFxReconcileResult,
 } from '@/lib/domain/purchasing/purchase-bill-fx'
@@ -150,7 +151,7 @@ async function prepare(db: Db, options: { named: ReadonlySet<string>; readXero: 
     orderBy: { reference: 'asc' },
     select: {
       id: true, reference: true, currency: true, subtotalForeign: true,
-      lines: { select: { id: true, qtyReceived: true, qtyReturned: true, unitCostForeign: true, totalForeign: true } },
+      lines: { select: { id: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true, unitCostForeign: true, totalForeign: true } },
       invoices: {
         orderBy: [{ invoiceDate: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
         select: {
@@ -171,7 +172,7 @@ async function prepare(db: Db, options: { named: ReadonlySet<string>; readXero: 
     if (order.currency.trim().toUpperCase() === baseCurrency) continue
     const stockUnits = stockUnitsForeign(order)
     // What each bill line still waits for: the net received quantity is taken by the order's bills in bill order.
-    const receivedLeft = new Map(order.lines.map((line) => [line.id, Prisma.Decimal.max(0, toDecimal(line.qtyReceived).sub(toDecimal(line.qtyReturned)))]))
+    const receivedLeft = new Map(order.lines.map((line) => [line.id, purchaseOrderLineKeptQty({ ...line, qtyReceived: toDecimal(line.qtyReceived), qtyReturned: toDecimal(line.qtyReturned) })]))
     const unreceivedByBill = new Map<string, Map<string, Decimal>>()
     for (const invoice of order.invoices) {
       const perLine = new Map<string, Decimal>()
