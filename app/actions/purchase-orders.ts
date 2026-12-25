@@ -6126,21 +6126,25 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
         creditPpvSplit = { account: creditPpvAccount, single: { stockNet: single.stockNet.toNumber(), stockTax: single.stockTax.toNumber(), ppvNet: single.ppvNet.toNumber(), ppvTax: single.ppvTax.toNumber() } }
       }
     }
-    // o3d-j8fer: everything the payload and the split were built from (the credit's own amount and rate, the bill's totals, rate and every line's
-    // amounts and tax treatment, and the other credits on the bill), compared again under the locks; any change refuses the post (it stays a draft).
+    // o3d-j8fer: everything the payload and the split were built from (the credit's own amount and rate, the bill's totals, rate, ledger document and every
+    // line's amounts and tax treatment, and, for a split credit, the other credits on the bill), compared again under the locks for every credit with a
+    // bill; any change refuses the post (it stays a draft). The "before" side is the SAME read (`cn`) the payload is built from, never a later one.
     const creditInputsFingerprint = (credit: { status: string; amountForeign: unknown; fxRateToBase: unknown; fxEventRateToBase: unknown } | null, bill: {
       subtotalForeign: unknown; taxForeign: unknown; fxRateToBase: unknown; fxRateSource: string | null; fxEventRateToBase: unknown
+      accountingInvoiceId: string | null; accountingInvoiceConnector: string | null
       lines: ReadonlyArray<{ poLineId: string | null; costLineId: string | null; qtyBilled: unknown; totalForeign: unknown; stockUnitForeign: unknown; taxType: string | null; taxRateValue: unknown; taxRateId: string | null; taxReverseCharge: boolean | null }>
     } | null, othersForeign: unknown): string => JSON.stringify({
       credit: credit ? [credit.status, String(credit.amountForeign), String(credit.fxRateToBase), String(credit.fxEventRateToBase)] : null,
       bill: bill ? [String(bill.subtotalForeign), String(bill.taxForeign), String(bill.fxRateToBase), bill.fxRateSource, String(bill.fxEventRateToBase),
+        bill.accountingInvoiceId, bill.accountingInvoiceConnector,
         bill.lines.map((l) => [l.poLineId, l.costLineId, String(l.qtyBilled), String(l.totalForeign), String(l.stockUnitForeign), l.taxType, String(l.taxRateValue), l.taxRateId, l.taxReverseCharge]).map((l) => JSON.stringify(l)).sort()] : null,
       others: String(othersForeign ?? 0),
     })
-    const otherCreditsForeign = async (client: Pick<Prisma.TransactionClient, 'supplierCreditNote'>) => (cn.purchaseInvoiceId
+    // An input only of the split (another person's new draft must not refuse any other credit; the cap under the locks covers posted ones).
+    const otherCreditsForeign = async (client: Pick<Prisma.TransactionClient, 'supplierCreditNote'>) => (creditSplitApplies && cn.purchaseInvoiceId
       ? (await client.supplierCreditNote.aggregate({ where: { purchaseInvoiceId: cn.purchaseInvoiceId, id: { not: cn.id } }, _sum: { amountForeign: true } }))._sum.amountForeign
       : null)
-    const creditFingerprintBefore = creditSplitApplies ? creditInputsFingerprint(cn, cn.purchaseInvoice, await otherCreditsForeign(db)) : null
+    const creditFingerprintBefore = cn.purchaseInvoiceId ? creditInputsFingerprint(cn, cn.purchaseInvoice, await otherCreditsForeign(db)) : null
     // The price-variance part in base (what the PPV line takes off transit).
     const creditPpvBase = splitCreditPpv && !creditPpvPlacedForeign.isZero() ? roundQuantity(creditPpvPlacedForeign.div(creditRate), 4) : null
     const creditNotePayload = shouldQueueXero ? buildSupplierCreditNoteSyncPayload({
@@ -6238,13 +6242,14 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
       // GR/IR accrual: a return-generated credit note is the supplier crediting back goods that were billed and then returned, which lifts the
       // debit the return left on GR/IR. Its NET is the figure its transit row carries. Recorded with the claim, whether or not the Xero posting is on.
       // The credit's NET in base currency: ONE computation, the figure the transit row below carries as well as the GR/IR row.
-      // #1157 LOW-4: the bill and the allocation the split was worked out from are read again under the locks; a bill edited, or another credit or
-      // return committed, in between refuses the post (nothing is claimed: the credit stays a draft, and posting again works it out afresh).
-      if (creditSplitApplies && cn.purchaseInvoiceId) {
+      // #1157 LOW-4: the bill (and, for a split credit, the allocation the split was worked out from) is read again under the locks; a bill edited, or
+      // another credit or return the split depends on committed, in between refuses the post (the throw rolls the claim back: the credit stays a draft,
+      // and posting again works it out afresh).
+      if (cn.purchaseInvoiceId) {
         const lockedBill = await tx.purchaseInvoice.findUnique({
           where: { id: cn.purchaseInvoiceId },
           select: {
-            subtotalForeign: true, taxForeign: true, fxRateToBase: true, fxRateSource: true, fxEventRateToBase: true,
+            subtotalForeign: true, taxForeign: true, accountingInvoiceId: true, accountingInvoiceConnector: true, fxRateToBase: true, fxRateSource: true, fxEventRateToBase: true,
             lines: { select: { poLineId: true, costLineId: true, qtyBilled: true, totalForeign: true, stockUnitForeign: true, taxType: true, taxRateValue: true, taxRateId: true, taxReverseCharge: true } },
           },
         })
@@ -6252,11 +6257,14 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
         // The claim above already set POSTED (and a no-bill rate): compare the credit as it was read, before the claim's own change.
         const sameBill = creditInputsFingerprint(lockedCredit ? { ...lockedCredit, status: cn.status, fxRateToBase: cn.fxRateToBase, fxEventRateToBase: cn.fxEventRateToBase } : null, lockedBill, await otherCreditsForeign(tx)) === creditFingerprintBefore
           && lockedCredit !== null && String(lockedCredit.amountForeign) === String(cn.amountForeign)
-        const lockedScope = creditBill
-          ? await returnCreditScope(tx, { poId: cn.poId, creditReference: cn.reference, billLineIds: (lockedBill?.lines ?? []).flatMap((l) => (l.poLineId ? [l.poLineId] : [])) })
-          : undefined
-        const lockedAllocation = await returnCreditAllocation(tx, cn.poId, creditNetBase, lockedScope)
-        const sameAllocation = JSON.stringify([...lockedAllocation].map(([k, v]) => [k, v.toString()]).sort()) === JSON.stringify([...creditAllocation].map(([k, v]) => [k, v.toString()]).sort())
+        let sameAllocation = true
+        if (creditSplitApplies) {
+          const lockedScope = creditBill
+            ? await returnCreditScope(tx, { poId: cn.poId, creditReference: cn.reference, billLineIds: (lockedBill?.lines ?? []).flatMap((l) => (l.poLineId ? [l.poLineId] : [])) })
+            : undefined
+          const lockedAllocation = await returnCreditAllocation(tx, cn.poId, creditNetBase, lockedScope)
+          sameAllocation = JSON.stringify([...lockedAllocation].map(([k, v]) => [k, v.toString()]).sort()) === JSON.stringify([...creditAllocation].map(([k, v]) => [k, v.toString()]).sort())
+        }
         if (!sameBill || !sameAllocation) throw new SupplierCreditNoteChangedWhilePosting(cn.id)
       }
       if (creditPpvBase) await tx.supplierCreditNote.update({ where: { id: cn.id }, data: { ppvBase: creditPpvBase } })
