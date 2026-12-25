@@ -107,12 +107,19 @@ export type ReplacementRowState = {
   id: string
   qty: Decimal
   qtyReplaced: Decimal
+  /** Units the supplier will credit instead: they will not arrive. */
+  qtyCancelled: Decimal
   unitCostBase: Decimal
   goodsUnitCostBase: Decimal | null
   fxRateToBase: Decimal | null
   fxRateSource: string | null
   postedBase: Decimal
   grirBase: Decimal
+}
+
+/** The units of a row still expected to arrive. */
+export function openReplacementQty(row: { qty: Decimal; qtyReplaced: Decimal; qtyCancelled: Decimal }): Decimal {
+  return row.qty.sub(row.qtyReplaced).sub(row.qtyCancelled)
 }
 
 export type ReplacementDraw = {
@@ -134,7 +141,7 @@ export function drawFromReplacementRows(rows: ReadonlyArray<ReplacementRowState>
   let need = qty
   for (const row of rows) {
     if (need.lte(0)) break
-    const open = row.qty.sub(row.qtyReplaced)
+    const open = openReplacementQty(row)
     if (open.lte(0)) continue
     const take = open.lt(need) ? open : need
     const after = row.qtyReplaced.add(take)
