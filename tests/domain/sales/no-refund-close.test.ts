@@ -10,7 +10,7 @@ function link(over: Partial<NoRefundCloseWmsLink> = {}): NoRefundCloseWmsLink {
 }
 function facts(over: Partial<NoRefundCloseFacts> = {}): NoRefundCloseFacts {
   return {
-    status: 'ALLOCATED', archived: false, refundStatus: 'NONE', invoiceGone: true, wmsLink: null,
+    status: 'ALLOCATED', archived: false, refundStatus: 'NONE', withdrawalUndecided: false, invoiceGone: true, wmsLink: null,
     shipments: [{ status: 'SHIPPED', shipmentJournalDate: journaled }, { status: 'PENDING', shipmentJournalDate: null }],
     ...over,
   }
@@ -45,6 +45,8 @@ const REFUSALS: Array<[string, Partial<NoRefundCloseFacts>, RegExp]> = [
   ['shipped', { status: 'SHIPPED' }, /SHIPPED/],
   ['draft', { status: 'DRAFT' }, /DRAFT/],
   ['archived', { archived: true }, /archived/],
+  ['an undecided withdrawal', { withdrawalUndecided: true }, /EU withdrawal hold.*cannot be closed without a refund.*Release withdrawal hold/],
+  ['an undecided withdrawal on a held order', { status: 'ON_HOLD', withdrawalUndecided: true }, /EU withdrawal hold.*decide it in WooCommerce/],
 ]
 for (const [name, over, pattern] of REFUSALS) {
   test(`refused: ${name}`, () => {
