@@ -126,6 +126,7 @@ test('cart comparison report actions', { skip }, async (t) => {
     for (const bad of ['', 'x'.repeat(65), 5, null, { id: 1 }]) await assert.rejects(actions.getCartComparisonOrder(bad as never), /Invalid request/)
   })
 
+  const daysSince = (at: Date) => Math.round((Date.parse(businessDateYmd(new Date())) - Date.parse(businessDateYmd(at))) / 86_400_000)
   let failing: Made
   await t.test('the summary gives match rate, counts by cause and by region, the failing orders and the gate report', async () => {
     const before = await actions.getCartComparisonSummary()
@@ -147,7 +148,8 @@ test('cart comparison report actions', { skip }, async (t) => {
     const region = (v: typeof view, word: string) => v.regions.find((r) => r.region === word)!
     assert.deepEqual([delta((v) => region(v, 'US').failed), delta((v) => region(v, 'GB').matched), delta((v) => v.gate.counts.CH.replay), delta((v) => v.gate.counts.US.live)], [1, 2, 1, 1])
     assert.deepEqual([view.gate.ready, delta((v) => v.gate.tradeAccount.failed), delta((v) => v.gate.gaveUp), delta((v) => v.gate.fixedCurrencyPrice), delta((v) => v.fxRateDiffers)], [false, 1, 1, 1, 1])
-    assert.equal(view.gate.cleanDays, 0)
+    // The failing order was placed some hours ago: just after London midnight that was yesterday, and today is then a clean day.
+    assert.equal(view.gate.cleanDays, daysSince(failed.createdAt))
     const mine = view.failing.filter((f) => f.orderNumber.startsWith(RUN))
     assert.deepEqual(mine.map((f) => [f.orderNumber, f.cause, f.tradeAccount]).sort(), [[failed.number, 'unexplained', false], [trade.number, 'rounding', true]])
     assert.deepEqual(view.surchargeUsed.find((s) => s.currency === 'EUR'), { currency: 'EUR', percent: '2', markup: '2%', differs: false })
@@ -168,7 +170,6 @@ test('cart comparison report actions', { skip }, async (t) => {
   })
 
   const clear = () => db.cartComparisonResult.deleteMany({ where: { salesOrderId: { in: made.orders } } })
-  const daysSince = (at: Date) => Math.round((Date.parse(businessDateYmd(new Date())) - Date.parse(businessDateYmd(at))) / 86_400_000)
 
   await t.test('the last failure and the first new order are found however old they are', async () => {
     await clear()
