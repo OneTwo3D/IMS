@@ -91,6 +91,7 @@ import {
 } from '@/lib/accounting'
 import { postingIsOwed, reportPostingNotQueued } from '@/lib/domain/accounting/enqueue-outcome'
 import { recordAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
+import { readRefundCreditNoteBlocker, refundCreditNoteIdempotencyKey, refundCreditNoteProblemText, reviewWaitingRefundCreditNote } from '@/lib/domain/accounting/refund-credit-note-refusal'
 import {
   openRefundAccountingObligationLedger,
   type RefundAccountingObligation,
@@ -3365,12 +3366,15 @@ async function readRefundCreditNoteRows(refundId: string) {
 /**
  * A retry that ends in waiting queues no reversal, but the refund's credit note may never have been queued (the first
  * hand-off failed). Queued here, once: only where the refund has no credit-note row and no stored credit note id.
- * Returns the failure to keep on the refund, or null.
+ * Where a row exists but is dead, the refusal is recorded instead. Returns the problem to show beside the waiting text, or null.
  */
 async function queueMissingRefundCreditNote(refundId: string, accountingSettings: AccountingSettings, creditNotePostingEnabled: boolean): Promise<string | null> {
   if (!creditNotePostingEnabled) return null
   const refund = await db.salesOrderRefund.findUnique({ where: { id: refundId }, select: { accountingCreditNoteId: true } })
-  if (refund?.accountingCreditNoteId || (await readRefundCreditNoteRows(refundId)).length > 0) return null
+  if (refund?.accountingCreditNoteId) return null
+  if ((await readRefundCreditNoteRows(refundId)).length > 0) {
+    return await reviewWaitingRefundCreditNote(db as unknown as Parameters<typeof reviewWaitingRefundCreditNote>[0], refundId)
+  }
   try {
     await queueRefundAccountingActions({ ...await loadRefundAccountingQueueInput(refundId, []), accountingSettings })
     return null
@@ -3547,7 +3551,7 @@ async function queueRefundAccountingActions(input: {
   // caller reports the warning — instead of committing a credit note to books it does not describe.
   const sendCreditNoteRow = async (payload: Record<string, unknown>) => await queueAccountingSync({
     ...creditNote,
-    idempotencyKey: `sales-order-refund:${input.refundId}:credit-note`,
+    idempotencyKey: refundCreditNoteIdempotencyKey(input.refundId),
     chartConnector: settings.connector,
     payload,
   })
@@ -5265,8 +5269,9 @@ export async function retryRefundAccounting(
     if (!result.success) {
       // Somebody else got there first: nothing to report.
       if (result.notWaiting) return { success: false, error: result.error, skipped: true }
-      // Waiting is no reason to leave the credit note unqueued; a failure to queue it is kept instead of the waiting text.
-      const refusal = (result.waiting ? await queueMissingRefundCreditNote(refundId, accountingSettings, creditNotePostingEnabled) : null) ?? result.error
+      // Waiting is no reason to leave the credit note unqueued; a problem with it is kept beside the waiting text.
+      const creditNoteProblem = result.waiting ? await queueMissingRefundCreditNote(refundId, accountingSettings, creditNotePostingEnabled) : null
+      const refusal = creditNoteProblem ? `${result.error} ${creditNoteProblem}` : result.error
       if (!await storeRefusal(refusal)) return { success: false, error: refusal }
       const auditContext = await loadRefundAuditContext(refundId)
       await logActivity({
@@ -5377,14 +5382,19 @@ export async function retryRefundAccounting(
     return { success: true }
   } catch (e) {
     const auditContext = await loadRefundAuditContext(refundId).catch(() => null)
+    // A credit note refused over an earlier attempt is named with the steps that work, not only as "not queued".
+    const creditNoteBlocker = await readRefundCreditNoteBlocker(db, refundId).catch(() => null)
+    const failure = creditNoteBlocker && await isCreditNotePostingEnabled().catch(() => false)
+      ? `${String(e)} ${refundCreditNoteProblemText(creditNoteBlocker)}`
+      : String(e)
     await db.salesOrderRefund.updateMany({
       // Neither a soft-deleted refund nor one a concurrent retry has finished is re-armed.
       where: { id: refundId, deletedAt: null, accountingRetryRequired: true },
       data: {
-        accountingWarning: String(e),
+        accountingWarning: failure,
       },
     }).catch(() => undefined)
-    if (String(e) === previousWarning) return { success: false, error: String(e) }
+    if (failure === previousWarning) return { success: false, error: failure }
     const erasedOrder = await refundOrderIsErasedOrUnknown(auditContext?.orderId ?? null)
     await logActivity({
       entityType: 'SALES_ORDER',
@@ -5394,10 +5404,10 @@ export async function retryRefundAccounting(
       level: 'ERROR',
       description: erasedOrder
         ? `Failed to retry refund accounting (${e instanceof Error ? e.name : 'Error'}); detail withheld for an erased order`
-        : `Failed to retry refund accounting: ${String(e)}`,
+        : `Failed to retry refund accounting: ${failure}`,
       metadata: { refundId, orderNumber: auditContext?.refundOrderRef },
     })
-    return { success: false, error: String(e) }
+    return { success: false, error: failure }
   }
 }
 

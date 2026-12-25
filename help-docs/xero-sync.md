@@ -3272,6 +3272,25 @@ credit note even if posting has been switched on by the time the refund is saved
 **accounting retry required** and logs `refund_credit_note_vat_unchecked`; press **Retry Accounting** on
 the refund to run the check and queue the credit note.
 
+### A refund's credit note IMS will not send again
+
+If an earlier attempt at a refund's credit note **failed**, was **cancelled** without proof that it never left, or was
+recorded as **not posted**, IMS cannot tell whether Xero already has it, and a second one would credit the customer twice.
+It does not queue it again. The refund stays marked **accounting retry required**, further refunds on the order are
+refused until it is finished, and **Retry Accounting** answers **CREDIT NOTE NOT SENT** with what to do (a refund that is
+still waiting for a journal shows this after its waiting text). One row for the refund's credit note also appears under
+*Accounting postings IMS refused to queue* on **Sync > Exceptions**. Look for the credit note in Xero first.
+
+- **The row in the sync log is Failed.** The exceptions row cannot be taken while it stands. In the sync log under
+  **Integrations > Xero**: if Xero has the credit note, settle the row, choose **It DID post** and give the Xero credit
+  note id; if Xero does not have it, use **Retry this entry**. Then press **Retry Accounting** on the refund.
+- **The row is Retired (cancelled, or recorded as not posted).** On the exceptions row, press **Take for hand posting**,
+  add the credit note in Xero only if it is missing, then press **Mark as handled**. Then press **Retry Accounting** on
+  the refund.
+
+The exceptions row leaves the list when **Retry Accounting** (or IMS's own retry of a waiting refund) finds the credit
+note queued or posted, when it is marked as handled, or when the refund is deleted. Until one of those, it stays listed.
+
 ### Payments and updates refused because IMS cannot tell which connector holds the document
 
 Some postings carry more than account numbers. A **customer payment** and a **supplier bill payment**
@@ -3360,7 +3379,7 @@ Three things about those rows:
 | `unrealised_fx_journal` (UNREALISED_FX_JOURNAL / FxRevaluation) | Retired: IMS no longer queues this posting (Xero revalues open foreign balances itself) and the revaluation run queues nothing, so nothing raises it any more. A row here predates the retirement, or is the reversal of a revaluation that had already posted to Xero, which the row names; mark it handled once that revaluation has been dealt with in Xero. |
 | `landed_cost_cogs_journal` (COGS_JOURNAL / PurchaseOrder) | A retrospective landed-cost COGS adjustment is retried by the landed-cost journal outbox, which gives up after a fixed number of attempts. A floored supplier credit to cost of sales (switch landed_cost_floor_cogs_enabled) is target-state: the next receipt or landed-cost recalculation of the order queues what is still owed; nothing retries it in between. One the producer hold recorded as a shadow is settled and is never queued later. |
 | `landed_cost_transit_journal` (STOCK_IN_TRANSIT / PurchaseOrder) | The landed-cost journal outbox retries it, but gives up after a fixed number of attempts. |
-| `refund_credit_note` (CREDIT_NOTE / SalesOrderRefund) | The Retry button on refund accounting queues it again, but always for the connector the refund was staged for — after a connector switch it is refused every time. |
+| `refund_credit_note` (CREDIT_NOTE / SalesOrderRefund) | The Retry button on refund accounting queues it again, but always for the connector the refund was staged for — after a connector switch it is refused every time, and while an earlier attempt FAILED, was cancelled without proof or was recorded as not posted it is refused too (the row then says what to do). The row leaves the list when that button finds the credit note queued or posted, when it is marked handled, or when the refund is deleted. |
 | `refund_cogs_reversal` (COGS_REVERSAL / SalesOrderRefund) | The Retry button on refund accounting queues it again, but always for the connector the refund was staged for — after a connector switch it is refused every time. |
 | `refund_unearned_reversal` (UNEARNED_REV_REVERSAL / SalesOrderRefund) | The Retry button on refund accounting queues it again, but always for the connector the refund was staged for — after a connector switch it is refused every time. |
 
