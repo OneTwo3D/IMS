@@ -670,6 +670,7 @@ model ReturnReason {
   updatedAt DateTime @updatedAt
 
   refunds SalesOrderRefund[]
+  returnCaseLines ReturnCaseLine[]
 
   @@map("return_reasons")
 }
@@ -2748,6 +2749,7 @@ model SalesOrder {
   lines             SalesOrderLine[]
   customFieldValues CustomFieldValue[]
   refunds           SalesOrderRefund[]
+  returnCases       ReturnCase[]
   returnExpectations ReturnExpectation[]
   invoiceDocuments  SalesOrderInvoiceDocument[]
   attachments       OrderAttachment[]
@@ -2843,6 +2845,8 @@ model SalesOrderLine {
   pegs            SalesOrderLinePeg[]
   shipmentLines   ShipmentLine[]
   refundLines     SalesOrderRefundLine[]
+  returnCaseLines ReturnCaseLine[]
+  returnCaseAmounts ReturnCaseAmount[]
 
   @@index([orderId])
   @@index([productId])
@@ -3034,6 +3038,8 @@ model SalesOrderRefund {
   deletedAt       DateTime?  @map("deleted_at")
   deletedById     String?    @map("deleted_by_id")
   deleteReason    String?    @map("delete_reason")
+  /// The return case this refund belongs to. NULL: a refund made outside a case. One case can have several refunds.
+  returnCaseId    String?
 
   order           SalesOrder @relation(fields: [orderId], references: [id])
   returnWarehouse Warehouse? @relation(fields: [returnWarehouseId], references: [id])
@@ -3043,6 +3049,7 @@ model SalesOrderRefund {
   exchangeLines   SalesOrderLine[] @relation("RefundExchangeLines")
   payments        Payment[]
   returnExpectation ReturnExpectation?
+  returnCase      ReturnCase? @relation(fields: [returnCaseId], references: [id], onDelete: Restrict)
   invoiceDocuments  SalesOrderInvoiceDocument[]
   invoiceDocumentFetches InvoiceDocumentFetchState[]
 
@@ -3051,6 +3058,7 @@ model SalesOrderRefund {
   @@index([stockCorrectionRequired, stockCorrectionQueuedAt])
   @@index([returnReasonId])
   @@index([orderId, deletedAt])
+  @@index([returnCaseId])
   @@map("sales_order_refunds")
 }
 
@@ -3417,13 +3425,20 @@ model SalesOrderRefundLine {
   discountTaxRateId String? @map("discount_tax_rate_id")
   /// The share of the order line's coupon discount this refund line handed back on the discount account, in the order's currency, fixed the first time the credit note is built (0 = decided, nothing handed back). NULL = not decided yet, and on every refund of an order whose invoice is not in the coupon-discount shape. Later refunds of the line take their share from these stored amounts, so a deleted refund cannot move them.
   couponDiscountShare Decimal? @db.Decimal(18, 4) @map("coupon_discount_share")
+  /// The case line this refund line belongs to.
+  returnCaseLineId String?
+  /// For information only: how many returned units this line's amount pays for. The line's `qty` stays "cancelled units". No stock, cost,
+  /// allocation or accounting code may read it (tests/returns/paid-for-qty-boundary.test.ts).
+  paidForQty       Decimal? @db.Decimal(12, 4)
 
   refund          SalesOrderRefund @relation(fields: [refundId], references: [id])
   salesOrderLine  SalesOrderLine?  @relation(fields: [salesOrderLineId], references: [id], onDelete: SetNull)
   product         Product?         @relation(fields: [productId], references: [id])
   returnExpectationLines ReturnExpectationLine[]
+  returnCaseLine  ReturnCaseLine? @relation(fields: [returnCaseLineId], references: [id], onDelete: Restrict)
 
   @@index([refundId])
+  @@index([returnCaseLineId])
   @@index([salesOrderLineId], map: "sales_order_refund_lines_sales_order_line_id_idx")
   @@index([productId])
   @@index([costLayerSnapshot(ops: JsonbOps)], type: Gin, map: "sales_order_refund_lines_costLayerSnapshot_gin_idx")
@@ -7492,4 +7507,192 @@ model QoblexDeltaApplied {
   @@unique([sourceKind, sourceId, lineKey])
   @@index([runId])
   @@map("qoblex_delta_applied")
+}
+
+/// RETURN CASES: the one place a return or refund lives, from request to closing (lib/domain/returns). Switched off by `return_cases_enabled`.
+enum ReturnCaseKind {
+  RETURN
+  WITHDRAWAL
+  REFUND_ONLY
+  UNKNOWN
+}
+
+enum ReturnCaseSource {
+  SUPPORT
+  WEBSHOP
+  SHOP_WITHDRAWAL
+  SHOP_CANCEL
+  SCANNER
+  SHOP_REFUND
+}
+
+/// Written only by lib/domain/returns/stage.ts, which works it out from the facts.
+enum ReturnCaseStage {
+  TO_DECIDE
+  STOPPING
+  REFUND_DUE
+  WAITING_GOODS
+  CLOSED
+}
+
+/// Set exactly when the stage is CLOSED; written only by lib/domain/returns/stage.ts.
+enum ReturnCaseOutcome {
+  REFUNDED
+  REJECTED
+  WITHDRAWN_BY_CUSTOMER
+  REPLACED
+  NOT_CHARGED
+  NO_REFUND
+}
+
+enum ReturnCaseWindowState {
+  OPEN
+  CLOSED
+  UNKNOWN
+}
+
+enum ReturnCaseRoute {
+  CANCEL
+  RETURN
+}
+
+enum ReturnCaseAmountKind {
+  SHIPPING
+  FEE
+  GOODWILL
+}
+
+model ReturnCase {
+  id                 String                 @id @default(cuid())
+  /// `RMA` + shop order number; a second case on the same order ends `-2`. It can be guessed: it never identifies a customer by itself.
+  number             String                 @unique
+  orderId            String
+  kind               ReturnCaseKind
+  source             ReturnCaseSource
+  stage              ReturnCaseStage        @default(TO_DECIDE)
+  outcome            ReturnCaseOutcome?
+  receivedAt         DateTime
+  /// Withdrawals only.
+  windowState        ReturnCaseWindowState?
+  decidedAt          DateTime?
+  decidedById        String?
+  rejectedAt         DateTime?
+  withdrawnAt        DateTime?
+  rmaIssuedAt        DateTime?
+  refundDueAt        DateTime?
+  proofOfSendingAt   DateTime?
+  /// The reason typed by the customer. Erased with the customer.
+  customerNote       String?
+  /// Never shown to the customer, a support AI or the shop. Erased with the customer.
+  staffNote          String?
+  /// Text staff wrote FOR the customer about a refusal. Erased with the customer.
+  customerReason     String?
+  replacementOrderId String?
+  idempotencyKey     String                 @unique
+  requestFingerprint String
+  externalRequestKey String?                @unique
+  holdSetAt          DateTime?
+  holdReleasedAt     DateTime?
+  statusBeforeHold   SalesOrderStatus?
+  closedAt           DateTime?
+  createdAt          DateTime               @default(now())
+  updatedAt          DateTime               @updatedAt
+
+  order   SalesOrder         @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  lines   ReturnCaseLine[]
+  amounts ReturnCaseAmount[]
+  events  ReturnCaseEvent[]
+  refunds SalesOrderRefund[]
+
+  @@index([orderId])
+  @@index([stage])
+  @@map("return_cases")
+}
+
+model ReturnCaseLine {
+  id                 String           @id @default(cuid())
+  caseId             String
+  salesOrderLineId   String
+  /// Only when a single part of a kit comes back; the quantities of the row are then units of that part.
+  componentProductId String?
+  reasonId           String?
+  requestedQty       Decimal          @db.Decimal(12, 4)
+  /// NULL until the case is decided.
+  route              ReturnCaseRoute?
+  approvedQty        Decimal?         @db.Decimal(12, 4)
+  /// Booked into a warehouse. Disjoint from `scrappedQty` and `notArrivedQty`.
+  receivedQty        Decimal          @default(0) @db.Decimal(12, 4)
+  scrappedQty        Decimal          @default(0) @db.Decimal(12, 4)
+  notArrivedQty      Decimal          @default(0) @db.Decimal(12, 4)
+  payBeforeGoods     Boolean          @default(false)
+  /// Order currency, excluding VAT.
+  agreedNet          Decimal?         @db.Decimal(18, 4)
+
+  returnCase     ReturnCase             @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  salesOrderLine SalesOrderLine         @relation(fields: [salesOrderLineId], references: [id], onDelete: Restrict)
+  reason         ReturnReason?          @relation(fields: [reasonId], references: [id], onDelete: SetNull)
+  receipts       ReturnCaseReceipt[]
+  refundLines    SalesOrderRefundLine[]
+
+  @@index([caseId])
+  @@index([salesOrderLineId])
+  @@map("return_case_lines")
+}
+
+/// Money that belongs to no item (shipping, a fee line, goodwill).
+model ReturnCaseAmount {
+  id               String               @id @default(cuid())
+  caseId           String
+  kind             ReturnCaseAmountKind
+  /// Fee lines only.
+  salesOrderLineId String?
+  agreedNet        Decimal              @db.Decimal(18, 4)
+  note             String?
+
+  returnCase     ReturnCase      @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  salesOrderLine SalesOrderLine? @relation(fields: [salesOrderLineId], references: [id], onDelete: Restrict)
+
+  @@index([caseId])
+  @@index([salesOrderLineId])
+  @@map("return_case_amounts")
+}
+
+/// One row per booking of returned goods. Nothing writes it yet.
+model ReturnCaseReceipt {
+  id          String   @id @default(cuid())
+  caseLineId  String
+  productId   String
+  qty         Decimal  @db.Decimal(12, 4)
+  /// A warehouse id, or `SCRAP`.
+  destination String
+  /// A repeated scan changes nothing.
+  requestId   String   @unique
+  movementId  String?
+  unitCosts   Json?
+  bookedAt    DateTime @default(now())
+  bookedById  String?
+
+  caseLine ReturnCaseLine @relation(fields: [caseLineId], references: [id], onDelete: Cascade)
+
+  @@index([caseLineId])
+  @@map("return_case_receipts")
+}
+
+/// The timeline. `data` holds ids and quantities only, never text a person typed.
+model ReturnCaseEvent {
+  id        String           @id @default(cuid())
+  caseId    String
+  at        DateTime
+  code      String
+  fromStage ReturnCaseStage?
+  toStage   ReturnCaseStage
+  actorId   String?
+  source    ReturnCaseSource?
+  data      Json?
+
+  returnCase ReturnCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+
+  @@index([caseId])
+  @@index([at])
+  @@map("return_case_events")
 }

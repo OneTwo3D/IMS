@@ -1,0 +1,203 @@
+/**
+ * WHAT CAN STILL BE RETURNED OR CANCELLED on an order, per order line: ordered, less what refunds outside a case already
+ * took, less what return cases hold; split into units not yet shipped and units shipped. Whoever acts on the figure reads
+ * it under the order lock (lib/domain/returns/service.ts does).
+ */
+import type { Prisma, ReturnCaseRoute } from '@/app/generated/prisma/client'
+import { FULLY_SHIPPED_TERMINAL_STATUSES } from '@/lib/domain/accounting/revenue-recognition'
+import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { ReturnCaseError } from '@/lib/domain/returns/errors'
+import { neverShippingLineIds } from '@/lib/domain/returns/stage'
+import { loadNettedRefundLines } from '@/lib/domain/sales/refund-demand-netting'
+import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
+import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
+
+export type LineUnits = {
+  salesOrderLineId: string
+  productId: string | null
+  sku: string | null
+  description: string
+  ordered: Decimal
+  /** Whole line units that have left, in part or in full. Always 0 for a line that never ships. */
+  shipped: Decimal
+  neverShips: boolean
+  /** What one unit of the line is made of. A kit has several parts, or one with a factor other than 1. */
+  requirements: ReadonlyArray<{ productId: string; factor: Decimal }>
+  /** Units refunds made outside a case refunded, and the part of them that cancelled rather than came back. */
+  refundedOutside: Decimal
+  cancelledOutside: Decimal
+}
+
+/** What a case line holds of an order line. `route` is null while the case is undecided. */
+export type UnitClaim = {
+  salesOrderLineId: string
+  componentProductId: string | null
+  route: ReturnCaseRoute | null
+  qty: Decimal
+}
+
+export type LineAvailability = {
+  unshipped: Decimal
+  shipped: Decimal
+  /** Parts of one kit component that may still come back on their own, in units of the component. */
+  component: (productId: string) => Decimal
+}
+
+const ZERO = toDecimal(0)
+const atLeastZero = (value: Decimal): Decimal => (value.gt(0) ? value : ZERO)
+const smaller = (a: Decimal, b: Decimal): Decimal => (a.lt(b) ? a : b)
+
+export function isKitLine(line: LineUnits): boolean {
+  return line.requirements.length > 1 || line.requirements.some((requirement) => !requirement.factor.eq(1))
+}
+
+export function computeAvailability(line: LineUnits, claims: readonly UnitClaim[]): LineAvailability {
+  const mine = claims.filter((claim) => claim.salesOrderLineId === line.salesOrderLineId)
+  const sum = (rows: readonly UnitClaim[]) => rows.reduce((total, claim) => total.add(claim.qty), ZERO)
+  const whole = mine.filter((claim) => claim.componentProductId === null)
+  const cancel = sum(whole.filter((claim) => claim.route === 'CANCEL'))
+  const back = sum(whole.filter((claim) => claim.route === 'RETURN'))
+  const undecided = sum(whole.filter((claim) => claim.route === null))
+  const partClaimed = (productId: string) => sum(mine.filter((claim) => claim.componentProductId === productId))
+  // Kit units broken into by single parts coming back.
+  let brokenKits = ZERO
+  for (const requirement of line.requirements) {
+    if (!requirement.factor.gt(0)) continue
+    const units = partClaimed(requirement.productId).div(requirement.factor).ceil()
+    if (units.gt(brokenKits)) brokenKits = units
+  }
+  // An undecided claim takes unshipped units first, as approval does.
+  const split = (broken: Decimal) => {
+    const available = atLeastZero(line.ordered.sub(line.refundedOutside).sub(cancel).sub(back).sub(undecided).sub(broken))
+    const unshipped = smaller(available, atLeastZero(line.ordered.sub(line.shipped).sub(line.cancelledOutside).sub(cancel).sub(undecided)))
+    return { unshipped, shipped: available.sub(unshipped) }
+  }
+  const free = split(brokenKits)
+  const shippedBeforeParts = split(ZERO).shipped
+  return {
+    ...free,
+    component: (productId) => {
+      const factor = line.requirements.find((requirement) => requirement.productId === productId)?.factor ?? ZERO
+      return atLeastZero(shippedBeforeParts.mul(factor).sub(partClaimed(productId)))
+    },
+  }
+}
+
+/** The order's lines with their ordered, shipped and outside-refunded units. Writes nothing. */
+export async function readOrderLineUnits(client: Prisma.TransactionClient, orderId: string): Promise<Map<string, LineUnits>> {
+  const order = await client.salesOrder.findUniqueOrThrow({
+    where: { id: orderId },
+    select: {
+      status: true,
+      lines: { select: { id: true, productId: true, sku: true, description: true, qty: true, fulfillmentRequirements: true } },
+    },
+  })
+  const graph = await loadFulfillmentProductGraph(client, order.lines.flatMap((line) => (line.productId ? [line.productId] : [])))
+  const neverShips = await neverShippingLineIds(client, order.lines.map((line) => line.id))
+  const shipmentLines = await client.shipmentLine.findMany({
+    where: { shipment: { orderId, status: 'SHIPPED' } },
+    select: { lineId: true, productId: true, qty: true },
+  })
+  // An order finished with no shipment record (older imports): everything physical on it counts as sent.
+  const sentWithoutRecord = shipmentLines.length === 0 && (FULLY_SHIPPED_TERMINAL_STATUSES as readonly string[]).includes(order.status)
+
+  const where = { refund: { orderId, deletedAt: null }, returnCaseLineId: null, salesOrderLineId: { not: null } }
+  const gross = await client.salesOrderRefundLine.findMany({ where, select: { salesOrderLineId: true, qty: true } })
+  const netted = gross.length === 0 ? [] : await loadNettedRefundLines(client, where, { awaitedAsReturned: true })
+  const perLine = (rows: ReadonlyArray<{ salesOrderLineId: string | null; qty: unknown }>) => {
+    const totals = new Map<string, Decimal>()
+    for (const row of rows) {
+      if (!row.salesOrderLineId) continue
+      totals.set(row.salesOrderLineId, (totals.get(row.salesOrderLineId) ?? ZERO).add(toDecimal(row.qty as never)))
+    }
+    return totals
+  }
+  const refunded = perLine(gross)
+  const cancelled = perLine(netted)
+
+  return new Map(order.lines.map((line) => {
+    const ordered = toDecimal(line.qty)
+    const requirements = line.productId
+      ? lineFulfillmentRequirements({ id: line.id, productId: line.productId, fulfillmentRequirements: line.fulfillmentRequirements }, graph)
+      : []
+    let shipped = ZERO
+    if (!neverShips.has(line.id)) {
+      if (sentWithoutRecord) shipped = ordered
+      const carried = new Map<string, Decimal>()
+      for (const row of shipmentLines) {
+        if (row.lineId === line.id) carried.set(row.productId, (carried.get(row.productId) ?? ZERO).add(toDecimal(row.qty)))
+      }
+      for (const [productId, qty] of carried) {
+        const factor = requirements.find((requirement) => requirement.productId === productId)?.factor
+        if (!factor?.gt(0)) {
+          throw new ReturnCaseError('shipped_unreadable', `What has shipped of order line ${line.id} cannot be counted: a shipment carries goods the line is not made of.`)
+        }
+        // A kit unit with any part gone can no longer be cancelled.
+        const units = qty.div(factor).ceil()
+        if (units.gt(shipped)) shipped = units
+      }
+      shipped = smaller(shipped, ordered)
+    }
+    return [line.id, {
+      salesOrderLineId: line.id,
+      productId: line.productId,
+      sku: line.sku,
+      description: line.description,
+      ordered,
+      shipped,
+      neverShips: neverShips.has(line.id),
+      requirements,
+      refundedOutside: refunded.get(line.id) ?? ZERO,
+      cancelledOutside: cancelled.get(line.id) ?? ZERO,
+    }]
+  }))
+}
+
+/** What the order's return cases hold. A rejected or withdrawn case holds nothing. */
+export async function readCaseClaims(client: Prisma.TransactionClient, orderId: string, exceptCaseId?: string): Promise<UnitClaim[]> {
+  const rows = await client.returnCaseLine.findMany({
+    where: { returnCase: { orderId, rejectedAt: null, withdrawnAt: null, ...(exceptCaseId ? { id: { not: exceptCaseId } } : {}) } },
+    select: {
+      salesOrderLineId: true, componentProductId: true, route: true, requestedQty: true, approvedQty: true,
+      returnCase: { select: { decidedAt: true } },
+    },
+  })
+  return rows.map((row) => {
+    const decided = row.returnCase.decidedAt !== null
+    return {
+      salesOrderLineId: row.salesOrderLineId,
+      componentProductId: row.componentProductId,
+      route: decided ? row.route : null,
+      qty: toDecimal((decided ? row.approvedQty : row.requestedQty) ?? 0),
+    }
+  })
+}
+
+export type ReturnableLine = {
+  salesOrderLineId: string
+  sku: string | null
+  description: string
+  ordered: string
+  /** Units that can still be cancelled (not shipped) and returned (shipped). */
+  unshipped: string
+  shipped: string
+  neverShips: boolean
+}
+
+/** "What can be returned" for one order. A figure to show; opening a case counts again under the order lock. */
+export async function readReturnableLines(client: Prisma.TransactionClient, orderId: string): Promise<ReturnableLine[]> {
+  const units = await readOrderLineUnits(client, orderId)
+  const claims = await readCaseClaims(client, orderId)
+  return [...units.values()].map((line) => {
+    const free = computeAvailability(line, claims)
+    return {
+      salesOrderLineId: line.salesOrderLineId,
+      sku: line.sku,
+      description: line.description,
+      ordered: line.ordered.toFixed(),
+      unshipped: free.unshipped.toFixed(),
+      shipped: free.shipped.toFixed(),
+      neverShips: line.neverShips,
+    }
+  })
+}
