@@ -166,7 +166,7 @@ function fullPoFixture() {
 
 // Numeric fields that are quantities, rates, counts or ordering, not money. Anything else numeric must be 0 for a cost-hidden caller.
 const NON_MONEY_NUMERIC = new Set([
-  'qty', 'qtyReceived', 'qtyBilled', 'qtyReturned', 'qtyToReceive', 'qtyRemaining', 'qtyReturned', 'purchaseUnitQty', 'sortOrder', 'lineCount', 'invoiceCount',
+  'qty', 'qtyReceived', 'qtyBilled', 'qtyReturned', 'qtyToReceive', 'qtyArrived', 'qtyNotArrived', 'qtyRemaining', 'qtyReturned', 'purchaseUnitQty', 'sortOrder', 'lineCount', 'invoiceCount',
   'fxRateToBase', 'taxRatePercent', 'invoice_count',
 ])
 

@@ -338,6 +338,8 @@ Some legacy analytics pages remain available for continuity:
 
 Each of these pages opens with its title and a **Period** line stating what the figures cover (these pages apply no date filter: sales and purchase figures cover all dates, Product Profitability shows the current and previous financial year) and the time zone dates are displayed in. A table with no rows shows "No data for this period", or, when filter rules are hiding every row, asks you to remove a filter rule. Nothing about the figures or the CSV exports changed.
 
+On **Purchase Statistics**, **Incoming** is what is still to come on sent, shipped and part-received orders: ordered less arrived. Units the warehouse stock sync has booked in count as arrived.
+
 The **Reorder Forecast** page has been retired; use [Reorder Planning](#reorder-planning).
 
 New report families under `/analytics/*` are the preferred source for production-readiness reporting because they expose clearer provenance, RBAC, CSV exports, and reconciliation notices.

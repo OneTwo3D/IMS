@@ -9,6 +9,8 @@ let shadowed: string | null = 'ASN creation is held'
 let poLines: Array<{ id: string }> = []
 const QTY_REF = { fieldRef: 'qty' }
 let transferLine: { id: string } | null = null
+/** When set, purchaseReceiptLine.findFirst evaluates the where's part-received bounds and status list against these lines. */
+let fixtureLines: Array<{ ordered: number; received: number; status: string }> | null = null
 let recentMovement: { id: string } | null = null
 const wheres: unknown[] = []
 
@@ -16,7 +18,13 @@ mock.module('@/lib/db', {
   namedExports: {
     db: {
       purchaseOrderLine: { fields: { qty: QTY_REF } },
-      purchaseReceiptLine: { findFirst: async (a: { where: unknown }) => { wheres.push(a.where); return poLines[0] ?? null } },
+      purchaseReceiptLine: { findFirst: async (a: { where: unknown }) => {
+        wheres.push(a.where)
+        if (!fixtureLines) return poLines[0] ?? null
+        const { qtyReceived, po } = (a.where as { poLine: { qtyReceived: { gt: number; lt: unknown }; po: { status: { in: string[] } } } }).poLine
+        assert.equal(qtyReceived.lt, QTY_REF)
+        return fixtureLines.find((l) => l.received > qtyReceived.gt && l.received < l.ordered && po.status.in.includes(l.status)) ? { id: 'rl' } : null
+      } },
       stockTransferLine: { findFirst: async () => transferLine },
       stockMovement: { findFirst: async (a: { where: unknown }) => { wheres.push(a.where); return recentMovement } },
     },
@@ -57,4 +65,26 @@ test('with ASN creation live nothing is held and nothing is read', async () => {
   shadowed = null; poLines = [{ id: 'rl' }]; wheres.length = 0
   assert.equal(await notice(), null)
   assert.equal(wheres.length, 0)
+})
+
+/**
+ * NOT the outstanding question: it asks whether IMS has booked in something the warehouse may not have. Units the stock sync booked in came from the
+ * warehouse's own count, so they neither raise that risk nor cancel it. Reading "landed" here would drop the hold on a line that has both.
+ */
+test('the hold reads the IMS-side receipt, not what has landed: units booked in by the stock sync do not release it', async () => {
+  const { resolvePurchaseOrderLineLandedQty, isPurchaseOrderLineFullyLanded } = await import('../lib/domain/inventory/po-line-landed-quantity')
+  shadowed = 'ASN creation is held'; transferLine = null; recentMovement = null
+  const held = async (ordered: number, received: number, status = 'PARTIALLY_RECEIVED') => {
+    fixtureLines = [{ ordered, received, status }]
+    try { return (await notice()) !== null } finally { fixtureLines = null }
+  }
+  // 10 ordered, 6 received in IMS, 4 booked in by the stock sync: fully landed, yet the 6 may still be unknown to the warehouse.
+  const landed = resolvePurchaseOrderLineLandedQty({ poLineId: 'l', qtyReceived: 6, wmsAsnLines: [{ qtyAccountedViaSnapshot: 4, qtyAccountedViaReceipt: 0 }] })
+  assert.equal(isPurchaseOrderLineFullyLanded(10, landed), true)
+  assert.equal(await held(10, 6), true, 'partly sync-booked')
+  assert.equal(await held(10, 0, 'PO_SENT'), false, 'only sync-booked units: no IMS-side receipt')
+  assert.equal(await held(10, 10), false, 'received in full')
+  assert.equal(await held(10, 12), false, 'over-received')
+  assert.equal(await held(10, 6, 'PARTIALLY_RETURNED'), true, 'returned units do not change what was received')
+  for (const status of ['CLOSED', 'CANCELLED']) assert.equal(await held(10, 6, status), false, status)
 })

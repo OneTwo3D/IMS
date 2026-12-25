@@ -1935,7 +1935,12 @@ export async function getMintsoftPurchaseOrderAsnState(
       })
     : null
 
-  const outstandingLines = po.lines.filter((line) => Number(line.qty) > Number(line.qtyReceived))
+  // The same reading the create sizes the ASN from: units the stock sync already booked in are not outstanding.
+  const outstandingByLineId = await loadPurchaseOrderLineOutstandingQty(
+    db,
+    po.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, poStatus: po.status })),
+  )
+  const outstandingLines = po.lines.filter((line) => hasPoOutstandingQty(requirePoLineOutstandingQty(outstandingByLineId, line.id)))
   const unmappedOutstandingCount = outstandingLines.filter((line) => line.product.wmsProductLinks.length === 0).length
 
   let blockedReason: string | null = null

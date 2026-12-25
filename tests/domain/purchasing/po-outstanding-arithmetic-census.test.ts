@@ -12,10 +12,11 @@ import test from 'node:test'
  * `received`) written anywhere else would silently ignore whatever that module learns about a line next.
  *
  * The scan is textual, so it also finds the same words about transfers, sales returns, imports and prose.
- * Every file it finds is listed below with its number of hits and why that is a DIFFERENT question, or why it
- * is a KNOWN DIFFERENCE left as it was. A new hit, in a listed file or a new one, fails here.
+ * Every file it finds is listed below with its number of hits and why that is a DIFFERENT question.
+ * A new hit, in a listed file or a new one, fails here.
  *
- * NOT DETECTED: arithmetic on renamed copies (`const q = line.qty; ... q - got`).
+ * LIMIT, so a pass is not proof: RENAMED COPIES ARE NOT DETECTED. Once a quantity is held under another name
+ * (`const q = line.qty; ... q - got`) the scan cannot see it. Only review catches that.
  */
 
 const ROOT = process.cwd()
@@ -80,11 +81,7 @@ const ALLOWED: Record<string, { hits: number; why: string }> = {
   'lib/reconciliation-pack/qoblex-source.ts': { hits: 2, why: 'validation of the columns of a Qoblex report' },
   'lib/reconciliation-pack/constants.ts': { hits: 1, why: 'prose: the description of that reconciliation' },
   'lib/releases.ts': { hits: 1, why: 'prose: a release note' },
-  'app/actions/purchase-orders.ts': { hits: 1, why: 'KNOWN DIFFERENCE: qtyToReceive on the order page counts qtyReceived only' },
-  'app/actions/purchase-stats.ts': { hits: 1, why: 'KNOWN DIFFERENCE: Purchase Statistics "Incoming" counts qtyReceived only' },
-  'lib/domain/purchasing/outstanding-po-value.ts': { hits: 1, why: 'KNOWN DIFFERENCE: the dashboard Open POs value counts qtyReceived only' },
-  'app/actions/mintsoft-sync.ts': { hits: 1, why: 'KNOWN DIFFERENCE: the ASN panel counts outstanding lines on qtyReceived only (the ASN itself is sized by the shared rule)' },
-  'lib/connectors/mintsoft/sync/stock-sync.ts': { hits: 2, why: 'one lock superset that over-states on purpose, and one KNOWN DIFFERENCE: the "part-received line" filter counts qtyReceived only' },
+  'lib/connectors/mintsoft/sync/stock-sync.ts': { hits: 2, why: 'different questions: a lock superset that over-states on purpose, and the ASN-shadow hold, which asks what IMS itself has received (tests/mintsoft-asn-shadow-hold-scope.test.ts)' },
 }
 
 function scan(): Map<string, number[]> {

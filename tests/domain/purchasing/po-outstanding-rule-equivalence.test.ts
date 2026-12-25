@@ -101,9 +101,6 @@ test('pegging, back-in-stock, close-short, edit plan, return status and floored 
     const number = purchaseOrderLineUngatedRemainderNumber({ lineQty: Number(line.qty), landedQty: landedNumber })
     assert.equal(Math.max(0, number), Math.max(0, Number(line.qty) - landedNumber))
     assert.equal(number > 0.0001, Number(line.qty) - landedNumber > 0.0001)
-    // order page close dialog: from the server's qtyToReceive instead of its own subtraction
-    const qtyToReceive = Math.max(0, Number(line.qty) - Number(line.qtyReceived))
-    assert.equal(qtyToReceive > 0.0001, Number(line.qty) - Number(line.qtyReceived) > 0.0001)
   }
   for (const [shape, count] of Object.entries(seen)) assert.ok(count > 100, `${shape} is covered (${count})`)
 })
