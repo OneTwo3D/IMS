@@ -1,4 +1,5 @@
 import { businessDateYmd } from '@/lib/business-date'
+import { reportAllocatedBelowZero } from '@/lib/domain/accounting/allocated-close'
 import { shareLockOrderTaxRates } from '@/lib/tax/writable-tax-rate'
 import { mintRequiredDocumentNumber } from '@/lib/domain/numbering/mint'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
@@ -4335,7 +4336,22 @@ async function stageRefundAccountingReversals(
     // (DR COGS). That needs the order's stamps, which the update below therefore keeps.
     const awaitsGroupB = params.newStatus === 'REFUNDED' && stagedA2?.inventoryAllocatedDate != null
       && unjournaledDispatched.some((shipment) => !shipment.cogsRelievedFromInventoryAt && shipment.lines.some((line) => refundBoundaryNumber(line.qty) > 0))
-    const residualAllocationBasis = params.newStatus === 'REFUNDED'
+    // A refund can also be what FINISHES an order: nothing left to ship, every dispatched shipment journaled, no refund
+    // still waiting. Then nothing else will ever look at the balance, so what is left of it comes out here, as Group B
+    // does on a last shipment. Where any of that cannot be shown, nothing extra.
+    const closesAllocatedBalance = allocationBasisUnresolved == null
+      && basis.kind === 'posted'
+      && stagedA2?.inventoryAllocatedDate != null
+      && !hasOutstandingUnshippedQty
+      && unjournaledDispatched.length === 0
+      && !(orderAccounting?.shipments ?? []).some((shipment) => shipment.cogsRelievedFromInventoryAt)
+      && !(orderAccounting?.refunds ?? []).some((refund) => refund.accountingRetryRequired)
+    // A balance already below zero is never written back: said out loud and left for a person.
+    const signedOpenBalance = subtractMoney(toDecimal(provedAllocationDebit), relieved).toDecimalPlaces(2)
+    if (closesAllocatedBalance && signedOpenBalance.lt(-0.005)) {
+      await reportAllocatedBelowZero(tx, params.orderId, signedOpenBalance.toNumber())
+    }
+    const residualAllocationBasis = params.newStatus === 'REFUNDED' || closesAllocatedBalance
       ? subtractMoney(
           subtractMoney(toDecimal(openAllocatedContra), cappedLineBasis),
           awaitsGroupB ? dispatchedAwaitingRelief : toDecimal(0),

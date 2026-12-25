@@ -12,7 +12,7 @@ import test, { mock } from 'node:test'
 let requirementFactors: Record<string, Array<[string, string]>> = {}
 mock.module('@/lib/products/kit-fulfillment', {
   namedExports: {
-    loadFulfillmentProductGraph: async () => ({}),
+    loadFulfillmentProductGraph: async () => new Map(),
     expandFulfillmentRequirementsDecimal: (productId: string) =>
       new Map<string, string | number>(requirementFactors[productId] ?? [[productId, 1]]),
   },
