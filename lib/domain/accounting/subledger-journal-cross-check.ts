@@ -113,7 +113,7 @@ export async function crossCheckSubledgerAgainstQueuedJournals(
       createdAt: { gte: new Date(opening.getTime() - QUEUED_LOOKBACK_MS) },
       ...(input.excludeReferenceTypes?.length ? { referenceType: { notIn: [...input.excludeReferenceTypes] } } : {}),
     },
-    select: { type: true, status: true, createdAt: true, payload: true, payloadAccountNets: true },
+    select: { type: true, status: true, createdAt: true, payload: true, payloadAccountNets: true, backReferenceEvidenceCompactedAt: true },
   })
   let queuedNet = 0
   let journalCount = 0
@@ -132,7 +132,8 @@ export async function crossCheckSubledgerAgainstQueuedJournals(
     if (typeof date !== 'string') {
       if (live) {
         unreadableJournalCount += 1
-        if (log.payload == null || (typeof log.payload === 'object' && Object.keys(log.payload as object).length === 0)) compactedJournalCount += 1
+        // Retention leaves the row's identity fields behind, so its own stamp says it was compacted; a null or `{}` payload reads the same.
+        if (log.backReferenceEvidenceCompactedAt || log.payload == null || (typeof log.payload === 'object' && Object.keys(log.payload as object).length === 0)) compactedJournalCount += 1
       }
       continue
     }
