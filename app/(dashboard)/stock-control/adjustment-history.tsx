@@ -112,6 +112,10 @@ export function AdjustmentHistory({ initialRows }: Props) {
                           <X className="h-4 w-4" />
                         </Button>
                       </div>
+                    ) : row.editBlockedReason ? (
+                      <Button size="icon" variant="ghost" className="h-7 w-7 shrink-0" disabled aria-label="Edit adjustment (not available)">
+                        <Pencil className="h-4 w-4" />
+                      </Button>
                     ) : (
                       <Button size="icon" variant="ghost" className="h-7 w-7 shrink-0" onClick={() => startEdit(row)} title="Edit" aria-label="Edit adjustment">
                         <Pencil className="h-4 w-4" />
@@ -163,6 +167,10 @@ export function AdjustmentHistory({ initialRows }: Props) {
                       className="col-span-2"
                     />
                   </div>
+
+                  {row.editBlockedReason && (
+                    <p className="mt-2 text-xs text-muted-foreground">{row.editBlockedReason}</p>
+                  )}
 
                   {isEditing && editState?.error && (
                     <p className="mt-2 text-xs text-destructive">{editState.error}</p>
@@ -255,6 +263,14 @@ export function AdjustmentHistory({ initialRows }: Props) {
                             <X className="h-3.5 w-3.5" />
                           </Button>
                         </div>
+                      ) : row.editBlockedReason ? (
+                        // The title is on the wrapper: a disabled button receives no pointer events.
+                        <span title={row.editBlockedReason}>
+                          <Button size="icon" variant="ghost" className="h-6 w-6" disabled
+                            aria-label={`Edit adjustment (not available): ${row.editBlockedReason}`}>
+                            <Pencil className="h-3 w-3" />
+                          </Button>
+                        </span>
                       ) : (
                         // Always visible (hover-only hid it from touch and keyboard users);
                         // aria-label since the icon button has no text.

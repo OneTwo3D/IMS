@@ -359,7 +359,7 @@ test('stock adjustments: reason and unit cost required (switch on) and unchanged
     assert.equal(flipped2.success, true, JSON.stringify(flipped2))
   })
 
-  await t.test('MED-3: ON refuses to edit a supplier return, a stock-count variance and a Mintsoft align-down; OFF does not refuse them for that reason', async () => {
+  await t.test('MED-3: ON and OFF both refuse to edit a supplier return, a stock-count variance and a Mintsoft align-down', async () => {
     const w = await warehouse('nonplain')
     for (const [label, referenceType] of [['ret', 'PurchaseReturn'], ['cnt', 'StockCount'], ['wms', 'WmsSyncJob']] as const) {
       const p = await product(`nonplain-${label}`)
@@ -380,7 +380,7 @@ test('stock adjustments: reason and unit cost required (switch on) and unchanged
       assert.match(noteOnly.message ?? '', /not a plain stock adjustment/, `${referenceType}: a note-only edit too`)
       await setSwitch(false)
       const off = await stock.updateAdjustmentMovement(movement.id, 2, null)
-      assert.doesNotMatch(off.message ?? '', /not a plain stock adjustment/, `${referenceType}: OFF is not judged by the new rule`)
+      assert.match(off.message ?? '', /not a plain stock adjustment/, `${referenceType}: refused with the switch off too`)
     }
     await setSwitch(false)
   })
