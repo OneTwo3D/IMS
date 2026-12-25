@@ -288,7 +288,7 @@ A body with a key that is not listed is refused (`body`, `unknown_key`); an addr
 | `unauthorized` | 401 | The service credential is missing, unknown or revoked. |
 | `not_found` | 404 | No basket of the caller by that id, one that can no longer be changed or quoted, or the switch is off. |
 | `conflict` | 409 | The version is stale: read the basket, build the change again from what you read, and send it with that basket's `version`. |
-| `checkout_in_progress` | 409 | Kept for checkout; no call answers it yet. |
+| `checkout_in_progress` | 409 | A change of a basket whose checkout is waiting for payment or paid; nothing was written. No call can start such a checkout yet. |
 | `refused` | 422 | Kept for checkout; no call answers it yet. |
 | `unsupported_version` | 426 | Send `X-Api-Version: 1`. |
 | `rate_limited` | 429 | Wait the seconds of `Retry-After`. |

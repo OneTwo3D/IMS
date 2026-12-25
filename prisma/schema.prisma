@@ -21,6 +21,16 @@ enum CartStatus {
   EXPIRED
 }
 
+enum CartCheckoutStatus {
+  STARTED
+  PAYMENT_PENDING
+  PAID
+  COMPLETED
+  FAILED
+  EXPIRED
+  CANCELLED
+}
+
 enum UserRole {
   ADMIN
   MANAGER
@@ -2773,6 +2783,8 @@ model SalesOrder {
   wmsOperatorTasks  WmsOperatorTask[]
   wmsOrderDiscrepancies WmsOrderDiscrepancy[]
   cartComparisonResults CartComparisonResult[]
+
+  cartCheckout CartCheckout?
 
   @@index([status])
   @@index([status, updatedAt(sort: Desc)], map: "sales_orders_status_updatedAt_idx")
@@ -7586,7 +7598,8 @@ model Cart {
   createdAt        DateTime   @default(now()) @map("created_at")
   updatedAt        DateTime   @updatedAt @map("updated_at")
 
-  lines CartLine[]
+  lines     CartLine[]
+  checkouts CartCheckout[]
 
   @@index([customerId])
   @@index([status, expiresAt])
@@ -7605,4 +7618,55 @@ model CartLine {
 
   @@unique([cartId, position])
   @@map("cart_lines")
+}
+
+/// A checkout of a basket: the quote it was started with, frozen, on its way to an order (lib/domain/cart/checkout).
+/// One basket has at most one checkout in STARTED, PAYMENT_PENDING or PAID: the partial unique index `cart_checkouts_one_live_per_cart`
+/// (cart_id, over those statuses), which Prisma cannot represent and the migration creates.
+model CartCheckout {
+  id               String             @id @default(cuid())
+  cartId           String?            @map("cart_id") // null once the basket of a checkout with an order is deleted
+  cartVersion      Int                @map("cart_version") // the basket's version the quote was made from
+  status           CartCheckoutStatus
+  frozenInput      Json?              @map("frozen_input") // what was priced, and the contact; null once the checkout ends without an order
+  frozenQuote      Json               @map("frozen_quote") // holds nothing personal, and is kept
+  quoteHash        String             @map("quote_hash")
+  amountDue        Decimal            @map("amount_due") @db.Decimal(18, 4)
+  currency         String
+  holdExpiresAt    DateTime           @map("hold_expires_at")
+  paymentProvider  String?            @map("payment_provider")
+  paymentReference String?            @unique @map("payment_reference")
+  captureState     String?            @map("capture_state")
+  salesOrderId     String?            @unique @map("sales_order_id")
+  completeAttempts Int                @default(0) @map("complete_attempts")
+  nextAttemptAt    DateTime?          @map("next_attempt_at")
+  lastErrorCode    String?            @map("last_error_code")
+  needsAttentionAt DateTime?          @map("needs_attention_at")
+  paidAt           DateTime?          @map("paid_at")
+  completedAt      DateTime?          @map("completed_at")
+  createdAt        DateTime           @default(now()) @map("created_at")
+  updatedAt        DateTime           @updatedAt @map("updated_at")
+
+  cart       Cart?           @relation(fields: [cartId], references: [id], onDelete: SetNull)
+  salesOrder SalesOrder?     @relation(fields: [salesOrderId], references: [id], onDelete: SetNull)
+  holds      CartStockHold[]
+
+  @@index([cartId])
+  @@index([status, nextAttemptAt])
+  @@map("cart_checkouts")
+}
+
+/// Stock a checkout holds until `expiresAt`: only other baskets see it. It reserves nothing in `stock_levels`.
+model CartStockHold {
+  id         String   @id @default(cuid())
+  checkoutId String   @map("checkout_id")
+  productId  String   @map("product_id") // no foreign key, as for CartLine: products can be deleted
+  quantity   Decimal  @db.Decimal(14, 6)
+  expiresAt  DateTime @map("expires_at")
+
+  checkout CartCheckout @relation(fields: [checkoutId], references: [id], onDelete: Cascade)
+
+  @@index([checkoutId])
+  @@index([productId, expiresAt])
+  @@map("cart_stock_holds")
 }

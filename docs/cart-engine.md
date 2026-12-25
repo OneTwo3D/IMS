@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. All nine steps of the calculation and the gathering of their facts are written. The callers are the staff test quote (see The staff test quote) and the comparison of the engine's quotes with shop orders (see The comparison run: an hourly job and a command); neither runs or is reachable while the engine is off. The live providers are Calcurates for shipping prices and Dutify for duty, used by the comparison run and, where staff ask for them, by the test quote. The shop API's basket routes (`shop-api.md`) price baskets with it; no checkout exists, and no shop calls them while the switch is off.
+The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. All nine steps of the calculation and the gathering of their facts are written. The callers are the staff test quote (see The staff test quote) and the comparison of the engine's quotes with shop orders (see The comparison run: an hourly job and a command); neither runs or is reachable while the engine is off. The live providers are Calcurates for shipping prices and Dutify for duty, used by the comparison run and, where staff ask for them, by the test quote. The shop API's basket routes (`shop-api.md`) price baskets with it; a checkout can be started in code (see Checkout start and stock holds), but no route starts one yet and nothing takes a payment. No shop calls any of this while the switch is off.
 
 Code is in `lib/domain/cart/`. It may import IMS domain code; no other code under `lib/` may import it (lint and a test enforce this).
 
@@ -519,6 +519,8 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 
 **Version.** Every write runs in one transaction that locks the basket's row and compares the `version` the caller read. A write adds 1, also one that changes nothing. A stale version is `conflict`, with `currentVersion`, and writes nothing. Reads take no lock, and `quoteCart` holds no transaction while the quote runs.
 
+**A basket with a checkout.** A write cancels a checkout of the basket that is `STARTED` and releases its holds, in the same transaction; a refused write cancels nothing. While a checkout is `PAYMENT_PENDING` or `PAID` every write is `checkout_in_progress` and changes nothing.
+
 **Expiry.** Every write sets `expiresAt` 30 days ahead for a guest and 90 for a customer. A basket past that moment reads as `EXPIRED`, also before a job has marked it. An `EXPIRED` or `CONVERTED` basket can still be read by its owner, with its status; a write to it and a quote of it are `not_found`, and no provider is asked.
 
 **Lines and patches.** `replaceCartLines` replaces all lines: one product is one line, with its quantities added, in the order of first appearance, at positions 0, 1, 2. `updateCart` changes the keys it is given; `contact` and each address are replaced whole, and `null` clears an address. The chosen shipping option stays when the address, currency or lines change: the quote answers `shipping_option_unknown` where it no longer applies. A product id is not looked up: the quote answers `product_unavailable`.
@@ -534,7 +536,7 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 | `not_found` | No basket of the caller by that id, or one that can no longer be written or quoted. |
 | `conflict` | The version is stale; `currentVersion` is the stored one. |
 | `invalid` | `details` lists every fault of the call as `{ field, why }`; nothing was written. |
-| `checkout_in_progress` | Kept for checkout; no call answers it yet. |
+| `checkout_in_progress` | A write while the basket's checkout is waiting for payment or paid; nothing was written. |
 
 `field` is a path (`lines.2.quantity`, `codes.0`, `shipTo.postcode`, `currency`, `owner`, `customerId`, `channel`, `expectedVersion`, `patch`); a position in `lines` or `codes` is the one in the call, and a merged quantity is named by the product's first line with a valid quantity.
 
@@ -550,6 +552,49 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 | `not_enabled` | The currency is not active. |
 
 A new basket's customer id must be one the `X-Cart-Customer` header can carry: 1 to 200 visible ASCII characters (`too_long`, `format`).
+
+## Checkout start and stock holds
+
+`startCheckout` (`lib/domain/cart/checkout/start.ts`) turns the quote of a basket into a checkout: the quote is frozen and stock is held. No route calls it yet. The order is created after payment, from the frozen quote.
+
+**Tables.** `cart_checkouts` (model `CartCheckout`) has the basket and its version, the status (`STARTED`, `PAYMENT_PENDING`, `PAID`, `COMPLETED`, `FAILED`, `EXPIRED`, `CANCELLED`), the frozen quote with its hash, the amount due and currency, the end of the hold, and columns for the payment and the order. A basket has at most one checkout in `STARTED`, `PAYMENT_PENDING` or `PAID` (a partial unique index). `cart_stock_holds` (`CartStockHold`) has a product, a quantity and `expires_at`, and is deleted with its checkout. A deleted basket or order leaves the checkout, with that column empty.
+
+- `frozen_input` is what was priced, with the contact name, e-mail and phone. It is personal data, is read only by `readFrozenInput`, and is emptied when a checkout ends without an order.
+- `frozen_quote` is kept. It holds no name, address, e-mail, phone, VAT number, EORI or coupon code.
+- `endCheckout` (`checkout/holds.ts`) is the one way a checkout ends without an order: `CANCELLED`, `EXPIRED` or `FAILED`, no `frozen_input`, no holds, only from the statuses the caller names.
+
+**The call.** It takes the basket and its owner, the amount the caller is about to pay (`expectedTotal`, compared with the quote's `amountDue` as money) and the currency. In this order:
+
+1. The basket must be the owner's, `ACTIVE` and not past its date.
+2. A `STARTED` checkout of the same basket version, with a live hold and the caller's amount and currency, is answered again (`resumed: true`) without pricing, and its hold is not extended. So a repeated call holds stock once.
+3. A checkout that is `PAYMENT_PENDING` or `PAID` stops the call.
+4. The basket is priced, outside any transaction.
+5. One transaction locks the basket's row and its checkouts, checks the version and points 2 and 3 again, takes the product locks, looks at the stock, ends an older `STARTED` checkout (`EXPIRED` if its hold had passed, else `CANCELLED`) and writes the new checkout with its holds. If the basket changed while it was priced, everything is done once more.
+
+Every answer but a checkout writes nothing; an older checkout stays as it was.
+
+| Answer | Meaning |
+| --- | --- |
+| `not_found` | Not a basket of this owner that can be checked out. |
+| `incomplete` | The quote is incomplete; it is returned with its reasons. A basket that no longer qualifies for the free shipping it had chosen is `shipping_option_unknown`. |
+| `total_changed` | The amount or currency differs; the new quote is returned. |
+| `cross_border_not_supported` | Not `domestic` and not `export` delivered duty unpaid. `details`: `scheme`, `deliveryTerms`. Lifted when such sales can be invoiced (`CROSS_BORDER_INVOICING_READY`). |
+| `store_credit_not_supported` | Store credit is applied and there is no ledger to take it from. `details.creditTotal`. |
+| `no_exchange_rate` | A quote without an exchange rate. `details.currency`. |
+| `contact_missing` | `details.missing` names `contact.name`, `contact.email` or both. |
+| `out_of_stock` | `shortages`: for each short product its `productId`, what the basket can get (`available`) and the basket lines that need it (`lineIndexes`). |
+| `checkout_in_progress` | `details.status`. |
+| `basket_changed` | The basket changed twice while it was priced. `details.currentVersion`. |
+
+**Stock.** A kit needs its leaf components times the quantity; what several lines need of one product is added up. A product without stock keeping (`NON_INVENTORY`) gets no hold and is never short, and a basket that needs no shipping (virtual goods only) holds nothing. A virtual line in a basket that is shipped is held like any other product that keeps stock.
+
+What a basket can get of a product is `quantity - reservedQty`, never below 0 per warehouse, over the warehouses a storefront order is allocated from (active, available for sale, synced to the store, and without quarantine while the return condition switch is on), less the holds of other checkouts that have not ended, never below 0. A product that may be oversold is never short but is held, so that the sums are right.
+
+**A hold lasts 15 minutes** (`STOCK_HOLD_MINUTES`). Only baskets see it: it changes no `reservedQty`, so staff allocation and the live shop do not know of it, and either can take the stock. A paid basket whose stock has gone still becomes an order, with the shortfall as a backorder.
+
+**Locks**, in this order for all code of the webshop: the customer's row, the basket's row, the checkout's row, then one advisory lock (`cart_hold:<productId>`) per product held, in plain string order of the ids.
+
+**Store credit** is taken from a `BalanceLedger` (`providers/balance-ledger.ts`) when a checkout is paid; starting one reserves nothing. The only ledger is the one in memory for tests (`testBalanceLedger`), which refuses an instance that is not declared non-production.
 
 ## Shared sources for baskets
 

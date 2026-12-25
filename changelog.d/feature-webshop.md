@@ -65,5 +65,6 @@
 - Shop API corrections: a basket line with an unknown key is refused, an incomplete quote holds no fees or shipping price, a missing version reads `required`, and coupons that could not be read say so (`not_readable`).
 - Creating a sales order and queueing its sales invoice now live in the shared sales library, so that a webshop checkout can use them later. Nothing changes.
 - A product on sale that also has a discount rule now sells at the lower of the two prices in the cart engine (owner's decision): a rule counts on such a line only where it beats the sale. The live shop still does the old thing and drops the sale price; the cart comparison passes an order that differs for this reason alone as `sale_price_kept`. The engine version is now 3. The engine is switched off, so no customer sees a change.
+- The cart engine can start a checkout: the quote of a basket is frozen and stock is held for 15 minutes, seen by other baskets only (not by staff allocation or the live shop). Only domestic baskets and exports delivered duty unpaid can be checked out. Changing a basket cancels its started checkout. No route starts one yet and nothing takes payment. Adds two tables.
 
 Docs: none — internal refactor moving sales order creation and invoice queueing into lib/domain/sales; no behaviour changes.

@@ -118,6 +118,10 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   // data, the addresses and the codes are a person's; `guestTokenHash` is a hash of a random token.
   Cart: { erased: ['vatNumber', 'eori', 'contactName', 'contactEmail', 'contactPhone', 'shipTo', 'billTo', 'codes'], notPersonal: ['id', 'customerId', 'guestTokenHash', 'channel', 'currency', 'customerType', 'shippingOptionId'], retained: {} },
   CartLine: { erased: [], notPersonal: ['id', 'cartId', 'productId'], retained: {} },
+  // A checkout of a basket and the stock it holds. `frozenInput` is what the person entered. `frozenQuote` is kept: it holds products, amounts, ids and
+  // codes of the engine, and no name, address, e-mail, phone, business identifier or coupon code (tests/db/cart-checkout-start.test.ts).
+  CartCheckout: { erased: ['frozenInput'], notPersonal: ['id', 'cartId', 'frozenQuote', 'quoteHash', 'currency', 'paymentProvider', 'paymentReference', 'captureState', 'salesOrderId', 'lastErrorCode'], retained: {} },
+  CartStockHold: { erased: [], notPersonal: ['id', 'checkoutId', 'productId'], retained: {} },
   // Cart comparison results. `parts` holds amounts and `trace` holds SKUs, amounts, ids and codes only (an allowlist, lib/domain/cart/comparison/
   // trace-redaction.ts, whose tests prove that no name, address, e-mail, VAT number or coupon code gets through); `marks` holds code words
   // and `shopMarkup` the currency plugin's markup (a percentage or number, `none` or `unreadable`).

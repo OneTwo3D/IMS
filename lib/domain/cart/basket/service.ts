@@ -4,6 +4,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { db } from '@/lib/db'
 import { CustomerAnonymisedError, lockCustomerForOrderLink } from '@/lib/domain/erasure/customer-link'
+import { endCheckout, lockLiveCheckouts } from '../checkout/holds'
 import { quote, type QuoteDeps } from '../quote/gather-facts'
 import type { Quote, QuoteAddress, QuoteInput } from '../quote/types'
 import { checkChannel, checkCurrencyCode, checkLines, checkNewOwner, checkPatch, checkVersion, isStorableText, storedAddress, type CartFault } from './input'
@@ -30,7 +31,7 @@ export type CartPatch = Partial<Pick<CartView, 'currency' | 'customerType' | 'va
 
 export type CartFailure = {
   ok: false
-  code: 'not_found' | 'conflict' | 'invalid' | 'checkout_in_progress' // the last: kept for checkout, no call answers it yet
+  code: 'not_found' | 'conflict' | 'invalid' | 'checkout_in_progress' // the last: a write while the basket's checkout is being paid or is paid
   message: string
   details?: CartFault[] // of 'invalid': every fault of the call
   currentVersion?: number // of 'conflict'
@@ -41,6 +42,7 @@ const DAY_MS = 86_400_000
 const TX_OPTIONS = { maxWait: 10_000, timeout: 20_000 } as const
 
 const notFound = (): CartFailure => ({ ok: false, code: 'not_found', message: 'No such basket.' })
+const checkoutInProgress = (): CartFailure => ({ ok: false, code: 'checkout_in_progress', message: 'A payment for this basket is under way or made, so the basket cannot be changed.' })
 const conflict = (currentVersion: number): CartFailure => ({ ok: false, code: 'conflict', message: 'The basket has changed since it was read.', currentVersion })
 const invalid = (details: CartFault[]): CartFailure => ({ ok: false, code: 'invalid', message: 'Some values of the request are not accepted.', details })
 
@@ -132,8 +134,18 @@ export async function createCart(input: {
   }, TX_OPTIONS)
 }
 
+/**
+ * Locks the basket's row until the transaction ends and reads it; null where it is not the caller's. Its status is that at `now`, or, without one, at the instant the lock is had. The order of the
+ * webshop's locks (docs/cart-engine.md): the customer's row, the basket's row, the checkout's row, the products held.
+ */
+export async function lockCart(tx: Prisma.TransactionClient, id: string, owner: CartOwner, now?: Date): Promise<CartView | null> {
+  await tx.$queryRaw`SELECT "id" FROM "carts" WHERE "id" = ${id} FOR UPDATE`
+  const row = await tx.cart.findUnique({ where: { id }, include: WITH_LINES })
+  return row && ownedBy(row, owner) ? viewOf(row, now ?? new Date()) : null
+}
+
 /** The basket and its lines as of one moment, without a lock. */
-async function readCart(id: string, owner: CartOwner, now: Date): Promise<CartResult<CartView>> {
+export async function readCart(id: string, owner: CartOwner, now: Date): Promise<CartResult<CartView>> {
   if (!isStorableText(id)) return notFound()
   // One snapshot: the lines are a second statement, and a write could commit between the two. The interactive form: Prisma sends a
   // $transaction list of ONE query without any transaction, so its isolation level is lost (a list of two or more keeps it).
@@ -145,7 +157,10 @@ export async function getCart(id: string, owner: CartOwner): Promise<CartResult<
   return readCart(id, owner, new Date())
 }
 
-/** One write of an active basket: `change` writes what is its own, then the version goes up by one and the expiry moves on. */
+/**
+ * One write of an active basket: `change` writes what is its own, then the version goes up by one and the expiry moves on. A checkout that has not
+ * reached payment is cancelled with it; one that is being paid or is paid stops the write.
+ */
 async function writeCart(
   id: string,
   owner: CartOwner,
@@ -154,17 +169,19 @@ async function writeCart(
 ): Promise<CartResult<CartView>> {
   if (!isStorableText(id)) return notFound()
   return db.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT "id" FROM "carts" WHERE "id" = ${id} FOR UPDATE`
+    const cart = await lockCart(tx, id, owner)
     const now = new Date()
-    const row = await tx.cart.findUnique({ where: { id }, include: WITH_LINES })
-    if (!row || !ownedBy(row, owner) || statusAt(row, now) !== 'ACTIVE') return notFound()
-    if (row.version !== expectedVersion) return conflict(row.version)
+    if (!cart || cart.status !== 'ACTIVE') return notFound()
+    if (cart.version !== expectedVersion) return conflict(cart.version)
+    const live = await lockLiveCheckouts(tx, id)
+    if (live.some((checkout) => checkout.status !== 'STARTED')) return checkoutInProgress()
     const data = await change(tx)
     const written = await tx.cart.update({
       where: { id },
-      data: { ...data, version: { increment: 1 }, expiresAt: expiryFrom(now, row.customerId) },
+      data: { ...data, version: { increment: 1 }, expiresAt: expiryFrom(now, cart.customerId) },
       include: WITH_LINES,
     })
+    for (const checkout of live) await endCheckout(tx, checkout.id, ['STARTED'], 'CANCELLED')
     return { ok: true as const, value: viewOf(written, now) }
   }, TX_OPTIONS)
 }
