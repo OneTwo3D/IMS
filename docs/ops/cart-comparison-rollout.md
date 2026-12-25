@@ -113,7 +113,10 @@ press **Test Connection** and change nothing. Only where there is none, enter **
 
 > **Warning: a changed connection unlinks every product.** **Save Connection** with a Store URL, Consumer Key or Consumer Secret
 > that differs from the stored one, a new key for the same shop included, removes the shop link of every product. So does
-> **Reset cached IDs** on the tab **Products**. The links do not come back by themselves; run the full import below.
+> **Reset cached IDs** on the tab **Products**. Where the stock push is on and not held (the live installation, normally), the
+> stock sync links stocked products and kits again by SKU, in windows over several runs: wait for it and count again (below)
+> before importing anything. Where the stock push is off or held (the test installation), the links do not come back by
+> themselves; run the full import below.
 
 A run also needs the webhook secret (step 1; tab **Orders**). Where one of the four (`wc_url`, `wc_consumer_key`,
 `wc_consumer_secret`, `wc_webhook_secret`) is missing, it stops as `unconfigured`. Change nothing about the secret on the live
@@ -127,6 +130,9 @@ The comparison finds an order's products by the shop link of each IMS product. C
 psql "$DATABASE_URL" -c 'SELECT type, count(*) AS products, count("externalProductId") AS linked FROM products WHERE active GROUP BY type ORDER BY type'
 ```
 
+Where `psql` refuses a parameter of the address (`invalid URI query parameter`), leave out everything from the `?`:
+`psql "${DATABASE_URL%%\?*}"`. Where the database insists on encryption, set `PGSSLMODE` (and `PGSSLROOTCERT`) too.
+
 The products the shop sells must be linked (mostly the types `SIMPLE` and `VARIANT`). Where none are, or far fewer than the shop
 sells, run the **full product import** [writes IMS], on the live installation only with the owner's OK:
 
@@ -135,14 +141,16 @@ sells, run the **full product import** [writes IMS], on the live installation on
 2. The import reads **every** product of the shop only where the IMS holds no product at all or there is no **Last product
    reconcile**; otherwise it reads only what changed in the shop since that time. To clear that time: add a made-up SKU on its
    own line to **Never create these SKUs from WooCommerce**, press **Save Settings**, take the line out again, press **Save
-   Settings** and reload the page (taking an entry off that list clears the time).
+   Settings** and reload the page (taking an entry off that list clears the time). This clears the position of the scheduled
+   product sync too: where that sync is on, its next run may also read every product.
 3. Press **Sync Products Now**. Wait until it has finished and read its errors.
 4. Where product sync was off before, untick it and press **Save Settings**. Count again.
 
 What it writes in the IMS: for each shop product with a SKU it links the IMS product of that SKU and overwrites its name,
 description, picture, weight, sizes, prices and other product data with the shop's (see
 [`help-docs/woocommerce.md`](../../help-docs/woocommerce.md)). Where no product has the SKU it creates one, unless the SKU is on
-the never-create list. Shop products without a SKU are skipped.
+the never-create list. Shop products without a SKU are skipped, and a variable product without a SKU is skipped with all its
+variations, those with a SKU included: they stay unlinked.
 
 ### The settings and keys
 
@@ -350,6 +358,17 @@ creation date; the start and every result can be read; and the surcharge setting
 - **eBay** orders are not meant to be compared and are named apart.
 - **Open decision:** whether a high share of skipped orders should block. The owner decides; look at the share and the reasons
   before saying go.
+
+**Exchange rates, before a switchover.** A new order is compared at the exchange rate the order holds, so a **Ready** says
+nothing about the rates of the IMS, and after a switchover prices follow the IMS's rate. Before anyone relies on the comparison
+to switch, every "exchange rate differs" flag of the window has to be explained. The report page shows them in two places: the
+section **Currencies and prices** gives the number of orders of the window compared with another rate, and the detail of such an
+order says, in bold, which rate the order has and which the IMS holds. The page does not list the orders, and most of them are
+not failing ones; this query does (it only reads):
+
+```bash
+psql "${DATABASE_URL%%\?*}" -c 'SELECT "salesOrderId", currency, "recordedFxRate", "imsFxRate" FROM cart_comparison_results WHERE "fxRateDiffers" AND "orderCreatedAt" >= now() - interval '"'"'30 days'"'"' ORDER BY "orderCreatedAt";'
+```
 
 **Stop point.** The engine may go on being built on its long-lived branch whatever the count says (owner, 2026-12-24). The count
 holds back **switching on**: the engine pricing a checkout or a public shop. A **no-go** leaves the comparison running as a check
