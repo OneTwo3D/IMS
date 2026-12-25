@@ -11,7 +11,7 @@ import {
   type PurchaseInvoiceEditHeader,
   type PurchaseInvoiceEditLine,
   type PurchaseInvoiceCostLine,
-  type PurchaseInvoicePoLine,
+  type PurchaseInvoiceBillablePoLine,
 } from '@/lib/domain/purchasing/purchase-invoice-edit'
 
 const header: PurchaseInvoiceEditHeader = {
@@ -39,10 +39,12 @@ const lines: PurchaseInvoiceEditLine[] = [
   },
 ]
 
-const poLineById = new Map<string, PurchaseInvoicePoLine>([
+const poLineById = new Map<string, PurchaseInvoiceBillablePoLine>([
   ['po-line-1', {
     id: 'po-line-1',
     qty: 5,
+    qtyReopened: 0,
+    qtyReplaced: 0,
     product: { sku: 'SKU-1' },
     taxRate: { accountingTaxType: 'INPUT2', rate: '0.2000' },
   }],
@@ -335,12 +337,16 @@ test('calculatePurchaseInvoice swaps taxType to reverseChargeTaxType when poLine
     ['po-line-uk', {
       id: 'po-line-uk',
       qty: 5 as unknown,
+      qtyReopened: 0,
+      qtyReplaced: 0,
       product: { sku: 'SKU-UK' },
       taxRate: { accountingTaxType: 'INPUT2', reverseCharge: false },
     }],
     ['po-line-rc', {
       id: 'po-line-rc',
       qty: 5 as unknown,
+      qtyReopened: 0,
+      qtyReplaced: 0,
       product: { sku: 'SKU-RC' },
       taxRate: { accountingTaxType: 'INPUT2', reverseCharge: true },
     }],
@@ -367,6 +373,8 @@ test('calculatePurchaseInvoice falls back to baseTaxType when reverseChargeTaxTy
     ['po-line-rc', {
       id: 'po-line-rc',
       qty: 5 as unknown,
+      qtyReopened: 0,
+      qtyReplaced: 0,
       product: { sku: 'SKU-RC' },
       taxRate: { accountingTaxType: 'INPUT2', reverseCharge: true },
     }],
@@ -384,10 +392,12 @@ test('calculatePurchaseInvoice falls back to baseTaxType when reverseChargeTaxTy
 })
 
 test('three-way match caps billing at net received qty when qtyReceived is known', () => {
-  const receivedPoLines = new Map<string, PurchaseInvoicePoLine>([
+  const receivedPoLines = new Map<string, PurchaseInvoiceBillablePoLine>([
     ['po-line-r', {
       id: 'po-line-r',
       qty: 100,
+      qtyReopened: 0,
+      qtyReplaced: 0,
       qtyReceived: 50,
       qtyReturned: 0,
       product: { sku: 'SKU-R' },
@@ -433,10 +443,12 @@ test('three-way match caps billing at net received qty when qtyReceived is known
 
 test('three-way match subtracts supplier returns from the billable quantity', () => {
   // Received 100, returned 30 defective before invoicing: only 70 billable.
-  const returnedPoLines = new Map<string, PurchaseInvoicePoLine>([
+  const returnedPoLines = new Map<string, PurchaseInvoiceBillablePoLine>([
     ['po-line-d', {
       id: 'po-line-d',
       qty: 100,
+      qtyReopened: 0,
+      qtyReplaced: 0,
       qtyReceived: 100,
       qtyReturned: 30,
       product: { sku: 'SKU-D' },
@@ -469,10 +481,12 @@ test('three-way match subtracts supplier returns from the billable quantity', ()
 })
 
 test('prepaid suppliers (allowBillBeforeReceipt) bill up to ordered qty with nothing received', () => {
-  const prepaidPoLines = new Map<string, PurchaseInvoicePoLine>([
+  const prepaidPoLines = new Map<string, PurchaseInvoiceBillablePoLine>([
     ['po-line-p', {
       id: 'po-line-p',
       qty: 100,
+      qtyReopened: 0,
+      qtyReplaced: 0,
       qtyReceived: 0,
       qtyReturned: 0,
       product: { sku: 'SKU-P' },
@@ -541,10 +555,12 @@ test('grandfathered quantities keep existing bills editable when policy tightens
   // pay-on-receipt with nothing received. Editing the bill (header tweak,
   // same quantities) must not fail; increases beyond the grandfathered
   // quantity must.
-  const poLines = new Map<string, PurchaseInvoicePoLine>([
+  const poLines = new Map<string, PurchaseInvoiceBillablePoLine>([
     ['po-line-g', {
       id: 'po-line-g',
       qty: 100,
+      qtyReopened: 0,
+      qtyReplaced: 0,
       qtyReceived: 0,
       qtyReturned: 0,
       product: { sku: 'SKU-G' },
@@ -590,10 +606,12 @@ test('grandfathered quantities keep existing bills editable when policy tightens
 test('negative qtyReturned anomalies never expand the billable cap', () => {
   // Bad data: qtyReturned = -50 would make netReceived 150 on a 100-unit PO.
   // The clamp pins the cap at the ordered quantity.
-  const poLines = new Map<string, PurchaseInvoicePoLine>([
+  const poLines = new Map<string, PurchaseInvoiceBillablePoLine>([
     ['po-line-n', {
       id: 'po-line-n',
       qty: 100,
+      qtyReopened: 0,
+      qtyReplaced: 0,
       qtyReceived: 100,
       qtyReturned: -50,
       product: { sku: 'SKU-N' },

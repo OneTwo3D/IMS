@@ -6,6 +6,7 @@ import {
   toDecimal,
   type DecimalInput,
 } from '@/lib/domain/math/decimal'
+import { purchaseOrderLineKeptQty, purchaseOrderLineOrdinaryLandedQty, type PoLineQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 
 // ---------------------------------------------------------------------------
 // Prepaid PO billed-vs-received reconciliation (audit-C1b)
@@ -49,6 +50,8 @@ type PoLineInput = {
   sku?: string | null
   qtyReceived: DecimalInput
   qtyReturned: DecimalInput
+  qtyReopened: PoLineQty
+  qtyReplaced: PoLineQty
 }
 
 type InvoiceInput = {
@@ -97,12 +100,13 @@ export function computePrepaidReconciliation(input: {
     // value is handled separately by the auto-created supplier credit note.
     // Netting returns in would mislabel a return as a non-delivery — telling the
     // user to "chase the delivery" for goods they deliberately sent back.
-    const everReceived = toDecimal(poLine.qtyReceived)
+    // A replacement that arrives is the same unit arriving a second time, so it is not counted again.
+    const everReceived = purchaseOrderLineOrdinaryLandedQty(poLine, toDecimal(poLine.qtyReceived))
     const shortfall = subtractMoney(billed.qty, everReceived)
     // Under-billed (a balancing bill may be due) is about goods KEPT beyond what
     // was billed, so it nets returns: returned goods don't need billing. Using
     // ever-received here would wrongly flag "final bill due" for returned goods.
-    const netKept = subtractMoney(poLine.qtyReceived, poLine.qtyReturned)
+    const netKept = purchaseOrderLineKeptQty({ ...poLine, qtyReceived: toDecimal(poLine.qtyReceived), qtyReturned: toDecimal(poLine.qtyReturned) })
     if (subtractMoney(netKept, billed.qty).gt(QTY_EPSILON)) hasUnderBilled = true
     if (shortfall.lte(QTY_EPSILON)) continue
 

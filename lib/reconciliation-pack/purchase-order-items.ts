@@ -43,6 +43,7 @@
  * input is inconclusive with a closed reason; nothing is converted or guessed. The module never throws.
  */
 
+import { purchaseOrderLineRemainder } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { percentDiscountOfTotal } from '@/lib/domain/purchasing/parse-discount'
 import { Prisma } from '@/app/generated/prisma/client'
 import { compareItem, decimalText, outcomeOfComparison, parseDecimalStrict, type CompareResult, type SideRow } from '@/lib/reconciliation-pack/compare'
@@ -122,8 +123,11 @@ export function imsSide(orders: readonly PoRow[], prefix: string, scope?: Readon
       const qty = dec(line.qty)
       const received = dec(line.qtyReceived)
       const cost = dec(line.unitCostBase)
-      if (qty === null || received === null || cost === null) return { ok: false, reason: 'BAD_VALUE' }
-      const outstanding = qty.minus(received)
+      const reopened = dec(line.qtyReopened)
+      const replaced = dec(line.qtyReplaced)
+      if (qty === null || received === null || cost === null || reopened === null || replaced === null) return { ok: false, reason: 'BAD_VALUE' }
+      // The ORDINARY quantity: units awaiting replacement are not outstanding in Qoblex and carry no further money.
+      const outstanding = purchaseOrderLineRemainder({ qty, qtyReopened: reopened, qtyReplaced: replaced }, received).ordinarySigned
       if (outstanding.isNegative()) return { ok: false, reason: 'BAD_VALUE' }
       if (lines.has(line.sku)) return { ok: false, reason: 'DUPLICATE_KEY' }
       lines.set(line.sku, { sku: line.sku, outstanding, qty, unit: cost })

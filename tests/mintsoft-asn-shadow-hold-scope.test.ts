@@ -13,12 +13,14 @@ let transferLine: { id: string } | null = null
 let fixtureLines: Array<{ ordered: number; received: number; status: string }> | null = null
 let recentMovement: { id: string } | null = null
 const wheres: unknown[] = []
+type ReplacedReceipt = { poLine: { qty: number; qtyReceived: number; qtyReopened: number; qtyReplaced: number } }
+let replacedReceipts: ReplacedReceipt[] = []
 
 mock.module('@/lib/db', {
   namedExports: {
     db: {
       purchaseOrderLine: { fields: { qty: QTY_REF } },
-      purchaseReceiptLine: { findFirst: async (a: { where: unknown }) => {
+      purchaseReceiptLine: { findMany: async () => replacedReceipts, findFirst: async (a: { where: unknown }) => {
         wheres.push(a.where)
         if (!fixtureLines) return poLines[0] ?? null
         const { qtyReceived, po } = (a.where as { poLine: { qtyReceived: { gt: number; lt: unknown }; po: { status: { in: string[] } } } }).poLine
@@ -87,4 +89,15 @@ test('the hold reads the IMS-side receipt, not what has landed: units booked in 
   assert.equal(await held(10, 12), false, 'over-received')
   assert.equal(await held(10, 6, 'PARTIALLY_RETURNED'), true, 'returned units do not change what was received')
   for (const status of ['CLOSED', 'CANCELLED']) assert.equal(await held(10, 6, status), false, status)
+})
+
+test('a line with replacements is part received by its ordinary units, not by what its receipt column adds up to', async () => {
+  shadowed = 'ASN creation is held'; poLines = []; transferLine = null; recentMovement = null
+  const held = async (qtyReceived: number) => {
+    replacedReceipts = [{ poLine: { qty: 10, qtyReceived, qtyReopened: 2, qtyReplaced: 2 } }]
+    try { return (await notice()) !== null } finally { replacedReceipts = [] }
+  }
+  // 10 received of which 2 are replacements: 8 of the 10 ordered units have arrived, so the line is still part received.
+  assert.equal(await held(10), true)
+  assert.equal(await held(12), false)
 })

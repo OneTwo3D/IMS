@@ -17,7 +17,7 @@ const Dec = Prisma.Decimal
  * R7 AND R8 over doubles of the IMS read and of the Qoblex source. The mutation each test closes is named above it.
  */
 
-const line = (sku: string, qty: string, received: string, cost: string, id = `l-${sku}`): PoLineRow => ({ id, sku, qty, qtyReceived: received, unitCostBase: cost })
+const line = (sku: string, qty: string, received: string, cost: string, id = `l-${sku}`): PoLineRow => ({ id, sku, qty, qtyReceived: received, qtyReopened: '0', qtyReplaced: '0', unitCostBase: cost })
 const po = (number: string, lines: PoLineRow[], over: Partial<PoRow> = {}): PoRow => ({ id: `po-${number}`, reference: `${PO_PREFIX}${number}`, status: 'PO_SENT', currency: 'GBP', createdAt: '2026-03-01T10:00:00.000Z', discount: '0', lines, ...over })
 
 type Fixture = { orders?: PoRow[]; fx?: FxRateRow[]; native?: string[]; provenance?: Partial<FirstLoadProvenance> | null; fxSection?: 'fail'; firstLoad?: 'verified' | 'unverified' | 'absent'; fail?: Partial<Record<'purchaseOrders' | 'boundaries' | 'firstLoadProvenance', 'READ_INCOMPLETE'>>; whole?: 'fail' | 'throws'; noSection?: 'purchaseOrders' | 'boundaries' | 'firstLoadProvenance' }

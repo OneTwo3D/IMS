@@ -746,7 +746,7 @@ test('planMintsoftAlignmentAllocations: a PO candidate with no line residue load
       transferLineResiduals: NO_TRANSFER_LINES,
       purchaseLineResiduals: NO_PURCHASE_LINES,
     }),
-    /no line-scope residual quantity was loaded for purchase-order line pl-missing/,
+    /no line-scope remainder was loaded for purchase-order line pl-missing/,
   )
 })
 

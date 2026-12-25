@@ -367,7 +367,7 @@ export async function getSupplierAging(): Promise<SupplierAgingRow[]> {
           invoices: { select: { totalBase: true, invoiceDate: true, paidAt: true } },
           // o3d-tomf: only POSTED credit notes reduce what is owed; a DRAFT is not a document yet.
           supplierCreditNotes: { where: { status: 'POSTED' }, select: { amountBase: true } },
-          returns: { select: { lines: { select: { qtyReturned: true, poLine: { select: { unitCostBase: true } } } } } },
+          returns: { select: { outcome: true, lines: { select: { qtyReturned: true, poLine: { select: { unitCostBase: true } } } } } },
         },
       },
     },
