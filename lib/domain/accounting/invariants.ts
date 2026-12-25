@@ -263,6 +263,8 @@ export type AccountingInvariantRows = {
   nothingToShipOrderIds?: string[]
   /** Read only where a refund says it is waiting. Optional: absent = credit notes post. */
   creditNotePostingEnabled?: boolean
+  /** Refunds whose credit note posting was marked handled in the exception inbox. Read with `creditNotePostingEnabled`. */
+  markedHandledCreditNoteRefundIds?: ReadonlySet<string>
   /**
    * The daily batch references (of the unpaid orders read) whose posting the producer hold recorded as a shadow, PROVEN by the
    * durable shadow record (the sync rows expire with retention; the record does not). Optional: absent or empty = no batch is known
@@ -393,6 +395,10 @@ type AccountingInvariantClient = {
   }
   setting?: {
     findUnique(args: unknown): Promise<{ value: string } | null>
+  }
+  // The handled marks of refund credit notes. Optional: a double without it has none, so nothing is excused.
+  accountingPostingRefusal?: {
+    findMany(args: unknown): Promise<Array<{ referenceId: string }>>
   }
 }
 
@@ -1153,6 +1159,7 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
           accountingCreditNoteId: refund.accountingCreditNoteId,
           creditNoteRows: rows.syncLogs.filter((log) => log.type === 'CREDIT_NOTE' && log.referenceType === 'SalesOrderRefund' && log.referenceId === refund.id),
           postingEnabled: rows.creditNotePostingEnabled !== false,
+          markedHandled: rows.markedHandledCreditNoteRefundIds?.has(refund.id) === true,
         })
       if (refund.accountingRetryRequired && !waitsForJournal && (!refund.accountingWarning?.trim() || refundRetryTypes.size === 0)) {
         findings.push({
@@ -2020,8 +2027,15 @@ export async function collectAccountingInvariantRows(
   const unbookedRefundRestocks = await loadUnbookedRefundRestocks(client)
   const anyWaiting = (salesOrders as SalesOrderAccountingRow[]).some((order) => order.refunds?.some((refund) => refund.accountingWarning === WAITING_REFUND_JOURNAL_UNSETTLED))
   const creditNotePostingEnabled = anyWaiting ? await isCreditNotePostingEnabled() : undefined
+  const markedHandled = anyWaiting
+    ? await client.accountingPostingRefusal?.findMany({
+      where: { type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', suppressedAt: { not: null } },
+      select: { referenceId: true },
+    })
+    : undefined
+  const markedHandledCreditNoteRefundIds = markedHandled ? new Set(markedHandled.map((row) => row.referenceId)) : undefined
 
-  return { creditNotePostingEnabled, salesOrders, postedShipments, syncLogs, nothingToShipOrderIds, durablyShadowedBatchRefs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, finishedRefundedAllocations, allocationDebitPasses, unbookedRefundRestocks, historicalBatchCutoff: retentionCutoff }
+  return { creditNotePostingEnabled, markedHandledCreditNoteRefundIds, salesOrders, postedShipments, syncLogs, nothingToShipOrderIds, durablyShadowedBatchRefs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, finishedRefundedAllocations, allocationDebitPasses, unbookedRefundRestocks, historicalBatchCutoff: retentionCutoff }
 }
 
 /**
