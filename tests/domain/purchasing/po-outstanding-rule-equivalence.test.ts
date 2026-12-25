@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Prisma, PurchaseOrderStatus } from '@/app/generated/prisma/client'
 import {
-  purchaseOrderLineUngatedRemainderNumber,
-  purchaseOrderLineUngatedRemainderQty,
+  purchaseOrderLineRemainder,
+  purchaseOrderLineRemainderNumber,
   resolvePurchaseOrderLineLandedQty,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { loadReorderChartSources, type ReplenishmentReportClient } from '@/lib/domain/inventory/replenishment-reports'
@@ -22,6 +22,7 @@ import { decidePeg } from '@/lib/domain/sales/peg-service'
 const D = (value: number | string) => new Prisma.Decimal(value)
 const ZERO = D(0)
 const EPS = D('0.0001')
+const NO_REPLACEMENT = { qtyReopened: ZERO, qtyReplaced: ZERO }
 const max0 = (value: Prisma.Decimal) => Prisma.Decimal.max(ZERO, value)
 
 function prng(seed: number) {
@@ -79,7 +80,7 @@ test('pegging, back-in-stock, close-short, edit plan, return status and floored 
     if (landedOf(line).fromUnabsorbedWmsSnapshot.gt(0)) seen.syncBooked++
     if (line.asn.length > 1) seen.severalAsns++
     if (line.status === 'CANCELLED' || line.status === 'CLOSED') seen.cancelledOrClosed++
-    const remainder = purchaseOrderLineUngatedRemainderQty({ lineQty: line.qty, landedQty: landed })
+    const remainder = purchaseOrderLineRemainder({ qty: line.qty, ...NO_REPLACEMENT }, landed).ordinarySigned
     const proposed = D(Math.floor(rnd() * 25))
     const committed = D(Math.floor(rnd() * 5))
 
@@ -89,16 +90,16 @@ test('pegging, back-in-stock, close-short, edit plan, return status and floored 
     assert.equal(remainder.lte(EPS), landed.gte(line.qty.sub(EPS)))
     // peg survival across an edit: room = max(0, new qty - landed - committed)
     assert.equal(
-      max0(purchaseOrderLineUngatedRemainderQty({ lineQty: proposed, landedQty: landed }).sub(committed)).toString(),
+      max0(purchaseOrderLineRemainder({ qty: proposed, ...NO_REPLACEMENT }, landed).ordinarySigned.sub(committed)).toString(),
       max0(proposed.sub(landed).sub(committed)).toString(),
     )
     // back-in-stock date: signed remainder
     assert.equal(remainder.toString(), line.qty.sub(landed).toString())
     // floored landed credit: the part still to come
     const received = Prisma.Decimal.min(landed, line.qty)
-    assert.equal(purchaseOrderLineUngatedRemainderQty({ lineQty: line.qty, landedQty: received }).toString(), line.qty.sub(received).toString())
+    assert.equal(purchaseOrderLineRemainder({ qty: line.qty, ...NO_REPLACEMENT }, received).ordinarySigned.toString(), line.qty.sub(received).toString())
     // close-short dropped quantity, edit plan and return status: the plain-number form is bit-identical
-    const number = purchaseOrderLineUngatedRemainderNumber({ lineQty: Number(line.qty), landedQty: landedNumber })
+    const number = purchaseOrderLineRemainderNumber({ qty: Number(line.qty), qtyReopened: 0, qtyReplaced: 0 }, landedNumber).ordinarySigned
     assert.equal(Math.max(0, number), Math.max(0, Number(line.qty) - landedNumber))
     assert.equal(number > 0.0001, Number(line.qty) - landedNumber > 0.0001)
   }
@@ -113,7 +114,7 @@ test('decidePeg gives the same decision as before', () => {
     const other = D(Math.floor(rnd() * 4))
     const decision = decidePeg({
       qty, salesLineQty: D(1000), salesLineRefundedQty: ZERO, salesLineAllocated: ZERO, salesLineOtherPegRemaining: ZERO,
-      purchaseLineQty: line.qty, purchaseLineLanded: landed, purchaseLineOtherPegRemaining: other,
+      purchaseLineQty: line.qty, purchaseLineLanded: landed, purchaseLineReopened: ZERO, purchaseLineReplaced: ZERO, purchaseLineOtherPegRemaining: other,
     })
     const available = max0(max0(line.qty.sub(landed)).sub(other))
     assert.equal(decision.ok, qty.gt(0) && !qty.gt(available.add(EPS)))

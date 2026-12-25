@@ -2,6 +2,8 @@ import { effectiveLineEta } from '@/lib/domain/purchasing/line-eta'
 import {
   loadPurchaseOrderLineOutstandingQty,
   requirePoLineOutstandingQty,
+  purchaseOrderLineOrdinaryLandedQty,
+  type PoLineQty,
   type PurchaseOrderLandedQtyClient,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { Prisma, PurchaseOrderStatus } from '@/app/generated/prisma/client'
@@ -164,8 +166,10 @@ type OpenPoRow = {
   supplier: { name: string }
   lines: Array<{
     id: string
-    qty: DecimalInput
+    qty: PoLineQty
     qtyReceived: DecimalInput
+    qtyReopened: PoLineQty
+    qtyReplaced: PoLineQty
     unitCostBase: DecimalInput
     landedUnitCostBase?: DecimalInput
     expectedDelivery?: Date | null
@@ -189,6 +193,9 @@ type ReceiptRow = {
     qtyReceived: DecimalInput
     poLine: {
       qty: DecimalInput
+      qtyReceived: PoLineQty
+      qtyReopened: PoLineQty
+      qtyReplaced: PoLineQty
       productId: string
       product: {
         sku: string
@@ -403,6 +410,8 @@ export async function getOpenPurchaseOrdersReport(
           id: true,
           qty: true,
           qtyReceived: true,
+          qtyReopened: true,
+          qtyReplaced: true,
           unitCostBase: true,
           landedUnitCostBase: true,
           expectedDelivery: true,
@@ -415,7 +424,7 @@ export async function getOpenPurchaseOrdersReport(
   assertSourceLimit(orders.length, SOURCE_ROW_LIMIT, 'Open purchase order source rows')
   const outstandingByLineId = await loadPurchaseOrderLineOutstandingQty(
     client,
-    orders.flatMap((order) => order.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, poStatus: order.status }))),
+    orders.flatMap((order) => order.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: order.status }))),
   )
 
   const rows = orders.map<OpenPurchaseOrderReportRow>((order) => {
@@ -424,7 +433,8 @@ export async function getOpenPurchaseOrdersReport(
     // The order's date is the earliest effective date (line's own, else the header's) among lines still to come.
     let earliestEta: Date | null = null
     for (const line of order.lines) {
-      const outstanding = requirePoLineOutstandingQty(outstandingByLineId, line.id).qty
+      // Units are a goods figure (replacements included); the value is money still to be paid (a replacement is free).
+      const { total: outstanding, ordinary: outstandingToPay } = requirePoLineOutstandingQty(outstandingByLineId, line.id)
       outstandingQty = outstandingQty.add(outstanding)
       if (outstanding.gt(0)) {
         const eta = effectiveLineEta(line.expectedDelivery, order.expectedDelivery)
@@ -433,7 +443,7 @@ export async function getOpenPurchaseOrdersReport(
       const unitCost = line.landedUnitCostBase != null && toDecimal(line.landedUnitCostBase).gt(0)
         ? line.landedUnitCostBase
         : line.unitCostBase
-      outstandingValueBase = outstandingValueBase.add(outstanding.mul(toDecimal(unitCost)))
+      outstandingValueBase = outstandingValueBase.add(outstandingToPay.mul(toDecimal(unitCost)))
     }
     const sentAt = order.poSentAt ?? order.createdAt
     return {
@@ -493,6 +503,9 @@ async function loadReceipts(client: PurchasingAnalyticsClient, window: { dateFro
           poLine: {
             select: {
               qty: true,
+              qtyReceived: true,
+              qtyReopened: true,
+              qtyReplaced: true,
               productId: true,
               product: { select: { sku: true, name: true, category: { select: { name: true } } } },
             },
@@ -553,7 +566,8 @@ export async function getSupplierPerformanceReport(
     onTimeReceiptCount: number
     expectedReceiptCount: number
     orderedByLine: Map<string, Prisma.Decimal>
-    receivedQty: Prisma.Decimal
+    /** Per order line, what the receipts of the period brought in. */
+    receivedByLine: Map<string, { received: Prisma.Decimal; poLine: ReceiptRow['lines'][number]['poLine'] }>
     returnedQty: Prisma.Decimal
     leadTimes: Prisma.Decimal[]
     configuredLeadTimes: Prisma.Decimal[]
@@ -569,7 +583,7 @@ export async function getSupplierPerformanceReport(
         onTimeReceiptCount: 0,
         expectedReceiptCount: 0,
         orderedByLine: new Map<string, Prisma.Decimal>(),
-        receivedQty: new Prisma.Decimal(0),
+        receivedByLine: new Map(),
         returnedQty: new Prisma.Decimal(0),
         leadTimes: [],
         configuredLeadTimes: [],
@@ -593,7 +607,11 @@ export async function getSupplierPerformanceReport(
     }
     for (const line of receipt.lines) {
       supplier.orderedByLine.set(line.poLineId, toDecimal(line.poLine.qty))
-      supplier.receivedQty = supplier.receivedQty.add(toDecimal(line.qtyReceived))
+      const seen = supplier.receivedByLine.get(line.poLineId)
+      supplier.receivedByLine.set(line.poLineId, {
+        received: (seen?.received ?? new Prisma.Decimal(0)).add(toDecimal(line.qtyReceived)),
+        poLine: line.poLine,
+      })
     }
   }
   for (const row of returns) {
@@ -613,7 +631,13 @@ export async function getSupplierPerformanceReport(
 
   const rows = [...bySupplier.entries()].map<SupplierPerformanceReportRow>(([supplierId, supplier]) => {
     const orderedQty = [...supplier.orderedByLine.values()].reduce((total, qty) => total.add(qty), new Prisma.Decimal(0))
-    const qtyVariance = supplier.receivedQty.sub(orderedQty)
+    // A replacement is not over-delivery: a line with replacements counts no more than the units it has received once each.
+    const receivedQty = [...supplier.receivedByLine.values()].reduce((total, { received, poLine }) => total.add(
+      toDecimal(poLine.qtyReplaced).gt(0)
+        ? Prisma.Decimal.min(received, purchaseOrderLineOrdinaryLandedQty(poLine, poLine.qtyReceived))
+        : received,
+    ), new Prisma.Decimal(0))
+    const qtyVariance = receivedQty.sub(orderedQty)
     const averageLeadTime = supplier.leadTimes.length === 0
       ? new Prisma.Decimal(0)
       : supplier.leadTimes.reduce((total, value) => total.add(value), new Prisma.Decimal(0)).div(supplier.leadTimes.length)
@@ -631,11 +655,11 @@ export async function getSupplierPerformanceReport(
       expectedReceiptCount: supplier.expectedReceiptCount,
       onTimeRatePct: pctString(supplier.onTimeReceiptCount, supplier.expectedReceiptCount),
       orderedQty: qtyString(orderedQty),
-      receivedQty: qtyString(supplier.receivedQty),
+      receivedQty: qtyString(receivedQty),
       qtyVariance: qtyString(qtyVariance),
       qtyVariancePct: pctString(qtyVariance, orderedQty),
       returnedQty: qtyString(supplier.returnedQty),
-      returnRatePct: pctString(supplier.returnedQty, supplier.receivedQty),
+      returnRatePct: pctString(supplier.returnedQty, receivedQty),
       averageActualLeadTimeDays: daysString(averageLeadTime),
       averageConfiguredLeadTimeDays: daysString(averageConfiguredLeadTime),
       averageRfqResponseDays: daysString(averageRfqResponse),

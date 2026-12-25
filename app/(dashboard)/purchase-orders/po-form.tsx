@@ -321,7 +321,7 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
       const displayQty = purchaseUnitId && l.purchaseUnitQty != null ? Number(l.purchaseUnitQty) : l.qty
       const displayUnitCost = purchaseUnitId ? preUnitCost * puFactor : preUnitCost
       const product = lineProducts.find((p) => p.id === l.productId)
-      const floorQty = Math.max(l.qtyReceived, l.qtyBilled, l.qtyReturned, 0)
+      const floorQty = Math.max(l.qtyOrdinaryReceived, l.qtyBilled, l.qtyCreditableReturned, 0)
       return {
         key: makeKey(),
         poLineId: l.id,

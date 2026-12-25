@@ -88,7 +88,7 @@ import {
   type AccountingSettings,
 } from '@/lib/accounting'
 import { postingIsOwed, reportPostingNotQueued } from '@/lib/domain/accounting/enqueue-outcome'
-import { readRefundCreditNoteBlocker, refundCreditNoteProblemText, reviewWaitingRefundCreditNote } from '@/lib/domain/accounting/refund-credit-note-refusal'
+import { readRefundCreditNoteBlocker, readRefundCreditNoteMarkedHandled, refundCreditNoteProblemText, reviewWaitingRefundCreditNote } from '@/lib/domain/accounting/refund-credit-note-refusal'
 import {
   openRefundAccountingObligationLedger,
   type RefundAccountingObligation,
@@ -4180,6 +4180,7 @@ export async function raiseChargebackForReversedOrder(
         accountingCreditNoteId: existingChargeback.accountingCreditNoteId,
         creditNoteRows: await readRefundCreditNoteRows(existingChargeback.id),
         postingEnabled: await isCreditNotePostingEnabled(),
+        markedHandled: await readRefundCreditNoteMarkedHandled(db, existingChargeback.id),
       })
     if (existingChargeback.accountingRetryRequired && !waitsForJournal) {
       return { raised: false, error: 'chargeback exists but its accounting reversal is still pending retry' }

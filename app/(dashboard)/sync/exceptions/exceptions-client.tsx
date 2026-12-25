@@ -13,6 +13,8 @@ import {
   ACCOUNTING_POSTING_REFUSAL_SECTION_DETAIL,
   UNMARK_HANDLED_WARNING,
   UNMARKED_TOAST,
+  refundRowLabelSuffix,
+  type RefundRowRef,
 } from '@/lib/domain/accounting/posting-refusal-copy'
 import {
   claimWarningFor,
@@ -56,6 +58,7 @@ import {
   acknowledgeWmsAmendNotice,
   dismissWcHandLinkedStatusChange,
   claimAccountingPostingRefusalForHandPostingAction,
+  closeRecordedRefundCreditNoteRefusalAction,
   listAccountingHandPostClaimsAction,
   markAccountingPostingRefusalHandledAction,
   unmarkAccountingPostingRefusalHandledAction,
@@ -1495,6 +1498,7 @@ export function ExceptionsClient({ data }: Props) {
                       {claim.heldForHours < 1 ? 'under an hour' : `${claim.heldForHours} h`}
                     </span>
                     <span className="font-mono">{claim.referenceType}/{claim.referenceId}</span>
+                    <RefundRefNames refundRef={claim.refundRef} />
                     <span>{claim.type}</span>
                     <span>— {claim.mine ? 'you' : (claim.byName ?? 'another operator')}</span>
                     <Button
@@ -1502,7 +1506,7 @@ export function ExceptionsClient({ data }: Props) {
                       variant="outline"
                       size="sm"
                       disabled={isPending}
-                      onClick={() => setReleasingRefusal({ id: claim.refusalId, label: `${claim.type} ${claim.referenceType}/${claim.referenceId}`, input: NOT_LOADED_HAND_POST_INPUT })}
+                      onClick={() => setReleasingRefusal({ id: claim.refusalId, label: `${claim.type} ${claim.referenceType}/${claim.referenceId}${refundRowLabelSuffix(claim.refundRef)}`, input: NOT_LOADED_HAND_POST_INPUT })}
                     >
                       <XCircle className="h-3 w-3 mr-1" />Release
                     </Button>
@@ -1549,7 +1553,7 @@ export function ExceptionsClient({ data }: Props) {
               {claims.map((claim) => (
                 <TableRow key={claim.refusalId}>
                   <TableCell className="text-xs">{claim.type}</TableCell>
-                  <TableCell className="text-xs font-mono">{claim.referenceType}/{claim.referenceId}</TableCell>
+                  <TableCell className="text-xs font-mono">{claim.referenceType}/{claim.referenceId}<RefundRefNames refundRef={claim.refundRef} /></TableCell>
                   <TableCell className="text-xs">
                     {claim.mine ? 'You' : (claim.byName ?? 'another operator')}
                     <div className="text-muted-foreground">since {formatDateTime(claim.at)}</div>
@@ -1578,7 +1582,7 @@ export function ExceptionsClient({ data }: Props) {
                       variant="outline"
                       size="sm"
                       disabled={isPending}
-                      onClick={() => setReleasingRefusal({ id: claim.refusalId, label: `${claim.type} ${claim.referenceType}/${claim.referenceId}`, input: NOT_LOADED_HAND_POST_INPUT })}
+                      onClick={() => setReleasingRefusal({ id: claim.refusalId, label: `${claim.type} ${claim.referenceType}/${claim.referenceId}${refundRowLabelSuffix(claim.refundRef)}`, input: NOT_LOADED_HAND_POST_INPUT })}
                     >
                       <XCircle className="h-3 w-3 mr-1" />Release
                     </Button>
@@ -1641,7 +1645,7 @@ export function ExceptionsClient({ data }: Props) {
                         where the operator reads it, not only in the remedy column. */}
                     {row.unconfirmed ? <div className="text-muted-foreground">Unconfirmed — not yet known to be owed</div> : null}
                   </TableCell>
-                  <TableCell className="text-xs font-mono">{row.referenceType}/{row.referenceId}</TableCell>
+                  <TableCell className="text-xs font-mono">{row.referenceType}/{row.referenceId}<RefundRefNames refundRef={row.refundRef} /></TableCell>
                   <TableCell className="text-xs">{row.chartConnector ?? 'none'} → {row.activeConnector ?? 'none'}</TableCell>
                   <TableCell className="text-xs">
                     {new Date(row.firstRefusedAt).toLocaleString()}
@@ -1657,7 +1661,7 @@ export function ExceptionsClient({ data }: Props) {
                   </TableCell>
                   <TableCell className="text-xs text-muted-foreground space-y-1">
                     {/* o3d-j625 r6 (review H4): the action exists ONLY on MANUAL-ONLY rows; the server refuses it on any other. */}
-                    <div>{row.clearing ? ACCOUNTING_POSTING_REFUSAL_CLEARING_LABEL[row.clearing] : ''}{row.clearingNote ?? 'Unclassified.'}</div>
+                    <div>{row.clearingNow ?? <>{row.clearing ? ACCOUNTING_POSTING_REFUSAL_CLEARING_LABEL[row.clearing] : ''}{row.clearingNote ?? 'Unclassified.'}</>}</div>
                     {/* o3d-j625 r36 (Codex round 35, HIGH 1) — THE INCOMPLETE HISTORY, BEFORE THE BUTTONS.
                         r34 stamped the row and taught the mark to say so, but the refusal TABLE rendered the flag
                         nowhere at all, so an operator met it only after acting. It goes ABOVE every action on this
@@ -1672,13 +1676,27 @@ export function ExceptionsClient({ data }: Props) {
                     {/* o3d-j625 r16: settling by hand is a two-step ACT. Until the posting is taken there is
                         no Mark-as-handled to press — the server refuses one without a claim, and offering a
                         button that always refuses is the "instruction that ends in a refusal" r14 banned. */}
-                    {(row.clearing === 'manual' || row.clearing === 'retried' || row.clearing === 'cancelled') && row.handPostClaim === null ? (
+                    {row.closable ? (
                       <Button
                         type="button"
                         variant="outline"
                         size="sm"
                         disabled={isPending}
-                        onClick={() => setClaimingRefusal({ id: row.id, label: `${row.type} ${row.referenceType}/${row.referenceId}`, input: handPostInputOf(row) })}
+                        onClick={() => runAction(
+                          () => closeRecordedRefundCreditNoteRefusalAction(row.id),
+                          `Closed the row${refundRowLabelSuffix(row.refundRef)}.`,
+                        )}
+                      >
+                        <CheckCircle2 className="h-3 w-3 mr-1" />Close this row
+                      </Button>
+                    ) : null}
+                    {(row.clearing === 'manual' || row.clearing === 'retried' || row.clearing === 'cancelled') && row.handPostClaim === null && !row.closable ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={isPending}
+                        onClick={() => setClaimingRefusal({ id: row.id, label: `${row.type} ${row.referenceType}/${row.referenceId}${refundRowLabelSuffix(row.refundRef)}`, input: handPostInputOf(row) })}
                       >
                         <PencilLine className="h-3 w-3 mr-1" />Take for hand posting
                       </Button>
@@ -1699,7 +1717,7 @@ export function ExceptionsClient({ data }: Props) {
                         variant="outline"
                         size="sm"
                         disabled={isPending}
-                        onClick={() => { setMarkingNote(''); setMarkingRefusal({ id: row.id, label: `${row.type} ${row.referenceType}/${row.referenceId}`, input: handPostInputOf(row) }) }}
+                        onClick={() => { setMarkingNote(''); setMarkingRefusal({ id: row.id, label: `${row.type} ${row.referenceType}/${row.referenceId}${refundRowLabelSuffix(row.refundRef)}`, input: handPostInputOf(row) }) }}
                       >
                         <CheckCircle2 className="h-3 w-3 mr-1" />Mark as handled
                       </Button>
@@ -1710,7 +1728,7 @@ export function ExceptionsClient({ data }: Props) {
                         variant="outline"
                         size="sm"
                         disabled={isPending}
-                        onClick={() => setReleasingRefusal({ id: row.id, label: `${row.type} ${row.referenceType}/${row.referenceId}`, input: handPostInputOf(row) })}
+                        onClick={() => setReleasingRefusal({ id: row.id, label: `${row.type} ${row.referenceType}/${row.referenceId}${refundRowLabelSuffix(row.refundRef)}`, input: handPostInputOf(row) })}
                       >
                         <XCircle className="h-3 w-3 mr-1" />Release
                       </Button>
@@ -1746,7 +1764,7 @@ export function ExceptionsClient({ data }: Props) {
               {data.accountingPostingRefusalsResolved.map((row) => (
                 <TableRow key={row.id}>
                   <TableCell className="text-xs">{row.type}</TableCell>
-                  <TableCell className="text-xs font-mono">{row.referenceType}/{row.referenceId}</TableCell>
+                  <TableCell className="text-xs font-mono">{row.referenceType}/{row.referenceId}<RefundRefNames refundRef={row.refundRef} /></TableCell>
                   <TableCell className="text-xs">{new Date(row.resolvedAt).toLocaleString()}</TableCell>
                   <TableCell className="text-xs">
                     {row.resolution === 'handled_manually'
@@ -1764,7 +1782,7 @@ export function ExceptionsClient({ data }: Props) {
                           variant="outline"
                           disabled={isPending || !row.unmarkable}
                           title={row.unmarkable ? undefined : (row.unmarkUnavailableReason ?? undefined)}
-                          onClick={() => setUnmarkingRefusal({ id: row.id, label: `${row.type} ${row.referenceType}/${row.referenceId}` })}
+                          onClick={() => setUnmarkingRefusal({ id: row.id, label: `${row.type} ${row.referenceType}/${row.referenceId}${refundRowLabelSuffix(row.refundRef)}` })}
                         >
                           <RotateCcw className="h-3 w-3 mr-1" />Unmark
                         </Button>
@@ -2114,6 +2132,19 @@ export function ExceptionsClient({ data }: Props) {
       ) : null}
 
       {isPending ? <p className="text-xs text-muted-foreground flex items-center gap-1"><Loader2 className="h-3 w-3 animate-spin" />Working…</p> : null}
+    </div>
+  )
+}
+
+/** The credit note and order of a refund row, under its internal reference. */
+function RefundRefNames({ refundRef }: { refundRef: RefundRowRef | null }) {
+  if (!refundRef) return null
+  return (
+    <div className="font-sans text-muted-foreground">
+      {refundRef.creditNoteNumber ? <div>Credit note {refundRef.creditNoteNumber}</div> : null}
+      <div>
+        Order <Link className="underline underline-offset-2" href={`/sales/${refundRef.orderId}`}>{refundRef.orderNumber ?? refundRef.orderId}</Link>
+      </div>
     </div>
   )
 }

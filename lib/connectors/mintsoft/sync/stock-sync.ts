@@ -62,8 +62,8 @@ import {
   loadPurchaseOrderLineOutstandingQty,
   requirePoLineLandedQty,
   requirePoLineOutstandingQty,
-  resolvePurchaseOrderLineResidualQty,
-  type PurchaseOrderLineResidualQty,
+  purchaseOrderLineRemainder,
+  type PurchaseOrderLineRemainder,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
 import {
   buildStockMovementValueFields,
@@ -654,13 +654,13 @@ async function resolveOpenDiscrepancies(binding: SyncBinding, productId: string 
 async function outstandingPurchaseLineQty(lineId: string): Promise<number> {
   const poLine = await db.purchaseOrderLine.findUnique({
     where: { id: lineId },
-    select: { id: true, qty: true, qtyReceived: true, po: { select: { status: true } } },
+    select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, po: { select: { status: true } } },
   })
   if (!poLine) return 0
   return requirePoLineOutstandingQty(
-    await loadPurchaseOrderLineOutstandingQty(db, [{ id: poLine.id, qty: poLine.qty, qtyReceived: poLine.qtyReceived, poStatus: poLine.po.status }]),
+    await loadPurchaseOrderLineOutstandingQty(db, [{ id: poLine.id, qty: poLine.qty, qtyReopened: poLine.qtyReopened, qtyReplaced: poLine.qtyReplaced, qtyReceived: poLine.qtyReceived, poStatus: poLine.po.status }]),
     poLine.id,
-  ).qtyNumber
+  ).ordinary.toNumber()
 }
 
 /** OUTSTANDING on a transfer line, on the same rules: `qty - LANDED`, and none unless the transfer is one an ASN receipt may still be booked against. */
@@ -836,7 +836,7 @@ type AlignmentCandidateSet = {
    * LINE SCOPE for purchase orders (o3d-papk): residue of every PO line the usable PO candidates draw from,
    * keyed by PO-line id; the planner's second cap for them, shared across the line's open ASN rows.
    */
-  purchaseLineResiduals: Map<string, PurchaseOrderLineResidualQty>
+  purchaseLineResiduals: Map<string, PurchaseOrderLineRemainder>
   /**
    * Every parent transfer of every transfer-backed ASN row seen — INCLUDING the
    * refused ones — so the caller knows which `stock_transfers` rows to lock at step
@@ -1066,6 +1066,8 @@ async function getAlignmentCandidateLines(
         poId: true,
         qty: true,
         qtyReceived: true,
+        qtyReopened: true,
+        qtyReplaced: true,
         po: {
           select: {
             reference: true,
@@ -1110,7 +1112,7 @@ async function getAlignmentCandidateLines(
 
   const candidates: AlignmentCandidateLine[] = []
   const transferLineResiduals = new Map<string, TransferLineResidualQty>()
-  const purchaseLineResiduals = new Map<string, PurchaseOrderLineResidualQty>()
+  const purchaseLineResiduals = new Map<string, PurchaseOrderLineRemainder>()
   const refused: RefusedAlignmentCandidate[] = []
   const parentTransferIds = new Set<string>()
   const asnMapIds = new Set<string>(lines.map((line) => line.asnMapId))
@@ -1238,10 +1240,7 @@ async function getAlignmentCandidateLines(
       // `purchaseLine` exists: `purchaseOrderIdByLineId` found it above.
       purchaseLineResiduals.set(
         line.sourceLineId,
-        resolvePurchaseOrderLineResidualQty({
-          lineQty: purchaseLine!.qty,
-          landed: requirePoLineLandedQty(landedByPurchaseLineId, line.sourceLineId),
-        }),
+        purchaseOrderLineRemainder(purchaseLine!, requirePoLineLandedQty(landedByPurchaseLineId, line.sourceLineId).qty),
       )
       candidates.push({
         id: line.id,
@@ -1654,11 +1653,11 @@ export async function alignmentPurchaseOrderIds(
   if (withRoom.length === 0) return []
   const lines = await reader.purchaseOrderLine.findMany({
     where: { id: { in: [...new Set(withRoom.map((map) => map.sourceLineId))] } },
-    select: { poId: true, qty: true, qtyReceived: true, po: { select: { status: true } } },
+    select: { poId: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, po: { select: { status: true } } },
   })
   // `qty - qtyReceived` over-states the room (the alignment lands units without writing qtyReceived), which is the safe direction for a superset.
   return lines
-    .filter((line) => isPurchaseOrderUsableForWmsReceipt(line.po.status) && new Prisma.Decimal(line.qty).gt(line.qtyReceived))
+    .filter((line) => isPurchaseOrderUsableForWmsReceipt(line.po.status) && purchaseOrderLineRemainder(line, line.qtyReceived).ordinarySigned.gt(0))
     .map((line) => line.poId)
 }
 
@@ -2437,11 +2436,13 @@ export async function applyMintsoftAlignmentForProduct(params: {
     for (const poId of alignedPurchaseOrderIds) {
       const order = await tx.purchaseOrder.findUniqueOrThrow({
         where: { id: poId },
-        select: { id: true, status: true, lines: { select: { id: true, qty: true, qtyReceived: true } } },
+        select: { id: true, status: true, lines: { select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true } } },
       })
       const landedByLineId = await loadPurchaseOrderLineLandedQty(tx, order.lines)
       const nextStatus = derivePurchaseOrderReceiptStatus(order.lines.map((line) => ({
         qty: line.qty,
+        qtyReopened: line.qtyReopened,
+        qtyReplaced: line.qtyReplaced,
         landed: requirePoLineLandedQty(landedByLineId, line.id),
       })))
       if (nextStatus === order.status) continue
@@ -2618,7 +2619,7 @@ export async function asnShadowNoticeForProduct(warehouseId: string, productId: 
   const notice = mintsoftAsnCreateShadowNotice()
   if (!notice) return null
   const since = new Date(now.getTime() - ASN_SHADOW_RECENT_RECEIPT_DAYS * 24 * 60 * 60 * 1000)
-  const [openPoReceipt, transferLine, recent] = await Promise.all([
+  const [openPoReceipt, transferLine, recent, replacedReceipts] = await Promise.all([
     // Receipts land in the warehouse chosen on each receipt line (the PO header's destination is only the fallback for a line with none), so key on those.
     // Filtered in SQL to a PART-received PO line (0 < received < ordered) of an order still outstanding, so one row is all that is needed and no cap can hide it.
     db.purchaseReceiptLine.findFirst({
@@ -2642,8 +2643,23 @@ export async function asnShadowNoticeForProduct(warehouseId: string, productId: 
       where: { productId, toWarehouseId: warehouseId, type: { in: ['PURCHASE_RECEIPT', 'TRANSFER_IN'] }, createdAt: { gte: since } },
       select: { id: true },
     }),
+    // A line with supplier replacements can be received up to its ordered quantity and still have ordered units to
+    // come, which the filter on the first query cannot express. Only such lines are read, and judged by the module.
+    db.purchaseReceiptLine.findMany({
+      where: {
+        qtyReceived: { gt: 0 },
+        OR: [{ warehouseId }, { warehouseId: null, receipt: { po: { destinationWarehouseId: warehouseId } } }],
+        poLine: {
+          productId,
+          qtyReplaced: { gt: 0 },
+          po: { status: { in: ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'PARTIALLY_RETURNED'] } },
+        },
+      },
+      select: { poLine: { select: { qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true } } },
+    }),
   ])
-  return openPoReceipt || transferLine || recent ? notice : null
+  const partReceivedWithReplacements = replacedReceipts.some(({ poLine }) => purchaseOrderLineRemainder(poLine, poLine.qtyReceived).ordinarySigned.gt(0))
+  return openPoReceipt || partReceivedWithReplacements || transferLine || recent ? notice : null
 }
 
 /**

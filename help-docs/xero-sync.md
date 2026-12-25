@@ -707,6 +707,28 @@ On a partly shipped line, a refund made in IMS with no return warehouse (not a c
 shipped first: it gets the unearned reversal and the Allocated Inventory reversal, not a COGS reversal. All other refunds
 count shipped units first.
 
+### Allocated Inventory is closed when an order finishes
+
+An order that has been refunded in part can leave a small amount on Allocated Inventory: the refund takes one unit's cost
+and a later shipment another, when the units were bought at different prices. Once nothing is left to ship on the order,
+IMS closes what it put on Allocated Inventory for it:
+
+- **On the last shipment**, the daily batch takes the whole amount still open off Allocated Inventory. COGS is still the
+  cost of the goods shipped; the difference is posted to Inventory in the same journal, on the line *Allocated Inventory
+  closed on the last shipment* (*Late landed cost on sold units (with any Allocated Inventory closing difference)* when
+  there is late landed cost in it too). The line is a debit or a credit, whichever way the difference goes.
+- **On a refund that finishes the order** (everything else is already journaled), the refund's journal moves what is left
+  from Allocated Inventory back to Inventory. A refund that has done this cannot be deleted in IMS.
+
+IMS leaves the balance as it is, as before, when it cannot prove from its own records what is open: the allocation journal
+is not confirmed as posted (for example it is still waiting in the sync queue when the last shipment is journaled), a
+refund of the order is still waiting for its accounting, the order shipped before it was paid, or a unit is still owed.
+Fully refunded orders are handled by the refund itself. Orders that finished before this change are not repaired.
+
+If the amount taken off the order is already **more** than was put on it, IMS posts nothing to put it back and writes a
+warning in the activity log (*allocated_inventory_close_below_zero*) naming the order and the amount. Check the order's
+journals in Xero and, if it is right, post DR Allocated Inventory / CR Inventory for that amount by hand.
+
 ### Settling a credit note: allocate it, or refund it (switch off by default)
 
 A credit note IMS posts to Xero is, on its own, left open: it is not applied to the invoice it credits and, when the customer was paid back, no refund leaves the bank in Xero. With the system switch `xero_credit_note_allocation_enabled` on (off by default; set it with `npm run settings:set`, see the installation guide), IMS settles each posted sales credit note once **both the credit note and its invoice are posted**. The settlement is its own sync row, type `CREDIT_NOTE_ALLOCATION`, with its own claim and its own outbox job; it shows on **Sync** like any other row and is processed whichever runner is configured.
@@ -3279,7 +3301,12 @@ recorded as **not posted**, IMS cannot tell whether Xero already has it, and a s
 It does not queue it again. The refund stays marked **accounting retry required**, further refunds on the order are
 refused until it is finished, and **Retry Accounting** answers **CREDIT NOTE NOT SENT** with what to do (a refund that is
 still waiting for a journal shows this after its waiting text). One row for the refund's credit note also appears under
-*Accounting postings IMS refused to queue* on **Sync > Exceptions**. Look for the credit note in Xero first.
+*Accounting postings IMS refused to queue* on **Sync > Exceptions**, showing the credit note number and the order number
+(with a link to the order), which the confirmation dialogs repeat. Look for the credit note in Xero first.
+
+You need **both permissions**: the Sync permission for **Sync > Exceptions** and the sync log, and the permission to
+refund (`sales.refund`) for **Retry Accounting** on the sales order. Somebody with only one of them cannot finish this
+alone.
 
 - **The row in the sync log is Failed.** The exceptions row cannot be taken while it stands. In the sync log under
   **Integrations > Xero**: if Xero has the credit note, settle the row, choose **It DID post** and give the Xero credit
@@ -3289,8 +3316,27 @@ still waiting for a journal shows this after its waiting text). One row for the 
   the refund.
 
 The exceptions row leaves the list when **Retry Accounting** (or IMS's own retry of a waiting refund) finds the credit
-note queued or posted, when it is marked as handled, or when the refund is deleted. For a refund that is still waiting for
-an earlier posting, that happens only once the refund can finish. Until then, it stays listed.
+note queued or posted, when it is marked as handled, when it is closed with **Close this row**, or when the refund is
+deleted. For a refund that is still waiting for an earlier posting, that happens only once the refund can finish. Until
+then, it stays listed.
+
+**Credit note posting switched off, or the refund already finished.** With posting off, **Retry Accounting** finishes the
+refund without queueing a credit note, and the order then shows no **Retry Accounting** button. The exceptions row stays,
+and its text changes to say what to do now:
+
+- **Cancelled or recorded as not posted:** **Take for hand posting**, add the credit note in Xero only if it is missing,
+  **Mark as handled**. Nothing else is needed once the refund is finished.
+- **Failed, and Xero has the credit note:** settle the sync log row as **It DID post**. The take for hand posting is
+  refused for a posted row, so the exceptions row offers **Close this row** instead. It queues and posts nothing.
+- **Failed, and Xero does not have it:** while posting is off, settle the sync log row as **It did NOT post**, then take
+  the exceptions row, add the credit note in Xero and mark it handled. Do not use **Retry this entry**, which would send a
+  credit note although posting is off.
+
+**Close this row** is offered only for a finished refund whose credit note IMS records as posted, with no attempt still
+queued and nobody holding the row. It needs the Sync permission and a recently re-verified session.
+
+Once the row is **marked as handled**, a waiting refund counts its credit note as dealt with: a reversed payment on that
+order reads as an existing chargeback, and the accounting checks raise no hidden-retry finding for it.
 
 ### Payments and updates refused because IMS cannot tell which connector holds the document
 

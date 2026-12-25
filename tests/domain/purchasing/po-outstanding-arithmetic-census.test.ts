@@ -77,11 +77,11 @@ const ALLOWED: Record<string, { hits: number; why: string }> = {
   'lib/domain/purchasing/purchase-bill-fx.ts': { hits: 1, why: 'billing: units billed beyond what was received' },
   'lib/domain/purchasing/purchasing-analytics.ts': { hits: 1, why: 'supplier scorecard: received less ordered, a historical variance' },
   'lib/first-load/transform.ts': { hits: 2, why: 'import arithmetic on the columns of an opening file' },
-  'lib/reconciliation-pack/purchase-order-items.ts': { hits: 2, why: 'reconciliation against the Qoblex report, defined by its own specification as ordered less qtyReceived' },
+  'lib/reconciliation-pack/purchase-order-items.ts': { hits: 1, why: 'the Qoblex side of the reconciliation: the columns of its report' },
   'lib/reconciliation-pack/qoblex-source.ts': { hits: 2, why: 'validation of the columns of a Qoblex report' },
   'lib/reconciliation-pack/constants.ts': { hits: 1, why: 'prose: the description of that reconciliation' },
   'lib/releases.ts': { hits: 1, why: 'prose: a release note' },
-  'lib/connectors/mintsoft/sync/stock-sync.ts': { hits: 2, why: 'different questions: a lock superset that over-states on purpose, and the ASN-shadow hold, which asks what IMS itself has received (tests/mintsoft-asn-shadow-hold-scope.test.ts)' },
+  'lib/connectors/mintsoft/sync/stock-sync.ts': { hits: 1, why: 'a different question: the ASN-shadow hold, which asks what IMS itself has received (tests/mintsoft-asn-shadow-hold-scope.test.ts)' },
 }
 
 function scan(): Map<string, number[]> {
@@ -131,4 +131,113 @@ test('the scan finds a planted example of each form', () => {
   for (const text of ['const x = line.qty * unitCost', 'data: { qtyReceived: { increment: qty } }', 'select: { qty: true, qtyReceived: true }', '// qty - qtyReceived in a comment']) {
     assert.deepEqual(hitLines(text), [], text)
   }
+})
+
+/**
+ * THE REPLACEMENT COLUMNS ARE READ WHEREVER WHAT WAS RECEIVED IS READ.
+ *
+ * tsc refuses a Prisma select that reaches the shared module without `qtyReopened` and `qtyReplaced`, but not one that
+ * does its own reading, and it sees nothing inside raw SQL. So: every select of `qtyReceived: true` also selects both,
+ * and every raw SQL text over purchase_order_lines that names "qtyReceived" names both. What is listed below reads a
+ * different table (receipt and transfer lines have their own qtyReceived) or asks a physical question.
+ */
+const SELECTS = /\bqtyReceived\s*:\s*true\b/g
+const BOTH_SELECTED = [/\bqtyReopened\s*:\s*true\b/, /\bqtyReplaced\s*:\s*true\b/]
+
+/** The object literal the position sits in, from its opening brace to its closing one. */
+function enclosingObject(text: string, at: number): string {
+  let start = at
+  for (let depth = 0; start >= 0; start--) {
+    if (text[start] === '}') depth++
+    else if (text[start] === '{') { if (depth === 0) break; depth-- }
+  }
+  let end = at
+  for (let depth = 0; end < text.length; end++) {
+    if (text[end] === '{') depth++
+    else if (text[end] === '}') { if (depth === 0) break; depth-- }
+  }
+  return text.slice(Math.max(0, start), end + 1)
+}
+
+function selectsWithoutReplacementColumns(text: string): number[] {
+  const stripped = code(text)
+  return [...stripped.matchAll(SELECTS)]
+    .filter((match) => {
+      const object = enclosingObject(stripped, match.index)
+      return !BOTH_SELECTED.every((column) => column.test(object))
+    })
+    .map((match) => stripped.slice(0, match.index).split('\n').length)
+}
+
+const LITERAL = /`(?:\\[\s\S]|[^`\\])*`|'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"/g
+
+function sqlWithoutReplacementColumns(text: string): number[] {
+  const stripped = code(text)
+  return [...stripped.matchAll(LITERAL)]
+    .filter(([literal]) => /\bpurchase_order_lines\b/.test(literal) && /\bqtyReceived\b/.test(literal))
+    .filter(([literal]) => !/\bqtyReopened\b/.test(literal) || !/\bqtyReplaced\b/.test(literal))
+    .map((match) => stripped.slice(0, match.index).split('\n').length)
+}
+
+const UNPAIRED_SELECTS: Record<string, { hits: number; why: string }> = {
+  'app/actions/mintsoft-sync.ts': { hits: 3, why: 'transfer lines, which have their own qtyReceived' },
+  'app/actions/products.ts': { hits: 4, why: 'transfer lines, which have their own qtyReceived' },
+  'app/actions/purchase-orders.ts': { hits: 2, why: 'one is receipt lines (their own qtyReceived); the other is the physical limit on what a return may send back' },
+  'app/actions/purchase-stats.ts': { hits: 1, why: 'receipt lines, which have their own qtyReceived' },
+  'app/actions/transfers.ts': { hits: 1, why: 'transfer lines, which have their own qtyReceived' },
+  'lib/connectors/mintsoft/sync/booked-in-service.ts': { hits: 5, why: 'three are transfer lines; two are purchase lines read for book-in identity and cost allocation over the ordered quantity, not for units still to come' },
+  'lib/connectors/mintsoft/sync/stock-sync.ts': { hits: 3, why: 'transfer lines, which have their own qtyReceived' },
+  'lib/domain/accounting/uncredited-in-transit-returns.ts': { hits: 1, why: 'sales return expectation lines, which have their own qtyReceived' },
+  'lib/domain/inventory/inventory-ledger-reports.ts': { hits: 2, why: 'transfer lines, which have their own qtyReceived' },
+  'lib/domain/inventory/product-lifecycle-archive.ts': { hits: 1, why: 'transfer lines, which have their own qtyReceived' },
+  'lib/domain/inventory/return-parcel-ledger.ts': { hits: 1, why: 'sales return expectation lines, which have their own qtyReceived' },
+  'lib/domain/inventory/transfer-execution.ts': { hits: 3, why: 'transfer lines, which have their own qtyReceived' },
+  'lib/domain/purchasing/purchase-return.ts': { hits: 1, why: 'physical: what was received and can be sent back, whether or not a replacement is awaited' },
+  'lib/domain/purchasing/receipt-replay.ts': { hits: 1, why: 'receipt lines, which have their own qtyReceived' },
+  'lib/domain/sales/return-expectation-receipt.ts': { hits: 1, why: 'sales return expectation lines, which have their own qtyReceived' },
+  'lib/domain/sales/return-expectation-writeoff.ts': { hits: 2, why: 'sales return expectation lines, which have their own qtyReceived' },
+  'lib/domain/sales/return-expectation.ts': { hits: 1, why: 'sales return expectation lines, which have their own qtyReceived' },
+  'lib/domain/sales/return-restock-cost.ts': { hits: 1, why: 'sales return expectation lines, which have their own qtyReceived' },
+  'lib/mobile/supplier-returns.ts': { hits: 2, why: 'physical: what was received and can be sent back, whether or not a replacement is awaited' },
+  'lib/mobile/transfers.ts': { hits: 1, why: 'transfer lines, which have their own qtyReceived' },
+  'lib/qoblex-delta/apply-ims.ts': { hits: 1, why: 'receipt lines, which have their own qtyReceived' },
+  'scripts/csv-import-e2e-fixture.ts': { hits: 1, why: 'transfer lines, which have their own qtyReceived' },
+}
+const UNPAIRED_SQL: Record<string, { hits: number; why: string }> = {
+  'lib/domain/wms/pending-asn-retirement.ts': { hits: 1, why: 'prose in a note naming the column, not a query' },
+}
+
+function unpaired(find: (text: string) => number[], allowed: Record<string, { hits: number; why: string }>): string[] {
+  const problems: string[] = []
+  const seen = new Set<string>()
+  for (const dir of ['app', 'lib', 'scripts', 'components']) {
+    for (const file of walk(path.join(ROOT, dir))) {
+      const rel = path.relative(ROOT, file)
+      const lines = find(readFileSync(file, 'utf8'))
+      if (lines.length === 0) continue
+      seen.add(rel)
+      if (allowed[rel]?.hits !== lines.length) problems.push(`${rel}: listed ${allowed[rel]?.hits ?? 0}, found ${lines.length} (lines ${lines.join(', ')})`)
+    }
+  }
+  for (const file of Object.keys(allowed)) if (!seen.has(file)) problems.push(`${file}: listed but nothing found; remove the entry`)
+  return problems
+}
+
+test('every select of qtyReceived also selects qtyReopened and qtyReplaced, or is listed', () => {
+  const problems = unpaired(selectsWithoutReplacementColumns, UNPAIRED_SELECTS)
+  assert.deepEqual(problems, [], `Select qtyReopened and qtyReplaced too, or list the reader with its reason:\n${problems.join('\n')}`)
+})
+
+test('every raw SQL reader of purchase_order_lines.qtyReceived also reads qtyReopened and qtyReplaced, or is listed', () => {
+  const problems = unpaired(sqlWithoutReplacementColumns, UNPAIRED_SQL)
+  assert.deepEqual(problems, [], `Read qtyReopened and qtyReplaced too, or list the reader with its reason:\n${problems.join('\n')}`)
+})
+
+test('the replacement-column scans find a planted omission and accept the complete form', () => {
+  assert.equal(selectsWithoutReplacementColumns('db.purchaseOrderLine.findMany({ select: { id: true, qtyReceived: true } })').length, 1)
+  assert.equal(selectsWithoutReplacementColumns('({ select: { qtyReceived: true, qtyReopened: true, lines: { select: { qtyReplaced: true } } } })').length, 0, 'the whole object is read')
+  assert.equal(selectsWithoutReplacementColumns('({ a: { select: { qtyReceived: true } }, b: { select: { qtyReopened: true, qtyReplaced: true } } })').length, 1, 'a sibling does not count')
+  assert.equal(selectsWithoutReplacementColumns('({ select: { qtyReceived: true, qtyReopened: true, qtyReplaced: true } })').length, 0)
+  assert.equal(sqlWithoutReplacementColumns('sql`SELECT l."qtyReceived", l."qtyReopened" FROM purchase_order_lines l`').length, 1)
+  assert.equal(sqlWithoutReplacementColumns('sql`SELECT l."qtyReceived", l."qtyReopened", l."qtyReplaced" FROM purchase_order_lines l`').length, 0)
 })

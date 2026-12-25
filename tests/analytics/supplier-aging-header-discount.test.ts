@@ -157,12 +157,12 @@ test('the credit factor is read back from the STORED totals, not recomputed from
   assert.equal(headerDiscountedReturnCreditBase({
     subtotalBase: 750,
     lines: [{ totalBase: 1000 }],
-    returns: [{ lines: [{ qtyReturned: 2, poLine: { unitCostBase: 50 } }] }],
+    returns: [{ outcome: null, lines: [{ qtyReturned: 2, poLine: { unitCostBase: 50 } }] }],
   }), 75)
 })
 
 test('the credit factor degrades to 1 rather than to zero or NaN (o3d-iigc r4 #4)', () => {
-  const returns = [{ lines: [{ qtyReturned: 1, poLine: { unitCostBase: 100 } }] }]
+  const returns = [{ outcome: null, lines: [{ qtyReturned: 1, poLine: { unitCostBase: 100 } }] }]
 
   // No lines at all, or only zero-value ones: there is no proportion to take, so the credit is left
   // as it was. Dividing by zero here would publish NaN, and clamping to zero would silently delete a
@@ -184,7 +184,7 @@ test('a PO with no returns never READS the discount fields at all (o3d-iigc r4 #
   const po = {
     get subtotalBase(): number { touched = true; return 900 },
     get lines(): { totalBase: number }[] { touched = true; return [{ totalBase: 1000 }] },
-    returns: [] as { lines: { qtyReturned: number; poLine: { unitCostBase: number } }[] }[],
+    returns: [] as { outcome: string | null; lines: { qtyReturned: number; poLine: { unitCostBase: number } }[] }[],
   }
   assert.equal(headerDiscountedReturnCreditBase(po), 0)
   assert.equal(touched, false, 'the discount fields were read for an order that has no credit to value')

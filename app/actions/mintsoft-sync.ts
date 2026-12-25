@@ -110,9 +110,9 @@ import {
   retireStuckAsnReservation,
 } from '@/lib/connectors/mintsoft/stuck-asn-reservation'
 import {
-  hasPoOutstandingQty,
+  hasPoOrdinaryOutstandingQty,
   loadPurchaseOrderLineOutstandingQty,
-  poOutstandingQtyEquals,
+  poOrdinaryOutstandingQtyEquals,
   requirePoLineOutstandingQty,
   type PurchaseOrderLineOutstandingQty,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
@@ -1866,6 +1866,8 @@ export async function getMintsoftPurchaseOrderAsnState(
             id: true,
             qty: true,
             qtyReceived: true,
+            qtyReopened: true,
+            qtyReplaced: true,
             product: {
               select: {
                 wmsProductLinks: {
@@ -1938,9 +1940,9 @@ export async function getMintsoftPurchaseOrderAsnState(
   // The same reading the create sizes the ASN from: units the stock sync already booked in are not outstanding.
   const outstandingByLineId = await loadPurchaseOrderLineOutstandingQty(
     db,
-    po.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, poStatus: po.status })),
+    po.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: po.status })),
   )
-  const outstandingLines = po.lines.filter((line) => hasPoOutstandingQty(requirePoLineOutstandingQty(outstandingByLineId, line.id)))
+  const outstandingLines = po.lines.filter((line) => hasPoOrdinaryOutstandingQty(requirePoLineOutstandingQty(outstandingByLineId, line.id)))
   const unmappedOutstandingCount = outstandingLines.filter((line) => line.product.wmsProductLinks.length === 0).length
 
   let blockedReason: string | null = null
@@ -3904,7 +3906,7 @@ export async function createMintsoftPurchaseOrderAsn(
         productId: line.productId,
         sku: line.sku,
         // OUTPUT BOUNDARY: this figure only goes into the sync-log payload.
-        expectedQty: line.outstanding.qtyNumber,
+        expectedQty: line.outstanding.ordinary.toNumber(),
         externalAsnLineId: createdLine.externalLineId,
         payload: createdLine.raw ?? null,
         externalAsnId,
@@ -3950,6 +3952,8 @@ export async function createMintsoftPurchaseOrderAsn(
               productId: true,
               qty: true,
               qtyReceived: true,
+              qtyReopened: true,
+              qtyReplaced: true,
               product: {
                 select: {
                   sku: true,
@@ -4102,7 +4106,7 @@ export async function createMintsoftPurchaseOrderAsn(
       // `tx`, so a concurrent alignment cannot land between the lock and this read. The BRANDED value travels.
       const outstandingByPoLineId = await loadPurchaseOrderLineOutstandingQty(
         tx,
-        po.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, poStatus: po.status })),
+        po.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: po.status })),
       )
       const outstandingLines = po.lines
         .map((line) => ({
@@ -4112,7 +4116,7 @@ export async function createMintsoftPurchaseOrderAsn(
           externalProductId: line.product.wmsProductLinks[0]?.externalProductId ?? null,
           outstanding: requirePoLineOutstandingQty(outstandingByPoLineId, line.id),
         }))
-        .filter((line) => hasPoOutstandingQty(line.outstanding))
+        .filter((line) => hasPoOrdinaryOutstandingQty(line.outstanding))
       const outstandingBySourceLineId = new Map(outstandingLines.map((line) => [line.sourceLineId, line]))
       // o3d-papk / o3d-67kw3: the manual receipts the line already holds that no ASN has reconciled, read under
       // the purchase_orders lock above. A row created or resized now is sized for what is outstanding AFTER
@@ -4199,7 +4203,7 @@ export async function createMintsoftPurchaseOrderAsn(
               data: {
                 productId: outstandingLine.productId,
                 sku: outstandingLine.sku,
-                expectedQty: outstandingLine.outstanding.qtyNumber,
+                expectedQty: outstandingLine.outstanding.ordinary.toNumber(),
                 manualQtyBaseline: manualBaselineByLineId.get(outstandingLine.sourceLineId) ?? 0,
               },
             })
@@ -4212,7 +4216,7 @@ export async function createMintsoftPurchaseOrderAsn(
                 sourceLineId: outstandingLine.sourceLineId,
                 productId: outstandingLine.productId,
                 sku: outstandingLine.sku,
-                expectedQty: outstandingLine.outstanding.qtyNumber,
+                expectedQty: outstandingLine.outstanding.ordinary.toNumber(),
                 manualQtyBaseline: manualBaselineByLineId.get(outstandingLine.sourceLineId) ?? 0,
               },
             })
@@ -4251,11 +4255,11 @@ export async function createMintsoftPurchaseOrderAsn(
           }
           // The re-read is here to pick up the ids of rows created just above, so what it says about the
           // QUANTITY is checked against the branded reading rather than substituted for it.
-          if (Number(line.expectedQty) !== outstandingLine.outstanding.qtyNumber) {
+          if (Number(line.expectedQty) !== outstandingLine.outstanding.ordinary.toNumber()) {
             // INTEGRITY ABORT, rolls back on purpose: the resize did not store what it wrote.
             throw new Error(
               `Mintsoft ASN line for PO line ${line.sourceLineId} stored ${Number(line.expectedQty)} `
-              + `where the outstanding quantity is ${outstandingLine.outstanding.qtyNumber}.`,
+              + `where the outstanding quantity is ${outstandingLine.outstanding.ordinary.toNumber()}.`,
             )
           }
 
@@ -4312,7 +4316,7 @@ export async function createMintsoftPurchaseOrderAsn(
               sourceLineId: line.sourceLineId,
               productId: line.productId,
               sku: line.sku,
-              expectedQty: line.outstanding.qtyNumber,
+              expectedQty: line.outstanding.ordinary.toNumber(),
               manualQtyBaseline: manualBaselineByLineId.get(line.sourceLineId) ?? 0,
             })),
           },
@@ -4394,6 +4398,8 @@ export async function createMintsoftPurchaseOrderAsn(
               id: true,
               qty: true,
               qtyReceived: true,
+              qtyReopened: true,
+              qtyReplaced: true,
             },
           },
         },
@@ -4408,15 +4414,15 @@ export async function createMintsoftPurchaseOrderAsn(
       // `qty - qtyReceived` they agree on the wrong number, which is how an over-sized ASN gets through.
       const outstandingByPoLineId = await loadPurchaseOrderLineOutstandingQty(
         tx,
-        po.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, poStatus: po.status })),
+        po.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: po.status })),
       )
       // Branded on both sides: this map holds the readings the module produced, and the comparison below is
-      // `poOutstandingQtyEquals`, so neither side of the check that gates a push to a live warehouse can be a
+      // `poOrdinaryOutstandingQtyEquals`, so neither side of the check that gates a push to a live warehouse can be a
       // hand-computed number.
       const outstandingBySourceLineId = new Map<string, PurchaseOrderLineOutstandingQty>()
       for (const line of po.lines) {
         const outstanding = requirePoLineOutstandingQty(outstandingByPoLineId, line.id)
-        if (hasPoOutstandingQty(outstanding)) {
+        if (hasPoOrdinaryOutstandingQty(outstanding)) {
           outstandingBySourceLineId.set(line.id, outstanding)
         }
       }
@@ -4427,7 +4433,7 @@ export async function createMintsoftPurchaseOrderAsn(
 
       for (const reservedLine of reservation.lines) {
         const currentOutstanding = outstandingBySourceLineId.get(reservedLine.sourceLineId)
-        if (!currentOutstanding || !poOutstandingQtyEquals(currentOutstanding, reservedLine.outstanding)) {
+        if (!currentOutstanding || !poOrdinaryOutstandingQtyEquals(currentOutstanding, reservedLine.outstanding)) {
           return 'Outstanding quantities changed after reservation.'
         }
       }
@@ -4449,7 +4455,7 @@ export async function createMintsoftPurchaseOrderAsn(
       externalWarehouseId: reservation.externalWarehouseId,
       // OUTPUT BOUNDARY: matching a remote ASN's quantities against the reservation (o3d-papk: the branded
       // outstanding reading becomes a plain number here, and only here).
-      lines: reservation.lines.map((line) => ({ sourceLineId: line.sourceLineId, expectedQty: line.outstanding.qtyNumber })),
+      lines: reservation.lines.map((line) => ({ sourceLineId: line.sourceLineId, expectedQty: line.outstanding.ordinary.toNumber() })),
       // o3d-bhvu round 7 / o3d-54al: an ASN IMS has ALREADY MAPPED is a partial it recorded, not what a lost
       // create left behind, and that is the only thing that tells the two apart.
       mapKnowledge: await readMintsoftAsnMapKnowledge(remoteAsns),
@@ -4564,7 +4570,7 @@ export async function createMintsoftPurchaseOrderAsn(
         parent: { kind: 'PURCHASE_ORDER', id: reservation.poId },
         asnMapId: reservation.asnMapId,
         expectedStatus: kind === 'created' ? 'CREATE_IN_FLIGHT' : 'CREATE_PENDING',
-        lines: reservation.lines.map((line) => ({ asnLineMapId: line.asnLineMapId, expectedQty: line.outstanding.qtyNumber })),
+        lines: reservation.lines.map((line) => ({ asnLineMapId: line.asnLineMapId, expectedQty: line.outstanding.ordinary.toNumber() })),
         remoteExternalAsnId: createdAsn.externalAsnId,
         alreadyRecorded: Boolean(conflictingAsn && conflictingAsn.id !== reservation.asnMapId),
       })
@@ -4720,7 +4726,7 @@ export async function createMintsoftPurchaseOrderAsn(
             sku: line.sku,
             // THE OUTPUT BOUNDARY, and the only `.qtyNumber` on this path: what a LIVE warehouse is told to
             // expect (o3d-papk).
-            quantity: line.outstanding.qtyNumber,
+            quantity: line.outstanding.ordinary.toNumber(),
           })),
         }, asnSeam.clearance)
 
@@ -4779,7 +4785,7 @@ export async function createMintsoftPurchaseOrderAsn(
                 reference: reservation.reference,
                 eta: reservation.eta ?? null,
                 carrier: reservation.carrier ?? null,
-                lines: reservation.lines.map((line) => ({ sku: line.sku, quantity: line.outstanding.qtyNumber })),
+                lines: reservation.lines.map((line) => ({ sku: line.sku, quantity: line.outstanding.ordinary.toNumber() })),
               }
             : {}),
         },

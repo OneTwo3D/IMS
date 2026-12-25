@@ -349,8 +349,8 @@ test('a refund booked before the column (NULL, shipped-first) followed by a new 
     await s.refund(1)
     assert.deepEqual(await s.booked(), [null, 1], 'the old line is not backfilled')
     const after = await s.balances()
-    // The old unit's Allocated 4 stays stranded (nothing is rewritten); its Unearned is taken by the sweep.
-    assert.deepEqual(after, { unearned: 0, allocated: 4, cogs: 12, sales: 30 })
+    // The old refund line is not rewritten. Its Allocated 4 is closed by the refund that finishes the order; its Unearned by the sweep.
+    assert.deepEqual(after, { unearned: 0, allocated: 0, cogs: 12, sales: 30 })
   })
 })
 
@@ -440,7 +440,8 @@ test('refund before A2 has run and before the release: A2 debits the refunded un
     await s.batch()
     await s.ship(4)
     await s.batch()
-    assert.deepEqual(await s.balances(), { ...closed, allocated: 4 })
+    // A2 debited the refunded unit too; the last shipment closes the 4 that nothing will ship.
+    assert.deepEqual(await s.balances(), closed)
   })
 })
 
@@ -710,9 +711,10 @@ test('an older refund (NULL) that already relieved a dispatched unit is not rewr
     await s.refund(1)
     assert.deepEqual(await s.booked(), [null, 0])
     await s.batch()
-    // The 4 the old refund over-relieved stays (Allocated -4, Inventory 4 high); the new one added nothing to it.
-    assert.deepEqual(await s.balances(), { unearned: 0, allocated: -4, cogs: 20, sales: 30 })
-    assert.equal(await s.inventory(), A2_INVENTORY + 4)
+    // The new refund added nothing. The last shipment closes what is still open (16 of the 20 it ships) and takes the
+    // 4 the old refund over-relieved back out of Inventory.
+    assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 20, sales: 30 })
+    assert.equal(await s.inventory(), A2_INVENTORY)
   })
 })
 
@@ -750,10 +752,11 @@ for (const goesOn of [false, true]) {
         await s.db.shipment.deleteMany({ where: { orderId: s.orderId, status: 'PICKING' } })
         await s.release()
         await s.batch()
-        // The unit was booked while it was on the pick, so its Allocated (4) stays for a person to correct.
-        assert.deepEqual(await s.balances(), { unearned: 0, allocated: 4, cogs: 16, sales: 40 })
+        // The refund finished the order (nothing left to ship) and took the 4 still on Allocated back to Inventory.
+        assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 16, sales: 40 })
       }
-      assert.equal(await s.inventory(), A2_INVENTORY)
+      // Cancelled pick: the unit is still in stock, so Inventory has it back.
+      assert.equal(await s.inventory(), goesOn ? A2_INVENTORY : A2_INVENTORY + 4)
     })
   })
 }

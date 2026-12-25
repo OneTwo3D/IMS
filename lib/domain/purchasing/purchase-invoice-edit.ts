@@ -4,6 +4,7 @@ import { usableStoredFxRate } from '@/lib/currencies/stored-document-rate'
 import { addMoney, multiplyMoney, roundMoney, roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { noVatRateKind, type PurchaseNoTaxLineKind } from '@/lib/domain/accounting/purchase-document-tax-types'
 import { effectiveTaxRateFromComponents } from '@/lib/tax/tax-rate-components'
+import { purchaseOrderLineKeptQty, type PoLineQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { resolveOrderRateTaxCode, type OrderRateCandidate } from '@/lib/domain/purchasing/order-rate-tax-code'
 
@@ -49,6 +50,12 @@ export type PurchaseInvoicePoLine = {
   /** What the order line recorded when it was priced (stored tax and net), used only to check a reconstruction of a legacy bill line (see `BilledLineTaxTreatment.recordedRate`). */
   taxForeign?: unknown
   totalForeign?: unknown
+}
+
+/** An order line as the billing limit reads it. The replacement columns are required: a select that forgets them must not compile. */
+export type PurchaseInvoiceBillablePoLine = PurchaseInvoicePoLine & {
+  qtyReopened: PoLineQty
+  qtyReplaced: PoLineQty
 }
 
 export type PurchaseInvoiceCostLine = {
@@ -555,7 +562,7 @@ export function buildPurchaseInvoiceAccountingPayload(params: {
 export function validatePurchaseInvoiceLineLimits(params: {
   lineData: PurchaseInvoiceLineDraft[]
   alreadyBilledLines: ExistingPurchaseInvoiceLine[]
-  poLineById: Map<string, PurchaseInvoicePoLine>
+  poLineById: Map<string, PurchaseInvoiceBillablePoLine>
   costLineById: Map<string, PurchaseInvoiceCostLine>
   /**
    * When false (the default), product lines may only be billed up to the
@@ -622,7 +629,12 @@ export function validatePurchaseInvoiceLineLimits(params: {
       const receivedKnown = poLine.qtyReceived !== undefined && poLine.qtyReceived !== null
       const netReceived = Math.min(
         orderedQty,
-        Math.max(0, Number(poLine.qtyReceived ?? 0) - Number(poLine.qtyReturned ?? 0)),
+        purchaseOrderLineKeptQty({
+          qtyReceived: Number(poLine.qtyReceived ?? 0),
+          qtyReturned: Number(poLine.qtyReturned ?? 0),
+          qtyReopened: poLine.qtyReopened,
+          qtyReplaced: poLine.qtyReplaced,
+        }).toNumber(),
       )
       const policyCap = (!params.allowBillBeforeReceipt && receivedKnown)
         ? netReceived

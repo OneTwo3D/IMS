@@ -4,15 +4,20 @@ import { isShadowedObligation, workSlotStanding, type LedgerStandingRow } from '
  * HAS THIS REFUND'S CREDIT NOTE BEEN HANDED TO THE ACCOUNTS? A refund that waits for a journal is left alone (no alarm, a
  * chargeback counts as raised) only with positive evidence: its warning text proves nothing, because a retry that waits
  * overwrites the warning of an earlier failed hand-off. Evidence is a stored credit note id, a CREDIT_NOTE sync row of this
- * refund that may still post or has posted (or is shadowed), or credit note posting being off by setting.
+ * refund that may still post or has posted (or is shadowed), the posting marked as handled in the exception inbox (an
+ * operator's statement that Xero has it: the mark is refused while a row may still be sent, and IMS never queues it
+ * afterwards), or credit note posting being off by setting.
  */
 export function refundCreditNoteHandedOff(input: {
   accountingCreditNoteId: string | null | undefined
   /** The CREDIT_NOTE sync rows of this refund. */
   creditNoteRows: readonly LedgerStandingRow[]
   postingEnabled: boolean
+  /** The credit note posting carries the handled mark (`suppressedAt` on its exception-inbox row). */
+  markedHandled: boolean
 }): boolean {
   return !input.postingEnabled
+    || input.markedHandled
     || Boolean(input.accountingCreditNoteId)
     || input.creditNoteRows.some((row) => workSlotStanding(row).slot === 'OCCUPIED' || isShadowedObligation(row))
 }

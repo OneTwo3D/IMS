@@ -268,3 +268,203 @@ test('a refund cannot be deleted while its row is open; where one can be deleted
     }
   })
 })
+
+const inboxData = async () => (await import('@/app/actions/sync-exceptions')).getExceptionInboxData()
+const inboxRow = async (refundId: string) => (await inboxData()).accountingPostingRefusals.find((row) => row.referenceId === refundId)!
+
+/** Credit note posting switched off for the body. */
+async function withPostingOff(s: ShopRefundScenario, body: () => Promise<void>) {
+  const before = await s.db.setting.findUnique({ where: { key: 'xero_sync_credit_note' } })
+  await s.db.setting.upsert({ where: { key: 'xero_sync_credit_note' }, create: { key: 'xero_sync_credit_note', value: 'off' }, update: { value: 'off' } })
+  try {
+    await body()
+  } finally {
+    if (before) await s.db.setting.update({ where: { key: before.key }, data: { value: before.value } })
+    else await s.db.setting.delete({ where: { key: 'xero_sync_credit_note' } })
+  }
+}
+
+const settle = async (s: ShopRefundScenario, refundId: string, outcome: 'POSTED' | 'NOT_POSTED') => {
+  const [creditNote] = await creditNotes(s, refundId)
+  const { settleAccountingSyncRow } = await import('@/app/actions/accounting-settlement')
+  const settled = await settleAccountingSyncRow(creditNote!.id, {
+    outcome, ...(outcome === 'POSTED' ? { externalTransactionId: `xero-cn-${creditNote!.id}` } : {}),
+    observedStatus: 'FAILED', observedAttemptRevision: creditNote!.attemptRevision,
+  } as never)
+  assert.equal(settled.success, true, JSON.stringify(settled))
+}
+
+const closeRow = async (rowId: string) => (await import('@/app/actions/sync-exceptions')).closeRecordedRefundCreditNoteRefusalAction(rowId)
+
+test('an existing row shows its credit note and order numbers, looked up when the page loads; a missing refund or number does not break it', { skip }, async () => {
+  await withOrder(async (s) => {
+    const refundId = await refundOfTwo(s, { journals: 'posted' })
+    await kill(s, refundId, 'CANCELLED without proof')
+    await assertRefused(s, refundId)
+    // Stored after the row was written.
+    await s.db.salesOrderRefund.update({ where: { id: refundId }, data: { creditNoteNumber: `CN-LATE-${refundId.slice(-6)}` } })
+    const { orderNumber } = await s.db.salesOrder.findUniqueOrThrow({ where: { id: s.orderId }, select: { orderNumber: true } })
+    const expected = { creditNoteNumber: `CN-LATE-${refundId.slice(-6)}`, orderNumber, orderId: s.orderId }
+    assert.deepEqual((await inboxRow(refundId)).refundRef, expected)
+    const x = await import('@/app/actions/sync-exceptions')
+    const taken = await x.claimAccountingPostingRefusalForHandPostingAction((await inboxRow(refundId)).id)
+    assert.equal(taken.success, true, JSON.stringify(taken))
+    assert.deepEqual((await inboxData()).accountingHandPostClaims.find((c) => c.referenceId === refundId)?.refundRef, expected)
+
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { orderNumber: null, externalOrderNumber: null } })
+    assert.deepEqual((await inboxRow(refundId)).refundRef, { ...expected, orderNumber: null })
+
+    const gone = `gone-${refundId}`
+    await s.db.accountingPostingRefusal.updateMany({ where: { referenceId: refundId }, data: { referenceId: gone } })
+    try {
+      assert.equal((await inboxRow(gone)).refundRef, null)
+    } finally {
+      await s.db.accountingPostingRefusal.deleteMany({ where: { referenceId: gone } })
+    }
+  })
+})
+
+test('posting off, cancelled credit note: the row says what is true now, and take and mark close it', { skip }, async () => {
+  await withOrder(async (s) => {
+    const refundId = await refundOfTwo(s, { journals: 'posted' })
+    await kill(s, refundId, 'CANCELLED without proof')
+    await assertRefused(s, refundId)
+    assert.match((await inboxRow(refundId)).remedy, /Follow the steps on this row/, 'posting on: the stored remedy')
+    await withPostingOff(s, async () => {
+      assert.match((await inboxRow(refundId)).remedy, /switched off/)
+      assert.equal((await retry(refundId)).success, true)
+      const row = await inboxRow(refundId)
+      assert.match(row.remedy, /shows no "Retry Accounting" button/)
+      assert.equal(row.closable, false)
+      assert.equal((await closeRow(row.id)).success, false, 'nothing records it as posted')
+      await takeAndMark(row.id)
+      assert.deepEqual((await inbox(s, refundId)).map((r) => r.resolution), ['handled_manually'])
+      assert.equal((await creditNotes(s, refundId)).length, 1)
+    })
+  })
+})
+
+test('posting off, FAILED credit note that is in Xero: "It DID post" then "Close this row"; nothing is queued', { skip }, async () => {
+  await withOrder(async (s) => {
+    const refundId = await refundOfTwo(s, { journals: 'posted' })
+    await kill(s, refundId, 'FAILED')
+    await assertRefused(s, refundId)
+    await withPostingOff(s, async () => {
+      assert.equal((await retry(refundId)).success, true)
+      const failed = await inboxRow(refundId)
+      assert.equal(failed.closable, false)
+      assert.equal((await closeRow(failed.id)).success, false, 'a FAILED row is not a posted one')
+      await settle(s, refundId, 'POSTED')
+      const row = await inboxRow(refundId)
+      assert.equal(row.closable, true)
+      assert.equal(row.handPostOrder, null, 'no hand posting is asked for')
+      assert.match(row.remedy, /"Close this row"/)
+      const x = await import('@/app/actions/sync-exceptions')
+      assert.equal((await x.claimAccountingPostingRefusalForHandPostingAction(row.id)).success, false, 'the take is refused: before this there was no way out')
+      const closed = await closeRow(row.id)
+      assert.equal(closed.success, true, JSON.stringify(closed))
+      assert.deepEqual((await inbox(s, refundId)).map((r) => r.resolution), ['queued'])
+      assert.equal((await creditNotes(s, refundId)).length, 1, 'never a second credit note')
+      assert.equal((await closeRow(row.id)).success, false, 'once')
+    })
+  })
+})
+
+test('"Close this row" is refused while the refund is unfinished, while a posting is on its way, and while somebody holds the row', { skip }, async () => {
+  await withOrder(async (s) => {
+    const refundId = await refundOfTwo(s, { journals: 'posted' })
+    await kill(s, refundId, 'FAILED')
+    const { row } = await assertRefused(s, refundId)
+    const [creditNote] = await creditNotes(s, refundId)
+    const setRefund = (accountingRetryRequired: boolean) => s.db.salesOrderRefund.update({ where: { id: refundId }, data: { accountingRetryRequired } })
+    const setNote = (data: Record<string, unknown>) => s.db.accountingSyncLog.update({ where: { id: creditNote!.id }, data: data as never })
+    await setNote({ status: 'SYNCED', externalTransactionId: `xero-cn-${creditNote!.id}` })
+    assert.equal((await closeRow(row.id)).success, false, 'the refund still has "Retry Accounting", which clears the row itself')
+    assert.equal((await inboxRow(refundId)).closable, false)
+    await setRefund(false)
+    assert.equal((await inboxRow(refundId)).closable, true)
+    await setNote({ status: 'PENDING', externalTransactionId: null })
+    assert.equal((await closeRow(row.id)).success, false, 'queued is not posted')
+    await setNote({ status: 'SYNCED', externalTransactionId: `xero-cn-${creditNote!.id}` })
+    await s.db.accountingPostingRefusal.update({ where: { id: row.id }, data: { handPostClaimedAt: new Date(), handPostClaimedBy: session.user.id } })
+    const held = await closeRow(row.id)
+    assert.equal(held.success, false, 'somebody is in the ledger')
+    assert.match((held as { error: string }).error, /Release it first/)
+    assert.equal((await inboxRow(refundId)).closable, false)
+    await s.db.accountingPostingRefusal.update({ where: { id: row.id }, data: { handPostClaimedAt: null, handPostClaimedBy: null, kind: 'refund_cogs_reversal' } })
+    assert.equal((await closeRow(row.id)).success, false, 'only a credit note row')
+    await s.db.accountingPostingRefusal.update({ where: { id: row.id }, data: { kind: 'refund_credit_note' } })
+    assert.equal((await closeRow(row.id)).success, true)
+  })
+})
+
+test('deleting a refund leaves a credit-note row that somebody holds to them', { skip }, async () => {
+  await withOrder(async (s) => {
+    const result = await createRefund(s, 2)
+    assert.equal(result.success, true, result.error)
+    const { id: refundId } = await s.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: s.orderId }, select: { id: true } })
+    await kill(s, refundId, 'CANCELLED without proof')
+    const { row } = await assertRefused(s, refundId)
+    await s.db.setting.upsert({ where: { key: 'refund_delete_enabled' }, create: { key: 'refund_delete_enabled', value: 'true' }, update: { value: 'true' } })
+    const { deleteSalesOrderRefund } = await import('@/lib/domain/sales/refund-delete-service')
+    await withPostingOff(s, async () => {
+      assert.equal((await retry(refundId)).success, true)
+      const x = await import('@/app/actions/sync-exceptions')
+      assert.equal((await x.claimAccountingPostingRefusalForHandPostingAction(row.id)).success, true)
+      await s.db.accountingSyncLog.updateMany({ where: { type: 'CREDIT_NOTE', referenceId: refundId }, data: { abandonedBeforeRemoteCall: true } })
+      const deleted = await deleteSalesOrderRefund(s.db, { refundId, actorUserId: null, reason: 'recorded in error' })
+      assert.equal(deleted.success, true, JSON.stringify(deleted))
+      const [left] = await inbox(s, refundId)
+      assert.equal(left!.resolvedAt, null)
+      assert.equal(left!.handPostClaimedBy, session.user.id)
+      assert.match((await inboxRow(refundId)).remedy, /refund has since been deleted/)
+      // Released, and even with a posted row behind it, a deleted refund's row is not one to "close".
+      assert.equal((await x.releaseAccountingPostingRefusalHandPostClaimAction(row.id)).success, true)
+      await s.db.accountingSyncLog.updateMany({ where: { type: 'CREDIT_NOTE', referenceId: refundId }, data: { status: 'SYNCED', externalTransactionId: `xero-cn-${refundId}` } })
+      assert.equal((await inboxRow(refundId)).closable, false)
+      assert.equal((await closeRow(row.id)).success, false)
+    })
+  })
+})
+
+test('an unexpected retry failure names the credit note problem only while credit note posting is on', { skip }, async () => {
+  await withOrder(async (s) => {
+    const refundId = await refundOfTwo(s, { journals: 'posted' })
+    await kill(s, refundId, 'FAILED')
+    // The write that finishes the refund is refused by the database: the retry ends in its catch.
+    await s.db.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION refuse_refund_finish() RETURNS trigger AS $$ BEGIN IF NEW.id = '${refundId}' AND NEW.accounting_retry_required = false THEN RAISE EXCEPTION 'refund finish refused'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql`)
+    await s.db.$executeRawUnsafe('CREATE TRIGGER refuse_refund_finish BEFORE UPDATE ON sales_order_refunds FOR EACH ROW EXECUTE FUNCTION refuse_refund_finish()')
+    try {
+      await withPostingOff(s, async () => {
+        const off = await retry(refundId)
+        assert.equal(off.success, false)
+        assert.match(off.error!, /refund finish refused/)
+        assert.doesNotMatch(off.error!, /CREDIT NOTE NOT SENT/)
+      })
+      const on = await retry(refundId)
+      assert.match(on.error ?? '', /CREDIT NOTE NOT SENT/)
+    } finally {
+      await s.db.$executeRawUnsafe('DROP TRIGGER IF EXISTS refuse_refund_finish ON sales_order_refunds')
+    }
+  })
+})
+
+test('a waiting chargeback whose credit note was marked handled is neither "still pending retry" nor a hidden retry', { skip }, async () => {
+  await withOrder(async (s) => {
+    const refundId = await refundOfTwo(s, { journals: 'pending' })
+    await s.db.salesOrderRefund.update({ where: { id: refundId }, data: { chargeback: true } })
+    await kill(s, refundId, 'CANCELLED without proof')
+    await retry(refundId)
+    const { raiseChargebackForReversedOrder } = await actions()
+    const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
+    const ask = () => raiseChargebackForReversedOrder(s.orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS })
+    const { collectAccountingInvariantRows } = await import('@/lib/domain/accounting/invariants')
+    const marked = async () => (await collectAccountingInvariantRows()).markedHandledCreditNoteRefundIds?.has(refundId) ?? false
+    assert.equal((await ask()).error, 'chargeback exists but its accounting reversal is still pending retry')
+    assert.equal(await marked(), false)
+    await takeAndMark((await openRow(s, refundId)).id)
+    assert.equal((await retry(refundId)).error, UNSETTLED)
+    assert.deepEqual(await ask(), { raised: false, reason: 'chargeback already exists' })
+    assert.equal(await marked(), true)
+  })
+})

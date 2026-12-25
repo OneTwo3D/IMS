@@ -1,5 +1,5 @@
 import type { Prisma, PurchaseOrderStatus } from '@/app/generated/prisma/client'
-import { loadPurchaseOrderLineLandedQty, PO_LANDED_QTY_EPSILON, purchaseOrderLineUngatedRemainderNumber } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { loadPurchaseOrderLineLandedQty, PO_LANDED_QTY_EPSILON, purchaseOrderLineRemainderNumber, purchaseOrderLineOrdinaryLandedQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { findLiveAsnBlocks, type LiveAsnBlock } from '@/lib/domain/wms/po-receipt-asn-guard'
 import { validatePurchaseOrderStatusTransition } from '@/lib/domain/workflows/action-guards'
 import { roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
@@ -141,7 +141,7 @@ export async function retirePurchaseOrderLocked(
     select: {
       status: true,
       reference: true,
-      lines: { select: { id: true, qty: true, qtyReceived: true, product: { select: { sku: true } } } },
+      lines: { select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, product: { select: { sku: true } } } },
       freightCostLines: { select: { amountBase: true } },
       landedCostLinks: {
         where: { ...CONTRIBUTING_LANDED_COST_LINK_WHERE },
@@ -173,8 +173,10 @@ export async function retirePurchaseOrderLocked(
   const lineLanded = po.lines.map((line) => {
     const landed = landedByLine.get(line.id)?.qtyNumber ?? 0
     landedQty += landed
-    droppedQty += Math.max(0, purchaseOrderLineUngatedRemainderNumber({ lineQty: Number(line.qty), landedQty: landed }))
-    return { id: line.id, sku: line.product?.sku ?? null, landedQty: landed }
+    const facts = { qty: Number(line.qty), qtyReopened: Number(line.qtyReopened), qtyReplaced: Number(line.qtyReplaced) }
+    // Ordered units only, on both figures: freight is spread over, and bills are compared with, each original unit once.
+    droppedQty += Math.max(0, purchaseOrderLineRemainderNumber(facts, landed).ordinarySigned)
+    return { id: line.id, sku: line.product?.sku ?? null, landedQty: purchaseOrderLineOrdinaryLandedQty(facts, landed).toNumber() }
   })
   const keptReceivedStock = landedQty > PO_LANDED_QTY_EPSILON
 

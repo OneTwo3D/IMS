@@ -112,7 +112,7 @@ const product = (id: string, sku: string, externalProductId: bigint, type = 'SIM
 })
 const L = (productId: string, quantity: number): Level => ({ productId, warehouseId: 'w1', quantity, reservedQty: 0 })
 const poLine = (id: string, productId: string, lineEta: Date | null, headerEta: Date | null, qty = 10, received = 0) => ({
-  id, productId, qty, qtyReceived: received, qtyReturned: 0, expectedDelivery: lineEta, po: { expectedDelivery: headerEta },
+  id, productId, qty, qtyReceived: received, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0, expectedDelivery: lineEta, po: { expectedDelivery: headerEta },
 })
 
 function reset(list: Level[]) {
