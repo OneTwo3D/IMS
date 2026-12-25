@@ -11,7 +11,7 @@ import { checkoutShop } from '../helpers/cart-checkout-fixtures'
  *   arm 2  ten baskets and three units: exactly three start
  *   arm 3  two starts of one basket: one checkout, and both calls answer it (20 times)
  *   arm 4  baskets with the products A,B and B,A at once: no deadlock (20 times)
- *   arm 5  an edit racing a start: afterwards no live checkout, or one of the basket's current version (20 times)
+ *   arm 5  an edit racing a start, the order forced, each in half of the rounds: afterwards no live checkout (20 times)
  *
  * The providers are stand-ins: nothing here reaches a network.
  */
@@ -90,21 +90,59 @@ test('arm 4: two baskets with the same two products in opposite order', { skip: 
   assert.equal((await holds(a)).length, 2 * TIMES)
 })
 
-test('arm 5: an edit racing a start', { skip: !RUN }, async () => {
+/** How many sessions of this database wait for a lock. */
+const lockWaiters = async () => Number((await shop.db.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`)[0]!.n)
+
+async function waitersReach(count: number) {
+  for (let i = 0; i < 500; i += 1) {
+    if (await lockWaiters() >= count) return
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.fail(`never ${count} sessions waiting for a lock`)
+}
+
+/**
+ * Runs both while a third transaction holds the basket's row: `first` is queued for the row before `second` is started, and Postgres serves them in
+ * that order, so the order is chosen and both are still in flight together.
+ */
+async function queuedOnTheBasket<A, B>(cartId: string, first: () => Promise<A>, second: () => Promise<B>): Promise<[A, B]> {
+  let release!: () => void
+  const released = new Promise<void>((resolve) => { release = resolve })
+  let locked!: () => void
+  const held = new Promise<void>((resolve) => { locked = resolve })
+  const holder = shop.db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "carts" WHERE "id" = ${cartId} FOR UPDATE`
+    locked()
+    await released
+  }, { maxWait: 10_000, timeout: 20_000 })
+  await held
+  let both: Promise<[A, B]>
+  try {
+    const a = first()
+    await waitersReach(1)
+    const b = second()
+    await waitersReach(2)
+    both = Promise.all([a, b])
+  } finally {
+    release()
+    await holder
+  }
+  return both
+}
+
+test('arm 5: an edit racing a start, each order in half of the rounds', { skip: !RUN }, async () => {
   const id = await stocked('raced', 1000)
-  const outcomes = new Set<string>()
   for (let i = 0; i < TIMES; i += 1) {
     const cart = await shop.basket([{ productId: id, quantity: 1 }])
     const edit = () => shop.service.replaceCartLines(cart.id, cart.owner, cart.view.version, [{ productId: id, quantity: 2 }])
-    // Either goes first: the edit waits a little in every other round, so that both orders happen.
-    const [result, edited] = await Promise.all([start(cart), new Promise((resolve) => setTimeout(resolve, i % 2 === 0 ? 0 : i)).then(edit)])
-    assert.ok(edited.ok, JSON.stringify(edited))
-    const current = (await shop.db.cart.findUniqueOrThrow({ where: { id: cart.id } })).version
-    const live = (await shop.checkouts(cart.id)).filter((row) => row.status === 'STARTED')
-    for (const row of live) assert.equal(row.cartVersion, current, `round ${i}: ${JSON.stringify(result)}`)
-    for (const row of await shop.checkouts(cart.id)) assert.equal(row.holds.length, row.status === 'STARTED' ? 1 : 0, `round ${i}`)
-    outcomes.add(result.ok ? 'started' : result.code)
+    const editFirst = i % 2 === 0
+    // The start is priced outside the lock either way: with the edit first it has priced the old basket and must notice under the lock.
+    const [result, edited] = editFirst
+      ? await queuedOnTheBasket(cart.id, edit, () => start(cart)).then(([e, s]) => [s, e] as const)
+      : await queuedOnTheBasket(cart.id, () => start(cart), edit)
+    assert.ok(edited.ok, `round ${i}: ${JSON.stringify(edited)}`)
+    // An edit that came first leaves the start a basket of another total; a start that came first is cancelled by the edit.
+    assert.equal(result.ok ? 'started' : result.code, editFirst ? 'total_changed' : 'started', `round ${i}`)
+    assert.deepEqual((await shop.checkouts(cart.id)).map((row) => [row.status, row.holds.length]), editFirst ? [] : [['CANCELLED', 0]], `round ${i}`)
   }
-  // An edit that came first leaves the start a basket of another total.
-  for (const outcome of outcomes) assert.ok(['started', 'total_changed'].includes(outcome), outcome)
 })

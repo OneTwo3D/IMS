@@ -198,8 +198,16 @@ test('starting a checkout', { skip }, async (t) => {
     }
   })
 
-  await t.test('a foreign-currency quote with no exchange rate is refused', async () => {
+  await t.test('a foreign-currency basket with no exchange rate is not started, and the support check is a second guard', async () => {
     const { cart } = await two('no-rate')
+    // Without a rate the engine prices no line, so a start answers incomplete before the support check is reached.
+    const foreign = await two('no-rate-eur')
+    await db.cart.update({ where: { id: foreign.cart.id }, data: { currency: 'EUR' } })
+    const before = await rowCounts()
+    const result = await start(foreign.cart, TOTAL, { overrides: { fx: { ok: false } } }, { currency: 'EUR' })
+    assert.ok(!result.ok && result.code === 'incomplete', JSON.stringify(result))
+    assert.ok(result.quote.status === 'incomplete' && result.quote.reasons.includes('no_exchange_rate'), JSON.stringify(result.quote))
+    assert.deepEqual(await rowCounts(), before)
     const quoted = await totalOf(cart, {})
     assert.deepEqual(checkoutSupport(quoted, cart.view), { ok: true })
     const answer = checkoutSupport({ ...quoted, currency: 'EUR', fxRateToBase: null }, cart.view)
@@ -539,6 +547,25 @@ test('starting a checkout', { skip }, async (t) => {
       assert.equal((await checkouts(cart.id)).length, 1)
     })
   }
+
+  await t.test('a checkout that reaches payment while another start is pricing stops that start', async () => {
+    const { cart, productId } = await two('paying-meanwhile')
+    const first = started(await start(cart))
+    await db.product.update({ where: { id: productId }, data: { salesPriceBase: '20.00' } })
+    const result = refused(await start(cart, '52.74', {
+      whilePricing: async () => { await db.cartCheckout.update({ where: { id: first.checkout.id }, data: { status: 'PAYMENT_PENDING' } }) },
+    }), 'checkout_in_progress')
+    assert.deepEqual(result.details, { status: 'PAYMENT_PENDING' })
+    assert.deepEqual((await checkouts(cart.id)).map((row) => [row.id, row.status, row.holds.length]), [[first.checkout.id, 'PAYMENT_PENDING', 1]])
+  })
+
+  await t.test('a contact removed while the basket is priced, without a new version, is contact_missing', async () => {
+    const { cart } = await two('erased-meanwhile')
+    const before = await rowCounts()
+    const result = refused(await start(cart, TOTAL, { whilePricing: async () => { await db.cart.update({ where: { id: cart.id }, data: { contactEmail: null } }) } }), 'contact_missing')
+    assert.deepEqual(result.details, { missing: ['contact.email'] })
+    assert.deepEqual(await rowCounts(), before)
+  })
 
   await t.test('the frozen quote holds nothing personal', async () => {
     const personal = {

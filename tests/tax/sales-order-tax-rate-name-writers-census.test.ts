@@ -76,7 +76,7 @@ function isTransactionCallback(fn: ts.SignatureDeclaration): boolean {
 /**
  * Whether `tx` at `node` is the parameter of a `$transaction` callback: the innermost function that has a parameter `tx` is one, and nothing in it
  * declares another `tx` (a `const`, `let`, `var` or catch binding anywhere in that callback is refused, whatever its block) or assigns to it
- * (`tx = db`, `tx ||= db`, a destructuring assignment).
+ * (`tx = db`, `tx ||= db`, a destructuring assignment, `for (tx of …)` or `for (tx in …)`).
  */
 function transactionTx(node: ts.Node): boolean {
   for (let at: ts.Node = node.parent; at; at = at.parent) {
@@ -84,6 +84,8 @@ function transactionTx(node: ts.Node): boolean {
     if (!isTransactionCallback(at)) return false
     const rebinds = (inner: ts.Node): boolean =>
       (ts.isVariableDeclaration(inner) && namesTx(inner.name)) ||
+      // A loop over an existing name assigns to it; a loop with its own declaration is the line above.
+      ((ts.isForOfStatement(inner) || ts.isForInStatement(inner)) && !ts.isVariableDeclarationList(inner.initializer) && assignsTx(inner.initializer)) ||
       (ts.isBinaryExpression(inner) && inner.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && inner.operatorToken.kind <= ts.SyntaxKind.LastAssignment && assignsTx(inner.left)) ||
       (ts.forEachChild(inner, rebinds) ?? false)
     return !rebinds(at)
@@ -349,6 +351,9 @@ test('the detector accepts a locked writer and reports each unlocked shape', () 
     ['tx assigned anew', `tx = db\n  await makeInTx(tx, w)`],
     ['tx assigned where unset', `tx ||= db\n  await makeInTx(tx, w)`],
     ['tx assigned by a pattern', `;({ tx } = input)\n  await makeInTx(tx, w)`],
+    ['tx the variable of a for-of', `for (tx of clients) await makeInTx(tx, w)`],
+    ['tx the variable of a for-in', `for (tx in input) await makeInTx(tx, w)`],
+    ['tx bound by a pattern in a for-of', `for ([tx] of pairs) await makeInTx(tx, w)`],
     ['nested parentheses in the parameters', `const run = async (tx: T, g = h()) => makeInTx(tx, w)\n  await run(db)`],
   ] as const) {
     assert.equal(callsOutsideTransaction(`await db.$transaction(async (tx) => {\n  ${inner}\n})`, 'makeInTx').outside.length, 1, label)

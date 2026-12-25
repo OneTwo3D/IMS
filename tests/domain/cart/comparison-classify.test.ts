@@ -20,7 +20,7 @@ function quoteOf(over: Q = {}): CompleteQuote {
     lines: [{
       productId: 'p1', sku: 'SKU-1', description: 'Widget', quantity: 1, unitPrice: unit, priceSource: 'converted', onSale: false, regularUnitPrice: unit,
       ruleDiscount: '0.00', couponDiscount: discount, net: unit, rulePriceChange: '0.00', taxRateId: 't', taxRate: '0.2', tax: '2.0000',
-      hsCodes: [], countryOfOrigin: null, weightKg: null, categoryIds: [], categoryIdsWithAncestors: [],
+      hsCodes: [], countryOfOrigin: null, weightKg: null, categoryIds: [], categoryIdsWithAncestors: [], virtual: false,
     }],
     fees: [{ kind: 'duty_flat', label: 'Duty', net: duty, taxable: true, taxRateId: 't', taxRate: '0.2', tax: '0.6000', components: null }],
     shipping: { optionId: 'o', label: 'Courier', courierKey: null, net: shipping, taxRateId: 't', taxRate: '0.2', tax: '1.0000' },
