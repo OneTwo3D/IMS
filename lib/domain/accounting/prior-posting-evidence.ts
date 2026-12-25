@@ -9,6 +9,7 @@ import {
   isShadowedObligation,
   type LedgerStandingRow,
 } from '@/lib/domain/accounting/ledger-standing'
+import { emptiedWithoutKeyWhere } from '@/lib/domain/accounting/retained-payload-evidence'
 
 /**
  * o3d-d0pd — WHAT AN ALREADY-PRESENT CHECK HAS TO PROVE BEFORE IT RAISES A SECOND ROW.
@@ -212,13 +213,16 @@ export function priorAttemptsWhere(scope: {
   referenceId: string
   idempotencyKey: string
 }): Prisma.AccountingSyncLogWhereInput {
+  const byKey = { payload: { path: ['_idempotencyKey'], equals: scope.idempotencyKey } }
+  // A row data retention emptied before the key was kept has no key to match (retained-payload-evidence.ts).
+  const emptied = emptiedWithoutKeyWhere(scope)
   return {
     connector: scope.connector,
     type: scope.type as Prisma.AccountingSyncLogWhereInput['type'],
     referenceType: scope.referenceType,
     referenceId: scope.referenceId,
     // NO status filter. That absence is the whole change.
-    payload: { path: ['_idempotencyKey'], equals: scope.idempotencyKey },
+    ...(emptied ? { OR: [byKey, emptied] } : byKey),
   }
 }
 

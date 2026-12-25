@@ -73,6 +73,7 @@ import {
   purchaseOrderLineCreditableReturnedQty,
   type PoLineQty,
   resolvePurchaseOrderLineOutstandingQty,
+  purchaseOrderLineAwaitingReplacementQty,
   type PurchaseOrderLineLandedQty,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { isShortNoteOver, loadCurrentShortNotes } from '@/lib/domain/purchasing/po-line-short-note'
@@ -93,7 +94,7 @@ import { validateRecordSupplierCreditNote, buildSupplierCreditNoteSyncPayload, r
 import { CREDIT_CAP_BILL_SELECT, PurchaseBillBelowPostedCreditError, exceedsCreditRoom, postedSupplierCreditForeign, supplierCreditCeilingForeign } from '@/lib/domain/purchasing/supplier-credit-cap'
 import { recordTransitSubledgerMovement } from '@/lib/domain/accounting/transit-subledger-movement'
 import { receiptJournalAmount } from '@/lib/domain/accounting/receipt-journal-amount'
-import { recordGrirBill, recordGrirBillEdit, recordGrirReceipt, recordGrirReturnCreditNote, returnCreditAllocation, returnCreditScope } from '@/lib/domain/accounting/grir-subledger-movement'
+import { recordGrirBill, recordGrirBillEdit, recordGrirReceipt, recordGrirReplacementReceipt, recordGrirReturnCreditNote, returnCreditAllocation, returnCreditScope } from '@/lib/domain/accounting/grir-subledger-movement'
 import { settlementStatus, type PaymentSyncRow, type SettlementVerdict } from '@/lib/domain/accounting/settlement-status'
 import { readPayloadRegisteredAmount } from '@/lib/domain/accounting/registered-amount'
 import {
@@ -206,6 +207,8 @@ import {
   settleCloseShortRevaluation,
   type RetireOutcome,
 } from '@/lib/domain/purchasing/po-close-short'
+import { loadReplacementRows, markReplacementRowReplaced } from '@/lib/domain/purchasing/replacement-receipt'
+import { drawFromReplacementRows, splitReceiptQuantity, type ReplacementDraw } from '@/lib/domain/purchasing/replacement-value'
 import { assertFinitePurchaseReceiptUnitCost } from '@/lib/domain/purchasing/purchase-receipt-cost'
 import { sumReceiptQtyByPoLine } from '@/lib/domain/purchasing/receipt-quantities'
 import { billNetPayableBase, billNetPayableForeign } from '@/lib/domain/purchasing/bill-net-payable'
@@ -298,6 +301,8 @@ export type PoLineRow = {
   qtyKept: number       // what the supplier may bill (purchaseOrderLineKeptQty)
   qtyOrdinaryReceived: number    // received, replacements left out
   qtyCreditableReturned: number  // returned units the supplier is to credit
+  qtyAwaitingReplacement: number // replacements still to arrive (part of qtyToReceive); 0 on a cancelled or closed order
+  qtyToAnnounce: number          // ordered units still to come: what a warehouse notice (ASN) sends, never replacements
   sortOrder: number
   /** The line's own estimated delivery (ISO), or null when it inherits the order's. */
   expectedDelivery: string | null
@@ -669,7 +674,7 @@ function mapPoRow(po: {
   shippingProvider: string | null
   supplier: { name: string; prepaid: boolean }
   destinationWarehouse: { name: string } | null
-  lines: { id: string; qtyReceived: unknown; qtyReturned: unknown }[]
+  lines: { id: string; qtyReceived: unknown; qtyReturned: unknown; qtyReopened: unknown; qtyReplaced: unknown }[]
   _count: { invoices: number; returns: number }
 }, approvalThreshold: Prisma.Decimal | null = null): PoRow {
   const approval = evaluatePoApproval({
@@ -677,8 +682,10 @@ function mapPoRow(po: {
     approvedAt: po.approvedAt, approvedTotalBase: po.approvedTotalBase as MoneyLike | null, approvedSupplierId: po.approvedSupplierId, approvedCurrency: po.approvedCurrency,
   }, approvalThreshold)
   const anyReturned = po.lines.some((l) => Number(l.qtyReturned) > 0)
+  // Goods awaited from the supplier mean the order is not "all returned", whatever came back.
   const allReturned = po.lines.length > 0 && po.lines.every(
-    (l) => Number(l.qtyReceived) > 0 && Number(l.qtyReturned) >= Number(l.qtyReceived),
+    (l) => Number(l.qtyReceived) > 0 && Number(l.qtyReturned) >= Number(l.qtyReceived)
+      && purchaseOrderLineAwaitingReplacementQty({ qtyReopened: Number(l.qtyReopened), qtyReplaced: Number(l.qtyReplaced) }).lte(0),
   )
   return {
     id: po.id,
@@ -758,6 +765,7 @@ function mapLine(l: {
   const qty = Number(l.qty)
   const qtyReceived = Number(l.qtyReceived)
   const qtyReturned = Number(l.qtyReturned)
+  const outstanding = resolvePurchaseOrderLineOutstandingQty({ qty, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced, landed, poStatus })
   return {
     id: l.id,
     productId: l.productId,
@@ -786,7 +794,9 @@ function mapLine(l: {
     // Ordered units only: what a close would drop.
     qtyNotArrived: Math.max(0, purchaseOrderLineRemainderNumber({ qty, qtyReopened: Number(l.qtyReopened), qtyReplaced: Number(l.qtyReplaced) }, landed.qtyNumber).ordinarySigned),
     // What a receipt takes: replacements included.
-    qtyToReceive: resolvePurchaseOrderLineOutstandingQty({ qty, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced, landed, poStatus }).total.toNumber(),
+    qtyToReceive: outstanding.total.toNumber(),
+    qtyAwaitingReplacement: outstanding.awaitingReplacement.toNumber(),
+    qtyToAnnounce: outstanding.ordinary.toNumber(),
     qtyRemaining: Math.max(0, qtyReceived - qtyReturned),
     qtyReopened: Number(l.qtyReopened),
     qtyReplaced: Number(l.qtyReplaced),
@@ -3204,7 +3214,10 @@ export async function receivePurchaseOrder(
       ? await db.stockMovement.findFirst({ where: { idempotencyKey: { startsWith: `purchase-receipt:${idempotencyToken}:` } }, select: { id: true } })
       : null
     const fxFromRateTableOnly = system?.systemImportToken === SYSTEM_IMPORT && options?.fxFromRateTableOnly === true
-    if (!alreadyCommitted && !fxFromRateTableOnly) {
+    // A receipt of replacement units only needs no exchange rate: they come back at the value that left. Decided from the unlocked read, and
+    // checked again under the lock below.
+    const replacementOnly = [...receiveByPoLine.keys()].every((poLineId) => requirePoLineOutstandingQty(earlyOutstanding, poLineId).ordinary.lte(0))
+    if (!alreadyCommitted && !fxFromRateTableOnly && !replacementOnly) {
       try {
         // MED-A: a manual receipt always asks Xero (an operator is waiting, and a prepayment may have been recorded a moment ago).
         purchaseFxChecks = await preparePurchaseReceiptFx([id], { cache: 'manual' })
@@ -3260,6 +3273,7 @@ export async function receivePurchaseOrder(
         select: {
           reference: true,
           status: true,
+          receivedAt: true,
           subtotalBase: true,
           lines: {
             select: {
@@ -3312,9 +3326,52 @@ export async function receivePurchaseOrder(
         throw new Error(canFullyReceive.error)
       }
 
+      // Re-validate outstanding qty under lock — the pre-tx check used a
+      // stale snapshot that concurrent receipts could have advanced past. mgyk:
+      // validate the SUMMED qty per PO line (a line may be split across warehouses).
+      //
+      // o3d-papk: read under the purchase_orders row lock taken above, on the TRANSACTION client. Every
+      // writer of a PO line's credit columns (alignment, the book-in, the retirement disposal) holds this
+      // same row first, so no line lock is needed and none is added.
+      const lockedLineMap = new Map(currentPo.lines.map((line) => [line.id, line]))
+      const lockedOutstanding = await loadPurchaseOrderLineOutstandingQty(
+        tx,
+        currentPo.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: currentPo.status })),
+      )
+      for (const [poLineId, totalQty] of sumReceiptQtyByPoLine(linesWithQty)) {
+        const poLine = lockedLineMap.get(poLineId)
+        // An edit that committed between the page load and this lock can have rebuilt the line set (an edit before the first
+        // receipt does): the receipt is refused plainly, with nothing written.
+        if (!poLine) throw new Error('Invalid PO line: this order was changed while you were receiving. Reload the page and try again.')
+        const outstanding = requirePoLineOutstandingQty(lockedOutstanding, poLineId).total
+        if (roundQuantity(totalQty, 6).greaterThan(roundQuantity(outstanding, 6))) {
+          throw new Error(`Cannot receive more than outstanding qty (${roundQuantity(outstanding, 6).toNumber()}) for line ${poLineId}`)
+        }
+      }
+
+      // Which units these are: the ordered ones first, then the replacements (oldest return first). Split per receipt row, in row order.
+      const unsplit = new Map([...lockedOutstanding].map(([poLineId, o]) => [poLineId, { ordinary: o.ordinary, awaiting: o.awaitingReplacement }]))
+      const splits = linesWithQty.map((rl) => {
+        const outstanding = unsplit.get(rl.poLineId)
+        const qty = roundQuantity(rl.qtyReceived, 6)
+        if (!outstanding) return { ordinary: qty, replacement: toDecimal(0) }
+        const split = splitReceiptQuantity(outstanding, qty)
+        outstanding.ordinary = outstanding.ordinary.sub(split.ordinary)
+        outstanding.awaiting = outstanding.awaiting.sub(split.replacement)
+        if (split.replacement.gt(0) && qty.decimalPlaces() > 4) throw new Error('A quantity that includes replacements can have at most 4 decimal places')
+        return split
+      })
+      const receivesOrdinary = splits.some((split) => split.ordinary.gt(0))
+      // The exchange-rate preparation was skipped for a replacement-only receipt; ordered units are never valued without it.
+      if (replacementOnly && receivesOrdinary) throw new Error('This order was changed while you were receiving. Reload the page and try again.')
+      const replacementRows = await loadReplacementRows(tx, [...new Set(linesWithQty.filter((_, i) => splits[i]!.replacement.gt(0)).map((rl) => rl.poLineId))])
+
       // Per-event FX: the goods unit cost at the locked rate, under the PO row lock (null = switch off or a base-currency order: the PO rate, as
       // before). Refuses (rolls back, nothing written) on a missing fx_rates rate, an unmapped variance account or a prepayment not read.
-      const fxValuation = await resolveReceiptFxValuation(tx, { poId: id, at: receiptInstant, checks: purchaseFxChecks, tableRateOnly: fxFromRateTableOnly })
+      // Replacement units alone are not valued at any rate of today: they carry the value that left.
+      const fxValuation = receivesOrdinary
+        ? await resolveReceiptFxValuation(tx, { poId: id, at: receiptInstant, checks: purchaseFxChecks, tableRateOnly: fxFromRateTableOnly })
+        : null
 
       // THE ONE ALLOCATION (landed-cost-allocation.ts): the same cost recalculation will compute for these
       // units, so a receipt followed by a recalculation with unchanged cost lines posts nothing. A negative
@@ -3350,29 +3407,6 @@ export async function receivePurchaseOrder(
       // commit (an activity write uses its own connection) and returned to the operator.
       const creditFloorByPoLine = new Map<string, FlooredLandedCreditEntry>()
 
-      // Re-validate outstanding qty under lock — the pre-tx check used a
-      // stale snapshot that concurrent receipts could have advanced past. mgyk:
-      // validate the SUMMED qty per PO line (a line may be split across warehouses).
-      //
-      // o3d-papk: read under the purchase_orders row lock taken above, on the TRANSACTION client. Every
-      // writer of a PO line's credit columns (alignment, the book-in, the retirement disposal) holds this
-      // same row first, so no line lock is needed and none is added.
-      const lockedLineMap = new Map(currentPo.lines.map((line) => [line.id, line]))
-      const lockedOutstanding = await loadPurchaseOrderLineOutstandingQty(
-        tx,
-        currentPo.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: currentPo.status })),
-      )
-      for (const [poLineId, totalQty] of sumReceiptQtyByPoLine(linesWithQty)) {
-        const poLine = lockedLineMap.get(poLineId)
-        // An edit that committed between the page load and this lock can have rebuilt the line set (an edit before the first
-        // receipt does): the receipt is refused plainly, with nothing written.
-        if (!poLine) throw new Error('Invalid PO line: this order was changed while you were receiving. Reload the page and try again.')
-        const outstanding = requirePoLineOutstandingQty(lockedOutstanding, poLineId).total
-        if (roundQuantity(totalQty, 6).greaterThan(roundQuantity(outstanding, 6))) {
-          throw new Error(`Cannot receive more than outstanding qty (${roundQuantity(outstanding, 6).toNumber()}) for line ${poLineId}`)
-        }
-      }
-
       const createdReceipt = await tx.purchaseReceipt.create({
         select: { id: true },
         data: {
@@ -3383,10 +3417,11 @@ export async function receivePurchaseOrder(
           ...(idempotencyToken ? { externalKey: manualReceiptKey(idempotencyToken) } : {}),
           ...(fxValuation ? { fxRateToBase: fxValuation.storedRateToBase, fxRateSource: fxValuation.source } : {}),
           lines: {
-            create: linesWithQty.map((rl) => ({
+            create: linesWithQty.map((rl, i) => ({
               poLineId: rl.poLineId,
               qtyReceived: rl.qtyReceived,
               warehouseId: rl.warehouseId || null,
+              ...(splits[i]!.replacement.gt(0) ? { qtyReplacement: splits[i]!.replacement.toFixed(4) } : {}),
             })),
           },
         },
@@ -3401,16 +3436,13 @@ export async function receivePurchaseOrder(
       // debit equals the sum of the cost-layer values (qty * Decimal unitCostBase)
       // rather than a float running total (cogs-audit scjz.11).
       let totalReceiptValue = toDecimal(0)
+      // Replacement units: the journal amount and sub-ledger amounts are the drawn shares of what their return posted, not a valuation.
+      let replacementValue = toDecimal(0)
+      const grirReplacementLines: Array<{ poLineId: string; qty: Prisma.Decimal; value: Prisma.Decimal }> = []
       for (const [receiptLineIndex, rl] of linesWithQty.entries()) {
         const poLine = currentPo.lines.find((l) => l.id === rl.poLineId)
         if (!poLine) continue
 
-        const unitCostBaseInput = grossUnitCostBaseByLine.get(poLine.id) ?? poLine.unitCostBase
-        assertFinitePurchaseReceiptUnitCost(unitCostBaseInput, {
-          poLineId: poLine.id,
-          poRef: currentPo.reference,
-        })
-        const unitCostBase = toDecimal(unitCostBaseInput)
         // rf0l: round the received qty to the 6dp engine scale ONCE and reuse it
         // everywhere (movement, cost layer, stock level, PO line) so the cost
         // layer never drifts from the stock level. The shared createCostLayer
@@ -3421,80 +3453,120 @@ export async function receivePurchaseOrder(
         // movement/layer/stock row.
         if (qtyReceived.lte(0)) continue
         const qtyReceivedStr = qtyReceived.toFixed(6)
-        totalReceiptValue = addMoney(totalReceiptValue, multiplyMoney(qtyReceived, unitCostBase))
-        const floor = floorByPoLine.get(poLine.id)
-        if (floor) {
-          const previous = creditFloorByPoLine.get(poLine.id)
-          const unabsorbedBase = unabsorbedBaseForQty(floor.unflooredGrossUnitCostBase, qtyReceived)
-          creditFloorByPoLine.set(poLine.id, {
-            label: poLine.product?.sku ?? poLine.id,
-            unabsorbedBase: previous ? previous.unabsorbedBase.add(unabsorbedBase) : unabsorbedBase,
-            unflooredGrossUnitCostBase: floor.unflooredGrossUnitCostBase,
+        const split = splits[receiptLineIndex]!
+
+        // One movement and one cost layer per part: the ordered units at this receipt's cost, then each drawn value row of the replacements.
+        const parts: Array<{ qty: Prisma.Decimal; unitCostBase: Prisma.Decimal; draw: ReplacementDraw | null }> = []
+        if (split.ordinary.gt(0)) {
+          const unitCostBaseInput = grossUnitCostBaseByLine.get(poLine.id) ?? poLine.unitCostBase
+          assertFinitePurchaseReceiptUnitCost(unitCostBaseInput, {
+            poLineId: poLine.id,
+            poRef: currentPo.reference,
           })
+          const unitCostBase = toDecimal(unitCostBaseInput)
+          parts.push({ qty: split.ordinary, unitCostBase, draw: null })
+          totalReceiptValue = addMoney(totalReceiptValue, multiplyMoney(split.ordinary, unitCostBase))
+          const floor = floorByPoLine.get(poLine.id)
+          if (floor) {
+            const previous = creditFloorByPoLine.get(poLine.id)
+            const unabsorbedBase = unabsorbedBaseForQty(floor.unflooredGrossUnitCostBase, split.ordinary)
+            creditFloorByPoLine.set(poLine.id, {
+              label: poLine.product?.sku ?? poLine.id,
+              unabsorbedBase: previous ? previous.unabsorbedBase.add(unabsorbedBase) : unabsorbedBase,
+              unflooredGrossUnitCostBase: floor.unflooredGrossUnitCostBase,
+            })
+          }
+        }
+        if (split.replacement.gt(0)) {
+          const rows = replacementRows.get(poLine.id) ?? []
+          for (const draw of drawFromReplacementRows(rows, split.replacement)) {
+            // The next receipt row of this line starts where this one stopped.
+            const row = rows.find((candidate) => candidate.id === draw.rowId)!
+            row.qtyReplaced = row.qtyReplaced.add(draw.qty)
+            parts.push({ qty: draw.qty, unitCostBase: draw.unitCostBase, draw })
+            replacementValue = addMoney(replacementValue, draw.postedAmount)
+            grirReplacementLines.push({ poLineId: poLine.id, qty: draw.qty, value: draw.grirAmount })
+          }
         }
 
-        await tx.stockMovement.create({
-          data: {
-            type: 'PURCHASE_RECEIPT',
-            productId: poLine.productId,
-            toWarehouseId: rl.warehouseId,
-            qty: qtyReceivedStr,
-            ...buildStockMovementValueFields({ qty: qtyReceived, unitCostBase }),
-            note: `Received against ${currentPo.reference}`,
-            referenceType: 'PurchaseOrder',
-            referenceId: id,
-            // opys: dedup anchor for double-submit. Deterministic per (token, line
-            // index): the same submission retried with the same lines collides on the
-            // unique idempotencyKey and is caught by the pre-check above. Stable across
-            // retries because the parsed line order is stable for the same input.
-            idempotencyKey: idempotencyToken
-              ? `purchase-receipt:${idempotencyToken}:${receiptLineIndex}`
-              : null,
-          },
-        })
-
-        // o3d-chs1h: the stock row is taken BEFORE the cost layer is written, the same direction the supplier return
-        // (stock_levels, then cost_layers) and the WMS alignment take them in, so a receipt of one PO and a return of
-        // another for the same product and warehouse cannot cycle. The reporting-evidence trigger checks at COMMIT, so
-        // the order inside the transaction does not matter to it.
-        await tx.stockLevel.upsert({
-          where: {
-            productId_warehouseId: {
+        for (const [partIndex, part] of parts.entries()) {
+          await tx.stockMovement.create({
+            data: {
+              type: 'PURCHASE_RECEIPT',
               productId: poLine.productId,
-              warehouseId: rl.warehouseId,
+              toWarehouseId: rl.warehouseId,
+              qty: part.qty.toFixed(6),
+              ...buildStockMovementValueFields({ qty: part.qty, unitCostBase: part.unitCostBase }),
+              note: part.draw ? `Replacement received against ${currentPo.reference}` : `Received against ${currentPo.reference}`,
+              referenceType: 'PurchaseOrder',
+              referenceId: id,
+              // opys: dedup anchor for double-submit. Deterministic per (token, line
+              // index, part): the same submission retried with the same lines collides on the
+              // unique idempotencyKey and is caught by the pre-check above. Stable across
+              // retries because the parsed line order is stable for the same input.
+              idempotencyKey: idempotencyToken
+                ? `purchase-receipt:${idempotencyToken}:${receiptLineIndex}${partIndex > 0 ? `:r${partIndex}` : ''}`
+                : null,
             },
-          },
-          create: {
+          })
+
+          // o3d-chs1h: the stock row is taken BEFORE the cost layer is written, the same direction the supplier return
+          // (stock_levels, then cost_layers) and the WMS alignment take them in, so a receipt of one PO and a return of
+          // another for the same product and warehouse cannot cycle. The reporting-evidence trigger checks at COMMIT, so
+          // the order inside the transaction does not matter to it.
+          if (partIndex === 0) {
+            await tx.stockLevel.upsert({
+              where: {
+                productId_warehouseId: {
+                  productId: poLine.productId,
+                  warehouseId: rl.warehouseId,
+                },
+              },
+              create: {
+                productId: poLine.productId,
+                warehouseId: rl.warehouseId,
+                quantity: qtyReceivedStr,
+                reservedQty: 0,
+              },
+              update: {
+                quantity: { increment: qtyReceivedStr },
+              },
+            })
+          }
+
+          await createCostLayer(tx, {
             productId: poLine.productId,
             warehouseId: rl.warehouseId,
-            quantity: qtyReceivedStr,
-            reservedQty: 0,
-          },
-          update: {
-            quantity: { increment: qtyReceivedStr },
-          },
-        })
-
-        await createCostLayer(tx, {
-          productId: poLine.productId,
-          warehouseId: rl.warehouseId,
-          qty: qtyReceived,
-          unitCostBase,
-          poLineId: poLine.id,
-          isOpeningStock: false,
-          ...purchaseFxLayerFields(fxValuation, poLine.id),
-        })
+            qty: part.qty,
+            unitCostBase: part.unitCostBase,
+            poLineId: poLine.id,
+            isOpeningStock: false,
+            ...(part.draw
+              ? {
+                replacementValueId: part.draw.rowId,
+                ...(part.draw.goodsUnitCostBase !== null && part.draw.fxRateToBase !== null
+                  ? { purchaseFx: { goodsUnitCostBase: part.draw.goodsUnitCostBase, fxRateToBase: part.draw.fxRateToBase, ...(part.draw.fxRateSource ? { fxRateSource: part.draw.fxRateSource } : {}) } }
+                  : {}),
+              }
+              : purchaseFxLayerFields(fxValuation, poLine.id)),
+          })
+          if (part.draw) await markReplacementRowReplaced(tx, part.draw.rowId, part.qty)
+        }
 
         await tx.purchaseOrderLine.update({
           where: { id: rl.poLineId },
-          data: { qtyReceived: { increment: qtyReceivedStr } },
+          data: {
+            qtyReceived: { increment: qtyReceivedStr },
+            ...(split.replacement.gt(0) ? { qtyReplaced: { increment: split.replacement.toFixed(6) } } : {}),
+          },
         })
-        grirReceiptLines.push({ poLineId: poLine.id, qty: qtyReceived })
+        if (split.ordinary.gt(0)) grirReceiptLines.push({ poLineId: poLine.id, qty: split.ordinary })
       }
       await recordGrirReceipt(tx, {
         poId: id, sourceRef: createdReceipt.id, keyBase: createdReceipt.id, at: new Date(), lines: grirReceiptLines,
         ...(fxValuation ? { goodsUnitCostByLine: fxValuation.goodsUnitCostBaseByLine } : {}),
       })
+      await recordGrirReplacementReceipt(tx, { poId: id, receiptId: createdReceipt.id, at: new Date(), lines: grirReplacementLines })
 
       const updatedLines = await tx.purchaseOrderLine.findMany({
         where: { poId: id },
@@ -3513,11 +3585,15 @@ export async function receivePurchaseOrder(
       const allReceived = newStatus === 'RECEIVED'
       const receiptTransition = validatePurchaseReceiptStatusUpdate(currentPo.status, newStatus)
       if (!receiptTransition.success) throw new Error(receiptTransition.error)
+      // The order's received date is when the ORDERED goods were in, which awaited replacements do not put off (supplier lead times read it).
+      const orderedGoodsIn = updatedLines.some((line) => toDecimal(line.qtyReopened).gt(0)) && updatedLines.every((line) =>
+        purchaseOrderLineRemainder(line, requirePoLineLandedQty(updatedLanded, line.id).qty).ordinarySigned.lte(0))
       await tx.purchaseOrder.update({
         where: { id },
         data: {
           status: newStatus,
-          ...(allReceived && { receivedAt: new Date() }),
+          // The first date stays: an order reopened for a replacement was received when it first completed.
+          ...((allReceived || orderedGoodsIn) && !currentPo.receivedAt && { receivedAt: new Date() }),
         },
       })
 
@@ -3551,6 +3627,8 @@ export async function receivePurchaseOrder(
               select: { status: true, type: true },
             })
             if (!freightPo) throw new Error('Linked freight PO not found')
+            // Already received, billed or closed: it completed when this order first did (a reopened order completes again), or on its own.
+            if (freightPo.status === 'RECEIVED' || freightPo.status === 'INVOICED' || freightPo.status === 'CLOSED') continue
             if (freightPo.type === 'FREIGHT') {
               const freightTransition = validateLinkedFreightReceiptStatus(freightPo.status)
               if (!freightTransition.success) throw new Error(freightTransition.error)
@@ -3567,8 +3645,11 @@ export async function receivePurchaseOrder(
         }
       }
 
-      // Gate on the ROUNDED amount: a sub-half-penny receipt value rounds to 0.00 and owes no journal.
-      const receiptJournalValue = receiptJournalAmount(totalReceiptValue)
+      // Gate on the ROUNDED amount: a sub-half-penny receipt value rounds to 0.00 and owes no journal. The replacement part is added after the
+      // rounding: it is already the pennies its return posted.
+      const receiptJournalValue = receiptJournalAmount(
+        addMoney(toDecimal(receiptJournalAmount(totalReceiptValue) ?? 0), replacementValue),
+      )
       if (accountingSettings.syncEnabled && receiptJournalValue != null) {
         const amount = receiptJournalValue
         // o3d-nne7i: the two account codes are read HERE, inside the transaction, under the accounting mapping lock (the
@@ -3649,7 +3730,7 @@ export async function receivePurchaseOrder(
         allReceived,
         newStatus,
         freightPoIds,
-        totalReceiptValue: totalReceiptValue.toNumber(),
+        totalReceiptValue: addMoney(totalReceiptValue, replacementValue).toNumber(),
         creditFloorEntries: [...creditFloorByPoLine.values()],
         fxValuation,
         billFx,
@@ -3854,15 +3935,19 @@ export async function returnPurchaseOrder(
   reason: string,
   notes?: string,
   idempotencyKey?: string,
+  /** What the supplier is asked for. A credit is the default, and is stored as NULL. */
+  outcome?: 'CREDIT' | 'REPLACEMENT',
 ): Promise<{ success: boolean; error?: string }> {
+  const storedOutcome = outcome === 'REPLACEMENT' ? outcome : undefined
   try {
     const session = await requirePermission('purchasing.receive')
+    if (outcome !== undefined && outcome !== 'CREDIT' && outcome !== 'REPLACEMENT') return { success: false, error: 'Choose a credit or a replacement' }
 
     // Idempotency: a duplicate submit/retry carrying the same client-generated
     // key is a no-op (the original return already processed the stock + credit).
     // The same key with OTHER content is refused: answering success would say
     // something was booked that was not.
-    const content = { poId: id, lines: returnLines.filter((rl) => rl.qtyReturned > 0), reason, notes }
+    const content = { poId: id, lines: returnLines.filter((rl) => rl.qtyReturned > 0), reason, notes, outcome: storedOutcome }
     if (idempotencyKey) {
       const earlier = await matchPurchaseReturnSubmit(db, idempotencyKey, content)
       if (earlier === 'same') return { success: true }
@@ -3914,12 +3999,12 @@ export async function returnPurchaseOrder(
     }
 
     const booked = await db.$transaction(async (tx) => returnPurchaseOrderInTx(tx, {
-      po, lines: linesWithQty, reason, notes, idempotencyKey, userId: session.user.id, accountingSettings,
+      po, lines: linesWithQty, reason, notes, idempotencyKey, outcome: storedOutcome, userId: session.user.id, accountingSettings,
     }), PURCHASE_RETURN_TX_OPTIONS)
 
     revalidatePath('/purchase-orders')
     revalidatePath(`/purchase-orders/${id}`)
-    await finishPurchaseReturn({ po, lines: linesWithQty, reason, booked, chartConnector: accountingSettings.connector })
+    await finishPurchaseReturn({ po, lines: linesWithQty, reason, booked, chartConnector: accountingSettings.connector, outcome: storedOutcome })
 
     return { success: true }
   } catch (e) {
@@ -3931,7 +4016,7 @@ export async function returnPurchaseOrder(
       e instanceof Prisma.PrismaClientKnownRequestError &&
       e.code === 'P2002'
     ) {
-      const earlier = await matchPurchaseReturnSubmit(db, idempotencyKey, { poId: id, lines: returnLines.filter((rl) => rl.qtyReturned > 0), reason, notes })
+      const earlier = await matchPurchaseReturnSubmit(db, idempotencyKey, { poId: id, lines: returnLines.filter((rl) => rl.qtyReturned > 0), reason, notes, outcome: storedOutcome })
       if (earlier === 'same') return { success: true }
       if (earlier === 'other') return { success: false, error: PURCHASE_RETURN_KEY_REUSED_MESSAGE }
     }
@@ -6126,21 +6211,25 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
         creditPpvSplit = { account: creditPpvAccount, single: { stockNet: single.stockNet.toNumber(), stockTax: single.stockTax.toNumber(), ppvNet: single.ppvNet.toNumber(), ppvTax: single.ppvTax.toNumber() } }
       }
     }
-    // o3d-j8fer: everything the payload and the split were built from (the credit's own amount and rate, the bill's totals, rate and every line's
-    // amounts and tax treatment, and the other credits on the bill), compared again under the locks; any change refuses the post (it stays a draft).
+    // o3d-j8fer: everything the payload and the split were built from (the credit's own amount and rate, the bill's totals, rate, ledger document and every
+    // line's amounts and tax treatment, and, for a split credit, the other credits on the bill), compared again under the locks for every credit with a
+    // bill; any change refuses the post (it stays a draft). The "before" side is the SAME read (`cn`) the payload is built from, never a later one.
     const creditInputsFingerprint = (credit: { status: string; amountForeign: unknown; fxRateToBase: unknown; fxEventRateToBase: unknown } | null, bill: {
       subtotalForeign: unknown; taxForeign: unknown; fxRateToBase: unknown; fxRateSource: string | null; fxEventRateToBase: unknown
+      accountingInvoiceId: string | null; accountingInvoiceConnector: string | null
       lines: ReadonlyArray<{ poLineId: string | null; costLineId: string | null; qtyBilled: unknown; totalForeign: unknown; stockUnitForeign: unknown; taxType: string | null; taxRateValue: unknown; taxRateId: string | null; taxReverseCharge: boolean | null }>
     } | null, othersForeign: unknown): string => JSON.stringify({
       credit: credit ? [credit.status, String(credit.amountForeign), String(credit.fxRateToBase), String(credit.fxEventRateToBase)] : null,
       bill: bill ? [String(bill.subtotalForeign), String(bill.taxForeign), String(bill.fxRateToBase), bill.fxRateSource, String(bill.fxEventRateToBase),
+        bill.accountingInvoiceId, bill.accountingInvoiceConnector,
         bill.lines.map((l) => [l.poLineId, l.costLineId, String(l.qtyBilled), String(l.totalForeign), String(l.stockUnitForeign), l.taxType, String(l.taxRateValue), l.taxRateId, l.taxReverseCharge]).map((l) => JSON.stringify(l)).sort()] : null,
       others: String(othersForeign ?? 0),
     })
-    const otherCreditsForeign = async (client: Pick<Prisma.TransactionClient, 'supplierCreditNote'>) => (cn.purchaseInvoiceId
+    // An input only of the split (another person's new draft must not refuse any other credit; the cap under the locks covers posted ones).
+    const otherCreditsForeign = async (client: Pick<Prisma.TransactionClient, 'supplierCreditNote'>) => (creditSplitApplies && cn.purchaseInvoiceId
       ? (await client.supplierCreditNote.aggregate({ where: { purchaseInvoiceId: cn.purchaseInvoiceId, id: { not: cn.id } }, _sum: { amountForeign: true } }))._sum.amountForeign
       : null)
-    const creditFingerprintBefore = creditSplitApplies ? creditInputsFingerprint(cn, cn.purchaseInvoice, await otherCreditsForeign(db)) : null
+    const creditFingerprintBefore = cn.purchaseInvoiceId ? creditInputsFingerprint(cn, cn.purchaseInvoice, await otherCreditsForeign(db)) : null
     // The price-variance part in base (what the PPV line takes off transit).
     const creditPpvBase = splitCreditPpv && !creditPpvPlacedForeign.isZero() ? roundQuantity(creditPpvPlacedForeign.div(creditRate), 4) : null
     const creditNotePayload = shouldQueueXero ? buildSupplierCreditNoteSyncPayload({
@@ -6238,13 +6327,14 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
       // GR/IR accrual: a return-generated credit note is the supplier crediting back goods that were billed and then returned, which lifts the
       // debit the return left on GR/IR. Its NET is the figure its transit row carries. Recorded with the claim, whether or not the Xero posting is on.
       // The credit's NET in base currency: ONE computation, the figure the transit row below carries as well as the GR/IR row.
-      // #1157 LOW-4: the bill and the allocation the split was worked out from are read again under the locks; a bill edited, or another credit or
-      // return committed, in between refuses the post (nothing is claimed: the credit stays a draft, and posting again works it out afresh).
-      if (creditSplitApplies && cn.purchaseInvoiceId) {
+      // #1157 LOW-4: the bill (and, for a split credit, the allocation the split was worked out from) is read again under the locks; a bill edited, or
+      // another credit or return the split depends on committed, in between refuses the post (the throw rolls the claim back: the credit stays a draft,
+      // and posting again works it out afresh).
+      if (cn.purchaseInvoiceId) {
         const lockedBill = await tx.purchaseInvoice.findUnique({
           where: { id: cn.purchaseInvoiceId },
           select: {
-            subtotalForeign: true, taxForeign: true, fxRateToBase: true, fxRateSource: true, fxEventRateToBase: true,
+            subtotalForeign: true, taxForeign: true, accountingInvoiceId: true, accountingInvoiceConnector: true, fxRateToBase: true, fxRateSource: true, fxEventRateToBase: true,
             lines: { select: { poLineId: true, costLineId: true, qtyBilled: true, totalForeign: true, stockUnitForeign: true, taxType: true, taxRateValue: true, taxRateId: true, taxReverseCharge: true } },
           },
         })
@@ -6252,11 +6342,14 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
         // The claim above already set POSTED (and a no-bill rate): compare the credit as it was read, before the claim's own change.
         const sameBill = creditInputsFingerprint(lockedCredit ? { ...lockedCredit, status: cn.status, fxRateToBase: cn.fxRateToBase, fxEventRateToBase: cn.fxEventRateToBase } : null, lockedBill, await otherCreditsForeign(tx)) === creditFingerprintBefore
           && lockedCredit !== null && String(lockedCredit.amountForeign) === String(cn.amountForeign)
-        const lockedScope = creditBill
-          ? await returnCreditScope(tx, { poId: cn.poId, creditReference: cn.reference, billLineIds: (lockedBill?.lines ?? []).flatMap((l) => (l.poLineId ? [l.poLineId] : [])) })
-          : undefined
-        const lockedAllocation = await returnCreditAllocation(tx, cn.poId, creditNetBase, lockedScope)
-        const sameAllocation = JSON.stringify([...lockedAllocation].map(([k, v]) => [k, v.toString()]).sort()) === JSON.stringify([...creditAllocation].map(([k, v]) => [k, v.toString()]).sort())
+        let sameAllocation = true
+        if (creditSplitApplies) {
+          const lockedScope = creditBill
+            ? await returnCreditScope(tx, { poId: cn.poId, creditReference: cn.reference, billLineIds: (lockedBill?.lines ?? []).flatMap((l) => (l.poLineId ? [l.poLineId] : [])) })
+            : undefined
+          const lockedAllocation = await returnCreditAllocation(tx, cn.poId, creditNetBase, lockedScope)
+          sameAllocation = JSON.stringify([...lockedAllocation].map(([k, v]) => [k, v.toString()]).sort()) === JSON.stringify([...creditAllocation].map(([k, v]) => [k, v.toString()]).sort())
+        }
         if (!sameBill || !sameAllocation) throw new SupplierCreditNoteChangedWhilePosting(cn.id)
       }
       if (creditPpvBase) await tx.supplierCreditNote.update({ where: { id: cn.id }, data: { ppvBase: creditPpvBase } })

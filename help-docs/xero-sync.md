@@ -2739,6 +2739,11 @@ document is still unlinked — is not deleted, because deleting it would erase t
 which document an unlinked bill belongs to, and deleting a *competing* row would silently turn an
 ambiguity the sweep was refusing to guess at into a confident wrong answer.
 
+Every row retention empties keeps the posting's key, the Xero document ids it names, the EU VAT treatment record and the
+organisation it was raised against (no personal data), so an unproven attempt is still found and the same document is not
+queued again. A cancelled or failed row emptied before these were kept, with no Xero document id, stops a new posting of the
+same type for the same record (invoice and bill updates excepted) until it has been checked in Xero.
+
 It is **compacted** instead: at the retention cutoff the row keeps its connector, type, reference and
 external id, and loses its payload and error message — the parts holding customer details, addresses
 and financial lines. Nothing is retained past the retention period in full.
@@ -3330,6 +3335,10 @@ alone.
 - **The row in the sync log is Failed.** The exceptions row cannot be taken while it stands. In the sync log under
   **Integrations > Xero**: if Xero has the credit note, settle the row, choose **It DID post** and give the Xero credit
   note id; if Xero does not have it, use **Retry this entry**. Then press **Retry Accounting** on the refund.
+- **The attempt is older than the sync-log retention period.** Data retention removes the names, addresses and lines from
+  the row but keeps what says which posting it was, so **Retry Accounting** still finds it and does not queue a second one.
+  A row emptied by an earlier version of IMS kept nothing to identify it: IMS then matches it on the record it belongs to
+  (the type and the refund, order or bill) and asks for the same check in Xero.
 - **The row is Retired (cancelled, or recorded as not posted).** On the exceptions row, press **Take for hand posting**,
   add the credit note in Xero only if it is missing, then press **Mark as handled**. Then press **Retry Accounting** on
   the refund.

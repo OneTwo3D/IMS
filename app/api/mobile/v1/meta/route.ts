@@ -48,7 +48,7 @@ export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
     stockCounts: true,
     transfers: mayTransfer,
     shortResolutions: hasPermission(ctx.session.user.role, 'purchasing.receive') ? ['COMING_LATER'] : [],
-    supplierReturnOutcomes: supplierReturnReasons.length > 0 ? ['CREDIT'] : [],
+    supplierReturnOutcomes: supplierReturnReasons.length > 0 ? ['CREDIT', 'REPLACEMENT'] : [],
     supplierReturnReasons,
     parcel: parcel ? { from: parcel.from, to: parcel.to } : null,
     push,

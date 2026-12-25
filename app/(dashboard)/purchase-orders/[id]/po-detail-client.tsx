@@ -145,6 +145,7 @@ type ReceiveLineState = {
   qtyOrdered: number
   qtyAlreadyReceived: number
   qtyRemaining: number
+  qtyAwaitingReplacement: number
   qtyToReceive: number
   warehouseId: string
 }
@@ -191,6 +192,7 @@ function ReceiveDialog({
         qtyOrdered: l.qty,
         qtyAlreadyReceived: l.qtyArrived,
         qtyRemaining: l.qtyToReceive,
+        qtyAwaitingReplacement: l.qtyAwaitingReplacement,
         qtyToReceive: l.qtyToReceive,
         warehouseId: defaultWarehouseId,
       })),
@@ -301,6 +303,9 @@ function ReceiveDialog({
                       <div className="flex min-w-0">
                         <ProductLink productId={l.productId} sku={l.sku} name={l.productName} />
                       </div>
+                      {l.qtyAwaitingReplacement > 0 && (
+                        <p className="mt-0.5 text-xs text-muted-foreground">{l.qtyAwaitingReplacement} of these {l.qtyAwaitingReplacement === 1 ? 'is a replacement at its' : 'are replacements at their'} original cost</p>
+                      )}
                     </TableCell>
                     <TableCell className="px-3 py-2 text-right tabular-nums text-muted-foreground max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-[11px] max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)] max-sm:text-left" data-label="Ordered">{l.qtyOrdered}</TableCell>
                     <TableCell className="px-3 py-2 text-right tabular-nums text-muted-foreground max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-[11px] max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)] max-sm:text-left" data-label="Received">{l.qtyAlreadyReceived}</TableCell>
@@ -433,6 +438,7 @@ function ReturnDialog({
   const [isPending, startTransition] = useTransition()
   const [reason, setReason] = useState('')
   const [returnNotes, setReturnNotes] = useState('')
+  const [outcome, setOutcome] = useState<'CREDIT' | 'REPLACEMENT'>('CREDIT')
   const [error, setError] = useState('')
   // Stable per-dialog idempotency key so double-clicks / retries of THIS return
   // submission collapse to one server-side return (deduped via a unique key).
@@ -484,6 +490,7 @@ function ReturnDialog({
         reason,
         returnNotes || undefined,
         idempotencyKey,
+        outcome,
       )
       if (result.success) {
         router.refresh()
@@ -521,6 +528,19 @@ function ReturnDialog({
               className="h-9 text-sm"
             />
           </div>
+
+          <fieldset className="space-y-1.5">
+            <legend className="text-sm font-medium">What do you want from the supplier?</legend>
+            {([['CREDIT', 'Credit'], ['REPLACEMENT', 'Replacement']] as const).map(([value, label]) => (
+              <label key={value} className="flex items-center gap-2 text-sm">
+                <input type="radio" name="returnOutcome" value={value} checked={outcome === value} onChange={() => setOutcome(value)} />
+                {label}
+              </label>
+            ))}
+            {outcome === 'REPLACEMENT' && (
+              <p className="text-xs text-muted-foreground">The order stays open until the replacement arrives. It comes back into stock at the cost it left at.</p>
+            )}
+          </fieldset>
 
           <div className="rounded-md border">
             <Table className="w-full table-fixed">
@@ -631,7 +651,8 @@ function WmsAsnDialog({
   const [error, setError] = useState('')
   const [markableAsnIds, setMarkableAsnIds] = useState<string[]>([])
 
-  const outstandingLines = po.lines.filter((line) => line.qtyToReceive > 0)
+  const outstandingLines = po.lines.filter((line) => line.qtyToAnnounce > 0)
+  const awaitsReplacement = po.lines.some((line) => line.qtyAwaitingReplacement > 0)
 
   function handleConfirm() {
     setError('')
@@ -674,6 +695,9 @@ function WmsAsnDialog({
             {connectorLabel} will receive the PO&apos;s outstanding quantities in base stock units. The callback can be disabled if this warehouse is not ready to process booked-in webhooks yet.
           </DialogDescription>
         </DialogHeader>
+        {awaitsReplacement && (
+          <p className="text-xs text-amber-700 dark:text-amber-400">Replacements from the supplier are not announced to {connectorLabel}. Receive them on this page when they arrive.</p>
+        )}
 
         <div className="space-y-4">
           <Table className="min-w-[600px]">
@@ -689,7 +713,7 @@ function WmsAsnDialog({
                   <TableCell>
                     <ProductLink productId={line.productId} sku={line.sku} name={line.productName} />
                   </TableCell>
-                  <TableCell className="text-right tabular-nums font-medium">{line.qtyToReceive}</TableCell>
+                  <TableCell className="text-right tabular-nums font-medium">{line.qtyToAnnounce}</TableCell>
                 </TableRow>
               ))}
             </TableBody>
@@ -2772,6 +2796,9 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                     {/* The name wraps (ProductLink truncates on one line by default), so a long name does not force the table to scroll sideways. */}
                     <div className="min-w-56">
                       <ProductLink productId={line.productId} sku={line.sku} name={line.productName} nameClassName="text-xs text-muted-foreground" />
+                      {line.qtyAwaitingReplacement > 0 && (
+                        <p className="mt-0.5 text-xs text-amber-700 dark:text-amber-400">{line.qtyAwaitingReplacement} awaiting replacement</p>
+                      )}
                       <PoLineNote lineId={line.id} initial={line.notes} canEdit={canEditLineNotes} />
                       {line.comingLater && (
                         <p className="mt-0.5 whitespace-pre-wrap break-words text-xs text-amber-700 dark:text-amber-400" data-testid="po-line-coming-later">

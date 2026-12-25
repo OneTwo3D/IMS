@@ -7,6 +7,7 @@ import {
   UNRESOLVED_BACK_REFERENCE_EVIDENCE_WHERE,
   backReferenceEvidenceTombstone,
 } from '@/lib/domain/accounting/back-reference-sweep'
+import { retainedPayloadEvidence } from '@/lib/domain/accounting/retained-payload-evidence'
 import { isJournalPayloadSyncType, summariseAccountNets } from '@/lib/domain/accounting/journal-account-nets'
 import { followUpObligationsOwedBy } from '@/lib/domain/accounting/compacted-followup-loss'
 import { POSTABLE_ACCOUNTING_SYNC_STATUSES } from '@/lib/domain/accounting/postable-sync-statuses'
@@ -622,7 +623,10 @@ export async function purgeExpiredData(): Promise<{
         const isPostedRecord = row.connector === 'xero' && row.referenceType === 'SalesOrder' && (row.type === 'SALES_INVOICE' || row.type === 'SALES_INVOICE_UPDATE')
           && namesADocument({ externalTransactionId: row.externalTransactionId })
           && ledgerStanding({ status: row.status, externalTransactionId: row.externalTransactionId, abandonedBeforeRemoteCall: row.abandonedBeforeRemoteCall ?? null, settlementBasis: row.settlementBasis ?? null }) === 'CONFIRMED_POSTED'
-        const keptPayload = isPostedRecord ? postedInvoicePayloadProjection(row.payload) : invoiceRowTombstonePayload(row)
+        // EVERY emptied row keeps the fields that are evidence of which posting it was and hold no personal data (retained-payload-evidence.ts).
+        const invoiceKept = isPostedRecord ? postedInvoicePayloadProjection(row.payload) : invoiceRowTombstonePayload(row)
+        const evidence = retainedPayloadEvidence(row.payload)
+        const keptPayload = evidence || invoiceKept ? { ...evidence, ...invoiceKept } : null
         const { count } = await db.accountingSyncLog.updateMany({
           // THE WHOLE SELECTION PREDICATE, RE-ASSERTED — not just the row id and the compaction stamp
           // (o3d-bqw7 r3, Codex HIGH). The read and the write are separate statements, so every

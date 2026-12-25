@@ -146,11 +146,10 @@ function asMobileError(error: unknown): unknown {
 
 /**
  * Books a scanner return in one transaction: the request id is claimed first, a repeat is told apart under that claim, and the
- * returnable quantity is worked out again under the engine's own locks. Only CREDIT: what the page's return does.
+ * returnable quantity is worked out again under the engine's own locks. A credit or a replacement, as on the page's return.
  */
 export async function returnToSupplierFromScanner(input: SupplierReturnInput, userId: string): Promise<SupplierReturnAnswer> {
   const { requestId, poLineId, warehouseId, qty, reasonId, note } = input
-  if (input.outcome !== 'CREDIT') throw new MobileApiError(422, 'refused', 'A replacement cannot be asked for on the scanner yet.')
   await assertReturnWarehouse(warehouseId)
 
   const notFound = () => new MobileApiError(404, 'not_found', 'Purchase order line not found.')
@@ -183,7 +182,7 @@ export async function returnToSupplierFromScanner(input: SupplierReturnInput, us
         notes: note,
         idempotencyKey: requestId,
         reasonId,
-        outcome: 'CREDIT',
+        outcome: input.outcome,
         userId,
         accountingSettings,
         check: async () => {
@@ -226,7 +225,7 @@ export async function returnToSupplierFromScanner(input: SupplierReturnInput, us
   const { booked, reason } = outcome
   // The return is committed: a report or warning that fails must not tell the scanner it was not booked.
   try {
-    await finishPurchaseReturn({ po, lines, reason, booked, chartConnector: accountingSettings.connector, bookingLogged: true })
+    await finishPurchaseReturn({ po, lines, reason, booked, chartConnector: accountingSettings.connector, bookingLogged: true, outcome: input.outcome })
   } catch (error) {
     console.error('[mobile-api] supplier return follow-up failed', error instanceof Error ? error.name : typeof error)
   }

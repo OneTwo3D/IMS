@@ -66,7 +66,7 @@ test('scanner API: purchase orders', { skip }, async (t) => {
 
     const one = await call(detail.GET, device.token, { params: { id: soon.po.id } })
     assert.deepEqual(keys(one.body), [...EXPECTED_KEYS, 'destinationWarehouseId', 'lines'].sort())
-    assert.deepEqual(keys(one.body.lines[0]), ['barcode', 'id', 'name', 'productId', 'qtyOrdered', 'qtyOutstanding', 'sku'])
+    assert.deepEqual(keys(one.body.lines[0]), ['barcode', 'id', 'name', 'productId', 'qtyAwaitingReplacement', 'qtyOrdered', 'qtyOutstanding', 'sku'])
     assert.deepEqual([one.body.lines[0].qtyOrdered, one.body.lines[0].qtyOutstanding], ['10', '10'])
     const missing = await call(detail.GET, device.token, { params: { id: 'nope' } })
     assert.deepEqual([missing.status, missing.body.error.code], [404, 'not_found'])

@@ -955,12 +955,12 @@ function createClient(state: State): RefundServiceClient {
     costLayer: {
       findMany: async ({ where }: { where: { id: { in: string[] } } }) => state.costLayers
         .filter((layer) => where.id.in.includes(layer.id)),
-      create: async ({ data }: { data: { productId: string; warehouseId: string; receivedQty: number; remainingQty: number; unitCostBase: number; poLineId: string | null } }) => {
-        const layer = { id: `return-layer-${state.nextCostLayerId++}`, productId: data.productId, poLineId: data.poLineId, receivedQty: data.receivedQty, unitCostBase: data.unitCostBase }
+      create: async ({ data }: { data: { productId: string; warehouseId: string; receivedQty: number; remainingQty: number; unitCostBase: number; poLineId: string | null; replacementValueId?: string } }) => {
+        const layer = { id: `return-layer-${state.nextCostLayerId++}`, productId: data.productId, poLineId: data.poLineId, receivedQty: data.receivedQty, unitCostBase: data.unitCostBase, ...(data.replacementValueId ? { replacementValueId: data.replacementValueId } : {}) }
         state.costLayers.push(layer)
         return { id: layer.id }
       },
-      findUnique: async () => ({ receivedQty: 1, sourceLines: [] }),
+      findUnique: async ({ where }: { where: { id: string } }) => ({ receivedQty: 1, sourceLines: [], replacementValueId: (state.costLayers.find((layer) => layer.id === where.id) as { replacementValueId?: string } | undefined)?.replacementValueId ?? null }),
     },
     stockMovement: {
       findUnique: async ({ where }: { where: { idempotencyKey: string } }) => {
@@ -5418,6 +5418,22 @@ test('applyReturnInboundStockTx does not create return cost layers on movement i
       referenceId: 'refund-1',
     },
   })
+})
+
+test('applyReturnInboundStockTx keeps the supplier-replacement mark on the layer a customer return lays', async () => {
+  const state = baseState()
+  state.costLayers.push({ id: 'source-layer-1', productId: 'product-1', poLineId: 'po-line-1', receivedQty: 1, unitCostBase: 10, replacementValueId: 'replacement-value-1' } as (typeof state.costLayers)[number])
+
+  await applyReturnInboundStockTx(createClient(state) as Prisma.TransactionClient, {
+    referenceType: 'SalesOrderRefund',
+    referenceId: 'refund-1',
+    warehouseId: 'warehouse-returns',
+    rows: [{ productId: 'product-1', qty: 1, refundLineId: 'refund-line-1', unitCostBase: 10, poLineId: 'po-line-1', sourceCostLayerId: 'source-layer-1' }],
+    note: 'Refund return',
+  })
+
+  assert.equal((state.costLayers.at(-1) as { replacementValueId?: string }).replacementValueId, 'replacement-value-1')
+  assert.equal(state.costLayers.length, 2)
 })
 
 test('applyReturnInboundStockTx bubbles stock-level unique conflicts after movement creation', async () => {

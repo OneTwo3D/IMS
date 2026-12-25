@@ -158,6 +158,8 @@ async function clearTransactionScope(guards: ResetGuards) {
 
   guards.assertHeld('purchasing')
   // Purchasing
+  // Before the return lines it references (RESTRICT). The cost layers that reference it were deleted in the stock ledger stage above.
+  await db.purchaseReturnReplacementValue.deleteMany({})
   await db.purchaseReturnLine.deleteMany({})
   await db.purchaseReturn.deleteMany({})
   await db.purchaseInvoiceLine.deleteMany({})

@@ -1,5 +1,5 @@
 import type { Prisma, PurchaseOrderStatus } from '@/app/generated/prisma/client'
-import { loadPurchaseOrderLineLandedQty, PO_LANDED_QTY_EPSILON, purchaseOrderLineRemainderNumber, purchaseOrderLineOrdinaryLandedQty } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { loadPurchaseOrderLineLandedQty, PO_LANDED_QTY_EPSILON, purchaseOrderLineRemainderNumber, purchaseOrderLineOrdinaryLandedQty, purchaseOrderLineAwaitingReplacementQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { findLiveAsnBlocks, type LiveAsnBlock } from '@/lib/domain/wms/po-receipt-asn-guard'
 import { validatePurchaseOrderStatusTransition } from '@/lib/domain/workflows/action-guards'
 import { roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
@@ -151,6 +151,19 @@ export async function retirePurchaseOrderLocked(
     },
   })
   if (!po) throw new Error('PO not found')
+
+  // Units the supplier is to send again are still coming: once the order is shut nothing can clear their value (goods in transit and GR/IR).
+  const awaited = po.lines.flatMap((l) => {
+    const qty = purchaseOrderLineAwaitingReplacementQty({ qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced })
+    return qty.gt(PO_LANDED_QTY_EPSILON) ? [{ name: l.product?.sku ?? l.id, qty: roundQuantity(qty, 4).toNumber() }] : []
+  })
+  if (awaited.length > 0) {
+    const parts = awaited.map((a) => `${a.qty} ${a.qty === 1 ? 'unit' : 'units'} of ${a.name}`).join(', ')
+    throw new Error(
+      `Cannot ${intent === 'cancel' ? 'cancel' : 'close'} ${po.reference}: ${parts} ${awaited.length === 1 && awaited[0]!.qty === 1 ? 'is' : 'are'} awaiting replacement from the supplier. `
+      + 'Receive them, or choose Supplier will credit instead.',
+    )
+  }
 
   await assertNoLiveAsnForRetirement(tx, po.reference, intent, po.lines.map((l) => l.id))
 

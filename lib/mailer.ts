@@ -149,6 +149,9 @@ function classifySendFailure(e: unknown, unknownOutcome: false | 'deadline' | 'l
   const error = e as { code?: string; responseCode?: number }
   const message = normalizeMailError(String(e))
   const responseCode = typeof error.responseCode === 'number' ? error.responseCode : null
+  // A 4xx reply is a TEMPORARY refusal (greylisting, a closing server, a busy mailbox) whatever its code or text says: the server did not take the
+  // message, so it is retried and the address is never treated as invalid. Decided before the checks below, which nodemailer's EENVELOPE would match.
+  if (responseCode !== null && responseCode >= 400 && responseCode < 500) return { success: false, error: message, permanent: false, invalidRecipient: false }
   const code = error.code ?? ''
   const invalidRecipient =
     responseCode === 550

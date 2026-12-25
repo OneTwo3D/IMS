@@ -301,7 +301,7 @@ test('supplier returns still to be shipped', { skip }, async (t) => {
       await renderReturnsNote({
         supplier: { id: 's', name: 'Supplier', contactName: null, address: '1 Road' },
         returns: [8, 9, 10, 11, 12, 13].map((count, n) => ({
-          reference: `RTN-${n}`, poReference: `PO-${n}`, returnedAt: new Date(), reason: 'Damaged', notes: 'box crushed', carrier: null, trackingNumber: null,
+          reference: `RTN-${n}`, poReference: `PO-${n}`, returnedAt: new Date(), outcome: null, reason: 'Damaged', notes: 'box crushed', carrier: null, trackingNumber: null,
           lines: Array.from({ length: count }, (_, i) => ({ sku: `L${n}-${i}`, supplierSku: '', description: 'Part', qty: 1 })),
         })),
       })
