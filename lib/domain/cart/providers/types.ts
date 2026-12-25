@@ -2,9 +2,11 @@ import type { BusinessIdFact, ExactAmount, Money, ProviderResult, QuoteAddress }
 
 /** Contracts of the outside calls a quote needs. They are made before the calculation; their answers are passed in as facts. */
 
+export const OPTION_SOURCES = ['provider', 'free_shipping'] as const
+
 export type ShippingOption = {
   id: string; label: string; courierKey: string | null; net: Money; dutiesIncluded: boolean
-  source: 'provider' | 'free_shipping' // 'free_shipping': offered by the engine itself, never by a provider
+  source: (typeof OPTION_SOURCES)[number] // 'free_shipping': offered by the engine itself, never by a provider
   // The currency of `net` as a provider gives it; absent means the quote's. The shipping step converts, and no option of a quote carries it.
   currency?: string
 }

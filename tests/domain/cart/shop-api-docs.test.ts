@@ -2,12 +2,16 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
-import { ADDRESS_KEYS, CART_FAULT_WHYS, CART_TEXT_LIMITS, CONTACT_KEYS, MAX_CART_CODES, MAX_CART_LINES, MAX_LINE_QUANTITY } from '../../../lib/domain/cart/basket/input'
+import {
+  ADDRESS_KEYS, CART_FAULT_WHYS, CART_TEXT_LIMITS, checkChannel, checkCurrencyCode, checkLines, checkNewOwner, checkPatch, checkVersion, CONTACT_KEYS,
+  LINE_KEYS, MAX_CART_CODES, MAX_CART_LINES, MAX_CHANNEL, MAX_GIVEN, MAX_LINE_QUANTITY, type CartFault,
+} from '../../../lib/domain/cart/basket/input'
 import { COUPON_WHY, LINE_WHY, REJECTIONS } from '../../../lib/domain/cart/comparison/trace-redaction'
 import { SHOP_BODY_KEYS } from '../../../lib/domain/cart/http/dto'
 import { SHOP_ERROR_STATUS } from '../../../lib/domain/cart/http/shop-route'
 import { REASON_ORDER } from '../../../lib/domain/cart/quote/compute-quote'
-import { ADDRESS_PART_NAMES } from '../../../lib/domain/cart/quote/types'
+import { OPTION_SOURCES } from '../../../lib/domain/cart/providers/types'
+import { ADDRESS_PART_NAMES, DELIVERY_TERMS, FEE_KINDS, PRICE_SOURCES, TAX_SCHEMES } from '../../../lib/domain/cart/quote/types'
 
 /** docs/shop-api.md lists what a program needs to correct itself. Each list is compared with the code's, so that neither grows alone. */
 
@@ -44,7 +48,7 @@ test('the accepted keys of each body, address and contact are listed', () => {
     {
       'POST /carts': [...SHOP_BODY_KEYS.create].sort(), 'PATCH /carts/:id': [...SHOP_BODY_KEYS.patch].sort(),
       'PUT /carts/:id/lines': [...SHOP_BODY_KEYS.lines].sort(), 'POST /carts/:id/quote': [],
-      'shipTo, billTo': [...ADDRESS_KEYS].sort(), contact: [...CONTACT_KEYS].sort(), 'each of lines': ['productId', 'quantity'],
+      'shipTo, billTo': [...ADDRESS_KEYS].sort(), contact: [...CONTACT_KEYS].sort(), 'each of lines': [...LINE_KEYS].sort(),
     },
   )
 })
@@ -54,5 +58,37 @@ test('the limits are the code\'s', () => {
   assert.deepEqual(Object.fromEntries(table('Limits').map(([what, limit]) => [what, Number(limit)])), {
     lines: MAX_CART_LINES, quantity: MAX_LINE_QUANTITY, codes: MAX_CART_CODES, 'one code': code, customerId, productId, 'contact.name': name,
     'contact.email': email, 'contact.phone': phone, 'vatNumber, eori': businessId, 'each address part': addressPart, shippingOptionId: optionId,
+    channel: MAX_CHANNEL, 'lines as sent': MAX_GIVEN.lines, 'codes as sent': MAX_GIVEN.codes,
   })
+})
+
+test('the values of a quote\'s closed lists are listed', () => {
+  same('Where a price comes from', PRICE_SOURCES)
+  same('Fee kinds', FEE_KINDS)
+  same('Shipping option sources', OPTION_SOURCES)
+  same('Tax schemes', TAX_SCHEMES)
+  same('Delivery terms', DELIVERY_TERMS)
+})
+
+/** Every `field` the basket's checks can name: each is given something wrong. A position is written N. */
+function namedFields(): string[] {
+  const faults: CartFault[] = []
+  checkVersion(0, faults)
+  checkCurrencyCode('x', faults)
+  checkChannel('X', faults)
+  checkNewOwner({ kind: 'customer', customerId: ' ' }, faults)
+  checkLines('x', faults)
+  checkLines([1, { productId: '', quantity: 0 }], faults)
+  const wrong = Object.fromEntries(ADDRESS_KEYS.map((key) => [key, 7]))
+  checkPatch({
+    currency: 'x', customerType: 'x', vatNumber: 7, eori: 7, shippingOptionId: 7, contact: Object.fromEntries(CONTACT_KEYS.map((key) => [key, 7])),
+    shipTo: wrong, billTo: wrong, codes: [7],
+  }, faults)
+  for (const key of ['contact', 'shipTo', 'billTo', 'codes']) checkPatch({ [key]: 7 }, faults)
+  // The service calls the version by its argument; the API answers `version`. `body` is the route's own.
+  return [...new Set(['body', ...faults.map(({ field }) => field.replace('expectedVersion', 'version').replace(/\.\d+/, '.N'))])]
+}
+
+test('every field a fault can name is listed', () => {
+  same('Fault `field` paths', namedFields())
 })

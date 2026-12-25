@@ -229,3 +229,8 @@ test('--by and --reason take the characters a name takes, and no value may hold 
   }
   assert.deepEqual([rows.length, rows[0]!.revokedAt, log.length], [1, null, 1])
 })
+
+test('the token prefix is written in one place', async () => {
+  const { readFileSync } = await import('node:fs')
+  for (const file of ['scripts/shop-api-credential.ts', 'lib/domain/cart/http/service-auth.ts']) assert.doesNotMatch(readFileSync(file, 'utf8'), /'o3dshop_'/, file)
+})

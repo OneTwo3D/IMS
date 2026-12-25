@@ -28,7 +28,7 @@ The guest token is in the create answer and in no other. Only its hash is stored
 - **All amounts are text** (`"37.69"`), as are tax rates (`"0.2"` is 20%). Read them as decimals, never as binary numbers.
 - A basket stores **no price**. Each quote prices it anew.
 - **A changed discount rule, product category or customer role is seen after at most 5 minutes.**
-- A refusal is `{ "error": { "code", "message", "details"? } }`. Act on `code` and `details`, not on `message`. No answer repeats a refused value.
+- A refusal is `{ "error": { "code", "message", "details"? } }`. Act on `code` and `details`, not on `message`. No refusal repeats a refused value. (An incomplete quote is not a refusal: its `shipping_option_unknown` detail names the chosen `optionId`.)
 - **Versions.** Every basket has a `version`. A change sends the version it was read at; a stale one is 409 `conflict` with `details.currentVersion`, and nothing is written. So a change whose answer was lost can be sent again: read the basket to see whether it took effect.
 - **Creating has no retry key.** A repeated `POST /carts` leaves one more empty basket, which expires by itself.
 - **Expiry.** Each change sets `expiresAt` 30 days ahead for a guest and 90 for a customer. An expired or converted basket is still answered by `GET`, with `status` `EXPIRED` or `CONVERTED`; every other call on it is 404.
@@ -81,7 +81,7 @@ X-Cart-Token: <guestToken>
 200 { "cart": { ..., "version": 2 } }
 ```
 
-**Replace the lines.** All lines, every time. A product named twice is one line with the quantities added. A price sent with a line is ignored, as is any other key of a line. Whether a product exists is answered by the quote.
+**Replace the lines.** All lines, every time. A product named twice is one line with the quantities added. A line takes `productId` and `quantity` only: a price or any other key is refused (`lines.N`, `unknown_key`). Whether a product exists is answered by the quote.
 
 ```
 PUT /api/shop/v1/carts/cm.../lines
@@ -112,11 +112,62 @@ X-Cart-Token: <guestToken>
         "credit": { "applied": [], "total": "0.00" }, "amountDue": "22.70" } }
 ```
 
-`net` amounts are without VAT. `shipping` is `null` where nothing is shipped (only virtual goods) or nothing is chosen. `businessIdUnverified` says that VAT was removed for a business identifier that has still to be checked by hand. Codes are named by their position in `cart.codes`, counted from 0, as lines are in `details`.
+`net` amounts are without VAT. `shipping` is `null` where nothing is shipped (only virtual goods). `businessIdUnverified` says that VAT was removed for a business identifier that has still to be checked by hand. Codes are named by their position in `cart.codes`, counted from 0, as lines are in `details`.
+
+Each entry of `fees` is a charge beside the goods and the shipping, for example:
+
+```
+{ "kind": "duty_fee", "label": "Import Duty", "net": "4.20", "taxable": false, "taxRate": "0", "tax": "0",
+  "components": { "duty": "2.00", "tax": "2.20", "handling": "0.00" } }
+```
+
+`taxRate` and `tax` of a fee are `"0"` where it is not taxable. `components` says what a duty fee is made of, and is `null` for the other kinds.
+
+### Fee kinds
+
+| `kind` | Meaning |
+| --- | --- |
+| `duty_flat` | The flat EU import duty. |
+| `uhf` | The EU customs fee. |
+| `duty_fee` | Import duty and taxes collected now. |
+
+### Where a price comes from
+
+| `priceSource` | Meaning |
+| --- | --- |
+| `base` | The price as held, in the base currency. |
+| `converted` | The base price turned into the quote's currency. |
+
+### Shipping option sources
+
+| `source` | Meaning |
+| --- | --- |
+| `provider` | Priced by the shipping provider. |
+| `free_shipping` | A free shipping option of the shop. |
+
+### Tax schemes
+
+| `treatment.scheme` | Meaning |
+| --- | --- |
+| `domestic` | A sale with the destination's VAT, inside the home country. |
+| `eu_ioss` | To the EU, VAT collected under IOSS. |
+| `eu_ddp` | To the EU, duty and VAT collected now. |
+| `eu_business` | To a business in the EU, without VAT. |
+| `voec` | To Norway, VAT collected under VOEC. |
+| `export` | Any other export. |
+
+### Delivery terms
+
+`treatment.deliveryTerms` is `null` where none apply.
+
+| `deliveryTerms` | Meaning |
+| --- | --- |
+| `DDP` | Duty is paid now. |
+| `DDU` | The recipient pays duty on arrival. |
 
 ## An incomplete quote
 
-A quote that cannot be completed is still 200. Its `status` is `incomplete`, it has `reasons`, `details` and what is known of the lines and shipping options, and it has **no** `totals`, `credit` or `amountDue`. Never add one up from the parts, and never offer checkout for it. A line's `taxRate` and `tax` are `null` where they are not known.
+A quote that cannot be completed is still 200. It holds exactly `status` (`incomplete`), `engineVersion`, `currency`, `pricedAt`, `fxRateToBase`, `lines`, `shippingOptions`, `treatment` (or `null`), `rejectedCodes`, `businessIdUnverified`, `reasons` and `details`. It has **no** `totals`, `credit`, `amountDue`, `fees` or `shipping`. Never add a price up from the parts, and never offer checkout for it. A line's `taxRate` and `tax` are `null` where they are not known.
 
 A provider that fails, or that is being left alone after failures (`provider_paused` in the IMS log), shows as `shipping_unavailable` or `duty_unavailable`: never as a total without that part. Choosing the free shipping option, where it is offered, needs no shipping provider.
 
@@ -129,8 +180,8 @@ A provider that fails, or that is being left alone after failures (`provider_pau
 | `product_unavailable` | Remove or correct the line that `details` names; the `why` says what is wrong with it. |
 | `no_exchange_rate` | Quote in another currency (the base currency is first in `GET /meta`), or try later. |
 | `unsupported_rule` | Nothing: a discount rule of the shop cannot be priced or read. Tell staff, and try later. |
-| `unsupported_coupon` | Remove the code that `details` names from `codes`. |
-| `shipping_unavailable` | Complete the address parts `details` lists, if any; otherwise try again after two minutes, or choose the free shipping option if offered. |
+| `unsupported_coupon` | Where the `why` is `not_readable`, try again later; otherwise remove the code that `details` names from `codes`. |
+| `shipping_unavailable` | Complete the address parts `details` lists, if any; otherwise try again after two minutes, or choose the free shipping option if offered. If it stays, tell staff. |
 | `shipping_not_chosen` | Set `shippingOptionId` to the `id` of one of `shippingOptions`. |
 | `shipping_option_unknown` | The chosen option is not offered for this basket now: choose one of `shippingOptions` again. |
 | `tax_rate_missing` | Complete the address parts `details` lists, if any; otherwise tell staff: a VAT rate is not set up. |
@@ -158,7 +209,8 @@ A provider that fails, or that is being left alone after failures (`provider_pau
 | `discount_type` | A kind of coupon that is not priced. |
 | `item_limit` | It is limited to a number of items. |
 | `per_user_limit` | It is limited per customer. |
-| `other` | It has another limit that is not priced, or could not be read. |
+| `other` | It has another limit that is not priced, or a value that is not understood. |
+| `not_readable` | The shop's coupons could not be read: try again later. |
 | `not gathered` | It was not read. |
 | `usage limit reached` | It has been used up. |
 | `unreadable date` | Its expiry date cannot be read. |
@@ -220,8 +272,11 @@ A body with a key that is not listed is refused (`body`, `unknown_key`); an addr
 | `vatNumber, eori` | 40 |
 | `each address part` | 200 |
 | `shippingOptionId` | 200 |
+| `channel` | 32 |
+| `lines as sent` | 1000 |
+| `codes as sent` | 200 |
 
-`lines`, `quantity` (from 1, whole) and `codes` count items; the others count characters. `lines` is counted after equal products are merged, `codes` after repeats without regard to case are dropped. A list of more than 1000 lines or 200 codes, as sent, is refused as a whole.
+`lines`, `quantity` (from 1, whole), `codes`, `lines as sent` and `codes as sent` count items; the others count characters. `lines` is counted after equal products are merged, `codes` after repeats without regard to case are dropped. A list longer than allowed as sent is refused as a whole.
 
 ## Errors
 
@@ -229,25 +284,65 @@ A body with a key that is not listed is refused (`body`, `unknown_key`); an addr
 
 | `code` | Status | Meaning |
 | --- | --- | --- |
-| `invalid` | 400 | `details.faults` lists every fault of the call as `{ field, why }`; nothing was written. |
+| `invalid` | 400 | `details.faults` lists the faults as `{ field, why }`; nothing was written. A body with a key it does not take is answered with that alone (`body`, `unknown_key`), before any value is looked at; otherwise every fault is listed. |
 | `unauthorized` | 401 | The service credential is missing, unknown or revoked. |
 | `not_found` | 404 | No basket of the caller by that id, one that can no longer be changed or quoted, or the switch is off. |
-| `conflict` | 409 | The version is stale: read the basket, then send the change with `details.currentVersion`. |
+| `conflict` | 409 | The version is stale: read the basket, build the change again from what you read, and send it with that basket's `version`. |
 | `checkout_in_progress` | 409 | Kept for checkout; no call answers it yet. |
 | `refused` | 422 | Kept for checkout; no call answers it yet. |
 | `unsupported_version` | 426 | Send `X-Api-Version: 1`. |
 | `rate_limited` | 429 | Wait the seconds of `Retry-After`. |
 | `server_error` | 500 | A fault in the IMS. Try later. |
-| `not_configured` | 503 | A quote cannot be made until staff store the setting `details.setting`. A quote can answer this before it looks for the basket. |
+| `not_configured` | 503 | A quote cannot be made until staff store the setting `details.setting`. |
 
-`field` is a path: `version`, `currency`, `customerId`, `channel`, `customerType`, `vatNumber`, `eori`, `shippingOptionId`, `contact`, `contact.email`, `shipTo`, `shipTo.postcode`, `codes`, `codes.0`, `lines`, `lines.2.quantity`, or `body` for the body as a whole. A position is the one in the call.
+### Fault `field` paths
+
+`N` is a position in the list as sent, counted from 0. `body` is the body as a whole.
+
+| `field` |
+| --- |
+| `body` |
+| `version` |
+| `currency` |
+| `customerId` |
+| `channel` |
+| `customerType` |
+| `vatNumber` |
+| `eori` |
+| `shippingOptionId` |
+| `contact` |
+| `contact.name` |
+| `contact.email` |
+| `contact.phone` |
+| `shipTo` |
+| `shipTo.country` |
+| `shipTo.state` |
+| `shipTo.postcode` |
+| `shipTo.city` |
+| `shipTo.line1` |
+| `shipTo.line2` |
+| `shipTo.company` |
+| `billTo` |
+| `billTo.country` |
+| `billTo.state` |
+| `billTo.postcode` |
+| `billTo.city` |
+| `billTo.line1` |
+| `billTo.line2` |
+| `billTo.company` |
+| `codes` |
+| `codes.N` |
+| `lines` |
+| `lines.N` |
+| `lines.N.productId` |
+| `lines.N.quantity` |
 
 ### Fault `why` codes
 
 | `why` | Meaning |
 | --- | --- |
 | `required` | Absent, null or empty where a value is needed. |
-| `format` | The wrong type (also a `version` that is left out), a form that is not accepted, or a control character. |
+| `format` | The wrong type, a form that is not accepted, or a control character. |
 | `not_whole` | A number with a fraction. |
 | `out_of_range` | A number below or above its bounds. |
 | `too_long` | Text, or the body, over its limit. |

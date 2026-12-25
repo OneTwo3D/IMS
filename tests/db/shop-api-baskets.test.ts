@@ -184,10 +184,17 @@ test('the shop API basket endpoints', { skip }, async (t) => {
     assert.deepEqual(await post({ currency: 'secret', channel: 'Secret Shop' }), [400, 'invalid', { faults: [{ field: 'currency', why: 'format' }, { field: 'channel', why: 'format' }] }])
     const basket = await guest()
     assert.deepEqual(errorOf(await basket.patch({ version: 1, customerId: 'c1' })), [400, 'invalid', { faults: [{ field: 'body', why: 'unknown_key' }] }])
-    assert.deepEqual(errorOf(await basket.patch({ eori: 'GB1' })), [400, 'invalid', { faults: [{ field: 'version', why: 'format' }] }])
     assert.deepEqual(errorOf(await basket.put({ version: 0 })), [400, 'invalid', { faults: [{ field: 'version', why: 'out_of_range' }, { field: 'lines', why: 'format' }] }])
     assert.deepEqual(errorOf(await basket.put({ version: 1, lines: [], codes: [] })), [400, 'invalid', { faults: [{ field: 'body', why: 'unknown_key' }] }])
+    // A line takes productId and quantity; a price or a misspelt key is refused, not ignored.
+    for (const extra of [{ price: '1.00' }, { variantId: 'v' }, { Quantity: 2 }]) {
+      const reply = await basket.put({ version: 1, lines: [{ productId: cheap, quantity: 1 }, { productId: dearer, quantity: 1, ...extra }] })
+      assert.deepEqual(errorOf(reply), [400, 'invalid', { faults: [{ field: 'lines.1', why: 'unknown_key' }] }], reply.text)
+    }
+    for (const body of [{ eori: 'GB1' }, { version: null, eori: 'GB1' }]) assert.deepEqual(errorOf(await basket.patch(body)), [400, 'invalid', { faults: [{ field: 'version', why: 'required' }] }])
+    assert.deepEqual(errorOf(await basket.put({ version: '1', lines: [] })), [400, 'invalid', { faults: [{ field: 'version', why: 'format' }] }])
     assert.equal((await stored(basket.id)).version, 1)
+    assert.equal((await stored(basket.id)).lines.length, 0)
   })
 
   await t.test('an incomplete quote is 200 with reasons and without totals, credit or amountDue', async () => {
@@ -198,15 +205,21 @@ test('the shop API basket endpoints', { skip }, async (t) => {
     assert.deepEqual([reply.status, quote.status], [200, 'incomplete'])
     assert.ok(quote.reasons.includes('no_address'), reply.text)
     assert.ok(quote.details.length > 0 && quote.lines.length === 2)
-    assert.deepEqual(['totals', 'credit', 'amountDue'].filter((key) => key in quote), [])
+    assert.deepEqual(['totals', 'credit', 'amountDue', 'fees', 'shipping'].filter((key) => key in quote), [])
     assert.doesNotMatch(reply.text, /grandTotal|amountDue/)
+    // Duty owed and unknown: no priced shipping and no empty list of fees to add up.
+    const swiss = await filled({ shipTo: { country: 'CH', postcode: '8000' } })
+    const owed = await swiss.quote({})
+    assert.ok(owed.body.quote.reasons.includes('duty_unavailable'), owed.text)
+    assert.deepEqual(['totals', 'credit', 'amountDue', 'fees', 'shipping'].filter((key) => key in owed.body.quote), [], owed.text)
+    assert.equal(owed.body.quote.shippingOptions.length > 0, true)
   })
 
   await t.test('a provider failure is 200 with shipping_unavailable, never a total with zero shipping', async () => {
     const basket = await filled()
     use({ shipping: providers.failingShipping('error') })
     const { body, status, text } = await basket.quote({})
-    assert.deepEqual([status, body.quote.status, body.quote.shipping], [200, 'incomplete', null], text)
+    assert.deepEqual([status, body.quote.status, 'shipping' in body.quote], [200, 'incomplete', false], text)
     assert.ok(body.quote.reasons.includes('shipping_unavailable'), text)
     assert.ok(!('totals' in body.quote))
     // With the free-shipping option chosen, which does not come from the provider, the same failure is a complete quote.
@@ -229,6 +242,9 @@ test('the shop API basket endpoints', { skip }, async (t) => {
     const basket = await filled()
     quoteDeps = async () => { throw new LiveSettingMissing('cart_duty_transport_mode') }
     assert.deepEqual(errorOf(await basket.quote({})), [503, 'not_configured', { setting: 'cart_duty_transport_mode' }])
+    // The settings are read only for a basket that was found.
+    assert.equal((await call(quoting.POST, 'POST', 'no-such-basket', {}, basket.headers)).status, 404)
+    assert.equal((await call(quoting.POST, 'POST', basket.id, {}, { 'x-cart-token': 'f'.repeat(64) })).status, 404)
     logged.length = 0
     quoteDeps = async () => { throw new Error(`secret CB1 1AA ${basket.token} ${CODE}`) }
     const reply = await basket.quote({})
@@ -257,6 +273,18 @@ test('the shop API basket endpoints', { skip }, async (t) => {
         await call(lines.PUT, 'PUT', basket.id, { version: 3, lines: [] }, headers), await call(quoting.POST, 'POST', basket.id, {}, headers),
       ]) assert.equal(reply.text, missing.text)
     }
+    // A customer's basket: not for another customer, and not for a guest's token.
+    const customers = await Promise.all([1, 2].map((n) => db.customer.create({ data: { firstName: RUN, lastName: `Owner ${n}` } })))
+    made.customers.push(...customers.map((row) => row.id))
+    const { cart } = await create({ currency: 'GBP', customerId: customers[0]!.id })
+    assert.equal((await call(one.GET, 'GET', cart.id, undefined, { 'x-cart-customer': customers[0]!.id })).status, 200)
+    for (const headers of [{ 'x-cart-customer': customers[1]!.id }, other.headers] as Record<string, string>[]) {
+      for (const reply of [
+        await call(one.GET, 'GET', cart.id, undefined, headers), await call(one.PATCH, 'PATCH', cart.id, { version: 1 }, headers),
+        await call(lines.PUT, 'PUT', cart.id, { version: 1, lines: [] }, headers), await call(quoting.POST, 'POST', cart.id, {}, headers),
+      ]) assert.equal(reply.text, missing.text)
+    }
+    assert.equal((await stored(cart.id)).version, 1)
   })
 
   await t.test('an expired or converted basket is read with its status; everything else is 404', async () => {

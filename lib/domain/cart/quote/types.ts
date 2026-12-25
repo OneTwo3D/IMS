@@ -50,9 +50,14 @@ export type ReasonDetail =
   | { reason: 'no_address' | 'shipping_unavailable' | 'tax_rate_missing'; missing: AddressPart[] }
   | { reason: 'shipping_option_unknown'; optionId: string }
 
+export const PRICE_SOURCES = ['base', 'converted'] as const
+export const FEE_KINDS = ['duty_flat', 'uhf', 'duty_fee'] as const // the stored SalesOrderLine.wclcFeeKind values
+export const TAX_SCHEMES = ['domestic', 'eu_ioss', 'eu_ddp', 'eu_business', 'voec', 'export'] as const
+export const DELIVERY_TERMS = ['DDP', 'DDU'] as const
+
 export type QuoteLine = {
   productId: string; sku: string; description: string; quantity: number
-  unitPrice: Money; priceSource: 'base' | 'converted'; onSale: boolean // 'base': the quote is in GBP; 'converted': GBP price × rate × (1 + surcharge)
+  unitPrice: Money; priceSource: (typeof PRICE_SOURCES)[number]; onSale: boolean // 'base': the quote is in GBP; 'converted': GBP price × rate × (1 + surcharge)
   regularUnitPrice: Money // equals unitPrice unless onSale; rule percentages work on this one
   ruleDiscount: ExactAmount; couponDiscount: Money; net: ExactAmount // net = unitPrice × quantity − ruleDiscount − couponDiscount; ruleDiscount can be negative
   rulePriceChange: ExactAmount // the part of ruleDiscount that is a change of the item price (an applyAs 'price' rule, or a sale price lost to a cart-coupon rule); the shop shows it in the item price, not as a discount
@@ -64,15 +69,15 @@ export type QuoteLine = {
 }
 
 export type QuoteFee = {
-  kind: 'duty_flat' | 'uhf' | 'duty_fee' // the stored SalesOrderLine.wclcFeeKind values
+  kind: (typeof FEE_KINDS)[number]
   label: string; net: Money; taxable: boolean; taxRateId: string | null
   taxRate: string | null; tax: string | null // both null where the fee is taxable and no rate is known, as on a line
   components: { duty: Money; tax: Money; handling: Money } | null
 }
 
 export type TaxTreatment = {
-  scheme: 'domestic' | 'eu_ioss' | 'eu_ddp' | 'eu_business' | 'voec' | 'export'
-  deliveryTerms: 'DDP' | 'DDU' | null
+  scheme: (typeof TAX_SCHEMES)[number]
+  deliveryTerms: (typeof DELIVERY_TERMS)[number] | null
   destination: string; vatRemoved: boolean
   thresholdCurrency: 'EUR' | 'NOK' | null; intrinsicValue: Money | null; convertedValue: string | null
 }
@@ -136,7 +141,7 @@ export type ProductFact = {
 export type FxFact = { ok: true; rate: string; surchargePercent: string; asOf: string } | { ok: false }
 
 /** Why the adapter could not express a coupon. A closed list, so that no free text (which could hold a code) reaches a trace. */
-export type UnsupportedCouponWhy = 'discount_type' | 'item_limit' | 'per_user_limit' | 'other'
+export type UnsupportedCouponWhy = 'discount_type' | 'item_limit' | 'per_user_limit' | 'other' | 'not_readable' // the last: the read failed
 
 export type CouponFact = { index: number } & (
   | {

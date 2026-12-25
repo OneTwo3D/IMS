@@ -55,7 +55,7 @@ export const LINE_WHY: Record<LineRefusal, true> = {
   quantity: true, unknown_product: true, variable_parent: true, not_sellable: true, tax_inclusive_price: true, no_price: true, no_exchange_rate: true,
 }
 export const COUPON_WHY: Record<CouponWhy, true> = {
-  discount_type: true, item_limit: true, per_user_limit: true, other: true, 'not gathered': true, 'usage limit reached': true, 'unreadable date': true,
+  discount_type: true, item_limit: true, per_user_limit: true, other: true, not_readable: true, 'not gathered': true, 'usage limit reached': true, 'unreadable date': true,
   'email restricted': true,
 }
 const DUTY_WHY: Record<DutyWhy, true> = {

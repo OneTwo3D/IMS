@@ -125,7 +125,7 @@ export function silentSources(trace: QuoteTraceEntry[]): string[] {
       return ["The shop's catalogue did not give what is needed: the shop is not connected or did not answer, a product is not linked to it, or (for Calcurates shipping prices) the shop's helper plugin is older than 1.7.0 and does not tell where a product ships from."]
     }
     if (detail.why === 'customer_roles_unknown') return ["The customer's roles could not be read from the shop."]
-    if (code === 'coupon_unsupported' && detail.why === 'other') return ["A code could not be read or judged from the shop's coupons."]
+    if (code === 'coupon_unsupported' && (detail.why === 'other' || detail.why === 'not_readable')) return ["A code could not be read or judged from the shop's coupons."]
     if (code === 'provider_failed' && detail.provider === 'shipping') {
       const named = detail.code === 'calcurates_weight_missing' && unweighed.length > 0 ? ` Without one: ${unweighed.join(', ')}.` : ''
       return [shippingFailure(String(detail.code)) + named]

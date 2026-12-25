@@ -45,7 +45,7 @@ type AcceptedCoupon = { index: number; coupon: FoundCoupon }
 const RANK: Record<Exclude<FoundCoupon['kind'], 'store_credit'>, number> = { fixed_product: 1, percent: 2, fixed_cart: 3 }
 
 // A Record, so a new word does not compile until it is listed.
-const UNSUPPORTED_WHY: Record<UnsupportedCouponWhy, true> = { discount_type: true, item_limit: true, per_user_limit: true, other: true }
+const UNSUPPORTED_WHY: Record<UnsupportedCouponWhy, true> = { discount_type: true, item_limit: true, per_user_limit: true, other: true, not_readable: true }
 
 /** The facts come from an adapter: anything but a listed word is 'other', never copied into the trace. */
 const knownWhy = (why: string): UnsupportedCouponWhy => (Object.hasOwn(UNSUPPORTED_WHY, why) ? (why as UnsupportedCouponWhy) : 'other')

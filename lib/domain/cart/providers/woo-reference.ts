@@ -168,7 +168,7 @@ export function wooCouponsSource(port: WooGetPort, maps: () => Promise<CouponIdM
   return async (codes) => {
     const read = await readWooCoupons(port, codes)
     // The reader is all or nothing: a code that could not be read leaves every code unjudged, which makes the quote incomplete.
-    if (!read.ok) return codes.map((_, index) => ({ index, state: 'unsupported', why: 'other' }))
+    if (!read.ok) return codes.map((_, index) => ({ index, state: 'unsupported', why: 'not_readable' }))
     let ids: CouponIdMaps | null
     try {
       ids = await maps()
@@ -184,7 +184,7 @@ export function couponFactsOf(codes: string[], rows: readonly unknown[], ids: Co
   return codes.map((code, index): CouponFact => {
     const row = rows[index]
     if (row === null) return { index, state: 'not_found' }
-    if (!ids) return { index, state: 'unsupported', why: 'other' }
+    if (!ids) return { index, state: 'unsupported', why: 'not_readable' }
     try {
       return couponOf(index, code, row, ids)
     } catch (error) {

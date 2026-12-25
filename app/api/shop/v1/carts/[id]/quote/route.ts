@@ -19,7 +19,7 @@ export const POST = shopRoute<{ id: string }, Record<string, unknown>>(
   { parse: bodyOf(SHOP_BODY_KEYS.quote), allowEmptyBody: true },
   async (req, _ctx, { id }) => {
     const owner = requireCartOwner(req)
-    const { cart, quote } = cartValue(await quoteCart(id, owner, await quoteSources(), new Date()))
+    const { cart, quote } = cartValue(await quoteCart(id, owner, quoteSources, new Date()))
     return { cart: cartDto(cart), quote: quoteDto(quote) }
   },
 )

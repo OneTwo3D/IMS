@@ -210,9 +210,14 @@ export function cartToQuoteInput(cart: CartView, pricedAt: Date): QuoteInput {
 /**
  * The quote calls providers, some of them billed: only an active basket is quoted. The basket is read first and nothing is held while the quote runs.
  */
-export async function quoteCart(id: string, owner: CartOwner, deps: QuoteDeps, now: Date): Promise<CartResult<{ cart: CartView; quote: Quote }>> {
+export async function quoteCart(
+  id: string,
+  owner: CartOwner,
+  deps: QuoteDeps | (() => Promise<QuoteDeps>), // a maker of them is called only for a basket that is quoted
+  now: Date,
+): Promise<CartResult<{ cart: CartView; quote: Quote }>> {
   const read = await readCart(id, owner, now)
   if (!read.ok) return read
   if (read.value.status !== 'ACTIVE') return notFound()
-  return { ok: true, value: { cart: read.value, quote: await quote(cartToQuoteInput(read.value, now), deps) } }
+  return { ok: true, value: { cart: read.value, quote: await quote(cartToQuoteInput(read.value, now), typeof deps === 'function' ? await deps() : deps) } }
 }

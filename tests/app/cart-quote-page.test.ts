@@ -129,6 +129,7 @@ test('the source that did not answer is named', async () => {
   assert.match(named('rule_unsupported', { ruleId: '*', why: 'maps_unreadable' }), /catalogue/i)
   assert.match(named('product_terms_unknown', {}), /catalogue/i)
   assert.match(named('coupon_unsupported', { index: 0, why: 'other' }), /coupon/i)
+  assert.equal(named('coupon_unsupported', { index: 0, why: 'not_readable' }), named('coupon_unsupported', { index: 0, why: 'other' }))
   assert.match(named('rule_unsupported', { ruleId: '1', why: 'customer_roles_unknown' }), /roles/i)
   assert.match(named('provider_failed', { provider: 'balances' }), /store-credit/i)
   assert.match(named('provider_failed', { provider: 'duty', code: 'test_unconfigured' }), /test duty/i)

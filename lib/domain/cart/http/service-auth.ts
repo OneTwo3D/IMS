@@ -2,14 +2,15 @@ import { createHash, randomBytes } from 'node:crypto'
 
 import { db } from '@/lib/db'
 
+import { SHOP_TOKEN_PREFIX } from './shop-token'
+
 /**
  * THE SHOP'S SERVICE CREDENTIAL (docs/cart-engine.md, "Shop API: access"): 32 random bytes in hex behind a fixed prefix, stored only as the
  * SHA-256 of the whole string. Made and revoked by scripts/shop-api-credential.ts. Neither the token nor its hash is ever logged.
  */
 
-export const SHOP_TOKEN_PREFIX = 'o3dshop_'
 /** The scheme's name in any case, as HTTP has it; the token exactly. */
-const AUTHORIZATION = /^[Bb][Ee][Aa][Rr][Ee][Rr] (o3dshop_[0-9a-f]{64})$/
+const AUTHORIZATION = new RegExp(`^[Bb][Ee][Aa][Rr][Ee][Rr] (${SHOP_TOKEN_PREFIX}[0-9a-f]{64})$`)
 /** `lastSeenAt` is written at most this often. */
 const LAST_SEEN_WRITE_INTERVAL_MS = 60_000
 

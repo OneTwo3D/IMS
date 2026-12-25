@@ -25,7 +25,7 @@ export const MAX_CART_LINES = 200
 export const MAX_LINE_QUANTITY = 9999
 export const MAX_CART_CODES = 20
 /** The greatest length of a list as it is given: over it the list is refused as a whole, so that the faults of one call stay few. */
-const MAX_GIVEN = { lines: 1000, codes: 200 }
+export const MAX_GIVEN = { lines: 1000, codes: 200 }
 const MAX = { code: 64, name: 200, email: 254, phone: 50, businessId: 40, addressPart: 200, optionId: 200, productId: 200, customerId: 200 }
 export { MAX as CART_TEXT_LIMITS }
 /** A customer id that can be sent in the X-Cart-Customer header: visible ASCII, at most `MAX.customerId` characters. */
@@ -34,10 +34,12 @@ export const CUSTOMER_ID = new RegExp(`^[\\x21-\\x7e]{1,${MAX.customerId}}$`)
 // Control characters, and a lone surrogate (with /u a whole pair is one character and does not match): the database refuses it or changes it.
 const UNSTORABLE = /[\p{Cc}\p{Cs}]/u
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
-const CHANNEL = /^[a-z][a-z0-9_-]{0,31}$/
+export const MAX_CHANNEL = 32
+const CHANNEL = new RegExp(`^[a-z][a-z0-9_-]{0,${MAX_CHANNEL - 1}}$`)
 const ADDRESS_PARTS = ['state', 'postcode', 'city', 'line1', 'line2', 'company'] as const
 export const ADDRESS_KEYS = ['country', ...ADDRESS_PARTS]
 export const CONTACT_KEYS = ['name', 'email', 'phone']
+export const LINE_KEYS = ['productId', 'quantity']
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 
@@ -74,6 +76,7 @@ function wholeNumber(value: unknown, field: string, max: number, faults: CartFau
 }
 
 export function checkVersion(value: unknown, faults: CartFault[]): void {
+  if (value === undefined || value === null) return void faults.push({ field: 'expectedVersion', why: 'required' })
   wholeNumber(value, 'expectedVersion', Number.MAX_SAFE_INTEGER, faults)
 }
 
@@ -124,6 +127,7 @@ export function checkLines(value: unknown, faults: CartFault[]): { productId: st
   const merged = new Map<string, { quantity: number; line: number | null }>() // `line`: the first of the product with a quantity
   givenList(value, 'lines', faults).forEach((line: unknown, index) => {
     if (!isObject(line)) return void faults.push({ field: `lines.${index}`, why: 'format' })
+    keysAreOf(line, LINE_KEYS, `lines.${index}`, faults)
     const productId = requiredText(line.productId, `lines.${index}.productId`, MAX.productId, faults)
     const quantity = wholeNumber(line.quantity, `lines.${index}.quantity`, MAX_LINE_QUANTITY, faults)
     if (productId === null) return

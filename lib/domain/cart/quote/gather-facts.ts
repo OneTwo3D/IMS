@@ -255,7 +255,7 @@ export async function gatherQuoteFacts(input: QuoteInput, deps: QuoteDeps): Prom
     fact('coupons', () =>
       input.codes.length === 0
         ? undefined
-        : attempt(() => deps.coupons(input.codes), input.codes.map((_, index): CouponFact => ({ index, state: 'unsupported', why: 'other' }))),
+        : attempt(() => deps.coupons(input.codes), input.codes.map((_, index): CouponFact => ({ index, state: 'unsupported', why: 'not_readable' }))),
     ),
     // Left out where they cannot be had: the rules step refuses a role condition then.
     fact('customerRoles', () => (customer.kind === 'guest' ? [] : attempt(() => deps.roles(customer), undefined))),

@@ -162,6 +162,7 @@ test('the basket service', { skip }, async (t) => {
     assert.deepEqual(await stored(cart.id), before)
     assert.equal(value(await updateCart(cart.id, owner, 2, { eori: 'GB1' })).version, 3)
     assert.deepEqual(faults(await replaceCartLines(cart.id, owner, 1.5, [])), ['expectedVersion not_whole'])
+    for (const absent of [undefined, null]) assert.deepEqual(faults(await updateCart(cart.id, owner, absent as never, {})), ['expectedVersion required'])
   })
 
   await t.test('replaceCartLines merges duplicate products in the order they first appear', async () => {

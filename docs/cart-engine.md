@@ -486,7 +486,7 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 
 ## Basket tables
 
-`carts` and `cart_lines` hold the shop's baskets (models `Cart` and `CartLine`). Only the basket service (below) writes them, and nothing calls it yet. A basket stores no price.
+`carts` and `cart_lines` hold the shop's baskets (models `Cart` and `CartLine`). Only the basket service (below) writes them; the shop API's `/carts` endpoints call it (`shop-api.md`). A basket stores no price.
 
 - A basket has exactly one owner: `customer_id` or `guest_token_hash` (the hash of a guest's random token). `channel` is the sales channel it was made through (`web` unless set otherwise), a lower-case word of at most 32 characters. `status` is `ACTIVE`, `CONVERTED` or `EXPIRED`.
 - A line holds a product id, a quantity of 1 to 9999 and its 0-based `position` in the basket, which no other line of the basket has; lines are read in that order, and positions are meant to run 0, 1, 2 without gaps (the database does not enforce that). One product may be on two lines.
@@ -509,7 +509,7 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 
 **Bounds.** At most 200 lines, after merging, of 1 to 9999 each; at most 20 codes of at most 64 characters, a repeat without regard to case dropped; name 200, e-mail 254, phone 50, VAT number and EORI 40, each address part, shipping option id and product id 200 characters. A country is two upper-case letters, an e-mail has the form `x@y.z`. Text is trimmed, empty is null, control characters and lone surrogates are refused. A list of more than 1000 lines or 200 codes, as given, is refused as a whole.
 
-**Keys.** An address takes `country`, `state`, `postcode`, `city`, `line1`, `line2` and `company`; `contact` takes `name`, `email` and `phone`; a patch of `updateCart` takes `currency`, `customerType`, `vatNumber`, `eori`, `contact`, `shipTo`, `billTo`, `codes` and `shippingOptionId`.
+**Keys.** An address takes `country`, `state`, `postcode`, `city`, `line1`, `line2` and `company`; `contact` takes `name`, `email` and `phone`; a line takes `productId` and `quantity`; a patch of `updateCart` takes `currency`, `customerType`, `vatNumber`, `eori`, `contact`, `shipTo`, `billTo`, `codes` and `shippingOptionId`.
 
 **Refusals** carry `code` and `message`, never an entered value.
 
@@ -529,7 +529,7 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 | `not_whole` | A number with a fraction. |
 | `out_of_range` | A number below or above its bounds. |
 | `too_long`, `too_many` | Over a bound above. |
-| `unknown_key` | The object at `field` (an address, `contact` or `patch`) has a key that is not its own; the key is not repeated. |
+| `unknown_key` | The object at `field` (a line, an address, `contact` or `patch`) has a key that is not its own; the key is not repeated. |
 | `unknown` | No record of that id can own a basket. |
 | `not_enabled` | The currency is not active. |
 

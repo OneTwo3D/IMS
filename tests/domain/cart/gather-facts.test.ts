@@ -286,7 +286,7 @@ test('rules and coupons that cannot be read are never none', async () => {
   const s = setup({ deps: { rules: () => Promise.reject('secret'), coupons: () => Promise.reject(new Error('secret')) } })
   const facts = await gatherQuoteFacts({ ...input, codes: ['X', 'Y'] }, s.deps)
   assert.deepEqual(facts.rules, { ok: false, unsupported: [{ ruleId: '*', why: 'rules_unreadable' }] })
-  assert.deepEqual(facts.coupons, [{ index: 0, state: 'unsupported', why: 'other' }, { index: 1, state: 'unsupported', why: 'other' }])
+  assert.deepEqual(facts.coupons, [{ index: 0, state: 'unsupported', why: 'not_readable' }, { index: 1, state: 'unsupported', why: 'not_readable' }])
 })
 
 test('an unsupported rule or coupon asks no provider for shipping', async () => {

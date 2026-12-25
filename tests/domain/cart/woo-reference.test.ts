@@ -171,7 +171,7 @@ test('the returned facts carry index, never the code', async () => {
 
 test('a coupon read that fails is unsupported for every code, never not found', async () => {
   const { wooCouponsSource } = await load()
-  assert.deepEqual(await wooCouponsSource(port({}, true), async () => couponMaps)(['a', 'b']), [{ index: 0, state: 'unsupported', why: 'other' }, { index: 1, state: 'unsupported', why: 'other' }])
+  assert.deepEqual(await wooCouponsSource(port({}, true), async () => couponMaps)(['a', 'b']), [{ index: 0, state: 'unsupported', why: 'not_readable' }, { index: 1, state: 'unsupported', why: 'not_readable' }])
 })
 
 const row = (zoneId: string, instance: number, overrides: Partial<WooFreeShippingRow> = {}): WooFreeShippingRow => ({
@@ -334,7 +334,7 @@ test('the maps are asked for once per read, and without them nothing is judged o
   await source([CODES.percent])
   assert.equal(asked, 2)
   const down = async (): Promise<never> => { throw new Error('no maps') }
-  assert.deepEqual(await wooCouponsSource(port({ [CODES.percent]: coupon() }), down)([CODES.percent, 'unknown']), [{ index: 0, state: 'unsupported', why: 'other' }, { index: 1, state: 'not_found' }])
+  assert.deepEqual(await wooCouponsSource(port({ [CODES.percent]: coupon() }), down)([CODES.percent, 'unknown']), [{ index: 0, state: 'unsupported', why: 'not_readable' }, { index: 1, state: 'not_found' }])
   await assert.rejects(wooFixedPriceProductsSource(answer({ ok: true, products: [] }), down)(), /no maps/)
 })
 
@@ -405,5 +405,5 @@ test('a coupon limited by an add-on plugin is unsupported', async () => {
 test('with the catalogue maps unreadable, a code the shop has a coupon for is unsupported', async () => {
   const { wooCouponsSource } = await load()
   const facts = await wooCouponsSource(port({ [CODES.percent]: coupon() }), async () => { throw new Error('no maps') })([CODES.percent, 'nothing-secretcode'])
-  assert.deepEqual(facts, [{ index: 0, state: 'unsupported', why: 'other' }, { index: 1, state: 'not_found' }])
+  assert.deepEqual(facts, [{ index: 0, state: 'unsupported', why: 'not_readable' }, { index: 1, state: 'not_found' }])
 })

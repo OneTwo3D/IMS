@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { cartDto, quoteDto } from '../../../lib/domain/cart/http/dto'
+import { REASON_ORDER } from '../../../lib/domain/cart/quote/compute-quote'
 import type { CartView } from '../../../lib/domain/cart/basket/service'
 import type { Quote } from '../../../lib/domain/cart/quote/types'
 
@@ -54,8 +55,17 @@ test('an incomplete quote has no key that could be added up to a price; absent p
     { reason: 'no_address', missing: ['country'] }, { reason: 'shipping_option_unknown', optionId: 'B' },
   ]
   const quote = { ...body, status: 'incomplete', reasons: ['no_address'], details, totals: without(totals, 'grandTotal'), shipping: null, treatment: null, lines: [{ ...line, taxRate: null, tax: null }] }
-  const expected = { ...sent, status: 'incomplete', reasons: ['no_address'], details, shipping: null, treatment: null, lines: [{ ...sent.lines[0], taxRate: null, tax: null }] }
+  const expected = { ...without(sent, 'fees', 'shipping'), status: 'incomplete', reasons: ['no_address'], details, treatment: null, lines: [{ ...sent.lines[0], taxRate: null, tax: null }] }
   assert.deepEqual(wire(quoteDto(marked(quote) as Quote)), expected)
+})
+
+test('whatever the reason, an incomplete quote sends no part of a price that could be added up', () => {
+  for (const reason of Object.keys(REASON_ORDER)) {
+    const quote = { ...body, status: 'incomplete', reasons: [reason], details: [], totals: without(totals, 'grandTotal') }
+    const answer = wire(quoteDto(quote as unknown as Quote))
+    assert.deepEqual(['totals', 'credit', 'amountDue', 'fees', 'shipping'].filter((key) => key in answer), [], reason)
+    assert.equal(answer.shippingOptions.length, 1, 'the caller must be able to choose')
+  }
 })
 
 test('a basket is sent field by field and without its customer id', () => {

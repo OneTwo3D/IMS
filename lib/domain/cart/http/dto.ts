@@ -69,13 +69,15 @@ const totalsDto = (totals: QuoteTotals & { grandTotal: string }) => ({
   taxByRate: totals.taxByRate.map((entry) => ({ rate: entry.rate, tax: entry.tax })), taxTotal: totals.taxTotal, grandTotal: totals.grandTotal,
 })
 
-/** The quote without its trace. An incomplete one has no totals, credit or amount due: a program must not add up a price that is not one. */
+/**
+ * The quote without its trace. An incomplete one has no totals, credit, amount due, fees or shipping: a program must not be able to add up a price
+ * that is not one. The shipping options stay, so that one can be chosen.
+ */
 export function quoteDto(quote: Quote) {
-  const { shipping, treatment } = quote
+  const { treatment } = quote
   const body = {
     engineVersion: quote.engineVersion, currency: quote.currency, pricedAt: quote.pricedAt, fxRateToBase: quote.fxRateToBase,
-    lines: quote.lines.map(lineDto), fees: quote.fees.map(feeDto),
-    shipping: shipping && { optionId: shipping.optionId, label: shipping.label, net: shipping.net, taxRate: shipping.taxRate, tax: shipping.tax },
+    lines: quote.lines.map(lineDto),
     shippingOptions: quote.shippingOptions.map((option) => ({ id: option.id, label: option.label, net: option.net, dutiesIncluded: option.dutiesIncluded, source: option.source })),
     treatment: treatment && {
       scheme: treatment.scheme, deliveryTerms: treatment.deliveryTerms, destination: treatment.destination, vatRemoved: treatment.vatRemoved,
@@ -85,8 +87,11 @@ export function quoteDto(quote: Quote) {
     businessIdUnverified: quote.businessIdUnverified,
   }
   if (quote.status === 'incomplete') return { status: quote.status, ...body, reasons: [...quote.reasons], details: quote.details.map(detailDto) }
+  const { shipping } = quote
   return {
-    status: quote.status, ...body, totals: totalsDto(quote.totals),
+    status: quote.status, ...body, fees: quote.fees.map(feeDto),
+    shipping: shipping && { optionId: shipping.optionId, label: shipping.label, net: shipping.net, taxRate: shipping.taxRate, tax: shipping.tax },
+    totals: totalsDto(quote.totals),
     credit: { applied: quote.credit.applied.map((applied) => ({ index: applied.index, amount: applied.amount })), total: quote.credit.total },
     amountDue: quote.amountDue,
   }
