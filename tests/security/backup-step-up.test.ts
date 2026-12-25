@@ -167,3 +167,30 @@ test('enabling backup encryption is refused without a usable key, and with an in
     }
   }
 })
+
+test('a secret posted back as the mask keeps the stored secret', async () => {
+  const { saveBackupTargetSettings } = await import('../../app/actions/backup.ts')
+  state.fresh = true
+  state.stored = new Map([['backup_s3_secret_key', 'sk'], ['backup_sftp_password', 'pw'], ['backup_sftp_private_key', 'KEY']])
+  state.written = new Map()
+  const result = await saveBackupTargetSettings({
+    backup_s3_secret_key: '****',
+    backup_sftp_password: '****',
+    backup_sftp_private_key: '****',
+    backup_s3_prefix: 'ims',
+  })
+  assert.equal(result.success, true)
+  assert.deepEqual([...state.written.keys()], ['backup_s3_prefix'])
+})
+
+test('the mask does not count as re-entering a credential when the destination moves', async () => {
+  const { saveBackupTargetSettings } = await import('../../app/actions/backup.ts')
+  state.fresh = true
+  state.stored = new Map([['backup_sftp_host', 'a.example.com'], ['backup_sftp_password', 'pw'], ['backup_s3_bucket', 'a'], ['backup_s3_secret_key', 'sk']])
+  state.written = new Map()
+  const sftp = await saveBackupTargetSettings({ backup_sftp_host: 'b.example.com', backup_sftp_password: '****' })
+  const s3 = await saveBackupTargetSettings({ backup_s3_bucket: 'b', backup_s3_secret_key: '****' })
+  assert.equal(sftp.success, false)
+  assert.equal(s3.success, false)
+  assert.equal(state.written.size, 0)
+})
