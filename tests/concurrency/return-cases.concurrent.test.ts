@@ -196,7 +196,7 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
       assert.deepEqual([free.unshipped, free.shipped], ['0', '2'])
 
       const view = await customerReturnCases([o.id], 'de')
-      assert.deepEqual(view.map((entry) => entry.states.map((state) => state.code)), [['stopping', 'send_back'], ['declined']])
+      assert.deepEqual(view.map((entry) => entry.states.map((state) => state.code)), [['stopping', 'send_back', 'refund_preparing'], ['declined']])
       assert.equal(view[1]!.customerReason, 'used')
       const json = JSON.stringify(view)
       for (const secret of ['call first', 'u1', warehouseId, 'staffNote', 'decidedById', 'destination', 'scrap']) assert.ok(!json.includes(secret), secret)
