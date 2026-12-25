@@ -126,7 +126,8 @@ test('every writer of shopping_sync_logs is in the census', () => {
  * assigns a customer is updateSalesOrder (a draft or confirmed-order edit), which takes the same customer lock and refusal as create.
  */
 const CUSTOMER_LINK_CENSUS: Record<string, { writers: number; verdict: string }> = {
-  'app/actions/sales.ts': { writers: 3, verdict: 'refuses (createSalesOrder, updateSalesOrder, cloneSalesOrder)' },
+  'app/actions/sales.ts': { writers: 2, verdict: 'refuses (updateSalesOrder, cloneSalesOrder)' },
+  'lib/domain/sales/order-creation.ts': { writers: 1, verdict: 'refuses (createSalesOrderInTx, for createSalesOrder)' },
   'lib/connectors/woocommerce/sync/order-import.ts': { writers: 1, verdict: 'unlinks (importWcOrder create transaction)' },
   // Not a link: it SETS customerId to null. An order erased while its customer stays live (another live order) is unlinked in the erasure's transaction.
   'lib/domain/erasure/erase-personal-data.ts': { writers: 1, verdict: 'unlinks (the erasure of an order whose customer stays live)' },
@@ -154,7 +155,8 @@ test('every path that links a customer to a sales order is in the census', () =>
  * order lock. The importer's invoice enqueue and hold park additionally take the lock and read the marker themselves.
  */
 const CONTACT_COPY_CENSUS: Record<string, number> = {
-  'app/actions/sales.ts': 2, // the manual order's invoice payload, and the refund's credit note payload
+  'app/actions/sales.ts': 1, // the refund's credit note payload
+  'lib/domain/sales/sales-invoice-queue.ts': 1, // the manual order's invoice payload
   // Not an accounting payload and no name is copied: the line is `contactName: null` in the shipping-rate request to Calcurates.
   'lib/domain/cart/providers/calcurates-shipping.ts': 1,
   'lib/connectors/woocommerce/sync/order-import.ts': 1, // the storefront order's invoice payload (also the hold's accountingPayload)
@@ -264,8 +266,12 @@ test('every writer of payments is in the census; the manual one blanks free text
 test('both manual order creators lock and re-read the customer inside the create transaction, before the create', () => {
   const src = readFileSync(new URL('../app/actions/sales.ts', import.meta.url), 'utf8')
   const start = src.indexOf('export async function createSalesOrder')
-  const create = src.slice(start, start + 24000)
-  assert.match(create, /lockCustomerForOrderLink\(tx, input\.customerId\)\s*return tx\.salesOrder\.create\(/)
+  const create = src.slice(start, src.indexOf('\nexport ', start + 1))
+  // createSalesOrder hands its customer to the shared create, inside its transaction; that locks and re-reads it right before the write.
+  assert.match(create, /db\.\$transaction\(\(tx\) => createSalesOrderInTx\(tx, \{[^}]*?customerId: input\.customerId \|\| null,/)
+  const creation = readFileSync(new URL('../lib/domain/sales/order-creation.ts', import.meta.url), 'utf8')
+  const inTx = creation.slice(creation.indexOf('export async function createSalesOrderInTx'), creation.indexOf('export async function allocateNewOrder'))
+  assert.match(inTx, /lockCustomerForOrderLink\(tx, write\.customerId\)\s*return tx\.salesOrder\.create\(/)
   assert.match(create, /instanceof CustomerAnonymisedError\) return \{ success: false, error: e\.message \}/)
   const clone = src.slice(src.indexOf('export async function cloneSalesOrder'))
   assert.match(clone, /lockCustomerForOrderLink\(tx, so\.customerId\)\s*await lockSalesOrder\(tx, id\)[\s\S]*return tx\.salesOrder\.create\(/)

@@ -110,7 +110,8 @@ test('not allocated, reserves no stock: allocation skips a DRAFT under the order
 test('not invoiced: a draft is invoiced only when finalised, and a quote cannot be finalised nor numbered', () => {
   const sales = read('app/actions/sales.ts')
   // createSalesOrder queues the invoice only for a live order, never for isDraft (and a quote must be a draft).
-  assert.match(sales, /if \(!input\.isDraft\) \{\s*\n\s*await lockSalesOrder\(tx, written\.id\)\s*\n\s*await queueSalesInvoiceForOrder/)
+  assert.match(sales, /queueInvoice: !input\.isDraft,/)
+  assert.match(read('lib/domain/sales/order-creation.ts'), /if \(write\.queueInvoice\) \{\s*\n\s*await lockSalesOrder\(tx, written\.id\)\s*\n\s*await queueSalesInvoiceForOrder/)
   // The status move is refused for a quote, before and under the order lock.
   assert.equal((sales.match(/quoteStatusMoveRefused\(/g) ?? []).length, 2)
   assert.match(sales, /if \(so\.isQuote\) throw new Error\('A quote is not invoiced/)

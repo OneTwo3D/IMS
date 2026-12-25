@@ -116,7 +116,7 @@ export async function lockOrderForAccountingEnqueue(
 /**
  * Sync types whose payload carries the order-level discount and therefore has to agree with the
  * live `SalesOrder.discountAmount`. Both are built by reading that column
- * (`queueSalesInvoiceForOrder` in app/actions/sales.ts, and the WooCommerce importer).
+ * (`queueSalesInvoiceForOrder` in lib/domain/sales/sales-invoice-queue.ts, and the WooCommerce importer).
  */
 export const ORDER_DISCOUNT_FENCED_SYNC_TYPES = ['SALES_INVOICE', 'SALES_INVOICE_UPDATE'] as const
 

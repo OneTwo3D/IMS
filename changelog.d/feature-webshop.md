@@ -63,3 +63,6 @@
 - Small corrections before the basket endpoints: a duty answer another basket paid for a moment earlier is not paid for again, a duty request that cannot be built is not held against Dutify, a passed read failure no longer pushes remembered customer roles out, and the shop credential command refuses line breaks in `--by` and `--reason` and any value that holds a token.
 - The shop API can now create, read and change baskets and quote them (`/api/shop/v1/carts`), described in docs/shop-api.md. It answers 404 while the cart engine is switched off, which it is.
 - Shop API corrections: a basket line with an unknown key is refused, an incomplete quote holds no fees or shipping price, a missing version reads `required`, and coupons that could not be read say so (`not_readable`).
+- Creating a sales order and queueing its sales invoice now live in the shared sales library, so that a webshop checkout can use them later. Nothing changes.
+
+Docs: none — internal refactor moving sales order creation and invoice queueing into lib/domain/sales; no behaviour changes.
