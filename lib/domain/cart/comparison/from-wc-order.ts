@@ -12,7 +12,7 @@ import type { QuoteDeps } from '../quote/gather-facts'
 import { applyTaxTreatment } from '../quote/steps/tax-treatment'
 import { requireDecimal, sumExact, toMoney } from '../quote/money'
 import { toQuoteCurrency } from '../quote/shop-rate'
-import type { CompleteQuote, CouponFact, FxFact, Money, ProductFact, QuoteAddress, QuoteFacts, QuoteInput, TaxTreatment, ThresholdFxFact, VatRoundingFact, QuoteLine } from '../quote/types'
+import type { CompleteQuote, CouponFact, FxFact, Money, ProductFact, QuoteAddress, QuoteFacts, QuoteInput, QuoteLine, TaxTreatment, ThresholdFxFact, VatRoundingFact } from '../quote/types'
 import { parseWooRules, ruleChangeTime } from '../rules/parse-woo-rules'
 import type { RulesFact } from '../rules/types'
 

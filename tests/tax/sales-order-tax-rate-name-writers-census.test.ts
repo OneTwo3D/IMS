@@ -54,6 +54,17 @@ function bodyBrace(code: string, from: number): number {
 const namesTx = (name: ts.BindingName): boolean =>
   ts.isIdentifier(name) ? name.text === 'tx' : name.elements.some((element) => ts.isBindingElement(element) && namesTx(element.name))
 
+/** Whether an assignment with this left side writes the name `tx`: the name itself, or a destructuring pattern that binds it. `a.tx = …` does not. */
+function assignsTx(target: ts.Node): boolean {
+  if (ts.isIdentifier(target)) return target.text === 'tx'
+  if (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target) || ts.isAsExpression(target) || ts.isSpreadElement(target) || ts.isSpreadAssignment(target)) return assignsTx(target.expression)
+  if (ts.isArrayLiteralExpression(target)) return target.elements.some(assignsTx)
+  if (ts.isBinaryExpression(target)) return assignsTx(target.left) // an element of a pattern with a default
+  if (!ts.isObjectLiteralExpression(target)) return false
+  return target.properties.some((property) =>
+    ts.isShorthandPropertyAssignment(property) ? property.name.text === 'tx' : assignsTx(ts.isPropertyAssignment(property) ? property.initializer : property))
+}
+
 /** Whether `fn` is the callback handed to a `$transaction(...)` call, with `tx` as its first parameter. */
 function isTransactionCallback(fn: ts.SignatureDeclaration): boolean {
   const call = fn.parent
@@ -64,14 +75,18 @@ function isTransactionCallback(fn: ts.SignatureDeclaration): boolean {
 
 /**
  * Whether `tx` at `node` is the parameter of a `$transaction` callback: the innermost function that has a parameter `tx` is one, and nothing in it
- * declares another `tx` (a `const`, `let`, `var` or catch binding anywhere in that callback is refused, whatever its block).
+ * declares another `tx` (a `const`, `let`, `var` or catch binding anywhere in that callback is refused, whatever its block) or assigns to it
+ * (`tx = db`, `tx ||= db`, a destructuring assignment).
  */
 function transactionTx(node: ts.Node): boolean {
   for (let at: ts.Node = node.parent; at; at = at.parent) {
     if (!ts.isFunctionLike(at) || !at.parameters.some((parameter) => namesTx(parameter.name))) continue
     if (!isTransactionCallback(at)) return false
-    const declares = (inner: ts.Node): boolean => (ts.isVariableDeclaration(inner) && namesTx(inner.name)) || (ts.forEachChild(inner, declares) ?? false)
-    return !declares(at)
+    const rebinds = (inner: ts.Node): boolean =>
+      (ts.isVariableDeclaration(inner) && namesTx(inner.name)) ||
+      (ts.isBinaryExpression(inner) && inner.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && inner.operatorToken.kind <= ts.SyntaxKind.LastAssignment && assignsTx(inner.left)) ||
+      (ts.forEachChild(inner, rebinds) ?? false)
+    return !rebinds(at)
   }
   return false
 }
@@ -331,6 +346,9 @@ test('the detector accepts a locked writer and reports each unlocked shape', () 
     ['a local tx', `const tx = db\n  await makeInTx(tx, w)`],
     ['a destructured tx', `const { tx } = input\n  await makeInTx(tx, w)`],
     ['a method', `const o = { async run(tx: T) { await makeInTx(tx, w) } }\n  await o.run(db)`],
+    ['tx assigned anew', `tx = db\n  await makeInTx(tx, w)`],
+    ['tx assigned where unset', `tx ||= db\n  await makeInTx(tx, w)`],
+    ['tx assigned by a pattern', `;({ tx } = input)\n  await makeInTx(tx, w)`],
     ['nested parentheses in the parameters', `const run = async (tx: T, g = h()) => makeInTx(tx, w)\n  await run(db)`],
   ] as const) {
     assert.equal(callsOutsideTransaction(`await db.$transaction(async (tx) => {\n  ${inner}\n})`, 'makeInTx').outside.length, 1, label)
