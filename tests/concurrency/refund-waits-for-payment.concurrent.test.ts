@@ -474,6 +474,35 @@ test('a waiting refund whose stock entry failed: the retry sends the stock entry
   })
 })
 
+test('a full waiting refund whose stock entry waits for a journal: the retry queues no credit note on the side', { skip, timeout: 300_000 }, async () => {
+  await withOrder({}, async (w) => {
+    const { db, s, rig } = w
+    // The batch's journals are written and NOT sent: a full refund waits for them.
+    await s.rig.runDailyBatchSync()
+    const result = await rig.createSalesOrderRefund(db, {
+      orderId: s.orderId, lines: [{ lineId: s.lineId, productId: s.productId, description: 'sh', qty: 4, totalBase: 40, totalForeign: 40 }],
+      reason: 'Customer refund', creditNotePrefix: 'WJ-', accountingSettings, activeAccountingConnector: 'xero', waitForPayment: true,
+    })
+    assert.equal(result.success, true, result.success ? '' : result.error)
+    if (!result.success) return
+    const id = result.createdRefund.id
+    assert.equal((await w.row(id)).accountingRetryRequired, true, 'it waits for the journal')
+    const retried = await w.actions.retryRefundAccounting(id)
+    assert.equal(retried.success, false, 'still waiting')
+    assert.equal(await w.creditNotes(), 0)
+    assert.equal((await w.revenueRows(id)).length, 0)
+    await w.post()
+    const again = await w.actions.retryRefundAccounting(id)
+    assert.equal(again.success, true, again.error)
+    await w.post()
+    assert.equal(await w.creditNotes(), 0)
+    assert.equal((await w.books()).unearned, -40)
+    await w.settle(id, 40)
+    assert.deepEqual(await w.books(), { unearned: 0, allocated: 0, inventory: 0 })
+    await w.cleanRefunds()
+  })
+})
+
 test('the control reports: waiting is no fault, settled without its entries is', { skip, timeout: 300_000 }, async () => {
   await withOrder({}, async (w) => {
     const { db } = w
