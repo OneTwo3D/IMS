@@ -124,6 +124,8 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   // Linked by a relation, with no text or JSON column of their own (only keys, amounts and dates).
   CogsEntry: { erased: [], notPersonal: [], retained: {} },
   CostLayer: { erased: [], notPersonal: ['returnMovementId', 'fxRateSource'], retained: {} },
+  // A supplier replacement's value rows: quantities, costs and where the exchange rate came from. Supplier side only.
+  PurchaseReturnReplacementValue: { erased: [], notPersonal: ['fxRateSource'], retained: {} },
   CostLayerRevaluation: { erased: [], notPersonal: ['reason'], retained: {} },
   CostLayerSourceLine: { erased: [], notPersonal: ['sourceCostLayerId'], retained: {} },
   OrderAllocation: { erased: [], notPersonal: ['costLayerSnapshot'], retained: {} },

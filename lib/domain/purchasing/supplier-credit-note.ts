@@ -538,9 +538,9 @@ export function buildSupplierCreditNoteSyncPayload(params: {
  * no setting toggle fixes, everything else is a posting setting.
  */
 /**
- * #1157 LOW-4: the bill a return credit reverses, or the GR/IR allocation its price-variance split was worked out from, changed between the read and the
- * locks of the post (a bill edit, another return or credit committed meanwhile). Nothing is claimed: the credit stays a draft and posting it again works
- * the split out afresh.
+ * #1157 LOW-4: the bill a credit is against, or the GR/IR allocation a return credit's price-variance split was worked out from, changed between the read
+ * and the locks of the post (a bill edit, the bill reaching the ledger, another return or credit committed meanwhile). The post rolls back: the credit
+ * stays a draft and posting it again works it out afresh.
  */
 export class SupplierCreditNoteChangedWhilePosting extends Error {
   constructor(readonly creditNoteId: string) {

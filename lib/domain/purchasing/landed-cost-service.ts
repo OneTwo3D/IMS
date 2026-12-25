@@ -1444,6 +1444,8 @@ export async function recalculateLandedCosts(
             totalBase: true,
             product: { select: { weight: true } },
             costLayers: {
+              // A supplier replacement's layer carries the value that left: its freight share is already in it, and the ordinary layers take the whole cost.
+              where: { replacementValueId: null },
               orderBy: [{ receivedAt: 'asc' }, { id: 'asc' }],
               select: {
                 id: true,
@@ -1803,6 +1805,8 @@ export async function recalculateDirectLandedCosts(
           product: { select: { weight: true } },
           costLayers: {
             // FIFO order, for the same reason, with `id` breaking ties on a shared receivedAt.
+            // A supplier replacement's layer carries the value that left: its freight share is already in it, and the ordinary layers take the whole cost.
+            where: { replacementValueId: null },
             orderBy: [{ receivedAt: 'asc' }, { id: 'asc' }],
             select: {
               id: true,
