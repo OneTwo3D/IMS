@@ -34,7 +34,7 @@ import { blocksClearingInvalidOrigin } from '@/lib/products/country-of-origin'
 import { productSchema } from '@/lib/products/product-schema'
 import { buildProductListWhere } from '@/lib/products/list-filter'
 import { ProductBarcodeTwinError, findBarcodeTwin, lockProductBarcodes } from '@/lib/products/barcode-lock'
-import { MAX_VARIANT_COMBINATIONS, combinationKey, countVariantCombinations, createCombinationReader, parseOptionValues, variantCombinationLimitMessage, variantCombinations } from '@/lib/products/variant-combinations'
+import { MAX_VARIANT_ATTRIBUTES, MAX_VARIANT_COMBINATIONS, VARIANT_ATTRIBUTE_LIMIT_MESSAGE, combinationKey, countVariantCombinations, createCombinationReader, parseOptionValues, variantCombinationLimitMessage, variantCombinations } from '@/lib/products/variant-combinations'
 import { ProductSkuTakenError, ProductStructureChangedError, lockProductSkusForWrite } from '@/lib/products/sku-write-lock'
 import { COMPONENT_GRAPH_WRITE_LOCK_KEY } from '@/lib/db/advisory-locks'
 // o3d-zzgp: every incoming-stock badge below asks "how much of this transfer line is
@@ -1847,6 +1847,7 @@ export async function saveProductOptions(
   productIdSchema.parse(productId)
   const parsed = productOptionsSchema.safeParse(options)
   if (!parsed.success) return { success: false, error: 'Each attribute needs its own name and a list of values.' }
+  if (parsed.data.length > MAX_VARIANT_ATTRIBUTES) return { success: false, error: VARIANT_ATTRIBUTE_LIMIT_MESSAGE }
   const _p = await db.product.findUnique({ where: { id: productId }, select: { sku: true } })
   const _sku = _p?.sku ?? productId
   // Under the parent row lock, so two saves cannot collide and nothing reads the list half replaced.
@@ -1920,10 +1921,10 @@ export async function generateVariantsFromOptions(
   // An attribute with no values (a lone ",") makes the count 0, yet building would still combine all the ones before it.
   const emptyOption = options.find((_, i) => optionValues[i].length === 0)
   const combinationCount = countVariantCombinations(optionValues)
-  if (emptyOption || combinationCount > MAX_VARIANT_COMBINATIONS) {
+  if (emptyOption || options.length > MAX_VARIANT_ATTRIBUTES || combinationCount > MAX_VARIANT_COMBINATIONS) {
     const error = emptyOption
       ? `Attribute "${emptyOption.name}" has no values. Add at least one value or remove the attribute.`
-      : variantCombinationLimitMessage(combinationCount)
+      : options.length > MAX_VARIANT_ATTRIBUTES ? VARIANT_ATTRIBUTE_LIMIT_MESSAGE : variantCombinationLimitMessage(combinationCount)
     await logActivity({
       entityType: 'PRODUCT',
       entityId: productId,

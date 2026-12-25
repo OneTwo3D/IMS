@@ -4,6 +4,13 @@
  */
 export const MAX_VARIANT_COMBINATIONS = 500
 
+/**
+ * Attributes with one value each add no combinations, so they need a limit of their own: reading a child's name tries the
+ * attributes in every order.
+ */
+export const MAX_VARIANT_ATTRIBUTES = 6
+export const VARIANT_ATTRIBUTE_LIMIT_MESSAGE = `A product can have at most ${MAX_VARIANT_ATTRIBUTES} attributes for generating variants. Remove some attributes.`
+
 /** The values of one attribute, as typed: comma-separated. */
 export function parseOptionValues(values: string): string[] {
   return values.split(',').map((v) => v.trim()).filter(Boolean)
@@ -36,8 +43,9 @@ function childNameSuffixes(childName: string, parentName: string): string[] | nu
   const name = childName.normalize('NFKC').trim()
   const parent = parentName.normalize('NFKC').trim()
   const after = name.slice(parent.length)
-  const rest = name.toLowerCase().startsWith(parent.toLowerCase()) && /^\s*[-—–:/|,(\[]|^\s+/.test(after)
-    ? after.replace(/^\s*[-—–:/|,]?/, '')
+  // A child named exactly like its parent holds no values. A minus sign before a number ("Sensor -5") is part of the value.
+  const rest = name.toLowerCase().startsWith(parent.toLowerCase()) && /^$|^\s*[-—–:/|,(\[]|^\s+/.test(after)
+    ? after.replace(/^(\s*[—–:/|,]|-|\s+-(?!\d))/, '')
     : name.split(/\s[-—–]\s/).slice(1).pop()
   if (rest === undefined) return null
   const written = rest.trim()
@@ -97,7 +105,8 @@ const asWritten = (text: string) => text.normalize('NFKC').toLowerCase().replace
 
 /**
  * Reads children against the current attributes; each child is parsed once however often it is passed in. `match` says
- * whether a combination is taken, or names a child that holds all its values among others; `unmatched` lists the children
+ * whether a combination is taken, or names a child that looks like it (it holds all the values among others, or its name reads
+ * as this combination and as another one it already stands for); `unmatched` lists the children
  * that are not exactly one current combination, for a person to check.
  */
 export function createCombinationReader(parentName: string, optionValues: string[][]) {
@@ -138,20 +147,32 @@ export function createCombinationReader(parentName: string, optionValues: string
   const parsed = new Map<string, ReturnType<typeof read>>()
   return (children: { sku: string; name: string }[]) => {
     const keys = new Set<string>()
+    // "PLA Matte Black" is "PLA" + "Matte Black" and also "PLA Matte" + "Black". One child is one combination.
+    const ambiguous: { sku: string; keys: string[] }[] = []
     const partial: { sku: string; text: string }[] = []
     const unmatched: string[] = []
     for (const child of [...children].sort((a, b) => a.sku.localeCompare(b.sku))) {
       const result = parsed.get(child.name) ?? read(child.name)
       parsed.set(child.name, result)
-      for (const key of result.keys) keys.add(key)
-      if (result.keys.length > 0) continue
+      const readings = [...new Set(result.keys)]
+      if (readings.length === 1) keys.add(readings[0]!)
+      if (readings.length > 1) ambiguous.push({ sku: child.sku, keys: readings })
+      if (readings.length > 0) continue
       unmatched.push(child.sku)
       if (result.partial !== null) partial.push({ sku: child.sku, text: result.partial })
+    }
+    // Each takes the first of its readings that no other child stands for; the readings left over are reported, not skipped.
+    for (const child of ambiguous) {
+      const free = child.keys.find((key) => !keys.has(key))
+      if (free) keys.add(free)
     }
     return {
       unmatched,
       match: (combination: string[]): { exists: true } | { likeSku: string } | null => {
-        if (keys.has(combinationKey(combination))) return { exists: true }
+        const key = combinationKey(combination)
+        if (keys.has(key)) return { exists: true }
+        const sameName = ambiguous.find((child) => child.keys.includes(key))
+        if (sameName) return { likeSku: sameName.sku }
         // A child with MORE than these values may be it (an attribute or a value since removed), or may be something else.
         const wanted = combination.map(normaliseCombinationText)
         const like = partial.find((child) => holdsAll(child.text, wanted))

@@ -172,6 +172,16 @@ for (const [name, options] of AWKWARD) {
   })
 }
 
+test('of two combinations with the same name one is created and the other is reported, on every run', { skip: !RUN }, async () => {
+  const parent = await parentWith(['Material', 'PLA, PLA Matte'], ['Colour', 'Black, Matte Black'])
+  const first = await generate(parent.id)
+  assert.deepEqual([first.created, first.skipped, first.blocked?.map((b) => b.combination)], [3, 0, ['PLA Matte Black']])
+  const again = await generate(parent.id)
+  assert.deepEqual([again.created, again.skipped, again.blocked], [0, 3, first.blocked])
+  await product({ parentId: parent.id, name: `${parent.name} - PLA Matte / Black` })
+  assert.deepEqual(await generate(parent.id), { created: 0, skipped: 4 })
+})
+
 test('a SKU number held by another product is passed over, not counted as an existing combination', { skip: !RUN }, async () => {
   const parent = await parentWith(['Size', 'S,M'])
   await product({ sku: `${parent.sku}-01`, name: 'Unrelated' })
@@ -263,7 +273,7 @@ test('malformed input is refused before anything is written', { skip: !RUN }, as
 test('two simultaneous runs create each combination once', { skip: !RUN }, async () => {
   for (let round = 0; round < 3; round++) {
     const parent = await parentWith(['Size', 'S,M,L,XL'], ['Colour', 'Red,Blue'])
-    // One SKU of the block taken, so the two runs number differently unless they see each other's children.
+    // Both runs pass over the taken number. (The parent row lock itself is proven by "the generator waits for the parent row" above.)
     await product({ sku: `${parent.sku}-01`, name: 'Unrelated' })
     const results = await Promise.all([generate(parent.id), generate(parent.id)])
     assert.equal(results[0]!.created + results[1]!.created, 8)
