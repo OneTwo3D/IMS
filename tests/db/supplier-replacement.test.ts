@@ -16,12 +16,13 @@ mock.module('@/lib/auth', { namedExports: { auth: async () => session } })
 mock.module('next/cache', { namedExports: { revalidatePath: () => undefined, revalidateTag: () => undefined } })
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
 mock.module('@/lib/notifications', { namedExports: { notify: async () => {} } })
-// Nothing here may reach Xero: it holds no prepayment and no contact.
+// Nothing here may reach Xero: it holds no prepayment and no contact. The reads are counted.
+let prepaymentReads = 0
 mock.module('@/lib/connectors/xero/prepayments', {
   namedExports: {
     XERO_PREPAYMENTS_PAGE_SIZE: 100,
     XERO_PREPAYMENT_READ_TIMEOUT_MS: 20_000,
-    readXeroSupplierPrepaymentsByReference: async () => ({ ok: true, tenantId: 't-repl', prepayments: [] }),
+    readXeroSupplierPrepaymentsByReference: async () => { prepaymentReads += 1; return { ok: true, tenantId: 't-repl', prepayments: [] } },
   },
 })
 
@@ -345,6 +346,12 @@ test('supplier replacements', { skip }, async (t) => {
     const recalculated = await db.$transaction((tx) => recalculateLandedCosts(tx, second.freightPoId, undefined, { triggeredById: null, reason: 'linked_freight_recalculation', scheduleAdjustmentJournals: true }))
     await queueLandedCostAdjustmentJournals(recalculated)
     assert.deepEqual((await layers(po)).map((l) => [l.unit, l.repl]), [[16, false], [10, true]])
+    // The landed floor leaves the replacement layer out too: with a credit of 2,000 on 10 ordered units the floor is 190 a unit, on the 10
+    // ordinary units only.
+    await db.freightCostLine.updateMany({ where: { poId: second.freightPoId }, data: { amountBase: -2000 } })
+    const { computeLandedFloorUnabsorbedTx } = await import('@/lib/domain/purchasing/landed-floor-cogs')
+    const unabsorbed = await db.$transaction((tx) => computeLandedFloorUnabsorbedTx(tx, po.id, { connector: 'xero' }))
+    assert.equal(Number(unabsorbed), 1900)
   })
 
   await t.test('freight before the return: what left at 13 comes back at 13', async () => {
@@ -381,7 +388,9 @@ test('supplier replacements', { skip }, async (t) => {
         const valueOut = (await rows(po)).reduce((sum, r) => sum + Number(r.postedBase), 0)
         // No rate at all from here on: a replacement-only receipt must not ask for one.
         await db.fxRate.deleteMany({ where: { toCurrency: code } })
+        const readsBefore = prepaymentReads
         await receive(po, 2)
+        assert.equal(prepaymentReads, readsBefore, 'a replacement-only receipt prepares no exchange rate')
         const receipt = await db.purchaseReceipt.findFirstOrThrow({ where: { poId: po.id }, orderBy: { createdAt: 'desc' } })
         assert.equal(receipt.fxRateToBase, null)
         assert.equal((await receiptDebits(po)).at(-1), valueOut)
