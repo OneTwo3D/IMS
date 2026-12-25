@@ -26,7 +26,7 @@ mock.module('@/lib/db', {
       productOption: { findMany: async () => state.options },
       $transaction: async (run: (tx: unknown) => Promise<unknown>) => run({
         product: { findUnique: async () => null, findMany: async () => [], create: async () => ({ id: `c${++state.created}` }) },
-        $queryRaw: async () => [],
+        $queryRaw: async () => [{ type: 'VARIABLE' }],
       }),
     },
   },
@@ -80,6 +80,17 @@ for (const [name, emptyIndex, values] of [['last', 3, [list(30), list(30), list(
     assert.equal(state.activity[0]?.level, 'ERROR')
   })
 }
+
+// Ten attributes sharing their values: a name that cannot be read must be given up on without trying every order (10! of them).
+test('an unreadable child of many attributes that share values is given up on quickly', async () => {
+  const { createCombinationReader } = await import('@/lib/products/variant-combinations')
+  const values = Array.from({ length: 10 }, () => ['x', 'x x'])
+  const started = Date.now()
+  const children = Array.from({ length: 50 }, (_, i) => ({ sku: `c${i}`, name: `P - ${'x '.repeat(10)}y${i}` }))
+  const short = { sku: 'short', name: 'P - x x' }
+  assert.equal(createCombinationReader('P', values)([...children, short]).unmatched.length, 51)
+  assert.ok(Date.now() - started < 2000)
+})
 
 test('the preview lists up to 500 combinations and offers to generate them', async () => {
   state.options = options(20, 25)

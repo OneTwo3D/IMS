@@ -34,7 +34,7 @@ import { blocksClearingInvalidOrigin } from '@/lib/products/country-of-origin'
 import { productSchema } from '@/lib/products/product-schema'
 import { buildProductListWhere } from '@/lib/products/list-filter'
 import { ProductBarcodeTwinError, findBarcodeTwin, lockProductBarcodes } from '@/lib/products/barcode-lock'
-import { MAX_VARIANT_COMBINATIONS, combinationKey, countVariantCombinations, parseOptionValues, readExistingCombinations, variantCombinationLimitMessage } from '@/lib/products/variant-combinations'
+import { MAX_VARIANT_COMBINATIONS, combinationKey, countVariantCombinations, createCombinationReader, parseOptionValues, variantCombinationLimitMessage, variantCombinations } from '@/lib/products/variant-combinations'
 import { ProductSkuTakenError, ProductStructureChangedError, lockProductSkusForWrite } from '@/lib/products/sku-write-lock'
 import { COMPONENT_GRAPH_WRITE_LOCK_KEY } from '@/lib/db/advisory-locks'
 // o3d-zzgp: every incoming-stock badge below asks "how much of this transfer line is
@@ -1827,24 +1827,38 @@ export async function getProductOptions(productId: string): Promise<ProductOptio
   })
 }
 
+const productIdSchema = z.string().min(1)
+
+/** SKU numbers held by other products are passed over, up to this many in a row. */
+const MAX_SKU_NUMBER_TRIES = 1000
+
+const productOptionsSchema = z
+  .array(z.object({ name: z.string().trim().min(1), values: z.string() }))
+  .refine((options) => new Set(options.map((o) => o.name)).size === options.length)
+
+/** A WooCommerce import may hold a parent row for up to a minute; wait for it instead of failing. */
+const PARENT_LOCK_TX = { maxWait: 15_000, timeout: 75_000 }
+
 export async function saveProductOptions(
   productId: string,
   options: { name: string; values: string }[]
-): Promise<{ success: boolean }> {
+): Promise<{ success: boolean; error?: string }> {
   await requirePermission('inventory.edit')
+  productIdSchema.parse(productId)
+  const parsed = productOptionsSchema.safeParse(options)
+  if (!parsed.success) return { success: false, error: 'Each attribute needs its own name and a list of values.' }
   const _p = await db.product.findUnique({ where: { id: productId }, select: { sku: true } })
   const _sku = _p?.sku ?? productId
-  await db.productOption.deleteMany({ where: { productId } })
-  if (options.length > 0) {
-    await db.productOption.createMany({
-      data: options.map((o, i) => ({
-        productId,
-        name: o.name.trim(),
-        values: o.values,
-        sortOrder: i,
-      })),
-    })
-  }
+  // Under the parent row lock, so two saves cannot collide and nothing reads the list half replaced.
+  await db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "products" WHERE id = ${productId} FOR NO KEY UPDATE`
+    await tx.productOption.deleteMany({ where: { productId } })
+    if (parsed.data.length > 0) {
+      await tx.productOption.createMany({
+        data: parsed.data.map((o, i) => ({ productId, name: o.name, values: o.values, sortOrder: i })),
+      })
+    }
+  }, PARENT_LOCK_TX)
   await logActivity({
     entityType: 'PRODUCT',
     entityId: productId,
@@ -1862,8 +1876,9 @@ export async function saveProductOptions(
 export async function generateVariantsFromOptions(
   productId: string,
   variantType: 'VARIANT' | 'KIT' | 'BOM' = 'VARIANT'
-): Promise<{ created: number; skipped: number; unmatched?: string[]; error?: string }> {
+): Promise<{ created: number; skipped: number; blocked?: { combination: string; sku: string }[]; unmatched?: string[]; error?: string }> {
   await requirePermission('inventory.edit')
+  productIdSchema.parse(productId)
   if (variantType !== 'VARIANT' && variantType !== 'KIT' && variantType !== 'BOM') {
     return { created: 0, skipped: 0, error: 'Invalid variant type' }
   }
@@ -1921,16 +1936,13 @@ export async function generateVariantsFromOptions(
     return { created: 0, skipped: 0, error }
   }
 
-  // Cartesian product of all option value arrays
-  const combinations = optionValues.reduce<string[][]>(
-    (acc, arr) => acc.flatMap((combo) => arr.map((v) => [...combo, v])),
-    [[]]
-  )
+  const combinations = variantCombinations(optionValues)
 
   // Every child counts, whatever its lifecycle state.
   const childArgs = { where: { parentId: productId }, select: { sku: true, name: true } } as const
   const existingVariants = await db.product.findMany(childArgs)
-  const existing = readExistingCombinations(existingVariants, product.name, optionValues)
+  const readChildren = createCombinationReader(product.name, optionValues)
+  const existing = readChildren(existingVariants)
 
   // Determine next sequential number from highest existing -NN suffix
   const highestNum = existingVariants.reduce((max, v) => {
@@ -1941,57 +1953,79 @@ export async function generateVariantsFromOptions(
   let nextNum = highestNum + 1
   let created = 0
   let skipped = 0
+  let failure: string | null = null
+  const blocked: { combination: string; sku: string }[] = []
   const createdVariantIds: string[] = []
+  const toCreate: string[][] = []
   const done = new Set<string>()
 
   for (const combo of combinations) {
     const key = combinationKey(combo)
-    if (done.has(key) || existing.has(combo)) {
-      skipped++
-      continue
-    }
+    const match = existing.match(combo)
+    if (done.has(key) || (match && 'exists' in match)) skipped++
+    else if (match) blocked.push({ combination: combo.join(' '), sku: match.likeSku })
+    else toCreate.push(combo)
     done.add(key)
+  }
+
+  for (const combo of toCreate) {
     const name = `${product.name} - ${combo.join(' ')}`
 
     // o3d-42hw: each variant create takes its own SKU lock and re-checks under it. A WooCommerce
     // import creating this SKU in between raised a P2002 that aborted the whole generation run.
-    let createdVariant: { id: string } | 'exists' | 'sku-taken'
-    do {
-      const sku = `${product.sku}-${String(nextNum).padStart(2, '0')}`
-      nextNum++
-      createdVariant = await db.$transaction(async (tx) => {
-        await lockProductSkusForWrite(tx, [sku])
-        // The parent row lock makes a second run (or a sync writing this parent) wait, and the children are read again
-        // under it. NO KEY: rows that only reference the parent are not held up.
-        await tx.$queryRaw`SELECT id FROM "products" WHERE id = ${productId} FOR NO KEY UPDATE`
-        const children = await tx.product.findMany(childArgs)
-        if (readExistingCombinations(children, product.name, optionValues).has(combo)) return 'exists'
-        const taken = await tx.product.findUnique({ where: { sku }, select: { id: true } })
-        if (taken) return 'sku-taken'
-        return tx.product.create({
-          data: {
-            sku,
-            name,
-            type: variantType,
-            parentId: productId,
-            active: true,
-            lifecycleStatus: 'ACTIVE',
-            weight:   product.weight   ?? undefined,
-            widthCm:  product.widthCm  ?? undefined,
-            heightCm: product.heightCm ?? undefined,
-            depthCm:  product.depthCm  ?? undefined,
-            // Variants inherit the parent's customs data; can be overridden per variant afterwards.
-            hsCode:             product.hsCode             ?? undefined,
-            // bhdm.7: normalise the inherited origin so a legacy reserved/noncanonical parent value (EU/ZZ/'ad') is
-            // never multiplied verbatim into new variant rows, bypassing productSchema.
-            countryOfOrigin:    toIsoCountryCode(product.countryOfOrigin) ?? undefined,
-            customsDescription: product.customsDescription ?? undefined,
-          },
-        })
+    const attempt = (sku: string) => db.$transaction(async (tx) => {
+      await lockProductSkusForWrite(tx, [sku])
+      // The parent row lock makes a second run (or a sync writing this parent) wait, and the children are read again
+      // under it. NO KEY: rows that only reference the parent are not held up.
+      const [parent] = await tx.$queryRaw<{ type: string }[]>`SELECT type::text AS type FROM "products" WHERE id = ${productId} FOR NO KEY UPDATE`
+      if (parent?.type !== 'VARIABLE') return 'parent-changed'
+      const match = readChildren(await tx.product.findMany(childArgs)).match(combo)
+      if (match) return match
+      const taken = await tx.product.findUnique({ where: { sku }, select: { id: true } })
+      if (taken) return 'sku-taken'
+      return tx.product.create({
+        data: {
+          sku,
+          name,
+          type: variantType,
+          parentId: productId,
+          active: true,
+          lifecycleStatus: 'ACTIVE',
+          weight:   product.weight   ?? undefined,
+          widthCm:  product.widthCm  ?? undefined,
+          heightCm: product.heightCm ?? undefined,
+          depthCm:  product.depthCm  ?? undefined,
+          // Variants inherit the parent's customs data; can be overridden per variant afterwards.
+          hsCode:             product.hsCode             ?? undefined,
+          // bhdm.7: normalise the inherited origin so a legacy reserved/noncanonical parent value (EU/ZZ/'ad') is
+          // never multiplied verbatim into new variant rows, bypassing productSchema.
+          countryOfOrigin:    toIsoCountryCode(product.countryOfOrigin) ?? undefined,
+          customsDescription: product.customsDescription ?? undefined,
+        },
       })
-    } while (createdVariant === 'sku-taken')
-    if (createdVariant === 'exists') {
+    }, PARENT_LOCK_TX)
+
+    let createdVariant: Awaited<ReturnType<typeof attempt>> = 'sku-taken'
+    try {
+      for (let tries = 0; createdVariant === 'sku-taken'; tries++) {
+        if (tries === MAX_SKU_NUMBER_TRIES) throw new Error(`No free SKU number after ${tries} tries`)
+        createdVariant = await attempt(`${product.sku}-${String(nextNum++).padStart(2, '0')}`)
+      }
+    } catch (error) {
+      console.error(error)
+      failure = 'Stopped after an error.'
+      break
+    }
+    if (createdVariant === 'parent-changed') {
+      failure = 'The parent product was changed or removed during the run.'
+      break
+    }
+    if ('exists' in createdVariant) {
       skipped++
+      continue
+    }
+    if ('likeSku' in createdVariant) {
+      blocked.push({ combination: combo.join(' '), sku: createdVariant.likeSku })
       continue
     }
     createdVariantIds.push(createdVariant.id)
@@ -2003,9 +2037,9 @@ export async function generateVariantsFromOptions(
     entityId: productId,
     action: 'created',
     tag: 'inventory',
-    level: 'INFO',
-    description: `Generated ${created} variants for SKU ${product.sku}`,
-    metadata: { created, skipped, unmatched: existing.unmatched },
+    level: failure ? 'ERROR' : 'INFO',
+    description: `Generated ${created} variants for SKU ${product.sku}${failure ? `. ${failure}` : ''}`,
+    metadata: { created, skipped, blocked, unmatched: existing.unmatched },
   })
 
   for (const variantId of createdVariantIds) {
@@ -2022,7 +2056,13 @@ export async function generateVariantsFromOptions(
   }
 
   revalidatePath(`/inventory/${productId}`)
-  return { created, skipped, ...(existing.unmatched.length > 0 ? { unmatched: existing.unmatched } : {}) }
+  return {
+    created,
+    skipped,
+    ...(blocked.length > 0 ? { blocked } : {}),
+    ...(existing.unmatched.length > 0 ? { unmatched: existing.unmatched } : {}),
+    ...(failure ? { error: `${failure} Created ${created} of ${toCreate.length} new variants. Run Generate Variants again to add the rest.` } : {}),
+  }
 }
 
 /**
@@ -2098,6 +2138,7 @@ export async function deleteOrDeactivateVariant(
   forceDeactivate = false
 ): Promise<{ action: 'deleted' | 'deactivated' | 'error'; error?: string }> {
   await requirePermission('inventory.edit')
+  productIdSchema.parse(id)
   const product = await db.product.findUnique({
     where: { id },
     select: { type: true, parentId: true },
@@ -2184,6 +2225,7 @@ export async function bulkDeleteProducts(
   ids: string[]
 ): Promise<{ deleted: number; skipped: { sku: string; reason: string }[] }> {
   await requirePermission('inventory.edit')
+  z.array(productIdSchema).parse(ids)
   const products = await db.product.findMany({
     where: { id: { in: ids } },
     select: { id: true, sku: true },

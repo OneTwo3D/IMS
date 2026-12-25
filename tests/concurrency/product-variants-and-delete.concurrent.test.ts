@@ -11,6 +11,7 @@ import { backendPid, waitUntilParkedBehind } from '@/tests/helpers/lock-wait-obs
  * and a product is deleted whole or not at all. Both rest on row locks and foreign keys, which a fake database has none of.
  */
 const RUN = process.env.RUN_DB_CONCURRENCY_TESTS === '1'
+const pushed: string[] = []
 
 if (RUN) {
   mock.module('next/cache', { namedExports: { revalidatePath: () => {} } })
@@ -19,7 +20,7 @@ if (RUN) {
   mock.module('@/lib/auth/server', {
     namedExports: { requireAuth: async () => ({}), requireInternalUser: async () => ({}), requirePermission: async () => {} },
   })
-  mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {}, pushProductMetadata: async () => {} } })
+  mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {}, pushProductMetadata: async (id: string) => { pushed.push(id) } } })
 }
 
 async function world() {
@@ -132,7 +133,8 @@ test('a removed attribute creates no coarser duplicate; an added one creates its
   await generate(parent.id)
   const old = (await childrenOf(parent.id)).map((c) => c.sku)
   await setOptions(parent.id, ['Size', 'S,M,L'])
-  assert.deepEqual(await generate(parent.id), { created: 1, skipped: 2, unmatched: old })
+  // The old children may be what "S" and "M" now mean: not created, and said so.
+  assert.deepEqual(await generate(parent.id), { created: 1, skipped: 0, blocked: [{ combination: 'S', sku: old[0] }, { combination: 'M', sku: old[2] }], unmatched: old })
 
   const grown = await parentWith(['Size', 'S'])
   await generate(grown.id)
@@ -142,11 +144,120 @@ test('a removed attribute creates no coarser duplicate; an added one creates its
   assert.deepEqual(await generate(grown.id), { created: 0, skipped: 2, unmatched: [first!.sku] })
 })
 
+test('a name that only contains the values is reported as the reason, never counted as existing', { skip: !RUN }, async () => {
+  for (const [childValue, value] of [['Light Blue', 'Blue'], ['PLA CF', 'PLA'], ['Spare S hook', 'S']] as const) {
+    const parent = await parentWith(['Kind', value])
+    const child = await product({ name: `${parent.name} - ${childValue}`, parentId: parent.id, type: 'VARIANT' })
+    assert.deepEqual(await generate(parent.id), { created: 0, skipped: 0, blocked: [{ combination: value, sku: child.sku }], unmatched: [child.sku] })
+  }
+})
+
+const AWKWARD: Array<[string, [string, string][]]> = [
+  ['a value in brackets', [['Side', '(Left),(Right)']]],
+  ['two values in brackets', [['A', '(A)'], ['C', '(C)']]],
+  ['a value that is only a dash', [['Size', 'S'], ['Mid', '-'], ['Colour', 'Red']]],
+  ['separators inside values', [['Thread', 'M3 - 8,[x], / ']]],
+]
+for (const [name, options] of AWKWARD) {
+  test(`a second run adds nothing for ${name}`, { skip: !RUN }, async () => {
+    const parent = await parentWith(...options)
+    const first = await generate(parent.id)
+    assert.ok(first.created > 0)
+    assert.deepEqual(await generate(parent.id), { created: 0, skipped: first.created })
+    // Imported form, and after the parent is renamed, for the values that survive it.
+    if (name.includes('brackets')) {
+      await w.db.product.update({ where: { id: parent.id }, data: { name: `Renamed ${parent.sku}` } })
+      assert.deepEqual(await generate(parent.id), { created: 0, skipped: first.created })
+    }
+  })
+}
+
 test('a SKU number held by another product is passed over, not counted as an existing combination', { skip: !RUN }, async () => {
   const parent = await parentWith(['Size', 'S,M'])
   await product({ sku: `${parent.sku}-01`, name: 'Unrelated' })
   assert.deepEqual(await generate(parent.id), { created: 2, skipped: 0 })
   assert.deepEqual((await childrenOf(parent.id)).map((c) => c.sku), [`${parent.sku}-02`, `${parent.sku}-03`])
+})
+
+/** Holds the parent row as a sync would (it does not hold up the foreign key of a new child), until `act` waits behind it. */
+async function whileHoldingParent<T>(parentId: string, act: () => Promise<T>, during: (tx: Tx) => Promise<unknown> = async () => {}): Promise<T> {
+  let pending!: Promise<T>
+  await w.db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "products" WHERE id = ${parentId} FOR NO KEY UPDATE`
+    const holderPid = await backendPid(tx)
+    pending = act()
+    pending.catch(() => {})
+    await waitUntilParkedBehind(w.db, { holderPid, waitingOn: /FOR NO KEY UPDATE/i, describe: 'waits for the parent row' })
+    await during(tx)
+  }, { timeout: 30_000 })
+  return pending
+}
+
+test('the generator waits for the parent row, however long, and reads the children again', { skip: !RUN }, async () => {
+  const parent = await parentWith(['Size', 'S,M'])
+  const result = await whileHoldingParent(parent.id, () => generate(parent.id), async (tx) => {
+    const sku = fresh()
+    productIds.push((await tx.product.create({ data: { sku, name: `${parent.name} - S`, parentId: parent.id, type: 'VARIANT' } })).id)
+    // Longer than the default transaction timeout.
+    await new Promise((resolve) => setTimeout(resolve, 6_000))
+  })
+  assert.deepEqual(result, { created: 1, skipped: 1 })
+})
+
+test('a parent that stops being variable while the run waits gets no children', { skip: !RUN }, async () => {
+  const parent = await parentWith(['Size', 'S'])
+  const result = await whileHoldingParent(parent.id, () => generate(parent.id), (tx) => tx.product.update({ where: { id: parent.id }, data: { type: 'SIMPLE' } }))
+  assert.equal(result.created, 0)
+  assert.ok(result.error)
+  assert.equal((await childrenOf(parent.id)).length, 0)
+})
+
+test('a failure part way keeps, logs and pushes what was created, and says so', { skip: !RUN }, async () => {
+  const parent = await parentWith(['Size', 'S,M,L'])
+  const name = `vd_stop_${parent.sku.toLowerCase()}`
+  await w.db.$executeRawUnsafe(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused by test'; END $$`)
+  await w.db.$executeRawUnsafe(`CREATE TRIGGER ${name} BEFORE INSERT ON products FOR EACH ROW WHEN (NEW.sku = '${parent.sku}-02') EXECUTE FUNCTION ${name}()`)
+  const errors = mock.method(console, 'error', () => {})
+  try {
+    pushed.length = 0
+    const result = await generate(parent.id)
+    assert.equal(result.created, 1)
+    assert.match(result.error ?? '', /Created 1 of 3.*again/)
+    assert.deepEqual(pushed, (await childrenOf(parent.id)).map((c) => c.id))
+    const log = await w.db.activityLog.findFirst({ where: { entityType: 'PRODUCT', entityId: parent.id, action: 'created' } })
+    assert.equal(log?.level, 'ERROR')
+    assert.equal((log?.metadata as { created?: number }).created, 1)
+  } finally {
+    errors.mock.restore()
+    await w.db.$executeRawUnsafe(`DROP TRIGGER ${name} ON products`)
+    await w.db.$executeRawUnsafe(`DROP FUNCTION ${name}()`)
+  }
+})
+
+test('saving options waits for the parent row, and simultaneous saves and runs all succeed', { skip: !RUN }, async () => {
+  const options = [{ name: 'Size', values: 'S,M' }, { name: 'Colour', values: 'Red' }]
+  const held = await product({ type: 'VARIABLE' })
+  assert.deepEqual(await whileHoldingParent(held.id, () => w.actions.saveProductOptions(held.id, options)), { success: true })
+  for (let round = 0; round < 5; round++) {
+    const parent = await product({ type: 'VARIABLE' })
+    const run = async () => {
+      await w.actions.saveProductOptions(parent.id, options)
+      return generate(parent.id)
+    }
+    const results = await Promise.all([run(), run(), run()])
+    assert.deepEqual(results.map((r) => r.error), [undefined, undefined, undefined])
+    assert.equal(results.reduce((sum, r) => sum + r.created, 0), 2)
+  }
+})
+
+test('malformed input is refused before anything is written', { skip: !RUN }, async () => {
+  const parent = await parentWith(['Size', 'S'])
+  const bad = [[{ name: 'Size', values: 5 }], [{ name: ' ', values: 'S' }], [{ name: 'A', values: '1' }, { name: 'A', values: '2' }], 'x']
+  for (const options of bad) assert.equal((await w.actions.saveProductOptions(parent.id, options as never)).success, false)
+  assert.equal(await w.db.productOption.count({ where: { productId: parent.id } }), 1)
+  await assert.rejects(() => w.actions.bulkDeleteProducts([{ not: 'an id' }] as never))
+  await assert.rejects(() => w.actions.deleteOrDeactivateVariant(undefined as never))
+  await assert.rejects(() => generate({ contains: '' } as never))
 })
 
 test('two simultaneous runs create each combination once', { skip: !RUN }, async () => {

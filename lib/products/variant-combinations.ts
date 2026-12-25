@@ -30,27 +30,37 @@ export function normaliseCombinationText(text: string): string {
 /**
  * The part of a child name that holds its values: what follows the parent name or, when the parent has since been renamed,
  * what follows the last spaced dash. Null when the name has neither, so the whole name is all there is to read.
+ * Given as written and without surrounding brackets, since a value may itself be bracketed.
  */
-function childNameSuffix(childName: string, parentName: string): string | null {
+function childNameSuffixes(childName: string, parentName: string): string[] | null {
   const name = childName.normalize('NFKC').trim()
   const parent = parentName.normalize('NFKC').trim()
   const after = name.slice(parent.length)
   const rest = name.toLowerCase().startsWith(parent.toLowerCase()) && /^\s*[-—–:/|,(\[]|^\s+/.test(after)
     ? after.replace(/^\s*[-—–:/|,]?/, '')
     : name.split(/\s[-—–]\s/).slice(1).pop()
-  return rest === undefined ? null : rest.trim().replace(/^\((.*)\)$|^\[(.*)\]$/, '$1$2')
+  if (rest === undefined) return null
+  const written = rest.trim()
+  return [...new Set([written, written.replace(/^\((.*)\)$|^\[(.*)\]$/, '$1$2')])]
 }
+
+const wordCount = (text: string) => text.split(' ').length
 
 /** Every way `text` reads as one value from each attribute; `ordered` keeps the attributes in their listed order. */
 function readValues(text: string, values: string[][], ordered: boolean): string[][] {
   const found: string[][] = []
   const picked: string[] = new Array(values.length)
   const unused = new Set(values.keys())
+  // Positions already known to lead nowhere, so values shared by many attributes are not retried in every order.
+  const dead = new Set<string>()
   const walk = (rest: string) => {
     if (unused.size === 0) {
       if (rest === '') found.push([...picked])
       return
     }
+    const state = `${rest.length}:${[...unused].sort().join()}`
+    if (dead.has(state)) return
+    const before = found.length
     for (const i of ordered ? [values.length - unused.size] : [...unused]) {
       for (const value of values[i]!) {
         if (rest !== value && !rest.startsWith(`${value} `)) continue
@@ -60,6 +70,7 @@ function readValues(text: string, values: string[][], ordered: boolean): string[
         unused.add(i)
       }
     }
+    if (found.length === before) dead.add(state)
   }
   walk(text)
   return found
@@ -77,32 +88,75 @@ function holdsAll(text: string, combination: string[]): boolean {
 
 export const combinationKey = (combination: string[]) => JSON.stringify(combination.map(normaliseCombinationText))
 
+export function variantCombinations(optionValues: string[][]): string[][] {
+  return optionValues.reduce<string[][]>((acc, list) => acc.flatMap((combo) => list.map((v) => [...combo, v])), [[]])
+}
+
+/** A name as written, so that brackets and values that are punctuation survive the comparison. */
+const asWritten = (text: string) => text.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()
+
 /**
- * Reads the children against the current attributes. `has` says whether a combination is already taken; `unmatched` lists
- * the children that are not exactly one current combination, for a person to check.
+ * Reads children against the current attributes; each child is parsed once however often it is passed in. `match` says
+ * whether a combination is taken, or names a child that holds all its values among others; `unmatched` lists the children
+ * that are not exactly one current combination, for a person to check.
  */
-export function readExistingCombinations(children: { sku: string; name: string }[], parentName: string, optionValues: string[][]) {
+export function createCombinationReader(parentName: string, optionValues: string[][]) {
   const values = optionValues.map((list) => [...new Set(list.map(normaliseCombinationText))])
-  const keys = new Set<string>()
-  const partial: string[] = []
-  const unmatched: string[] = []
-  for (const child of children) {
-    const suffix = childNameSuffix(child.name, parentName)
-    const text = normaliseCombinationText(suffix ?? child.name)
-    // Listed order first: with a value shared by two attributes, "White Black" must not also take "Black White".
-    let read = readValues(text, values, true)
-    if (read.length === 0) read = readValues(text, values, false)
-    for (const combination of read) keys.add(JSON.stringify(combination))
-    if (read.length > 0) continue
-    unmatched.push(child.sku)
-    if (suffix !== null) partial.push(text)
+  const fewest = values.reduce((sum, list) => sum + Math.min(...list.map(wordCount)), 0)
+  const most = values.reduce((sum, list) => sum + Math.max(...list.map(wordCount)), 0)
+
+  // What the generator and the WooCommerce import would call each combination, whole and after the parent name.
+  const names = new Map<string, string[]>()
+  const suffixes = new Map<string, string[]>()
+  const add = (map: Map<string, string[]>, text: string, key: string) => map.set(asWritten(text), [...(map.get(asWritten(text)) ?? []), key])
+  for (const combo of variantCombinations(optionValues)) {
+    const key = combinationKey(combo)
+    add(names, `${parentName} - ${combo.join(' ')}`, key)
+    add(names, `${parentName} — ${combo.join(' / ')}`, key)
+    add(suffixes, combo.join(' '), key)
+    add(suffixes, combo.join(' / '), key)
   }
-  return {
-    unmatched: unmatched.sort(),
-    // A child with MORE than these values (an attribute was since removed) already covers the combination.
-    has: (combination: string[]) => {
-      const wanted = combination.map(normaliseCombinationText)
-      return keys.has(JSON.stringify(wanted)) || partial.some((text) => holdsAll(text, wanted))
-    },
+
+  const read = (name: string): { keys: string[]; partial: string | null } => {
+    const named = names.get(asWritten(name))
+    if (named) return { keys: named, partial: null }
+    const rest = childNameSuffixes(name, parentName)
+    const written = rest?.map((text) => suffixes.get(asWritten(text))).find(Boolean)
+    if (written) return { keys: written, partial: null }
+    const texts = (rest ?? [name]).map(normaliseCombinationText)
+    const fitting = texts.filter((text) => wordCount(text) >= fewest && wordCount(text) <= most)
+    // Listed order first: with a value shared by two attributes, "White Black" must not also take "Black White".
+    for (const ordered of [true, false]) {
+      for (const text of fitting) {
+        const found = readValues(text, values, ordered)
+        if (found.length > 0) return { keys: found.map((combination) => JSON.stringify(combination)), partial: null }
+      }
+    }
+    return { keys: [], partial: rest ? texts.at(-1)! : null }
+  }
+
+  const parsed = new Map<string, ReturnType<typeof read>>()
+  return (children: { sku: string; name: string }[]) => {
+    const keys = new Set<string>()
+    const partial: { sku: string; text: string }[] = []
+    const unmatched: string[] = []
+    for (const child of [...children].sort((a, b) => a.sku.localeCompare(b.sku))) {
+      const result = parsed.get(child.name) ?? read(child.name)
+      parsed.set(child.name, result)
+      for (const key of result.keys) keys.add(key)
+      if (result.keys.length > 0) continue
+      unmatched.push(child.sku)
+      if (result.partial !== null) partial.push({ sku: child.sku, text: result.partial })
+    }
+    return {
+      unmatched,
+      match: (combination: string[]): { exists: true } | { likeSku: string } | null => {
+        if (keys.has(combinationKey(combination))) return { exists: true }
+        // A child with MORE than these values may be it (an attribute or a value since removed), or may be something else.
+        const wanted = combination.map(normaliseCombinationText)
+        const like = partial.find((child) => holdsAll(child.text, wanted))
+        return like ? { likeSku: like.sku } : null
+      },
+    }
   }
 }
