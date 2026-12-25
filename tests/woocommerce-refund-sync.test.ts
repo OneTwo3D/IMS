@@ -462,10 +462,7 @@ test('with a return warehouse the same refund raises no task and the activity sa
   assert.match(actions[0]!.description, /1 shipped unit\(s\) were restocked into the default return warehouse/)
 })
 
-test('the stock note does not advise a retry, or say the goods are not in stock, when restocked arrivals hold the booking', () => {
-  const held = refundSyncedNote(true, true, { bookedUnits: 0, notBooked: true, refusedForArrivals: true })
-  assert.match(held, /restocked after it was recorded/)
-  assert.doesNotMatch(held, /Retry Accounting|NOT in stock/)
+test('the stock note advises a retry where booking the goods failed', () => {
   assert.match(refundSyncedNote(true, true, { bookedUnits: 0, notBooked: true }), /NOT in stock yet.*Retry Accounting/)
 })
 

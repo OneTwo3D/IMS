@@ -33,9 +33,9 @@ import {
 import { applyStockAdjustment } from '@/lib/domain/inventory/stock-adjustment-apply'
 import { logStockSideEffectFailure, runStockAdjustmentFollowUps } from '@/lib/domain/inventory/stock-adjustment-followups'
 import {
+  adjustmentEditRefusal,
   defaultCostCapMessage,
   editChangesValueRefusedMessage,
-  editNotPlainAdjustmentRefusedMessage,
   getLatestLayerUnitCost,
   MAX_DEFAULT_COST_PAIRS,
   readStockAdjustmentReasonCostRequired,
@@ -370,10 +370,11 @@ export type AdjustmentMovementRow = {
   signedQty: number   // positive = addition, negative = removal
   note: string | null
   createdAt: string   // ISO string
+  editBlockedReason: string | null  // why the row cannot be edited; null = editable
 }
 
 export async function getAdjustmentHistory(limit = 200): Promise<AdjustmentMovementRow[]> {
-  await requireInternalUser()
+  await requirePermission('stock_control')
   const rows = await db.stockMovement.findMany({
     where: { type: 'ADJUSTMENT' },
     orderBy: { createdAt: 'desc' },
@@ -386,6 +387,8 @@ export async function getAdjustmentHistory(limit = 200): Promise<AdjustmentMovem
       qty: true,
       note: true,
       createdAt: true,
+      referenceType: true,
+      referenceId: true,
       product: { select: { sku: true, name: true, imageUrl: true, parent: { select: { imageUrl: true } } } },
       fromWarehouse: { select: { id: true, code: true, name: true } },
       toWarehouse: { select: { id: true, code: true, name: true } },
@@ -407,6 +410,7 @@ export async function getAdjustmentHistory(limit = 200): Promise<AdjustmentMovem
       signedQty: isAddition ? Number(r.qty) : -Number(r.qty),
       note: r.note,
       createdAt: r.createdAt.toISOString(),
+      editBlockedReason: adjustmentEditRefusal(r),
     }
   })
 }
@@ -463,13 +467,10 @@ export async function updateAdjustmentMovement(
       if (movement.type !== 'ADJUSTMENT') {
         throw new Error('Only stock adjustments can be edited')
       }
-      // o3d-jwa8m MED-3 (switch `stock_adjustment_reason_cost_required` on): only a PLAIN stock adjustment (one the adjustment form, bulk
-      // dialog or CSV import wrote: no reference) is editable in place. A supplier return, stock-count variance or WMS align-down
-      // carries a reference and its own journal or sub-ledger; an edit here would re-book it under none of those. Off: unchanged.
+      // Always, whatever the settings: a movement that belongs to another document is corrected there, never here.
+      const editRefusal = adjustmentEditRefusal(movement)
+      if (editRefusal) throw new Error(editRefusal)
       const reasonCostRequired = await readStockAdjustmentReasonCostRequired(tx)
-      if (reasonCostRequired && (movement.referenceType !== null || movement.referenceId !== null)) {
-        throw new Error(editNotPlainAdjustmentRefusedMessage(movement.referenceType))
-      }
 
       const oldIsAddition = movement.toWarehouseId !== null
       const oldWarehouseId = (oldIsAddition ? movement.toWarehouseId : movement.fromWarehouseId)!

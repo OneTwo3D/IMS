@@ -124,6 +124,8 @@ Draft ──> In Progress ──> Completed
   └──> Cancelled <──┘
 ```
 
+These are the only status changes. An order never goes back: a Completed or Cancelled order stays as it is, and a request for any other change is refused.
+
 ### Draft to In Progress
 
 Click **Start Production**. A stock check is performed. If sufficient stock is available, components are **allocated** — their reserved quantity is increased to prevent other orders from claiming the same stock.

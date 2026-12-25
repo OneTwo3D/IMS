@@ -376,7 +376,10 @@ test('an unchanged refusal is kept on the refund and logged once, however often 
     await s.ship(3)
     await s.batch()
     const refundId = await s.refundWaiting(2)
-    await s.arrive(1) // part of the return is booked in by the warehouse: the retry refuses
+    // Part of the return is booked in by the warehouse on an order that has lost its deferral (set by hand), where nothing can
+    // take it over: the retry refuses, and will go on refusing.
+    await s.arrive(1)
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { revenueDeferredDate: null, revenueDeferredBatchRef: null, inventoryAllocatedDate: null } })
     await age(s, refundId)
     const logged = async () => (await s.db.activityLog.count({ where: { action: 'refund_accounting_retry_failed', entityId: s.orderId } }))
     for (let run = 0; run < 3; run++) assert.deepEqual(await sweep(), { attempted: 1, succeeded: 0, refused: 1 })

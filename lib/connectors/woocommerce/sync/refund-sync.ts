@@ -49,7 +49,7 @@ export async function resolveReturnReasonId(
   return match?.id ?? null
 }
 
-type RefundReturnStock = { bookedUnits: number; notBooked: boolean; refusedForArrivals?: true; alreadyInStock?: Array<{ sku: string; qty: number }> } & Partial<RefundUnitSplit>
+type RefundReturnStock = { bookedUnits: number; notBooked: boolean; alreadyInStock?: Array<{ sku: string; qty: number }> } & Partial<RefundUnitSplit>
 
 /** Returned units that nothing has put into stock: not adopted from the returns inbox. Undefined where the refund did not say. */
 function uncoveredReturnedUnits(returnStock: RefundReturnStock | undefined): number | undefined {
@@ -74,8 +74,7 @@ export function refundSyncedNote(hasQtyRefund: boolean, hasReturnWarehouse: bool
   const uncovered = uncoveredReturnedUnits(returnStock)
   const unmatched = returnStock?.unmatchedUnits ?? 0
   const noWarehouse = 'NO default return warehouse is set, so nothing was restocked and no cost of goods sold was reversed'
-  if (returnStock?.refusedForArrivals) parts.push('this refund did NOT book the returned goods: returned units of the order were restocked after it was recorded, so see the warning before adding any stock')
-  else if (returnStock?.notBooked) parts.push('the returned goods are NOT in stock yet: booking them failed. Use "Retry Accounting" on the order')
+  if (returnStock?.notBooked) parts.push('the returned goods are NOT in stock yet: booking them failed. Use "Retry Accounting" on the order')
   else if (uncovered !== 0) {
     if (!hasReturnWarehouse) parts.push(uncovered === undefined ? noWarehouse : `for ${uncovered} returned unit(s), ${noWarehouse}`)
     else if (!returnStock) parts.push('check the order for the stock it booked')
