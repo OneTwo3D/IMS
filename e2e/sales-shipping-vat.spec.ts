@@ -49,11 +49,17 @@ test('shipping on a manual order with no VAT Rate chosen takes the products\' ra
     await page.waitForURL(/\/sales\/.+/)
     await expect(page.getByText('18.00').first()).toBeVisible()
 
-    // Reopened, the rate still comes from the products.
+    // Reopened, the stored rate is selected. Another rate is noted, not blocked; "From the products" takes it from the products again.
     await page.getByRole('button', { name: 'Edit order' }).click()
     const edit = page.getByRole('dialog', { name: 'Edit Draft Order' })
+    const vatRate = edit.locator('select').filter({ has: page.locator('option', { hasText: 'From the products' }) })
+    await expect(vatRate).toHaveValue(standard.id)
+    await expect(edit.getByTestId('shipping-vat-rate')).toContainText('the chosen VAT Rate')
+    await expect(edit.getByTestId('shipping-vat-differs')).toHaveCount(0)
+    await vatRate.selectOption(reduced.id)
+    await expect(edit.getByTestId('shipping-vat-differs')).toHaveText(`Shipping uses ${reduced.name} (5%), the products use ${standard.name} (20%).`)
+    await vatRate.selectOption('')
     await expect(edit.getByTestId('shipping-vat-rate')).toContainText('from the products')
-    await expect(edit.locator('option:checked', { hasText: 'From the products' })).toHaveCount(1)
   } finally {
     await db.taxRate.updateMany({ where: { id: { in: [standard.id, reduced.id] } }, data: { active: false } })
     await db.$disconnect()
