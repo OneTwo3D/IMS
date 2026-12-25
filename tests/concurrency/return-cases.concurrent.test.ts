@@ -148,6 +148,49 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
       assert.ok(refusedWith('not_available')((results.find((result) => result.status === 'rejected') as PromiseRejectedResult).reason))
     })
 
+    await t.test('opening and approving wait for the order lock and count what its holder wrote', async () => {
+      const { lockSalesOrder } = await import('@/lib/domain/sales/allocation-service')
+      const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+      /** Hold the order lock, do `write` uncommitted, start `attempt`, then commit. Returns whether it finished early, and how. */
+      const whileLocked = async <T>(orderId: string, write: (tx: Parameters<typeof lockSalesOrder>[0]) => Promise<unknown>, attempt: () => Promise<T>) => {
+        let release!: () => void
+        const gate = new Promise<void>((resolve) => { release = resolve })
+        let locked!: () => void
+        const ready = new Promise<void>((resolve) => { locked = resolve })
+        const holder = db.$transaction(async (tx) => {
+          await lockSalesOrder(tx, orderId)
+          await write(tx)
+          locked()
+          await gate
+        }, { timeout: 30_000 })
+        await ready
+        let finished = false
+        const outcome = attempt().then((value) => ({ value, error: null as unknown }), (error: unknown) => ({ value: null, error })).finally(() => { finished = true })
+        await pause(750)
+        const early = finished
+        release()
+        await holder
+        return { early, ...(await outcome) }
+      }
+
+      const o = await order('lock', [{ productId: widget, qty: 1 }])
+      const refunded = await whileLocked(
+        o.id,
+        (tx) => tx.salesOrderRefund.create({
+          data: { orderId: o.id, totalForeign: '10', totalBase: '10', totalsBasis: 'NET', lines: { create: [{ salesOrderLineId: o.lineIds[0]!, productId: widget, description: 'w', qty: '1', unitPriceBase: '10', totalBase: '10' }] } },
+        }),
+        () => open(o.id, [{ salesOrderLineId: o.lineIds[0]!, qty: 1 }]),
+      )
+      assert.equal(refunded.early, false, 'the opening waited for the order lock')
+      assert.ok(refusedWith('not_available')(refunded.error), 'the refund committed by the holder took the last unit')
+
+      const p = await order('lock-approve', [{ productId: widget, qty: 1 }])
+      const opened = await open(p.id, [{ salesOrderLineId: p.lineIds[0]!, qty: 1 }])
+      const approved = await whileLocked(p.id, async () => undefined, () => service.approveReturnCase(opened.id, { actorId: null }, now))
+      assert.equal(approved.early, false, 'the approval waited for the order lock')
+      assert.equal(approved.error, null)
+    })
+
     await t.test('two cases opened at once on one order get different numbers', async () => {
       const o = await order('num', [{ productId: widget, qty: 5 }])
       const results = await Promise.all([1, 2, 3].map(() => open(o.id, [{ salesOrderLineId: o.lineIds[0]!, qty: 1 }])))
