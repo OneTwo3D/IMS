@@ -89,7 +89,7 @@ import {
 import { getBaseCurrencyCode, resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { cancelPurchaseOrderAction } from '@/lib/domain/purchasing/cancel-purchase-order-action'
 import { resolvePurchaseOrderFxRateToBase } from '@/lib/domain/purchasing/purchase-order-fx'
-import { validateRecordSupplierCreditNote, buildSupplierCreditNoteSyncPayload, resolveSupplierCreditNoteTaxType, resolveSupplierCreditNoteTransitBase, SUPPLIER_CREDIT_NOTE_MIXED_VAT_MESSAGE, SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE, SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_INEXACT_MESSAGE, SupplierCreditNoteEnqueueDeclined, SupplierCreditNoteChangedWhilePosting, planReverseChargeSupplierCredit, billNetPayable } from '@/lib/domain/purchasing/supplier-credit-note'
+import { validateRecordSupplierCreditNote, buildSupplierCreditNoteSyncPayload, resolveSupplierCreditNoteTaxType, resolveSupplierCreditNoteTransitBase, SUPPLIER_CREDIT_NOTE_MIXED_VAT_MESSAGE, SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE, SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_INEXACT_MESSAGE, SupplierCreditNoteEnqueueDeclined, SupplierCreditNoteChangedWhilePosting, supplierCreditDraftRemedy, planReverseChargeSupplierCredit, billNetPayable } from '@/lib/domain/purchasing/supplier-credit-note'
 import { CREDIT_CAP_BILL_SELECT, PurchaseBillBelowPostedCreditError, exceedsCreditRoom, postedSupplierCreditForeign, supplierCreditCeilingForeign } from '@/lib/domain/purchasing/supplier-credit-cap'
 import { recordTransitSubledgerMovement } from '@/lib/domain/accounting/transit-subledger-movement'
 import { receiptJournalAmount } from '@/lib/domain/accounting/receipt-journal-amount'
@@ -400,6 +400,7 @@ export type SupplierCreditNoteRow = {
   currency: string
   reason: string | null
   status: string
+  isReturnGenerated: boolean
   accountingCreditNoteId: string | null
   recordedAt: string
   postedAt: string | null
@@ -1080,6 +1081,7 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
           currency: true,
           reason: true,
           status: true,
+          isReturnGenerated: true,
           accountingCreditNoteId: true,
           recordedAt: true,
           postedAt: true,
@@ -1341,6 +1343,7 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
       currency: cn.currency,
       reason: cn.reason,
       status: cn.status,
+      isReturnGenerated: cn.isReturnGenerated,
       accountingCreditNoteId: cn.accountingCreditNoteId ?? null,
       recordedAt: cn.recordedAt.toISOString(),
       postedAt: cn.postedAt?.toISOString() ?? null,
@@ -6023,9 +6026,9 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
       const others = cn.purchaseInvoiceId ? await postedSupplierCreditForeign(db, cn.purchaseInvoiceId, cn.id) : 0
       const availableForeign = Math.max(0, payableForeign - others)
       const creditForeign = Number(cn.amountForeign)
-      if (creditForeign > availableForeign + 0.0001) return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE(payableForeign.toFixed(2), availableForeign.toFixed(2)) }
+      if (creditForeign > availableForeign + 0.0001) return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE(payableForeign.toFixed(2), availableForeign.toFixed(2), cn.isReturnGenerated) }
       const planned = planReverseChargeSupplierCredit({ amount: creditForeign, lines: billTreatments, currency: cn.currency })
-      if (planned === 'exceeds') return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE(payableForeign.toFixed(2), availableForeign.toFixed(2)) }
+      if (planned === 'exceeds') return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE(payableForeign.toFixed(2), availableForeign.toFixed(2), cn.isReturnGenerated) }
       if (planned === 'inexact') return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_INEXACT_MESSAGE }
       reverseChargePlan = planned
     }
@@ -6212,8 +6215,8 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
         await tx.$queryRaw`SELECT id FROM purchase_invoices WHERE id = ${cn.purchaseInvoiceId} FOR UPDATE`
         await assertNoPendingDeletion(cn.purchaseInvoiceId, tx)
         // THE CAP, AGAIN, UNDER THE LOCKS AND BEFORE ANYTHING IS CLAIMED. Recording counts every note, but a draft reaches no ledger, so
-        // posting counts the notes already POSTED (never this one): an unposted draft must not block another, since a draft cannot be
-        // deleted and two that together exceed the bill would otherwise both be stuck. A reverse-charge credit is also held to the net
+        // posting counts the notes already POSTED (never this one): an unposted draft must not block another, or two that together
+        // exceed the bill would both be refused. A reverse-charge credit is also held to the net
         // payable of the booked lines it is sent on.
         const lockedCapBill = await tx.purchaseInvoice.findUnique({ where: { id: cn.purchaseInvoiceId }, select: CREDIT_CAP_BILL_SELECT })
         if (!lockedCapBill) return { overCap: 'The bill this credit note is against no longer exists, so it was not posted. It is still a draft.' }
@@ -6223,7 +6226,7 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
         if (exceedsCreditRoom(cn.amountForeign, ceiling, posted)) {
           return {
             overCap: `This bill can be credited up to ${ceiling.toFixed(2)} and ${posted.toFixed(2)} is already posted, so at most `
-              + `${Math.max(0, ceiling - posted).toFixed(2)} more can be posted. This credit note of ${Number(cn.amountForeign).toFixed(2)} was not posted and is still a draft.`,
+              + `${Math.max(0, ceiling - posted).toFixed(2)} more can be posted. This credit note of ${Number(cn.amountForeign).toFixed(2)} was not posted and is still a draft. ${supplierCreditDraftRemedy(cn.isReturnGenerated)}`,
           }
         }
       }
@@ -6381,7 +6384,7 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
       }).catch(() => { /* the rollback already happened; logging must not mask it */ })
       return { success: false, error: declined.operatorMessage }
     }
-    if (!posted) return { success: false, error: 'Credit note is already posted' }
+    if (!posted) return { success: false, error: 'Credit note is already posted, or has been discarded. Reload the page.' }
     if (typeof posted === 'object') return { success: false, error: posted.overCap }
     const creditNoteShadowed = creditNoteOutcome.outcome !== undefined && isShadowedOutcome(creditNoteOutcome.outcome)
 
@@ -6399,6 +6402,62 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
         : `Posted supplier credit note of ${cn.currency} ${Number(cn.amountForeign).toFixed(2)} for ${cn.po.reference}`,
       metadata: { creditNoteId: cn.id, amountForeign: Number(cn.amountForeign), currency: cn.currency, accountingShadowed: creditNoteShadowed },
     })
+    return { success: true }
+  } catch (e) {
+    return { success: false, error: String(e) }
+  }
+}
+
+/**
+ * Discard a DRAFT supplier credit note that never left IMS. The row is deleted (there is no void status), so it stops counting against its
+ * bill. The checks run under the purchase order's lock, which posting takes too; a draft with no bill is posted without it, and there the
+ * `status: 'DRAFT'` condition on the delete and on the post's claim lets only one of them have the row.
+ */
+export async function discardSupplierCreditNote(poId: string, creditNoteId: string): Promise<{ success: boolean; error?: string }> {
+  try {
+    const session = await requirePermission('purchasing.invoice')
+    const input = z.object({ poId: z.string().min(1), creditNoteId: z.string().min(1) }).parse({ poId, creditNoteId })
+    const refusal = await db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM purchase_orders WHERE id = ${input.poId} FOR UPDATE`
+      const cn = await tx.supplierCreditNote.findFirst({
+        where: { id: input.creditNoteId, poId: input.poId },
+        select: {
+          status: true, postedAt: true, accountingCreditNoteId: true, isReturnGenerated: true, creditNoteNumber: true, reference: true,
+          amountForeign: true, currency: true, purchaseInvoiceId: true,
+          purchaseInvoice: { select: { invoiceNumber: true } },
+          po: { select: { reference: true } },
+        },
+      })
+      if (!cn) return 'Credit note not found on this purchase order. Reload the page.'
+      const alreadyPosted = 'This credit note has been posted, so it cannot be discarded.'
+      if (cn.status !== 'DRAFT' || cn.postedAt || cn.accountingCreditNoteId) return alreadyPosted
+      const queued = await tx.accountingSyncLog.count({ where: { referenceType: 'SupplierCreditNote', referenceId: input.creditNoteId } })
+      if (queued > 0) return 'This credit note has been queued to accounting, so it cannot be discarded.'
+      // The return's GR/IR debit is cleared only by the credit the return itself drafted, and only a further return on the bill would draft it again.
+      if (cn.isReturnGenerated) {
+        return 'This credit note was drafted by a supplier return, so it cannot be discarded: IMS does not draft it again for the same return.'
+      }
+      const deleted = await tx.supplierCreditNote.deleteMany({ where: { id: input.creditNoteId, poId: input.poId, status: 'DRAFT' } })
+      if (deleted.count === 0) return alreadyPosted
+      const note = cn.creditNoteNumber ?? cn.reference ?? input.creditNoteId
+      const bill = cn.purchaseInvoiceId ? `bill ${cn.purchaseInvoice?.invoiceNumber ?? cn.purchaseInvoiceId}` : 'no bill'
+      await logActivityInTransaction(tx, {
+        userId: session.user.id,
+        entityType: 'PURCHASE_ORDER',
+        entityId: input.poId,
+        action: 'supplier_credit_note_discarded',
+        tag: 'purchase',
+        level: 'INFO',
+        description: `Discarded draft supplier credit note ${note} of ${cn.currency} ${Number(cn.amountForeign).toFixed(2)} (${bill}) on ${cn.po.reference}`,
+        metadata: {
+          creditNoteId: input.creditNoteId, creditNoteNumber: cn.creditNoteNumber, amountForeign: Number(cn.amountForeign), currency: cn.currency,
+          purchaseInvoiceId: cn.purchaseInvoiceId, billNumber: cn.purchaseInvoice?.invoiceNumber ?? null,
+        },
+      })
+      return null
+    })
+    if (refusal) return { success: false, error: refusal }
+    revalidatePath(`/purchase-orders/${input.poId}`)
     return { success: true }
   } catch (e) {
     return { success: false, error: String(e) }

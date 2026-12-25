@@ -126,7 +126,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
 
   async function handleBulkDelete() {
     const ids = [...selectedIds]
-    if (!confirm(`Delete ${ids.length} product${ids.length !== 1 ? 's' : ''}? Products with activity, variants or a WooCommerce link will be skipped.`)) return
+    if (!confirm(`Delete ${ids.length} product${ids.length !== 1 ? 's' : ''}? Products with activity, variants, a WooCommerce link or other records using them will be skipped.`)) return
     setBulkPending(true)
     setBulkMsg(null)
     try {

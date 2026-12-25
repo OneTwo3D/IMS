@@ -73,7 +73,7 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
     const valid = options.filter((o) => o.name.trim() && o.values.trim())
     try {
       const result = await saveProductOptions(productId, valid)
-      setSaveMsg(result.success ? 'Options saved.' : 'Error saving options.')
+      setSaveMsg(result.success ? 'Options saved.' : result.error ?? 'Error saving options.')
     } catch { setSaveMsg('An unexpected error occurred.') }
   }
 
@@ -97,18 +97,25 @@ export function VariantGenerator({ productId, initialOptions, variants }: Props)
   function handleGenerate() {
     setGenMsg(null)
     startTransition(async () => {
-      // Always save current options first so the server reads the latest set
-      const valid = options.filter((o) => o.name.trim() && o.values.trim())
-      await saveProductOptions(productId, valid)
-      const result = await generateVariantsFromOptions(productId, variantType)
-      if (result.error) {
-        setGenMsg(`Error: ${result.error}`)
-      } else {
-        const msg = result.created > 0
-          ? `Created ${result.created} variant${result.created !== 1 ? 's' : ''}${result.skipped > 0 ? `, ${result.skipped} skipped (already exist)` : ''}.`
-          : `All ${result.skipped} combinations already exist.`
-        setGenMsg(msg)
+      try {
+        // Always save current options first so the server reads the latest set
+        const valid = options.filter((o) => o.name.trim() && o.values.trim())
+        const saved = await saveProductOptions(productId, valid)
+        if (!saved.success) {
+          setGenMsg(`Error: ${saved.error ?? 'the options could not be saved.'}`)
+          return
+        }
+        const result = await generateVariantsFromOptions(productId, variantType)
+        const msg: string[] = []
+        if (result.error) msg.push(`Error: ${result.error}`)
+        if (result.created > 0) msg.push(`Created ${result.created} variant${result.created !== 1 ? 's' : ''}${result.skipped > 0 ? `, ${result.skipped} skipped (already exist)` : ''}.`)
+        else if (result.skipped > 0) msg.push(result.blocked || result.error ? `${result.skipped} skipped (already exist).` : `All ${result.skipped} combinations already exist.`)
+        if (result.blocked) msg.push(`Not created, because an existing variant looks like it: ${result.blocked.map((b) => `${b.combination} (${b.sku})`).join(', ')}. Add any that are different items by hand.`)
+        if (result.unmatched) msg.push(`Check for duplicates, these variant names do not match the attributes: ${result.unmatched.join(', ')}.`)
+        setGenMsg(msg.join(' '))
         router.refresh()
+      } catch {
+        setGenMsg('Error: an unexpected error occurred. Reload the page to see which variants were created.')
       }
     })
   }

@@ -31,7 +31,7 @@ function hasLink(p: FakeProduct, clause: LinkClause): boolean {
 const activityModel = { count: async ({ where }: { where: { productId: string } }) => state.products.some((p) => p.id === where.productId && p.activity) ? 1 : 0, groupBy: async ({ where }: { where: { productId: IdFilter } }) => state.products.filter((p) => p.activity && matches(p.id, where.productId)).map((p) => ({ productId: p.id })) }
 const cleanupModel = { deleteMany: async ({ where }: { where: { productId?: string; entityId?: string } }) => { state.cleanups.push((where.productId ?? where.entityId)!); return { count: 0 } } }
 
-const db = {
+const db: Record<string, unknown> = {
   product: {
     findUnique: async ({ where }: { where: { id: string } }) => state.products.find((p) => p.id === where.id) ?? null,
     findMany: async ({ where }: { where: { id: IdFilter; OR?: LinkClause[] } }) => {
@@ -41,7 +41,11 @@ const db = {
     },
     groupBy: async ({ where }: { where: { parentId: IdFilter } }) => state.products.filter((p) => p.parentId && matches(p.parentId, where.parentId)).map((p) => ({ parentId: p.parentId })),
     delete: async ({ where }: { where: { id: string } }) => { state.deleted.push(where.id) },
+    count: async ({ where }: { where: { parentId: string } }) => state.products.filter((p) => p.parentId === where.parentId).length,
   },
+  // Each product is deleted inside its own transaction, behind a row lock.
+  $queryRaw: async () => [],
+  $transaction: async (run: (tx: unknown) => Promise<unknown>): Promise<unknown> => run(db),
   shoppingSyncLog: {
     ...cleanupModel,
     findMany: async ({ where }: { where: { connector: string; entityType: string; status: string; entityId: IdFilter } }) => {

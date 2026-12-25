@@ -1165,6 +1165,15 @@ export async function recordedAllocatedRelief(
     tx.shipment.findMany({ where: { orderId, OR: [{ shipmentJournalDate: { not: null } }, { status: 'SHIPPED' }] }, select: { id: true, status: true, shipmentJournalDate: true, allocatedReliefAmount: true } }),
     tx.salesOrderRefund.findMany({ where: { orderId }, select: { id: true, allocatedReliefAmount: true, accountingRetryRequired: true, reversalStagingState: true } }),
   ])
+  return sumRecordedAllocatedRelief(shipments, refunds, zeroedReliefShipmentIds)
+}
+
+/** {@link recordedAllocatedRelief} over rows already read: the shipments that are journaled or SHIPPED, and every refund. */
+export function sumRecordedAllocatedRelief(
+  shipments: ReadonlyArray<{ id: string; status: string; shipmentJournalDate: Date | null; allocatedReliefAmount: Prisma.Decimal | null }>,
+  refunds: ReadonlyArray<{ id: string; allocatedReliefAmount: Prisma.Decimal | null; accountingRetryRequired: boolean; reversalStagingState: string | null }>,
+  zeroedReliefShipmentIds: ReadonlySet<string> = new Set(),
+): { groupB: Prisma.Decimal; refunds: Prisma.Decimal; unreadable: { reason: string; wait?: true } | null } {
   let groupB = toDecimal(0)
   let refundTotal = toDecimal(0)
   let unreadable: { reason: string; wait?: true } | null = null
