@@ -68,6 +68,7 @@ export type QuoteLine = {
   hsCodes: string[]; countryOfOrigin: string | null; weightKg: string | null
   categoryIds: string[] // the product's own categories: what discount rules compare
   categoryIdsWithAncestors: string[] // those and every parent of them: what coupon restrictions compare
+  virtual: boolean | null // the product's flag: never null in a complete quote. A checkout holds no stock for a virtual line
 }
 
 export type QuoteFee = {

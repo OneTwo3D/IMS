@@ -570,8 +570,8 @@ A new basket's customer id must be one the `X-Cart-Customer` header can carry: 1
 1. The basket must be the owner's, `ACTIVE` and not past its date.
 2. A `STARTED` checkout of the same basket version, with a live hold and the caller's amount and currency, is answered again (`resumed: true`) without pricing, and its hold is not extended. So a repeated call holds stock once.
 3. A checkout that is `PAYMENT_PENDING` or `PAID` stops the call.
-4. The basket is priced, outside any transaction.
-5. One transaction locks the basket's row and its checkouts, checks the version and points 2 and 3 again, takes the product locks, looks at the stock, ends an older `STARTED` checkout (`EXPIRED` if its hold had passed, else `CANCELLED`) and writes the new checkout with its holds. If the basket changed while it was priced, everything is done once more.
+4. The basket is priced, outside any transaction. Before an `incomplete` or `total_changed` answer the basket's checkouts are looked at once more: of two calls at once, the other may have committed meanwhile (the price provider failed for this one, or answered another price), and its checkout is then answered as in points 2 and 3.
+5. One transaction locks the basket's row and its checkouts, checks the version and points 2 and 3 again, takes the product locks, reads the time again (it decides which holds still count and when the new hold ends; the pricing keeps its own instant), looks at the stock, ends an older `STARTED` checkout (`EXPIRED` if its hold had passed, else `CANCELLED`) and writes the new checkout with its holds. If the basket changed while it was priced, everything is done once more.
 
 Every answer but a checkout writes nothing; an older checkout stays as it was.
 
@@ -586,15 +586,16 @@ Every answer but a checkout writes nothing; an older checkout stays as it was.
 | `contact_missing` | `details.missing` names `contact.name`, `contact.email` or both. |
 | `out_of_stock` | `shortages`: for each short product its `productId`, what the basket can get (`available`) and the basket lines that need it (`lineIndexes`). |
 | `checkout_in_progress` | `details.status`. |
+| `kit_not_usable` | A kit of the basket cannot be expanded: it holds itself, nests too deep or its recipe keeps changing. `details.lineIndexes`. |
 | `basket_changed` | The basket changed twice while it was priced. `details.currentVersion`. |
 
-**Stock.** A kit needs its leaf components times the quantity; what several lines need of one product is added up. A product without stock keeping (`NON_INVENTORY`) gets no hold and is never short, and a basket that needs no shipping (virtual goods only) holds nothing. A virtual line in a basket that is shipped is held like any other product that keeps stock.
+**Stock.** A kit needs its leaf components times the quantity; what several lines need of one product is added up. A product without stock keeping (`NON_INVENTORY`) gets no hold and is never short. A line of a virtual product (`lines[].virtual` of the quote) holds nothing and is never short, in any basket; a virtual product inside a kit follows the line of its kit.
 
 What a basket can get of a product is `quantity - reservedQty`, never below 0 per warehouse, over the warehouses a storefront order is allocated from (active, available for sale, synced to the store, and without quarantine while the return condition switch is on), less the holds of other checkouts that have not ended, never below 0. A product that may be oversold is never short but is held, so that the sums are right.
 
 **A hold lasts 15 minutes** (`STOCK_HOLD_MINUTES`). Only baskets see it: it changes no `reservedQty`, so staff allocation and the live shop do not know of it, and either can take the stock. A paid basket whose stock has gone still becomes an order, with the shortfall as a backorder.
 
-**Locks**, in this order for all code of the webshop: the customer's row, the basket's row, the checkout's row, then one advisory lock (`cart_hold:<productId>`) per product held, in plain string order of the ids.
+**Locks**, in this order for all code of the webshop: the customer's row, the basket's row, the checkout's row, then one advisory lock (`cart_hold:<productId>`) per product held, in the order of the lock keys (`hashtext` of that text), which is the same for every caller even where two products share a key.
 
 **Store credit** is taken from a `BalanceLedger` (`providers/balance-ledger.ts`) when a checkout is paid; starting one reserves nothing. The only ledger is the one in memory for tests (`testBalanceLedger`), which refuses an instance that is not declared non-production.
 

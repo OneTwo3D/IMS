@@ -35,7 +35,8 @@ export type StartArgs = {
   expectedTotal: Money // what the caller is about to pay: the quote's amountDue
   expectedCurrency: string
   deps: QuoteDeps | (() => Promise<QuoteDeps>) // a maker of them is called only where the basket is priced
-  now: Date
+  now: Date // the instant of the pricing
+  clock?: () => Date // read again under the locks, for the hold's length and for which holds still count
   ledger?: BalanceLedger // without one a quote with credit applied is refused
 }
 
@@ -49,7 +50,7 @@ const isAmount = (expected: unknown, actual: Prisma.Decimal | Money) => typeof e
 type Live = Awaited<ReturnType<typeof lockLiveCheckouts>>
 
 /** The answer the basket's live checkouts give before anything is priced or written; null where the start goes on. */
-function standing(live: Live, cart: CartView, args: StartArgs): StartResult | null {
+function standing(live: Live, cart: CartView, args: StartArgs, now: Date): StartResult | null {
   for (const row of live) {
     if (row.status !== 'STARTED') {
       return {
@@ -58,7 +59,7 @@ function standing(live: Live, cart: CartView, args: StartArgs): StartResult | nu
       }
     }
     // Not by the hash of the quote: that holds the instant of the pricing.
-    if (row.cartVersion !== cart.version || row.holdExpiresAt <= args.now || row.currency !== args.expectedCurrency || !isAmount(args.expectedTotal, row.amountDue)) continue
+    if (row.cartVersion !== cart.version || row.holdExpiresAt <= now || row.currency !== args.expectedCurrency || !isAmount(args.expectedTotal, row.amountDue)) continue
     const frozen = row.frozenQuote as unknown as CompleteQuote
     return {
       ok: true, resumed: true, quote: frozen,
@@ -68,17 +69,23 @@ function standing(live: Live, cart: CartView, args: StartArgs): StartResult | nu
   return null
 }
 
+/** The basket's live checkouts as they are committed, without a lock. */
+const liveOf = (cartId: string) => db.cartCheckout.findMany({ where: { cartId, status: { in: [...LIVE_CHECKOUT_STATUSES] } } })
+
 /** One go. A number: the basket's version moved while it was priced, and nothing was written. */
 async function attempt(args: StartArgs): Promise<StartResult | number> {
   const read = await readCart(args.cartId, args.owner, args.now)
   if (!read.ok || read.value.status !== 'ACTIVE') return notFound()
   const cart = read.value
-  const before = standing(await db.cartCheckout.findMany({ where: { cartId: cart.id, status: { in: [...LIVE_CHECKOUT_STATUSES] } } }), cart, args)
+  const clock = args.clock ?? (() => new Date())
+  const before = standing(await liveOf(cart.id), cart, args, args.now)
   if (before) return before
 
   const priced = await quote(cartToQuoteInput(cart, args.now), typeof args.deps === 'function' ? await args.deps() : args.deps)
-  if (priced.status !== 'complete') return { ok: false, code: 'incomplete', quote: priced }
-  if (priced.currency !== args.expectedCurrency || !isAmount(args.expectedTotal, priced.amountDue)) return { ok: false, code: 'total_changed', quote: priced }
+  // Of two starts at once, the other may have committed while this one was priced (its provider failed here, or answered another price).
+  const unlessStarted = async (refusal: StartResult) => standing(await liveOf(cart.id), cart, args, clock()) ?? refusal
+  if (priced.status !== 'complete') return unlessStarted({ ok: false, code: 'incomplete', quote: priced })
+  if (priced.currency !== args.expectedCurrency || !isAmount(args.expectedTotal, priced.amountDue)) return unlessStarted({ ok: false, code: 'total_changed', quote: priced })
   const supported = checkoutSupport(priced, cart, args.ledger)
   if (!supported.ok) return supported
 
@@ -88,24 +95,29 @@ async function attempt(args: StartArgs): Promise<StartResult | number> {
     if (!locked || locked.status !== 'ACTIVE') return notFound()
     if (locked.version !== cart.version) return locked.version
     const live = await lockLiveCheckouts(tx, cart.id)
-    const already = standing(live, locked, args) // of two starts at once, the second finds the first's
+    const already = standing(live, locked, args, clock()) // of two starts at once, the second finds the first's
     if (already) return already
     // Again, on the row as it is now: an erasure changes a basket without a new version.
     const still = checkoutSupport(priced, locked, args.ledger)
     if (!still.ok) return still
 
     const old = live[0] // a STARTED one of another total, version or hold: at most one, and ended only if this start succeeds
-    // Nothing is shipped: a basket of virtual goods only holds no stock.
-    const held = priced.shipping === null ? [] : await heldProducts(tx, locked.lines)
+    // A virtual line holds nothing, in any basket.
+    const needed = await heldProducts(tx, locked.lines, new Set(priced.lines.filter((line) => line.virtual === true).map((line) => line.productId)))
+    if (!needed.ok) {
+      return { ok: false, code: 'kit_not_usable', message: 'A kit of this basket cannot be put together at the moment.', details: { lineIndexes: needed.lineIndexes } }
+    }
+    const held = needed.products
     await lockHeldProducts(tx, held.map((product) => product.productId))
-    const available = await availableForBaskets(tx, held.map((product) => product.productId), args.now, old?.id)
+    const now = clock() // after the last lock: waiting for them takes time
+    const available = await availableForBaskets(tx, held.map((product) => product.productId), now, old?.id)
     const shortages = held
       .filter((product) => !product.oversellAllowed && product.quantity.gt(available.get(product.productId)!))
       .map((product) => ({ productId: product.productId, available: available.get(product.productId)!.toFixed(), lineIndexes: product.lineIndexes }))
     if (shortages.length > 0) return { ok: false, code: 'out_of_stock', message: 'There is not enough stock for this basket.', shortages }
 
-    if (old) await endCheckout(tx, old.id, ['STARTED'], old.holdExpiresAt <= args.now ? 'EXPIRED' : 'CANCELLED')
-    const holdExpiresAt = new Date(args.now.getTime() + STOCK_HOLD_MINUTES * 60_000)
+    if (old) await endCheckout(tx, old.id, ['STARTED'], old.holdExpiresAt <= now ? 'EXPIRED' : 'CANCELLED')
+    const holdExpiresAt = new Date(now.getTime() + STOCK_HOLD_MINUTES * 60_000)
     const row = await tx.cartCheckout.create({
       data: {
         cartId: cart.id, cartVersion: locked.version, status: 'STARTED',

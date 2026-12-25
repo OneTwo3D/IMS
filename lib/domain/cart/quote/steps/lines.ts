@@ -87,7 +87,7 @@ export const applyLines: QuoteStep = (state, input, facts) => {
       ruleDiscount: '0.00', couponDiscount: '0.00', net: toExact(toDecimal(unitPrice).mul(quantity)), rulePriceChange: '0.00',
       taxRateId: null, taxRate: null, tax: null, // not known until the VAT step
       hsCodes: product.hsCodes, countryOfOrigin: product.countryOfOrigin, weightKg: product.weightKg,
-      categoryIds: product.categoryIds, categoryIdsWithAncestors: product.categoryIdsWithAncestors,
+      categoryIds: product.categoryIds, categoryIdsWithAncestors: product.categoryIdsWithAncestors, virtual: product.virtual,
     })
   }
 

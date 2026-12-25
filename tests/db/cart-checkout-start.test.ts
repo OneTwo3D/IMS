@@ -28,14 +28,14 @@ test('starting a checkout', { skip }, async (t) => {
   t.after(shop.cleanUp)
   const { db, service, deps, basket, checkouts, rowCounts, product, kit, stock, warehouse } = shop
   const { startCheckout } = await import('@/lib/domain/cart/checkout/start')
-  const { availableForBaskets, endCheckout } = await import('@/lib/domain/cart/checkout/holds')
+  const { availableForBaskets, endCheckout, lockHeldProducts } = await import('@/lib/domain/cart/checkout/holds')
   const { checkoutSupport, frozenInputOf, readFrozenInput } = await import('@/lib/domain/cart/checkout/support')
   const { quoteHash } = await import('@/lib/domain/cart/quote/quote-hash')
   const { testBalanceLedger } = await import('@/lib/domain/cart/providers/balance-ledger')
 
   type Basket = Awaited<ReturnType<typeof basket>>
-  const start = (b: Basket, total = TOTAL, options: DepsOptions = {}, more: { now?: Date; currency?: string; ledger?: ReturnType<typeof testBalanceLedger>; cartId?: string; owner?: Basket['owner'] } = {}) =>
-    startCheckout({ cartId: more.cartId ?? b.id, owner: more.owner ?? b.owner, expectedTotal: total, expectedCurrency: more.currency ?? 'GBP', deps: deps(options), now: more.now ?? new Date(), ledger: more.ledger })
+  const start = (b: Basket, total = TOTAL, options: DepsOptions = {}, more: { now?: Date; clock?: () => Date; currency?: string; ledger?: ReturnType<typeof testBalanceLedger>; cartId?: string; owner?: Basket['owner'] } = {}) =>
+    startCheckout({ cartId: more.cartId ?? b.id, owner: more.owner ?? b.owner, expectedTotal: total, expectedCurrency: more.currency ?? 'GBP', deps: deps(options), now: more.now ?? new Date(), clock: more.clock ?? (more.now && (() => more.now!)), ledger: more.ledger })
 
   const stocked = async (name: string, quantity: number, data: object = {}) => {
     const id = await product(name, { salesPriceBase: '13.73', oversellAllowed: false, ...data })
@@ -449,7 +449,7 @@ test('starting a checkout', { skip }, async (t) => {
         await service.replaceCartLines(cart.id, cart.owner, cart.view.version, [{ productId, quantity: 3 }]),
         await service.updateCart(cart.id, cart.owner, cart.view.version, { eori: 'GB1' }),
       ]) {
-        assert.deepEqual(result, { ok: false, code: 'checkout_in_progress', message: 'A payment for this basket is under way or made, so the basket cannot be changed.' })
+        assert.deepEqual(result, { ok: false, code: 'checkout_in_progress', message: 'A payment for this basket is under way or made, so the basket cannot be changed.', details: { status } })
       }
       assert.deepEqual(refused(await start(cart), 'checkout_in_progress').details, { status })
       assert.deepEqual(refused(await start(cart, '1.00'), 'checkout_in_progress').details, { status })
@@ -468,6 +468,77 @@ test('starting a checkout', { skip }, async (t) => {
       assert.equal(await end(), false, 'compare-and-set on the status')
     }
   })
+
+  await t.test('a virtual line of a mixed basket holds nothing and is never short', async () => {
+    const shipped = await stocked('mixed-shipped', 5)
+    const card = await product('mixed-card', { salesPriceBase: '13.73', oversellAllowed: false }) // no stock at all
+    const cart = await basket([{ productId: card, quantity: 2 }, { productId: shipped, quantity: 2 }])
+    const quoted = await totalOf(cart, { virtual: [card] })
+    assert.deepEqual(quoted.lines.map((line) => [line.productId, line.virtual]), [[card, true], [shipped, false]])
+    started(await start(cart, quoted.amountDue, { virtual: [card] }))
+    assert.deepEqual((await checkouts(cart.id))[0]!.holds.map((hold) => [hold.productId, hold.quantity.toFixed()]), [[shipped, '2']])
+  })
+
+  await t.test('a virtual product inside a kit follows the line of the kit', async () => {
+    const card = await stocked('kit-card', 5)
+    const set = await kit('card-set', [[card, '1']], { salesPriceBase: '13.73' })
+    const cart = await basket([{ productId: set, quantity: 2 }])
+    started(await start(cart, TOTAL, { virtual: [card] }))
+    assert.deepEqual((await checkouts(cart.id))[0]!.holds.map((hold) => [hold.productId, hold.quantity.toFixed()]), [[card, '2']])
+  })
+
+  await t.test('a kit whose components cannot be expanded is refused with its lines, and nothing is written', async () => {
+    const plain = await stocked('broken-plain', 5)
+    const outer = await product('broken-outer', { type: 'KIT', salesPriceBase: '13.73' })
+    const inner = await kit('broken-inner', [[outer, '1']])
+    await db.productComponent.create({ data: { productId: outer, componentId: inner, qty: '1' } }) // a cycle: damaged data
+    const cart = await basket([{ productId: plain, quantity: 1 }, { productId: outer, quantity: 1 }])
+    const before = await rowCounts()
+    const result = refused(await start(cart), 'kit_not_usable')
+    assert.deepEqual(result.details, { lineIndexes: [1] })
+    assert.deepEqual(await rowCounts(), before)
+  })
+
+  await t.test('the product locks are taken in the order of the lock keys', async () => {
+    const ids = Array.from({ length: 12 }, (_, i) => `lock-order-${i}`)
+    const keyOf = async (text: string) => (await db.$queryRaw<{ key: number }[]>`SELECT hashtext(${text}) AS "key"`)[0]!.key
+    const expected = (await Promise.all(ids.map((id) => keyOf(`cart_hold:${id}`)))).sort((a, b) => a - b)
+    const taken: unknown[] = []
+    await db.$transaction(async (tx) => {
+      await lockHeldProducts({
+        $queryRaw: tx.$queryRaw.bind(tx),
+        $executeRaw: (strings: TemplateStringsArray, ...values: unknown[]) => { taken.push(values[0]); return tx.$executeRaw(strings, ...values) },
+      } as never, ids)
+    })
+    const keys = await Promise.all(taken.map((value) => (typeof value === 'string' ? keyOf(value) : Number(value))))
+    assert.deepEqual(keys, expected)
+  })
+
+  await t.test('the hold and which holds still count are judged by the time read under the locks', async () => {
+    const id = await stocked('late', 3)
+    const first = await basket([{ productId: id, quantity: 2 }])
+    const second = await basket([{ productId: id, quantity: 2 }])
+    const now = new Date()
+    started(await start(first, TOTAL, {}, { now }))
+    // The second was priced at `now` and got its locks when the first hold had ended.
+    const later = new Date(now.getTime() + 15 * MINUTE)
+    const result = started(await start(second, TOTAL, {}, { now, clock: () => later }))
+    assert.equal(result.checkout.holdExpiresAt, new Date(later.getTime() + 15 * MINUTE).toISOString())
+    const [row] = await checkouts(second.id)
+    assert.equal(row!.holds[0]!.expiresAt.toISOString(), result.checkout.holdExpiresAt)
+    assert.equal(result.quote.pricedAt, now.toISOString(), 'the pricing keeps its own instant')
+  })
+
+  for (const [name, outer] of [['a provider that fails', { shippingNet: false }], ['another price', { shippingNet: '5.00' }]] as const) {
+    await t.test(`a second start whose pricing meets ${name} while the first commits answers the first's checkout`, async () => {
+      const { cart } = await two(`double-${outer.shippingNet}`)
+      let first: StartResult | null = null
+      const second = started(await start(cart, TOTAL, { ...outer, whilePricing: async () => { first = await start(cart) } }))
+      assert.equal(second.resumed, true)
+      assert.equal(second.checkout.id, started(first!).checkout.id)
+      assert.equal((await checkouts(cart.id)).length, 1)
+    })
+  }
 
   await t.test('the frozen quote holds nothing personal', async () => {
     const personal = {

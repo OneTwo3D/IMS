@@ -71,3 +71,4 @@ Docs: none — internal refactor moving sales order creation and invoice queuein
 - A basket with a product that the shop does not say is virtual or not is no longer quoted complete: its shipping, customs value and voucher VAT would be a guess. Engine version 4.
 - A shipping quote no longer waits without end when the read of its own time limit hangs: after 1 second the default limit applies.
 - Cart comparison: only an order made in the shop admin is taken as a staff order. A price difference on an order of a missing or unknown channel now fails.
+- Checkout start corrections: virtual goods hold no stock in any basket; a kit that cannot be expanded is refused with its lines; the hold runs from the time the locks are had; a repeated call made while the first is still being answered gets that checkout; a refused basket change says the payment status.

@@ -2,14 +2,20 @@ import { Prisma, type CartCheckoutStatus } from '@/app/generated/prisma/client'
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { lineFulfillmentRequirementQuantities } from '@/lib/products/fulfillment-requirement-snapshot'
-import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
+import {
+  FulfillmentGraphCycleError,
+  FulfillmentGraphDepthError,
+  FulfillmentGraphExpansionError,
+  FulfillmentGraphSnapshotError,
+  loadFulfillmentProductGraph,
+} from '@/lib/products/kit-fulfillment'
 
 /**
  * THE STOCK A CHECKOUT HOLDS (docs/cart-engine.md, "Checkout start and stock holds"). A hold is a row of `cart_stock_holds` that ends by itself. Only
  * baskets count it: nothing here writes `stock_levels`, so staff allocation and the live shop do not see it. A kit holds its components.
  *
  * LOCK ORDER, FOR ALL CODE OF THE WEBSHOP: the customer's row, the basket's row, the checkout's row, then the advisory locks of the products held,
- * in plain string order of their ids. Code that takes some of these takes them in this order.
+ * in the order of their lock keys (`lockHeldProducts`). Code that takes some of these takes them in this order.
  */
 
 /** A checkout in one of these has a claim on its basket: at most one per basket (a partial unique index). */
@@ -44,37 +50,79 @@ export type HeldProduct = {
   oversellAllowed: boolean
 }
 
-/**
- * What the lines need of each product that keeps stock: a kit its leaf components, times the quantity. A product without stock keeping
- * (NON_INVENTORY) is not held and never short. Rounded up to the 6 decimals a hold has. In plain string order of the product id.
- */
-export async function heldProducts(tx: Prisma.TransactionClient, lines: { productId: string; quantity: number }[]): Promise<HeldProduct[]> {
+/** What the component graph throws for a kit it cannot expand. Anything else is a fault, and stays one. */
+const GRAPH_ERRORS = [FulfillmentGraphCycleError, FulfillmentGraphDepthError, FulfillmentGraphExpansionError, FulfillmentGraphSnapshotError]
+const isGraphError = (error: unknown) => GRAPH_ERRORS.some((type) => error instanceof type)
+
+type BasketLine = { productId: string; quantity: number; index: number }
+
+/** What each of the lines needs of the leaf products, from one reading of the component graph. */
+async function requirementsOf(tx: Prisma.TransactionClient, lines: BasketLine[]) {
   const graph = await loadFulfillmentProductGraph(tx, lines.map((line) => line.productId))
+  return lines.map((line) => ({ index: line.index, quantities: lineFulfillmentRequirementQuantities({ productId: line.productId }, line.quantity, graph) }))
+}
+
+/** The lines that cannot be expanded, each tried alone. All of them where none fails alone: the recipe moved and has settled since. */
+async function unusableLines(tx: Prisma.TransactionClient, lines: BasketLine[]): Promise<number[]> {
+  const unusable: number[] = []
+  for (const line of lines) {
+    try {
+      await requirementsOf(tx, [line])
+    } catch (error) {
+      if (!isGraphError(error)) throw error
+      unusable.push(line.index)
+    }
+  }
+  return unusable.length > 0 ? unusable : lines.map((line) => line.index)
+}
+
+/**
+ * What the lines need of each product that keeps stock: a kit its leaf components, times the quantity. A line of a virtual product needs nothing, and
+ * a component follows the line of its kit. A product without stock keeping (NON_INVENTORY) is not held and never short. Rounded up to the 6 decimals
+ * a hold has. In plain string order of the product id. Not ok: the positions of the lines whose kit cannot be expanded.
+ */
+export async function heldProducts(
+  tx: Prisma.TransactionClient,
+  lines: { productId: string; quantity: number }[],
+  virtualProductIds: ReadonlySet<string> = new Set(),
+): Promise<{ ok: true; products: HeldProduct[] } | { ok: false; lineIndexes: number[] }> {
+  const shipped = lines.map((line, index) => ({ ...line, index })).filter((line) => !virtualProductIds.has(line.productId))
+  let requirements: Awaited<ReturnType<typeof requirementsOf>>
+  try {
+    requirements = await requirementsOf(tx, shipped)
+  } catch (error) {
+    if (!isGraphError(error)) throw error
+    return { ok: false, lineIndexes: await unusableLines(tx, shipped) }
+  }
   const needed = new Map<string, { quantity: Decimal; lineIndexes: number[] }>()
-  lines.forEach((line, index) => {
-    for (const [productId, quantity] of lineFulfillmentRequirementQuantities({ productId: line.productId }, line.quantity, graph)) {
+  for (const { index, quantities } of requirements) {
+    for (const [productId, quantity] of quantities) {
       if (!quantity.gt(0)) continue
       const entry = needed.get(productId) ?? { quantity: toDecimal(0), lineIndexes: [] }
       needed.set(productId, { quantity: entry.quantity.add(quantity), lineIndexes: [...entry.lineIndexes, index] })
     }
-  })
-  // Read here, not taken from the priced facts: what may be oversold is judged under the locks.
+  }
+  // Overselling is read in the transaction, not taken from the priced facts.
   const products = new Map(
     (await tx.product.findMany({ where: { id: { in: [...needed.keys()] } }, select: { id: true, type: true, oversellAllowed: true } })).map((row) => [row.id, row]),
   )
-  return [...needed.keys()].sort().flatMap((productId) => {
+  const held = [...needed.keys()].sort().flatMap((productId) => {
     const product = products.get(productId)
     if (product?.type === 'NON_INVENTORY') return []
     const { quantity, lineIndexes } = needed.get(productId)!
     return [{ productId, quantity: quantity.toDecimalPlaces(6, Prisma.Decimal.ROUND_UP), lineIndexes, oversellAllowed: product?.oversellAllowed ?? false }]
   })
+  return { ok: true, products: held }
 }
 
-/** One advisory lock per product until the transaction ends, one after another in plain string order: what is held of them does not change meanwhile. */
+/**
+ * One advisory lock per product until the transaction ends: what is held of them does not change meanwhile. Taken one after another in the order of
+ * the lock KEY, not of the product id: two ids can share a 32-bit key, and only the key's order is then the same for every caller.
+ */
 export async function lockHeldProducts(tx: Prisma.TransactionClient, productIds: string[]): Promise<void> {
-  for (const productId of [...productIds].sort()) {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`cart_hold:${productId}`}))`
-  }
+  if (productIds.length === 0) return
+  const keys = await tx.$queryRaw<{ key: number }[]>`SELECT DISTINCT hashtext('cart_hold:' || "id") AS "key" FROM unnest(${productIds}::text[]) AS "id" ORDER BY 1`
+  for (const { key } of keys) await tx.$executeRaw`SELECT pg_advisory_xact_lock(${key})`
 }
 
 /**

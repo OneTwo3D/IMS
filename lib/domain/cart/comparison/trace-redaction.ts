@@ -109,7 +109,7 @@ const detail: Keep = (value) => {
 const LINE: Record<Exclude<keyof QuoteLine, 'description'>, Keep> = {
   productId: id, sku: id, quantity: count, unitPrice: amount, priceSource: word, onSale: flag, regularUnitPrice: amount,
   ruleDiscount: amount, couponDiscount: amount, net: amount, rulePriceChange: amount, taxRateId: id, taxRate: amount, tax: amount,
-  hsCodes: list(id), countryOfOrigin: country, weightKg: amount, categoryIds: list(id), categoryIdsWithAncestors: list(id),
+  hsCodes: list(id), countryOfOrigin: country, weightKg: amount, categoryIds: list(id), categoryIdsWithAncestors: list(id), virtual: flag,
 }
 const FEE: Record<Exclude<keyof QuoteFee, 'label'>, Keep> = {
   kind: word, net: amount, taxable: flag, taxRateId: id, taxRate: amount, tax: amount,

@@ -26,7 +26,7 @@ export const SHOP_ERROR_STATUS = {
   unauthorized: 401,
   not_found: 404, // also: the switch is off, and a basket that is not the caller's
   conflict: 409, // details.currentVersion
-  checkout_in_progress: 409,
+  checkout_in_progress: 409, // details.status
   refused: 422,
   unsupported_version: 426,
   rate_limited: 429, // with Retry-After
@@ -37,7 +37,7 @@ export const SHOP_ERROR_STATUS = {
 export type ShopErrorCode = keyof typeof SHOP_ERROR_STATUS
 
 /** What a refusal may say beyond its code. Never an entered value. */
-export type ShopErrorDetails = { faults?: { field: string; why: string }[]; currentVersion?: number; setting?: string }
+export type ShopErrorDetails = { faults?: { field: string; why: string }[]; currentVersion?: number; setting?: string; status?: 'PAYMENT_PENDING' | 'PAID' }
 
 export class ShopApiError extends Error {
   constructor(readonly status: number, readonly code: ShopErrorCode, message: string, readonly details?: ShopErrorDetails) {
@@ -61,7 +61,7 @@ export function cartValue<T>(result: CartResult<T>): T {
     case 'conflict':
       throw refusal('conflict', result.message, { currentVersion: result.currentVersion })
     case 'checkout_in_progress':
-      throw refusal('checkout_in_progress', result.message)
+      throw refusal('checkout_in_progress', result.message, result.details)
     case 'invalid':
       // The service names its argument; the shop sends it as `version`.
       throw refusal('invalid', result.message, { faults: result.details?.map(({ field, why }) => ({ field: field === 'expectedVersion' ? 'version' : field, why })) })

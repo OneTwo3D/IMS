@@ -424,7 +424,7 @@ test('a failure of the basket service becomes its answer', async () => {
   const cases = [
     [{ ok: false, code: 'not_found', message: 'No such basket.' }, 404, { code: 'not_found', message: 'No such basket.' }],
     [{ ok: false, code: 'conflict', message: 'Changed.', currentVersion: 4 }, 409, { code: 'conflict', message: 'Changed.', details: { currentVersion: 4 } }],
-    [{ ok: false, code: 'checkout_in_progress', message: 'Paying.' }, 409, { code: 'checkout_in_progress', message: 'Paying.' }],
+    [{ ok: false, code: 'checkout_in_progress', message: 'Paying.', details: { status: 'PAID' } }, 409, { code: 'checkout_in_progress', message: 'Paying.', details: { status: 'PAID' } }],
     [{ ok: false, code: 'invalid', message: 'Refused.', details: faults }, 400, { code: 'invalid', message: 'Refused.', details: { faults } }],
   ] as const
   for (const [failure, status, error] of cases) {

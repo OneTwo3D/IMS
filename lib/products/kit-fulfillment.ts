@@ -121,6 +121,17 @@ export class FulfillmentGraphExpansionError extends Error {
   }
 }
 
+/** Thrown when an expansion meets a kit that holds itself, directly or through sub-kits. */
+export class FulfillmentGraphCycleError extends Error {
+  readonly productId: string
+
+  constructor(productId: string) {
+    super(`Circular kit structure detected for product ${productId}`)
+    this.name = 'FulfillmentGraphCycleError'
+    this.productId = productId
+  }
+}
+
 /** Thrown when the component graph nests deeper than {@link MAX_FULFILLMENT_GRAPH_DEPTH}. */
 export class FulfillmentGraphDepthError extends Error {
   readonly productIds: string[]
@@ -377,7 +388,7 @@ export function expandFulfillmentRequirementsDecimal(
       return
     }
     if (stack.has(currentProductId)) {
-      throw new Error(`Circular kit structure detected for product ${currentProductId}`)
+      throw new FulfillmentGraphCycleError(currentProductId)
     }
     if (node.productComponents.every((c) => isKitIgnoredComponentType(c.componentType))) {
       // A legacy kit made ONLY of non-inventory parts has nothing to allocate; the WooCommerce push

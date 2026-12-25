@@ -31,18 +31,20 @@ export type CartPatch = Partial<Pick<CartView, 'currency' | 'customerType' | 'va
 
 export type CartFailure = {
   ok: false
-  code: 'not_found' | 'conflict' | 'invalid' | 'checkout_in_progress' // the last: a write while the basket's checkout is being paid or is paid
   message: string
-  details?: CartFault[] // of 'invalid': every fault of the call
   currentVersion?: number // of 'conflict'
-}
+} & (
+  | { code: 'not_found' | 'conflict'; details?: undefined }
+  | { code: 'invalid'; details?: CartFault[] } // every fault of the call
+  | { code: 'checkout_in_progress'; details: { status: 'PAYMENT_PENDING' | 'PAID' } } // a write while the basket's checkout is being paid or is paid
+)
 export type CartResult<T> = { ok: true; value: T } | CartFailure
 
 const DAY_MS = 86_400_000
 const TX_OPTIONS = { maxWait: 10_000, timeout: 20_000 } as const
 
 const notFound = (): CartFailure => ({ ok: false, code: 'not_found', message: 'No such basket.' })
-const checkoutInProgress = (): CartFailure => ({ ok: false, code: 'checkout_in_progress', message: 'A payment for this basket is under way or made, so the basket cannot be changed.' })
+const checkoutInProgress = (status: 'PAYMENT_PENDING' | 'PAID'): CartFailure => ({ ok: false, code: 'checkout_in_progress', message: 'A payment for this basket is under way or made, so the basket cannot be changed.', details: { status } })
 const conflict = (currentVersion: number): CartFailure => ({ ok: false, code: 'conflict', message: 'The basket has changed since it was read.', currentVersion })
 const invalid = (details: CartFault[]): CartFailure => ({ ok: false, code: 'invalid', message: 'Some values of the request are not accepted.', details })
 
@@ -174,7 +176,8 @@ async function writeCart(
     if (!cart || cart.status !== 'ACTIVE') return notFound()
     if (cart.version !== expectedVersion) return conflict(cart.version)
     const live = await lockLiveCheckouts(tx, id)
-    if (live.some((checkout) => checkout.status !== 'STARTED')) return checkoutInProgress()
+    const paying = live.find((checkout) => checkout.status !== 'STARTED')
+    if (paying) return checkoutInProgress(paying.status === 'PAID' ? 'PAID' : 'PAYMENT_PENDING')
     const data = await change(tx)
     const written = await tx.cart.update({
       where: { id },

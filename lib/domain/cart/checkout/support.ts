@@ -35,13 +35,14 @@ export function readFrozenInput(value: Prisma.JsonValue): FrozenInput | null {
   return ok ? (value as unknown as Omit<FrozenInput, 'shipTo' | 'billTo'> & { shipTo: QuoteAddress | null; billTo: QuoteAddress | null }) : null
 }
 
-export type CheckoutRefusal = 'cross_border_not_supported' | 'store_credit_not_supported' | 'no_exchange_rate' | 'out_of_stock' | 'contact_missing'
+export type CheckoutRefusal = 'cross_border_not_supported' | 'store_credit_not_supported' | 'no_exchange_rate' | 'out_of_stock' | 'contact_missing' | 'kit_not_usable'
 
 export type CheckoutRefusalDetails =
   | { scheme: string | null; deliveryTerms: string | null } // cross_border_not_supported
   | { creditTotal: Money } // store_credit_not_supported
   | { currency: string } // no_exchange_rate
   | { missing: ('contact.name' | 'contact.email')[] } // contact_missing
+  | { lineIndexes: number[] } // kit_not_usable: the basket lines whose kit cannot be expanded
 
 export type CheckoutSupport = { ok: true } | { ok: false; code: CheckoutRefusal; message: string; details?: CheckoutRefusalDetails }
 
