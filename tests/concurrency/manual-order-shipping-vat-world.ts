@@ -74,4 +74,4 @@ export async function seedWorld() {
 }
 
 export type World = Awaited<ReturnType<typeof seedWorld>>
-export type Payload = SalesDocumentTaxTypeInput & { lines: Array<{ taxType?: string; unitAmount: number }>; shippingTaxType?: string; shippingAmount?: number; discountTaxType?: string; discountAmount?: number; discountParts?: Array<{ amount: number; taxType?: string }>; lineAmountsIncludeTax: boolean }
+export type Payload = Omit<SalesDocumentTaxTypeInput, 'lines'> & { lines: Array<{ taxType?: string; quantity: number; unitAmount: number; discountAmount?: number }>; shippingTaxType?: string; shippingAmount?: number; discountTaxType?: string; discountAmount?: number; discountParts?: Array<{ amount: number; taxType?: string }>; lineAmountsIncludeTax: boolean }

@@ -390,6 +390,8 @@ export type WooDutyTaxMirror = {
 }
 
 export type SoDetail = SoRow & {
+  /** True for an order that came from a storefront: it has a link that was not joined by hand. */
+  shopOrder: boolean
   /** Something is dispatched and units are still to send: the refund dialog asks whether the goods came back (see refund-partly-shipped.ts). */
   partlyShipped?: boolean
   /** A refund on the order is saved but its accounting is not booked yet: the order cannot be marked as shipped. */
@@ -1213,6 +1215,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
   const refundWaitingAccounting = (await findWaitingRefund(db, id)) !== null
 
   return {
+    shopOrder: so._count.shoppingLinks > 0,
     partlyShipped,
     refundWaitingAccounting,
     ...(canSeeCosts ? detailRow : withholdSoRowCosts(detailRow)),

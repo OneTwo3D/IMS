@@ -1,0 +1,6 @@
+### Fixed
+
+- A sales order created in IMS with a shipping charge and no VAT Rate chosen charged no VAT on the shipping, and its invoice was refused. Shipping now takes the VAT rate of the products when they all share one: the form says which rate and where it comes from, the total includes it, and it is stored as the order's VAT rate (so an order discount is taxed at it too).
+- Staff will now be refused at save, with the reason, where the invoice would have been refused later: shipping on an order whose products are on different VAT rates (for example mixed lines to the US) or include a line with no VAT rate (for example a reduced-rate product to Norway with no reduced rate set up), and no VAT Rate chosen. Choose the order's VAT Rate, or remove the shipping charge. Shipping is also not taken from reverse-charged products: choose the rate, or charge shipping as a product line.
+- Editing an older order that was saved with no VAT on its shipping adds that VAT and changes its total. The form shows both totals before saving. Orders you do not edit are not changed, nor are shop orders.
+- An edit of an order with a posted invoice that would send shipping or a discount with no accounting tax type is now refused with the reason, instead of saving and being refused when the invoice update is posted.

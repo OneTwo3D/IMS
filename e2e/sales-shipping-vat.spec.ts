@@ -1,0 +1,48 @@
+import { expect, test } from '@playwright/test'
+import { createSimpleProduct } from './helpers'
+
+/** The sales order form says which VAT rate shipping gets before saving, from the same rule the server applies. Uses the seeded UK rates. */
+test('shipping on a manual order with no VAT Rate chosen takes the products\' rate, and mixed rates are refused', async ({ page }) => {
+  const first = await createSimpleProduct(page, { price: '10.00' })
+  const second = await createSimpleProduct(page, { price: '10.00' })
+
+  await page.goto('/sales')
+  const newOrderButton = page.getByRole('button', { name: /new order/i })
+  const dialog = page.getByRole('dialog', { name: 'New Sales Order' })
+  await newOrderButton.click()
+  if (!(await dialog.isVisible())) await newOrderButton.click()
+  await dialog.getByRole('heading', { name: 'New Sales Order' }).waitFor()
+
+  await dialog.locator('select').first().selectOption({ index: 1 })
+  await dialog.getByLabel('Incl. VAT').uncheck()
+  const addProduct = async (sku: string) => {
+    await dialog.getByPlaceholder(/search product to add/i).fill(sku)
+    await dialog.getByRole('button', { name: new RegExp(sku) }).first().click()
+  }
+  await addProduct(first.sku)
+  await dialog.locator('tbody tr').first().locator('input[type="number"]').nth(1).fill('10')
+  await dialog.locator('div').filter({ hasText: /^Shipping/ }).locator('input[type="number"]').fill('5')
+
+  await expect(dialog.getByTestId('shipping-vat-rate')).toHaveText('VAT on shipping: UK Standard Rate (20%) (20%), from the products.')
+  const total = dialog.locator('div.border-t.font-medium').filter({ hasText: /^Total/ })
+  await expect(total).toContainText('18.00')
+
+  // A second line on another rate: the form says why saving will be refused, and it is.
+  await addProduct(second.sku)
+  await dialog.locator('tbody tr').nth(1).locator('select').selectOption({ label: 'UK Reduced Rate (5%) (5%)' })
+  await expect(dialog.getByTestId('shipping-vat-refusal')).toContainText('the goods are on different VAT rates')
+  await dialog.getByRole('button', { name: /save as draft/i }).click()
+  await expect(dialog).toBeVisible()
+  await dialog.locator('tbody tr').nth(1).getByRole('button').click()
+  await expect(dialog.getByTestId('shipping-vat-refusal')).toHaveCount(0)
+
+  await dialog.getByRole('button', { name: /save as draft/i }).click()
+  await page.waitForURL(/\/sales\/.+/)
+  await expect(page.getByText('18.00').first()).toBeVisible()
+
+  // Reopened, the rate still comes from the products.
+  await page.getByRole('button', { name: /^Edit$/ }).click()
+  const edit = page.getByRole('dialog', { name: 'Edit Draft Order' })
+  await expect(edit.getByTestId('shipping-vat-rate')).toContainText('from the products')
+  await expect(edit.locator('option:checked', { hasText: 'From the products' })).toHaveCount(1)
+})
