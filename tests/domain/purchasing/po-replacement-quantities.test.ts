@@ -233,3 +233,19 @@ test('the supplier score does not read a replacement as over-delivery', async ()
   assert.equal(Number(report.rows[0]!.receivedQty), 10)
   assert.equal(Number(report.rows[0]!.qtyVariance), 0)
 })
+
+test('the supplier score leaves out a replacement that arrived in a later period than the original', async () => {
+  const client: PurchasingAnalyticsClient = {
+    purchaseOrderLine: none, purchaseReturnLine: none, supplierProduct: none, wmsAsnLineMap: none, purchaseOrder: none,
+    purchaseReceipt: {
+      findMany: async () => [{
+        id: 'r2', receivedAt: NOW(),
+        po: { id: 'po', reference: 'PO', supplierId: 's', expectedDelivery: null, poSentAt: null, createdAt: NOW(), supplier: { name: 'S' } },
+        lines: [{ poLineId: 'l1', qtyReceived: 2, poLine: { ...ARRIVED, productId: 'p', product: { sku: 'SKU', name: 'P', category: null } } }],
+      }],
+    },
+    costLayer: { findMany: async () => [{ poLineId: 'l1', receivedQty: D(2) }] },
+  }
+  const report = await getSupplierPerformanceReport({ dateFrom: '2026-05-01', dateTo: '2026-06-30' }, { paginate: false, deps: { client, now: NOW } })
+  assert.equal(Number(report.rows[0]!.receivedQty), 0)
+})

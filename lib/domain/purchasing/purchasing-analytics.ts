@@ -55,6 +55,8 @@ export type PurchasingAnalyticsClient = {
   purchaseReceipt: FindManyDelegate
   purchaseReturnLine: FindManyDelegate
   supplierProduct: FindManyDelegate
+  /** Read only when a line of the period has supplier replacements. */
+  costLayer?: FindManyDelegate
 }
 
 export type PurchasingAnalyticsDeps = {
@@ -520,6 +522,22 @@ async function loadReceipts(client: PurchasingAnalyticsClient, window: { dateFro
   return receipts
 }
 
+/** Per order line, the replacement units whose receipt laid a layer in the period. A customer return of one is not a receipt. */
+async function loadReplacementQtyReceived(
+  client: PurchasingAnalyticsClient,
+  window: { dateFrom: Date; dateToExclusive: Date },
+  poLineIds: string[],
+): Promise<Map<string, Prisma.Decimal>> {
+  const result = new Map<string, Prisma.Decimal>()
+  if (poLineIds.length === 0 || !client.costLayer) return result
+  const layers = await client.costLayer.findMany({
+    where: { poLineId: { in: poLineIds }, replacementValueId: { not: null }, returnMovementId: null, receivedAt: { gte: window.dateFrom, lt: window.dateToExclusive } },
+    select: { poLineId: true, receivedQty: true },
+  }) as Array<{ poLineId: string; receivedQty: Prisma.Decimal }>
+  for (const layer of layers) result.set(layer.poLineId, (result.get(layer.poLineId) ?? new Prisma.Decimal(0)).add(toDecimal(layer.receivedQty)))
+  return result
+}
+
 export async function getSupplierPerformanceReport(
   filters: PurchasingAnalyticsFilters = {},
   options: { paginate?: boolean; deps?: PurchasingAnalyticsDeps } = {},
@@ -629,12 +647,20 @@ export async function getSupplierPerformanceReport(
     supplier.rfqResponseDays.push(daysBetween(order.rfqSentAt, order.updatedAt))
   }
 
+  const replacedInPeriod = await loadReplacementQtyReceived(client, window, [...bySupplier.values()]
+    .flatMap((supplier) => [...supplier.receivedByLine])
+    .flatMap(([poLineId, { poLine }]) => toDecimal(poLine.qtyReplaced).gt(0) ? [poLineId] : []))
+
   const rows = [...bySupplier.entries()].map<SupplierPerformanceReportRow>(([supplierId, supplier]) => {
     const orderedQty = [...supplier.orderedByLine.values()].reduce((total, qty) => total.add(qty), new Prisma.Decimal(0))
-    // A replacement is not over-delivery: a line with replacements counts no more than the units it has received once each.
-    const receivedQty = [...supplier.receivedByLine.values()].reduce((total, { received, poLine }) => total.add(
+    // A replacement is not over-delivery: the replacements received in the period are left out, and a line with replacements
+    // counts no more than the units it has received once each.
+    const receivedQty = [...supplier.receivedByLine].reduce((total, [poLineId, { received, poLine }]) => total.add(
       toDecimal(poLine.qtyReplaced).gt(0)
-        ? Prisma.Decimal.min(received, purchaseOrderLineOrdinaryLandedQty(poLine, poLine.qtyReceived))
+        ? Prisma.Decimal.max(0, Prisma.Decimal.min(
+          received.sub(replacedInPeriod.get(poLineId) ?? 0),
+          purchaseOrderLineOrdinaryLandedQty(poLine, poLine.qtyReceived),
+        ))
         : received,
     ), new Prisma.Decimal(0))
     const qtyVariance = receivedQty.sub(orderedQty)
