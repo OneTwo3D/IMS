@@ -115,7 +115,7 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   // o3d-iil0b: which returns-inbox arrival (and how many of its units) a refund adopted. Ids and a quantity only.
   SalesOrderRefundInboxAdoption: { erased: [], notPersonal: ['refundId', 'inboxId'], retained: {} },
   // A shop basket and its lines. No relation to Customer (`customerId` is a plain column), so both are listed by name in the schema test. The contact
-  // data, the addresses and the codes are a person's; `guestTokenHash` is a hash of a random token.
+  // data, the addresses and the codes are a person's; `guestTokenHash` is a hash of a random token, or `erased:<random id>`, which names nobody.
   Cart: { erased: ['vatNumber', 'eori', 'contactName', 'contactEmail', 'contactPhone', 'shipTo', 'billTo', 'codes'], notPersonal: ['id', 'customerId', 'guestTokenHash', 'channel', 'currency', 'customerType', 'shippingOptionId'], retained: {} },
   CartLine: { erased: [], notPersonal: ['id', 'cartId', 'productId'], retained: {} },
   // A checkout of a basket and the stock it holds. `frozenInput` is what the person entered. `frozenQuote` is kept: it holds products, amounts, ids and

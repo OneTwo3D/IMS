@@ -461,7 +461,7 @@ async function eraseUnderLocksInTx(
   const orderStorefrontIds = (await tx.salesOrder.findMany({ where: { id: { in: orderIds } }, select: { externalCustomerId: true } })).map((o) => o.externalCustomerId)
   const shipmentRows = await tx.shipment.findMany({ where: { orderId: { in: orderIds } }, select: { trackingNumber: true } })
   // The webshop's baskets and checkouts, BEFORE the first write: while a payment is open the whole erasure is refused (cart-erasure.ts). A customer
-  // who stays keeps their own baskets; guest baskets with an erased order's e-mail go either way.
+  // who stays keeps their own baskets, except the one that became an erased order; guest baskets with an erased order's e-mail go either way.
   const carts = await eraseCartsInTx(tx, { customerId: eraseCustomer ? customerId : null, orderIds, emails: [before?.email, ...orderRows.map((o) => o.customerEmail)] })
   if (carts.refused) {
     input.outcome.refusalCode = carts.code!

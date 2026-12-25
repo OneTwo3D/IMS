@@ -7624,7 +7624,7 @@ model ShopApiClient {
 model Cart {
   id               String     @id @default(cuid())
   customerId       String?    @map("customer_id")
-  guestTokenHash   String?    @unique @map("guest_token_hash") // SHA-256 of the guest's random token
+  guestTokenHash   String?    @unique @map("guest_token_hash") // SHA-256 of the guest's random token, or 'erased:<random id>' on the converted basket of an erased customer
   channel          String     @default("web") // the sales channel the basket was made through, set at creation
   currency         String
   customerType     String     @default("private") @map("customer_type")

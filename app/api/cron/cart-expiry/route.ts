@@ -7,8 +7,8 @@ import { cronOutcome, type CartExpiryCronSummary } from '@/lib/ops/cron-outcomes
 import { cronResultResponse } from '@/lib/ops/cron-response'
 
 /**
- * Expires and deletes old webshop baskets (docs/cart-engine.md). Daily; off unless the cart engine is on. The answer holds counts only; what was
- * thrown is neither answered nor logged, as it could hold an address.
+ * Expires and deletes old webshop baskets (docs/cart-engine.md). Daily; off unless the cart engine is on. The answer holds counts and whether more
+ * is waiting; the text of what was thrown is neither answered nor logged, as it could hold an address.
  */
 // A field added to the job's result does not compile until the outcome's shape has it (and the census of failure fields then judges it).
 type Undeclared = Exclude<keyof CartExpiryResult, keyof CartExpiryCronSummary>

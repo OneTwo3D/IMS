@@ -168,7 +168,7 @@ export type CartComparisonCronSummary = {
 }
 type CartComparisonCronResult = CartComparisonCronSummary | { skipped: 'switch_off' | 'already_running' } | { aborted: 'run_failed' }
 // Written out here for the same reason. The route holds it to the job's own result.
-export type CartExpiryCronSummary = { expired: number; deleted: number; failed: number }
+export type CartExpiryCronSummary = { expired: number; deleted: number; failed: number; more: boolean }
 type CartExpiryCronResult = CartExpiryCronSummary | { skipped: 'switch_off' } | { aborted: 'run_failed' }
 type InvoiceDocumentsCronResult = Ret<typeof runInvoiceDocumentSweep> & { health: Ret<typeof getInvoiceDocumentHealth> }
 type XeroChartSyncCronResult = Ret<typeof syncChartOfAccounts> | Skip

@@ -14,7 +14,7 @@ mock.module('@/lib/domain/cart/basket/expiry', {
     expireCarts: async (now: Date) => {
       if (state.throws) throw new Error('Quillfeather at 1 Secretive Lane')
       state.runs.push(now)
-      return { expired: 2, deleted: 1, failed: state.failed }
+      return { expired: 2, deleted: 1, failed: state.failed, more: false }
     },
   },
 })
@@ -42,7 +42,7 @@ test("with the engine switched off it answers { skipped: 'switch_off' } and touc
 
 test('switched on it expires as of now and answers the counts', async () => {
   reset()
-  assert.deepEqual(await call(), { status: 200, body: { expired: 2, deleted: 1, failed: 0 } })
+  assert.deepEqual(await call(), { status: 200, body: { expired: 2, deleted: 1, failed: 0, more: false } })
   assert.ok(Math.abs(state.runs[0]!.getTime() - Date.now()) < 60_000)
 })
 

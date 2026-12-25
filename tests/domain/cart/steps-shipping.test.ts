@@ -450,10 +450,10 @@ test('shipping not asked for unknown product terms is traced under its own code,
   assert.deepEqual(result.trace.filter((t) => t.step === 4), [{ step: 4, code: 'product_terms_unknown', detail: {} }])
 })
 
-test('a product not known to be virtual or not is named in the trace, once per line', () => {
+test('a product not known to be virtual or not is named in the trace, once however many lines hold it', () => {
   const unknown = (id: string) => ({ ...product(id, '10.00'), virtual: null })
   for (const shipping of [undefined, { ok: false as const, reason: 'error' as const, code: 'product_terms_unknown' }]) {
-    const result = quote({ products: [unknown('A'), product('B', '5.00'), unknown('C')], facts: shipping ? { shipping } : {} })
+    const result = quote({ products: [unknown('A'), product('B', '5.00'), unknown('C'), unknown('A')], facts: shipping ? { shipping } : {} })
     assert.deepEqual(result.trace.filter((t) => t.code === 'product_terms_unknown').map((t) => t.detail), [{ productId: 'A', sku: 'SKU-A' }, { productId: 'C', sku: 'SKU-C' }])
   }
 })

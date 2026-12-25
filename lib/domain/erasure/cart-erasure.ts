@@ -25,7 +25,10 @@ export const CART_ERASURE_REFUSED = 'A webshop payment of this person is still o
 const ERASED_OWNER_PREFIX = 'erased:'
 
 export type CartErasureSubject = {
-  /** The customer being erased, or null where only orders are (the customer stays, and so do that customer's own baskets). */
+  /**
+   * The customer being erased, or null where only orders are: then the customer stays, and so do that customer's own baskets, except the one that
+   * became an erased order.
+   */
   customerId: string | null
   /** The orders being erased: the baskets that became them are erased with them. */
   orderIds: string[]
@@ -43,15 +46,21 @@ const OPEN_PAYMENT: Prisma.CartCheckoutWhereInput[] = [
   { salesOrderId: null, needsAttentionAt: { not: null }, OR: [{ paidAt: { not: null } }, { captureState: { not: null } }, { lastErrorCode: { in: MONEY_FLAGS } }] },
 ]
 
-/** The subject's baskets, their rows locked in id order. E-mails are compared trimmed and in lower case, as values and never as patterns; an empty one matches nothing. */
-async function matchingCartIds(tx: Prisma.TransactionClient, subject: CartErasureSubject): Promise<string[]> {
-  const emails = [...new Set(subject.emails.map((email) => email?.trim().toLowerCase()).filter((email): email is string => Boolean(email)))]
+/** What may surround an address, in and outside ASCII. Passed as a value, so that no database encoding has to read an escape. */
+const AROUND_EMAIL = ` \t\n\v\f\r\u00a0\u1680${Array.from({ length: 11 }, (_, i) => String.fromCharCode(0x2000 + i)).join('')}\u2028\u2029\u202f\u205f\u3000\ufeff`
+
+/**
+ * The subject's baskets, in id order; with `lock` their rows are locked. E-mails are compared trimmed and in lower case, both sides by the database
+ * (its lower case of a letter is not always that of JavaScript), as values and never as patterns; an empty one matches nothing.
+ */
+async function matchingCartIds(tx: Prisma.TransactionClient, subject: CartErasureSubject, lock: boolean): Promise<string[]> {
+  const emails = [...new Set(subject.emails.filter((email): email is string => Boolean(email?.trim())))]
   if (!subject.customerId && emails.length === 0 && subject.orderIds.length === 0) return []
   const conditions: Prisma.Sql[] = []
   if (subject.customerId) conditions.push(Prisma.sql`"customer_id" = ${subject.customerId}`)
-  if (emails.length > 0) conditions.push(Prisma.sql`("customer_id" IS NULL AND lower(btrim("contact_email", E' \t\r\n')) IN (${Prisma.join(emails)}))`)
+  if (emails.length > 0) conditions.push(Prisma.sql`("customer_id" IS NULL AND lower(btrim("contact_email", ${AROUND_EMAIL})) IN (SELECT lower(btrim("email", ${AROUND_EMAIL})) FROM unnest(${emails}::text[]) AS "email"))`)
   if (subject.orderIds.length > 0) conditions.push(Prisma.sql`"id" IN (SELECT "cart_id" FROM "cart_checkouts" WHERE "sales_order_id" = ANY(${subject.orderIds}::text[]) AND "cart_id" IS NOT NULL)`)
-  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "carts" WHERE ${Prisma.join(conditions, ' OR ')} ORDER BY "id" FOR UPDATE`
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "carts" WHERE ${Prisma.join(conditions, ' OR ')} ORDER BY "id" ${lock ? Prisma.sql`FOR UPDATE` : Prisma.empty}`
   return rows.map((row) => row.id)
 }
 
@@ -65,7 +74,7 @@ export async function eraseCartsInTx(
   tx: Prisma.TransactionClient,
   subject: CartErasureSubject,
 ): Promise<{ refused: string | null; code: typeof CART_ERASURE_REFUSED_CODE | null; cartsErased: number }> {
-  const ids = await matchingCartIds(tx, subject)
+  const ids = await matchingCartIds(tx, subject, true)
   if (ids.length === 0) return { refused: null, code: null, cartsErased: 0 }
   await tx.$queryRaw`SELECT "id" FROM "cart_checkouts" WHERE "cart_id" IN (${Prisma.join(ids)}) ORDER BY "id" FOR UPDATE`
   if (await openPayment(tx, ids)) return { refused: CART_ERASURE_REFUSED, code: CART_ERASURE_REFUSED_CODE, cartsErased: 0 }
@@ -92,14 +101,14 @@ export async function eraseCartsInTx(
 }
 
 /**
- * The refusal alone, for every record of a person at once, BEFORE anything is asked of the storefront (cluster-erasure.ts): the reason or null. The
- * erasure of each record judges again under its own locks.
+ * The refusal alone, for every record of a person at once, BEFORE anything is asked of the storefront (cluster-erasure.ts): the reason or null. It
+ * takes no lock (member by member they would not be in id order, nor after the customer's): the erasure of each record judges again under its own.
  */
 export async function cartErasureRefusalInTx(tx: Prisma.TransactionClient, customerIds: string[]): Promise<string | null> {
   const customers = await tx.customer.findMany({ where: { id: { in: customerIds }, gdprAnonymisedAt: null }, select: { id: true, email: true } })
   for (const customer of customers) {
     const orders = await tx.salesOrder.findMany({ where: { customerId: customer.id }, select: { id: true, customerEmail: true } })
-    const ids = await matchingCartIds(tx, { customerId: customer.id, orderIds: orders.map((order) => order.id), emails: [customer.email, ...orders.map((order) => order.customerEmail)] })
+    const ids = await matchingCartIds(tx, { customerId: customer.id, orderIds: orders.map((order) => order.id), emails: [customer.email, ...orders.map((order) => order.customerEmail)] }, false)
     if (ids.length > 0 && (await openPayment(tx, ids))) return CART_ERASURE_REFUSED
   }
   return null

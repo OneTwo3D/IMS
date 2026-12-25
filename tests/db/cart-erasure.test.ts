@@ -16,7 +16,7 @@ test('erasure covers baskets and checkouts', { skip }, async (t) => {
   const { db, basket, deps, product, stock } = shop
   const { eraseCustomerPersonalData, eraseOrderPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
   const { eraseCustomerClusterPersonalData } = await import('@/lib/domain/erasure/cluster-erasure')
-  const { eraseCartsInTx, CART_ERASURE_REFUSED } = await import('@/lib/domain/erasure/cart-erasure')
+  const { eraseCartsInTx, cartErasureRefusalInTx, CART_ERASURE_REFUSED } = await import('@/lib/domain/erasure/cart-erasure')
   const { ERASURE_RECORD_ACTION } = await import('@/lib/domain/erasure/erasure-record')
   const { availableForBaskets } = await import('@/lib/domain/cart/checkout/holds')
   const { startCheckout } = await import('@/lib/domain/cart/checkout/start')
@@ -128,6 +128,32 @@ test('erasure covers baskets and checkouts', { skip }, async (t) => {
     assert.deepEqual(result, { refused: null, code: null, cartsErased: 0 })
     assert.ok(await read(lookalike))
     assert.ok(await read(blank))
+  })
+
+  await t.test('an e-mail with letters or spaces outside ASCII is matched, both sides treated alike', async () => {
+    const stem = randomUUID().slice(0, 8)
+    // JavaScript lowers a capital dotted I to two characters, the database to one or none: only one side doing both would miss it.
+    const dotted = await cart(null, `\u0130lker.${stem}@example.test`)
+    const spaced = await cart(null, `\u00a0spaced.${stem}@example.test\u3000`)
+    const result = await db.$transaction((tx) => eraseCartsInTx(tx, { customerId: null, orderIds: [], emails: [`\u0130lker.${stem}@example.test`, `spaced.${stem}@example.test`] }))
+    assert.deepEqual(result, { refused: null, code: null, cartsErased: 2 })
+    assert.deepEqual([await read(dotted), await read(spaced)], [null, null])
+  })
+
+  await t.test('the check before a cluster erasure locks no basket', async () => {
+    const address = email()
+    const id = await customer(address)
+    const held = await cart(id, address)
+    const pending = await checkout(held, 'PAYMENT_PENDING')
+    const answer = await db.$transaction(async (holder) => {
+      await holder.$queryRaw`SELECT "id" FROM "carts" WHERE "id" = ${held} FOR UPDATE`
+      return db.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '1s'`)
+        return cartErasureRefusalInTx(tx, [id])
+      })
+    }, { timeout: 20_000 })
+    assert.equal(answer, CART_ERASURE_REFUSED)
+    await db.cartCheckout.delete({ where: { id: pending } })
   })
 
   for (const [name, status, data] of [

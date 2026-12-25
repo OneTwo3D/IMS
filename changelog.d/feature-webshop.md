@@ -73,5 +73,6 @@
 - Cart comparison: an order whose live quote cannot tell whether a product is virtual (helper plugin older than 1.7.0, or the product not in the catalogue) is no longer a shipping failure. It is left, tried again and after 7 days given up with its own reason, never passed.
 - Corrections from review: the staff test quote names the virtual flag, the trace names the product that lacks it, a kit read that fails once no longer refuses a checkout, a checkout start no longer answers a basket that became another's while it was priced, and a new shop recording stores an unanswered virtual flag as not known.
 - Old webshop baskets expire: a new daily job `cart-expiry` (off) removes contact details and addresses from a basket past its expiry and deletes it 30 days later. Personal-data erasure now covers baskets and checkouts, and is refused while a webshop payment is open.
+- Corrections from review: basket e-mails outside ASCII are matched by erasure; the daily basket job keeps half its run for deletion, says when more is waiting and logs which basket failed; a mixed gift card order abroad whose virtual flag is unknown is left unjudged by the cart comparison instead of failing on a missing VAT rate.
 
 Docs: none — internal refactor moving sales order creation and invoice queueing into lib/domain/sales; no behaviour changes.

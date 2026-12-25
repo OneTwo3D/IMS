@@ -62,7 +62,7 @@ test('basket expiry', { skip }, async (t) => {
     const id = await old(1)
     const fresh = await old(-1)
     const result = await expireCarts(NOW)
-    assert.deepEqual(result, { expired: 1, deleted: 0, failed: 0 })
+    assert.deepEqual(result, { expired: 1, deleted: 0, failed: 0, more: false })
     const row = await read(id)
     assert.equal(row!.status, 'EXPIRED')
     assert.deepEqual(blanked(row), BLANK)
@@ -77,18 +77,18 @@ test('basket expiry', { skip }, async (t) => {
     const gone = await old(31, { status: 'EXPIRED' })
     const longAgo = await old(90) // still ACTIVE: expired now, deleted by the next run
     const result = await expireCarts(NOW)
-    assert.deepEqual(result, { expired: 1, deleted: 1, failed: 0 })
+    assert.deepEqual(result, { expired: 1, deleted: 1, failed: 0, more: false })
     assert.equal(await read(gone), null)
     assert.equal(await db.cartLine.count({ where: { cartId: gone } }), 0)
     assert.equal((await read(kept))!.status, 'EXPIRED')
     assert.equal((await read(longAgo))!.status, 'EXPIRED')
-    assert.deepEqual(await expireCarts(NOW), { expired: 0, deleted: 1, failed: 0 })
+    assert.deepEqual(await expireCarts(NOW), { expired: 0, deleted: 1, failed: 0, more: false })
     assert.equal(await read(longAgo), null)
   })
 
   await t.test('a CONVERTED basket is never expired or deleted', async () => {
     const id = await old(400, { status: 'CONVERTED' })
-    assert.deepEqual(await expireCarts(NOW), { expired: 0, deleted: 0, failed: 0 })
+    assert.deepEqual(await expireCarts(NOW), { expired: 0, deleted: 0, failed: 0, more: false })
     const row = await read(id)
     assert.equal(row!.status, 'CONVERTED')
     assert.equal(row!.contactEmail, 'ada@example.test')
@@ -104,7 +104,7 @@ test('basket expiry', { skip }, async (t) => {
       const active = await old(40)
       const expired = await old(40, { status: 'EXPIRED' })
       const held = [await checkout(active, status, data), await checkout(expired, status, data)]
-      assert.deepEqual(await expireCarts(NOW), { expired: 0, deleted: 0, failed: 0 })
+      assert.deepEqual(await expireCarts(NOW), { expired: 0, deleted: 0, failed: 0, more: false })
       assert.equal((await read(active))!.status, 'ACTIVE')
       assert.equal((await read(active))!.contactEmail, 'ada@example.test')
       assert.equal((await read(expired))!.status, 'EXPIRED')
@@ -119,7 +119,7 @@ test('basket expiry', { skip }, async (t) => {
     const started = await checkout(id, 'STARTED')
     await db.cartStockHold.create({ data: { checkoutId: started, productId: item, quantity: '2', expiresAt: ago(1) } })
     const failed = await checkout(id, 'FAILED')
-    assert.deepEqual(await expireCarts(NOW), { expired: 1, deleted: 0, failed: 0 })
+    assert.deepEqual(await expireCarts(NOW), { expired: 1, deleted: 0, failed: 0, more: false })
     const rows = await checkouts(id)
     assert.deepEqual(rows.map((row) => [row.id, row.status, row.frozenInput, row.holds.length]).sort(), [[started, 'EXPIRED', null, 0], [failed, 'FAILED', null, 0]].sort())
     await db.cartCheckout.deleteMany({ where: { id: { in: [started, failed] } } })
@@ -131,29 +131,43 @@ test('basket expiry', { skip }, async (t) => {
     const without = await checkout(id, 'CANCELLED')
     await db.cartStockHold.create({ data: { checkoutId: without, productId: item, quantity: '1', expiresAt: ago(1) } })
     const withOrder = await checkout(id, 'COMPLETED', { salesOrderId: await order() })
-    assert.deepEqual(await expireCarts(NOW), { expired: 0, deleted: 1, failed: 0 })
+    assert.deepEqual(await expireCarts(NOW), { expired: 0, deleted: 1, failed: 0, more: false })
     assert.equal(await db.cartCheckout.findUnique({ where: { id: without } }), null)
     assert.equal(await db.cartStockHold.count({ where: { checkoutId: without } }), 0)
     const kept = await db.cartCheckout.findUniqueOrThrow({ where: { id: withOrder } })
     assert.deepEqual([kept.cartId, kept.frozenInput], [null, null])
   })
 
-  await t.test('one run is bounded by its limit, expiry first', async () => {
-    const ids = [await old(1), await old(2), await old(40, { status: 'EXPIRED' })]
-    assert.deepEqual(await expireCarts(NOW, 2), { expired: 2, deleted: 0, failed: 0 })
-    assert.deepEqual(await expireCarts(NOW, 2), { expired: 0, deleted: 1, failed: 0 })
+  await t.test('one run is bounded by its limit, half of it kept for deletion, and says that more is waiting', async () => {
+    const ids = [await old(1), await old(2), await old(3), await old(4), await old(40, { status: 'EXPIRED' }), await old(41, { status: 'EXPIRED' })]
+    assert.deepEqual(await expireCarts(NOW, 4), { expired: 2, deleted: 2, failed: 0, more: true })
+    assert.deepEqual(await expireCarts(NOW, 4), { expired: 2, deleted: 0, failed: 0, more: false })
     await db.cart.deleteMany({ where: { id: { in: ids } } })
   })
 
-  await t.test('a basket that fails is counted and does not stop the others', async () => {
+  await t.test('what one side does not use of the limit goes to the other', async () => {
+    const ids = [await old(1), await old(40, { status: 'EXPIRED' }), await old(41, { status: 'EXPIRED' }), await old(42, { status: 'EXPIRED' })]
+    assert.deepEqual(await expireCarts(NOW, 4), { expired: 1, deleted: 3, failed: 0, more: false })
+    await db.cart.deleteMany({ where: { id: { in: ids } } })
+    const due = [await old(1), await old(2), await old(3)]
+    assert.deepEqual(await expireCarts(NOW, 2), { expired: 2, deleted: 0, failed: 0, more: true })
+    await db.cart.deleteMany({ where: { id: { in: due } } })
+  })
+
+  await t.test('a basket that fails is counted and logged by id and error class, and does not stop the others', async (t2) => {
+    const logged: string[] = []
+    t2.mock.method(console, 'error', (...args: unknown[]) => { logged.push(args.map(String).join(' ')) })
     const bad = await old(3)
     const good = await old(2)
     await db.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION cart_expiry_test_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$`)
     await db.$executeRawUnsafe(`CREATE TRIGGER cart_expiry_test_fail BEFORE UPDATE ON "carts" FOR EACH ROW WHEN (OLD."id" = '${bad.replace(/[^A-Za-z0-9-]/g, '')}') EXECUTE FUNCTION cart_expiry_test_fail()`)
     try {
-      assert.deepEqual(await expireCarts(NOW), { expired: 1, deleted: 0, failed: 1 })
+      assert.deepEqual(await expireCarts(NOW), { expired: 1, deleted: 0, failed: 1, more: false })
       assert.equal((await read(bad))!.status, 'ACTIVE')
       assert.equal((await read(good))!.status, 'EXPIRED')
+      assert.equal(logged.length, 1, logged.join('\n'))
+      assert.ok(logged[0]!.includes(bad) && /PrismaClient\w*Error/.test(logged[0]!), logged[0])
+      assert.ok(!/refused by the test|Lovelace|example\.test|CB1/.test(logged[0]!), logged[0])
     } finally {
       await db.$executeRawUnsafe(`DROP TRIGGER cart_expiry_test_fail ON "carts"`)
       await db.$executeRawUnsafe(`DROP FUNCTION cart_expiry_test_fail()`)

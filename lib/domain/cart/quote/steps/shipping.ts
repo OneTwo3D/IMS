@@ -130,7 +130,7 @@ export const applyShipping: QuoteStep = (state, input, facts) => {
 
   if (hasUnknownVirtual(facts, state.lines) && !cannotBeQuoted(state)) {
     reasons.push('shipping_unavailable')
-    // One entry per line, naming it; the gathering's entry without a name makes way.
+    // One entry per line, so one per product (the lines step makes one line of each), naming it; the gathering's entry without a name makes way.
     const unnamed = trace.findIndex((entry) => entry.code === 'product_terms_unknown')
     const named: QuoteTraceEntry[] = unknownVirtualLines(facts, state.lines).map((line) => ({ step: 4, code: 'product_terms_unknown', detail: { productId: line.productId, sku: line.sku } }))
     trace.splice(unnamed < 0 ? trace.length : unnamed, unnamed < 0 ? 0 : 1, ...named)

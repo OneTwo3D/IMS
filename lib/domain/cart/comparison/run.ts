@@ -8,7 +8,7 @@ import { computeQuote, runSteps } from '../quote/compute-quote'
 import { gatherQuoteFacts, type QuoteDeps } from '../quote/gather-facts'
 import { applyLines } from '../quote/steps/lines'
 import { ENGINE_VERSION, type Quote, type QuoteFacts, type QuoteInput } from '../quote/types'
-import { hasUnknownVirtual } from '../quote/virtual'
+import { hasUnknownVirtual, unknownVirtualLines } from '../quote/virtual'
 import { classify, type ChangeEvidence, type ClassifyArgs, type ComparisonCause, type ComparisonSkip, type ComparisonStatus, type PartDiff } from './classify'
 import { allEqual, channelSkip, comparePartsOf, madeByStaff, storedTotalSkip, wooTreatmentOf } from './compare'
 import {
@@ -310,13 +310,26 @@ export function remembered<A extends unknown[], R>(call: (...args: A) => Promise
 }
 
 /**
+ * Whether every VAT rate the quote lacks may be lacking only because a flag is unknown: that of a ZERO product, which as a voucher (virtual) would
+ * take the home country's zero rate and as goods has none abroad. A rate missing on anything else is missing whatever the flag says.
+ */
+function ratesMissingByFlag({ facts, quote }: Quoted): boolean {
+  const zero = new Set((facts.products ?? []).filter((product) => product.taxCategory === 'ZERO').map((product) => product.productId))
+  const byFlag = new Set(unknownVirtualLines(facts, quote.lines).map((line) => line.productId).filter((productId) => zero.has(productId)))
+  const missing = quote.trace.filter((entry) => entry.code === 'vat_rate_missing')
+  return missing.length > 0 && missing.every((entry) => entry.detail.for === 'line' && byFlag.has(String(entry.detail.productId)))
+}
+
+/**
  * Whether the live quote lacks only what only the shop's catalogue can say: that a product is virtual or not (its helper plugin is older than 1.7.0,
  * or the catalogue does not hold the product), so that no shipping was asked. Such a quote says nothing about the engine, so the order is left, as
  * for a provider that did not answer. Not where the quote is incomplete for anything else too, nor where the goods, which do not depend on the flag,
  * already differ from the order's (read also the shop's way with a sale item): that order is judged, and fails, as any other.
  */
-function notJudgeableTerms({ input, facts, quote }: Quoted, woo: WooParts): boolean {
-  if (quote.status !== 'incomplete' || !quote.reasons.every((reason) => reason === 'shipping_unavailable') || !hasUnknownVirtual(facts, quote.lines)) return false
+function notJudgeableTerms(live: Quoted, woo: WooParts): boolean {
+  const { input, facts, quote } = live
+  if (quote.status !== 'incomplete' || !hasUnknownVirtual(facts, quote.lines)) return false
+  if (!quote.reasons.every((reason) => reason === 'shipping_unavailable' || (reason === 'tax_rate_missing' && ratesMissingByFlag(live)))) return false
   const agrees = (lines: Quote['lines']) => {
     const goods = goodsPartsOf(lines)
     return goods.linePrices === woo.linePrices && goods.discounts === woo.discounts
