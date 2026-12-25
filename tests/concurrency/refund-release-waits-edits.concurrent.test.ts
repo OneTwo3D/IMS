@@ -1,7 +1,7 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
-import { WAITING_REFUND_REVERSAL_UNSETTLED as UNSETTLED } from '@/lib/domain/sales/waiting-refund-text'
+import { WAITING_REFUND_JOURNAL_UNSETTLED as UNSETTLED } from '@/lib/domain/sales/waiting-refund-text'
 import { WAITING_REFUND_RETRY_CURSOR_KEY } from '@/lib/domain/sales/waiting-refund-retry'
 import { openShopRefundRig, shopRefundScenario, BATCH_TYPES, type ShopRefundScenario } from './shop-refund-fixtures'
 
@@ -256,7 +256,8 @@ test('two automatic runs while the reversal is on its way change nothing and log
       assert.deepEqual(await stillWaiting(s, refundId), WAITING)
     }
     assert.equal(await logged(), 1)
-    assert.equal(await s.db.accountingSyncLog.count({ where: { referenceId: refundId } }), 0, 'nothing was queued')
+    assert.equal(await s.db.accountingSyncLog.count({ where: { referenceId: refundId, type: { not: 'CREDIT_NOTE' } } }), 0, 'no reversal was queued')
+    assert.equal(await s.db.accountingSyncLog.count({ where: { referenceId: refundId, type: 'CREDIT_NOTE' } }), 1, 'the credit note it never had is queued, once')
     await post(s.db)
     assert.deepEqual(await retryWaitingRefundAccounting(), { attempted: 1, succeeded: 1, refused: 0 })
     await post(s.db)

@@ -1,7 +1,7 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
-import { WAITING_REFUND_REVERSAL_UNSETTLED as UNSETTLED } from '@/lib/domain/sales/waiting-refund-text'
+import { WAITING_REFUND_JOURNAL_UNSETTLED as UNSETTLED } from '@/lib/domain/sales/waiting-refund-text'
 import { openShopRefundRig, shopRefundScenario, BATCH_TYPES, TRANSIT_SWITCH, type ShopRefundOptions, type ShopRefundScenario } from './shop-refund-fixtures'
 
 /**
@@ -338,7 +338,8 @@ async function written(s: World, refundId: string) {
     adopted: await adoptedUnits(s, refundId),
     movements: await refundMovements(s, refundId),
     stock: await s.stockNow(),
-    journals: await s.db.accountingSyncLog.count(),
+    // Not credit notes: a waiting retry queues one that was never queued (these broken refunds have none).
+    journals: await s.db.accountingSyncLog.count({ where: { type: { not: 'CREDIT_NOTE' } } }),
     tasks: (await s.activity('refund_adoption_reclass_owed')).length,
     took: (await s.activity('refund_adopted_returns_inbox')).length,
   }
@@ -355,13 +356,17 @@ for (const kit of [false, true]) {
           await s.ship(2)
           await s.batch()
           const how = where === 'shop' ? {} : { inIms: true }
-          if (!failing) await s.refund(5, how)
-          else {
+          if (!failing) {
+            // Healthy: the reservation's reversal has posted before the refund is recorded.
+            await s.db.accountingSyncLog.updateMany({ where: { status: 'PENDING' }, data: { status: 'SYNCED' } })
+            await s.refund(5, how)
+          } else {
             const refundId = await s.refundWaiting(5, how)
             await s.arrive(1)
             const before = await written(s, refundId)
             assert.deepEqual(await (await actions()).retryRefundAccounting(refundId), { success: false, error: UNSETTLED })
             assert.deepEqual(await written(s, refundId), before, 'the refused retry wrote nothing')
+            assert.equal(await s.db.accountingSyncLog.count({ where: { referenceId: refundId, type: 'CREDIT_NOTE' } }), 1, 'the credit note it never had is queued, once')
             assert.equal(before.adopted + before.movements + before.tasks + before.took, 0)
             assert.equal((await retryState(s, refundId)).accountingWarning, UNSETTLED)
             await s.db.accountingSyncLog.updateMany({ where: { status: 'PENDING' }, data: { status: 'SYNCED' } })

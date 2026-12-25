@@ -544,7 +544,7 @@ test('[eu vat credit note] every route to a credit note reaches the one builder,
   // The hand-off builds the payload once and treats it before the enqueue.
   assert.match(sales, /const builtCreditNotePayload[\s\S]*await treatCreditNotePayload\(\{[\s\S]*creditNoteTreatment\.kind === 'treated'\s*\? creditNoteTreatment\.payload[\s\S]*: builtCreditNotePayload/)
   // The refund (storefront or operator), the payment poller's whole-order reversal (a chargeback, which calls createRefund) and an accounting retry all end in it.
-  assert.equal((sales.match(/await queueRefundAccountingActions\(\{/g) ?? []).length, 2, 'createRefund and retryRefundAccounting')
+  assert.equal((sales.match(/await queueRefundAccountingActions\(\{/g) ?? []).length, 3, 'createRefund, retryRefundAccounting, and a waiting retry that queues a missing credit note')
   assert.match(sales, /export async function raiseChargebackForReversedOrder[\s\S]*await createRefund\(orderId, lines, 'Payment reversed \(chargeback\)'/)
   // The Sync Exceptions hand-recording path passes the parked WooCommerce gross, so the credit note totals it.
   assert.match(readFileSync('app/actions/sync-exceptions.ts', 'utf8'), /externalRefundId,\n[^\n]*\n\s+statedGrossForeign: parkedGross\.toNumber\(\),/)

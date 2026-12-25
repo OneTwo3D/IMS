@@ -1,0 +1,25 @@
+import { isShadowedObligation, workSlotStanding, type LedgerStandingRow } from '@/lib/domain/accounting/ledger-standing'
+
+/**
+ * HAS THIS REFUND'S CREDIT NOTE BEEN HANDED TO THE ACCOUNTS? A refund that waits for a journal is left alone (no alarm, a
+ * chargeback counts as raised) only with positive evidence: its warning text proves nothing, because a retry that waits
+ * overwrites the warning of an earlier failed hand-off. Evidence is a stored credit note id, a CREDIT_NOTE sync row of this
+ * refund that may still post or has posted (or is shadowed), or credit note posting being off by setting.
+ */
+export function refundCreditNoteHandedOff(input: {
+  accountingCreditNoteId: string | null | undefined
+  /** The CREDIT_NOTE sync rows of this refund. */
+  creditNoteRows: readonly LedgerStandingRow[]
+  postingEnabled: boolean
+}): boolean {
+  return !input.postingEnabled
+    || Boolean(input.accountingCreditNoteId)
+    || input.creditNoteRows.some((row) => workSlotStanding(row).slot === 'OCCUPIED' || isShadowedObligation(row))
+}
+
+/** Whether a credit note posts at all on the active connector. */
+export async function isCreditNotePostingEnabled(): Promise<boolean> {
+  const { getActiveAccountingConnectorId, isAccountingSyncTypeEnabledFor } = await import('@/lib/accounting')
+  const connector = await getActiveAccountingConnectorId()
+  return connector ? isAccountingSyncTypeEnabledFor(connector, 'CREDIT_NOTE') : false
+}

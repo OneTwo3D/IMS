@@ -3739,7 +3739,9 @@ export async function recordRefundParkManually(
         // monetary one that brought none back, without opening the metadata.
         (restockedUnits === 0
           ? ' No units were returned (monetary refund).'
-          : result.returnStock?.notBooked
+          : result.returnStock?.notBooked && result.returnStock.waiting
+            ? ` The ${restockedUnits} returned unit(s) are not in stock yet: IMS books them when it finishes the refund's accounting.`
+            : result.returnStock?.notBooked
             ? ` The ${restockedUnits} returned unit(s) are NOT in stock yet: booking them failed. Use "Retry Accounting" on the order.`
             : (result.returnStock?.bookedUnits ?? 0) > 0
               ? ` ${result.returnStock!.bookedUnits} unit(s) were returned to stock.`
