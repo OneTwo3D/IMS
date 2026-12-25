@@ -425,6 +425,8 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
   const decisions: Array<{ salesOrderLineId: string; componentProductId: string | null; route: string | null; qty: string }> = []
   let approvedUnits = toDecimal(0)
   let anyReturn = false
+  // Goods already booked in (a case where they came before the decision) can only be approved as coming back.
+  const booked = new Set((await tx.returnCaseReceipt.findMany({ where: { reversedAt: null, caseLine: { caseId: found.id } }, select: { caseLineId: true } })).map((receipt) => receipt.caseLineId))
 
   for (const line of found.lines) {
     const change = changes.get(line.id)
@@ -437,6 +439,13 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
     const agreed = change?.agreedNet === undefined || change.agreedNet === null ? null : parseFigure(change.agreedNet, 'an agreed amount', { zero: true })
     const payBeforeGoods = change?.payBeforeGoods === true
     approvedUnits = approvedUnits.add(approved)
+    if (booked.has(line.id)) {
+      const arrived = toDecimal(line.receivedQty).add(line.scrappedQty)
+      const floor = arrived.lt(requested) ? arrived : requested
+      if (approved.isZero() || approved.lt(floor) || change?.route === 'CANCEL') {
+        throw new ReturnCaseError('goods_booked', `goods are already booked in on case line ${line.id}: approve at least what arrived, as a return`)
+      }
+    }
     if (approved.isZero()) {
       await tx.returnCaseLine.update({ where: { id: line.id }, data: { approvedQty: approved, route: null, agreedNet: agreed } })
       decisions.push({ salesOrderLineId: line.salesOrderLineId, componentProductId: line.componentProductId, route: null, qty: '0' })
@@ -446,7 +455,7 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
     if (!orderLine) invalid(`order line ${line.salesOrderLineId} is no longer on this order`)
     assertReadable(orderLine!)
     const free = computeAvailability(orderLine!, claims)
-    const wanted = parseRoute(change?.route ?? line.requestedRoute, line.componentProductId)
+    const wanted = booked.has(line.id) && !line.componentProductId ? 'RETURN' : parseRoute(change?.route ?? line.requestedRoute, line.componentProductId)
     const limit = (available: Decimal) => {
       if (approved.lte(available)) return
       const name = lineName(orderLine!)
@@ -520,6 +529,9 @@ export async function rejectReturnCase(caseId: string, input: { actorId: string 
   return client.$transaction(async (tx) => {
     const found = await lockCase(tx, caseId)
     if (isDecidedOrEnded(found)) throw new ReturnCaseError('already_decided', 'this case is already decided')
+    if (await tx.returnCaseReceipt.count({ where: { reversedAt: null, caseLine: { caseId } } }) > 0) {
+      throw new ReturnCaseError('goods_booked', 'goods are already booked in on this case: it cannot be rejected')
+    }
     await tx.returnCaseLine.updateMany({ where: { caseId }, data: { approvedQty: 0 } })
     await tx.returnCase.update({
       where: { id: caseId },
@@ -537,7 +549,9 @@ export async function withdrawReturnCase(caseId: string, input: { actorId: strin
   return client.$transaction(async (tx) => {
     const found = await lockCase(tx, caseId)
     const moved = found.lines.some((line) => !toDecimal(line.receivedQty).isZero() || !toDecimal(line.scrappedQty).isZero() || !toDecimal(line.notArrivedQty).isZero())
-    if (found.rejectedAt || found.withdrawnAt || found.replacementOrderId || found.refunds.length > 0 || moved) {
+    // A part of a kit booked in does not move the line's figures until the kit is whole: the receipts tell.
+    const receipts = await tx.returnCaseReceipt.count({ where: { reversedAt: null, caseLine: { caseId } } })
+    if (found.rejectedAt || found.withdrawnAt || found.replacementOrderId || found.refunds.length > 0 || moved || receipts > 0) {
       throw new ReturnCaseError('not_withdrawable', 'this case can no longer be withdrawn')
     }
     await tx.returnCase.update({ where: { id: caseId }, data: { withdrawnAt: now } })
