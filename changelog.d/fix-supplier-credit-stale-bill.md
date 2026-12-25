@@ -1,0 +1,3 @@
+### Supplier credit note refused when its bill changes during posting (purchasing)
+
+- Posting a supplier credit note now compares the bill and the credit with what the posting was prepared from, under the database locks, for every credit note that has a bill. Before, only a return credit against a bill with an exact exchange rate was compared, so a manual credit (or another return credit) could be posted with the VAT code and net/VAT split of the bill as it was before a concurrent edit, or without the allocation to a bill that had just reached the accounting system. The post is now refused and the note stays a draft; post it again.
