@@ -33,7 +33,7 @@ The count looks at the last 30 days (London days, today included). It reads **Re
 
 What is not met is listed under the heading. Orders of trade accounts are shown separately and are not counted. New orders that could not be compared and were given up (at once when they are more than seven days old) are counted on the page. Those given up because a provider or the shop did not answer, a balance could not be read or the shop no longer has the order do not stop the result from reading **Ready**.
 
-An order given up after an error of the comparison does stop it, because a difference could be hidden behind the error. Waiting does not clear it before the order is more than 30 days old. An administrator puts right what failed and compares the order again with `npm run cart:compare -- --live --order` and the order number; the result then takes the place of the give-up.
+An order given up after an error of the comparison does stop it, because a difference could be hidden behind the error. Waiting does not clear it before the order is more than 30 days old. An administrator puts right what failed and compares the order again with `npm run cart:compare -- --live --order` and the order number; the result then takes the place of the give-up. The command asks the shipping and duty providers, and a duty request is billed.
 
 **Ready** is information only. Nothing is switched on by it: the owner decides whether the engine is to be used.
 

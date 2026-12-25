@@ -52,3 +52,4 @@
 - Cart comparison: a new order given up after an error of the comparison now blocks the go-ahead until it is judged, with `npm run cart:compare -- --live --order <order>`. The report lists such orders and shows how many new orders were judged by an older version of the engine (the engine version is now 2).
 - The dashboard layout reads the cart engine switch in the same settings read as the integration plugin switches, so it costs no query of its own.
 - Documentation corrections: every new order given up after an error blocks the cart comparison, trade account or not; the WooCommerce help no longer says the reconcile sync makes up for every delivery refused during an upgrade.
+- The cart comparison page and its help say that judging a given-up order again asks the shipping and duty providers, and that a duty request is billed.

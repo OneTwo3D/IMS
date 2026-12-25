@@ -396,6 +396,7 @@ test('orders given up after an error are listed with the way to judge them again
   assert.match(text, /Given up after an error/)
   assert.match(text, /WC-2001/)
   assert.match(text, /npm run cart:compare -- --live --order/)
+  assert.match(text, /asks the shipping and duty providers, and a duty request is billed/)
   assert.match(text, /only those given up after an error block/)
   assert.match(text, /New orders judged by an older version of the engine: 4/)
   const none = words(await view({ gaveUpOnError: [], olderEngine: 0 }))

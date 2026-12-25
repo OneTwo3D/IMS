@@ -96,7 +96,7 @@ function GivenUpOnError({ summary }: { summary: ComparisonSummaryView }) {
       <p>These new orders have no verdict because the comparison itself failed on them, and the count does not read Ready while one is listed.</p>
       <ul className="list-disc pl-5">{summary.gaveUpOnError.map((order) => <li key={order.salesOrderId}>{orderLink(order)}</li>)}</ul>
       <p>
-        One is judged again by <code>npm run cart:compare -- --live --order</code> with its number, once what failed has been put right. The verdict then takes the place of the give-up.
+        One is judged again by <code>npm run cart:compare -- --live --order</code> with its number, once what failed has been put right. The command asks the shipping and duty providers, and a duty request is billed. The verdict then takes the place of the give-up.
       </p>
     </Section>
   )
