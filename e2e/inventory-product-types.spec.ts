@@ -65,6 +65,20 @@ test.describe('inventory product types', () => {
     await page.goto(`${other.productHref}?edit=1`)
     await expect(page.getByLabel('Barcode / EAN')).toHaveValue(barcode)
 
+    // The New Product dialog keeps the choices as well.
+    await page.goto('/inventory')
+    await page.getByRole('button', { name: /add product/i }).click()
+    await page.getByRole('heading', { name: 'New Product' }).waitFor()
+    await page.getByLabel('SKU *').fill(`E2E-REFUSED-${barcode}`)
+    await page.getByLabel('Name *').fill('E2E refused product')
+    await page.getByLabel('Type *').selectOption('NON_INVENTORY')
+    await page.locator('#lifecycleStatus').selectOption('DRAFT')
+    await page.getByLabel('Barcode / EAN').fill(barcode)
+    await page.getByRole('button', { name: /save product/i }).click()
+    await expect(page.locator('#barcode-error')).toBeVisible()
+    await expect(page.getByLabel('Type *')).toHaveValue('NON_INVENTORY')
+    await expect(page.locator('#lifecycleStatus')).toHaveValue('DRAFT')
+
     const service = await createInventoryProduct(page, { type: 'NON_INVENTORY' })
     // Through the Edit link, as a person does: only a form rendered in the browser (not by the server) lost its values.
     await page.goto(service.productHref)

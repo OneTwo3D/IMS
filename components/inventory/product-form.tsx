@@ -1,6 +1,6 @@
 'use client'
 
-import { useActionState, useEffect, useRef, useState } from 'react'
+import { useActionState, useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -170,12 +170,16 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
   // React resets the form after every form action, refused ones included. That puts each select back to its
   // first option while `fields` keeps the real value, so the next save would post a type or status nobody chose.
   // A native listener is needed: React does not call its own onReset handler for this reset.
-  useEffect(() => {
-    const form = formRef.current
+  // A ref callback, not an effect: the New Product dialog mounts the form after this component's first effects ran.
+  const attachForm = useCallback((form: HTMLFormElement | null) => {
+    formRef.current = form
     if (!form) return
     const keepFieldValues = (event: Event) => event.preventDefault()
     form.addEventListener('reset', keepFieldValues)
-    return () => form.removeEventListener('reset', keepFieldValues)
+    return () => {
+      form.removeEventListener('reset', keepFieldValues)
+      formRef.current = null
+    }
   }, [])
 
   const messageRef = useRef<HTMLParagraphElement>(null)
@@ -207,7 +211,7 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
   const willCreateCategory = cleanedCategoryPath.length > 0 && !categoryMatchesExisting
 
   const formContent = (
-    <form ref={formRef} id="product-detail-form" action={formAction} onSubmit={confirmBeforeSave} className="space-y-6">
+    <form ref={attachForm} id="product-detail-form" action={formAction} onSubmit={confirmBeforeSave} className="space-y-6">
       {inline && headerSlot && createPortal(
         <Button type="submit" form="product-detail-form" disabled={isPending}>
           {isPending ? 'Saving…' : 'Save Product'}
