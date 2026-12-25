@@ -1,0 +1,33 @@
+import Link from 'next/link'
+import { getReturnCasesOf } from '@/app/actions/return-cases'
+import { buttonVariants } from '@/components/ui/button-variants'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { nextStepLine, stageLabel } from '@/lib/domain/returns/next-step'
+
+/** The return cases of one order or one customer. Nothing is drawn where there is nothing to show or to do. */
+export async function ReturnCasesCard(props: { orderId: string } | { customerId: string }) {
+  const orderId = 'orderId' in props ? props.orderId : null
+  const { cases, enabled, canOpen } = await getReturnCasesOf(orderId === null ? { customerId: (props as { customerId: string }).customerId } : { orderId })
+  const openHere = canOpen && orderId !== null
+  if (cases.length === 0 && !openHere) return null
+  return (
+    <Card>
+      <CardHeader><CardTitle>Returns (RMA)</CardTitle></CardHeader>
+      <CardContent className="space-y-2">
+        {!enabled && <p className="text-sm text-muted-foreground">The Returns (RMA) section is switched off.</p>}
+        {cases.length > 0 && (
+          <ul className="space-y-1 text-sm">
+            {cases.map((found) => (
+              <li key={found.id} className="flex flex-wrap items-center gap-x-3">
+                <Link href={`/sales/returns/${found.id}`} className="font-mono text-primary underline underline-offset-2">{found.number}</Link>
+                <span>{stageLabel(found.stage, found.outcome)}</span>
+                <span className="text-muted-foreground">{nextStepLine(found.nextStep)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {openHere && <Link href={`/sales/returns/new?order=${orderId}`} className={buttonVariants({ variant: 'outline', size: 'sm' })}>Open return or refund</Link>}
+      </CardContent>
+    </Card>
+  )
+}

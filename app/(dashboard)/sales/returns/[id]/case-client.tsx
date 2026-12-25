@@ -1,0 +1,336 @@
+'use client'
+
+import { useState, useTransition } from 'react'
+import Link from 'next/link'
+import { useRouter } from 'next/navigation'
+import {
+  approveReturnCaseAction, rejectReturnCaseAction, saveReturnCaseStaffNoteAction, setReturnCaseAmountsAction,
+  withdrawReturnCaseAction, type ReturnCaseActionResult,
+} from '@/app/actions/return-cases'
+import { useTimeZone } from '@/components/providers/timezone-provider'
+import { AMOUNT_KIND_LABELS, AmountsEditor, amountsToSend, type AmountDraft } from '@/components/returns/amounts-editor'
+import { caseDay, caseMoneyText, caseTime } from '@/components/returns/format'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Select } from '@/components/ui/select'
+import { Textarea } from '@/components/ui/textarea'
+import type { ReturnCaseAction } from '@/lib/domain/returns/access'
+import type { ReturnCaseDetail } from '@/lib/domain/returns/detail'
+import { KIND_LABELS, SOURCE_LABELS, STAGE_LABELS, nextStepLine, stageLabel } from '@/lib/domain/returns/next-step'
+
+const ROUTE_TEXT = { CANCEL: 'Do not send', RETURN: 'Comes back' } as const
+
+const EVENT_TEXT: Record<string, string> = {
+  opened: 'Case opened',
+  approved: 'Approved',
+  rejected: 'Rejected',
+  withdrawn_by_customer: 'Withdrawn by the customer',
+  amounts_changed: 'Amounts changed',
+  order_cancelled: 'The order was cancelled',
+  order_reopened: 'The order was reopened',
+  order_edited: 'The order was changed',
+}
+
+const LANGUAGES = [['en', 'EN', 'English'], ['de', 'DE', 'German'], ['fr', 'FR', 'French'], ['es', 'ES', 'Spanish']] as const
+
+type Item = ReturnCaseDetail['items'][number]
+
+function whatHappens(item: Item): string {
+  if (item.route) return ROUTE_TEXT[item.route]
+  return item.wanted ? `Asked: ${ROUTE_TEXT[item.wanted].toLowerCase()}` : '-'
+}
+
+export function CaseClient({ view, actions }: { view: ReturnCaseDetail; actions: ReturnCaseAction[] }) {
+  const router = useRouter()
+  const timeZone = useTimeZone()
+  const [pending, startTransition] = useTransition()
+  const [failure, setFailure] = useState<{ where: string; text: string } | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const can = (action: ReturnCaseAction) => actions.includes(action)
+  const money = (amount: string | null) => caseMoneyText(amount, view.order.currency)
+
+  const run = (where: string, call: () => Promise<ReturnCaseActionResult>, done: string, after?: () => void) => {
+    setFailure(null)
+    setNotice(null)
+    startTransition(async () => {
+      try {
+        const result = await call()
+        if (!result.success) {
+          setFailure({ where, text: result.error })
+          return
+        }
+        setNotice(result.warning ?? done)
+        after?.()
+        router.refresh()
+      } catch {
+        setFailure({ where, text: 'The change could not be saved. Reload the page and try again.' })
+      }
+    })
+  }
+  const problem = (where: string) => failure?.where === where && <p role="alert" className="text-sm text-destructive">{failure.text}</p>
+
+  // What is typed for approval. A line starts at what was asked, or at the most that can be approved.
+  const [approval, setApproval] = useState<Record<string, { qty?: string; route?: 'CANCEL' | 'RETURN' | '' }>>({})
+  const lines = view.items.map((item) => {
+    const option = view.approval.find((entry) => entry.caseLineId === item.caseLineId)
+    const typed = approval[item.caseLineId]
+    const max = option?.max ?? 0
+    const route = typed?.route ?? item.wanted ?? ''
+    const choice = Boolean(option && option.maxCancel > 0 && option.maxReturn > 0)
+    return { item, option, choice, route, qty: typed?.qty ?? String(Math.min(item.asked, max)) }
+  })
+  const setLine = (id: string, patch: { qty?: string; route?: 'CANCEL' | 'RETURN' | '' }) => setApproval((previous) => ({ ...previous, [id]: { ...previous[id], ...patch } }))
+
+  const approve = () => {
+    for (const line of lines) {
+      const qty = Number(line.qty)
+      if (!line.choice || !(qty > 0)) continue
+      if (!line.route) {
+        setFailure({ where: 'approve', text: `${line.item.description}: say whether the units are not to be sent or come back.` })
+        return
+      }
+      const most = line.route === 'CANCEL' ? line.option!.maxCancel : line.option!.maxReturn
+      if (qty > most) {
+        setFailure({ where: 'approve', text: `${line.item.description}: only ${most} can be "${ROUTE_TEXT[line.route].toLowerCase()}". Approve up to that number here and open a second case for the rest.` })
+        return
+      }
+    }
+    run('approve', () => approveReturnCaseAction(view.id, {
+      lines: lines.map((line) => ({ caseLineId: line.item.caseLineId, approvedQty: line.qty.trim() || '0', route: line.choice && line.route ? line.route : null })),
+    }), 'Approved.')
+  }
+
+  const [reason, setReason] = useState('')
+  const [withdrawing, setWithdrawing] = useState(false)
+  const [amounts, setAmounts] = useState<AmountDraft[] | null>(null)
+  const [note, setNote] = useState(view.staffNote ?? '')
+  const [language, setLanguage] = useState<'en' | 'de' | 'fr' | 'es'>('en')
+  const [copied, setCopied] = useState<string | null>(null)
+  const copy = async (code: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopied(`Copied (${code}).`)
+    } catch {
+      setCopied('Could not copy. Select the text above and copy it by hand.')
+    }
+  }
+  const hasInstructions = LANGUAGES.some(([key]) => view.customerText[key].instructions)
+
+  return (
+    <div className="space-y-4">
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <h1 className="font-mono text-2xl font-semibold">{view.number}</h1>
+          <Badge variant="outline">{stageLabel(view.stage, view.outcome)}</Badge>
+          {view.lateReasons.length > 0 && <Badge variant="destructive">Late</Badge>}
+        </div>
+        <p className="text-sm text-muted-foreground">
+          {KIND_LABELS[view.kind]} - {SOURCE_LABELS[view.source]} - order{' '}
+          <Link href={`/sales/${view.order.id}`} className="font-mono text-foreground underline underline-offset-2">{view.order.number}</Link>
+          {' - '}
+          {view.order.customerId
+            ? <Link href={`/sales/contacts/${view.order.customerId}`} className="text-foreground underline underline-offset-2">{view.order.customerName ?? 'Customer'}</Link>
+            : <span className="text-foreground">{view.order.customerName ?? '-'}</span>}
+          {' - received '}{caseDay(view.receivedAt, timeZone)}
+        </p>
+        <p className="rounded-lg border bg-muted/40 p-3 font-medium">Next step: {nextStepLine(view.nextStep)}</p>
+        {view.lateReasons.map((text) => <p key={text} className="text-sm text-destructive">{text}</p>)}
+        {view.refundDueAt && <p className="text-sm">Refund due by <strong>{caseDay(view.refundDueAt, timeZone)}</strong></p>}
+        {notice && <p role="status" className="text-sm text-green-700 dark:text-green-400">{notice}</p>}
+      </div>
+
+      {view.items.length > 0 && (
+        <Card>
+          <CardHeader><CardTitle>Items</CardTitle></CardHeader>
+          <CardContent>
+            <ul className="divide-y">
+              {view.items.map((item) => (
+                <li key={item.caseLineId} className="space-y-2 py-3 first:pt-0">
+                  <div className="flex flex-wrap justify-between gap-2">
+                    <p className="min-w-0 break-words font-medium">{item.sku ? `${item.sku} - ` : ''}{item.description}{item.isPart ? ' (part of a kit)' : ''}</p>
+                    <p>{money(item.amount)}</p>
+                  </div>
+                  <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-sm sm:grid-cols-4 lg:grid-cols-7">
+                    {([
+                      ['Ordered', item.ordered],
+                      ['Sent', item.unreadable ? 'Cannot be read' : item.sent],
+                      ['Asked for', item.asked],
+                      ['In this case', item.approved ?? 'Not decided'],
+                      ['What happens', whatHappens(item)],
+                      ['Back', item.route === 'RETURN' ? `${item.arrived}${item.notArrived > 0 ? `, ${item.notArrived} not coming` : ''}` : '-'],
+                      ['Booked to', item.booked || '-'],
+                    ] as const).map(([label, value]) => (
+                      <div key={label}><dt className="text-xs text-muted-foreground">{label}</dt><dd>{value}</dd></div>
+                    ))}
+                  </dl>
+                  {item.reason && <p className="text-sm text-muted-foreground">Reason: {item.reason}</p>}
+                </li>
+              ))}
+            </ul>
+          </CardContent>
+        </Card>
+      )}
+
+      <Card>
+        <CardHeader><CardTitle>Refund</CardTitle></CardHeader>
+        <CardContent className="space-y-3">
+          {view.amounts.length > 0 && (
+            <ul className="space-y-1 text-sm">
+              {view.amounts.map((amount, index) => (
+                <li key={index} className="flex justify-between gap-2">
+                  <span className="min-w-0 break-words">{AMOUNT_KIND_LABELS[amount.kind]}{amount.feeName ? `: ${amount.feeName}` : ''}{amount.note ? ` (${amount.note})` : ''} - {money(amount.agreedNet)} without VAT</span>
+                  <span>{money(amount.amount)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          <p className="flex justify-between font-medium"><span>Total of this case, with VAT</span><span>{money(view.total)}</span></p>
+          {can('set_amounts') && (amounts === null ? (
+            <Button type="button" variant="outline" size="sm" onClick={() => setAmounts(view.amounts.map((amount) => ({ kind: amount.kind, salesOrderLineId: amount.salesOrderLineId ?? '', agreedNet: amount.agreedNet, note: amount.note ?? '' })))}>
+              Change amounts without an item
+            </Button>
+          ) : (
+            <div className="space-y-2">
+              <AmountsEditor rows={amounts} onChange={setAmounts} feeLines={view.feeLines} currency={view.order.currency} />
+              {problem('amounts')}
+              <div className="flex gap-2">
+                <Button type="button" size="sm" disabled={pending} onClick={() => run('amounts', () => setReturnCaseAmountsAction(view.id, { amounts: amountsToSend(amounts) }), 'Amounts saved.', () => setAmounts(null))}>Save amounts</Button>
+                <Button type="button" size="sm" variant="outline" onClick={() => { setAmounts(null); setFailure(null) }}>Cancel</Button>
+              </div>
+            </div>
+          ))}
+          <div className="space-y-1 text-sm">
+            <p className="font-medium">Refunds made for this case</p>
+            {view.refunds.length === 0 ? <p className="text-muted-foreground">None.</p> : view.refunds.map((refund) => (
+              <p key={refund.id}>
+                {refund.creditNoteNumber ?? 'Refund'}: {money(refund.amount)}{refund.storeCredit ? ' as store credit' : ''}
+                {' - '}{refund.paid ? `paid${refund.paidAt ? ` ${caseDay(refund.paidAt, timeZone)}` : ''}` : 'not paid yet'}
+              </p>
+            ))}
+          </div>
+        </CardContent>
+      </Card>
+
+      {can('approve') && (
+        <Card>
+          <CardHeader><CardTitle>Approve</CardTitle></CardHeader>
+          <CardContent className="space-y-3">
+            {lines.map(({ item, option, choice, route, qty }) => (
+              <div key={item.caseLineId} className="space-y-1">
+                <div className="grid items-end gap-2 sm:grid-cols-[1fr_8rem_16rem]">
+                  <p className="min-w-0 break-words text-sm">{item.description} (asked {item.asked}, at most {option?.max ?? 0})</p>
+                  <div>
+                    <Label htmlFor={`qty-${item.caseLineId}`} className="text-xs">Quantity</Label>
+                    <Input id={`qty-${item.caseLineId}`} aria-label={`Quantity to approve: ${item.description}`} inputMode="numeric" value={qty} onChange={(event) => setLine(item.caseLineId, { qty: event.target.value })} />
+                  </div>
+                  {choice ? (
+                    <div>
+                      <Label htmlFor={`route-${item.caseLineId}`} className="text-xs">What happens</Label>
+                      <Select id={`route-${item.caseLineId}`} aria-label={`What happens: ${item.description}`} value={route} onChange={(event) => setLine(item.caseLineId, { route: event.target.value as 'CANCEL' | 'RETURN' | '' })}>
+                        <option value="">Choose</option>
+                        <option value="CANCEL">Do not send ({option!.maxCancel} possible)</option>
+                        <option value="RETURN">Comes back ({option!.maxReturn} possible)</option>
+                      </Select>
+                    </div>
+                  ) : <p className="text-sm">{option && option.maxCancel > 0 ? 'Do not send' : option && option.maxReturn > 0 ? 'Comes back' : ''}</p>}
+                </div>
+                {item.unreadable && <p className="text-sm text-destructive">The stock records of this line cannot be read, so it cannot be approved here.</p>}
+                {choice && <p className="text-xs text-muted-foreground">One case cannot split a line between &quot;do not send&quot; and &quot;comes back&quot;. Put the rest in a second case.</p>}
+              </div>
+            ))}
+            {problem('approve')}
+            <Button type="button" disabled={pending} onClick={approve}>Approve</Button>
+          </CardContent>
+        </Card>
+      )}
+
+      {(can('reject') || can('withdraw')) && (
+        <Card>
+          <CardHeader><CardTitle>{can('reject') ? 'Reject or withdraw' : 'Withdraw'}</CardTitle></CardHeader>
+          <CardContent className="space-y-3">
+            {can('reject') && (
+              <div className="space-y-2">
+                <Label htmlFor="reject-reason">Why it is rejected (staff only, never shown to the customer)</Label>
+                <Textarea id="reject-reason" value={reason} onChange={(event) => setReason(event.target.value)} />
+                {problem('reject')}
+                <Button type="button" variant="destructive" size="sm" disabled={pending} onClick={() => run('reject', () => rejectReturnCaseAction(view.id, { reason }), 'Rejected.')}>Reject</Button>
+              </div>
+            )}
+            {can('withdraw') && (
+              <Button type="button" variant="outline" size="sm" onClick={() => { setFailure(null); setWithdrawing(true) }}>Customer withdrew the request</Button>
+            )}
+          </CardContent>
+        </Card>
+      )}
+      <ConfirmDialog
+        open={withdrawing}
+        onOpenChange={setWithdrawing}
+        title="Record that the customer withdrew?"
+        description={`Case ${view.number} is closed as withdrawn. No goods are expected and nothing is refunded for it.`}
+        confirmLabel="Record withdrawal"
+        pending={pending}
+        error={failure?.where === 'withdraw' ? failure.text : null}
+        onConfirm={() => run('withdraw', () => withdrawReturnCaseAction(view.id), 'Recorded as withdrawn.', () => setWithdrawing(false))}
+      />
+
+      <Card>
+        <CardHeader><CardTitle>What the customer reads</CardTitle></CardHeader>
+        <CardContent className="space-y-3">
+          <div className="w-40">
+            <Label htmlFor="text-language" className="text-xs">Language</Label>
+            <Select id="text-language" value={language} onChange={(event) => setLanguage(event.target.value as typeof language)}>
+              {LANGUAGES.map(([key, , name]) => <option key={key} value={key}>{name}</option>)}
+            </Select>
+          </div>
+          {view.customerText[language].texts.length === 0
+            ? <p className="text-sm text-muted-foreground">No text for this case.</p>
+            : view.customerText[language].texts.map((text, index) => <p key={index} className="whitespace-pre-line text-sm">{text}</p>)}
+          {hasInstructions && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm">Copy return instructions</span>
+              {LANGUAGES.map(([key, code, name]) => view.customerText[key].instructions && (
+                <Button key={key} type="button" variant="outline" size="sm" aria-label={`Copy return instructions in ${name}`} onClick={() => copy(code, view.customerText[key].instructions!)}>{code}</Button>
+              ))}
+              {copied && <span role="status" className="text-sm text-muted-foreground">{copied}</span>}
+            </div>
+          )}
+          {view.customerNote && (
+            <div className="text-sm"><p className="font-medium">Note from the customer</p><p className="whitespace-pre-line break-words">{view.customerNote}</p></div>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader><CardTitle>Staff notes</CardTitle></CardHeader>
+        <CardContent className="space-y-2">
+          <p className="text-sm text-muted-foreground">Never shown to the customer.</p>
+          {can('staff_note') ? (
+            <>
+              <Textarea aria-label="Staff notes" rows={4} value={note} onChange={(event) => setNote(event.target.value)} />
+              {problem('note')}
+              <Button type="button" size="sm" variant="outline" disabled={pending} onClick={() => run('note', () => saveReturnCaseStaffNoteAction(view.id, { note }), 'Note saved.')}>Save note</Button>
+            </>
+          ) : <p className="whitespace-pre-line break-words text-sm">{view.staffNote || '-'}</p>}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader><CardTitle>Timeline</CardTitle></CardHeader>
+        <CardContent>
+          <ol className="space-y-2 text-sm">
+            {view.events.map((event) => (
+              <li key={event.id} className="flex flex-wrap justify-between gap-x-4">
+                <span>{EVENT_TEXT[event.code] ?? 'Case changed'} - {STAGE_LABELS[event.toStage]}</span>
+                <span className="text-muted-foreground">{caseTime(event.at, timeZone)}{event.actor ? ` by ${event.actor}` : ''}</span>
+              </li>
+            ))}
+          </ol>
+        </CardContent>
+      </Card>
+    </div>
+  )
+}

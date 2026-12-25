@@ -1,0 +1,69 @@
+/**
+ * WHAT THE CUSTOMER WOULD GET BACK for a return case, VAT included: a figure to show. The refund that pays it is worked out
+ * by the refund service when it is made.
+ *
+ * Items: the agreed amount, else the line's own total for the units, at the line's VAT. Shipping: at the VAT the order
+ * charged on shipping. A fee: at its fee line's VAT. Goodwill: at the order's average VAT.
+ */
+import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+
+export type MoneyLine = {
+  /** Units that count: approved, or asked for while undecided (never more than the line has). */
+  units: DecimalInput
+  agreedNet: DecimalInput | null
+  orderLine: { qty: DecimalInput; totalForeign: DecimalInput; taxForeign: DecimalInput }
+}
+
+export type MoneyAmount = {
+  kind: 'SHIPPING' | 'FEE' | 'GOODWILL'
+  agreedNet: DecimalInput
+  feeLine?: { totalForeign: DecimalInput; taxForeign: DecimalInput } | null
+}
+
+export type MoneyOrder = {
+  totalForeign: DecimalInput
+  taxForeign: DecimalInput
+  shippingForeign: DecimalInput
+  taxRatePercent: DecimalInput | null
+  /** The VAT on all the order's lines, to find the VAT charged on shipping. */
+  linesTaxForeign: DecimalInput
+}
+
+export type CaseMoney = { lines: Decimal[]; amounts: Decimal[]; total: Decimal }
+
+const ZERO = toDecimal(0)
+const rateOf = (tax: DecimalInput, net: DecimalInput): Decimal => {
+  const base = toDecimal(net)
+  return base.gt(0) ? toDecimal(tax).div(base) : ZERO
+}
+const gross = (net: Decimal, rate: Decimal): Decimal => net.mul(rate.add(1)).toDecimalPlaces(2)
+
+export function lineUnitsThatCount(line: { approvedQty: DecimalInput | null; requestedQty: DecimalInput }, orderedQty: DecimalInput, decided: boolean): Decimal {
+  if (decided) return toDecimal(line.approvedQty ?? 0)
+  const asked = toDecimal(line.requestedQty)
+  const ordered = toDecimal(orderedQty)
+  return asked.gt(ordered) ? ordered : asked
+}
+
+export function returnCaseMoney(lines: readonly MoneyLine[], amounts: readonly MoneyAmount[], order: MoneyOrder): CaseMoney {
+  const itemGross = lines.map((line) => {
+    const qty = toDecimal(line.orderLine.qty)
+    const units = toDecimal(line.units)
+    if (units.isZero()) return ZERO
+    const net = line.agreedNet !== null ? toDecimal(line.agreedNet) : qty.gt(0) ? toDecimal(line.orderLine.totalForeign).mul(units).div(qty) : ZERO
+    return gross(net, rateOf(line.orderLine.taxForeign, line.orderLine.totalForeign))
+  })
+  const shipping = toDecimal(order.shippingForeign)
+  const shippingTax = toDecimal(order.taxForeign).sub(toDecimal(order.linesTaxForeign))
+  const shippingRate = shipping.gt(0) && shippingTax.gte(0) && shippingTax.lte(shipping)
+    ? shippingTax.div(shipping)
+    : toDecimal(order.taxRatePercent ?? 0)
+  const amountGross = amounts.map((amount) => {
+    const rate = amount.kind === 'SHIPPING' ? shippingRate
+      : amount.kind === 'FEE' && amount.feeLine ? rateOf(amount.feeLine.taxForeign, amount.feeLine.totalForeign)
+        : rateOf(order.taxForeign, toDecimal(order.totalForeign).sub(toDecimal(order.taxForeign)))
+    return gross(toDecimal(amount.agreedNet), rate)
+  })
+  const total = [...itemGross, ...amountGross].reduce((sum, value) => sum.add(value), ZERO)
+  return { lines: itemGross, amounts: amountGross, total }
+}

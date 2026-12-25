@@ -76,6 +76,9 @@ function parseRoute(value: ReturnCaseRoute | null | undefined, componentProductI
   return value
 }
 
+/** What a person calls an order line. */
+const lineName = (line: Pick<LineUnits, 'sku' | 'description'>): string => line.sku || line.description
+
 const invalid = (message: string): never => {
   throw new ReturnCaseError('invalid_input', message)
 }
@@ -190,14 +193,14 @@ function claimLines(units: ReadonlyMap<string, LineUnits>, held: readonly UnitCl
 
 function assertReadable(orderLine: LineUnits): void {
   if (orderLine.unreadable) {
-    throw new ReturnCaseError('shipped_unreadable', `What has shipped of order line ${orderLine.salesOrderLineId} cannot be counted: a shipment carries goods the line is not made of.`)
+    throw new ReturnCaseError('shipped_unreadable', `What has shipped of ${lineName(orderLine)} cannot be counted: a shipment carries goods the line is not made of.`)
   }
 }
 
 function checkAvailable(orderLine: LineUnits, free: LineAvailability, line: NormalisedLine): void {
   assertReadable(orderLine)
   const refuse = (limit: Decimal, what: string) => {
-    if (line.qty.gt(limit)) throw new ReturnCaseError('not_available', `only ${limit.toFixed()} ${what} of order line ${line.salesOrderLineId}`)
+    if (line.qty.gt(limit)) throw new ReturnCaseError('not_available', `only ${limit.toFixed()} ${what} of ${lineName(orderLine)}`)
   }
   if (line.componentProductId) refuse(free.component(line.componentProductId), 'of that part can be returned')
   else if (line.requestedRoute === 'CANCEL') refuse(free.unshipped, 'units not yet shipped can be cancelled')
@@ -443,7 +446,13 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
     const free = computeAvailability(orderLine!, claims)
     const wanted = parseRoute(change?.route ?? line.requestedRoute, line.componentProductId)
     const limit = (available: Decimal) => {
-      if (approved.gt(available)) throw new ReturnCaseError('not_available', `order line ${line.salesOrderLineId} no longer has that many units available${wanted ? ` to ${wanted === 'CANCEL' ? 'cancel' : 'return'}` : ''}`)
+      if (approved.lte(available)) return
+      const name = lineName(orderLine!)
+      // One case line is either not sent or sent back. When both are possible for some units, say how many of each.
+      const message = wanted && !line.componentProductId && free.unshipped.gt(0) && free.shipped.gt(0)
+        ? `${name}: only ${free.unshipped.toFixed()} unit(s) can be "do not send" and ${free.shipped.toFixed()} "comes back". One case cannot split a line between the two: approve up to that number here and open a second case for the rest.`
+        : `${name} no longer has that many units available${wanted ? ` to ${wanted === 'CANCEL' ? 'not send' : 'come back'}` : ''}`
+      throw new ReturnCaseError('not_available', message)
     }
     let cancel = toDecimal(0)
     if (line.componentProductId) limit(free.component(line.componentProductId))
@@ -455,7 +464,7 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
       const all = free.unshipped.add(free.shipped)
       limit(all)
       if (free.unshipped.gt(0) && free.shipped.gt(0) && approved.lt(all)) {
-        throw new ReturnCaseError('route_needed', `say whether the units of order line ${line.salesOrderLineId} are to be cancelled or returned: some have shipped and some have not`)
+        throw new ReturnCaseError('route_needed', `Say for ${lineName(orderLine!)} whether the units are not to be sent or come back: some have shipped and some have not.`)
       }
       cancel = approved.lt(free.unshipped) ? approved : free.unshipped
     }
@@ -504,14 +513,18 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
   })
 }
 
-export async function rejectReturnCase(caseId: string, input: { actorId: string | null; customerReason?: string | null }, now: Date, client: Client = db): Promise<DerivedStage> {
+/** `staffReason` is added to the staff note (never shown to the customer); `customerReason` is written FOR the customer. */
+export async function rejectReturnCase(caseId: string, input: { actorId: string | null; customerReason?: string | null; staffReason?: string | null }, now: Date, client: Client = db): Promise<DerivedStage> {
   return client.$transaction(async (tx) => {
     const found = await lockCase(tx, caseId)
     if (isDecidedOrEnded(found)) throw new ReturnCaseError('already_decided', 'this case is already decided')
     await tx.returnCaseLine.updateMany({ where: { caseId }, data: { approvedQty: 0 } })
     await tx.returnCase.update({
       where: { id: caseId },
-      data: { decidedAt: now, decidedById: input.actorId, rejectedAt: now, customerReason: found.order.erasedAt ? null : text(input.customerReason) },
+      data: {
+        decidedAt: now, decidedById: input.actorId, rejectedAt: now, customerReason: found.order.erasedAt ? null : text(input.customerReason),
+        ...(text(input.staffReason) && !found.order.erasedAt ? { staffNote: [found.staffNote, `Rejected: ${text(input.staffReason)}`].filter(Boolean).join('\n') } : {}),
+      },
     })
     return restageReturnCase(tx, caseId, { code: 'rejected', now, actorId: input.actorId })
   }, TX_OPTIONS)
@@ -531,14 +544,30 @@ export async function withdrawReturnCase(caseId: string, input: { actorId: strin
 }
 
 /** Replace the money without an item (shipping, fees, goodwill) while the case is open and has no refund. */
-export async function setReturnCaseAmounts(caseId: string, input: { amounts: readonly ReturnCaseAmountInput[]; actorId: string | null }, now: Date, client: Client = db): Promise<DerivedStage> {
+export async function setReturnCaseAmounts(
+  caseId: string,
+  /** `mayChangeApproved` false: the caller may change the amounts of a case that is not approved, and no other. */
+  input: { amounts: readonly ReturnCaseAmountInput[]; actorId: string | null; mayChangeApproved?: boolean },
+  now: Date,
+  client: Client = db,
+): Promise<DerivedStage> {
   const amounts = normaliseAmounts(input.amounts)
   return client.$transaction(async (tx) => {
     const found = await lockCase(tx, caseId)
     if (found.stage === 'CLOSED' || found.refunds.length > 0) throw new ReturnCaseError('amounts_closed', 'the amounts of this case can no longer be changed')
+    if (input.mayChangeApproved === false && found.decidedAt !== null) throw new ReturnCaseError('amounts_closed', 'this case is approved: changing its amounts needs the right to make refunds')
     const hasItems = found.lines.some((line) => !toDecimal(found.decidedAt ? line.approvedQty ?? 0 : line.requestedQty).isZero())
     if (amounts.length === 0 && !hasItems) invalid('a case needs at least one item or amount')
     await replaceAmounts(tx, found, amounts)
     return restageReturnCase(tx, caseId, { code: 'amounts_changed', now, actorId: input.actorId, data: { amounts: amounts.map(amountData) } })
+  }, TX_OPTIONS)
+}
+
+/** Replace the staff note. An erased customer's order takes no new text. */
+export async function setReturnCaseStaffNote(caseId: string, input: { note: string | null }, client: Client = db): Promise<void> {
+  await client.$transaction(async (tx) => {
+    const found = await lockCase(tx, caseId)
+    if (found.order.erasedAt) throw new ReturnCaseError('invalid_input', 'the customer of this order was erased: no new note can be written')
+    await tx.returnCase.update({ where: { id: caseId }, data: { staffNote: text(input.note) } })
   }, TX_OPTIONS)
 }
