@@ -5,24 +5,39 @@ import test, { beforeEach, mock } from 'node:test'
  * Deleting a product that WooCommerce still sells would leave the store selling something IMS no longer knows.
  * Bulk delete and variant delete must both refuse it on the server, whichever record holds the link.
  */
-type FakeProduct = { id: string; sku: string; parentId: string | null; externalProductId: bigint | null; shoppingLink?: boolean; syncLog?: 'SYNCED' | 'FAILED'; activity?: boolean }
+type FakeProduct = { id: string; sku: string; parentId: string | null; externalProductId: bigint | null; shoppingLink?: boolean; syncLog?: 'SYNCED' | 'FAILED'; activity?: boolean; pushState?: { connector: string; lastPushedRemoteId: string | null }; contentSource?: string; customsInherited?: string[] }
 
 const state = { products: [] as FakeProduct[], deleted: [] as string[], cleanups: [] as string[] }
 const product = (id: string, extra: Partial<FakeProduct> = {}): FakeProduct => ({ id, sku: id.toUpperCase(), parentId: null, externalProductId: null, ...extra })
 
 type IdFilter = string | { in: string[] }
 const matches = (value: string, filter: IdFilter) => typeof filter === 'string' ? value === filter : filter.in.includes(value)
+type LinkClause = {
+  externalProductId?: { not: null }
+  shoppingLinks?: { some: { connector: string } }
+  stockSyncStates?: { some: { connector: string; lastPushedRemoteId: { not: null } } }
+  content?: { is: { sourceSystem: string } }
+  customsInherited?: { isEmpty: boolean }
+}
+/** Evaluates the link query as Postgres would, so a dropped or widened condition changes which products are deleted. */
+function hasLink(p: FakeProduct, clause: LinkClause): boolean {
+  if (clause.externalProductId) return p.externalProductId !== null
+  if (clause.shoppingLinks) return clause.shoppingLinks.some.connector === 'woocommerce' && p.shoppingLink === true
+  if (clause.stockSyncStates) return p.pushState?.connector === clause.stockSyncStates.some.connector && p.pushState.lastPushedRemoteId !== null
+  if (clause.content) return p.contentSource === clause.content.is.sourceSystem
+  if (clause.customsInherited?.isEmpty === false) return (p.customsInherited?.length ?? 0) > 0
+  throw new Error(`unknown link condition ${JSON.stringify(clause)}`)
+}
 const activityModel = { count: async ({ where }: { where: { productId: string } }) => state.products.some((p) => p.id === where.productId && p.activity) ? 1 : 0, groupBy: async ({ where }: { where: { productId: IdFilter } }) => state.products.filter((p) => p.activity && matches(p.id, where.productId)).map((p) => ({ productId: p.id })) }
 const cleanupModel = { deleteMany: async ({ where }: { where: { productId?: string; entityId?: string } }) => { state.cleanups.push((where.productId ?? where.entityId)!); return { count: 0 } } }
 
 const db = {
   product: {
     findUnique: async ({ where }: { where: { id: string } }) => state.products.find((p) => p.id === where.id) ?? null,
-    findMany: async ({ where }: { where: { id: IdFilter; OR?: unknown[] } }) => {
+    findMany: async ({ where }: { where: { id: IdFilter; OR?: LinkClause[] } }) => {
       const rows = state.products.filter((p) => matches(p.id, where.id))
-      if (!where.OR) return rows
-      assert.deepEqual(where.OR, [{ externalProductId: { not: null } }, { shoppingLinks: { some: { connector: 'woocommerce' } } }])
-      return rows.filter((p) => p.externalProductId !== null || p.shoppingLink)
+      const clauses = where.OR
+      return clauses ? rows.filter((p) => clauses.some((clause) => hasLink(p, clause))) : rows
     },
     groupBy: async ({ where }: { where: { parentId: IdFilter } }) => state.products.filter((p) => p.parentId && matches(p.parentId, where.parentId)).map((p) => ({ parentId: p.parentId })),
     delete: async ({ where }: { where: { id: string } }) => { state.deleted.push(where.id) },
@@ -83,6 +98,32 @@ for (const [name, extra] of [['mapped', { externalProductId: BigInt(101) }], ['l
     assert.deepEqual([state.deleted, state.cleanups], [[], []])
   })
 }
+
+// "Reset cached product IDs", a store rebind and a type or parent change clear externalProductId, and inbound sync writes its
+// SYNCED log for the parent only. These are what an imported variation still holds afterwards.
+const AFTER_ID_RESET: Array<[string, Partial<FakeProduct>]> = [
+  ['stock pushed', { pushState: { connector: 'woocommerce', lastPushedRemoteId: '102' } }],
+  ['imported content', { contentSource: 'woocommerce' }],
+  ['inherited customs', { customsInherited: ['hsCode'] }],
+]
+for (const [name, extra] of AFTER_ID_RESET) {
+  test(`an imported variation whose id was reset is still refused (${name}), by both delete paths`, async () => {
+    state.products = [product('v1', { parentId: 'parent', ...extra })]
+    const { deleteOrDeactivateVariant, bulkDeleteProducts } = await actions()
+    assert.match((await deleteOrDeactivateVariant('v1')).error ?? '', /linked to WooCommerce/)
+    assert.deepEqual(await bulkDeleteProducts(['v1']), { deleted: 0, skipped: [{ sku: 'V1', reason: 'linked to WooCommerce' }] })
+    assert.deepEqual([state.deleted, state.cleanups], [[], []])
+  })
+}
+
+test('a stock state that never pushed, or belongs to another connector, is not a WooCommerce link', async () => {
+  state.products = [
+    product('webhook-only', { pushState: { connector: 'woocommerce', lastPushedRemoteId: null } }),
+    product('other-connector', { pushState: { connector: 'other', lastPushedRemoteId: '9' } }),
+    product('no-inheritance', { customsInherited: [] }),
+  ]
+  assert.deepEqual(await (await actions()).bulkDeleteProducts(state.products.map((p) => p.id)), { deleted: 3, skipped: [] })
+})
 
 test('variant delete: a linked variant with activity still gets the deactivate offer', async () => {
   state.products = [product('v1', { parentId: 'parent', externalProductId: BigInt(101), activity: true })]

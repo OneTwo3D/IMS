@@ -20,7 +20,7 @@ The main inventory page displays all products in a searchable, filterable table.
 Select multiple products using the checkboxes, then choose a bulk action from the bar that appears:
 
 - **Deactivate** -- Marks the selected products as **EOL** (end of life) so they stop being re-ordered and are sold down. See [Lifecycle Status](#lifecycle-status). To set any other status, change it on the product page.
-- **Delete** -- Permanently remove the selected products. Products with order, stock or other activity, with variants, or linked to WooCommerce are skipped; the rest are deleted, and the bar says how many were skipped and lists their SKUs by reason. A product is linked to WooCommerce if it holds a WooCommerce product id or link, or has been synced with the store successfully. The same applies to **Delete Variant**: a linked variant cannot be deleted, so set its status to **End of life** instead.
+- **Delete** -- Permanently remove the selected products. Products with order, stock or other activity, with variants, or linked to WooCommerce are skipped; the rest are deleted, and the bar says how many were skipped and lists their SKUs by reason. A product is linked to WooCommerce if it holds a WooCommerce product id or link, has been synced with the store successfully, has had stock pushed to it, or carries a description, picture or inherited customs detail imported from the store. The same applies to **Delete Variant**: a linked variant cannot be deleted, so set its status to **End of life** instead.
 - **Clear** -- Clear the selection.
 
 ### Column Visibility
@@ -517,7 +517,7 @@ When pricing a new PO, the system pre-fills the unit cost from the catalogue ent
 
 When editing a Variable product, you define **options** (e.g. Size with values S, M, L and Colour with values Red, Blue). The system can then **generate variants** for every combination automatically. Each generated child SKU inherits the parent's weight, dimensions and customs fields (HS code, country of origin, customs description) and can be customised individually.
 
-One run can make at most 500 combinations (the number of values of each option multiplied together, so 10 sizes by 60 colours is 600 and too many). Above the limit the page says so and nothing is generated; remove some values or options.
+One run can make at most 500 combinations (the number of values of each option multiplied together, so 10 sizes by 60 colours is 600 and too many). Above the limit the page says so and nothing is generated; remove some values or options. Every option also needs at least one value: an option holding only commas is refused.
 
 Save the options first, then use the **Generate as** selector next to **Generate Variants** to choose what the children are:
 

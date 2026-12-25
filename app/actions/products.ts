@@ -1878,9 +1878,13 @@ export async function generateVariantsFromOptions(
 
   const optionValues = options.map((o) => parseOptionValues(o.values))
 
+  // An attribute with no values (a lone ",") makes the count 0, yet building would still combine all the ones before it.
+  const emptyOption = options.find((_, i) => optionValues[i].length === 0)
   const combinationCount = countVariantCombinations(optionValues)
-  if (combinationCount > MAX_VARIANT_COMBINATIONS) {
-    const error = variantCombinationLimitMessage(combinationCount)
+  if (emptyOption || combinationCount > MAX_VARIANT_COMBINATIONS) {
+    const error = emptyOption
+      ? `Attribute "${emptyOption.name}" has no values. Add at least one value or remove the attribute.`
+      : variantCombinationLimitMessage(combinationCount)
     await logActivity({
       entityType: 'PRODUCT',
       entityId: productId,
@@ -1993,13 +1997,23 @@ export async function generateVariantsFromOptions(
 
 /**
  * The products WooCommerce knows. Deleting one would leave the store selling something IMS no longer holds, so neither
- * delete path may remove it. Any one record is enough: the cached WooCommerce id, a product link row, or a successful
- * product sync in either direction (which survives the cached id being cleared).
+ * delete path may remove it. Any one record is enough. The cached WooCommerce id can be cleared (id reset, store rebind,
+ * type or parent change) and inbound sync logs only the parent, so an imported variation is also recognised by a stock
+ * push to the store, or by the content or inherited customs fields that only the WooCommerce import writes.
  */
 async function findWooLinkedProductIds(ids: string[]): Promise<Set<string>> {
   const [mapped, synced] = await Promise.all([
     db.product.findMany({
-      where: { id: { in: ids }, OR: [{ externalProductId: { not: null } }, { shoppingLinks: { some: { connector: 'woocommerce' } } }] },
+      where: {
+        id: { in: ids },
+        OR: [
+          { externalProductId: { not: null } },
+          { shoppingLinks: { some: { connector: 'woocommerce' } } },
+          { stockSyncStates: { some: { connector: 'woocommerce', lastPushedRemoteId: { not: null } } } },
+          { content: { is: { sourceSystem: 'woocommerce' } } },
+          { customsInherited: { isEmpty: false } },
+        ],
+      },
       select: { id: true },
     }),
     db.shoppingSyncLog.findMany({

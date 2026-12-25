@@ -59,6 +59,27 @@ test('a product far too large to build in memory is refused without building it'
   assert.equal(state.created, 0)
 })
 
+// A list such as "," parses to no values. The count is then 0, which is under the limit, while building from the first
+// list to the last would still make every combination of the earlier ones before discarding them. The lists here are
+// small enough (27,000 combinations) that building them cannot exhaust memory; flatMap is what would do the building.
+for (const [name, emptyIndex, values] of [['last', 3, [list(30), list(30), list(30), ',']], ['first', 0, [' , ', list(30)]]] as const) {
+  test(`an attribute with no values (${name}) is refused before anything is built`, async () => {
+    state.options = values.map((v, i) => ({ name: `O${i}`, values: v }))
+    await import('@/app/actions/products')
+    // mock.method refuses Array.prototype (it is itself an array), so the method is wrapped and put back by hand.
+    const flatMap = Array.prototype.flatMap
+    let built = 0
+    Array.prototype.flatMap = function (this: unknown[], ...args: Parameters<typeof flatMap>) {
+      built++
+      return flatMap.apply(this, args)
+    } as typeof flatMap
+    const result = await generate().finally(() => { Array.prototype.flatMap = flatMap })
+    assert.match(result.error ?? '', new RegExp(`Attribute "O${emptyIndex}" has no values`))
+    assert.deepEqual([result.created, result.skipped, state.created, built], [0, 0, 0, 0])
+    assert.equal(state.activity[0]?.level, 'ERROR')
+  })
+}
+
 test('the preview lists up to 500 combinations and offers to generate them', async () => {
   state.options = options(20, 25)
   const html = await render()
