@@ -94,7 +94,7 @@ const lineKey = (line: Line) => JSON.stringify([
  * The key of a consignment: everything that can change the answer, lines in any order. The shipping price is left out for the United States, where
  * duty is on the value of the goods alone and no total depends on it (fixtures us-fob and us-fob-higher-freight).
  */
-function consignmentKey(req: DutyRequest): string {
+export function consignmentKey(req: DutyRequest): string {
   const freight = req.importCountry === 'US' ? '' : shipping(req).toFixed(2)
   const parts = [
     KEY_VERSION, req.exportCountry, req.importCountry, req.importState ?? '', req.currency, freight, req.transportMode, req.importType,

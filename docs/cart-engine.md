@@ -533,6 +533,29 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 | `unknown` | No record of that id can own a basket. |
 | `not_enabled` | The currency is not active. |
 
+## Shared sources for baskets
+
+`shopQuoteDeps()` (`lib/domain/cart/quote/shop-deps.ts`) gives the sources that price a shop basket. They are those of `liveQuoteDeps` without the daily call budgets (a basket is never refused because a comparison used them up), and what they share is one for the whole process. No route uses them yet. The comparison run and the staff test quote keep their own sources, made new each time.
+
+**Remembered** (`providers/remembered.ts`):
+
+| What | How long |
+| --- | --- |
+| The shop's catalogue | 5 minutes |
+| The shop's discount rules, as the rows it sends (they are judged anew for each quote, so a rule ends or starts on time) | 5 minutes |
+| A customer's roles, for at most 1000 customers (the one read longest ago goes first) | 5 minutes |
+
+So **a changed discount rule, product category or customer role is seen after at most 5 minutes**. From 4 minutes on a basket is priced with what is remembered while it is read again behind it. A read that fails is never remembered; if the read behind fails, the old value is used until its 5 minutes are over and no longer. Coupons, store-credit balances and the fee settings are read for every quote. A restart of the IMS forgets what is remembered.
+
+**A provider that fails** (`providers/provider-guard.ts`, once for Calcurates and once for Dutify):
+
+- Equal requests made at the same moment are one call. This matters for Dutify, which bills each one.
+- A request that was sent and failed is not sent again for 120 seconds: the same failure is answered.
+- After 3 failures in a row that show the service itself is unwell (no answer in time, no connection, HTTP 5xx or 429), the provider is left alone for 60 seconds. Every request that has no answer yet gets **`provider_paused`** at once: the quote is incomplete with `shipping_unavailable` or `duty_unavailable` (the trace names the code), never a total without that part. After the 60 seconds one request is let through; if it succeeds all go through again, if the service is still unwell the 60 seconds start again.
+- A failure of one request (another HTTP 4xx, an unreadable answer, an unknown code) is held back for its 120 seconds but does not pause the provider. A refusal made before anything was sent (no key, incomplete address, missing weight, unknown product terms) is not held back: the completed basket is priced at once.
+- The free shipping option does not come from the provider, so a basket that chooses it can be completed while Calcurates is paused. A duty answer stored within the last 24 hours is still given while Dutify is paused.
+- One log line says when a pause begins (`[cart] duty provider paused: <code>`) and one when it ends. The state holds hashes and failure codes only.
+
 ## Shop API: access
 
 The webshop talks to the IMS under `/api/shop/v1/`. So far the only route is `GET /api/shop/v1/meta`, which answers `{ "apiVersion": 1, "currencies": [...], "holdMinutes": 15 }` (the enabled currencies, the base currency first).

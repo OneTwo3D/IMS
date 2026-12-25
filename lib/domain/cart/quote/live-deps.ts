@@ -22,13 +22,18 @@ import type { DutyConfigFact } from './types'
 export type CartShopSources = Pick<QuoteDeps, 'catalogue' | 'rules' | 'coupons' | 'roles' | 'balances'>
 
 /** The shop's rules, roles and balances over one catalogue read; the caller decides how long that read is remembered. */
-export function wooShopSources(port: WooGetPort, catalogue: QuoteDeps['catalogue'], coupons: (port: WooGetPort, maps: () => Promise<WooIdMaps>) => QuoteDeps['coupons']): CartShopSources {
+export function wooShopSources(
+  port: WooGetPort,
+  catalogue: QuoteDeps['catalogue'],
+  coupons: (port: WooGetPort, maps: () => Promise<WooIdMaps>) => QuoteDeps['coupons'],
+  given: Pick<LiveQuoteSeams, 'rows' | 'roles'> = {},
+): CartShopSources {
   const maps = async () => {
     const answer = await catalogue()
     if (!answer.ok) throw new Error(`woo_catalogue_${answer.code}`)
     return answer.value.maps
   }
-  return { catalogue, rules: wooRulesSource({ maps }), coupons: coupons(port, maps), roles: wooRolesSource(), balances: wooBalanceProvider(port) }
+  return { catalogue, rules: wooRulesSource({ maps, rows: given.rows }), coupons: coupons(port, maps), roles: given.roles ?? wooRolesSource(), balances: wooBalanceProvider(port) }
 }
 
 /**
@@ -82,10 +87,13 @@ export type LiveQuoteSeams = {
   stored?: () => Promise<ReadonlyMap<string, string>>
   /** The catalogue read behind the shop's sources; not used with `shop`. */
   catalogue?: QuoteDeps['catalogue']
+  /** The discount rule rows behind the rules, and the roles source; not used with `shop`. */
+  rows?: Parameters<typeof wooRulesSource>[0]['rows']
+  roles?: QuoteDeps['roles']
 }
 
 /** One catalogue read shared while it is good: a refused or thrown one is asked again, so that it does not fail every later quote. */
-function connectedShop(read: QuoteDeps['catalogue'] = wooCatalogueSource()): CartShopSources {
+function connectedShop({ catalogue: read = wooCatalogueSource(), rows, roles }: LiveQuoteSeams): CartShopSources {
   const port = createStoredWooPort()
   let shared: ReturnType<typeof read> | undefined
   const catalogue = () => {
@@ -96,7 +104,7 @@ function connectedShop(read: QuoteDeps['catalogue'] = wooCatalogueSource()): Car
     asked.then((answer) => { if (!answer.ok) forget() }, forget)
     return asked
   }
-  return wooShopSources(port, catalogue, liveCouponsSource)
+  return wooShopSources(port, catalogue, liveCouponsSource, { rows, roles })
 }
 
 /**
@@ -107,7 +115,7 @@ export async function liveQuoteDeps(options: { useDailyBudget: boolean }, seams:
   const { dutyConfig, euFeeConfig } = await readLiveFeeSettings(seams.stored)
   return {
     db,
-    ...(seams.shop ? seams.shop() : connectedShop(seams.catalogue)),
+    ...(seams.shop ? seams.shop() : connectedShop(seams)),
     shipping: (seams.shipping ?? calcuratesShippingProvider)(options),
     duty: (seams.duty ?? dutifyDutyProvider)(options),
     businessIds: { check: async () => ({ state: 'not_checked' }) },
