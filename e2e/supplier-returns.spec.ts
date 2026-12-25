@@ -143,8 +143,8 @@ test.describe.serial('supplier returns', () => {
       psql(`
         insert into purchase_invoices (id, "poId", "invoiceNumber", "invoiceDate", "subtotalForeign", "subtotalBase", "taxForeign", "taxBase", "totalForeign", "totalBase", "fxRateToBase", "updatedAt")
         values ('in${n}${id}', 'po${id}', 'B${n}-${suffix}', now(), ${billed * 2}, ${billed * 2}, 0, 0, ${billed * 2}, ${billed * 2}, 1, now());
-        insert into purchase_invoice_lines (id, "invoiceId", "poLineId", description, "qtyBilled", "unitCostForeign", "unitCostBase", "totalForeign", "totalBase")
-        values ('il${n}${id}', 'in${n}${id}', 'pl${id}', 'goods', ${billed}, 2, 2, ${billed * 2}, ${billed * 2});
+        insert into purchase_invoice_lines (id, "invoiceId", "poLineId", description, "qtyBilled", "unitCostForeign", "totalForeign", "totalBase")
+        values ('il${n}${id}', 'in${n}${id}', 'pl${id}', 'goods', ${billed}, 2, ${billed * 2}, ${billed * 2});
       `)
     }
     await page.reload()

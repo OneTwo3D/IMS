@@ -2474,8 +2474,8 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                 Supplier bill exceeds goods kept after return. {overBilling.totalOverBilledQty} unit(s) are billed but were returned —{' '}
                 {formatMoney(Number(overBilling.totalOverBilledValueBase), baseCurrency.symbol, baseCurrency.symbolPosition)} over-billed.
                 {po.supplierCreditNotes.some((cn) => cn.status === 'DRAFT')
-                  ? ' A DRAFT supplier credit note is waiting: review and post it (Supplier credit notes, below) to credit the bill, and check that it covers these units.'
-                  : ' No draft supplier credit note is waiting. Unless Supplier credit notes, below, already shows a credit for these units, it has to be raised by hand.'}
+                  ? ' A DRAFT supplier credit note is waiting: check that it covers these units before you post it (Supplier credit notes, below) to credit the bill.'
+                  : ' No draft supplier credit note is waiting. Check Supplier credit notes, below: a credit for these units that is not shown there has to be raised by hand.'}
               </p>
               <ul className="space-y-1 text-xs">
                 {overBilling.lines.map((line) => (
