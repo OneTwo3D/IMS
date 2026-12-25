@@ -83,6 +83,163 @@ export type BookedPurchaseReturn = {
   billFx: PurchaseBillFxReconcileResult
 }
 
+export type ReturnCreditResult = {
+  overBilling: PurchaseOrderOverBillingSummary
+  creditNote: { id: string; amountForeign: number; invoiceId: string } | null
+  suppressedReturnCredit: number
+}
+
+const NO_RETURN_CREDIT: ReturnCreditResult = {
+  // The summary of an order with no bills.
+  overBilling: computePurchaseOrderOverBilling({ lines: [], invoices: [] }),
+  creditNote: null,
+  suppressedReturnCredit: 0,
+}
+
+/**
+ * The order's status once a return's quantities are written: after booking a return, and after a supplier who was to send
+ * a replacement is to credit instead.
+ */
+export async function applyStatusAfterSupplierReturn(tx: Prisma.TransactionClient, id: string, statusBeforeReturn: PurchaseOrderStatus): Promise<void> {
+  const updatedLines = await tx.purchaseOrderLine.findMany({
+    where: { poId: id },
+    select: { id: true, qty: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true },
+  })
+  const anyReturned = updatedLines.some((line) => Number(line.qtyReturned) > 0)
+  const allReceivedReturned = updatedLines
+    .filter((line) => Number(line.qtyReceived) > 0)
+    .every((line) => Number(line.qtyReturned) >= Number(line.qtyReceived) - 1e-6)
+  if (!anyReturned) return
+  // A return is a stock event; it must not strand the unreceived balance. While any line still has quantity
+  // outstanding (ordered minus LANDED, the same definition receipt and book-in use) the order stays open for
+  // receipt, edit, close and cancel: PARTIALLY_RECEIVED. Only an order with nothing left to receive moves to
+  // PARTIALLY_RETURNED / RETURNED. A RECEIVED / INVOICED order has nothing outstanding by definition.
+  const landedAfterReturn = await loadPurchaseOrderLineLandedQty(tx, updatedLines)
+  const remainders = updatedLines.map((line) => purchaseOrderLineRemainderNumber(
+    { qty: Number(line.qty), qtyReopened: Number(line.qtyReopened), qtyReplaced: Number(line.qtyReplaced) },
+    requirePoLineLandedQty(landedAfterReturn, line.id).qtyNumber,
+  ))
+  // Replacements awaited keep the order open whatever it was; an ordinary balance only on an order that was not yet fully received.
+  const hasOutstanding = remainders.some((remainder) => remainder.awaitingReplacement > PO_LANDED_QTY_EPSILON)
+    || (['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'PARTIALLY_RETURNED'].includes(statusBeforeReturn)
+      && remainders.some((remainder) => remainder.total > PO_LANDED_QTY_EPSILON))
+  const statusAfterReturn: PurchaseOrderStatus = hasOutstanding
+    ? (statusBeforeReturn === 'PO_SENT' || statusBeforeReturn === 'SHIPPED' ? statusBeforeReturn : 'PARTIALLY_RECEIVED')
+    : (allReceivedReturned ? 'RETURNED' : 'PARTIALLY_RETURNED')
+  if (statusAfterReturn !== statusBeforeReturn) {
+    const returnTransition = statusAfterReturn === 'PARTIALLY_RECEIVED' && (statusBeforeReturn === 'RECEIVED' || statusBeforeReturn === 'INVOICED')
+      ? validateReplacementReopen(statusBeforeReturn)
+      : validatePurchaseOrderStatusTransition(statusBeforeReturn, statusAfterReturn)
+    if (!returnTransition.success) throw new Error(returnTransition.error)
+    await tx.purchaseOrder.update({ where: { id }, data: { status: statusAfterReturn } })
+  }
+}
+
+/**
+ * The DRAFT supplier credit for billed goods the order no longer keeps, under `returnRef`: the reference of the return it
+ * answers. Read under the purchase order's row lock, after that return's quantities are written. Raises nothing for an
+ * unbilled order.
+ */
+export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
+  po: Pick<PurchaseReturnOrder, 'id' | 'supplierId' | 'currency'>
+  returnRef: string
+  reason: string
+  userId: string
+}): Promise<ReturnCreditResult> {
+  const { po, returnRef, reason } = input
+  const id = po.id
+  // audit-C4: compute over-billing inside the tx so qtyReturned reflects
+  // exactly this return (a concurrent return cannot inflate the figure).
+  const billingLines = await tx.purchaseOrderLine.findMany({
+    where: { poId: id },
+    select: { id: true, productId: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true, product: { select: { sku: true } } },
+  })
+  const billingInvoices = await tx.purchaseInvoice.findMany({
+    where: { poId: id },
+    select: {
+      id: true, invoiceNumber: true, totalBase: true,
+      subtotalForeign: true, totalForeign: true, fxRateToBase: true, fxRateSource: true, fxEventRateToBase: true, createdAt: true,
+      lines: { select: { poLineId: true, qtyBilled: true, totalBase: true, totalForeign: true, taxRateValue: true, taxReverseCharge: true } },
+    },
+  })
+  const overBillingComputed = computePurchaseOrderOverBilling({
+    lines: billingLines.map((l) => ({ id: l.id, productId: l.productId, sku: l.product?.sku ?? null, qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced })),
+    invoices: billingInvoices.map((inv) => ({ id: inv.id, invoiceNumber: inv.invoiceNumber, totalBase: inv.totalBase, lines: inv.lines })),
+  })
+
+  // Auto-create a DRAFT supplier credit note for the returned (over-billed)
+  // goods so the AP liability is reduced; finance reviews + posts it. Net out
+  // credit notes already recorded against the bill so repeated returns top up
+  // rather than double-credit.
+  let createdCreditNote: { id: string; amountForeign: number; invoiceId: string } | null = null
+  let suppressedReturnCreditForeign = 0
+  if (billingInvoices.length > 0) {
+    const invoiceIds = billingInvoices.map((inv) => inv.id)
+    // Split existing credits: ALL credits cap the bill's total credit, but
+    // the return top-up nets against RETURN-generated credits only — a manual
+    // allowance must not silently suppress the return credit (audit-rz6e).
+    const existingCredits = await tx.supplierCreditNote.groupBy({
+      by: ['purchaseInvoiceId', 'isReturnGenerated'],
+      where: { purchaseInvoiceId: { in: invoiceIds } },
+      _sum: { amountForeign: true },
+    })
+    const allCreditedByInvoice = new Map<string, number>()
+    const returnCreditedByInvoice = new Map<string, number>()
+    for (const c of existingCredits) {
+      if (!c.purchaseInvoiceId) continue
+      const amount = Number(c._sum.amountForeign ?? 0)
+      allCreditedByInvoice.set(c.purchaseInvoiceId, (allCreditedByInvoice.get(c.purchaseInvoiceId) ?? 0) + amount)
+      if (c.isReturnGenerated) {
+        returnCreditedByInvoice.set(c.purchaseInvoiceId, (returnCreditedByInvoice.get(c.purchaseInvoiceId) ?? 0) + amount)
+      }
+    }
+    const { draft, suppressedForeign } = computeReturnCreditNoteDraft({
+      poLines: billingLines.map((l) => ({ poLineId: l.id, qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced })),
+      bills: billingInvoices.map((inv) => ({
+        invoiceId: inv.id,
+        subtotalForeign: inv.subtotalForeign,
+        totalForeign: inv.totalForeign,
+        // What is owed to the supplier: the credit's ceiling and gross-up (a reverse-charge bill's stored total includes VAT it accounts for itself).
+        netPayableForeign: supplierCreditCeilingForeign(inv, po.currency),
+        // Per-event FX (step 3b): a credit reverses its bill at the BILL's rate: the exact rate of a bill valued under the switch (its 8dp copy otherwise).
+        fxRateToBase: billCreditRate(inv).rateToBase,
+        alreadyCreditedForeign: allCreditedByInvoice.get(inv.id) ?? 0,
+        alreadyReturnCreditedForeign: returnCreditedByInvoice.get(inv.id) ?? 0,
+        createdAt: inv.createdAt.getTime(),
+        lines: inv.lines.map((il) => ({ poLineId: il.poLineId, qtyBilled: il.qtyBilled, totalForeign: il.totalForeign })),
+      })),
+    })
+    suppressedReturnCreditForeign = suppressedForeign
+    if (draft) {
+      // o3d-ngmt.21: the bill the return would credit must not be on its way out of Xero. Read under the purchase order's lock (taken first,
+      // above), which the bill delete's request and its completion take before the bill: a request committed first refuses the return here,
+      // one that arrives later waits and then refuses on this credit note.
+      await assertNoPendingDeletion(draft.invoiceId, tx)
+      const creditRate = billCreditRate(billingInvoices.find((inv) => inv.id === draft.invoiceId)!)
+      const cn = await tx.supplierCreditNote.create({
+        data: {
+          poId: id,
+          purchaseInvoiceId: draft.invoiceId,
+          supplierId: po.supplierId,
+          reference: returnRef,
+          amountForeign: draft.amountForeign,
+          amountBase: draft.amountBase,
+          currency: po.currency,
+          fxRateToBase: draft.fxRateToBase,
+          ...creditRate.columns,
+          reason: `Supplier return ${returnRef}${reason ? ` — ${reason}` : ''}`,
+          status: 'DRAFT',
+          isReturnGenerated: true,
+          createdBy: input.userId,
+        },
+        select: { id: true },
+      })
+      createdCreditNote = { id: cn.id, amountForeign: draft.amountForeign, invoiceId: draft.invoiceId }
+    }
+  }
+  return { overBilling: overBillingComputed, creditNote: createdCreditNote, suppressedReturnCredit: suppressedReturnCreditForeign }
+}
+
 export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, input: {
   po: PurchaseReturnOrder
   /** Only lines with a quantity above 0. */
@@ -351,130 +508,12 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
       }),
     })
   }
-  const updatedLines = await tx.purchaseOrderLine.findMany({
-    where: { poId: id },
-    select: { id: true, qty: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true },
-  })
-  const anyReturned = updatedLines.some((line) => Number(line.qtyReturned) > 0)
-  const allReceivedReturned = updatedLines
-    .filter((line) => Number(line.qtyReceived) > 0)
-    .every((line) => Number(line.qtyReturned) >= Number(line.qtyReceived) - 1e-6)
-  if (anyReturned) {
-    // A return is a stock event; it must not strand the unreceived balance. While any line still has quantity
-    // outstanding (ordered minus LANDED, the same definition receipt and book-in use) the order stays open for
-    // receipt, edit, close and cancel: PARTIALLY_RECEIVED. Only an order with nothing left to receive moves to
-    // PARTIALLY_RETURNED / RETURNED. A RECEIVED / INVOICED order has nothing outstanding by definition.
-    const landedAfterReturn = await loadPurchaseOrderLineLandedQty(tx, updatedLines)
-    const remainders = updatedLines.map((line) => purchaseOrderLineRemainderNumber(
-      { qty: Number(line.qty), qtyReopened: Number(line.qtyReopened), qtyReplaced: Number(line.qtyReplaced) },
-      requirePoLineLandedQty(landedAfterReturn, line.id).qtyNumber,
-    ))
-    // Replacements awaited keep the order open whatever it was; an ordinary balance only on an order that was not yet fully received.
-    const hasOutstanding = remainders.some((remainder) => remainder.awaitingReplacement > PO_LANDED_QTY_EPSILON)
-      || (['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'PARTIALLY_RETURNED'].includes(statusBeforeReturn)
-        && remainders.some((remainder) => remainder.total > PO_LANDED_QTY_EPSILON))
-    const statusAfterReturn: PurchaseOrderStatus = hasOutstanding
-      ? (statusBeforeReturn === 'PO_SENT' || statusBeforeReturn === 'SHIPPED' ? statusBeforeReturn : 'PARTIALLY_RECEIVED')
-      : (allReceivedReturned ? 'RETURNED' : 'PARTIALLY_RETURNED')
-    if (statusAfterReturn !== statusBeforeReturn) {
-      const returnTransition = statusAfterReturn === 'PARTIALLY_RECEIVED' && (statusBeforeReturn === 'RECEIVED' || statusBeforeReturn === 'INVOICED')
-        ? validateReplacementReopen(statusBeforeReturn)
-        : validatePurchaseOrderStatusTransition(statusBeforeReturn, statusAfterReturn)
-      if (!returnTransition.success) throw new Error(returnTransition.error)
-      await tx.purchaseOrder.update({ where: { id }, data: { status: statusAfterReturn } })
-    }
-  }
+  await applyStatusAfterSupplierReturn(tx, id, statusBeforeReturn)
 
-  // audit-C4: compute over-billing inside the tx so qtyReturned reflects
-  // exactly this return (a concurrent return cannot inflate the figure).
-  const billingLines = await tx.purchaseOrderLine.findMany({
-    where: { poId: id },
-    select: { id: true, productId: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true, product: { select: { sku: true } } },
-  })
   // A return to be replaced is owed no money back: no draft credit and no over-billing warning.
-  const billingInvoices = forReplacement ? [] : await tx.purchaseInvoice.findMany({
-    where: { poId: id },
-    select: {
-      id: true, invoiceNumber: true, totalBase: true,
-      subtotalForeign: true, totalForeign: true, fxRateToBase: true, fxRateSource: true, fxEventRateToBase: true, createdAt: true,
-      lines: { select: { poLineId: true, qtyBilled: true, totalBase: true, totalForeign: true, taxRateValue: true, taxReverseCharge: true } },
-    },
-  })
-  const overBillingComputed = computePurchaseOrderOverBilling({
-    lines: billingLines.map((l) => ({ id: l.id, productId: l.productId, sku: l.product?.sku ?? null, qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced })),
-    invoices: billingInvoices.map((inv) => ({ id: inv.id, invoiceNumber: inv.invoiceNumber, totalBase: inv.totalBase, lines: inv.lines })),
-  })
-
-  // Auto-create a DRAFT supplier credit note for the returned (over-billed)
-  // goods so the AP liability is reduced; finance reviews + posts it. Net out
-  // credit notes already recorded against the bill so repeated returns top up
-  // rather than double-credit.
-  let createdCreditNote: { id: string; amountForeign: number; invoiceId: string } | null = null
-  let suppressedReturnCreditForeign = 0
-  if (billingInvoices.length > 0) {
-    const invoiceIds = billingInvoices.map((inv) => inv.id)
-    // Split existing credits: ALL credits cap the bill's total credit, but
-    // the return top-up nets against RETURN-generated credits only — a manual
-    // allowance must not silently suppress the return credit (audit-rz6e).
-    const existingCredits = await tx.supplierCreditNote.groupBy({
-      by: ['purchaseInvoiceId', 'isReturnGenerated'],
-      where: { purchaseInvoiceId: { in: invoiceIds } },
-      _sum: { amountForeign: true },
-    })
-    const allCreditedByInvoice = new Map<string, number>()
-    const returnCreditedByInvoice = new Map<string, number>()
-    for (const c of existingCredits) {
-      if (!c.purchaseInvoiceId) continue
-      const amount = Number(c._sum.amountForeign ?? 0)
-      allCreditedByInvoice.set(c.purchaseInvoiceId, (allCreditedByInvoice.get(c.purchaseInvoiceId) ?? 0) + amount)
-      if (c.isReturnGenerated) {
-        returnCreditedByInvoice.set(c.purchaseInvoiceId, (returnCreditedByInvoice.get(c.purchaseInvoiceId) ?? 0) + amount)
-      }
-    }
-    const { draft, suppressedForeign } = computeReturnCreditNoteDraft({
-      poLines: billingLines.map((l) => ({ poLineId: l.id, qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced })),
-      bills: billingInvoices.map((inv) => ({
-        invoiceId: inv.id,
-        subtotalForeign: inv.subtotalForeign,
-        totalForeign: inv.totalForeign,
-        // What is owed to the supplier: the credit's ceiling and gross-up (a reverse-charge bill's stored total includes VAT it accounts for itself).
-        netPayableForeign: supplierCreditCeilingForeign(inv, po.currency),
-        // Per-event FX (step 3b): a credit reverses its bill at the BILL's rate: the exact rate of a bill valued under the switch (its 8dp copy otherwise).
-        fxRateToBase: billCreditRate(inv).rateToBase,
-        alreadyCreditedForeign: allCreditedByInvoice.get(inv.id) ?? 0,
-        alreadyReturnCreditedForeign: returnCreditedByInvoice.get(inv.id) ?? 0,
-        createdAt: inv.createdAt.getTime(),
-        lines: inv.lines.map((il) => ({ poLineId: il.poLineId, qtyBilled: il.qtyBilled, totalForeign: il.totalForeign })),
-      })),
-    })
-    suppressedReturnCreditForeign = suppressedForeign
-    if (draft) {
-      // o3d-ngmt.21: the bill the return would credit must not be on its way out of Xero. Read under the purchase order's lock (taken first,
-      // above), which the bill delete's request and its completion take before the bill: a request committed first refuses the return here,
-      // one that arrives later waits and then refuses on this credit note.
-      await assertNoPendingDeletion(draft.invoiceId, tx)
-      const creditRate = billCreditRate(billingInvoices.find((inv) => inv.id === draft.invoiceId)!)
-      const cn = await tx.supplierCreditNote.create({
-        data: {
-          poId: id,
-          purchaseInvoiceId: draft.invoiceId,
-          supplierId: po.supplierId,
-          reference: returnRef,
-          amountForeign: draft.amountForeign,
-          amountBase: draft.amountBase,
-          currency: po.currency,
-          fxRateToBase: draft.fxRateToBase,
-          ...creditRate.columns,
-          reason: `Supplier return ${returnRef}${reason ? ` — ${reason}` : ''}`,
-          status: 'DRAFT',
-          isReturnGenerated: true,
-          createdBy: input.userId,
-        },
-        select: { id: true },
-      })
-      createdCreditNote = { id: cn.id, amountForeign: draft.amountForeign, invoiceId: draft.invoiceId }
-    }
-  }
+  const credit = forReplacement
+    ? NO_RETURN_CREDIT
+    : await draftReturnCredit(tx, { po, returnRef, reason, userId: input.userId })
 
   if (accountingSettings.syncEnabled && totalReturnedCostBase.gt(0.000001)) {
     const amount = roundQuantity(totalReturnedCostBase, 2).toNumber()
@@ -550,9 +589,7 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
     purchaseReturnId: purchaseReturn.id,
     returnRef,
     postingOutcome: returnPostingOutcome.outcome,
-    overBilling: overBillingComputed,
-    creditNote: createdCreditNote,
-    suppressedReturnCredit: suppressedReturnCreditForeign,
+    ...credit,
     billFx,
   }
 }
@@ -582,65 +619,10 @@ export async function runPurchaseReturnStockFollowUps(
   }
 }
 
-/** Everything after the commit: the reports, the activity entries and warnings, and the stock follow-ups. */
-export async function finishPurchaseReturn(input: {
-  po: PurchaseReturnOrder
-  lines: ReturnLineInput[]
-  reason: string
-  booked: BookedPurchaseReturn
-  chartConnector: AccountingSettings['connector']
-  /** The caller wrote the "returned" entry inside its transaction. */
-  bookingLogged?: boolean
-  outcome?: SupplierReturnOutcome | null
-}): Promise<void> {
-  const { po, lines: linesWithQty, reason, booked } = input
+/** What finance must be told after the commit about the bills a return (or its conversion to a credit) leaves over-billed. */
+export async function logReturnCreditWarnings(po: { id: string; reference: string; currency: string }, booked: ReturnCreditResult): Promise<void> {
   const id = po.id
-  const accountingSettings = { connector: input.chartConnector }
   const { overBilling, creditNote, suppressedReturnCredit } = booked
-  await reportPurchaseFxVarianceNotQueued(id, po.reference, booked.billFx)
-
-  // o3d-j625 r3 (Codex HIGH 1 family): the enqueue declined and the local state committed anyway.
-  if (booked.postingOutcome && postingIsOwed(booked.postingOutcome)) {
-    await reportPostingNotQueued({
-      entityType: 'PURCHASE_ORDER',
-      entityId: id,
-      action: 'supplier_return_journal_not_queued',
-      // o3d-j625 r6 (review H4): which site refused, and so whether its row clears itself or is marked handled.
-      kind: 'supplier_return_reversal',
-      posting: `the supplier return journal for PO ${po.reference}`,
-      committed: 'the return is booked and the stock reduced in IMS',
-      remedy:
-        'The reversal out of inventory into goods-in-transit is NOT in the ledger. Post it by hand.',
-      outcome: booked.postingOutcome,
-      metadata: { reference: po.reference, chartConnector: accountingSettings.connector },
-    })
-  }
-
-  if (!input.bookingLogged) {
-    await logActivity({
-      entityType: 'PURCHASE_ORDER',
-      entityId: id,
-      action: 'returned',
-      tag: 'purchase',
-      level: 'INFO',
-      description: input.outcome === 'REPLACEMENT'
-        ? `Created return for PO ${po.reference}; the supplier is to send a replacement`
-        : `Created return for PO ${po.reference}`,
-      metadata: { reference: po.reference, lineCount: linesWithQty.length, reason, ...(input.outcome === 'REPLACEMENT' ? { outcome: input.outcome } : {}) },
-    })
-
-    // Log stock movement for the return
-    await logActivity({
-      entityType: 'STOCK_ADJUSTMENT',
-      entityId: id,
-      action: 'purchase_return',
-      tag: 'stock',
-      level: 'INFO',
-      description: `Returned stock for PO ${po.reference}`,
-      metadata: { reference: po.reference, lineCount: linesWithQty.length, reason },
-    })
-  }
-
   // audit-C4: returns reverse stock/cost but never touch supplier bills. When a
   // line is now billed beyond what is kept, flag the over-billed bill(s) so
   // finance can raise a supplier credit. Computed inside the tx above; logging
@@ -688,6 +670,67 @@ export async function finishPurchaseReturn(input: {
   } catch (billingWarnError) {
     console.error(billingWarnError)
   }
+}
+
+/** Everything after the commit: the reports, the activity entries and warnings, and the stock follow-ups. */
+export async function finishPurchaseReturn(input: {
+  po: PurchaseReturnOrder
+  lines: ReturnLineInput[]
+  reason: string
+  booked: BookedPurchaseReturn
+  chartConnector: AccountingSettings['connector']
+  /** The caller wrote the "returned" entry inside its transaction. */
+  bookingLogged?: boolean
+  outcome?: SupplierReturnOutcome | null
+}): Promise<void> {
+  const { po, lines: linesWithQty, reason, booked } = input
+  const id = po.id
+  const accountingSettings = { connector: input.chartConnector }
+  await reportPurchaseFxVarianceNotQueued(id, po.reference, booked.billFx)
+
+  // o3d-j625 r3 (Codex HIGH 1 family): the enqueue declined and the local state committed anyway.
+  if (booked.postingOutcome && postingIsOwed(booked.postingOutcome)) {
+    await reportPostingNotQueued({
+      entityType: 'PURCHASE_ORDER',
+      entityId: id,
+      action: 'supplier_return_journal_not_queued',
+      // o3d-j625 r6 (review H4): which site refused, and so whether its row clears itself or is marked handled.
+      kind: 'supplier_return_reversal',
+      posting: `the supplier return journal for PO ${po.reference}`,
+      committed: 'the return is booked and the stock reduced in IMS',
+      remedy:
+        'The reversal out of inventory into goods-in-transit is NOT in the ledger. Post it by hand.',
+      outcome: booked.postingOutcome,
+      metadata: { reference: po.reference, chartConnector: accountingSettings.connector },
+    })
+  }
+
+  if (!input.bookingLogged) {
+    await logActivity({
+      entityType: 'PURCHASE_ORDER',
+      entityId: id,
+      action: 'returned',
+      tag: 'purchase',
+      level: 'INFO',
+      description: input.outcome === 'REPLACEMENT'
+        ? `Created return for PO ${po.reference}; the supplier is to send a replacement`
+        : `Created return for PO ${po.reference}`,
+      metadata: { reference: po.reference, lineCount: linesWithQty.length, reason, ...(input.outcome === 'REPLACEMENT' ? { outcome: input.outcome } : {}) },
+    })
+
+    // Log stock movement for the return
+    await logActivity({
+      entityType: 'STOCK_ADJUSTMENT',
+      entityId: id,
+      action: 'purchase_return',
+      tag: 'stock',
+      level: 'INFO',
+      description: `Returned stock for PO ${po.reference}`,
+      metadata: { reference: po.reference, lineCount: linesWithQty.length, reason },
+    })
+  }
+
+  await logReturnCreditWarnings(po, booked)
 
   await runPurchaseReturnStockFollowUps({
     returnId: booked.purchaseReturnId,
