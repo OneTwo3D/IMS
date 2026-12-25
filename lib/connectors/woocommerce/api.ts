@@ -16,16 +16,29 @@ function logMissingWooCommerceCredentials(): void {
   })
 }
 
-async function readErrorDetails(res: Response): Promise<string> {
+/**
+ * A store can quote the request back in its error text. Takes out the exact key and secret that were sent, and their Basic-auth form,
+ * before the text is cut to length. Very short values are left, so that a placeholder does not eat ordinary words.
+ */
+function removeSentCredentials(text: string, { key, secret }: ConnectorCredentials): string {
+  const basic = Buffer.from(`${key}:${secret}`).toString('base64')
+  // Also as JSON escapes a slash, and as re-encoding that JSON escapes it again.
+  return [basic, basic.replaceAll('/', '\\/'), basic.replaceAll('/', '\\\\/'), key, secret]
+    .filter((value) => value.length >= 8)
+    .reduce((out, value) => out.replaceAll(value, '[Filtered]'), text)
+}
+
+async function readErrorDetails(res: Response, credentials: ConnectorCredentials): Promise<string> {
   const contentType = res.headers.get('content-type') ?? ''
   try {
     if (contentType.includes('application/json')) {
       const body = await res.json() as { code?: string; message?: string }
-      return describeUpstreamBody([body.code, body.message].filter(Boolean).join(': ') || body, { max: 500 })
+      const quoted = [body.code, body.message].filter(Boolean).join(': ') || JSON.stringify(body)
+      return describeUpstreamBody(removeSentCredentials(quoted, credentials), { max: 500 })
     }
-    return describeUpstreamBody(await res.text(), { max: 500 })
+    return describeUpstreamBody(removeSentCredentials(await res.text(), credentials), { max: 500 })
   } catch {
-    return res.statusText
+    return removeSentCredentials(res.statusText, credentials)
   }
 }
 
@@ -253,7 +266,7 @@ export async function wcFetch(
   })
 
   if (!res.ok) {
-    const detail = await readErrorDetails(res)
+    const detail = await readErrorDetails(res, safeCredentials)
     return { data: null, totalPages: 0, totalItems: 0, error: `WC API error: ${res.status} ${detail}`, retryAfterMs: parseRetryAfterMs(res.headers.get('retry-after')) }
   }
 
@@ -311,7 +324,7 @@ export async function wcPost(
   }
 
   if (!res.ok) {
-    const detail = await readErrorDetails(res)
+    const detail = await readErrorDetails(res, safeCredentials)
     return { data: null, error: `WC API POST error: ${res.status} ${detail}` }
   }
   return { data: await res.json() }
@@ -355,7 +368,7 @@ export async function wcPut(
   }
 
   if (!res.ok) {
-    const detail = await readErrorDetails(res)
+    const detail = await readErrorDetails(res, safeCredentials)
     return { data: null, error: `WC API PUT error: ${res.status} ${detail}` }
   }
   return { data: await res.json() }

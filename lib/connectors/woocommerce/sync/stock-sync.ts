@@ -34,6 +34,7 @@
  * ids into the freshly wiped cache. See `../sync-lock.ts`.
  */
 
+import { scrubString } from '@/lib/observability/scrub'
 import { enabledWmsConnectorIds } from '@/lib/connectors/wms/enabled-connector'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
 import { isKitIgnoredComponentType } from '@/lib/products/kit-component-policy'
@@ -1880,7 +1881,7 @@ async function reconcileBatchResponse(
         skipped++
       } else {
         errors.push(
-          `Push failed for SKU ${entry.sku} (IMS ${entry.productId}, WC ${entry.externalId}): ${item.error.message ?? code ?? 'unknown error'} (mapping preserved)`,
+          `Push failed for SKU ${entry.sku} (IMS ${entry.productId}, WC ${entry.externalId}): ${scrubString(String(item.error.message ?? code ?? 'unknown error'))} (mapping preserved)`,
         )
         skipped++
       }

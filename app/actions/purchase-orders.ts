@@ -86,6 +86,7 @@ import { getBaseCurrencyCode, resolveBaseCurrencyCode } from '@/lib/base-currenc
 import { cancelPurchaseOrderAction } from '@/lib/domain/purchasing/cancel-purchase-order-action'
 import { resolvePurchaseOrderFxRateToBase } from '@/lib/domain/purchasing/purchase-order-fx'
 import { validateRecordSupplierCreditNote, buildSupplierCreditNoteSyncPayload, resolveSupplierCreditNoteTaxType, resolveSupplierCreditNoteTransitBase, SUPPLIER_CREDIT_NOTE_MIXED_VAT_MESSAGE, SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE, SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_INEXACT_MESSAGE, SupplierCreditNoteEnqueueDeclined, SupplierCreditNoteChangedWhilePosting, planReverseChargeSupplierCredit, billNetPayable } from '@/lib/domain/purchasing/supplier-credit-note'
+import { CREDIT_CAP_BILL_SELECT, PurchaseBillBelowPostedCreditError, exceedsCreditRoom, postedSupplierCreditForeign, supplierCreditCeilingForeign } from '@/lib/domain/purchasing/supplier-credit-cap'
 import { recordTransitSubledgerMovement } from '@/lib/domain/accounting/transit-subledger-movement'
 import { receiptJournalAmount } from '@/lib/domain/accounting/receipt-journal-amount'
 import { recordGrirBill, recordGrirBillEdit, recordGrirReceipt, recordGrirReturnCreditNote, returnCreditAllocation, returnCreditScope } from '@/lib/domain/accounting/grir-subledger-movement'
@@ -4849,7 +4850,7 @@ export async function updateInvoice(
           // The id the edit's payload was built against, re-read under the lock: a first posting that was written back since the unlocked read
           // makes a payload built without it the wrong kind (a refresh of a create that no longer exists, rather than an update).
           accountingInvoiceId: true,
-          lines: { select: { id: true, poLineId: true, qtyBilled: true, description: true, unitCostForeign: true, totalForeign: true, totalBase: true } },
+          lines: { select: { id: true, poLineId: true, qtyBilled: true, description: true, unitCostForeign: true, totalForeign: true, totalBase: true, taxRateValue: true, taxReverseCharge: true } },
         },
       })
       if (!lockedInvoice) throw new Error('Bill not found')
@@ -4990,6 +4991,19 @@ export async function updateInvoice(
             ...(booked && bookedTaxFromLine(booked) ? {} : snapshotColumnsFor(invoiceCalculation.lineTaxRates[index], bookedAt)),
           },
         })
+      }
+
+      // An edit may not take the bill below what has already been POSTED against it as supplier credit (both figures under the locks, so no
+      // credit can post in between). Only a LOWERING edit is judged: a bill already over-credited can still have its header corrected. A
+      // draft above the new ceiling is refused when it is posted.
+      const postedCredit = await postedSupplierCreditForeign(tx, invoice.id)
+      if (postedCredit > 0) {
+        const currency = invoice.po.currency ?? baseCurrency
+        const editedBill = await tx.purchaseInvoice.findUniqueOrThrow({ where: { id: invoice.id }, select: CREDIT_CAP_BILL_SELECT })
+        const ceiling = supplierCreditCeilingForeign(editedBill, currency)
+        if (ceiling < supplierCreditCeilingForeign(lockedInvoice, currency) && exceedsCreditRoom(postedCredit, ceiling, 0)) {
+          throw new PurchaseBillBelowPostedCreditError(postedCredit, ceiling)
+        }
       }
 
       // GR/IR accrual: the signed delta of each goods line against the bill as it stood under the lock (a freight cost line is the transit path's).
@@ -5177,7 +5191,7 @@ export async function updateInvoice(
       description: `Failed to update bill ${invoiceId}: ${String(e)}`,
       metadata: { invoiceId },
     })
-    if (e instanceof PurchaseInvoiceInputsChangedError || e instanceof PurchaseBillFirstPostingInFlightError || e instanceof PurchaseBillEditedMeanwhileError || e instanceof PendingDocumentDeletionError) return { success: false, error: e.message }
+    if (e instanceof PurchaseInvoiceInputsChangedError || e instanceof PurchaseBillFirstPostingInFlightError || e instanceof PurchaseBillEditedMeanwhileError || e instanceof PurchaseBillBelowPostedCreditError || e instanceof PendingDocumentDeletionError) return { success: false, error: e.message }
     return { success: false, error: String(e) }
   }
 }
@@ -5707,29 +5721,25 @@ export async function recordSupplierFreightCreditNote(input: {
       if (deletePendingForRecord) return { success: false, error: deletePendingForRecord }
     }
 
-    // Remaining creditable = the bill's total minus credit notes already recorded
-    // against it, so a PO can't be over-credited (Codex review).
-    let remainingCreditableForeign: number | null = null
-    if (selectedInvoice) {
-      const existing = await db.supplierCreditNote.aggregate({
-        where: { purchaseInvoiceId: selectedInvoice.id },
-        _sum: { amountForeign: true },
+    // Remaining creditable = the bill's ceiling minus every credit note already recorded against it, so a PO can't be over-credited. Read here
+    // for an early answer, and again under the purchase order's lock below, which is the binding one (two people may record at once).
+    const recordingRefusal = async (client: Pick<Prisma.TransactionClient, 'supplierCreditNote'>, bill: typeof selectedInvoice) => {
+      let remainingCreditableForeign: number | null = null
+      if (bill && selectedInvoice) {
+        const existing = await client.supplierCreditNote.aggregate({
+          where: { purchaseInvoiceId: selectedInvoice.id },
+          _sum: { amountForeign: true },
+        })
+        remainingCreditableForeign = supplierCreditCeilingForeign(bill, po.currency) - Number(existing._sum.amountForeign ?? 0)
+      }
+      return validateRecordSupplierCreditNote({
+        amountForeign: input.amountForeign,
+        hasInvoice: po.invoices.length > 0,
+        selectedInvoiceBelongsToPo: input.purchaseInvoiceId ? Boolean(selectedInvoice) : null,
+        remainingCreditableForeign,
       })
-      // A bill with reverse-charge lines stores a total that includes the VAT it accounts for itself, which is not owed to the supplier: its credits are capped at the NET PAYABLE
-      // (reverse-charge lines at their net, the rest at net plus VAT). Lines booked before the treatment was recorded carry no flag and count at the stored total.
-      const hasReverseChargeLine = selectedInvoice.lines.some((l) => l.taxReverseCharge === true)
-      const creditableCeiling = hasReverseChargeLine
-        ? billNetPayable(selectedInvoice.lines.map((l) => ({ taxType: undefined, rate: Number(l.taxRateValue ?? 0), reverseCharge: l.taxReverseCharge === true, net: Number(l.totalForeign) })), po.currency)
-        : Number(selectedInvoice.totalForeign)
-      remainingCreditableForeign = creditableCeiling - Number(existing._sum.amountForeign ?? 0)
     }
-
-    const validationError = validateRecordSupplierCreditNote({
-      amountForeign: input.amountForeign,
-      hasInvoice: po.invoices.length > 0,
-      selectedInvoiceBelongsToPo: input.purchaseInvoiceId ? Boolean(selectedInvoice) : null,
-      remainingCreditableForeign,
-    })
+    const validationError = await recordingRefusal(db, selectedInvoice)
     if (validationError) return { success: false, error: validationError }
 
     // o3d-q0x56.8: the credit note reverses the bill it is recorded against, so it takes THAT bill's booked rate
@@ -5765,7 +5775,13 @@ export async function recordSupplierFreightCreditNote(input: {
     // delete), so a request committed first is seen and a later one waits for this credit note and then refuses on it.
     const creditNote = await db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM purchase_orders WHERE id = ${po.id} FOR UPDATE`
-      if (selectedInvoice) await assertNoPendingDeletion(selectedInvoice.id, tx)
+      if (selectedInvoice) {
+        await assertNoPendingDeletion(selectedInvoice.id, tx)
+        const lockedBill = await tx.purchaseInvoice.findUnique({ where: { id: selectedInvoice.id }, select: CREDIT_CAP_BILL_SELECT })
+        if (!lockedBill) return { refusal: 'The bill this credit note is against no longer exists. Reload the page.' }
+        const refusal = await recordingRefusal(tx, { ...selectedInvoice, ...lockedBill })
+        if (refusal) return { refusal }
+      }
       return tx.supplierCreditNote.create({
       data: {
         poId: po.id,
@@ -5786,6 +5802,7 @@ export async function recordSupplierFreightCreditNote(input: {
       select: { id: true },
       })
     })
+    if ('refusal' in creditNote) return { success: false, error: creditNote.refusal }
 
     revalidatePath(`/purchase-orders/${po.id}`)
     await logActivity({
@@ -5959,15 +5976,13 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
       if (disagreement) return { success: false, error: disagreement }
     }
     // REVERSE-CHARGE BILL: the credit is an amount against the bill's NET PAYABLE (what is owed to the supplier, without the VAT the bill accounts for itself), capped there together with
-    // the credits already against the bill. That ONE amount is split across the bill's lines and is the Xero credit lines (exclusive net, each line's booked code, so Xero self-accounts the
+    // the credits already posted against the bill. That ONE amount is split across the bill's lines and is the Xero credit lines (exclusive net, each line's booked code, so Xero self-accounts the
     // VAT the way the bill did), the allocation to the bill and the transit movement. Local-only credits are not Xero figures and are left alone.
     let reverseChargePlan: Exclude<ReturnType<typeof planReverseChargeSupplierCredit>, string> | null = null
     if (shouldQueueXero && billHasReverseCharge) {
       const payableForeign = billNetPayable(billTreatments, cn.currency)
-      const others = cn.purchaseInvoiceId
-        ? await db.supplierCreditNote.aggregate({ where: { purchaseInvoiceId: cn.purchaseInvoiceId, id: { not: cn.id } }, _sum: { amountForeign: true } })
-        : null
-      const availableForeign = Math.max(0, payableForeign - Number(others?._sum.amountForeign ?? 0))
+      const others = cn.purchaseInvoiceId ? await postedSupplierCreditForeign(db, cn.purchaseInvoiceId, cn.id) : 0
+      const availableForeign = Math.max(0, payableForeign - others)
       const creditForeign = Number(cn.amountForeign)
       if (creditForeign > availableForeign + 0.0001) return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE(payableForeign.toFixed(2), availableForeign.toFixed(2)) }
       const planned = planReverseChargeSupplierCredit({ amount: creditForeign, lines: billTreatments, currency: cn.currency })
@@ -6157,6 +6172,21 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
         await tx.$queryRaw`SELECT id FROM purchase_orders WHERE id = ${cn.poId} FOR UPDATE`
         await tx.$queryRaw`SELECT id FROM purchase_invoices WHERE id = ${cn.purchaseInvoiceId} FOR UPDATE`
         await assertNoPendingDeletion(cn.purchaseInvoiceId, tx)
+        // THE CAP, AGAIN, UNDER THE LOCKS AND BEFORE ANYTHING IS CLAIMED. Recording counts every note, but a draft reaches no ledger, so
+        // posting counts the notes already POSTED (never this one): an unposted draft must not block another, since a draft cannot be
+        // deleted and two that together exceed the bill would otherwise both be stuck. A reverse-charge credit is also held to the net
+        // payable of the booked lines it is sent on.
+        const lockedCapBill = await tx.purchaseInvoice.findUnique({ where: { id: cn.purchaseInvoiceId }, select: CREDIT_CAP_BILL_SELECT })
+        if (!lockedCapBill) return { overCap: 'The bill this credit note is against no longer exists, so it was not posted. It is still a draft.' }
+        const stored = supplierCreditCeilingForeign(lockedCapBill, cn.currency)
+        const ceiling = reverseChargePlan ? Math.min(stored, billNetPayable(billTreatments, cn.currency)) : stored
+        const posted = await postedSupplierCreditForeign(tx, cn.purchaseInvoiceId, cn.id)
+        if (exceedsCreditRoom(cn.amountForeign, ceiling, posted)) {
+          return {
+            overCap: `This bill can be credited up to ${ceiling.toFixed(2)} and ${posted.toFixed(2)} is already posted, so at most `
+              + `${Math.max(0, ceiling - posted).toFixed(2)} more can be posted. This credit note of ${Number(cn.amountForeign).toFixed(2)} was not posted and is still a draft.`,
+          }
+        }
       }
       const claimed = await tx.supplierCreditNote.updateMany({
         where: { id, status: 'DRAFT' },
@@ -6285,7 +6315,7 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
       }
       return true
     }, STOCK_TX_OPTIONS)
-    let posted: boolean
+    let posted: boolean | { overCap: string }
     try {
       posted = await postSupplierCreditNoteTransaction()
     } catch (declined) {
@@ -6313,6 +6343,7 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
       return { success: false, error: declined.operatorMessage }
     }
     if (!posted) return { success: false, error: 'Credit note is already posted' }
+    if (typeof posted === 'object') return { success: false, error: posted.overCap }
     const creditNoteShadowed = creditNoteOutcome.outcome !== undefined && isShadowedOutcome(creditNoteOutcome.outcome)
 
     revalidatePath(`/purchase-orders/${cn.poId}`)

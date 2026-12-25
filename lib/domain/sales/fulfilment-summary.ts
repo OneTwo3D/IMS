@@ -93,7 +93,7 @@ export function canRefundOrder(input: {
 export const FINISH_THROUGH_ALLOCATED_STATUSES: ReadonlySet<string> = new Set(['PROCESSING', 'ON_HOLD'])
 
 export const FINISH_WITHDRAWAL_REFUSAL =
-  'This order carries an EU withdrawal request, so it cannot be marked as shipped from here. Deal with the request first.'
+  'This order carries an EU withdrawal request that is not decided yet, so it cannot be marked as shipped from here. Deal with the request first.'
 
 /**
  * Whether the order page offers "Mark as shipped": every parcel has left, nothing is still owed, and the order has not
@@ -105,11 +105,11 @@ export function canMarkShipped(input: {
   outstandingQty: number | null
   /** The server refuses a status change on an archived order. */
   archived: boolean
-  /** A withdrawal hold or an approved withdrawal: the server does not take such an order through ALLOCATED. */
-  withdrawalRequest?: boolean
+  /** A withdrawal hold whose request is not approved: the server does not take such an order through ALLOCATED. */
+  withdrawalUndecided?: boolean
 }): boolean {
   return !input.archived
-    && (IN_FULFILMENT.has(input.status) || (FINISH_THROUGH_ALLOCATED_STATUSES.has(input.status) && !input.withdrawalRequest))
+    && (IN_FULFILMENT.has(input.status) || (FINISH_THROUGH_ALLOCATED_STATUSES.has(input.status) && !input.withdrawalUndecided))
     && input.shipmentStatuses.length > 0
     && input.shipmentStatuses.every((status) => status === 'SHIPPED')
     && input.outstandingQty === 0
@@ -138,10 +138,12 @@ export const NOTHING_TO_ALLOCATE_NOTICE =
  * The confirm of "Mark as shipped". The dispatch e-mail and the WooCommerce completion both depend on settings and on the
  * shop order, so neither is promised.
  */
-export function markShippedConfirmText(shopOrder: boolean, status?: string): string {
+export function markShippedConfirmText(shopOrder: boolean, status?: string, withdrawalApproved?: boolean): string {
   return 'Mark this order as shipped?\n\nNothing is left to send. The customer may get a dispatch e-mail.'
     + (status === 'ON_HOLD' ? ' This releases the hold.' : '')
-    + (shopOrder
+    + (shopOrder && withdrawalApproved
+      ? ' The EU withdrawal request was approved, so IMS does not ask WooCommerce to complete the shop order; it keeps its status there.'
+      : shopOrder
       ? ' For a shop order IMS also asks WooCommerce to complete it. Nothing is sent while sending to WooCommerce is on hold, and an order that is cancelled or fully refunded in WooCommerce is left as it is.'
       : '')
 }

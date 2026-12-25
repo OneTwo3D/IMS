@@ -32,10 +32,14 @@ export async function scheduleManualStatusPush(
   })
 }
 
-/** After the commit: one un-awaited attempt on the job enqueued with the flip. A no-op for a null reference. */
-export function attemptShoppingStatusPushAfterCommit(input: { orderId: string; job: ShoppingStatusPushRef }): void {
-  if (!input.job) return
-  void processShoppingOrderStatusPushes({ idempotencyKeys: [input.job.key] })
+/**
+ * After the commit: one attempt on the job enqueued with the flip. A no-op for a null reference. Callers leave the returned promise
+ * un-awaited; it never rejects, and settles when the attempt has ended, for a caller that has another push to make after it.
+ */
+export function attemptShoppingStatusPushAfterCommit(input: { orderId: string; job: ShoppingStatusPushRef }): Promise<void> {
+  if (!input.job) return Promise.resolve()
+  return processShoppingOrderStatusPushes({ idempotencyKeys: [input.job.key] })
+    .then(() => undefined)
     .catch((error) => {
       console.error(error)
       void logActivity({

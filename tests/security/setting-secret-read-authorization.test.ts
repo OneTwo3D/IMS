@@ -417,7 +417,7 @@ test('a seeded legacy plaintext sensitive row is readable, masked, by ADMIN and 
       // getSetting has no step-up gate, so it must never return the credential itself.
       assert.equal(
         await getSetting(key),
-        `${plaintext.slice(0, 4)}****`,
+        key === 'backup_sftp_password' ? '****' : `${plaintext.slice(0, 4)}****`,
         `${key} must be readable, masked, by a principal WITH the settings permission`,
       )
 
@@ -457,14 +457,13 @@ test('a seeded legacy plaintext sensitive row is readable, masked, by ADMIN and 
   assert.ok(checked >= 2, `expected at least 2 keys, checked ${checked}`)
 })
 
-test('getSetting never returns the backup target secrets decrypted, even to an ADMIN (masked: first 4 chars + ****)', async () => {
+test('getSetting never returns the backup target secrets decrypted, even to an ADMIN (a fixed mask, no characters)', async () => {
   currentRole = 'ADMIN'
   const { getSetting } = await import('@/app/actions/settings')
   for (const key of ['backup_s3_secret_key', 'backup_sftp_password', 'backup_sftp_private_key']) {
     seededSettingRows.set(key, `seeded-secret-for-${key}`)
     const value = await getSetting(key)
-    assert.equal(value, 'seed****', key)
-    assert.equal(String(value).includes('secret-for'), false, key)
+    assert.equal(value, '****', key)
   }
   seededSettingRows.delete('backup_s3_secret_key')
   assert.equal(await getSetting('backup_s3_secret_key'), null)

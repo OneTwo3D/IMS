@@ -67,7 +67,7 @@ test('Mark as shipped needs every parcel dispatched and nothing owed', () => {
       for (const outstandingQty of [null, 0, 3]) {
         const expected = ['ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING'].includes(status) && name === 'all' && outstandingQty === 0
         const withdrawn = expected && !['ON_HOLD', 'PROCESSING'].includes(status)
-        assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty, archived: false, withdrawalRequest: true }), withdrawn, `withdrawal ${status} ${name} ${outstandingQty}`)
+        assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty, archived: false, withdrawalUndecided: true }), withdrawn, `withdrawal ${status} ${name} ${outstandingQty}`)
         assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty, archived: false }), expected, `${status} ${name} ${outstandingQty}`)
         assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty, archived: true }), false, 'an archived order cannot change status')
       }
@@ -114,4 +114,12 @@ test('the parcels give the order their tracking numbers in despatch order, once 
   )
   assert.deepEqual(parcelCompletionFields([{ trackingNumber: null, shippedAt: null }]), { trackingNumber: null, shippedAt: null })
   assert.match(markShippedConfirmText(false, 'ON_HOLD'), /This releases the hold\.$/)
+})
+
+test('the confirm of Mark as shipped promises no WooCommerce completion after an approved withdrawal', () => {
+  const approved = markShippedConfirmText(true, 'ON_HOLD', true)
+  assert.match(approved, /This releases the hold\. The EU withdrawal request was approved, so IMS does not ask WooCommerce to complete the shop order/)
+  assert.doesNotMatch(approved, /IMS also asks WooCommerce/)
+  assert.match(markShippedConfirmText(true, 'ON_HOLD'), /IMS also asks WooCommerce to complete it/)
+  assert.doesNotMatch(markShippedConfirmText(false, 'ON_HOLD', true), /WooCommerce/)
 })
