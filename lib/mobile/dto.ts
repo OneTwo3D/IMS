@@ -1,3 +1,4 @@
+import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { effectiveLineEta } from '@/lib/domain/purchasing/line-eta'
 import { loadPurchaseOrderLineOutstandingQty, requirePoLineOutstandingQty } from '@/lib/domain/inventory/po-line-landed-quantity'
@@ -126,7 +127,7 @@ export type TransferForReceipt = ExpectedTransfer & {
 
 export type PoForReceipt = ExpectedPo & {
   destinationWarehouseId: string
-  lines: { id: string; productId: string; sku: string; name: string; barcode: string | null; qtyOrdered: string; qtyOutstanding: string }[]
+  lines: { id: string; productId: string; sku: string; name: string; barcode: string | null; qtyOrdered: string; qtyOutstanding: string; qtyAwaitingReplacement: string }[]
 }
 
 export const SHORT_RESOLUTIONS = ['COMING_LATER', 'SUPPLIER_REFUND', 'WRITTEN_OFF'] as const
@@ -146,6 +147,8 @@ export type ShortLine = {
   qtyOrdered: string
   qtyReceived: string
   qtyShort: string
+  /** Of `qtyShort`, the replacements the supplier still has to send. */
+  qtyAwaitingReplacement: string
   since: string | null
   comingLater: { qty: string; note: string | null; at: string } | null
 }
@@ -191,15 +194,24 @@ export function toCatalogueItem(p: { id: string; sku: string; name: string; barc
   return { id: p.id, sku: p.sku, name: p.name, barcode: p.barcode, mpn: p.mpn, imageUrl: p.imageUrl, active: p.lifecycleStatus !== 'ARCHIVED' }
 }
 
-type LineForOutstanding = { id: string; qty: unknown; qtyReceived: unknown; qtyReopened: unknown; qtyReplaced: unknown; po: { status: PurchaseOrderStatus } }
+type LineForOutstanding = {
+  id: string
+  qty: Prisma.Decimal
+  qtyReceived: Prisma.Decimal
+  qtyReopened: Prisma.Decimal
+  qtyReplaced: Prisma.Decimal
+  po: { status: PurchaseOrderStatus }
+}
 
 /** Ordered minus landed, from the shared loader, so units a warehouse alignment already brought in are not offered again. */
 async function outstandingFor<T extends LineForOutstanding>(lines: T[]) {
   const byLine = await loadPurchaseOrderLineOutstandingQty(
     db,
-    lines.map((line) => ({ id: line.id, qty: line.qty as never, qtyReopened: line.qtyReopened as never, qtyReplaced: line.qtyReplaced as never, qtyReceived: line.qtyReceived as never, poStatus: line.po.status })),
+    lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
   )
-  return (lineId: string) => requirePoLineOutstandingQty(byLine, lineId).total
+  const of = (lineId: string) => requirePoLineOutstandingQty(byLine, lineId)
+  // `total` is what is still to arrive, replacements included; `awaiting` is the replacements in it.
+  return Object.assign((lineId: string) => of(lineId).total, { awaiting: (lineId: string) => of(lineId).awaitingReplacement })
 }
 
 /** Product cards in the order of `ids`; ids that do not exist are left out. */
@@ -356,6 +368,7 @@ export async function loadPoForReceipt(id: string): Promise<{ destinationWarehou
         barcode: line.product.barcode,
         qtyOrdered: line.qty.toString(),
         qtyOutstanding: outstanding(line.id).toString(),
+        qtyAwaitingReplacement: outstanding.awaiting(line.id).toString(),
       })),
     },
   }

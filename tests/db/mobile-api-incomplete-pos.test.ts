@@ -17,7 +17,7 @@ mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {}
 
 const keys = (value: object) => Object.keys(value).sort()
 const LINE_KEYS = [
-  'barcode', 'comingLater', 'imageUrl', 'name', 'poId', 'poLineId', 'productId', 'qtyOrdered', 'qtyReceived', 'qtyShort',
+  'barcode', 'comingLater', 'imageUrl', 'name', 'poId', 'poLineId', 'productId', 'qtyAwaitingReplacement', 'qtyOrdered', 'qtyReceived', 'qtyShort',
   'reference', 'since', 'sku', 'supplier',
 ]
 
