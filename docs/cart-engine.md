@@ -284,7 +284,7 @@ In this order:
 | `baseCurrency` | the organisation row, as the rate lookup finds it | throws |
 | `products` | `products`, one per basket product that exists, and the parents of its variants | a product without a row has no fact (`product_unavailable`) |
 | categories and brands | the shop's catalogue (`deps.catalogue`, once) with `wooTermsOf` | see below |
-| `fx` | `fx_rates` at `pricedAt` (the plain rate) and `cart_currency_surcharges` | `{ ok: false }`: no rate, a refused rate, or a setting that does not parse |
+| `fx` | `fx_rates` at `pricedAt` (the plain rate) and `cart_currency_surcharges` | `{ ok: false }`: no rate, a rate that is too old, a refused rate, or a setting that does not parse |
 | `thresholdFx` | the plain rates of the threshold currency (EUR for the EU and Monaco, NOK for Norway) over the quote currency; no surcharge | `{ ok: false }` |
 | `taxRates` | the active rates usable for sales, ordered by country, category, name and id | throws (database) |
 | `freeShipping` | `cart_free_shipping_methods` | `{ ok: false }` when it does not parse |
@@ -299,6 +299,8 @@ In this order:
 | `balances` | the balance provider, asked about all the codes, only when an accepted code is store credit and there is a line and a known country | see below |
 
 The settings are read as their rows, never through the helper that lets an environment variable stand in.
+
+- **Age of a rate.** A rate the engine looks up itself (the quote currency and the threshold rate) may be at most 7 days older than `pricedAt` (24-hour periods, inclusive; `CART_FX_MAX_RATE_AGE_DAYS`, the limit of the reconciliation pack). A rate pinned by hand (`manualOverride`) that is still the latest of its currency has no limit, as there. An older rate is `no_exchange_rate`. The age is measured from `pricedAt`, so quoting a past order later changes nothing; only an order placed in a gap of more than 7 days in `fx_rates` gets no rate. A replay that takes the rate from the order looks nothing up and has no limit.
 
 - **Unknown categories and brands are not "none".** Where a basket product's terms are not known (or the catalogue cannot be read) and a discount rule in date at `pricedAt` filters by category or brand, or takes the cheapest in categories, the rules become a refusal (`product_terms_unknown`). A coupon that includes or excludes categories becomes `unsupported`. Without such a need the quote goes on. The shipping request carries category ids, so shipping is then not asked: `{ ok: false, reason: 'error', code: 'product_terms_unknown' }`.
 - **Variants.** A variant with no HS code, country of origin, weight or size of its own takes its parent's, field by field. A product is `sellable` when its status allows it and it is active. The length is the stored depth. `originCodes` and `shippingClass` come from the shop's catalogue (helper plugin 1.7.0): the origin codes of the product's `origin` terms (a variant: its parent's; `[]` where it has none, null where the shop did not tell) and the slug of the shipping class (a variant without one has its parent's). `virtual` is the product's or variation's own flag (null where the shop did not tell). `isBackorder` is always false: no published product of the shop allows backorders.

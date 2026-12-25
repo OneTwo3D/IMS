@@ -34,8 +34,8 @@ const vatRow = (countryCode: string, rate: string) => ({
 const RATES = [vatRow('gb', '0.2'), vatRow('de', '0.19'), vatRow('es', '0.21'), vatRow('no', '0.25')]
 const FX: Record<string, string> = { EUR: '1.173', NOK: '13.5', USD: '1.25' }
 
-function fakeDb(products: Row[], settings: Record<string, string> = {}) {
-  const fxRows = Object.entries(FX).map(([toCurrency, rate], i) => ({ fromCurrency: 'GBP', toCurrency, rate: dec(rate), fetchedAt: new Date('2026-11-30T00:00:00Z'), source: 'manual', manualOverride: false, seq: BigInt(i) }))
+function fakeDb(products: Row[], settings: Record<string, string> = {}, pinned = false) {
+  const fxRows = Object.entries(FX).map(([toCurrency, rate], i) => ({ fromCurrency: 'GBP', toCurrency, rate: dec(rate), fetchedAt: new Date('2026-11-30T00:00:00Z'), source: 'manual', manualOverride: pinned, seq: BigInt(i) }))
   return {
     product: { findMany: async ({ where }: { where: { id: { in: string[] } } }) => products.filter((p) => where.id.in.includes(p.id as string)) },
     // The query is asserted, not imitated: the database test runs it for real, and only where that suite is enabled.
@@ -165,6 +165,20 @@ test('the fx fact is the plain rate as stored with the surcharge of the currency
   const bad = setup({ settings: { cart_currency_surcharges: 'nonsense' } })
   assert.deepEqual((await gatherQuoteFacts({ ...input, currency: 'EUR' }, bad.deps)).fx, { ok: false })
   assert.equal((await gatherQuoteFacts(input, bad.deps)).fx!.ok, true)
+})
+
+test('an exchange rate more than 7 days older than the pricing instant is no rate, unless it is pinned by hand', async () => {
+  // The rows are of 30 November, midnight.
+  const at = (pricedAt: string, currency: string, over: Setup = {}) => gatherQuoteFacts(to('DE', { currency, pricedAt }), setup(over).deps)
+  const exactly = await at('2026-12-07T00:00:00.000Z', 'USD')
+  assert.deepEqual([exactly.fx!.ok, exactly.thresholdFx!.ok], [true, true])
+  const older = await at('2026-12-07T00:00:00.001Z', 'USD')
+  assert.deepEqual([older.fx, older.thresholdFx], [{ ok: false }, { ok: false }])
+  assert.equal((await at('2027-03-01T00:00:00.000Z', 'GBP')).fx!.ok, true, 'the base currency needs no rate')
+  const pinned = { deps: { db: fakeDb([row('p1')], {}, true) } }
+  assert.equal((await at('2027-03-01T00:00:00.000Z', 'USD', pinned)).fx!.ok, true)
+  const result = incomplete(await quote({ ...input, currency: 'USD', pricedAt: '2026-12-08T00:00:00.000Z' }, setup().deps))
+  assert.ok(result.reasons.includes('no_exchange_rate'))
 })
 
 test('the threshold rate comes from the two base rates, without the surcharge', async () => {

@@ -1,6 +1,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { resolveFxRatesToBase } from '@/lib/currencies/fx-lookup'
+import { R7_FX_MAX_RATE_AGE_DAYS } from '@/lib/reconciliation-pack/constants'
 import { isValidCurrencyCode } from '@/lib/currencies/fx-select'
 import type { db } from '@/lib/db'
 import { EU27 } from '@/lib/domain/accounting/eu-vat-regime'
@@ -160,12 +161,20 @@ async function readBaseCurrency(client: QuoteDeps['db']): Promise<string> {
   return base
 }
 
-/** 1 base unit in each currency at the instant, the plain stored rates; null where there is none that can be used. */
+/**
+ * The greatest age, in 24-hour periods and inclusive, of a stored rate at the pricing instant: the limit the reconciliation pack already uses (R7),
+ * with its one exemption, a rate pinned by hand that is still the latest of its currency.
+ */
+export const CART_FX_MAX_RATE_AGE_DAYS = R7_FX_MAX_RATE_AGE_DAYS
+
+/** 1 base unit in each currency at the instant, the plain stored rates; null where there is none that can be used, or only one that is too old. */
 async function baseRates(client: QuoteDeps['db'], currencies: string[], at: Date, baseCurrency: string) {
   const outcomes = await resolveFxRatesToBase(client, { currencies, asOf: at, baseCurrency })
   return (currency: string) => {
     const outcome = outcomes.get(currency)
-    return outcome?.ok ? outcome : null
+    if (!outcome?.ok) return null
+    const tooOld = !outcome.manualOverride && at.getTime() - outcome.fetchedAt.getTime() > CART_FX_MAX_RATE_AGE_DAYS * 86_400_000
+    return tooOld ? null : outcome
   }
 }
 
