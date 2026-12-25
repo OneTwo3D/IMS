@@ -610,9 +610,6 @@ function dailyBatchSyncEvidence(
  * Any other refund (after the deferral, legacy gross totals, or an unknown time) keeps the old skip.
  */
 function refundsAllNettedIntoDeferral(order: SalesOrderAccountingRow): boolean {
-  if (order.refunds.length === 0) return true
-  const deferredAt = order.revenueDeferredDate == null ? null : new Date(order.revenueDeferredDate).getTime()
-  if (deferredAt == null || Number.isNaN(deferredAt)) return false
   return order.refunds.every((refund) => refundNettedIntoDeferral(order, refund))
 }
 

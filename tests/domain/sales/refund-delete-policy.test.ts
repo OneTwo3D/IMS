@@ -50,6 +50,7 @@ test('every refusal reads as operator wording, names its remedy and never carrie
     refundDeleteRefusals.inTransitReturn(),
     refundDeleteRefusals.warehouseReleaseInFlight(),
     refundDeleteRefusals.legacyBasis(),
+    refundDeleteRefusals.orderClosedShort(),
     refundDeleteRefusals.exchangeRefund(),
   ]
   for (const refusal of all) {

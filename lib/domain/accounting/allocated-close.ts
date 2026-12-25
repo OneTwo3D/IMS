@@ -189,7 +189,6 @@ async function reportAllocatedNotClosed(tx: Prisma.TransactionClient, orderId: s
   const entry = balance > 0 ? 'DR Inventory / CR Allocated Inventory' : 'DR Allocated Inventory / CR Inventory'
   // What the ledger holds depends on whether the journal got there, which IMS cannot see: one entry for each case.
   const debit = (balance + credited).toFixed(2)
-  const posted = `If all £${debit} of it was posted, by that journal or another way, post ${entry} £${Math.abs(balance).toFixed(2)} by hand if the difference is real.`
   const notPosted = credited > PENNY
     ? ` If none of it was posted, do not post that entry; the correction is DR Allocated Inventory / CR Inventory £${credited.toFixed(2)}, what has already been credited. If only part of it was posted, post the difference between that part and the £${credited.toFixed(2)} credited: DR Inventory / CR Allocated Inventory if the part is larger, DR Allocated Inventory / CR Inventory if it is smaller.`
     : ' If none of it was posted, do not post any entry.'
@@ -214,7 +213,7 @@ async function reportAllocatedNotClosed(tx: Prisma.TransactionClient, orderId: s
       action: ALLOCATED_NOT_CLOSED_ACTION,
       tag: 'accounting',
       level: 'WARNING',
-      description: withLedgerCheck(`Nothing is left to ship on this order, but IMS did not close its Allocated Inventory: ${cause}. Counting that journal as posted, by IMS's records £${Math.abs(balance).toFixed(2)} would be left ${balance > 0 ? 'in' : 'overdrawn on'} the account. The daily batch does not come back to this. ${first}${refunds} Then check the order's journals in the ledger. ${posted}${notPosted} If you have already posted a correction for an earlier warning on this order, post only the difference between it and the entry that applies. Ignore this if you have already posted it.`),
+      description: withLedgerCheck(`Nothing is left to ship on this order, but IMS did not close its Allocated Inventory: ${cause}. Counting that journal as posted, by IMS's records £${Math.abs(balance).toFixed(2)} would be left ${balance > 0 ? 'in' : 'overdrawn on'} the account. The daily batch does not come back to this. ${first}${refunds} Then check the order's journals in the ledger. If all £${debit} of it was posted, by that journal or another way, post ${entry} £${Math.abs(balance).toFixed(2)} by hand if the difference is real.${notPosted} If you have already posted a correction for an earlier warning on this order, post only the difference between it and the entry that applies. Ignore this if you have already posted it.`),
       metadata: { orderId, balance, credited },
     },
   })
