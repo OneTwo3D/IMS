@@ -54,6 +54,66 @@ test.describe('inventory product types', () => {
     await expect(page.getByRole('heading', { name: 'Kit Components' })).toHaveCount(0)
   })
 
+  test('keeps the chosen type and status after a refused save, and asks before stock tracking changes', async ({ page }) => {
+    test.setTimeout(120_000)
+    const barcode = `E2E${Date.now()}`
+    const other = await createInventoryProduct(page, { type: 'SIMPLE' })
+    await page.goto(`${other.productHref}?edit=1`)
+    await page.getByLabel('Barcode / EAN').fill(barcode)
+    await page.getByRole('button', { name: /save product/i }).click()
+    await page.waitForTimeout(1500)
+    await page.goto(`${other.productHref}?edit=1`)
+    await expect(page.getByLabel('Barcode / EAN')).toHaveValue(barcode)
+
+    // The New Product dialog keeps the choices as well.
+    await page.goto('/inventory')
+    await page.getByRole('button', { name: /add product/i }).click()
+    await page.getByRole('heading', { name: 'New Product' }).waitFor()
+    await page.getByLabel('SKU *').fill(`E2E-REFUSED-${barcode}`)
+    await page.getByLabel('Name *').fill('E2E refused product')
+    await page.getByLabel('Type *').selectOption('NON_INVENTORY')
+    await page.locator('#lifecycleStatus').selectOption('DRAFT')
+    await page.getByLabel('Barcode / EAN').fill(barcode)
+    await page.getByRole('button', { name: /save product/i }).click()
+    await expect(page.locator('#barcode-error')).toBeVisible()
+    await expect(page.getByLabel('Type *')).toHaveValue('NON_INVENTORY')
+    await expect(page.locator('#lifecycleStatus')).toHaveValue('DRAFT')
+
+    const service = await createInventoryProduct(page, { type: 'NON_INVENTORY' })
+    // Through the Edit link, as a person does: only a form rendered in the browser (not by the server) lost its values.
+    await page.goto(service.productHref)
+    await page.getByRole('link', { name: 'Edit', exact: true }).click()
+    await page.locator('#lifecycleStatus').selectOption('EOL')
+    await page.getByLabel('Barcode / EAN').fill(barcode)
+    await page.getByRole('button', { name: /save product/i }).click()
+    await expect(page.locator('#barcode-error')).toBeVisible()
+    await expect(page.getByLabel('Type *')).toHaveValue('NON_INVENTORY')
+    await expect(page.locator('#lifecycleStatus')).toHaveValue('EOL')
+
+    // Saving again without touching a field must post the same type: refused for the barcode again, no question.
+    const again = page.waitForResponse((response) => response.request().method() === 'POST' && response.url().includes('/inventory/'))
+    await page.getByRole('button', { name: /save product/i }).click()
+    expect((await again).request().postData()).toContain('NON_INVENTORY')
+    await expect(page.locator('#barcode-error')).toBeVisible()
+    await expect(page.getByText('Start tracking stock for this product?')).toHaveCount(0)
+
+    // A real change asks; Cancel saves nothing, confirming does.
+    await page.getByLabel('Barcode / EAN').fill('')
+    await page.getByLabel('Type *').selectOption('SIMPLE')
+    await page.getByRole('button', { name: /save product/i }).click()
+    await expect(page.getByText('Start tracking stock for this product?')).toBeVisible()
+    await page.getByRole('button', { name: 'Cancel' }).click()
+    await expect(page.getByText('Start tracking stock for this product?')).toHaveCount(0)
+    await page.getByRole('button', { name: /save product/i }).click()
+    const saved = page.waitForResponse((response) => response.request().method() === 'POST' && response.url().includes('/inventory/'))
+    await page.getByRole('button', { name: 'Change type and save' }).click()
+    await saved
+    await page.waitForTimeout(1500)
+    await page.goto(`${service.productHref}?edit=1`)
+    await expect(page.getByLabel('Type *')).toHaveValue('SIMPLE')
+    await expect(page.locator('#lifecycleStatus')).toHaveValue('EOL')
+  })
+
   test('blocks transforms when stock exists or sales orders are still open', async ({ page }) => {
     const stockBlocked = await createInventoryProduct(page, { type: 'SIMPLE' })
     await addStockAdjustment(page, stockBlocked.sku, 2, DEFAULT_WAREHOUSE_CODE)

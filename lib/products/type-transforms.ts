@@ -1,5 +1,8 @@
 import { ProductType, type Prisma } from '@/app/generated/prisma/client'
-import { findKitConversionRefusal } from '@/lib/products/kit-component-policy'
+import { collectFulfillmentAffectedRootProducts } from '@/lib/products/component-graph-edit-guard'
+import { unbookedNoShipmentOrderWhere, unjournaledKitOrderWhere } from '@/lib/domain/accounting/unbooked-orders'
+import { findKitConversionRefusal, isKitIgnoredComponentType } from '@/lib/products/kit-component-policy'
+import { stockTrackingChange, type StockTrackingChange } from '@/lib/products/stock-tracking-change'
 import { db } from '@/lib/db'
 
 const OPEN_SALES_ORDER_STATUSES = ['DRAFT', 'PENDING_PAYMENT', 'ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING'] as const
@@ -24,6 +27,7 @@ const TRANSFORMABLE_TYPES = new Set<ProductType>([ProductType.SIMPLE, ProductTyp
 export type ProductStructureClient = Pick<
   typeof db,
   'product' | 'productComponent' | 'stockLevel' | 'salesOrderLine' | 'purchaseOrderLine' | 'productionOrder' | 'stockTransferLine'
+  | 'stockMovement' | 'costLayer' | 'salesOrder'
 >
 
 type ProductStructureInput = {
@@ -38,6 +42,11 @@ type ProductStructureInput = {
    * structure decided against a state that no longer exists.
    */
   client?: ProductStructureClient
+  /**
+   * Allow SIMPLE <-> NON_INVENTORY on a product without a parent. Only the product editor passes this:
+   * the CSV import and the WooCommerce sync keep refusing.
+   */
+  allowStockTrackingChange?: boolean
 }
 
 type CurrentProductShape = {
@@ -54,6 +63,8 @@ export type ProductStructureValidationResult =
       normalizedParentId: string | null
       clearComponents: boolean
       clearExternalMapping: boolean
+      /** Set when this is a SIMPLE <-> NON_INVENTORY change. */
+      stockTrackingChange?: StockTrackingChange
     }
   | {
       ok: false
@@ -364,6 +375,149 @@ export async function findProductsWithTransformBlockers(
   return blocked
 }
 
+/** Up to three document numbers, then "and N more". */
+function nameSome(values: string[]): string {
+  const unique = [...new Set(values)].sort()
+  const more = unique.length > 3 ? ` and ${unique.length - 3} more` : ''
+  return `${unique.slice(0, 3).join(', ')}${more}`
+}
+
+/** The total of the nonzero quantities, or each of them when their signs differ; '' when all are zero. */
+function describeQuantities(quantities: number[]): string {
+  const nonzero = quantities.filter((quantity) => quantity !== 0)
+  if (nonzero.length === 0) return ''
+  if (nonzero.some((quantity) => quantity < 0) && nonzero.some((quantity) => quantity > 0)) return nonzero.join(' and ')
+  return String(Number(nonzero.reduce((sum, quantity) => sum + quantity, 0).toFixed(6)))
+}
+
+/** "open order 1" / "open orders 1, 2". */
+function namedDocuments(noun: string, values: string[]): string {
+  return `${noun}${new Set(values).size === 1 ? '' : 's'} ${nameSome(values)}`
+}
+
+const openOrderSelect = { orderId: true, order: { select: { orderNumber: true, externalOrderNumber: true } } } as const
+
+function orderRef(line: { orderId: string; order: { orderNumber: string | null; externalOrderNumber: string | null } }): string {
+  return line.order.orderNumber ?? line.order.externalOrderNumber ?? line.orderId.slice(0, 8)
+}
+
+/**
+ * What stops a product starting (NON_INVENTORY -> SIMPLE) or stopping (SIMPLE -> NON_INVENTORY) stock
+ * tracking, as clauses that complete "while this product ...". Empty = allowed.
+ *
+ * Starting needs a product with no stock history; an open purchase order with nothing received is fine,
+ * the goods are booked in as stock later. Stopping needs no stock and no open document; closed history
+ * does not block. A read that fails throws, so a caller inside a transaction fails closed.
+ */
+async function findStockTrackingChangeBlockers(
+  client: ProductStructureClient,
+  productId: string,
+  change: StockTrackingChange,
+): Promise<string[]> {
+  const reasons: string[] = []
+
+  // Row by row: quantities in different warehouses must not cancel each other out.
+  const stock = await client.stockLevel.findMany({
+    where: { productId, OR: [{ quantity: { not: 0 } }, { reservedQty: { not: 0 } }] },
+    select: { quantity: true, reservedQty: true },
+  })
+  const onHand = describeQuantities(stock.map((row) => Number(row.quantity)))
+  const reserved = describeQuantities(stock.map((row) => Number(row.reservedQty)))
+  if (onHand) reasons.push(`has stock on hand (${onHand})`)
+  if (reserved) reasons.push(`has reserved stock (${reserved})`)
+
+  if (change === 'start') {
+    const movements = await client.stockMovement.count({ where: { productId } })
+    const layers = await client.costLayer.count({ where: { productId } })
+    if (movements > 0 || layers > 0) reasons.push('has stock history')
+  } else if (await client.costLayer.count({ where: { productId, remainingQty: { gt: 0 } } }) > 0) {
+    reasons.push('has stock left in its cost records')
+  }
+
+  const salesLines = await client.salesOrderLine.findMany({
+    where: { productId, order: { status: { in: [...OPEN_SALES_ORDER_STATUSES] } } },
+    select: openOrderSelect,
+  })
+  if (salesLines.length > 0) reasons.push(`is on ${namedDocuments('open order', salesLines.map(orderRef))}`)
+
+  const purchaseLines = await client.purchaseOrderLine.findMany({
+    where: change === 'start'
+      ? { productId, OR: [{ qtyReceived: { gt: 0 } }, { receiptLines: { some: {} } }] }
+      : { productId, po: { status: { in: [...OPEN_PURCHASE_ORDER_STATUSES] } } },
+    select: { po: { select: { reference: true } } },
+  })
+  if (purchaseLines.length > 0) {
+    const references = purchaseLines.map((line) => line.po.reference)
+    reasons.push(change === 'start'
+      ? `has goods received on ${namedDocuments('purchase order', references)}`
+      : `is on ${namedDocuments('open purchase order', references)}`)
+  }
+
+  const production = await client.productionOrder.findMany({
+    where: {
+      status: { in: [...OPEN_PRODUCTION_ORDER_STATUSES] },
+      OR: [
+        { outputProductId: productId },
+        { outputProduct: { productComponents: { some: { componentId: productId } } } },
+      ],
+    },
+    select: { reference: true },
+  })
+  if (production.length > 0) {
+    reasons.push(`is on ${namedDocuments('open manufacturing order', production.map((order) => order.reference))}`)
+  }
+
+  const transferLines = await client.stockTransferLine.findMany({
+    where: { productId, transfer: { status: { in: [...OPEN_TRANSFER_STATUSES] } } },
+    select: { transfer: { select: { reference: true } } },
+  })
+  if (transferLines.length > 0) {
+    reasons.push(`is on ${namedDocuments('open stock transfer', transferLines.map((line) => line.transfer.reference))}`)
+  }
+
+  // A kit's order lines need its stock-tracked components (lib/products/kit-component-policy.ts), so
+  // this change alters what an open order for a kit, or for a kit of that kit, requires.
+  const kitIds = (await collectFulfillmentAffectedRootProducts(client, productId)).filter((id) => id !== productId)
+  if (kitIds.length > 0) {
+    const kitLines = await client.salesOrderLine.findMany({
+      where: { productId: { in: kitIds }, order: { status: { in: [...OPEN_SALES_ORDER_STATUSES] } } },
+      select: { ...openOrderSelect, product: { select: { sku: true } } },
+    })
+    if (kitLines.length > 0) {
+      const kits = kitLines.map((line) => line.product?.sku ?? '')
+      reasons.push(`is part of ${namedDocuments('kit', kits)} on ${namedDocuments('open order', kitLines.map(orderRef))}`)
+    }
+  }
+
+  // Closed orders the daily batch has not finished, which this change would leave unbooked or book without cost.
+  const unbooked = await client.salesOrder.findMany({
+    where: {
+      status: { notIn: [...OPEN_SALES_ORDER_STATUSES] },
+      OR: [unbookedNoShipmentOrderWhere(productId), ...(kitIds.length > 0 ? [unjournaledKitOrderWhere(kitIds)] : [])],
+    },
+    select: { id: true, orderNumber: true, externalOrderNumber: true },
+  })
+  if (unbooked.length > 0) {
+    const orders = unbooked.map((order) => orderRef({ orderId: order.id, order }))
+    reasons.push(`is on ${namedDocuments('order', orders)}, which ${new Set(orders).size === 1 ? 'is' : 'are'} not fully booked in the accounts yet`)
+  }
+
+  // A kit must keep at least one stock-tracked component (same policy).
+  if (change === 'stop') {
+    const usedIn = await client.productComponent.findMany({
+      where: { componentId: productId, product: { type: ProductType.KIT } },
+      select: { product: { select: { sku: true, productComponents: { select: { componentId: true, component: { select: { type: true } } } } } } },
+    })
+    const emptied = usedIn
+      .filter((row) => row.product.productComponents
+        .every((c) => c.componentId === productId || isKitIgnoredComponentType(c.component.type)))
+      .map((row) => row.product.sku)
+    if (emptied.length > 0) reasons.push(`is the only stock item in ${namedDocuments('kit', emptied)}`)
+  }
+
+  return reasons
+}
+
 export async function validateProductStructureChange(
   input: ProductStructureInput,
 ): Promise<ProductStructureValidationResult> {
@@ -428,6 +582,19 @@ export async function validateProductStructureChange(
   if (current) {
     const typeChanged = current.type !== input.type
     const parentChanged = (current.parentId ?? null) !== normalizedParentId
+
+    const trackingChange = input.allowStockTrackingChange && !current.parentId && !normalizedParentId
+      ? stockTrackingChange(current.type, input.type)
+      : null
+    if (trackingChange) {
+      const reasons = await findStockTrackingChangeBlockers(client, current.id, trackingChange)
+      if (reasons.length > 0) {
+        const message = `Cannot change product type while this product ${reasons.join('; ')}`
+        return { ok: false, fieldErrors: { type: [message] }, message }
+      }
+      // The same single product in the shop before and after: its mapping and links stay.
+      return { ok: true, current, normalizedParentId, clearComponents: false, clearExternalMapping: false, stockTrackingChange: trackingChange }
+    }
 
     if ((typeChanged || parentChanged) && (!TRANSFORMABLE_TYPES.has(current.type) || !TRANSFORMABLE_TYPES.has(input.type))) {
       return {

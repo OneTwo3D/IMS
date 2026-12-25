@@ -16,7 +16,7 @@ import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
  * A line that never ships: a NON_INVENTORY product, or a mirrored storefront fee line. A goods line with no product
  * (not matched in IMS) may be physical, so it does not count. The same rule as `hasNoPhysicalLines` in the storefront completion.
  */
-const NEVER_SHIPS_LINE = {
+export const NEVER_SHIPS_LINE = {
   OR: [
     { productId: { not: null }, product: { is: { type: 'NON_INVENTORY' } } },
     { productId: null, externalFeeItemId: { not: null } },

@@ -75,7 +75,8 @@ import type { ProductType } from '@/app/generated/prisma/client'
  *   NON_INVENTORY — protected. It means "not stock-tracked" — a service, a fee, a shipping
  *     line. Converting it to SIMPLE silently gives it inventory semantics: stock levels,
  *     allocation, COGS. WooCommerce's `simple` says nothing whatsoever about whether IMS
- *     tracks stock for it. The editor refuses this transformation outright too.
+ *     tracks stock for it. Only a person can change it, in the product editor, and only for a
+ *     product with no stock history (lib/products/type-transforms.ts).
  */
 const CONNECTOR_TRANSFORMABLE_TYPES: ReadonlySet<ProductType> = new Set<ProductType>(['SIMPLE'])
 

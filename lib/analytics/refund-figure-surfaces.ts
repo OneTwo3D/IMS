@@ -533,6 +533,13 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
       'Hands the configured unearned revenue account code to the release of a parked refund reversal. An account setting on a ledger posting, not a figure.',
   },
   {
+    file: 'lib/domain/accounting/unbooked-orders.ts',
+    figures: ['revenueDeferredDate', 'unearnedRevenueAmount'],
+    treatment: 'not-refund-sensitive',
+    reason:
+      'Filters only: finds closed orders whose deferral the daily batch has not finished, so the product editor can refuse a stock tracking change. Neither field is read back, summed, netted or rendered.',
+  },
+  {
     file: 'lib/domain/sales/allocation-service.ts',
     figures: ['revenueDeferralBasis', 'revenueDeferralUnwindOwedAt', 'revenueDeferralUnwoundAmount', 'revenueDeferredDate', 'revenueDeferralUnwindInvoiceId'],
     treatment: 'not-refund-sensitive',
