@@ -56,10 +56,10 @@ test('shipping on a manual order with no VAT Rate chosen takes the products\' ra
     await expect(vatRate).toHaveValue(standard.id)
     await expect(edit.getByTestId('shipping-vat-rate')).toContainText('the chosen VAT Rate')
     await expect(edit.getByTestId('shipping-vat-differs')).toHaveCount(0)
-    await vatRate.selectOption(reduced.id)
-    await expect(edit.getByTestId('shipping-vat-differs')).toHaveText(`Shipping uses ${reduced.name} (5%), the products use ${standard.name} (20%).`)
+    await edit.locator('tbody tr').first().locator('select').selectOption(reduced.id)
+    await expect(edit.getByTestId('shipping-vat-differs')).toHaveText(`Shipping uses ${standard.name} (20%), the products use ${reduced.name} (5%).`)
     await vatRate.selectOption('')
-    await expect(edit.getByTestId('shipping-vat-rate')).toContainText('from the products')
+    await expect(edit.getByTestId('shipping-vat-rate')).toHaveText(`VAT on shipping: ${reduced.name} (5%), from the products.`)
   } finally {
     await db.taxRate.updateMany({ where: { id: { in: [standard.id, reduced.id] } }, data: { active: false } })
     await db.$disconnect()
