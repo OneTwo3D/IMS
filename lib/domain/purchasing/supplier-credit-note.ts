@@ -76,7 +76,7 @@ export function validateRecordSupplierCreditNote(params: {
 
 /** What an operator can do about a draft that no longer fits its bill. */
 export const supplierCreditDraftRemedy = (isReturnGenerated: boolean) => (isReturnGenerated
-  ? 'It was drafted by a supplier return, so it cannot be discarded: if the bill is wrong, correct the bill.'
+  ? 'It was drafted by a supplier return, so it cannot be discarded. If the supplier has already lowered the bill for the returned goods, leave the draft unposted; otherwise, if the bill is wrong, correct the bill.'
   : 'Discard the draft on this purchase order, then record a credit note for an amount that fits.')
 
 /**

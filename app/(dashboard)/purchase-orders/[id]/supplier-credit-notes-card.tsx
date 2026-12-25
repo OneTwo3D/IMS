@@ -160,7 +160,7 @@ export function SupplierCreditNotesCard({
         title="Discard draft credit note"
         description={discarding && (
           <p>
-            Discard the draft credit note {discarding.creditNoteNumber ?? discarding.reference} of {currency} {discarding.amountForeign.toFixed(2)}?
+            Discard the draft credit note {discarding.creditNoteNumber ?? discarding.reference ?? ''} of {currency} {discarding.amountForeign.toFixed(2)}{discarding.reason ? ` (${discarding.reason})` : ''}?
             It is removed from this purchase order and cannot be restored.
           </p>
         )}

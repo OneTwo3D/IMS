@@ -6394,9 +6394,9 @@ export async function discardSupplierCreditNote(poId: string, creditNoteId: stri
       if (cn.status !== 'DRAFT' || cn.postedAt || cn.accountingCreditNoteId) return alreadyPosted
       const queued = await tx.accountingSyncLog.count({ where: { referenceType: 'SupplierCreditNote', referenceId: input.creditNoteId } })
       if (queued > 0) return 'This credit note has been queued to accounting, so it cannot be discarded.'
-      // The return's GR/IR debit is cleared only by the credit the return itself drafted, and nothing can draft it again.
+      // The return's GR/IR debit is cleared only by the credit the return itself drafted, and only a further return on the bill would draft it again.
       if (cn.isReturnGenerated) {
-        return 'This credit note was drafted by a supplier return, and IMS cannot draft it a second time, so it cannot be discarded.'
+        return 'This credit note was drafted by a supplier return, so it cannot be discarded: IMS does not draft it again for the same return.'
       }
       const deleted = await tx.supplierCreditNote.deleteMany({ where: { id: input.creditNoteId, poId: input.poId, status: 'DRAFT' } })
       if (deleted.count === 0) return alreadyPosted
