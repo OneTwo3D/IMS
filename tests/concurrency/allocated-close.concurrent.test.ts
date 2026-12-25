@@ -280,6 +280,19 @@ test('a refund still waiting when the last shipment is journaled: it closes the 
   })
 })
 
+test('a finishing refund leaves alone what a dispatched, unjournaled shipment still has to relieve', { skip }, async () => {
+  await withWorld(TWO_WAREHOUSES, async (w) => {
+    await w.batch()
+    await w.ship([2])
+    await w.batch()
+    await w.ship([2])
+    await w.refund([1])
+    await w.batch()
+    await w.assertClosed('after the batch journals the last shipment')
+    assert.equal((await w.belowZeroWarnings()).length, 0)
+  })
+})
+
 test('closed once: further batch runs and a second refund add nothing', { skip }, async () => {
   await withWorld(TWO_WAREHOUSES, async (w) => {
     await w.batch()
