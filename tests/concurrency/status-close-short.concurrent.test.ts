@@ -396,7 +396,7 @@ for (const held of ['PROCESSING', 'ON_HOLD'] as const) {
 
       await s.db.salesOrder.update({ where: { id: s.orderId }, data: { withdrawalHoldAt: new Date() } })
       assert.equal((await buttons(s)).markShipped, false)
-      await refusedUnchanged(/EU withdrawal request/)
+      await refusedUnchanged(/EU withdrawal hold/)
       await s.db.salesOrder.update({ where: { id: s.orderId }, data: { withdrawalHoldAt: null } })
 
       await shopLink(t, s)

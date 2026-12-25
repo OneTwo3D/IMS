@@ -1,4 +1,5 @@
 import { Prisma } from '@/app/generated/prisma/client'
+import { FINISH_WITHDRAWAL_REFUSAL } from '@/lib/domain/sales/fulfilment-summary'
 import { awaitingShopPaymentRefusal } from '@/lib/domain/sales/awaiting-payment'
 import { mintDocumentNumber } from '@/lib/domain/numbering/mint'
 import { markWmsScopeDirtyInTx } from '@/lib/domain/wms/scope-dirty'
@@ -1697,6 +1698,8 @@ type OrderPromotionOutcome = {
   promotedFromStatus: string | null
   /** True when the order's shipments are not all SHIPPED (checked under the lock): nothing was decided. */
   notAllShipped: boolean
+  /** Set (the order's number) when a shop order with an approved EU withdrawal was flipped: nothing was asked of the shop. */
+  shopStatusToCheck: string | null
 }
 
 type OrderPromotionOptions = {
@@ -1725,11 +1728,12 @@ export async function promoteOrderIfFulfilledInTx(
   let fenceRefused: string | null = null
   let promotedFromStatus: string | null = null
   let notAllShipped = false
+  let shopStatusToCheck: string | null = null
   const shortfall = await (async (): Promise<OrderShipmentShortfallLine[] | null> => {
     await lockSalesOrder(tx, orderId)
     const currentOrder = await tx.salesOrder.findUnique({
       where: { id: orderId },
-      select: { status: true },
+      select: { status: true, withdrawalHoldAt: true, withdrawalApprovedAt: true, orderNumber: true, externalOrderNumber: true, shoppingLinks: { select: { id: true }, take: 1 } },
     })
     if (!currentOrder) return null
     if (['SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED'].includes(currentOrder.status)) return null
@@ -1795,6 +1799,14 @@ export async function promoteOrderIfFulfilledInTx(
       : null
     if (outstanding) return outstanding
 
+    // An EU withdrawal request that is not decided holds the order: a parcel recorded again, or a retried warehouse
+    // despatch, does not ship it. (The dispatch of a parcel is refused before it gets here.) "Record despatch" releases
+    // the hold first. An approved request keeps the hold marker and does not stop this.
+    if (currentOrder.withdrawalHoldAt && !currentOrder.withdrawalApprovedAt) {
+      fenceRefused = FINISH_WITHDRAWAL_REFUSAL
+      return null
+    }
+
     // The storefront verification this completion rests on is re-checked HERE, under the order lock, before the flip (the shipment
     // transaction checked it too, but this is a separate transaction and the link, binding or lines can change between the two).
     if (options?.fence) {
@@ -1822,14 +1834,17 @@ export async function promoteOrderIfFulfilledInTx(
     // INSERT into integration_outbox on this transaction's client, taken AFTER the order lock above — the
     // order row is the parent and is already held, and the outbox row is a leaf nothing else locks first
     // (see the lock-order note on the PR). No WooCommerce I/O here: the push happens after the commit.
-    if (options?.storefrontCompletion) {
+    // Not after an approved withdrawal: the shop order then keeps the status the approval gave it.
+    if (currentOrder.withdrawalApprovedAt) {
+      if (currentOrder.shoppingLinks?.length) shopStatusToCheck = currentOrder.orderNumber ?? currentOrder.externalOrderNumber ?? orderId
+    } else if (options?.storefrontCompletion) {
       const { scheduleShoppingOrderCompletion } = await import('@/lib/shopping')
       storefrontCompletionKey = await scheduleShoppingOrderCompletion(tx as never, { orderId, shippedAt })
     }
     orderReachedShipped = true
     return null
   })()
-  return { shortfall, fenceRefused, orderReachedShipped, storefrontCompletionKey, promotedFromStatus, notAllShipped }
+  return { shortfall, fenceRefused, orderReachedShipped, storefrontCompletionKey, promotedFromStatus, notAllShipped, shopStatusToCheck }
 }
 
 export async function reconcileOrderAfterShipment(
@@ -1865,6 +1880,11 @@ export async function reconcileOrderAfterShipment(
   // the commit (a rollback throws past the read). A retried callback overwrites it wholesale.
   const outcome = await runInTransaction(client, (tx) =>
     promoteOrderIfFulfilledInTx(tx, shipment.orderId, extra, options))
+
+  if (outcome.shopStatusToCheck) {
+    const { warnShopStatusAfterApprovedWithdrawal } = await import('@/lib/domain/sales/withdrawal-shop-warning')
+    await warnShopStatusAfterApprovedWithdrawal(shipment.orderId, outcome.shopStatusToCheck)
+  }
 
   return reconciliationResultFor(client, shipment.orderId, outcome)
 }

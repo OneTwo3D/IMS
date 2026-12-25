@@ -109,6 +109,7 @@ import { multiComponentTaxRateNames } from '@/lib/accounting/multi-component-war
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { enqueueStockSync } from '@/lib/shopping'
 import { pushShipmentCompletionToShopping, scheduleManualShipCompletion } from '@/lib/fulfillment/shipment-completion-push'
+import { warnShopStatusAfterApprovedWithdrawal } from '@/lib/domain/sales/withdrawal-shop-warning'
 import { attemptShoppingStatusPushAfterCommit, scheduleManualStatusPush, type ShoppingStatusPushRef } from '@/lib/fulfillment/order-status-push'
 import { isSellableProductStatus } from '@/lib/products/lifecycle'
 import {
@@ -3133,6 +3134,8 @@ export async function applySalesOrderStatusTransition(
     const pushStatusToShopping = ownsStorefrontStatus && so.shoppingLinks.length > 0
     let storefrontCompletionKey: string | null = null
     let releaseConfirmationAfterCommit: (() => Promise<void>) | null = null
+    // An approved withdrawal, read under the order lock: IMS may finish such an order, but writes no status to its shop order.
+    let withdrawalApproved = false
     if (!orderUpdated) {
       const transitionResult = await db.$transaction(async (tx) => {
         storefrontCompletionKey = null // a retried callback must not inherit an aborted attempt's key
@@ -3140,15 +3143,11 @@ export async function applySalesOrderStatusTransition(
         finalisationAllocation = null
         // Where a `throughAllocated` move started, decided on the status read under the order lock.
         let startedFrom: string | null = null
-        // An approved withdrawal, read under the order lock: IMS may finish such an order, but writes no status to its shop order.
-        let withdrawalApproved = false
+        withdrawalApproved = false
         if (throughAllocated) {
           await lockSalesOrder(tx, id)
-          const held = await tx.salesOrder.findUnique({ where: { id }, select: { status: true, withdrawalHoldAt: true, withdrawalApprovedAt: true } })
+          const held = await tx.salesOrder.findUnique({ where: { id }, select: { status: true } })
           if (held && FINISH_THROUGH_ALLOCATED_STATUSES.has(held.status)) {
-            // Only an UNDECIDED request refuses. Approval keeps the hold marker when its cancellation is refused (a parcel has left),
-            // and finishing such an order moves no goods; every check of the SHIPPED step still applies.
-            if (held.withdrawalHoldAt && !held.withdrawalApprovedAt) throw new Error(FINISH_WITHDRAWAL_REFUSAL)
             await updateSalesOrderStatusUnderLock(tx, { orderId: id, targetStatus: 'ALLOCATED' })
             startedFrom = held.status
           }
@@ -3170,8 +3169,13 @@ export async function applySalesOrderStatusTransition(
             if (targetStatus !== 'CANCELLED') {
               const fresh = await lockedTx.salesOrder.findUnique({
                 where: { id },
-                select: { withdrawalApprovedAt: true, status: true, isQuote: true },
+                select: { withdrawalHoldAt: true, withdrawalApprovedAt: true, status: true, isQuote: true },
               })
+              // No staff move reaches SHIPPED while a request is undecided, whatever status it starts from. Approval keeps the hold
+              // marker when its cancellation is refused (a parcel has left); such an order may be finished.
+              if (targetStatus === 'SHIPPED' && !bypassPermission && !authOnly && fresh?.withdrawalHoldAt && !fresh.withdrawalApprovedAt) {
+                throw new Error(FINISH_WITHDRAWAL_REFUSAL)
+              }
               withdrawalApproved = Boolean(fresh?.withdrawalApprovedAt)
               const freshQuoteRefusal = quoteStatusMoveRefused(fresh?.isQuote === true, targetStatus)
               if (freshQuoteRefusal) throw new PermanentStatusTransitionError(freshQuoteRefusal)
@@ -3388,6 +3392,9 @@ export async function applySalesOrderStatusTransition(
       description: `Updated sales order ${statusOrderRef} status to ${targetStatus}`,
       metadata: { orderNumber: statusOrderRef, previousStatus: previousStatusForLog, newStatus: targetStatus },
     })
+    if (targetStatus === 'SHIPPED' && withdrawalApproved && pushStatusToShopping) {
+      await warnShopStatusAfterApprovedWithdrawal(id, statusOrderRef)
+    }
 
     // Push status back to the order's shopping connector(s) (fire-and-forget).
     // b8i6.1: routed through the facade so it dispatches to the order's actual
@@ -3405,6 +3412,8 @@ export async function applySalesOrderStatusTransition(
       const complete = () => pushShipmentCompletionToShopping({
         orderId: id,
         completionKey: storefrontCompletionKey,
+        // Nothing queued will retry the tracking of an approved withdrawal's order.
+        reportTrackingFailure: withdrawalApproved && pushStatusToShopping,
       })
       // Neither attempt is awaited when both exist: a slow storefront must not hold up the answer. The cron retries either job.
       if (storefrontStatusPush && storefrontCompletionKey) void statusPushAttempt.then(complete)
