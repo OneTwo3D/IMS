@@ -28,6 +28,7 @@ import { fullReversalOrderTotal } from '@/lib/domain/accounting/invoice-order-to
 import type { WmsOrderStatusView } from '@/app/actions/wms-order-status'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
 import { enabledWmsConnectorId } from '@/lib/connectors/wms/enabled-connector'
+import { findNothingToShipOrderIds } from '@/lib/domain/accounting/no-shipment-release'
 import { findOrderShipmentShortfall } from '@/lib/domain/sales/shipment-service'
 import { FINISH_THROUGH_ALLOCATED_STATUSES, FINISH_WITHDRAWAL_REFUSAL, owedUnitsRefusal, parcelCompletionFields } from '@/lib/domain/sales/fulfilment-summary'
 import { findWaitingRefund, isWaitingRefund } from '@/lib/domain/sales/refund-staging-pending'
@@ -969,7 +970,12 @@ export type SoListResult = ListPage & {
 /** The fulfilment chip needs the order's remaining quantity only when every parcel has left yet the order has not advanced. */
 async function attachShipmentOutstanding(row: SoRow): Promise<void> {
   if (!['ALLOCATED', 'PICKING', 'PACKING'].includes(row.status) && !FINISH_THROUGH_ALLOCATED_STATUSES.has(row.status)) return
-  if (row.shipmentStatuses.length === 0 || row.shipmentStatuses.some((st) => st !== 'SHIPPED')) return
+  if (row.shipmentStatuses.some((st) => st !== 'SHIPPED')) return
+  if (row.shipmentStatuses.length === 0) {
+    // No parcel at all: nothing is owed only where the refunds took every unit that could ship.
+    if (row.refundStatus === 'PARTIAL' && (await findNothingToShipOrderIds(db, { id: row.id })).length > 0) row.shipmentOutstandingQty = 0
+    return
+  }
   const shortfall = await findOrderShipmentShortfall(db, row.id)
   row.shipmentOutstandingQty = (shortfall ?? []).reduce((sum, l) => sum + l.outstandingQty, 0)
 }
@@ -3253,7 +3259,9 @@ export async function applySalesOrderStatusTransition(
             }
             if (targetStatus === 'SHIPPED') {
               const shipmentCount = await lockedTx.shipment.count({ where: { orderId: id } })
-              if (shipmentCount === 0) {
+              // With no shipment the order can be shipped only when nothing is left to send: services, fees, a delivery
+              // charge and goods refunded before they went.
+              if (shipmentCount === 0 && (await findNothingToShipOrderIds(lockedTx, { id })).length === 0) {
                 throw new Error('Shipments are required before an order can be marked as shipped')
               }
               const unshipped = await lockedTx.shipment.count({ where: { orderId: id, status: { not: 'SHIPPED' } } })
@@ -5720,12 +5728,13 @@ export async function deleteSalesOrder(id: string): Promise<{ success: boolean; 
           lines: { select: { productId: true, qty: true } },
           // DELIBERATE EXCEPTION to the soft-delete filter (o3d-ngmt.22): a deleted refund still counts. The refund row (soft-deleted, not removed) keeps its foreign key to the
           // order, so the order cannot be deleted while one exists, and an order that was refunded and had it deleted is still not one to throw away.
-          _count: { select: { refunds: true, payments: true } },
+          _count: { select: { refunds: true, payments: true, returnCases: true } },
         },
       })
       if (!so) return { error: 'Order not found' }
       if (!['DRAFT', 'PENDING_PAYMENT', 'ALLOCATED'].includes(so.status)) return { error: 'Only draft, pending payment, or allocated orders can be deleted' }
       if (so._count.refunds > 0 || so._count.payments > 0) return { error: 'Cannot delete an order with refunds or payments' }
+      if (so._count.returnCases > 0) return { error: 'Cannot delete an order with a return case' }
 
       const blocker = await findSalesOrderDeleteBlocker(tx, id, {
         revenueDeferredDate: so.revenueDeferredDate,

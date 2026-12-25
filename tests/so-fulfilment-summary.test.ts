@@ -59,13 +59,14 @@ test('Refund is offered from Shipped on, on a partly shipped order not yet Shipp
   }
 })
 
+// With no parcel at all, the server reports 0 outstanding only where refunds took every unit that could ship.
 test('Mark as shipped needs every parcel dispatched and nothing owed', () => {
   const statuses = ['DRAFT', 'PENDING_PAYMENT', 'ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED']
   const parcels: Array<[string, string[]]> = [['none', []], ['none shipped', ['PENDING']], ['part', ['SHIPPED', 'PACKED']], ['part with a draft', ['SHIPPED', 'PENDING']], ['all', ['SHIPPED', 'SHIPPED']]]
   for (const status of statuses) {
     for (const [name, shipmentStatuses] of parcels) {
       for (const outstandingQty of [null, 0, 3]) {
-        const expected = ['ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING'].includes(status) && name === 'all' && outstandingQty === 0
+        const expected = ['ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING'].includes(status) && (name === 'all' || name === 'none') && outstandingQty === 0
         assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty, archived: false, withdrawalUndecided: true }), false, `withdrawal ${status} ${name} ${outstandingQty}`)
         assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty, archived: false }), expected, `${status} ${name} ${outstandingQty}`)
         assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty, archived: true }), false, 'an archived order cannot change status')

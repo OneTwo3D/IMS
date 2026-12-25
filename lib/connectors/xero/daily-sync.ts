@@ -3038,7 +3038,8 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           ])
           isTrueUpEligible = isFullyShippedNetOfRefunds(
             firstShipment.order.lines
-              .filter((line) => !!line.productId)
+              // A service or fee line never ships, so it cannot be what the true-up waits for.
+              .filter((line) => !!line.productId && graph.get(line.productId)?.type !== 'NON_INVENTORY')
               .map((line) => ({
                 orderedQty: Number(line.qty),
                 coveredQty: combinedCoverageByLine.get(line.id) ?? 0,
