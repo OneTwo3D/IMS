@@ -707,6 +707,28 @@ On a partly shipped line, a refund made in IMS with no return warehouse (not a c
 shipped first: it gets the unearned reversal and the Allocated Inventory reversal, not a COGS reversal. All other refunds
 count shipped units first.
 
+### Allocated Inventory is closed when an order finishes
+
+An order that has been refunded in part can leave a small amount on Allocated Inventory: the refund takes one unit's cost
+and a later shipment another, when the units were bought at different prices. Once nothing is left to ship on the order,
+IMS closes what it put on Allocated Inventory for it:
+
+- **On the last shipment**, the daily batch takes the whole amount still open off Allocated Inventory. COGS is still the
+  cost of the goods shipped; the difference is posted to Inventory in the same journal, on the line *Allocated Inventory
+  closed on the last shipment* (*Late landed cost on sold units (with any Allocated Inventory closing difference)* when
+  there is late landed cost in it too). The line is a debit or a credit, whichever way the difference goes.
+- **On a refund that finishes the order** (everything else is already journaled), the refund's journal moves what is left
+  from Allocated Inventory back to Inventory. A refund that has done this cannot be deleted in IMS.
+
+IMS leaves the balance as it is, as before, when it cannot prove from its own records what is open: the allocation journal
+is not confirmed as posted (for example it is still waiting in the sync queue when the last shipment is journaled), a
+refund of the order is still waiting for its accounting, the order shipped before it was paid, or a unit is still owed.
+Fully refunded orders are handled by the refund itself. Orders that finished before this change are not repaired.
+
+If the amount taken off the order is already **more** than was put on it, IMS posts nothing to put it back and writes a
+warning in the activity log (*allocated_inventory_close_below_zero*) naming the order and the amount. Check the order's
+journals in Xero and, if it is right, post DR Allocated Inventory / CR Inventory for that amount by hand.
+
 ### Settling a credit note: allocate it, or refund it (switch off by default)
 
 A credit note IMS posts to Xero is, on its own, left open: it is not applied to the invoice it credits and, when the customer was paid back, no refund leaves the bank in Xero. With the system switch `xero_credit_note_allocation_enabled` on (off by default; set it with `npm run settings:set`, see the installation guide), IMS settles each posted sales credit note once **both the credit note and its invoice are posted**. The settlement is its own sync row, type `CREDIT_NOTE_ALLOCATION`, with its own claim and its own outbox job; it shows on **Sync** like any other row and is processed whichever runner is configured.
