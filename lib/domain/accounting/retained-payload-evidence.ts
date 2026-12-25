@@ -49,7 +49,7 @@ const ONE_POSTING_PER_RECORD: ReadonlySet<string> = new Set([
  * posting past it:
  *   - a FAILED or CANCELLED row with no document id (nothing proves it never reached the ledger), for any type that creates a document;
  *   - additionally, a row naming a document, where the record has one posting of this type, so that posting is already there.
- * Null for a restating type. The ledger standing of what matches is judged by the caller's classifier, as for any other row.
+ * Null for a restating type. The ledger standing of what matches is judged by the caller's classifyPriorAttempts, as for any other row.
  */
 export function emptiedWithoutKeyWhere(scope: { type: string; referenceType: string }): Prisma.AccountingSyncLogWhereInput | null {
   if (RESTATING_TYPES.has(scope.type)) return null

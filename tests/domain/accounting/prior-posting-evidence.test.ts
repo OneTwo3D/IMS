@@ -191,10 +191,13 @@ test('[o3d-d0pd] the prior-attempt query carries NO status filter — that absen
   assert.equal('status' in where, false, 'a status filter here makes the whole classification vacuous')
   assert.equal(where.connector, 'xero')
   assert.equal(where.referenceId, 'refund-1')
-  assert.deepEqual(where.payload, {
+  // The key, or a row data retention emptied before it kept the key (retained-payload-evidence.ts).
+  assert.equal(where.OR?.length, 2)
+  assert.deepEqual(where.OR![0]!.payload, {
     path: ['_idempotencyKey'],
     equals: 'sales-order-refund:refund-1:cogs-reversal',
   })
+  assert.deepEqual(where.OR![1]!.backReferenceEvidenceCompactedAt, { not: null })
 })
 
 test('[o3d-d0pd] the select carries every column the verdict is reached from', () => {
