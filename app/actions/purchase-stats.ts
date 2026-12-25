@@ -1,5 +1,6 @@
 'use server'
 
+import { loadPurchaseOrderLineOutstandingQty, requirePoLineOutstandingQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { db } from '@/lib/db'
 import { requirePermission } from '@/lib/auth/server'
 import { assertPurchasingAnalyticsAccess } from '@/lib/security/purchasing-analytics-access'
@@ -57,7 +58,7 @@ export async function getPurchaseProductStats(dateFrom?: string, dateTo?: string
       supplier: { select: { name: true } },
       lines: {
         select: {
-          productId: true, qty: true, qtyReceived: true, qtyReturned: true,
+          id: true, productId: true, qty: true, qtyReceived: true, qtyReturned: true,
           totalBase: true, landedUnitCostBase: true,
           product: { select: { sku: true, name: true, type: true, stockUnit: true, barcode: true, mpn: true } },
         },
@@ -65,6 +66,11 @@ export async function getPurchaseProductStats(dateFrom?: string, dateTo?: string
     },
   })
   const incomingStatuses = new Set<string>(INCOMING_PO_STATUSES)
+  const incomingOutstanding = await loadPurchaseOrderLineOutstandingQty(
+    db,
+    pos.filter((po) => incomingStatuses.has(po.status))
+      .flatMap((po) => po.lines.map((l) => ({ id: l.id, qty: l.qty, qtyReceived: l.qtyReceived, poStatus: po.status }))),
+  )
 
   const map = new Map<string, PurchaseProductRow>()
   const suppliersByProduct = new Map<string, Set<string>>()
@@ -94,7 +100,7 @@ export async function getPurchaseProductStats(dateFrom?: string, dateTo?: string
       // closed after a short delivery — is committed history but NOT incoming, so it must not carry a
       // phantom balance here even though its ordered/received qty still counts above.
       if (incomingStatuses.has(po.status)) {
-        row.incomingQty += Math.max(0, Number(l.qty) - Number(l.qtyReceived))
+        row.incomingQty += requirePoLineOutstandingQty(incomingOutstanding, l.id).qtyNumber
       }
       row.totalBase += Number(l.totalBase)
       const landed = Number(l.landedUnitCostBase)

@@ -26,7 +26,7 @@ const ovr = (warehouseId: string, over: Partial<Ovr> = {}): Ovr => ({
 
 function client(levels: Level[], overrides: Ovr[] = []): ReplenishmentReportClient {
   return {
-    stockMovement: empty, purchaseOrderLine: empty, purchaseReceipt: empty,
+    stockMovement: empty, purchaseOrderLine: empty, wmsAsnLineMap: empty, purchaseReceipt: empty,
     salesOrderLine: empty, orderAllocation: empty, shipmentLine: empty, salesOrderRefundLine: empty, productionOrder: empty, bomItem: empty,
     product: {
       findMany: async () => [product],

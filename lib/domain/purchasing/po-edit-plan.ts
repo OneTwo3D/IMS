@@ -1,6 +1,6 @@
 import type { Prisma, PurchaseOrderStatus } from '@/app/generated/prisma/client'
 import { CONTRIBUTING_LANDED_COST_LINK_WHERE } from '@/lib/domain/purchasing/landed-cost-service'
-import { loadPurchaseOrderLineLandedQty, PO_LANDED_QTY_EPSILON } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { loadPurchaseOrderLineLandedQty, PO_LANDED_QTY_EPSILON, purchaseOrderLineUngatedRemainderNumber } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { findLiveAsnBlocks, type LiveAsnBlock } from '@/lib/domain/wms/po-receipt-asn-guard'
 
 /**
@@ -295,7 +295,7 @@ export function planLineAmend(facts: PoEditFacts, requested: readonly RequestedE
     const finalQtyByLine = new Map<string, number>()
     for (const k of keep) finalQtyByLine.set(k.fact.id, requested[k.requestIndex]!.qty)
     const outstandingLeft = create.length > 0
-      || [...finalQtyByLine.entries()].some(([lineId, qty]) => qty - (byId.get(lineId)?.landedQty ?? 0) > PO_LANDED_QTY_EPSILON)
+      || [...finalQtyByLine.entries()].some(([lineId, qty]) => purchaseOrderLineUngatedRemainderNumber({ lineQty: qty, landedQty: byId.get(lineId)?.landedQty ?? 0 }) > PO_LANDED_QTY_EPSILON)
     if (!outstandingLeft) {
       return { ok: false, error: 'This edit would leave nothing outstanding on the order. To drop the unreceived balance, use Close instead.' }
     }

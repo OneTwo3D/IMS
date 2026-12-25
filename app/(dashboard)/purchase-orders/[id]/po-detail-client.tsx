@@ -188,7 +188,7 @@ function ReceiveDialog({
         sku: l.sku,
         productName: l.productName,
         qtyOrdered: l.qty,
-        qtyAlreadyReceived: l.qtyReceived,
+        qtyAlreadyReceived: l.qtyArrived,
         qtyRemaining: l.qtyToReceive,
         qtyToReceive: l.qtyToReceive,
         warehouseId: defaultWarehouseId,
@@ -2030,9 +2030,9 @@ function RetirePoDialog({
 }) {
   const [isPending, startTransition] = useTransition()
   const [error, setError] = useState('')
-  const received = po.lines.reduce((sum, l) => sum + l.qtyReceived, 0)
+  const received = po.lines.reduce((sum, l) => sum + l.qtyArrived, 0)
   const ordered = po.lines.reduce((sum, l) => sum + l.qty, 0)
-  const due = po.lines.reduce((sum, l) => sum + Math.max(0, l.qty - l.qtyReceived), 0)
+  const due = po.lines.reduce((sum, l) => sum + l.qtyToReceive, 0)
   const hasReceived = received > 0
   const fullyReceived = hasReceived && due <= 0.0001
 
@@ -2187,9 +2187,9 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
   const hasBillableItems = hasBillableProduct || hasBillableCost
   const canBill = ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'RECEIVED', 'PARTIALLY_RETURNED', 'CLOSED'].includes(po.status) && hasBillableItems
   const canCancel = ['DRAFT', 'RFQ_SENT', 'QUOTE_RECEIVED', 'PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'PARTIALLY_RETURNED'].includes(po.status)
-  const receivedQtyTotal = po.lines.reduce((sum, l) => sum + l.qtyReceived, 0)
+  const arrivedQtyTotal = po.lines.reduce((sum, l) => sum + l.qtyArrived, 0)
   const orderedQtyTotal = po.lines.reduce((sum, l) => sum + l.qty, 0)
-  const closedShort = po.status === 'CLOSED' && receivedQtyTotal > 0 && po.lines.some((l) => l.qty - l.qtyReceived > 0.0001)
+  const closedShort = po.status === 'CLOSED' && arrivedQtyTotal > 0 && po.lines.some((l) => l.qtyNotArrived > 0.0001)
   const hasRemaining = po.lines.some((l) => l.qtyToReceive > 0)
   const hasReturnable = po.lines.some((l) => l.qtyReceived - l.qtyReturned > 0)
 
@@ -2295,7 +2295,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
             className="inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium bg-amber-100 text-amber-900 dark:bg-amber-900 dark:text-amber-100 border-amber-200"
             title="The unreceived balance was dropped. The goods received stay in stock at their cost."
           >
-            Closed short: received {receivedQtyTotal} of {orderedQtyTotal}
+            Closed short: received {arrivedQtyTotal} of {orderedQtyTotal}
           </span>
         )}
         {po.isInvoiced && po.status !== 'INVOICED' && (
@@ -2406,12 +2406,12 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
           )}
           {canClose && !editing && (
             <Button variant="secondary" size="sm" onClick={() => setRetireIntent('close')} disabled={isPending}>
-              <CheckCircle2 className="h-4 w-4 mr-1" />{receivedQtyTotal > 0 && hasRemaining ? 'Close short' : 'Close PO'}
+              <CheckCircle2 className="h-4 w-4 mr-1" />{arrivedQtyTotal > 0 && hasRemaining ? 'Close short' : 'Close PO'}
             </Button>
           )}
           {canCancel && !editing && (
             <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={() => setRetireIntent('cancel')} disabled={isPending}>
-              <Ban className="h-4 w-4 mr-1" />{receivedQtyTotal > 0 && hasRemaining ? 'Cancel balance' : 'Cancel PO'}
+              <Ban className="h-4 w-4 mr-1" />{arrivedQtyTotal > 0 && hasRemaining ? 'Cancel balance' : 'Cancel PO'}
             </Button>
           )}
         </div>

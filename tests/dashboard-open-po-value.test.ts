@@ -1,11 +1,42 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { outstandingPoValueBase } from '@/lib/domain/purchasing/outstanding-po-value'
+import { outstandingPoValueBase as valueBase } from '@/lib/domain/purchasing/outstanding-po-value'
+import { resolvePurchaseOrderLineLandedQty, resolvePurchaseOrderLineOutstandingQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 
 // o3d-1di: the 'Open POs' KPI must value only the OUTSTANDING (not-yet-received) portion of each
 // committed PO, and must use the canonical committed-incoming population (SHIPPED in, RFQ_SENT out).
+
+type Line = { qty: unknown; qtyReceived: unknown; unitCostBase: unknown; booked?: number; absorbed?: number }
+
+function outstandingPoValueBase(pos: Array<{ subtotalBase?: unknown; status?: string; lines: Line[] }>): number {
+  let n = 0
+  const byId = new Map()
+  const withIds = pos.map((po) => ({
+    subtotalBase: po.subtotalBase,
+    lines: po.lines.map((l) => {
+      const id = `l${n++}`
+      const landed = resolvePurchaseOrderLineLandedQty({
+        poLineId: id, qtyReceived: l.qtyReceived as number,
+        wmsAsnLines: [{ qtyAccountedViaSnapshot: l.booked ?? 0, qtyAccountedViaReceipt: l.absorbed ?? 0 }],
+      })
+      byId.set(id, resolvePurchaseOrderLineOutstandingQty({ lineQty: l.qty as number, landed, poStatus: po.status ?? 'PO_SENT' }))
+      return { id, qty: l.qty, unitCostBase: l.unitCostBase }
+    }),
+  }))
+  return valueBase(withIds, byId)
+}
+
+test('units booked in by the warehouse stock sync are no longer valued as still to come', () => {
+  const value = (line: Partial<Line>, status?: string) => outstandingPoValueBase([{ status, lines: [{ qty: 10, qtyReceived: 0, unitCostBase: 5, ...line }] }])
+  // Before this rule each of these read qty - qtyReceived: 50, 30, 30.
+  assert.equal(value({ booked: 4 }), 30, 'sync-booked')
+  assert.equal(value({ qtyReceived: 4, booked: 4, absorbed: 2 }), 20, 'partly folded into qtyReceived: landed 6')
+  assert.equal(value({ qtyReceived: 4, booked: 4, absorbed: 4 }), 30, 'wholly folded in: unchanged')
+  assert.equal(value({ qtyReceived: 12 }), 0, 'over-received: unchanged')
+  for (const status of ['CLOSED', 'CANCELLED']) assert.equal(value({ booked: 4 }, status), 0, status)
+})
 
 test('outstandingPoValueBase values only the un-received line qty', () => {
   // qty 10, received 0 @ £5 => £50 outstanding

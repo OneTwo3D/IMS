@@ -1,3 +1,5 @@
+import { requirePoLineOutstandingQty, type PurchaseOrderLineOutstandingQty } from '@/lib/domain/inventory/po-line-landed-quantity'
+
 // o3d-1di / o3d-27l.
 //
 // This lives OUTSIDE app/actions/dashboard.ts because that file carries 'use server', and a
@@ -26,8 +28,10 @@
 export function outstandingPoValueBase(
   pos: {
     subtotalBase?: unknown
-    lines: { qty: unknown; qtyReceived: unknown; unitCostBase: unknown }[]
+    lines: { id: string; qty: unknown; unitCostBase: unknown }[]
   }[],
+  /** Built by `loadPurchaseOrderLineOutstandingQty` over the same lines: units booked in by the warehouse stock sync have arrived. */
+  outstandingByLineId: ReadonlyMap<string, PurchaseOrderLineOutstandingQty>,
 ): number {
   let total = 0
   for (const po of pos) {
@@ -37,7 +41,7 @@ export function outstandingPoValueBase(
       const qty = Number(l.qty)
       const lineCost = Number(l.unitCostBase)
       grossGoods += qty * lineCost
-      outstandingGoods += Math.max(0, qty - Number(l.qtyReceived)) * lineCost
+      outstandingGoods += requirePoLineOutstandingQty(outstandingByLineId, l.id).qtyNumber * lineCost
     }
     if (grossGoods <= 0 || outstandingGoods <= 0) continue
     // Net goods after the header discount is the stored subtotalBase; fall back to the line gross when

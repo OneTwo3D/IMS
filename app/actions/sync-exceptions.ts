@@ -3742,7 +3742,7 @@ export async function recordRefundParkManually(
           : result.returnStock?.notBooked && result.returnStock.waiting
             ? ` The ${restockedUnits} returned unit(s) are not in stock yet: IMS books them when it finishes the refund's accounting.`
             : result.returnStock?.notBooked
-            ? ` The ${restockedUnits} returned unit(s) are NOT in stock yet: booking them failed. Use "Retry Accounting" on the order.`
+            ? ` The ${restockedUnits} returned unit(s) are NOT in stock yet: booking them failed. Use "Retry Accounting" on the order (this needs the permission to refund).`
             : (result.returnStock?.bookedUnits ?? 0) > 0
               ? ` ${result.returnStock!.bookedUnits} unit(s) were returned to stock.`
               : ` ${restockedUnits} unit(s) were refunded; this refund booked no stock itself (check the order).`) +

@@ -1,6 +1,6 @@
 import { db } from '@/lib/db'
 import { toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
-import { resolvePurchaseOrderLineLandedQty } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { resolvePurchaseOrderLineLandedQty, purchaseOrderLineUngatedRemainderQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { dateOnly } from '@/lib/domain/math/date-window'
 import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 import { isWmsAsnAwaitingUnits } from '@/lib/domain/wms/asn-awaiting-units'
@@ -89,7 +89,7 @@ export function resolveBackInStockDates(lines: BackInStockPoLine[], asnLines: Ba
   for (const line of lines) {
     const lineAsnRows = asnByLine.get(line.id) ?? []
     const landed = resolvePurchaseOrderLineLandedQty({ poLineId: line.id, qtyReceived: line.qtyReceived, wmsAsnLines: lineAsnRows })
-    let outstanding = toDecimal(line.qty).sub(landed.qty)
+    let outstanding = purchaseOrderLineUngatedRemainderQty({ lineQty: line.qty, landedQty: landed.qty })
     if (outstanding.lte(0)) continue
     for (const asnLine of lineAsnRows) {
       // closeAsnShort sets closedAt and leaves the status, so a closed-short ASN still reads PARTIALLY_BOOKED_IN: closedAt wins.

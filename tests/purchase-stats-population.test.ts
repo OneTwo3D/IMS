@@ -45,7 +45,7 @@ function po(sku: string, status: string, poSentAt: Date | null, qtyReceived = 0)
     type: 'GOODS', status, poSentAt,
     supplier: { name: 'Acme' },
     lines: [{
-      productId: `prod-${sku}`, qty: 10, qtyReceived, qtyReturned: 0,
+      id: `line-${sku}`, productId: `prod-${sku}`, qty: 10, qtyReceived, qtyReturned: 0,
       totalBase: 100, landedUnitCostBase: 0,
       product: { sku, name: `Product ${sku}`, type: 'SIMPLE', stockUnit: 'ea', barcode: null, mpn: null },
     }],
@@ -67,10 +67,14 @@ const ALL_POS = [
 ]
 
 let lastWhere: WhereShape | undefined
+/** wms_asn_line_maps rows: units the warehouse stock sync booked in (none unless a test says so). */
+let asnRows: Array<{ sourceLineId: string; qtyAccountedViaSnapshot: number; qtyAccountedViaReceipt: number }> = []
+const asnReads: unknown[] = []
 
 mock.module('@/lib/db', {
   namedExports: {
     db: {
+      wmsAsnLineMap: { findMany: async (args: unknown) => { asnReads.push(args); return asnRows } },
       purchaseOrder: {
         findMany: async ({ where }: { where: WhereShape }) => {
           lastWhere = where
@@ -116,6 +120,27 @@ test('Incoming is gated to still-incoming statuses — terminal POs carry no pha
   assert.equal(bySku.get('CLOSED-SENT')!.incomingQty, 0)
   // ...but their ordered qty is still committed history.
   assert.equal(bySku.get('RECEIVED-LEGACY')!.qtyOrdered, 10)
+})
+
+test('Incoming leaves out units the warehouse stock sync already booked in, with one read for all lines', async () => {
+  const getPurchaseProductStats = await loadStats()
+  asnRows = [
+    { sourceLineId: 'line-SENT', qtyAccountedViaSnapshot: 4, qtyAccountedViaReceipt: 0 },
+    { sourceLineId: 'line-SHIPPED', qtyAccountedViaSnapshot: 4, qtyAccountedViaReceipt: 4 },
+    { sourceLineId: 'line-PARTIAL', qtyAccountedViaSnapshot: 12, qtyAccountedViaReceipt: 0 },
+    { sourceLineId: 'line-CLOSED-SENT', qtyAccountedViaSnapshot: 4, qtyAccountedViaReceipt: 0 },
+  ]
+  asnReads.length = 0
+  try {
+    const bySku = new Map((await getPurchaseProductStats()).map((r) => [r.sku, r]))
+    assert.equal(bySku.get('SENT')!.incomingQty, 6, 'was 10')
+    assert.equal(bySku.get('SHIPPED')!.incomingQty, 10, 'a credit already folded into qtyReceived counts once, through qtyReceived')
+    assert.equal(bySku.get('PARTIAL')!.incomingQty, 0, 'more booked in than ordered floors at 0')
+    assert.equal(bySku.get('CLOSED-SENT')!.incomingQty, 0)
+    assert.equal(asnReads.length, 1, 'batched')
+  } finally {
+    asnRows = []
+  }
 })
 
 test('COMMITTED_PURCHASE_ORDER_WHERE excludes CANCELLED and CLOSED-without-order-evidence', () => {

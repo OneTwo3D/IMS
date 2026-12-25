@@ -142,6 +142,7 @@ The old **Reorder Forecast** page has been retired; its address now opens Reorde
 - **Sort order.** Highest suggested reorder quantity first, then by status and SKU.
 - **Per-warehouse thresholds.** When the **Warehouse** filter is set, each product is planned against that warehouse's own reorder point, safety stock and reorder quantity where one has been set on the product page (Inventory > product > **Reorder thresholds by warehouse**), and against the product's values for any field left blank. A row that uses at least one override shows a blue **Override** tag beside its Reorder point; hover it to see which fields are overridden. Safety stock also drives **Required receipt** and **Latest PO date**, so an overridden safety stock moves those dates too. With **no** Warehouse filter the page is the consolidated, all-warehouses view: stock is summed across warehouses and the product's values are used; a notice counts the products whose overrides were not applied, so choose a warehouse to plan against them. Draft POs and MOs generated from a warehouse-filtered page use the same thresholds. The CSV export keeps its existing columns; for a warehouse-filtered export the Reorder point, Safety stock and Configured reorder qty columns hold the resolved values.
 - **Whole numbers.** Available, inbound, reorder point and suggested quantities are shown and exported as whole units; the suggested quantity is rounded up.
+- **What counts as inbound.** For each open purchase order line: the quantity ordered less the quantity that has arrived, including units the warehouse stock sync has booked in before they appear as received on the order. Units returned to the supplier are not subtracted a second time, and a return does not by itself expect a replacement. **Open POs** in Purchasing Analytics counts the same way.
 - **Suggested quantity (order up to N weeks).** A product is suggested only once its available stock plus inbound open POs has dropped below its reorder point. The order then brings it back up to the reorder point plus **Weeks of supply** worth of forecast demand. A reorder quantity set on the product acts as a minimum lot size, and a reorder quantity of 0 opts the product out. Where a product has no demand the suggestion simply tops it up to the reorder point.
 - **Latest PO date and Required receipt.** For each row with sales demand, the page projects available stock day by day: today's available quantity, less the daily demand, plus each open purchase order on its expected delivery date. **Required receipt** is the first day that projection reaches **safety stock** (the day it reaches zero when the product has no safety stock). **Latest PO date** is that day minus the lead time, the last day a purchase order can be placed. This is the reorder point restated in dates: a product whose available stock equals its reorder point shows today as its Latest PO date, so the date columns and the Reorder point column cannot disagree. Dates are whole days (UTC), so a product less than one day of demand under its reorder point still shows today.
   - **Overdue.** A Latest PO date in the past is shown in red with an **Overdue** badge. A product already at or below safety stock has Required receipt of today.
@@ -261,7 +262,7 @@ These reports, **Purchase Statistics** (page, data and the `po_*` CSV exports) a
 
 | Report | What it shows |
 |---|---|
-| **Open POs** | Purchase orders not fully received, including expected dates, overdue flag, outstanding quantity/value, supplier, and days since sent. |
+| **Open POs** | Purchase orders not fully received, including expected dates, overdue flag, outstanding quantity/value, supplier, and days since sent. Outstanding is ordered less arrived (received, or booked in by the warehouse stock sync); a supplier return does not change it. |
 | **Supplier Performance** | On-time delivery, received-versus-ordered quantity variance, actual lead time, and supplier-level performance. |
 | **Purchase Price Variance** | Actual received cost compared with the prior received PO line for the same supplier/SKU. |
 | **Spend** | Received purchase-order spend by supplier, category, and month. |
@@ -336,6 +337,8 @@ Some legacy analytics pages remain available for continuity:
 - **Inventory Report**
 
 Each of these pages opens with its title and a **Period** line stating what the figures cover (these pages apply no date filter: sales and purchase figures cover all dates, Product Profitability shows the current and previous financial year) and the time zone dates are displayed in. A table with no rows shows "No data for this period", or, when filter rules are hiding every row, asks you to remove a filter rule. Nothing about the figures or the CSV exports changed.
+
+On **Purchase Statistics**, **Incoming** is what is still to come on sent, shipped and part-received orders: ordered less arrived. Units the warehouse stock sync has booked in count as arrived.
 
 The **Reorder Forecast** page has been retired; use [Reorder Planning](#reorder-planning).
 

@@ -6,6 +6,8 @@
  * on whom. This reads the shipment statuses only; it adds no stored state.
  */
 
+import { statusAcceptsManualRefund } from './refund-status-rule'
+
 export type FulfilmentTone = 'ready' | 'picking' | 'packed' | 'partial' | 'dispatched'
 
 export type FulfilmentSummary = { label: string; tone: FulfilmentTone }
@@ -47,15 +49,16 @@ export function summariseFulfilment(
  * The units an order still owes, for operator texts. A kit line has one shortfall entry per component, in component
  * units, so it is named once and without a number (a component count is not a number of kits).
  */
-export function describeOwedUnits(shortfall: ReadonlyArray<{ lineId: string; label: string; outstandingQty: number }>): string {
-  const byLine = new Map<string, { label: string; quantities: number[] }>()
+export function describeOwedUnits(shortfall: ReadonlyArray<{ lineId: string; label: string; outstandingQty: number; isKitPart?: boolean }>): string {
+  const byLine = new Map<string, { label: string; quantities: number[]; kit: boolean }>()
   for (const entry of shortfall) {
-    const line = byLine.get(entry.lineId) ?? { label: entry.label, quantities: [] }
+    const line = byLine.get(entry.lineId) ?? { label: entry.label, quantities: [], kit: false }
     line.quantities.push(entry.outstandingQty)
+    line.kit ||= entry.isKitPart === true
     byLine.set(entry.lineId, line)
   }
   return [...byLine.values()]
-    .map((line) => `${line.label} (${line.quantities.length === 1 ? `${line.quantities[0]} outstanding` : 'kit parts outstanding'})`)
+    .map((line) => `${line.label} (${!line.kit && line.quantities.length === 1 ? `${line.quantities[0]} outstanding` : 'kit parts outstanding'})`)
     .join(', ')
 }
 
@@ -80,8 +83,17 @@ export function canRefundOrder(input: {
   if (input.refundStatus === 'PARTIAL' || input.exchangeOffered) return true
   if (input.refundStatus === 'FULL') return false
   if (['SHIPPED', 'COMPLETED', 'DELIVERED'].includes(input.status)) return true
-  return input.partlyShipped && IN_FULFILMENT.has(input.status)
+  return input.partlyShipped && statusAcceptsManualRefund(input.status)
 }
+
+/**
+ * Statuses with no direct step to SHIPPED from which "Mark as shipped" goes through ALLOCATED: each is a legal step on its
+ * own, and the second keeps every check of the direct one.
+ */
+export const FINISH_THROUGH_ALLOCATED_STATUSES: ReadonlySet<string> = new Set(['PROCESSING', 'ON_HOLD'])
+
+export const FINISH_WITHDRAWAL_REFUSAL =
+  'This order carries an EU withdrawal request, so it cannot be marked as shipped from here. Deal with the request first.'
 
 /**
  * Whether the order page offers "Mark as shipped": every parcel has left, nothing is still owed, and the order has not
@@ -93,20 +105,42 @@ export function canMarkShipped(input: {
   outstandingQty: number | null
   /** The server refuses a status change on an archived order. */
   archived: boolean
+  /** A withdrawal hold or an approved withdrawal: the server does not take such an order through ALLOCATED. */
+  withdrawalRequest?: boolean
 }): boolean {
   return !input.archived
-    && IN_FULFILMENT.has(input.status)
+    && (IN_FULFILMENT.has(input.status) || (FINISH_THROUGH_ALLOCATED_STATUSES.has(input.status) && !input.withdrawalRequest))
     && input.shipmentStatuses.length > 0
     && input.shipmentStatuses.every((status) => status === 'SHIPPED')
     && input.outstandingQty === 0
 }
 
 /**
+ * What "Mark as shipped" copies from the parcels: their tracking numbers (joined as a despatch joins them) and the latest
+ * despatch time. Null where the parcels say nothing.
+ */
+export function parcelCompletionFields(
+  parcels: ReadonlyArray<{ trackingNumber: string | null; shippedAt: Date | null }>,
+): { trackingNumber: string | null; shippedAt: Date | null } {
+  const byDespatch = [...parcels].sort((a, b) => (a.shippedAt?.getTime() ?? 0) - (b.shippedAt?.getTime() ?? 0))
+  const numbers = [...new Set(byDespatch.map((parcel) => parcel.trackingNumber).filter((value): value is string => !!value))]
+  return {
+    trackingNumber: numbers.length > 0 ? numbers.join(', ') : null,
+    shippedAt: byDespatch.at(-1)?.shippedAt ?? null,
+  }
+}
+
+/** What Allocate says on a PROCESSING order that "Mark as shipped" is offered on: it succeeds and changes nothing. */
+export const NOTHING_TO_ALLOCATE_NOTICE =
+  'Nothing was allocated: every ordered unit has shipped or been refunded, so the order stays in Processing. Use Mark as shipped to finish it.'
+
+/**
  * The confirm of "Mark as shipped". The dispatch e-mail and the WooCommerce completion both depend on settings and on the
  * shop order, so neither is promised.
  */
-export function markShippedConfirmText(shopOrder: boolean): string {
+export function markShippedConfirmText(shopOrder: boolean, status?: string): string {
   return 'Mark this order as shipped?\n\nNothing is left to send. The customer may get a dispatch e-mail.'
+    + (status === 'ON_HOLD' ? ' This releases the hold.' : '')
     + (shopOrder
       ? ' For a shop order IMS also asks WooCommerce to complete it. Nothing is sent while sending to WooCommerce is on hold, and an order that is cancelled or fully refunded in WooCommerce is left as it is.'
       : '')

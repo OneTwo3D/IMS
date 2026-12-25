@@ -233,6 +233,7 @@ function hasSameShipmentLines(
 type OrderLeafQuantities = {
   /** Order line id -> the SKU/description an operator will recognise. */
   lineLabelById: Map<string, string>
+  lineProductById: Map<string, string | null>
   /**
    * Order lines whose product is not stock-tracked (a service, a fee, a delivery charge). They can
    * never be allocated or put on a shipment, so they are never "outstanding" for completion.
@@ -366,7 +367,8 @@ async function loadOrderLeafQuantities(
     }
   }
 
-  return { lineLabelById, untrackedLineIds, orderedByLeaf, refundedByLeaf, shippedByLeaf, plannedByLeaf }
+  const lineProductById = new Map(orderLines.map((line) => [line.id, line.productId]))
+  return { lineLabelById, lineProductById, untrackedLineIds, orderedByLeaf, refundedByLeaf, shippedByLeaf, plannedByLeaf }
 }
 
 /**
@@ -455,6 +457,8 @@ export type OrderShipmentShortfallLine = {
   refundedQty: number
   shippedQty: number
   outstandingQty: number
+  /** The short product is a component of the line's kit, so `outstandingQty` counts components, not kits. */
+  isKitPart: boolean
 }
 
 /**
@@ -492,7 +496,7 @@ export async function findOrderShipmentShortfall(
   })
   if (order?.refundStatus === 'FULL') return null
 
-  const { lineLabelById, untrackedLineIds, orderedByLeaf, refundedByLeaf, shippedByLeaf } =
+  const { lineLabelById, lineProductById, untrackedLineIds, orderedByLeaf, refundedByLeaf, shippedByLeaf } =
     await loadOrderLeafQuantities(client, orderId)
 
   const shortfall: OrderShipmentShortfallLine[] = []
@@ -521,6 +525,7 @@ export async function findOrderShipmentShortfall(
       refundedQty: shipmentBoundaryNumber(refundedQty),
       shippedQty: shipmentBoundaryNumber(shippedQty),
       outstandingQty: shipmentBoundaryNumber(outstandingQty),
+      isKitPart: lineProductById.get(lineId) !== productId,
     })
   }
   return shortfall.length > 0 ? shortfall : null
@@ -1059,7 +1064,7 @@ export async function reopenShipmentForRepack(
     if (releaseInstead && await tx.salesOrderRefund.count({ where: { orderId: shipment.orderId, deletedAt: null, accountingRetryRequired: true } }) > 0) {
       return {
         success: false as const,
-        error: `A refund on order ${orderRef} still has accounting to finish. Use "Retry Accounting" on the order, then reopen this parcel. Nothing was changed.`,
+        error: `A refund on order ${orderRef} still has accounting to finish. Use "Retry Accounting" on the order (this needs the permission to refund), then reopen this parcel. Nothing was changed.`,
       }
     }
 

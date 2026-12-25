@@ -27,7 +27,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu'
 import {
-  updateSalesOrderStatus, createRefund, retryRefundAccounting, cloneSalesOrder, deleteSalesOrder,
+  updateSalesOrderStatus, markSalesOrderShipped, createRefund, retryRefundAccounting, cloneSalesOrder, deleteSalesOrder,
   updateSalesOrderNotes, updateSalesOrderAddressesAndNotes, generateInvoiceNumber,
   addPayment, deletePayment, reverseLedgerPayment, releaseWithdrawalHold, closeOrderWithoutRefund, previewReturnExchange,
   type ReturnExchangeOffer, type ReturnExchangePreview, type SoDetail, type SoStatus,
@@ -56,7 +56,7 @@ import { BookArrivalDialog } from '@/components/returns/book-arrival-dialog'
 import { CompletedOrderLeftoversPanel } from './completed-order-leftovers-panel'
 import { PeggedBadge, SoPegsCard } from '@/components/sales/so-pegs-card'
 import type { SalesOrderPegRow } from '@/app/actions/pegging'
-import { summariseFulfilment, FULFILMENT_TONE_CLASS, canMarkShipped, canRefundOrder, markShippedConfirmText } from '@/lib/domain/sales/fulfilment-summary'
+import { summariseFulfilment, FULFILMENT_TONE_CLASS, canMarkShipped, canRefundOrder, markShippedConfirmText, NOTHING_TO_ALLOCATE_NOTICE } from '@/lib/domain/sales/fulfilment-summary'
 import { WAITING_REFUND_REFUSAL } from '@/lib/domain/sales/waiting-refund-text'
 import { nextStatusActions } from '@/lib/domain/sales/status-flow'
 import { orderPackingSlipAvailable, packingSlipUrl } from '@/lib/domain/sales/packing-slip-scope'
@@ -692,7 +692,7 @@ const AWAITING_PAYMENT_BLOCKED_TARGETS: readonly string[] = ['PICKING', 'PACKING
 // Allocation Panel
 // ---------------------------------------------------------------------------
 function AllocationPanel({
-  orderId, allocations, lines, warehouses, status, shipments, requirementsByLine, refundedByLine, awaitingPayment, onRefresh,
+  orderId, allocations, lines, warehouses, status, shipments, requirementsByLine, refundedByLine, awaitingPayment, nothingOwedNotice, onRefresh,
 }: {
   orderId: string
   /** An imported shop order with no payment recorded: stock may be reserved, but shipments cannot be created. */
@@ -704,6 +704,8 @@ function AllocationPanel({
   shipments: ShipmentRow[]
   requirementsByLine: Map<string, FulfillmentRequirementRow['requirements']>
   refundedByLine: Map<string, number>
+  /** Set when an allocation can only find nothing to do: said instead of a silent success. */
+  nothingOwedNotice?: string
   onRefresh: () => void
 }) {
   const [isPending, startTransition] = useTransition()
@@ -765,7 +767,7 @@ function AllocationPanel({
     return [{ ...l, committed, remaining, allocated, short, backorderEligible: l.oversellAllowed }]
   })
 
-  const visibleNotice = backorderLines.length > 0 ? notice : ''
+  const visibleNotice = backorderLines.length > 0 || (notice !== '' && notice === nothingOwedNotice) ? notice : ''
 
   function handleDeallocate() {
     setError('')
@@ -785,6 +787,8 @@ function AllocationPanel({
       if (result.success) {
         if ((result.unallocatedQty ?? 0) > 0) {
           setNotice(`${result.unallocatedQty} unit(s) remain unallocated; ${result.backorderLineCount ?? 0} line(s) are backorder eligible.`)
+        } else if (nothingOwedNotice && !result.allocationCount) {
+          setNotice(nothingOwedNotice)
         }
         onRefresh()
       } else {
@@ -1334,6 +1338,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; creditNoteNumber: string | null } | null>(null)
   const [visibleCols, setVisibleCols] = useState<Set<OptCol>>(new Set())
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const { promptReauth, stepUpDialog } = useStepUpReauth()
   /**
    * o3d-1vuv: a refusal from deletePayment, shown NEXT TO the receipt it refused rather than in the
@@ -1424,9 +1429,9 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
   // longer forces the lifecycle status to PARTIALLY_REFUNDED (epic stage 3).
   // An undispatched order is refundable here only to record an exchange (the one return that keeps the order alive), and only when the exchange is offered for it.
   // A partly shipped order is refundable too: refunding the units that will not be sent is how it gets finished.
-  const canRefund = canRefundOrder({ status: so.status, refundStatus: so.refundStatus, partlyShipped: so.partlyShipped === true, exchangeOffered: exchangeOffer?.offered === true })
+  const canRefund = hasPermission(currentUserRole, 'sales.refund') && canRefundOrder({ status: so.status, refundStatus: so.refundStatus, partlyShipped: so.partlyShipped === true, exchangeOffered: exchangeOffer?.offered === true })
   const showMarkShipped = hasPermission(currentUserRole, 'sales.process')
-    && canMarkShipped({ status: so.status, shipmentStatuses: shipments.map((shipment) => shipment.status), outstandingQty: so.shipmentOutstandingQty, archived: so.archived })
+    && canMarkShipped({ status: so.status, shipmentStatuses: shipments.map((shipment) => shipment.status), outstandingQty: so.shipmentOutstandingQty, archived: so.archived, withdrawalRequest: Boolean(so.withdrawalHoldAt) })
   const markShippedBlock = so.awaitingPayment ? AWAITING_PAYMENT_HINT : so.refundWaitingAccounting ? WAITING_REFUND_REFUSAL : null
   const canRetryRefundAccounting = hasPermission(currentUserRole, 'sales.refund')
   // Only goods that left can come back; also after a full refund, whose parcel may still be on its way.
@@ -1496,11 +1501,15 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
   }, [so.id, setAllocations, setShipments])
 
   function handleStatusChange(target: SoStatus) {
+    setNotice('')
     if (target === 'ALLOCATED') {
       setError('')
       startTransition(async () => {
         const result = await autoAllocateOrder(so.id)
-        if (result.success) { refreshAllocations(); router.refresh() }
+        if (result.success) {
+          if (so.status === 'PROCESSING' && showMarkShipped && !result.allocationCount && !result.unallocatedQty) setNotice(NOTHING_TO_ALLOCATE_NOTICE)
+          refreshAllocations(); router.refresh()
+        }
         else {
           if ((result.allocationCount ?? 0) > 0) refreshAllocations()
           setError(result.error ?? 'Failed')
@@ -1518,8 +1527,14 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
 
   // Not a STATUS_FLOW action: that would offer it in bulk too.
   function handleMarkShipped() {
-    if (!confirm(markShippedConfirmText(so.hasExternalSource))) return
-    handleStatusChange('SHIPPED')
+    if (!confirm(markShippedConfirmText(so.hasExternalSource, so.status))) return
+    setError('')
+    setNotice('')
+    startTransition(async () => {
+      const result = await markSalesOrderShipped(so.id)
+      if (result.success) router.refresh()
+      else setError(result.error ?? 'Failed')
+    })
   }
 
   function handleCancel() {
@@ -2033,6 +2048,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
       )}
 
       {error && <p className="text-sm text-destructive">{error}</p>}
+      {notice && <p role="status" className="text-sm text-muted-foreground">{notice}</p>}
       {/* o3d-1vuv: reverseLedgerPayment takes a FRESH session, so the step-up prompt has to be mounted. */}
       {stepUpDialog}
 
@@ -2316,6 +2332,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
           requirementsByLine={requirementsByLine}
           refundedByLine={refundedByLine}
           awaitingPayment={so.awaitingPayment}
+          nothingOwedNotice={so.status === 'PROCESSING' && showMarkShipped ? NOTHING_TO_ALLOCATE_NOTICE : undefined}
           onRefresh={() => { refreshAllocations(); router.refresh() }}
         />
       )}
