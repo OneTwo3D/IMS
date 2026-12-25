@@ -112,6 +112,7 @@ export type QuoteState = Omit<QuoteBody, 'engineVersion' | 'currency' | 'pricedA
   feesComplete: boolean // set by the duty step: every fee the quote owes is in `fees`
   totals: Partial<CompleteQuote['totals']>
   shippingNotNeeded: boolean // every line is virtual: there is no option to choose and the shipping is 0
+  shippingNotAsked: boolean // the shipping provider was not asked, because a rule or coupon already rules a complete quote out
   credit: CompleteQuote['credit']
   amountDue: Money | null
 }

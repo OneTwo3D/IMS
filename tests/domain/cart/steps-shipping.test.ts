@@ -3,7 +3,7 @@ import test from 'node:test'
 
 import type { ShippingOption } from '../../../lib/domain/cart/providers/types'
 import { computeQuote, emptyState, runSteps } from '../../../lib/domain/cart/quote/compute-quote'
-import { buildDutyRequest } from '../../../lib/domain/cart/quote/steps/duty-fees'
+import { applyDutyAndFees, buildDutyRequest } from '../../../lib/domain/cart/quote/steps/duty-fees'
 import { applyTaxTreatment } from '../../../lib/domain/cart/quote/steps/tax-treatment'
 import type { FreeShippingMethod } from '../../../lib/domain/cart/quote/free-shipping'
 import { toQuoteCurrency } from '../../../lib/domain/cart/quote/shop-rate'
@@ -387,6 +387,19 @@ test('where a rule or coupon already rules a complete quote out, no provider is 
     assert.deepEqual(result.reasons, ['unsupported_rule'])
     assert.deepEqual(result.trace.filter((t) => t.step === 4), [{ step: 4, code: 'shipping_not_asked', detail: { why: 'quote_incomplete' } }])
   }
+})
+
+test('the duty step knows from the state, not from the trace, that no shipping price was asked for', () => {
+  const { input, facts } = setup({})
+  const abroad = { ...input, shipTo: { country: 'US', postcode: '10001' } }
+  const delivered = { ddpCountries: ['US'], includeHandling: true, transportMode: 'courier' as const, preferentialRates: false, exportCountry: 'GB' }
+  const unasked = { ...facts, dutyConfig: delivered, rules: { ok: false as const, unsupported: [{ ruleId: '7', why: 'filter' as const }] }, shipping: undefined }
+  const state = runSteps(abroad, unasked, applyTaxTreatment)
+  assert.equal(state.shippingNotAsked, true)
+  assert.equal(runSteps(abroad, facts, applyTaxTreatment).shippingNotAsked, false)
+  const why = (from: typeof state) => applyDutyAndFees(from, abroad, unasked).trace.find((t) => t.code === 'duty_not_asked')?.detail
+  assert.deepEqual(why({ ...state, trace: [] }), { why: 'quote_incomplete' })
+  assert.deepEqual(why({ ...state, shippingNotAsked: false }), { why: 'shipping_not_chosen' })
 })
 
 test('an unknown country with every line refused gives both reasons', () => {

@@ -37,7 +37,7 @@ export function emptyState(): QuoteState {
   return {
     fxRateToBase: null, lines: [], fees: [], shipping: null, shippingOptions: [], treatment: null, rejectedCodes: [], businessIdUnverified: false,
     trace: [], reasons: [], details: [], acceptedCoupons: [], ordinaryCouponAccepted: false, freeShippingByCoupon: false, spendNotJudged: false, feesComplete: false,
-    totals: {}, shippingNotNeeded: false, credit: { applied: [], total: '0.00' }, amountDue: null,
+    totals: {}, shippingNotNeeded: false, shippingNotAsked: false, credit: { applied: [], total: '0.00' }, amountDue: null,
   }
 }
 

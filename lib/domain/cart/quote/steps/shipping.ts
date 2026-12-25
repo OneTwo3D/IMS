@@ -157,6 +157,7 @@ export const applyShipping: QuoteStep = (state, input, facts) => {
   return {
     ...state,
     shippingOptions,
+    shippingNotAsked: notAsked,
     // taxRate and tax are set by the VAT step
     shipping: chosen ? { optionId: chosen.id, label: chosen.label, courierKey: chosen.courierKey, net: net!, taxRateId: null, taxRate: null, tax: null } : null,
     totals: net === null ? state.totals : { ...state.totals, shippingNet: net },
