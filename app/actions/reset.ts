@@ -144,6 +144,12 @@ async function clearTransactionScope(guards: ResetGuards) {
     if (verdict.mayDeleteDocuments) await tx.salesOrderInvoiceDocument.deleteMany({})
     await tx.salesOrderRefundLine.deleteMany({})
     await tx.salesOrderRefund.deleteMany({})
+    // Return cases go after the refunds and refund lines that name them, before the order lines they name (restrict).
+    await tx.returnCaseEvent.deleteMany({})
+    await tx.returnCaseReceipt.deleteMany({})
+    await tx.returnCaseAmount.deleteMany({})
+    await tx.returnCaseLine.deleteMany({})
+    await tx.returnCase.deleteMany({})
     await tx.salesOrderLine.deleteMany({})
     // Sales-order attachment rows go with their orders (cascade); their files are QUEUED for deletion in this same transaction, so they are removed even if the process dies after the commit.
     await queueOrderAttachmentFilesInTx(tx, 'sales')
