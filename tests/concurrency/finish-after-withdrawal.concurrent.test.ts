@@ -20,6 +20,8 @@ mock.module('@/lib/auth', { namedExports: { auth: signedIn } })
 /** The immediate storefront attempts, recorded instead of made. `gate` holds the status push open. */
 const attempts: Array<{ kind: 'status' | 'completion'; keys: string[] }> = []
 let gate: Promise<void> = Promise.resolve()
+/** The outbound write hold shadows the completion enqueue: there is no job and no key. */
+let completionShadowed = false
 /** What the immediate tracking attempt answers. */
 let tracking: { success: boolean; skipped?: boolean; error?: string } = { success: true }
 
@@ -31,7 +33,10 @@ test.before(async () => {
     if (kind === 'status') await gate
   }
   mock.module('@/lib/shopping', {
-    namedExports: { ...real, processShoppingOrderStatusPushes: record('status'), processShoppingOrderCompletions: record('completion'), pushOrderDeliveryMetadata: async () => tracking },
+    namedExports: {
+      ...real, processShoppingOrderStatusPushes: record('status'), processShoppingOrderCompletions: record('completion'), pushOrderDeliveryMetadata: async () => tracking,
+      scheduleShoppingOrderCompletion: async (...args: Parameters<typeof real.scheduleShoppingOrderCompletion>) => completionShadowed ? null : real.scheduleShoppingOrderCompletion(...args),
+    },
   })
 })
 
@@ -78,6 +83,7 @@ async function partShipped(t: TestContext, s: ShopRefundScenario, status: Waitin
   attempts.length = 0
   gate = Promise.resolve()
   tracking = { success: true }
+  completionShadowed = false
 }
 
 /** ...with the other 3 refunded. */
@@ -328,6 +334,19 @@ for (const manual of [false, true]) {
     })
   })
 }
+
+test('a shop order with no withdrawal and no completion job: tracking failing raises no withdrawal warning', { skip }, async (t) => {
+  await withShopOrder({}, async (s) => {
+    await partShippedRestRefunded(t, s, 'ALLOCATED')
+    await s.db.shipment.updateMany({ where: { orderId: s.orderId }, data: { trackingNumber: 'T1' } })
+    completionShadowed = true
+    tracking = { success: false, error: 'the shop is away' }
+    const shipped = await finish(s)
+    assert.equal(shipped.success, true, shipped.error)
+    assert.deepEqual(await operations(s), [], 'precondition: no completion job, so only the tracking was attempted')
+    assert.deepEqual(await trackingWarnings(s), [])
+  })
+})
 
 /** The guards of the SHIPPED step hold for an APPROVED order as for any other. */
 const APPROVED_GUARDS: Array<{ name: string; arrange: (s: ShopRefundScenario) => Promise<unknown>; refusal: RegExp }> = [
