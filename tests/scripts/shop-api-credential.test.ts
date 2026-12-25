@@ -8,9 +8,27 @@ import { runShopApiCredentialCli } from '../../scripts/shop-api-credential'
 
 type Row = { id: string; name: string; tokenHash: string; revokedAt: Date | null; lastSeenAt: Date | null; createdAt: Date }
 
-function setup(opts: { fail?: Error } = {}) {
+function setup(opts: { fail?: Error; logFail?: Error } = {}) {
   const rows: Row[] = []
+  const log: Record<string, unknown>[] = []
   const db = {
+    // All or nothing, as a transaction is.
+    $transaction: async <T,>(work: (tx: unknown) => Promise<T>): Promise<T> => {
+      const before = [rows.map((row) => ({ ...row })), log.length] as const
+      try {
+        return await work(db)
+      } catch (error) {
+        rows.splice(0, rows.length, ...before[0])
+        log.length = before[1]
+        throw error
+      }
+    },
+    activityLog: {
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        if (opts.logFail) throw opts.logFail
+        log.push(data)
+      },
+    },
     shopApiClient: {
       create: async ({ data }: { data: { name: string; tokenHash: string } }) => {
         if (opts.fail) throw opts.fail
@@ -38,12 +56,16 @@ function setup(opts: { fail?: Error } = {}) {
     })
     return { code, out, err, all: [...out, ...err].join('\n') }
   }
-  return { rows, run }
+  return { rows, log, run }
 }
+
+const WHO = ['--by', 'Operator', '--reason', 'new web server']
+const create = (name: string) => ['create', '--name', name, ...WHO]
+const revoke = (id: string) => ['revoke', '--id', id, ...WHO]
 
 test('create prints the token once, alone on standard output, and stores only its hash', async () => {
   const { rows, run } = setup()
-  const result = await run(['create', '--name', '  Webshop  '])
+  const result = await run(create('  Webshop  '))
   assert.equal(result.code, 0, result.all)
   assert.equal(result.out.length, 1)
   const token = result.out[0]!
@@ -53,14 +75,14 @@ test('create prints the token once, alone on standard output, and stores only it
   assert.equal(rows[0]!.tokenHash, createHash('sha256').update(token).digest('hex'))
   assert.ok(!JSON.stringify(rows).includes(token))
   assert.ok(!result.all.includes(rows[0]!.tokenHash))
-  const second = await run(['create', '--name', 'Other'])
+  const second = await run(create('Other'))
   assert.notEqual(second.out[0], token)
 })
 
 test('create refuses a name already in use', async () => {
   const { rows, run } = setup()
-  await run(['create', '--name', 'Webshop'])
-  const result = await run(['create', '--name', 'Webshop'])
+  await run(create('Webshop'))
+  const result = await run(create('Webshop'))
   assert.equal(result.code, 3)
   assert.match(result.err.join(), /already in use/)
   assert.deepEqual(result.out, [])
@@ -69,22 +91,23 @@ test('create refuses a name already in use', async () => {
 
 test('a name is 1 to 60 printable characters', async () => {
   const { rows, run } = setup()
-  for (const name of ['', '   ', 'x'.repeat(61), 'two\nlines', 'bell\u0007']) {
-    const result = await run(['create', '--name', name])
+  // Also invisible or direction-changing characters (Cf) and the line and paragraph separators (Zl, Zp).
+  for (const name of ['', '   ', 'x'.repeat(61), 'two\nlines', 'bell\u0007', 'pohs\u202eweb', 'zero\u200bwidth', 'two\u2028lines', 'two\u2029paragraphs']) {
+    const result = await run(create(name))
     assert.equal(result.code, 3, JSON.stringify(name))
     assert.deepEqual(result.out, [])
   }
   assert.equal(rows.length, 0)
-  assert.equal((await run(['create', '--name', 'x'.repeat(60)])).code, 0)
+  assert.equal((await run(create('x'.repeat(60)))).code, 0)
 })
 
 test('revoke sets revokedAt, keeps the first date on a second run and says so', async () => {
   const { rows, run } = setup()
-  await run(['create', '--name', 'Webshop'])
-  const first = await run(['revoke', '--id', 'id-1'], new Date('2026-12-25T12:00:00Z'))
+  await run(create('Webshop'))
+  const first = await run(revoke('id-1'), new Date('2026-12-25T12:00:00Z'))
   assert.equal(first.code, 0, first.all)
   assert.deepEqual(rows[0]!.revokedAt, new Date('2026-12-25T12:00:00Z'))
-  const again = await run(['revoke', '--id', 'id-1'], new Date('2026-12-26T12:00:00Z'))
+  const again = await run(revoke('id-1'), new Date('2026-12-26T12:00:00Z'))
   assert.equal(again.code, 0)
   assert.match(again.all, /already revoked.*2026-12-25T12:00:00\.000Z/)
   assert.deepEqual(rows[0]!.revokedAt, new Date('2026-12-25T12:00:00Z'))
@@ -92,7 +115,7 @@ test('revoke sets revokedAt, keeps the first date on a second run and says so', 
 
 test('revoke of an unknown id exits non-zero', async () => {
   const { run } = setup()
-  const result = await run(['revoke', '--id', 'id-9'])
+  const result = await run(revoke('id-9'))
   assert.equal(result.code, 3)
   assert.match(result.err.join(), /No credential has that id/)
 })
@@ -100,9 +123,9 @@ test('revoke of an unknown id exits non-zero', async () => {
 test('list prints ids, names and dates and no hash', async () => {
   const { rows, run } = setup()
   assert.match((await run(['list'])).all, /No credentials/)
-  await run(['create', '--name', 'Webshop'])
-  await run(['create', '--name', 'Old shop'])
-  await run(['revoke', '--id', 'id-2'], new Date('2026-12-25T12:00:00Z'))
+  await run(create('Webshop'))
+  await run(create('Old shop'))
+  await run(revoke('id-2'), new Date('2026-12-25T12:00:00Z'))
   rows[0]!.lastSeenAt = new Date('2026-12-25T11:30:00Z')
   const result = await run(['list'])
   assert.equal(result.code, 0)
@@ -115,7 +138,7 @@ test('list prints ids, names and dates and no hash', async () => {
 test('a wrong argument gets the usage and is never repeated', async () => {
   const pasted = `o3dshop_${'a'.repeat(64)}`
   const { run } = setup()
-  for (const argv of [[], [pasted], ['create'], ['create', '--name'], ['create', pasted, 'x'], ['create', '--name', 'a', pasted], ['revoke', '--name', pasted], ['list', pasted], ['delete', '--id', pasted], ['revoke', '--id', pasted]]) {
+  for (const argv of [[], [pasted], ['create'], ['create', '--name'], ['create', pasted, 'x'], ['create', '--name', 'a', pasted], ['revoke', '--name', pasted], ['list', pasted], ['delete', '--id', pasted], ['revoke', '--id', pasted], ['create', '--name', 'a', '--by', 'b', '--reason', 'c', pasted], ['create', '--name', 'a', '--name', pasted], ['list', '--by', pasted]]) {
     const result = await run(argv)
     assert.equal(result.code, 3, JSON.stringify(argv))
     assert.ok(!result.all.includes(pasted), result.all)
@@ -124,10 +147,58 @@ test('a wrong argument gets the usage and is never repeated', async () => {
 
 test('a database failure is reported by its class only', async () => {
   const { run } = setup({ fail: new Error('password authentication failed for postgresql://user:hunter2@host/db') })
-  const result = await run(['create', '--name', 'Webshop'])
+  const result = await run(create('Webshop'))
   assert.equal(result.code, 5)
   assert.deepEqual(result.out, [])
   assert.ok(!result.all.includes('hunter2'), result.all)
+})
+
+test('creating and revoking leave an activity entry with who, why, the name and the id, never the token or its hash', async () => {
+  const { rows, log, run } = setup()
+  const token = (await run(create('Webshop'))).out[0]!
+  await run(revoke('id-1'))
+  assert.deepEqual(log.map((entry) => [entry.entityType, entry.entityId, entry.action, entry.tag, entry.userId, entry.metadata]), [
+    ['SETTING', 'id-1', 'shop_api_credential_created', 'settings', null, { by: 'Operator', reason: 'new web server', name: 'Webshop', id: 'id-1' }],
+    ['SETTING', 'id-1', 'shop_api_credential_revoked', 'settings', null, { by: 'Operator', reason: 'new web server', name: 'Webshop', id: 'id-1' }],
+  ])
+  assert.match(String(log[0]!.description), /Webshop.*created.*Operator/)
+  assert.match(String(log[1]!.description), /Webshop.*revoked.*Operator/)
+  assert.ok(!JSON.stringify(log).includes(token) && !JSON.stringify(log).includes(rows[0]!.tokenHash))
+  // Nothing changed, nothing recorded.
+  await run(revoke('id-1'))
+  await run(revoke('id-9'))
+  await run(create('Webshop'))
+  assert.equal(log.length, 2)
+})
+
+test('where the activity entry cannot be written nothing is changed and no token is shown', async () => {
+  const failing = setup({ logFail: new Error('log down') })
+  const created = await failing.run(create('Webshop'))
+  assert.equal(created.code, 5)
+  assert.deepEqual(created.out, [])
+  assert.equal(failing.rows.length, 0)
+})
+
+test('create and revoke ask who and why', async () => {
+  const { rows, run } = setup()
+  for (const argv of [
+    ['create', '--name', 'a'], ['create', '--name', 'a', '--by', 'Operator'], ['create', '--name', 'a', '--reason', 'why'],
+    ['create', '--name', 'a', '--by', 'x@example.com', '--reason', 'why'], ['create', '--name', 'a', '--by', 'x'.repeat(81), '--reason', 'why'],
+    ['create', '--name', 'a', '--by', 'Operator', '--reason', 'x'.repeat(501)], ['create', '--name', 'a', '--by', '  ', '--reason', 'why'],
+    ['revoke', '--id', 'id-1'],
+  ]) {
+    assert.equal((await run(argv)).code, 3, JSON.stringify(argv))
+  }
+  assert.equal(rows.length, 0)
+})
+
+test('the documented command keeps npm\'s own lines out of standard output', async () => {
+  const { readFileSync } = await import('node:fs')
+  const usage = (await setup().run([])).err.join()
+  for (const [where, text] of [['usage', usage], ['script', readFileSync('scripts/shop-api-credential.ts', 'utf8')], ['docs', readFileSync('docs/cart-engine.md', 'utf8')]]) {
+    assert.ok(text!.includes('npm run --silent shop-api:credential -- create'), where)
+    assert.ok(!/npm run shop-api:credential -- (create|list|revoke)/.test(text!), where)
+  }
 })
 
 test('without a database address nothing is attempted', async () => {

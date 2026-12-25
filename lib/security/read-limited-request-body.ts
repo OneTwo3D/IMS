@@ -6,16 +6,20 @@ export type ReadLimitedRequestBodyOptions = {
   maxBytes: number
   timeoutMs?: number
   emptyBodyAllowed?: boolean
+  /** Refuse (400) a body that is not valid UTF-8 instead of putting U+FFFD where it is not. */
+  strictUtf8?: boolean
   tooLargeMessage?: string
   emptyBodyMessage?: string
   invalidContentLengthMessage?: string
   timeoutMessage?: string
+  invalidEncodingMessage?: string
 }
 
 const DEFAULT_TOO_LARGE_MESSAGE = 'Request body is too large.'
 const DEFAULT_EMPTY_BODY_MESSAGE = 'Request body is required.'
 const DEFAULT_INVALID_CONTENT_LENGTH_MESSAGE = 'Invalid Content-Length header.'
 const DEFAULT_TIMEOUT_MESSAGE = 'Request body read timed out.'
+const DEFAULT_INVALID_ENCODING_MESSAGE = 'Request body is not valid UTF-8.'
 
 type DeclaredContentLength =
   | { kind: 'absent' }
@@ -132,9 +136,17 @@ export async function readLimitedRequestBody(
     }
   }
 
-  // Decode with replacement semantics: malformed UTF-8 is rejected later by
+  // Without `strictUtf8`, decode with replacement semantics: malformed UTF-8 is rejected later by
   // HMAC mismatch after verifier re-encodes the substituted string.
-  const body = new TextDecoder().decode(concatChunks(chunks, totalBytes))
+  let body: string
+  try {
+    body = new TextDecoder('utf-8', { fatal: options.strictUtf8 === true }).decode(concatChunks(chunks, totalBytes))
+  } catch {
+    return {
+      ok: false,
+      response: Response.json({ error: options.invalidEncodingMessage ?? DEFAULT_INVALID_ENCODING_MESSAGE }, { status: 400 }),
+    }
+  }
   return { ok: true, body, byteLength: totalBytes }
 }
 

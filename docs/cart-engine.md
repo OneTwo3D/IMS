@@ -537,21 +537,21 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 
 The webshop talks to the IMS under `/api/shop/v1/`. So far the only route is `GET /api/shop/v1/meta`, which answers `{ "apiVersion": 1, "currencies": [...], "holdMinutes": 15 }` (the enabled currencies, the base currency first).
 
-**The switch.** While `cart_engine_enabled` is off, every route answers 404, with or without a credential, and nothing of the request is looked at. (A path or method that no route has keeps the framework's own answer.)
+**The switch.** While `cart_engine_enabled` is off, every route answers 404, with or without a credential, and our code looks at nothing of the request. (A path or method that no route has keeps the framework's own answer.)
 
-**A request** carries `X-Api-Version: 1` (else 426) and `Authorization: Bearer <token>`, the service credential of the shop (else 401). It is checked in this order: switch, version, credential, request limit, body. A basket that exists is asked for with exactly one of `X-Cart-Token` (a guest's token) or `X-Cart-Customer` (a customer id); both, neither or an ill-formed value is the same 404 as a basket that does not exist.
+**A request** carries `X-Api-Version: 1` (else 426) and `Authorization: Bearer <token>`, the service credential of the shop (else 401, with `WWW-Authenticate: Bearer`; the word `Bearer` is taken in any case, the token exactly). It is checked in this order: switch, version, credential, request limit, body. Our code reads nothing of the body before the credential is checked, but the framework itself takes in up to 10 MB of it first, and waits for it, whoever sends it and also while the switch is off. **Before go-live the web server in front of the IMS must limit the request body of `/api/shop/`.** A basket that exists is asked for with exactly one of `X-Cart-Token` (a guest's token) or `X-Cart-Customer` (a customer id); both, neither or an ill-formed value is the same 404 as a basket that does not exist.
 
 **Credential.** One token for the whole shop, made and revoked from the command line on the server:
 
 ```
-npm run shop-api:credential -- create --name <name>
-npm run shop-api:credential -- list
-npm run shop-api:credential -- revoke --id <id>
+npm run --silent shop-api:credential -- create --name <name> --by <who> --reason "<why>"
+npm run --silent shop-api:credential -- list
+npm run --silent shop-api:credential -- revoke --id <id> --by <who> --reason "<why>"
 ```
 
-`create` prints the token once, alone on standard output. Only its SHA-256 is stored, so a lost token cannot be read back: make a new one and revoke the old one. A name is 1 to 60 characters and unique, also after revocation. To replace a token without a break, create the new one, give it to the shop, then revoke the old one. `list` shows when each was last used (written at most once a minute).
+`create` prints the token once, alone on standard output (`--silent` keeps npm's own lines, which repeat the arguments, out of it). Only its SHA-256 is stored, so a lost token cannot be read back: make a new one and revoke the old one. A name is 1 to 60 characters on one line (no control, invisible or line-separator characters) and unique, also after revocation. Creating and revoking write an activity-log entry (who, why, name and id; never the token or its hash) in the same transaction. To replace a token without a break, create the new one, give it to the shop, then revoke the old one. `list` shows when each was last used (written at most once a minute).
 
-**Limits.** 1200 requests a minute for each credential (429 with `Retry-After`; it only stops a runaway client, and requests go through while the limiter's store is down). A body is at most 128 KB and a JSON object.
+**Limits.** 1200 requests a minute for each credential (429 with `Retry-After`; it only stops a runaway client, and requests go through while the limiter's store is down). A body is at most 128 KB and a JSON object in valid UTF-8, and each wait for its next piece is at most 10 seconds (else 400).
 
 **Answers** are never cached (`Cache-Control: no-store`). A refusal is `{ "error": { "code", "message", "details"? } }`; `details` holds `faults` (`{ field, why }`), `currentVersion` or `setting`, never an entered value. The text of an unexpected error is neither answered nor logged.
 

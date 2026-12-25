@@ -34,7 +34,10 @@ function called<T>(name: string, result: T): T {
 
 const fakeDb = {
   shopApiClient: {
-    findUnique: async ({ where }: { where: { tokenHash: string } }) => called('client.find', state.clients.find((c) => c.tokenHash === where.tokenHash) ?? null),
+    findUnique: async ({ where, select }: { where: { tokenHash: string }; select: Record<string, true> }) => {
+      const found = state.clients.find((c) => c.tokenHash === where.tokenHash)
+      return called('client.find', found ? Object.fromEntries(Object.keys(select).map((key) => [key, found[key as keyof FakeClient]])) : null)
+    },
     updateMany: async ({ where, data }: { where: { id: string; OR: [{ lastSeenAt: null }, { lastSeenAt: { lte: Date } }] }; data: { lastSeenAt: Date } }) => {
       called('client.seen', null)
       if (state.lastSeenFails) throw state.lastSeenFails
@@ -104,7 +107,7 @@ async function okHandler() {
   const { route } = await modules()
   return route.shopRoute({}, async (_req, ctx) => ({ client: ctx }))
 }
-async function bodyHandler(options: { allowEmptyBody?: boolean } = {}) {
+async function bodyHandler(options: { allowEmptyBody?: boolean; bodyTimeoutMs?: number } = {}) {
   const { route } = await modules()
   return route.shopRoute<{ id?: string }, unknown>({ parse: (body, params) => ({ body, params }), ...options }, async (_req, _ctx, _params, input) => input)
 }
@@ -168,8 +171,10 @@ test('lastSeenAt is updated at most once a minute, and only for an accepted cred
   const at = (seconds: number) => new Date(Date.UTC(2026, 11, 25, 12, 0, seconds))
   await auth.authenticateShopClient(`Bearer ${TOKEN}`, at(0))
   assert.deepEqual(state.clients[0]!.lastSeenAt, at(0))
+  state.dbCalls = []
   await auth.authenticateShopClient(`Bearer ${TOKEN}`, at(59))
   assert.deepEqual(state.clients[0]!.lastSeenAt, at(0))
+  assert.deepEqual(state.dbCalls, ['client.find'], 'no write statement while none is due')
   await auth.authenticateShopClient(`Bearer ${TOKEN}`, at(60))
   assert.deepEqual(state.clients[0]!.lastSeenAt, at(60))
   assert.equal(await auth.authenticateShopClient(`Bearer ${REVOKED_TOKEN}`, at(0)), null)
@@ -262,6 +267,35 @@ test('a body that cannot be read is 400', async () => {
   assert.ok(!lines.join('\n').includes('socket text'))
 })
 
+test('a body that stalls is given up after the time limit, as 400', async () => {
+  const { route } = await modules()
+  assert.equal(route.SHOP_BODY_TIMEOUT_MS, 10_000)
+  const handler = await bodyHandler({ bodyTimeoutMs: 20 })
+  const stalling = new Request('https://ims.example.test/api/shop/v1/probe', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${TOKEN}`, 'x-api-version': '1' },
+    body: new ReadableStream({ start: (controller) => controller.enqueue(new TextEncoder().encode('{')) }),
+    duplex: 'half',
+  } as RequestInit)
+  // Our own limit: without it the handler would wait for ever and the test would only be cancelled.
+  let guard: NodeJS.Timeout | undefined
+  const res = await Promise.race([handler(stalling, noParams), new Promise<null>((resolve) => { guard = setTimeout(() => resolve(null), 2000) })])
+  clearTimeout(guard)
+  assert.ok(res, 'the read must be given up')
+  assert.equal(res.status, 400)
+  assert.deepEqual(await errorOf(res), { code: 'invalid', message: 'The request body is not accepted.', details: { faults: [{ field: 'body', why: 'format' }] } })
+})
+
+test('a body that is not valid UTF-8 is 400, not changed', async () => {
+  const handler = await bodyHandler()
+  const bytes = Buffer.concat([Buffer.from('{"name":"a'), Buffer.from([0xff]), Buffer.from('b"}')])
+  const res = await handler(new Request('https://ims.example.test/api/shop/v1/probe', {
+    method: 'POST', headers: { authorization: `Bearer ${TOKEN}`, 'x-api-version': '1' }, body: bytes,
+  }), noParams)
+  assert.equal(res.status, 400)
+  assert.deepEqual((await errorOf(res)).details, { faults: [{ field: 'body', why: 'format' }] })
+})
+
 test('an accepted body reaches parse with the params; an empty one only where the route says so', async () => {
   const handler = await bodyHandler()
   const res = await handler(request({ body: '{"quantity":2}' }), { params: Promise.resolve({ id: 'cart-9' }) })
@@ -301,6 +335,42 @@ test('a ShopApiError is answered with its status, code, message and typed detail
   assert.equal(res.status, 503)
   assert.deepEqual(await errorOf(res), { code: 'not_configured', message: 'Payments are not set up.', details: { setting: 'cart_payment_provider' } })
   assert.equal(res.headers.get('cache-control'), 'no-store')
+})
+
+test('the scheme is taken in any case and the token stays strict; a 401 says which scheme is asked for', async () => {
+  const handler = await okHandler()
+  for (const scheme of ['bearer', 'BEARER', 'bEaReR']) {
+    assert.equal((await handler(request({ authorization: `${scheme} ${TOKEN}` }), noParams)).status, 200, scheme)
+  }
+  state.dbCalls = []
+  const upper = await handler(request({ authorization: `BEARER ${TOKEN.toUpperCase()}` }), noParams)
+  assert.equal(upper.status, 401)
+  assert.equal(upper.headers.get('www-authenticate'), 'Bearer')
+  assert.deepEqual(state.dbCalls, [])
+  assert.equal((await handler(request({ token: null }), noParams)).headers.get('www-authenticate'), 'Bearer')
+  assert.equal((await handler(request({ token: UNKNOWN_TOKEN }), noParams)).headers.get('www-authenticate'), 'Bearer')
+  assert.equal((await handler(request(), noParams)).headers.get('www-authenticate'), null)
+})
+
+test('a refusal is built from its code alone', async () => {
+  const { route } = await modules()
+  for (const [code, status] of Object.entries(route.SHOP_ERROR_STATUS)) {
+    const error = route.refusal(code as keyof typeof route.SHOP_ERROR_STATUS, 'Why.')
+    assert.ok(error instanceof route.ShopApiError)
+    assert.deepEqual([error.status, error.code, error.message], [status, code, 'Why.'])
+  }
+})
+
+test('a status without a body cannot be asked for', async () => {
+  const { route } = await modules()
+  // Checked by the type checker alone: these lines are never run.
+  const refused = () => [
+    // @ts-expect-error 204 has no body; a handler returns undefined for it
+    route.shopReply(204, {}),
+    // @ts-expect-error 304 has no body
+    route.shopReply(304, {}),
+  ]
+  assert.equal(typeof refused, 'function')
 })
 
 test('every code of the API has one status', async () => {

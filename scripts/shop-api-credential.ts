@@ -1,13 +1,17 @@
 import { pathToFileURL } from 'node:url'
 
+import type { logActivityInTransaction } from '@/lib/activity-log'
+
 /**
- * `npm run shop-api:credential -- create --name <name>`
- * `npm run shop-api:credential -- revoke --id <id>`
- * `npm run shop-api:credential -- list`
+ * `npm run --silent shop-api:credential -- create --name <name> --by <who> --reason "<why>"`
+ * `npm run --silent shop-api:credential -- revoke --id <id> --by <who> --reason "<why>"`
+ * `npm run --silent shop-api:credential -- list`
  *
  * The service credentials of the shop API (docs/cart-engine.md, "Shop API: access"). `create` prints the new token alone on standard output,
  * once; only its hash is stored, so a lost token is replaced by a new credential. No hash is ever printed, and a refused argument is not
- * repeated: it may be a token put in the wrong place.
+ * repeated: it may be a token put in the wrong place. Without `--silent` npm writes its own lines, with every argument, to standard output.
+ *
+ * Creating and revoking write an activity-log entry (who, why, name and id; never the token or its hash) in the same transaction.
  *
  * ADMIN authority is assumed from shell access to the host, as by `settings:set`.
  *
@@ -15,20 +19,24 @@ import { pathToFileURL } from 'node:url'
  */
 
 const NAME_MAX = 60
-const USAGE = 'Usage: npm run shop-api:credential -- create --name <name>\n'
-  + '       npm run shop-api:credential -- revoke --id <id>\n'
-  + '       npm run shop-api:credential -- list'
+const BY_MAX = 80
+const REASON_MAX = 500
+/** Characters a name may not hold: control, format (invisible, direction-changing), unpaired surrogate, line and paragraph separators. */
+const NOT_ON_ONE_LINE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u
+const USAGE = 'Usage: npm run --silent shop-api:credential -- create --name <name> --by <who> --reason "<why>"\n'
+  + '       npm run --silent shop-api:credential -- revoke --id <id> --by <who> --reason "<why>"\n'
+  + '       npm run --silent shop-api:credential -- list'
 
 type Credential = { id: string; name: string; createdAt: Date; lastSeenAt: Date | null; revokedAt: Date | null }
-type CliDb = {
+type CliTx = Parameters<typeof logActivityInTransaction>[0] & {
   shopApiClient: {
     create(args: { data: { name: string; tokenHash: string } }): Promise<{ id: string }>
     updateMany(args: { where: { id: string; revokedAt: null }; data: { revokedAt: Date } }): Promise<{ count: number }>
-    findUnique(args: { where: { id: string }; select: { revokedAt: true } }): Promise<{ revokedAt: Date | null } | null>
+    findUnique(args: { where: { id: string }; select: { name: true; revokedAt: true } }): Promise<{ name: string; revokedAt: Date | null } | null>
     findMany(args: { select: Record<keyof Credential, true>; orderBy: { createdAt: 'asc' } }): Promise<Credential[]>
   }
-  $disconnect?: () => Promise<void>
 }
+type CliDb = Pick<CliTx, 'shopApiClient'> & { $transaction: <T>(fn: (tx: CliTx) => Promise<T>) => Promise<T>; $disconnect?: () => Promise<void> }
 
 export type ShopApiCredentialCliOptions = {
   argv?: string[]
@@ -39,15 +47,35 @@ export type ShopApiCredentialCliOptions = {
   disconnect?: () => Promise<void>
 }
 
-type Command = { kind: 'create'; name: string } | { kind: 'revoke'; id: string } | { kind: 'list' }
+type Who = { by: string; reason: string }
+type Command = ({ kind: 'create'; name: string } & Who) | ({ kind: 'revoke'; id: string } & Who) | { kind: 'list' }
 
-function parse(args: string[]): Command | null {
-  const [verb, option, value, ...rest] = args
-  if (verb === 'list' && option === undefined) return { kind: 'list' }
-  if (value === undefined || rest.length > 0) return null
-  if (verb === 'create' && option === '--name') return { kind: 'create', name: value.trim() }
-  if (verb === 'revoke' && option === '--id') return { kind: 'revoke', id: value }
-  return null
+/** The verb's options, each once with a value, and no other. */
+function parse([verb, ...args]: string[]): Command | null {
+  if (verb === 'list') return args.length === 0 ? { kind: 'list' } : null
+  if (verb !== 'create' && verb !== 'revoke') return null
+  const own = verb === 'create' ? '--name' : '--id'
+  const values = new Map<string, string>()
+  for (let i = 0; i < args.length; i += 2) {
+    const option = args[i]!
+    const value = args[i + 1]
+    if (![own, '--by', '--reason'].includes(option) || value === undefined || values.has(option)) return null
+    values.set(option, value)
+  }
+  const subject = values.get(own)
+  const by = values.get('--by')?.trim()
+  const reason = values.get('--reason')?.trim()
+  if (subject === undefined || by === undefined || reason === undefined) return null
+  return verb === 'create' ? { kind: 'create', name: subject.trim(), by, reason } : { kind: 'revoke', id: subject, by, reason }
+}
+
+async function audit(tx: CliTx, what: 'created' | 'revoked', credential: { id: string; name: string }, { by, reason }: Who): Promise<void> {
+  const { logActivityInTransaction } = await import('@/lib/activity-log')
+  const { id, name } = credential
+  await logActivityInTransaction(tx, {
+    userId: null, entityType: 'SETTING', entityId: id, action: `shop_api_credential_${what}`, tag: 'settings',
+    description: `Shop API credential "${name}" was ${what} from the command line by ${by}`, metadata: { by, reason, name, id },
+  })
 }
 
 export async function runShopApiCredentialCli(options: ShopApiCredentialCliOptions = {}): Promise<number> {
@@ -56,8 +84,12 @@ export async function runShopApiCredentialCli(options: ShopApiCredentialCliOptio
   const refuse = (message: string) => { stderr.error(message); return 3 }
   const command = parse(options.argv ?? process.argv.slice(2))
   if (!command) return refuse(USAGE)
-  if (command.kind === 'create' && (command.name === '' || [...command.name].length > NAME_MAX || /[\p{Cc}\p{Cs}]/u.test(command.name))) {
+  if (command.kind === 'create' && (command.name === '' || [...command.name].length > NAME_MAX || NOT_ON_ONE_LINE.test(command.name))) {
     return refuse(`--name must be 1 to ${NAME_MAX} characters on one line.`)
+  }
+  if (command.kind !== 'list') {
+    if (!command.by || command.by.length > BY_MAX || command.by.includes('@')) return refuse(`--by must be a name (1-${BY_MAX} characters, not an e-mail address).`)
+    if (!command.reason || command.reason.length > REASON_MAX) return refuse(`--reason is required (1-${REASON_MAX} characters).`)
   }
   if (!options.db && !process.env.DATABASE_URL) return refuse('DATABASE_URL is not set in this command\'s environment. Nothing was read or written.')
 
@@ -69,7 +101,11 @@ export async function runShopApiCredentialCli(options: ShopApiCredentialCliOptio
       const token = newShopToken()
       let id: string
       try {
-        ({ id } = await db.shopApiClient.create({ data: { name: command.name, tokenHash: hashShopToken(token) } }))
+        id = await db.$transaction(async (tx) => {
+          const row = await tx.shopApiClient.create({ data: { name: command.name, tokenHash: hashShopToken(token) } })
+          await audit(tx, 'created', { id: row.id, name: command.name }, command)
+          return row.id
+        })
       } catch (error) {
         if ((error as { code?: unknown } | null)?.code !== 'P2002') throw error
         return refuse('That name is already in use (a revoked credential keeps its name). Nothing was created.')
@@ -79,12 +115,16 @@ export async function runShopApiCredentialCli(options: ShopApiCredentialCliOptio
       return 0
     }
     if (command.kind === 'revoke') {
-      const { count } = await db.shopApiClient.updateMany({ where: { id: command.id, revokedAt: null }, data: { revokedAt: options.now ?? new Date() } })
-      if (count === 1) {
+      const { revoked, found } = await db.$transaction(async (tx) => {
+        const { count } = await tx.shopApiClient.updateMany({ where: { id: command.id, revokedAt: null }, data: { revokedAt: options.now ?? new Date() } })
+        const found = await tx.shopApiClient.findUnique({ where: { id: command.id }, select: { name: true, revokedAt: true } })
+        if (count === 1) await audit(tx, 'revoked', { id: command.id, name: found!.name }, command)
+        return { revoked: count === 1, found }
+      })
+      if (revoked) {
         stdout.log('The credential is revoked.')
         return 0
       }
-      const found = await db.shopApiClient.findUnique({ where: { id: command.id }, select: { revokedAt: true } })
       if (!found?.revokedAt) return refuse('No credential has that id. Nothing was changed.')
       stdout.log(`That credential was already revoked at ${found.revokedAt.toISOString()}. Nothing was changed.`)
       return 0

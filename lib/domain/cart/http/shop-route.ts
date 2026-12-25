@@ -8,10 +8,14 @@ import { authenticateShopClient, type ShopClientContext } from './service-auth'
  * THE ONE DOOR OF THE SHOP API, /api/shop/v1 (docs/cart-engine.md, "Shop API: access"). In this order: the switch (404), the API version (426),
  * the service credential (401), the request limit (429), the body (400), the handler. While the switch is off the API does not exist. No answer
  * and no log line holds a token or a value of the request, and the text of an unexpected error goes nowhere.
+ *
+ * Our code reads nothing of the body before the credential is checked. The framework takes it in before that (docs, "Shop API: access").
  */
 
 export const SHOP_API_VERSION = 1
 export const SHOP_MAX_BODY_BYTES = 128 * 1024
+/** How long one wait for the next piece of a body may take. */
+export const SHOP_BODY_TIMEOUT_MS = 10_000
 /** One credential serves all the shop's customers, so this only stops a runaway client. */
 export const SHOP_RATE_LIMIT_PER_MINUTE = 1200
 
@@ -41,7 +45,8 @@ export class ShopApiError extends Error {
   }
 }
 
-const refusal = (code: ShopErrorCode, message: string, details?: ShopErrorDetails) => new ShopApiError(SHOP_ERROR_STATUS[code], code, message, details)
+/** The refusal of a code, with its status. Handlers and helpers refuse through this, so no status number is written twice. */
+export const refusal = (code: ShopErrorCode, message: string, details?: ShopErrorDetails) => new ShopApiError(SHOP_ERROR_STATUS[code], code, message, details)
 
 /** The one 404 of a basket: none by that id, not the caller's, or no well-formed owner header. All three must answer the same bytes. */
 export const noSuchBasket = (): ShopApiError => refusal('not_found', 'No such basket.')
@@ -80,8 +85,11 @@ class ShopReply {
   constructor(readonly status: number, readonly body: unknown) {}
 }
 
+/** The statuses `shopReply` takes: each has a body. */
+export type ShopReplyStatus = 200 | 201 | 202
+
 /** A handler's answer with a status other than 200. */
-export const shopReply = (status: number, body: unknown): ShopReply => new ShopReply(status, body)
+export const shopReply = (status: ShopReplyStatus, body: unknown): ShopReply => new ShopReply(status, body)
 
 const NO_STORE = { 'Cache-Control': 'no-store' }
 
@@ -99,10 +107,10 @@ function respond(result: unknown): Response {
 const badBody = (why: 'too_long' | 'format') => refusal('invalid', 'The request body is not accepted.', { faults: [{ field: 'body', why }] })
 
 /** The body as a JSON object. The reader's own refusal is never passed on. */
-async function readBody(req: Request, allowEmpty: boolean): Promise<Record<string, unknown>> {
+async function readBody(req: Request, allowEmpty: boolean, timeoutMs: number): Promise<Record<string, unknown>> {
   let parsed: unknown
   try {
-    const read = await readLimitedRequestBody(req, { maxBytes: SHOP_MAX_BODY_BYTES, emptyBodyAllowed: true })
+    const read = await readLimitedRequestBody(req, { maxBytes: SHOP_MAX_BODY_BYTES, emptyBodyAllowed: true, strictUtf8: true, timeoutMs })
     if (!read.ok) throw badBody(read.response.status === 413 ? 'too_long' : 'format')
     if (read.body === '' && allowEmpty) return {}
     parsed = JSON.parse(read.body)
@@ -118,6 +126,8 @@ export type ShopRouteOptions<P, I> = {
   parse?: (body: Record<string, unknown>, params: P) => I
   /** An empty body is `{}` rather than a refusal. */
   allowEmptyBody?: boolean
+  /** For tests; absent is `SHOP_BODY_TIMEOUT_MS`. */
+  bodyTimeoutMs?: number
 }
 
 /**
@@ -130,19 +140,19 @@ export function shopRoute<P = Record<string, never>, I = undefined>(
 ): (req: Request, route: { params: Promise<P> }) => Promise<Response> {
   return async (req, route) => {
     try {
-      // Nothing of the request is looked at before this.
+      // Our code looks at nothing of the request before this.
       if (!(await isCartEngineEnabled())) return errorResponse(refusal('not_found', 'Not found.'))
       if (req.headers.get('x-api-version') !== String(SHOP_API_VERSION)) {
         return errorResponse(refusal('unsupported_version', `This server speaks shop API version ${SHOP_API_VERSION}. Send X-Api-Version: ${SHOP_API_VERSION}.`))
       }
       const ctx = await authenticateShopClient(req.headers.get('authorization'))
-      if (!ctx) return errorResponse(refusal('unauthorized', 'The service credential is missing, unknown or revoked.'))
+      if (!ctx) return errorResponse(refusal('unauthorized', 'The service credential is missing, unknown or revoked.'), { 'WWW-Authenticate': 'Bearer' })
       // Fails open: a limiter that is down must not close the shop.
       const limit = await checkRateLimit(`shop-api:${ctx.clientId}`, SHOP_RATE_LIMIT_PER_MINUTE, 60_000)
       if (!limit.allowed) return errorResponse(refusal('rate_limited', 'Too many requests.'), { 'Retry-After': String(limit.retryAfterSec) })
 
       const params = await route.params
-      const input = (options.parse ? options.parse(await readBody(req, options.allowEmptyBody === true), params) : undefined) as I
+      const input = (options.parse ? options.parse(await readBody(req, options.allowEmptyBody === true, options.bodyTimeoutMs ?? SHOP_BODY_TIMEOUT_MS), params) : undefined) as I
       return respond(await handler(req, ctx, params, input))
     } catch (error) {
       if (error instanceof ShopApiError) return errorResponse(error)
