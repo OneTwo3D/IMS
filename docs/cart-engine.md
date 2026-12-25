@@ -139,7 +139,7 @@ Step 4 (`quote/steps/shipping.ts`) lists the options and applies the one the cus
 |---|---|
 | `calcurates_website_key` | The website key, stored encrypted. It is kept in the owner's password store as "Calcurates website key". Stored with `npm run cart:secret:set` (below) |
 | `calcurates_base_url` | Default `https://api.calcurates.com`. Only an `https` address is used |
-| `cart_shipping_timeout_ms` | The limit of the whole call: settings, the count of the day, the request. Default 10000; a value that is not a whole number from 1 to 60000 counts as the default |
+| `cart_shipping_timeout_ms` | The limit of the whole call: settings, the count of the day, the request. Default 10000; a value that is not a whole number from 1 to 60000 counts as the default. The read of this setting is itself waited for 1 second at most, then the default applies |
 | `cart_shipping_daily_call_budget` | Default 50 calls a UTC day for the comparison run and staff test quotes; 0 stops them, and so does a value that is not a whole number |
 
 **A new key generated in Calcurates replaces the old one: the shop's shipping plugin and the IMS both stop quoting until each has the new one.**

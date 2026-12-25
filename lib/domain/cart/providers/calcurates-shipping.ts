@@ -18,6 +18,7 @@
 import { createHash } from 'node:crypto'
 
 import { fetchCalcuratesRates, type CalcuratesRatesResult } from '@/lib/connectors/calcurates/rates-client'
+import { atMost } from '@/lib/connectors/deadline'
 import { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import type { ProviderResult } from '../quote/types'
@@ -26,6 +27,7 @@ import type { ShippingOption, ShippingProvider, ShippingRequest } from './types'
 export const SHIPPING_TIMEOUT_SETTING = 'cart_shipping_timeout_ms'
 const DEFAULT_TIMEOUT_MS = 10_000
 const MAX_TIMEOUT_MS = 60_000
+const STORE_LIMIT_MS = 1000 // the read of the stored time limit: one that hangs is the default, as in the duty provider
 
 type Line = ShippingRequest['lines'][number]
 
@@ -220,12 +222,12 @@ const failed = (reason: 'timeout' | 'error' | 'unconfigured', code: string) => (
 /** `useDailyBudget`: true for the comparison run and staff test quotes, false for live checkout. */
 export function calcuratesShippingProvider(
   options: { useDailyBudget: boolean },
-  deps: { rates?: Rates; timeoutMs?: () => Promise<number> } = {},
+  deps: { rates?: Rates; timeoutMs?: () => Promise<number>; storeLimitMs?: number } = {},
 ): ShippingProvider {
   const answered = new Map<string, Promise<ProviderResult<ShippingOption[]>>>()
 
   async function ask(body: unknown): Promise<ProviderResult<ShippingOption[]>> {
-    const timeoutMs = await (deps.timeoutMs ?? storedTimeoutMs)()
+    const timeoutMs = await atMost((deps.timeoutMs ?? storedTimeoutMs)(), deps.storeLimitMs ?? STORE_LIMIT_MS).catch(() => DEFAULT_TIMEOUT_MS)
     const answer = await (deps.rates ?? fetchCalcuratesRates)(body, { timeoutMs, useDailyBudget: options.useDailyBudget })
     if (!answer.ok) {
       if (answer.code === 'unconfigured' || answer.code === 'timeout') return failed(answer.code, answer.code)

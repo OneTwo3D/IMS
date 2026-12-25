@@ -69,3 +69,4 @@
 
 Docs: none — internal refactor moving sales order creation and invoice queueing into lib/domain/sales; no behaviour changes.
 - A basket with a product that the shop does not say is virtual or not is no longer quoted complete: its shipping, customs value and voucher VAT would be a guess. Engine version 4.
+- A shipping quote no longer waits without end when the read of its own time limit hangs: after 1 second the default limit applies.

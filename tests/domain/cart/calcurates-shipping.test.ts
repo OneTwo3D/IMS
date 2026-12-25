@@ -348,3 +348,14 @@ test('a successful rate of each of the eight groups, as the specification gives 
   assert.ok(result.ok, JSON.stringify(result))
   assert.deepEqual(result.value.map((o) => o.id).sort(), ['calcurates:1', 'calcurates:2', 'calcurates:3_30', 'calcurates:4_40', 'calcurates:5_50', 'calcurates:6_7_70', 'calcurates:8', 'calcurates:9'])
 })
+
+test('a settings read of the time limit that never settles does not hold the quote up: the default applies', { timeout: 10_000 }, async () => {
+  const seen: number[] = []
+  const provider = calcuratesShippingProvider({ useDailyBudget: false }, {
+    timeoutMs: () => new Promise<number>(() => {}),
+    storeLimitMs: 20,
+    rates: async (_body, options) => { seen.push(options.timeoutMs); return { ok: false, code: 'timeout' } },
+  })
+  assert.deepEqual(await provider.options(ask()), { ok: false, reason: 'timeout', code: 'timeout' })
+  assert.deepEqual(seen, [10_000])
+})
