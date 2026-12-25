@@ -1,7 +1,9 @@
 /**
  * GET    /api/auth/totp-setup  — generate a new TOTP secret + QR code data URL
  *                                (secret is staged server-side on the user row)
- * POST   /api/auth/totp-setup  — confirm code and enable 2FA
+ * POST   /api/auth/totp-setup  — confirm code and enable 2FA. When 2FA is already on, this
+ *                                replaces the authenticator and also needs `currentCode` from
+ *                                the one being replaced
  * DELETE /api/auth/totp-setup  — disable 2FA (requires valid code)
  */
 import { NextRequest } from 'next/server'
@@ -15,7 +17,7 @@ import { checkRateLimit, clearRateLimit } from '@/lib/rate-limit'
 import { verifyTotpCodeOnce } from '@/lib/auth/totp-replay'
 import { defaultTotpSetupGetDependencies, handleTotpSetupGet, totpJsonResponse } from './handler'
 
-const confirmSchema = z.object({ code: z.string().length(6) })
+const confirmSchema = z.object({ code: z.string().length(6), currentCode: z.string().length(6).optional() })
 const disableSchema = z.object({ code: z.string().length(6) })
 
 /**
@@ -29,6 +31,24 @@ async function consumeSetupAttempt(userId: string): Promise<Response | null> {
     { error: 'Too many attempts, try again later.' },
     { status: 429, headers: { 'Retry-After': String(rl.retryAfterSec) } },
   )
+}
+
+/**
+ * A code from the ACTIVE authenticator, needed to switch 2FA off or to replace it. Returns null
+ * when it is good (the time step is then used up).
+ */
+async function refuseBadActiveCode(
+  userId: string,
+  secret: string,
+  code: string,
+  invalid: { error: string; code?: string },
+): Promise<Response | null> {
+  const outcome = await verifyTotpCodeOnce({ userId, secret, code })
+  if (outcome === 'ok') return null
+  if (outcome === 'replayed') {
+    return totpJsonResponse({ error: 'That code was already used. Wait for the next code.' }, { status: 400 })
+  }
+  return totpJsonResponse(invalid, { status: 400 })
 }
 
 export async function GET() {
@@ -60,6 +80,24 @@ export async function POST(request: NextRequest) {
   if (!result.valid) {
     return totpJsonResponse({ error: 'Invalid code — please try again' }, { status: 400 })
   }
+
+  // Replacing an active authenticator: a recent sign-in is not enough, the holder of the current
+  // one has to agree. Checked here, where the active secret is written (GET only stages the pending
+  // one), and after the new code so that a typo there does not use up the current code.
+  const account = await db.user.findUnique({ where: { id: session.user.id }, select: { totpEnabled: true } })
+  if (account?.totpEnabled && secrets.totpSecret) {
+    if (!parsed.data.currentCode) {
+      return totpJsonResponse(
+        { error: 'Enter a code from your current authenticator to replace it.', code: 'current_code_required' },
+        { status: 400 },
+      )
+    }
+    const refusal = await refuseBadActiveCode(session.user.id, secrets.totpSecret, parsed.data.currentCode, {
+      error: 'Invalid code from your current authenticator.',
+      code: 'invalid_current_code',
+    })
+    if (refusal) return refusal
+  }
   await clearRateLimit(`totp_setup:${session.user.id}`)
 
   await db.user.update({
@@ -77,7 +115,9 @@ export async function POST(request: NextRequest) {
     entityId: session.user.id,
     tag: 'auth',
     action: 'updated',
-    description: 'Enabled two-factor authentication (TOTP)',
+    description: account?.totpEnabled
+      ? 'Replaced the two-factor authentication (TOTP) authenticator'
+      : 'Enabled two-factor authentication (TOTP)',
   })
 
   return totpJsonResponse({ success: true })
@@ -100,17 +140,8 @@ export async function DELETE(request: NextRequest) {
     return totpJsonResponse({ error: '2FA not enabled' }, { status: 400 })
   }
 
-  const outcome = await verifyTotpCodeOnce({
-    userId: session.user.id,
-    secret: secrets.totpSecret,
-    code: parsed.data.code,
-  })
-  if (outcome === 'replayed') {
-    return totpJsonResponse({ error: 'That code was already used. Wait for the next code.' }, { status: 400 })
-  }
-  if (outcome !== 'ok') {
-    return totpJsonResponse({ error: 'Invalid code' }, { status: 400 })
-  }
+  const refusal = await refuseBadActiveCode(session.user.id, secrets.totpSecret, parsed.data.code, { error: 'Invalid code' })
+  if (refusal) return refusal
   await clearRateLimit(`totp_setup:${session.user.id}`)
 
   await db.user.update({

@@ -7,8 +7,9 @@ import { db } from '@/lib/db'
 import { freshAuthFailureResult, requireAdmin, requireFreshAdmin, requireFreshPermission } from '@/lib/auth/server'
 import { getSettingValues, serializeSettingValue } from '@/lib/settings-store'
 import { BACKUP_ENCRYPTION_SETTING, resolveBackupEncryptionKey } from '@/lib/backup-encryption'
-import { BACKUP_TARGET_SETTING_KEYS, credentialsFollowChangedTarget, sftpCredentialsToClear, validateBackupTargetValues } from '@/lib/domain/settings/backup-target-input'
+import { BACKUP_SECRET_SETTING_KEYS, BACKUP_TARGET_SETTING_KEYS, credentialsFollowChangedTarget, sftpCredentialsToClear, validateBackupTargetValues } from '@/lib/domain/settings/backup-target-input'
 import { logActivity } from '@/lib/activity-log'
+import { isMaskedSecret } from '@/lib/security/secret-mask'
 import { getBackupDir } from '@/lib/backup-storage'
 import { backupManifestPath } from '@/lib/backup-manifest'
 import { CONFIRMATION_REQUIRED_CODE, isExplicitlyConfirmed, typedConfirmationMatches, type ActionConfirmation } from '@/lib/typed-confirmation'
@@ -113,7 +114,10 @@ export async function saveBackupTargetSettings(
     return { success: false, error: 'Unauthorized' }
   }
 
-  const entries = Object.entries(values)
+  // A secret field posted back as the mask was not changed: keep what is stored. Dropped before every
+  // check below, so the mask never counts as re-entering a credential for a moved destination.
+  const entries = Object.entries(values).filter(([k, v]) => !(BACKUP_SECRET_SETTING_KEYS.includes(k) && isMaskedSecret(v)))
+  values = Object.fromEntries(entries)
   if (entries.length === 0) return { success: true }
   const unknown = entries.map(([k]) => k).filter((k) => !BACKUP_TARGET_SETTING_KEYS.includes(k))
   if (unknown.length > 0) return { success: false, error: `Not a backup target setting: ${unknown.join(', ')}` }

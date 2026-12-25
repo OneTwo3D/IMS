@@ -27,6 +27,7 @@ import { validateBackupScheduleInput, type BackupScheduleInput } from '@/lib/dom
 import { toIsoCountryCode } from '@/lib/countries'
 import { getSettingValue, maskSettingSecret, serializeSettingValue, SENSITIVE_SETTING_KEYS } from '@/lib/settings-store'
 import { isMaskedSecret } from '@/lib/security/secret-mask'
+import { BACKUP_SECRET_SETTING_KEYS } from '@/lib/domain/settings/backup-target-input'
 import { STOREFRONT_CUSTOMER_EMAIL_ENABLED_AT_KEY, STOREFRONT_CUSTOMER_EMAIL_SETTING_KEY } from '@/lib/domain/storefront-customer-email/constants'
 import { refreshMutableDocumentTaxSnapshotsForRate } from '@/lib/tax/document-tax-snapshot-refresh'
 import { maybeQueueTaxRateSync } from '@/lib/accounting/tax-rate-sync-trigger'
@@ -875,11 +876,12 @@ export async function getSetting(key: string): Promise<string | null> {
   if (SENSITIVE_SETTING_KEYS.has(key)) {
     await requirePermission('settings')
     // SEC-M9: this action has no step-up gate, so it never returns a credential in clear, not even
-    // to an ADMIN. It answers "is one configured, and what does it start with", which is all the
-    // screens that call it do (they mask again). Writing a credential goes through the dedicated
+    // to an ADMIN. It answers "is one configured" (and, outside the backup keys, what it starts
+    // with), which is all the screens that call it need. Writing a credential goes through the dedicated
     // fresh-auth actions; a masked value posted back is ignored by them.
     const stored = await getSettingValue(key)
-    return stored === null ? null : maskSettingSecret(key, stored)
+    // The backup target secrets get no preview at all: not even their first characters leave the server.
+    return stored === null ? null : maskSettingSecret(key, stored, BACKUP_SECRET_SETTING_KEYS.includes(key) ? 0 : 4)
   }
   return getSettingValue(key)
 }

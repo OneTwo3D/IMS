@@ -23,6 +23,13 @@ export const BACKUP_TARGET_SETTING_KEYS: readonly string[] = [
   BACKUP_ENCRYPTION_SETTING,
 ]
 
+/** The stored backup credentials: the browser gets a fixed mask for these, and posting it back keeps them. */
+export const BACKUP_SECRET_SETTING_KEYS: readonly string[] = [
+  'backup_s3_secret_key',
+  'backup_sftp_password',
+  'backup_sftp_private_key',
+]
+
 function ipv4Octets(host: string): number[] | null {
   if (isIP(host) !== 4) return null
   return host.split('.').map(Number)

@@ -10,6 +10,7 @@ import { isBackupScheduleEnabled } from '@/lib/domain/settings/backup-schedule-e
 import { BackupRestore } from '@/components/settings/backup-restore'
 import { BackupScheduleSettings } from '@/components/settings/backup-schedule'
 import { BackupRemoteSettings } from '@/components/settings/backup-remote-settings'
+import { maskStoredSecret } from '@/lib/security/secret-mask'
 
 export const metadata: Metadata = { title: 'Backup & Restore' }
 
@@ -137,11 +138,6 @@ async function loadSchedule() {
   }
 }
 
-function maskSecret(value: string | null | undefined): { masked: string; hasValue: boolean } {
-  if (!value) return { masked: '', hasValue: false }
-  return { masked: value.substring(0, 4) + '****', hasValue: true }
-}
-
 async function loadStorage() {
   const [
     s3Endpoint, s3Region, s3Bucket, s3AccessKey, s3SecretKey, s3Prefix,
@@ -163,9 +159,9 @@ async function loadStorage() {
     getSetting('backup_remote_encryption_enabled'),
   ])
 
-  const s3SecretMasked = maskSecret(s3SecretKey)
-  const sftpPasswordMasked = maskSecret(sftpPassword)
-  const sftpKeyMasked = maskSecret(sftpKey)
+  const s3SecretMasked = maskStoredSecret(s3SecretKey)
+  const sftpPasswordMasked = maskStoredSecret(sftpPassword)
+  const sftpKeyMasked = maskStoredSecret(sftpKey)
 
   return {
     encryptionEnabled: encryption === 'true',

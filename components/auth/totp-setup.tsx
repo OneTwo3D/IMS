@@ -21,6 +21,7 @@ export function TotpSetup({ enabled }: TotpSetupProps) {
   const [qrDataUrl, setQrDataUrl] = useState('')
   const [, setSecret] = useState('')
   const [code, setCode] = useState('')
+  const [currentCode, setCurrentCode] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [success, setSuccess] = useState('')
@@ -40,6 +41,9 @@ export function TotpSetup({ enabled }: TotpSetupProps) {
   async function startSetup() {
     setLoading(true)
     setError('')
+    setSuccess('')
+    setCode('')
+    setCurrentCode('')
     const res = await fetchWithStepUp('/api/auth/totp-setup')
     const data = await res.json()
     setLoading(false)
@@ -55,14 +59,15 @@ export function TotpSetup({ enabled }: TotpSetupProps) {
     const res = await fetchWithStepUp('/api/auth/totp-setup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code }),
+      body: JSON.stringify(enabled ? { code, currentCode } : { code }),
     })
     const data = await res.json()
     setLoading(false)
     if (!res.ok) { setError(data.error); return }
-    setSuccess('Two-factor authentication has been enabled.')
+    setSuccess(enabled ? 'Your authenticator has been replaced.' : 'Two-factor authentication has been enabled.')
     setStep('idle')
     setCode('')
+    setCurrentCode('')
     // Reload to update session
     window.location.reload()
   }
@@ -122,30 +127,53 @@ export function TotpSetup({ enabled }: TotpSetupProps) {
           <p className="text-sm text-muted-foreground">
             Two-factor authentication is active. Your account is protected.
           </p>
-          <Button
-            variant="destructive"
-            size="sm"
-            onClick={() => { setStep('disable'); setCode(''); setError('') }}
-          >
-            <ShieldOff className="mr-2 h-4 w-4" />
-            Disable 2FA
-          </Button>
+          <div className="flex gap-2">
+            <Button variant="outline" size="sm" onClick={startSetup} disabled={loading}>
+              {loading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              <ShieldCheck className="mr-2 h-4 w-4" />
+              Replace authenticator
+            </Button>
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={() => { setStep('disable'); setCode(''); setError('') }}
+            >
+              <ShieldOff className="mr-2 h-4 w-4" />
+              Disable 2FA
+            </Button>
+          </div>
         </div>
       )}
 
       {step === 'setup' && (
         <div className="space-y-4">
           <p className="text-sm text-muted-foreground">
-            Scan this QR code with your authenticator app, then enter the 6-digit
-            code to confirm.
+            {enabled
+              ? 'Scan this QR code with your new authenticator, then enter a code from your current authenticator and one from the new one. Your current authenticator keeps working until you confirm.'
+              : 'Scan this QR code with your authenticator app, then enter the 6-digit code to confirm.'}
           </p>
           {qrDataUrl && (
             <div className="flex justify-center">
               <Image src={qrDataUrl} alt="2FA QR code" width={180} height={180} />
             </div>
           )}
+          {enabled && (
+            <div className="space-y-1.5">
+              <Label htmlFor="totp-current">Code from your current authenticator</Label>
+              <Input
+                id="totp-current"
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                placeholder="000000"
+                className="text-center tracking-widest text-xl max-w-[160px]"
+                value={currentCode}
+                onChange={(e) => setCurrentCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              />
+            </div>
+          )}
           <div className="space-y-1.5">
-            <Label htmlFor="totp-confirm">Verification code</Label>
+            <Label htmlFor="totp-confirm">{enabled ? 'Code from your new authenticator' : 'Verification code'}</Label>
             <Input
               id="totp-confirm"
               type="text"
@@ -160,11 +188,11 @@ export function TotpSetup({ enabled }: TotpSetupProps) {
           <div className="flex gap-2">
             <Button
               onClick={confirmSetup}
-              disabled={loading || code.length !== 6}
+              disabled={loading || code.length !== 6 || (enabled && currentCode.length !== 6)}
               size="sm"
             >
               {loading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-              Confirm &amp; Enable
+              {enabled ? 'Confirm & Replace' : 'Confirm & Enable'}
             </Button>
             <Button variant="ghost" size="sm" onClick={() => setStep('idle')}>
               Cancel

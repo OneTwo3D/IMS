@@ -14,7 +14,7 @@ go](installation.md#where-the-pre-update-dump-may-go)* in the installation guide
 
 ## Creating a Backup
 
-Creating a backup, uploading one to S3/SFTP and saving the backup target (S3 endpoint, SFTP server, credentials, encryption switch) each ask for a fresh sign-in ("Confirm it's you"), the same step-up as restore and delete. Changing the S3 endpoint/bucket or the SFTP host/port/user also requires re-entering the credential in the same save, so a stored secret is never sent to a new destination.
+Creating a backup, uploading one to S3/SFTP and saving the backup target (S3 endpoint, SFTP server, credentials, encryption switch) each ask for a fresh sign-in ("Confirm it's you"), the same step-up as restore and delete. Changing the S3 endpoint/bucket or the SFTP host/port/user also requires re-entering the credential in the same save, so a stored secret is never sent to a new destination. A stored secret key, password or private key is never sent back to the browser, not even in part: the field shows a fixed `****`, and saving it unchanged keeps the stored value.
 
 Click **Create Backup** to generate a full PostgreSQL dump of your database. The backup file is:
 
