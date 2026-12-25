@@ -3,13 +3,14 @@
 import { useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { Plus } from 'lucide-react'
-import { recordSupplierFreightCreditNote, postSupplierCreditNote, type SupplierCreditNoteRow } from '@/app/actions/purchase-orders'
+import { recordSupplierFreightCreditNote, postSupplierCreditNote, discardSupplierCreditNote, type SupplierCreditNoteRow } from '@/app/actions/purchase-orders'
 import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 
-// audit-g5u2.5: record/post supplier credit notes against a (freight) PO and show
+// audit-g5u2.5: record/post/discard supplier credit notes against a (freight) PO and show
 // the block-reason context — once a credit note is POSTED and fully offsets the
 // bill, an invoiced freight PO becomes cancellable (g5u2.4).
 export function SupplierCreditNotesCard({
@@ -34,6 +35,7 @@ export function SupplierCreditNotesCard({
   const [reason, setReason] = useState('')
   const [creditNoteNumber, setCreditNoteNumber] = useState('')
   const [error, setError] = useState('')
+  const [discarding, setDiscarding] = useState<SupplierCreditNoteRow | null>(null)
 
   // Nothing to show and nothing to do (no bill to credit) → render nothing.
   if (creditNotes.length === 0 && !hasInvoices) return null
@@ -80,6 +82,18 @@ export function SupplierCreditNotesCard({
     })
   }
 
+  function discard(id: string) {
+    setError('')
+    setBusyId(id)
+    startTransition(async () => {
+      const res = await discardSupplierCreditNote(poId, id)
+      setBusyId(null)
+      setDiscarding(null)
+      if (!res.success) setError(res.error ?? 'Failed to discard the credit note.')
+      router.refresh()
+    })
+  }
+
   return (
     <div className="rounded-md border">
       <div className="flex items-center justify-between px-4 py-2 bg-muted/50 text-sm font-medium">
@@ -111,12 +125,25 @@ export function SupplierCreditNotesCard({
                   {cn.status}
                 </span>
                 {cn.reason && <span className="text-muted-foreground truncate">· {cn.reason}</span>}
+                {cn.isReturnGenerated && <span className="text-xs text-muted-foreground shrink-0">From a supplier return</span>}
               </div>
               <div className="flex items-center gap-3 shrink-0">
                 <span className="font-medium tabular-nums">{currency} {cn.amountForeign.toFixed(2)}</span>
                 {cn.status === 'DRAFT' && (
                   <Button size="sm" variant="outline" disabled={pending} onClick={() => post(cn.id)}>
-                    {busyId === cn.id ? 'Posting…' : 'Post'}
+                    {busyId === cn.id && !discarding ? 'Posting…' : 'Post'}
+                  </Button>
+                )}
+                {cn.status === 'DRAFT' && !cn.isReturnGenerated && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="text-destructive"
+                    disabled={pending}
+                    aria-label={`Discard draft credit note ${cn.creditNoteNumber ?? cn.reference ?? ''} of ${currency} ${cn.amountForeign.toFixed(2)}`}
+                    onClick={() => { setError(''); setDiscarding(cn) }}
+                  >
+                    Discard
                   </Button>
                 )}
               </div>
@@ -126,6 +153,22 @@ export function SupplierCreditNotesCard({
       )}
 
       {error && !open && <p role="alert" className="px-4 py-2 text-sm text-destructive">{error}</p>}
+
+      <ConfirmDialog
+        open={discarding !== null}
+        onOpenChange={(o) => { if (!o) setDiscarding(null) }}
+        title="Discard draft credit note"
+        description={discarding && (
+          <p>
+            Discard the draft credit note {discarding.creditNoteNumber ?? discarding.reference ?? ''} of {currency} {discarding.amountForeign.toFixed(2)}{discarding.reason ? ` (${discarding.reason})` : ''}?
+            It is removed from this purchase order and cannot be restored.
+          </p>
+        )}
+        confirmLabel="Discard draft"
+        destructive
+        pending={pending}
+        onConfirm={() => discard(discarding!.id)}
+      />
 
       <Dialog open={open} onOpenChange={(o) => setOpen(o)}>
         <DialogContent className="max-w-md">

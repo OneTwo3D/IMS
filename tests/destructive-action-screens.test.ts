@@ -63,3 +63,13 @@ test('Retry all failed: both entry points open the shared dialog and never call 
   assert.match(dialog, /retryFailedAccountingSync\(undefined, undefined, \{ confirmed: true, \.\.\.reviewed \}\)/)
   assert.match(dialog, /acknowledgement=/)
 })
+
+test('Supplier credit notes: a draft is discarded only from the confirmation, never from the row button', () => {
+  const src = read('app/(dashboard)/purchase-orders/[id]/supplier-credit-notes-card.tsx')
+  assert.match(src, /aria-label=\{`Discard draft credit note /)
+  assert.match(src, /cn\.status === 'DRAFT' && !cn\.isReturnGenerated/, 'not offered for a posted note or a supplier return draft')
+  assert.match(src, /<ConfirmDialog/)
+  assert.match(src, /onConfirm=\{\(\) => discard\(/)
+  assert.equal((src.match(/discardSupplierCreditNote\(/g) ?? []).length, 1, 'called once, from discard()')
+  assert.equal((src.match(/\bdiscard\(/g) ?? []).length, 2, 'declared once, called once (from the dialog)')
+})

@@ -1702,6 +1702,8 @@ export async function processBookedInEvent(
             id: true,
             qty: true,
             qtyReceived: true,
+            qtyReopened: true,
+            qtyReplaced: true,
           },
         })
         // o3d-papk (D1): "all received" means LANDED >= qty. A line the WMS stock-sync alignment brought in
@@ -1711,6 +1713,8 @@ export async function processBookedInEvent(
         const updatedLanded = await loadPurchaseOrderLineLandedQty(tx, updatedLines)
         const newStatus = derivePurchaseOrderReceiptStatus(updatedLines.map((line) => ({
           qty: line.qty,
+          qtyReopened: line.qtyReopened,
+          qtyReplaced: line.qtyReplaced,
           landed: requirePoLineLandedQty(updatedLanded, line.id),
         })))
         const allReceived = newStatus === 'RECEIVED'

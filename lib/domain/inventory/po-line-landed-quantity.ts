@@ -35,8 +35,21 @@
  * CANCELLED. Landed stays a physical fact; OUTSTANDING is gated by the order's status — a CANCELLED or CLOSED
  * order expects nothing more, so its outstanding is 0 whatever its lines say.
  *
- * RETURNS ARE NOT SUBTRACTED: a returned unit did land. (The returns, invoicing and statistics readers stay
- * on `qtyReceived`: they ask a different question. The census test named below lists each of them.)
+ * RETURNS ARE NOT SUBTRACTED: a returned unit did land.
+ *
+ * SUPPLIER REPLACEMENTS. A line also records `qtyReopened` (returned units the supplier is to send again) and
+ * `qtyReplaced` (how many of those have landed again). What has landed then counts a replaced unit twice, so:
+ *
+ *     awaiting replacement = qtyReopened - qtyReplaced
+ *     ordinary landed      = landed - qtyReplaced
+ *     ordinary             = max(0, qty - ordinary landed)      still to come and still to be paid for
+ *     total                = ordinary + awaiting                still to come, as goods
+ *     kept                 = max(0, qtyReceived - qtyReturned + awaiting)   what the supplier may bill
+ *     creditable returned  = qtyReturned - qtyReopened          what the supplier is to credit
+ *
+ * A GOODS figure (units to receive, incoming stock) takes `total`. A MONEY figure (value still to be paid) takes
+ * `ordinary`: a replacement is free. There is no single "outstanding" field, so every reader has to choose.
+ * Which units arrive first: the ordinary ones, then the replacements.
  */
 
 import type { Decimal, DecimalInput } from '@/lib/domain/math/decimal'
@@ -190,9 +203,9 @@ export function requirePoLineLandedQty(
   return landed
 }
 
-/** Is the whole line accounted for? The RECEIVED status derivation: landed >= qty. */
-export function isPurchaseOrderLineFullyLanded(lineQty: DecimalInput, landed: PurchaseOrderLineLandedQty): boolean {
-  return maxZero(roundQuantity(subtractMoney(toDecimal(lineQty), landed.qty), 6)).lte(PO_LANDED_QTY_EPSILON)
+/** Is the whole line accounted for? The RECEIVED status derivation: nothing to come, replacements included. */
+export function isPurchaseOrderLineFullyLanded(facts: PoLineQuantityFacts, landed: PurchaseOrderLineLandedQty): boolean {
+  return roundQuantity(purchaseOrderLineRemainder(facts, landed.qty).total, 6).lte(PO_LANDED_QTY_EPSILON)
 }
 
 /**
@@ -203,9 +216,54 @@ export function isPurchaseOrderLineFullyLanded(lineQty: DecimalInput, landed: Pu
  * CURRENT status may move to it (see `validatePurchaseOrderStatusTransition`).
  */
 export function derivePurchaseOrderReceiptStatus(
-  lines: ReadonlyArray<{ qty: DecimalInput; landed: PurchaseOrderLineLandedQty }>,
+  lines: ReadonlyArray<PoLineQuantityFacts & { landed: PurchaseOrderLineLandedQty }>,
 ): 'RECEIVED' | 'PARTIALLY_RECEIVED' {
-  return lines.every((line) => isPurchaseOrderLineFullyLanded(line.qty, line.landed)) ? 'RECEIVED' : 'PARTIALLY_RECEIVED'
+  return lines.every((line) => isPurchaseOrderLineFullyLanded(line, line.landed)) ? 'RECEIVED' : 'PARTIALLY_RECEIVED'
+}
+
+// ---------------------------------------------------------------------------
+// THE REPLACEMENT FACTS OF A LINE, AND WHAT FOLLOWS FROM THEM
+// ---------------------------------------------------------------------------
+
+/** A quantity column. Narrower than DecimalInput on purpose: a column a query did not read must not type-check. */
+export type PoLineQty = Exclude<DecimalInput, null | undefined>
+
+/** The columns of a purchase-order line that say what it expects. All REQUIRED, so a select that omits one fails to compile. */
+export type PoLineQuantityFacts = {
+  qty: PoLineQty
+  qtyReopened: PoLineQty
+  qtyReplaced: PoLineQty
+}
+
+/** Returned units the supplier is still to send again. */
+export function purchaseOrderLineAwaitingReplacementQty(facts: Pick<PoLineQuantityFacts, 'qtyReopened' | 'qtyReplaced'>): Decimal {
+  return maxZero(subtractMoney(toDecimal(facts.qtyReopened), toDecimal(facts.qtyReplaced)))
+}
+
+/** What has landed, leaving out the replacements: each original unit once. */
+export function purchaseOrderLineOrdinaryLandedQty(facts: Pick<PoLineQuantityFacts, 'qtyReplaced'>, landedQty: PoLineQty): Decimal {
+  return maxZero(subtractMoney(toDecimal(landedQty), toDecimal(facts.qtyReplaced)))
+}
+
+/**
+ * What the supplier keeps being paid for: received less returned, plus the returned units it is to replace (it was
+ * paid, or may bill, for those and owes the goods, not the money).
+ */
+export function purchaseOrderLineKeptQty(line: {
+  qtyReceived: PoLineQty
+  qtyReturned: PoLineQty
+  qtyReopened: PoLineQty
+  qtyReplaced: PoLineQty
+}): Decimal {
+  return maxZero(addMoney(
+    subtractMoney(toDecimal(line.qtyReceived), toDecimal(line.qtyReturned)),
+    purchaseOrderLineAwaitingReplacementQty(line),
+  ))
+}
+
+/** Returned units the supplier is to credit: everything returned but what it was asked to send again. */
+export function purchaseOrderLineCreditableReturnedQty(line: { qtyReturned: PoLineQty; qtyReopened: PoLineQty }): Decimal {
+  return maxZero(subtractMoney(toDecimal(line.qtyReturned), toDecimal(line.qtyReopened)))
 }
 
 // ---------------------------------------------------------------------------
@@ -215,45 +273,55 @@ export function derivePurchaseOrderReceiptStatus(
 declare const PO_LINE_OUTSTANDING_QTY_BRAND: unique symbol
 
 /**
- * LINE SCOPE: how much of a PO line has not landed yet — `max(0, lineQty − landed)`, gated to ZERO when the
- * order's status expects nothing more (CANCELLED, CLOSED).
+ * LINE SCOPE: how much of a PO line has not landed yet, gated to ZERO when the order's status expects nothing
+ * more (CANCELLED, CLOSED). Three figures and no default one: see the head of this file.
  */
 export type PurchaseOrderLineOutstandingQty = {
   readonly [PO_LINE_OUTSTANDING_QTY_BRAND]: 'purchase-order-line-outstanding-qty'
   readonly poLineId: string
-  readonly qty: Decimal
-  readonly qtyNumber: number
+  /** Ordered units still to come, and still to be paid for. The MONEY figure, and what a 3PL is told to expect. */
+  readonly ordinary: Decimal
+  /** Replacements still to come. Gated by the status like the others. */
+  readonly awaitingReplacement: Decimal
+  /** `ordinary + awaitingReplacement`. The GOODS figure. */
+  readonly total: Decimal
   /** The landed quantity this was derived from, so a diagnostic can name both arms. */
   readonly landed: PurchaseOrderLineLandedQty
+  /** Landed less replacements: a physical fact, NOT gated by the status. */
+  readonly ordinaryLanded: Decimal
 }
 
 /** THE ONLY constructor of `PurchaseOrderLineOutstandingQty`. */
-export function resolvePurchaseOrderLineOutstandingQty(input: {
-  lineQty: DecimalInput
+export function resolvePurchaseOrderLineOutstandingQty(input: PoLineQuantityFacts & {
   landed: PurchaseOrderLineLandedQty
   poStatus: string
 }): PurchaseOrderLineOutstandingQty {
-  const qty = isPurchaseOrderUsableForWmsReceipt(input.poStatus)
-    ? maxZero(roundQuantity(subtractMoney(toDecimal(input.lineQty), input.landed.qty), 6))
-    : toDecimal(0)
+  const open = isPurchaseOrderUsableForWmsReceipt(input.poStatus)
+  const remainder = purchaseOrderLineRemainder(input, input.landed.qty)
+  const ordinary = open ? roundQuantity(maxZero(remainder.ordinarySigned), 6) : toDecimal(0)
+  const awaitingReplacement = open ? roundQuantity(remainder.awaitingReplacement, 6) : toDecimal(0)
   return {
     poLineId: input.landed.poLineId,
-    qty,
-    qtyNumber: qty.toNumber(),
+    ordinary,
+    awaitingReplacement,
+    total: addMoney(ordinary, awaitingReplacement),
     landed: input.landed,
+    ordinaryLanded: purchaseOrderLineOrdinaryLandedQty(input, input.landed.qty),
   } as PurchaseOrderLineOutstandingQty
 }
 
 /** Outstanding for a set of lines in ONE extra query. Each line carries its own order's status. */
 export async function loadPurchaseOrderLineOutstandingQty(
   client: PurchaseOrderLandedQtyClient,
-  lines: ReadonlyArray<{ id: string; qty: DecimalInput; qtyReceived: DecimalInput; poStatus: string }>,
+  lines: ReadonlyArray<PoLineQuantityFacts & { id: string; qtyReceived: DecimalInput; poStatus: string }>,
 ): Promise<Map<string, PurchaseOrderLineOutstandingQty>> {
   const landedByLineId = await loadPurchaseOrderLineLandedQty(client, lines)
   const result = new Map<string, PurchaseOrderLineOutstandingQty>()
   for (const line of lines) {
     result.set(line.id, resolvePurchaseOrderLineOutstandingQty({
-      lineQty: line.qty,
+      qty: line.qty,
+      qtyReopened: line.qtyReopened,
+      qtyReplaced: line.qtyReplaced,
       landed: requirePoLineLandedQty(landedByLineId, line.id),
       poStatus: line.poStatus,
     }))
@@ -276,100 +344,100 @@ export function requirePoLineOutstandingQty(
   return outstanding
 }
 
-/** Is any part of this line still to come? The gate and badge predicate. */
+/** Is any part of this line still to come, replacements included? The gate and badge predicate of the GOODS readers. */
 export function hasPoOutstandingQty(outstanding: PurchaseOrderLineOutstandingQty): boolean {
-  return outstanding.qty.gt(PO_LANDED_QTY_EPSILON)
+  return outstanding.total.gt(PO_LANDED_QTY_EPSILON)
 }
 
-/** Are two readings of the SAME line's outstanding quantity the same reading? */
-export function poOutstandingQtyEquals(
+/** Is any ORDERED unit still to come? For the readers that leave replacements out (the 3PL notices). */
+export function hasPoOrdinaryOutstandingQty(outstanding: PurchaseOrderLineOutstandingQty): boolean {
+  return outstanding.ordinary.gt(PO_LANDED_QTY_EPSILON)
+}
+
+/** Are two readings of the SAME line's ORDINARY outstanding quantity (what goes to a 3PL) the same reading? */
+export function poOrdinaryOutstandingQtyEquals(
   left: PurchaseOrderLineOutstandingQty,
   right: PurchaseOrderLineOutstandingQty,
 ): boolean {
-  return left.poLineId === right.poLineId && left.qty.equals(right.qty)
+  return left.poLineId === right.poLineId && left.ordinary.equals(right.ordinary)
 }
 
-/** Total outstanding over a set of lines. Takes the branded values and nothing else. */
+/** TOTAL outstanding (a goods figure) over a set of lines. Takes the branded values and nothing else. */
 export function sumPurchaseOrderLineOutstandingQty(values: Iterable<PurchaseOrderLineOutstandingQty>): Decimal {
   let total = toDecimal(0)
-  for (const value of values) total = addMoney(total, value.qty)
+  for (const value of values) total = addMoney(total, value.total)
   return roundQuantity(total, 6)
 }
 
 // ---------------------------------------------------------------------------
-// THE ALLOCATOR'S LINE CAP (WMS stock-sync alignment)
+// THE REMAINDER: WHAT THE LINE STILL EXPECTS, WHATEVER THE ORDER'S STATUS
 // ---------------------------------------------------------------------------
 
-declare const PO_LINE_RESIDUAL_QTY_BRAND: unique symbol
+declare const PO_LINE_REMAINDER_BRAND: unique symbol
 
 /**
- * LINE SCOPE, FOR AN ALLOCATOR: how many more units alignment may bring to rest against this PO line, across
- * every ASN row it spans: `max(0, lineQty − landed)`. A PO line has no snapshot that could cap it further.
- *
- * DELIBERATELY NOT GATED BY THE ORDER'S STATUS, unlike `PurchaseOrderLineOutstandingQty`. A CANCELLED or
- * CLOSED order is refused by its own predicate (`isPurchaseOrderUsableForWmsReceipt`, reported to the
- * operator as `unusable`); folding the status into this figure too would let either mechanism hide the
- * other's failure.
+ * NOT gated by the order's status. For callers that already decide which orders count, that judge a proposed
+ * quantity (close-short, the edit plan, the status after a return, pegging), and for the alignment's line cap: a
+ * CANCELLED or CLOSED order is refused there by its own predicate (`isPurchaseOrderUsableForWmsReceipt`, reported
+ * as `unusable`), and folding the status in here would let either mechanism hide the other's failure. A screen or
+ * report asking "how much is still coming?" wants `PurchaseOrderLineOutstandingQty` instead.
  *
  * A SEPARATE type from the per-ASN residue (`WmsAsnLineResidualQty`, one row's own room) so the two cannot be
  * swapped: applying either cap alone is a defect, exactly as for transfers (6oyu.19 rounds 6 and 7).
+ *
+ * Any new part of a line that stops or restarts it expecting goods belongs HERE and in the functions above, not in
+ * a caller: tests/domain/purchasing/po-outstanding-arithmetic-census.test.ts fails on arithmetic of this kind
+ * written elsewhere.
  */
-export type PurchaseOrderLineResidualQty = {
-  readonly [PO_LINE_RESIDUAL_QTY_BRAND]: 'purchase-order-line-residual-qty'
-  readonly poLineId: string
-  readonly qty: Decimal
-  readonly qtyNumber: number
+export type PurchaseOrderLineRemainder = {
+  readonly [PO_LINE_REMAINDER_BRAND]: 'purchase-order-line-remainder'
+  /** `qty - ordinary landed`, SIGNED (negative when over-received). */
+  readonly ordinarySigned: Decimal
+  readonly awaitingReplacement: Decimal
+  /** `max(0, ordinarySigned) + awaitingReplacement`. */
+  readonly total: Decimal
 }
-
-/** LINE-SCOPE residue for an allocator. THE ONLY constructor of `PurchaseOrderLineResidualQty`. */
-export function resolvePurchaseOrderLineResidualQty(input: {
-  lineQty: DecimalInput
-  landed: PurchaseOrderLineLandedQty
-}): PurchaseOrderLineResidualQty {
-  const qty = maxZero(roundQuantity(subtractMoney(toDecimal(input.lineQty), input.landed.qty), 6))
-  return {
-    poLineId: input.landed.poLineId,
-    qty,
-    qtyNumber: qty.toNumber(),
-  } as PurchaseOrderLineResidualQty
-}
-
-/** The line's residue out of a map keyed by PO-line id. Throws rather than defaulting to "no cap". */
-export function requirePurchaseOrderLineResidualQty(
-  residualByLineId: ReadonlyMap<string, PurchaseOrderLineResidualQty>,
-  poLineId: string,
-): PurchaseOrderLineResidualQty {
-  const residual = residualByLineId.get(poLineId)
-  if (!residual) {
-    throw new Error(
-      `requirePurchaseOrderLineResidualQty: no line-scope residual quantity was loaded for purchase-order line ${poLineId}. ` +
-      'Build it with resolvePurchaseOrderLineResidualQty over the SAME set of lines being allocated against (o3d-papk).',
-    )
-  }
-  return residual
-}
-
-// ---------------------------------------------------------------------------
-// THE UNGATED REMAINDER: "ORDERED LESS LANDED", WHATEVER THE ORDER'S STATUS
-// ---------------------------------------------------------------------------
 
 /**
- * `lineQty - landed`, SIGNED (negative when over-received), UNROUNDED and NOT gated by the order's status. For
- * callers that already decide which orders count, or that judge a proposed quantity: close-short, the edit
- * plan, the status after a return, pegging. A screen or report asking "how much is still coming?" wants
- * `PurchaseOrderLineOutstandingQty` instead.
- *
- * Any new part of a line that stops or restarts it expecting goods belongs HERE and in the functions above,
- * not in a caller: tests/domain/purchasing/po-outstanding-arithmetic-census.test.ts fails on arithmetic of this
- * kind written elsewhere.
+ * THE ONLY constructor of `PurchaseOrderLineRemainder`. `landedQty` is the line's landed quantity, replacements
+ * included (`PurchaseOrderLineLandedQty.qty`, or for a deliberate superset `qtyReceived`).
  */
-export function purchaseOrderLineUngatedRemainderQty(input: { lineQty: DecimalInput; landedQty: DecimalInput }): Decimal {
-  return subtractMoney(toDecimal(input.lineQty), toDecimal(input.landedQty))
+export function purchaseOrderLineRemainder(facts: PoLineQuantityFacts, landedQty: PoLineQty): PurchaseOrderLineRemainder {
+  const ordinarySigned = subtractMoney(toDecimal(facts.qty), subtractMoney(toDecimal(landedQty), toDecimal(facts.qtyReplaced)))
+  const awaitingReplacement = purchaseOrderLineAwaitingReplacementQty(facts)
+  return {
+    ordinarySigned,
+    awaitingReplacement,
+    total: addMoney(maxZero(ordinarySigned), awaitingReplacement),
+  } as PurchaseOrderLineRemainder
 }
 
-/** As `purchaseOrderLineUngatedRemainderQty`, for the callers that work in plain numbers. */
-export function purchaseOrderLineUngatedRemainderNumber(input: { lineQty: number; landedQty: number }): number {
-  return input.lineQty - input.landedQty
+/**
+ * As `purchaseOrderLineRemainder`, for the callers that compare in plain numbers (close-short, the edit plan, the
+ * status after a return). Kept so their floating-point comparisons stay exactly as they were.
+ */
+export function purchaseOrderLineRemainderNumber(
+  facts: { qty: number; qtyReopened: number; qtyReplaced: number },
+  landedQty: number,
+): { ordinarySigned: number; awaitingReplacement: number; total: number } {
+  const ordinarySigned = facts.qty - (landedQty - facts.qtyReplaced)
+  const awaitingReplacement = Math.max(0, facts.qtyReopened - facts.qtyReplaced)
+  return { ordinarySigned, awaitingReplacement, total: Math.max(0, ordinarySigned) + awaitingReplacement }
+}
+
+/** The line's remainder out of a map keyed by PO-line id. Throws rather than defaulting to "no cap". */
+export function requirePurchaseOrderLineRemainder(
+  remainderByLineId: ReadonlyMap<string, PurchaseOrderLineRemainder>,
+  poLineId: string,
+): PurchaseOrderLineRemainder {
+  const remainder = remainderByLineId.get(poLineId)
+  if (!remainder) {
+    throw new Error(
+      `requirePurchaseOrderLineRemainder: no line-scope remainder was loaded for purchase-order line ${poLineId}. ` +
+      'Build it with purchaseOrderLineRemainder over the SAME set of lines being allocated against (o3d-papk).',
+    )
+  }
+  return remainder
 }
 
 // ---------------------------------------------------------------------------
@@ -390,14 +458,14 @@ export type PurchaseOrderOutstandingTotals<K> = {
   readonly lineCounts: ReadonlyMap<K, number>
 }
 
-/** THE ONLY constructor of `PurchaseOrderOutstandingTotals`. */
+/** THE ONLY constructor of `PurchaseOrderOutstandingTotals`. Adds up `total`: these are goods figures. */
 export function aggregatePurchaseOrderLineOutstandingQty<K>(
   entries: Iterable<readonly [K, PurchaseOrderLineOutstandingQty]>,
 ): PurchaseOrderOutstandingTotals<K> {
   const totals = new Map<K, Decimal>()
   const lineCounts = new Map<K, number>()
   for (const [key, outstanding] of entries) {
-    totals.set(key, roundQuantity(addMoney(totals.get(key) ?? toDecimal(0), outstanding.qty), 6))
+    totals.set(key, roundQuantity(addMoney(totals.get(key) ?? toDecimal(0), outstanding.total), 6))
     lineCounts.set(key, (lineCounts.get(key) ?? 0) + 1)
   }
   return { totals, lineCounts } as unknown as PurchaseOrderOutstandingTotals<K>

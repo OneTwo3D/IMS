@@ -147,7 +147,7 @@ function fullPoFixture() {
     supplier: { id: 's1', name: 'Acme', prepaid: false }, destinationWarehouse: { id: 'w1', name: 'Main' },
     lines: [{
       id: 'l1', productId: 'p1', description: null, notes: null, qty: '10', unitCostForeign: money, unitCostBase: money, discountStr: '5%', discountAmount: money,
-      totalForeign: money, totalBase: money, purchaseUnitId: null, purchaseUnitQty: null, purchaseUnit: null, qtyReceived: '4', qtyReturned: '0', sortOrder: 0,
+      totalForeign: money, totalBase: money, purchaseUnitId: null, purchaseUnitQty: null, purchaseUnit: null, qtyReceived: '4', qtyReturned: '0', qtyReopened: '0', qtyReplaced: '0', sortOrder: 0,
       expectedDelivery: null, taxRateId: null, taxRate: null, landedUnitCostBase: money, product: productRef,
     }],
     _count: { invoices: 1, returns: 0 },
@@ -159,14 +159,14 @@ function fullPoFixture() {
       paymentReference: null, createdAt: new Date('2026-01-03'),
       lines: [{ id: 'il1', poLineId: 'l1', costLineId: null, description: null, qtyBilled: '4', unitCostForeign: money, totalForeign: money, totalBase: money, taxRateValue: '0.2', taxReverseCharge: false, poLine: { productId: 'p1', product: productRef, taxRate: null }, costLine: null }],
     }],
-    supplierCreditNotes: [{ id: 'c1', creditNoteNumber: 'CN-1', reference: null, amountForeign: money, currency: 'EUR', reason: null, status: 'DRAFT', accountingCreditNoteId: null, recordedAt: new Date('2026-01-04'), postedAt: null }],
+    supplierCreditNotes: [{ id: 'c1', creditNoteNumber: 'CN-1', reference: null, amountForeign: money, currency: 'EUR', reason: null, status: 'DRAFT', isReturnGenerated: false, accountingCreditNoteId: null, recordedAt: new Date('2026-01-04'), postedAt: null }],
     freightCostLines: [{ id: 'f1', description: 'Freight', amountForeign: money, amountBase: money, vatable: false, distributionMethod: 'BY_VALUE', kind: null }],
   }
 }
 
 // Numeric fields that are quantities, rates, counts or ordering, not money. Anything else numeric must be 0 for a cost-hidden caller.
 const NON_MONEY_NUMERIC = new Set([
-  'qty', 'qtyReceived', 'qtyBilled', 'qtyReturned', 'qtyToReceive', 'qtyArrived', 'qtyNotArrived', 'qtyRemaining', 'qtyReturned', 'purchaseUnitQty', 'sortOrder', 'lineCount', 'invoiceCount',
+  'qty', 'qtyReceived', 'qtyBilled', 'qtyReturned', 'qtyToReceive', 'qtyArrived', 'qtyNotArrived', 'qtyRemaining', 'qtyReturned', 'qtyReopened', 'qtyReplaced', 'qtyKept', 'qtyOrdinaryReceived', 'qtyCreditableReturned', 'purchaseUnitQty', 'sortOrder', 'lineCount', 'invoiceCount',
   'fxRateToBase', 'taxRatePercent', 'invoice_count',
 ])
 

@@ -21,7 +21,7 @@ function outstandingPoValueBase(pos: Array<{ subtotalBase?: unknown; status?: st
         poLineId: id, qtyReceived: l.qtyReceived as number,
         wmsAsnLines: [{ qtyAccountedViaSnapshot: l.booked ?? 0, qtyAccountedViaReceipt: l.absorbed ?? 0 }],
       })
-      byId.set(id, resolvePurchaseOrderLineOutstandingQty({ lineQty: l.qty as number, landed, poStatus: po.status ?? 'PO_SENT' }))
+      byId.set(id, resolvePurchaseOrderLineOutstandingQty({ qty: l.qty as number, qtyReopened: 0, qtyReplaced: 0, landed, poStatus: po.status ?? 'PO_SENT' }))
       return { id, qty: l.qty, unitCostBase: l.unitCostBase }
     }),
   }))

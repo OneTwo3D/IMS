@@ -88,6 +88,13 @@ import {
 import { claimLogDescription, handPostInstruction, handPostOrderFor, markLogDescription, markNotice, releaseLogDescription, releaseNotice, withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
 import { DEAD_SHOPPING_WEBHOOK_WHERE, buildDeadShoppingWebhookReplayData, buildDeadShoppingWebhookReplayWhere } from '@/lib/domain/shopping-webhook-exception'
 import { discardHeldUnknownAsnEventRow } from '@/lib/domain/wms/held-unknown-asn-discard'
+import {
+  closeRecordedRefundCreditNoteRefusal,
+  readRefundCreditNoteRowState,
+  refundCreditNoteRowText,
+} from '@/lib/domain/accounting/refund-credit-note-refusal'
+import { isCreditNotePostingEnabled } from '@/lib/domain/sales/refund-credit-note-evidence'
+import type { RefundRowRef } from '@/lib/domain/accounting/posting-refusal-copy'
 import { freshAuthFailureResult, requireFreshAdmin, requireFreshPermission, requirePermission } from '@/lib/auth/server'
 import {
   IntegrationOutboxAdminError,
@@ -781,6 +788,12 @@ export type AccountingFollowUpObligationRow = {
  * went wrong and not what to switch back to.
  */
 export type AccountingPostingRefusalRow = {
+  /** The credit note and order behind a `SalesOrderRefund` row, read at load. */
+  refundRef: RefundRowRef | null
+  /** A finished refund whose credit note is recorded as posted: "Close this row" is offered. */
+  closable: boolean
+  /** Replaces the kind's "how it clears" sentence where that is no longer true of this row. */
+  clearingNow: string | null
   id: string
   type: string
   referenceType: string
@@ -896,6 +909,7 @@ export type AccountingPostingRefusalRow = {
  * postings IMS has already declined to queue behind this claim — a number that only grows while it is held.
  */
 export type AccountingHandPostClaimRow = {
+  refundRef: RefundRowRef | null
   refusalId: string
   type: string
   referenceType: string
@@ -918,6 +932,7 @@ export type AccountingHandPostClaimRow = {
 
 /** o3d-j625 r6 (review H4): a recently RESOLVED refusal, so the page says how each one was closed. */
 export type ResolvedAccountingPostingRefusalRow = {
+  refundRef: RefundRowRef | null
   id: string
   type: string
   referenceType: string
@@ -2148,6 +2163,8 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
         // o3d-j625 r16: and ONE lookup for the operators holding hand-post claims, same shape as the
         // resolved list's — a user id in an instruction is not something an operator can act on.
         const claimHolders = await namesOfUsers(postingRefusalRows.flatMap((row) => [row.handPostClaimedBy, row.lastMarkedBy]))
+        const refunds = await loadRefundsOfRows(postingRefusalRows)
+        const creditNoteViews = await loadRefundCreditNoteRowViews(postingRefusalRows, refunds)
         return postingRefusalRows.map((row) => {
           const clearing = postingRefusalClearing(row.kind)
           const classified = queuedRows.get(
@@ -2174,8 +2191,12 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
                 unmarkedAt: unmarkedAt.toISOString(),
               }
             : null
+          const creditNoteView = creditNoteViews.get(row.id)
           return {
             ...rowFields,
+            refundRef: refundRefOf(refunds, row),
+            closable: creditNoteView?.closable === true,
+            clearingNow: creditNoteView?.clearingNow ?? null,
             previouslyMarked,
             firstRefusedAt: row.firstRefusedAt.toISOString(),
             lastRefusedAt: row.lastRefusedAt.toISOString(),
@@ -2205,8 +2226,9 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
             // exception r14 introduced removed again. What to do FIRST is its own field.
             // Codex round 17: GUARDED ON READ too. A row persisted before the sink guard existed still holds its raw remedy; the guard is idempotent,
             // so a row that already carries the preamble is returned as it is.
-            remedy: withHandPostSafety(row.remedy),
-            handPostOrder: clearing === null || clearing === 'auto'
+            remedy: withHandPostSafety(creditNoteView?.remedy ?? row.remedy),
+            // A row that can be closed asks for no hand posting: the credit note is already recorded as posted.
+            handPostOrder: clearing === null || clearing === 'auto' || creditNoteView?.closable === true
               ? null
               : handPostOrderFor({ queuedRow, state: 'loaded', earlierPostingDetails, retiredUnproven, type: row.type, claim: handPostClaim }),
           }
@@ -2259,7 +2281,11 @@ type MutationResult = { success: boolean; error?: string; notice?: string } | Fr
  */
 async function loadUnconfirmedPostingRefusals(): Promise<AccountingPostingRefusalRow[]> {
   const claims = await listUnreconciledProvisionalPostingRefusals({ client: db, limit: SECTION_LIMIT })
+  const refunds = await loadRefundsOfRows(claims.map((claim) => claim.key))
   return claims.map((claim) => ({
+    refundRef: refundRefOf(refunds, claim.key),
+    closable: false,
+    clearingNow: null,
     id: claim.id,
     type: claim.key.type,
     referenceType: claim.key.referenceType,
@@ -2579,6 +2605,7 @@ async function loadHandPostClaimPage(params: {
   const page = rows.slice(0, HAND_POST_CLAIM_PAGE)
   const last = page.length > 0 ? page[page.length - 1] : null
   const holders = await namesOfUsers([...page, ...longest].map((row) => row.handPostClaimedBy))
+  const refunds = await loadRefundsOfRows([...page, ...longest])
   const now = (params.now ?? new Date()).getTime()
   type ClaimRow = (typeof page)[number]
   const render = (row: ClaimRow): AccountingHandPostClaimRow[] => {
@@ -2587,6 +2614,7 @@ async function loadHandPostClaimPage(params: {
     if (!row.handPostClaimedAt) return []
     const heldForHours = (now - row.handPostClaimedAt.getTime()) / 3_600_000
     return [{
+      refundRef: refundRefOf(refunds, row),
       refusalId: row.id,
       type: row.type,
       referenceType: row.referenceType,
@@ -2633,6 +2661,67 @@ export async function listAccountingHandPostClaimsAction(
   })
 }
 
+/**
+ * The refund behind each `SalesOrderRefund` row, read when the page loads (never from text stored with the row). A refund that no longer
+ * exists simply has no entry.
+ */
+async function loadRefundsOfRows(rows: ReadonlyArray<{ referenceType: string; referenceId: string }>) {
+  const ids = [...new Set(rows.filter((row) => row.referenceType === 'SalesOrderRefund').map((row) => row.referenceId))]
+  const refunds = ids.length === 0 ? [] : await db.salesOrderRefund.findMany({
+    where: { id: { in: ids } },
+    select: {
+      id: true, orderId: true, creditNoteNumber: true, deletedAt: true, accountingRetryRequired: true, accountingCreditNoteId: true,
+      order: { select: { orderNumber: true, externalOrderNumber: true } },
+    },
+  })
+  return new Map(refunds.map((refund) => [refund.id, refund]))
+}
+
+type LoadedRowRefunds = Awaited<ReturnType<typeof loadRefundsOfRows>>
+
+function refundRefOf(refunds: LoadedRowRefunds, row: { referenceType: string; referenceId: string }): RefundRowRef | null {
+  const refund = row.referenceType === 'SalesOrderRefund' ? refunds.get(row.referenceId) : undefined
+  return refund
+    ? { creditNoteNumber: refund.creditNoteNumber, orderNumber: refund.order?.orderNumber ?? refund.order?.externalOrderNumber ?? null, orderId: refund.orderId }
+    : null
+}
+
+const REFUND_CREDIT_NOTE_ROW_CLEARING_NOW =
+  'It leaves the list when it is marked as handled, when it is closed with "Close this row" (offered once the credit note is recorded as '
+  + 'posted), or when the refund is deleted.'
+
+/**
+ * What the refund credit-note rows say NOW. Their stored remedy was written when posting was on and the refund still showed "Retry
+ * Accounting"; where either has changed, or the credit note is recorded as posted, the row is described from the current state.
+ */
+async function loadRefundCreditNoteRowViews(
+  rows: ReadonlyArray<{ id: string; kind: string | null; referenceId: string; handPostClaimedAt: Date | null }>,
+  refunds: LoadedRowRefunds,
+) {
+  const views = new Map<string, { remedy: string | null; closable: boolean; clearingNow: string | null }>()
+  const own = rows.filter((row) => row.kind === 'refund_credit_note')
+  if (own.length === 0) return views
+  const postingEnabled = await isCreditNotePostingEnabled()
+  for (const row of own) {
+    const refund = refunds.get(row.referenceId)
+    if (!refund) continue
+    if (refund.deletedAt) {
+      views.set(row.id, {
+        remedy: 'This refund has since been deleted, so there is nothing to retry. Check Xero for this credit note, then mark the row as handled.',
+        closable: false,
+        clearingNow: 'It leaves the list when it is marked as handled.',
+      })
+      continue
+    }
+    const state = await readRefundCreditNoteRowState(db, row.referenceId, refund.accountingCreditNoteId)
+    const retryShown = refund.accountingRetryRequired
+    const remedy = state ? refundCreditNoteRowText(state, { postingEnabled, retryShown }) : null
+    const closable = !retryShown && state?.kind === 'posted' && row.handPostClaimedAt === null
+    views.set(row.id, { remedy, closable, clearingNow: remedy ? REFUND_CREDIT_NOTE_ROW_CLEARING_NOW : null })
+  }
+  return views
+}
+
 async function loadResolvedPostingRefusals(): Promise<ResolvedAccountingPostingRefusalRow[]> {
   const rows = await db.accountingPostingRefusal.findMany({
     where: { resolvedAt: { gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) } },
@@ -2644,7 +2733,9 @@ async function loadResolvedPostingRefusals(): Promise<ResolvedAccountingPostingR
     },
   })
   const nameOf = await namesOfUsers(rows.map((row) => row.resolvedBy))
+  const refunds = await loadRefundsOfRows(rows)
   return rows.map((row) => ({
+    refundRef: refundRefOf(refunds, row),
     id: row.id,
     type: row.type,
     referenceType: row.referenceType,
@@ -2656,6 +2747,35 @@ async function loadResolvedPostingRefusals(): Promise<ResolvedAccountingPostingR
     unmarkable: unmarkAllowedForKind(row),
     unmarkUnavailableReason: unmarkAllowedForKind(row) ? null : UNMARK_UNAVAILABLE_REASON,
   }))
+}
+
+/** "Close this row": a finished refund whose credit note is recorded as posted. See `closeRecordedRefundCreditNoteRefusal`. */
+export async function closeRecordedRefundCreditNoteRefusalAction(id: string): Promise<MutationResult> {
+  try {
+    const session = await requireFreshPermission('sync')
+    if (typeof id !== 'string' || id === '') return { success: false, error: 'No refused posting was named.' }
+    const result = await db.$transaction(
+      (tx) => closeRecordedRefundCreditNoteRefusal(tx as never, id),
+      { maxWait: 5000, timeout: 20000 },
+    )
+    if (!result.ok) return { success: false, error: result.message }
+    await logActivity({
+      entityType: 'SALES_ORDER',
+      entityId: result.orderId,
+      tag: 'accounting',
+      action: 'refund_credit_note_refusal_closed_as_posted',
+      level: 'INFO',
+      description: 'Closed the refused credit note row of a refund: the credit note is recorded as posted. Nothing was queued.',
+      metadata: { refusalId: id, refundId: result.refundId, userId: session.user.id },
+      resolveUser: false,
+    })
+    revalidatePath('/sync/exceptions')
+    return { success: true }
+  } catch (error) {
+    const freshAuthFailure = freshAuthFailureResult(error)
+    if (freshAuthFailure) return freshAuthFailure
+    return { success: false, error: error instanceof Error ? error.message : 'Could not close the row.' }
+  }
 }
 
 /**

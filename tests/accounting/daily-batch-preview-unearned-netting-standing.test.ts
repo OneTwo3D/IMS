@@ -84,7 +84,7 @@ mock.module('@/lib/connectors/xero/settings', {
 })
 mock.module('@/lib/products/kit-fulfillment', {
   namedExports: {
-    loadFulfillmentProductGraph: async () => ({}),
+    loadFulfillmentProductGraph: async () => new Map(),
     expandFulfillmentRequirementsDecimal: (productId: string) => new Map([[productId, 1]]),
   },
 })
