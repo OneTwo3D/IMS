@@ -25,7 +25,8 @@ mock.module('@/lib/db', {
       product: { findUnique: async () => ({ sku: 'P', name: 'Parent', type: 'VARIABLE' }), findMany: async () => [] },
       productOption: { findMany: async () => state.options },
       $transaction: async (run: (tx: unknown) => Promise<unknown>) => run({
-        product: { findUnique: async () => null, create: async () => ({ id: `c${++state.created}` }) },
+        product: { findUnique: async () => null, findMany: async () => [], create: async () => ({ id: `c${++state.created}` }) },
+        $queryRaw: async () => [{ type: 'VARIABLE' }],
       }),
     },
   },
@@ -79,6 +80,51 @@ for (const [name, emptyIndex, values] of [['last', 3, [list(30), list(30), list(
     assert.equal(state.activity[0]?.level, 'ERROR')
   })
 }
+
+// Ten attributes sharing their values: a name that cannot be read must be given up on without trying every order (10! of them).
+test('an unreadable child of many attributes that share values is given up on quickly', async () => {
+  const { createCombinationReader } = await import('@/lib/products/variant-combinations')
+  // The slowest shape the limits allow (6 attributes, 243 combinations): about 0.5 s, and over 6 s when dead ends are retried.
+  const values = [...Array.from({ length: 5 }, () => ['x', 'x x', 'x x x']), ['x']]
+  const started = Date.now()
+  const children = Array.from({ length: 500 }, (_, i) => ({ sku: `c${i}`, name: `P - ${'x '.repeat(8)}y${i}` }))
+  const short = { sku: 'short', name: 'P - x x' }
+  assert.equal(createCombinationReader('P', values)([...children, short]).unmatched.length, 501)
+  assert.ok(Date.now() - started < 4000)
+})
+
+test('more than six attributes are refused before anything is written, however few combinations they make', async () => {
+  state.options = options(1, 1, 1, 1, 1, 1, 1)
+  assert.match((await generate()).error ?? '', /at most 6 attributes/)
+  const saved = await (await import('@/app/actions/products')).saveProductOptions('p1', state.options)
+  assert.match(saved.error ?? '', /at most 6 attributes/)
+  assert.deepEqual([state.created, state.activity.map((a) => a.level)], [0, ['ERROR']])
+})
+
+const readChildren = async (parent: string, values: string[][], names: string[]) => {
+  const { createCombinationReader } = await import('@/lib/products/variant-combinations')
+  return createCombinationReader(parent, values)(names.map((name, i) => ({ sku: `c${i}`, name })))
+}
+
+test('two combinations with the same name: one child stands for one of them, and the other is named, not skipped', async () => {
+  const values = [['PLA', 'PLA Matte'], ['Black', 'Matte Black']]
+  const one = await readChildren('Fil', values, ['Fil - PLA Matte Black'])
+  assert.deepEqual([one.match(['PLA', 'Matte Black']), one.match(['PLA Matte', 'Black'])], [{ exists: true }, { likeSku: 'c0' }])
+  for (const names of [['Fil - PLA Matte Black', 'Fil - PLA Matte / Black'], ['Fil - PLA Matte Black', 'Fil - PLA / Matte Black']]) {
+    const both = await readChildren('Fil', values, names)
+    assert.deepEqual([both.match(['PLA', 'Matte Black']), both.match(['PLA Matte', 'Black'])], [{ exists: true }, { exists: true }], names[1])
+  }
+})
+
+test('a child named exactly like its parent holds no values', async () => {
+  const read = await readChildren('Filament - PLA', [['PLA', 'PETG']], ['Filament - PLA'])
+  assert.deepEqual([read.match(['PLA']), read.unmatched], [null, ['c0']])
+})
+
+test('a minus sign before a number stays part of a hand-typed value', async () => {
+  const read = await readChildren('Sensor', [['5', '-5', 'Red']], ['Sensor -5', 'Sensor -Red'])
+  assert.deepEqual([read.match(['5']), read.match(['-5']), read.match(['Red'])], [null, { exists: true }, { exists: true }])
+})
 
 test('the preview lists up to 500 combinations and offers to generate them', async () => {
   state.options = options(20, 25)

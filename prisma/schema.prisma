@@ -6820,10 +6820,13 @@ model Shipment {
   //   lateCostPostedTransitAmount       what Group B actually credited to Stock in Transit (DR if negative) in this
   //                                     shipment's journal: written by the batch, never revalued. Null when it applied none.
   //   lateCostPostedInventoryRestoreAmount
-  //                                     what Group B actually debited to Inventory (credited if negative) to give back
-  //                                     what Group A2 over- or under-relieved. Null when it applied none.
+  //                                     what Group B actually debited to Inventory (credited if negative): what gives back
+  //                                     Group A2's over- or under-relief of a late cost, PLUS, on the last shipment of a
+  //                                     finished order, the difference that closes its Allocated Inventory (see
+  //                                     lib/domain/accounting/allocated-close.ts). Null when it applied neither.
   //
-  // The lost-journal rebuild reads only the two posted columns. NULL on every shipment no such revaluation touched.
+  // The lost-journal rebuild reads only the two posted columns. Shares and Transit are NULL on every shipment no late
+  // cost touched; the restore column can be set without them.
   lateCostShares                       Json?     @map("accounting_late_cost_shares")
   lateCostPostedTransitAmount          Decimal?  @db.Decimal(18, 4) @map("accounting_late_cost_posted_transit_amount")
   lateCostPostedInventoryRestoreAmount Decimal?  @db.Decimal(18, 4) @map("accounting_late_cost_posted_inventory_restore_amount")
