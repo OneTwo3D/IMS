@@ -84,7 +84,6 @@ function viewOf(row: CartRow, now: Date): CartView {
   }
 }
 
-
 /** Active in the currencies table, as the order forms require; the base currency always counts, as their lists have it. */
 async function isEnabledCurrency(code: string): Promise<boolean> {
   if (code === (await resolveBaseCurrencyCode(db))) return true
@@ -135,8 +134,8 @@ export async function createCart(input: {
 /** The basket and its lines as of one moment, without a lock. */
 async function readCart(id: string, owner: CartOwner, now: Date): Promise<CartResult<CartView>> {
   if (!isStorableText(id)) return notFound()
-  // One snapshot: the lines are a second statement, and a write could commit between the two. The interactive form: the list form of
-  // $transaction drops the isolation level with this database adapter.
+  // One snapshot: the lines are a second statement, and a write could commit between the two. The interactive form: Prisma sends a
+  // $transaction list of ONE query without any transaction, so its isolation level is lost (a list of two or more keeps it).
   const row = await db.$transaction((tx) => tx.cart.findUnique({ where: { id }, include: WITH_LINES }), { ...TX_OPTIONS, isolationLevel: 'RepeatableRead' })
   return row && ownedBy(row, owner) ? { ok: true, value: viewOf(row, now) } : notFound()
 }

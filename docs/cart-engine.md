@@ -520,7 +520,7 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 | `invalid` | `details` lists every fault of the call as `{ field, why }`; nothing was written. |
 | `checkout_in_progress` | Kept for checkout; no call answers it yet. |
 
-`field` is a path (`lines.2.quantity`, `codes.0`, `shipTo.postcode`, `currency`, `owner`, `customerId`, `channel`, `expectedVersion`, `patch`); a position in `lines` or `codes` is the one in the call, and a merged quantity is named by the product's first line.
+`field` is a path (`lines.2.quantity`, `codes.0`, `shipTo.postcode`, `currency`, `owner`, `customerId`, `channel`, `expectedVersion`, `patch`); a position in `lines` or `codes` is the one in the call, and a merged quantity is named by the product's first line with a valid quantity.
 
 | `why` | Meaning |
 | --- | --- |
