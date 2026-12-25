@@ -83,7 +83,11 @@ export function CaseClient({ view, actions }: { view: ReturnCaseDetail; actions:
     const choice = Boolean(option && option.maxCancel > 0 && option.maxReturn > 0)
     return { item, option, choice, route, qty: typed?.qty ?? String(Math.min(item.asked, max)) }
   })
-  const setLine = (id: string, patch: { qty?: string; route?: 'CANCEL' | 'RETURN' | '' }) => setApproval((previous) => ({ ...previous, [id]: { ...previous[id], ...patch } }))
+  const setLine = (id: string, patch: { qty?: string; route?: 'CANCEL' | 'RETURN' | '' }) => {
+    // A refusal is about what was entered before: it goes away once that changes.
+    setFailure((previous) => (previous?.where === 'approve' ? null : previous))
+    setApproval((previous) => ({ ...previous, [id]: { ...previous[id], ...patch } }))
+  }
 
   const approve = () => {
     for (const line of lines) {

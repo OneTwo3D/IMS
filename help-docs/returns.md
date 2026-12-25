@@ -24,7 +24,7 @@ The buttons above the list count the open cases of each stage and filter by it:
 | To decide | A request with no answer yet | Support |
 | Stopping shipment | Approved, and units that have not left must not be sent | Warehouse |
 | Waiting for goods | Approved, and units are expected back | Warehouse |
-| Refund due | Money is owed to the customer | Accounts |
+| Refund to pay | Money is owed to the customer | Accounts |
 
 **Late** shows the cases that are late. You can search for an RMA number, an order number, a customer or a SKU, filter by stage, kind, source, reason, who has the next step and the date received, and choose the columns. The filters are part of the page address, so a filtered list can be bookmarked or sent to a colleague. On a phone each case is a card.
 

@@ -148,7 +148,7 @@ export function ReturnsListClient({ list, filters, reasons, canOpen, savedColumn
         </Link>
       </nav>
 
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-7">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7">
         {filterSelect('rma-stage', 'Stage', filters.stage ?? '', OPEN_STAGES.map((stage) => [stage, STAGE_LABELS[stage]]), (value) => ({ tab: 'open', stage: (value || null) as ReturnCaseListFilters['stage'], late: false }))}
         {filterSelect('rma-kind', 'Kind', filters.kind ?? '', Object.entries(KIND_LABELS), (value) => ({ kind: (value || null) as ReturnCaseListFilters['kind'] }))}
         {filterSelect('rma-source', 'Source', filters.source ?? '', Object.entries(SOURCE_LABELS), (value) => ({ source: (value || null) as ReturnCaseListFilters['source'] }))}
