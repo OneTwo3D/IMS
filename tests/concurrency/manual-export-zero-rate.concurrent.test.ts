@@ -101,13 +101,26 @@ async function order(w: World, country: string | null, extra: Record<string, unk
   return { id, payload, rateName, choiceWarnings, refusal: salesDocumentTaxTypeRefusal('Sales invoice', payload) }
 }
 
+async function assertShippingRefused(w: World, country: string, extra: Record<string, unknown>, product: keyof World['products']) {
+  const { createSalesOrder } = await import('@/app/actions/sales')
+  const address = { line1: '1 Test St', country }
+  const refused = await createSalesOrder({
+    customerName: 'Export Customer', currency: 'GBP', shipFromWarehouseId: w.warehouseId, billingAddress: address, shippingAddress: address,
+    pricesIncludeVat: false, shippingForeign: 5, isDraft: false,
+    lines: [{ productId: w.products[product].id, sku: w.products[product].sku, description: 'Goods', qty: 1, unitPriceForeign: 10 }],
+    ...extra,
+  } as never)
+  assert.equal(refused.success, false, `${country} ${product}`)
+  assert.match(refused.error!, /^Shipping has no VAT rate/)
+}
+
 test('a manual order to an export destination is zero-rated on goods and shipping and its invoice is accepted', SKIP, async (t) => {
   process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
   const w = await seedWorld()
   t.after(() => w.teardown())
   const table: string[] = []
   for (const [label, country, product] of [['US', 'US', 'standard'], ['CH', 'CH', 'standard'], ['JE', 'JE', 'standard'], ['GB', 'GB', 'standard'], ['DE', 'DE', 'standard'], ['no country', null, 'standard'], ['EXEMPT US', 'US', 'exempt']] as const) {
-    const r = await order(w, country, {}, product)
+    const r = await order(w, country, product === 'exempt' ? { shippingForeign: 0 } : {}, product)
     table.push(`${label} | ${r.rateName} | line ${r.payload.lines[0]!.taxType} | shipping ${r.payload.shippingTaxType} | ${r.refusal ? `REFUSED: ${r.refusal.slice(0, 160)}` : 'accepted'} | warnings ${r.choiceWarnings.length}`)
   }
   console.log(table.join('\n'))
@@ -211,12 +224,14 @@ test('a destination with a sales rate of its own above 0% takes no export rate, 
   t.after(() => w.teardown())
   for (const country of ['NO', 'MC', 'Norway']) {
     for (const product of ['standard', 'reduced', 'zero'] as const) {
-      const r = await order(w, country, {}, product)
+      // NO and MC hold a standard rate only: the other categories have no rate, so shipping has none to take and the save is refused (such an order could never be invoiced).
+      if (product !== 'standard') await assertShippingRefused(w, country, {}, product)
+      const r = await order(w, country, product === 'standard' ? {} : { shippingForeign: 0 }, product)
       const where = `${country} ${product}`
       assert.notEqual(r.payload.lines[0]!.taxType, 'ZERORATEDOUTPUT', where)
       assert.notEqual(r.payload.shippingTaxType, 'ZERORATEDOUTPUT', `${where} shipping`)
     }
-    const discounted = await order(w, country, { orderDiscountForeign: 1, orderDiscountStr: '1' }, 'reduced')
+    const discounted = await order(w, country, { orderDiscountForeign: 1, orderDiscountStr: '1', shippingForeign: 0 }, 'reduced')
     assert.notEqual(discounted.payload.discountTaxType, 'ZERORATEDOUTPUT', `${country} discount`)
     assert.notEqual(discounted.refusal, null, `${country}: a line with no code is still refused, not posted at zero`)
   }
@@ -234,7 +249,9 @@ test('shipping and discount take the export rate only when every goods line is o
     ['only an EXEMPT line', { lines: [goods(w, 'exempt')] }],
   ]
   for (const [label, extra] of cases) {
-    const r = await order(w, 'US', { ...extra, ...discount })
+    // Lines on different rates, or with none, give shipping no rate: the save is refused (such an order could never be invoiced). The discount is checked without shipping.
+    if (label !== 'a chosen 20% line') await assertShippingRefused(w, 'US', extra, 'standard')
+    const r = await order(w, 'US', { ...extra, ...discount, ...(label === 'a chosen 20% line' ? {} : { shippingForeign: 0 }) })
     assert.notEqual(r.payload.shippingTaxType, 'ZERORATEDOUTPUT', `${label} shipping`)
     assert.notEqual(r.payload.discountTaxType, 'ZERORATEDOUTPUT', `${label} discount`)
   }

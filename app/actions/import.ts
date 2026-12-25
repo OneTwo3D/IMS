@@ -1963,7 +1963,7 @@ async function importSalesOrdersCsvLocked(formData: FormData, fxGuard: FxTableGu
     ...taxRate,
     rate: Number(taxRate.rate),
   }))
-  const { createSalesOrder } = await import('./sales')
+  const { createSalesOrder, checkSalesOrderDraft } = await import('./sales')
   const { autoAllocateOrder } = await import('./allocation')
 
   const groups = new Map<string, {
@@ -2142,28 +2142,33 @@ async function importSalesOrdersCsvLocked(formData: FormData, fxGuard: FxTableGu
     }
     let currentSaved = false
     try {
-      if (!preview) {
+      const draft = {
+        externalOrderNumber: importKey,
+        customerName: g.customerName,
+        customerEmail: g.customerEmail,
+        currency: g.currency,
+        expectedFxRate: salesFxRates.get(groupKey),
+        shipFromWarehouseId: g.shipFromWarehouseId,
+        expectedDelivery: g.expectedDelivery,
+        salesRep: g.salesRep,
+        notes: g.notes,
+        shippingService: g.shippingService,
+        shippingForeign: g.shippingForeign ?? 0,
+        taxRateName: g.orderTaxRateName,
+        taxRateValue: g.orderTaxRateValue,
+        pricesIncludeVat: g.pricesIncludeVat,
+        orderDiscountForeign: g.orderDiscountForeign ?? 0,
+        lines: g.lines,
+        isDraft: true,
+      }
+      if (preview) {
+        // The dry run reports what saving would refuse (shipping with no VAT rate to take, say). Writes nothing.
+        const checked = await checkSalesOrderDraft(draft)
+        if (checked.error) throw new Error(checked.error)
+      } else {
         // The lock is checked IMMEDIATELY before every write (a dead lock connection frees the lock; the writes below use other connections).
         fxGuard.assertHeld('writing a sales order')
-        const created = await createSalesOrder({
-          externalOrderNumber: importKey,
-          customerName: g.customerName,
-          customerEmail: g.customerEmail,
-          currency: g.currency,
-          expectedFxRate: salesFxRates.get(groupKey),
-          shipFromWarehouseId: g.shipFromWarehouseId,
-          expectedDelivery: g.expectedDelivery,
-          salesRep: g.salesRep,
-          notes: g.notes,
-          shippingService: g.shippingService,
-          shippingForeign: g.shippingForeign ?? 0,
-          taxRateName: g.orderTaxRateName,
-          taxRateValue: g.orderTaxRateValue,
-          pricesIncludeVat: g.pricesIncludeVat,
-          orderDiscountForeign: g.orderDiscountForeign ?? 0,
-          lines: g.lines,
-          isDraft: true,
-        })
+        const created = await createSalesOrder(draft)
         if (!created.success || !created.order) {
           throw new Error(created.error || 'Failed to create sales order')
         }

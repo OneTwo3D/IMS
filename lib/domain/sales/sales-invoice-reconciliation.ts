@@ -132,6 +132,15 @@ export class SalesInvoiceExtraNotMappedError extends SalesInvoiceDoesNotReconcil
   }
 }
 
+/** An update of a posted invoice would send shipping or the order discount with no accounting tax type: refused with the edit, not left to be refused at posting. */
+export class SalesInvoiceExtraWithoutTaxCodeError extends SalesInvoiceDoesNotReconcileError {
+  constructor(parts: ReadonlyArray<string>, currency: string) {
+    super({ expected: 0, orderTotal: 0, difference: 0 }, currency)
+    this.message = `The updated invoice would carry no accounting tax type on ${parts.join(' and ')}, so the accounting system would refuse it. Choose the order's VAT Rate (one mapped to an accounting tax type), which is applied to shipping and the order discount.`
+    this.name = 'SalesInvoiceExtraWithoutTaxCodeError'
+  }
+}
+
 /**
  * A reverse-charge line with no reverse-charge sales tax type configured (o3d-hqvrp.53). The swap is what moves the line off
  * its taxable code; with the setting empty the line would keep that code and the ledger would add VAT that the reconciliation

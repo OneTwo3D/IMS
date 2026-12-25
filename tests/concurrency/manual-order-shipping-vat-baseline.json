@@ -1,0 +1,2662 @@
+{
+ "header|GB|standard|s0|d0|excl|none": {
+  "money": "12 2 10 0 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],null,null,null,null,null]"
+ },
+ "header|GB|standard|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|GB|standard|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|GB|reduced|s0|d0|excl|none": {
+  "money": "10.5 0.5 10 0 0 10/0.5",
+  "invoice": "[false,[\"10:RRINPUT\"],null,null,null,null,null]"
+ },
+ "header|GB|reduced|s5|d0|excl|gbStandard": {
+  "money": "16.5 1.5 10 5 0 10/0.5",
+  "invoice": "[false,[\"10:RRINPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|GB|reduced|s5|d1|excl|gbStandard": {
+  "money": "15.3 1.3 10 5 1 10/0.5",
+  "invoice": "[false,[\"10:RRINPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|GB|zero|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|GB|zero|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|GB|zero|s5|d0|excl|gbStandard": {
+  "money": "16 1 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|GB|zero|s5|d1|excl|gbStandard": {
+  "money": "14.8 0.8 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|GB|exempt|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|GB|exempt|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|GB|standard+reduced|s0|d0|excl|none": {
+  "money": "22.5 2.5 20 0 0 10/0.5 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:RRINPUT\"],null,null,null,null,null]"
+ },
+ "header|GB|standard+reduced|s5|d0|excl|gbStandard": {
+  "money": "28.5 3.5 20 5 0 10/0.5 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:RRINPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|GB|standard+reduced|s5|d1|excl|gbStandard": {
+  "money": "27.3 3.3 20 5 1 10/0.5 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:RRINPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|GB|standard+zero|s0|d0|excl|none": {
+  "money": "22 2 20 0 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|GB|standard+zero|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|GB|standard+zero|s5|d1|excl|gbStandard": {
+  "money": "26.8 2.8 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|GB|standard+exempt|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|GB|standard+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|GB|standard+standard@0|s0|d0|excl|none": {
+  "money": "12 2 10 0 0 0/0 10/2",
+  "invoice": "[false,[\"0:OUTPUT2\",\"10:OUTPUT2\"],null,null,null,null,null]"
+ },
+ "header|GB|standard+standard@0|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 0/0 10/2",
+  "invoice": "[false,[\"0:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|GB|standard+standard@0|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 0/0 10/2",
+  "invoice": "[false,[\"0:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|GB|standard@0|s0|d0|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT2\"],null,null,null,null,null]"
+ },
+ "header|GB|standard@0|s0|d1|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT2\"],null,null,null,null,null]"
+ },
+ "header|GB|standard@0|s5|d0|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|GB|standard@0|s5|d1|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|GB|zero+exempt|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|GB|zero+exempt|s5|d1|excl|gbStandard": {
+  "money": "26.8 2.8 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|DE|standard|s0|d0|excl|none": {
+  "money": "11.9 1.9 10 0 0 10/1.9",
+  "invoice": "[false,[\"10:OSSOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|DE|standard|s5|d0|excl|gbStandard": {
+  "money": "17.9 2.9 10 5 0 10/1.9",
+  "invoice": "[false,[\"10:OSSOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|DE|standard|s5|d1|excl|gbStandard": {
+  "money": "16.7 2.7 10 5 1 10/1.9",
+  "invoice": "[false,[\"10:OSSOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|DE|reduced|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|DE|reduced|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|DE|zero|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|DE|zero|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|DE|exempt|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|DE|exempt|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|DE|standard+reduced|s5|d0|excl|gbStandard": {
+  "money": "29.9 4.9 20 5 0 10/1.9 10/2",
+  "invoice": "[false,[\"10:OSSOUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|DE|standard+reduced|s5|d1|excl|gbStandard": {
+  "money": "28.7 4.7 20 5 1 10/1.9 10/2",
+  "invoice": "[false,[\"10:OSSOUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|DE|standard+zero|s5|d0|excl|gbStandard": {
+  "money": "29.9 4.9 20 5 0 10/1.9 10/2",
+  "invoice": "[false,[\"10:OSSOUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|DE|standard+zero|s5|d1|excl|gbStandard": {
+  "money": "28.7 4.7 20 5 1 10/1.9 10/2",
+  "invoice": "[false,[\"10:OSSOUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|DE|standard+exempt|s5|d0|excl|gbStandard": {
+  "money": "29.9 4.9 20 5 0 10/1.9 10/2",
+  "invoice": "[false,[\"10:OSSOUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|DE|standard+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.7 4.7 20 5 1 10/1.9 10/2",
+  "invoice": "[false,[\"10:OSSOUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|DE|standard+standard@0|s0|d0|excl|none": {
+  "money": "11.9 1.9 10 0 0 0/0 10/1.9",
+  "invoice": "[false,[\"0:OSSOUTPUT\",\"10:OSSOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|DE|standard+standard@0|s5|d0|excl|gbStandard": {
+  "money": "17.9 2.9 10 5 0 0/0 10/1.9",
+  "invoice": "[false,[\"0:OSSOUTPUT\",\"10:OSSOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|DE|standard+standard@0|s5|d1|excl|gbStandard": {
+  "money": "16.7 2.7 10 5 1 0/0 10/1.9",
+  "invoice": "[false,[\"0:OSSOUTPUT\",\"10:OSSOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|DE|standard@0|s0|d0|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:OSSOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|DE|standard@0|s0|d1|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:OSSOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|DE|standard@0|s5|d0|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:OSSOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|DE|standard@0|s5|d1|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:OSSOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|DE|zero+exempt|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|DE|zero+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|NO|standard|s0|d0|excl|none": {
+  "money": "12.5 2.5 10 0 0 10/2.5",
+  "invoice": "[false,[\"10:OUTPUT\"],null,null,null,null,null]"
+ },
+ "header|NO|standard|s5|d0|excl|gbStandard": {
+  "money": "18.5 3.5 10 5 0 10/2.5",
+  "invoice": "[false,[\"10:OUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|NO|standard|s5|d1|excl|gbStandard": {
+  "money": "17.3 3.3 10 5 1 10/2.5",
+  "invoice": "[false,[\"10:OUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|NO|reduced|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|NO|reduced|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|NO|zero|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|NO|zero|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|NO|exempt|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|NO|exempt|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|NO|standard+reduced|s5|d0|excl|gbStandard": {
+  "money": "30.5 5.5 20 5 0 10/2 10/2.5",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|NO|standard+reduced|s5|d1|excl|gbStandard": {
+  "money": "29.3 5.3 20 5 1 10/2 10/2.5",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|NO|standard+zero|s5|d0|excl|gbStandard": {
+  "money": "30.5 5.5 20 5 0 10/2 10/2.5",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|NO|standard+zero|s5|d1|excl|gbStandard": {
+  "money": "29.3 5.3 20 5 1 10/2 10/2.5",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|NO|standard+exempt|s5|d0|excl|gbStandard": {
+  "money": "30.5 5.5 20 5 0 10/2 10/2.5",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|NO|standard+exempt|s5|d1|excl|gbStandard": {
+  "money": "29.3 5.3 20 5 1 10/2 10/2.5",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|NO|standard+standard@0|s0|d0|excl|none": {
+  "money": "12.5 2.5 10 0 0 0/0 10/2.5",
+  "invoice": "[false,[\"0:OUTPUT\",\"10:OUTPUT\"],null,null,null,null,null]"
+ },
+ "header|NO|standard+standard@0|s5|d0|excl|gbStandard": {
+  "money": "18.5 3.5 10 5 0 0/0 10/2.5",
+  "invoice": "[false,[\"0:OUTPUT\",\"10:OUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|NO|standard+standard@0|s5|d1|excl|gbStandard": {
+  "money": "17.3 3.3 10 5 1 0/0 10/2.5",
+  "invoice": "[false,[\"0:OUTPUT\",\"10:OUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|NO|standard@0|s0|d0|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT\"],null,null,null,null,null]"
+ },
+ "header|NO|standard@0|s0|d1|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT\"],null,null,null,null,null]"
+ },
+ "header|NO|standard@0|s5|d0|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|NO|standard@0|s5|d1|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|NO|zero+exempt|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|NO|zero+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|MC|standard|s0|d0|excl|none": {
+  "money": "12 2 10 0 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT\"],null,null,null,null,null]"
+ },
+ "header|MC|standard|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|MC|standard|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|MC|reduced|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|MC|reduced|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|MC|zero|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|MC|zero|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|MC|exempt|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|MC|exempt|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|MC|standard+reduced|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|MC|standard+reduced|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|MC|standard+zero|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|MC|standard+zero|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|MC|standard+exempt|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|MC|standard+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|MC|standard+standard@0|s0|d0|excl|none": {
+  "money": "12 2 10 0 0 0/0 10/2",
+  "invoice": "[false,[\"0:OUTPUT\",\"10:OUTPUT\"],null,null,null,null,null]"
+ },
+ "header|MC|standard+standard@0|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 0/0 10/2",
+  "invoice": "[false,[\"0:OUTPUT\",\"10:OUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|MC|standard+standard@0|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 0/0 10/2",
+  "invoice": "[false,[\"0:OUTPUT\",\"10:OUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|MC|standard@0|s0|d0|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT\"],null,null,null,null,null]"
+ },
+ "header|MC|standard@0|s0|d1|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT\"],null,null,null,null,null]"
+ },
+ "header|MC|standard@0|s5|d0|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|MC|standard@0|s5|d1|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|MC|zero+exempt|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|MC|zero+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|US|standard|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|US|standard|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|US|standard|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|standard|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|standard|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|US|standard|s5|d0|excl|gbStandard": {
+  "money": "16 1 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|US|standard|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|US|standard|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|standard|s5|d1|excl|gbStandard": {
+  "money": "14.8 0.8 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|US|standard|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|reduced|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|US|reduced|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|US|reduced|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|reduced|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|reduced|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|US|reduced|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|US|reduced|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|US|reduced|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|reduced|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|US|reduced|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|zero|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|US|zero|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|US|zero|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|zero|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|zero|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|US|zero|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|US|zero|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|US|zero|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|zero|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|US|zero|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|exempt|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|US|exempt|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|US|standard+reduced|s0|d0|excl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|US|standard+reduced|s0|d0|incl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|US|standard+reduced|s0|d1|excl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|standard+reduced|s0|d1|incl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|standard+reduced|s5|d0|excl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|US|standard+reduced|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|US|standard+reduced|s5|d0|incl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|US|standard+reduced|s5|d1|excl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|standard+reduced|s5|d1|excl|gbStandard": {
+  "money": "26.8 2.8 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|US|standard+reduced|s5|d1|incl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|standard+zero|s0|d0|excl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|US|standard+zero|s0|d0|incl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|US|standard+zero|s0|d1|excl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|standard+zero|s0|d1|incl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|standard+zero|s5|d0|excl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|US|standard+zero|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|US|standard+zero|s5|d0|incl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|US|standard+zero|s5|d1|excl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|standard+zero|s5|d1|excl|gbStandard": {
+  "money": "26.8 2.8 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|US|standard+zero|s5|d1|incl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|standard+exempt|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|US|standard+exempt|s5|d1|excl|gbStandard": {
+  "money": "26.8 2.8 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|US|standard+standard@0|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|US|standard+standard@0|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|US|standard+standard@0|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|standard+standard@0|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|standard+standard@0|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|US|standard+standard@0|s5|d0|excl|gbStandard": {
+  "money": "16 1 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|US|standard+standard@0|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|US|standard+standard@0|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|standard+standard@0|s5|d1|excl|gbStandard": {
+  "money": "14.8 0.8 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|US|standard+standard@0|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|US|standard@0|s0|d0|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|US|standard@0|s0|d0|incl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|US|standard@0|s0|d1|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|US|standard@0|s0|d1|incl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|US|standard@0|s5|d0|excl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|US|standard@0|s5|d0|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|US|standard@0|s5|d0|incl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|US|standard@0|s5|d1|excl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|US|standard@0|s5|d1|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|US|standard@0|s5|d1|incl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|US|zero+exempt|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|US|zero+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|CH|standard|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|CH|standard|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|CH|standard|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|standard|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|standard|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|CH|standard|s5|d0|excl|gbStandard": {
+  "money": "16 1 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|CH|standard|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|CH|standard|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|standard|s5|d1|excl|gbStandard": {
+  "money": "14.8 0.8 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|CH|standard|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|reduced|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|CH|reduced|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|CH|reduced|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|reduced|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|reduced|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|CH|reduced|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|CH|reduced|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|CH|reduced|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|reduced|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|CH|reduced|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|zero|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|CH|zero|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|CH|zero|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|zero|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|zero|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|CH|zero|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|CH|zero|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|CH|zero|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|zero|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|CH|zero|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|exempt|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|CH|exempt|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|CH|standard+reduced|s0|d0|excl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|CH|standard+reduced|s0|d0|incl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|CH|standard+reduced|s0|d1|excl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|standard+reduced|s0|d1|incl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|standard+reduced|s5|d0|excl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|CH|standard+reduced|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|CH|standard+reduced|s5|d0|incl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|CH|standard+reduced|s5|d1|excl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|standard+reduced|s5|d1|excl|gbStandard": {
+  "money": "26.8 2.8 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|CH|standard+reduced|s5|d1|incl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|standard+zero|s0|d0|excl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|CH|standard+zero|s0|d0|incl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|CH|standard+zero|s0|d1|excl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|standard+zero|s0|d1|incl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|standard+zero|s5|d0|excl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|CH|standard+zero|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|CH|standard+zero|s5|d0|incl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|CH|standard+zero|s5|d1|excl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|standard+zero|s5|d1|excl|gbStandard": {
+  "money": "26.8 2.8 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|CH|standard+zero|s5|d1|incl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|standard+exempt|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|CH|standard+exempt|s5|d1|excl|gbStandard": {
+  "money": "26.8 2.8 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|CH|standard+standard@0|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|CH|standard+standard@0|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|CH|standard+standard@0|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|standard+standard@0|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|standard+standard@0|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|CH|standard+standard@0|s5|d0|excl|gbStandard": {
+  "money": "16 1 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|CH|standard+standard@0|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|CH|standard+standard@0|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|standard+standard@0|s5|d1|excl|gbStandard": {
+  "money": "14.8 0.8 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|CH|standard+standard@0|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|CH|standard@0|s0|d0|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|CH|standard@0|s0|d0|incl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|CH|standard@0|s0|d1|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|CH|standard@0|s0|d1|incl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|CH|standard@0|s5|d0|excl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|CH|standard@0|s5|d0|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|CH|standard@0|s5|d0|incl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|CH|standard@0|s5|d1|excl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|CH|standard@0|s5|d1|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|CH|standard@0|s5|d1|incl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|CH|zero+exempt|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|CH|zero+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|JE|standard|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|JE|standard|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|JE|standard|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|standard|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|standard|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|JE|standard|s5|d0|excl|gbStandard": {
+  "money": "16 1 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|JE|standard|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|JE|standard|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|standard|s5|d1|excl|gbStandard": {
+  "money": "14.8 0.8 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|JE|standard|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|reduced|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|JE|reduced|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|JE|reduced|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|reduced|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|reduced|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|JE|reduced|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|JE|reduced|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|JE|reduced|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|reduced|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|JE|reduced|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|zero|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|JE|zero|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|JE|zero|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|zero|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|zero|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|JE|zero|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|JE|zero|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|JE|zero|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|zero|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|JE|zero|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|exempt|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|JE|exempt|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|JE|standard+reduced|s0|d0|excl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|JE|standard+reduced|s0|d0|incl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|JE|standard+reduced|s0|d1|excl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|standard+reduced|s0|d1|incl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|standard+reduced|s5|d0|excl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|JE|standard+reduced|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|JE|standard+reduced|s5|d0|incl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|JE|standard+reduced|s5|d1|excl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|standard+reduced|s5|d1|excl|gbStandard": {
+  "money": "26.8 2.8 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|JE|standard+reduced|s5|d1|incl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|standard+zero|s0|d0|excl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|JE|standard+zero|s0|d0|incl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|JE|standard+zero|s0|d1|excl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|standard+zero|s0|d1|incl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|standard+zero|s5|d0|excl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|JE|standard+zero|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|JE|standard+zero|s5|d0|incl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|JE|standard+zero|s5|d1|excl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|standard+zero|s5|d1|excl|gbStandard": {
+  "money": "26.8 2.8 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|JE|standard+zero|s5|d1|incl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|standard+exempt|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|JE|standard+exempt|s5|d1|excl|gbStandard": {
+  "money": "26.8 2.8 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|JE|standard+standard@0|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|JE|standard+standard@0|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|JE|standard+standard@0|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|standard+standard@0|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|standard+standard@0|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|JE|standard+standard@0|s5|d0|excl|gbStandard": {
+  "money": "16 1 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|JE|standard+standard@0|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|JE|standard+standard@0|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|standard+standard@0|s5|d1|excl|gbStandard": {
+  "money": "14.8 0.8 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "header|JE|standard+standard@0|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",null]"
+ },
+ "header|JE|standard@0|s0|d0|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|JE|standard@0|s0|d0|incl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|JE|standard@0|s0|d1|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|JE|standard@0|s0|d1|incl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "header|JE|standard@0|s5|d0|excl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|JE|standard@0|s5|d0|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|JE|standard@0|s5|d0|incl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|JE|standard@0|s5|d1|excl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|JE|standard@0|s5|d1|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|JE|standard@0|s5|d1|incl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "header|JE|zero+exempt|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "header|JE|zero+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",null]"
+ },
+ "split|GB|standard|s0|d0|excl|none": {
+  "money": "12 2 10 0 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],null,null,null,null,null]"
+ },
+ "split|GB|standard|s0|d1|excl|none": {
+  "money": "10.8 1.8 10 0 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],null,null,1,null,[\"1:OUTPUT2\"]]"
+ },
+ "split|GB|standard|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|GB|standard|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|GB|reduced|s0|d0|excl|none": {
+  "money": "10.5 0.5 10 0 0 10/0.5",
+  "invoice": "[false,[\"10:RRINPUT\"],null,null,null,null,null]"
+ },
+ "split|GB|reduced|s0|d1|excl|none": {
+  "money": "9.45 0.45 10 0 1 10/0.5",
+  "invoice": "[false,[\"10:RRINPUT\"],null,null,1,null,[\"1:RRINPUT\"]]"
+ },
+ "split|GB|reduced|s5|d0|excl|gbStandard": {
+  "money": "16.5 1.5 10 5 0 10/0.5",
+  "invoice": "[false,[\"10:RRINPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|GB|reduced|s5|d1|excl|gbStandard": {
+  "money": "15.45 1.45 10 5 1 10/0.5",
+  "invoice": "[false,[\"10:RRINPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:RRINPUT\"]]"
+ },
+ "split|GB|zero|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|GB|zero|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|GB|zero|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,null,[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|GB|zero|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,null,[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|GB|zero|s5|d0|excl|gbStandard": {
+  "money": "16 1 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|GB|zero|s5|d1|excl|gbStandard": {
+  "money": "15 1 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|GB|exempt|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|GB|exempt|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|GB|standard+reduced|s0|d0|excl|none": {
+  "money": "22.5 2.5 20 0 0 10/0.5 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:RRINPUT\"],null,null,null,null,null]"
+ },
+ "split|GB|standard+reduced|s0|d1|excl|none": {
+  "money": "21.375 2.375 20 0 1 10/0.5 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:RRINPUT\"],null,null,1,null,[\"0.5:OUTPUT2\",\"0.5:RRINPUT\"]]"
+ },
+ "split|GB|standard+reduced|s5|d0|excl|gbStandard": {
+  "money": "28.5 3.5 20 5 0 10/0.5 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:RRINPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|GB|standard+reduced|s5|d1|excl|gbStandard": {
+  "money": "27.375 3.375 20 5 1 10/0.5 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:RRINPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT2\",\"0.5:RRINPUT\"]]"
+ },
+ "split|GB|standard+zero|s0|d0|excl|none": {
+  "money": "22 2 20 0 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|GB|standard+zero|s0|d1|excl|none": {
+  "money": "20.9 1.9 20 0 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],null,null,1,null,[\"0.5:OUTPUT2\",\"0.5:ZERORATEDOUTPUT\"]]"
+ },
+ "split|GB|standard+zero|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|GB|standard+zero|s5|d1|excl|gbStandard": {
+  "money": "26.9 2.9 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT2\",\"0.5:ZERORATEDOUTPUT\"]]"
+ },
+ "split|GB|standard+exempt|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|GB|standard+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|GB|standard+standard@0|s0|d0|excl|none": {
+  "money": "12 2 10 0 0 0/0 10/2",
+  "invoice": "[false,[\"0:OUTPUT2\",\"10:OUTPUT2\"],null,null,null,null,null]"
+ },
+ "split|GB|standard+standard@0|s0|d1|excl|none": {
+  "money": "10.8 1.8 10 0 1 0/0 10/2",
+  "invoice": "[false,[\"0:OUTPUT2\",\"10:OUTPUT2\"],null,null,1,null,[\"1:OUTPUT2\"]]"
+ },
+ "split|GB|standard+standard@0|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 0/0 10/2",
+  "invoice": "[false,[\"0:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|GB|standard+standard@0|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 0/0 10/2",
+  "invoice": "[false,[\"0:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|GB|standard@0|s0|d0|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT2\"],null,null,null,null,null]"
+ },
+ "split|GB|standard@0|s0|d1|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT2\"],null,null,null,null,null]"
+ },
+ "split|GB|standard@0|s5|d0|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|GB|standard@0|s5|d1|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|GB|zero+exempt|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|GB|zero+exempt|s5|d1|excl|gbStandard": {
+  "money": "26.9 2.9 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT2\",\"0.5:ZERORATEDOUTPUT\"]]"
+ },
+ "split|DE|standard|s0|d0|excl|none": {
+  "money": "11.9 1.9 10 0 0 10/1.9",
+  "invoice": "[false,[\"10:OSSOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|DE|standard|s0|d1|excl|none": {
+  "money": "10.71 1.71 10 0 1 10/1.9",
+  "invoice": "[false,[\"10:OSSOUTPUT\"],null,null,1,null,[\"1:OSSOUTPUT\"]]"
+ },
+ "split|DE|standard|s5|d0|excl|gbStandard": {
+  "money": "17.9 2.9 10 5 0 10/1.9",
+  "invoice": "[false,[\"10:OSSOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|DE|standard|s5|d1|excl|gbStandard": {
+  "money": "16.71 2.71 10 5 1 10/1.9",
+  "invoice": "[false,[\"10:OSSOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OSSOUTPUT\"]]"
+ },
+ "split|DE|reduced|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|DE|reduced|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|DE|zero|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|DE|zero|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|DE|exempt|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|DE|exempt|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|DE|standard+reduced|s5|d0|excl|gbStandard": {
+  "money": "29.9 4.9 20 5 0 10/1.9 10/2",
+  "invoice": "[false,[\"10:OSSOUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|DE|standard+reduced|s5|d1|excl|gbStandard": {
+  "money": "28.705 4.705 20 5 1 10/1.9 10/2",
+  "invoice": "[false,[\"10:OSSOUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OSSOUTPUT\",\"0.5:OUTPUT2\"]]"
+ },
+ "split|DE|standard+zero|s5|d0|excl|gbStandard": {
+  "money": "29.9 4.9 20 5 0 10/1.9 10/2",
+  "invoice": "[false,[\"10:OSSOUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|DE|standard+zero|s5|d1|excl|gbStandard": {
+  "money": "28.705 4.705 20 5 1 10/1.9 10/2",
+  "invoice": "[false,[\"10:OSSOUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OSSOUTPUT\",\"0.5:OUTPUT2\"]]"
+ },
+ "split|DE|standard+exempt|s5|d0|excl|gbStandard": {
+  "money": "29.9 4.9 20 5 0 10/1.9 10/2",
+  "invoice": "[false,[\"10:OSSOUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|DE|standard+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.705 4.705 20 5 1 10/1.9 10/2",
+  "invoice": "[false,[\"10:OSSOUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OSSOUTPUT\",\"0.5:OUTPUT2\"]]"
+ },
+ "split|DE|standard+standard@0|s0|d0|excl|none": {
+  "money": "11.9 1.9 10 0 0 0/0 10/1.9",
+  "invoice": "[false,[\"0:OSSOUTPUT\",\"10:OSSOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|DE|standard+standard@0|s0|d1|excl|none": {
+  "money": "10.71 1.71 10 0 1 0/0 10/1.9",
+  "invoice": "[false,[\"0:OSSOUTPUT\",\"10:OSSOUTPUT\"],null,null,1,null,[\"1:OSSOUTPUT\"]]"
+ },
+ "split|DE|standard+standard@0|s5|d0|excl|gbStandard": {
+  "money": "17.9 2.9 10 5 0 0/0 10/1.9",
+  "invoice": "[false,[\"0:OSSOUTPUT\",\"10:OSSOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|DE|standard+standard@0|s5|d1|excl|gbStandard": {
+  "money": "16.71 2.71 10 5 1 0/0 10/1.9",
+  "invoice": "[false,[\"0:OSSOUTPUT\",\"10:OSSOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OSSOUTPUT\"]]"
+ },
+ "split|DE|standard@0|s0|d0|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:OSSOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|DE|standard@0|s0|d1|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:OSSOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|DE|standard@0|s5|d0|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:OSSOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|DE|standard@0|s5|d1|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:OSSOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|DE|zero+exempt|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|DE|zero+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|NO|standard|s0|d0|excl|none": {
+  "money": "12.5 2.5 10 0 0 10/2.5",
+  "invoice": "[false,[\"10:OUTPUT\"],null,null,null,null,null]"
+ },
+ "split|NO|standard|s5|d0|excl|gbStandard": {
+  "money": "18.5 3.5 10 5 0 10/2.5",
+  "invoice": "[false,[\"10:OUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|NO|reduced|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|NO|reduced|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|NO|zero|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|NO|zero|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|NO|exempt|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|NO|exempt|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|NO|standard+reduced|s5|d0|excl|gbStandard": {
+  "money": "30.5 5.5 20 5 0 10/2 10/2.5",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|NO|standard+reduced|s5|d1|excl|gbStandard": {
+  "money": "29.275 5.275 20 5 1 10/2 10/2.5",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT\",\"0.5:OUTPUT2\"]]"
+ },
+ "split|NO|standard+zero|s5|d0|excl|gbStandard": {
+  "money": "30.5 5.5 20 5 0 10/2 10/2.5",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|NO|standard+zero|s5|d1|excl|gbStandard": {
+  "money": "29.275 5.275 20 5 1 10/2 10/2.5",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT\",\"0.5:OUTPUT2\"]]"
+ },
+ "split|NO|standard+exempt|s5|d0|excl|gbStandard": {
+  "money": "30.5 5.5 20 5 0 10/2 10/2.5",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|NO|standard+exempt|s5|d1|excl|gbStandard": {
+  "money": "29.275 5.275 20 5 1 10/2 10/2.5",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT\",\"0.5:OUTPUT2\"]]"
+ },
+ "split|NO|standard+standard@0|s0|d0|excl|none": {
+  "money": "12.5 2.5 10 0 0 0/0 10/2.5",
+  "invoice": "[false,[\"0:OUTPUT\",\"10:OUTPUT\"],null,null,null,null,null]"
+ },
+ "split|NO|standard+standard@0|s5|d0|excl|gbStandard": {
+  "money": "18.5 3.5 10 5 0 0/0 10/2.5",
+  "invoice": "[false,[\"0:OUTPUT\",\"10:OUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|NO|standard@0|s0|d0|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT\"],null,null,null,null,null]"
+ },
+ "split|NO|standard@0|s0|d1|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT\"],null,null,null,null,null]"
+ },
+ "split|NO|standard@0|s5|d0|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|NO|standard@0|s5|d1|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|NO|zero+exempt|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|NO|zero+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|MC|standard|s0|d0|excl|none": {
+  "money": "12 2 10 0 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT\"],null,null,null,null,null]"
+ },
+ "split|MC|standard|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|MC|standard|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT\"]]"
+ },
+ "split|MC|reduced|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|MC|reduced|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|MC|zero|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|MC|zero|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|MC|exempt|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|MC|exempt|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|MC|standard+reduced|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|MC|standard+reduced|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT\",\"0.5:OUTPUT2\"]]"
+ },
+ "split|MC|standard+zero|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|MC|standard+zero|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT\",\"0.5:OUTPUT2\"]]"
+ },
+ "split|MC|standard+exempt|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|MC|standard+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT\",\"0.5:OUTPUT2\"]]"
+ },
+ "split|MC|standard+standard@0|s0|d0|excl|none": {
+  "money": "12 2 10 0 0 0/0 10/2",
+  "invoice": "[false,[\"0:OUTPUT\",\"10:OUTPUT\"],null,null,null,null,null]"
+ },
+ "split|MC|standard+standard@0|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 0/0 10/2",
+  "invoice": "[false,[\"0:OUTPUT\",\"10:OUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|MC|standard+standard@0|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 0/0 10/2",
+  "invoice": "[false,[\"0:OUTPUT\",\"10:OUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT\"]]"
+ },
+ "split|MC|standard@0|s0|d0|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT\"],null,null,null,null,null]"
+ },
+ "split|MC|standard@0|s0|d1|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT\"],null,null,null,null,null]"
+ },
+ "split|MC|standard@0|s5|d0|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|MC|standard@0|s5|d1|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:OUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|MC|zero+exempt|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|MC|zero+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|US|standard|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|US|standard|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|US|standard|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|US|standard|s5|d0|excl|gbStandard": {
+  "money": "16 1 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|US|standard|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|US|standard|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard|s5|d1|excl|gbStandard": {
+  "money": "15 1 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|reduced|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|US|reduced|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|US|reduced|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|reduced|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|reduced|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|US|reduced|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|US|reduced|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|US|reduced|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|reduced|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|US|reduced|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|zero|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|US|zero|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|US|zero|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|zero|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|zero|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|US|zero|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|US|zero|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|US|zero|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|zero|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|US|zero|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|exempt|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|US|exempt|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|US|standard+reduced|s0|d0|excl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|US|standard+reduced|s0|d0|incl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|US|standard+reduced|s0|d1|excl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard+reduced|s0|d1|incl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard+reduced|s5|d0|excl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|US|standard+reduced|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|US|standard+reduced|s5|d0|incl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|US|standard+reduced|s5|d1|excl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard+reduced|s5|d1|excl|gbStandard": {
+  "money": "26.9 2.9 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT2\",\"0.5:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard+reduced|s5|d1|incl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard+zero|s0|d0|excl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|US|standard+zero|s0|d0|incl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|US|standard+zero|s0|d1|excl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard+zero|s0|d1|incl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard+zero|s5|d0|excl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|US|standard+zero|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|US|standard+zero|s5|d0|incl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|US|standard+zero|s5|d1|excl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard+zero|s5|d1|excl|gbStandard": {
+  "money": "26.9 2.9 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT2\",\"0.5:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard+zero|s5|d1|incl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard+exempt|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|US|standard+exempt|s5|d1|excl|gbStandard": {
+  "money": "26.9 2.9 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT2\",\"0.5:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard+standard@0|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|US|standard+standard@0|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|US|standard+standard@0|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard+standard@0|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard+standard@0|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|US|standard+standard@0|s5|d0|excl|gbStandard": {
+  "money": "16 1 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|US|standard+standard@0|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|US|standard+standard@0|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard+standard@0|s5|d1|excl|gbStandard": {
+  "money": "15 1 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard+standard@0|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|US|standard@0|s0|d0|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|US|standard@0|s0|d0|incl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|US|standard@0|s0|d1|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|US|standard@0|s0|d1|incl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|US|standard@0|s5|d0|excl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|US|standard@0|s5|d0|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|US|standard@0|s5|d0|incl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|US|standard@0|s5|d1|excl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|US|standard@0|s5|d1|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|US|standard@0|s5|d1|incl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|US|zero+exempt|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|US|zero+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|CH|standard|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|CH|standard|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|CH|standard|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|CH|standard|s5|d0|excl|gbStandard": {
+  "money": "16 1 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|CH|standard|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|CH|standard|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard|s5|d1|excl|gbStandard": {
+  "money": "15 1 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|reduced|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|CH|reduced|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|CH|reduced|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|reduced|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|reduced|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|CH|reduced|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|CH|reduced|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|CH|reduced|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|reduced|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|CH|reduced|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|zero|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|CH|zero|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|CH|zero|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|zero|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|zero|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|CH|zero|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|CH|zero|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|CH|zero|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|zero|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|CH|zero|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|exempt|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|CH|exempt|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|CH|standard+reduced|s0|d0|excl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|CH|standard+reduced|s0|d0|incl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|CH|standard+reduced|s0|d1|excl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard+reduced|s0|d1|incl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard+reduced|s5|d0|excl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|CH|standard+reduced|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|CH|standard+reduced|s5|d0|incl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|CH|standard+reduced|s5|d1|excl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard+reduced|s5|d1|excl|gbStandard": {
+  "money": "26.9 2.9 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT2\",\"0.5:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard+reduced|s5|d1|incl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard+zero|s0|d0|excl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|CH|standard+zero|s0|d0|incl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|CH|standard+zero|s0|d1|excl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard+zero|s0|d1|incl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard+zero|s5|d0|excl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|CH|standard+zero|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|CH|standard+zero|s5|d0|incl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|CH|standard+zero|s5|d1|excl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard+zero|s5|d1|excl|gbStandard": {
+  "money": "26.9 2.9 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT2\",\"0.5:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard+zero|s5|d1|incl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard+exempt|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|CH|standard+exempt|s5|d1|excl|gbStandard": {
+  "money": "26.9 2.9 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT2\",\"0.5:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard+standard@0|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|CH|standard+standard@0|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|CH|standard+standard@0|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard+standard@0|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard+standard@0|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|CH|standard+standard@0|s5|d0|excl|gbStandard": {
+  "money": "16 1 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|CH|standard+standard@0|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|CH|standard+standard@0|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard+standard@0|s5|d1|excl|gbStandard": {
+  "money": "15 1 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard+standard@0|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|CH|standard@0|s0|d0|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|CH|standard@0|s0|d0|incl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|CH|standard@0|s0|d1|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|CH|standard@0|s0|d1|incl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|CH|standard@0|s5|d0|excl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|CH|standard@0|s5|d0|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|CH|standard@0|s5|d0|incl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|CH|standard@0|s5|d1|excl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|CH|standard@0|s5|d1|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|CH|standard@0|s5|d1|incl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|CH|zero+exempt|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|CH|zero+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|JE|standard|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|JE|standard|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|JE|standard|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|JE|standard|s5|d0|excl|gbStandard": {
+  "money": "16 1 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|JE|standard|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|JE|standard|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard|s5|d1|excl|gbStandard": {
+  "money": "15 1 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|reduced|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|JE|reduced|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|JE|reduced|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|reduced|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|reduced|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|JE|reduced|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|JE|reduced|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|JE|reduced|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|reduced|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|JE|reduced|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|zero|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|JE|zero|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|JE|zero|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|zero|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|zero|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|JE|zero|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|JE|zero|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|JE|zero|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|zero|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|JE|zero|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|exempt|s5|d0|excl|gbStandard": {
+  "money": "18 3 10 5 0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|JE|exempt|s5|d1|excl|gbStandard": {
+  "money": "16.8 2.8 10 5 1 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ },
+ "split|JE|standard+reduced|s0|d0|excl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|JE|standard+reduced|s0|d0|incl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|JE|standard+reduced|s0|d1|excl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard+reduced|s0|d1|incl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard+reduced|s5|d0|excl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|JE|standard+reduced|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|JE|standard+reduced|s5|d0|incl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|JE|standard+reduced|s5|d1|excl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard+reduced|s5|d1|excl|gbStandard": {
+  "money": "26.9 2.9 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT2\",\"0.5:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard+reduced|s5|d1|incl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard+zero|s0|d0|excl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|JE|standard+zero|s0|d0|incl|none": {
+  "money": "20 0 20 0 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|JE|standard+zero|s0|d1|excl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard+zero|s0|d1|incl|none": {
+  "money": "19 0 20 0 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard+zero|s5|d0|excl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|JE|standard+zero|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|JE|standard+zero|s5|d0|incl|none": {
+  "money": "25 0 20 5 0 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|JE|standard+zero|s5|d1|excl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard+zero|s5|d1|excl|gbStandard": {
+  "money": "26.9 2.9 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT2\",\"0.5:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard+zero|s5|d1|incl|none": {
+  "money": "24 0 20 5 1 10/0 10/0",
+  "invoice": "[false,[\"10:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard+exempt|s5|d0|excl|gbStandard": {
+  "money": "28 3 20 5 0 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|JE|standard+exempt|s5|d1|excl|gbStandard": {
+  "money": "26.9 2.9 20 5 1 10/0 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"0.5:OUTPUT2\",\"0.5:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard+standard@0|s0|d0|excl|none": {
+  "money": "10 0 10 0 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|JE|standard+standard@0|s0|d0|incl|none": {
+  "money": "10 0 10 0 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|JE|standard+standard@0|s0|d1|excl|none": {
+  "money": "9 0 10 0 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard+standard@0|s0|d1|incl|none": {
+  "money": "9 0 10 0 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],null,null,1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard+standard@0|s5|d0|excl|none": {
+  "money": "15 0 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|JE|standard+standard@0|s5|d0|excl|gbStandard": {
+  "money": "16 1 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|JE|standard+standard@0|s5|d0|incl|none": {
+  "money": "15 0 10 5 0 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|JE|standard+standard@0|s5|d1|excl|none": {
+  "money": "14 0 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard+standard@0|s5|d1|excl|gbStandard": {
+  "money": "15 1 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard+standard@0|s5|d1|incl|none": {
+  "money": "14 0 10 5 1 0/0 10/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\",\"10:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",1,\"ZERORATEDOUTPUT\",[\"1:ZERORATEDOUTPUT\"]]"
+ },
+ "split|JE|standard@0|s0|d0|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|JE|standard@0|s0|d0|incl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|JE|standard@0|s0|d1|excl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|JE|standard@0|s0|d1|incl|none": {
+  "money": "0 0 0 0 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],null,null,null,null,null]"
+ },
+ "split|JE|standard@0|s5|d0|excl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|JE|standard@0|s5|d0|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|JE|standard@0|s5|d0|incl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|JE|standard@0|s5|d1|excl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|JE|standard@0|s5|d1|excl|gbStandard": {
+  "money": "6 1 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|JE|standard@0|s5|d1|incl|none": {
+  "money": "5 0 0 5 0 0/0",
+  "invoice": "[false,[\"0:ZERORATEDOUTPUT\"],5,\"ZERORATEDOUTPUT\",null,null,null]"
+ },
+ "split|JE|zero+exempt|s5|d0|excl|gbStandard": {
+  "money": "30 5 20 5 0 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",null,null,null]"
+ },
+ "split|JE|zero+exempt|s5|d1|excl|gbStandard": {
+  "money": "28.8 4.8 20 5 1 10/2 10/2",
+  "invoice": "[false,[\"10:OUTPUT2\",\"10:OUTPUT2\"],5,\"OUTPUT2\",1,\"OUTPUT2\",[\"1:OUTPUT2\"]]"
+ }
+}
