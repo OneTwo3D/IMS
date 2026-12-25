@@ -29,6 +29,7 @@ const TRACE: Record<string, string> = {
   rules_unusable: 'The discount rules cannot be used',
   rule_applied: 'Discount rule applied',
   sale_price_kept: 'The sale price is kept: it is as low as or lower than the discount rule gives',
+  exclusive_rule_passed_over: 'An exclusive discount rule is passed over: sale prices are as low as or lower than it gives',
   coupon_no_rate: 'No exchange rate for a coupon',
   coupon_unsupported: 'A code cannot be applied',
   coupon_applied: 'Coupon applied',

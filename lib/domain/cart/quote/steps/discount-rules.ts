@@ -20,7 +20,7 @@ import type { ProductFact, QuoteFacts, QuoteInput, QuoteLine, QuoteState, QuoteS
  * 4. One rule per line, the biggest discount, no stacking (WDR/Controllers/DiscountCalculator.php 1149). A tie goes to the lowest priority
  *    number (rules are read in that order, WDR/Models/DBTable.php 193), then the lowest id (the shop leaves that to the database).
  * 5. Exclusive (DiscountCalculator.php 448): the lines are searched in basket order, and the first exclusive rule that gives one of them a
- *    discount becomes the only rule for the whole basket.
+ *    discount becomes the only rule for the whole basket. For sale items see below.
  * 6. Bulk (Rule.php 871, 947): 'filter_set' adds up the lines that pass the filters; ranges are inclusive; outside them there is nothing.
  * 7. 'price' (DiscountCalculator.php 837, ManageDiscount.php 1428): the item price becomes the regular price less the discount. In the shop also
  *    on a sale item, where it can end above the sale price (see SALE ITEMS below).
@@ -38,10 +38,11 @@ import type { ProductFact, QuoteFacts, QuoteInput, QuoteLine, QuoteState, QuoteS
  *    rule's own `applyAs` is followed here.
  *
  * SALE ITEMS differ from the shop on purpose (owner's decision): a product on sale sells at the LOWER of its sale price and the rule's price. A rule's
- * offer on a sale line counts only where it is greater than what the sale saves on the whole line ((regular - sale) x quantity); else it is no offer,
- * so it wins nothing and an exclusive rule does not stand on it. A line that kept its sale price against such a rule is no target of a cart-coupon
- * rule shared over its parent product. Filters, conditions and quantities are judged as before. `facts.saleAgainstRule: 'shop'` gives the shop's
- * behaviour, for the comparison with past shop orders only.
+ * offer on a sale line counts only where it is greater than what the sale saves on the whole line ((regular - sale) x quantity); else it wins nothing.
+ * The exclusive rule is chosen as the shop chooses it, from the offers before that test; one whose offers ALL lost is passed over (and told in the
+ * trace). A line that kept its sale price against a rule in play is no target of a cart-coupon rule shared over its parent product. Filters,
+ * conditions and quantities are judged as before. `facts.saleAgainstRule: 'shop'` gives the shop's behaviour, for the comparison with past shop
+ * orders only.
  *
  * Not verified on the shop, because no live rule is of that kind: the role condition, buy X get Y with named products, recursive, exclusive,
  * flat and fixed-price adjustments. Confirmed from code only: points 7 and 8 on a sale item.
@@ -169,21 +170,24 @@ function lostToSale(basket: Basket, line: QuoteLine, discount: Decimal): boolean
   return discount.lte(regularPrice(line).sub(requireDecimal(line.unitPrice)).mul(line.quantity))
 }
 
-/** The discount a rule gives each line it gives one, on the whole line. `lost`: called for a sale line whose offer does not beat its sale price. */
-function offers(basket: Basket, rule: DiscountRule, lost: (index: number) => void): Map<number, Decimal> {
+/** `lines`: the discount a rule gives each line it gives one, on the whole line. `lost`: the sale lines whose offer does not beat the sale price. */
+type Offered = { rule: DiscountRule; lines: Map<number, Decimal>; lost: number[] }
+
+function offers(basket: Basket, rule: DiscountRule): Offered {
   const passing = basket.lines.map((line) => passesFilters(basket, line, rule.filters))
   const counted = totalQuantity(basket.lines.filter((_, i) => passing[i]))
   const result = new Map<number, Decimal>()
+  const lost: number[] = []
   const offer = (index: number, adjustment: Adjustment | 'free', units: number) => {
     const total = perUnit(adjustment, regularPrice(basket.lines[index])).mul(units)
     if (!total.gt(0)) return
-    if (lostToSale(basket, basket.lines[index], total)) lost(index)
+    if (lostToSale(basket, basket.lines[index], total)) lost.push(index)
     else result.set(index, total)
   }
 
   if (rule.type === 'buy_x_get_y') {
     for (const [index, units] of freeUnits(basket, rule, passing)) offer(index, rule.get.adjustment, units)
-    return result
+    return { rule, lines: result, lost }
   }
   basket.lines.forEach((line, index) => {
     if (!passing[index]) return
@@ -192,41 +196,56 @@ function offers(basket: Basket, rule: DiscountRule, lost: (index: number) => voi
     const range = rule.ranges.find((r) => quantity >= r.from && (r.to === null || quantity <= r.to))
     if (range) offer(index, range.adjustment, line.quantity)
   })
-  return result
+  return { rule, lines: result, lost }
 }
 
 /** Lowest priority number first, then lowest id (numbers as numbers). */
 const byPriority = (a: DiscountRule, b: DiscountRule) =>
   a.priority - b.priority || a.id.length - b.id.length || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
 
-type Offered = { rule: DiscountRule; lines: Map<number, Decimal> }
 type Winner = { rule: DiscountRule; amount: Decimal }
 
-/** The winning rule of each line, and for each sale line that kept its sale price the rules that lost to it, by priority. */
-function winners(basket: Basket, rules: DiscountRule[]): { won: (Winner | undefined)[]; keptSale: (string[] | undefined)[] } {
-  const losers = basket.lines.map((): string[] => [])
-  let offered: Offered[] = rules
-    .filter((rule) => inDate(rule, basket.input.pricedAt) && rule.conditions.every((c) => holds(basket, c)))
-    .sort(byPriority)
-    .map((rule) => ({ rule, lines: offers(basket, rule, (index) => losers[index].push(rule.id)) }))
-
+/**
+ * The only rule of the basket, where an exclusive rule is in it: the first one, line by line and then by priority, that offers a line something,
+ * before the sale prices are looked at. One with no offer left after them is passed over.
+ */
+function exclusiveRule(basket: Basket, offered: Offered[]): { only: Offered | undefined; passedOver: Offered[] } {
+  const passedOver = new Set<Offered>()
   for (let index = 0; index < basket.lines.length; index++) {
-    const exclusive = offered.find((o) => o.rule.exclusive && o.lines.has(index))
-    if (exclusive) {
-      offered = [exclusive]
-      break
+    for (const o of offered) {
+      if (!o.rule.exclusive || !(o.lines.has(index) || o.lost.includes(index))) continue
+      if (o.lines.size > 0) return { only: o, passedOver: [...passedOver] }
+      passedOver.add(o)
     }
   }
+  return { only: undefined, passedOver: [...passedOver] }
+}
+
+/**
+ * The winning rule of each line; for each sale line that kept its sale price the rules in play that lost to it, by priority; and the exclusive
+ * rules passed over because all their offers lost. A rule that the exclusive rule switches off is not in play.
+ */
+function winners(basket: Basket, rules: DiscountRule[]): { won: (Winner | undefined)[]; keptSale: (string[] | undefined)[]; passedOver: string[] } {
+  const offered = rules
+    .filter((rule) => inDate(rule, basket.input.pricedAt) && rule.conditions.every((c) => holds(basket, c)))
+    .sort(byPriority)
+    .map((rule) => offers(basket, rule))
+  const { only, passedOver } = exclusiveRule(basket, offered)
+  const inPlay = only ? offered.filter((o) => o === only || passedOver.includes(o)) : offered
 
   const won = basket.lines.map((_, index) => {
     let best: Winner | undefined
-    for (const { rule, lines } of offered) {
+    for (const { rule, lines } of inPlay) {
       const amount = lines.get(index)
       if (amount && (!best || amount.gt(best.amount))) best = { rule, amount }
     }
     return best
   })
-  return { won, keptSale: losers.map((ids, index) => (!won[index] && ids.length > 0 ? ids : undefined)) }
+  const keptSale = basket.lines.map((_, index) => {
+    const ids = won[index] ? [] : inPlay.filter((o) => o.lost.includes(index)).map((o) => o.rule.id)
+    return ids.length > 0 ? ids : undefined
+  })
+  return { won, keptSale, passedOver: passedOver.map((o) => o.rule.id) }
 }
 
 /** The lines with the winning rules applied. */
@@ -310,7 +329,7 @@ export const applyDiscountRules: QuoteStep = (state: QuoteState, input, facts) =
   }
 
   const basket: Basket = { lines: state.lines, products: new Map((facts.products ?? []).map((p) => [p.productId, p])), input, facts }
-  const { won, keptSale } = winners(basket, facts.rules.rules)
+  const { won, keptSale, passedOver } = winners(basket, facts.rules.rules)
   const trace: QuoteTraceEntry[] = won.flatMap((winner, i) =>
     winner
       ? [{ step: 2 as const, code: 'rule_applied', detail: { ruleId: winner.rule.id, productId: state.lines[i].productId, amount: toExact(winner.amount) } }]
@@ -318,5 +337,6 @@ export const applyDiscountRules: QuoteStep = (state: QuoteState, input, facts) =
   )
   const kept: QuoteTraceEntry[] = keptSale.flatMap((ids, i) =>
     ids ? [{ step: 2 as const, code: 'sale_price_kept', detail: { productId: state.lines[i].productId, ruleIds: ids.join(',') } }] : [])
-  return { ...state, lines: discounted(basket, won, keptSale), trace: [...state.trace, ...trace, ...kept] }
+  const passed: QuoteTraceEntry[] = passedOver.map((ruleId) => ({ step: 2, code: 'exclusive_rule_passed_over', detail: { ruleId } }))
+  return { ...state, lines: discounted(basket, won, keptSale), trace: [...state.trace, ...trace, ...kept, ...passed] }
 }

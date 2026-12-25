@@ -214,6 +214,87 @@ test('a sale line never costs more than its sale price, nor more than the rule a
   assert.ok(cases > 200, `${cases} cases`)
 })
 
+const passedOver = (basket: Basket) => run(basket).trace.filter((t) => t.code === 'exclusive_rule_passed_over').map((t) => t.detail)
+const nets = (basket: Basket) => run(basket).lines.map((l) => l.net)
+
+test('the exclusive rule is the one the shop would take, also where its first offer lost to a sale price', () => {
+  const basket = {
+    products: [product('A', '100.00', { salePriceBase: '80.00' }), product('B', '1000.00')],
+    rules: [simple(percent('10'), { id: '1', exclusive: true }), simple(percent('30'), { id: '2', exclusive: true, filters: only('A') })],
+  }
+  assert.deepEqual(nets(basket), ['80.00', '900.00'])
+  assert.deepEqual(kept(basket), [{ productId: 'A', ruleIds: '1' }])
+  assert.deepEqual(passedOver(basket), [], 'rule 1 is the one that counts, so nothing was passed over')
+})
+
+test('an exclusive rule whose only offers lost is passed over, and the next exclusive rule counts', () => {
+  const basket = {
+    products: [saleItem(), product('B', '20.00')],
+    rules: [
+      simple(percent('5'), { id: '1', exclusive: true, filters: only('A') }),
+      simple(percent('10'), { id: '2', exclusive: true, filters: only('B') }),
+      simple(percent('50'), { id: '3' }),
+    ],
+  }
+  assert.deepEqual(discounts(basket), ['0.00', '2.00'])
+  assert.deepEqual(applied(basket).map((d) => d.ruleId), ['2'])
+  assert.deepEqual(passedOver(basket), [{ ruleId: '1' }])
+  assert.deepEqual(kept(basket), [{ productId: 'A', ruleIds: '1' }], 'rule 3 is switched off by rule 2, so its lost offer is not told')
+  assert.deepEqual(passedOver({ ...basket, facts: SHOP }), [])
+})
+
+test('an offer of a rule that an exclusive rule switches off is not told as lost', () => {
+  // A on sale at 80 and B at 100 are variants of one product: the exclusive 10% is on B, an ordinary 5% on A.
+  const basket = {
+    products: [product('A', '100.00', { parentProductId: 'P', salePriceBase: '80.00' }), product('B', '100.00', { parentProductId: 'P' })],
+    rules: [simple(percent('10'), { id: '1', exclusive: true, filters: only('B') }), simple(percent('5'), { id: '2', filters: only('A') })],
+  }
+  assert.deepEqual(kept(basket), [])
+  assert.deepEqual(discounts(basket), discounts({ ...basket, facts: SHOP }), 'A takes its share of the coupon, as in the shop')
+})
+
+test('a sale line that lost to a passed-over exclusive rule and won another rule: the trace says the rule was passed over', () => {
+  const basket = {
+    products: [product('A', '100.00', { salePriceBase: '80.00' })],
+    rules: [simple(percent('10'), { id: '1', exclusive: true }), simple(percent('30'), { id: '2' })],
+  }
+  assert.deepEqual([nets(basket), kept(basket), passedOver(basket)], [['70.00'], [], [{ ruleId: '1' }]])
+})
+
+test('with up to two exclusive rules the basket never costs more than with the sale prices alone, nor than the shop way', () => {
+  // A fixed seed: the same baskets every run.
+  let seed = 20261225
+  const next = (n: number) => { seed = (seed * 48271) % 2147483647; return seed % n }
+  const pick = <T>(list: T[]) => list[next(list.length)]!
+  const ids = ['A', 'B', 'C', 'D']
+  let withSale = 0
+  for (let c = 0; c < 4000; c++) {
+    const size = 2 + next(3)
+    const products = ids.slice(0, size).map((id) => {
+      const regular = pick(['9.99', '10.00', '49.00', '100.00', '1000.00'])
+      const sale = next(2) ? toDecimal(regular).mul(pick(['0.55', '0.75', '0.8', '0.92'])).toFixed(2) : null
+      return product(id, regular, { salePriceBase: sale, parentProductId: next(2) ? 'P' : null })
+    })
+    let exclusives = 0
+    const rules = Array.from({ length: 1 + next(3) }, (_, i) => {
+      const listed = ids.slice(0, size).filter(() => next(2))
+      const exclusive = exclusives < 2 && next(2) === 1
+      if (exclusive) exclusives += 1
+      const over = { id: String(i + 1), priority: 1 + next(3), exclusive, applyAs: pick(['price', 'cart_coupon'] as const), filters: listed.length > 0 ? only(...listed) : undefined }
+      if (!over.filters) delete over.filters
+      return next(3) === 0 ? bulk([[2, null, pick(['5', '10', '25'])]], pick(['line', 'filter_set'] as const), over) : simple(percent(pick(['5', '10', '20', '30', '50'])), over)
+    })
+    const basket = { products, quantities: products.map(() => 1 + next(3)), rules }
+    const total = (b: Basket) => run(b).lines.reduce((sum, l) => sum.add(l.net), toDecimal(0))
+    const ours = total(basket)
+    const said = `case ${c}: ${JSON.stringify({ products: products.map((p) => [p.productId, p.salesPriceBase, p.salePriceBase, p.parentProductId]), quantities: basket.quantities, rules })}`
+    assert.ok(ours.lte(total({ ...basket, rules: [] })), `dearer than the sale prices alone, ${said}`)
+    assert.ok(ours.lte(total({ ...basket, facts: SHOP })), `dearer than the shop way, ${said}`)
+    if (products.some((p) => p.salePriceBase !== null) && exclusives === 2) withSale += 1
+  }
+  assert.ok(withSale > 500, `${withSale} baskets with a sale line and two exclusive rules`)
+})
+
 test('a line gets the biggest discount only', () => {
   const basket = { products: [product('A', '10.00')], rules: [simple(percent('10'), { id: '1', priority: 1 }), simple(percent('20'), { id: '2', priority: 2 })] }
   assert.deepEqual(discounts(basket), ['2.00'])

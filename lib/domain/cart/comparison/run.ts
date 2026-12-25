@@ -11,7 +11,7 @@ import { ENGINE_VERSION, type Quote, type QuoteFacts, type QuoteInput } from '..
 import { classify, type ChangeEvidence, type ClassifyArgs, type ComparisonCause, type ComparisonSkip, type ComparisonStatus, type PartDiff } from './classify'
 import { allEqual, channelSkip, comparePartsOf, madeByStaff, storedTotalSkip, wooTreatmentOf } from './compare'
 import {
-  BASE_CURRENCY, discountSourcesOf, identityOf, instantOf, legacyDutySkip, orderOnlySkip, quoteInputFromWcOrder, settledDeps, shipToOf, shippingLinesOf, wooPartsOf,
+  BASE_CURRENCY, discountSourcesOf, goodsPartsOf, identityOf, instantOf, legacyDutySkip, orderOnlySkip, quoteInputFromWcOrder, settledDeps, shipToOf, shippingLinesOf, wooPartsOf,
   type DiscountSources, type ReplayCatalogue, type ReplayMode, type WcOrderFacts, type WooParts,
 } from './from-wc-order'
 import { regionOf, type Region } from './region'
@@ -277,12 +277,22 @@ export function replayOverlay(replay: WcOrderFacts, live: QuoteFacts, shippingOp
   return { input: { ...replay.input, shippingOptionId }, overrides: { ...overrides, saleAgainstRule: 'shop' } }
 }
 
+/** The trace entries that say a sale price was set against a rule: the shop may have priced the basket otherwise. */
+const SALE_ENTRIES: ReadonlySet<string> = new Set(['sale_price_kept', 'exclusive_rule_passed_over'])
+
 /**
- * THE SHOP'S WAY WITH A SALE ITEM. The engine sells at the lower of the sale price and a rule's price; the shop drops the sale price. Where `quote`
- * kept a sale price against a rule and does not match the order, `ask` quotes the same facts the shop's way. Null otherwise: no question asked.
+ * THE SHOP'S WAY WITH A SALE ITEM. The engine sells at the lower of the sale price and a rule's price; the shop drops the sale price. Where `live`
+ * set a sale price against a rule and does not match the order, the same facts are priced the shop's way. Only where the item prices and discounts
+ * then agree with the order's does `ask` quote it in full (shipping and duty can cost a request). `replay`: that quote. `shopLike`: what the
+ * shop's discounts are read from, `live` itself where the question does not arise.
  */
-export async function shopSaleReplay(woo: WooParts, quote: Quote, ask: () => Promise<Quote>): Promise<Quote | null> {
-  return quote.trace.some((entry) => entry.code === 'sale_price_kept') && differs(woo, quote) ? ask() : null
+export async function shopSaleReplay(woo: WooParts, live: Quoted, ask: () => Promise<Quote>): Promise<{ replay?: Quote; shopLike: Quoted }> {
+  if (!live.quote.trace.some((entry) => SALE_ENTRIES.has(entry.code)) || !differs(woo, live.quote)) return { shopLike: live }
+  const goods = computeQuote(live.input, { ...live.facts, saleAgainstRule: 'shop' })
+  const parts = goodsPartsOf(goods.lines)
+  if (parts.linePrices !== woo.linePrices || parts.discounts !== woo.discounts) return { shopLike: { ...live, quote: goods } }
+  const replay = await ask()
+  return { replay, shopLike: { ...live, quote: replay } }
 }
 
 // --- The sources of one order ---
@@ -367,7 +377,7 @@ async function fromShop<T>(read: () => Promise<T>): Promise<T> {
   }
 }
 
-type Quoted = { input: QuoteInput; facts: QuoteFacts; quote: Quote }
+export type Quoted = { input: QuoteInput; facts: QuoteFacts; quote: Quote }
 
 async function quoted(input: QuoteInput, deps: QuoteDeps, overrides: Partial<QuoteFacts>): Promise<Quoted> {
   const facts = await gatherQuoteFacts(input, { ...deps, overrides })
@@ -448,7 +458,7 @@ async function judgeLive(ports: ComparisonPorts, run: RunWide, order: WcFullOrde
   if (!differs(wooPartsOf(order), live.quote)) return { live, replays, evidence: NO_EVIDENCE, skip: null, marks: facts.marks }
 
   // The live facts, the shop's way with sale items; shipping and duty are asked again, for what the basket then comes to.
-  const asShop = await shopSaleReplay(wooPartsOf(order), live.quote, async () => {
+  const { replay: asShop, shopLike } = await shopSaleReplay(wooPartsOf(order), live, async () => {
     const overrides: Partial<QuoteFacts> = { ...live.facts, saleAgainstRule: 'shop' }
     delete overrides.shipping
     delete overrides.duty
@@ -458,8 +468,6 @@ async function judgeLive(ports: ComparisonPorts, run: RunWide, order: WcFullOrde
     replays.sale_as_shop = asShop
     if (allEqual(comparePartsOf(wooPartsOf(order), asShop))) return { live, replays, evidence: NO_EVIDENCE, skip: null, marks: facts.marks }
   }
-  // What the shop's prices are compared with below: the discounts it would give now.
-  const shopLike = asShop ? { ...live, quote: asShop } : live
 
   const createdAt = instantOf(order)
   const recorded = quoteInputFromWcOrder(order, catalogue, 'recorded_prices_and_discounts')
@@ -515,12 +523,11 @@ async function judgeReplay(ports: ComparisonPorts, order: WcFullOrder, catalogue
   const legacy = legacyDutySkip(order, live.quote.treatment)
   if (legacy) return skipped(legacy)
   const replays: Judged['replays'] = {}
-  const asShop = await shopSaleReplay(wooPartsOf(order), live.quote, async () => (await ask({ ...facts, overrides: { ...facts.overrides, saleAgainstRule: 'shop' } })).quote)
+  const { replay: asShop, shopLike } = await shopSaleReplay(wooPartsOf(order), live, async () => (await ask({ ...facts, overrides: { ...facts.overrides, saleAgainstRule: 'shop' } })).quote)
   if (asShop) {
     replays.sale_as_shop = asShop
     if (allEqual(comparePartsOf(wooPartsOf(order), asShop))) return { live, replays, evidence: NO_EVIDENCE, skip: null, marks: facts.marks }
   }
-  const shopLike = asShop ? { ...live, quote: asShop } : live
   const createdAt = instantOf(order)
   const changed = discountEvidenceOf(ruleChangedSince(facts.marks, shopLike.quote, live.facts.rules, createdAt), discountSourcesOf(order, catalogue), shopLike, createdAt)
   const evidence = { ...NO_EVIDENCE, ruleOrCouponChangedSince: changed.changed }

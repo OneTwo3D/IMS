@@ -74,7 +74,7 @@ const FAILURES: Record<ProviderFailureReason, true> = { timeout: true, error: tr
 
 /** Every code of a trace entry. They have no type; a test reads the sources to hold that none is missing. */
 const TRACE_CODES = Object.fromEntries([
-  'line_refused', 'converted', 'rules_off_by_coupon', 'rule_unsupported', 'rules_unusable', 'rule_applied', 'sale_price_kept', 'coupon_no_rate', 'coupon_unsupported',
+  'line_refused', 'converted', 'rules_off_by_coupon', 'rule_unsupported', 'rules_unusable', 'rule_applied', 'sale_price_kept', 'exclusive_rule_passed_over', 'coupon_no_rate', 'coupon_unsupported',
   'credit_email_restricted', 'coupon_spend_not_judged', 'recorded_discounts_missing', 'recorded_discounts', 'coupon_applied',
   'shipping_provider_not_gathered', 'product_terms_unknown', 'provider_failed', 'shipping_provider_unreadable', 'shipping_price_no_rate',
   'shipping_not_needed', 'shipping_not_asked', 'free_shipping_unreadable', 'free_shipping_no_rate', 'free_shipping_minimum_not_judged', 'shipping_weight_missing',

@@ -33,6 +33,10 @@ Products, their GBP prices, exchange rates, VAT rates and the free shipping sett
 - **Duty typed here.** Leave all duty amounts empty to say there is no duty quote. An order that needs one is then incomplete; duty is never taken as zero. An empty duty amount beside a filled one counts as 0. **Union handling fee within the additional charges** says how much of the additional charges is that fee; left empty with additional charges above 0 it is not known, and with none it is 0. The duty settings used with typed values are test values too: delivered duty paid to Switzerland and the United States, by courier, handling included, exported from Great Britain, EU fees at their defaults. With Calcurates and Dutify the stored EU fee settings apply, as in the comparison with the shop's orders; where none are stored or they cannot be read, a quote to the EU that needs them is incomplete, and the line above the form says so.
 - **Business identifier.** For a business shipped to the EU with a VAT number or EORI, choose whether the check answers valid, not valid (the default) or not at all.
 
+## Sale items and discount rules
+
+A product on sale that also has a discount rule is charged the lower of the two prices: the sale price stays unless the rule's price for the whole line is below it. The trace says where a sale price was kept. The live shop still does otherwise: there a rule that applies replaces the sale price, even where the result is dearer.
+
 ## If the shop does not answer
 
 Where the shop is not connected, or a part of it does not answer, the quote is incomplete and names what did not answer. A product that is not linked to the shop has no shop categories or origins, so shipping cannot be quoted for it.
@@ -40,7 +44,3 @@ Where the shop is not connected, or a part of it does not answer, the quote is i
 ## For developers
 
 `next.config.ts` switches off the terminal log of server actions (`logging.serverFunctions`), because `next dev` would otherwise print the typed codes and addresses. It is off for every server action of the system.
-
-## Sale items and discount rules
-
-A product on sale that also has a discount rule is charged the lower of the two prices: the sale price stays unless the rule's price for the whole line is below it. The trace says where a sale price was kept. The live shop still does otherwise: there a rule that applies replaces the sale price, even where the result is dearer.

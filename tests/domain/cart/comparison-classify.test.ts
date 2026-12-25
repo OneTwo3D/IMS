@@ -340,9 +340,17 @@ test("the shop's way with a sale item: a matching replay of it passes as sale_pr
 })
 
 test("the shop's way with a sale item that does not match changes nothing of the verdict", () => {
-  const off = quoteOf({ shipping: '6.00', total: '22.60' })
-  for (const sale of [off, incomplete('shipping_unavailable')]) {
+  for (const sale of [quoteOf({ discount: '0.50' }), incomplete('shipping_unavailable')]) {
     assert.deepEqual(said({ live: LIVE_OFF, replays: { sale_as_shop: sale } }), said({ live: LIVE_OFF }))
     assert.deepEqual(said({ live: LIVE_OFF, replays: { sale_as_shop: sale, ...MATCHING }, evidence: evidence({ priceChangedSince: true }) }), ['PASS_INPUT_CHANGED', 'price_changed'])
   }
+})
+
+test('a failure is named from the shop way quote with a sale item, where that is complete', () => {
+  const off = quoteOf({ shipping: '6.00', total: '22.60' })
+  assert.deepEqual(said({ live: LIVE_OFF }), ['FAIL', 'unexplained'])
+  assert.deepEqual(said({ live: LIVE_OFF, replays: { sale_as_shop: off } }), ['FAIL', 'shipping_rate'])
+  assert.deepEqual(said({ live: LIVE_OFF, replays: { sale_as_shop: incomplete('shipping_unavailable') } }), ['FAIL', 'unexplained'])
+  // A replay the evidence names still comes first.
+  assert.deepEqual(said({ live: LIVE_OFF, replays: { sale_as_shop: off, recorded_prices: quoteOf({ discount: '0.50' }) }, evidence: evidence({ priceChangedSince: true }) }), ['FAIL', 'unexplained'])
 })

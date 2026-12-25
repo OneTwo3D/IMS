@@ -12,7 +12,7 @@ import type { QuoteDeps } from '../quote/gather-facts'
 import { applyTaxTreatment } from '../quote/steps/tax-treatment'
 import { requireDecimal, sumExact, toMoney } from '../quote/money'
 import { toQuoteCurrency } from '../quote/shop-rate'
-import type { CompleteQuote, CouponFact, FxFact, Money, ProductFact, QuoteAddress, QuoteFacts, QuoteInput, TaxTreatment, ThresholdFxFact, VatRoundingFact } from '../quote/types'
+import type { CompleteQuote, CouponFact, FxFact, Money, ProductFact, QuoteAddress, QuoteFacts, QuoteInput, TaxTreatment, ThresholdFxFact, VatRoundingFact, QuoteLine } from '../quote/types'
 import { parseWooRules, ruleChangeTime } from '../rules/parse-woo-rules'
 import type { RulesFact } from '../rules/types'
 
@@ -301,11 +301,16 @@ export function vatRoundingOf(order: WcFullOrder): VatRoundingFact {
   return found === 'undecided' ? 'at_subtotal' : found
 }
 
+/** The two parts that the lines alone settle: they need no shipping or duty. */
+export function goodsPartsOf(lines: QuoteLine[]): Pick<WooParts, 'linePrices' | 'discounts'> {
+  const linePrices = sumExact(lines.map((line) => requireDecimal(line.unitPrice).mul(line.quantity).sub(requireDecimal(line.rulePriceChange)).toFixed()))
+  const discounts = sumExact(lines.flatMap((line) => [requireDecimal(line.ruleDiscount).sub(requireDecimal(line.rulePriceChange)).toFixed(), line.couponDiscount]))
+  return { linePrices: toMoney(linePrices), discounts: toMoney(discounts) }
+}
+
 export function quotePartsOf(quote: CompleteQuote): WooParts {
-  const linePrices = sumExact(quote.lines.map((line) => requireDecimal(line.unitPrice).mul(line.quantity).sub(requireDecimal(line.rulePriceChange)).toFixed()))
-  const discounts = sumExact(quote.lines.flatMap((line) => [requireDecimal(line.ruleDiscount).sub(requireDecimal(line.rulePriceChange)).toFixed(), line.couponDiscount]))
   return {
-    linePrices: toMoney(linePrices), discounts: toMoney(discounts), shipping: toMoney(quote.shipping?.net ?? '0'),
+    ...goodsPartsOf(quote.lines), shipping: toMoney(quote.shipping?.net ?? '0'),
     duty: toMoney(sum(quote.fees.map((fee) => fee.net))), fees: '0.00', vat: quote.totals.taxTotal, total: quote.totals.grandTotal,
   }
 }

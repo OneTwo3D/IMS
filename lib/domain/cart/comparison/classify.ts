@@ -79,8 +79,8 @@ function sameUnitPrices(live: Quote, replay: Quote): boolean {
 
 /**
  * First match wins: skipped; incomplete live quote; all parts equal; the shop's way with a sale item matches; a replay that matches and has its own
- * evidence; else the cause of what differs, in the last replay the evidence names that there is, else in the live quote. `parts` is always the live
- * quote against the order (none of an order without readable amounts).
+ * evidence; else the cause of what differs, in the last replay the evidence names that there is, else in the complete quote of the shop's way with a
+ * sale item, else in the live quote. `parts` is always the live quote against the order (none of an order without readable amounts).
  *
  * Rule or coupon evidence alone does not pass an order whose unit prices differ: the replay it names takes the order's prices too, and an edited
  * rule is no evidence about a price.
@@ -107,6 +107,7 @@ export function classify({ woo, live, replays, evidence, wooTreatment, skip, cur
 
   const judged = attempts.flatMap(({ mode }) => replays[mode] ?? []).at(-1)
   // A replay that matches and was not let pass says nothing about what differs.
-  const basis = judged && !allEqual(comparePartsOf(woo, judged)) ? judged : live
+  const fallback = replays.sale_as_shop?.status === 'complete' ? replays.sale_as_shop : live
+  const basis = judged && !allEqual(comparePartsOf(woo, judged)) ? judged : fallback
   return verdict('FAIL', causeOf(basis, woo, wooTreatment))
 }

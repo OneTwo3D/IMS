@@ -60,7 +60,9 @@ export type QuoteLine = {
   unitPrice: Money; priceSource: (typeof PRICE_SOURCES)[number]; onSale: boolean // 'base': the quote is in GBP; 'converted': GBP price × rate × (1 + surcharge)
   regularUnitPrice: Money // equals unitPrice unless onSale; rule percentages work on this one
   ruleDiscount: ExactAmount; couponDiscount: Money; net: ExactAmount // net = unitPrice × quantity − ruleDiscount − couponDiscount; ruleDiscount can be negative
-  rulePriceChange: ExactAmount // the part of ruleDiscount that is a change of the item price (an applyAs 'price' rule, or a sale price a rule that beats it takes off a cart-coupon line); the shop shows it in the item price, not as a discount
+  // The part of ruleDiscount that is a change of the item price; the shop shows it in the item price, not as a discount. An applyAs 'price' rule
+  // lowers the price by it. A sale line that wins a cart-coupon rule goes back to its regular price, so there it is negative.
+  rulePriceChange: ExactAmount
   taxRateId: string | null; taxRate: string | null // fraction, e.g. '0.2'; null where the VAT step could not tell the rate
   tax: string | null // 4 decimals: the tax that counts (rounded to the penny first where the quote rounds per line). Totals are summed from unrounded amounts, not from this
   hsCodes: string[]; countryOfOrigin: string | null; weightKg: string | null

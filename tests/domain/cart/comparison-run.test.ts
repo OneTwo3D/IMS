@@ -9,7 +9,8 @@ import {
 } from '@/lib/domain/cart/comparison/run'
 import { fixedBalances, fixedBusinessId, fixedDuty, fixedShipping, failingDuty, failingShipping } from '@/lib/domain/cart/providers/test-providers'
 import type { DutyQuote, ShippingOption } from '@/lib/domain/cart/providers/types'
-import { quote, type QuoteDeps } from '@/lib/domain/cart/quote/gather-facts'
+import { computeQuote } from '@/lib/domain/cart/quote/compute-quote'
+import { gatherQuoteFacts, type QuoteDeps } from '@/lib/domain/cart/quote/gather-facts'
 import type { CompleteQuote, CouponFact, Quote, QuoteFacts } from '@/lib/domain/cart/quote/types'
 import type { DiscountRule } from '@/lib/domain/cart/rules/types'
 import { Prisma } from '../../../app/generated/prisma/client'
@@ -1300,25 +1301,67 @@ test('an order the shop priced the old way passes as sale_price_kept', async () 
 test('an order priced the old way with one more difference fails', async () => {
   const h = harness({ orders: [oldWayOrder()], products: saleProducts, rules: [rule()], options: [option({ net: '6.00' })] })
   await h.run()
-  assert.equal(only(h.rows).status, 'FAIL')
+  assert.deepEqual(verdictOf(only(h.rows)), ['FAIL', 'shipping_rate', null])
+})
+
+test('an exclusive rule that lost on a sale line another rule wins: the shop way is replayed and passes', async () => {
+  const rules = [rule({ id: '7', exclusive: true }), rule({ id: '8', adjustment: { type: 'percentage', value: '30' } })]
+  const h = harness({ orders: [oldWayOrder()], products: saleProducts, rules })
+  await h.run()
+  const row = only(h.rows)
+  assert.deepEqual(verdictOf(row), ['PASS_INPUT_CHANGED', 'sale_price_kept', null], JSON.stringify(row.parts))
+  assert.equal(row.parts.find((p) => p.part === 'linePrices')!.ims, '70.00')
+  assert.ok(JSON.stringify(row.trace).includes('"exclusive_rule_passed_over"'))
+})
+
+/** The shop's way to the US: 90.00, shipping 5.00, duty 1.00. */
+const oldWayUsOrder = (over: Order = {}) => oldWayOrder({ ...US, total: '96.00', total_tax: '0.00', fee_lines: [{ total: '1.00', meta_data: [{ key: '_wclc_fee_kind', value: 'duty_fee' }] }], ...over })
+
+test('the shop way replay asks shipping and duty once more, and not at all where the goods differ', async () => {
+  const same = harness({ orders: [oldWayUsOrder()], products: saleProducts, rules: [rule()] })
+  await same.run()
+  assert.deepEqual([verdictOf(only(same.rows)), same.calledProviders()], [['PASS_INPUT_CHANGED', 'sale_price_kept', null], { shipping: 2, duty: 2 }], JSON.stringify(only(same.rows).parts))
+
+  const other = harness({ orders: [oldWayUsOrder({ line_items: [{ subtotal: '85.00', total: '85.00', product_id: 1, quantity: 1 }], total: '91.00' })], products: saleProducts, rules: [rule()] })
+  await other.run()
+  assert.equal(only(other.rows).status, 'FAIL')
+  assert.deepEqual(other.calledProviders(), { shipping: 1, duty: 1 })
+})
+
+test('a daily budget that runs out during the shop way replay leaves the order for a later run', async () => {
+  const spent = { ok: false as const, reason: 'error' as const, code: 'budget_spent' }
+  const stubs = {
+    shipping: () => { const first = fixedShipping([option()]); return { shipping: { options: async (request: Parameters<QuoteDeps['shipping']['options']>[0]) => (first.calls.length === 0 ? first.options(request) : spent) } } },
+    duty: () => { const first = fixedDuty(DUTY); return { duty: { quote: async (request: Parameters<QuoteDeps['duty']['quote']>[0]) => (first.calls.length === 0 ? first.quote(request) : spent) } } },
+  }
+  for (const [name, stub] of Object.entries(stubs)) {
+    const h = harness({ orders: [oldWayUsOrder()], products: saleProducts, rules: [rule()], deps: stub() })
+    const summary = await h.run()
+    assert.deepEqual([summary.stopped, summary.notCompared, h.rows.length], ['budget_spent', 1, 0], name)
+  }
 })
 
 test('the replay of the shop behaviour is asked only for a sale line kept from a rule, and only where the quote does not match', async () => {
   const basket = { lines: [{ productId: 'p1', quantity: 1 }], customer: { kind: 'guest' as const }, customerType: 'private' as const, vatNumber: null, eori: null, shipTo: { country: 'GB' }, billTo: null, currency: 'GBP', codes: [], shippingOptionId: 'calcurates:1', pricedAt: CREATED_Z }
-  const quoted = async (products: Row[]) => quote(basket, {
-    db: fakeDb(products, {}), shipping: fixedShipping([option()]), duty: fixedDuty(DUTY), balances: fixedBalances([]), businessIds: fixedBusinessId({ state: 'not_checked' }),
-    catalogue: async () => ({ ok: true, value: { maps: { productIdByExternal: new Map(), categoryIdByExternal: new Map(), brandIdByExternal: new Map(), sellableProductIds: new Set<string>() }, termsByProductId: new Map([['p1', { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: null }]]) } }),
-    rules: async () => ({ ok: true, rules: [rule()] }), coupons: async () => [], roles: async () => [],
-  })
+  const quoted = async (products: Row[]) => {
+    const facts = await gatherQuoteFacts(basket, {
+      db: fakeDb(products, {}), shipping: fixedShipping([option()]), duty: fixedDuty(DUTY), balances: fixedBalances([]), businessIds: fixedBusinessId({ state: 'not_checked' }),
+      catalogue: async () => ({ ok: true, value: { maps: { productIdByExternal: new Map(), categoryIdByExternal: new Map(), brandIdByExternal: new Map(), sellableProductIds: new Set<string>() }, termsByProductId: new Map([['p1', { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: null }]]) } }),
+      rules: async () => ({ ok: true, rules: [rule()] }), coupons: async () => [], roles: async () => [],
+    })
+    return { input: basket, facts, quote: computeQuote(basket, facts) }
+  }
   let asked = 0
-  const ask = async (found: Quote) => { asked++; return found }
+  const ask = (found: Quote) => async () => { asked++; return found }
   const [onSale, full] = [await quoted(saleProducts), await quoted([productRow('p1')])]
-  assert.deepEqual([onSale.status, full.status], ['complete', 'complete'], JSON.stringify(onSale))
+  assert.deepEqual([onSale.quote.status, full.quote.status], ['complete', 'complete'], JSON.stringify(onSale.quote))
   const theOldWay = wooPartsOf(oldWayOrder())
-  assert.equal(await shopSaleReplay(theOldWay, full, () => ask(full)), null, 'no sale line')
-  assert.equal(await shopSaleReplay(quotePartsOf(onSale as CompleteQuote), onSale, () => ask(onSale)), null, 'the order matches')
+  assert.deepEqual(await shopSaleReplay(theOldWay, full, ask(full.quote)), { shopLike: full }, 'no sale line')
+  assert.deepEqual(await shopSaleReplay(quotePartsOf(onSale.quote as CompleteQuote), onSale, ask(onSale.quote)), { shopLike: onSale }, 'the order matches')
+  const otherGoods = await shopSaleReplay({ ...theOldWay, linePrices: '85.00' }, onSale, ask(onSale.quote))
+  assert.deepEqual([otherGoods.replay, otherGoods.shopLike.quote.lines[0]!.net], [undefined, '90.00'], "the goods differ: the shop's discounts are still read")
   assert.equal(asked, 0)
-  assert.equal(await shopSaleReplay(theOldWay, onSale, () => ask(onSale)), onSale)
+  assert.equal((await shopSaleReplay(theOldWay, onSale, ask(onSale.quote))).replay, onSale.quote)
   assert.equal(asked, 1)
 })
 
