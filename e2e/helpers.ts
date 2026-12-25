@@ -60,7 +60,7 @@ export async function createInventoryProduct(page: Page, opts?: {
   sku?: string
   name?: string
   price?: string
-  type?: 'SIMPLE' | 'VARIABLE' | 'VARIANT' | 'KIT' | 'BOM'
+  type?: 'SIMPLE' | 'VARIABLE' | 'VARIANT' | 'KIT' | 'BOM' | 'NON_INVENTORY'
   parentLabel?: string
 }) {
   const suffix = uniqueSuffix()

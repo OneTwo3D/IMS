@@ -359,6 +359,10 @@ On the product page you can change a product between **Simple** and **Non-Invent
 - is the only stock-tracked component of a kit
 - is on a closed order that is not fully booked in the accounts yet (see below)
 
+After a change to Non-Inventory you can change back only if the product never had a stock movement.
+
+An open return or refund does not block the change. Wait until goods still on their way back have been booked in and dealt with: units booked in after the change count as stock, but the page of a Non-Inventory product does not show them.
+
 Stock is checked warehouse by warehouse, so quantities in two warehouses never cancel each other out. Past stock movements, used-up cost records and closed orders that are booked do not block it.
 
 **Closed orders not fully booked in the accounts yet.** The change is blocked, and the order is named, while the daily accounting batch still has work on it that the change would upset:

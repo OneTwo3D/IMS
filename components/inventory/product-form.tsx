@@ -19,7 +19,7 @@ import type { ProductFormState } from '@/app/actions/products'
 import { COUNTRY_LIST, defaultCountryOfOriginLabel, toIsoCountryCode } from '@/lib/countries'
 import { fieldErrorText, focusFirstInvalid } from '@/lib/forms/field-errors'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
-import { stockTrackingChange } from '@/lib/products/stock-tracking-change'
+import { stockTrackingChange, type StockTrackingChange } from '@/lib/products/stock-tracking-change'
 
 type VariableProduct = { id: string; sku: string; name: string }
 type ProductCategoryOption = { id: string; name: string; parentId: string | null; path: string }
@@ -150,8 +150,9 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
   }
 
   // Saving an existing product with stock tracking switched on or off asks first.
-  const trackingChange = stockTrackingChange(defaultValues?.type, fields.type)
+  // The question goes by the type the browser is about to post, not by React state.
   const [confirmingType, setConfirmingType] = useState(false)
+  const [trackingChange, setTrackingChange] = useState<StockTrackingChange | null>(null)
   const typeConfirmed = useRef(false)
 
   const formRef = useRef<HTMLFormElement>(null)
@@ -159,10 +160,23 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
   function confirmBeforeSave(event: React.FormEvent<HTMLFormElement>) {
     const confirmed = typeConfirmed.current
     typeConfirmed.current = false
-    if (!trackingChange || confirmed) return
+    const change = stockTrackingChange(defaultValues?.type, String(new FormData(event.currentTarget).get('type') ?? ''))
+    if (!change || confirmed) return
     event.preventDefault()
+    setTrackingChange(change)
     setConfirmingType(true)
   }
+
+  // React resets the form after every form action, refused ones included. That puts each select back to its
+  // first option while `fields` keeps the real value, so the next save would post a type or status nobody chose.
+  // A native listener is needed: React does not call its own onReset handler for this reset.
+  useEffect(() => {
+    const form = formRef.current
+    if (!form) return
+    const keepFieldValues = (event: Event) => event.preventDefault()
+    form.addEventListener('reset', keepFieldValues)
+    return () => form.removeEventListener('reset', keepFieldValues)
+  }, [])
 
   const messageRef = useRef<HTMLParagraphElement>(null)
   // After a failed submit, bring the first invalid field (or the form-level
@@ -653,6 +667,7 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
         <>
           <p>The type changes from Simple to Non-Inventory. IMS stops tracking stock for this product.</p>
           <p>If it is in your shop, IMS stops updating the shop&apos;s stock figure. Turn off stock management for it in the shop.</p>
+          <p>If the product has had any stock movement, you cannot change it back here.</p>
         </>
       ) : (
         <>
