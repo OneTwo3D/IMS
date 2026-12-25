@@ -49,7 +49,7 @@ async function buttons(s: ShopRefundScenario) {
   const shipments = await s.db.shipment.findMany({ where: { orderId: s.orderId }, select: { status: true } })
   return {
     refund: canRefundOrder({ status: order.status, refundStatus: order.refundStatus, partlyShipped: order.partlyShipped === true, exchangeOffered: false }),
-    markShipped: canMarkShipped({ status: order.status, shipmentStatuses: shipments.map((row) => row.status), outstandingQty: order.shipmentOutstandingQty, archived: order.archived, withdrawalRequest: Boolean(order.withdrawalHoldAt) }),
+    markShipped: canMarkShipped({ status: order.status, shipmentStatuses: shipments.map((row) => row.status), outstandingQty: order.shipmentOutstandingQty, archived: order.archived, withdrawalUndecided: Boolean(order.withdrawalHoldAt) && !order.withdrawalApproved }),
   }
 }
 

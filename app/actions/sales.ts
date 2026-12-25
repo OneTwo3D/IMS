@@ -320,6 +320,8 @@ export type SoRow = {
   invoicingState: InvoicingState
   /// o3d-e1yb [wdraw]: set while an EU withdrawal request holds this order.
   withdrawalHoldAt: string | null
+  /// The withdrawal request was approved (the hold marker above can outlive the approval when the order could not be cancelled).
+  withdrawalApproved: boolean
   /// o3d-rbyg r4: WHICH request the hold is — carried to the release so the button cannot clear a
   /// newer one filed since this page was drawn. Advances per new submission.
   withdrawalHoldGeneration: number
@@ -638,6 +640,7 @@ const SO_SELECT = {
   refundStatus: true,
   invoicingState: true,
   withdrawalHoldAt: true,
+  withdrawalApprovedAt: true,
   withdrawalHoldGeneration: true,
   currency: true,
   fxRateToBase: true,
@@ -710,6 +713,7 @@ function mapSoRow(so: {
   refundStatus: string
   invoicingState: string
   withdrawalHoldAt: Date | null
+  withdrawalApprovedAt: Date | null
   withdrawalHoldGeneration: number
   currency: string
   fxRateToBase: unknown
@@ -820,6 +824,7 @@ function mapSoRow(so: {
     refundStatus: so.refundStatus as 'NONE' | 'PARTIAL' | 'FULL',
     invoicingState: so.invoicingState as InvoicingState,
     withdrawalHoldAt: so.withdrawalHoldAt ? so.withdrawalHoldAt.toISOString() : null,
+    withdrawalApproved: Boolean(so.withdrawalApprovedAt),
     withdrawalHoldGeneration: so.withdrawalHoldGeneration,
     currency: so.currency,
     fxRateToBase: Number(so.fxRateToBase),
@@ -2875,6 +2880,9 @@ export async function applySalesOrderStatusTransition(
       return { success: false, error: 'This order is archived; unarchive it before changing its status.' }
     }
 
+    const throughAllocated = options?.throughAllocated === true && targetStatus === 'SHIPPED'
+      && FINISH_THROUGH_ALLOCATED_STATUSES.has(so.status)
+
     // o3d-e1yb [wdraw]: an APPROVED withdrawal is terminal. The inbound status
     // handler already refuses ordinary storefront statuses for such an order,
     // but that check reads an unlocked snapshot: an ordinary event can be
@@ -2885,7 +2893,7 @@ export async function applySalesOrderStatusTransition(
     // Cheap early-out only; the authoritative check is under the row lock in
     // beforeUpdate below. Same rule, so the two cannot disagree.
     if (so.withdrawalApprovedAt && targetStatus !== 'CANCELLED'
-        && !canTransitionSalesOrder(so.status as SoStatus, targetStatus)) {
+        && !canTransitionSalesOrder((throughAllocated ? 'ALLOCATED' : so.status) as SoStatus, targetStatus)) {
       return {
         success: false,
         permanent: true,
@@ -2893,8 +2901,6 @@ export async function applySalesOrderStatusTransition(
       }
     }
 
-    const throughAllocated = options?.throughAllocated === true && targetStatus === 'SHIPPED'
-      && FINISH_THROUGH_ALLOCATED_STATUSES.has(so.status)
     const transition = validateManualSalesOrderStatusTransition(so.status, throughAllocated ? 'ALLOCATED' : targetStatus, {
       bypass: bypassPermission,
     })
@@ -3052,11 +3058,15 @@ export async function applySalesOrderStatusTransition(
         finalisationAllocation = null
         // Where a `throughAllocated` move started, decided on the status read under the order lock.
         let startedFrom: string | null = null
+        // An approved withdrawal, read under the order lock: IMS may finish such an order, but writes no status to its shop order.
+        let withdrawalApproved = false
         if (throughAllocated) {
           await lockSalesOrder(tx, id)
           const held = await tx.salesOrder.findUnique({ where: { id }, select: { status: true, withdrawalHoldAt: true, withdrawalApprovedAt: true } })
           if (held && FINISH_THROUGH_ALLOCATED_STATUSES.has(held.status)) {
-            if (held.withdrawalHoldAt || held.withdrawalApprovedAt) throw new Error(FINISH_WITHDRAWAL_REFUSAL)
+            // Only an UNDECIDED request refuses. Approval keeps the hold marker when its cancellation is refused (a parcel has left),
+            // and finishing such an order moves no goods; every check of the SHIPPED step still applies.
+            if (held.withdrawalHoldAt && !held.withdrawalApprovedAt) throw new Error(FINISH_WITHDRAWAL_REFUSAL)
             await updateSalesOrderStatusUnderLock(tx, { orderId: id, targetStatus: 'ALLOCATED' })
             startedFrom = held.status
           }
@@ -3080,6 +3090,7 @@ export async function applySalesOrderStatusTransition(
                 where: { id },
                 select: { withdrawalApprovedAt: true, status: true, isQuote: true },
               })
+              withdrawalApproved = Boolean(fresh?.withdrawalApprovedAt)
               const freshQuoteRefusal = quoteStatusMoveRefused(fresh?.isQuote === true, targetStatus)
               if (freshQuoteRefusal) throw new PermanentStatusTransitionError(freshQuoteRefusal)
               // Permit only what the state machine itself would permit from
@@ -3125,8 +3136,9 @@ export async function applySalesOrderStatusTransition(
             // WooCommerce would otherwise stay on-hold in the store. The job is limited to moving an `on-hold` store order to
             // `processing` (never over a completed, refunded or cancelled one), and is dropped if the order is held again.
             // A finish from On Hold (`throughAllocated`) releases the hold too: the shop order must leave on-hold before it can be completed.
+            // Not after an approved withdrawal: the shop order then keeps the status the approval gave it.
             if (
-              startedFrom === 'ON_HOLD'
+              (startedFrom === 'ON_HOLD' && !withdrawalApproved)
               || (beforeStatus === 'ON_HOLD'
                 && (targetStatus === 'PROCESSING' || targetStatus === 'ALLOCATED' || targetStatus === 'PICKING' || targetStatus === 'PACKING'))
             ) {
@@ -3183,7 +3195,9 @@ export async function applySalesOrderStatusTransition(
               // o3d-zvec.15: the durable storefront completion commits WITH the SHIPPED flip (order row
               // already locked by updateSalesOrderStatusUnderLock; the outbox row is a leaf), and the push
               // itself happens after the commit.
-              storefrontCompletionKey = await scheduleManualShipCompletion(lockedTx as never, { orderId: id, enabled: pushStatusToShopping })
+              // After an approved withdrawal no completion is queued (tracking is still sent): WooCommerce's completed order would
+              // contradict the approval, and the job could only fail against a withdrawn shop order.
+              storefrontCompletionKey = await scheduleManualShipCompletion(lockedTx as never, { orderId: id, enabled: pushStatusToShopping && !withdrawalApproved })
             }
           },
         })
@@ -3211,6 +3225,10 @@ export async function applySalesOrderStatusTransition(
           && !bypassPermission && !authOnly
           && (moved.previousStatus === 'PROCESSING' || moved.previousStatus === 'ALLOCATED' || moved.previousStatus === 'PICKING' || moved.previousStatus === 'PACKING')
         ) {
+          await tx.salesOrder.updateMany({ where: { id, confirmationOnReleasePendingAt: { not: null } }, data: { confirmationOnReleasePendingAt: null } })
+        } else if (targetStatus === 'SHIPPED') {
+          // A held import can reach a parcel with the marker still armed (allocated while unpaid, despatched by the warehouse, held again).
+          // Once the order is shipped an "order confirmed" would be late, so the marker is consumed and nothing is queued.
           await tx.salesOrder.updateMany({ where: { id, confirmationOnReleasePendingAt: { not: null } }, data: { confirmationOnReleasePendingAt: null } })
         }
         // DRAFT FINALISATION IS ONE TRANSACTION: the status flip, the stock allocation and the sales invoice commit together or not at all. The allocation runs
@@ -3296,16 +3314,19 @@ export async function applySalesOrderStatusTransition(
     // this transition does not own the storefront status, the order has no link, or the status has no storefront
     // equivalent); this is the immediate, un-awaited post-commit attempt. This used to be a fire-and-forget status push
     // whose failure was only logged and never retried. A shipped order only has one when its hold was released on the
-    // way (`throughAllocated`), and it goes first, as the completion waits for it.
-    attemptShoppingStatusPushAfterCommit({ orderId: id, job: storefrontStatusPush })
+    // way (`throughAllocated`); the completion attempt below then starts only after the release attempt has ended.
+    const statusPushAttempt = attemptShoppingStatusPushAfterCommit({ orderId: id, job: storefrontStatusPush })
     if (targetStatus === 'SHIPPED') {
       // o3d-zvec.15: SHIPPED goes through the one completion helper. The durable completion job was
       // enqueued inside the transaction above (tracking first, THEN the status, when it runs); this is the
       // immediate post-commit attempt. This used to push the status un-awaited BEFORE the tracking.
-      await pushShipmentCompletionToShopping({
+      const complete = () => pushShipmentCompletionToShopping({
         orderId: id,
         completionKey: storefrontCompletionKey,
       })
+      // Neither attempt is awaited when both exist: a slow storefront must not hold up the answer. The cron retries either job.
+      if (storefrontStatusPush && storefrontCompletionKey) void statusPushAttempt.then(complete)
+      else await complete()
     }
 
     return { success: true }
