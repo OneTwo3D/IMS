@@ -378,7 +378,7 @@ test('the reason of an unsupported coupon reaches the trace only as one of the k
     const coupon = { state: 'unsupported', why: given } as unknown as Coupon
     return run({ coupons: [coupon] }).trace.find((t) => t.code === 'coupon_unsupported')?.detail.why
   }
-  for (const known of ['discount_type', 'item_limit', 'per_user_limit', 'other']) assert.equal(why(known), known)
+  for (const known of ['discount_type', 'item_limit', 'per_user_limit', 'other', 'not_readable']) assert.equal(why(known), known)
   for (const unknown of ['coupon SECRET-ONE is odd', 'toString', '']) assert.equal(why(unknown), 'other')
 })
 

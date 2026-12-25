@@ -117,11 +117,11 @@ X-Cart-Token: <guestToken>
 Each entry of `fees` is a charge beside the goods and the shipping, for example:
 
 ```
-{ "kind": "duty_fee", "label": "Import Duty", "net": "4.20", "taxable": false, "taxRate": "0", "tax": "0",
+{ "kind": "duty_fee", "label": "Import Duty", "net": "4.20", "taxable": false, "taxRate": "0", "tax": "0.0000",
   "components": { "duty": "2.00", "tax": "2.20", "handling": "0.00" } }
 ```
 
-`taxRate` and `tax` of a fee are `"0"` where it is not taxable. `components` says what a duty fee is made of, and is `null` for the other kinds.
+Where a fee is not taxable, its `taxRate` is `"0"` and its `tax` is `"0.0000"`. `components` says what a duty fee is made of, and is `null` for the other kinds.
 
 ### Fee kinds
 
@@ -180,7 +180,7 @@ A provider that fails, or that is being left alone after failures (`provider_pau
 | `product_unavailable` | Remove or correct the line that `details` names; the `why` says what is wrong with it. |
 | `no_exchange_rate` | Quote in another currency (the base currency is first in `GET /meta`), or try later. |
 | `unsupported_rule` | Nothing: a discount rule of the shop cannot be priced or read. Tell staff, and try later. |
-| `unsupported_coupon` | Where the `why` is `not_readable`, try again later; otherwise remove the code that `details` names from `codes`. |
+| `unsupported_coupon` | Where the `why` is `not_readable`, try again later; if it stays, tell staff: a coupon has to be corrected in the shop, and until then the basket can be quoted without the code. Otherwise remove the code that `details` names from `codes`. |
 | `shipping_unavailable` | Complete the address parts `details` lists, if any; otherwise try again after two minutes, or choose the free shipping option if offered. If it stays, tell staff. |
 | `shipping_not_chosen` | Set `shippingOptionId` to the `id` of one of `shippingOptions`. |
 | `shipping_option_unknown` | The chosen option is not offered for this basket now: choose one of `shippingOptions` again. |
@@ -210,7 +210,7 @@ A provider that fails, or that is being left alone after failures (`provider_pau
 | `item_limit` | It is limited to a number of items. |
 | `per_user_limit` | It is limited per customer. |
 | `other` | It has another limit that is not priced, or a value that is not understood. |
-| `not_readable` | The shop's coupons could not be read: try again later. |
+| `not_readable` | The shop's coupons could not be read: try again later. If it stays, a coupon has to be corrected in the shop; the basket can be quoted without the code. |
 | `not gathered` | It was not read. |
 | `usage limit reached` | It has been used up. |
 | `unreadable date` | Its expiry date cannot be read. |
@@ -240,7 +240,7 @@ A provider that fails, or that is being left alone after failures (`provider_pau
 
 ## What a basket accepts
 
-A body with a key that is not listed is refused (`body`, `unknown_key`); an address or `contact` with one is refused likewise.
+A body with a key that is not listed is refused (`body`, `unknown_key`); an address, `contact` or line with one is refused likewise.
 
 ### Request bodies
 
