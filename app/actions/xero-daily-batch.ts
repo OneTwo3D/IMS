@@ -2,6 +2,7 @@
 
 import { Prisma } from '@/app/generated/prisma/client'
 import {
+  findNothingToShipOrderIds,
   NO_SHIPMENT_RELEASABLE_ORDER_WHERE,
   NO_SHIPMENT_RELEASE_ORDER_WHERE,
   NO_SHIPMENT_RELEASE_SELECTION_ORDER,
@@ -607,19 +608,18 @@ async function previewNoShipmentReleaseOrders(stampedIds: string[], deferrals: M
   const newlyStamped = stampedIds.filter((id) => (deferrals.get(id) ?? 0) > 0)
 
   // One read, so the run's own selection order and limit apply across all three kinds.
-  const orders = await db.salesOrder.findMany({
-    where: {
-      OR: [
-        NO_SHIPMENT_RELEASE_ORDER_WHERE,
-        { ...NO_SHIPMENT_RELEASABLE_ORDER_WHERE, id: { in: backlogStamped }, unearnedRevenueAmount: { gt: 0 } },
-        { ...NO_SHIPMENT_RELEASABLE_ORDER_WHERE, id: { in: newlyStamped } },
-      ],
-    },
+  const ids = (await findNothingToShipOrderIds(db, {
+    OR: [
+      NO_SHIPMENT_RELEASE_ORDER_WHERE,
+      { ...NO_SHIPMENT_RELEASABLE_ORDER_WHERE, id: { in: backlogStamped }, unearnedRevenueAmount: { gt: 0 } },
+      { ...NO_SHIPMENT_RELEASABLE_ORDER_WHERE, id: { in: newlyStamped } },
+    ],
+  })).slice(0, limit)
+  return db.salesOrder.findMany({
+    where: { id: { in: ids } },
     select: { ...PREVIEW_B_ORDER_SELECT, id: true },
     orderBy: NO_SHIPMENT_RELEASE_SELECTION_ORDER,
-    take: limit,
   })
-  return orders
 }
 
 /** One Group B pass over `bShipments`, as the run computes it; a held-out order has no result. */
@@ -837,7 +837,8 @@ async function previewGroupBPass(
       ])
       isTrueUpEligible = isFullyShippedNetOfRefunds(
         order.lines
-          .filter((line) => !!line.productId)
+          // A service or fee line never ships, so it cannot be what the true-up waits for.
+          .filter((line) => !!line.productId && bGraph.get(line.productId)?.type !== 'NON_INVENTORY')
           .map((line) => ({
             orderedQty: Number(line.qty),
             coveredQty: combinedCoverageByLine.get(line.id) ?? 0,

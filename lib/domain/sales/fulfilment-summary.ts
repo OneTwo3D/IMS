@@ -97,7 +97,8 @@ export const FINISH_WITHDRAWAL_REFUSAL =
 
 /**
  * Whether the order page offers "Mark as shipped": every parcel has left, nothing is still owed, and the order has not
- * moved on by itself (the units that were never sent were refunded after the last despatch).
+ * moved on by itself (the units that were never sent were refunded after the last despatch). With no parcel at all,
+ * `outstandingQty` is 0 only where every unit that could ship was refunded (it is null otherwise).
  */
 export function canMarkShipped(input: {
   status: string
@@ -110,7 +111,6 @@ export function canMarkShipped(input: {
 }): boolean {
   return !input.archived
     && (IN_FULFILMENT.has(input.status) || (FINISH_THROUGH_ALLOCATED_STATUSES.has(input.status) && !input.withdrawalUndecided))
-    && input.shipmentStatuses.length > 0
     && input.shipmentStatuses.every((status) => status === 'SHIPPED')
     && input.outstandingQty === 0
 }
