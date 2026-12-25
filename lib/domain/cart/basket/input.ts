@@ -8,7 +8,7 @@ import type { QuoteAddress } from '../quote/types'
 
 export type CartFaultWhy =
   | 'required' // absent, null or empty where a value is needed
-  | 'format' // the wrong type, a form that is not accepted, or a control character
+  | 'format' // the wrong type, a form that is not accepted, a control character or half of a surrogate pair
   | 'not_whole' // a number with a fraction
   | 'out_of_range'
   | 'too_long'
@@ -22,14 +22,20 @@ export type CartFault = { field: string; why: CartFaultWhy }
 export const MAX_CART_LINES = 200
 export const MAX_LINE_QUANTITY = 9999
 export const MAX_CART_CODES = 20
+/** The greatest length of a list as it is given: over it the list is refused as a whole, so that the faults of one call stay few. */
+const MAX_GIVEN = { lines: 1000, codes: 200 }
 const MAX = { code: 64, name: 200, email: 254, phone: 50, businessId: 40, addressPart: 200, optionId: 200, productId: 200 }
 
-const CONTROL = /\p{Cc}/u
+// Control characters, and a lone surrogate (with /u a whole pair is one character and does not match): the database refuses it or changes it.
+const UNSTORABLE = /[\p{Cc}\p{Cs}]/u
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const CHANNEL = /^[a-z][a-z0-9_-]{0,31}$/
 const ADDRESS_PARTS = ['state', 'postcode', 'city', 'line1', 'line2', 'company'] as const
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
+
+/** The one rule of what may be stored as text, or looked up as an id. */
+export const isStorableText = (value: unknown): value is string => typeof value === 'string' && !UNSTORABLE.test(value)
 
 function keysAreOf(value: Record<string, unknown>, keys: readonly string[], field: string, faults: CartFault[]): void {
   if (Object.keys(value).some((key) => !keys.includes(key))) faults.push({ field, why: 'unknown_key' })
@@ -39,7 +45,7 @@ function keysAreOf(value: Record<string, unknown>, keys: readonly string[], fiel
 function optionalText(value: unknown, field: string, max: number, faults: CartFault[]): string | null {
   if (value === null || value === undefined) return null
   const trimmed = typeof value === 'string' ? value.trim() : null
-  const why: CartFaultWhy | null = trimmed === null || CONTROL.test(trimmed) ? 'format' : [...trimmed].length > max ? 'too_long' : null
+  const why: CartFaultWhy | null = !isStorableText(trimmed) ? 'format' : [...trimmed].length > max ? 'too_long' : null
   if (why === null) return trimmed || null
   faults.push({ field, why })
   return null
@@ -71,6 +77,20 @@ export function checkChannel(value: unknown, faults: CartFault[]): string {
   return channel
 }
 
+/** Who a new basket is for: a guest (no customer id) or a customer by id. Null where the owner is faulted. The kind alone decides. */
+export function checkNewOwner(value: unknown, faults: CartFault[]): { customerId: string | null } | null {
+  const owner: Record<string, unknown> = isObject(value) ? value : {}
+  if (owner.kind === 'guest') return { customerId: null }
+  if (owner.kind !== 'customer') {
+    faults.push({ field: 'owner', why: 'format' })
+    return null
+  }
+  const id = owner.customerId
+  if (id !== '' && isStorableText(id)) return { customerId: id }
+  faults.push({ field: 'customerId', why: id === undefined || id === null || id === '' ? 'required' : 'format' })
+  return null
+}
+
 /** A currency code by its form; whether the currency is enabled is the service's question. */
 export function checkCurrencyCode(value: unknown, faults: CartFault[]): string | null {
   const found: CartFault[] = []
@@ -80,39 +100,45 @@ export function checkCurrencyCode(value: unknown, faults: CartFault[]): string |
   return null
 }
 
-/** The lines with each product once, its quantities added, in the order of first appearance. */
+/** The list, or an empty one with its fault where it is no list or is longer than may be given. */
+function givenList(value: unknown, field: keyof typeof MAX_GIVEN, faults: CartFault[]): unknown[] {
+  const why: CartFaultWhy | null = !Array.isArray(value) ? 'format' : value.length > MAX_GIVEN[field] ? 'too_many' : null
+  if (why === null) return value as unknown[]
+  faults.push({ field, why })
+  return []
+}
+
+/**
+ * The lines with each product once, its quantities added, in the order of first appearance. A line whose quantity is faulted still counts its
+ * product, and adds nothing to it, so that the bounds are judged in the same call.
+ */
 export function checkLines(value: unknown, faults: CartFault[]): { productId: string; quantity: number }[] {
-  if (!Array.isArray(value)) {
-    faults.push({ field: 'lines', why: 'format' })
-    return []
-  }
-  const merged = new Map<string, { quantity: number; first: number }>()
-  value.forEach((line: unknown, index) => {
+  const merged = new Map<string, { quantity: number; line: number | null }>() // `line`: the first of the product with a quantity
+  givenList(value, 'lines', faults).forEach((line: unknown, index) => {
     if (!isObject(line)) return void faults.push({ field: `lines.${index}`, why: 'format' })
     const productId = requiredText(line.productId, `lines.${index}.productId`, MAX.productId, faults)
     const quantity = wholeNumber(line.quantity, `lines.${index}.quantity`, MAX_LINE_QUANTITY, faults)
-    if (productId === null || quantity === null) return
-    const seen = merged.get(productId)
-    if (seen) seen.quantity += quantity
-    else merged.set(productId, { quantity, first: index })
+    if (productId === null) return
+    const seen = merged.get(productId) ?? { quantity: 0, line: null }
+    merged.set(productId, seen)
+    if (quantity === null) return
+    seen.quantity += quantity
+    seen.line ??= index
   })
-  for (const { quantity, first } of merged.values()) {
-    if (quantity > MAX_LINE_QUANTITY) faults.push({ field: `lines.${first}.quantity`, why: 'out_of_range' })
+  for (const { quantity, line } of merged.values()) {
+    if (quantity > MAX_LINE_QUANTITY) faults.push({ field: `lines.${line}.quantity`, why: 'out_of_range' })
   }
   if (merged.size > MAX_CART_LINES) faults.push({ field: 'lines', why: 'too_many' })
   return [...merged].map(([productId, { quantity }]) => ({ productId, quantity }))
 }
 
-/** The codes, each once without regard to case, as first written. */
+/** The codes, each once without regard to case, as first written. A faulted text still counts towards the bound. */
 function checkCodes(value: unknown, faults: CartFault[]): string[] {
-  if (!Array.isArray(value)) {
-    faults.push({ field: 'codes', why: 'format' })
-    return []
-  }
   const codes = new Map<string, string>()
-  value.forEach((entry: unknown, index) => {
-    const code = requiredText(entry, `codes.${index}`, MAX.code, faults)
-    if (code !== null && !codes.has(code.toLowerCase())) codes.set(code.toLowerCase(), code)
+  givenList(value, 'codes', faults).forEach((entry: unknown, index) => {
+    requiredText(entry, `codes.${index}`, MAX.code, faults)
+    const code = typeof entry === 'string' ? entry.trim() : ''
+    if (code !== '' && !codes.has(code.toLowerCase())) codes.set(code.toLowerCase(), code)
   })
   if (codes.size > MAX_CART_CODES) faults.push({ field: 'codes', why: 'too_many' })
   return [...codes.values()]

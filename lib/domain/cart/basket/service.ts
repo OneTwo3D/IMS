@@ -6,7 +6,7 @@ import { db } from '@/lib/db'
 import { CustomerAnonymisedError, lockCustomerForOrderLink } from '@/lib/domain/erasure/customer-link'
 import { quote, type QuoteDeps } from '../quote/gather-facts'
 import type { Quote, QuoteAddress, QuoteInput } from '../quote/types'
-import { checkChannel, checkCurrencyCode, checkLines, checkPatch, checkVersion, storedAddress, type CartFault } from './input'
+import { checkChannel, checkCurrencyCode, checkLines, checkNewOwner, checkPatch, checkVersion, isStorableText, storedAddress, type CartFault } from './input'
 
 /**
  * THE SHOP'S BASKETS (docs/cart-engine.md, "Basket service"). A basket stores no price: it is priced by `quote` alone. Every write runs in one
@@ -50,10 +50,10 @@ type CartRow = Prisma.CartGetPayload<{ include: typeof WITH_LINES }>
 const hashToken = (token: string) => createHash('sha256').update(token).digest('hex')
 const expiryFrom = (now: Date, customerId: string | null) => new Date(now.getTime() + (customerId === null ? GUEST_CART_DAYS : CUSTOMER_CART_DAYS) * DAY_MS)
 
-/** The one answer to "is this the caller's basket", for guests and customers alike. */
+/** The one answer to "is this the caller's basket", for guests and customers alike. An owner that is missing or untyped owns nothing. */
 function ownedBy(row: CartRow, owner: CartOwner): boolean {
-  if (owner.kind === 'customer') return row.customerId !== null && row.customerId === owner.customerId
-  if (row.guestTokenHash === null) return false
+  if (owner?.kind === 'customer') return row.customerId !== null && row.customerId === owner.customerId
+  if (owner?.kind !== 'guest' || typeof owner.token !== 'string' || row.guestTokenHash === null) return false
   const stored = Buffer.from(row.guestTokenHash)
   const given = Buffer.from(hashToken(owner.token))
   return stored.length === given.length && timingSafeEqual(stored, given)
@@ -84,8 +84,6 @@ function viewOf(row: CartRow, now: Date): CartView {
   }
 }
 
-/** Postgres takes no NUL in a text value: such an id names no basket. */
-const isId = (id: string) => !id.includes('\u0000')
 
 /** Active in the currencies table, as the order forms require; the base currency always counts, as their lists have it. */
 async function isEnabledCurrency(code: string): Promise<boolean> {
@@ -99,7 +97,6 @@ async function checkEnabled(code: string | null | undefined, faults: CartFault[]
 
 /** Under the customer's row lock, so that an erasure cannot pass between the check and the insert. */
 async function canOwnABasket(tx: Prisma.TransactionClient, customerId: string): Promise<boolean> {
-  if (!isId(customerId)) return false
   try {
     await lockCustomerForOrderLink(tx, customerId)
   } catch (error) {
@@ -115,11 +112,13 @@ export async function createCart(input: {
   channel?: string
 }): Promise<CartResult<{ cart: CartView; guestToken: string | null }>> {
   const faults: CartFault[] = []
-  const currency = checkCurrencyCode(input.currency, faults)
-  const channel = checkChannel(input.channel, faults)
+  const given: Partial<typeof input> = input ?? {}
+  const currency = checkCurrencyCode(given.currency, faults)
+  const channel = checkChannel(given.channel, faults)
   await checkEnabled(currency, faults)
-  const customerId = input.owner.kind === 'customer' ? input.owner.customerId : null
-  const guestToken = customerId === null ? randomBytes(32).toString('hex') : null
+  const owner = checkNewOwner(given.owner, faults)
+  const customerId = owner?.customerId ?? null
+  const guestToken = owner && customerId === null ? randomBytes(32).toString('hex') : null
   const now = new Date()
 
   return db.$transaction(async (tx) => {
@@ -135,9 +134,10 @@ export async function createCart(input: {
 
 /** The basket and its lines as of one moment, without a lock. */
 async function readCart(id: string, owner: CartOwner, now: Date): Promise<CartResult<CartView>> {
-  if (!isId(id)) return notFound()
-  // One snapshot: the lines are a second statement, and a write could commit between the two.
-  const [row] = await db.$transaction([db.cart.findUnique({ where: { id }, include: WITH_LINES })], { isolationLevel: 'RepeatableRead' })
+  if (!isStorableText(id)) return notFound()
+  // One snapshot: the lines are a second statement, and a write could commit between the two. The interactive form: the list form of
+  // $transaction drops the isolation level with this database adapter.
+  const row = await db.$transaction((tx) => tx.cart.findUnique({ where: { id }, include: WITH_LINES }), { ...TX_OPTIONS, isolationLevel: 'RepeatableRead' })
   return row && ownedBy(row, owner) ? { ok: true, value: viewOf(row, now) } : notFound()
 }
 
@@ -152,7 +152,7 @@ async function writeCart(
   expectedVersion: number,
   change: (tx: Prisma.TransactionClient) => Promise<Prisma.CartUpdateInput>,
 ): Promise<CartResult<CartView>> {
-  if (!isId(id)) return notFound()
+  if (!isStorableText(id)) return notFound()
   return db.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT "id" FROM "carts" WHERE "id" = ${id} FOR UPDATE`
     const now = new Date()
@@ -207,9 +207,12 @@ export function cartToQuoteInput(cart: CartView, pricedAt: Date): QuoteInput {
   }
 }
 
-/** The quote calls providers: the basket is read first and nothing is held while the quote runs. */
+/**
+ * The quote calls providers, some of them billed: only an active basket is quoted. The basket is read first and nothing is held while the quote runs.
+ */
 export async function quoteCart(id: string, owner: CartOwner, deps: QuoteDeps, now: Date): Promise<CartResult<{ cart: CartView; quote: Quote }>> {
   const read = await readCart(id, owner, now)
   if (!read.ok) return read
+  if (read.value.status !== 'ACTIVE') return notFound()
   return { ok: true, value: { cart: read.value, quote: await quote(cartToQuoteInput(read.value, now), deps) } }
 }

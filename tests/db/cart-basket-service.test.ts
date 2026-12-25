@@ -13,6 +13,7 @@ if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
 }
 
 const DAY = 86_400_000
+const GRAND_TOTAL = '40.74' // three at 10.00 and 3.95 shipping, both with 20% VAT
 
 async function setup() {
   config({ path: '.env.local', quiet: true })
@@ -344,6 +345,253 @@ test('the basket service', { skip }, async (t) => {
     assert.equal(given.shipping.calls.length, 1)
     assert.deepEqual(complete.quote.lines.map((line) => [line.productId, line.quantity, line.unitPrice]), [[priced, 3, '10.00']])
     assert.equal(complete.quote.shipping?.net, '3.95')
+    assert.ok(complete.quote.status === 'complete', JSON.stringify(complete.quote))
+    assert.equal(complete.quote.totals.grandTotal, GRAND_TOTAL)
+  })
+
+  /** Deps of which nothing may be touched: each use is noted and thrown. */
+  const untouchable = () => {
+    const touched: string[] = []
+    const deps = new Proxy({}, { get: (_, key) => { touched.push(String(key)); throw new Error('a dep was used') } }) as never
+    return { touched, deps }
+  }
+
+  await t.test('quoteCart refuses a basket that is not ACTIVE or is past its date, before any dep is used', async () => {
+    for (const data of [{ status: 'CONVERTED' }, { status: 'EXPIRED' }, { expiresAt: new Date(Date.now() - 1000) }]) {
+      const { cart, owner } = await guest()
+      await set(cart.id, data)
+      const { touched, deps } = untouchable()
+      assert.deepEqual(await quoteCart(cart.id, owner, deps, new Date()), { ok: false, code: 'not_found', message: 'No such basket.' }, JSON.stringify(data))
+      assert.deepEqual(touched, [])
+      assert.ok((await getCart(cart.id, owner)).ok, 'it is still read')
+    }
+    // The date is judged at the instant of the quote.
+    const { cart, owner } = await guest()
+    const { touched, deps } = untouchable()
+    assert.equal(refusal<unknown>(await quoteCart(cart.id, owner, deps, new Date(Date.parse(cart.expiresAt)))).code, 'not_found')
+    assert.deepEqual(touched, [])
+  })
+
+  await t.test('a missing or untyped owner is answered as a wrong one, for a basket that exists and for none', async () => {
+    const { cart, token } = await guest()
+    const owners = [
+      { kind: 'guest' }, { kind: 'guest', token: undefined }, { kind: 'guest', token: null }, { kind: 'guest', token: 12345 }, { kind: 'guest', token: [token] },
+      { kind: 'other', token }, { token }, {}, undefined, null, 5, 'x', [],
+    ] as never[]
+    for (const owner of owners) {
+      for (const id of [cart.id, 'no-such-basket']) {
+        for (const result of [await getCart(id, owner), await replaceCartLines(id, owner, 1, []), await updateCart(id, owner, 1, {}), await quoteCart(id, owner, untouchable().deps, new Date())]) {
+          assert.deepEqual(result, { ok: false, code: 'not_found', message: 'No such basket.' }, JSON.stringify(owner))
+        }
+      }
+    }
+    assert.equal((await stored(cart.id)).version, 1)
+  })
+
+  await t.test('a basket id that is no text names no basket', async () => {
+    const { owner } = await guest()
+    for (const id of [undefined, null, 5, [], {}, 'a\ud800'] as never[]) {
+      for (const result of [await getCart(id, owner), await replaceCartLines(id, owner, 1, []), await updateCart(id, owner, 1, {}), await quoteCart(id, owner, untouchable().deps, new Date())]) {
+        assert.equal(refusal<unknown>(result).code, 'not_found', String(id))
+      }
+    }
+  })
+
+  await t.test('createCart decides by the kind of the owner and refuses a bad customer id without repeating it', async () => {
+    const before = await db.cart.count()
+    const customerWith = (customerId: unknown) => createCart({ owner: { kind: 'customer', customerId } as never, currency: 'GBP' })
+    for (const customerId of [undefined, null, '']) assert.deepEqual(faults(await customerWith(customerId)), ['customerId required'], String(customerId))
+    for (const customerId of [5, ['secret'], { id: 'secret' }, true, 'secret\u0000', 'secret\ud800']) {
+      const result = await customerWith(customerId)
+      assert.deepEqual(faults(result), ['customerId format'], JSON.stringify(customerId))
+      assert.doesNotMatch(JSON.stringify(result), /secret/)
+    }
+    for (const owner of [{ kind: 'x' }, { kind: 'x', customerId: 'secret' }, {}, undefined, null, 'guest', []]) {
+      assert.deepEqual(faults(await createCart({ owner: owner as never, currency: 'GBP' })), ['owner format'], JSON.stringify(owner))
+    }
+    for (const input of [undefined, null, 5, []]) assert.deepEqual(faults(await createCart(input as never)), ['currency required', 'owner format'], JSON.stringify(input))
+    assert.equal(await db.cart.count(), before)
+  })
+
+  await t.test('text with a lone surrogate is refused in an address', async () => {
+    const { cart, owner } = await guest()
+    assert.deepEqual(faults(await updateCart(cart.id, owner, 1, { shipTo: { country: 'GB', line1: 'a\ud800' } })), ['shipTo.line1 format'])
+  })
+
+  await t.test('text with a lone surrogate is refused in a code', async () => {
+    const { cart, owner } = await guest()
+    assert.deepEqual(faults(await updateCart(cart.id, owner, 1, { codes: ['a\udc00'] })), ['codes.0 format'])
+  })
+
+  await t.test('text with a lone surrogate is refused in a product id, not merged into another', async () => {
+    const { cart, owner } = await guest()
+    assert.deepEqual(faults(await replaceCartLines(cart.id, owner, 1, [{ productId: 'a\ud800', quantity: 1 }, { productId: 'a\ud801', quantity: 1 }])), ['lines.0.productId format', 'lines.1.productId format'])
+    assert.equal((await stored(cart.id)).lines.length, 0)
+  })
+
+  await t.test('text with a lone surrogate is refused in every other text, and a whole pair is text', async () => {
+    const { cart, owner } = await guest()
+    const bad = 'x\ud800'
+    assert.deepEqual(faults(await updateCart(cart.id, owner, 1, { vatNumber: bad, eori: bad, shippingOptionId: bad, contact: { name: bad, email: `${bad}@example.test`, phone: bad } })), [
+      'contact.email format', 'contact.name format', 'contact.phone format', 'eori format', 'shippingOptionId format', 'vatNumber format',
+    ])
+    assert.equal(value(await updateCart(cart.id, owner, 1, { contact: { name: 'Ada \u{1F600}', email: null, phone: null } })).contact.name, 'Ada \u{1F600}')
+  })
+
+  await t.test('a line or code with a fault still counts towards the limits, so that every fault is named at once', async () => {
+    const { cart, owner } = await guest()
+    const many = Array.from({ length: 201 }, (_, i) => ({ productId: `p${i}`, quantity: i === 0 ? 0 : 1 }))
+    assert.deepEqual(faults(await replaceCartLines(cart.id, owner, 1, many)), ['lines too_many', 'lines.0.quantity out_of_range'])
+    assert.deepEqual(faults(await replaceCartLines(cart.id, owner, 1, [{ productId: 'a', quantity: 0 }, { productId: 'a', quantity: 5000 }, { productId: 'a', quantity: 5000 }])), ['lines.0.quantity out_of_range', 'lines.1.quantity out_of_range'])
+    const codes = ['z'.repeat(65), ...Array.from({ length: 20 }, (_, i) => `c${i}`)]
+    assert.deepEqual(faults(await updateCart(cart.id, owner, 1, { codes })), ['codes too_many', 'codes.0 too_long'])
+  })
+
+  await t.test('a list of more than 1000 lines or 200 codes is refused as a whole, without a fault for each entry', async () => {
+    const { cart, owner } = await guest()
+    assert.deepEqual(faults(await replaceCartLines(cart.id, owner, 1, Array.from({ length: 1001 }, () => null as never))), ['lines too_many'])
+    assert.deepEqual(faults(await updateCart(cart.id, owner, 1, { codes: Array.from({ length: 201 }, () => '') })), ['codes too_many'])
+    assert.equal(value(await replaceCartLines(cart.id, owner, 1, Array.from({ length: 1000 }, () => ({ productId: 'a', quantity: 1 })))).lines[0]!.quantity, 1000)
+    assert.equal(value(await updateCart(cart.id, owner, 2, { codes: Array.from({ length: 200 }, () => 'c') })).codes.length, 1)
+  })
+
+  await t.test('no argument of the wrong type makes a call throw', async () => {
+    const { cart, owner, token } = await guest()
+    const WRONG: unknown[] = [undefined, null, 5, [], {}, ['secret'], { secret: 'secret' }]
+    const line = { productId: 'a', quantity: 1 }
+    const calls: [string, (wrong: never) => Promise<CartResult<unknown>>][] = [
+      ['getCart id', (w) => getCart(w, owner)],
+      ['getCart owner', (w) => getCart(cart.id, w)],
+      ['getCart token', (w) => getCart(cart.id, { kind: 'guest', token: w })],
+      ['getCart kind', (w) => getCart(cart.id, { kind: w, token })],
+      ['getCart customerId', (w) => getCart(cart.id, { kind: 'customer', customerId: w })],
+      ['replaceCartLines id', (w) => replaceCartLines(w, owner, 1, [line])],
+      ['replaceCartLines owner', (w) => replaceCartLines(cart.id, w, 1, [line])],
+      ['replaceCartLines version', (w) => replaceCartLines(cart.id, owner, w, [line])],
+      ['replaceCartLines lines', (w) => replaceCartLines(cart.id, owner, 1, w)],
+      ['replaceCartLines line', (w) => replaceCartLines(cart.id, owner, 1, [w])],
+      ['replaceCartLines productId', (w) => replaceCartLines(cart.id, owner, 1, [{ productId: w, quantity: 1 }])],
+      ['replaceCartLines quantity', (w) => replaceCartLines(cart.id, owner, 1, [{ productId: 'a', quantity: w }])],
+      ['updateCart id', (w) => updateCart(w, owner, 1, {})],
+      ['updateCart owner', (w) => updateCart(cart.id, w, 1, {})],
+      ['updateCart version', (w) => updateCart(cart.id, owner, w, {})],
+      ['updateCart patch', (w) => updateCart(cart.id, owner, 1, w)],
+      ...['currency', 'customerType', 'vatNumber', 'eori', 'contact', 'shipTo', 'billTo', 'codes', 'shippingOptionId'].map(
+        (key): [string, (wrong: never) => Promise<CartResult<unknown>>] => [`updateCart ${key}`, (w) => updateCart(cart.id, owner, 1, { [key]: w })]),
+      ['updateCart contact.name', (w) => updateCart(cart.id, owner, 1, { contact: { name: w, email: null, phone: null } })],
+      ['updateCart shipTo.country', (w) => updateCart(cart.id, owner, 1, { shipTo: { country: w } })],
+      ['updateCart shipTo.city', (w) => updateCart(cart.id, owner, 1, { shipTo: { country: 'GB', city: w } })],
+      ['updateCart codes.0', (w) => updateCart(cart.id, owner, 1, { codes: [w] })],
+      ['quoteCart id', (w) => quoteCart(w, owner, untouchable().deps, new Date())],
+      ['quoteCart owner', (w) => quoteCart(cart.id, w, untouchable().deps, new Date())],
+      ['createCart input', (w) => createCart(w)],
+      ['createCart owner', (w) => createCart({ owner: w, currency: 'GBP' })],
+      ['createCart kind', (w) => createCart({ owner: { kind: w }, currency: 'GBP' } as never)],
+      ['createCart customerId', (w) => createCart({ owner: { kind: 'customer', customerId: w }, currency: 'GBP' })],
+      ['createCart currency', (w) => createCart({ owner: { kind: 'guest' }, currency: w })],
+      ['createCart channel', (w) => createCart({ owner: { kind: 'guest' }, currency: 'GBP', channel: w })],
+    ]
+    const thrown: string[] = []
+    for (const [name, call] of calls) {
+      for (const wrong of WRONG) {
+        try {
+          const result = await call(wrong as never)
+          if (result.ok) {
+            const opened = (result.value as { cart?: { id: string } }).cart
+            if (opened) made.carts.push(opened.id)
+          } else {
+            assert.doesNotMatch(JSON.stringify(result), /secret/, name)
+          }
+        } catch (error) {
+          thrown.push(`${name} ${JSON.stringify(wrong)}: ${(error as Error).name}`)
+        }
+      }
+    }
+    assert.deepEqual(thrown, [])
+  })
+
+  /** Waits until a session of this database is stopped on a lock, or the call under test has ended without stopping. */
+  const stoppedOnALock = async (ended: () => boolean) => {
+    for (let tries = 0; tries < 200 && !ended(); tries++) {
+      const [row] = await db.$queryRaw<{ waiting: bigint }[]>`SELECT count(*) AS "waiting" FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`
+      if (row!.waiting > 0) return true
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    return false
+  }
+
+  await t.test('createCart waits for an erasure that holds the customer and then refuses', async () => {
+    const customerId = await customer()
+    let ended = false
+    let creating: ReturnType<typeof createCart> | undefined
+    await db.$transaction(async (tx) => {
+      await tx.customer.update({ where: { id: customerId }, data: { gdprAnonymisedAt: new Date() } })
+      creating = createCart({ owner: { kind: 'customer', customerId }, currency: 'GBP' })
+      void creating.finally(() => { ended = true }).catch(() => {})
+      assert.equal(await stoppedOnALock(() => ended), true, 'the create waits for the customer row')
+    }, { timeout: 20_000 })
+    assert.deepEqual(faults(await creating!), ['customerId unknown'])
+    assert.equal(await db.cart.count({ where: { customerId } }), 0)
+  })
+
+  await t.test('parallel updateCart and replaceCartLines on one version: one writes, the others change nothing', async () => {
+    const { cart, owner } = await guest()
+    const results = await Promise.all(Array.from({ length: 10 }, (_, i) => (i % 2 === 0
+      ? updateCart(cart.id, owner, 1, { vatNumber: `V${i}` })
+      : replaceCartLines(cart.id, owner, 1, [{ productId: `p${i}`, quantity: 1 }]))))
+    const won = results.filter((result) => result.ok)
+    assert.equal(won.length, 1, JSON.stringify(results))
+    for (const lost of results.filter((result) => !result.ok)) assert.deepEqual([refusal(lost).code, refusal(lost).currentVersion], ['conflict', 2])
+    assert.deepEqual(value(await getCart(cart.id, owner)), value(won[0]!))
+  })
+
+  await t.test('a write waits for the one before it and then judges the version that one left', async () => {
+    const { cart, owner } = await guest()
+    let ended = false
+    let writing: ReturnType<typeof replaceCartLines> | undefined
+    // Another write holds the row and has not committed: not a matter of timing, as parallel calls are.
+    await db.$transaction(async (tx) => {
+      await tx.cart.update({ where: { id: cart.id }, data: { version: { increment: 1 } } })
+      writing = replaceCartLines(cart.id, owner, 1, [{ productId: 'a', quantity: 1 }])
+      void writing.finally(() => { ended = true }).catch(() => {})
+      assert.equal(await stoppedOnALock(() => ended), true, 'the write waits')
+    }, { timeout: 20_000 })
+    assert.equal(refusal<unknown>(await writing!).currentVersion, 2)
+    assert.equal((await stored(cart.id)).lines.length, 0)
+  })
+
+  await t.test('a read takes the basket and its lines from one moment', async () => {
+    const { cart, owner } = await guest()
+    value(await replaceCartLines(cart.id, owner, 1, [{ productId: 'old', quantity: 1 }]))
+    let ended = false
+    let reading: ReturnType<typeof getCart> | undefined
+    // The lines are locked away, so the read stops between its two statements; a write is committed there.
+    await db.$transaction(async (tx) => {
+      await tx.$executeRaw`LOCK TABLE "cart_lines" IN ACCESS EXCLUSIVE MODE`
+      reading = getCart(cart.id, owner)
+      void reading.finally(() => { ended = true }).catch(() => {})
+      assert.equal(await stoppedOnALock(() => ended), true, 'the read waits for the lines')
+      await tx.cart.update({ where: { id: cart.id }, data: { version: { increment: 1 } } })
+      await tx.cartLine.updateMany({ where: { cartId: cart.id }, data: { productId: 'new' } })
+    }, { timeout: 20_000 })
+    const view = value(await reading!)
+    assert.deepEqual([view.version, view.lines], [2, [{ productId: 'old', quantity: 1 }]])
+  })
+
+  await t.test('no transaction is open while the quote runs', async () => {
+    const { cart, owner } = await guest()
+    const open: number[] = []
+    const given = deps()
+    const watched = {
+      ...given,
+      rules: async () => {
+        const [row] = await db.$queryRaw<{ open: bigint }[]>`SELECT count(*) AS "open" FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND state LIKE 'idle in transaction%'`
+        open.push(Number(row!.open))
+        return given.rules()
+      },
+    }
+    value(await quoteCart(cart.id, owner, watched, new Date()))
+    assert.deepEqual(open, [0])
   })
 
   await t.test('no price is stored', async () => {
