@@ -250,11 +250,12 @@ const redactedInfo = (info: unknown, type = 'string') => {
 }
 
 test('coupon_info: the type and amount survive, the id and code are replaced, nothing else is kept', () => {
-  const { out, value } = redactedInfo([4711, 'jane-doe-10', 'percent', 10, true, { email: REAL_EMAIL }])
+  // Ten digits, not four: a random token must not contain the coupon id by chance.
+  const { out, value } = redactedInfo([4711471147, 'jane-doe-10', 'percent', 10, true, { email: REAL_EMAIL }])
   const line = out.coupon_lines[0] as unknown as { id: number; code: string; meta_data: Array<{ key: string; value: unknown }> }
   assert.equal(value, JSON.stringify([line.id, line.code, 'percent', 10]))
   assert.equal(line.meta_data[1]!.value, 'redacted')
-  assert.doesNotMatch(JSON.stringify(out.coupon_lines), /jane|doe|4711|real-shop/i)
+  assert.doesNotMatch(JSON.stringify(out.coupon_lines), /jane|doe|4711471147|real-shop/i)
   // WooCommerce writes a null type for a fixed-cart coupon; store credit stays store credit; an array stays an array.
   assert.equal(redactedInfo([1, 'x', null, '5.00']).value, JSON.stringify([line.id, line.code, null, '5.00']))
   assert.deepEqual(redactedInfo([1, 'x', 'smart_coupon', 50], 'array').value, [line.id, line.code, 'smart_coupon', 50])
@@ -267,7 +268,7 @@ test('coupon_info: the type and amount survive, the id and code are replaced, no
 })
 
 test('coupon_info: kept only on coupon lines, and the classifier reads the recording as it read the original', () => {
-  const raw = couponOrder([4711, 'jane-doe-10', 'percent', 10])
+  const raw = couponOrder([4711471147, 'jane-doe-10', 'percent', 10])
   raw.line_items[0]!.meta_data.push({ id: 99, key: 'coupon_info', value: JSON.stringify([1, REAL_EMAIL, 'percent', 1]) })
   const out = redactOrder(newRedactionContext(900_000), raw, 0)
   assert.equal(out.line_items[0]!.meta_data.at(-1)!.value, 'redacted')
@@ -409,7 +410,7 @@ test('store credit: legacy coupon_data and smart_coupons_contribution classify a
     const c = classifyWcCouponLines(o.coupon_lines, o.meta_data, [], { orderCurrency: o.currency, baseCurrency: 'GBP' })
     return { kinds: c.lines.map((l) => l.kind), conflict: c.lines.map((l) => l.creditConflict), problems: c.signalProblems.length, credit: c.creditGross.toString() }
   }
-  const data = (type: unknown) => ({ id: 1, key: 'coupon_data', value: { id: 4711, code: 'jane-doe-10', discount_type: type, description: `for ${REAL_EMAIL}` } })
+  const data = (type: unknown) => ({ id: 1, key: 'coupon_data', value: { id: 4711471147, code: 'jane-doe-10', discount_type: type, description: `for ${REAL_EMAIL}` } })
   const base = (amount: string) => [{ id: 2, key: 'discount_amount_base_currency', value: amount }, { id: 3, key: 'discount_amount_tax_base_currency', value: '0' }]
   type Case = [string, Array<{ code: string; meta: unknown[] }>, unknown, string[]]
   const cases: Case[] = [
@@ -436,7 +437,7 @@ test('store credit: legacy coupon_data and smart_coupons_contribution classify a
     assertNoPersonalData(ctx, text)
     assert.deepEqual(verdict(out), verdict(raw), label)
     if (label !== 'credit words only in the code, two lines sharing it') assert.deepEqual(verdict(out).kinds, kinds, label)
-    assert.doesNotMatch(text, /jane|doe-10|doerington|4711|giftcard-doe/i, label)
+    assert.doesNotMatch(text, /jane|doe-10|doerington|4711471147|giftcard-doe/i, label)
   }
 })
 
