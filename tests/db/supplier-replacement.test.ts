@@ -523,7 +523,7 @@ test('supplier replacements', { skip }, async (t) => {
       })
       assert.equal(tooMuch.success, false)
       if (billBefore < 8) await bill(po, 8 - billBefore)
-      assert.equal(round((await sit()) - start), -0, 'goods in transit')
+      assert.equal(round((await sit()) - start), 0, 'goods in transit')
       assert.equal(await grir(po), 0, 'GR/IR')
       const closed = await orders.advancePoStatus(po.id, 'CLOSED')
       assert.equal(closed.success, true, closed.error)

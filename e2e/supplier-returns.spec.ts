@@ -66,4 +66,46 @@ test.describe.serial('supplier returns', () => {
     await expect(page.getByRole('group', { name: `${supplierName}, waiting` })).toHaveCount(0)
     expect(psql(`select state || ' ' || "trackingNumber" from purchase_returns where "poId" = 'po${id}';`)).toBe(`SHIPPED TRK${suffix}`)
   })
+
+  test('changes an awaited replacement to a credit', async ({ page }) => {
+    const suffix = uniqueSuffix().replace(/[^A-Za-z0-9]/g, '').slice(-8).toUpperCase()
+    const id = suffix.toLowerCase()
+    const product = await createSimpleProduct(page, { price: '7.50' })
+    const productId = psql(`select id from products where sku = '${product.sku}';`)
+    psql(`
+      insert into warehouses (id, code, name, type, "availableForSale", "availableForPurchaseOrders", "updatedAt")
+      values ('wh${id}', 'REP${suffix}', 'Replacement test ${suffix}', 'STANDARD', false, true, now());
+      insert into suppliers (id, name, currency, "updatedAt") values ('su${id}', 'Replacement Supplier ${suffix}', 'GBP', now());
+      insert into purchase_orders (id, reference, "supplierId", status, currency, "fxRateToBase", "subtotalForeign", "subtotalBase", "totalForeign", "totalBase", "destinationWarehouseId", "updatedAt")
+      values ('po${id}', 'PO-REP-${suffix}', 'su${id}', 'PO_SENT', 'GBP', 1, 10, 10, 10, 10, 'wh${id}', now());
+      insert into purchase_order_lines (id, "poId", "productId", qty, "unitCostForeign", "unitCostBase", "landedUnitCostBase", "totalForeign", "totalBase")
+      values ('pl${id}', 'po${id}', '${productId}', 5, 2, 2, 2, 10, 10);
+    `)
+
+    await page.goto(`/purchase-orders/po${id}`)
+    await page.getByRole('button', { name: 'Receive Goods' }).click()
+    const receive = page.getByRole('dialog')
+    await receive.getByRole('button', { name: /receive|confirm/i }).last().click()
+    await expect(receive).toBeHidden()
+
+    await page.getByRole('button', { name: 'Return Items' }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.locator('#returnReason').fill('Arrived damaged')
+    await dialog.getByLabel('Replacement').check()
+    await dialog.locator('input[type="number"]').fill('2')
+    await dialog.getByRole('button', { name: 'Confirm Return' }).click()
+    await expect(dialog).toBeHidden()
+
+    await page.getByRole('button', { name: 'Returns (1)' }).click()
+    await expect(page.getByText('2 awaiting replacement', { exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'Supplier will credit instead' }).click()
+    const confirm = page.getByRole('dialog')
+    await expect(confirm).toContainText('will be treated as returned for credit')
+    await confirm.getByRole('button', { name: 'Supplier will credit instead' }).click()
+    await expect(confirm).toBeHidden()
+
+    await expect(page.getByText('Supplier to credit 2 instead of replacing')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Supplier will credit instead' })).toHaveCount(0)
+    expect(psql(`select "qtyReopened"::int || ' ' || "qtyReturned"::int from purchase_order_lines where id = 'pl${id}';`)).toBe('0 2')
+  })
 })
