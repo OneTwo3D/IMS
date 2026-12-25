@@ -508,6 +508,32 @@ test('the control reports say nothing of a full cancel that waits', { skip, time
   })
 })
 
+test('erasure and ledger retention with a waiting refund: nothing held names the person, it can still be paid, and the retention counts from the payment', { skip, timeout: 300_000 }, async () => {
+  await withOrder({}, async (w) => {
+    const { db, s } = w
+    const name = 'Zebedee Quillfeather'
+    await db.salesOrder.update({ where: { id: s.orderId }, data: { customerName: name, customerEmail: 'zebedee@example.invalid' } })
+    await w.batch()
+    const id = await w.request(1)
+    const { eraseOrderPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
+    const erased = await eraseOrderPersonalData(s.orderId, { trigger: 'ON_REQUEST', userId: null })
+    assert.equal(erased.success, true, JSON.stringify(erased))
+    assert.doesNotMatch(JSON.stringify((await w.row(id)).heldEntries), /Zebedee|zebedee/)
+    await w.settle(id, 10)
+    const rows = await w.rowsOf(id)
+    assert.equal(rows.filter((row) => row.type === 'CREDIT_NOTE').length, 1)
+    assert.doesNotMatch(JSON.stringify(rows.map((row) => row.payload)), /Zebedee|zebedee/)
+
+    // A request long ago, paid now: the credit note's day is the payment's.
+    await db.salesOrderRefund.update({ where: { id }, data: { refundedAt: new Date('2020-01-15T12:00:00.000Z'), accountingCreditNoteId: `cn-${id}` } })
+    const { postedLedgerDocumentsInTx } = await import('@/lib/domain/erasure/accounting-retention')
+    const posted = await db.$transaction((tx) => postedLedgerDocumentsInTx(tx, [s.orderId], [id]))
+    assert.deepEqual(posted.refunds.map((refund) => refund.date.toISOString().slice(0, 10)), [w.today()])
+    await db.salesOrderRefund.update({ where: { id }, data: { accountingCreditNoteId: null } })
+    await w.cleanRefunds()
+  })
+})
+
 test('store credit is settled in the transaction that creates the refund', { skip, timeout: 300_000 }, async () => {
   await withOrder({}, async (w) => {
     const { db, s, rig } = w
