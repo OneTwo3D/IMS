@@ -1765,6 +1765,9 @@ model PurchaseOrderLine {
   notes           String?
   qtyReceived     Decimal   @db.Decimal(12, 4) @default(0)
   qtyReturned     Decimal   @db.Decimal(12, 4) @default(0)
+  /// Returned units the supplier is to replace, and how many of those have arrived again. Database check: 0 <= qtyReplaced <= qtyReopened.
+  qtyReopened     Decimal   @db.Decimal(12, 4) @default(0)
+  qtyReplaced     Decimal   @db.Decimal(12, 4) @default(0)
   sortOrder       Int       @default(0)
 
   po              PurchaseOrder   @relation(fields: [poId], references: [id])
