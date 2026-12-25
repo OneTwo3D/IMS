@@ -33,7 +33,10 @@ export const cronFailureFields: Record<CronOutcomeSlug, CronFieldDeclaration> = 
   'cart-comparison': {
     consumed: ['errors', 'aborted', 'missing'],
     breakdownOf: { errorsBy: 'errors' },
-    ignored: { failed: 'how many orders the engine priced differently from the shop: the comparison\'s finding, stored row by row, not a failure of the run' },
+    ignored: {
+      failed: 'how many orders the engine priced differently from the shop: the comparison\'s finding, stored row by row, not a failure of the run',
+      'cannotCompare[].missing': 'what an order an operator named lacks (shop link, creation date): said to that operator by the script; the job names no orders',
+    },
     probes: { '*': { stopped: null }, errors: { errors: 1 } },
     skipState: { skipped: 'switch_off' },
   },
