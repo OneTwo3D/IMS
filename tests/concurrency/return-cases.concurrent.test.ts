@@ -217,7 +217,7 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
       const snapshot = await untouched()
 
       const opened = await open(o.id, [
-        { salesOrderLineId: o.lineIds[0]!, qty: 3 },
+        { salesOrderLineId: o.lineIds[0]!, qty: 5 },
         { salesOrderLineId: o.lineIds[1]!, qty: 2 },
         { salesOrderLineId: o.lineIds[2]!, qty: 1 },
       ], { customerNote: 'wrong size', staffNote: 'call first' })
@@ -227,7 +227,7 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
 
       const row = await caseRow(opened.id)
       const of = (lineId: string) => row.lines.filter((line) => line.salesOrderLineId === lineId).map((line) => `${line.route}:${Number(line.requestedQty)}:${Number(line.approvedQty)}`).sort()
-      assert.deepEqual(of(o.lineIds[0]!), ['CANCEL:1:1', 'RETURN:2:2'])
+      assert.deepEqual(of(o.lineIds[0]!), ['CANCEL:1:1', 'RETURN:4:4'])
       assert.deepEqual(of(o.lineIds[1]!), ['CANCEL:2:2'])
       assert.deepEqual(of(o.lineIds[2]!), ['CANCEL:1:1'])
       assert.equal(row.lines.filter((line) => line.salesOrderLineId === o.lineIds[0]).reduce((sum, line) => sum + Number(line.agreedNet), 0), 10)
@@ -236,13 +236,14 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
       await assert.rejects(service.approveReturnCase(opened.id, { actorId: 'u1' }, now), refusedWith('already_decided'))
       await assert.rejects(service.rejectReturnCase(opened.id, { actorId: 'u1' }, now), refusedWith('already_decided'))
 
-      const rejected = await open(o.id, [{ salesOrderLineId: o.lineIds[0]!, qty: 2 }], { staffNote: 'x' })
+      // Nothing is left, so only a withdrawal can still be recorded on these units.
+      const rejected = await open(o.id, [{ salesOrderLineId: o.lineIds[0]!, qty: 2 }], { kind: 'WITHDRAWAL', staffNote: 'x' })
       assert.deepEqual(await service.rejectReturnCase(rejected.id, { actorId: 'u1', customerReason: 'used' }, now), { stage: 'CLOSED', outcome: 'REJECTED' })
       assert.equal(await untouched(), snapshot, 'stock, reservations, refunds, accounting and orders are as they were')
 
-      // The rejected case holds nothing; the approved one holds 3 of 5.
+      // The rejected case holds nothing; the approved one holds all 5.
       const free = (await readReturnableLines(db, o.id)).find((line) => line.salesOrderLineId === o.lineIds[0])!
-      assert.deepEqual([free.unshipped, free.shipped], ['0', '2'])
+      assert.deepEqual([free.unshipped, free.shipped], ['0', '0'])
 
       const view = await customerReturnCases([o.id], 'de')
       assert.deepEqual(view.map((entry) => entry.states.map((state) => state.code)), [['stopping', 'send_back', 'refund_preparing'], ['declined']])
@@ -254,10 +255,11 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
       await db.$transaction((tx) => eraseOrdersPersonalDataInTx(tx, [o.id], now))
       const erased = await db.returnCase.findMany({ where: { orderId: o.id }, orderBy: { createdAt: 'asc' } })
       assert.deepEqual(erased.map((entry) => [entry.customerNote, entry.staffNote, entry.customerReason]), [[null, null, null], [null, null, null]])
-      assert.deepEqual(await routes(opened.id), ['CANCEL:1', 'CANCEL:1', 'CANCEL:2', 'RETURN:2'])
+      assert.deepEqual(await routes(opened.id), ['CANCEL:1', 'CANCEL:1', 'CANCEL:2', 'RETURN:4'])
       // Nothing new is stored as text for an erased order.
-      const late = await open(o.id, [{ salesOrderLineId: o.lineIds[0]!, qty: 1 }], { customerNote: 'me', staffNote: 'me' })
-      assert.deepEqual([(await caseRow(late.id)).customerNote, (await caseRow(late.id)).staffNote], [null, null])
+      const late = await open(o.id, [{ salesOrderLineId: o.lineIds[0]!, qty: 1 }], { kind: 'WITHDRAWAL', customerNote: 'me', staffNote: 'me' })
+      assert.deepEqual([(await caseRow(late.id)).customerNote, (await caseRow(late.id)).staffNote, (await caseRow(late.id)).requestFingerprint], [null, null, ''])
+      assert.ok((await db.returnCase.findMany({ where: { orderId: o.id } })).every((entry) => entry.requestFingerprint === ''), 'the hash of the typed notes is gone')
     })
 
     await t.test('never-shipping lines are always cancel, also on an order that has shipped', async () => {
@@ -329,6 +331,146 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
       assert.deepEqual(await service.withdrawReturnCase(goods.id, { actorId: null }, now), { stage: 'CLOSED', outcome: 'WITHDRAWN_BY_CUSTOMER' })
       // Its unit is free again.
       await open(o.id, [{ salesOrderLineId: o.lineIds[0]!, qty: 1 }])
+    })
+
+    const approve = (id: string, lines?: Parameters<typeof service.approveReturnCase>[1]['lines']) => service.approveReturnCase(id, { actorId: null, lines }, now)
+    const firstLine = async (id: string) => (await caseRow(id)).lines[0]!.id
+    /** An order of 5 of which 3 have shipped. */
+    const partShipped = async (label: string) => {
+      const o = await order(label, [{ productId: widget, qty: 5 }])
+      await ship(o.id, [{ lineId: o.lineIds[0]!, productId: widget, qty: 3 }])
+      return { ...o, lineId: o.lineIds[0]! }
+    }
+
+    await t.test('a part-shipped line with no route asks instead of guessing; a given route is held to what is free on it', async () => {
+      const o = await partShipped('route')
+      const faulty = await open(o.id, [{ salesOrderLineId: o.lineId, qty: 1 }])
+      await assert.rejects(approve(faulty.id), refusedWith('route_needed'))
+      assert.equal((await caseRow(faulty.id)).decidedAt, null)
+      // Staff say: it comes back. An RMA is issued and nothing is cancelled.
+      assert.equal((await approve(faulty.id, [{ caseLineId: await firstLine(faulty.id), route: 'RETURN' }])).stage, 'WAITING_GOODS')
+      assert.deepEqual(await routes(faulty.id), ['RETURN:1'])
+      assert.ok((await caseRow(faulty.id)).rmaIssuedAt)
+
+      // Two are not shipped, so 3 cannot be cancelled and are not turned into a return; two are left shipped, so 3 cannot come back.
+      await assert.rejects(open(o.id, [{ salesOrderLineId: o.lineId, qty: 3, requestedRoute: 'CANCEL' }]), refusedWith('not_available'))
+      await assert.rejects(open(o.id, [{ salesOrderLineId: o.lineId, qty: 3, requestedRoute: 'RETURN' }]), refusedWith('not_available'))
+      const asked = await open(o.id, [{ salesOrderLineId: o.lineId, qty: 2, requestedRoute: 'CANCEL' }])
+      await assert.rejects(approve(asked.id, [{ caseLineId: await firstLine(asked.id), route: 'RETURN', approvedQty: 3 }]), refusedWith('invalid_input'))
+      // The rest ships before the decision: the cancel is refused, never moved to a return by itself.
+      await ship(o.id, [{ lineId: o.lineId, productId: widget, qty: 2 }])
+      await assert.rejects(approve(asked.id), refusedWith('not_available'))
+    })
+
+    await t.test('every free unit needs no route: the unshipped are cancelled, the rest returned', async () => {
+      const o = await partShipped('route-all')
+      const all = await open(o.id, [{ salesOrderLineId: o.lineId, qty: 5 }])
+      await approve(all.id)
+      assert.deepEqual(await routes(all.id), ['CANCEL:2', 'RETURN:3'])
+    })
+
+    await t.test('two returns of the same shipped units at once: one is recorded', async () => {
+      const o = await partShipped('route-two')
+      const results = await Promise.allSettled([1, 2].map(() => open(o.id, [{ salesOrderLineId: o.lineId, qty: 2, requestedRoute: 'RETURN' }])))
+      assert.deepEqual(results.map((result) => result.status).sort(), ['fulfilled', 'rejected'])
+    })
+
+    await t.test('nothing to pay holds no case in refund due and promises no refund', async () => {
+      const free = await order('zero', [{ productId: service_, qty: 1 }, { productId: service_, qty: 1 }])
+      await db.salesOrderLine.update({ where: { id: free.lineIds[0]! }, data: { totalForeign: '0', totalBase: '0', unitPriceForeign: '0', unitPriceBase: '0' } })
+      const zeroPrice = await open(free.id, [{ salesOrderLineId: free.lineIds[0]!, qty: 1 }])
+      assert.deepEqual(await approve(zeroPrice.id), { stage: 'CLOSED', outcome: 'NO_REFUND' })
+      const agreedZero = await open(free.id, [{ salesOrderLineId: free.lineIds[1]!, qty: 1 }])
+      assert.deepEqual(await approve(agreedZero.id, [{ caseLineId: await firstLine(agreedZero.id), agreedNet: 0 }]), { stage: 'CLOSED', outcome: 'NO_REFUND' })
+      const codes = (await customerReturnCases([free.id], 'en')).flatMap((entry) => entry.states.map((state) => state.code))
+      assert.deepEqual(codes, ['closed', 'closed'])
+    })
+
+    await t.test('a kit part comes back only as far as that part was despatched', async () => {
+      const o = await order('kit-part', [{ productId: kit, qty: 1 }])
+      const lineId = o.lineIds[0]!
+      await ship(o.id, [{ lineId, productId: partA, qty: 1 }])
+      await assert.rejects(open(o.id, [{ salesOrderLineId: lineId, qty: 2, componentProductId: partB }]), refusedWith('not_available'))
+      await open(o.id, [{ salesOrderLineId: lineId, qty: 1, componentProductId: partA }])
+    })
+
+    await t.test('an unreadable line blocks only itself, and a withdrawal is recorded whatever can be returned', async () => {
+      const o = await order('unreadable', [{ productId: widget, qty: 1 }, { productId: widget, qty: 1 }])
+      const [bad, good] = o.lineIds as [string, string]
+      await ship(o.id, [{ lineId: bad, productId: partA, qty: 1 }])
+      assert.deepEqual((await readReturnableLines(db, o.id)).map((line) => [line.salesOrderLineId === bad, line.unreadable]).sort(), [[false, false], [true, true]])
+      await assert.rejects(open(o.id, [{ salesOrderLineId: bad, qty: 1 }]), refusedWith('shipped_unreadable'))
+      await open(o.id, [{ salesOrderLineId: good, qty: 1 }])
+      const withdrawal = await open(o.id, [{ salesOrderLineId: bad, qty: 1 }, { salesOrderLineId: good, qty: 1 }], { kind: 'WITHDRAWAL' })
+      assert.equal((await caseRow(withdrawal.id)).stage, 'TO_DECIDE')
+      await assert.rejects(approve(withdrawal.id), (error: unknown) => refusedWith('shipped_unreadable')(error) || refusedWith('not_available')(error))
+    })
+
+    await t.test('a return and a withdrawal of the last unit at once: both may be recorded, one is approved', async () => {
+      const o = await order('wd-race', [{ productId: widget, qty: 1 }])
+      const lines = [{ salesOrderLineId: o.lineIds[0]!, qty: 1 }]
+      const [plain, withdrawal] = await Promise.allSettled([open(o.id, lines), open(o.id, lines, { kind: 'WITHDRAWAL' })])
+      assert.equal(withdrawal.status, 'fulfilled', 'a withdrawal is always recorded')
+      const ids = [plain, withdrawal].flatMap((result) => (result.status === 'fulfilled' ? [result.value.id] : []))
+      const approvals = await Promise.allSettled(ids.map((id) => approve(id)))
+      assert.equal(approvals.filter((result) => result.status === 'fulfilled').length, 1)
+    })
+
+    await t.test('a withdrawal recorded after a return does not take the unit away from it', async () => {
+      const o = await order('wd-later', [{ productId: widget, qty: 1 }])
+      const lines = [{ salesOrderLineId: o.lineIds[0]!, qty: 1 }]
+      const first = await service.openReturnCase({ orderId: o.id, kind: 'RETURN', idempotencyKey: randomUUID(), lines }, 'SUPPORT', new Date('2027-01-09T10:00:00Z'))
+      const second = await open(o.id, lines, { kind: 'WITHDRAWAL' })
+      await assert.rejects(approve(second.id), refusedWith('not_available'))
+      await approve(first.id)
+    })
+
+    await t.test('a line without a product on a finished order was sent, also when other lines have shipment records', async () => {
+      const o = await order('unmatched', [{ qty: 1 }, { productId: widget, qty: 1 }], { status: 'SHIPPED' })
+      await ship(o.id, [{ lineId: o.lineIds[1]!, productId: widget, qty: 1 }])
+      const opened = await open(o.id, [{ salesOrderLineId: o.lineIds[0]!, qty: 1 }])
+      assert.equal((await approve(opened.id)).stage, 'WAITING_GOODS')
+      assert.deepEqual(await routes(opened.id), ['RETURN:1'])
+    })
+
+    await t.test('on a cancelled order there is nothing to stop; a dispatch after an approved cancel changes nothing yet', async () => {
+      const cancelled = await order('cancelled', [{ productId: widget, qty: 1 }])
+      const onCancelled = await open(cancelled.id, [{ salesOrderLineId: cancelled.lineIds[0]!, qty: 1 }])
+      await db.salesOrder.update({ where: { id: cancelled.id }, data: { status: 'CANCELLED' } })
+      assert.equal((await approve(onCancelled.id)).stage, 'REFUND_DUE')
+
+      // TODAY'S BEHAVIOUR, to be changed with shipment stopping: nothing reacts to goods that leave after an approved cancel.
+      const late = await order('late-ship', [{ productId: widget, qty: 1 }])
+      const opened = await open(late.id, [{ salesOrderLineId: late.lineIds[0]!, qty: 1 }])
+      assert.equal((await approve(opened.id)).stage, 'STOPPING')
+      await ship(late.id, [{ lineId: late.lineIds[0]!, productId: widget, qty: 1 }])
+      assert.deepEqual([(await caseRow(opened.id)).stage, ...(await routes(opened.id))], ['STOPPING', 'CANCEL:1'])
+    })
+
+    await t.test('quantities are whole units, and a retry is the same request whatever order or time it comes in', async () => {
+      const o = await order('print', [{ productId: widget, qty: 3 }])
+      await assert.rejects(open(o.id, [{ salesOrderLineId: o.lineIds[0]!, qty: 1.5 }]), refusedWith('invalid_input'))
+      const key = randomUUID()
+      const amounts = [{ kind: 'GOODWILL' as const, agreedNet: '1', note: 'b' }, { kind: 'GOODWILL' as const, agreedNet: '1', note: 'a' }]
+      const first = await open(o.id, [], { kind: 'REFUND_ONLY', idempotencyKey: key, amounts, receivedAt: new Date('2027-01-01T09:00:00Z') })
+      const again = await open(o.id, [], { kind: 'REFUND_ONLY', idempotencyKey: key, amounts: [...amounts].reverse(), receivedAt: new Date('2027-01-02T09:00:00Z') })
+      assert.deepEqual([again.id, again.replayed], [first.id, true])
+      // After erasure the hash is empty and the key alone still answers.
+      await db.$transaction((tx) => eraseOrdersPersonalDataInTx(tx, [o.id], now))
+      assert.equal((await open(o.id, [], { kind: 'REFUND_ONLY', idempotencyKey: key, amounts })).id, first.id)
+    })
+
+    await t.test('an order edit is checked against the cases on its lines', async () => {
+      const { returnCaseOrderEditRefusal } = await import('@/lib/domain/returns/order-edit-guard')
+      const o = await order('edit', [{ productId: widget, qty: 3 }, { productId: widget, qty: 1 }])
+      const [held, other] = o.lineIds as [string, string]
+      const opened = await open(o.id, [{ salesOrderLineId: held, qty: 2 }])
+      const ask = (edit: Parameters<typeof returnCaseOrderEditRefusal>[2]) => db.$transaction((tx) => returnCaseOrderEditRefusal(tx, o.id, edit))
+      const kept = (qty: number, productId = widget) => [{ lineId: held, productId, qty }]
+      assert.match((await ask({ removedLineIds: [held], kept: [] }))!, new RegExp(`${opened.number}.*remove`))
+      assert.match((await ask({ removedLineIds: [], kept: kept(3, partA) }))!, new RegExp(`${opened.number}.*another product`))
+      assert.match((await ask({ removedLineIds: [], kept: kept(1) }))!, new RegExp(`${opened.number}.*reduce below the 2`))
+      assert.equal(await ask({ removedLineIds: [other], kept: kept(2) }), null)
     })
 
     await t.test('approval counts what has shipped since the case was opened', async () => {

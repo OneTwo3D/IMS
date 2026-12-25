@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
@@ -983,4 +984,58 @@ test('a refund waiting for its accounting stops the re-reservation: the edit is 
   assert.equal(refused.error, `Stock could not be re-reserved for the edited order, so nothing was changed: ${WAITING_REFUND_RESERVATIONS_REFUSAL}`)
   assert.equal(await snapshot(id), before)
   assert.deepEqual(await reservation(w, id), reserved)
+})
+
+test('a return case on a line: a confirmed edit that removes it, and a draft edit that replaces it, are refused under the order lock and write nothing', SKIP, async (t) => {
+  const w = await seedWorld()
+  const { db } = await import('@/lib/db')
+  const { updateSalesOrder } = await import('@/app/actions/sales')
+  const { lockSalesOrder } = await import('@/lib/domain/sales/allocation-service')
+  const caseIds: string[] = []
+  t.after(async () => {
+    await db.returnCase.deleteMany({ where: { id: { in: caseIds } } })
+    await w.teardown()
+  })
+  const caseData = (orderId: string, lineId: string) => {
+    const tag = randomUUID()
+    return { number: `RMA-ZZ-${tag}`, orderId, kind: 'RETURN' as const, source: 'SUPPORT' as const, idempotencyKey: tag, requestFingerprint: tag, lines: { create: [{ salesOrderLineId: lineId, requestedQty: '1' }] } }
+  }
+  const lineOf = async (orderId: string, productId: string) => (await db.salesOrderLine.findFirstOrThrow({ where: { orderId, productId } })).id
+
+  const id = await createConfirmed(w, [{ p: 'p1', qty: 2 }, { p: 'p2', qty: 1 }])
+  const held = await lineOf(id, w.p1.id)
+  const version = await versionOf(id)
+  const before = await snapshot(id)
+  // Another transaction holds the order lock and has not yet committed its case: the edit must wait for it, then see it.
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  let locked!: () => void
+  const ready = new Promise<void>((resolve) => { locked = resolve })
+  const opening = db.$transaction(async (tx) => {
+    await lockSalesOrder(tx, id)
+    const row = await tx.returnCase.create({ data: caseData(id, held), select: { id: true, number: true } })
+    locked()
+    await gate
+    return row
+  }, { timeout: 30_000 })
+  await ready
+  const editing = updateSalesOrder(id, inputFor(w, [{ p: 'p2', qty: 1 }]) as never, version)
+  await new Promise((resolve) => setTimeout(resolve, 750))
+  release()
+  const row = await opening
+  caseIds.push(row.id)
+  const refused = await editing
+  assert.equal(refused.success, false)
+  assert.match(refused.error ?? '', new RegExp(`Return case ${row.number} .*Nothing was changed`))
+  assert.equal(await snapshot(id), before)
+  assert.equal((await reservation(w, id)).rows > 0, true, 'the reservation was not released')
+
+  const draft = await createConfirmed(w, [{ p: 'p1', qty: 1 }], { isDraft: true })
+  const draftCase = await db.returnCase.create({ data: caseData(draft, await lineOf(draft, w.p1.id)), select: { id: true, number: true } })
+  caseIds.push(draftCase.id)
+  const draftRefused = await updateSalesOrder(draft, inputFor(w, [{ p: 'p1', qty: 1 }], { isDraft: true }) as never, await versionOf(draft))
+  assert.match(draftRefused.error ?? '', new RegExp(`Return case ${draftCase.number} `))
+  await db.returnCase.delete({ where: { id: draftCase.id } })
+  const allowed = await updateSalesOrder(draft, inputFor(w, [{ p: 'p1', qty: 2 }], { isDraft: true }) as never, await versionOf(draft))
+  assert.equal(allowed.success, true, allowed.error)
 })
