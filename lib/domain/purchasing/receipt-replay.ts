@@ -10,7 +10,8 @@ export function manualReceiptKey(token: string): string {
  * Whether a purchase receipt was already booked under this request token, and whether it was THIS receipt: the same order,
  * the same order lines and the same quantities. `none` when nothing was booked under the token.
  *
- * The token is stored on the receipt's stock movements (`purchase-receipt:<token>:<line index>`), which carry the order, the
+ * The token is stored on the receipt's stock movements (`purchase-receipt:<token>:<line index>`, and `:r<k>` after it for the further parts
+ * of a line that arrived as several cost layers, as supplier replacements do), which carry the order, the
  * product and the quantity of each line, and on the receipt record itself (`externalKey`), which carries the order lines.
  * Another receipt of the same order is never consulted: without the token's own record the answer is `conflict`.
  */
@@ -32,13 +33,22 @@ export async function matchCommittedPoReceipt(
     select: { id: true, productId: true },
   })
   const productByLine = new Map(poLines.map((line) => [line.id, line.productId]))
-  const booked = new Map(movements.map((m) => [m.idempotencyKey, m]))
+  // The parts of one line add up to that line's quantity.
+  const booked = new Map<number, { productId: string; qty: Prisma.Decimal }>()
+  for (const movement of movements) {
+    const part = /^(\d+)(?::r\d+)?$/.exec(movement.idempotencyKey!.slice(prefix.length))
+    if (!part) return 'conflict'
+    const index = Number(part[1])
+    const soFar = booked.get(index)
+    if (soFar && soFar.productId !== movement.productId) return 'conflict'
+    booked.set(index, { productId: movement.productId, qty: (soFar?.qty ?? toDecimal(0)).add(toDecimal(movement.qty)) })
+  }
   if (booked.size !== lines.length) return 'conflict'
   const sameMovements = lines.every((line, index) => {
-    const movement = booked.get(`${prefix}${index}`)
+    const movement = booked.get(index)
     return Boolean(movement)
       && movement!.productId === productByLine.get(line.poLineId)
-      && roundQuantity(toDecimal(movement!.qty), 6).equals(roundQuantity(line.qtyReceived, 6))
+      && roundQuantity(movement!.qty, 6).equals(roundQuantity(line.qtyReceived, 6))
   })
   if (!sameMovements) return 'conflict'
 

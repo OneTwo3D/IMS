@@ -2656,6 +2656,7 @@ export async function asnShadowNoticeForProduct(warehouseId: string, productId: 
         },
       },
       select: { poLine: { select: { qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true } } },
+      distinct: ['poLineId'],
     }),
   ])
   const partReceivedWithReplacements = replacedReceipts.some(({ poLine }) => purchaseOrderLineRemainder(poLine, poLine.qtyReceived).ordinarySigned.gt(0))

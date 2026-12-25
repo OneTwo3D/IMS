@@ -31,6 +31,8 @@ test('scanner API: return to supplier', { skip }, async (t) => {
   const moves = await route('moves')
   const receive = await route('pos/[id]/receive')
   const meta = await route('meta')
+  const poRoute = await route('pos/[id]')
+  const incomplete = await route('pos/incomplete')
   const actions = await import('../../app/actions/purchase-orders.ts')
   const reasonActions = await import('../../app/actions/supplier-return-reasons.ts')
   const { runAsMobilePrincipal } = await import('@/lib/mobile/principal')
@@ -66,6 +68,7 @@ test('scanner API: return to supplier', { skip }, async (t) => {
     await db.costLayerSourceLine.deleteMany({ where: { costLayer: byProduct } })
     await db.cogsEntry.deleteMany({ where: { costLayer: byProduct } })
     await db.costLayer.deleteMany({ where: byProduct })
+    await db.purchaseReturnReplacementValue.deleteMany({ where: { returnLine: { returnId: { in: returnIds } } } })
     await db.stockMovement.deleteMany({ where: byProduct })
     await db.stockTransferLine.deleteMany({ where: { transferId: { in: transfers } } })
     await db.stockTransfer.deleteMany({ where: { id: { in: transfers } } })
@@ -272,7 +275,6 @@ test('scanner API: return to supplier', { skip }, async (t) => {
       body(line, gic.id, 1, { note: 'x'.repeat(501) }), body(line, gic.id, 1, { note: 'a\u0000b' }), body(line, gic.id, 1, { outcome: 'REFUND' }),
       body(line, gic.id, 1, { reasonId: undefined }), { ...body(line, gic.id, 1), qty: '1' },
     ]) assert.deepEqual(error(await post(bad)), [400, 'invalid'], JSON.stringify(bad))
-    assert.deepEqual(error(await post(body(line, gic.id, 1, { outcome: 'REPLACEMENT' }))), [422, 'refused'])
     assert.deepEqual(error(await post(body(line, gic.id, 1, { reasonId: 'nope' }))), [422, 'refused'])
     await db.supplierReturnReason.update({ where: { id: 'srr_other' }, data: { active: false } })
     assert.deepEqual(error(await post(body(line, gic.id, 1, { reasonId: 'srr_other' }))), [422, 'refused'])
@@ -322,6 +324,31 @@ test('scanner API: return to supplier', { skip }, async (t) => {
     assert.deepEqual(error(await post(body(po.lineIds[0], gic.id, 1))), [422, 'refused'])
   })
 
+  await t.test('a replacement: the line reopens, no credit note is made, the repeat books nothing more, and it is received with the scanner', async () => {
+    const p = await product()
+    const po = await mkPo([{ productId: p.id, qty: 4 }])
+    const line = po.lineIds[0]
+    const request = body(line, gic.id, 2, { outcome: 'REPLACEMENT' })
+    const first = await ok(request)
+    assert.deepEqual(await ok(request), first)
+    assert.deepEqual(error(await post({ ...request, outcome: 'CREDIT' })), [409, 'conflict'])
+    assert.equal(await returnsOf(po.id), 1)
+    assert.equal((await db.purchaseReturn.findFirstOrThrow({ where: { poId: po.id } })).outcome, 'REPLACEMENT')
+    assert.equal(await db.supplierCreditNote.count({ where: { poId: po.id } }), 0)
+    const row = await db.purchaseOrderLine.findUniqueOrThrow({ where: { id: line } })
+    assert.deepEqual([row.qtyReopened.toString(), row.qtyReplaced.toString()], ['2', '0'])
+
+    const expected = await call(poRoute.GET, device.token, { params: { id: po.id } })
+    assert.deepEqual([expected.body.lines[0].qtyOutstanding, expected.body.lines[0].qtyAwaitingReplacement], ['2', '2'])
+    const short = (await call(incomplete.GET, device.token)).body.items.find((i: { poLineId: string }) => i.poLineId === line)
+    assert.deepEqual([short.qtyShort, short.qtyAwaitingReplacement], ['2', '2'])
+
+    const received = await call(receive.POST, device.token, { body: { requestId: randomUUID(), lines: [{ poLineId: line, qty: 2 }] }, params: { id: po.id } })
+    assert.equal(received.status, 200, JSON.stringify(received.body))
+    assert.equal(await qtyAt(p.id, gic.id), 4)
+    assert.equal((await db.purchaseOrderLine.findUniqueOrThrow({ where: { id: line } })).qtyReplaced.toString(), '2')
+  })
+
   await t.test('permissions and PIN', async () => {
     const p = await product()
     const po = await mkPo([{ productId: p.id, qty: 5 }])
@@ -341,7 +368,7 @@ test('scanner API: return to supplier', { skip }, async (t) => {
       return [res.body.supplierReturnOutcomes, res.body.supplierReturnReasons]
     }
     const [outcomes, reasons] = await read(device.token)
-    assert.deepEqual(outcomes, ['CREDIT'])
+    assert.deepEqual(outcomes, ['CREDIT', 'REPLACEMENT'])
     assert.deepEqual(reasons.slice(0, 4), [
       { id: 'srr_damaged', name: 'Damaged' }, { id: 'srr_wrong_item', name: 'Wrong item' },
       { id: 'srr_poor_quality', name: 'Poor quality' }, { id: 'srr_other', name: 'Other' },

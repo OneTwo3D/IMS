@@ -232,6 +232,8 @@ export async function recordGrirBillEdit(
  * A SUPPLIER RETURN: reverse the receipt portion, the returned quantity at the PO goods unit cost, or (per-event FX, step 3b) at the GOODS cost of the
  * layers the return consumed, for a line whose consumed layers carry one (`goodsValueByLine`: a layer valued under the switch holds its own goods unit
  * cost), so the return takes back exactly what those layers' receipt credited. A line absent from it is valued as before.
+ *
+ * Returns what was taken back per order line (positive, 6dp as written), so that a supplier replacement can bring exactly that back.
  */
 export async function recordGrirSupplierReturn(
   client: GrirClient,
@@ -239,11 +241,14 @@ export async function recordGrirSupplierReturn(
     poId: string; returnId: string; at: Date; lines: ReadonlyArray<{ poLineId: string; qty: DecimalInput }>
     goodsValueByLine?: ReadonlyMap<string, Decimal>
   },
-): Promise<void> {
+): Promise<Map<string, Decimal>> {
   const valuation = await loadGrirPoValuation(client, input.poId)
+  const taken = new Map<string, Decimal>()
   for (const [poLineId, qty] of sumByLine(input.lines)) {
     if (qty.lte(0)) continue
     const consumedGoods = input.goodsValueByLine?.get(poLineId)
+    const value = roundQuantity(consumedGoods ?? qty.mul(unitCostFor(valuation, poLineId)), 6)
+    taken.set(poLineId, value)
     await writeGrirMovement(client, {
       sourceType: 'SUPPLIER_RETURN',
       sourceRef: input.returnId,
@@ -252,7 +257,39 @@ export async function recordGrirSupplierReturn(
       poLineId,
       supplierId: valuation.supplierId,
       qtyDelta: qty.neg(),
-      baseDelta: (consumedGoods ?? qty.mul(unitCostFor(valuation, poLineId))).neg(),
+      baseDelta: value.neg(),
+      journalDate: input.at,
+      occurredAt: input.at,
+    })
+  }
+  return taken
+}
+
+/**
+ * A SUPPLIER REPLACEMENT RECEIVED: credit GR/IR with exactly what the return took back for these units (`value`, the drawn share of the
+ * return's own sub-ledger amount), not a fresh valuation. Keyed apart from the same receipt's ordinary units.
+ */
+export async function recordGrirReplacementReceipt(
+  client: GrirClient,
+  input: { poId: string; receiptId: string; at: Date; lines: ReadonlyArray<{ poLineId: string; qty: DecimalInput; value: DecimalInput }> },
+): Promise<void> {
+  const po = await client.purchaseOrder.findUnique({ where: { id: input.poId }, select: { supplierId: true } })
+  if (!po) throw new Error(`GR/IR accrual: purchase order ${input.poId} not found`)
+  const perLine = new Map<string, { qty: Decimal; value: Decimal }>()
+  for (const line of input.lines) {
+    const entry = perLine.get(line.poLineId) ?? { qty: new Prisma.Decimal(0), value: new Prisma.Decimal(0) }
+    perLine.set(line.poLineId, { qty: entry.qty.add(toDecimal(line.qty)), value: entry.value.add(toDecimal(line.value)) })
+  }
+  for (const [poLineId, { qty, value }] of perLine) {
+    await writeGrirMovement(client, {
+      sourceType: 'RECEIPT',
+      sourceRef: input.receiptId,
+      idempotencyKey: `grir:receipt:${input.receiptId}:${poLineId}:replacement`,
+      poId: input.poId,
+      poLineId,
+      supplierId: po.supplierId,
+      qtyDelta: qty,
+      baseDelta: value,
       journalDate: input.at,
       occurredAt: input.at,
     })

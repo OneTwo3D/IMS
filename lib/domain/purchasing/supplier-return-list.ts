@@ -16,6 +16,8 @@ export type SupplierReturnListItem = {
   poId: string
   poReference: string
   returnedAt: string
+  /** What was asked of the supplier; null when the return did not record it. */
+  outcome: 'CREDIT' | 'REPLACEMENT' | null
   reason: string | null
   notes: string | null
   shippedAt: string | null
@@ -30,7 +32,7 @@ export type SupplierReturnGroup = { supplierId: string; supplierName: string; re
 export type SupplierReturnList = { waiting: SupplierReturnGroup[]; shipped: SupplierReturnGroup[]; shippedCapped: boolean }
 
 const SELECT = {
-  id: true, reference: true, poId: true, returnedAt: true, reason: true, notes: true, state: true,
+  id: true, reference: true, poId: true, returnedAt: true, reason: true, notes: true, state: true, outcome: true,
   shippedAt: true, shippedById: true, carrier: true, trackingNumber: true,
   po: { select: { reference: true, supplierId: true, supplier: { select: { name: true } } } },
   lines: {
@@ -69,6 +71,7 @@ export async function loadSupplierReturnList(now: Date = new Date()): Promise<Su
         poId: row.poId,
         poReference: row.po.reference,
         returnedAt: row.returnedAt.toISOString(),
+        outcome: row.outcome,
         reason: row.reason,
         notes: row.notes,
         shippedAt: row.shippedAt?.toISOString() ?? null,
