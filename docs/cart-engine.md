@@ -484,6 +484,15 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 - A replayed order's failure disappears when a later replay of it passes, or marks it as a trade account, and the clean days then count as if it had not been. A later replay that skips the order does not replace a verdict (`save` in `comparison/db-ports.ts`): the row stays as it is, `comparedAt` included, so the order keeps its old place in the replay queue and is tried again by each later replay of its range. A skip marked as trade does not replace it either.
 - A surcharge difference with no later LIVE order in that currency leaves the count after 30 days without having been put right.
 
+## Basket tables
+
+`carts` and `cart_lines` hold the shop's baskets (models `Cart` and `CartLine`). Nothing reads or writes them yet. A basket stores no price.
+
+- A basket has exactly one owner: `customer_id` or `guest_token_hash` (the hash of a guest's random token). `channel` is the sales channel it was made through (`web` unless set otherwise), a lower-case word of at most 32 characters. `status` is `ACTIVE`, `CONVERTED` or `EXPIRED`.
+- A line holds a product id, a quantity of 1 to 9999 and its 0-based `position` in the basket, which no other line of the basket has; lines are read in that order. One product may be on two lines.
+- `customer_id` and `product_id` are not foreign keys: a guest's basket must not block deleting a product, so a line can name a product that no longer exists. Deleting a basket deletes its lines.
+- The database enforces the single owner, the channel, the quantity and the position by `CHECK` constraints.
+
 ## The staff test quote
 
 **Sales → Cart test quote** (`/sales/cart-quote`; the help article is `help-docs/cart-test-quote.md`). `runTestQuote` (`app/actions/cart-quote-test.ts`) checks, in this order, the permission `sales.create`, the switch `cart_engine_enabled` (off is "not found"), and the request against a strict schema (unknown keys refused; at most 200 lines and 20 codes, quantities whole numbers from 1 to 100000). It then calls `runCartTestQuote` (`lib/domain/cart/test-quote.ts`). It stores no basket, quote or address and writes no log entry (live providers save their day's counts, and Dutify's answers for a day), and what it throws says nothing of the request or a cause.

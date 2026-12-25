@@ -15,6 +15,12 @@ datasource db {
 // ENUMS
 // ---------------------------------------------------------------------------
 
+enum CartStatus {
+  ACTIVE
+  CONVERTED
+  EXPIRED
+}
+
 enum UserRole {
   ADMIN
   MANAGER
@@ -7522,4 +7528,51 @@ model CartPriceObservation {
 
   @@index([productId, firstSeenAt])
   @@map("cart_price_observations")
+}
+
+/// A basket of the shop. It stores no price: a basket is priced only by a quote. It has exactly one owner, a customer or a guest token (a CHECK in
+/// the migration). `customerId` here and `productId` on a line are plain columns, with no relation and no foreign key: a foreign key would let a
+/// guest's basket block deleting a product.
+model Cart {
+  id               String     @id @default(cuid())
+  customerId       String?    @map("customer_id")
+  guestTokenHash   String?    @unique @map("guest_token_hash") // SHA-256 of the guest's random token
+  channel          String     @default("web") // the sales channel the basket was made through, set at creation
+  currency         String
+  customerType     String     @default("private") @map("customer_type")
+  vatNumber        String?    @map("vat_number")
+  eori             String?
+  contactName      String?    @map("contact_name")
+  contactEmail     String?    @map("contact_email")
+  contactPhone     String?    @map("contact_phone")
+  shipTo           Json?      @map("ship_to")
+  billTo           Json?      @map("bill_to")
+  codes            String[]
+  shippingOptionId String?    @map("shipping_option_id")
+  status           CartStatus @default(ACTIVE)
+  version          Int        @default(1)
+  expiresAt        DateTime   @map("expires_at")
+  createdAt        DateTime   @default(now()) @map("created_at")
+  updatedAt        DateTime   @updatedAt @map("updated_at")
+
+  lines CartLine[]
+
+  @@index([customerId])
+  @@index([status, expiresAt])
+  @@map("carts")
+}
+
+/// A line of a basket. One product may be on two lines.
+model CartLine {
+  id        String @id @default(cuid())
+  cartId    String @map("cart_id")
+  productId String @map("product_id")
+  quantity  Int
+  position  Int // 0-based place in the basket: reads order by it, and a quote names a line by it
+
+  cart Cart @relation(fields: [cartId], references: [id], onDelete: Cascade)
+
+  @@unique([cartId, position])
+  @@index([cartId])
+  @@map("cart_lines")
 }
