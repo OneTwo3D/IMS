@@ -22,6 +22,10 @@ Names, email addresses, phone numbers, company, VAT numbers, billing and shippin
 
 **Order attachments.** The supporting documents attached to the person's sales orders (a purchase order, an email, a proof of address) are **deleted**, rows and files, including ones already deleted from the order page. Their content cannot be redacted, so nothing is kept. Attachments on *purchase* orders belong to suppliers and are not touched. The files to remove are recorded in the same step as the erasure, so a crash or a file that cannot be removed (a permissions problem on the server) never leaves a file with nothing pointing at it: the file stays queued, an error is logged in the activity log with the stored file names, and the daily Activity Log Cleanup job retries until it is gone.
 
+**Webshop baskets and checkouts** (the IMS webshop is built and switched off). The person's baskets are those of the erased customer, and guest baskets (no customer) whose contact email is the customer's or an erased order's, ignoring capitals and surrounding spaces. Open and expired ones are **deleted**, with their lines, their checkouts that have no order and the stock those hold. One that became an order is kept without name, email, phone, addresses, VAT number, EORI number, codes or customer link, and the frozen copy of what was priced is emptied. Erasing single orders of a customer who is kept reaches only guest baskets with those orders' emails; the customer's own baskets are untouched.
+
+**When erasure is refused.** While one of those baskets has a webshop payment pending, or money taken for which no order exists (paid and not yet completed, or a second or wrong payment flagged for staff), **nothing is erased** and the storefront is not asked. Finish or refund the open webshop payment, then try again. A pending payment also ends by itself.
+
 ## What is kept, for six years
 
 Order totals, tax, lines, currency, the ledger and Xero document ids, the **issued invoice PDF** and the refund reason text. These are the legal VAT record. The invoice PDF still shows the name it was issued under.

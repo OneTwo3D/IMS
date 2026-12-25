@@ -167,6 +167,9 @@ export type CartComparisonCronSummary = {
   cannotCompare?: { id: string; missing: ('shop_link' | 'creation_date')[] }[]
 }
 type CartComparisonCronResult = CartComparisonCronSummary | { skipped: 'switch_off' | 'already_running' } | { aborted: 'run_failed' }
+// Written out here for the same reason. The route holds it to the job's own result.
+export type CartExpiryCronSummary = { expired: number; deleted: number; failed: number }
+type CartExpiryCronResult = CartExpiryCronSummary | { skipped: 'switch_off' } | { aborted: 'run_failed' }
 type InvoiceDocumentsCronResult = Ret<typeof runInvoiceDocumentSweep> & { health: Ret<typeof getInvoiceDocumentHealth> }
 type XeroChartSyncCronResult = Ret<typeof syncChartOfAccounts> | Skip
 type WritersCheckCronResult = Ret<typeof runWritersCheckRecord>
@@ -177,6 +180,8 @@ export const cronOutcomes = {
     const run = r as Partial<CartComparisonCronSummary>
     return from(r, 'aborted' in r || (run.stopped ?? null) !== null || (run.errors ?? 0) > 0 || run.missing !== undefined ? 'failed' : null)
   },
+  // a skip by design; aborted: the run threw; failed: baskets that could not be expired or deleted
+  'cart-expiry': (r: CartExpiryCronResult) => from(r, 'aborted' in r || ((r as Partial<CartExpiryCronSummary>).failed ?? 0) > 0 ? 'failed' : null),
   // errors: string[] (a vendor read that failed)
   'account-balance-snapshot': (r: Ret<typeof syncAccountingAccountBalanceSnapshots>) => from(r, structural(r)),
   // errors: string[]

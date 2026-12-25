@@ -599,6 +599,12 @@ What a basket can get of a product is `quantity - reservedQty`, never below 0 pe
 
 **Store credit** is taken from a `BalanceLedger` (`providers/balance-ledger.ts`) when a checkout is paid; starting one reserves nothing. The only ledger is the one in memory for tests (`testBalanceLedger`), which refuses an instance that is not declared non-production.
 
+## Expiry and erasure
+
+**Expiry.** The cron job `cart-expiry` (daily at 03:23, off by default; `lib/domain/cart/basket/expiry.ts`) does nothing while `cart_engine_enabled` is off. An `ACTIVE` basket past `expires_at` becomes `EXPIRED`: contact name, e-mail and phone, both addresses, VAT number, EORI and codes are removed, an outdated `STARTED` checkout is ended and the `frozen_input` of every checkout of it is emptied. Its lines stay. An `EXPIRED` basket whose `expires_at` is 30 days or more past is deleted, by a later run than the one that expired it: checkouts without an order are deleted with it, those with an order stay, detached. A `CONVERTED` basket is never touched. A basket is left alone while it has a `STARTED` checkout with a live hold, a `PAYMENT_PENDING` or `PAID` one, or one that needs attention and has no order. Each basket is one transaction, judged again under its locks; one that fails is counted (`failed`) and does not stop the others. A run touches at most 500 baskets.
+
+**Erasure.** `eraseCartsInTx` (`lib/domain/erasure/cart-erasure.ts`) runs inside the personal-data erasure, before its first write, and imports nothing from the engine; what it does is in `erasure.md`. A former customer's `CONVERTED` basket gets `guest_token_hash = 'erased:…'`, as a row has exactly one owner and no token hashes to that. A basket write waiting on a basket that erasure deletes answers `not_found`.
+
 ## Shared sources for baskets
 
 `shopQuoteDeps()` (`lib/domain/cart/quote/shop-deps.ts`) gives the sources that price a shop basket. They are those of `liveQuoteDeps` without the daily call budgets (a basket is never refused because a comparison used them up), and what they share is one for the whole process. The shop API's quote route uses them. The comparison run and the staff test quote keep their own sources, made new each time.
@@ -677,5 +683,5 @@ Both are off by default, set with `npm run settings:set`, and need the administr
 
 | Setting | Effect |
 |---|---|
-| `cart_engine_enabled` | Switches the cart engine on: the staff test quote and cart comparison pages and their menu links appear, and the shop API answers |
+| `cart_engine_enabled` | Switches the cart engine on: the staff test quote and cart comparison pages and their menu links appear, the shop API answers, and the `cart-expiry` job does its work when it is scheduled |
 | `cart_comparison_enabled` | Switches on the comparison of its quotes with shop orders; needs the engine switch on |

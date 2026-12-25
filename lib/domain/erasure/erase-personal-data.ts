@@ -7,6 +7,7 @@ import { EMAIL_RECIPIENT_ERASED_REASON } from './email-recipient'
 import { scrubContactBlock } from './contact-gate'
 import { CustomerKeysChanged, lockStorefrontCustomerKeys, readStorefrontCustomerIds } from './customer-key-lock'
 import { scrubReturnInboxEvents } from './return-events'
+import { eraseCartsInTx } from './cart-erasure'
 import { loadRawPayloadSubject, scrubRawPayloadsInTx, type RawPayloadCounts } from './raw-payloads'
 import { accountingRetentionInTx, hasStorefrontHistory, postedLedgerDocumentsInTx } from './accounting-retention'
 import { summariseWarehouseOrdersInTx, decideSystemVerdicts, recordOpenWarehouseOrdersNoticeInTx } from './warehouse-obligations'
@@ -84,7 +85,7 @@ export async function eraseOrdersPersonalDataInTx(
   erasedAt: Date,
   /** Receives the stored names of the attachment files whose rows were deleted: the caller removes the files AFTER the transaction commits (a file cannot be rolled back). */
   attachmentStoredNames: string[] = [],
-): Promise<Omit<ErasureCounts, 'customers' | 'shoppingCustomerLinks' | 'activityRowsScrubbed' | 'linkedFreeTextScrubbed' | keyof RawPayloadCounts | keyof DerivedCopyCounts>> {
+): Promise<Omit<ErasureCounts, 'customers' | 'shoppingCustomerLinks' | 'activityRowsScrubbed' | 'linkedFreeTextScrubbed' | 'carts' | keyof RawPayloadCounts | keyof DerivedCopyCounts>> {
   const counts = { salesOrders: 0, shipments: 0, shoppingOrderLinks: 0, wmsStatusSnapshots: 0, outboxRowsErased: 0, outboxRowsClaimedFenced: 0, accountingPayloadsScrubbed: 0, heldInvoicePayloadsScrubbed: 0, paymentNotesErased: 0, bounceRecordsDeleted: 0, notifications: 0, orderAttachmentsDeleted: 0 }
   for (const ids of chunks(orderIds)) {
     counts.salesOrders += (await tx.salesOrder.updateMany({
@@ -456,6 +457,10 @@ async function eraseUnderLocksInTx(
   // The orders' storefront customer ids, read BEFORE the order erasure clears them (they feed the accounting verdict below).
   const orderStorefrontIds = (await tx.salesOrder.findMany({ where: { id: { in: orderIds } }, select: { externalCustomerId: true } })).map((o) => o.externalCustomerId)
   const shipmentRows = await tx.shipment.findMany({ where: { orderId: { in: orderIds } }, select: { trackingNumber: true } })
+  // The webshop's baskets and checkouts, BEFORE the first write: while a payment is open the whole erasure is refused (cart-erasure.ts). A customer
+  // who stays keeps their own baskets; guest baskets with an erased order's e-mail go either way.
+  const carts = await eraseCartsInTx(tx, { customerId: eraseCustomer ? customerId : null, emails: [before?.email, ...orderRows.map((o) => o.customerEmail)] })
+  if (carts.refused) return carts.refused
   if (eraseCustomer && customerId) {
     const claimed = await tx.customer.updateMany({
       where: { id: customerId, gdprAnonymisedAt: null },
@@ -551,7 +556,7 @@ async function eraseUnderLocksInTx(
   const systems = decideSystemVerdicts({ trigger: input.trigger, warehouse, accountingTraces, storefrontVerdict: input.storefrontVerdict })
   // HOW LONG THE LEDGER KEEPS IT: six years from the end of the financial year of the latest Xero-posted document (see erasure-record.ts). Read under the same locks.
   const retention = accountingTraces ? await accountingRetentionInTx(tx, orderIds, refundRows.map((r) => r.id), erasedAt, storefrontHistory) : undefined
-  const counts: ErasureCounts = { customers: eraseCustomer ? 1 : 0, shoppingCustomerLinks: linksDeleted.count, activityRowsScrubbed, linkedFreeTextScrubbed, ...rawCounts, ...derivedCounts, ...orderCounts }
+  const counts: ErasureCounts = { customers: eraseCustomer ? 1 : 0, shoppingCustomerLinks: linksDeleted.count, activityRowsScrubbed, linkedFreeTextScrubbed, carts: carts.cartsErased, ...rawCounts, ...derivedCounts, ...orderCounts }
   const record = {
     tag: 'sales',
     description: ERASURE_RECORD_DESCRIPTION,

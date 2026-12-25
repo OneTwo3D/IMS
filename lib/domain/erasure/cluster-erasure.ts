@@ -30,6 +30,7 @@ import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { clusterForErasure, MAX_CLUSTER_MEMBERS, liveCustomersByIdentityDigest } from '@/lib/domain/crm/cluster-resolver'
 import { looseIdentityEmail } from '@/lib/domain/crm/identity-key'
 import { lockCrmIdentity } from '@/lib/domain/crm/identity-lock'
+import { cartErasureRefusalInTx } from './cart-erasure'
 import { eraseCustomerPersonalData } from './erase-personal-data'
 import { emailHash, HELD_EMAIL_PREFIX, savedHeldIds } from './spared-identity'
 import { CustomerKeysChanged, lockStorefrontCustomerKeys, readStorefrontCustomerIds } from './customer-key-lock'
@@ -215,7 +216,10 @@ async function planErasure(customerId: string, options: Options, held: HeldSet):
     if (open) {
       // A resume also picks up records that joined since the request was saved (they are erased first, before the saved list).
       const grown = await appendNewMembers(tx, open, held, options.userId)
-      return { ok: true, requestId: open.id, members: [...grown.added, ...open.memberIds] }
+      const members = [...grown.added, ...open.memberIds]
+      // An open webshop payment of ANY record refuses the run here, before the storefront is asked about any of them.
+      const unpaid = await cartErasureRefusalInTx(tx, members.filter((id) => !open.excludedMemberIds.includes(id)))
+      return unpaid ? { ok: false, error: unpaid } : { ok: true, requestId: open.id, members }
     }
     // The customer asked about is checked FIRST, so a refusal about it is reported before anything is touched.
     const self = await tx.customer.findUnique({ where: { id: customerId }, select: { gdprAnonymisedAt: true } })
@@ -228,6 +232,9 @@ async function planErasure(customerId: string, options: Options, held: HeldSet):
     const overlapping = await tx.customerClusterErasure.findFirst({ where: { status: 'PENDING', OR: [{ memberIds: { hasSome: cluster.ids } }, { excludedMemberIds: { hasSome: cluster.ids } }] }, select: { id: true } })
     if (overlapping) return { ok: false, error: PENDING_OVERLAP_ERROR }
     if ([...(options.expectedMemberIds ?? [])].sort().join('|') !== cluster.ids.join('|')) return { ok: false, error: CLUSTER_CHANGED_ERROR }
+    // An open webshop payment of ANY record refuses here: no request is saved and the storefront is not asked, so nothing at all has been done.
+    const unpaid = await cartErasureRefusalInTx(tx, cluster.order)
+    if (unpaid) return { ok: false, error: unpaid }
     const request = await tx.customerClusterErasure.create({ data: { requestedCustomerId: customerId, memberIds: cluster.order, requestedByUserId: options.userId, memberIdentityKeys: await identityDigests(tx, cluster.order) }, select: { id: true } })
     return { ok: true, requestId: request.id, members: cluster.order }
   }, { maxWait: 10_000, timeout: 30_000 })
@@ -434,6 +441,9 @@ async function eraseClusterRun(customerId: string, options: Options, deps: Clust
     if (phase.joined) joinedRounds += 1
     else listedRounds += 1
     await recordNotice(phase.joined ? 'grew' : 'listed-live', customerId, plan.requestId, phase.extra.length, options.userId)
+    // The same for a record that joined while the run was under way, before the storefront is asked about it.
+    const unpaid = await db.$transaction((tx) => cartErasureRefusalInTx(tx, phase.extra))
+    if (unpaid) return { success: false, error: unpaid, erasedCustomerIds: erased }
     if (options.beforeMembers) {
       const refusal = await options.beforeMembers(phase.extra, plan.requestId, erased.length, [...held])
       // The step's own text already says what was erased earlier and whether the request resumes (it is told the count), so it is passed through whole: a prefix repeated it, and for a cancel it was wrong.

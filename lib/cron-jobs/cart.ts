@@ -11,4 +11,14 @@ registerCronJobs([
     defaultSchedule: '17 * * * *',
     defaultEnabled: false,
   },
+  {
+    slug: 'cart-expiry',
+    settingKey: 'cart_expiry',
+    module: 'cart',
+    moduleLabel: 'Cart engine',
+    label: 'Basket expiry',
+    description: 'Expires old webshop baskets, removes their contact details and addresses, and deletes them 30 days later. Needs the cart engine switched on.',
+    defaultSchedule: '23 3 * * *',
+    defaultEnabled: false,
+  },
 ])
