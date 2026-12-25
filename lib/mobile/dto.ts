@@ -191,15 +191,15 @@ export function toCatalogueItem(p: { id: string; sku: string; name: string; barc
   return { id: p.id, sku: p.sku, name: p.name, barcode: p.barcode, mpn: p.mpn, imageUrl: p.imageUrl, active: p.lifecycleStatus !== 'ARCHIVED' }
 }
 
-type LineForOutstanding = { id: string; qty: unknown; qtyReceived: unknown; po: { status: PurchaseOrderStatus } }
+type LineForOutstanding = { id: string; qty: unknown; qtyReceived: unknown; qtyReopened: unknown; qtyReplaced: unknown; po: { status: PurchaseOrderStatus } }
 
 /** Ordered minus landed, from the shared loader, so units a warehouse alignment already brought in are not offered again. */
 async function outstandingFor<T extends LineForOutstanding>(lines: T[]) {
   const byLine = await loadPurchaseOrderLineOutstandingQty(
     db,
-    lines.map((line) => ({ id: line.id, qty: line.qty as never, qtyReceived: line.qtyReceived as never, poStatus: line.po.status })),
+    lines.map((line) => ({ id: line.id, qty: line.qty as never, qtyReopened: line.qtyReopened as never, qtyReplaced: line.qtyReplaced as never, qtyReceived: line.qtyReceived as never, poStatus: line.po.status })),
   )
-  return (lineId: string) => requirePoLineOutstandingQty(byLine, lineId).qty
+  return (lineId: string) => requirePoLineOutstandingQty(byLine, lineId).total
 }
 
 /** Product cards in the order of `ids`; ids that do not exist are left out. */
@@ -224,6 +224,8 @@ export async function loadProductCards(ids: string[]): Promise<ProductCard[]> {
         productId: true,
         qty: true,
         qtyReceived: true,
+        qtyReopened: true,
+        qtyReplaced: true,
         expectedDelivery: true,
         po: { select: { id: true, reference: true, status: true, expectedDelivery: true, supplier: { select: { name: true } } } },
       },
@@ -287,6 +289,8 @@ const PO_SELECT = {
       productId: true,
       qty: true,
       qtyReceived: true,
+      qtyReopened: true,
+      qtyReplaced: true,
       description: true,
       product: { select: { sku: true, name: true, barcode: true } },
     },

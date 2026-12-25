@@ -43,7 +43,7 @@ const CASES: Array<[string, number, number, number, number, number, number]> = [
   ['over-received', 12, 0, 0, 0, 12, 0],
 ]
 const lineRows = CASES.map(([name, qtyReceived, qtyReturned], index) => ({
-  id: name, productId: `p${index}`, qty: '10', qtyReceived: String(qtyReceived), qtyReturned: String(qtyReturned),
+  id: name, productId: `p${index}`, qty: '10', qtyReceived: String(qtyReceived), qtyReturned: String(qtyReturned), qtyReopened: '0', qtyReplaced: '0',
   unitCostForeign: '1', unitCostBase: '1', totalForeign: '10', totalBase: '10', landedUnitCostBase: null, discountAmount: '0', sortOrder: index,
   product: { sku: name, name, type: 'SIMPLE', wmsProductLinks: [] },
 }))

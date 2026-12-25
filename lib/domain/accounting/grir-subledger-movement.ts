@@ -1,4 +1,5 @@
 import { Prisma } from '@/app/generated/prisma/client'
+import { purchaseOrderLineAwaitingReplacementQty, purchaseOrderLineCreditableReturnedQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { db } from '@/lib/db'
 import { goodsUnitCostAfterHeaderDiscount, headerDiscountFactorForPo } from '@/lib/domain/purchasing/landed-cost-allocation'
 import { roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
@@ -401,7 +402,7 @@ export async function returnCreditAllocation(
   scope?: ReadonlyMap<string, Decimal>,
 ): Promise<Map<string, Decimal>> {
   const input = { poId, netBase }
-  const allLines = await client.purchaseOrderLine.findMany({ where: { poId: input.poId }, select: { id: true, qtyReturned: true } })
+  const allLines = await client.purchaseOrderLine.findMany({ where: { poId: input.poId }, select: { id: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true } })
   const lines = scope ? allLines.filter((line) => scope.has(line.id)) : allLines
   const history = await client.grirSubledgerMovement.groupBy({
     by: ['poLineId', 'sourceType'],
@@ -417,14 +418,17 @@ export async function returnCreditAllocation(
     if (row.sourceType === 'SUPPLIER_CREDIT_NOTE') creditedQty.set(row.poLineId, (creditedQty.get(row.poLineId) ?? new Prisma.Decimal(0)).add(qty))
   }
   const billedUnit = await loadBilledUnitBaseByLine(client, lines.map((line) => line.id))
-  return allocateReturnCredit(lines.map((line) => ({
-    id: line.id,
-    billedNotReceived: Prisma.Decimal.max(0, (netQty.get(line.id) ?? new Prisma.Decimal(0)).neg()),
-    returnedNotCredited: scope
-      ? Prisma.Decimal.min(scope.get(line.id)!, toDecimal(line.qtyReturned).sub(creditedQty.get(line.id) ?? 0))
-      : toDecimal(line.qtyReturned).sub(creditedQty.get(line.id) ?? 0),
-    billedUnitBase: billedUnit.get(line.id) ?? new Prisma.Decimal(0),
-  })), input.netBase)
+  return allocateReturnCredit(lines.map((line) => {
+    // Units the supplier is to send again are neither awaiting a credit nor billed-and-missing for one to clear.
+    const uncredited = purchaseOrderLineCreditableReturnedQty({ qtyReturned: toDecimal(line.qtyReturned), qtyReopened: line.qtyReopened })
+      .sub(creditedQty.get(line.id) ?? 0)
+    return {
+      id: line.id,
+      billedNotReceived: Prisma.Decimal.max(0, (netQty.get(line.id) ?? new Prisma.Decimal(0)).neg().sub(purchaseOrderLineAwaitingReplacementQty(line))),
+      returnedNotCredited: scope ? Prisma.Decimal.min(scope.get(line.id)!, uncredited) : uncredited,
+      billedUnitBase: billedUnit.get(line.id) ?? new Prisma.Decimal(0),
+    }
+  }), input.netBase)
 }
 
 /**

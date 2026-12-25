@@ -6,7 +6,7 @@ import { computePrepaidReconciliation } from '@/lib/domain/purchasing/prepaid-re
 test('prepaid PO billed 100 / received 90 surfaces a shortfall of 10', () => {
   const summary = computePrepaidReconciliation({
     isPrepaidSupplier: true,
-    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 90, qtyReturned: 0 }],
+    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 90, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0 }],
     invoices: [{ lines: [{ poLineId: 'l1', qtyBilled: 100, totalBase: 1000 }] }],
   })
   assert.equal(summary.hasShortfall, true)
@@ -17,7 +17,7 @@ test('prepaid PO billed 100 / received 90 surfaces a shortfall of 10', () => {
 test('returns are NOT counted as non-delivery: billed 100, received 100, returned 10 → no shortfall', () => {
   const summary = computePrepaidReconciliation({
     isPrepaidSupplier: true,
-    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 100, qtyReturned: 10 }],
+    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 100, qtyReturned: 10, qtyReopened: 0, qtyReplaced: 0 }],
     invoices: [{ lines: [{ poLineId: 'l1', qtyBilled: 100, totalBase: 1000 }] }],
   })
   // All 100 were delivered (then 10 returned → handled by the auto credit note),
@@ -30,7 +30,7 @@ test('returns are NOT counted as non-delivery: billed 100, received 100, returne
 test('only genuine non-delivery counts; returns are ignored: billed 100, received 90, returned 5 → shortfall 10', () => {
   const summary = computePrepaidReconciliation({
     isPrepaidSupplier: true,
-    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 90, qtyReturned: 5 }],
+    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 90, qtyReturned: 5, qtyReopened: 0, qtyReplaced: 0 }],
     invoices: [{ lines: [{ poLineId: 'l1', qtyBilled: 100, totalBase: 1000 }] }],
   })
   // 10 never arrived (billed 100 − received 90); the 5 returned are not added.
@@ -42,7 +42,7 @@ test('only genuine non-delivery counts; returns are ignored: billed 100, receive
 test('pay-on-receipt (non-prepaid) supplier never surfaces the banner', () => {
   const summary = computePrepaidReconciliation({
     isPrepaidSupplier: false,
-    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 90, qtyReturned: 0 }],
+    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 90, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0 }],
     invoices: [{ lines: [{ poLineId: 'l1', qtyBilled: 100, totalBase: 1000 }] }],
   })
   assert.equal(summary.isPrepaidSupplier, false)
@@ -53,7 +53,7 @@ test('pay-on-receipt (non-prepaid) supplier never surfaces the banner', () => {
 test('fully reconciled prepaid PO (billed == net received) shows nothing', () => {
   const summary = computePrepaidReconciliation({
     isPrepaidSupplier: true,
-    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 100, qtyReturned: 0 }],
+    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 100, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0 }],
     invoices: [{ lines: [{ poLineId: 'l1', qtyBilled: 100, totalBase: 1000 }] }],
   })
   assert.equal(summary.hasShortfall, false)
@@ -63,7 +63,7 @@ test('fully reconciled prepaid PO (billed == net received) shows nothing', () =>
 test('under-billed prepaid PO (net received > billed) flags a balancing bill, no shortfall', () => {
   const summary = computePrepaidReconciliation({
     isPrepaidSupplier: true,
-    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 100, qtyReturned: 0 }],
+    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 100, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0 }],
     invoices: [{ lines: [{ poLineId: 'l1', qtyBilled: 80, totalBase: 800 }] }],
   })
   assert.equal(summary.hasShortfall, false)
@@ -73,7 +73,7 @@ test('under-billed prepaid PO (net received > billed) flags a balancing bill, no
 test('under-billed nets returns: received 100, returned 50, billed 50 → kept == billed, no balancing bill', () => {
   const summary = computePrepaidReconciliation({
     isPrepaidSupplier: true,
-    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 100, qtyReturned: 50 }],
+    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 100, qtyReturned: 50, qtyReopened: 0, qtyReplaced: 0 }],
     invoices: [{ lines: [{ poLineId: 'l1', qtyBilled: 50, totalBase: 500 }] }],
   })
   // 50 kept, 50 billed → balanced; ever-received (100) must NOT flag under-billed.
@@ -84,7 +84,7 @@ test('under-billed nets returns: received 100, returned 50, billed 50 → kept =
 test('freight/cost invoice lines with no poLineId are excluded from billed', () => {
   const summary = computePrepaidReconciliation({
     isPrepaidSupplier: true,
-    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 90, qtyReturned: 0 }],
+    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 90, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0 }],
     invoices: [{ lines: [
       { poLineId: 'l1', qtyBilled: 100, totalBase: 1000 },
       { poLineId: null, qtyBilled: 1, totalBase: 150 },
@@ -98,8 +98,8 @@ test('multi-line: only the shortfall line appears', () => {
   const summary = computePrepaidReconciliation({
     isPrepaidSupplier: true,
     lines: [
-      { id: 'l1', productId: 'p1', sku: 'A', qtyReceived: 90, qtyReturned: 0 },
-      { id: 'l2', productId: 'p2', sku: 'B', qtyReceived: 50, qtyReturned: 0 },
+      { id: 'l1', productId: 'p1', sku: 'A', qtyReceived: 90, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0 },
+      { id: 'l2', productId: 'p2', sku: 'B', qtyReceived: 50, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0 },
     ],
     invoices: [{ lines: [
       { poLineId: 'l1', qtyBilled: 100, totalBase: 1000 },
@@ -113,7 +113,7 @@ test('multi-line: only the shortfall line appears', () => {
 test('aggregates billed across multiple bills per line', () => {
   const summary = computePrepaidReconciliation({
     isPrepaidSupplier: true,
-    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 50, qtyReturned: 0 }],
+    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 50, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0 }],
     invoices: [
       { lines: [{ poLineId: 'l1', qtyBilled: 40, totalBase: 400 }] },
       { lines: [{ poLineId: 'l1', qtyBilled: 30, totalBase: 300 }] },

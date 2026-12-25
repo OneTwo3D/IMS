@@ -1,7 +1,7 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { grirJournalDate, loadGrirPoValuation, writeGrirMovement } from '@/lib/domain/accounting/grir-subledger-movement'
-import { loadPurchaseOrderLineLandedQty, requirePoLineLandedQty } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { loadPurchaseOrderLineLandedQty, purchaseOrderLineAwaitingReplacementQty, purchaseOrderLineCreditableReturnedQty, requirePoLineLandedQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { GRIR_BALANCE_SOURCE_TYPES, allocateReturnCredit, loadBilledUnitBaseByLine } from '@/lib/domain/accounting/grir-subledger-movement'
 import { resolveSupplierCreditNoteTransitBase } from '@/lib/domain/purchasing/supplier-credit-note'
 import { roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
@@ -59,7 +59,7 @@ export async function planGrirOpeningBalance(client: OpeningClient = db, options
     where: { type: { not: FREIGHT_ORDER_TYPE }, status: { notIn: ['DRAFT', 'CANCELLED'] } },
     select: {
       id: true, reference: true, supplierId: true,
-      lines: { select: { id: true, qtyReceived: true, qtyReturned: true } },
+      lines: { select: { id: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true } },
     },
     orderBy: { id: 'asc' },
   })
@@ -122,10 +122,11 @@ export async function planGrirOpeningBalance(client: OpeningClient = db, options
       const allocation = allocateReturnCredit(order.lines.map((line) => {
         const expectedBeforeCredit = requirePoLineLandedQty(landed, line.id).qty.sub(line.qtyReturned).sub(billedByLine.get(line.id) ?? 0)
         const credited = creditedByLine.get(line.id) ?? toDecimal(0)
+        const billedMissing = expectedBeforeCredit.neg().sub(credited).sub(purchaseOrderLineAwaitingReplacementQty(line))
         return {
           id: line.id,
-          billedNotReceived: expectedBeforeCredit.neg().sub(credited).gt(0) ? expectedBeforeCredit.neg().sub(credited) : toDecimal(0),
-          returnedNotCredited: toDecimal(line.qtyReturned).sub(credited),
+          billedNotReceived: billedMissing.gt(0) ? billedMissing : toDecimal(0),
+          returnedNotCredited: purchaseOrderLineCreditableReturnedQty({ qtyReturned: toDecimal(line.qtyReturned), qtyReopened: line.qtyReopened }).sub(credited),
           billedUnitBase: billedUnit.get(line.id) ?? toDecimal(0),
         }
       }), resolveSupplierCreditNoteTransitBase({

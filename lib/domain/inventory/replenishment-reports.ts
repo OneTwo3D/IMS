@@ -2,6 +2,7 @@ import { effectiveLineEta } from '@/lib/domain/purchasing/line-eta'
 import {
   loadPurchaseOrderLineOutstandingQty,
   requirePoLineOutstandingQty,
+  type PoLineQty,
   type PurchaseOrderLandedQtyClient,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { Prisma, ProductType, SalesOrderStatus, StockMovementType } from '@/app/generated/prisma/client'
@@ -224,8 +225,10 @@ type SaleMovementRow = {
 type OpenPoLineSourceRow = {
   id: string
   productId: string
-  qty: DecimalInput
+  qty: PoLineQty
   qtyReceived: DecimalInput
+  qtyReopened: PoLineQty
+  qtyReplaced: PoLineQty
   /** The line's own estimated delivery; null = it follows `po.expectedDelivery` (effectiveLineEta). */
   expectedDelivery?: Date | null
   po: {
@@ -740,6 +743,8 @@ async function loadOpenPoLines(client: ReplenishmentReportClient, filters: Stock
       productId: true,
       qty: true,
       qtyReceived: true,
+      qtyReopened: true,
+      qtyReplaced: true,
       expectedDelivery: true,
       po: {
         select: {
@@ -756,9 +761,9 @@ async function loadOpenPoLines(client: ReplenishmentReportClient, filters: Stock
   assertSourceLimit(lines.length, SOURCE_ROW_LIMIT, 'Replenishment open PO source rows')
   const outstanding = await loadPurchaseOrderLineOutstandingQty(
     client,
-    lines.map((line) => ({ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
+    lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
   )
-  return lines.map((line) => ({ ...line, outstandingQty: requirePoLineOutstandingQty(outstanding, line.id).qty }))
+  return lines.map((line) => ({ ...line, outstandingQty: requirePoLineOutstandingQty(outstanding, line.id).total }))
 }
 
 function inboundOpenPoByProduct(lines: OpenPoLineRow[]): Map<string, Prisma.Decimal> {

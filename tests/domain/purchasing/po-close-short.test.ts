@@ -21,7 +21,7 @@ function fakeTx(po: { status: PurchaseOrderStatus; lines: FakeLine[]; invoiceLin
       findUnique: async () => ({
         status: po.status,
         reference: 'PO-T',
-        lines: po.lines.map((l) => ({ id: l.id, qty: l.qty, qtyReceived: l.qtyReceived, product: { sku: l.sku } })),
+        lines: po.lines.map((l) => ({ id: l.id, qty: l.qty, qtyReceived: l.qtyReceived, qtyReopened: 0, qtyReplaced: 0, product: { sku: l.sku } })),
         freightCostLines: po.freight ?? [],
         landedCostLinks: [],
         invoices: [{ lines: po.invoiceLines ?? [] }],

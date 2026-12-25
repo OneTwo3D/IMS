@@ -11,8 +11,8 @@ import {
 } from '../lib/domain/inventory/transfer-landed-quantity.ts'
 import {
   resolvePurchaseOrderLineLandedQty,
-  resolvePurchaseOrderLineResidualQty,
-  type PurchaseOrderLineResidualQty,
+  purchaseOrderLineRemainder,
+  type PurchaseOrderLineRemainder,
 } from '../lib/domain/inventory/po-line-landed-quantity.ts'
 
 const auth = 'default' in authNs
@@ -166,7 +166,7 @@ function lineResidue(input: {
 }
 
 const NO_TRANSFER_LINES: ReadonlyMap<string, TransferLineResidualQty> = new Map()
-const NO_PURCHASE_LINES: ReadonlyMap<string, PurchaseOrderLineResidualQty> = new Map()
+const NO_PURCHASE_LINES: ReadonlyMap<string, PurchaseOrderLineRemainder> = new Map()
 
 test('planMintsoftAlignmentAllocations consumes the oldest open ASN capacity first', () => {
   assert.deepEqual(
@@ -665,15 +665,15 @@ function poResidue(input: {
   lineQty: number
   qtyReceived?: number
   wmsAsnLines?: Array<{ qtyAccountedViaSnapshot: number; qtyAccountedViaReceipt: number }>
-}): PurchaseOrderLineResidualQty {
-  return resolvePurchaseOrderLineResidualQty({
-    lineQty: input.lineQty,
-    landed: resolvePurchaseOrderLineLandedQty({
+}): PurchaseOrderLineRemainder {
+  return purchaseOrderLineRemainder(
+    { qty: input.lineQty, qtyReopened: 0, qtyReplaced: 0 },
+    resolvePurchaseOrderLineLandedQty({
       poLineId: input.poLineId,
       qtyReceived: input.qtyReceived ?? 0,
       wmsAsnLines: input.wmsAsnLines ?? [],
-    }),
-  })
+    }).qty,
+  )
 }
 
 test('planMintsoftAlignmentAllocations: an already-landed PO line offers no capacity however open its ASN row looks (o3d-papk)', () => {
@@ -746,7 +746,7 @@ test('planMintsoftAlignmentAllocations: a PO candidate with no line residue load
       transferLineResiduals: NO_TRANSFER_LINES,
       purchaseLineResiduals: NO_PURCHASE_LINES,
     }),
-    /no line-scope residual quantity was loaded for purchase-order line pl-missing/,
+    /no line-scope remainder was loaded for purchase-order line pl-missing/,
   )
 })
 

@@ -7,6 +7,7 @@ import {
   toDecimal,
   type DecimalInput,
 } from '@/lib/domain/math/decimal'
+import { purchaseOrderLineKeptQty, type PoLineQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 
 // ---------------------------------------------------------------------------
 // Purchase-order returns vs. supplier bills (audit-C4)
@@ -54,6 +55,8 @@ type PoLineInput = {
   sku?: string | null
   qtyReceived: DecimalInput
   qtyReturned: DecimalInput
+  qtyReopened: PoLineQty
+  qtyReplaced: PoLineQty
 }
 
 type InvoiceInput = {
@@ -97,7 +100,7 @@ export function computePurchaseOrderOverBilling(input: {
     const billed = billedByLine.get(poLine.id)
     if (!billed || billed.qty.lte(0)) continue
     // Clamp to 0: a corrupt qtyReturned > qtyReceived must not inflate over-billing.
-    const netReceived = Prisma.Decimal.max(subtractMoney(poLine.qtyReceived, poLine.qtyReturned), toDecimal(0))
+    const netReceived = purchaseOrderLineKeptQty({ ...poLine, qtyReceived: toDecimal(poLine.qtyReceived), qtyReturned: toDecimal(poLine.qtyReturned) })
     const overBilledQty = subtractMoney(billed.qty, netReceived)
     if (overBilledQty.lte(0)) continue
 

@@ -385,7 +385,7 @@ export async function getDashboardData(
       select: {
         subtotalBase: true,
         status: true,
-        lines: { select: { id: true, qty: true, qtyReceived: true, unitCostBase: true } },
+        lines: { select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, unitCostBase: true } },
       },
     }),
     db.salesOrder.findMany({
@@ -423,7 +423,7 @@ export async function getDashboardData(
   // One batched read: units the warehouse stock sync booked in are no longer still to come.
   const openPoOutstanding = await loadPurchaseOrderLineOutstandingQty(
     db,
-    openPOs.flatMap((po) => po.lines.map((l) => ({ id: l.id, qty: l.qty, qtyReceived: l.qtyReceived, poStatus: po.status }))),
+    openPOs.flatMap((po) => po.lines.map((l) => ({ id: l.id, qty: l.qty, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced, qtyReceived: l.qtyReceived, poStatus: po.status }))),
   )
 
   const inventoryValue = costLayers.reduce((s, cl) => s + Number(cl.remainingQty) * Number(cl.unitCostBase), 0)

@@ -157,7 +157,7 @@ test('withholdPoDetailCosts: lines, bills, credit notes, freight, landed cost al
     id: 'l1', productId: 'p1', sku: 'SKU-1', productName: 'Widget', imageUrl: null, barcode: null, description: null, notes: null, qty: 10,
     unitCostForeign: SENTINEL, unitCostBase: SENTINEL, discountStr: '5%', discountAmount: SENTINEL, totalForeign: SENTINEL, totalBase: SENTINEL,
     qtyReceived: 4, qtyBilled: 0, purchaseUnitId: null, purchaseUnitName: null, purchaseUnitStockName: null, purchaseUnitQty: null, qtyReturned: 0,
-    grossUnitCostBase: SENTINEL, qtyArrived: 4, qtyNotArrived: 6, qtyToReceive: 6, qtyRemaining: 4, sortOrder: 0, expectedDelivery: null, effectiveDelivery: null,
+    grossUnitCostBase: SENTINEL, qtyArrived: 4, qtyNotArrived: 6, qtyToReceive: 6, qtyRemaining: 4, qtyReopened: 0, qtyReplaced: 0, qtyKept: 4, qtyOrdinaryReceived: 4, qtyCreditableReturned: 0, sortOrder: 0, expectedDelivery: null, effectiveDelivery: null,
     taxRateId: null, taxRatePercent: null, taxRateName: null,
   }
   const detail = {

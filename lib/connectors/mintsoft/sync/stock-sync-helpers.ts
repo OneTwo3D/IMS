@@ -8,8 +8,8 @@ import {
   type WmsAsnLineResidualQty,
 } from '@/lib/domain/inventory/transfer-landed-quantity'
 import {
-  requirePurchaseOrderLineResidualQty,
-  type PurchaseOrderLineResidualQty,
+  requirePurchaseOrderLineRemainder,
+  type PurchaseOrderLineRemainder,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
 
 /**
@@ -380,7 +380,7 @@ export function planMintsoftAlignmentAllocations(input: {
    * transfer line); a candidate naming a PO line that is absent throws, for the same
    * reason as above.
    */
-  purchaseLineResiduals: ReadonlyMap<string, PurchaseOrderLineResidualQty>
+  purchaseLineResiduals: ReadonlyMap<string, PurchaseOrderLineRemainder>
 }): {
   allocations: MintsoftAlignmentAllocation[]
   unallocatedQty: number
@@ -428,7 +428,7 @@ export function planMintsoftAlignmentAllocations(input: {
     if (purchaseLineId != null) {
       let lineCapacity = purchaseLineCapacityRemaining.get(purchaseLineId)
       if (lineCapacity === undefined) {
-        lineCapacity = Math.max(0, requirePurchaseOrderLineResidualQty(input.purchaseLineResiduals, purchaseLineId).qtyNumber)
+        lineCapacity = Math.max(0, requirePurchaseOrderLineRemainder(input.purchaseLineResiduals, purchaseLineId).ordinarySigned.toNumber())
         purchaseLineCapacityRemaining.set(purchaseLineId, lineCapacity)
       }
       availableQty = Math.min(availableQty, lineCapacity)
