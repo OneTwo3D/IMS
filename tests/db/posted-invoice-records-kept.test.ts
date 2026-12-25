@@ -71,7 +71,7 @@ test('[db] retention keeps the posted codes of the posted invoice rows (a projec
   assert.equal(byId.has(prunable.id), false, 'an unrelated old shadow row is still pruned')
 })
 
-test('[db] every other row retention compacts still compacts to exactly {}; a second purge leaves a projection row untouched; a compacted posted row and a tombstone keep their origin record', { skip }, async (t) => {
+test('[db] every other row retention compacts keeps only its identity fields; a second purge leaves a projection row untouched; a compacted posted row and a tombstone keep their origin record', { skip }, async (t) => {
   const { db, Prisma, purgeExpiredData } = await load()
   const { readAccountingOriginRecord, carryAccountingOriginRecordFrom } = await import('../../lib/connectors/accounting-connection-provenance')
   const D = (v: string) => new Prisma.Decimal(v)
@@ -92,7 +92,9 @@ test('[db] every other row retention compacts still compacts to exactly {}; a se
     ids.push(row.id)
     return row.id
   }
-  // Asserted rows (a person typed the id) are compacted whatever their type: each must still become exactly {}.
+  // Asserted rows (a person typed the id) are compacted whatever their type: each keeps only what identifies it (retained-payload-evidence.ts),
+  // here the document id and the organisation, and no name or line.
+  const identity = { accountingInvoiceId: invoiceId, _connectionProvenance: 'org-1' }
   const asserted = { status: 'SYNCED', settlementBasis: 'OPERATOR_ASSERTION', externalTransactionId: `x-${randomUUID()}` }
   const creditNote = await mk({ ...asserted, type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund' })
   const purchase = await mk({ ...asserted, type: 'PURCHASE_INVOICE', referenceType: 'PurchaseInvoice' })
@@ -105,9 +107,9 @@ test('[db] every other row retention compacts still compacts to exactly {}; a se
   await purgeExpiredData()
   const rows = new Map((await db.accountingSyncLog.findMany({ where: { id: { in: ids } }, select: { id: true, payload: true, payloadAccountNets: true, connectionProvenance: true, backReferenceEvidenceCompactedAt: true } })).map((r) => [r.id, r]))
   for (const [name, id] of [['credit note', creditNote], ['purchase invoice', purchase], ['non-xero invoice', otherConnector], ['non-order invoice update', otherReference]] as const) {
-    assert.deepEqual(rows.get(id)?.payload, {}, `${name} compacts to exactly {}`)
+    assert.deepEqual(rows.get(id)?.payload, identity, `${name} keeps its identity fields only`)
   }
-  assert.deepEqual(rows.get(journal)?.payload, {}, 'a journal compacts to exactly {} (its summary is kept in payloadAccountNets)')
+  assert.deepEqual(rows.get(journal)?.payload, identity, 'a journal keeps its identity fields only (its summary is kept in payloadAccountNets)')
   assert.ok(rows.get(journal)?.payloadAccountNets, 'the journal summary is written')
   // The two kept shapes still answer the origin check, and the origin travels onto a follow-up.
   for (const id of [posted, tomb]) {
