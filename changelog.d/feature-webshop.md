@@ -54,5 +54,6 @@
 - Documentation corrections: every new order given up after an error blocks the cart comparison, trade account or not; the WooCommerce help no longer says the reconcile sync makes up for every delivery refused during an upgrade.
 - The cart comparison page and its help say that judging a given-up order again asks the shipping and duty providers, and that a duty request is billed.
 - `npm run cart:compare -- --live --order` says what a given-up order lacks (shop link, creation date) when it cannot be judged again, instead of saying it was not given up.
-- Two new, empty tables for shop baskets and their lines (expand-only). Nothing uses them yet.
+- Two new tables for shop baskets and their lines (expand-only).
 - `npm run cart:compare -- --live --order` names by its sales order id an order that cannot be judged again where its number names more than one order. The WooCommerce help says that cancellations and trashing reach only orders not yet despatched.
+- A basket service on those tables: guest and customer baskets with a version per write, expiry 30 or 90 days ahead, checked input with a typed reason for every refusal, and quoting through the cart engine. No price is stored. Nothing calls it yet.

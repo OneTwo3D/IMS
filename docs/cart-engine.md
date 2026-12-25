@@ -486,12 +486,50 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 
 ## Basket tables
 
-`carts` and `cart_lines` hold the shop's baskets (models `Cart` and `CartLine`). Nothing reads or writes them yet. A basket stores no price.
+`carts` and `cart_lines` hold the shop's baskets (models `Cart` and `CartLine`). Only the basket service (below) writes them, and nothing calls it yet. A basket stores no price.
 
 - A basket has exactly one owner: `customer_id` or `guest_token_hash` (the hash of a guest's random token). `channel` is the sales channel it was made through (`web` unless set otherwise), a lower-case word of at most 32 characters. `status` is `ACTIVE`, `CONVERTED` or `EXPIRED`.
 - A line holds a product id, a quantity of 1 to 9999 and its 0-based `position` in the basket, which no other line of the basket has; lines are read in that order, and positions are meant to run 0, 1, 2 without gaps (the database does not enforce that). One product may be on two lines.
 - `customer_id` and `product_id` are not foreign keys: a guest's basket must not block deleting a product, so a line can name a product that no longer exists. Deleting a basket deletes its lines.
 - `customer_type` is `private` or `business`. The database enforces the single owner, the customer type, the channel, the quantity and the position by `CHECK` constraints.
+
+## Basket service
+
+`lib/domain/cart/basket/service.ts` creates, reads, changes and quotes baskets (`createCart`, `getCart`, `replaceCartLines`, `updateCart`, `quoteCart`); `cartToQuoteInput` turns a basket into the input of `quote`. Nothing calls it yet. It logs nothing.
+
+**Ownership.** A basket is a customer's or a guest's. A guest gets a random token of 64 hex characters once, from `createCart`; only its SHA-256 is stored. A wrong token, another customer, a guest asking for a customer's basket and an id that does not exist all get the same `not_found`. A customer who does not exist and one who was anonymised cannot open a basket, and get the same answer.
+
+**Channel and currency.** The channel is given at creation (`web` if left out) and never changes. A currency is accepted when it is active in the currencies table; the base currency always is.
+
+**Version.** Every write runs in one transaction that locks the basket's row and compares the `version` the caller read. A write adds 1, also one that changes nothing. A stale version is `conflict`, with `currentVersion`, and writes nothing. Reads take no lock, and `quoteCart` holds no transaction while the quote runs.
+
+**Expiry.** Every write sets `expiresAt` 30 days ahead for a guest and 90 for a customer. A basket past that moment reads as `EXPIRED`, also before a job has marked it. An `EXPIRED` or `CONVERTED` basket can be read and quoted by its owner; a write to it is `not_found`.
+
+**Lines and patches.** `replaceCartLines` replaces all lines: one product is one line, with its quantities added, in the order of first appearance, at positions 0, 1, 2. `updateCart` changes the keys it is given; `contact` and each address are replaced whole, and `null` clears an address. The chosen shipping option stays when the address, currency or lines change: the quote answers `shipping_option_unknown` where it no longer applies. A product id is not looked up: the quote answers `product_unavailable`.
+
+**Bounds.** At most 200 lines, after merging, of 1 to 9999 each; at most 20 codes of at most 64 characters, a repeat without regard to case dropped; name 200, e-mail 254, phone 50, VAT number and EORI 40, each address part, shipping option id and product id 200 characters. A country is two upper-case letters, an e-mail has the form `x@y.z`. Text is trimmed, empty is null, control characters are refused.
+
+**Refusals** carry `code` and `message`, never an entered value.
+
+| `code` | Meaning |
+| --- | --- |
+| `not_found` | No basket of the caller by that id, or one that can no longer be written. |
+| `conflict` | The version is stale; `currentVersion` is the stored one. |
+| `invalid` | `details` lists every fault of the call as `{ field, why }`; nothing was written. |
+| `checkout_in_progress` | Kept for checkout; no call answers it yet. |
+
+`field` is a path (`lines.2.quantity`, `codes.0`, `shipTo.postcode`, `currency`, `customerId`, `channel`, `expectedVersion`, `patch`); a position in `lines` or `codes` is the one in the call, and a merged quantity is named by the product's first line.
+
+| `why` | Meaning |
+| --- | --- |
+| `required` | Absent, null or empty where a value is needed. |
+| `format` | The wrong type, a form that is not accepted, or a control character. |
+| `not_whole` | A number with a fraction. |
+| `out_of_range` | A number below or above its bounds. |
+| `too_long`, `too_many` | Over a bound above. |
+| `unknown_key` | The object at `field` (an address, `contact` or `patch`) has a key that is not its own; the key is not repeated. |
+| `unknown` | No record of that id can own a basket. |
+| `not_enabled` | The currency is not active. |
 
 ## The staff test quote
 

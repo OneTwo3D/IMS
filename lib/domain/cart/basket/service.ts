@@ -1,0 +1,215 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+
+import type { Prisma } from '@/app/generated/prisma/client'
+import { resolveBaseCurrencyCode } from '@/lib/base-currency'
+import { db } from '@/lib/db'
+import { CustomerAnonymisedError, lockCustomerForOrderLink } from '@/lib/domain/erasure/customer-link'
+import { quote, type QuoteDeps } from '../quote/gather-facts'
+import type { Quote, QuoteAddress, QuoteInput } from '../quote/types'
+import { checkChannel, checkCurrencyCode, checkLines, checkPatch, checkVersion, storedAddress, type CartFault } from './input'
+
+/**
+ * THE SHOP'S BASKETS (docs/cart-engine.md, "Basket service"). A basket stores no price: it is priced by `quote` alone. Every write runs in one
+ * transaction that locks the basket's row and compares the version the caller read. Nothing here logs, and no refusal holds an entered value.
+ */
+
+export const GUEST_CART_DAYS = 30
+export const CUSTOMER_CART_DAYS = 90
+
+export type CartOwner = { kind: 'customer'; customerId: string } | { kind: 'guest'; token: string }
+
+export type CartView = {
+  id: string; owner: 'customer' | 'guest'; customerId: string | null; channel: string; currency: string
+  customerType: 'private' | 'business'; vatNumber: string | null; eori: string | null
+  contact: { name: string | null; email: string | null; phone: string | null }; shipTo: QuoteAddress | null; billTo: QuoteAddress | null
+  codes: string[]; shippingOptionId: string | null; lines: { productId: string; quantity: number }[]
+  status: 'ACTIVE' | 'CONVERTED' | 'EXPIRED'; version: number; expiresAt: string
+}
+
+export type CartPatch = Partial<Pick<CartView, 'currency' | 'customerType' | 'vatNumber' | 'eori' | 'contact' | 'shipTo' | 'billTo' | 'codes' | 'shippingOptionId'>>
+
+export type CartFailure = {
+  ok: false
+  code: 'not_found' | 'conflict' | 'invalid' | 'checkout_in_progress' // the last: kept for checkout, no call answers it yet
+  message: string
+  details?: CartFault[] // of 'invalid': every fault of the call
+  currentVersion?: number // of 'conflict'
+}
+export type CartResult<T> = { ok: true; value: T } | CartFailure
+
+const DAY_MS = 86_400_000
+const TX_OPTIONS = { maxWait: 10_000, timeout: 20_000 } as const
+
+const notFound = (): CartFailure => ({ ok: false, code: 'not_found', message: 'No such basket.' })
+const conflict = (currentVersion: number): CartFailure => ({ ok: false, code: 'conflict', message: 'The basket has changed since it was read.', currentVersion })
+const invalid = (details: CartFault[]): CartFailure => ({ ok: false, code: 'invalid', message: 'Some values of the request are not accepted.', details })
+
+const WITH_LINES = { lines: { select: { productId: true, quantity: true }, orderBy: { position: 'asc' } } } satisfies Prisma.CartInclude
+type CartRow = Prisma.CartGetPayload<{ include: typeof WITH_LINES }>
+
+const hashToken = (token: string) => createHash('sha256').update(token).digest('hex')
+const expiryFrom = (now: Date, customerId: string | null) => new Date(now.getTime() + (customerId === null ? GUEST_CART_DAYS : CUSTOMER_CART_DAYS) * DAY_MS)
+
+/** The one answer to "is this the caller's basket", for guests and customers alike. */
+function ownedBy(row: CartRow, owner: CartOwner): boolean {
+  if (owner.kind === 'customer') return row.customerId !== null && row.customerId === owner.customerId
+  if (row.guestTokenHash === null) return false
+  const stored = Buffer.from(row.guestTokenHash)
+  const given = Buffer.from(hashToken(owner.token))
+  return stored.length === given.length && timingSafeEqual(stored, given)
+}
+
+/** A basket past its date counts as expired before any job has marked it. */
+const statusAt = (row: CartRow, now: Date): CartView['status'] => (row.status === 'ACTIVE' && row.expiresAt <= now ? 'EXPIRED' : row.status)
+
+function viewOf(row: CartRow, now: Date): CartView {
+  return {
+    id: row.id,
+    owner: row.customerId === null ? 'guest' : 'customer',
+    customerId: row.customerId,
+    channel: row.channel,
+    currency: row.currency,
+    customerType: row.customerType === 'business' ? 'business' : 'private', // the database takes no other value
+    vatNumber: row.vatNumber,
+    eori: row.eori,
+    contact: { name: row.contactName, email: row.contactEmail, phone: row.contactPhone },
+    shipTo: storedAddress(row.shipTo),
+    billTo: storedAddress(row.billTo),
+    codes: row.codes,
+    shippingOptionId: row.shippingOptionId,
+    lines: row.lines.map(({ productId, quantity }) => ({ productId, quantity })),
+    status: statusAt(row, now),
+    version: row.version,
+    expiresAt: row.expiresAt.toISOString(),
+  }
+}
+
+/** Postgres takes no NUL in a text value: such an id names no basket. */
+const isId = (id: string) => !id.includes('\u0000')
+
+/** Active in the currencies table, as the order forms require; the base currency always counts, as their lists have it. */
+async function isEnabledCurrency(code: string): Promise<boolean> {
+  if (code === (await resolveBaseCurrencyCode(db))) return true
+  return (await db.currency.findUnique({ where: { code }, select: { active: true } }))?.active === true
+}
+
+async function checkEnabled(code: string | null | undefined, faults: CartFault[]): Promise<void> {
+  if (typeof code === 'string' && !(await isEnabledCurrency(code))) faults.push({ field: 'currency', why: 'not_enabled' })
+}
+
+/** Under the customer's row lock, so that an erasure cannot pass between the check and the insert. */
+async function canOwnABasket(tx: Prisma.TransactionClient, customerId: string): Promise<boolean> {
+  if (!isId(customerId)) return false
+  try {
+    await lockCustomerForOrderLink(tx, customerId)
+  } catch (error) {
+    if (error instanceof CustomerAnonymisedError) return false
+    throw error
+  }
+  return (await tx.customer.findUnique({ where: { id: customerId }, select: { id: true } })) !== null
+}
+
+export async function createCart(input: {
+  owner: { kind: 'customer'; customerId: string } | { kind: 'guest' }
+  currency: string
+  channel?: string
+}): Promise<CartResult<{ cart: CartView; guestToken: string | null }>> {
+  const faults: CartFault[] = []
+  const currency = checkCurrencyCode(input.currency, faults)
+  const channel = checkChannel(input.channel, faults)
+  await checkEnabled(currency, faults)
+  const customerId = input.owner.kind === 'customer' ? input.owner.customerId : null
+  const guestToken = customerId === null ? randomBytes(32).toString('hex') : null
+  const now = new Date()
+
+  return db.$transaction(async (tx) => {
+    if (customerId !== null && !(await canOwnABasket(tx, customerId))) faults.push({ field: 'customerId', why: 'unknown' })
+    if (faults.length > 0) return invalid(faults)
+    const row = await tx.cart.create({
+      data: { customerId, guestTokenHash: guestToken === null ? null : hashToken(guestToken), channel, currency: currency!, expiresAt: expiryFrom(now, customerId) },
+      include: WITH_LINES,
+    })
+    return { ok: true as const, value: { cart: viewOf(row, now), guestToken } }
+  }, TX_OPTIONS)
+}
+
+/** The basket and its lines as of one moment, without a lock. */
+async function readCart(id: string, owner: CartOwner, now: Date): Promise<CartResult<CartView>> {
+  if (!isId(id)) return notFound()
+  // One snapshot: the lines are a second statement, and a write could commit between the two.
+  const [row] = await db.$transaction([db.cart.findUnique({ where: { id }, include: WITH_LINES })], { isolationLevel: 'RepeatableRead' })
+  return row && ownedBy(row, owner) ? { ok: true, value: viewOf(row, now) } : notFound()
+}
+
+export async function getCart(id: string, owner: CartOwner): Promise<CartResult<CartView>> {
+  return readCart(id, owner, new Date())
+}
+
+/** One write of an active basket: `change` writes what is its own, then the version goes up by one and the expiry moves on. */
+async function writeCart(
+  id: string,
+  owner: CartOwner,
+  expectedVersion: number,
+  change: (tx: Prisma.TransactionClient) => Promise<Prisma.CartUpdateInput>,
+): Promise<CartResult<CartView>> {
+  if (!isId(id)) return notFound()
+  return db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "carts" WHERE "id" = ${id} FOR UPDATE`
+    const now = new Date()
+    const row = await tx.cart.findUnique({ where: { id }, include: WITH_LINES })
+    if (!row || !ownedBy(row, owner) || statusAt(row, now) !== 'ACTIVE') return notFound()
+    if (row.version !== expectedVersion) return conflict(row.version)
+    const data = await change(tx)
+    const written = await tx.cart.update({
+      where: { id },
+      data: { ...data, version: { increment: 1 }, expiresAt: expiryFrom(now, row.customerId) },
+      include: WITH_LINES,
+    })
+    return { ok: true as const, value: viewOf(written, now) }
+  }, TX_OPTIONS)
+}
+
+export async function replaceCartLines(id: string, owner: CartOwner, expectedVersion: number, lines: { productId: string; quantity: number }[]): Promise<CartResult<CartView>> {
+  const faults: CartFault[] = []
+  checkVersion(expectedVersion, faults)
+  const merged = checkLines(lines, faults)
+  if (faults.length > 0) return invalid(faults)
+  return writeCart(id, owner, expectedVersion, async (tx) => {
+    // All out, then all in: no new line meets an old one on (cart_id, position).
+    await tx.cartLine.deleteMany({ where: { cartId: id } })
+    await tx.cartLine.createMany({ data: merged.map((line, position) => ({ cartId: id, position, ...line })) })
+    return {}
+  })
+}
+
+export async function updateCart(id: string, owner: CartOwner, expectedVersion: number, patch: CartPatch): Promise<CartResult<CartView>> {
+  const faults: CartFault[] = []
+  checkVersion(expectedVersion, faults)
+  const data = checkPatch(patch, faults)
+  await checkEnabled(data.currency as string | undefined, faults)
+  if (faults.length > 0) return invalid(faults)
+  return writeCart(id, owner, expectedVersion, async () => data)
+}
+
+export function cartToQuoteInput(cart: CartView, pricedAt: Date): QuoteInput {
+  return {
+    lines: cart.lines.map(({ productId, quantity }) => ({ productId, quantity })),
+    customer: cart.customerId === null ? { kind: 'guest' } : { kind: 'customer', customerId: cart.customerId },
+    customerType: cart.customerType,
+    vatNumber: cart.vatNumber,
+    eori: cart.eori,
+    shipTo: cart.shipTo,
+    billTo: cart.billTo,
+    currency: cart.currency,
+    codes: [...cart.codes],
+    shippingOptionId: cart.shippingOptionId,
+    pricedAt: pricedAt.toISOString(),
+  }
+}
+
+/** The quote calls providers: the basket is read first and nothing is held while the quote runs. */
+export async function quoteCart(id: string, owner: CartOwner, deps: QuoteDeps, now: Date): Promise<CartResult<{ cart: CartView; quote: Quote }>> {
+  const read = await readCart(id, owner, now)
+  if (!read.ok) return read
+  return { ok: true, value: { cart: read.value, quote: await quote(cartToQuoteInput(read.value, now), deps) } }
+}
