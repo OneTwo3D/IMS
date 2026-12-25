@@ -18,6 +18,8 @@ export type NoRefundCloseFacts = {
   status: string
   archived: boolean
   refundStatus: string
+  /** An EU withdrawal request holds the order and is not approved. */
+  withdrawalUndecided: boolean
   /** `isInvoiceGoneDeferral` of the order's deferral columns. */
   invoiceGone: boolean
   /** The order's warehouse push link, if any (state and whether the warehouse holds an order for it). */
@@ -112,8 +114,13 @@ export function assessWarehouseOrderFinished(link: NoRefundCloseWmsLink, thenDo 
 /** The `action` of the activity-log entry the close writes. It is only the entry the operator reads: a repeated close is recognised by the durable `noRefundClosedAt` column, not by this row. */
 export const NO_REFUND_CLOSE_ACTION = 'closed_without_refund_invoice_gone'
 
+export const NO_REFUND_CLOSE_WITHDRAWAL_REFUSAL =
+  'This order is under an EU withdrawal hold, so it cannot be closed without a refund. If the request was rejected or otherwise resolved, use Release withdrawal hold on the order, then close it. If it is not decided yet, decide it in WooCommerce first.'
+
 export function assessNoRefundClose(facts: NoRefundCloseFacts): NoRefundCloseAssessment {
   if (facts.archived) return { eligible: false, reason: 'This order is archived; unarchive it before closing it.' }
+  // Before the status: a held order is told what releasing the hold depends on.
+  if (facts.withdrawalUndecided) return { eligible: false, reason: NO_REFUND_CLOSE_WITHDRAWAL_REFUSAL }
   if (!NO_REFUND_CLOSE_FROM_STATUSES.has(facts.status)) {
     return {
       eligible: false,

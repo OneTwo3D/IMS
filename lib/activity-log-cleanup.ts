@@ -1,4 +1,5 @@
 import { db } from '@/lib/db'
+import { ALLOCATION_ROUNDED_AWAY_ACTION } from '@/lib/domain/accounting/allocation-rounding-record'
 import { expectedDisposableDatabaseMarker } from '@/lib/disposable-database-marker'
 import { WC_WITHDRAWAL_NOT_IMPORTED_ACTION } from '@/lib/connectors/woocommerce/order-status-filter'
 import { DIRECT_CREATE_PENDING_ACTION } from '@/lib/fulfillment/pre-fulfilment-reallocation'
@@ -110,6 +111,10 @@ const RETAINED_ACTIONS = [
   // The "told the operator once" record of a withdrawn shop order that was not imported: the order is re-offered every sweep, so ageing the
   // row out repeats the warning. Bounded: one row per order and withdrawal status.
   WC_WITHDRAWAL_NOT_IMPORTED_ACTION,
+  // A reservation removal worth under half a penny posts nothing; this INFO row is the only record of the amount, and the closing sweep reads it
+  // however much later. Aged out, the sweep no longer sees the remainder as rounding and the order keeps its Group A2 stamp, so units reserved
+  // afterwards are never reclassified. Bounded: one row per such removal.
+  ALLOCATION_ROUNDED_AWAY_ACTION,
 ]
 
 /**

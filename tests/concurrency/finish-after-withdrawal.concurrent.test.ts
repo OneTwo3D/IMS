@@ -306,6 +306,35 @@ for (const status of ['ALLOCATED', 'PROCESSING'] as const) {
   })
 }
 
+// A warehouse despatch retried after every parcel has left: it is the path that ships the order with no parcel to move.
+for (const decided of [false, true]) {
+  test(`warehouse despatch of a finished parcel set, withdrawal ${decided ? 'approved: ships the order without a completion' : 'undecided: refused until the hold is released'}`, { skip }, async (t) => {
+    await withShopOrder({}, async (s) => {
+      await partShippedRestRefunded(t, s, 'ALLOCATED')
+      if (decided) await approve(s)
+      else await s.db.salesOrder.update({ where: { id: s.orderId }, data: { withdrawalHoldAt: new Date() } })
+      const { applyExternalFulfillmentUpdate } = await import('@/lib/fulfillment/external-fulfillment')
+      const despatch = () => applyExternalFulfillmentUpdate({ source: 'mintsoft', lookup: { orderId: s.orderId }, targetShipmentStatus: 'SHIPPED' })
+      const first = await despatch()
+      if (!decided) {
+        assert.equal(first.success, false)
+        assert.equal(first.success ? '' : first.refusal, 'shipment_status_transition_failed')
+        assert.match(first.success ? '' : first.error, /EU withdrawal hold/)
+        assert.equal((await orderOf(s)).status, 'ALLOCATED')
+        assert.deepEqual(await operations(s), [])
+        await s.db.salesOrder.update({ where: { id: s.orderId }, data: { withdrawalHoldAt: null } })
+        const retried = await despatch()
+        assert.equal(retried.success, true, retried.success ? '' : retried.error)
+      } else {
+        assert.equal(first.success, true, first.success ? '' : first.error)
+      }
+      assert.equal((await orderOf(s)).status, 'SHIPPED')
+      assert.deepEqual(await operations(s), decided ? [] : ['order.complete'])
+      assert.equal((await checkShopWarnings(s)).length, decided ? 1 : 0)
+    })
+  })
+}
+
 // The storefront's own sync and the delivery jobs carry an internal token: the refusal is for staff only.
 for (const token of ['INTERNAL_STATUS_TRANSITION_BYPASS', 'INTERNAL_STATUS_TRANSITION_AUTH_ONLY'] as const) {
   test(`undecided withdrawal: a move carrying ${token} is not refused`, { skip }, async (t) => {
