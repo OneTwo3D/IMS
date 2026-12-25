@@ -359,7 +359,7 @@ test('stock adjustments: reason and unit cost required (switch on) and unchanged
     assert.equal(flipped2.success, true, JSON.stringify(flipped2))
   })
 
-  await t.test('MED-3: ON refuses to edit a supplier return, a stock-count variance and a Mintsoft align-down; OFF does not refuse them for that reason', async () => {
+  await t.test('MED-3: ON and OFF both refuse to edit a supplier return, a stock-count variance and a Mintsoft align-down', async () => {
     const w = await warehouse('nonplain')
     for (const [label, referenceType] of [['ret', 'PurchaseReturn'], ['cnt', 'StockCount'], ['wms', 'WmsSyncJob']] as const) {
       const p = await product(`nonplain-${label}`)

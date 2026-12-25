@@ -148,7 +148,7 @@ export function adjustmentEditRefusal(movement: { referenceType: string | null; 
   const { referenceType, referenceId } = movement
   if (referenceType === null && referenceId === null) return null
   const [kind, remedy] = referenceType === 'PurchaseReturn'
-    ? ['a supplier return', 'Correct it from the purchase order it was returned against. To correct only the stock on hand, enter a new stock adjustment.']
+    ? ['a supplier return', 'It cannot be reversed either. To correct the stock on hand, enter a new stock adjustment.']
     : referenceType === 'StockCount'
     ? ['a stock-count variance', 'Correct it with a new count under Stock Control > Stock Counts, or enter a compensating stock adjustment.']
     : referenceType === 'WmsSyncJob'

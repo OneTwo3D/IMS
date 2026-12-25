@@ -42,7 +42,7 @@ const db = {
 mock.module('@/lib/db', { namedExports: { db } })
 
 const DOCUMENT_MOVEMENTS = [
-  { referenceType: 'PurchaseReturn', referenceId: 'r1', says: /supplier return[\s\S]*purchase order/i },
+  { referenceType: 'PurchaseReturn', referenceId: 'r1', says: /supplier return[\s\S]*new stock adjustment/i },
   { referenceType: 'StockCount', referenceId: 'c1', says: /stock-count variance[\s\S]*Stock Counts/i },
   { referenceType: 'WmsSyncJob', referenceId: 'j1', says: /align-down[\s\S]*warehouse system/i },
   { referenceType: 'SomethingElse', referenceId: 's1', says: /another process[\s\S]*compensating stock adjustment/i },

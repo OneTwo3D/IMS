@@ -35,7 +35,7 @@ The page also offers **Import Opening Stock** (a CSV of `sku`, `warehouseCode`, 
 
 The history also lists stock movements that belong to another document. These cannot be edited here, whatever the settings: the pencil is greyed out, and the reason is shown when you hover over it (on a phone it is written under the row).
 
-- **Supplier return**: correct it from the purchase order it was returned against. To correct only the stock on hand, enter a new stock adjustment.
+- **Supplier return**: it cannot be edited or reversed here. To correct the stock on hand, enter a new stock adjustment.
 - **Stock-count variance**: correct it with a new count under **Stock Control > Stock Counts**, or enter a compensating stock adjustment.
 - **Mintsoft align-down**: check the figure in Mintsoft, then enter a compensating stock adjustment.
 
