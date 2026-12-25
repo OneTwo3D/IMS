@@ -40,6 +40,7 @@ export const UNGUARDED_FREE_TEXT: Readonly<Record<string, string>> = {
   'ReturnCase.customerNote': 'the returns service is the only writer; it takes the order lock and stores null on an erased order, and the erasure clears it under that lock',
   'ReturnCase.staffNote': 'the returns service is the only writer; it takes the order lock and stores null on an erased order, and the erasure clears it under that lock',
   'ReturnCase.customerReason': 'the returns service is the only writer; it takes the order lock and stores null on an erased order, and the erasure clears it under that lock',
+  'ReturnCase.requestFingerprint': 'a hash, written by the returns service under the order lock (empty on an erased order) and emptied by the erasure',
   'ReturnCaseAmount.note': 'the returns service is the only writer; it takes the order lock and stores null on an erased order, and the erasure clears it under that lock',
   'EmailOutbox.lastError': 'guarded in the drain (recipient refusal and invalid-recipient write under the order lock) and cleared by the reconcile pass',
   'StockMovement.note': 'system-written at shipment with the order reference only; cleared by the erasure',

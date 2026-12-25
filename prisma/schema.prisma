@@ -7662,6 +7662,8 @@ model ReturnCaseLine {
   componentProductId String?
   reasonId           String?
   requestedQty       Decimal          @db.Decimal(12, 4)
+  /// What the request said about these units: stop them (CANCEL) or take them back (RETURN). NULL when it did not say.
+  requestedRoute     ReturnCaseRoute?
   /// NULL until the case is decided.
   route              ReturnCaseRoute?
   approvedQty        Decimal?         @db.Decimal(12, 4)
