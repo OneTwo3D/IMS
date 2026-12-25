@@ -214,6 +214,8 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
       notes: notes || null,
       reasonId: input.reasonId ?? null,
       outcome: input.outcome ?? null,
+      // Booked is not posted: the return is listed as waiting until someone marks the parcel as sent.
+      state: 'AWAITING_SHIPMENT',
       lines: {
         create: linesWithQty.map((rl) => ({
           poLineId: rl.poLineId,

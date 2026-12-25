@@ -45,6 +45,7 @@ const routeCases = [
   { path: '/manufacturing', heading: 'Manufacturing' },
   { path: '/sales/contacts', heading: 'Customers' },
   { path: '/purchase-orders/suppliers', heading: 'Suppliers' },
+  { path: '/purchase-orders/supplier-returns', heading: 'Supplier Returns' },
   { path: '/settings/company', heading: 'Company Settings' },
   { path: '/settings/accounting', heading: 'Accounting Settings' },
   { path: '/settings/backup', heading: 'Backup & Restore' },

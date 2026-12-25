@@ -359,6 +359,11 @@ export type PoReturn = {
   reason: string | null
   notes: string | null
   returnedAt: string
+  /** Null on a return booked before shipping was recorded. */
+  state: 'AWAITING_SHIPMENT' | 'SHIPPED' | null
+  shippedAt: string | null
+  carrier: string | null
+  trackingNumber: string | null
   lines: {
     id: string
     poLineId: string
@@ -965,6 +970,10 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
           reason: true,
           notes: true,
           returnedAt: true,
+          state: true,
+          shippedAt: true,
+          carrier: true,
+          trackingNumber: true,
           lines: {
             select: {
               id: true,
@@ -1218,6 +1227,10 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
       reason: r.reason,
       notes: r.notes,
       returnedAt: r.returnedAt.toISOString(),
+      state: r.state,
+      shippedAt: r.shippedAt?.toISOString() ?? null,
+      carrier: r.carrier,
+      trackingNumber: r.trackingNumber,
       lines: r.lines.map((rl) => ({
         id: rl.id,
         poLineId: rl.poLineId,

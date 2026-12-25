@@ -47,6 +47,7 @@ test('CENSUS 1: every file that RENDERS a PDF document is classified', () => {
     'app/api/credit-note/[id]/route.ts': EXEMPT('credit note for a recorded refund: prints the refund lines and its credit, not an order total'),
     'lib/purchase-rfq-pdf.ts': EXEMPT('request for quotation to a supplier (shared by the route and the email): no sales order'),
     'lib/purchase-order-pdf.ts': EXEMPT('purchase order to a supplier (shared by the route, the email and the preview): no customer, no sales order'),
+    'lib/purchasing/supplier-returns-note.ts': EXEMPT('returns note to a supplier: SKUs and quantities, no prices, no customer, no sales order'),
   }
   const found = grepFiles('createPdfDocument\\(')
   const guarded = Object.values(table).filter((v) => v.guarded).length
