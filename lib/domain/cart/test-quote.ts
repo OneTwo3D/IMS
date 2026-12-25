@@ -11,7 +11,7 @@ import { wooCatalogueSource } from './providers/woo-catalogue'
 import { wooCouponsSource } from './providers/woo-reference'
 import { wooShopSources } from './quote/live-deps'
 import { quote, type QuoteDeps } from './quote/gather-facts'
-import { isDutyConfigStored, readDutyConfig } from './settings'
+import { isDutyConfigStored, readDutyConfig, readStoredEuFeeSettings } from './settings'
 import type { EuFeeConfigFact } from './quote/steps/duty-fees'
 import type { DutyConfigFact, Quote, QuoteInput } from './quote/types'
 
@@ -19,13 +19,21 @@ import type { DutyConfigFact, Quote, QuoteInput } from './quote/types'
  * THE STAFF TEST QUOTE. Rules, coupons, customer roles, the catalogue and store-credit balances are the connected shop's, read only. Shipping and
  * duty are what the person types (`providers: 'test'`), or what Calcurates and Dutify answer (`'live'`, each counted against its daily allowance;
  * Dutify bills each request, and its answers are kept for a day). The business identifier check is always what the person types: there is no live
- * check yet. With live providers the stored duty settings apply once they are entered, else and with typed values the test settings below. No
- * basket, quote or address is stored or logged.
+ * check yet. With live providers the stored duty settings apply once they are entered, else and with typed values the test settings below. EU fee
+ * settings are the stored ones with live providers (none stored: no fee figure), the module's defaults with typed values. No basket, quote or
+ * address is stored or logged.
  */
 
 /** Test values, not the shop's settings: the page says so. */
 export const TEST_DUTY_CONFIG: DutyConfigFact = { ddpCountries: ['CH', 'US'], includeHandling: true, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' }
 export const TEST_EU_FEE_CONFIG: EuFeeConfigFact = {} // the fee module's defaults
+
+/** With live providers the stored fee settings, as the comparison run has them: none that can be read is no setting, never the defaults. */
+async function storedEuFeeConfig(): Promise<EuFeeConfigFact> {
+  const stored = await readStoredEuFeeSettings()
+  if (stored.state !== 'stored') throw new Error('No EU fee settings') // the gathering leaves the fact out
+  return stored.value
+}
 
 // --- What may be asked ---
 
@@ -109,6 +117,6 @@ export async function runCartTestQuote(input: QuoteInput, options: CartTestOptio
     duty: live ? liveDuty ?? dutifyDutyProvider({ useDailyBudget: true }) : typedDuty(options.testDuty),
     businessIds: typedBusinessId(options.testBusinessId ?? 'invalid'),
     dutyConfig: async () => (live && (await isDutyConfigStored()) ? readDutyConfig() : TEST_DUTY_CONFIG),
-    euFeeConfig: async () => TEST_EU_FEE_CONFIG,
+    euFeeConfig: async () => (live ? storedEuFeeConfig() : TEST_EU_FEE_CONFIG),
   })
 }

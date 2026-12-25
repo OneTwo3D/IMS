@@ -219,6 +219,31 @@ test('cart test quote', { skip }, async (t) => {
     assert.equal(test.fees[0]?.components?.duty, '3.00')
   })
 
+  await t.test('with Calcurates, EU fees come from the stored fee settings, as in the comparison run: none stored is no duty figure, never the defaults', async (s) => {
+    await engine(true)
+    const key = 'cart_eu_fee_settings'
+    const before = await db.setting.findUnique({ where: { key } })
+    await db.setting.deleteMany({ where: { key } })
+    s.after(async () => {
+      await db.setting.deleteMany({ where: { key } })
+      if (before) await db.setting.create({ data: { key, value: before.value } })
+    })
+    const sources = () => ({ ...shop(), liveDuty: fixedDuty(null as never), liveShipping: fixedShipping([{ id: 'calcurates:1', label: 'Post', courierKey: null, net: '3.00', dutiesIncluded: false, source: 'provider' as const }]) })
+    const german = { ...basket, shipTo: { country: 'DE', postcode: '10115' }, shippingOptionId: 'calcurates:1' }
+    const ask = () => runCartTestQuote(german, { providers: 'live', testDuty: null }, sources())
+    const none = await ask()
+    assert.ok(none.status === 'incomplete' && none.reasons.includes('duty_unavailable'), JSON.stringify(none))
+    assert.ok(none.trace.some((entry) => entry.code === 'fee_settings_not_gathered'), JSON.stringify(none.trace))
+    await db.setting.create({ data: { key, value: 'not json' } })
+    assert.ok((await ask()).trace.some((entry) => entry.code === 'fee_settings_not_gathered'))
+    await db.setting.update({ where: { key }, data: { value: '{"dutyPerUnit":"7.00"}' } })
+    const stored = await ask()
+    assert.equal(stored.fees.find((fee) => fee.kind === 'duty_flat')?.net, '5.98', JSON.stringify(stored)) // 7.00 EUR at 1.17
+    // Typed prices keep the fee module's defaults.
+    const test = await runCartTestQuote({ ...german, shippingOptionId: 'test-1' }, typed, sources())
+    assert.notEqual(test.fees.find((fee) => fee.kind === 'duty_flat')?.net, '5.98', JSON.stringify(test))
+  })
+
   await t.test('with shipping from Calcurates and no key stored the quote is incomplete, and nothing is counted against the allowance', async (s) => {
     await engine(true)
     await db.product.updateMany({ where: { id: { in: [cheap, dearer] } }, data: { weight: '0.5' } })

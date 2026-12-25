@@ -20,10 +20,12 @@ mock.module('next/link', {
 let engineReadFails = false
 let dutyStored = false
 let dutyUnreadable = false
+let feesStored: 'absent' | 'unreadable' | 'stored' = 'absent'
 mock.module('@/lib/domain/cart/settings', {
   namedExports: {
     isCartEngineEnabled: async () => { if (engineReadFails) throw new Error('setting read failed'); return engineOn },
     isDutyConfigStored: async () => dutyStored,
+    readStoredEuFeeSettings: async () => ({ state: feesStored, value: {} }),
     readDutyConfig: async () => { if (dutyUnreadable) throw new Error('cart_duty_transport_mode is not a transport mode'); return {} },
   },
 })
@@ -813,4 +815,15 @@ test('a reason with details says which code and which part of the address', asyn
   assert.equal(reasonSentence('shipping_unavailable', [], {}, [{ reason: 'shipping_unavailable', missing: ['postcode'] }]), 'No shipping price is available. Missing in the address: postcode.')
   assert.equal(reasonSentence('tax_rate_missing', [], {}, [{ reason: 'tax_rate_missing', missing: ['state', 'postcode'] }]), 'A VAT rate that is needed is not configured. Missing in the address: state or postcode.')
   assert.equal(reasonSentence('duty_unavailable', [], {}, [{ reason: 'tax_rate_missing', missing: ['postcode'] }]), 'The duty or customs fees cannot be worked out.')
+})
+
+test('the page says which EU fee settings a quote with Calcurates uses', async () => {
+  engineOn = true
+  authorized = true
+  const said = async (stored: typeof feesStored) => { feesStored = stored; return render(await (await page())()) }
+  assert.match(await said('stored'), /EU fees are worked out with the stored EU fee settings/)
+  assert.match(await said('absent'), /no EU fee settings are stored, so a quote that needs them is incomplete/)
+  assert.match(await said('unreadable'), /stored EU fee settings cannot be read/)
+  assert.match(await said('absent'), /With typed values, EU fees are at their defaults/)
+  feesStored = 'absent'
 })

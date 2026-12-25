@@ -293,7 +293,7 @@ In this order:
 | `coupons` | `deps.coupons(codes)`, only with codes | every code `unsupported` |
 | `customerRoles` | `deps.roles`, for a customer; `[]` for a guest | left out: a rule with a role condition is then `unsupported_rule` (`customer_roles_unknown`) |
 | `businessId` | `deps.businessIds`, only for a business shipped to the EU-27 with a VAT number or EORI; else `not_checked` | `unavailable`, which accepts nobody |
-| `dutyConfig`, `euFeeConfig` | `deps.dutyConfig`, `deps.euFeeConfig` (the comparison run reads the stored settings; the staff test quote the stored duty settings, else test values) | left out: `duty_unavailable` where needed |
+| `dutyConfig`, `euFeeConfig` | `deps.dutyConfig`, `deps.euFeeConfig` (the comparison run reads the stored settings; the staff test quote with live providers the stored duty settings, else test values, and the stored EU fee settings or none; with typed values test values) | left out: `duty_unavailable` where needed |
 | `shipping` | the shipping provider, with the request made from the basket after step 3 | see below |
 | `duty` | the duty provider, with the request made after step 5, only where the duty step would use the answer | see below |
 | `balances` | the balance provider, asked about all the codes, only when an accepted code is store credit and there is a line and a known country | see below |
@@ -480,7 +480,7 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 - **Real, read only:** discount rules, coupons, customer roles, the catalogue (one read for each quote) and store-credit balances of the connected shop; products, exchange rates, VAT rates and settings of the IMS. A source that does not answer leaves the quote incomplete.
 - **Shipping and duty:** with `providers: 'test'` the typed prices (option ids `test-1`, `test-2`, ...) and the typed duty quote (none typed is `unconfigured`, so duty is never 0 by default); with `providers: 'live'` Calcurates and Dutify (`useDailyBudget` true, each counted against its own daily allowance), one provider of each for each quote, and typed values are not used.
 - **Typed:** what the business identifier check answers (`invalid` unless chosen).
-- **Duty settings:** with live providers the stored ones (`readDutyConfig`, `lib/domain/cart/settings.ts`) once the row `cart_duty_ddp_countries` exists, else, and with typed values, test constants (DDP to CH and US, handling included, courier, no preferential rates, export from GB). The page says which apply to live quotes. EU fee settings are `{}`.
+- **Duty settings:** with live providers the stored ones (`readDutyConfig`, `lib/domain/cart/settings.ts`) once the row `cart_duty_ddp_countries` exists, else, and with typed values, test constants (DDP to CH and US, handling included, courier, no preferential rates, export from GB). The page says which apply to live quotes. EU fee settings: with live providers the stored row `cart_eu_fee_settings`, as the comparison run reads it (no row, or one that cannot be read: no setting, so an EU quote that needs it is `duty_unavailable`); with typed values `{}`. The page says which apply.
 - The browser code imports only types from the cart engine.
 - The time of a quote is the server's: the request carries none.
 - `next.config.ts` sets `logging.serverFunctions: false`, so `next dev` does not print action arguments (typed codes and addresses) either.

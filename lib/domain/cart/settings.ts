@@ -1,5 +1,6 @@
 import { isTransportMode, parseCountryList } from '@/lib/domain/settings/cart-setting-values'
 import { getSettingValue } from '@/lib/settings-store'
+import { parseEuFeeSettings, type EuFeeConfigFact } from './quote/steps/duty-fees'
 
 import type { DutyConfigFact } from './quote/types'
 
@@ -32,6 +33,15 @@ export const CART_DUTY_SETTINGS = {
 
 /** The EU customs fee settings, a reserved row that is not a switch; its parser is in quote/steps/duty-fees.ts. No row is no setting: never a default. */
 export const CART_EU_FEE_SETTINGS_KEY = 'cart_eu_fee_settings'
+
+/** The stored EU customs fee settings, from their row. No row, or one that cannot be read, is no setting: a quote then has no fee figure. */
+export async function readStoredEuFeeSettings(): Promise<{ state: 'absent' | 'unreadable' } | { state: 'stored'; value: EuFeeConfigFact }> {
+  const { db } = await import('@/lib/db')
+  const row = await db.setting.findUnique({ where: { key: CART_EU_FEE_SETTINGS_KEY } })
+  if (!row) return { state: 'absent' }
+  const parsed = parseEuFeeSettings(row.value)
+  return parsed.ok ? { state: 'stored', value: parsed.value } : { state: 'unreadable' }
+}
 
 /** The country the goods leave from. Not a setting: every parcel of the shop's duty quotes leaves Great Britain. */
 const EXPORT_COUNTRY = 'GB'
