@@ -1,3 +1,4 @@
+import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified
 /**
  * Editing a manual order that stores a VAT rate: the form opens with that rate selected and saving keeps it, whatever the products now are and whether or not there is still shipping.
  * Every case here behaves the same without the shipping rule (the file passes against the code before it).
