@@ -3059,12 +3059,6 @@ export async function applySalesOrderStatusTransition(
             if (held.withdrawalHoldAt || held.withdrawalApprovedAt) throw new Error(FINISH_WITHDRAWAL_REFUSAL)
             await updateSalesOrderStatusUnderLock(tx, { orderId: id, targetStatus: 'ALLOCATED' })
             startedFrom = held.status
-            // The same release the ON_HOLD -> ALLOCATED step queues: the shop order must leave on-hold before it can be completed.
-            if (held.status === 'ON_HOLD') {
-              storefrontStatusPush = await scheduleManualStatusPush(tx as never, {
-                orderId: id, target: 'RELEASED_FROM_HOLD', enabled: ownsStorefrontStatus,
-              })
-            }
           }
         }
         const moved = await updateSalesOrderStatusUnderLock(tx, {
@@ -3130,9 +3124,11 @@ export async function applySalesOrderStatusTransition(
             // Releasing a hold: the IMS order leaves ON_HOLD for a despatch-pending status. A hold that already landed in
             // WooCommerce would otherwise stay on-hold in the store. The job is limited to moving an `on-hold` store order to
             // `processing` (never over a completed, refunded or cancelled one), and is dropped if the order is held again.
+            // A finish from On Hold (`throughAllocated`) releases the hold too: the shop order must leave on-hold before it can be completed.
             if (
-              beforeStatus === 'ON_HOLD'
-              && (targetStatus === 'PROCESSING' || targetStatus === 'ALLOCATED' || targetStatus === 'PICKING' || targetStatus === 'PACKING')
+              startedFrom === 'ON_HOLD'
+              || (beforeStatus === 'ON_HOLD'
+                && (targetStatus === 'PROCESSING' || targetStatus === 'ALLOCATED' || targetStatus === 'PICKING' || targetStatus === 'PACKING'))
             ) {
               storefrontStatusPush = await scheduleManualStatusPush(lockedTx as never, {
                 orderId: id, target: 'RELEASED_FROM_HOLD', enabled: ownsStorefrontStatus,
@@ -3180,8 +3176,9 @@ export async function applySalesOrderStatusTransition(
               }))
               if (parcels.shippedAt) data.shippedAt = parcels.shippedAt
               if (!data.trackingNumber && parcels.trackingNumber) {
-                const own = await lockedTx.salesOrder.findUnique({ where: { id }, select: { trackingNumber: true } })
-                if (!own?.trackingNumber) data.trackingNumber = parcels.trackingNumber
+                // Read under the order lock: an erased order is not given a tracking number again.
+                const own = await lockedTx.salesOrder.findUnique({ where: { id }, select: { trackingNumber: true, erasedAt: true } })
+                if (own && !own.trackingNumber && !own.erasedAt) data.trackingNumber = parcels.trackingNumber
               }
               // o3d-zvec.15: the durable storefront completion commits WITH the SHIPPED flip (order row
               // already locked by updateSalesOrderStatusUnderLock; the outbox row is a leaf), and the push
@@ -3295,9 +3292,13 @@ export async function applySalesOrderStatusTransition(
     // Push status back to the order's shopping connector(s) (fire-and-forget).
     // b8i6.1: routed through the facade so it dispatches to the order's actual
     // connector (WooCommerce pushes; a connector without a push port is skipped).
+    // o3d-6ldlj: CANCELLED / ON_HOLD / a released hold. The push is a durable job enqueued in the transaction above (null when
+    // this transition does not own the storefront status, the order has no link, or the status has no storefront
+    // equivalent); this is the immediate, un-awaited post-commit attempt. This used to be a fire-and-forget status push
+    // whose failure was only logged and never retried. A shipped order only has one when its hold was released on the
+    // way (`throughAllocated`), and it goes first, as the completion waits for it.
+    attemptShoppingStatusPushAfterCommit({ orderId: id, job: storefrontStatusPush })
     if (targetStatus === 'SHIPPED') {
-      // A hold released on the way (`throughAllocated`): attempted first, as the completion waits for it. Null otherwise.
-      attemptShoppingStatusPushAfterCommit({ orderId: id, job: storefrontStatusPush })
       // o3d-zvec.15: SHIPPED goes through the one completion helper. The durable completion job was
       // enqueued inside the transaction above (tracking first, THEN the status, when it runs); this is the
       // immediate post-commit attempt. This used to push the status un-awaited BEFORE the tracking.
@@ -3305,12 +3306,6 @@ export async function applySalesOrderStatusTransition(
         orderId: id,
         completionKey: storefrontCompletionKey,
       })
-    } else {
-      // o3d-6ldlj: CANCELLED / ON_HOLD. The push is a durable job enqueued in the transaction above (null when
-      // this transition does not own the storefront status, the order has no link, or the status has no
-      // storefront equivalent); this is the immediate, un-awaited post-commit attempt. This used to be a
-      // fire-and-forget status push whose failure was only logged and never retried.
-      attemptShoppingStatusPushAfterCommit({ orderId: id, job: storefrontStatusPush })
     }
 
     return { success: true }

@@ -426,6 +426,19 @@ test('Mark as shipped copies the parcels tracking numbers and the latest despatc
   })
 })
 
+test('Mark as shipped gives an erased order no tracking number', { skip }, async () => {
+  await withShopOrder({}, async (s) => {
+    const parcel = await s.draft(2)
+    await s.dispatch(parcel)
+    await s.db.shipment.update({ where: { id: parcel }, data: { trackingNumber: 'TRK-PARCEL' } })
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { erasedAt: new Date() } })
+    await s.refund(3)
+    const shipped = await finish(s)
+    assert.equal(shipped.success, true, shipped.error)
+    assert.equal((await s.db.salesOrder.findUniqueOrThrow({ where: { id: s.orderId }, select: { trackingNumber: true } })).trackingNumber, null)
+  })
+})
+
 test('Mark as shipped keeps a tracking number the order already holds', { skip }, async () => {
   await withShopOrder({}, async (s) => {
     const parcel = await s.draft(2)
