@@ -2,6 +2,7 @@ import './scratch-database-setup' // FIRST: refuses to load unless the scratch D
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { salesDocumentTaxTypeRefusal } from '@/lib/domain/accounting/sales-document-tax-types'
+import { rescaleGrossAmount, shippingAmountRate } from '@/lib/tax/manual-order-shipping-rate'
 import { SKIP, seedWorld, type Payload, type World } from './manual-order-shipping-vat-world'
 
 /** VAT ON THE SHIPPING OF A MANUAL SALES ORDER WITH NO ORDER VAT RATE CHOSEN, through the real create and edit actions and the real queued invoice payload. No network. */
@@ -413,6 +414,44 @@ test('a saved rate stays on the shipping of an order moved to an export destinat
     assert.equal(picked.success, true, `${label}: ${picked.error}`)
     assert.deepEqual([(await stored(w, id)).rate, (await stored(w, id)).total], [null, 15], label)
     if (isPosted) assert.equal((await payloadOf(w, id, 'SALES_INVOICE_UPDATE')).shippingTaxType, 'ZERORATEDOUTPUT', label)
+  }
+})
+
+test('a rate picked on a VAT-inclusive order whose stored rate is gone saves the shipping net the order had', SKIP, async (t) => {
+  process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
+  const w = await seedWorld()
+  t.after(() => w.teardown())
+  const made = !(await w.db.currency.findUnique({ where: { code: 'EUR' } }))
+  if (made) await w.db.currency.create({ data: { code: 'EUR', name: 'Euro', symbol: 'E' } })
+  const fx = await w.db.fxRate.create({ data: { fromCurrency: 'GBP', toCurrency: 'EUR', rate: 1.3, fetchedAt: new Date('2026-01-01T00:00:00Z'), source: 'manual', manualOverride: true }, select: { id: true } })
+  t.after(async () => {
+    await w.db.fxRate.deleteMany({ where: { id: fx.id } })
+    if (made) await w.db.currency.delete({ where: { code: 'EUR' } })
+  })
+  const renamed = `GB Standard renamed ${w.tag}`
+  // One shared rate, mixed rates and a line with no VAT: the goods never move the shipping net.
+  for (const products of [['reduced'], ['standard', 'reduced'], ['standard', 'exempt']] as const) {
+    for (const { currency, isPosted } of [{ currency: 'GBP', isPosted: false }, { currency: 'GBP', isPosted: true }, { currency: 'EUR', isPosted: false }]) {
+      for (const pick of [{ id: w.rates.gbStandard.id, name: renamed, rate: 0.2 }, { id: w.rates.gbReduced.id, name: w.rates.gbReduced.name, rate: 0.05 }]) {
+        const where = `${products.join(' + ')}, ${currency}, ${isPosted ? 'posted' : 'draft'}, picked ${pick.rate}`
+        await w.db.taxRate.update({ where: { id: w.rates.gbStandard.id }, data: { name: w.rates.gbStandard.name } })
+        const extra = { currency, pricesIncludeVat: true, shippingForeign: 5, taxRateName: w.rates.gbStandard.name, taxRateValue: 0.2, lines: products.map((p) => goods(w, p)) }
+        const id = isPosted ? await posted(w, 'GB', extra) : await created(w, 'GB', { ...extra, isDraft: true })
+        const before = await stored(w, id)
+        assert.equal(before.shipping, 4.1667, where)
+        await w.db.taxRate.update({ where: { id: w.rates.gbStandard.id }, data: { name: renamed } })
+        // What the form holds: the stored net grossed by the stored percentage, then moved to the picked rate.
+        const rates = await w.db.taxRate.findMany({ where: { active: true }, select: { id: true, name: true, active: true } })
+        const from = shippingAmountRate({ opened: { pricesIncludeVat: true, taxRateName: w.rates.gbStandard.name, taxRatePercent: 0.2 }, rates, ratePicked: false, headerRate: products.length === 1 ? 0.05 : 0 })
+        const shippingForeign = rescaleGrossAmount(Math.round(before.shipping * 1.2 * 100) / 100, from, pick.rate)
+        const r = await edit(w, id, 'GB', { ...extra, shippingForeign, taxRateName: pick.name, taxRateValue: pick.rate })
+        assert.equal(r.success, true, `${where}: ${r.error}`)
+        const after = await stored(w, id)
+        assert.equal(after.rate, pick.name.replace(` ${w.tag}`, ''), where)
+        // To the cent the form holds: 5.00 at 20% is 4.1667 net, 4.38 at 5% is 4.1714.
+        assert.equal(after.shipping, pick.rate === 0.2 ? 4.1667 : 4.1714, where)
+      }
+    }
   }
 })
 
