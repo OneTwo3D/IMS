@@ -77,7 +77,7 @@ const replayProduct = (id: string, regular = '100'): ReplayProduct => ({
     productId: id, sku: `SKU-${id}`, name: id, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: null, salePriceBase: null,
     salesPriceTaxInclusive: false, taxCategory: 'STANDARD', parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [],
     hsCodes: ['847780'], countryOfOrigin: 'GB', weightKg: '0.5', oversellAllowed: true, lengthCm: '10', widthCm: '20', heightCm: '30',
-    shippingClass: null, originCodes: null, isBackorder: false, virtual: null,
+    shippingClass: null, originCodes: null, isBackorder: false, virtual: false,
   },
 })
 
@@ -111,7 +111,7 @@ function harness(setup: Setup = {}) {
   const deps: QuoteDeps = {
     db: fakeDb(setup.products ?? [productRow('p1'), productRow('p2')], setup.settings ?? {}),
     shipping, duty, balances: fixedBalances([]), businessIds: fixedBusinessId({ state: 'not_checked' }),
-    catalogue: async () => ({ ok: true, value: { maps: { productIdByExternal: new Map(), categoryIdByExternal: new Map(), brandIdByExternal: new Map(), sellableProductIds: new Set<string>() }, termsByProductId: new Map(['p1', 'p2', 'p3'].map((id) => [id, { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: null }])) } }),
+    catalogue: async () => ({ ok: true, value: { maps: { productIdByExternal: new Map(), categoryIdByExternal: new Map(), brandIdByExternal: new Map(), sellableProductIds: new Set<string>() }, termsByProductId: new Map(['p1', 'p2', 'p3'].map((id) => [id, { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: false }])) } }),
     rules: async () => ({ ok: true, rules: setup.rules ?? [] }),
     coupons: async () => setup.coupons ?? [],
     roles: async () => { throw new Error('the live roles source is not used') },
@@ -1346,7 +1346,7 @@ test('the replay of the shop behaviour is asked only for a sale line kept from a
   const quoted = async (products: Row[]) => {
     const facts = await gatherQuoteFacts(basket, {
       db: fakeDb(products, {}), shipping: fixedShipping([option()]), duty: fixedDuty(DUTY), balances: fixedBalances([]), businessIds: fixedBusinessId({ state: 'not_checked' }),
-      catalogue: async () => ({ ok: true, value: { maps: { productIdByExternal: new Map(), categoryIdByExternal: new Map(), brandIdByExternal: new Map(), sellableProductIds: new Set<string>() }, termsByProductId: new Map([['p1', { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: null }]]) } }),
+      catalogue: async () => ({ ok: true, value: { maps: { productIdByExternal: new Map(), categoryIdByExternal: new Map(), brandIdByExternal: new Map(), sellableProductIds: new Set<string>() }, termsByProductId: new Map([['p1', { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: false }]]) } }),
       rules: async () => ({ ok: true, rules: [rule()] }), coupons: async () => [], roles: async () => [],
     })
     return { input: basket, facts, quote: computeQuote(basket, facts) }

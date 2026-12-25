@@ -9,7 +9,7 @@ import type { LineRefusal } from './steps/lines'
 
 /** Types of the cart quote: input, facts, working state and result. See docs/cart-engine.md. */
 
-export const ENGINE_VERSION = 3
+export const ENGINE_VERSION = 4
 
 export type Money = string // decimal string, exactly 2 decimals, quote currency
 export type ExactAmount = string // decimal string, quote currency, at least 2 decimals, never rounded: '13.47' or '13.473'

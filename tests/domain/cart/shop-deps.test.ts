@@ -68,7 +68,7 @@ const catalogueRead = () => ({
   ok: true as const,
   value: {
     maps: { productIdByExternal: new Map([['7', 'p1']]), categoryIdByExternal: new Map([['3', 'c3']]), brandIdByExternal: new Map<string, string>(), sellableProductIds: new Set(['7']) },
-    termsByProductId: new Map([['p1', { categoryIds: ['c3'], categoryIdsWithAncestors: ['c3', 'c0'], brandIds: [], originCodes: ['uk'], shippingClass: null, virtual: null }]]),
+    termsByProductId: new Map([['p1', { categoryIds: ['c3'], categoryIdsWithAncestors: ['c3', 'c0'], brandIds: [], originCodes: ['uk'], shippingClass: null, virtual: false }]]),
   },
 })
 

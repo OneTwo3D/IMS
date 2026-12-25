@@ -53,7 +53,7 @@ function recording(products: Product[], shop: Partial<NonNullable<WooRecording['
   const entry = (p: Product) => ({
     productId: p.parent ?? p.id, variationId: p.parent ? p.id : 0, sku: `INV-${p.id}`, type: p.parent ? 'variation' : 'simple', status: 'publish', manageStock: false, stockQuantity: null,
     parentId: p.parent ?? 0, regularPrice: p.regular, salePrice: p.sale ?? null, saleFrom: null, saleTo: null, modifiedAt: null, categoryIds: p.parent ? [] : p.categories ?? ['15'],
-    weight: '0.10', length: null, width: null, height: null, hsCode: '8477900000', countryOfOrigin: 'CN', taxClass: '', shippingClass: null,
+    weight: '0.10', length: null, width: null, height: null, hsCode: '8477900000', countryOfOrigin: 'CN', taxClass: '', shippingClass: null, virtual: false,
   })
   const parents = [...new Set(products.flatMap((p) => p.parent ?? []))]
   return {
@@ -191,7 +191,7 @@ test('the recorded rate is inverted, and the markup of the day is put on it', ()
   const product: ProductFact = {
     productId: 'p', sku: 'INV', name: 'Invented', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: '4.99', salePriceBase: null, salesPriceTaxInclusive: false,
     taxCategory: 'STANDARD', parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: [], countryOfOrigin: null, weightKg: null,
-    oversellAllowed: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: null,
+    oversellAllowed: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: false,
   }
   const priceWith = (fx: ReturnType<typeof at>) => computeQuote(
     { lines: [{ productId: 'p', quantity: 1 }], customer: { kind: 'guest' }, customerType: 'private', vatNumber: null, eori: null, shipTo: null, billTo: null, currency: 'EUR', codes: [], shippingOptionId: null, pricedAt: '2026-11-02T10:00:00Z' },

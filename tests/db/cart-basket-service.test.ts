@@ -314,7 +314,7 @@ test('the basket service', { skip }, async (t) => {
 
   // Deps as in tests/db/cart-gather-facts.test.ts: fixed providers, and a catalogue that knows the terms of the products given.
   function deps(products: string[] = []) {
-    const terms = { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: null }
+    const terms = { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: false }
     return {
       db,
       shipping: providers.fixedShipping([{ id: 'A', label: 'A', courierKey: null, net: '3.95', dutiesIncluded: false, source: 'provider' as const }]),

@@ -24,6 +24,7 @@ import { applyTaxTreatment } from './steps/tax-treatment'
 import type {
   BusinessIdFact, CouponFact, DutyConfigFact, FxFact, ProductFact, ProviderResult, Quote, QuoteFacts, QuoteInput, ThresholdFxFact,
 } from './types'
+import { hasUnknownVirtual } from './virtual'
 
 /**
  * THE FACTS OF A QUOTE: the one impure part of the engine. It reads the database, asks the shop's loaders and the providers, and writes nothing.
@@ -276,8 +277,8 @@ export async function gatherQuoteFacts(input: QuoteInput, deps: QuoteDeps): Prom
   set('shipping', await fact('shipping', async () => {
     const request = buildShippingRequest(runSteps(input, facts, applyCoupons), input, facts)
     if (!request) return NOT_REQUESTED
-    // A rate table can depend on categories: without them the question would be a different one.
-    if (termsUnknown) return { ok: false, reason: 'error', code: 'product_terms_unknown' }
+    // A rate table can depend on categories: without them the question would be a different one. A product not known to be virtual or not may or may not be sent.
+    if (termsUnknown || hasUnknownVirtual(facts, request.lines)) return { ok: false, reason: 'error', code: 'product_terms_unknown' }
     return provider(() => deps.shipping.options(request))
   }))
   set('duty', await fact('duty', async () => {

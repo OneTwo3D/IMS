@@ -1531,7 +1531,8 @@
     "hsCode": "8477900000",
     "countryOfOrigin": "CN",
     "taxClass": "",
-    "shippingClass": null
+    "shippingClass": null,
+    "virtual": false
    },
    {
     "productId": 102,
@@ -1557,7 +1558,8 @@
     "hsCode": "8477900000",
     "countryOfOrigin": "CN",
     "taxClass": "",
-    "shippingClass": null
+    "shippingClass": null,
+    "virtual": false
    },
    {
     "productId": 103,
@@ -1583,7 +1585,8 @@
     "hsCode": "8477900000",
     "countryOfOrigin": "CN",
     "taxClass": "",
-    "shippingClass": null
+    "shippingClass": null,
+    "virtual": false
    },
    {
     "productId": 105,
@@ -1609,7 +1612,8 @@
     "hsCode": "8477900000",
     "countryOfOrigin": "CN",
     "taxClass": "",
-    "shippingClass": null
+    "shippingClass": null,
+    "virtual": false
    },
    {
     "productId": 201,
@@ -1635,7 +1639,8 @@
     "hsCode": "8477900000",
     "countryOfOrigin": "CN",
     "taxClass": "",
-    "shippingClass": null
+    "shippingClass": null,
+    "virtual": false
    },
    {
     "productId": 202,
@@ -1661,7 +1666,8 @@
     "hsCode": "8477900000",
     "countryOfOrigin": "CN",
     "taxClass": "",
-    "shippingClass": null
+    "shippingClass": null,
+    "virtual": false
    },
    {
     "productId": 203,
@@ -1687,7 +1693,8 @@
     "hsCode": "8477900000",
     "countryOfOrigin": "CN",
     "taxClass": "",
-    "shippingClass": null
+    "shippingClass": null,
+    "virtual": false
    },
    {
     "productId": 204,
@@ -1713,7 +1720,8 @@
     "hsCode": "8477900000",
     "countryOfOrigin": "CN",
     "taxClass": "",
-    "shippingClass": null
+    "shippingClass": null,
+    "virtual": false
    },
    {
     "productId": 300,
@@ -1737,7 +1745,8 @@
     "hsCode": "8477900000",
     "countryOfOrigin": "CN",
     "taxClass": "",
-    "shippingClass": null
+    "shippingClass": null,
+    "virtual": false
    },
    {
     "productId": 300,
@@ -1761,7 +1770,8 @@
     "hsCode": "8477900000",
     "countryOfOrigin": "CN",
     "taxClass": "",
-    "shippingClass": null
+    "shippingClass": null,
+    "virtual": false
    }
   ],
   "taxRates": [
@@ -1963,7 +1973,8 @@
      "hsCode": "8477900000",
      "countryOfOrigin": "CN",
      "taxClass": "",
-     "shippingClass": null
+     "shippingClass": null,
+     "virtual": false
     }
    ]
   }

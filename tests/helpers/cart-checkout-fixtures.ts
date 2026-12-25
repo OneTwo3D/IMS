@@ -81,7 +81,7 @@ export async function checkoutShop() {
   }
 
   function deps(options: DepsOptions = {}): QuoteDeps {
-    const terms = (productId: string) => ({ categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: options.virtual?.includes(productId) ?? null })
+    const terms = (productId: string) => ({ categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: options.virtual?.includes(productId) ?? false })
     const shipping = options.shippingNet === false
       ? providers.failingShipping('error')
       : providers.fixedShipping([{ id: 'A', label: 'Tracked', courierKey: null, net: options.shippingNet ?? '3.95', dutiesIncluded: false, source: 'provider' as const }])

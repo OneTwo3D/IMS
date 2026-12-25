@@ -32,7 +32,7 @@ const client = (settings: Record<string, string> = {}) => ({
   fxRate: { groupBy: async () => [], findMany: async () => [] },
 }) as never
 
-const terms = { categoryIds: ['c1'], categoryIdsWithAncestors: ['c1'], brandIds: [], originCodes: null, shippingClass: null, virtual: null }
+const terms = { categoryIds: ['c1'], categoryIdsWithAncestors: ['c1'], brandIds: [], originCodes: null, shippingClass: null, virtual: false }
 const catalogue: WooCatalogue = {
   maps: { productIdByExternal: new Map([['11', 'p1'], ['22', 'p2'], ['33', 'p3'], ['44', 'gone']]), categoryIdByExternal: new Map([['5', 'c1']]), brandIdByExternal: new Map(), sellableProductIds: new Set(['11', '22', '33']) },
   termsByProductId: new Map(['p1', 'p2', 'p3'].map((id) => [id, terms])),
@@ -254,7 +254,11 @@ test('a refused or thrown read of the catalogue, rules, VAT rates or a product i
 })
 
 test('a product the shop says is virtual is taken as virtual where the catalogue does not say', async () => {
-  const shop = fakeShop({ product: async () => ({ ok: true, product: { regular: '100', sale: null, saleFrom: null, saleTo: null, virtual: true } }) })
+  const untold = { ...catalogue, termsByProductId: new Map([...catalogue.termsByProductId.keys()].map((id) => [id, { ...terms, virtual: null }])) }
+  const shop = fakeShop({
+    product: async () => ({ ok: true, product: { regular: '100', sale: null, saleFrom: null, saleTo: null, virtual: true } }),
+    catalogue: async () => ({ ok: true, value: untold }),
+  })
   const { value } = await built(portsOf(shop.shop), order())
   assert.deepEqual([value.virtualProductIds, value.products.p1!.fact.virtual], [['p1'], true])
 })

@@ -68,3 +68,4 @@
 - The cart engine can start a checkout: the quote of a basket is frozen and stock is held for 15 minutes, seen by other baskets only (not by staff allocation or the live shop). Only domestic baskets and exports delivered duty unpaid can be checked out. Changing a basket cancels its started checkout. No route starts one yet and nothing takes payment. Adds two tables.
 
 Docs: none — internal refactor moving sales order creation and invoice queueing into lib/domain/sales; no behaviour changes.
+- A basket with a product that the shop does not say is virtual or not is no longer quoted complete: its shipping, customs value and voucher VAT would be a guess. Engine version 4.

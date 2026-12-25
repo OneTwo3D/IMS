@@ -328,7 +328,7 @@ test('cart comparison in the database', { skip }, async (t) => {
         shipping: fixedShipping([{ id: 'calcurates:1', label: 'Courier', courierKey: null, net: '5.00', dutiesIncluded: false, source: 'provider' }]),
         duty: fixedDuty({ state: 'none', duty: '0.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: 'GBP' }),
         balances: fixedBalances([]), businessIds: fixedBusinessId({ state: 'not_checked' }),
-        catalogue: async () => ({ ok: true as const, value: { maps: { productIdByExternal: new Map(), categoryIdByExternal: new Map(), brandIdByExternal: new Map(), sellableProductIds: new Set<string>() }, termsByProductId: new Map([[product.id, { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: null }]]) } }),
+        catalogue: async () => ({ ok: true as const, value: { maps: { productIdByExternal: new Map(), categoryIdByExternal: new Map(), brandIdByExternal: new Map(), sellableProductIds: new Set<string>() }, termsByProductId: new Map([[product.id, { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: false }]]) } }),
         rules: async () => ({ ok: true as const, rules: [] }), coupons: async () => [], roles: async () => [],
       }),
     }
@@ -336,7 +336,7 @@ test('cart comparison in the database', { skip }, async (t) => {
     const catalogue = await shop.catalogue()
     ;(catalogue.value.products as Record<string, unknown>)[product.id] = {
       regular: '100', sale: null, saleFrom: null, saleTo: null,
-      fact: { productId: product.id, sku: 'x', name: 'x', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: null, salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD', parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: [], countryOfOrigin: null, weightKg: null, oversellAllowed: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: null },
+      fact: { productId: product.id, sku: 'x', name: 'x', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: null, salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD', parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: [], countryOfOrigin: null, weightKg: null, oversellAllowed: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: false },
     }
     const all = { ...comparisonDbPorts(), ...shop, catalogue: async () => catalogue }
     const go = () => runCartComparison(all, { kind: 'LIVE', maxOrders: 200, now: new Date('2026-12-29T00:00:00Z') })

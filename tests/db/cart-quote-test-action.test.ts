@@ -84,7 +84,7 @@ test('cart test quote', { skip }, async (t) => {
   const sent: Omit<typeof basket, 'pricedAt'> & { pricedAt?: string } = { ...basket }
   delete sent.pricedAt
   const typed = { providers: 'test' as const, testShipping: [{ label: 'Courier', net: '3.95' }] }
-  const terms = { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null as string[] | null, shippingClass: null, virtual: null }
+  const terms = { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null as string[] | null, shippingClass: null, virtual: false }
   const shop = () => ({
     catalogue: async () => ({ ok: true as const, value: { maps: { productIdByExternal: new Map(), categoryIdByExternal: new Map(), brandIdByExternal: new Map(), sellableProductIds: new Set<string>() }, termsByProductId: new Map([[cheap, terms], [dearer, terms]]) } }),
     rules: async () => ({ ok: true as const, rules: [] }),

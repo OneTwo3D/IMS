@@ -78,7 +78,7 @@ test('the shop API basket endpoints', { skip }, async (t) => {
     id: 'free_shipping:1', labels: { en: 'Free', de: 'Frei', fr: 'Gratuit', es: 'Gratis' }, courierKey: null, countries: ['GB'], requires: 'none', minAmount: null, ignoreDiscounts: true,
   }]))
 
-  const terms = { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: null }
+  const terms = { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: false }
   const deps = (over: Partial<QuoteDeps> = {}): QuoteDeps => ({
     db,
     shipping: providers.fixedShipping([{ id: 'A', label: 'Courier', courierKey: 'zz-courier', net: '3.95', dutiesIncluded: false, source: 'provider' }]),

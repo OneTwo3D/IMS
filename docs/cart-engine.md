@@ -152,7 +152,9 @@ Step 4 (`quote/steps/shipping.ts`) lists the options and applies the one the cus
 
 ### Virtual products
 
-`virtual` comes from the shop's catalogue (helper plugin 1.7.0): the product's or variation's own `_virtual` meta, which a variation does not inherit. An answer of 1.6.0 lacks it, and the product is then not known to be virtual and counts as physical.
+`virtual` comes from the shop's catalogue (helper plugin 1.7.0): the product's or variation's own `_virtual` meta, which a variation does not inherit. An answer of 1.6.0 lacks it, and the product is then not known to be virtual.
+
+- **A priced product that is not known to be virtual or not never gives a complete quote.** The customs value, the EU scheme, the shipping request and the VAT of a voucher depend on it. The quote is `shipping_unavailable` with the trace `product_terms_unknown`, whatever shipping option is chosen (a free one too), no shipping or duty price is asked, and what the other steps work out meanwhile treats the product as physical. A quote that a rule or coupon already rules out gets no second reason. So while the shop's catalogue cannot be read, or its helper plugin is older than 1.7.0, no basket is quoted complete, and a comparison of such an order fails as incomplete. `virtual: false` is a physical product.
 
 - A virtual line is left out of the provider's request. The other lines are asked about as before.
 - A basket whose every line is virtual needs no shipping, as `WC_Cart::needs_shipping`: no provider is asked, no option (free shipping included) is offered or chosen, an option id in the input is ignored, `shipping` is null, `totals.shippingNet` is 0.00, and nothing about shipping makes the quote incomplete (trace `shipping_not_needed`). With a line left out of the quote this is not concluded. The staff page says that nothing has to be shipped.

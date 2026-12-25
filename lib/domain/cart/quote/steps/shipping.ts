@@ -6,6 +6,7 @@ import { toMoney } from '../money'
 import { providerFailure } from '../provider-failure'
 import { toQuoteCurrency, usableRate } from '../shop-rate'
 import type { IncompleteReason, ProviderResult, QuoteFacts, QuoteInput, QuoteState, QuoteStep, QuoteTraceEntry } from '../types'
+import { hasUnknownVirtual } from '../virtual'
 
 /**
  * Step 4: shipping.
@@ -13,6 +14,10 @@ import type { IncompleteReason, ProviderResult, QuoteFacts, QuoteInput, QuoteSta
  * A basket of virtual products only needs no shipping, as `WC_Cart::needs_shipping` says it: no option is offered or chosen (an id in the input is
  * ignored), no provider is asked, the shipping is 0 and nothing about shipping makes the quote incomplete (trace `shipping_not_needed`). Every line of
  * the input must be priced and known to be virtual. Otherwise a virtual line is only left out of the provider's request, as the shop's plugin does.
+ *
+ * A priced line whose product is not known to be virtual or not (`virtual` null) makes the quote `shipping_unavailable`, with the trace
+ * `product_terms_unknown`, whatever option is chosen: what is shipped, and with it the customs value and the VAT of a voucher, would be a guess. A quote that a rule or coupon
+ * already rules out gets no second reason for it.
  *
  * The options are the free one of the destination (free-shipping.ts), first, and the provider's. None is chosen for the customer. A provider that
  * failed, answered nothing or gave an answer that cannot be read is `shipping_unavailable`, never a price of zero; choosing the free option does not
@@ -120,6 +125,11 @@ export const applyShipping: QuoteStep = (state, input, facts) => {
     } else {
       freeKnown = true
     }
+  }
+
+  if (hasUnknownVirtual(facts, state.lines) && !cannotBeQuoted(state)) {
+    reasons.push('shipping_unavailable')
+    if (!trace.some((entry) => entry.code === 'product_terms_unknown')) trace.push({ step: 4, code: 'product_terms_unknown', detail: {} })
   }
 
   // Not named twice where the free option says it too.

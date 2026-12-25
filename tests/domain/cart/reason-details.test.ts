@@ -16,7 +16,7 @@ const product: ProductFact = {
   productId: 'A', sku: 'SKU-A', name: 'Part', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
   salesPriceBase: '10.00', salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
   parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: [], countryOfOrigin: null, weightKg: '1', oversellAllowed: false,
-  lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: null,
+  lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: false,
 }
 const vat = (countryCode: string): TaxRateCandidate => ({
   id: `vat-${countryCode}`, name: `VAT ${countryCode}`, rate: 0.2, accountingTaxType: null, countryCode, taxCategory: 'STANDARD',

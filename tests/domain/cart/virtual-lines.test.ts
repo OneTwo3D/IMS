@@ -16,7 +16,7 @@ const product = (productId: string, price: string, over: Partial<ProductFact> = 
   productId, sku: `SKU-${productId}`, name: `Item ${productId}`, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
   salesPriceBase: price, salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
   parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: ['8477.80'], countryOfOrigin: 'CN', weightKg: null, oversellAllowed: false,
-  lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: null, ...over,
+  lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: false, ...over,
 })
 const card = (productId: string, price: string, over: Partial<ProductFact> = {}) => product(productId, price, { virtual: true, taxCategory: 'ZERO', hsCodes: [], countryOfOrigin: null, ...over })
 const vat = (countryCode: string | null, rate: number, taxCategory: TaxRateCandidate['taxCategory'] = 'STANDARD'): TaxRateCandidate => ({
@@ -66,8 +66,9 @@ test('virtual lines do not count towards the Norwegian threshold', () => {
   assert.deepEqual([result.treatment?.scheme, result.treatment?.intrinsicValue], ['voec', '10.00'])
 })
 
-test('a product that is not known to be virtual counts as physical', () => {
+test('a product that is not known to be virtual counts as physical in an incomplete quote', () => {
   const result = quote({ products: [product('A', '100.00'), product('B', '100.00', { virtual: null })] })
+  assert.deepEqual(result.reasons, ['shipping_unavailable'], 'the reading never reaches a complete quote')
   assert.equal(result.treatment?.scheme, 'eu_ddp')
   assert.deepEqual(noted(result), [])
   assert.equal(dutyRequest({ products: [product('A', '100.00'), product('B', '100.00')] })!.lines.length, 2)
@@ -175,4 +176,26 @@ test('only lines that are shipped choose the VAT rate of the shipping', () => {
   assert.equal(quote({ ...gb, products: [product('V', '10.00', { virtual: true }), zeroGoods] }).shipping?.taxRate, '0')
   assert.equal(quote({ ...gb, products: [card('V', '10.00'), product('A', '10.00')] }).shipping?.taxRate, '0.2')
   assert.equal(quote({ ...gb, products: [product('V', '10.00', { virtual: null }), zeroGoods] }).shipping?.taxRate, '0.2')
+})
+
+// --- A product whose virtual flag is not known ---
+
+/** An EU basket of a voucher of 200 and goods of 1, sent with the free-shipping option. */
+const unknownBasket = (flag: boolean | null): Basket => ({
+  products: [product('V', '200.00', { virtual: flag, taxCategory: 'ZERO', hsCodes: ['4907.00'] }), product('A', '1.00', { virtual: false })],
+  input: { shippingOptionId: 'free_shipping:1' },
+  facts: {
+    taxRates: [...RATES, vat('DE', 0, 'ZERO')],
+    freeShipping: { ok: true, methods: [{ id: 'free_shipping:1', labels: { en: 'Free', de: 'Frei', fr: 'Gratuit', es: 'Gratis' }, courierKey: null, countries: ['DE'], requires: 'min_amount', minAmount: '0', ignoreDiscounts: false }] },
+    duty: { ok: true, value: { state: 'usable', duty: '1.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: 'EUR' } },
+  },
+})
+
+test('a priced product whose virtual flag is not known never gives a complete quote', () => {
+  const unknown = computeQuote(setup(unknownBasket(null)).input, setup(unknownBasket(null)).facts)
+  assert.ok(unknown.status === 'incomplete', JSON.stringify(unknown))
+  assert.deepEqual(unknown.reasons, ['shipping_unavailable'])
+  assert.deepEqual(unknown.trace.filter((t) => t.code === 'product_terms_unknown').map((t) => t.step), [4])
+  assert.equal(dutyRequest(unknownBasket(null)), null, 'nothing is asked of the billed provider')
+  for (const flag of [true, false]) assert.deepEqual(quote(unknownBasket(flag)).reasons, [], String(flag))
 })
