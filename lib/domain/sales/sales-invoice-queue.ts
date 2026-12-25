@@ -21,8 +21,9 @@ import { isStoredUntaxedFee } from '@/lib/domain/accounting/eu-vat-treatment'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { usableStoredFxRate } from '@/lib/currencies/stored-document-rate'
 import { loadExportOrderZeroRate } from '@/lib/tax/export-order-zero-rate'
-import { NO_TAX_TYPE, connectorEmitsDiscount, connectorEmitsShipping, droppedExtraMapping, isNoTaxType } from '@/lib/domain/accounting/sales-document-tax-types'
-import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceReverseChargeSwapNotSetError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
+import { NO_TAX_TYPE, connectorEmitsDiscount, connectorEmitsShipping, droppedExtraMapping, findSalesDocumentTaxTypeProblems, isNoTaxType } from '@/lib/domain/accounting/sales-document-tax-types'
+import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
+import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
 import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
 import { refreshedDiscountSplit } from '@/lib/domain/sales/discount-tax-split-codes'
 import { parseRetiredCodes, RETIRED_CODES_SETTING, validLiveCodes } from '@/lib/tax/retired-tax-code-guard'
@@ -379,6 +380,9 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
     : null
 
   if (options?.updateInTx) {
+    // AN UPDATE OF A POSTED INVOICE whose shipping or discount carries no tax code would be refused when it is posted, after the edit had reported success (a manual order moved from an export destination to a
+    // home one, say). Where the update really is queued, the edit is refused instead, with the reason; one that is not sent (switched off, shadowed) blocks nothing. Manual orders only.
+    const uncoded = hasImportedWooLink(so.shoppingLinks) ? [] : findSalesDocumentTaxTypeProblems({ ...payload, lines: [] }).filter((problem) => problem.kind !== 'inconsistent')
     // AN EDIT OF A CONFIRMED ORDER WITH A POSTED INVOICE: the update of that document is queued INSIDE the edit's transaction (the caller holds the order row lock and has already rewritten the lines, which `reader` -- the same
     // transaction -- read above), so the edit and the update that it owes commit together or not at all. The same helper as ever does the queueing, with the facade's transactional enqueue handed in as its queue: the chart and
     // document provenance guards, the producer-side hold (a shadow is recorded and nothing is sent) and the refusal inbox all apply as they did.
@@ -403,6 +407,8 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
       queueAccountingSync: async (queueParams) => {
         // chartConnector RESTATED (not merely spread): the census of transactional enqueues reads own properties of the argument object.
         const outcome = await queueAccountingSyncTxWithOutcome(tx, { ...queueParams, chartConnector: queueParams.chartConnector })
+        // Thrown inside the transaction: the row just written goes with the edit.
+        if (outcome.queued && uncoded.length > 0) throw new SalesInvoiceExtraWithoutTaxCodeError(uncoded.map((problem) => problem.where), so.currency)
         options.onUpdateOutcome?.(outcome)
         return outcome
       },

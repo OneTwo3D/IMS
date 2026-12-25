@@ -133,6 +133,7 @@ import { isMissingFxRateError } from '@/lib/currencies/fx-lookup'
 import { isMissingStoredFxRateError, resolveStoredFxRateToBase, usableStoredFxRate } from '@/lib/currencies/stored-document-rate'
 import { toIsoCountryCode } from '@/lib/countries'
 import { salesOrderDestinationCountry } from '@/lib/tax/export-order-zero-rate'
+import { decideManualShippingRate } from '@/lib/tax/manual-order-shipping-rate'
 import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, takesExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
 import {
   buildChargebackRefundLines,
@@ -155,7 +156,7 @@ import {
 import { describeAllocationAttempt } from '@/lib/domain/sales/allocation-activity'
 import { matchContinuedOrderLines } from '@/lib/domain/sales/order-edit-lines'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
-import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, assertInvoiceQueuedOrNotOwed } from '@/lib/domain/sales/sales-invoice-reconciliation'
+import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceExtraWithoutTaxCodeError, assertInvoiceQueuedOrNotOwed } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import {
   INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE,
   STORED_INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE,
@@ -164,7 +165,7 @@ import {
 } from '@/lib/domain/sales/sales-order-vat-basis'
 import { coversDocumentTotal } from '@/lib/domain/accounting/paid-coverage'
 import { refreshedDiscountSplit } from '@/lib/domain/sales/discount-tax-split-codes'
-import { postedAwareRateIndex, postedHeaderDiscountTaxType, postedShippingTaxType, postedTaxTypeByLineId, readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
+import { postedAwareRateIndex, postedHeaderDiscountTaxType, postedShippingTaxType, postedTaxTypeByLineId, readPostedInvoiceTaxCodes, updateLineTaxType } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { discountSplitTaxCodeRefusal, parseDiscountTaxSplit, type DiscountTaxSplitEntry } from '@/lib/domain/sales/discount-tax-split'
 import { decideChargebackOrderDiscount, resolvePostedOrderDiscount } from '@/lib/domain/accounting/posted-order-discount'
 import { claimDocumentNumber, mintCommittedDocumentNumber, retryWhenNumberTaken } from '@/lib/domain/numbering/mint'
@@ -380,6 +381,8 @@ export type WooDutyTaxMirror = {
 }
 
 export type SoDetail = SoRow & {
+  /** True for an order that came from a storefront: it has a link that was not joined by hand. */
+  shopOrder: boolean
   /** Something is dispatched and units are still to send: the refund dialog asks whether the goods came back (see refund-partly-shipped.ts). */
   partlyShipped?: boolean
   /** A refund on the order is saved but its accounting is not booked yet: the order cannot be marked as shipped. */
@@ -487,6 +490,8 @@ export type CreateSoInput = {
   shippingForeign?: number
   taxRateName?: string
   taxRateValue?: number
+  /** "From the products" was PICKED in this edit (no `taxRateName`), as against nothing being picked. Only an edit of an order whose stored rate is no longer available asks. */
+  shippingRateFromProducts?: boolean
   pricesIncludeVat?: boolean
   fees?: { description: string; amount: number }[]
   orderDiscountForeign?: number
@@ -1206,6 +1211,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
   const refundWaitingAccounting = (await findWaitingRefund(db, id)) !== null
 
   return {
+    shopOrder: so._count.shoppingLinks > 0,
     partlyShipped,
     refundWaitingAccounting,
     ...(canSeeCosts ? detailRow : withholdSoRowCosts(detailRow)),
@@ -1298,7 +1304,7 @@ async function discountSplitTaxCodeRefusalFor(
  * (manual override, else the category / destination resolver, else the order default), the inclusive-prices-without-a-rate refusal and the caller's tax assertions. Shared by createSalesOrder and
  * updateSalesOrder so an edited draft is priced by the same path as a fresh one (no second pricing path). Writes nothing.
  */
-async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFxRate?: number; liveOrder?: boolean }) {
+async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFxRate?: number; liveOrder?: boolean; manualOrder?: boolean; sentLineTaxType?: (taxRateId: string | null, current: string | null) => string | null }) {
   // THE ORDER'S RATE IS THE TABLE RATE (owner ruling 2026-10-25, one rate). There is no typed rate: a foreign order is priced by the central lookup at the moment it is created
   // (end-of-day rule inside getFxRateToBase), and a missing rate REFUSES the order ("Missing <base> FX rate for <cur> on or before <date>"); it is never read as 1:1. The base currency is 1.
   // A CONFIRMED order's edit pins the rate the order was booked at (its invoice, its payment and its base-currency figures were made at it): `pinnedFxRate` replaces the lookup and the form's expected-rate check.
@@ -1339,11 +1345,11 @@ async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFx
   // Only when the name no longer resolves (renamed or deactivated since the form loaded) is the caller's own value kept, so an existing order stays editable.
   const taxRateMismatch = headerTaxRateMismatch(orderDefaultProfile?.taxRateValue, input.taxRateValue)
   if (taxRateMismatch) return { ok: false as const, error: taxRateMismatch }
-  const vatRate = resolveHeaderTaxRate(orderDefaultProfile?.taxRateValue, input.taxRateValue)
+  const statedVatRate = resolveHeaderTaxRate(orderDefaultProfile?.taxRateValue, input.taxRateValue)
   const orderDefaultCtx = {
     id: orderDefaultProfile?.taxRateId ?? null,
     name: orderDefaultProfile?.taxRateName ?? input.taxRateName ?? null,
-    rate: orderDefaultProfile?.taxRateValue ?? vatRate,
+    rate: orderDefaultProfile?.taxRateValue ?? statedVatRate,
     accountingTaxType: orderDefaultProfile?.accountingTaxType ?? null,
     isCompound: orderDefaultProfile?.isCompound ?? false,
     reverseCharge: orderDefaultProfile?.reverseCharge ?? false,
@@ -1404,6 +1410,41 @@ async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFx
     )
   })
 
+  // THE ORDER'S OWN VAT RATE, which shipping, fees and the order discount are taxed at and posted under. The operator's choice where there is one; else, on a MANUAL order with shipping, the goods' one rate
+  // (lib/tax/manual-order-shipping-rate.ts, which the form's preview calls too). A shop order's rates come from the shop and are never derived.
+  let vatRate = statedVatRate
+  let taxRateName = input.taxRateName || null
+  let headerRateRow = orderDefaultRate
+  let headerTaxType = orderDefaultCtx.accountingTaxType
+  let shippingRateFromGoods: { name: string; rate: number } | null = null
+  if (options?.manualOrder) {
+    const charged = input.lines.map((l) => toDecimal(l.qty).mul(l.unitPriceForeign).sub(l.discountAmount ?? 0).gt(0))
+    const shippingAmount = (input.fees ?? []).reduce((sum, f) => sum.add(f.amount), toDecimal(input.shippingForeign ?? 0)).toNumber()
+    if (!taxRateName && shippingAmount > 0) {
+      const rates = await db.taxRate.findMany({
+        where: { active: true },
+        select: { id: true, name: true, rate: true, accountingTaxType: true, reverseCharge: true, countryCode: true, usedFor: true, active: true, components: { where: { active: true }, select: { name: true, rate: true, compoundOnPrevious: true, sortOrder: true } } },
+      })
+      const decision = decideManualShippingRate({
+        orderRateChosen: false,
+        shippingAmount,
+        destinationCountry: destCountry,
+        lines: lineResolved.map((r, idx) => ({ charged: charged[idx]!, taxRateId: r.taxRateId, rate: r.taxRateValue, accountingTaxType: options.sentLineTaxType ? options.sentLineTaxType(r.taxRateId, r.accountingTaxType) : r.accountingTaxType, reverseCharge: r.reverseCharge })),
+        rates: rates.map((r) => ({ ...r, rate: Number(r.rate), components: r.components.map((c) => ({ ...c, rate: Number(c.rate) })) })),
+      })
+      if (decision.kind === 'refused') return { ok: false as const, error: decision.message }
+      if (decision.kind === 'goods-rate') {
+        const mismatch = input.taxRateValue ? headerTaxRateMismatch(decision.rate, input.taxRateValue) : null
+        if (mismatch) return { ok: false as const, error: mismatch }
+        vatRate = decision.rate
+        taxRateName = decision.name
+        headerRateRow = await db.taxRate.findUniqueOrThrow({ where: { id: decision.taxRateId }, select: taxRateProfileSelect })
+        headerTaxType = headerRateRow.accountingTaxType
+        shippingRateFromGoods = { name: decision.name, rate: decision.rate }
+      }
+    }
+  }
+
   // One basis for the whole document: inclusive prices with no default rate but VAT-bearing lines is refused, not guessed at.
   if (inclusivePricesWithoutOrderRate({ pricesIncludeVat: inclVat, orderRate: vatRate, anyLineCarriesVat: lineResolved.some((r) => r.taxRateValue > 0) })) {
     return { ok: false as const, error: INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE }
@@ -1443,15 +1484,15 @@ async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFx
   // A LIVE order (a create that is not a draft, an edit of a confirmed order) whose split has a group with no tax code is refused here, as it was before the no-rate lines were allowed into the split:
   // its invoice would be refused at the sync processor instead. A draft (a manual draft, every CSV import) still saves; its finalisation is refused the same way. Only an order that carries a split asks.
   if (options?.liveOrder && model.discountTaxSplit) {
-    const refusal = await discountSplitTaxCodeRefusalFor(db, { discountAmount: model.totals.discountAmount, discountTaxSplit: model.discountTaxSplit, taxRateName: input.taxRateName ?? null }, 'live-save', { orderDefaultTaxType: orderDefaultCtx.accountingTaxType })
+    const refusal = await discountSplitTaxCodeRefusalFor(db, { discountAmount: model.totals.discountAmount, discountTaxSplit: model.discountTaxSplit, taxRateName }, 'live-save', { orderDefaultTaxType: headerTaxType })
     if (refusal) return { ok: false as const, error: refusal }
   }
-  return { ok: true as const, fxRate, vatRate, inclVat, model, lineResolved, taxValidation, destCountry, productCategoryById, orderDefaultRate }
+  return { ok: true as const, fxRate, vatRate, taxRateName, shippingRateFromGoods, inclVat, model, lineResolved, taxValidation, destCountry, productCategoryById, orderDefaultRate: headerRateRow }
 }
 
 /**
  * The header columns a manual sales order's write sets from the caller's input and the prepared money (everything but the order's identity, status and lines). One definition for createSalesOrder and
- * updateSalesOrder, so an edited draft's header is exactly what creating that order fresh writes. `customerId` and `taxRateName` are NOT here: each writer names them in its own `data`, beside its own lock of the
+ * updateSalesOrder, so an edited draft's header is exactly what creating that order fresh writes. `customerId` and `taxRateName` (the prepared one) are NOT here: each writer names them in its own `data`, beside its own lock of the
  * customer / named rate, because the censuses of customer-linking and tax-rate-name writers (tests/erasure-customer-writers.test.ts, tests/tax/sales-order-tax-rate-name-writers-census.test.ts) read them there.
  */
 function salesOrderHeaderData(input: CreateSoInput, prepared: { fxRate: number; vatRate: number; inclVat: boolean; model: SalesOrderWriteModel }) {
@@ -1555,6 +1596,15 @@ function validateSalesOrderInput(input: CreateSoInput): string | null {
   return salesOrderMoneyRefusal(input)
 }
 
+/** What saving this draft would refuse, without saving it: the CSV import's dry run. */
+export async function checkSalesOrderDraft(input: CreateSoInput): Promise<{ error?: string }> {
+  await requirePermission('sales.create')
+  const inputError = validateSalesOrderInput(input)
+  if (inputError) return { error: inputError }
+  const prepared = await prepareSalesOrderWrite(input, { manualOrder: true })
+  return prepared.ok ? {} : { error: prepared.error }
+}
+
 export async function createSalesOrder(input: CreateSoInput): Promise<CreateSalesOrderResult> {
   try {
     await requirePermission('sales.create')
@@ -1572,7 +1622,7 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
       if (existing) return { success: false, error: `Order ${externalOrderNumber} already exists` }
     }
 
-    const prepared = await prepareSalesOrderWrite(input, { liveOrder: !input.isDraft })
+    const prepared = await prepareSalesOrderWrite(input, { liveOrder: !input.isDraft, manualOrder: true })
     if (!prepared.ok) return { success: false, error: prepared.error }
     const { orderDefaultRate } = prepared
     const lineData = prepared.model.lines
@@ -1595,7 +1645,7 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
       orderNumber,
       externalOrderNumber,
       customerId: input.customerId || null,
-      taxRateName: input.taxRateName || null,
+      taxRateName: prepared.taxRateName,
       allowMissingTaxRate: orderDefaultRate === null,
       data: {
         status: initialStatus,
@@ -1777,7 +1827,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
     if (inputError) return { success: false, error: inputError }
 
     // The status decides which rate prices the edit: read it here only to choose (the order is re-read under its lock below, and a status that moved since makes the edit stale there).
-    const preRead = await db.salesOrder.findUnique({ where: { id }, select: { status: true, currency: true, fxRateToBase: true, customerId: true, customerEmail: true } })
+    const preRead = await db.salesOrder.findUnique({ where: { id }, select: { status: true, currency: true, fxRateToBase: true, customerId: true, customerEmail: true, taxRateName: true, taxRatePercent: true, shippingForeign: true, accountingInvoiceId: true, shoppingLinks: { select: { handLinked: true } } } })
     if (!preRead) return { success: false, error: 'Order not found' }
     const confirmedEdit = preRead.status !== 'DRAFT'
     if (confirmedEdit) {
@@ -1785,8 +1835,23 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       await requirePermission('sales.process')
     }
 
-    const prepared = await prepareSalesOrderWrite(input, confirmedEdit ? { pinnedFxRate: Number(preRead.fxRateToBase), liveOrder: true } : undefined)
+    // A hand-linked order was made by hand: it is a manual order. Any other storefront link makes it a shop order, whose VAT is left as it was.
+    const manualOrder = !preRead.shoppingLinks.some((link) => link.handLinked !== true)
+    // A posted invoice keeps the codes it was posted with, so whether the export rule already covers shipping is asked of THOSE codes, as the invoice update asks it.
+    const posted = manualOrder && preRead.accountingInvoiceId
+      ? await readPostedInvoiceTaxCodes(db, id, preRead.accountingInvoiceId, { reverseChargeSalesTaxType: (await getAccountingSettings()).reverseChargeSalesTaxType, allowPendingUpdate: true })
+      : null
+    const sentLineTaxType = posted ? (rateId: string | null, current: string | null) => updateLineTaxType(posted, rateId, current ?? undefined) ?? null : undefined
+    const prepared = await prepareSalesOrderWrite(input, { ...(confirmedEdit ? { pinnedFxRate: Number(preRead.fxRateToBase), liveOrder: true } : {}), manualOrder, sentLineTaxType })
     if (!prepared.ok) return { success: false, error: prepared.error }
+    // THE STORED RATE IS GONE (renamed or switched off), shipping is charged and nothing was picked: taking the products' rate must not move the shipping VAT unseen. The same percentage (a rename) saves as ever; a
+    // different one is refused on a posted invoice and said on an order without one.
+    const chargesShipping = (input.fees ?? []).reduce((sum, f) => sum.add(f.amount), toDecimal(input.shippingForeign ?? 0)).gt(0)
+    const goneRateName = manualOrder && preRead.taxRateName && !input.taxRateName && !input.shippingRateFromProducts && chargesShipping
+      && Math.abs(prepared.vatRate - Number(preRead.taxRatePercent ?? 0)) > 1e-9
+      && !(await db.taxRate.findFirst({ where: { active: true, name: preRead.taxRateName }, select: { id: true } }))
+      ? preRead.taxRateName : null
+    if (goneRateName && preRead.accountingInvoiceId) return { success: false, error: `The VAT rate "${goneRateName}" is no longer available, choose the VAT rate for shipping. Nothing was saved.` }
     const lineData = prepared.model.lines
     const editToday = await quoteTodayYmd()
     const actingUserId = session.user.id ?? null
@@ -1860,7 +1925,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       if (moneyRefusal) return { error: moneyRefusal } as const
 
       // Same locks as create: the rates the order rests on (lines and the header's named rate), then the customer link.
-      await lockOrderNamedTaxRate(tx, input.taxRateName, { lineRateIds: lineData.map((l) => l.taxRateId), allowMissing: prepared.orderDefaultRate === null })
+      await lockOrderNamedTaxRate(tx, prepared.taxRateName, { lineRateIds: lineData.map((l) => l.taxRateId), allowMissing: prepared.orderDefaultRate === null })
       await resolveLinesTaxRates(tx, lineData)
       await lockCustomerForOrderLink(tx, input.customerId)
       // Moving the order OFF or ONTO a customer that is a member of, spared by, or held back from an open person erasure would change what the storefront step protects (an order-only storefront id and the order's email are part of it).
@@ -1897,7 +1962,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
         where: { id },
         data: {
           customerId: input.customerId || null,
-          taxRateName: input.taxRateName || null,
+          taxRateName: prepared.taxRateName,
           ...salesOrderHeaderData(input, prepared),
           ...(editedQuote.isQuote ? { quoteValidUntil: quoteYmdToDate(editedQuote.quoteValidUntil!) } : {}),
           // An edit that clears an address clears it (create simply leaves the column unset).
@@ -1965,6 +2030,15 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
     const postCommitWarnings: string[] = []
 
     await logSalesOrderTaxWarnings(written, input, prepared)
+    // An order saved before without VAT on its shipping gains it on this edit: never silently.
+    const derived = prepared.shippingRateFromGoods
+    if (derived && derived.rate > 0 && !preRead.taxRateName && Number(preRead.shippingForeign) > 0 && previous.totalForeign !== prepared.model.totals.totalForeign) {
+      postCommitWarnings.push(`this order had no VAT on its shipping before; shipping is now taxed at the goods' rate, ${derived.name}, and the order total went from ${previous.totalForeign.toFixed(2)} to ${prepared.model.totals.totalForeign.toFixed(2)} ${previous.currency}`)
+    }
+    if (goneRateName) {
+      const now = prepared.shippingRateFromGoods ? `taxed at the goods' rate, ${prepared.shippingRateFromGoods.name}` : 'zero-rated as the goods are'
+      postCommitWarnings.push(`the VAT rate "${goneRateName}" is no longer available; shipping is now ${now}, and the order total went from ${previous.totalForeign.toFixed(2)} to ${prepared.model.totals.totalForeign.toFixed(2)} ${previous.currency}`)
+    }
     const committedAllocation = allocationResult as Awaited<ReturnType<typeof allocateSalesOrder>> | null
     if (committedAllocation) {
       // After the commit, as autoAllocateOrder does: the allocation attempt's own activity.
@@ -2010,6 +2084,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
     if (e instanceof SalesInvoiceOriginalDateUnknownError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
     if (e instanceof PendingDocumentDeletionError) return { success: false, error: e.message }
     if (e instanceof SalesInvoiceDiscountSplitTaxCodeError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
+    if (e instanceof SalesInvoiceExtraWithoutTaxCodeError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
     if (e instanceof SalesInvoicePostedCodesAmbiguousError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
     if (e instanceof SalesInvoiceDoesNotReconcileError || e instanceof SalesInvoiceNotQueuedError) return { success: false, error: `The edit would leave the order's invoice out of step with its total, so nothing was changed: ${e.message}` }
     await logActivity({
