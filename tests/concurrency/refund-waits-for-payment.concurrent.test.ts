@@ -19,7 +19,14 @@ const skip = process.env.RUN_DB_CONCURRENCY_TESTS !== '1'
 const r2 = (value: number) => Math.round(value * 100) / 100
 const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London' }).format(new Date())
 
-test.after(async () => { if (!skip) await (await import('@/lib/db')).db.$disconnect() })
+test.after(async () => {
+  if (skip) return
+  const { db } = await import('@/lib/db')
+  // A user row left behind makes the shared scratch database look like an installed one, and every later file refuses to run.
+  await db.activityLog.deleteMany({ where: { userId: session.user.id } })
+  await db.user.deleteMany({ where: { id: session.user.id } })
+  await db.$disconnect()
+})
 
 type Line = { accountCode?: string; debit?: number; credit?: number }
 
