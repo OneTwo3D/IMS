@@ -56,7 +56,7 @@ async function build(o: Options) {
   }
   let externalId = 700_000_000 + Math.floor(Math.random() * 100_000_000)
   /** A refund of `goods` units (no goods come back) and `ni` service units, through the app action. */
-  const refund = async (goods: number, ni = 0, options: { settle?: boolean } = {}) => {
+  const refund = async (goods: number, ni = 0, options: { settle?: boolean; inIms?: boolean; goodsCameBack?: boolean } = {}) => {
     const settle = options.settle ?? true
     if (settle) await post()
     const { createRefund } = await import('@/app/actions/sales')
@@ -65,7 +65,7 @@ async function build(o: Options) {
       ...(goods ? [{ lineId: goodsLine, productId: s.productId, description: 'sh', qty: goods, totalBase: goods * 10, totalForeign: goods * 10 }] : []),
       ...(ni ? [{ lineId: service!.lineId, productId: service!.productId, description: 'service', qty: ni, totalBase: ni * 10, totalForeign: ni * 10 }] : []),
     ]
-    const result = await createRefund(s.orderId, lines, 'Customer refund', undefined, { internalBypassToken: INTERNAL_ACTION_BYPASS, externalRefundId: ++externalId })
+    const result = await createRefund(s.orderId, lines, 'Customer refund', undefined, options.inIms ? (options.goodsCameBack === undefined ? undefined : { goodsCameBack: options.goodsCameBack }) : { internalBypassToken: INTERNAL_ACTION_BYPASS, externalRefundId: ++externalId })
     assert.equal(result.success, true, `refund (${result.success ? '' : result.error})`)
     if (settle) await post()
   }
@@ -153,10 +153,7 @@ for (const [name, options, ni] of [['a service line', { service: 1 }, 0], ['half
         assert.equal(await w.releases(), rows, 'a second run releases nothing more')
         const { collectAccountingInvariantRows, evaluateAccountingInvariantRows } = await import('@/lib/domain/accounting/invariants')
         const findings = evaluateAccountingInvariantRows(await collectAccountingInvariantRows(w.db as never))
-        // Any refund made before the first batch is reported as lacking a reversal once something of its order is
-        // journaled (a plain goods order too): that check is not this change's, so it is set aside here.
-        const known = when === 'before the batch' ? 'refund_missing_reversal_sync' : ''
-        assert.deepEqual(findings.filter((finding) => JSON.stringify(finding).includes(w.s.orderId) && finding.code !== known).map((finding) => finding.code), [], 'the accounting checks report nothing for the order')
+        assert.deepEqual(findings.filter((finding) => JSON.stringify(finding).includes(w.s.orderId)).map((finding) => finding.code), [], 'the accounting checks report nothing for the order')
       })
     })
   }
@@ -236,5 +233,77 @@ test('a Non-Inventory product cannot be made stock-tracked while a fully refunde
     assert.deepEqual(await w.markShipped(), { success: true })
     const { unbookedNoShipmentOrderWhere } = await import('@/lib/domain/accounting/unbooked-orders')
     assert.equal(await w.db.salesOrder.count({ where: { AND: [{ id: w.s.orderId }, unbookedNoShipmentOrderWhere(w.service!.productId)] } }), 1)
+  })
+})
+
+/** Delete the order's refund number `index` (oldest first) through the delete service, with the switch on. */
+async function deleteRefundOf(w: World, index = 0) {
+  const { REFUND_DELETE_SETTING } = await import('@/lib/domain/sales/refund-delete-policy')
+  await w.db.setting.upsert({ where: { key: REFUND_DELETE_SETTING }, create: { key: REFUND_DELETE_SETTING, value: 'true' }, update: { value: 'true' } })
+  try {
+    const refunds = await w.db.salesOrderRefund.findMany({ where: { orderId: w.s.orderId, deletedAt: null }, orderBy: { createdAt: 'asc' }, select: { id: true } })
+    const { deleteSalesOrderRefund } = await import('@/lib/domain/sales/refund-delete-service')
+    return await deleteSalesOrderRefund(w.db, { refundId: refunds[index]!.id, actorUserId: session.user.id, reason: 'recorded in error' })
+  } finally {
+    await w.db.setting.delete({ where: { key: REFUND_DELETE_SETTING } })
+    await w.db.salesOrderRefundDeletion.deleteMany({ where: { orderId: w.s.orderId } })
+  }
+}
+const assertRefusedClosedShort = async (w: World) => {
+  const before = await w.db.salesOrderRefundLine.count({ where: { refund: { orderId: w.s.orderId } } })
+  const result = await deleteRefundOf(w)
+  assert.equal(result.success, false, 'the delete is refused')
+  assert.deepEqual(result.success ? [] : result.refusals.map((refusal) => refusal.code), ['order_closed_short'])
+  assert.equal(await w.db.salesOrderRefundLine.count({ where: { refund: { orderId: w.s.orderId } } }), before)
+  assert.equal((await w.order()).refundStatus, 'PARTIAL')
+}
+
+test('a refund cannot be deleted once the order was marked as shipped with its units never sent', { skip }, async () => {
+  await withWorld({ service: 1 }, async (w) => {
+    await w.refund(5, 0, { inIms: true, settle: false })
+    assert.deepEqual(await w.markShipped(), { success: true })
+    await assertRefusedClosedShort(w)
+    await w.batch()
+    assert.deepEqual(await w.books(), { unearned: 0, allocated: 0 })
+    // Once the batch has booked the order there are further reasons; this one is still among them.
+    const later = await deleteRefundOf(w)
+    assert.ok(!later.success && later.refusals.some((refusal) => refusal.code === 'order_closed_short'))
+  })
+})
+
+test('a refund cannot be deleted once a part-sent order finished with its units never sent', { skip }, async () => {
+  await withWorld({ service: 1 }, async (w) => {
+    await w.ship(2)
+    await w.refund(3, 0, { inIms: true, settle: false, goodsCameBack: false })
+    if ((await w.order()).status !== 'SHIPPED') assert.deepEqual(await w.markShipped(), { success: true })
+    await assertRefusedClosedShort(w)
+  })
+})
+
+test('harmless deletes stay allowed: before the order is marked as shipped', { skip }, async () => {
+  await withWorld({ service: 1 }, async (w) => {
+    await w.refund(5, 0, { inIms: true, settle: false })
+    const result = await deleteRefundOf(w)
+    assert.equal(result.success, true, result.success ? '' : result.error)
+  })
+})
+
+test('harmless deletes stay allowed: a service line on an order marked as shipped', { skip }, async () => {
+  await withWorld({ service: 2 }, async (w) => {
+    await w.refund(5, 0, { inIms: true, settle: false })
+    await w.refund(0, 1, { inIms: true, settle: false })
+    assert.deepEqual(await w.markShipped(), { success: true })
+    const result = await deleteRefundOf(w, 1)
+    assert.equal(result.success, true, result.success ? '' : result.error)
+  })
+})
+
+test('harmless deletes stay allowed: goods that had all been sent', { skip }, async () => {
+  await withWorld({ service: 1 }, async (w) => {
+    await w.ship()
+    await w.refund(2, 0, { inIms: true, settle: false, goodsCameBack: false })
+    if ((await w.order()).status !== 'SHIPPED') assert.deepEqual(await w.markShipped(), { success: true })
+    const result = await deleteRefundOf(w)
+    assert.equal(result.success, true, result.success ? '' : result.error)
   })
 })

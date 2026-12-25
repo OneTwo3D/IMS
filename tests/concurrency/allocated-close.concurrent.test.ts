@@ -660,6 +660,49 @@ test('a cancelled allocation journal is not described as one that can be retried
   })
 })
 
+/**
+ * The warning gives an entry per state of the ledger. Each is applied to the real journals here: with the allocation journal
+ * cancelled, the account holds only what IMS credited; adding what really reached the ledger and the entry must give zero.
+ */
+const WARNED: Array<{ name: string; options: Options; debit: number; credited: number; sendElsewhere?: number }> = [
+  { name: 'left in the account', options: { lines: [5], layers: [{ wh: 'A', qty: 5, cost: 4 }, { wh: 'A', qty: 5, cost: 2.4 }] }, debit: 20, credited: 12, sendElsewhere: 5 },
+  { name: 'overdrawn', options: { lines: [5], layers: [{ wh: 'A', qty: 5, cost: 4 }, { wh: 'A', qty: 5, cost: 6 }] }, debit: 20, credited: 30, sendElsewhere: 5 },
+]
+for (const c of WARNED) {
+  test(`a cancelled allocation journal: the warning's entry is right whether it posted, did not, or posted in part (${c.name})`, { skip }, async () => {
+    await withWorld(c.options, async (w) => {
+      await w.batch()
+      const order = await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { allocationBatchSyncLogId: true, allocationBatchAmount: true } })
+      assert.equal(Number(order.allocationBatchAmount), c.debit)
+      await w.db.accountingSyncLog.update({ where: { id: order.allocationBatchSyncLogId! }, data: { status: 'CANCELLED' } })
+      if (c.sendElsewhere) await w.sendElsewhere(c.sendElsewhere)
+      await w.ship()
+      // The run also says it will not recreate the cancelled journal; its Group B pass still runs.
+      await w.s.rig.runDailyBatchSync()
+      await w.post()
+      const [warning, ...more] = await w.s.activity('allocated_inventory_close_unproven')
+      assert.equal(more.length, 0)
+      const text = warning!.description
+      /** 1210 as DR positive: without the cancelled journal. */
+      const actual = (await w.books()).allocated
+      assert.equal(actual, -c.credited)
+      const entry = (pattern: RegExp) => {
+        const found = pattern.exec(text)
+        assert.ok(found, `${pattern} in: ${text}`)
+        return (found[1] === 'DR Inventory / CR Allocated Inventory' ? -1 : 1) * Number(found[2])
+      }
+      const figure = '(DR (?:Inventory|Allocated Inventory) / CR (?:Inventory|Allocated Inventory)) £([0-9]+\\.[0-9]{2})'
+      // Posted in full (another way): the ledger holds the debit as well.
+      assert.equal(r2(actual + c.debit + entry(new RegExp(`all £${c.debit.toFixed(2)} of it was posted[^.]*?post ${figure}`))), 0, 'posted')
+      // Not posted at all: the entry for a posted journal must not be used.
+      assert.equal(r2(actual + entry(new RegExp(`none of it was posted, do not post that entry[^£]*?${figure}`))), 0, 'not posted')
+      // Posted in part, or unknown: the stated rule, for any amount that reached the ledger.
+      assert.match(text, new RegExp(`only part of it was posted, post the difference between that part and the £${c.credited.toFixed(2)} credited: DR Inventory / CR Allocated Inventory if the part is larger, DR Allocated Inventory / CR Inventory if it is smaller`))
+      assert.match(text, /If you have already posted a correction for an earlier warning on this order, post only the difference/)
+    })
+  })
+}
+
 test('the amount warned about is what would be left after the closing shipment\'s own credit', { skip }, async () => {
   await withSecondPassQueued(async (w, journalId) => {
     await w.db.accountingSyncLog.update({ where: { id: journalId }, data: { status: 'FAILED' } })

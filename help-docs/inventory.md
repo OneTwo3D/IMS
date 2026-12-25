@@ -367,7 +367,8 @@ Stock is checked warehouse by warehouse, so quantities in two warehouses never c
 
 **Closed orders not fully booked in the accounts yet.** The change is blocked, and the order is named, while the daily accounting batch still has work on it that the change would upset:
 
-- an order with nothing else to ship (its other lines are services, fees or refunded), no shipment, and revenue still to be released (either direction)
+- an order with nothing else to ship (its other lines are services, fees or refunded in full), no shipment, and revenue still to be released (either direction). A goods line refunded only in part still has units to send, so it does not count
+- making a product stock-tracked: a partly refunded order with a shipment not journaled yet, revenue still to be released, and a line for this product that is not refunded in full
 - a kit order whose shipment is not journaled yet and that has no record of what the kit contained
 
 Once the daily batch has booked the order, the change is allowed. An order that IMS never posted an invoice for does not block. An order invoiced by IMS but not yet paid stays blocked until it is paid and booked.

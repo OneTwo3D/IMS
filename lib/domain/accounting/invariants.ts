@@ -126,6 +126,9 @@ type SalesOrderAccountingRow = {
     // need the refund-aware tie-out. Optional: absent (fixtures) reads as "not known to be pre-batch".
     refundedAt?: Date | string | null
     totalsBasis?: string | null
+    /** Where the refund's returned units came from, and where they went. Optional for pure-evaluator fixtures. */
+    returnShipmentQty?: unknown
+    returnWarehouseId?: string | null
     // The A1 adjustment journal that netted this refund; its log must still be live (see below).
     deferralAdjustmentRef?: string | null
   }>
@@ -610,11 +613,32 @@ function refundsAllNettedIntoDeferral(order: SalesOrderAccountingRow): boolean {
   if (order.refunds.length === 0) return true
   const deferredAt = order.revenueDeferredDate == null ? null : new Date(order.revenueDeferredDate).getTime()
   if (deferredAt == null || Number.isNaN(deferredAt)) return false
-  return order.refunds.every((refund) => {
-    if (refund.totalsBasis !== 'NET' || refund.refundedAt == null) return false
-    const refundedAt = new Date(refund.refundedAt).getTime()
-    return !Number.isNaN(refundedAt) && refundedAt < deferredAt
-  })
+  return order.refunds.every((refund) => refundNettedIntoDeferral(order, refund))
+}
+
+function refundNettedIntoDeferral(order: SalesOrderAccountingRow, refund: SalesOrderAccountingRow['refunds'][number]): boolean {
+  const deferredAt = order.revenueDeferredDate == null ? null : new Date(order.revenueDeferredDate).getTime()
+  if (deferredAt == null || Number.isNaN(deferredAt)) return false
+  if (refund.totalsBasis !== 'NET' || refund.refundedAt == null) return false
+  const refundedAt = new Date(refund.refundedAt).getTime()
+  return !Number.isNaN(refundedAt) && refundedAt < deferredAt
+}
+
+/**
+ * Whether goods came back with this refund from a shipment whose cost had already been booked (one that left before its
+ * order was paid): that cost is owed a reversal, whenever the revenue was deferred. A refund that recorded no source
+ * shipments but named a return warehouse is taken as one that did.
+ */
+function refundReturnedBookedGoods(order: SalesOrderAccountingRow, refund: SalesOrderAccountingRow['refunds'][number]): boolean {
+  if (refund.refundedAt == null) return true
+  const refundedAt = new Date(refund.refundedAt).getTime()
+  const booked = new Set(order.shipments
+    .filter((shipment) => shipment.cogsRelievedFromInventoryAt != null && new Date(shipment.cogsRelievedFromInventoryAt).getTime() <= refundedAt)
+    .map((shipment) => shipment.id))
+  if (booked.size === 0) return false
+  if (!Array.isArray(refund.returnShipmentQty)) return refund.returnWarehouseId != null
+  return (refund.returnShipmentQty as Array<{ shipmentId?: string; qty?: number } | null>)
+    .some((entry) => !!entry?.shipmentId && booked.has(entry.shipmentId) && Number(entry.qty) > 0)
 }
 /**
  * How long a still-owed revenue-deferral unwind keeps the stranded-Allocated finding quiet. The nightly unwind reverses the whole open
@@ -1225,7 +1249,9 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
       // scjz.70: a fully-shipped chargeback stages no COGS/unearned reversal (credit
       // note only), so don't flag it; but a partial/deferred chargeback that staged
       // an UNEARNED_REV_REVERSAL is still required to have that evidence.
-      if (!hasReversalEvidence && !refund.accountingRetryRequired && !chargebackExemptReversal && decimalToNumber(refund.totalBase) > 0) {
+      // A refund netted out of the deferral before the first batch owes no reversal, unless booked goods came back.
+      const nothingToReverse = refundNettedIntoDeferral(order, refund) && !refundReturnedBookedGoods(order, refund)
+      if (!hasReversalEvidence && !refund.accountingRetryRequired && !chargebackExemptReversal && !nothingToReverse && decimalToNumber(refund.totalBase) > 0) {
         findings.push({
           severity: 'warning',
           code: 'refund_missing_reversal_sync',
@@ -1856,6 +1882,8 @@ export async function collectAccountingInvariantRows(
             refundedAt: true,
             totalsBasis: true,
             deferralAdjustmentRef: true,
+            returnWarehouseId: true,
+            returnShipmentQty: true,
           },
         },
       },

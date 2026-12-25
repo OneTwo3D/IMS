@@ -30,6 +30,8 @@ import {
   type RefundDeleteEvaluation,
   type RefundDeleteRefusal,
 } from '@/lib/domain/sales/refund-delete-policy'
+import { findOrderShipmentShortfall } from '@/lib/domain/sales/shipment-service'
+import { isFullyShippedTerminalStatus } from '@/lib/domain/accounting/revenue-recognition'
 
 /**
  * o3d-ngmt.22: DELETE A REFUND RECORDED IN ERROR, AND UNWIND EXACTLY WHAT IT POSTED.
@@ -160,6 +162,19 @@ async function readLockDate(tx: Tx): Promise<string | null> {
 }
 
 /**
+ * Whether deleting the refund would leave an order that is marked as shipped owing units it did not owe before: units
+ * refunded before they went. An order with no shipment at all that already owed units is one IMS never tracked the
+ * dispatch of (an imported history), and is left alone.
+ */
+async function deleteWouldLeaveShippedOrderShort(tx: Tx, orderId: string, without: { refundId: string; refundStatus: string }): Promise<boolean> {
+  const before = await findOrderShipmentShortfall(tx as never, orderId) ?? []
+  const after = await findOrderShipmentShortfall(tx as never, orderId, without) ?? []
+  const owed = new Map(before.map((line) => [`${line.lineId}|${line.productId}`, line.outstandingQty]))
+  if (!after.some((line) => line.outstandingQty > (owed.get(`${line.lineId}|${line.productId}`) ?? 0))) return false
+  return before.length === 0 || await tx.shipment.count({ where: { orderId, releaseOnly: false } }) > 0
+}
+
+/**
  * EVERY REASON A REFUND CANNOT BE DELETED, from what is stored. Read only and race-free only under the order lock: the writer calls it
  * under that lock, the order page calls it without one just to say why a button is missing (the writer re-checks).
  */
@@ -190,6 +205,7 @@ export async function evaluateRefundDeletion(client: RefundDeleteClient, refundI
       order: {
         select: {
           id: true,
+          status: true,
           erasedAt: true,
           totalBase: true,
           taxBase: true,
@@ -242,7 +258,13 @@ export async function evaluateRefundDeletion(client: RefundDeleteClient, refundI
 
   // The other refunds on the order: the status must be recomputable after this one goes.
   const remaining = await tx.salesOrderRefund.findMany({ where: { orderId: refund.orderId, id: { not: refund.id }, deletedAt: null }, select: { totalBase: true, totalsBasis: true } })
-  if (refundDispositionAfterDelete({ orderTotalBase: order.totalBase, orderTaxBase: order.taxBase, remaining }) === null) refusals.push(refundDeleteRefusals.legacyBasis())
+  const dispositionAfter = refundDispositionAfterDelete({ orderTotalBase: order.totalBase, orderTaxBase: order.taxBase, remaining })
+  if (dispositionAfter === null) refusals.push(refundDeleteRefusals.legacyBasis())
+  // IMS's own withdrawal is not held to this: refusing it would let a credit note for money that was received go out.
+  else if (!opts.removalWithdrawal && isFullyShippedTerminalStatus(order.status)
+    && await deleteWouldLeaveShippedOrderShort(tx, order.id, { refundId: refund.id, refundStatus: dispositionAfter })) {
+    refusals.push(refundDeleteRefusals.orderClosedShort())
+  }
 
   // ---- accounting rows ----
   const syncs = (await tx.accountingSyncLog.findMany({ where: { referenceType: 'SalesOrderRefund', referenceId: refund.id }, select: SYNC_ROW_SELECT })) as SyncRow[]
