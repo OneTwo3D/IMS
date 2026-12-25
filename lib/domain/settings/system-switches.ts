@@ -211,6 +211,9 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   valueSetting('cart_duty_transport_mode', 'courier', `one of: ${CART_TRANSPORT_MODES.join(', ')}`, (raw) => (isTransportMode(raw) ? raw : null)),
   cartBoolean('cart_duty_preferential_rates', 'false'),
   cartBoolean('cart_duty_include_handling', 'none: not set, and a duty fee is then refused'),
+  // Who takes the money of a webshop checkout: none, or the dummy, which takes none and runs only on an instance declared as not production
+  // (lib/domain/cart/providers/). ADMIN: it lets a basket become a paid order. A literal, held equal to the reader's key by a test.
+  valueSetting('cart_payment_provider', '', "'dummy', or empty for none", (raw) => (raw === '' || raw === 'dummy' ? raw : null)),
   booleanSwitch('trackship_refire_enabled'),
   booleanSwitch('wc_withdrawal_outcome_enabled'),
   // The order discount of a manual order is taxed at its lines' rates (and the invoice, refund and VAT report follow). ADMIN: it changes the tax IMS stores on new orders and the lines it posts to the LIVE ledger. Off keeps the header-rate treatment byte for byte.

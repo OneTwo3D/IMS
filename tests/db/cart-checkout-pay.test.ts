@@ -1,0 +1,409 @@
+import assert from 'node:assert/strict'
+import { createHmac, randomUUID } from 'node:crypto'
+import test from 'node:test'
+
+import type { CartOwner } from '@/lib/domain/cart/basket/service'
+import type { PaymentProvider, PaymentState } from '@/lib/domain/cart/providers/payment'
+import { checkoutShop, couponFact, type DepsOptions } from '../helpers/cart-checkout-fixtures'
+import { fakePaymentProvider } from '../helpers/cart-payment-fixtures'
+
+/** PAYING A CHECKOUT (lib/domain/cart/checkout/pay) against a real database. GATED on RUN_DB_RETENTION_TESTS (npm run test:db). */
+const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
+if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
+  throw new Error('REQUIRE_DB_RETENTION_TESTS=1 but RUN_DB_RETENTION_TESTS is not 1, so every test in tests/db/cart-checkout-pay.test.ts would have been skipped')
+}
+process.env.SETTINGS_ENCRYPTION_KEY ||= 'a'.repeat(64)
+
+const MINUTE = 60_000
+const TOTAL = '37.69' // two at 13.73 and 3.95 shipping, both with 20% VAT
+
+test('paying a checkout', { skip }, async (t) => {
+  const shop = await checkoutShop()
+  const { db, service, deps, basket, checkouts, product, stock } = shop
+  const { startCheckout } = await import('@/lib/domain/cart/checkout/start')
+  const { payCheckout, applyPaymentNotification } = await import('@/lib/domain/cart/checkout/pay')
+  const { readFrozenInput } = await import('@/lib/domain/cart/checkout/support')
+  const { testBalanceLedger } = await import('@/lib/domain/cart/providers/balance-ledger')
+  const { dummyPaymentProvider, dummyReference, DUMMY_SIGNATURE_HEADER } = await import('@/lib/domain/cart/providers/dummy-payment')
+  const { serializeSettingValue } = await import('@/lib/settings-store')
+
+  const orders: string[] = []
+  t.after(async () => {
+    await db.cartCheckout.updateMany({ where: { salesOrderId: { in: orders } }, data: { salesOrderId: null } })
+    await db.salesOrder.deleteMany({ where: { id: { in: orders } } })
+    await db.setting.deleteMany({ where: { key: 'cart_dummy_payment_secret' } })
+    await shop.cleanUp()
+  })
+
+  const item = await product('pay', { salesPriceBase: '13.73', oversellAllowed: false })
+  await stock(item, 1000)
+
+  /** A basket with a started checkout. */
+  async function started(options: DepsOptions = {}, total = TOTAL, ledger?: ReturnType<typeof testBalanceLedger>, codes: string[] = []) {
+    const cart = await basket([{ productId: item, quantity: 2 }], codes.length > 0 ? { codes } : {})
+    const result = await startCheckout({ cartId: cart.id, owner: cart.owner, expectedTotal: total, expectedCurrency: 'GBP', deps: deps(options), now: new Date(), ledger })
+    assert.ok(result.ok, JSON.stringify(result))
+    return { cart, id: result.checkout.id }
+  }
+  type Started = Awaited<ReturnType<typeof started>>
+  const row = (id: string) => db.cartCheckout.findUniqueOrThrow({ where: { id }, include: { holds: true } })
+  const pay = (c: Started, provider: PaymentProvider | null | undefined, more: { now?: Date; hint?: string; owner?: CartOwner; checkoutId?: string; ledger?: ReturnType<typeof testBalanceLedger> } = {}) =>
+    payCheckout({ checkoutId: more.checkoutId ?? c.id, owner: more.owner ?? c.cart.owner, returnUrl: 'https://shop.example.invalid/back', hint: more.hint, now: more.now ?? new Date(), provider, ledger: more.ledger })
+  const provided = (state: PaymentState = 'authorised') => fakePaymentProvider(state)
+  const notify = (provider: PaymentProvider, id: string, state: PaymentState, over: object = {}) =>
+    applyPaymentNotification(provider, fakeNotification({ reference: `fake_${id}`, state, amount: TOTAL, currency: 'GBP', ...over }), new Date())
+  const fakeNotification = (body: object, signature = 'good') => ({ headers: new Headers({ 'x-fake-signature': signature }), rawBody: JSON.stringify(body) })
+  const flags = async (id: string) => {
+    const r = await row(id)
+    return [r.status, r.lastErrorCode, r.needsAttentionAt !== null]
+  }
+  /** A checkout whose payment is under way at the fake provider. */
+  async function pending() {
+    const c = await started()
+    const provider = provided('pending')
+    assert.deepEqual(await pay(c, provider), { ok: true, status: 'PAYMENT_PENDING', redirectUrl: provider.redirect })
+    return { ...c, provider }
+  }
+  async function failed() {
+    const c = await pending()
+    assert.deepEqual(await notify(c.provider, c.id, 'failed'), { status: 200 })
+    return c
+  }
+  const order = async () => {
+    const made = await db.salesOrder.create({ data: { orderNumber: `${shop.RUN}-O${orders.length}`, customerName: 'x', currency: 'GBP', subtotalForeign: 1, subtotalBase: 1, shippingForeign: 0, shippingBase: 0, taxForeign: 0, taxBase: 0, totalForeign: 1, totalBase: 1 } as never, select: { id: true } })
+    orders.push(made.id)
+    return made.id
+  }
+
+  await t.test('authorised marks the checkout PAID with paidAt, provider and reference, and leaves the hold as it was', async () => {
+    const c = await started()
+    const before = await row(c.id)
+    const provider = provided()
+    const now = new Date()
+    assert.deepEqual(await pay(c, provider, { now }), { ok: true, status: 'PAID', redirectUrl: null })
+    const after = await row(c.id)
+    assert.deepEqual([after.status, after.paidAt?.getTime(), after.paymentProvider, after.paymentReference, after.lastErrorCode, after.needsAttentionAt], ['PAID', now.getTime(), 'fake', `fake_${c.id}`, null, null])
+    assert.deepEqual(after.holds.map((hold) => hold.expiresAt), before.holds.map((hold) => hold.expiresAt))
+    assert.equal(after.holdExpiresAt.getTime(), before.holdExpiresAt.getTime())
+    assert.deepEqual(provider.starts, [{ checkoutId: c.id, amount: TOTAL, currency: 'GBP', returnUrl: 'https://shop.example.invalid/back', hint: undefined }])
+  })
+
+  await t.test('pending marks it PAYMENT_PENDING with the hold kept; failed marks it FAILED, deletes its holds and empties the frozen input', async () => {
+    const waiting = await pending()
+    const held = await row(waiting.id)
+    assert.deepEqual([held.status, held.holds.length, held.paymentReference, held.paidAt], ['PAYMENT_PENDING', 1, `fake_${waiting.id}`, null])
+    assert.equal(held.holds[0]!.expiresAt.getTime(), held.holdExpiresAt.getTime())
+    const c = await started()
+    assert.deepEqual(await pay(c, provided('failed')), { ok: true, status: 'FAILED', redirectUrl: null })
+    const after = await row(c.id)
+    assert.deepEqual([after.status, after.holds.length, after.frozenInput, after.lastErrorCode], ['FAILED', 0, null, null])
+    // A repeated call answers the same and asks nobody.
+    const again = provided()
+    assert.deepEqual(await pay(c, again), { ok: true, status: 'FAILED', redirectUrl: null })
+    assert.equal(again.calls(), 0)
+  })
+
+  await t.test('nothing to pay skips the provider', async () => {
+    const free: DepsOptions = { coupons: [couponFact(0, 'percent', '100')], shippingNet: '0.00' }
+    for (const provider of [provided(), null]) {
+      const c = await started(free, '0.00', undefined, ['FREE'])
+      assert.deepEqual(await pay(c, provider), { ok: true, status: 'PAID', redirectUrl: null })
+      const after = await row(c.id)
+      assert.deepEqual([after.status, after.paymentProvider, after.paymentReference, after.paidAt !== null, after.amountDue.toFixed(2)], ['PAID', null, null, true, '0.00'])
+      assert.equal(provider?.calls() ?? 0, 0)
+    }
+  })
+
+  await t.test('no provider configured is payment_not_configured and the checkout stays STARTED', async () => {
+    const c = await started()
+    for (const provider of [null, undefined]) { // undefined: the settings, which name none
+      const result = await pay(c, provider)
+      assert.ok(!result.ok && result.code === 'payment_not_configured', JSON.stringify(result))
+    }
+    assert.deepEqual([(await row(c.id)).status, (await row(c.id)).paymentProvider], ['STARTED', null])
+  })
+
+  await t.test('store credit without a ledger is payment_not_configured, also where nothing is left to pay', async () => {
+    const options: DepsOptions = { coupons: [couponFact(0, 'store_credit', '30.00')], balances: [{ index: 0, balance: '30.00', currency: 'GBP' }] }
+    const ledger = testBalanceLedger({ IMS_INSTANCE_ROLE: 'development' })
+    const c = await started(options, '7.69', ledger, ['GIFT'])
+    const provider = provided()
+    const refused = await pay(c, provider)
+    assert.ok(!refused.ok && refused.code === 'payment_not_configured', JSON.stringify(refused))
+    assert.equal(provider.calls(), 0)
+    assert.equal((await row(c.id)).status, 'STARTED')
+    assert.deepEqual(await pay(c, provider, { ledger }), { ok: true, status: 'PAID', redirectUrl: null })
+    assert.equal(provider.starts[0]!.amount, '7.69')
+  })
+
+  await t.test('not the caller\'s checkout is not_found', async () => {
+    const c = await started()
+    const provider = provided()
+    for (const more of [{ owner: { kind: 'guest' as const, token: 'f'.repeat(64) } }, { owner: { kind: 'customer' as const, customerId: 'someone' } }, { checkoutId: 'nothing' }, { checkoutId: 'a\u0000b' }]) {
+      const result = await pay(c, provider, more)
+      assert.ok(!result.ok && result.code === 'not_found', JSON.stringify(result))
+    }
+    assert.equal(provider.calls(), 0)
+  })
+
+  await t.test('a STARTED checkout past its hold is expired, one behind the basket is stale; neither calls the provider', async () => {
+    const provider = provided()
+    const code = async (c: Started, more: Parameters<typeof pay>[2] = {}) => {
+      const result = await pay(c, provider, more)
+      return result.ok ? result.status : result.code
+    }
+    const late = await started()
+    const holdEnds = (await row(late.id)).holdExpiresAt
+    assert.equal(await code(late, { now: holdEnds }), 'expired')
+    assert.equal((await row(late.id)).status, 'STARTED')
+    const behind = await started()
+    await db.cart.update({ where: { id: behind.cart.id }, data: { version: { increment: 1 } } })
+    assert.equal(await code(behind), 'stale')
+    // What a change of the basket, and a later start, leave of a checkout.
+    const edited = await started()
+    assert.ok((await service.replaceCartLines(edited.cart.id, edited.cart.owner, edited.cart.view.version, [{ productId: item, quantity: 1 }])).ok)
+    assert.equal(await code(edited), 'stale')
+    await db.cartCheckout.update({ where: { id: edited.id }, data: { status: 'EXPIRED' } })
+    assert.equal(await code(edited), 'expired')
+    assert.equal(provider.calls(), 0)
+  })
+
+  await t.test('paying a PAID or COMPLETED checkout is already_paid and calls nothing', async () => {
+    const c = await started()
+    await pay(c, provided())
+    const provider = provided()
+    for (const data of [{}, { status: 'COMPLETED' as const, salesOrderId: await order() }, { status: 'COMPLETED' as const, salesOrderId: null }]) {
+      await db.cartCheckout.update({ where: { id: c.id }, data })
+      const result = await pay(c, provider)
+      assert.ok(!result.ok && result.code === 'already_paid', JSON.stringify(result))
+    }
+    assert.equal(provider.calls(), 0)
+  })
+
+  await t.test('the provider is called outside the database transaction, after PAYMENT_PENDING is committed', async () => {
+    const c = await started()
+    const seen: string[] = []
+    const provider = provided()
+    const inner = provider.start
+    provider.start = async (request) => {
+      // Another connection: it sees only what is committed, and could not take the locks if they were held.
+      seen.push((await row(c.id)).status)
+      await db.$transaction([
+        db.$queryRaw`SELECT "id" FROM "carts" WHERE "id" = ${c.cart.id} FOR UPDATE NOWAIT`,
+        db.$queryRaw`SELECT "id" FROM "cart_checkouts" WHERE "id" = ${c.id} FOR UPDATE NOWAIT`,
+      ])
+      seen.push('unlocked')
+      return inner(request)
+    }
+    assert.deepEqual(await pay(c, provider), { ok: true, status: 'PAID', redirectUrl: null })
+    assert.deepEqual(seen, ['PAYMENT_PENDING', 'unlocked'])
+  })
+
+  await t.test('a start that throws leaves PAYMENT_PENDING with provider_unreachable; the next call starts again', async () => {
+    const c = await started()
+    const provider = provided()
+    provider.failing = new Error('card 4242 of Quillfeather')
+    assert.deepEqual(await pay(c, provider), { ok: true, status: 'PAYMENT_PENDING', redirectUrl: null })
+    let after = await row(c.id)
+    assert.deepEqual([after.status, after.lastErrorCode, after.paymentReference, after.holds.length, after.frozenInput !== null], ['PAYMENT_PENDING', 'provider_unreachable', null, 1, true])
+    provider.failing = null
+    // Past the hold, and after a version change: the money may be taken, so neither stops the question.
+    assert.deepEqual(await pay(c, provider, { now: new Date(Date.now() + 60 * MINUTE) }), { ok: true, status: 'PAID', redirectUrl: null })
+    after = await row(c.id)
+    assert.deepEqual([after.status, after.lastErrorCode, provider.starts.length, provider.asked.length], ['PAID', null, 2, 0])
+  })
+
+  await t.test('a PAYMENT_PENDING checkout with a reference asks its status, and takes what it says', async () => {
+    for (const [state, expected] of [['pending', 'PAYMENT_PENDING'], ['authorised', 'PAID'], ['failed', 'FAILED']] as const) {
+      const c = await pending()
+      c.provider.set(`fake_${c.id}`, state)
+      assert.deepEqual(await pay(c, c.provider), { ok: true, status: expected, redirectUrl: null }, state)
+      assert.deepEqual([c.provider.starts.length, c.provider.asked], [1, [`fake_${c.id}`]], state)
+      assert.equal((await row(c.id)).status, expected)
+    }
+    const unreachable = await pending()
+    unreachable.provider.failing = new Error('down')
+    assert.deepEqual(await pay(unreachable, unreachable.provider), { ok: true, status: 'PAYMENT_PENDING', redirectUrl: null })
+    assert.equal((await row(unreachable.id)).lastErrorCode, 'provider_unreachable')
+  })
+
+  await t.test('a status with another amount or currency does not mark the checkout paid', async () => {
+    for (const over of [{ amount: '1.00' }, { currency: 'EUR' }]) {
+      const c = await pending()
+      c.provider.set(`fake_${c.id}`, 'authorised', over)
+      assert.deepEqual(await pay(c, c.provider), { ok: true, status: 'PAYMENT_PENDING', redirectUrl: null })
+      assert.deepEqual(await flags(c.id), ['PAYMENT_PENDING', 'payment_mismatch', true])
+    }
+  })
+
+  await t.test('a pending payment of another provider, or with none set, is left as it is and nobody is asked', async () => {
+    const c = await pending()
+    const other = { ...provided(), id: 'another' }
+    for (const provider of [null, other]) {
+      assert.deepEqual(await pay(c, provider), { ok: true, status: 'PAYMENT_PENDING', redirectUrl: null })
+    }
+    assert.equal(other.calls(), 0)
+    assert.deepEqual(await flags(c.id), ['PAYMENT_PENDING', null, false])
+  })
+
+  await t.test('the same notification twice leaves one state change', async () => {
+    const c = await pending()
+    assert.deepEqual(await notify(c.provider, c.id, 'authorised'), { status: 200 })
+    const once = await row(c.id)
+    assert.deepEqual([once.status, once.paidAt !== null], ['PAID', true])
+    assert.deepEqual(await notify(c.provider, c.id, 'authorised', { amount: '37.690' }), { status: 200 })
+    assert.deepEqual(await row(c.id), once)
+  })
+
+  await t.test('a notification for an unknown reference is 404, one with a bad signature 400, and neither changes anything', async () => {
+    const c = await pending()
+    const before = await row(c.id)
+    assert.deepEqual(await notify(c.provider, 'nothing', 'authorised'), { status: 404 })
+    assert.deepEqual(await notify(c.provider, c.id, 'authorised', { reference: 'fake_a\u0000b' }), { status: 404 })
+    // Another provider's word on a reference of this one.
+    assert.deepEqual(await notify({ ...provided(), id: 'another' }, c.id, 'authorised'), { status: 404 })
+    const forged = fakeNotification({ reference: `fake_${c.id}`, state: 'authorised', amount: TOTAL, currency: 'GBP' }, 'bad')
+    assert.deepEqual(await applyPaymentNotification(c.provider, forged, new Date()), { status: 400 })
+    assert.deepEqual(await row(c.id), before)
+  })
+
+  await t.test('a notification with another amount or currency does not mark the checkout paid: payment_mismatch', async () => {
+    for (const [state, over] of [['authorised', { amount: '37.68' }], ['authorised', { currency: 'gbp' }], ['failed', { amount: '1.00' }]] as const) {
+      const c = await pending()
+      assert.deepEqual(await notify(c.provider, c.id, state, over), { status: 200 })
+      assert.deepEqual(await flags(c.id), ['PAYMENT_PENDING', 'payment_mismatch', true])
+      assert.equal((await row(c.id)).holds.length, 1)
+    }
+    const paid = await pending()
+    await notify(paid.provider, paid.id, 'authorised')
+    await notify(paid.provider, paid.id, 'authorised', { amount: '99.00' })
+    assert.deepEqual(await flags(paid.id), ['PAID', 'payment_mismatch', true])
+  })
+
+  await t.test('failed or pending after PAID changes no status; failed also flags payment_reversed', async () => {
+    for (const status of ['PAID', 'COMPLETED'] as const) {
+      const c = await pending()
+      await notify(c.provider, c.id, 'authorised')
+      await db.cartCheckout.update({ where: { id: c.id }, data: { status } })
+      const before = await row(c.id)
+      assert.deepEqual(await notify(c.provider, c.id, 'pending'), { status: 200 })
+      assert.deepEqual(await row(c.id), before)
+      assert.deepEqual(await notify(c.provider, c.id, 'failed'), { status: 200 })
+      assert.deepEqual(await flags(c.id), [status, 'payment_reversed', true])
+      const flagged = await row(c.id)
+      assert.deepEqual([flagged.paidAt, flagged.holds.length, flagged.frozenInput], [before.paidAt, before.holds.length, before.frozenInput])
+    }
+  })
+
+  await t.test('a FAILED or EXPIRED checkout that says authorised is PAID, with the frozen input rebuilt from the unchanged basket', async () => {
+    for (const status of ['FAILED', 'EXPIRED', 'CANCELLED'] as const) {
+      const c = await failed()
+      const frozenQuote = (await row(c.id)).frozenQuote as { pricedAt: string }
+      await db.cartCheckout.update({ where: { id: c.id }, data: { status } })
+      assert.deepEqual(await notify(c.provider, c.id, 'pending'), { status: 200 })
+      assert.equal((await row(c.id)).status, status)
+      assert.deepEqual(await notify(c.provider, c.id, 'authorised'), { status: 200 })
+      const after = await row(c.id)
+      assert.deepEqual([after.status, after.paidAt !== null, after.needsAttentionAt, after.lastErrorCode, after.holds.length], ['PAID', true, null, null, 0], status)
+      const input = readFrozenInput(after.frozenInput)!
+      assert.deepEqual([input.lines, input.contact, input.pricedAt], [[{ productId: item, quantity: 2 }], shop.CONTACT, frozenQuote.pricedAt])
+    }
+  })
+
+  await t.test('money for a checkout whose basket has changed or expired still marks it PAID: input_gone', async () => {
+    const changed = await failed()
+    assert.ok((await service.replaceCartLines(changed.cart.id, changed.cart.owner, changed.cart.view.version, [{ productId: item, quantity: 1 }])).ok)
+    const expired = await failed()
+    await db.cart.update({ where: { id: expired.cart.id }, data: { status: 'EXPIRED', contactName: null, contactEmail: null, shipTo: undefined } })
+    const deleted = await failed()
+    await db.cartCheckout.update({ where: { id: deleted.id }, data: { cartId: null } })
+    for (const c of [changed, expired, deleted]) {
+      assert.deepEqual(await notify(c.provider, c.id, 'authorised'), { status: 200 })
+      assert.deepEqual(await flags(c.id), ['PAID', 'input_gone', true])
+      assert.equal((await row(c.id)).frozenInput, null)
+    }
+    await db.cartCheckout.deleteMany({ where: { id: deleted.id } })
+  })
+
+  await t.test('money for a basket that has moved on is flagged duplicate_payment and makes no second PAID', async () => {
+    const converted = await failed()
+    await db.cart.update({ where: { id: converted.cart.id }, data: { status: 'CONVERTED' } })
+    const cases: [Awaited<ReturnType<typeof failed>>, string | null][] = [[converted, null]]
+    for (const status of ['PAYMENT_PENDING', 'PAID'] as const) {
+      const c = await failed()
+      const next = await startCheckout({ cartId: c.cart.id, owner: c.cart.owner, expectedTotal: TOTAL, expectedCurrency: 'GBP', deps: deps(), now: new Date() })
+      assert.ok(next.ok, JSON.stringify(next))
+      await db.cartCheckout.update({ where: { id: next.checkout.id }, data: { status } })
+      cases.push([c, next.checkout.id])
+    }
+    for (const [c, other] of cases) {
+      const before = other ? await row(other) : null
+      assert.deepEqual(await notify(c.provider, c.id, 'authorised'), { status: 200 })
+      assert.deepEqual(await flags(c.id), ['FAILED', 'duplicate_payment', true])
+      assert.equal((await row(c.id)).paidAt, null)
+      if (other) assert.deepEqual(await row(other), before)
+      const flagged = await row(c.id)
+      await notify(c.provider, c.id, 'authorised')
+      assert.deepEqual((await row(c.id)).needsAttentionAt, flagged.needsAttentionAt)
+    }
+  })
+
+  await t.test('a payment once flagged as a second one stays with staff, whatever is said again later', async () => {
+    const c = await failed()
+    const next = await startCheckout({ cartId: c.cart.id, owner: c.cart.owner, expectedTotal: TOTAL, expectedCurrency: 'GBP', deps: deps(), now: new Date() })
+    assert.ok(next.ok, JSON.stringify(next))
+    await db.cartCheckout.update({ where: { id: next.checkout.id }, data: { status: 'PAYMENT_PENDING' } })
+    await notify(c.provider, c.id, 'authorised')
+    const flagged = await row(c.id)
+    assert.deepEqual([flagged.status, flagged.lastErrorCode], ['FAILED', 'duplicate_payment'])
+    // The other payment fails: the basket is free again, but staff may be refunding this one.
+    await db.cartCheckout.update({ where: { id: next.checkout.id }, data: { status: 'FAILED' } })
+    assert.deepEqual(await notify(c.provider, c.id, 'authorised'), { status: 200 })
+    assert.deepEqual(await row(c.id), flagged)
+  })
+
+  await t.test('a provider that does not answer leaves the code of a flag as it is', async () => {
+    const c = await pending()
+    await notify(c.provider, c.id, 'authorised', { amount: '1.00' })
+    c.provider.failing = new Error('down')
+    assert.deepEqual(await pay(c, c.provider), { ok: true, status: 'PAYMENT_PENDING', redirectUrl: null })
+    assert.deepEqual(await flags(c.id), ['PAYMENT_PENDING', 'payment_mismatch', true])
+  })
+
+  await t.test('money for an old checkout while another is only STARTED cancels that one first', async () => {
+    const c = await failed()
+    const next = await startCheckout({ cartId: c.cart.id, owner: c.cart.owner, expectedTotal: TOTAL, expectedCurrency: 'GBP', deps: deps(), now: new Date() })
+    assert.ok(next.ok, JSON.stringify(next))
+    assert.deepEqual(await notify(c.provider, c.id, 'authorised'), { status: 200 })
+    assert.deepEqual(await flags(c.id), ['PAID', null, false])
+    const other = await row(next.checkout.id)
+    assert.deepEqual([other.status, other.holds.length, other.frozenInput], ['CANCELLED', 0, null])
+    assert.equal((await checkouts(c.cart.id)).filter((each) => each.status === 'PAID').length, 1)
+  })
+
+  await t.test('the dummy provider: a notification before start stored the reference is 404, and counts once it is stored', async () => {
+    const secret = `s-${randomUUID()}`
+    await db.setting.upsert({ where: { key: 'cart_dummy_payment_secret' }, create: { key: 'cart_dummy_payment_secret', value: serializeSettingValue('cart_dummy_payment_secret', secret) }, update: { value: serializeSettingValue('cart_dummy_payment_secret', secret) } })
+    const provider = dummyPaymentProvider({ IMS_INSTANCE_ROLE: 'development' })
+    const c = await started()
+    const rawBody = JSON.stringify({ reference: dummyReference(c.id), state: 'authorised', amount: TOTAL, currency: 'GBP' })
+    const send = () => applyPaymentNotification(provider, { headers: new Headers({ [DUMMY_SIGNATURE_HEADER]: createHmac('sha256', secret).update(rawBody).digest('hex') }), rawBody }, new Date())
+    assert.deepEqual(await send(), { status: 404 })
+    assert.equal((await row(c.id)).status, 'STARTED')
+    assert.deepEqual(await pay(c, provider, { hint: 'pending' }), { ok: true, status: 'PAYMENT_PENDING', redirectUrl: null })
+    assert.deepEqual(await send(), { status: 200 })
+    assert.deepEqual([(await row(c.id)).status, (await row(c.id)).paymentProvider, (await row(c.id)).paymentReference], ['PAID', 'dummy', dummyReference(c.id)])
+  })
+
+  await t.test('neither the secret, the raw body nor a provider\'s error text is stored or logged', async (t2) => {
+    const logged: string[] = []
+    for (const method of ['log', 'warn', 'error', 'info'] as const) t2.mock.method(console, method, (...args: unknown[]) => { logged.push(args.map(String).join(' ')) })
+    const c = await started()
+    const provider = provided()
+    provider.failing = new Error('Quillfeather-error-text')
+    await pay(c, provider)
+    provider.failing = null
+    await applyPaymentNotification(provider, fakeNotification({ reference: `fake_${c.id}`, state: 'authorised', amount: '1.00', currency: 'GBP', note: 'Quillfeather-raw-body' }, 'good'), new Date())
+    assert.ok(!JSON.stringify([await row(c.id), logged]).includes('Quillfeather-'))
+  })
+})

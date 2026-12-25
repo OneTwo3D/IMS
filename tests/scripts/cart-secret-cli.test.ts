@@ -4,7 +4,7 @@ import test from 'node:test'
 import { runCartSecretCli } from '../../scripts/cart-secret-cli'
 import { getSettingValues } from '../../lib/settings-store'
 
-/** `npm run cart:secret:set`: one of two provider keys from standard input, stored encrypted, never printed. Only a stand-in database is used. */
+/** `npm run cart:secret:set`: one of the cart engine's three secrets from standard input, stored encrypted, never printed. Only a stand-in database is used. */
 
 process.env.SETTINGS_ENCRYPTION_KEY ||= 'a'.repeat(64)
 
@@ -40,8 +40,8 @@ function setup(input: string = `${SECRET}\n`, opts: { isTty?: boolean; failAudit
   return { run, settings, audits, out, reads: () => reads, client: make(settings, audits) }
 }
 
-test('stores either key encrypted, with an audit entry that names who, why and the key only', async () => {
-  for (const key of ['dutify_api_key', 'calcurates_website_key']) {
+test('stores each key encrypted, with an audit entry that names who, why and the key only', async () => {
+  for (const key of ['dutify_api_key', 'calcurates_website_key', 'cart_dummy_payment_secret']) {
     const s = setup()
     assert.equal(await s.run(['--key', key, '--by', 'jan', '--reason', 'first key']), 0, s.out.join('\n'))
     const stored = s.settings.get(key)!
@@ -64,7 +64,7 @@ test('an empty value or one with a space inside is refused and nothing is writte
   }
 })
 
-test('only the two keys, and the value only from a pipe: never an argument, and no argument is repeated', async () => {
+test('only the three keys, and the value only from a pipe: never an argument, and no argument is repeated', async () => {
   const cases = [
     ['--key', 'email_smtp_pass', '--by', 'jan', '--reason', 'r'], ['--key', SECRET, '--by', 'jan', '--reason', 'r'], [...ARGS, '--value', SECRET], [...ARGS, SECRET],
     ['--key', 'dutify_api_key', '--reason', 'r'], ['--key', 'dutify_api_key', '--by', 'jan'], ['--key', 'dutify_api_key', '--by', 'a@b.example', '--reason', 'r'],

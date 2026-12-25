@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. All nine steps of the calculation and the gathering of their facts are written. The callers are the staff test quote (see The staff test quote) and the comparison of the engine's quotes with shop orders (see The comparison run: an hourly job and a command); neither runs or is reachable while the engine is off. The live providers are Calcurates for shipping prices and Dutify for duty, used by the comparison run and, where staff ask for them, by the test quote. The shop API's basket routes (`shop-api.md`) price baskets with it; a checkout can be started in code (see Checkout start and stock holds), but no route starts one yet and nothing takes a payment. No shop calls any of this while the switch is off.
+The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. All nine steps of the calculation and the gathering of their facts are written. The callers are the staff test quote (see The staff test quote) and the comparison of the engine's quotes with shop orders (see The comparison run: an hourly job and a command); neither runs or is reachable while the engine is off. The live providers are Calcurates for shipping prices and Dutify for duty, used by the comparison run and, where staff ask for them, by the test quote. The shop API's basket routes (`shop-api.md`) price baskets with it; a checkout can be started and paid in code (see Checkout start and stock holds, and Payment), but no route does either yet, and the only payment provider takes no money. No shop calls any of this while the switch is off.
 
 Code is in `lib/domain/cart/`. It may import IMS domain code; no other code under `lib/` may import it (lint and a test enforce this).
 
@@ -599,6 +599,62 @@ What a basket can get of a product is `quantity - reservedQty`, never below 0 pe
 
 **Store credit** is taken from a `BalanceLedger` (`providers/balance-ledger.ts`) when a checkout is paid; starting one reserves nothing. The only ledger is the one in memory for tests (`testBalanceLedger`), which refuses an instance that is not declared non-production.
 
+## Payment
+
+`payCheckout` (`lib/domain/cart/checkout/pay.ts`) pays a started checkout and `applyPaymentNotification` applies what a payment provider reports. No route calls either yet, and no order is made yet. **The only provider is the dummy, which takes no money.**
+
+**Settings.** `cart_payment_provider` is empty (no provider, the default) or `dummy`, set with `npm run settings:set` and the administrator confirmation; any other value is no provider. The dummy signs its notifications with `cart_dummy_payment_secret`, stored encrypted with `npm run cart:secret:set -- --key cart_dummy_payment_secret --by <name> --reason "<text>"`, the value piped in.
+
+**The call.** It takes the checkout, its basket's owner, where the provider sends the customer back to (`returnUrl`), an optional `hint` for the provider and the time. In one transaction the basket's row and the checkout's row are locked, the checkout is judged, moved to `PAYMENT_PENDING` and committed. The provider is then asked outside any transaction, and what it says is applied in a second transaction. So a call that dies in between loses nothing: the next call on a `PAYMENT_PENDING` checkout asks again, with `start` where no reference was stored (idempotent, so no second payment) and with `status` where one was. Such a call does not judge the hold or the basket's version, because money may have been taken.
+
+| Answer | Meaning |
+| --- | --- |
+| `PAID`, `PAYMENT_PENDING`, `FAILED` (with `ok`) | The state of the checkout. `redirectUrl` is set where `start` gave one for a pending payment. A `FAILED` checkout answers `FAILED` again and asks nobody. |
+| `not_found` | Not a checkout of a basket of this owner that can be paid. |
+| `stale` | The basket has changed since the checkout was started (also a `CANCELLED` checkout). |
+| `expired` | The hold has ended and no payment was started. |
+| `payment_not_configured` | No provider, or store credit is applied and there is no ledger. The checkout stays `STARTED`. |
+| `already_paid` | `PAID` or `COMPLETED`, judged by the status. |
+
+A later stage can add codes. A caller treats a code it does not know as a refusal.
+
+**Nothing to pay** (`amountDue` 0) is `PAID` at once, with no provider. **Store credit** is refused without a ledger; nothing is reserved on a ledger yet. **The hold** is neither shortened nor extended by paying.
+
+**States.** Every change locks the basket's row and then the checkout's, and moves the status only from the status it read.
+
+| From | What happens | To |
+| --- | --- | --- |
+| `STARTED` | Paying begins | `PAYMENT_PENDING` |
+| `STARTED` | Nothing to pay | `PAID` |
+| `PAYMENT_PENDING` | Authorised, amount and currency as the checkout's | `PAID`, `paidAt` set |
+| `PAYMENT_PENDING` | Failed | `FAILED`, no holds, no `frozen_input` |
+| `PAYMENT_PENDING` | The provider threw | unchanged, `lastErrorCode` `provider_unreachable` (never `FAILED`: nobody knows whether money was taken) |
+| `FAILED`, `EXPIRED`, `CANCELLED` | Authorised | `PAID`, see Late money |
+| `PAID`, `COMPLETED` | Authorised or pending | unchanged |
+| `PAID`, `COMPLETED` | Failed | unchanged, flagged `payment_reversed` |
+| any | Another amount (compared as money) or currency (compared exactly) | unchanged, flagged `payment_mismatch` |
+
+A flag is `needsAttentionAt` with `lastErrorCode`, for staff.
+
+**Late money.** Money that arrives for a checkout that ended without an order marks it `PAID`, so that an order follows. A `STARTED` checkout of the same basket is cancelled first. Where the basket has become an order, or another checkout of it is `PAYMENT_PENDING` or `PAID`, the status is left alone and the checkout is flagged `duplicate_payment`, for staff to refund; once flagged so, a repeated report changes nothing. `frozen_input` is rebuilt from the basket where it is still active and at the same version; else the checkout is `PAID` and flagged `input_gone`. No hold is made again.
+
+Two cases are not covered: a checkout without an order that was deleted with its basket (by erasure, or 30 days after the basket expired) is not found any more, and a notification for a payment whose reference was never stored (the call died, and nobody called again) is answered 404.
+
+**Notifications.** The signature is checked over the body as received before anything in it is read. The answer is a status code and never says why: 400 for a signature or a shape that does not hold, 404 for a reference that no checkout of this provider has (also before `payCheckout` has stored it, so the provider sends it again), 200 for everything understood, also where it was flagged.
+
+**Never stored and never logged:** the body, the headers, the signing secret and a provider's error text.
+
+**What every real provider must meet** (`PaymentProvider`, `providers/payment.ts`):
+
+- `start` is idempotent per `checkoutId`: a repeated start answers the same reference and takes no second payment. It answers the reference, the state (`authorised`, `failed` or `pending`) and, for a hosted page, a `redirectUrl`.
+- `status(reference)` answers the state, the amount and the currency of the payment.
+- `capture(reference, amount)` never takes more than was authorised, and repeated with the same amount takes nothing more.
+- `refund(reference, amount)` never returns more than was captured. It has no key against repeats: two calls are two refunds, so a caller records what it has asked for.
+- `verifyNotification` accepts only what the provider signed, compares in constant time, and answers the reference, state, amount and currency. A notification may be repeated, late or out of order.
+- A code, never free text, says why a `capture` or `refund` was refused.
+
+**The dummy** (`providers/dummy-payment.ts`) runs only where `IMS_INSTANCE_ROLE` names `stage`, `development` or `e2e`; on production, on a mistyped role and on an instance that declares none, every method throws, asked on every call. Without a `hint` it authorises, `fail` fails and `pending` stays pending. Its reference is `dummy_<checkoutId>`. A notification is JSON `{reference, state, amount, currency}` with the header `x-cart-payment-signature`: the HMAC-SHA256 of the body under the secret, in hex; without a secret every notification is refused. It remembers its payments in the process only, so after a restart `status` throws for an earlier one, which leaves that checkout `PAYMENT_PENDING`.
+
 ## Expiry and erasure
 
 **Expiry.** The cron job `cart-expiry` (daily at 03:23, off by default; `lib/domain/cart/basket/expiry.ts`) does nothing while `cart_engine_enabled` is off. An `ACTIVE` basket past `expires_at` becomes `EXPIRED`: contact name, e-mail and phone, both addresses, VAT number, EORI and codes are removed, an outdated `STARTED` checkout is ended and the `frozen_input` of every checkout of it is emptied. Its lines stay. An `EXPIRED` basket whose `expires_at` is 30 days or more past is deleted, by a later run than the one that expired it: checkouts without an order are deleted with it, those with an order stay, detached. A `CONVERTED` basket is never touched. A basket is left alone while it has a `STARTED` checkout with a live hold, a `PAYMENT_PENDING` or `PAID` one, or one that needs attention and has no order. Each basket is one transaction, judged again under its locks; one that fails is counted (`failed`), logged by its id and the class of the error, and does not stop the others. A run touches at most 500 baskets, half of them kept for deletion where that much is due for it, and answers `more: true` when a due basket was left for a later run.
@@ -679,9 +735,10 @@ npm run --silent shop-api:credential -- revoke --id <id> --by <who> --reason "<w
 
 ## Switches
 
-Both are off by default, set with `npm run settings:set`, and need the administrator confirmation.
+All are off by default, set with `npm run settings:set`, and need the administrator confirmation.
 
 | Setting | Effect |
 |---|---|
 | `cart_engine_enabled` | Switches the cart engine on: the staff test quote and cart comparison pages and their menu links appear, the shop API answers, and the `cart-expiry` job does its work when it is scheduled |
 | `cart_comparison_enabled` | Switches on the comparison of its quotes with shop orders; needs the engine switch on |
+| `cart_payment_provider` | Who takes a checkout's money: empty for none, or `dummy` (see Payment) |

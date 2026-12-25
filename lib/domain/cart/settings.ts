@@ -11,6 +11,9 @@ import type { DutyConfigFact } from './quote/types'
 export const CART_ENGINE_SWITCH_KEY = 'cart_engine_enabled'
 export const CART_COMPARISON_SWITCH_KEY = 'cart_comparison_enabled'
 
+/** The payment provider of a webshop checkout: '' (none, the default) or 'dummy' (providers/payment.ts). */
+export const CART_PAYMENT_PROVIDER_KEY = 'cart_payment_provider'
+
 /** How long a checkout holds stock. */
 export const STOCK_HOLD_MINUTES = 15
 

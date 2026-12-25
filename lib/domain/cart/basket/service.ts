@@ -146,6 +146,16 @@ export async function lockCart(tx: Prisma.TransactionClient, id: string, owner: 
   return row && ownedBy(row, owner) ? viewOf(row, now ?? new Date()) : null
 }
 
+/**
+ * Locks the basket's row whoever owns it and answers the basket with its STORED status. Only for code acting on a payment, which no caller's claim
+ * to the basket decides; a request of a caller goes through `lockCart`.
+ */
+export async function lockCartForPayment(tx: Prisma.TransactionClient, id: string): Promise<CartView | null> {
+  await tx.$queryRaw`SELECT "id" FROM "carts" WHERE "id" = ${id} FOR UPDATE`
+  const row = await tx.cart.findUnique({ where: { id }, include: WITH_LINES })
+  return row ? { ...viewOf(row, new Date()), status: row.status } : null
+}
+
 /** The basket and its lines as of one moment, without a lock. */
 export async function readCart(id: string, owner: CartOwner, now: Date): Promise<CartResult<CartView>> {
   if (!isStorableText(id)) return notFound()

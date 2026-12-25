@@ -6,7 +6,7 @@ import { serializeSettingValue } from '@/lib/settings-store'
 /**
  * `npm run cart:secret:set -- --key <k> --by <name> --reason "<text>"`, with the value on standard input.
  *
- * Stores one of the cart engine's two provider keys, encrypted as the settings screens store a credential, with an activity-log entry (who, why,
+ * Stores one of the cart engine's three secrets (two provider keys, and the signing secret of the dummy payment provider), encrypted as the settings screens store a credential, with an activity-log entry (who, why,
  * which key) in the same transaction. The value is never an argument or an environment variable, so it is not in the shell history or the process
  * list, and neither it nor its length is ever printed. A refused argument is not repeated: it may be the value, put in the wrong place.
  *
@@ -15,7 +15,7 @@ import { serializeSettingValue } from '@/lib/settings-store'
  * Exit codes: 0 ok, 3 usage or refused input, 5 failed.
  */
 
-const KEYS = ['calcurates_website_key', 'dutify_api_key']
+const KEYS = ['calcurates_website_key', 'dutify_api_key', 'cart_dummy_payment_secret']
 const VALUE_MAX = 2000
 const BY_MAX = 80
 const REASON_MAX = 500
