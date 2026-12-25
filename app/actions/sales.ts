@@ -165,7 +165,8 @@ import {
 import { NO_TAX_TYPE, connectorEmitsDiscount, connectorEmitsShipping, droppedExtraMapping, findSalesDocumentTaxTypeProblems, isNoTaxType } from '@/lib/domain/accounting/sales-document-tax-types'
 import { describeAllocationAttempt } from '@/lib/domain/sales/allocation-activity'
 import { matchContinuedOrderLines } from '@/lib/domain/sales/order-edit-lines'
-import { returnCaseOrderEditRefusal } from '@/lib/domain/returns/order-edit-guard'
+import { draftLinesKeptForEndedCases, returnCaseOrderEditRefusal } from '@/lib/domain/returns/order-edit-guard'
+import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
 import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import {
@@ -2002,7 +2003,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
 
       // A RETURN CASE points at order lines. Asked before anything is written (a refusal here commits an empty transaction): a draft replaces every line, a confirmed order keeps the ones that continue.
       const linesBefore = await tx.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true }, orderBy: { id: 'asc' } })
-      const staying = isDraft ? input.lines.map(() => null) : matchContinuedOrderLines(linesBefore, input.lines)
+      const staying = isDraft ? await draftLinesKeptForEndedCases(tx, id, linesBefore, input.lines) : matchContinuedOrderLines(linesBefore, input.lines)
       const caseRefusal = await returnCaseOrderEditRefusal(tx, id, {
         removedLineIds: linesBefore.filter((line) => !staying.includes(line.id)).map((line) => line.id),
         kept: staying.flatMap((lineId, index) => (lineId === null ? [] : [{ lineId, productId: lineData[index]!.productId ?? null, qty: lineData[index]!.qty as never }])),
@@ -2028,7 +2029,8 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       // only a line the operator removed is deleted and only a line added in IMS is created (it has no storefront id). Deleting and recreating every line (the first version) orphaned every later itemised refund.
       const existingLines = await tx.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true, externalLineItemId: true, qty: true, sku: true, couponDiscountAmount: true, warrantyReplacement: true }, orderBy: { id: 'asc' } })
       // A draft is held by nothing outside its own rows (no storefront id, no allocation, no document), so it is rewritten whole, as it always was.
-      const continued = isDraft ? input.lines.map(() => null) : matchContinuedOrderLines(existingLines, input.lines)
+      // One exception: a line a rejected or withdrawn return case names is continued, so that the case keeps its line.
+      const continued = isDraft ? staying : matchContinuedOrderLines(existingLines, input.lines)
       const keptIds = new Set(continued.filter((c): c is string => c !== null))
       await tx.salesOrderLine.deleteMany({ where: { orderId: id, id: { notIn: [...keptIds] } } })
       for (const [index, lineId] of continued.entries()) {
@@ -2040,7 +2042,9 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
           // A warranty replacement stamp lasts only while the line stays discounted to nothing by its coupon: an edit that charges for it (discount removed or reduced) clears it, so its cost goes back to COGS with the revenue.
           const stillWarranty = warrantyStampAfterEdit({ wasWarranty: previous?.warrantyReplacement === true, qty: Number(data.qty), unitPriceForeign: Number(data.unitPriceForeign), discountAmount: Number(data.discountAmount ?? 0), couponDiscountAmount: Number(couponDiscountAmount ?? previous?.couponDiscountAmount ?? 0) })
           const stamp = previous?.warrantyReplacement === true && !stillWarranty ? { warrantyReplacement: false } : {}
-          await tx.salesOrderLine.update({ where: { id: lineId }, data: { ...(couponDiscountAmount === undefined ? data : { ...data, couponDiscountAmount }), ...stamp } })
+          // A continued DRAFT line is left as a freshly written one would be.
+          const rewritten = isDraft ? { fulfillmentRequirements: Prisma.DbNull, warrantyReplacement: false, wcCustomsUnitValue: null, externalLineItemId: null } : null
+          await tx.salesOrderLine.update({ where: { id: lineId }, data: rewritten ? { ...rewritten, ...data, couponDiscountAmount: 0 } : { ...(couponDiscountAmount === undefined ? data : { ...data, couponDiscountAmount }), ...stamp } })
         }
       }
       await tx.salesOrder.update({
@@ -2062,6 +2066,9 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
           lines: { create: lineData.filter((_, index) => continued[index] === null).map((l) => ({ ...l, couponDiscountAmount: 0 })) },
         },
       })
+
+      // A return case's next step depends on the line prices and products (nothing to pay, never ships).
+      await restageReturnCasesOfOrder(tx, id, { code: 'order_edited', now: new Date(), actorId: actingUserId }, { onlyIfChanged: true })
 
       // An ALLOCATED order holds no reservation now: it steps back to PROCESSING (as deallocating does) and the re-reservation below promotes it again when stock is reserved.
       if (!isDraft && current.status === 'ALLOCATED') await tx.salesOrder.updateMany({ where: { id, status: 'ALLOCATED' }, data: { status: 'PROCESSING' } })

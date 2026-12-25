@@ -101,6 +101,7 @@ export const RETURN_CASE_FACTS_SELECT = {
   id: true,
   orderId: true,
   stage: true,
+  outcome: true,
   decidedAt: true,
   rejectedAt: true,
   withdrawnAt: true,
@@ -187,17 +188,19 @@ export type ReturnCaseChange = {
 
 /**
  * Re-derive the stage of a case after a change, store it, and write the timeline row. The caller holds the order lock and
- * has already made its change in `tx`. `opening` is true for the event that creates the case (no stage before it).
+ * has already made its change in `tx`. `opening` is true for the event that creates the case (no stage before it). With
+ * `onlyIfChanged` nothing is written, not even a timeline row, when the stage and outcome stay as they were.
  */
 export async function restageReturnCase(
   tx: Prisma.TransactionClient,
   caseId: string,
   change: ReturnCaseChange,
-  options: { opening?: boolean } = {},
+  options: { opening?: boolean; onlyIfChanged?: boolean } = {},
 ): Promise<DerivedStage> {
   const row = await tx.returnCase.findUniqueOrThrow({ where: { id: caseId }, select: RETURN_CASE_FACTS_SELECT })
   const neverShips = await neverShippingLineIds(tx, row.lines.map((line) => line.salesOrderLineId))
   const derived = deriveReturnCaseStage(stageFactsOf(row, neverShips))
+  if (options.onlyIfChanged && derived.stage === row.stage && derived.outcome === row.outcome) return derived
   await tx.returnCase.update({
     where: { id: caseId },
     data: { stage: derived.stage, outcome: derived.outcome, closedAt: derived.stage === 'CLOSED' ? row.closedAt ?? change.now : null },
@@ -215,4 +218,18 @@ export async function restageReturnCase(
     },
   })
   return derived
+}
+
+/**
+ * The order itself changed (cancelled, reopened, edited): re-derive every case on it, in the SAME transaction. The caller
+ * holds the order lock. An order without a case is one read and no write.
+ */
+export async function restageReturnCasesOfOrder(
+  tx: Prisma.TransactionClient,
+  orderId: string,
+  change: ReturnCaseChange,
+  options: { onlyIfChanged?: boolean } = {},
+): Promise<void> {
+  const cases = await tx.returnCase.findMany({ where: { orderId }, select: { id: true }, orderBy: { id: 'asc' } })
+  for (const { id } of cases) await restageReturnCase(tx, id, change, options)
 }

@@ -1,4 +1,5 @@
 import { markWcOrderDirtyForStockGuard } from '@/lib/connectors/woocommerce/sync/stock-dirty-orders'
+import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { MOVED_STOCK_HOLD_REFUSAL, OPEN_MOVED_STOCK_TASK } from '@/lib/domain/wms/moved-stock-hold'
 import { isKitIgnoredComponentType } from '@/lib/products/kit-component-policy'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
@@ -2911,6 +2912,10 @@ export async function updateSalesOrderStatusUnderLock(
     where: { id: input.orderId },
     data: { ...(input.data ?? {}), status: input.targetStatus },
   })
+  // A cancelled order brought back (or one cancelled by this move): units can ship again, or no longer can.
+  if ((lockedOrder.status === 'CANCELLED') !== (input.targetStatus === 'CANCELLED')) {
+    await restageReturnCasesOfOrder(tx, input.orderId, { code: input.targetStatus === 'CANCELLED' ? 'order_cancelled' : 'order_reopened', now: new Date() })
+  }
 
   // o3d-hqvrp.79: closing an order as SHIPPED / COMPLETED / DELIVERED ends its demand, but nothing
   // gave back the unshipped part of its allocation: the sweep and the backorder allocator skip such
@@ -3452,6 +3457,8 @@ export async function cancelSalesOrderFulfillmentState(
     where: { id: input.orderId },
     data: { ...(input.data ?? {}), status: 'CANCELLED' },
   })
+  // Nothing of a cancelled order can still ship, so a return case on it moves on in the same transaction.
+  await restageReturnCasesOfOrder(tx, input.orderId, { code: 'order_cancelled', now: new Date() })
 
   // Retire any still-pending SALES_INVOICE accounting work in the SAME transaction, so the real-time
   // sync drain cannot post an ACCREC invoice for this now-cancelled, never-shipped order (o3d-5rs).

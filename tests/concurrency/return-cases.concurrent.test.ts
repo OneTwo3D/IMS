@@ -223,7 +223,7 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
       ], { customerNote: 'wrong size', staffNote: 'call first' })
       assert.equal((await caseRow(opened.id)).stage, 'TO_DECIDE')
       const lineRow = (await caseRow(opened.id)).lines.find((line) => line.salesOrderLineId === o.lineIds[0])!
-      assert.equal((await service.approveReturnCase(opened.id, { actorId: 'u1', lines: [{ caseLineId: lineRow.id, agreedNet: '10' }] }, now)).stage, 'STOPPING')
+      assert.equal((await service.approveReturnCase(opened.id, { actorId: 'staff-actor-zz', lines: [{ caseLineId: lineRow.id, agreedNet: '10' }] }, now)).stage, 'STOPPING')
 
       const row = await caseRow(opened.id)
       const of = (lineId: string) => row.lines.filter((line) => line.salesOrderLineId === lineId).map((line) => `${line.route}:${Number(line.requestedQty)}:${Number(line.approvedQty)}`).sort()
@@ -233,12 +233,12 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
       assert.equal(row.lines.filter((line) => line.salesOrderLineId === o.lineIds[0]).reduce((sum, line) => sum + Number(line.agreedNet), 0), 10)
       assert.ok(row.rmaIssuedAt)
       assert.deepEqual(row.events.map((event) => `${event.code}:${event.fromStage}>${event.toStage}`), ['opened:null>TO_DECIDE', 'approved:TO_DECIDE>STOPPING'])
-      await assert.rejects(service.approveReturnCase(opened.id, { actorId: 'u1' }, now), refusedWith('already_decided'))
-      await assert.rejects(service.rejectReturnCase(opened.id, { actorId: 'u1' }, now), refusedWith('already_decided'))
+      await assert.rejects(service.approveReturnCase(opened.id, { actorId: 'staff-actor-zz' }, now), refusedWith('already_decided'))
+      await assert.rejects(service.rejectReturnCase(opened.id, { actorId: 'staff-actor-zz' }, now), refusedWith('already_decided'))
 
       // Nothing is left, so only a withdrawal can still be recorded on these units.
       const rejected = await open(o.id, [{ salesOrderLineId: o.lineIds[0]!, qty: 2 }], { kind: 'WITHDRAWAL', staffNote: 'x' })
-      assert.deepEqual(await service.rejectReturnCase(rejected.id, { actorId: 'u1', customerReason: 'used' }, now), { stage: 'CLOSED', outcome: 'REJECTED' })
+      assert.deepEqual(await service.rejectReturnCase(rejected.id, { actorId: 'staff-actor-zz', customerReason: 'used' }, now), { stage: 'CLOSED', outcome: 'REJECTED' })
       assert.equal(await untouched(), snapshot, 'stock, reservations, refunds, accounting and orders are as they were')
 
       // The rejected case holds nothing; the approved one holds all 5.
@@ -249,7 +249,7 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
       assert.deepEqual(view.map((entry) => entry.states.map((state) => state.code)), [['stopping', 'send_back', 'refund_preparing'], ['declined']])
       assert.equal(view[1]!.customerReason, 'used')
       const json = JSON.stringify(view)
-      for (const secret of ['call first', 'u1', warehouseId, 'staffNote', 'decidedById', 'destination', 'scrap']) assert.ok(!json.includes(secret), secret)
+      for (const secret of ['call first', 'staff-actor-zz', warehouseId, 'staffNote', 'decidedById', 'destination', 'scrap']) assert.ok(!json.includes(secret), secret)
       assert.deepEqual(Object.keys(view[0]!).sort(), ['closedAt', 'customerReason', 'decidedAt', 'instructions', 'kind', 'number', 'orderId', 'receivedAt', 'refundDueAt', 'returnAddress', 'states'])
 
       await db.$transaction((tx) => eraseOrdersPersonalDataInTx(tx, [o.id], now))

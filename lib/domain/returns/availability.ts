@@ -182,6 +182,7 @@ export async function readCaseClaims(client: Prisma.TransactionClient, orderId: 
     where: { returnCase: { orderId, rejectedAt: null, withdrawnAt: null, ...(approving ? { id: { not: approving.id } } : {}) } },
     select: {
       salesOrderLineId: true, componentProductId: true, route: true, requestedRoute: true, requestedQty: true, approvedQty: true,
+      salesOrderLine: { select: { qty: true } },
       returnCase: { select: { id: true, kind: true, createdAt: true, decidedAt: true } },
     },
   })
@@ -191,11 +192,13 @@ export async function readCaseClaims(client: Prisma.TransactionClient, orderId: 
     .filter((row) => !(row.returnCase.decidedAt === null && row.returnCase.kind === 'WITHDRAWAL' && later(row.returnCase)))
     .map((row) => {
       const decided = row.returnCase.decidedAt !== null
+      const qty = toDecimal((decided ? row.approvedQty : row.requestedQty) ?? 0)
       return {
         salesOrderLineId: row.salesOrderLineId,
         componentProductId: row.componentProductId,
         route: decided ? row.route : row.requestedRoute,
-        qty: toDecimal((decided ? row.approvedQty : row.requestedQty) ?? 0),
+        // A withdrawal keeps what the customer asked for, but holds at most the line's quantity.
+        qty: row.componentProductId === null ? smaller(qty, toDecimal(row.salesOrderLine.qty)) : qty,
       }
     })
 }

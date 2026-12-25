@@ -20,6 +20,7 @@
  * `planUnpaidRewrite` is pure (every input is passed in); `rewriteUnpaidOrderFromWc` reads, plans and writes.
  */
 import { returnCaseOrderEditRefusal } from '@/lib/domain/returns/order-edit-guard'
+import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { db } from '@/lib/db'
 import { logActivityInTransaction } from '@/lib/activity-log'
@@ -445,6 +446,7 @@ export async function rewriteUnpaidOrderFromWc(orderId: string, wcOrder: WcFullO
         where: { id: orderId },
         data: { ...plan.order, lines: { create: plan.lines.create } },
       })
+      await restageReturnCasesOfOrder(tx, orderId, { code: 'order_edited', now: new Date() }, { onlyIfChanged: true })
       if (current.status === 'ALLOCATED') await tx.salesOrder.updateMany({ where: { id: orderId, status: 'ALLOCATED' }, data: { status: 'PROCESSING' } })
       let unallocatedQty = 0
       if (allocationsBefore > 0 || ['PENDING_PAYMENT', 'PROCESSING', 'ALLOCATED'].includes(current.status)) {
