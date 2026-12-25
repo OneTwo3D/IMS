@@ -156,7 +156,12 @@ export const STOCK_ADJUSTMENT_RELEASE_RESERVED_SWITCH_KEY = 'stock_adjustment_re
 // to configure first (with it on and no evidence a rise stays a discrepancy for the operator).
 export const WMS_ALIGN_UP_EVIDENCE_SWITCH_KEY = 'mintsoft_align_up_requires_receipt_evidence' // wms-connector-boundary-ok: 2026-11-28: operator switch registry names the setting key
 
+// Return cases (lib/domain/returns): one workflow for returns and refunds. A literal, not an import of lib/domain/returns/switch.ts; tests/returns/switch.test.ts holds it
+// equal to RETURN_CASES_SWITCH_KEY. ADMIN: it will change how refunds are made on the LIVE system. NOT READY FOR USE: nothing opens a case yet. Off, nothing differs.
+export const RETURN_CASES_SWITCH = 'return_cases_enabled'
+
 export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
+  booleanSwitch(RETURN_CASES_SWITCH, undefined, true),
   // Master switch of the scanner API (/api/mobile/v1/*): off answers 404 on every route. ADMIN: it opens an authenticated surface on the public internet.
   booleanSwitch('mobile_api_enabled', undefined, true),
   booleanSwitch('trackship_refire_enabled'),

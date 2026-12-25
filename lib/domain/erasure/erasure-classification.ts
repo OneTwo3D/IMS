@@ -162,6 +162,17 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
     retained: { description: 'the text on a refunded line: part of the retained credit-note record' },
   },
   ShipmentLine: { erased: [], notPersonal: ['costLayerSnapshot'], retained: {} },
+  // Return cases: the customer's typed reason, the staff note and the refusal text for the customer are erased; ids, quantities, amounts and dates stay.
+  // Events hold ids and quantities only (lib/domain/returns/stage.ts). number is `RMA` + the shop order number: it names an order, not a person.
+  ReturnCase: {
+    erased: ['customerNote', 'staffNote', 'customerReason'],
+    notPersonal: ['id', 'number', 'orderId', 'decidedById', 'replacementOrderId', 'idempotencyKey', 'requestFingerprint', 'externalRequestKey'],
+    retained: {},
+  },
+  ReturnCaseLine: { erased: [], notPersonal: ['id', 'caseId', 'salesOrderLineId', 'componentProductId', 'reasonId'], retained: {} },
+  ReturnCaseAmount: { erased: ['note'], notPersonal: ['id', 'caseId', 'salesOrderLineId'], retained: {} },
+  ReturnCaseReceipt: { erased: [], notPersonal: ['id', 'caseLineId', 'productId', 'destination', 'requestId', 'movementId', 'unitCosts', 'bookedById'], retained: {} },
+  ReturnCaseEvent: { erased: [], notPersonal: ['id', 'caseId', 'code', 'actorId', 'data'], retained: {} },
   StockMovement: { erased: ['note'], notPersonal: ['referenceType', 'referenceId', 'idempotencyKey'], retained: {} },
   WmsOrderDiscrepancy: {
     erased: ['detail'],

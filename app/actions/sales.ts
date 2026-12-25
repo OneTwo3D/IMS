@@ -5728,12 +5728,13 @@ export async function deleteSalesOrder(id: string): Promise<{ success: boolean; 
           lines: { select: { productId: true, qty: true } },
           // DELIBERATE EXCEPTION to the soft-delete filter (o3d-ngmt.22): a deleted refund still counts. The refund row (soft-deleted, not removed) keeps its foreign key to the
           // order, so the order cannot be deleted while one exists, and an order that was refunded and had it deleted is still not one to throw away.
-          _count: { select: { refunds: true, payments: true } },
+          _count: { select: { refunds: true, payments: true, returnCases: true } },
         },
       })
       if (!so) return { error: 'Order not found' }
       if (!['DRAFT', 'PENDING_PAYMENT', 'ALLOCATED'].includes(so.status)) return { error: 'Only draft, pending payment, or allocated orders can be deleted' }
       if (so._count.refunds > 0 || so._count.payments > 0) return { error: 'Cannot delete an order with refunds or payments' }
+      if (so._count.returnCases > 0) return { error: 'Cannot delete an order with a return case' }
 
       const blocker = await findSalesOrderDeleteBlocker(tx, id, {
         revenueDeferredDate: so.revenueDeferredDate,
