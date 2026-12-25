@@ -518,7 +518,7 @@ test('privacy: a field named like a built-in object member is redacted like any 
 // --- Schema 2: what a replay of the recording through the cart engine needs ---
 
 const restProduct = {
-  sku: 'WIDGET-1', type: 'simple', status: 'publish', manage_stock: true, stock_quantity: 4, parent_id: 0,
+  sku: 'WIDGET-1', type: 'simple', status: 'publish', virtual: false, manage_stock: true, stock_quantity: 4, parent_id: 0,
   regular_price: '12.49', sale_price: '9.99', date_on_sale_from_gmt: '2026-01-01T00:00:00', date_on_sale_to_gmt: null, date_modified_gmt: '2026-11-02T09:00:00',
   categories: [{ id: 15, name: 'Widgets', slug: 'widgets' }], weight: '0.25', dimensions: { length: '10', width: '5', height: '' },
   tax_class: '', shipping_class: 'small', description: 'Ask Jane Doerington', customs_commodity_code: '8477900000', customs_country_of_origin: 'CN',
@@ -537,6 +537,10 @@ test('schema 2 keeps prices, categories, weight, HS code and origin in the catal
   assert.doesNotMatch(JSON.stringify(entry), /doerington|real-shop/i)
   assert.equal(recordedCatalogueEntry(ctx, { productId: 10, variationId: 0 }, { ...restProduct, regular_price: REAL_EMAIL }).regularPrice, 'redacted')
   assert.equal(recordedCatalogueEntry(ctx, { productId: 10, variationId: 11 }, { ...restProduct, parent_id: undefined }).parentId, 10)
+  // A flag the shop did not answer is recorded as not known, never as "physical".
+  for (const [answered, recorded] of [[true, true], [false, false], [undefined, null], ['yes', null]] as const) {
+    assert.equal(recordedCatalogueEntry(ctx, { productId: 10, variationId: 0 }, { ...restProduct, virtual: answered }).virtual, recorded, String(answered))
+  }
   const map = redactShopCatalogue(ctx, {
     defaultLanguage: 'en',
     products: [{ id: '10', parentId: null, variation: false, sku: 'Nozzle 0.4 mm', group: null, sellable: true, categoryIds: ['15'], brandIds: [] }],

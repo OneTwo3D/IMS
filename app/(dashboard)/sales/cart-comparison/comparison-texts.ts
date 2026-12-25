@@ -46,6 +46,7 @@ export const skipText = textOf({
   not_comparable_provider: 'The order could not be compared: the shipping or duty provider did not answer.',
   not_comparable_business_id: 'The order could not be compared: the business identifier check did not answer.',
   not_comparable_balances: 'The order could not be compared: a store-credit balance could not be read.',
+  not_comparable_product_terms: 'The order could not be compared: the shop did not say whether a product is virtual. The helper plugin of the shop must be 1.7.0 or newer and its catalogue readable.',
   not_comparable_not_found: 'The order could not be compared: the shop does not have it.',
   not_comparable_error: 'The order could not be compared: an error occurred.',
   not_comparable_shop_read: 'The order could not be compared: it could not be read from the shop.',

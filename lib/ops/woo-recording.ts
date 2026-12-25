@@ -851,7 +851,7 @@ export function recordedCatalogueEntry(ctx: RedactionContext, ids: { productId: 
     sku: redactSku(ctx, String(r.sku ?? '')),
     type: slug(r.type) ?? (ids.variationId ? 'variation' : 'simple'),
     status: slug(r.status) ?? '',
-    virtual: r.virtual === true,
+    virtual: typeof r.virtual === 'boolean' ? r.virtual : null, // not answered is not known, never "physical"
     parentId: ids.variationId ? ids.productId : 0,
     regularPrice: amountOrNull(r.regular_price), salePrice: amountOrNull(r.sale_price),
     saleFrom: dateOrNull(r.date_on_sale_from_gmt), saleTo: dateOrNull(r.date_on_sale_to_gmt), modifiedAt: dateOrNull(r.date_modified_gmt),
@@ -993,7 +993,7 @@ export function closedCustomerRoles(ctx: RedactionContext, slugs: readonly strin
   return [...new Set(slugs.map((slug) => rolePlaceholder(ctx, slug)))].sort()
 }
 
-export type RecordedCatalogueEntry = { productId: number; variationId: number; sku: string; type: string; status: string; manageStock?: boolean; stockQuantity?: number | null; virtual?: boolean } & Partial<RecordedProductDetail>
+export type RecordedCatalogueEntry = { productId: number; variationId: number; sku: string; type: string; status: string; manageStock?: boolean; stockQuantity?: number | null; virtual?: boolean | null } & Partial<RecordedProductDetail>
 export type RecordedTaxRate = { id: number; country: string; state: string; rate: string; name: string; class: string; compound: boolean; shipping: boolean; priority: number }
 
 export type WooRecording = {

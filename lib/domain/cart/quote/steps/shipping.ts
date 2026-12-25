@@ -6,7 +6,7 @@ import { toMoney } from '../money'
 import { providerFailure } from '../provider-failure'
 import { toQuoteCurrency, usableRate } from '../shop-rate'
 import type { IncompleteReason, ProviderResult, QuoteFacts, QuoteInput, QuoteState, QuoteStep, QuoteTraceEntry } from '../types'
-import { hasUnknownVirtual } from '../virtual'
+import { hasUnknownVirtual, unknownVirtualLines } from '../virtual'
 
 /**
  * Step 4: shipping.
@@ -16,14 +16,15 @@ import { hasUnknownVirtual } from '../virtual'
  * the input must be priced and known to be virtual. Otherwise a virtual line is only left out of the provider's request, as the shop's plugin does.
  *
  * A priced line whose product is not known to be virtual or not (`virtual` null) makes the quote `shipping_unavailable`, with the trace
- * `product_terms_unknown`, whatever option is chosen: what is shipped, and with it the customs value and the VAT of a voucher, would be a guess. A quote that a rule or coupon
- * already rules out gets no second reason for it.
+ * `product_terms_unknown` and the line's product, whatever option is chosen: what is shipped, and with it the customs value and the VAT of a
+ * voucher, would be a guess. A quote that a rule or coupon already rules out gets no second reason for it.
  *
  * The options are the free one of the destination (free-shipping.ts), first, and the provider's. None is chosen for the customer. A provider that
  * failed, answered nothing or gave an answer that cannot be read is `shipping_unavailable`, never a price of zero; choosing the free option does not
  * need the provider. An answer cannot be read when a price is not a plain amount of at most 2 decimals, an id is repeated, or an id has the form of
  * a free shipping method's, or its currency is neither the quote's nor the base currency. A price in the base currency is converted here, with the
- * facts' rate and surcharge (a provider holds no rate); without a rate it is no price (`no_exchange_rate`). A free-shipping setting that was not gathered or cannot be read is `shipping_unavailable` too. The trace says which.
+ * facts' rate and surcharge (a provider holds no rate); without a rate it is no price (`no_exchange_rate`). A free-shipping setting that was not
+ * gathered or cannot be read is `shipping_unavailable` too. The trace says which.
  *
  * A free-shipping minimum that decides while the subtotal lacks a VAT rate it needs (`subtotalRateUnknown`) is not judged: the free option is
  * listed as the subtotal without that VAT gives it, and the quote is `tax_rate_missing` (trace `free_shipping_minimum_not_judged`).
@@ -129,7 +130,10 @@ export const applyShipping: QuoteStep = (state, input, facts) => {
 
   if (hasUnknownVirtual(facts, state.lines) && !cannotBeQuoted(state)) {
     reasons.push('shipping_unavailable')
-    if (!trace.some((entry) => entry.code === 'product_terms_unknown')) trace.push({ step: 4, code: 'product_terms_unknown', detail: {} })
+    // One entry per line, naming it; the gathering's entry without a name makes way.
+    const unnamed = trace.findIndex((entry) => entry.code === 'product_terms_unknown')
+    const named: QuoteTraceEntry[] = unknownVirtualLines(facts, state.lines).map((line) => ({ step: 4, code: 'product_terms_unknown', detail: { productId: line.productId, sku: line.sku } }))
+    trace.splice(unnamed < 0 ? trace.length : unnamed, unnamed < 0 ? 0 : 1, ...named)
   }
 
   // Not named twice where the free option says it too.

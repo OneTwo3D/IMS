@@ -8,6 +8,7 @@ import { computeQuote, runSteps } from '../quote/compute-quote'
 import { gatherQuoteFacts, type QuoteDeps } from '../quote/gather-facts'
 import { applyLines } from '../quote/steps/lines'
 import { ENGINE_VERSION, type Quote, type QuoteFacts, type QuoteInput } from '../quote/types'
+import { hasUnknownVirtual } from '../quote/virtual'
 import { classify, type ChangeEvidence, type ClassifyArgs, type ComparisonCause, type ComparisonSkip, type ComparisonStatus, type PartDiff } from './classify'
 import { allEqual, channelSkip, comparePartsOf, madeByStaff, storedTotalSkip, wooTreatmentOf } from './compare'
 import {
@@ -134,7 +135,7 @@ export type ComparisonSummary = {
   cannotCompare?: CannotCompare[]
 }
 
-export type Retry = 'provider' | 'budget_spent' | 'unconfigured' | 'provider_refused' | 'business_id' | 'balances'
+export type Retry = 'provider' | 'budget_spent' | 'unconfigured' | 'provider_refused' | 'business_id' | 'balances' | 'product_terms'
 type LineFact = { productId: string; unitPrice: string; regularUnitPrice: string }
 type ShippingLine = WcFullOrder['shipping_lines'][number]
 
@@ -308,6 +309,16 @@ export function remembered<A extends unknown[], R>(call: (...args: A) => Promise
   }
 }
 
+/**
+ * Whether the live quote lacks what only the shop's catalogue can say: that a product is virtual or not (its helper plugin is older than 1.7.0, or
+ * the catalogue does not hold the product). Such a quote says nothing about the engine, so the order is left, as for a provider that did not answer;
+ * it is no shipping difference. A rule or coupon the engine cannot reproduce is a verdict all the same.
+ */
+function notJudgeableTerms({ facts, quote }: Quoted): boolean {
+  if (quote.status !== 'incomplete' || quote.reasons.includes('unsupported_rule') || quote.reasons.includes('unsupported_coupon')) return false
+  return hasUnknownVirtual(facts, quote.lines)
+}
+
 type Sources = { deps: QuoteDeps; refused: () => 'ours' | 'shop' | 'source' | null }
 
 /** The order's sources, shared by its passes and replays. `refused()`: a read was refused, which the quote itself may not show. */
@@ -453,6 +464,7 @@ async function judgeLive(ports: ComparisonPorts, run: RunWide, order: WcFullOrde
   if (chosen) live = judgeable(await ask(chosen.id), sources, needsShipping)
   const legacy = legacyDutySkip(order, live.quote.treatment)
   if (legacy) return skipped(legacy)
+  if (notJudgeableTerms(live)) throw new Retried('product_terms')
 
   const replays: Judged['replays'] = {}
   if (!differs(wooPartsOf(order), live.quote)) return { live, replays, evidence: NO_EVIDENCE, skip: null, marks: facts.marks }
@@ -623,7 +635,7 @@ async function compareOrder(ports: ComparisonPorts, run: RunWide, options: Compa
  * The words for which an old order is given up: its own state, and a failed shop read where another order was read well in the same run
  * (`shop_read`, decided at the end of the run). Never a fault of the run, the key or a settings read.
  */
-const OWN_STATE: ReadonlySet<string> = new Set(['provider', 'business_id', 'balances', 'not_found', 'error', 'shop_read'])
+const OWN_STATE: ReadonlySet<string> = new Set(['provider', 'business_id', 'balances', 'product_terms', 'not_found', 'error', 'shop_read'])
 
 /**
  * The row of a LIVE order that is given up: nothing was compared. Null where it is not to be given up. `order` is absent where the shop's record

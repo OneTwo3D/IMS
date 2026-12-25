@@ -15,6 +15,10 @@ export function virtualLines(facts: QuoteFacts): (line: Pick<QuoteLine, 'product
  * voucher depend on it. The shipping step (4) is the one that decides what it means for the quote; the gathering asks this to spare the provider.
  */
 export function hasUnknownVirtual(facts: QuoteFacts, lines: Pick<QuoteLine, 'productId'>[]): boolean {
+  return unknownVirtualLines(facts, lines).length > 0
+}
+
+export function unknownVirtualLines<T extends Pick<QuoteLine, 'productId'>>(facts: QuoteFacts, lines: T[]): T[] {
   const unknown = new Set((facts.products ?? []).filter((product) => typeof product.virtual !== 'boolean').map((product) => product.productId))
-  return lines.some((line) => unknown.has(line.productId))
+  return lines.filter((line) => unknown.has(line.productId))
 }

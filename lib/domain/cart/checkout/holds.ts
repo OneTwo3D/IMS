@@ -62,18 +62,29 @@ async function requirementsOf(tx: Prisma.TransactionClient, lines: BasketLine[])
   return lines.map((line) => ({ index: line.index, quantities: lineFulfillmentRequirementQuantities({ productId: line.productId }, line.quantity, graph) }))
 }
 
-/** The lines that cannot be expanded, each tried alone. All of them where none fails alone: the recipe moved and has settled since. */
-async function unusableLines(tx: Prisma.TransactionClient, lines: BasketLine[]): Promise<number[]> {
+/**
+ * The second reading, after the lines together could not be expanded: each product's graph alone, once however many lines name it. `unusable` are
+ * the lines that fail; with none, the recipe moved and has settled since, and `requirements` is what this reading gives.
+ */
+async function requirementsLineByLine(tx: Prisma.TransactionClient, lines: BasketLine[]) {
+  const readings = new Map<string, Awaited<ReturnType<typeof loadFulfillmentProductGraph>> | null>()
+  const requirements: Awaited<ReturnType<typeof requirementsOf>> = []
   const unusable: number[] = []
   for (const line of lines) {
     try {
-      await requirementsOf(tx, [line])
+      let graph = readings.get(line.productId)
+      if (graph === undefined) {
+        readings.set(line.productId, null) // stays so where the load throws
+        readings.set(line.productId, (graph = await loadFulfillmentProductGraph(tx, [line.productId])))
+      }
+      if (graph === null) unusable.push(line.index)
+      else requirements.push({ index: line.index, quantities: lineFulfillmentRequirementQuantities({ productId: line.productId }, line.quantity, graph) })
     } catch (error) {
       if (!isGraphError(error)) throw error
       unusable.push(line.index)
     }
   }
-  return unusable.length > 0 ? unusable : lines.map((line) => line.index)
+  return { unusable, requirements }
 }
 
 /**
@@ -92,7 +103,9 @@ export async function heldProducts(
     requirements = await requirementsOf(tx, shipped)
   } catch (error) {
     if (!isGraphError(error)) throw error
-    return { ok: false, lineIndexes: await unusableLines(tx, shipped) }
+    const again = await requirementsLineByLine(tx, shipped)
+    if (again.unusable.length > 0) return { ok: false, lineIndexes: again.unusable }
+    requirements = again.requirements
   }
   const needed = new Map<string, { quantity: Decimal; lineIndexes: number[] }>()
   for (const { index, quantities } of requirements) {

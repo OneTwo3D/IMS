@@ -83,7 +83,11 @@ async function attempt(args: StartArgs): Promise<StartResult | number> {
 
   const priced = await quote(cartToQuoteInput(cart, args.now), typeof args.deps === 'function' ? await args.deps() : args.deps)
   // Of two starts at once, the other may have committed while this one was priced (its provider failed here, or answered another price).
-  const unlessStarted = async (refusal: StartResult) => standing(await liveOf(cart.id), cart, args, clock()) ?? refusal
+  // The basket is read again: while it was priced it may have become someone else's, or have gone.
+  const unlessStarted = async (refusal: StartResult) => {
+    const again = await readCart(cart.id, args.owner, args.now)
+    return again.ok ? standing(await liveOf(cart.id), again.value, args, clock()) ?? refusal : notFound()
+  }
   if (priced.status !== 'complete') return unlessStarted({ ok: false, code: 'incomplete', quote: priced })
   if (priced.currency !== args.expectedCurrency || !isAmount(args.expectedTotal, priced.amountDue)) return unlessStarted({ ok: false, code: 'total_changed', quote: priced })
   const supported = checkoutSupport(priced, cart, args.ledger)

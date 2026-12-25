@@ -294,7 +294,7 @@ test('unknown terms without a rule or coupon that needs them leave only shipping
   assert.equal(s.shipping.calls.length, 0)
   const result = incomplete(computeQuote({ ...input, codes: ['X'] }, facts))
   assert.deepEqual(result.reasons, ['shipping_unavailable'])
-  assert.deepEqual(result.trace.filter((t) => t.step === 4), [{ step: 4, code: 'product_terms_unknown', detail: {} }])
+  assert.deepEqual(result.trace.filter((t) => t.step === 4), [{ step: 4, code: 'product_terms_unknown', detail: { productId: 'p1', sku: 'SKU-p1' } }])
   assert.equal(result.trace.some((t) => t.code === 'provider_failed'), false)
 })
 

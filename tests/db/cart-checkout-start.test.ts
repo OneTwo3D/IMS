@@ -567,6 +567,14 @@ test('starting a checkout', { skip }, async (t) => {
     assert.deepEqual(await rowCounts(), before)
   })
 
+  await t.test('a basket claimed by another owner while it was priced is not answered to the former guest', async () => {
+    for (const [name, options] of [['incomplete', { shippingNet: false as const }], ['total_changed', { shippingNet: '4.95' }]] as const) {
+      const { cart } = await two(`claimed-${name}`)
+      const result = refused(await start(cart, TOTAL, { ...options, whilePricing: async () => { await db.cart.update({ where: { id: cart.id }, data: { guestTokenHash: null, customerId: 'someone-else' } }) } }), 'not_found')
+      assert.equal('quote' in result, false, name)
+    }
+  })
+
   await t.test('the frozen quote holds nothing personal', async () => {
     const personal = {
       name: 'Zebedee Quixote', email: 'zebedee.quixote@private.test', phone: '+44 7700 900999', line1: '17 Marzipan Crescent', line2: 'Flat Xylophone',

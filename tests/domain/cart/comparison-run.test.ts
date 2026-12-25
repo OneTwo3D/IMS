@@ -316,7 +316,7 @@ test('an order of a missing or unknown channel is not a staff order: its price d
     const order = wcOrder({ created_via, total: '102.00', total_tax: '17.00', line_items: [{ subtotal: '80.00', total: '80.00', product_id: 1, quantity: 1 }] })
     const h = harness({ orders: [order] })
     await h.run()
-    assert.equal(only(h.rows).status, 'FAIL', String(created_via))
+    assert.deepEqual(verdictOf(only(h.rows)), ['FAIL', 'unexplained', null], String(created_via))
   }
 })
 
@@ -341,6 +341,24 @@ test('no option of the engine is the one of the order: a shipping failure', asyn
   const h = harness({ options: [option({ label: 'Something else' })] })
   await h.run()
   assert.deepEqual(verdictOf(only(h.rows)), ['FAIL', 'shipping_rate', null])
+})
+
+/** The catalogue of the live quote where the shop's helper does not say whether p1 is virtual. */
+const virtualUnknown: Partial<QuoteDeps> = {
+  catalogue: async () => ({ ok: true, value: { maps: { productIdByExternal: new Map(), categoryIdByExternal: new Map(), brandIdByExternal: new Map(), sellableProductIds: new Set<string>() }, termsByProductId: new Map(['p1', 'p2', 'p3'].map((id) => [id, { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null, virtual: null }])) } }),
+}
+
+test('a live quote of a product not known to be virtual or not is not judged: no shipping failure, no pass', async () => {
+  for (const [name, order] of [['shipped', wcOrder()], ['without a shipping line', wcOrder({ total: '120.00', total_tax: '20.00', shipping_lines: [] })]] as const) {
+    const h = harness({ orders: [order], deps: virtualUnknown, catalogue: name === 'shipped' ? undefined : catalogueOf({ virtualProductIds: ['p1'] }) })
+    const summary = await h.run()
+    assert.deepEqual([summary.notCompared, summary.failed, summary.passed, summary.matched, h.rows.length, summary.stopped], [1, 0, 0, 0, 0, null], name)
+    assert.equal(h.calledProviders().duty, 0, name)
+  }
+  const old = harness({ orders: [wcOrder({ date_created_gmt: OLD })], deps: virtualUnknown, ports: oldRef() })
+  const summary = await old.run()
+  assert.deepEqual([summary.gaveUp, summary.failed], [1, 0])
+  assert.deepEqual(verdictOf(only(old.rows)), ['SKIPPED', null, 'not_comparable_product_terms'])
 })
 
 test('a provider that did not answer is retried, not failed', async () => {

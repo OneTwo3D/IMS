@@ -450,6 +450,14 @@ test('shipping not asked for unknown product terms is traced under its own code,
   assert.deepEqual(result.trace.filter((t) => t.step === 4), [{ step: 4, code: 'product_terms_unknown', detail: {} }])
 })
 
+test('a product not known to be virtual or not is named in the trace, once per line', () => {
+  const unknown = (id: string) => ({ ...product(id, '10.00'), virtual: null })
+  for (const shipping of [undefined, { ok: false as const, reason: 'error' as const, code: 'product_terms_unknown' }]) {
+    const result = quote({ products: [unknown('A'), product('B', '5.00'), unknown('C')], facts: shipping ? { shipping } : {} })
+    assert.deepEqual(result.trace.filter((t) => t.code === 'product_terms_unknown').map((t) => t.detail), [{ productId: 'A', sku: 'SKU-A' }, { productId: 'C', sku: 'SKU-C' }])
+  }
+})
+
 test('the chosen option has no VAT rate before the VAT step: not known, not 0', () => {
   const { input, facts } = setup({ price: '10.00', input: { shippingOptionId: 'A' } })
   const state = [applyLines, applyShipping].reduce((current, step) => step(current, input, facts), emptyState())
