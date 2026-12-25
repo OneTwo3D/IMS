@@ -112,7 +112,8 @@ export async function computeLandedFloorUnabsorbedTx(
           product: { select: { weight: true } },
           costLayers: {
             // The WMS alignment's layer carries its adjustment movement, so adjustmentMovementId is not a filter (no other writer sets it with a PO line).
-            where: { returnMovementId: null, productionOrderId: null, isOpeningStock: false },
+            // Nor a supplier replacement's layer: it carries the value that left, which the recalculation never revalues.
+            where: { returnMovementId: null, productionOrderId: null, isOpeningStock: false, replacementValueId: null },
             select: { goodsUnitCostBase: true, receivedQty: true, receivedAt: true },
           },
         },

@@ -1808,8 +1808,14 @@ async function createReturnInboundMovementAndCostLayersTx(
     if (row.unitCostBase == null || row.qty <= 0) continue
     const unitCostBase = roundQuantity(row.unitCostBase, 6)
     if (unitCostBase.lt(0)) continue
+    // A replacement unit stays a replacement unit when a customer sends it back: without the mark, a later landed-cost recalculation would add
+    // freight to the value that left the supplier return.
+    const replacementValueId = row.sourceCostLayerId
+      ? (await tx.costLayer.findUnique({ where: { id: row.sourceCostLayerId }, select: { replacementValueId: true } }))?.replacementValueId
+      : null
     const newLayer = await tx.costLayer.create({
       data: {
+        ...(replacementValueId ? { replacementValueId } : {}),
         productId: row.productId,
         warehouseId: params.warehouseId,
         receivedQty: row.qty,
