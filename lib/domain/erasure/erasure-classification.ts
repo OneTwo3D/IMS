@@ -115,8 +115,9 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   // o3d-iil0b: which returns-inbox arrival (and how many of its units) a refund adopted. Ids and a quantity only.
   SalesOrderRefundInboxAdoption: { erased: [], notPersonal: ['refundId', 'inboxId'], retained: {} },
   // Cart comparison results. `parts` holds amounts and `trace` holds SKUs, amounts, ids and codes only (an allowlist, lib/domain/cart/comparison/
-  // trace-redaction.ts, whose tests prove that no name, address, e-mail, VAT number or coupon code gets through); `marks` holds code words.
-  CartComparisonResult: { erased: [], notPersonal: ['id', 'salesOrderId', 'kind', 'status', 'cause', 'skipReason', 'region', 'currency', 'parts', 'marks', 'wooScheme', 'imsScheme', 'trace'], retained: {} },
+  // trace-redaction.ts, whose tests prove that no name, address, e-mail, VAT number or coupon code gets through); `marks` holds code words
+  // and `shopMarkup` the currency plugin's markup (a percentage or number, `none` or `unreadable`).
+  CartComparisonResult: { erased: [], notPersonal: ['id', 'salesOrderId', 'kind', 'status', 'cause', 'skipReason', 'region', 'currency', 'parts', 'marks', 'shopMarkup', 'wooScheme', 'imsScheme', 'trace'], retained: {} },
   // CRM customer identity: the insert-only merge / unmerge audit. Ids only (the pair of customer ids and the staff user who decided); no name, email or free text,
   // so there is nothing to erase, and the rows are KEPT by an erasure (the audit trail of who was joined to whom must survive). No foreign keys: it is reached by id.
   CustomerMergeEvent: { erased: [], notPersonal: ['customerId', 'otherCustomerId', 'decidedByUserId'], retained: {} },

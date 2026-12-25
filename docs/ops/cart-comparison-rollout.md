@@ -16,7 +16,7 @@ Dutify charges for. **[shop]** changes the shop. Nothing in this runbook writes 
 | The IMS is in full use and the owner has said to start | The owner's word |
 | The installation that will run the comparison imports the shop's orders, and holds its products (with shop links, GBP prices, weights, sizes, HS codes, countries of origin), its VAT rates and current exchange rates | Open a few recent orders and their products |
 | A test installation has its outbound writes held | `npx tsx --env-file=.env scripts/outbound-status.ts --expect-held` exits 0 |
-| The owner agrees to the Dutify budget: 25 calls a day for the comparison run and test quotes together; administrators are told above 100 live calls a day (live checkout is not built and would not be cut off) | The owner's word |
+| The owner agrees to the Dutify budget: 25 calls a day on one installation, for its comparison run and test quotes together; administrators are told above 100 live calls a day (live checkout is not built and would not be cut off) | The owner's word |
 | Calcurates: the account setting that blocks rates after an unusual number of requests is off | Read it in Calcurates |
 | The Calcurates website key and the Dutify API key are to hand in the password store | Do **not** generate a new Calcurates key: it replaces the old one and the shop stops quoting shipping |
 | The plugin versions on the shop have been read again, and the duty plugin's and the free shipping settings with them | The engine's duty fees follow duty plugin 1.1.9 |
@@ -25,6 +25,18 @@ Keys and commands run on the IMS host, as `ims`, from a checkout at the running 
 (`set -a; . <env file>; set +a`; on production see the
 [tools checkout](../../deploy/README.md#tools-checkout-on-the-production-host)). The installation must run a release that has
 the pages and the job named below.
+
+## Which installation does what
+
+Two installations take part. **Decide which is which before step 2.**
+
+- **Test installation:** tries the settings, the quotes, the one billed duty call and the first run. Steps 2 to 5.
+- **Live installation:** carries the 30 days. Its database holds the count; restoring or reinstalling that database can lose it.
+  Steps 6 to 9.
+
+Settings, keys, the start of the comparison, results and the day's call counters are rows of one installation's database. **Each
+installation needs its own settings and keys, and counts its own calls.** The 25 Dutify calls a day are per installation: with both
+comparing, up to 50 a day are billed. So the test installation is switched off before the live one starts (step 6).
 
 ## 1. Install the helper plugin on the shop [shop]
 
@@ -49,6 +61,8 @@ The cart engine uses these reads of it, all `GET` under `/wp-json/oti/v1`, signe
 Orders, coupons, VAT rates and shipping zones are read with the WooCommerce REST API.
 
 ## 2. Enter the settings and keys [writes IMS]
+
+On the test installation now; all of it again on the live one in step 6.
 
 Have the shop connection first: **Integrations**, tab **Connection**: **Store URL**, **Consumer Key**, **Consumer Secret**, then
 **Save Connection** and **Test Connection**. The **Webhook Secret** is on the tab **Orders**. Where one of the four
@@ -109,7 +123,7 @@ Optional. Leave them unless there is a reason:
 
 ## 3. Switch the engine on and try one quote [writes IMS]
 
-Do this on a test installation first.
+On the test installation.
 
 1. `cart_engine_enabled` to `true` (with `settings:set`, as above). The pages **Sales → Cart test quote** and
    **Sales → Cart comparison** appear.
@@ -123,12 +137,15 @@ Do this on a test installation first.
 
 ## 4. One billed duty call [billed]
 
-**Only with the owner's OK.** Make one test quote to a destination that `cart_duty_ddp_countries` names, for example the United
+**Only with the owner's OK.** On the test installation, make one test quote to a destination that `cart_duty_ddp_countries` names, for example the United
 States, with **Calcurates, with duty from Dutify**. The first **Calculate** lists the shipping options and asks no duty. Choosing
 an option and pressing **Calculate** again sends **one** request to Dutify. Check the duty line against the shop's checkout for
 the same basket. The same consignment again within a day is answered from the stored copy.
 
-## 5. The first comparison [writes IMS] [billed]
+## 5. The first run [writes IMS] [billed]
+
+On the test installation now, and again on the live one in step 6. A test installation that gets no new orders can replay
+three older ones instead (step 7's command with `--max 3`).
 
 1. `cart_comparison_enabled` to `true`. It is refused unless the engine is on.
 2. Run a first LIVE run with a small cap:
@@ -148,7 +165,17 @@ the same basket. The same consignment again within a day is answered from the st
 A run that asks duty is billed by Dutify (25 calls a day, then it stops as `budget_spent`). Calcurates is asked for each new
 order (50 calls a day).
 
-## 6. Replay 50 older orders [writes IMS] [billed]
+## 6. Move to the live installation [writes IMS] [billed]
+
+1. **Switch the test installation off** (see [Switching everything off](#switching-everything-off): its job, then both
+   switches). Calls it already made today were billed; with the live installation's own 25, up to 50 can be billed on that day.
+2. On the live installation: enter every setting and key of step 2.
+3. Switch the engine on and check the shop settings (step 3, points 1 and 2).
+4. Do step 5 there, in full.
+
+## 7. Replay 50 older orders [writes IMS] [billed]
+
+On the live installation: replayed orders count in its go/no-go.
 
 ```bash
 npm run cart:compare -- --replay --from <YYYY-MM-DD> --to <YYYY-MM-DD> --max 50
@@ -165,21 +192,20 @@ the same order that passes removes it.
 Optional: a recording of chosen past orders makes replay cases for the test suite (`npm run record:woo-store`, read-only key,
 files outside the checkout; see [`docs/woocommerce.md`](../woocommerce.md)).
 
-## 7. The report page, on screen
+## 8. The report page, on screen
 
-**Open step: not yet done.** The report page has not been looked at in a running application with a login. Open
+On the live installation. **Open step: not yet done.** The report page has not been looked at in a running application with a login. Open
 **Sales → Cart comparison** at desktop width and at phone width, open one failing order, and note what cannot be read or used.
 
-## 8. The hourly job [writes IMS] [billed]
+## 9. The hourly job [writes IMS] [billed]
+
+On the live installation only.
 
 **Settings → System**, tab **Scheduler**, group **Cart engine**: switch **Cart comparison** on and press **Save & Apply**. Where
 the button reads **Save**, the server's crontab is kept by hand and has to get the job (`17 * * * *`) too.
 
 The job compares new orders, up to the cap, once an hour. Watch the first days: the line **Waiting more than two days to be compared** on the report page, the runs that failed, and
 the Dutify calls. Where orders wait because a daily budget is spent, raise that budget (the Dutify one only with the owner's OK).
-
-The count lives in the database of the installation that runs the job. Decide which installation carries the 30 days; restoring
-or reinstalling its database can lose them.
 
 ## What a difference means and who acts
 
