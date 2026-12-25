@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto'
 
 import { Prisma } from '@/app/generated/prisma/client'
 import { getAccountingSettings, type AccountingSettings } from '@/lib/accounting'
-import { getAverageUnitCost, getHistoricalAverageUnitCost, lockStockLevelRow } from '@/lib/cost-layers'
+import { cogsEntryDataFromConsumed, getAverageUnitCost, getHistoricalAverageUnitCost, lockStockLevelRow } from '@/lib/cost-layers'
 import { db } from '@/lib/db'
 import { isStockTrackedProductType } from '@/lib/domain/inventory/backorder-policy'
 import { logStockSideEffectFailure } from '@/lib/domain/inventory/stock-adjustment-followups'
@@ -470,7 +470,7 @@ async function takeStockBackTx(
   const layers = await tx.costLayer.findMany({ where: { returnMovementId: params.movementId }, select: { id: true, receivedQty: true, remainingQty: true } })
   const ids = layers.map((layer) => layer.id)
   if (ids.length > 0) await tx.$queryRaw`SELECT id FROM cost_layers WHERE id IN (${Prisma.join(ids)}) ORDER BY id FOR UPDATE`
-  const locked = await tx.costLayer.findMany({ where: { id: { in: ids } }, select: { receivedQty: true, remainingQty: true } })
+  const locked = await tx.costLayer.findMany({ where: { id: { in: ids } }, select: { id: true, receivedQty: true, remainingQty: true, unitCostBase: true } })
   if (!locked.reduce((total, layer) => total.add(layer.receivedQty), ZERO).eq(movement.qty)) refuse('their cost layers are no longer complete')
   if (locked.some((layer) => !toDecimal(layer.remainingQty).eq(layer.receivedQty))) refuse('some of them have been used or sent out since')
   if (await tx.costLayerRevaluation.count({ where: { costLayerId: { in: ids } } }) > 0) refuse('their cost has been revalued since')
@@ -486,9 +486,9 @@ async function takeStockBackTx(
   }
   if (level.quantity.sub(level.reservedQty).lt(movement.qty)) refuse('they are no longer free in the warehouse (reserved for an order, or counted out)')
 
-  await tx.costLayer.deleteMany({ where: { id: { in: ids } } })
   await tx.stockLevel.update({ where: { productId_warehouseId: { productId: params.productId, warehouseId: params.warehouseId } }, data: { quantity: { decrement: movement.qty } } })
-  await tx.stockMovement.create({
+  const out = await tx.stockMovement.create({
+    select: { id: true },
     data: {
       type: 'ADJUSTMENT',
       createdAt: params.now,
@@ -502,6 +502,12 @@ async function takeStockBackTx(
       referenceId: params.receiptId,
     },
   })
+  // The booking's own layers are used up by the movement that takes it back (every outbound movement names the layers it
+  // drew on). Their source links go: a later landed-cost correction must not reach these units a second time.
+  const consumed = locked.map((layer) => ({ costLayerId: layer.id, qty: toDecimal(layer.receivedQty), unitCostBase: toDecimal(layer.unitCostBase) }))
+  await tx.cogsEntry.createMany({ data: consumed.map((entry) => cogsEntryDataFromConsumed(out.id, entry)) })
+  await tx.costLayer.updateMany({ where: { id: { in: ids } }, data: { remainingQty: 0 } })
+  await tx.costLayerSourceLine.deleteMany({ where: { costLayerId: { in: ids } } })
 }
 
 /** Records that units awaited back never arrived. Posts nothing and moves nothing. */

@@ -1,5 +1,6 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { returnsOnlyWarehouseIds, wmsReturnRestockRefusal, type ReturnCondition } from '@/lib/domain/inventory/quarantine-warehouse'
+import { readLiveCaseReceipts } from '@/lib/domain/returns/case-receipts'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { applyReturnInboundStockTx, type RefundReturnRow } from '@/lib/domain/sales/refund-service'
 import { loadReturnParcelLedger } from '@/lib/domain/inventory/return-parcel-ledger'
@@ -177,6 +178,14 @@ export async function restockWmsReturnInboxTx(
       partlyCoveredQty = netted.coveredQty
     }
     rows = netted.rows
+  }
+  // Goods booked in on a return case are back already. A unit no return document expects may be one of them, so it is
+  // booked in on the case, where the units are counted one by one.
+  if (item.orderId && rows.some((row) => row.unitCostBase == null)) {
+    const onCase = (await readLiveCaseReceipts(tx, item.orderId)).filter((receipt) => rows.some((row) => row.unitCostBase == null && row.productId === receipt.productId))
+    if (onCase.length > 0) {
+      throw new Error(`Goods of this product are already booked in on return case ${[...new Set(onCase.map((receipt) => receipt.caseNumber))].join(', ')} for this order. If this is the same parcel, mark this item Refunded only; if more goods arrived, book them in on the case.`)
+    }
   }
   // A row no expectation priced has no unit cost; give it one so the units enter with a cost layer.
   const pricedRows = await priceUnpricedReturnRows(tx, warehouse.id, rows)
