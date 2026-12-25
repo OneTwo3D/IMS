@@ -91,6 +91,8 @@ export const applyLines: QuoteStep = (state, input, facts) => {
     : []
   return {
     ...state,
+    // Quote currency units per unit of the base currency, as the price was converted: the plain rate, without the surcharge.
+    fxRateToBase: isBase ? '1' : fx?.rate ?? null,
     lines: [...state.lines, ...lines],
     reasons: [...state.reasons, ...reasons],
     trace: [...state.trace, ...converted, ...refused],

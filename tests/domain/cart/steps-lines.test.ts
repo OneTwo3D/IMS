@@ -203,3 +203,11 @@ test('a foreign basket traces the conversion first, then the refused lines in ba
     { step: 1, code: 'line_refused', detail: { productId: 'p2', why: 'quantity' } },
   ])
 })
+
+test('the quote holds the plain exchange rate, without the surcharge, and 1 in the base currency', () => {
+  assert.equal(run().fxRateToBase, '1')
+  assert.equal(run({ fx: rate('2') }).fxRateToBase, '1')
+  assert.equal(run({ currency: 'EUR', fx: rate('2') }).fxRateToBase, '1.17300000')
+  assert.equal(run({ currency: 'EUR' }).fxRateToBase, null)
+  assert.equal(computeQuote({ ...input, currency: 'EUR' }, { baseCurrency: 'GBP', products: [product()], fx: rate('2') }).fxRateToBase, '1.17300000')
+})

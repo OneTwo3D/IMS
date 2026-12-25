@@ -6,7 +6,8 @@ import path from 'node:path'
 import { quoteInputFromWcOrder, replayCatalogueOf } from '@/lib/domain/cart/comparison/from-wc-order'
 import { DETAIL_KEYS, redactTrace } from '@/lib/domain/cart/comparison/trace-redaction'
 import { computeQuote } from '@/lib/domain/cart/quote/compute-quote'
-import type { IncompleteQuote, Quote, QuoteTraceEntry } from '@/lib/domain/cart/quote/types'
+import { quoteHash } from '@/lib/domain/cart/quote/quote-hash'
+import type { CompleteQuote, IncompleteQuote, Quote, QuoteTraceEntry } from '@/lib/domain/cart/quote/types'
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
 
 // Every value here is invented. The strings below must appear in no redacted quote.
@@ -189,4 +190,11 @@ test('every detail key the engine writes is listed', () => {
   }
   assert.ok(found.size > 15 && found.has('currency'), [...found].join())
   assert.deepEqual([...found].filter((key) => !(DETAIL_KEYS as readonly string[]).includes(key)), [])
+})
+
+test('the plain exchange rate of the quote is kept, and it is part of the hash', () => {
+  const quote = quoteOfAnOrder()
+  assert.equal(quote.fxRateToBase, '1')
+  assert.equal((redactTrace(quote) as Quote).fxRateToBase, '1')
+  assert.notEqual(quoteHash(quote as CompleteQuote), quoteHash({ ...quote, fxRateToBase: '1.1' } as CompleteQuote))
 })

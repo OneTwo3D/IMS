@@ -343,6 +343,9 @@ async function replayCase(file: CaseFile, one: Case) {
   const got = await quote(read.input, deps)
   assert.deepEqual(calls, [], one.name)
   assert.equal(got.status, 'complete', `${one.name}: ${JSON.stringify(got.status === 'incomplete' ? got.reasons : [])}`)
+  // The plain rate of the quote's currency: 1 in the base currency, and always known on a quote that is complete.
+  if (read.input.currency === 'GBP') assert.equal(got.fxRateToBase, '1', one.name)
+  else assert.match(got.fxRateToBase ?? '', /^\d+(\.\d+)?$/, one.name)
   return { got: got as CompleteQuote, order, shopCatalogue }
 }
 
