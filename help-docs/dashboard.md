@@ -86,7 +86,7 @@ Choose which period the dashboard reports on. The following options are availabl
 - Last 30 Days
 - Last 90 Days
 - Last 365 Days
-- Custom Range (choose a start and end date and click **Apply**)
+- Custom Range (choose a start and end date and click **Apply**). The range can be at most 5 years, the start date must be on or before the end date, and dates before 1900 are not accepted. If the range breaks one of these rules, a message under the selector says so, the figures stay as they were, and the comparison selector stays on the comparison they use
 
 
 ## Comparison Periods

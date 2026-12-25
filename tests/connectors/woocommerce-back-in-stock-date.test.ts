@@ -33,6 +33,8 @@ let poLines: Array<Record<string, unknown>> = []
 let asnLines: Array<Record<string, unknown>> = []
 let poLineQueries: Array<Record<string, unknown>> = []
 let seamOperations: string[] = []
+/** When set, the batch answer refuses every item with this message. */
+let itemErrorMessage: string | null = null
 let seamAnswer: (operation: string) => { proceed: true } | { proceed: false; shadowed: true } = () => ({ proceed: true })
 
 function modelProxy(name: string) {
@@ -100,7 +102,7 @@ mock.module('@/lib/connectors/woocommerce/api', {
     wcPost: async (path: string, body: unknown) => {
       posts.push({ path, body })
       const update = (body as { update?: Array<{ id: number; stock_quantity: number }> }).update ?? []
-      return { data: { update: update.map((u) => ({ id: u.id, stock_quantity: u.stock_quantity })) } }
+      return { data: { update: update.map((u) => (itemErrorMessage ? { id: u.id, error: { code: 'x', message: itemErrorMessage } } : { id: u.id, stock_quantity: u.stock_quantity })) } }
     },
   },
 })
@@ -126,6 +128,7 @@ function reset(list: Level[]) {
   poLineQueries = []
   seamOperations = []
   seamAnswer = () => ({ proceed: true })
+  itemErrorMessage = null
 }
 
 async function run(options: { forceAll?: boolean } = { forceAll: true }) {
@@ -375,4 +378,13 @@ test('buffer: configurable, 0 means the raw ETA, garbage falls back to 3', async
   assert.equal(parseBackInStockBufferDays('abc'), 3)
   assert.equal(parseBackInStockBufferDays(undefined), 3)
   assert.equal(addDaysToDateOnly('2026-12-30', 3), '2027-01-02')
+})
+
+test('a batch item refused by the store does not repeat a WooCommerce key in the error IMS keeps', async () => {
+  reset([L('a', 1), L('b', 5)])
+  itemErrorMessage = 'refused for ck_0123456789abcdef0123456789abcdef01234567'
+  const result = await run()
+  const errors = result.errors.join(' | ')
+  assert.match(errors, /refused for/)
+  assert.doesNotMatch(errors, /ck_0123/)
 })

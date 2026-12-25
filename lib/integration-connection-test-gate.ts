@@ -1,6 +1,7 @@
 import { createHash, createHmac } from 'node:crypto'
 
 import { db } from '@/lib/db'
+import { scrubString } from '@/lib/observability/scrub'
 
 export type IntegrationConnectionId = 'xero' | 'woocommerce' | 'mintsoft' | 'smtp'
 export type IntegrationConnectionTestStatus = 'success' | 'failed' | 'never'
@@ -159,7 +160,8 @@ export async function recordIntegrationConnectionTest(
   const values: Record<(typeof TEST_KEYS)[number], string> = {
     status: params.success ? 'success' : 'failed',
     tested_at: testedAt.toISOString(),
-    message: params.message,
+    // A store's error text can quote its consumer key back.
+    message: id === 'woocommerce' ? scrubString(params.message) : params.message,
     fingerprint: params.fingerprint,
   }
 

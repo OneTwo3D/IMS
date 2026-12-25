@@ -68,7 +68,7 @@ test('MUTATION WOO-1 (the consultation is moved AFTER its effect): red, naming t
       const first = text.indexOf(gate)
       assert.ok(first > 0, 'precondition: the gate text was found in wcPost')
       const without = text.slice(0, first) + text.slice(first + gate.length)
-      return without.replace('  if (!res.ok) {\n    const detail = await readErrorDetails(res)\n    return { data: null, error: `WC API POST error', gate + '  if (!res.ok) {\n    const detail = await readErrorDetails(res)\n    return { data: null, error: `WC API POST error')
+      return without.replace('  if (!res.ok) {\n    const detail = await readErrorDetails(res, safeCredentials)\n    return { data: null, error: `WC API POST error', gate + '  if (!res.ok) {\n    const detail = await readErrorDetails(res, safeCredentials)\n    return { data: null, error: `WC API POST error')
     },
   }))
   assert.equal(red(report, 'WOO-1', 'api.ts::wcPost').length, 1, JSON.stringify(report.failures))
