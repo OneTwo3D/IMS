@@ -1,0 +1,5 @@
+### Returns (RMA) section, switched off (sales)
+
+- A new **Sales > Returns (RMA)** section: a list of return cases with stage counts, late cases, search, filters and columns; a case page to approve, reject, withdraw, change amounts and keep staff notes; a form to open a case; the cases on the order and customer pages; and one dashboard line. It shows nothing while `return_cases_enabled` is off. Goods in, stopping a shipment, requesting the refund and reopening are not built yet.
+- Three new settings for when a case counts as late: `return_case_late_unanswered_days` (3), `return_case_late_unpaid_days` (3) and `return_case_late_goods_days` (30).
+- Cancelling or changing an order now moves its return cases to the stage that applies. Draft orders whose cases are all rejected or withdrawn can be edited again. A return reason cannot be removed from a case that is being opened. A repeated request after erasure is no longer taken for the same one, a withdrawal above the ordered quantity claims no more than the line, and two cases made at the same moment can no longer block each other's approval.

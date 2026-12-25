@@ -1,0 +1,91 @@
+/** The pure rules of the RMA section: next step, late, who may do what, the address filters and the late-limit settings. */
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import { availableReturnCaseActions, returnCaseActionPermission, type CaseActionFacts } from '../../lib/domain/returns/access.ts'
+import { dayStart, nextDayStart, todayStart } from '../../lib/domain/returns/dates.ts'
+import { LATE_LIMIT_SETTING_KEYS } from '../../lib/domain/returns/late-limits.ts'
+import { parseReturnCaseFilters, returnCaseListQuery } from '../../lib/domain/returns/list-query.ts'
+import {
+  DEFAULT_LATE_LIMITS, OPEN_STAGES, STAGES_OF_WHO, lateCutoffs, nextStepLine, returnCaseLateReasons, returnCaseNextStep, type CaseWorkFacts,
+} from '../../lib/domain/returns/next-step.ts'
+import { findSwitch, validateSwitchValue, effectiveValue } from '../../lib/domain/settings/system-switches.ts'
+
+const NOW = new Date('2026-07-20T12:00:00Z')
+const ago = (days: number) => new Date(NOW.getTime() - days * 86_400_000)
+const cutoffs = lateCutoffs(DEFAULT_LATE_LIMITS, NOW, todayStart(NOW, 'Europe/London'))
+const facts = (patch: Partial<CaseWorkFacts>): CaseWorkFacts => ({
+  stage: 'TO_DECIDE', kind: 'RETURN', outcome: null, receivedAt: NOW, decidedAt: null, refundDueAt: null, unpaidRefundSince: null,
+  hasRefund: false, expectedUnits: 0, arrivedUnits: 0, ...patch,
+})
+const late = (patch: Partial<CaseWorkFacts>) => returnCaseLateReasons(facts(patch), cutoffs, DEFAULT_LATE_LIMITS)
+
+test('next step and who, for every stage and the mixed cases', () => {
+  const line = (patch: Partial<CaseWorkFacts>) => nextStepLine(returnCaseNextStep(facts(patch)))
+  assert.equal(line({}), 'Approve or reject (support)')
+  assert.equal(line({ kind: 'UNKNOWN' }), 'Find out what this is and decide (support)')
+  assert.equal(line({ stage: 'STOPPING', expectedUnits: 2 }), 'Stop these items before they ship (warehouse)')
+  assert.equal(line({ stage: 'WAITING_GOODS', expectedUnits: 3 }), 'Wait for the goods to arrive (warehouse)')
+  assert.equal(line({ stage: 'WAITING_GOODS', expectedUnits: 3, arrivedUnits: 1 }), '1 of 3 arrived, wait for the rest (warehouse)')
+  assert.equal(line({ stage: 'REFUND_DUE' }), 'Refund the customer (accounts)')
+  assert.equal(line({ stage: 'REFUND_DUE', unpaidRefundSince: NOW }), 'Pay the requested refund (accounts)')
+  assert.equal(line({ stage: 'CLOSED' }), 'Nothing to do')
+  assert.deepEqual(Object.values(STAGES_OF_WHO).flat().sort(), [...OPEN_STAGES].sort(), 'every open stage has exactly one owner')
+})
+
+test('late: each rule, its boundary and what is never late', () => {
+  assert.equal(late({ receivedAt: ago(3) }).length, 0, 'the limit itself is not late')
+  assert.equal(late({ receivedAt: ago(4) }).length, 1)
+  assert.equal(late({ stage: 'STOPPING', receivedAt: ago(90), decidedAt: ago(90) }).length, 0)
+  assert.equal(late({ stage: 'WAITING_GOODS', receivedAt: ago(90), decidedAt: ago(30) }).length, 0)
+  assert.equal(late({ stage: 'WAITING_GOODS', receivedAt: ago(90), decidedAt: ago(31) }).length, 1)
+  // Due today (London) is not late, due yesterday is.
+  assert.equal(late({ stage: 'REFUND_DUE', refundDueAt: new Date('2026-07-19T23:00:00Z') }).length, 0)
+  assert.equal(late({ stage: 'REFUND_DUE', refundDueAt: new Date('2026-07-19T22:59:59Z') }).length, 1)
+  assert.equal(late({ stage: 'WAITING_GOODS', refundDueAt: ago(5), hasRefund: true }).length, 0, 'paid, only the goods are awaited')
+  assert.equal(late({ stage: 'WAITING_GOODS', refundDueAt: ago(5) }).length, 1)
+  assert.equal(late({ stage: 'REFUND_DUE', unpaidRefundSince: ago(4) }).length, 1)
+  assert.equal(late({ stage: 'CLOSED', receivedAt: ago(400), refundDueAt: ago(400) }).length, 0)
+})
+
+test('days are days of the company time zone, also over a clock change', () => {
+  assert.equal(dayStart('2026-03-29', 'Europe/London').toISOString(), '2026-03-29T00:00:00.000Z')
+  assert.equal(nextDayStart('2026-03-29', 'Europe/London').toISOString(), '2026-03-29T23:00:00.000Z')
+  assert.equal(todayStart(new Date('2026-07-19T23:30:00Z'), 'Europe/London').toISOString(), '2026-07-19T23:00:00.000Z')
+})
+
+test('who may do what, and no action where the facts refuse it', () => {
+  const open: CaseActionFacts = { stage: 'TO_DECIDE', decided: false, rejected: false, withdrawn: false, replaced: false, hasRefunds: false, goodsMoved: false, erased: false }
+  const approved: CaseActionFacts = { ...open, stage: 'REFUND_DUE', decided: true }
+  const all = ['approve', 'reject', 'withdraw', 'set_amounts', 'staff_note']
+  for (const role of ['ADMIN', 'MANAGER', 'WAREHOUSE']) assert.deepEqual(availableReturnCaseActions(role, open), all, role)
+  for (const role of ['FINANCE', 'READONLY', 'SUPPLIER']) assert.deepEqual(availableReturnCaseActions(role, open), [], role)
+  assert.deepEqual(availableReturnCaseActions('WAREHOUSE', approved), ['withdraw', 'staff_note'], 'amounts of an approved case need the refund right')
+  assert.deepEqual(availableReturnCaseActions('FINANCE', approved), ['set_amounts'])
+  assert.deepEqual(availableReturnCaseActions('READONLY', approved), [])
+  assert.deepEqual(availableReturnCaseActions('ADMIN', { ...approved, hasRefunds: true }), ['staff_note'])
+  assert.deepEqual(availableReturnCaseActions('ADMIN', { ...approved, goodsMoved: true }), ['set_amounts', 'staff_note'])
+  assert.deepEqual(availableReturnCaseActions('ADMIN', { ...open, stage: 'CLOSED', rejected: true, decided: true, erased: true }), [])
+  assert.equal(returnCaseActionPermission('set_amounts', { approved: false }), 'sales.process')
+  assert.equal(returnCaseActionPermission('set_amounts', { approved: true }), 'sales.refund')
+  assert.equal(returnCaseActionPermission('open', { approved: false }), 'sales.process')
+})
+
+test('the address carries the filters and unreadable values are left out', () => {
+  const filters = parseReturnCaseFilters({ tab: 'all', stage: 'REFUND_DUE', kind: 'RETURN', source: 'SUPPORT', reason: 'r1', by: 'accounts', from: '2026-01-02', to: '2026-02-03', q: ' abc ', page: '3' })
+  assert.deepEqual(parseReturnCaseFilters(Object.fromEntries(new URLSearchParams(returnCaseListQuery(filters)))), filters)
+  const junk = parseReturnCaseFilters({ tab: 'x', stage: 'CLOSED', kind: 'x', by: 'x', from: '2026-02-30', to: 'tomorrow', page: '-1' })
+  assert.deepEqual(junk, parseReturnCaseFilters({}))
+  assert.equal(returnCaseListQuery(junk), '')
+  assert.equal(parseReturnCaseFilters({ late: '1', stage: 'TO_DECIDE' }).stage, null, 'Late and a stage are exclusive')
+})
+
+test('the three late limits are registered settings with the defaults the reader uses', () => {
+  for (const [name, key] of Object.entries(LATE_LIMIT_SETTING_KEYS)) {
+    const definition = findSwitch(key)!
+    assert.equal(definition.defaultValue, String(DEFAULT_LATE_LIMITS[name as keyof typeof DEFAULT_LATE_LIMITS]), key)
+    assert.deepEqual(validateSwitchValue(definition, '14'), { ok: true, value: '14' })
+    for (const bad of ['0', '-1', '1.5', '1000', ' 3', '']) assert.equal(validateSwitchValue(definition, bad).ok, false, `${key} ${bad}`)
+    assert.equal(effectiveValue(definition, 'x'), definition.defaultValue)
+  }
+})

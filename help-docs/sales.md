@@ -472,6 +472,10 @@ Direct (non-storefront) orders can optionally email the customer a branded dispa
 
 Off by default; enable in **Settings > Sales > Dispatch Email**. See [Documents & Email](documents-email.md) for details.
 
+## Returns (RMA)
+
+Return cases have their own section, switched off until it is released: see [Returns (RMA)](returns.md).
+
 ## Refunds
 
 **Log a returned parcel BEFORE refunding in WooCommerce, if the customer still wants the rest of the order.** A WooCommerce refund does not
