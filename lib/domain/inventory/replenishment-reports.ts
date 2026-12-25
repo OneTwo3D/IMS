@@ -1,17 +1,46 @@
-import { Prisma, ProductType, PurchaseOrderStatus, SalesOrderStatus, StockMovementType } from '@/app/generated/prisma/client'
+import { effectiveLineEta } from '@/lib/domain/purchasing/line-eta'
+import { Prisma, ProductType, SalesOrderStatus, StockMovementType } from '@/app/generated/prisma/client'
+import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 import { db } from '@/lib/db'
 import { roundQuantity, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { dateOnly, defaultUtcDateWindow, exclusiveEndOfUtcDay } from '@/lib/domain/math/date-window'
-import { calculateDailyVelocity, type VelocitySaleInput } from '@/lib/domain/inventory/velocity'
+import { resolveReorderThresholds, type ReorderThresholdField } from '@/lib/domain/inventory/reorder-thresholds'
+import { applyGrowth, formatGrowthPercent, resolveGrowthPercent } from '@/lib/domain/inventory/forecast-growth'
+import { computeForecastMoney, type ForecastMoneyProductInputs } from '@/lib/domain/inventory/reorder-forecast-money'
+import { loadForecastMoneyInputs as defaultLoadForecastMoneyInputs } from '@/lib/domain/inventory/reorder-forecast-money-loader'
+import { getBaseCurrencyCode } from '@/lib/base-currency'
+import { projectStockPosition, type InboundArrival, type StockProjectionBasis } from '@/lib/domain/inventory/reorder-timing'
+import {
+  calculateDailyVelocity,
+  calculateStockoutAdjustedVelocity,
+  saleMovementCogsBase,
+  type VelocitySaleInput,
+} from '@/lib/domain/inventory/velocity'
+import {
+  getSnapshotCoverage,
+  getStockoutDayCounts,
+  MAX_STOCKOUT_WINDOW_DAYS,
+  type SnapshotCoverage,
+  type StockoutDayCount,
+} from '@/lib/domain/inventory/stockout-history'
 import type { PageInfo, StockPositionFilters } from '@/lib/domain/inventory/stock-position-reports'
 import { REORDER_ELIGIBLE_PRODUCT_STATUSES } from '@/lib/products/lifecycle'
-import { SourceScanTooLargeError, assertSourceLimit } from '@/lib/security/source-scan-error'
+import { CLAIMED_BOM_SELECT, CLAIMED_BOM_WHERE, claimedBomItems } from '@/lib/products/claimed-bom'
+import { parseProductionOrderComponentSnapshot } from '@/lib/domain/manufacturing/component-consumption'
+import { SourceScanTooLargeError, assertSourceLimit, isSourceScanTooLargeError, sourceLimitNotice } from '@/lib/security/source-scan-error'
+import {
+  calculateDecimalCoverageByLine,
+  type DecimalFulfillmentRequirement,
+} from '@/lib/products/fulfillment-coverage'
+import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
+import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
+import { readReturnConditionCheckEnabled, sellableStockLevelWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 
 const DEFAULT_PAGE_SIZE = 100
 const MIN_PAGE_SIZE = 50
 const MAX_PAGE_SIZE = 500
 const SOURCE_ROW_LIMIT = 50000
-const DEFAULT_DEMAND_WINDOW_DAYS = 90
+export const DEFAULT_DEMAND_WINDOW_DAYS = 90
 const DEFAULT_LEAD_TIME_DAYS = 14
 
 // Median (rounded to whole days) of a set of observed lead times, or null when empty.
@@ -25,21 +54,19 @@ function medianLeadTimeDays(values: number[]): number | null {
 // Default replenishment cover: when a product drops to its reorder point, suggest
 // ordering back up to roughly this many weeks of forecast demand ON TOP of the
 // reorder point (an order-up-to level). Matches the retired forecast's 8-week lot.
-const DEFAULT_TARGET_COVER_WEEKS = 8
+export const DEFAULT_TARGET_COVER_WEEKS = 8
 // Upper bound (one year) so a crafted URL/CSV param can't request absurd order-up-to
 // levels and generate runaway suggested quantities.
-const MAX_TARGET_COVER_WEEKS = 52
+export const MAX_TARGET_COVER_WEEKS = 52
 const REPLENISHMENT_PRODUCT_TYPES: ProductType[] = [
   ProductType.SIMPLE,
   ProductType.VARIANT,
   ProductType.KIT,
   ProductType.BOM,
 ]
-const OPEN_PO_STATUSES: PurchaseOrderStatus[] = [
-  PurchaseOrderStatus.PO_SENT,
-  PurchaseOrderStatus.SHIPPED,
-  PurchaseOrderStatus.PARTIALLY_RECEIVED,
-]
+// The canonical committed-incoming-supply set (o3d-s8n.8) — shared so it can't drift from the product
+// page / drill-down / lifecycle-archive.
+const OPEN_PO_STATUSES = INCOMING_PO_STATUSES
 const ACTIVE_SALES_ORDER_STATUSES: SalesOrderStatus[] = [
   SalesOrderStatus.DRAFT,
   SalesOrderStatus.PENDING_PAYMENT,
@@ -50,15 +77,18 @@ const ACTIVE_SALES_ORDER_STATUSES: SalesOrderStatus[] = [
   SalesOrderStatus.PACKING,
   SalesOrderStatus.SHIPPED,
   SalesOrderStatus.DELIVERED,
-  SalesOrderStatus.PARTIALLY_REFUNDED,
 ]
 
 type FindManyDelegate = {
   findMany(args?: unknown): Promise<unknown[]>
 }
 
+type CountableFindManyDelegate = FindManyDelegate & {
+  count?(args?: unknown): Promise<number>
+}
+
 export type ReplenishmentReportClient = {
-  product: FindManyDelegate
+  product: CountableFindManyDelegate
   stockLevel: FindManyDelegate
   stockMovement: FindManyDelegate
   purchaseOrderLine: FindManyDelegate
@@ -68,11 +98,70 @@ export type ReplenishmentReportClient = {
   shipmentLine: FindManyDelegate
   productionOrder: FindManyDelegate
   bomItem: FindManyDelegate
+  /** Per-warehouse threshold overrides. Optional so a client without the table reads as "no overrides". */
+  reorderThresholdOverride?: FindManyDelegate
+  /** Settings, for the switch return_condition_check_enabled. Optional so a client without it reads the switch as off. */
+  setting?: unknown
+}
+
+type ThresholdOverrideRow = {
+  productId: string
+  warehouseId: string
+  reorderPoint: DecimalInput | null
+  safetyStockQty: DecimalInput | null
+  reorderQty: DecimalInput | null
+}
+
+const OVERRIDE_IN_BATCH = 1000
+
+/**
+ * Overrides for ONE warehouse, only for the report's own products, keyed by product (the table is unique per
+ * product and warehouse). Batched with IN so no query is bounded by the size of the whole table; the result is
+ * at most one row per report product, which the product source limit already bounds.
+ */
+async function loadWarehouseThresholdOverrides(
+  client: ReplenishmentReportClient,
+  warehouseId: string,
+  productIds: string[],
+): Promise<Map<string, ThresholdOverrideRow>> {
+  const byProduct = new Map<string, ThresholdOverrideRow>()
+  if (!client.reorderThresholdOverride) return byProduct
+  for (let i = 0; i < productIds.length; i += OVERRIDE_IN_BATCH) {
+    const rows = await client.reorderThresholdOverride.findMany({
+      where: { warehouseId, productId: { in: productIds.slice(i, i + OVERRIDE_IN_BATCH) } },
+      select: { productId: true, warehouseId: true, reorderPoint: true, safetyStockQty: true, reorderQty: true },
+    }) as ThresholdOverrideRow[]
+    for (const row of rows) byProduct.set(row.productId, row)
+  }
+  return byProduct
+}
+
+/**
+ * The all-warehouses view applies no override, so it only needs HOW MANY report products have one (for a notice).
+ * A count query: no override row is loaded, so a large override table can never make the report refuse.
+ */
+async function countProductsWithThresholdOverrides(client: ReplenishmentReportClient, filters: StockPositionFilters): Promise<number> {
+  if (!client.product.count) return 0
+  return client.product.count({
+    where: {
+      AND: [
+        productWhere(filters),
+        { reorderThresholdOverrides: { some: { OR: [{ reorderPoint: { not: null } }, { safetyStockQty: { not: null } }, { reorderQty: { not: null } }] } } },
+      ],
+    },
+  })
 }
 
 export type ReplenishmentReportDeps = {
   client?: ReplenishmentReportClient
   now?: () => Date
+  /** Stockout-aware demand (ignoreStockouts) only. Defaults read the daily inventory snapshots. */
+  loadStockoutDayCounts?: (input: { productIds: string[]; warehouseId?: string; dateFrom: string; dateTo: string }) => Promise<Map<string, StockoutDayCount>>
+  loadSnapshotCoverage?: (input: { dateFrom: string; dateTo: string }) => Promise<SnapshotCoverage>
+  /** Forecast sales / margin (includeForecastMoney) only. Defaults read products, tax rates and cost layers. */
+  loadForecastMoneyInputs?: (productIds: string[]) => Promise<Map<string, ForecastMoneyProductInputs>>
+  /** Forecast sales / margin only. Defaults to the organisation's base currency. */
+  baseCurrency?: string
 }
 
 type SupplierProductRow = {
@@ -112,6 +201,7 @@ type SaleMovementRow = {
   productId: string
   qty: DecimalInput
   totalValueBase: DecimalInput | null
+  cogsEntries: Array<{ totalCostBase: DecimalInput }>
   createdAt: Date
   product: {
     sku: string
@@ -126,6 +216,8 @@ type OpenPoLineRow = {
   qty: DecimalInput
   qtyReceived: DecimalInput
   qtyReturned: DecimalInput
+  /** The line's own estimated delivery; null = it follows `po.expectedDelivery` (effectiveLineEta). */
+  expectedDelivery?: Date | null
   po: {
     supplierId: string
     expectedDelivery: Date | null
@@ -141,6 +233,8 @@ type BackorderSalesLineRow = {
   sku: string | null
   description: string
   qty: DecimalInput
+  /** o3d-kouj: the line's pinned fulfilment recipe, when it has one. */
+  fulfillmentRequirements?: unknown
   order: {
     orderNumber: string | null
     createdAt: Date
@@ -160,13 +254,26 @@ type BackorderSalesLineRow = {
 
 type AllocationRow = {
   lineId: string
+  productId: string
+  warehouseId: string
   qty: DecimalInput
 }
 
 type ShipmentLineRow = {
   lineId: string
+  productId: string
   qty: DecimalInput
-  shipment: { status: string }
+  shipment: { status: string; warehouseId: string }
+}
+
+type ShortageComponent = {
+  id: string
+  sku: string
+  name: string
+  type: ProductType
+  stockUnit: string
+  category: { id: string; name: string } | null
+  supplierProducts: Array<{ supplier: { name: string } }>
 }
 
 type ProductionOrderRow = {
@@ -174,26 +281,33 @@ type ProductionOrderRow = {
   reference: string
   status: string
   warehouseId: string
+  outputProductId: string
   qtyPlanned: DecimalInput
   qtyProduced: DecimalInput
   scheduledAt: Date | null
-  outputProduct: { sku: string; name: string }
-  warehouse: { code: string; name: string }
-  bom: {
-    items: Array<{
-      componentProductId: string
-      qty: DecimalInput
-      component: {
-        id: string
-        sku: string
-        name: string
-        type: ProductType
-        stockUnit: string
-        category: { id: string; name: string } | null
-        supplierProducts: Array<{ supplier: { name: string } }>
-      }
-    }>
+  /** Requirements frozen when the order started (null on a DRAFT or legacy order). */
+  componentSnapshot: unknown
+  outputProduct: {
+    sku: string
+    name: string
+    /** The CLAIMED recipe for the output product (boms.productId = outputProductId). */
+    manufacturingBom: {
+      items: Array<{
+        parentProductId: string
+        componentProductId: string
+        qty: DecimalInput
+        component: ShortageComponent
+      }>
+    } | null
   }
+  warehouse: { code: string; name: string }
+}
+
+/** One supplier that carries the product in the catalog (SupplierProduct), cheapest first. */
+export type ReorderSupplierOption = {
+  supplierId: string
+  supplierName: string
+  supplierSku: string | null
 }
 
 export type ReorderReportRow = {
@@ -216,6 +330,12 @@ export type ReorderReportRow = {
    */
   supplierName: string | null
   supplierSku: string | null
+  /**
+   * Suppliers the operator may pick instead of the default for a draft PO: the product's catalog suppliers
+   * (cheapest first). Empty for BOM rows. Under a Supplier filter the report loads only that supplier's catalog
+   * entry, so this is limited to it then.
+   */
+  supplierOptions: ReorderSupplierOption[]
   stockUnit: string
   availableQty: string
   warehouseAvailabilityBreakdown: string
@@ -224,11 +344,34 @@ export type ReorderReportRow = {
   leadTimeDays: number
   safetyStockQty: string
   reorderPoint: string
+  /**
+   * Fields (reorderPoint, safetyStockQty, reorderQty) that came from the selected warehouse's own override
+   * instead of the Product value. Always empty unless the report is scoped to one warehouse.
+   */
+  thresholdOverrides: ReorderThresholdField[]
   configuredReorderQty: string
   suggestedReorderQty: string
   // Always computed (by demand volume) — never null. See computeAbcByVolume.
   abcClass: 'A' | 'B' | 'C'
   urgency: 'critical' | 'reorder' | 'watch'
+  /**
+   * Day (YYYY-MM-DD) projected available stock falls to SAFETY STOCK, stepping each dated open PO in
+   * on its expected delivery. Null when there is no demand or no depletion within the horizon.
+   */
+  requiredReceiptDate: string | null
+  /** requiredReceiptDate minus lead time: the last day a PO can be placed. Null with requiredReceiptDate. */
+  latestPoDate: string | null
+  /** latestPoDate is before today. */
+  latestPoOverdue: boolean
+  timingBasis: StockProjectionBasis
+  /** Unreceived open PO quantity whose expected delivery has passed. Excluded from the dates above. */
+  lateInboundQty: string
+  /** Earliest past expected-delivery date among those late lines, or null. */
+  lateInboundDueDate: string | null
+  /** Why a zero-quantity row is still listed (late PO cover / overdue), else null. */
+  reorderNote: string | null
+  /** First day projected available is at or below zero. */
+  firstShortageDate: string | null
   /**
    * Why this product needs replenishment. Sources are:
    *   - "Direct sales" — average daily demand > 0 from the velocity window
@@ -238,6 +381,31 @@ export type ReorderReportRow = {
    * ["Direct sales"]. For raw materials it can include multiple BOM parents.
    */
   neededFor: string[]
+  /**
+   * Only present when the report was run with ignoreStockouts and this product lost demand-window days to
+   * stockouts (or the 90% guard refused the adjustment). Absent otherwise, so a report without the toggle
+   * carries exactly the fields it always did.
+   */
+  stockoutAdjustment?: {
+    /** Snapshot-covered days in the demand window with no on-hand stock, removed from the denominator. */
+    stockoutDays: number
+    /** Days averageDailyDemand was divided by. */
+    effectiveDays: number
+    /** Too many stockout days (>= 90% of the window): the unadjusted rate was kept. */
+    clamped: boolean
+  }
+  /**
+   * Only present when the report was run with includeForecastMoney (the page and CSV, for roles that may see
+   * prices). FORWARD-LOOKING ESTIMATES, not booked sales. forecastQty is the row's demand over the target cover
+   * weeks (growth included). forecastSales is that at the product's list price ex-VAT, base currency;
+   * forecastMargin is that less forecastQty x current unit cost. Each is null with a reason when it cannot be
+   * stated (no list price, VAT unresolved, no cost layers): never 0, never 100%.
+   */
+  forecastQty?: string
+  forecastSales?: string | null
+  forecastMargin?: string | null
+  forecastSalesUnavailable?: string | null
+  forecastMarginUnavailable?: string | null
 }
 
 export type ReorderReport = {
@@ -365,7 +533,7 @@ export function emptyReorderReportForSourceLimit(
     rows: [],
     pageInfo: pageInfo(0, filters.page, clampPageSize(filters.pageSize)),
     totals: { availableQty: '0', inboundOpenPoQty: '0', suggestedReorderQty: '0' },
-    notices: [error.message],
+    notices: [sourceLimitNotice(error)],
   }
 }
 
@@ -379,7 +547,7 @@ export function emptyBackorderDemandReportForSourceLimit(
     rows: [],
     pageInfo: pageInfo(0, filters.page, clampPageSize(filters.pageSize)),
     totals: { orderedQty: '0', committedQty: '0', allocatedQty: '0', backorderQty: '0' },
-    notices: [error.message],
+    notices: [sourceLimitNotice(error)],
   }
 }
 
@@ -393,7 +561,7 @@ export function emptyComponentShortageReportForSourceLimit(
     rows: [],
     pageInfo: pageInfo(0, filters.page, clampPageSize(filters.pageSize)),
     totals: { requiredQty: '0', availableQty: '0', inboundOpenPoQty: '0', shortageQty: '0' },
-    notices: [error.message],
+    notices: [sourceLimitNotice(error)],
   }
 }
 
@@ -541,9 +709,10 @@ function availabilityBreakdownByProduct(stockLevels: StockLevelRow[]): Map<strin
   ]))
 }
 
-async function loadOpenPoLines(client: ReplenishmentReportClient, filters: StockPositionFilters): Promise<OpenPoLineRow[]> {
+async function loadOpenPoLines(client: ReplenishmentReportClient, filters: StockPositionFilters, productId?: string): Promise<OpenPoLineRow[]> {
   const lines = await client.purchaseOrderLine.findMany({
     where: {
+      ...(productId ? { productId } : {}),
       po: {
         status: { in: OPEN_PO_STATUSES },
         ...(filters.warehouseId ? { destinationWarehouseId: filters.warehouseId } : {}),
@@ -555,6 +724,7 @@ async function loadOpenPoLines(client: ReplenishmentReportClient, filters: Stock
       qty: true,
       qtyReceived: true,
       qtyReturned: true,
+      expectedDelivery: true,
       po: {
         select: {
           supplierId: true,
@@ -588,15 +758,48 @@ function inboundOpenPoByStock(lines: OpenPoLineRow[]): Map<string, Prisma.Decima
   return inbound
 }
 
-function earliestInboundDateByProduct(lines: OpenPoLineRow[]): Map<string, string> {
+export function earliestInboundDateByProduct(lines: OpenPoLineRow[]): Map<string, string> {
   const dates = new Map<string, Date>()
   for (const line of lines) {
     const qty = toDecimal(line.qty).sub(toDecimal(line.qtyReceived)).sub(toDecimal(line.qtyReturned))
-    if (qty.lte(0) || !line.po.expectedDelivery) continue
+    // The line's own date wins, else the order's (lib/domain/purchasing/line-eta.ts).
+    const eta = effectiveLineEta(line.expectedDelivery, line.po.expectedDelivery)
+    if (qty.lte(0) || !eta) continue
     const existing = dates.get(line.productId)
-    if (!existing || line.po.expectedDelivery.getTime() < existing.getTime()) dates.set(line.productId, line.po.expectedDelivery)
+    if (!existing || eta.getTime() < existing.getTime()) dates.set(line.productId, eta)
   }
   return new Map([...dates.entries()].map(([key, value]) => [key, dateOnly(value)]))
+}
+
+/**
+ * Dated open PO quantities per product, ascending by expected delivery. Lines with no
+ * expectedDelivery are EXCLUDED (an unknown arrival cannot rescue a run-out date), so
+ * sum(arrivals) <= inboundOpenPoQty; undatedInboundProductIds reports the gap.
+ */
+export function inboundArrivalsByProduct(lines: OpenPoLineRow[]): Map<string, InboundArrival[]> {
+  const byProductDate = new Map<string, Map<string, Prisma.Decimal>>()
+  for (const line of lines) {
+    const qty = toDecimal(line.qty).sub(toDecimal(line.qtyReceived)).sub(toDecimal(line.qtyReturned))
+    // The line's own date wins, else the order's (lib/domain/purchasing/line-eta.ts); the late-PO logic reads these same dates.
+    const eta = effectiveLineEta(line.expectedDelivery, line.po.expectedDelivery)
+    if (qty.lte(0) || !eta) continue
+    const dates = byProductDate.get(line.productId) ?? new Map<string, Prisma.Decimal>()
+    addToMap(dates, dateOnly(eta), qty)
+    byProductDate.set(line.productId, dates)
+  }
+  return new Map([...byProductDate].map(([productId, dates]) => [
+    productId,
+    [...dates].sort(([a], [b]) => a.localeCompare(b)).map(([date, qty]) => ({ date, qty })),
+  ]))
+}
+
+export function undatedInboundProductIds(lines: OpenPoLineRow[]): Set<string> {
+  const ids = new Set<string>()
+  for (const line of lines) {
+    const qty = toDecimal(line.qty).sub(toDecimal(line.qtyReceived)).sub(toDecimal(line.qtyReturned))
+    if (qty.gt(0) && !effectiveLineEta(line.expectedDelivery, line.po.expectedDelivery)) ids.add(line.productId)
+  }
+  return ids
 }
 
 function demandWindow(now: Date, days: number): { dateFrom: Date; dateTo: Date; dateToExclusive: Date } {
@@ -604,17 +807,39 @@ function demandWindow(now: Date, days: number): { dateFrom: Date; dateTo: Date; 
   return { ...window, dateToExclusive: exclusiveEndOfUtcDay(window.dateTo) }
 }
 
-async function loadVelocityRows(client: ReplenishmentReportClient, filters: StockPositionFilters, window: { dateFrom: Date; dateTo: Date; dateToExclusive: Date }): Promise<VelocitySaleInput[]> {
+async function loadVelocityRows(client: ReplenishmentReportClient, filters: StockPositionFilters, window: { dateFrom: Date; dateTo: Date; dateToExclusive: Date }, productId?: string): Promise<VelocitySaleInput[]> {
   const movements = await client.stockMovement.findMany({
     where: {
+      ...(productId ? { productId } : {}),
       type: StockMovementType.SALE_DISPATCH,
       createdAt: { gte: window.dateFrom, lt: window.dateToExclusive },
       product: productWhere(filters),
+      // Scope demand to the SAME warehouse as the stock it is compared against (o3d-s8n.1). Its siblings
+      // already do — loadStockLevels filters warehouseId, loadOpenPoLines filters
+      // po.destinationWarehouseId — but productWhere carries no warehouse clause, so under a warehouse
+      // filter availableQty was warehouse-scoped while averageDailyDemand stayed company-wide. That
+      // inflates reorderPoint (demand x leadTime + safetyStock), and once run-out dates are derived from
+      // the same ratio it would report EVERY row in a multi-warehouse tenant as overdue.
+      //
+      // fromWarehouseId is the decrement side of a dispatch (get-on-hand-as-of treats it that way);
+      // verified against live data that real dispatches carry it and never carry toWarehouseId.
+      //
+      // WAREHOUSE-LESS ROWS ARE DELIBERATELY KEPT. The historical/initial sales import records past
+      // sales as zero-cost, warehouse-less SALE_DISPATCH movements whose ENTIRE PURPOSE is to seed this
+      // velocity calculation (see migration 20260616120000_exempt_historical_imports_from_cogs_guard).
+      // An exact-equality filter would drop all of them the moment a warehouse is selected, understating
+      // demand and risking stockouts — the opposite and worse failure than the one being fixed. So
+      // unassigned historical demand keeps counting toward every warehouse, exactly as it does today,
+      // while demand that DOES know its warehouse is now scoped correctly.
+      ...(filters.warehouseId
+        ? { OR: [{ fromWarehouseId: filters.warehouseId }, { fromWarehouseId: null }] }
+        : {}),
     },
     select: {
       productId: true,
       qty: true,
       totalValueBase: true,
+      cogsEntries: { select: { totalCostBase: true } },
       createdAt: true,
       product: {
         select: {
@@ -639,16 +864,20 @@ async function loadVelocityRows(client: ReplenishmentReportClient, filters: Stoc
     categoryName: movement.product.category?.name ?? null,
     supplierNames: supplierNames(movement.product),
     qty: movement.qty,
-    cogsBase: movement.totalValueBase ?? 0,
+    cogsBase: saleMovementCogsBase(movement),
     occurredAt: movement.createdAt,
   }))
 }
 
-async function loadStockLevels(client: ReplenishmentReportClient, filters: StockPositionFilters): Promise<StockLevelRow[]> {
+async function loadStockLevels(client: ReplenishmentReportClient, filters: StockPositionFilters, productId?: string): Promise<StockLevelRow[]> {
   const levels = await client.stockLevel.findMany({
     where: {
+      ...(productId ? { productId } : {}),
       ...(filters.warehouseId ? { warehouseId: filters.warehouseId } : {}),
       product: productWhere(filters),
+      // Switch return_condition_check_enabled: quarantine stock is not available, so it neither covers demand nor suppresses a
+      // reorder (an empty filter with the switch off).
+      ...sellableStockLevelWhere(await readReturnConditionCheckEnabled(client)),
     },
     select: {
       productId: true,
@@ -661,6 +890,110 @@ async function loadStockLevels(client: ReplenishmentReportClient, filters: Stock
   }) as StockLevelRow[]
   assertSourceLimit(levels.length, SOURCE_ROW_LIMIT, 'Replenishment stock-level source rows')
   return levels
+}
+
+/**
+ * The single-product source rows behind the Reorder Planning demand chart (o3d-s8n.4): the SAME
+ * loaders the report uses, narrowed to one product so a drill-down does not scan the catalogue.
+ * `windowDays` is the sales-history window ending today (UTC); `arrivals` are the dated open PO
+ * quantities exactly as `getReorderReport` feeds them to the stock projection.
+ */
+export async function loadReorderChartSources(
+  filters: StockPositionFilters,
+  productId: string,
+  windowDays: number,
+  options: { deps?: ReplenishmentReportDeps } = {},
+): Promise<{
+  window: { dateFrom: Date; dateTo: Date; dateToExclusive: Date }
+  sales: VelocitySaleInput[]
+  availableQty: Prisma.Decimal
+  openPoLines: OpenPoLineRow[]
+  arrivals: InboundArrival[]
+  undatedInboundQty: Prisma.Decimal
+}> {
+  const client = clientFromDeps(options.deps)
+  const window = demandWindow(nowFromDeps(options.deps), windowDays)
+  const [sales, stockLevels, openPoLines] = await Promise.all([
+    loadVelocityRows(client, filters, window, productId),
+    loadStockLevels(client, filters, productId),
+    loadOpenPoLines(client, filters, productId),
+  ])
+  let availableQty = new Prisma.Decimal(0)
+  for (const level of stockLevels) {
+    availableQty = availableQty.add(toDecimal(level.quantity).sub(toDecimal(level.reservedQty)))
+  }
+  let undatedInboundQty = new Prisma.Decimal(0)
+  for (const line of openPoLines) {
+    const qty = toDecimal(line.qty).sub(toDecimal(line.qtyReceived)).sub(toDecimal(line.qtyReturned))
+    if (qty.gt(0) && !line.po.expectedDelivery) undatedInboundQty = undatedInboundQty.add(qty)
+  }
+  return {
+    window,
+    sales,
+    availableQty,
+    openPoLines,
+    arrivals: inboundArrivalsByProduct(openPoLines).get(productId) ?? [],
+    undatedInboundQty,
+  }
+}
+
+/**
+ * Stockout-adjusted velocity for the report: ONE aggregate query over the products that sold in the window
+ * (only they have a rate to correct) plus a two-query coverage read for the disclosure notices.
+ */
+async function loadStockoutAdjustedVelocity(
+  deps: ReplenishmentReportDeps | undefined,
+  filters: StockPositionFilters,
+  window: { dateFrom: Date; dateTo: Date },
+  velocityInputs: VelocitySaleInput[],
+): Promise<{
+  rows: ReturnType<typeof calculateStockoutAdjustedVelocity>
+  notices: string[]
+  refused?: boolean
+}> {
+  const dateFrom = dateOnly(window.dateFrom)
+  const dateTo = dateOnly(window.dateTo)
+  const soldProductIds = [...new Set(velocityInputs.map((input) => input.productId))]
+  const loadCounts = deps?.loadStockoutDayCounts ?? ((input) => getStockoutDayCounts(input))
+  const loadCoverage = deps?.loadSnapshotCoverage ?? ((input) => getSnapshotCoverage(input))
+  let counts: Map<string, StockoutDayCount>
+  let coverage: SnapshotCoverage
+  try {
+    ;[counts, coverage] = await Promise.all([
+    soldProductIds.length > 0
+      ? loadCounts({ productIds: soldProductIds, warehouseId: filters.warehouseId, dateFrom, dateTo })
+      : Promise.resolve(new Map<string, StockoutDayCount>()),
+    loadCoverage({ dateFrom, dateTo }),
+  ])
+  } catch (error) {
+    if (!isSourceScanTooLargeError(error)) throw error
+    // Too many snapshot rows to read: keep demand unadjusted and say so. The report itself still computes.
+    return {
+      rows: calculateDailyVelocity(velocityInputs, window).map((row) => ({ ...row, stockoutDays: 0, effectiveDays: 0, clamped: false })),
+      notices: ['Ignore stockouts is on but there are too many inventory snapshot rows to apply it for these filters, so demand is not adjusted. Narrow the filters (warehouse, category, supplier or a shorter demand window) and try again.'],
+      refused: true,
+    }
+  }
+  const stockoutDaysByProduct = new Map([...counts].map(([productId, count]) => [productId, count.stockoutDays]))
+  const rows = calculateStockoutAdjustedVelocity(velocityInputs, window, stockoutDaysByProduct)
+
+  const notices = [
+    'Ignore stockouts is on: days the product had no on-hand stock (from the daily inventory snapshots) are removed from the demand window before averaging, so demand is units sold / (window days - stockout days). Lost sales are not estimated, and days without a snapshot are not treated as stockouts.',
+  ]
+  if (coverage.coveredDays < coverage.windowDays) {
+    notices.push(
+      coverage.firstCoveredDate == null
+        ? `Daily inventory snapshots have never run, so none of the ${coverage.windowDays} demand-window days can be checked for stockouts and demand is unchanged.`
+        : `Daily inventory snapshots cover ${coverage.coveredDays} of the ${coverage.windowDays} demand-window days (earliest snapshot ${coverage.firstCoveredDate}). The other days are unknown, not in stock, and stay in the average.`,
+    )
+  }
+  const adjusted = rows.filter((row) => row.stockoutDays > 0 && !row.clamped)
+  const clamped = rows.filter((row) => row.clamped)
+  if (adjusted.length > 0) notices.push(`Demand was raised for ${adjusted.length} product(s) by excluding their stockout days.`)
+  if (clamped.length > 0) {
+    notices.push(`${clamped.length} product(s) were out of stock for 90% or more of the demand window, so the unadjusted demand was kept: ${clamped.slice(0, 10).map((row) => row.sku).join(', ')}${clamped.length > 10 ? ', ...' : ''}.`)
+  }
+  return { rows, notices }
 }
 
 export async function getReorderReport(
@@ -678,6 +1011,9 @@ export async function getReorderReport(
   // includeZero (the "show all products" toggle / CSV export) keeps every candidate,
   // including those with a zero suggested quantity.
   const includeAll = filters.includeZero === true
+  // growth factor on the daily sales rate. Validated here, server-side, whatever the caller
+  // sent; 0 (the default) leaves every figure exactly as it was.
+  const growth = resolveGrowthPercent(filters.growthPercent)
   const window = demandWindow(generatedAt, demandDays)
   const [products, stockLevels, velocityInputs, openPoLines, latestMoRows, bomItemRows] = await Promise.all([
     client.product.findMany({
@@ -737,21 +1073,25 @@ export async function getReorderReport(
       outputProduct: { type: ProductType }
       createdAt: Date
     }>>,
-    // BOM-item rows for every active BOM whose parent is BOM-typed. The map
-    // built from these drives component-demand expansion: when a BOM parent
-    // needs N units, each of its components needs N × bomItem.qty more on
-    // top of its own direct (sales-driven) demand.
+    // BOM-item rows of every active CLAIMED recipe whose parent is BOM-typed.
+    // The map built from these drives component-demand expansion: when a BOM
+    // parent needs N units, each of its components needs N × bomItem.qty more
+    // on top of its own direct (sales-driven) demand. Only the recipe the
+    // product CLAIMS (boms.productId = parent) is counted: a second active Bom
+    // listing the same parent is a stray duplicate and must not double demand.
     client.bomItem.findMany({
-      where: { bom: { active: true }, parentProduct: { type: ProductType.BOM } },
+      where: { bom: { active: true, ...CLAIMED_BOM_WHERE }, parentProduct: { type: ProductType.BOM } },
       select: {
         parentProductId: true,
         componentProductId: true,
         qty: true,
+        bom: { select: CLAIMED_BOM_SELECT },
       },
     }) as Promise<Array<{
       parentProductId: string
       componentProductId: string
       qty: DecimalInput
+      bom: { productId: string | null }
     }>>,
   ])
   assertSourceLimit(products.length, SOURCE_ROW_LIMIT, 'Replenishment product source rows')
@@ -762,7 +1102,27 @@ export async function getReorderReport(
   }
   const warehouseBreakdown = availabilityBreakdownByProduct(stockLevels)
   const inboundByProduct = inboundOpenPoByProduct(openPoLines)
-  const velocityByProduct = new Map(calculateDailyVelocity(velocityInputs, window).map((row) => [row.productId, row]))
+  const inboundArrivals = inboundArrivalsByProduct(openPoLines)
+  const undatedInboundIds = undatedInboundProductIds(openPoLines)
+  let undatedInboundRows = 0
+  let lateInboundRows = 0
+  // ignoreStockouts: days the product had no on-hand stock (per the daily inventory snapshots, covered
+  // days only) leave the demand denominator. Off by default; off runs calculateDailyVelocity untouched.
+  let stockoutNotices: string[] = []
+  let velocityRows: Array<ReturnType<typeof calculateDailyVelocity>[number] & { stockoutDays?: number; effectiveDays?: number; clamped?: boolean }>
+  if (filters.ignoreStockouts === true && demandDays > MAX_STOCKOUT_WINDOW_DAYS) {
+    // The day-count query is bounded by the snapshot rows in the window; refuse an unbounded window rather
+    // than scan years of snapshots. Demand stays unadjusted and the report says so.
+    velocityRows = calculateDailyVelocity(velocityInputs, window)
+    stockoutNotices = [`Ignore stockouts is on but the ${demandDays}-day demand window is longer than the ${MAX_STOCKOUT_WINDOW_DAYS} days it can check, so demand is not adjusted. Use a window of ${MAX_STOCKOUT_WINDOW_DAYS} days or fewer.`]
+  } else if (filters.ignoreStockouts === true) {
+    const adjusted = await loadStockoutAdjustedVelocity(options.deps, filters, window, velocityInputs)
+    velocityRows = adjusted.rows
+    stockoutNotices = adjusted.notices
+  } else {
+    velocityRows = calculateDailyVelocity(velocityInputs, window)
+  }
+  const velocityByProduct = new Map(velocityRows.map((row) => [row.productId, row]))
   const defaultLeadTimeSkus: string[] = []
   const derivedLeadTimeSkus: string[] = []
 
@@ -819,7 +1179,7 @@ export async function getReorderReport(
   // BOM-item rows keyed by parent (the BOM-typed finished good). When that
   // parent needs replenishment we walk its items to add component demand.
   const bomItemsByParent = new Map<string, Array<{ componentProductId: string; qty: Prisma.Decimal }>>()
-  for (const item of bomItemRows) {
+  for (const item of claimedBomItems(bomItemRows)) {
     const list = bomItemsByParent.get(item.parentProductId) ?? []
     list.push({ componentProductId: item.componentProductId, qty: toDecimal(item.qty) })
     bomItemsByParent.set(item.parentProductId, list)
@@ -832,6 +1192,7 @@ export async function getReorderReport(
     inboundOpenPoQty: Prisma.Decimal
     projectedAvailableQty: Prisma.Decimal
     averageDailyDemand: Prisma.Decimal
+    stockoutAdjustment?: ReorderReportRow['stockoutAdjustment']
     leadTimeDays: number
     safetyStockQty: Prisma.Decimal
     /** Reorder point before BOM-driven demand is folded in. */
@@ -841,10 +1202,19 @@ export async function getReorderReport(
      * of the reorder point to form the order-up-to level. */
     targetCoverQty: Prisma.Decimal
     abcClass: ReorderReportRow['abcClass']
+    thresholdOverrides: ReorderThresholdField[]
   }
+  // Per-warehouse thresholds apply when the report is scoped to ONE warehouse: that warehouse's StockLevel
+  // override, else the Product value. The unscoped report is a consolidated, product-level view (stock is summed
+  // over every warehouse), so it keeps the Product thresholds. Overrides it does not apply are counted in a notice.
+  const overrideByProduct = filters.warehouseId
+    ? await loadWarehouseThresholdOverrides(client, filters.warehouseId, products.map((p) => p.id))
+    : new Map<string, ThresholdOverrideRow>()
+  const productsWithUnappliedOverrides = filters.warehouseId ? 0 : await countProductsWithThresholdOverrides(client, filters)
   const candidatesByProductId = new Map<string, Candidate>()
   for (const product of products) {
-    const configuredReorderQty = product.reorderQty == null ? null : toDecimal(product.reorderQty)
+    const thresholds = resolveReorderThresholds(product, overrideByProduct.get(product.id))
+    const configuredReorderQty = thresholds.reorderQty
     // reorderQty <= 0 used to be an immediate opt-out, but raw materials that
     // are pure components often never have one set. We still want them to
     // appear when a BOM parent drives demand into them, so the actual drop
@@ -861,7 +1231,10 @@ export async function getReorderReport(
     const availableQty = availableByProduct.get(product.id) ?? new Prisma.Decimal(0)
     const inboundOpenPoQty = inboundByProduct.get(product.id) ?? new Prisma.Decimal(0)
     const projectedAvailableQty = availableQty.add(inboundOpenPoQty)
-    const averageDailyDemand = toDecimal(velocityByProduct.get(product.id)?.dailyQtyVelocity ?? 0)
+    const velocityRow = velocityByProduct.get(product.id)
+    // Growth scales the rate BEFORE anything is derived from it (cover quantity, reorder point, suggestion,
+    // BOM component demand, timing), so every figure on the row agrees.
+    const averageDailyDemand = applyGrowth(toDecimal(velocityRow?.dailyQtyVelocity ?? 0), growth)
     // Product-level effective lead time. Precedence:
     //   1. manual override (Product.leadTimeDays)
     //   2. auto P95 from PO receipts (Product.observedLeadTimeDays, cron-maintained)
@@ -882,10 +1255,10 @@ export async function getReorderReport(
         defaultLeadTimeSkus.push(product.sku)
       }
     }
-    const safetyStockQty = toDecimal(product.safetyStockQty ?? 0)
+    const safetyStockQty = thresholds.safetyStockQty ?? new Prisma.Decimal(0)
     const demandDuringLeadTime = averageDailyDemand.mul(leadTimeDays)
     const computedReorderPoint = demandDuringLeadTime.add(safetyStockQty)
-    const baseReorderPoint = product.reorderPoint == null ? computedReorderPoint : toDecimal(product.reorderPoint)
+    const baseReorderPoint = thresholds.reorderPoint ?? computedReorderPoint
     const targetCoverQty = averageDailyDemand.mul(new Prisma.Decimal(targetCoverWeeks).mul(7))
     const abcClass = abcByProduct.get(product.id) ?? 'C'
     candidatesByProductId.set(product.id, {
@@ -895,12 +1268,16 @@ export async function getReorderReport(
       inboundOpenPoQty,
       projectedAvailableQty,
       averageDailyDemand,
+      ...(velocityRow && velocityRow.stockoutDays !== undefined && (velocityRow.stockoutDays > 0 || velocityRow.clamped)
+        ? { stockoutAdjustment: { stockoutDays: velocityRow.stockoutDays, effectiveDays: velocityRow.effectiveDays ?? 0, clamped: velocityRow.clamped === true } }
+        : {}),
       leadTimeDays,
       safetyStockQty,
       baseReorderPoint,
       configuredReorderQty,
       targetCoverQty,
       abcClass,
+      thresholdOverrides: thresholds.overridden,
     })
   }
 
@@ -915,6 +1292,7 @@ export async function getReorderReport(
   // break by SKU for deterministic accumulation; any cycle remnant (BOMs should
   // be acyclic) is appended in SKU order so it's still processed once.
   const componentDemand = new Map<string, Prisma.Decimal>()
+  const unplannedBomSkus: string[] = []
   const componentNeededFor = new Map<string, string[]>()
   const orderedCandidates = [...candidatesByProductId.values()].sort((a, b) => a.product.sku.localeCompare(b.product.sku))
 
@@ -976,6 +1354,9 @@ export async function getReorderReport(
     ))
     if (ownSuggested.lte(0)) continue
     const bomItems = bomItemsByParent.get(productId) ?? []
+    // A BOM product that needs building but has no CLAIMED active recipe (its only Bom may be a legacy
+    // unclaimed one) contributes no component demand. Say so instead of dropping it silently.
+    if (bomItems.length === 0) unplannedBomSkus.push(candidate.product.sku)
     for (const item of bomItems) {
       const extra = ownSuggested.mul(item.qty)
       const existing = componentDemand.get(item.componentProductId) ?? new Prisma.Decimal(0)
@@ -1007,14 +1388,43 @@ export async function getReorderReport(
       candidate.targetCoverQty,
       candidate.configuredReorderQty,
     ))
-    // Default view shows only products needing at least one unit; the show-all
-    // toggle / CSV export (includeAll) keeps zero-reorder products too.
-    if (!includeAll && suggestedReorderQty.lt(1)) continue
-    const urgency: ReorderReportRow['urgency'] = candidate.projectedAvailableQty.lte(0)
+    // Date-domain restatement of the reorder point (see reorder-timing.ts). Opening stock is the
+    // warehouse-scoped available quantity; inbound POs are stepped in on their expected delivery.
+    // Rows are never dropped here: every edge case keeps the row with a timing basis.
+    const timing = projectStockPosition({
+      asOf: generatedAt,
+      openingQty: candidate.availableQty,
+      averageDailyDemand: candidate.averageDailyDemand,
+      safetyStockQty: candidate.safetyStockQty,
+      leadTimeDays: candidate.leadTimeDays,
+      inbound: inboundArrivals.get(candidate.product.id) ?? [],
+    })
+
+    // Timing says action is needed even though the quantity is 0 (o3d-s8n.2): the PO date has passed, or
+    // the stock is short today while a late PO is the only cover. Such rows stay in the default view.
+    // The late PO is NOT netted out of the suggestion (it is on order, only late; re-ordering it would
+    // double-buy), so the quantity may be 0 and no draft is generated: chase or cancel the late PO.
+    const hasLatePo = timing.lateInboundQty.gt(0)
+    const shortToday = timing.basis === 'already_below'
+      || (timing.latestPoDate != null && timing.latestPoDate <= dateOnly(generatedAt))
+    const needsAttention = timing.latestPoOverdue || (hasLatePo && shortToday)
+    // Default view shows only products needing at least one unit (or needing attention, above); the
+    // show-all toggle / CSV export (includeAll) keeps zero-reorder products too.
+    if (!includeAll && suggestedReorderQty.lt(1) && !needsAttention) continue
+    const baseUrgency: ReorderReportRow['urgency'] = candidate.projectedAvailableQty.lte(0)
       ? 'critical'
       : candidate.projectedAvailableQty.lte(reorderPoint)
         ? 'reorder'
         : 'watch'
+    // An overdue PO date is urgent whatever the quantity says.
+    const urgency: ReorderReportRow['urgency'] = timing.latestPoOverdue && baseUrgency === 'watch' ? 'reorder' : baseUrgency
+    const reorderNote: string | null = suggestedReorderQty.lt(1) && needsAttention
+      ? (hasLatePo
+        ? 'Covered by a late PO: chase the supplier. IMS does not re-order stock already on order.'
+        : 'Overdue, but dated inbound POs cover the quantity: check they will arrive in time.')
+      : null
+    if (undatedInboundIds.has(candidate.product.id)) undatedInboundRows += 1
+    if (hasLatePo) lateInboundRows += 1
 
     // Supplier-column label policy: BOM rows surface manufacturer info from
     // the latest ProductionOrder; everything else shows the resolved supplier.
@@ -1050,19 +1460,36 @@ export async function getReorderReport(
       supplierId,
       supplierName,
       supplierSku,
+      supplierOptions: isBom
+        ? []
+        : candidate.product.supplierProducts.map((sp) => ({
+          supplierId: sp.supplierId,
+          supplierName: sp.supplier.name,
+          supplierSku: sp.supplierSku,
+        })),
       stockUnit: candidate.product.stockUnit,
       availableQty: integerQuantityString(candidate.availableQty),
       warehouseAvailabilityBreakdown: warehouseBreakdown.get(candidate.product.id) ?? '',
       inboundOpenPoQty: integerQuantityString(candidate.inboundOpenPoQty),
       // Daily demand is a rate, not a stock quantity — keep its fractional precision.
       averageDailyDemand: quantityString(candidate.averageDailyDemand),
+      ...(candidate.stockoutAdjustment ? { stockoutAdjustment: candidate.stockoutAdjustment } : {}),
       leadTimeDays: candidate.leadTimeDays,
       safetyStockQty: integerQuantityString(candidate.safetyStockQty),
       reorderPoint: integerQuantityString(reorderPoint),
+      thresholdOverrides: candidate.thresholdOverrides,
       configuredReorderQty: integerQuantityString(candidate.configuredReorderQty ?? 0),
       suggestedReorderQty: suggestedReorderQty.toString(),
       abcClass: candidate.abcClass,
       urgency,
+      requiredReceiptDate: timing.requiredReceiptDate,
+      latestPoDate: timing.latestPoDate,
+      latestPoOverdue: timing.latestPoOverdue,
+      timingBasis: timing.basis,
+      lateInboundQty: integerQuantityString(timing.lateInboundQty),
+      lateInboundDueDate: timing.lateInboundEarliestDate,
+      reorderNote,
+      firstShortageDate: timing.firstShortageDate,
       neededFor,
     })
   }
@@ -1099,6 +1526,27 @@ export async function getReorderReport(
   )
   const pageSize = clampPageSize(filters.pageSize)
   const paged = paginate(displayRows, filters.page, pageSize, options.paginate !== false)
+  if (filters.includeForecastMoney === true && paged.rows.length > 0) {
+    const baseCurrency = options.deps?.baseCurrency ?? await getBaseCurrencyCode()
+    const inputs = await (options.deps?.loadForecastMoneyInputs ?? defaultLoadForecastMoneyInputs)(paged.rows.map((row) => row.productId))
+    for (const row of paged.rows) {
+      const forecastQty = candidatesByProductId.get(row.productId)?.targetCoverQty ?? new Prisma.Decimal(0)
+      const input = inputs.get(row.productId)
+      const money = computeForecastMoney({
+        forecastQty,
+        salesPrice: input?.salesPrice ?? null,
+        salesPriceTaxInclusive: input?.salesPriceTaxInclusive ?? false,
+        salesVatRate: input?.salesVatRate ?? null,
+        unitCostBase: input?.unitCostBase ?? null,
+        baseCurrency,
+      })
+      row.forecastQty = integerQuantityString(forecastQty)
+      row.forecastSales = money.forecastSales
+      row.forecastMargin = money.forecastMargin
+      row.forecastSalesUnavailable = money.forecastSalesUnavailable
+      row.forecastMarginUnavailable = money.forecastMarginUnavailable
+    }
+  }
   return {
     generatedAt: generatedAt.toISOString(),
     demandWindowDateFrom: dateOnly(window.dateFrom),
@@ -1116,6 +1564,16 @@ export async function getReorderReport(
       'Suggested reorder quantity only applies the configured reorder quantity when projected available stock is below the reorder point; a configured reorderQty of 0 opts the SKU out of auto-reorder suggestions.',
       'ABC class is computed by demand volume over the window above (Pareto: top 80% of units = A, next 15% = B, remainder including no-movement = C), not the stored product field.',
       'When a product has multiple supplier-product rows, Reorder Planning chooses the lowest lastUnitCost supplier row as the default suggestion source.',
+      'Required receipt is the day projected available stock falls to safety stock (to zero when safety stock is 0): current available, less daily demand, plus each open PO on its expected delivery date (POs already past due are left out and flagged as late). Latest PO date is that day minus the lead time; it is the same statement as the reorder point, in dates. BOM-driven component demand and a manually set reorder point change the reorder point but not these dates.',
+      ...stockoutNotices,
+      ...(growth.percent !== 0 ? [`Growth factor ${formatGrowthPercent(growth.percent)} is applied: the calculated daily demand is multiplied by ${growth.factor.toFixed()} before the reorder point, suggested quantity, dates and forecast figures are derived. It is a planning assumption for this view, not a recorded sales figure.`] : []),
+      ...(growth.notice ? [growth.notice] : []),
+      ...(filters.includeForecastMoney === true ? [`Forecast sales and forecast margin are forward-looking estimates, not booked sales: forecast quantity (daily demand x ${targetCoverWeeks} weeks of supply) at the product's list price ex-VAT, less current unit cost (open cost layers, else the latest layer). Margin is unavailable where a product has no cost layers or no usable list price.`] : []),
+      'Reorder point, safety stock and reorder quantity use the selected warehouse\'s own override when one is set on the product (Inventory > product > Reorder thresholds by warehouse), otherwise the Product value. The all-warehouses view is consolidated and always uses the Product values.',
+      ...(productsWithUnappliedOverrides > 0 ? [`${productsWithUnappliedOverrides} product(s) have a per-warehouse threshold override that this all-warehouses view does not apply. Filter by warehouse to plan against it.`] : []),
+      ...(lateInboundRows > 0 ? [`${lateInboundRows} row(s) have open PO quantity past its expected delivery date (late POs). That stock is not yet received, so it is left out of Required receipt, Latest PO date and Overdue and shown separately as a Late PO badge.`] : []),
+      ...(undatedInboundRows > 0 ? [`${undatedInboundRows} row(s) have open PO quantity with no expected delivery date. Those quantities are counted in Inbound PO but excluded from the dates, because an unknown arrival cannot rescue a run-out date.`] : []),
+      ...(unplannedBomSkus.length > 0 ? [`No claimed recipe: component demand not planned for ${unplannedBomSkus.length} BOM product(s) that need building: ${unplannedBomSkus.slice(0, 10).join(', ')}${unplannedBomSkus.length > 10 ? ', ...' : ''}. Import or claim a recipe for them.`] : []),
       ...(derivedLeadTimeSkus.length > 0 ? [`Supplier/category median lead time used for ${derivedLeadTimeSkus.length} SKU(s) with no configured or observed lead time of their own: ${derivedLeadTimeSkus.slice(0, 10).join(', ')}${derivedLeadTimeSkus.length > 10 ? ', ...' : ''}.`] : []),
       ...(defaultLeadTimeSkus.length > 0 ? [`Default ${DEFAULT_LEAD_TIME_DAYS}-day lead time used for ${defaultLeadTimeSkus.length} SKU(s) with no configured/observed lead time and no supplier or category peers to derive one from: ${defaultLeadTimeSkus.slice(0, 10).join(', ')}${defaultLeadTimeSkus.length > 10 ? ', ...' : ''}.`] : []),
     ],
@@ -1132,7 +1590,7 @@ export async function getBackorderDemandReport(
     client.salesOrderLine.findMany({
       where: {
         productId: { not: null },
-        order: { status: { in: ACTIVE_SALES_ORDER_STATUSES } },
+        order: { status: { in: ACTIVE_SALES_ORDER_STATUSES }, refundStatus: { not: 'FULL' } },
         product: productWhere(filters),
       },
       select: {
@@ -1142,6 +1600,9 @@ export async function getBackorderDemandReport(
         sku: true,
         description: true,
         qty: true,
+        // o3d-kouj: replenishment demand for a kit's components is only right in the units the
+        // order's allocation rows are denominated in — the recipe it was allocated from.
+        fulfillmentRequirements: true,
         order: { select: { orderNumber: true, createdAt: true, expectedDelivery: true, status: true } },
         product: {
           select: {
@@ -1170,33 +1631,82 @@ export async function getBackorderDemandReport(
     : await Promise.all([
       client.orderAllocation.findMany({
         where: { lineId: { in: [...lineIds] } },
-        select: { lineId: true, qty: true },
+        // o3d-4kfh r3: productId + warehouseId, because both are load-bearing. The product is what
+        // makes a COMPONENT row convertible into parent-line units; the warehouse is the grain a
+        // shipment line is attributable to the allocation row it commits.
+        select: { lineId: true, productId: true, warehouseId: true, qty: true },
         take: SOURCE_ROW_LIMIT + 1,
       }) as Promise<AllocationRow[]>,
       client.shipmentLine.findMany({
         where: { lineId: { in: [...lineIds] } },
-        select: { lineId: true, qty: true, shipment: { select: { status: true } } },
+        select: { lineId: true, productId: true, qty: true, shipment: { select: { status: true, warehouseId: true } } },
         take: SOURCE_ROW_LIMIT + 1,
       }) as Promise<ShipmentLineRow[]>,
     ])
   assertSourceLimit(Math.max(allocations.length, shipmentLines.length), SOURCE_ROW_LIMIT, 'Backorder coverage source rows')
-  const allocatedByLine = new Map<string, Prisma.Decimal>()
-  for (const allocation of allocations) {
-    if (lineIds.has(allocation.lineId)) addToMap(allocatedByLine, allocation.lineId, allocation.qty)
+
+  // o3d-4kfh r3: ALLOCATION AND SHIPMENT ROWS ARE LEAF-COMPONENT QUANTITIES; THE LINE IS IN PARENT
+  // UNITS. Summing them by line and comparing against `line.qty` silently compares two different
+  // units of measure. For a 10-kit line of 2xA + 1xB, a five-kit shipment contributes 15 component
+  // units, which `Prisma.Decimal.min(orderedQty, ...)` then clamped to 10 — so the report claimed
+  // all ten kits were committed and hid a genuine five-kit backorder, suppressing replenishment
+  // demand for exactly the component-limited kits this report exists to surface.
+  //
+  // Converted through the same fulfillment-requirement graph the allocator and `backorder-report`
+  // use: coverage is min over components of qty/factor, i.e. how many WHOLE parent units the rows
+  // add up to. Non-kit lines are a single self-requirement of factor 1, so their arithmetic is
+  // unchanged.
+  const graph = await loadFulfillmentProductGraph(
+    client as unknown as Parameters<typeof loadFulfillmentProductGraph>[0],
+    [...new Set(lines.map((line) => line.productId).filter((id): id is string => !!id))],
+  )
+  const requirementsByLine = new Map<string, DecimalFulfillmentRequirement[]>()
+  for (const line of lines) {
+    if (!line.productId) continue
+    requirementsByLine.set(line.id, lineFulfillmentRequirements(line, graph))
   }
-  const committedByLine = new Map<string, Prisma.Decimal>()
-  for (const shipmentLine of shipmentLines) {
-    if (lineIds.has(shipmentLine.lineId) && shipmentLine.shipment.status !== 'PENDING') addToMap(committedByLine, shipmentLine.lineId, shipmentLine.qty)
+
+  const committedShipmentLines = shipmentLines.filter((shipmentLine) => (
+    lineIds.has(shipmentLine.lineId) && shipmentLine.shipment.status !== 'PENDING'
+  ))
+  const committedByLine = calculateDecimalCoverageByLine(requirementsByLine, committedShipmentLines)
+  // The rows retain their commitments (the contract in allocation-service.ts), and demand below is
+  // already net of them — so they are netted off HERE, at the (line, warehouse, product) grain the
+  // two tables share, before being converted to parent units.
+  const committedByAllocationScope = new Map<string, Prisma.Decimal>()
+  for (const shipmentLine of committedShipmentLines) {
+    const key = `${shipmentLine.lineId}|${shipmentLine.shipment.warehouseId}|${shipmentLine.productId}`
+    committedByAllocationScope.set(
+      key,
+      (committedByAllocationScope.get(key) ?? new Prisma.Decimal(0)).add(toDecimal(shipmentLine.qty)),
+    )
   }
+  const openAllocations = allocations
+    .filter((allocation) => lineIds.has(allocation.lineId))
+    .map((allocation) => ({
+      lineId: allocation.lineId,
+      productId: allocation.productId,
+      qty: Prisma.Decimal.max(
+        new Prisma.Decimal(0),
+        toDecimal(allocation.qty).sub(
+          committedByAllocationScope.get(`${allocation.lineId}|${allocation.warehouseId}|${allocation.productId}`)
+            ?? new Prisma.Decimal(0),
+        ),
+      ),
+    }))
+  const openAllocatedByLine = calculateDecimalCoverageByLine(requirementsByLine, openAllocations)
+
   const inboundByProduct = inboundOpenPoByProduct(openPoLines)
   const fillDateByProduct = earliestInboundDateByProduct(openPoLines)
   const rowsByProduct = new Map<string, BackorderDemandReportRow & { orderIds: Set<string> }>()
   for (const line of lines) {
     if (!line.productId || !line.product) continue
     const orderedQty = toDecimal(line.qty)
+    // Both sides are now in PARENT-LINE units, so the clamp is a genuine over-commitment guard
+    // rather than the unit-mismatch absorber it used to be.
     const committedQty = Prisma.Decimal.min(orderedQty, committedByLine.get(line.id) ?? new Prisma.Decimal(0))
     const remainingAfterCommitted = Prisma.Decimal.max(new Prisma.Decimal(0), orderedQty.sub(committedQty))
-    const openAllocationQty = Prisma.Decimal.max(new Prisma.Decimal(0), (allocatedByLine.get(line.id) ?? new Prisma.Decimal(0)).sub(committedQty))
+    const openAllocationQty = openAllocatedByLine.get(line.id) ?? new Prisma.Decimal(0)
     const allocatedQty = Prisma.Decimal.min(remainingAfterCommitted, openAllocationQty)
     const backorderQty = remainingAfterCommitted.sub(allocatedQty)
     if (backorderQty.lte(0)) continue
@@ -1258,6 +1768,55 @@ export async function getBackorderDemandReport(
   }
 }
 
+function shortageComponentSelect(filters: StockPositionFilters) {
+  return {
+    id: true,
+    sku: true,
+    name: true,
+    type: true,
+    stockUnit: true,
+    category: { select: { id: true, name: true } },
+    supplierProducts: {
+      ...(filters.supplierId ? { where: { supplierId: filters.supplierId } } : {}),
+      select: { supplier: { select: { name: true } } },
+    },
+  }
+}
+
+type ShortageRequirementLine = { componentProductId: string; qty: DecimalInput; component: ShortageComponent }
+
+/**
+ * The per-output-unit component requirements the shortage report plans for one open production order.
+ *   - a DRAFT order: the CLAIMED recipe of the output product. Never the Bom row the order points at,
+ *     which can be an unclaimed duplicate;
+ *   - a STARTED order: its frozen componentSnapshot, because that is what its reservation and its
+ *     completion use, so a recipe re-import after the start cannot move the numbers. A snapshot of zero
+ *     components is a real frozen recipe and plans nothing;
+ *   - a STARTED order with NO usable snapshot (NULL on a legacy row, or present but malformed) is
+ *     `unfrozen`: it is not planned from the live recipe and the caller names it in a notice. This is the
+ *     same rule the production variance report applies, so the two reports cannot disagree about it.
+ */
+function shortageRequirementLines(
+  order: ProductionOrderRow,
+  snapshotComponents: Map<string, ShortageComponent>,
+): { lines: ShortageRequirementLine[]; unfrozen: boolean; noClaimedRecipe: boolean } {
+  if (order.status === 'DRAFT') {
+    // A DRAFT order whose product has no claimed recipe (its only Bom may be an unclaimed legacy row)
+    // has nothing to plan from. That is NOT "no shortage": it is named, not silently counted as covered.
+    const claimed = (order.outputProduct.manufacturingBom?.items ?? []).filter((item) => item.parentProductId === order.outputProductId)
+    return { lines: claimed, unfrozen: false, noClaimedRecipe: claimed.length === 0 }
+  }
+  if (Array.isArray(order.componentSnapshot) && order.componentSnapshot.length === 0) return { lines: [], unfrozen: false, noClaimedRecipe: false }
+  const snapshot = parseProductionOrderComponentSnapshot(order.componentSnapshot)
+  if (!snapshot) return { lines: [], unfrozen: true, noClaimedRecipe: false }
+  const lines: ShortageRequirementLine[] = []
+  for (const entry of snapshot) {
+    const component = snapshotComponents.get(entry.componentId)
+    if (component) lines.push({ componentProductId: entry.componentId, qty: entry.qty, component })
+  }
+  return { lines, unfrozen: false, noClaimedRecipe: false }
+}
+
 export async function getComponentShortageReport(
   filters: StockPositionFilters = {},
   options: { paginate?: boolean; deps?: ReplenishmentReportDeps } = {},
@@ -1275,35 +1834,33 @@ export async function getComponentShortageReport(
         reference: true,
         status: true,
         warehouseId: true,
+        outputProductId: true,
         qtyPlanned: true,
         qtyProduced: true,
         scheduledAt: true,
-        outputProduct: { select: { sku: true, name: true } },
-        warehouse: { select: { code: true, name: true } },
-        bom: {
+        componentSnapshot: true,
+        outputProduct: {
           select: {
-            items: {
+            sku: true,
+            name: true,
+            // The CLAIMED recipe of the product being built, never the Bom row the order happens to
+            // point at: an order raised against a since-superseded or duplicate Bom must not plan
+            // its components from it.
+            manufacturingBom: {
               select: {
-                componentProductId: true,
-                qty: true,
-                component: {
+                items: {
                   select: {
-                    id: true,
-                    sku: true,
-                    name: true,
-                    type: true,
-                    stockUnit: true,
-                    category: { select: { id: true, name: true } },
-                    supplierProducts: {
-                      ...(filters.supplierId ? { where: { supplierId: filters.supplierId } } : {}),
-                      select: { supplier: { select: { name: true } } },
-                    },
+                    parentProductId: true,
+                    componentProductId: true,
+                    qty: true,
+                    component: { select: shortageComponentSelect(filters) },
                   },
                 },
               },
             },
           },
         },
+        warehouse: { select: { code: true, name: true } },
       },
       orderBy: [{ scheduledAt: 'asc' }, { createdAt: 'asc' }],
       take: SOURCE_ROW_LIMIT + 1,
@@ -1312,16 +1869,39 @@ export async function getComponentShortageReport(
     loadOpenPoLines(client, filters),
   ])
   assertSourceLimit(orders.length, SOURCE_ROW_LIMIT, 'Component shortage production order source rows')
+  const snapshotComponentIds = new Set<string>()
+  for (const order of orders) {
+    for (const entry of parseProductionOrderComponentSnapshot(order.componentSnapshot) ?? []) snapshotComponentIds.add(entry.componentId)
+  }
+  const snapshotComponents = new Map<string, ShortageComponent>()
+  if (snapshotComponentIds.size > 0) {
+    const rows = await client.product.findMany({
+      where: { id: { in: [...snapshotComponentIds] } },
+      select: shortageComponentSelect(filters),
+    }) as ShortageComponent[]
+    for (const row of rows) snapshotComponents.set(row.id, row)
+  }
   const availableByStock = new Map<string, Prisma.Decimal>()
   for (const level of stockLevels) {
     addToMap(availableByStock, stockKey(level.productId, level.warehouseId), toDecimal(level.quantity).sub(toDecimal(level.reservedQty)))
   }
   const inboundByStock = inboundOpenPoByStock(openPoLines)
   const requirements = new Map<string, ComponentShortageReportRow & { orderIds: Set<string>; outputSet: Set<string> }>()
+  const unfrozenReferences: string[] = []
+  const noClaimedRecipeReferences: string[] = []
   for (const order of orders) {
     const remainingOutput = Prisma.Decimal.max(new Prisma.Decimal(0), toDecimal(order.qtyPlanned).sub(toDecimal(order.qtyProduced)))
     if (remainingOutput.lte(0)) continue
-    for (const item of order.bom.items) {
+    const planned = shortageRequirementLines(order, snapshotComponents)
+    if (planned.unfrozen) {
+      unfrozenReferences.push(order.reference)
+      continue
+    }
+    if (planned.noClaimedRecipe) {
+      noClaimedRecipeReferences.push(order.reference)
+      continue
+    }
+    for (const item of planned.lines) {
       const component = item.component
       if (!componentMatchesFilters(component, filters)) continue
       const key = stockKey(item.componentProductId, order.warehouseId)
@@ -1390,6 +1970,14 @@ export async function getComponentShortageReport(
       inboundOpenPoQty: quantityString(totals.inboundOpenPoQty),
       shortageQty: quantityString(totals.shortageQty),
     },
-    notices: ['Component shortages include draft and in-progress production orders and subtract current available stock plus inbound open PO quantity for the production warehouse. POs without a destination warehouse are not treated as warehouse-specific cover.'],
+    notices: [
+      'Component shortages include draft and in-progress production orders and subtract current available stock plus inbound open PO quantity for the production warehouse. POs without a destination warehouse are not treated as warehouse-specific cover.',
+      ...(unfrozenReferences.length > 0
+        ? [`${unfrozenReferences.length} started order(s) have no usable frozen recipe (started before recipes were frozen, or the stored snapshot is unreadable) and are NOT planned, rather than planned from the live recipe: ${unfrozenReferences.slice(0, 20).join(', ')}${unfrozenReferences.length > 20 ? ', ...' : ''}.`]
+        : []),
+      ...(noClaimedRecipeReferences.length > 0
+        ? [`${noClaimedRecipeReferences.length} draft order(s) have no claimed recipe for the product they build (its only recipe may be an unclaimed legacy one) and are NOT planned, so their shortages are not shown: ${noClaimedRecipeReferences.slice(0, 20).join(', ')}${noClaimedRecipeReferences.length > 20 ? ', ...' : ''}.`]
+        : []),
+    ],
   }
 }

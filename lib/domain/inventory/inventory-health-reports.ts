@@ -4,6 +4,7 @@ import {
   bucketInventoryAging,
   calculateDailyVelocity,
   calculateDeadStock,
+  saleMovementCogsBase,
   type AgingBucketDefinition,
   type AgingLayerInput,
   type DeadStockRow,
@@ -11,24 +12,35 @@ import {
   type VelocitySaleInput,
 } from '@/lib/domain/inventory/velocity'
 import type { PageInfo, StockPositionFilters } from '@/lib/domain/inventory/stock-position-reports'
-import { roundQuantity, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { HISTORICAL_IMPORT_REFERENCE_TYPES } from '@/lib/domain/inventory/stock-movement-value'
+import { startOfNextBusinessDay } from '@/lib/domain/inventory/inventory-snapshot'
 import { exclusiveEndOfUtcDay, subtractUtcDays } from '@/lib/domain/math/date-window'
-import { SourceScanTooLargeError } from '@/lib/security/source-scan-error'
+import { SourceScanTooLargeError, sourceLimitNotice } from '@/lib/security/source-scan-error'
 
 const DEFAULT_PAGE_SIZE = 100
 const MIN_PAGE_SIZE = 50
 const MAX_PAGE_SIZE = 500
 const COST_LAYER_SOURCE_ROW_LIMIT = 100000
-const KIT_ITEM_SOURCE_ROW_LIMIT = 50000
 const FUTURE_COGS_SOURCE_ROW_LIMIT = 100000
 const DEAD_STOCK_STOCK_LEVEL_ROW_LIMIT = 100000
 const DEAD_STOCK_COST_LAYER_ROW_LIMIT = 100000
 const DEAD_STOCK_SALE_MOVEMENT_ROW_LIMIT = 100000
+
+/**
+ * The only movement shape allowed to carry demand with no warehouse: a historical/initial sales import.
+ * Both warehouse columns null AND a historical referenceType, matching the repository invariant — a bare
+ * `fromWarehouseId: null` is NOT sufficient, because deleting a warehouse nulls the column on ordinary
+ * dispatches (optional relation, Prisma's default onDelete: SetNull).
+ */
+export const HISTORICAL_IMPORT_MOVEMENT_SHAPE = {
+  fromWarehouseId: null,
+  toWarehouseId: null,
+  referenceType: { in: [...HISTORICAL_IMPORT_REFERENCE_TYPES] },
+} as const
 const DEFAULT_DEAD_STOCK_THRESHOLD_DAYS = 90
 const DEFAULT_DEAD_STOCK_LOOKBACK_DAYS = 365
 const PRODUCT_TYPES = Object.values(ProductType)
-
-export const INVENTORY_AGING_KIT_MODE = 'component' as const
 
 export class InventoryHealthSourceLimitError extends SourceScanTooLargeError {
   constructor(limit: number, scanLabel: string) {
@@ -52,7 +64,6 @@ export type InventoryHealthReportClient = {
   stockMovement: FindManyDelegate
   costLayer: FindManyDelegate
   cogsEntry: FindManyDelegate
-  kitItem: FindManyDelegate
 }
 
 export type InventoryHealthReportDeps = {
@@ -60,7 +71,7 @@ export type InventoryHealthReportDeps = {
   now?: () => Date
 }
 
-export type InventoryAgingSource = 'cost_layer' | 'kit_component'
+export type InventoryAgingSource = 'cost_layer'
 
 export type InventoryAgingReportRow = {
   productId: string
@@ -77,31 +88,33 @@ export type InventoryAgingReportRow = {
   minAgeDays: number
   maxAgeDays: number | null
   qty: string
-  valueBase: string
+  // valueBase (here, in totals and in bucketSummary) is present only when requested with includeCost (inventory.prices).
+  valueBase?: string
   source: InventoryAgingSource
 }
 
 export type InventoryAgingReport = {
   asOf: string
   generatedAt: string
-  kitAgingMode: typeof INVENTORY_AGING_KIT_MODE
   rows: InventoryAgingReportRow[]
   pageInfo: PageInfo
   totals: {
     qty: string
-    valueBase: string
+    valueBase?: string
   }
   bucketSummary: Array<{
     bucket: string
     minAgeDays: number
     maxAgeDays: number | null
     qty: string
-    valueBase: string
+    valueBase?: string
   }>
   notices: string[]
 }
 
-export type DeadStockReportRow = DeadStockRow & {
+export type DeadStockReportRow = Omit<DeadStockRow, 'valueBase'> & {
+  // Present only when requested with includeCost (inventory.prices); omitted for other roles.
+  valueBase?: string
   warehouseId: string
   warehouseCode: string
   warehouseName: string
@@ -119,7 +132,7 @@ export type DeadStockReport = {
   pageInfo: PageInfo
   totals: {
     qty: string
-    valueBase: string
+    valueBase?: string
     neverSoldRows: number
   }
   notices: string[]
@@ -151,22 +164,6 @@ type CostLayerAgingRow = {
 type FutureCogsRow = {
   costLayerId: string
   qty: DecimalInput
-}
-
-type KitItemAgingRow = {
-  parentProductId: string
-  componentProductId: string
-  qty: DecimalInput
-  parentProduct: {
-    id: string
-    sku: string
-    name: string
-    type: ProductType
-    stockUnit: string
-    category: { name: string } | null
-    supplierProducts: Array<{ supplier: { name: string } }>
-  }
-  component: CostLayerAgingRow['product']
 }
 
 type AgingLayerWithContext = AgingLayerInput & {
@@ -211,8 +208,11 @@ type DeadStockSaleMovementRow = {
   id: string
   productId: string
   fromWarehouseId: string | null
+  toWarehouseId: string | null
+  referenceType: string | null
   qty: DecimalInput
   totalValueBase: DecimalInput | null
+  cogsEntries: Array<{ totalCostBase: DecimalInput }>
   createdAt: Date
   product: {
     id: string
@@ -228,13 +228,13 @@ function clampPage(value: unknown): number {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : 1
 }
 
-function clampPageSize(value: unknown): number {
+export function clampPageSize(value: unknown): number {
   const parsed = Number(value)
   if (!Number.isInteger(parsed) || parsed <= 0) return DEFAULT_PAGE_SIZE
   return Math.min(Math.max(parsed, MIN_PAGE_SIZE), MAX_PAGE_SIZE)
 }
 
-function pageInfo(totalRows: number, page: number, pageSize: number): PageInfo {
+export function pageInfo(totalRows: number, page: number, pageSize: number): PageInfo {
   const totalPages = Math.max(1, Math.ceil(totalRows / pageSize))
   const safePage = Math.min(Math.max(1, page), totalPages)
   return {
@@ -247,7 +247,7 @@ function pageInfo(totalRows: number, page: number, pageSize: number): PageInfo {
   }
 }
 
-function paginate<T>(rows: T[], filters: Pick<StockPositionFilters, 'page' | 'pageSize'>): { rows: T[]; pageInfo: PageInfo } {
+export function paginate<T>(rows: T[], filters: Pick<StockPositionFilters, 'page' | 'pageSize'>): { rows: T[]; pageInfo: PageInfo } {
   const info = pageInfo(rows.length, clampPage(filters.page), clampPageSize(filters.pageSize))
   const start = (info.page - 1) * info.pageSize
   return { rows: rows.slice(start, start + info.pageSize), pageInfo: info }
@@ -256,7 +256,9 @@ function paginate<T>(rows: T[], filters: Pick<StockPositionFilters, 'page' | 'pa
 function parseAsOf(value: string | undefined, fallback: Date): Date {
   if (!value) return fallback
   if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    return new Date(`${value}T23:59:59.999Z`)
+    // A date-only as-of is the end of that LONDON business day (22:59:59.999Z in BST), the same convention as as-of valuation.
+    const label = new Date(`${value}T00:00:00.000Z`)
+    return Number.isNaN(label.getTime()) ? fallback : new Date(startOfNextBusinessDay(label).getTime() - 1)
   }
   const parsed = new Date(value)
   return Number.isNaN(parsed.getTime()) ? fallback : parsed
@@ -280,21 +282,21 @@ function validProductType(value: unknown): ProductType | undefined {
   return PRODUCT_TYPES.includes(value as ProductType) ? value as ProductType : undefined
 }
 
-function supplierNames(product: { supplierProducts: Array<{ supplier: { name: string } }> }): string[] {
+export function supplierNames(product: { supplierProducts: Array<{ supplier: { name: string } }> }): string[] {
   return product.supplierProducts.map((supplierProduct) => supplierProduct.supplier.name)
 }
 
-function rejectOverLimit(rows: unknown[], limit: number, label: string): void {
+export function rejectOverLimit(rows: unknown[], limit: number, label: string): void {
   if (rows.length > limit) {
     throw new InventoryHealthSourceLimitError(limit, label)
   }
 }
 
-function stockKey(productId: string, warehouseId: string): string {
+export function stockKey(productId: string, warehouseId: string): string {
   return `${productId}:${warehouseId}`
 }
 
-function productWhere(filters: StockPositionFilters, typeOverride?: Prisma.EnumProductTypeFilter | ProductType): Prisma.ProductWhereInput {
+export function productWhere(filters: StockPositionFilters, typeOverride?: Prisma.EnumProductTypeFilter | ProductType): Prisma.ProductWhereInput {
   const productType = validProductType(filters.productType)
   return {
     ...(filters.categoryId ? { categoryId: filters.categoryId } : {}),
@@ -303,7 +305,7 @@ function productWhere(filters: StockPositionFilters, typeOverride?: Prisma.EnumP
   }
 }
 
-function directLayerProductTypeFilter(filters: StockPositionFilters): Prisma.EnumProductTypeFilter | ProductType {
+export function directLayerProductTypeFilter(filters: StockPositionFilters): Prisma.EnumProductTypeFilter | ProductType {
   const productType = validProductType(filters.productType)
   if (productType === ProductType.KIT) return ProductType.KIT
   return productType ?? { not: ProductType.KIT }
@@ -411,121 +413,6 @@ function buildDirectAgingLayers(
   }))
 }
 
-async function loadKitAgingLayers(
-  client: InventoryHealthReportClient,
-  filters: StockPositionFilters,
-  asOf: Date,
-): Promise<AgingLayerWithContext[]> {
-  const productType = validProductType(filters.productType)
-  if (productType && productType !== ProductType.KIT) return []
-
-  const kitItems = await client.kitItem.findMany({
-    where: {
-      parentProduct: productWhere({ ...filters, productType: ProductType.KIT }),
-    },
-    select: {
-      parentProductId: true,
-      componentProductId: true,
-      qty: true,
-      parentProduct: {
-        select: {
-          id: true,
-          sku: true,
-          name: true,
-          type: true,
-          stockUnit: true,
-          category: { select: { name: true } },
-          supplierProducts: {
-            ...(filters.supplierId ? { where: { supplierId: filters.supplierId } } : {}),
-            select: { supplier: { select: { name: true } } },
-            orderBy: { supplier: { name: 'asc' } },
-          },
-        },
-      },
-      component: {
-        select: {
-          id: true,
-          sku: true,
-          name: true,
-          type: true,
-          stockUnit: true,
-          category: { select: { name: true } },
-          supplierProducts: {
-            select: { supplier: { select: { name: true } } },
-            orderBy: { supplier: { name: 'asc' } },
-          },
-        },
-      },
-    },
-    orderBy: [{ parentProduct: { sku: 'asc' } }, { sortOrder: 'asc' }],
-    take: KIT_ITEM_SOURCE_ROW_LIMIT + 1,
-  }) as KitItemAgingRow[]
-  rejectOverLimit(kitItems, KIT_ITEM_SOURCE_ROW_LIMIT, 'KIT item scan')
-  if (kitItems.length === 0) return []
-
-  const componentIds = Array.from(new Set(kitItems.map((item) => item.componentProductId)))
-  const componentLayers = await client.costLayer.findMany({
-    where: {
-      productId: { in: componentIds },
-      receivedAt: { lte: asOf },
-      ...(filters.warehouseId ? { warehouseId: filters.warehouseId } : {}),
-    },
-    select: {
-      id: true,
-      productId: true,
-      warehouseId: true,
-      remainingQty: true,
-      unitCostBase: true,
-      receivedAt: true,
-      product: {
-        select: {
-          id: true,
-          sku: true,
-          name: true,
-          type: true,
-          stockUnit: true,
-          category: { select: { name: true } },
-          supplierProducts: { select: { supplier: { select: { name: true } } } },
-        },
-      },
-      warehouse: { select: { id: true, code: true, name: true } },
-    },
-    orderBy: [{ product: { sku: 'asc' } }, { warehouse: { code: 'asc' } }, { receivedAt: 'asc' }],
-    take: COST_LAYER_SOURCE_ROW_LIMIT + 1,
-  }) as CostLayerAgingRow[]
-  rejectOverLimit(componentLayers, COST_LAYER_SOURCE_ROW_LIMIT, 'KIT component cost-layer scan')
-  const futureCogsByLayer = await loadFutureCogsByLayer(client, componentLayers.map((layer) => layer.id), asOf)
-  const layersByComponent = new Map<string, CostLayerAgingRow[]>()
-  for (const layer of componentLayers) {
-    layersByComponent.set(layer.productId, [...(layersByComponent.get(layer.productId) ?? []), layer])
-  }
-
-  return kitItems.flatMap((item) => {
-    const factor = toDecimal(item.qty)
-    if (factor.lte(0)) return []
-    return (layersByComponent.get(item.componentProductId) ?? []).flatMap((layer) => {
-      const componentQtyAsOf = toDecimal(layer.remainingQty).add(futureCogsByLayer.get(layer.id) ?? 0)
-      if (componentQtyAsOf.lte(0)) return []
-      return [{
-        productId: layer.productId,
-        sku: layer.product.sku,
-        productName: `${layer.product.name} for ${item.parentProduct.sku}`,
-        productType: layer.product.type,
-        categoryName: layer.product.category?.name ?? null,
-        supplierNames: supplierNames(item.component),
-        warehouseId: layer.warehouseId,
-        warehouseCode: layer.warehouse.code,
-        warehouseName: layer.warehouse.name,
-        stockUnit: layer.product.stockUnit,
-        qty: componentQtyAsOf,
-        valueBase: componentQtyAsOf.mul(toDecimal(layer.unitCostBase)),
-        receivedAt: layer.receivedAt,
-        source: 'kit_component' as const,
-      }]
-    })
-  })
-}
-
 function bucketKey(layer: AgingLayerWithContext, bucket: string): string {
   return `${layer.productId}:${layer.productName}:${layer.warehouseId}:${layer.source}:${bucket}`
 }
@@ -540,7 +427,7 @@ function toReportRows(layers: AgingLayerWithContext[], asOf: Date, buckets?: Agi
         rowsByBucket.set(key, {
           ...current,
           qty: roundQuantity(toDecimal(current.qty).add(bucket.qty), 4).toString(),
-          valueBase: roundQuantity(toDecimal(current.valueBase).add(bucket.valueBase), 6).toString(),
+          valueBase: roundQuantity(toDecimal(current.valueBase ?? 0).add(bucket.valueBase), 6).toString(),
         })
       } else {
         rowsByBucket.set(key, {
@@ -573,7 +460,7 @@ function summarizeBuckets(rows: InventoryAgingReportRow[]): InventoryAgingReport
       valueBase: new Prisma.Decimal(0),
     }
     current.qty = current.qty.add(toDecimal(row.qty))
-    current.valueBase = current.valueBase.add(toDecimal(row.valueBase))
+    current.valueBase = current.valueBase.add(toDecimal(row.valueBase ?? 0))
     byBucket.set(row.bucket, current)
   }
   return [...byBucket.entries()]
@@ -595,37 +482,33 @@ export async function getInventoryAgingReport(
   const now = options.deps?.now ?? (() => new Date())
   const asOf = parseAsOf(filters.asOf, now())
   const productType = validProductType(filters.productType)
-  const [directContexts, kitLayers] = await Promise.all([
-    loadCostLayerContexts(client, filters, asOf),
-    productType === ProductType.KIT ? loadKitAgingLayers(client, filters, asOf) : Promise.resolve([]),
-  ])
-  const directLayers = buildDirectAgingLayers(directContexts)
-  const layers = productType === ProductType.KIT
-    ? kitLayers
-    : directLayers
+  const layers = buildDirectAgingLayers(await loadCostLayerContexts(client, filters, asOf))
   const rows = toReportRows(layers, asOf, options.buckets)
   const totals = rows.reduce((sum, row) => ({
     qty: sum.qty.add(toDecimal(row.qty)),
-    valueBase: sum.valueBase.add(toDecimal(row.valueBase)),
+    valueBase: sum.valueBase.add(toDecimal(row.valueBase ?? 0)),
   }), { qty: new Prisma.Decimal(0), valueBase: new Prisma.Decimal(0) })
-  const paged = options.paginate === false ? { rows, pageInfo: pageInfo(rows.length, 1, Math.max(rows.length, 1)) } : paginate(rows, filters)
+  // Value is a cost figure: it leaves the server only for inventory.prices roles (filters.includeCost). Strip before paging.
+  const costVisible = filters.includeCost === true
+  const bucketSummary = summarizeBuckets(rows)
+  const outputRows = costVisible ? rows : rows.map(({ valueBase: _valueBase, ...rest }) => rest)
+  const paged = options.paginate === false ? { rows: outputRows, pageInfo: pageInfo(outputRows.length, 1, Math.max(outputRows.length, 1)) } : paginate(outputRows, filters)
   const kitNotice = productType === ProductType.KIT
-    ? 'KIT aging shows component-layer quantity and value for components used by matching KIT SKUs; totals are component exposure, not additional physical stock.'
-    : 'Virtual KIT SKUs are excluded from the default aging list; filter Type to KIT to inspect component-based kit exposure.'
+    ? 'Virtual KIT SKUs hold no cost layers of their own, so there is nothing to age for this filter; age their component SKUs instead.'
+    : 'Virtual KIT SKUs are excluded from the aging list; their component SKUs are aged from their own cost layers.'
   const valueNotice = 'Aging value uses the current CostLayer.unitCostBase; retrospective landed-cost revaluations are not replayed for historical as-of dates.'
 
   return {
     asOf: asOf.toISOString(),
     generatedAt: now().toISOString(),
-    kitAgingMode: INVENTORY_AGING_KIT_MODE,
     rows: paged.rows,
     pageInfo: paged.pageInfo,
     totals: {
       qty: roundQuantity(totals.qty, 4).toString(),
-      valueBase: roundQuantity(totals.valueBase, 6).toString(),
+      ...(costVisible ? { valueBase: roundQuantity(totals.valueBase, 6).toString() } : {}),
     },
-    bucketSummary: summarizeBuckets(rows),
-    notices: [kitNotice, valueNotice],
+    bucketSummary: costVisible ? bucketSummary : bucketSummary.map(({ valueBase: _valueBase, ...rest }) => rest),
+    notices: costVisible ? [kitNotice, valueNotice] : [kitNotice],
   }
 }
 
@@ -638,12 +521,11 @@ export function emptyInventoryAgingReportForSourceLimit(
   return {
     asOf: asOf.toISOString(),
     generatedAt: now.toISOString(),
-    kitAgingMode: INVENTORY_AGING_KIT_MODE,
     rows: [],
     pageInfo: pageInfo(0, 1, clampPageSize(filters.pageSize)),
-    totals: { qty: '0', valueBase: '0' },
+    totals: filters.includeCost === true ? { qty: '0', valueBase: '0' } : { qty: '0' },
     bucketSummary: [],
-    notices: [error.message],
+    notices: [sourceLimitNotice(error)],
   }
 }
 
@@ -752,7 +634,8 @@ async function loadDeadStockPositions(
   const missingCostLayerCount = positions.filter((position) => toDecimal(position.valueBase).eq(0)).length
   return {
     positions,
-    notices: missingCostLayerCount > 0
+    // The count of zero-value rows is itself a statement about value, so it is only given to roles that see value.
+    notices: filters.includeCost === true && missingCostLayerCount > 0
       ? [`${missingCostLayerCount.toLocaleString()} stocked row(s) have no positive cost-layer value; dead-stock value is reported as 0 for those rows.`]
       : [],
   }
@@ -768,15 +651,52 @@ async function loadDeadStockVelocityRows(
     where: {
       type: StockMovementType.SALE_DISPATCH,
       createdAt: { gte: velocityWindow.dateFrom, lt: dateToExclusive },
-      ...(filters.warehouseId ? { fromWarehouseId: filters.warehouseId } : {}),
-      product: productWhere(filters),
+      // Admit warehouse-less rows alongside warehouse-attributed ones (o3d-t9k). Historical/initial sales
+      // imports record past sales as warehouse-less SALE_DISPATCH movements that exist purely as demand
+      // evidence (migration 20260616120000_exempt_historical_imports_from_cogs_guard); excluding them
+      // would report a SKU that is demonstrably selling as never-sold/dead. attributeWarehouseLessDemand
+      // below spreads them across the product's positions.
+      //
+      // The NULL branch demands the EXACT import shape — both warehouses null AND a historical
+      // referenceType — not merely a missing fromWarehouseId. The warehouse relations are optional with
+      // no explicit onDelete, so Prisma defaults to SetNull: deleting a warehouse rewrites its ordinary
+      // SalesOrder dispatches into the warehouse-less shape. Treating those as unattributed demand would
+      // spread one warehouse's sales across every warehouse holding the product and suppress legitimate
+      // dead-stock rows for the whole lookback window. Anything warehouse-less WITHOUT that provenance is
+      // excluded here, which is what already happened to it downstream (it could match no position).
+      ...(filters.warehouseId
+        ? { OR: [{ fromWarehouseId: filters.warehouseId }, HISTORICAL_IMPORT_MOVEMENT_SHAPE] }
+        : { OR: [{ fromWarehouseId: { not: null } }, HISTORICAL_IMPORT_MOVEMENT_SHAPE] }),
+      // Only products that actually hold stock in scope can produce a dead-stock row, so anything else is
+      // wasted budget against DEAD_STOCK_SALE_MOVEMENT_ROW_LIMIT. That matters most for the NULL branch
+      // above: without this, imported history for stock held ENTIRELY in other warehouses would be
+      // admitted by a warehouse-filtered query and could trip the limit, turning a small in-scope report
+      // into an empty page or a 413 export.
+      //
+      // Expressed as a RELATION PREDICATE, not an id list. Passing the loaded position product ids as
+      // `productId: { in: [...] }` would bind one parameter per id, and positions are capped at 100k while
+      // PostgreSQL takes at most 32,767 bind values — so a large tenant would get a P2029 bind error
+      // instead of a report, below the advertised position cap and not converted to the source-limit
+      // response. A subquery mirrors loadDeadStockPositions' own filter with no parameter growth.
+      product: {
+        ...productWhere(filters),
+        stockLevels: {
+          some: {
+            quantity: { gt: 0 },
+            ...(filters.warehouseId ? { warehouseId: filters.warehouseId } : {}),
+          },
+        },
+      },
     },
     select: {
       id: true,
       productId: true,
       fromWarehouseId: true,
+      toWarehouseId: true,
+      referenceType: true,
       qty: true,
       totalValueBase: true,
+      cogsEntries: { select: { totalCostBase: true } },
       createdAt: true,
       product: {
         select: {
@@ -797,12 +717,26 @@ async function loadDeadStockVelocityRows(
   }) as DeadStockSaleMovementRow[]
   rejectOverLimit(movements, DEAD_STOCK_SALE_MOVEMENT_ROW_LIMIT, 'sale-dispatch movement scan')
 
-  return movements.map((movement) => {
+  const historicalReferenceTypes: ReadonlySet<string> = new Set(HISTORICAL_IMPORT_REFERENCE_TYPES)
+
+  return movements.flatMap((movement) => {
     const qty = toDecimal(movement.qty)
     if (qty.lt(0)) {
       throw new Error(`SALE_DISPATCH movement ${movement.id} has negative qty: ${qty.toString()}`)
     }
-    return {
+    // Belt and braces with the query's HISTORICAL_IMPORT_MOVEMENT_SHAPE: a warehouse-less row is only
+    // demand-without-a-warehouse if it really is an import. Enforcing it here too means the invariant does
+    // not rest solely on the where clause, so a future edit there cannot silently start spreading an
+    // ordinary dispatch (warehouse deleted => fromWarehouseId nulled) across every warehouse.
+    // The full import shape, matching HISTORICAL_IMPORT_MOVEMENT_SHAPE exactly: BOTH warehouse columns
+    // null and a historical referenceType. Checking only fromWarehouseId would leave the guard weaker than
+    // the query it is meant to backstop, so a row with a destination warehouse could still be spread
+    // across every warehouse if the predicate were ever loosened.
+    if (!movement.fromWarehouseId) {
+      const isHistoricalImport = movement.toWarehouseId == null && historicalReferenceTypes.has(movement.referenceType ?? '')
+      if (!isHistoricalImport) return []
+    }
+    return [{
       key: movement.fromWarehouseId ? stockKey(movement.productId, movement.fromWarehouseId) : movement.productId,
       productId: movement.productId,
       sku: movement.product.sku,
@@ -810,10 +744,118 @@ async function loadDeadStockVelocityRows(
       categoryName: movement.product.category?.name ?? null,
       supplierNames: supplierNames(movement.product),
       qty,
-      cogsBase: movement.totalValueBase ?? 0,
+      cogsBase: saleMovementCogsBase(movement),
       occurredAt: movement.createdAt,
-    }
+    }]
   })
+}
+
+/**
+ * Attribute warehouse-less demand to every position of that product (o3d-t9k).
+ *
+ * Sales rows are matched to stock positions by `productId:warehouseId`. A warehouse-less movement was
+ * keyed by bare `productId`, which is a key space no position ever occupies — so its demand evidence was
+ * silently discarded and the SKU read as never-sold even when the reorder report was simultaneously
+ * recommending more of it.
+ *
+ * The source data does not say which warehouse shipped these, so the evidence is attributed WHOLE to each
+ * position rather than being split. That is deliberate: the question dead stock answers is "has this sold
+ * recently?", and over-attributing demand merely declines to call something dead, whereas splitting (or
+ * dropping) it can liquidate stock that is actually selling. It also matches the reorder report, which
+ * counts unassigned demand toward every warehouse (o3d-s8n.1).
+ *
+ * COLLAPSED FIRST, then attributed. Cloning each movement per position would allocate movements ×
+ * warehouses objects — up to DEAD_STOCK_SALE_MOVEMENT_ROW_LIMIT (100k) × N, which is millions in a
+ * many-warehouse tenant and defeats a source guard that ran before the fan-out. Collapsing is exact here
+ * because calculateDailyVelocity is an associative fold (sum qty/cogs/revenue, min/max dates) and the
+ * source query is already bounded to the velocity window, so no out-of-window row can be folded in. The
+ * result is at most 2 rows per (product, position): a second zero-quantity row carries firstSaleAt so the
+ * fold's min/max still reproduces both ends of the range exactly, and every additive field (qty, cogs,
+ * revenue) is summed into the aggregate and zeroed on the carrier.
+ *
+ * A movement whose product has no position in scope stays dropped — there is nothing to report it against.
+ */
+export function attributeWarehouseLessDemand<T extends VelocitySaleInput>(
+  sales: T[],
+  positions: Array<{ productId: string; warehouseId: string }>,
+): VelocitySaleInput[] {
+  const isUnattributed = (sale: T) => (sale.key ?? sale.productId) === sale.productId
+  if (!sales.some(isUnattributed)) return sales
+
+  const warehousesByProduct = new Map<string, string[]>()
+  for (const position of positions) {
+    const list = warehousesByProduct.get(position.productId)
+    if (list) list.push(position.warehouseId)
+    else warehousesByProduct.set(position.productId, [position.warehouseId])
+  }
+
+  type Collapsed = {
+    sample: T
+    categoryName: string | null | undefined
+    supplierNames: string[] | undefined
+    qty: Decimal
+    cogsBase: Decimal
+    revenueBase: Decimal
+    firstSaleAt: Date
+    lastSaleAt: Date
+  }
+  const collapsedByProduct = new Map<string, Collapsed>()
+  const attributed: VelocitySaleInput[] = []
+
+  for (const sale of sales) {
+    if (!isUnattributed(sale)) {
+      attributed.push(sale)
+      continue
+    }
+    // Validate PER ROW, before anything is summed. calculateDailyVelocity rejects negative inputs per
+    // input row; if the collapse summed first, a negative row could cancel a positive one and slip past.
+    for (const [field, value] of [['qty', sale.qty], ['cogsBase', sale.cogsBase ?? 0], ['revenueBase', sale.revenueBase ?? 0]] as const) {
+      if (toDecimal(value).lt(0)) {
+        throw new Error(`attributeWarehouseLessDemand received a negative ${field} for product ${sale.productId}`)
+      }
+    }
+    const occurredAt = new Date(sale.occurredAt)
+    const current = collapsedByProduct.get(sale.productId)
+    if (!current) {
+      collapsedByProduct.set(sale.productId, {
+        sample: sale,
+        categoryName: sale.categoryName,
+        supplierNames: sale.supplierNames,
+        qty: toDecimal(sale.qty),
+        cogsBase: toDecimal(sale.cogsBase ?? 0),
+        revenueBase: toDecimal(sale.revenueBase ?? 0),
+        firstSaleAt: occurredAt,
+        lastSaleAt: occurredAt,
+      })
+      continue
+    }
+    // calculateDailyVelocity takes the LAST defined value for these, so the collapse must too or the
+    // helper is not the exact equivalent it claims to be.
+    if (sale.categoryName != null) current.categoryName = sale.categoryName
+    if (sale.supplierNames != null) current.supplierNames = sale.supplierNames
+    current.qty = current.qty.add(toDecimal(sale.qty))
+    current.cogsBase = current.cogsBase.add(toDecimal(sale.cogsBase ?? 0))
+    current.revenueBase = current.revenueBase.add(toDecimal(sale.revenueBase ?? 0))
+    if (occurredAt < current.firstSaleAt) current.firstSaleAt = occurredAt
+    if (occurredAt > current.lastSaleAt) current.lastSaleAt = occurredAt
+  }
+
+  for (const [productId, collapsed] of collapsedByProduct) {
+    for (const warehouseId of warehousesByProduct.get(productId) ?? []) {
+      const key = stockKey(productId, warehouseId)
+      const metadata = { categoryName: collapsed.categoryName, supplierNames: collapsed.supplierNames }
+      attributed.push({ ...collapsed.sample, ...metadata, key, qty: collapsed.qty, cogsBase: collapsed.cogsBase, revenueBase: collapsed.revenueBase, occurredAt: collapsed.lastSaleAt })
+      // Zero-quantity carrier so the fold's min still sees the true first sale. Skipped when the window
+      // holds a single sale date, where the row above already carries both ends.
+      if (collapsed.firstSaleAt.getTime() !== collapsed.lastSaleAt.getTime()) {
+        // Every ADDITIVE field must be zeroed here, not just qty — inheriting them from `sample` would
+        // double-count. revenueBase is unused by the dead-stock loader today but the helper is generic.
+        attributed.push({ ...collapsed.sample, ...metadata, key, qty: 0, cogsBase: 0, revenueBase: 0, occurredAt: collapsed.firstSaleAt })
+      }
+    }
+  }
+
+  return attributed
 }
 
 export async function getDeadStockReport(
@@ -825,11 +867,13 @@ export async function getDeadStockReport(
   const asOf = parseAsOf(filters.asOf, now())
   const thresholdDays = parseThresholdDays(filters.thresholdDays)
   const velocityWindow = deadStockVelocityWindow(asOf, thresholdDays)
-  const [{ positions, notices: positionNotices }, sales] = await Promise.all([
-    loadDeadStockPositions(client, filters),
-    loadDeadStockVelocityRows(client, filters, velocityWindow),
-  ])
-  const velocityRows = calculateDailyVelocity(sales, velocityWindow)
+  // Positions load FIRST so the movement scan can be bounded to products that actually hold stock in
+  // scope (o3d-t9k). Nothing else can produce a dead-stock row.
+  const { positions, notices: positionNotices } = await loadDeadStockPositions(client, filters)
+  const sales = positions.length === 0
+    ? []
+    : await loadDeadStockVelocityRows(client, filters, velocityWindow)
+  const velocityRows = calculateDailyVelocity(attributeWarehouseLessDemand(sales, positions), velocityWindow)
   const positionsByKey = new Map(positions.map((position) => [
     position.key ?? stockKey(position.productId, position.warehouseId),
     position,
@@ -850,12 +894,17 @@ export async function getDeadStockReport(
       warehouseId: position.warehouseId,
     }
   }) as DeadStockReportRow[]
+  const costVisible = filters.includeCost === true
+  // calculateDeadStock orders by value descending, which would leak the relative value of each row (and decide which rows land on
+  // page one) to roles without inventory.prices; those roles get a SKU / warehouse order instead.
+  if (!costVisible) rows.sort((a, b) => a.sku.localeCompare(b.sku) || a.warehouseCode.localeCompare(b.warehouseCode))
   const totals = rows.reduce((sum, row) => ({
     qty: sum.qty.add(toDecimal(row.qty)),
-    valueBase: sum.valueBase.add(toDecimal(row.valueBase)),
+    valueBase: sum.valueBase.add(toDecimal(row.valueBase ?? 0)),
     neverSoldRows: sum.neverSoldRows + (row.lastSaleAt == null ? 1 : 0),
   }), { qty: new Prisma.Decimal(0), valueBase: new Prisma.Decimal(0), neverSoldRows: 0 })
-  const paged = options.paginate === false ? { rows, pageInfo: pageInfo(rows.length, 1, Math.max(rows.length, 1)) } : paginate(rows, filters)
+  const outputRows = costVisible ? rows : rows.map(({ valueBase: _valueBase, ...rest }) => rest)
+  const paged = options.paginate === false ? { rows: outputRows, pageInfo: pageInfo(outputRows.length, 1, Math.max(outputRows.length, 1)) } : paginate(outputRows, filters)
 
   return {
     asOf: asOf.toISOString(),
@@ -867,7 +916,7 @@ export async function getDeadStockReport(
     pageInfo: paged.pageInfo,
     totals: {
       qty: roundQuantity(totals.qty, 4).toString(),
-      valueBase: roundQuantity(totals.valueBase, 6).toString(),
+      ...(costVisible ? { valueBase: roundQuantity(totals.valueBase, 6).toString() } : {}),
       neverSoldRows: totals.neverSoldRows,
     },
     notices: [
@@ -895,7 +944,7 @@ export function emptyDeadStockReportForSourceLimit(
     velocityWindowDateTo: dateOnly(velocityWindow.dateTo),
     rows: [],
     pageInfo: pageInfo(0, 1, clampPageSize(filters.pageSize)),
-    totals: { qty: '0', valueBase: '0', neverSoldRows: 0 },
-    notices: [error.message],
+    totals: filters.includeCost === true ? { qty: '0', valueBase: '0', neverSoldRows: 0 } : { qty: '0', neverSoldRows: 0 },
+    notices: [sourceLimitNotice(error)],
   }
 }

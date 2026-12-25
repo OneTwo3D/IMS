@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import test, { type TestContext } from 'node:test'
+
+import { createTempDirSync } from './temp-dir.ts'
 
 const SCRIPT = join(process.cwd(), 'scripts/check-connector-fetch-boundaries.mjs')
 
@@ -26,9 +27,7 @@ function runGuardWithArgs(root: string, args: string[]) {
 }
 
 function createRoot(t: TestContext) {
-  const root = mkdtempSync(join(tmpdir(), 'connector-fetch-boundary-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  return root
+  return createTempDirSync('connector-fetch-boundary-', t)
 }
 
 function writeFixture(root: string, path: string, content: string) {
@@ -46,6 +45,17 @@ test('connector fetch boundary guard blocks raw fetch in connector paths', (t) =
   assert.equal(result.status, 1)
   assert.match(result.stderr, /Raw fetch\(\) is not allowed/)
   assert.match(result.stderr, /lib\/connectors\/example\.ts:1/)
+})
+
+// [mutation: lib/reconciliation-pack removed from the guard's targets]
+test('connector fetch boundary guard covers the reconciliation pack, whose vendor transport must use connectorFetch', (t) => {
+  const root = createRoot(t)
+  writeFixture(root, 'lib/reconciliation-pack/woo-transport.ts', 'export async function bad() { return fetch("https://example.test") }\n')
+  const bad = runGuard(root)
+  assert.equal(bad.status, 1)
+  assert.match(bad.stderr, /lib\/reconciliation-pack\/woo-transport\.ts:1/)
+  writeFixture(root, 'lib/reconciliation-pack/woo-transport.ts', 'export async function ok() { return connectorFetch("https://example.test", {}, { connectorName: "Example" }) }\n')
+  assert.equal(runGuard(root).status, 0)
 })
 
 test('connector fetch boundary guard allows connectorFetch calls', (t) => {

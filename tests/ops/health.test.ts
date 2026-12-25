@@ -15,6 +15,7 @@ import {
   buildPublicHealthResponse,
   buildWmsStockSyncHealth,
   collectAdminHealth,
+  pendingAccountingEventKeysBeforeCutoff,
   createAdminHealthHandler,
   summarizeHealthStatus,
 } from '../../lib/ops/health.ts'
@@ -711,3 +712,69 @@ function createHealthAdapters(overrides: Partial<HealthAdapters> = {}): HealthAd
     ...overrides,
   }
 }
+
+test('[o3d-1e7sl D8] the latest accounting batch is only "SYNCED" (ok) on the CONNECTOR\'s word - one case per standing', async () => {
+  const { latestBatchStatusLabel } = await import('@/lib/ops/health')
+  const { ledgerStanding } = await import('@/lib/domain/accounting/ledger-standing')
+  const cases: Array<{ name: string; row: { status: string; externalTransactionId: string | null; settlementBasis: string | null; abandonedBeforeRemoteCall: boolean | null }; standing: string; label: string }> = [
+    { name: 'CONFIRMED_POSTED', row: { status: 'SYNCED', externalTransactionId: 'J-1', settlementBasis: null, abandonedBeforeRemoteCall: null }, standing: 'CONFIRMED_POSTED', label: 'SYNCED' },
+    { name: 'ASSERTED_POSTED', row: { status: 'SYNCED', externalTransactionId: 'J-T', settlementBasis: 'OPERATOR_ASSERTION', abandonedBeforeRemoteCall: null }, standing: 'ASSERTED_POSTED', label: 'SYNCED (asserted by an operator, not confirmed)' },
+    { name: 'LIVE_WORK', row: { status: 'PENDING', externalTransactionId: null, settlementBasis: null, abandonedBeforeRemoteCall: null }, standing: 'LIVE_WORK', label: 'PENDING' },
+    { name: 'UNKNOWN (FAILED)', row: { status: 'FAILED', externalTransactionId: null, settlementBasis: null, abandonedBeforeRemoteCall: null }, standing: 'UNKNOWN', label: 'FAILED' },
+    { name: 'ASSERTED_NOT_POSTED', row: { status: 'CANCELLED', externalTransactionId: null, settlementBasis: 'OPERATOR_ASSERTION', abandonedBeforeRemoteCall: null }, standing: 'ASSERTED_NOT_POSTED', label: 'CANCELLED' },
+    { name: 'PROVEN_NOT_POSTED', row: { status: 'CANCELLED', externalTransactionId: null, settlementBasis: null, abandonedBeforeRemoteCall: true }, standing: 'PROVEN_NOT_POSTED', label: 'CANCELLED' },
+  ]
+  let relabelled = 0
+  for (const c of cases) {
+    const standing = ledgerStanding(c.row)
+    console.log(`# D8 precondition: ${c.name}: standing ${standing}`)
+    assert.equal(standing, c.standing, `fixture is not the standing it names: ${c.name}`)
+    const label = latestBatchStatusLabel(c.row.status, standing)
+    assert.equal(label, c.label, c.name)
+    if (label !== c.row.status) relabelled += 1
+  }
+  console.log(`# D8 cases: ${cases.length}; relabelled: ${relabelled}`)
+  assert.equal(relabelled, 1, 'only the operator-typed SYNCED row is relabelled')
+})
+
+test('accounting events check: events mirrored from a queued pre-cut-off sync row are named for exclusion; no floor means nothing is excluded', async () => {
+  const { PRODUCER_CUTOFF_ENV, PRODUCER_HOLD_ENFORCED_ENV } = await import('../../lib/security/producer-disposition-constants.ts')
+  const { OUTBOUND_GRANT_ENV } = await import('../../lib/security/outbound-write-hold-constants.ts')
+  const { buildMirroredAccountingEventIdempotencyKey } = await import('../../lib/domain/accounting/accounting-event-mirror.ts')
+  const saved = [PRODUCER_HOLD_ENFORCED_ENV, OUTBOUND_GRANT_ENV.xero, PRODUCER_CUTOFF_ENV.xero].map((key) => [key, process.env[key]] as const)
+  const row = { id: 'sl-1', connector: 'xero', type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: 'o-1', payload: { reference: 'SO-1' } }
+  let seenWhere: unknown = null
+  let calls = 0
+  const client = {
+    accountingSyncLog: {
+      findMany: async (args: { where: unknown }) => { calls += 1; seenWhere = args.where; return [row] },
+    },
+  }
+  try {
+    delete process.env[PRODUCER_HOLD_ENFORCED_ENV]
+    assert.deepEqual(await pendingAccountingEventKeysBeforeCutoff(client, FIXED_DATE), [], 'CONTROL: switch off excludes nothing')
+    assert.equal(calls, 0, 'and reads nothing')
+
+    process.env[PRODUCER_HOLD_ENFORCED_ENV] = 'xero'
+    process.env[OUTBOUND_GRANT_ENV.xero] = '4f7f0c6e-1111-4222-8333-944455556666'
+    process.env[PRODUCER_CUTOFF_ENV.xero] = '2026-04-01T00:00:00Z'
+    const keys = await pendingAccountingEventKeysBeforeCutoff(client, FIXED_DATE)
+    const expected = buildMirroredAccountingEventIdempotencyKey({ syncLogId: row.id, ...row })
+    assert.ok(expected)
+    assert.ok(keys.includes(expected), 'the event mirrored from the pre-cut-off row is excluded')
+    const where = JSON.stringify(seenWhere)
+    assert.match(where, /"createdAt":\{"lt":"2026-04-01T00:00:00.000Z"\}/, 'only rows created before the live-from instant')
+    assert.match(where, /"status":\{"in":\["PENDING","PROCESSING"\]\}/, 'only rows still queued')
+  } finally {
+    for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value }
+  }
+})
+
+test('accounting events check: the health reader filters PENDING events by the pre-cut-off keys but keeps FAILED events counted', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const source = await readFile('lib/ops/health.ts', 'utf8')
+  const reader = source.slice(source.indexOf('async function getAccountingEventsHealth'))
+  assert.match(reader, /pendingAccountingEventKeysBeforeCutoff\(/)
+  assert.match(reader, /\{ status: 'FAILED' \}, \{ status: 'PENDING', \.\.\.pendingFilter \}/)
+  assert.match(reader, /where: \{ status: 'PENDING', \.\.\.pendingFilter \}/)
+})

@@ -5,7 +5,9 @@ import { Prisma } from '@/app/generated/prisma/client'
 import { GET, handleInventorySnapshotCron } from '@/app/api/cron/inventory-snapshot/route'
 import { getAllCronJobs } from '@/lib/cron-jobs'
 import {
+  previousBusinessDate,
   previousUtcDate,
+  startOfNextBusinessDay,
   writeDailyInventorySnapshot,
   type InventorySnapshotTestClient,
 } from '@/lib/domain/inventory/inventory-snapshot'
@@ -124,9 +126,13 @@ test('inventory snapshot cron logs reservation snapshot counts from the real wri
           { productId: 'product-1', warehouseId: 'warehouse-1', remainingQty: decimal('5'), unitCostBase: decimal('3') },
         ],
       },
+      costLayerRevaluation: { count: async () => 0, findMany: async () => [] },
       stockMovement: { findMany: async () => [] },
       inventorySnapshot: {
         findMany: async () => [],
+        upsert: async () => ({}),
+      },
+      inventorySnapshotRun: {
         upsert: async () => ({}),
       },
       inventoryReservationSnapshot: {
@@ -186,4 +192,54 @@ test('previousUtcDate normalizes to UTC midnight before subtracting a day', () =
     previousUtcDate(new Date('2026-05-28T23:59:59.999Z')).toISOString(),
     '2026-05-27T00:00:00.000Z',
   )
+})
+
+test('previousBusinessDate labels the London day that just ended (BST cron at 00:00 London = 23:00 UTC)', () => {
+  // 00:00 BST on 2 July is 23:00 UTC on 1 July; the business day that ended is 1 July (previousUtcDate says 30 June).
+  assert.equal(previousBusinessDate(new Date('2026-07-01T23:00:00.000Z')).toISOString(), '2026-07-01T00:00:00.000Z')
+  assert.equal(previousUtcDate(new Date('2026-07-01T23:00:00.000Z')).toISOString(), '2026-06-30T00:00:00.000Z')
+  // GMT: 00:00 London = 00:00 UTC.
+  assert.equal(previousBusinessDate(new Date('2026-01-02T00:00:00.000Z')).toISOString(), '2026-01-01T00:00:00.000Z')
+})
+
+test('startOfNextBusinessDay is London midnight: 23:00 UTC in BST, 00:00 UTC in GMT', () => {
+  assert.equal(startOfNextBusinessDay(new Date('2026-07-01T00:00:00.000Z')).toISOString(), '2026-07-01T23:00:00.000Z')
+  assert.equal(startOfNextBusinessDay(new Date('2026-01-01T00:00:00.000Z')).toISOString(), '2026-01-02T00:00:00.000Z')
+})
+
+// o3d-cr517 (item 4): the daily snapshot's label and cutoffAt are computed in Europe/London explicitly, so they do not depend on the zone the cron host runs in.
+// [mutation: startOfNextBusinessDay / previousBusinessDate computed with the host's local zone]
+test('the snapshot label and cutoffAt are the same whatever zone the host runs in, across both BST changes', () => {
+  const original = process.env.TZ
+  const cutoffs = (): string[] => ['2026-03-28', '2026-03-29', '2026-07-01', '2026-10-24', '2026-10-25', '2027-01-01'].map((day) => startOfNextBusinessDay(new Date(`${day}T00:00:00.000Z`)).toISOString())
+  const labels = (): string[] => ['2026-03-28T23:30:00.000Z', '2026-03-29T23:00:00.000Z', '2026-07-01T23:00:00.000Z', '2026-10-24T23:00:00.000Z', '2026-10-25T00:00:00.000Z'].map((at) => previousBusinessDate(new Date(at)).toISOString())
+  try {
+    process.env.TZ = 'Europe/London'
+    const expected = { cutoffs: cutoffs(), labels: labels() }
+    assert.deepEqual(expected.cutoffs, ['2026-03-29T00:00:00.000Z', '2026-03-29T23:00:00.000Z', '2026-07-01T23:00:00.000Z', '2026-10-24T23:00:00.000Z', '2026-10-26T00:00:00.000Z', '2027-01-02T00:00:00.000Z'])
+    for (const zone of ['UTC', 'America/Los_Angeles', 'Pacific/Auckland', 'Asia/Kolkata']) {
+      process.env.TZ = zone
+      assert.deepEqual({ cutoffs: cutoffs(), labels: labels() }, expected, zone)
+    }
+  } finally {
+    if (original === undefined) delete process.env.TZ
+    else process.env.TZ = original
+  }
+})
+
+test('the cron route labels a BST-midnight run with the business day that ended', async () => {
+  let seen: string | null = null
+  await withCronEnv({ CRON_SECRET: 'secret-token', NODE_ENV: 'production' }, async () => {
+    await handleInventorySnapshotCron(cronRequest('Bearer secret-token'), {
+      now: () => new Date('2026-07-01T23:00:00.000Z'),
+      writeLog: async () => undefined,
+      getMaintenanceResponse: async () => null,
+      checkCronRateLimit: async () => ({ allowed: true }) as never,
+      writeSnapshot: (async (o: { snapshotDate?: Date }) => {
+        seen = o.snapshotDate!.toISOString()
+        return { snapshotDate: '2026-07-01', snapshotsWritten: 0, reservationSnapshotsWritten: 0, reservationSnapshotStockLevelCount: 0, driftCount: 0 }
+      }) as never,
+    })
+  })
+  assert.equal(seen, '2026-07-01T00:00:00.000Z')
 })

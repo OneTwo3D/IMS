@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Test stub for `apt-get install -y --no-install-recommends <pkg>...`: records the call and marks the packages installed.
+# The docker CLI comes with docker-cli, or with docker.io on a release where that bundles it ($STUB/docker_io_bundles_cli).
+echo "apt-get $*" >> "$STUB/calls.log"
+[ "${1:-}" = update ] && { [ ! -e "$STUB/apt_update_fail" ] || exit 100; exit 0; }
+for a in "$@"; do
+  [ "$a" != nodejs ] || [ ! -e "$STUB/apt_nodejs_fail" ] || exit 100
+  case "$a" in -*|install) ;; *) echo "$a" >> "$STUB/dpkg_installed"; echo "$a" >> "$STUB/apt_installed" ;; esac
+done
+exit 0

@@ -1,0 +1,92 @@
+# IMS full-chain E2E server — PRODUCTION build (o3d-lgo.2).
+#
+# A second, isolated IMS instance whose ONLY job is to run the @full-chain e2e
+# suite (Woo stage -> IMS -> Xero Demo). Forked from ims-stage-dev.service; the
+# stage tree is served live and iterated on by humans, so the e2e suite must
+# never run against it.
+#
+# Deliberate differences from ims-stage-dev.service:
+#   - Own git worktree (/opt/ims/onetwo3d-ims-e2e, branch full-chain-e2e) so a
+#     checkout here can never disturb the live stage tree.
+#   - Own database (onetwo3d_ims_e2e) via its own .env, so the Xero sync queue is
+#     exclusively this suite's — processPendingXeroSync() drains the WHOLE queue.
+#   - Port 3002 (stage is 3000).
+#   - `next start`, NOT `next dev`. The rig does not want hot reload, and dev mode cost
+#     real time: routes compile on FIRST REQUEST, so /dashboard blew past Playwright's
+#     timeouts and auth.setup failed with errors that read like bad credentials; and the
+#     dev server ballooned to 5.5GB of cache on a handful of requests, at which point
+#     everything crawled. A production build is deterministic and fast, and it retires a
+#     whole class of problem: allowedDevOrigins is a DEV-ONLY check, so the trap that
+#     silently broke hydration here cannot apply at all.
+#     COST: code changes need `npm run build` before a restart. For a test rig that is a
+#     feature — you test a built artefact, not a just-in-time compile.
+#   - RATE_LIMIT_BACKEND=memory (set in .env): Redis is SHARED with stage at
+#     localhost:6379, so a Redis-backed limiter would collide with stage's counters.
+#
+# NEVER use this instance's Settings -> System -> Scheduler UI. syncCrontab()
+# (app/actions/cron.ts) writes the single shared `ims` crontab with one hardcoded
+# BASE_URL, so a second scheduler would fight stage's. The suite triggers
+# runDailyBatchSync()/processPendingXeroSync()/pollXeroPayments() directly, which
+# also avoids the per-route hourly cron quotas that would 429 a curl-driven run.
+
+[Unit]
+Description=IMS Full-Chain E2E Server (hardened dev; isolated DB)
+After=network.target
+
+[Service]
+Type=simple
+User=ims
+Group=ims
+
+WorkingDirectory=/opt/ims/onetwo3d-ims-e2e
+EnvironmentFile=-/opt/ims/onetwo3d-ims-e2e/.env
+Environment=NODE_ENV=production
+Environment=IMS_INSTANCE_ROLE=e2e
+Environment=NEXT_PUBLIC_APP_URL=https://ims-e2e.onetwo3d.co.uk
+Environment=AUTH_URL=https://ims-e2e.onetwo3d.co.uk
+Environment=PORT=3002
+# Bind on all interfaces: the WooCommerce box (ols, 10.0.3.12) delivers webhooks
+# to this host over the LAN. Verified 2026-07-15: ols -> 10.0.3.99:3000 = HTTP 200.
+# Bind on all interfaces (not loopback like the production stage unit): the Woo box
+# delivers webhooks to this host over the LAN, and OLS proxies to 10.0.3.99:3002.
+Environment=HOSTNAME=0.0.0.0
+# npm/next need a writable HOME + cache; keep them inside the (writable) app dir.
+Environment=HOME=/opt/ims/onetwo3d-ims-e2e
+Environment=NPM_CONFIG_CACHE=/opt/ims/onetwo3d-ims-e2e/.npm-cache
+
+# Fail fast with a clear reason if nobody built it.
+# systemd applies EnvironmentFile= AFTER Environment=, so the `Environment=IMS_INSTANCE_ROLE=` above is only a default: a
+# `IMS_INSTANCE_ROLE=` line in the .env (a copied production .env, or one made from .env.example) silently wins and this instance
+# would read as the wrong role. This check sees the EFFECTIVE value (the same environment the app gets) and refuses to start unless
+# it is `e2e` (compared case-insensitively, as the application lowercases the role); fix or remove the role line in the .env and restart. `$$` is systemd's escape for a literal `$`.
+ExecStartPre=/bin/sh -c 'case "$$(printf %s "$${IMS_INSTANCE_ROLE:-}" | tr A-Z a-z)" in e2e) ;; *) echo "refusing to start: this unit is the e2e instance but IMS_INSTANCE_ROLE is [$${IMS_INSTANCE_ROLE:-}], set by the .env, which overrides the unit. Fix or remove the IMS_INSTANCE_ROLE line in the .env." >&2; exit 1 ;; esac'
+ExecStartPre=/usr/bin/test -d /opt/ims/onetwo3d-ims-e2e/.next
+ExecStart=/usr/bin/npm run start -- --hostname 0.0.0.0 --port 3002
+Restart=always
+RestartSec=5
+
+# --- sandboxing (mirrors ims-stage-dev.service) ---
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+# `full` leaves the app's /opt tree writable — `strict` would break a dev server
+# that compiles and writes .next continuously.
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+# NOTE: no MemoryDenyWriteExecute (breaks the V8 JIT).
+
+# cron-spool: not granted
+# DELIBERATELY NOT `SupplementaryGroups=crontab`. ims-stage.service carries that so the
+# in-app Scheduler can write the crontab; this box must NOT, because it runs the full-chain e2e
+# suite and the crontab it would reach is the real host's. Under NoNewPrivileges=true the setgid
+# transition on /usr/bin/crontab does not happen, so a scheduler save here fails with a permission
+# error rather than rewriting the host's schedule — which is the wanted behaviour, not a defect to
+# be fixed by copying the stage unit's two lines over.
+
+[Install]
+WantedBy=multi-user.target

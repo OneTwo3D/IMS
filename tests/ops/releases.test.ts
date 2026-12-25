@@ -4,8 +4,8 @@ import test from 'node:test'
 import {
   ensureCurrentReleaseNotificationInStore,
   getReleaseNotificationId,
-  CURRENT_RELEASE,
-} from '../../lib/releases.ts'
+} from '../../lib/release-notifications.ts'
+import { CURRENT_RELEASE } from '../../lib/releases.ts'
 
 type ReleaseRow = {
   id: string
@@ -65,7 +65,7 @@ function expectedReleaseNotification(): ReleaseRow {
     type: 'info',
     title: `What's New in ${CURRENT_RELEASE.version}`,
     message: CURRENT_RELEASE.userMessage,
-    actionUrl: '/settings/system?tab=releases',
+    actionUrl: '/help/releases',
   }
 }
 
@@ -105,4 +105,30 @@ test('current release notification updates existing drifted rows only', async ()
     findUnique: 1,
     update: 1,
   })
+})
+
+test('the current release mirrors its changelog operator actions when it has any, and releases without the field stay valid', async () => {
+  const { RELEASES } = await import('../../lib/releases.ts')
+  const { readFileSync } = await import('node:fs')
+  const changelog = readFileSync(new URL('../../CHANGELOG.md', import.meta.url), 'utf8')
+  const start = changelog.indexOf(`## ${CURRENT_RELEASE.version} - `)
+  assert.ok(start >= 0, 'the changelog has a section for the current release')
+  const section = changelog.slice(start, changelog.indexOf('\n## ', start + 5))
+  const heading = section.indexOf('### Operator actions')
+  if (!CURRENT_RELEASE.operatorActions || CURRENT_RELEASE.operatorActions.length === 0) {
+    assert.equal(heading, -1, 'a release with no operatorActions has no operator actions list in the changelog')
+  } else {
+    for (const item of CURRENT_RELEASE.operatorActions) assert.ok(item.trim().length > 0 && !item.includes('**'))
+    const ops = section.slice(heading, section.indexOf('\n### ', heading + 5))
+    const bullets = ops.split('\n').filter((l) => l.startsWith('- '))
+    assert.equal(CURRENT_RELEASE.operatorActions.length, bullets.length, 'operatorActions mirrors the changelog list')
+  }
+  const older = RELEASES.find((r) => r.version === '2.0.0')
+  assert.ok(older && older.operatorActions === undefined)
+})
+
+test('the release notification links to a page every role can open, not the admin-only settings tab', () => {
+  // o3d-hqvrp.324: the notice is broadcast to all users; /settings/system needs the admin-only settings permission.
+  assert.equal(expectedReleaseNotification().actionUrl, '/help/releases')
+  assert.notEqual(expectedReleaseNotification().actionUrl, '/settings/system?tab=releases')
 })

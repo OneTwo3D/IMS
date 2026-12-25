@@ -11,6 +11,8 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { listBackups, deleteBackup, type BackupEntry } from '@/app/actions/backup'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 
 function fmtSize(bytes: number) {
@@ -33,6 +35,8 @@ export function BackupRestore() {
   const [uploading, setUploading] = useState<string | null>(null)
   const [showRestore, setShowRestore] = useState<{ filename: string } | null>(null)
   const [showUploadRestore, setShowUploadRestore] = useState(false)
+  const [showDelete, setShowDelete] = useState<BackupEntry | null>(null)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
   const [restoreConfirm, setRestoreConfirm] = useState('')
   const [restoreToken, setRestoreToken] = useState('')
   const [restoreTokenStatus, setRestoreTokenStatus] = useState<string | null>(null)
@@ -42,6 +46,20 @@ export function BackupRestore() {
   const fileRef = useRef<HTMLInputElement>(null)
   const manifestFileRef = useRef<HTMLInputElement>(null)
 
+  const { promptReauth, stepUpDialog } = useStepUpReauth()
+
+  // The /api/backup/restore endpoint requires a fresh admin session; on staleness
+  // it returns 403 {code:'fresh_auth_required'}. Prompt step-up re-auth and retry once.
+  async function restoreFetch(init?: RequestInit): Promise<{ ok: boolean; status: number; data: { email?: string; error?: string; code?: string } }> {
+    let res = await fetch('/api/backup/restore', init)
+    let data = await res.json().catch(() => ({}))
+    if (!res.ok && res.status === 403 && data?.code === 'fresh_auth_required' && (await promptReauth())) {
+      res = await fetch('/api/backup/restore', init)
+      data = await res.json().catch(() => ({}))
+    }
+    return { ok: res.ok, status: res.status, data }
+  }
+
   const refreshList = () => listBackups().then(setBackups)
 
   useEffect(() => { refreshList().then(() => setLoading(false)).catch(() => setLoading(false)) }, [])
@@ -50,7 +68,10 @@ export function BackupRestore() {
     setMsg(null)
     setCreating(true)
     try {
-      const res = await fetch('/api/backup/create', { method: 'POST' })
+      let res = await fetch('/api/backup/create', { method: 'POST' })
+      if (res.status === 403 && (await res.clone().json().catch(() => ({})))?.code === 'fresh_auth_required' && (await promptReauth())) {
+        res = await fetch('/api/backup/create', { method: 'POST' })
+      }
       if (res.ok) {
         // Download the file
         const blob = await res.blob()
@@ -77,9 +98,8 @@ export function BackupRestore() {
     setSendingRestoreToken(true)
     setRestoreTokenStatus(null)
     try {
-      const res = await fetch('/api/backup/restore')
-      const data = await res.json()
-      if (res.ok) {
+      const { ok, data } = await restoreFetch()
+      if (ok) {
         setRestoreTokenStatus(`Confirmation code emailed to ${data.email}.`)
       } else {
         setRestoreTokenStatus(data.error ?? 'Failed to send confirmation email.')
@@ -100,9 +120,8 @@ export function BackupRestore() {
       formData.append('filename', filename)
       formData.append('confirmationPhrase', restoreConfirm)
       formData.append('restoreToken', restoreToken.trim().toUpperCase())
-      const res = await fetch('/api/backup/restore', { method: 'POST', body: formData })
-      const data = await res.json()
-      if (res.ok) {
+      const { ok, data } = await restoreFetch({ method: 'POST', body: formData })
+      if (ok) {
         setMsg({ text: 'Database restored successfully. Please refresh.', isError: false })
         setShowRestore(null)
         setRestoreConfirm('')
@@ -130,9 +149,8 @@ export function BackupRestore() {
       formData.append('manifestFile', uploadManifestFile)
       formData.append('confirmationPhrase', restoreConfirm)
       formData.append('restoreToken', restoreToken.trim().toUpperCase())
-      const res = await fetch('/api/backup/restore', { method: 'POST', body: formData })
-      const data = await res.json()
-      if (res.ok) {
+      const { ok, data } = await restoreFetch({ method: 'POST', body: formData })
+      if (ok) {
         setMsg({ text: 'Database restored from uploaded file. Please refresh.', isError: false })
         setShowUploadRestore(false)
         setRestoreConfirm('')
@@ -153,9 +171,21 @@ export function BackupRestore() {
     }
   }
 
-  async function handleDelete(filename: string) {
+  async function handleDelete(filename: string, typedName: string) {
     startTransition(async () => {
-      await deleteBackup(filename)
+      setMsg(null)
+      setDeleteError(null)
+      const confirmation = { confirmed: true, typedName } as const
+      let result = await deleteBackup(filename, confirmation)
+      if (isFreshAuthFailure(result) && (await promptReauth())) {
+        result = await deleteBackup(filename, confirmation)
+      }
+      if (!result.success) {
+        setDeleteError(result.error ?? 'Failed to delete backup.')
+        return
+      }
+      setShowDelete(null)
+      setMsg({ text: `Deleted backup ${filename}.`, isError: false })
       await refreshList()
     })
   }
@@ -164,12 +194,17 @@ export function BackupRestore() {
     setUploading(`${filename}-${target}`)
     setMsg(null)
     try {
-      const res = await fetch('/api/backup/upload-remote', {
+      const send = () => fetch('/api/backup/upload-remote', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filename, target }),
       })
-      const data = await res.json()
+      let res = await send()
+      let data = await res.json().catch(() => ({}))
+      if (res.status === 403 && data?.code === 'fresh_auth_required' && (await promptReauth())) {
+        res = await send()
+        data = await res.json().catch(() => ({}))
+      }
       if (res.ok) {
         setMsg({ text: `Uploaded to ${data.destination}`, isError: false })
       } else {
@@ -184,6 +219,7 @@ export function BackupRestore() {
 
   return (
     <div className="space-y-4">
+      {stepUpDialog}
       <div className="flex items-center gap-2">
         <Button size="sm" onClick={handleCreate} disabled={creating}>
           {creating ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Download className="h-4 w-4 mr-1" />}
@@ -263,24 +299,53 @@ export function BackupRestore() {
                     void sendRestoreTokenEmail()
                   }}
                   title="Restore this backup"
+                  aria-label={`Restore ${b.filename}`}
                 >
                   <RefreshCw className="h-3 w-3" />
                 </Button>
+              </div>
+              {/* Delete is labelled, separated from the restore icon by a divider and a gap, and confirmed in a dialog. */}
+              <div className="ml-4 border-l pl-4">
                 <Button
                   variant="ghost"
                   size="sm"
                   className="h-7 text-xs text-destructive"
-                  onClick={() => handleDelete(b.filename)}
+                  onClick={() => { setDeleteError(null); setShowDelete(b) }}
                   disabled={isPending}
-                  title="Delete backup"
+                  aria-label={`Delete ${b.filename}`}
                 >
-                  <Trash2 className="h-3 w-3" />
+                  <Trash2 className="mr-1 h-3 w-3" aria-hidden="true" />
+                  Delete
                 </Button>
               </div>
             </div>
           ))}
         </div>
       )}
+
+      <ConfirmDialog
+        open={showDelete !== null}
+        onOpenChange={(open) => { if (!open) setShowDelete(null) }}
+        title="Delete backup"
+        destructive
+        confirmLabel="Delete backup"
+        typedConfirmation={showDelete ? { expected: showDelete.filename, prompt: 'Type the backup name' } : undefined}
+        pending={isPending}
+        error={deleteError}
+        onConfirm={(typed) => { if (showDelete) void handleDelete(showDelete.filename, typed) }}
+        description={showDelete ? (
+          <>
+            <p>
+              This permanently deletes the backup file <code className="rounded bg-muted px-1 text-xs">{showDelete.filename}</code> ({fmtSize(showDelete.size)},
+              created {fmtDate(showDelete.createdAt)}) from this server, together with its manifest file if it has one.
+            </p>
+            <p>
+              Copies already uploaded to S3 or SFTP are not touched. If this is the only copy, it cannot be recovered.
+              {backups[0]?.filename === showDelete.filename ? ' This is the newest backup.' : ''}
+            </p>
+          </>
+        ) : null}
+      />
 
       {/* Restore from existing backup dialog */}
       {showRestore && (

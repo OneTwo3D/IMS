@@ -6,9 +6,9 @@ import { getOnboardingState } from '@/app/actions/onboarding'
 import { getOrganisation, getBaseCurrencySettings, getEmailSettings } from '@/app/actions/company'
 import { getCurrencies } from '@/app/actions/currencies'
 import { getTaxRates, getWarehousesForSettings } from '@/app/actions/settings'
-import { getShoppingConnectorCredentials, getShopifyConnectorCredentials } from '@/app/actions/shopping-sync'
+import { getShoppingConnectorCredentials } from '@/app/actions/shopping-sync'
 import { getAccountingSettingsMasked, getAccountingConnectionStatus } from '@/app/actions/accounting-sync'
-import { getMintsoftOnboardingConnectionData } from '@/app/actions/mintsoft-sync'
+import { getWmsOnboardingConnectionData } from '@/app/actions/wms-onboarding'
 import { detectPublicAppUrlFromHeaders, getPublicAppUrlInfo } from '@/lib/public-app-url'
 import { getSettingValue } from '@/lib/settings-store'
 import { OnboardingClient } from './onboarding-client'
@@ -33,10 +33,9 @@ export default async function OnboardingPage() {
     warehouses,
     financialYearStart,
     wcCredentials,
-    shopifyCredentials,
     accountingSettings,
     accountingStatus,
-    mintsoftConnection,
+    wmsConnection,
     emailSettings,
     publicAppUrlInfo,
   ] = await Promise.all([
@@ -48,10 +47,9 @@ export default async function OnboardingPage() {
     getWarehousesForSettings(),
     getSettingValue('financial_year_start'),
     getShoppingConnectorCredentials(),
-    getShopifyConnectorCredentials(),
     getAccountingSettingsMasked(),
     getAccountingConnectionStatus(),
-    getMintsoftOnboardingConnectionData(),
+    getWmsOnboardingConnectionData(),
     getEmailSettings(),
     getPublicAppUrlInfo(),
   ])
@@ -74,10 +72,9 @@ export default async function OnboardingPage() {
       companyConfigured={onboardingState.companyConfigured}
       currencyConfigured={onboardingState.currencyConfigured}
       wcCredentials={wcCredentials}
-      shopifyCredentials={shopifyCredentials}
       accountingSettings={accountingSettings}
       accountingStatus={accountingStatus}
-      mintsoftConnection={mintsoftConnection}
+      wmsConnection={wmsConnection}
       emailSettings={emailSettings}
       publicAppUrlInfo={publicAppUrlInfo}
       suggestedPublicAppUrl={suggestedPublicAppUrl}

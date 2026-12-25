@@ -1,0 +1,58 @@
+# UI guidelines
+
+The rules every IMS screen follows. They exist so the interface is easy to read, uses colour for meaning, and is usable by everyone (keyboard, screen reader, low vision, colour-blind, phone). Every UI change follows this page; reviewers check against it.
+
+The look is the approved "Clear & calm" design (option D of the 2026 GUI options): calm neutral surfaces so exceptions stand out, a blue action colour, and a top bar with the sidebar toggle, status pills, global search, theme toggle and user menu.
+
+## 1. Accessibility (WCAG 2.2 AA is the minimum)
+
+- Text contrast at least 4.5:1 (3:1 for large text). UI components, borders of inputs, focus indicators and meaningful graphics at least 3:1. The token pairs are checked by `tests/ui/design-tokens-contrast.test.ts`, which fails CI under AA, so use the tokens and not raw hex values.
+- A visible focus ring of at least 2 px on every interactive element. The global `:focus-visible` rule in `app/globals.css` provides a 3 px ring; do not remove it with `outline-none` unless you replace it with something equally visible.
+- Every input has a linked label (`<Label htmlFor>` or wrapping label). Icon-only buttons and links have an accessible name (`aria-label`).
+- Everything works from the keyboard. No mouse-only controls, no focus traps outside dialogs. Dialogs, menus and tabs use the Radix/Base UI patterns we already have; do not hand-roll them.
+- Targets are at least 24 by 24 px (prefer 36 to 44 px for primary controls).
+- Never information by colour alone: a status is colour, icon and word together (`StatusBadge`).
+- Respect reduced motion (the base stylesheet already shortens animation when the user asks).
+- Works at 200% zoom and at 390 px width without horizontal scrolling of the page (tables may scroll inside a labelled region).
+- Skip link, one `<h1>` per page, landmarks (`header`, `nav` with a label, `main`, `role="search"`).
+
+Automated: `eslint-plugin-jsx-a11y` runs in lint (existing violations are listed in `eslint-a11y-baseline.mjs`; that file may only shrink), and the Playwright suite runs an axe smoke over the main pages (`e2e/accessibility.spec.ts`), failing on serious or critical violations.
+
+## 2. HMI (status at a glance)
+
+One colour means one thing everywhere. The meanings are defined once, in `lib/ui/status.ts`:
+
+| Tone | Meaning | Token classes |
+| --- | --- | --- |
+| danger (red) | needs action, error | `bg-danger-soft text-danger-ink`, `bg-danger-solid` |
+| warning (amber) | attention, not yet an error | `bg-warning-soft text-warning-ink` |
+| success (green) | done, OK | `bg-success-soft text-success-ink` |
+| info (blue) | in progress, informational | `bg-info-soft text-info-ink` |
+| neutral (grey) | nothing to act on: draft, closed, cancelled, archived | `bg-neutral-soft text-neutral-ink` |
+| cat-1 to cat-8 | categories (tags, chart series, product types), never a state | `bg-cat-1-soft text-cat-1-ink`, `bg-cat-1` |
+
+- Colour is reserved for meaning. Do not use a state colour decoratively.
+- The background is calm; exceptions are the loudest thing on the page. Lists of alerts and exceptions are ranked by priority (needs action first).
+- Primary actions sit in the same place on every screen (top right of the page header, or the right end of a dialog footer).
+- Confirm destructive actions with a dialog that states the consequence ("This cancels 3 allocations and cannot be undone"), using `ConfirmDialog`, never the browser `confirm()`.
+- Feedback is immediate and local: a toast or an inline message next to the thing that was acted on.
+- Plain-language labels. No raw enum codes (`PENDING_PAYMENT`), ISO timestamps or internal ids as visible text.
+
+## 3. Readability
+
+- Base font 16 px, line height at least 1.5, a clear type scale (page title, section title, body, small).
+- Money and quantities use tabular figures and are right-aligned (the `.num` class, or `tabular-nums text-right`). One money, date and number formatter per concern (`lib/utils` `formatMoney`, `useFormatDateTime`); do not format inline.
+- Line length about 80 characters for running text.
+- Dense tables keep adequate row padding; use zebra rows only when the table is wide.
+
+## 4. Using the building blocks
+
+- Status of a record: `<StatusBadge domain="salesOrder" status={so.status} />` (`components/ui/status-badge.tsx`). Add new statuses to `lib/ui/status.ts`; never write a private status to colour map in a screen.
+- A non-status chip such as "Low stock": `<ToneBadge tone="warning">Low stock</ToneBadge>`. A grouping tag: `<CategoryBadge tone="cat-3">`.
+- Header status pills: `<StatusPill tone="danger" count={n} href="..." />`.
+- Colours in tailwind classes come from the theme tokens in `app/globals.css` (`bg-background`, `text-muted-foreground`, `bg-primary`, `bg-danger-soft`, ...). Light and dark values are defined together there, and every pair used together is contrast-tested. If you add a token pair, add it to the test.
+- Decorative exemptions from the contrast test are explicit and commented in the test: hairline borders, the amber accent bar on a KPI card (always next to text), disabled controls.
+
+## 5. Known gaps (to be done per screen)
+
+Remaining private status or colour maps outside the central map: the Xero sync log badges (`app/(dashboard)/sync/xero-client.tsx`), other hard-coded `bg-*-100 text-*-800` badges across screens, dashboard chart colours, and the many raw-code labels. Existing jsx-a11y violations are in `eslint-a11y-baseline.mjs`.

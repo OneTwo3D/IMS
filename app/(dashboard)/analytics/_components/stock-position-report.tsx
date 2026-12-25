@@ -1,3 +1,4 @@
+import { Fragment } from 'react'
 import Link from 'next/link'
 import { Download } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -9,8 +10,11 @@ import type { ProductType } from '@/app/generated/prisma/client'
 import type { PageInfo, StockPositionFilterOptions } from '@/lib/domain/inventory/stock-position-reports'
 import { cn } from '@/lib/utils'
 import { ReportPageTitle } from './report-page-title'
+import { ReportRowLimitAlert, REPORT_NOT_COMPUTED_TEXT } from './report-row-limit-alert'
+import { hasSourceLimitNotice, withoutSourceLimitNotices } from '@/lib/security/source-scan-error'
 import { StockPositionFilterCombobox } from './stock-position-filter-combobox'
-import { appendParams, currentParams, toneClass, type SummaryTone } from './report-utils'
+import { BUSINESS_DAY_ZONE_LABEL, businessDateYmd } from '@/lib/business-date'
+import { appendParams, currentParams, toneClass, type SummaryTone, reportCsvHref } from './report-utils'
 
 export type StockPositionColumn<Row> = {
   key: string
@@ -18,6 +22,17 @@ export type StockPositionColumn<Row> = {
   align?: 'left' | 'right'
   render: (row: Row) => React.ReactNode
   footer?: React.ReactNode
+}
+
+/**
+ * Optional leading selection column. The page supplies the header and per-row
+ * cell content (e.g. checkboxes) — this component renders the `<th>`/`<td>`
+ * shells and keeps colSpans aligned. Defaults to undefined so every other
+ * report renders unchanged.
+ */
+export type StockPositionSelectionColumn<Row> = {
+  header: React.ReactNode
+  cell: (row: Row, index: number) => React.ReactNode
 }
 
 export type StockPositionFilterValues = {
@@ -37,12 +52,32 @@ export type StockPositionFilterValues = {
   urgency?: string
   search?: string
   targetCoverWeeks?: string
+  // o3d-s8n.3: reorder-only. Remove stockout days from the demand average.
+  ignoreStockouts?: boolean
+  // reorder-only: 'supplier' lays the rows out supplier by supplier.
+  groupBy?: string
+  // reorder-only growth percentage, carried as typed so the page address and CSV link keep it.
+  growthPercent?: string
+  // slow-stock only: carried so the page address, Reset-free pagination and CSV link keep them.
+  perWarehouse?: boolean
+  minAgeDays?: string
+  noSaleDays?: string
+  minValue?: string
+}
+
+/** Optional grouped layout: each group is a header row (spanning every column) followed by its rows. Reorder uses it for the supplier view. */
+export type StockPositionRowGroup<Row> = {
+  key: string
+  header: React.ReactNode
+  /** 'warning' shades the header amber (the no-supplier group). */
+  tone?: 'default' | 'warning'
+  rows: Row[]
 }
 
 type StockPositionReportPageProps<Row> = {
   title: string
   description: string
-  reportKey: 'stock-on-hand' | 'stock-allocations' | 'negative-stock' | 'inventory-aging' | 'dead-stock' | 'reorder' | 'backorder' | 'component-shortage'
+  reportKey: 'stock-on-hand' | 'stock-allocations' | 'negative-stock' | 'inventory-aging' | 'dead-stock' | 'slow-stock' | 'reorder' | 'backorder' | 'component-shortage'
   exportBasePath?: string
   filters: StockPositionFilterValues
   filterOptions: StockPositionFilterOptions
@@ -62,10 +97,14 @@ type StockPositionReportPageProps<Row> = {
   // ABC class / urgency / text search.
   extraFilters?: React.ReactNode
   headerActions?: React.ReactNode
+  /** Optional leading checkbox/selection column (reorder report only today). */
+  selectionColumn?: StockPositionSelectionColumn<Row>
+  /** When set, `rows` is rendered grouped (in these groups) instead of as one flat list. */
+  groups?: StockPositionRowGroup<Row>[]
 }
 
 function today(): string {
-  return new Date().toISOString().slice(0, 10)
+  return businessDateYmd(new Date())
 }
 
 export function StockPositionReportPage<Row>({
@@ -88,17 +127,20 @@ export function StockPositionReportPage<Row>({
   showDemandWindowDays = false,
   extraFilters,
   headerActions,
+  selectionColumn,
+  groups,
 }: StockPositionReportPageProps<Row>) {
   const params = currentParams(filters)
-  const csvHref = `${exportBasePath}?${appendParams(params, { type: reportKey })}`
+  const csvHref = reportCsvHref(exportBasePath, params, { type: reportKey })
   const previousHref = `?${appendParams(params, { page: pageInfo.page - 1 })}`
   const nextHref = `?${appendParams(params, { page: pageInfo.page + 1 })}`
 
+  const notComputed = hasSourceLimitNotice(notices)
   return (
     <div className="space-y-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
-          <ReportPageTitle title={title} description={description} notices={notices} />
+          <ReportPageTitle title={title} description={description} notices={withoutSourceLimitNotices(notices)} />
         </div>
         <div className="flex w-fit items-center gap-2">
           {headerActions}
@@ -109,11 +151,13 @@ export function StockPositionReportPage<Row>({
         </div>
       </div>
 
+      <ReportRowLimitAlert notices={notices} />
+
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {summary.map((item) => (
           <div key={item.label} className="rounded-md border p-3">
             <p className="text-xs text-muted-foreground">{item.label}</p>
-            <p className={`mt-1 text-xl font-semibold tabular-nums ${toneClass(item.tone)}`}>{item.value}</p>
+            <p className={`mt-1 text-xl font-semibold tabular-nums ${toneClass(item.tone)}`}>{notComputed ? '—' : item.value}</p>
           </div>
         ))}
       </div>
@@ -123,18 +167,18 @@ export function StockPositionReportPage<Row>({
         <div className="grid gap-3 md:grid-cols-3 lg:grid-cols-6">
           {dateMode === 'as-of' && (
             <div className="space-y-1.5">
-              <Label htmlFor="asOf">As of (UTC)</Label>
+              <Label htmlFor="asOf">As of ({BUSINESS_DAY_ZONE_LABEL})</Label>
               <Input id="asOf" name="asOf" type="date" defaultValue={filters.asOf ?? today()} className="h-9" />
             </div>
           )}
           {dateMode === 'range' && (
             <>
               <div className="space-y-1.5">
-                <Label htmlFor="dateFrom">From (UTC)</Label>
+                <Label htmlFor="dateFrom">From ({BUSINESS_DAY_ZONE_LABEL})</Label>
                 <Input id="dateFrom" name="dateFrom" type="date" defaultValue={filters.dateFrom ?? ''} className="h-9" />
               </div>
               <div className="space-y-1.5">
-                <Label htmlFor="dateTo">To (UTC)</Label>
+                <Label htmlFor="dateTo">To ({BUSINESS_DAY_ZONE_LABEL})</Label>
                 <Input id="dateTo" name="dateTo" type="date" defaultValue={filters.dateTo ?? ''} className="h-9" />
               </div>
             </>
@@ -239,39 +283,55 @@ export function StockPositionReportPage<Row>({
 
       <div className="rounded-md border">
         <div className="flex items-center justify-between border-b bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-          <span>{pageInfo.totalRows.toLocaleString()} rows</span>
-          <span>Page {pageInfo.page} of {pageInfo.totalPages}</span>
+          <span>{notComputed ? 'Report not computed' : `${pageInfo.totalRows.toLocaleString()} rows`}</span>
+          {!notComputed && <span>Page {pageInfo.page} of {pageInfo.totalPages}</span>}
         </div>
         <Table containerClassName="max-h-[calc(100vh-22rem)]">
           <TableHeader className="bg-muted/50">
             <TableRow>
+              {selectionColumn && (
+                <TableHead className="w-10 text-center">{selectionColumn.header}</TableHead>
+              )}
               {columns.map((column) => (
                 <TableHead key={column.key} className={column.align === 'right' ? 'text-right' : ''}>{column.label}</TableHead>
               ))}
             </TableRow>
           </TableHeader>
           <TableBody>
-            {rows.map((row, index) => (
-              <TableRow key={rowKey(row, index)}>
-                {columns.map((column) => (
-                  <TableCell key={column.key} className={column.align === 'right' ? 'text-right tabular-nums' : ''}>
-                    {column.render(row)}
-                  </TableCell>
+            {(groups ?? [{ key: '__flat__', header: null, rows }]).map((group) => (
+              <Fragment key={group.key}>
+                {groups && (
+                  <TableRow className={group.tone === 'warning' ? 'bg-amber-50 hover:bg-amber-50' : 'bg-muted/40 hover:bg-muted/40'} data-testid="report-group-header">
+                    <TableCell colSpan={columns.length + (selectionColumn ? 1 : 0)} className="py-2 text-sm font-medium">{group.header}</TableCell>
+                  </TableRow>
+                )}
+                {group.rows.map((row, index) => (
+                  <TableRow key={rowKey(row, index)}>
+                    {selectionColumn && (
+                      <TableCell className="text-center">{selectionColumn.cell(row, index)}</TableCell>
+                    )}
+                    {columns.map((column) => (
+                      <TableCell key={column.key} className={column.align === 'right' ? 'text-right tabular-nums' : ''}>
+                        {column.render(row)}
+                      </TableCell>
+                    ))}
+                  </TableRow>
                 ))}
-              </TableRow>
+              </Fragment>
             ))}
             {rows.length === 0 && (
               <TableRow>
-                <TableCell colSpan={columns.length} className="py-10 text-center text-sm text-muted-foreground">No rows match the current filters.</TableCell>
+                <TableCell colSpan={columns.length + (selectionColumn ? 1 : 0)} className="py-10 text-center text-sm text-muted-foreground">{notComputed ? REPORT_NOT_COMPUTED_TEXT : 'No rows match the current filters.'}</TableCell>
               </TableRow>
             )}
           </TableBody>
           {columns.some((column) => column.footer != null) && (
             <tfoot className="border-t bg-muted/30 font-medium">
               <tr>
+                {selectionColumn && <td className="px-3 py-2" />}
                 {columns.map((column) => (
                   <td key={column.key} className={`px-3 py-2 text-sm ${column.align === 'right' ? 'text-right tabular-nums' : ''}`}>
-                    {column.footer ?? null}
+                    {notComputed ? (column.footer != null ? '—' : null) : (column.footer ?? null)}
                   </td>
                 ))}
               </tr>

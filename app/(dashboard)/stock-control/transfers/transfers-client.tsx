@@ -1,45 +1,48 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
+import { useResyncedState } from '@/lib/react/use-render-sync'
 import Link from 'next/link'
+import { useRouter } from 'next/navigation'
 import { Plus } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { CsvBar } from '@/components/ui/csv-bar'
 import { importTransfersCsv } from '@/app/actions/import'
-import type { MintsoftTransferAsnState } from '@/app/actions/mintsoft-sync'
+import type { WmsTransferAsnState } from '@/lib/connectors/wms/asn-types'
 import { TransferFormDialog } from './transfer-form'
+import type { SkipGoodsInPair } from './skip-goods-in-field'
 import { TransferList } from './transfer-list'
 import type { TransferRow } from '@/app/actions/transfers'
-import type { ProductRow } from '@/app/actions/products'
 import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 
 type Warehouse = { id: string; code: string; name: string }
 
 type Props = {
   warehouses: Warehouse[]
-  products: ProductRow[]
+  productImages: Record<string, string | null>
   initialTransfers: TransferRow[]
-  mintsoftAsnStates: Record<string, MintsoftTransferAsnState>
+  wmsAsnStates: Record<string, WmsTransferAsnState>
   stockLevels: Record<string, Record<string, StockLevelEntry>>
+  skipGoodsInPairs: SkipGoodsInPair[]
 }
 
-export function TransfersClient({ warehouses, products, initialTransfers, mintsoftAsnStates, stockLevels }: Props) {
-  const [transfers, setTransfers] = useState(initialTransfers)
+export function TransfersClient({ warehouses, productImages, initialTransfers, wmsAsnStates, stockLevels, skipGoodsInPairs }: Props) {
+  const [transfers, setTransfers] = useResyncedState(initialTransfers)
   const [showCreate, setShowCreate] = useState(false)
+  const router = useRouter()
   const warehouseCount = warehouses.length
   const canCreateTransfer = warehouseCount >= 2
 
-  useEffect(() => {
-    setTransfers(initialTransfers)
-  }, [initialTransfers])
-
   function handleCreated(t: TransferRow) {
     setTransfers((prev) => [t, ...prev])
+    // The page no longer holds the whole catalogue, so a new transfer's products (images, stock) come from a fresh page load.
+    router.refresh()
   }
 
   function handleUpdated(t: TransferRow) {
     setTransfers((prev) => prev.map((x) => (x.id === t.id ? t : x)))
+    router.refresh()
   }
 
   return (
@@ -74,16 +77,17 @@ export function TransfersClient({ warehouses, products, initialTransfers, mintso
       <TransferList
         transfers={transfers}
         warehouses={warehouses}
-        products={products}
-        mintsoftAsnStates={mintsoftAsnStates}
+        productImages={productImages}
+        wmsAsnStates={wmsAsnStates}
         stockLevels={stockLevels}
+        skipGoodsInPairs={skipGoodsInPairs}
         onTransferUpdated={handleUpdated}
       />
       {showCreate && canCreateTransfer && (
         <TransferFormDialog
           warehouses={warehouses}
-          products={products}
           stockLevels={stockLevels}
+          skipGoodsInPairs={skipGoodsInPairs}
           onCreated={handleCreated}
           onClose={() => setShowCreate(false)}
         />

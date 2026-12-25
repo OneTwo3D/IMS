@@ -65,7 +65,7 @@ test('WooCommerce discounts are already net for reporting normalization', () => 
     pricesIncludeVat: true,
     taxRatePercent: 0.2,
     discountAmount: 20,
-    shoppingLinks: [{ connector: 'woocommerce' }],
+    shoppingLinks: [{ connector: 'woocommerce', handLinked: false }],
   }
 
   assert.equal(normalizeOrderDiscountBase(order, [{ totalBase: 100, taxRate: { rate: 0.2 } }]), 10)

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { buildTemplateCsv, toCsv, csvResponse } from '@/lib/csv'
 import { requireApiAuth } from '@/lib/auth/server'
+import { personalDataExportDenied, recordPersonalDataExport } from '@/lib/security/personal-data-export-guard'
 import { hasPermission } from '@/lib/permissions'
 
 const HEADERS = [
@@ -28,6 +29,9 @@ const HEADERS = [
   'salesRep',
   'notes',
 ]
+// The export adds the order's invoicing state as the LAST column (no existing column moves). The import template does not carry it: the import
+// ignores it (it reads columns by name), because invoicing state is derived from the order's invoices, never imported.
+const EXPORT_HEADERS = [...HEADERS, 'invoicingState']
 const REQUIRED_HEADERS = ['customerName', 'sku', 'qty', 'unitPriceForeign']
 
 export async function GET(req: NextRequest) {
@@ -38,6 +42,9 @@ export async function GET(req: NextRequest) {
   if (req.nextUrl.searchParams.get('template')) {
     return csvResponse(buildTemplateCsv(HEADERS, REQUIRED_HEADERS), 'sales-orders-template.csv')
   }
+  const denied = personalDataExportDenied(session, req.url)
+  if (denied) return denied
+
   const rows = await db.salesOrder.findMany({
     orderBy: { createdAt: 'desc' },
     include: {
@@ -82,8 +89,11 @@ export async function GET(req: NextRequest) {
         expectedDelivery: order.expectedDelivery?.toISOString().slice(0, 10),
         salesRep: order.salesRep ?? '',
         notes: order.notes ?? '',
+        invoicingState: order.invoicingState,
       })
     }
   }
-  return csvResponse(toCsv(data, HEADERS), `sales-orders-${new Date().toISOString().slice(0, 10)}.csv`)
+  const unrecorded = await recordPersonalDataExport(session, req.url, data.length)
+  if (unrecorded) return unrecorded
+  return csvResponse(toCsv(data, EXPORT_HEADERS), `sales-orders-${new Date().toISOString().slice(0, 10)}.csv`)
 }

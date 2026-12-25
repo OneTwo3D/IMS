@@ -5,7 +5,8 @@ import { Loader2, Check } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { setSetting } from '@/app/actions/settings'
+import { setSettings } from '@/app/actions/settings'
+import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 
 type Props = {
   infoValue: string
@@ -19,15 +20,25 @@ export function ActivityLogRetentionSetting({ infoValue, warningValue, errorValu
   const [warning, setWarning] = useState(warningValue)
   const [error, setError] = useState(errorValue)
   const [saved, setSaved] = useState(false)
+  const [refusal, setRefusal] = useState('')
+  const { promptReauth, stepUpDialog } = useStepUpReauth()
 
   function handleSave() {
     setSaved(false)
+    setRefusal('')
     startTransition(async () => {
-      await Promise.all([
-        setSetting('activity_log_retention_info', info),
-        setSetting('activity_log_retention_warning', warning),
-        setSetting('activity_log_retention_error', error),
-      ])
+      // ONE transaction (o3d-osl8 round 9, finding 1) — see setSettings.
+      const values = {
+        activity_log_retention_info: info,
+        activity_log_retention_warning: warning,
+        activity_log_retention_error: error,
+      }
+      let result = await setSettings(values)
+      if (isFreshAuthFailure(result) && (await promptReauth())) result = await setSettings(values)
+      if (result.status === 'refused') {
+        setRefusal(result.error)
+        return
+      }
       setSaved(true)
       setTimeout(() => setSaved(false), 2000)
     })
@@ -35,6 +46,7 @@ export function ActivityLogRetentionSetting({ infoValue, warningValue, errorValu
 
   return (
     <div className="space-y-3">
+      {stepUpDialog}
       <p className="text-xs text-muted-foreground">
         Set to 0 to keep entries forever. Cleanup runs daily via <code className="text-xs bg-muted px-1 rounded">/api/cron/activity-cleanup</code>.
       </p>
@@ -62,6 +74,7 @@ export function ActivityLogRetentionSetting({ infoValue, warningValue, errorValu
             <Check className="h-3 w-3" />Saved
           </span>
         )}
+        {refusal && <span role="alert" className="text-sm text-destructive">{refusal}</span>}
       </div>
     </div>
   )

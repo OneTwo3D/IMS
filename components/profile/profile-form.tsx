@@ -1,6 +1,7 @@
 'use client'
 
-import { useState, useTransition, useRef } from 'react'
+import { useState, useTransition, useRef, useSyncExternalStore } from 'react'
+import { createPortal } from 'react-dom'
 import { useRouter } from 'next/navigation'
 import { Camera, Loader2, Check, X, KeyRound, User, Shield } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -23,6 +24,9 @@ type UserData = {
   totpEnabled: boolean
   createdAt: string
 }
+
+// The portal slot never changes after the page is rendered, so there is nothing to subscribe to.
+const subscribeNever = () => () => {}
 
 export function ProfileForm({ user }: { user: UserData }) {
   const formatDateTime = useFormatDateTime()
@@ -48,6 +52,11 @@ export function ProfileForm({ user }: { user: UserData }) {
   const [uploading, setUploading] = useState(false)
   const [uploadMsg, setUploadMsg] = useState<{ text: string; isError: boolean } | null>(null)
 
+  // Save lives in the page header (top-right), portaled into a slot the page provides
+  // Read from the DOM with useSyncExternalStore: null on the server and during hydration, the slot element afterwards.
+  const headerSlot = useSyncExternalStore(subscribeNever, () => document.getElementById('profile-actions'), () => null)
+
+  // wms-connector-boundary-ok: pr-680-wms-connector-removal: joins first characters of the user's own name.
   const initials = name
     .split(' ')
     .map((n) => n[0])
@@ -126,6 +135,21 @@ export function ProfileForm({ user }: { user: UserData }) {
 
   return (
     <div className="space-y-6">
+      {headerSlot && createPortal(
+        <>
+          {profileMsg && (
+            <p className={`text-sm flex items-center gap-1 ${profileMsg.isError ? 'text-destructive' : 'text-green-600'}`}>
+              {profileMsg.isError ? <X className="h-3 w-3" /> : <Check className="h-3 w-3" />}
+              {profileMsg.text}
+            </p>
+          )}
+          <Button size="sm" onClick={handleSaveProfile} disabled={isPending}>
+            {isPending && <Loader2 className="h-4 w-4 mr-1 animate-spin" />}
+            Save Changes
+          </Button>
+        </>,
+        headerSlot,
+      )}
       {/* Avatar section */}
       <Card className="p-6">
         <div className="flex items-center gap-6">
@@ -186,18 +210,6 @@ export function ProfileForm({ user }: { user: UserData }) {
             <Input value={ROLE_LABELS[user.role] ?? user.role} disabled className="h-9 bg-muted" />
           </div>
         </div>
-        <div className="flex items-center gap-3 mt-4">
-          <Button size="sm" onClick={handleSaveProfile} disabled={isPending}>
-            {isPending && <Loader2 className="h-4 w-4 mr-1 animate-spin" />}
-            Save Changes
-          </Button>
-          {profileMsg && (
-            <p className={`text-sm flex items-center gap-1 ${profileMsg.isError ? 'text-destructive' : 'text-green-600'}`}>
-              {profileMsg.isError ? <X className="h-3 w-3" /> : <Check className="h-3 w-3" />}
-              {profileMsg.text}
-            </p>
-          )}
-        </div>
       </Card>
 
       {/* Security */}
@@ -237,6 +249,7 @@ export function ProfileForm({ user }: { user: UserData }) {
               <DialogTitle>Change Password</DialogTitle>
             </DialogHeader>
             <div className="space-y-3">
+              <p className="text-xs text-muted-foreground">Changing your password signs you out everywhere and removes your passkeys. You can add a passkey again afterwards.</p>
               <div className="space-y-1.5">
                 <Label>Current Password</Label>
                 <Input type="password" value={currentPw} onChange={(e) => setCurrentPw(e.target.value)} className="h-9" autoFocus />

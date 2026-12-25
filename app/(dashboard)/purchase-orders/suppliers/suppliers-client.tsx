@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useTransition } from 'react'
+import { useEffect, useRef, useState, useTransition } from 'react'
 import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { Plus, Pencil, X, Loader2, Check, ChevronLeft } from 'lucide-react'
@@ -17,14 +17,19 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
-import { createSupplier, updateSupplier, importSuppliersCsv, type SupplierRow, type SupplierInput } from '@/app/actions/suppliers'
+import { createSupplier, updateSupplier, importSuppliersCsv, importSupplierProductsCsv, type SupplierRow, type SupplierInput } from '@/app/actions/suppliers'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { supplierDeactivateCopy } from '@/lib/suppliers/deactivate-copy'
 import { CsvBar } from '@/components/ui/csv-bar'
 import type { TaxRateRow } from '@/app/actions/settings'
 import type { CurrencyRow } from '@/app/actions/currencies'
+import { focusFirstInvalid } from '@/lib/forms/field-errors'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 
 type Props = {
   initialSuppliers: SupplierRow[]
+  /** purchasing.create and inventory.prices: the product costs file writes cost figures (enforced again on the server). */
+  canImportCosts: boolean
   taxRates: TaxRateRow[]
   currencies: CurrencyRow[]
 }
@@ -140,14 +145,26 @@ function SupplierFormDialog({
   const [isPending, startTransition] = useTransition()
   const [form, setForm] = useState<FormState>(supplier ? supplierToForm(supplier) : buildEmptyForm(baseCurrencyCode))
   const [error, setError] = useState('')
+  const [nameError, setNameError] = useState('')
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const errorRef = useRef<HTMLParagraphElement>(null)
 
   function set<K extends keyof FormState>(field: K, value: FormState[K]) {
     setForm((prev) => ({ ...prev, [field]: value }))
+    if (field === 'name') setNameError('')
   }
+
+  // On a failed submit, focus the invalid field, or bring the form-level
+  // message into view (it sits at the top of the dialog body).
+  useEffect(() => {
+    if (!nameError && !error) return
+    if (!focusFirstInvalid(bodyRef.current)) errorRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [nameError, error])
 
   function handleSave() {
     setError('')
-    if (!form.name.trim()) { setError('Supplier name is required'); return }
+    setNameError('')
+    if (!form.name.trim()) { setNameError('Enter a supplier name.'); return }
 
     startTransition(async () => {
       const input = formToInput(form)
@@ -171,10 +188,19 @@ function SupplierFormDialog({
           <DialogTitle>{supplier ? 'Edit Supplier' : 'New Supplier'}</DialogTitle>
         </DialogHeader>
 
-        <div className="space-y-4 text-sm">
+        <div ref={bodyRef} className="space-y-4 text-sm">
+          {error && <p ref={errorRef} role="alert" className="text-destructive text-sm">{error}</p>}
           <div className="space-y-1.5">
-            <Label>Name *</Label>
-            <Input value={form.name} onChange={(e) => set('name', e.target.value)} className="h-9" />
+            <Label htmlFor="supplier-name">Name *</Label>
+            <Input
+              id="supplier-name"
+              value={form.name}
+              onChange={(e) => set('name', e.target.value)}
+              className="h-9"
+              aria-invalid={!!nameError}
+              aria-describedby={nameError ? 'supplier-name-error' : undefined}
+            />
+            {nameError && <p id="supplier-name-error" className="text-xs text-destructive">{nameError}</p>}
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -326,7 +352,6 @@ function SupplierFormDialog({
             <Textarea value={form.notes} onChange={(e) => set('notes', e.target.value)} rows={2} className="text-sm resize-none" />
           </div>
 
-          {error && <p className="text-destructive text-sm">{error}</p>}
         </div>
 
         <DialogFooter>
@@ -341,7 +366,7 @@ function SupplierFormDialog({
   )
 }
 
-export function SuppliersClient({ initialSuppliers, taxRates, currencies }: Props) {
+export function SuppliersClient({ initialSuppliers, taxRates, currencies, canImportCosts }: Props) {
   const baseCurrency = useBaseCurrency()
   const router = useRouter()
   const searchParams = useSearchParams()
@@ -361,7 +386,15 @@ export function SuppliersClient({ initialSuppliers, taxRates, currencies }: Prop
     setPrevEditId(null)
   }
 
+  const [confirmDeactivate, setConfirmDeactivate] = useState<SupplierRow | null>(null)
+
+  function requestToggleActive(s: SupplierRow) {
+    if (s.active) setConfirmDeactivate(s)
+    else handleToggleActive(s)
+  }
+
   function handleToggleActive(s: SupplierRow) {
+    setConfirmDeactivate(null)
     setToggling(s.id)
     startTransition(async () => {
       await updateSupplier(s.id, { active: !s.active })
@@ -382,6 +415,7 @@ export function SuppliersClient({ initialSuppliers, taxRates, currencies }: Prop
         </Link>
         <div className="flex flex-wrap items-center gap-2">
           <CsvBar exportUrl="/api/export/suppliers" templateUrl="/api/export/suppliers?template=1" importAction={importSuppliersCsv} />
+          {canImportCosts && <CsvBar exportUrl="/api/export/supplier-products" templateUrl="/api/export/supplier-products?template=1" importAction={importSupplierProductsCsv} label="Product costs CSV" />}
           <Button size="sm" onClick={() => setEditing(null)}>
             <Plus className="h-4 w-4 mr-1" />New Supplier
           </Button>
@@ -444,12 +478,18 @@ export function SuppliersClient({ initialSuppliers, taxRates, currencies }: Prop
                 </TableCell>
                 <TableCell className="px-4">
                   <div className="flex items-center gap-1 justify-end">
-                    <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => setEditing(s)}>
+                    <Button
+                      variant="ghost" size="sm" className="h-7 w-7 p-0"
+                      aria-label={`Edit ${s.name}`} title={`Edit ${s.name}`}
+                      onClick={() => setEditing(s)}
+                    >
                       <Pencil className="h-3 w-3" />
                     </Button>
                     <Button
                       variant="ghost" size="sm" className="h-7 w-7 p-0"
-                      onClick={() => handleToggleActive(s)}
+                      aria-label={s.active ? `Deactivate ${s.name}` : `Reactivate ${s.name}`}
+                      title={s.active ? `Deactivate ${s.name}` : `Reactivate ${s.name}`}
+                      onClick={() => requestToggleActive(s)}
                       disabled={toggling === s.id}
                     >
                       {toggling === s.id
@@ -465,6 +505,21 @@ export function SuppliersClient({ initialSuppliers, taxRates, currencies }: Prop
           </TableBody>
         </Table>
       )}
+
+      {(() => {
+        const copy = supplierDeactivateCopy(confirmDeactivate?.name ?? '')
+        return (
+          <ConfirmDialog
+            open={confirmDeactivate !== null}
+            onOpenChange={(open) => { if (!open) setConfirmDeactivate(null) }}
+            title={copy.title}
+            confirmLabel={copy.confirmLabel}
+            destructive
+            description={<ul className="list-disc space-y-1 pl-5">{copy.effects.map((line) => <li key={line}>{line}</li>)}</ul>}
+            onConfirm={() => { if (confirmDeactivate) handleToggleActive(confirmDeactivate) }}
+          />
+        )
+      })()}
 
       {editing !== undefined && (
         <SupplierFormDialog

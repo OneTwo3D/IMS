@@ -27,9 +27,7 @@ test('integrations onboarding makes connection verification and production readi
 
   assert.match(text, /Save & Test Connection/)
   assert.match(text, /Connect & Verify Xero/)
-  assert.match(text, /Connect & Verify QuickBooks/)
   assert.match(text, /onboarding cannot continue until Xero is connected/)
-  assert.match(text, /onboarding cannot continue until QuickBooks is connected/)
   assert.match(text, /CRON_SECRET/)
   assert.match(text, /Enable scheduled backups/)
   assert.match(text, /remote backup target/)

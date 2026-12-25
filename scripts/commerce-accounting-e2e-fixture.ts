@@ -1,5 +1,7 @@
 import 'dotenv/config'
 import { db } from '../lib/db/index.ts'
+import { lockStorefrontMappingWrites } from '../lib/tax/storefront-mapping-write.ts'
+import { lockIntegrationPluginSelection } from '../lib/integration-plugin-selection-lock.ts'
 import { importWcOrder } from '../lib/connectors/woocommerce/sync/order-import.ts'
 import type { WcFullOrder, WcRefund } from '../lib/connectors/woocommerce/sync/types.ts'
 import { addMoney, multiplyMoney, roundQuantity, toDecimal } from '../lib/domain/math/decimal.ts'
@@ -16,10 +18,30 @@ async function upsertSetting(key: string, value: string) {
   })
 }
 
+/**
+ * The plugin flags, under the connector-selection lock (o3d-osl8 round 6, finding 2).
+ *
+ * These decide which accounting connector is ACTIVE, and cancelOrphanedAccountingSyncRows discards
+ * a non-active connector's queue from that answer. A fixture that flipped them with a bare upsert
+ * was a writer that took no lock — one of the several concrete bypasses (this, the sibling
+ * landed-cost fixture, the full-chain quiesce harness, the e2e mintsoft route and the full database
+ * reset) that made the sweep's generation check the only thing standing between a concurrent cancel
+ * and the live queue, and a check that verifies then commits is not a fence. Fixtures
+ * run against a disposable database, but the point of routing them through the same helper is that
+ * "this writer is special" is exactly how the bypass got there in the first place.
+ */
+async function seedPluginFlags(flags: Record<string, boolean>) {
+  await db.$transaction(async (tx) => {
+    await lockIntegrationPluginSelection(tx)
+    for (const [key, value] of Object.entries(flags)) {
+      await tx.setting.upsert({ where: { key }, update: { value: String(value) }, create: { key, value: String(value) } })
+    }
+  })
+}
+
 async function seedAccountingSettings() {
+  await seedPluginFlags({ plugin_xero_enabled: true, plugin_woocommerce_enabled: true })
   await Promise.all([
-    upsertSetting('plugin_xero_enabled', 'true'),
-    upsertSetting('plugin_woocommerce_enabled', 'true'),
     upsertSetting('xero_sync_enabled', 'true'),
     upsertSetting('xero_daily_batch_enabled', 'true'),
     upsertSetting('xero_sales_account', '200'),
@@ -70,6 +92,8 @@ async function seedManualFxOrderUiScenario() {
 }
 
 async function ensureDefaultWarehouse() {
+  // At most one warehouse may carry the default-return flag (partial unique index): clear any other holder before DEFAULT takes it.
+  await db.warehouse.updateMany({ where: { defaultReturnWarehouse: true, code: { not: 'DEFAULT' } }, data: { defaultReturnWarehouse: false } })
   return db.warehouse.upsert({
     where: { code: 'DEFAULT' },
     update: {
@@ -517,27 +541,30 @@ async function importWcFeeScenario() {
   const standardExternalRateId = String(Math.floor(Date.now() % 1_000_000))
   const reducedExternalRateId = String((Math.floor(Date.now() % 1_000_000)) + 1)
 
-  await db.shoppingTaxRateMapping.createMany({
-    data: [
-      {
-        connector: 'woocommerce',
-        externalTaxRateId: standardExternalRateId,
-        externalName: 'Standard',
-        externalCountry: 'GB',
-        externalRatePct: 20,
-        externalClass: '',
-        taxRateId: standardTaxRate.id,
-      },
-      {
-        connector: 'woocommerce',
-        externalTaxRateId: reducedExternalRateId,
-        externalName: 'Reduced',
-        externalCountry: 'GB',
-        externalRatePct: 5,
-        externalClass: 'reduced-rate',
-        taxRateId: reducedTaxRate.id,
-      },
-    ],
+  await db.$transaction(async (tx) => {
+    await lockStorefrontMappingWrites(tx)
+    await tx.shoppingTaxRateMapping.createMany({
+      data: [
+        {
+          connector: 'woocommerce',
+          externalTaxRateId: standardExternalRateId,
+          externalName: 'Standard',
+          externalCountry: 'GB',
+          externalRatePct: 20,
+          externalClass: '',
+          taxRateId: standardTaxRate.id,
+        },
+        {
+          connector: 'woocommerce',
+          externalTaxRateId: reducedExternalRateId,
+          externalName: 'Reduced',
+          externalCountry: 'GB',
+          externalRatePct: 5,
+          externalClass: 'reduced-rate',
+          taxRateId: reducedTaxRate.id,
+        },
+      ],
+    })
   })
 
   const externalOrderId = Math.floor(Date.now() / 1000)
@@ -661,7 +688,11 @@ async function importWcFeeScenario() {
     refunds: [],
   }
 
-  const result = await importWcOrder(wcOrder)
+  // o3d-tj6v r5: the fixture builds its own WooCommerce payloads, so there is no `?status=`
+  // query behind them and the default gate would judge them against whatever the fixture
+  // database's "Import order statuses" setting happens to be. Preauthorised: the fixture IS
+  // the status filter for its own orders.
+  const result = await importWcOrder(wcOrder, { createAdmission: 'preauthorised-by-status-query' })
   if (!result.success || !result.orderId) {
     throw new Error(result.error ?? 'Failed to import WC fee order')
   }
@@ -952,7 +983,11 @@ async function seedWcFxCogsFlowScenario() {
     refunds: [],
   }
 
-  const result = await importWcOrder(wcOrder)
+  // o3d-tj6v r5: the fixture builds its own WooCommerce payloads, so there is no `?status=`
+  // query behind them and the default gate would judge them against whatever the fixture
+  // database's "Import order statuses" setting happens to be. Preauthorised: the fixture IS
+  // the status filter for its own orders.
+  const result = await importWcOrder(wcOrder, { createAdmission: 'preauthorised-by-status-query' })
   if (!result.success || !result.orderId) {
     throw new Error(result.error ?? 'Failed to import WC FX COGS order')
   }
@@ -1131,6 +1166,7 @@ async function shipAndBatchWcFxCogsFlowScenario(orderId: string) {
     where: { id: orderId },
     data: {
       accountingInvoiceId: `xero-invoice-${orderId}`,
+      accountingInvoiceConnector: 'xero', // o3d-j625 r3: whose document the id is
       invoicedAt: new Date(),
     },
   })
@@ -1390,16 +1426,19 @@ async function importWcDiscountScenario() {
   })
 
   const standardExternalRateId = String(Math.floor(Date.now() % 1_000_000))
-  await db.shoppingTaxRateMapping.create({
-    data: {
-      connector: 'woocommerce',
-      externalTaxRateId: standardExternalRateId,
-      externalName: 'Standard',
-      externalCountry: 'GB',
-      externalRatePct: 20,
-      externalClass: '',
-      taxRateId: standardTaxRate.id,
-    },
+  await db.$transaction(async (tx) => {
+    await lockStorefrontMappingWrites(tx)
+    await tx.shoppingTaxRateMapping.create({
+      data: {
+        connector: 'woocommerce',
+        externalTaxRateId: standardExternalRateId,
+        externalName: 'Standard',
+        externalCountry: 'GB',
+        externalRatePct: 20,
+        externalClass: '',
+        taxRateId: standardTaxRate.id,
+      },
+    })
   })
 
   const externalOrderId = Math.floor(Date.now() / 1000)
@@ -1496,7 +1535,11 @@ async function importWcDiscountScenario() {
     refunds: [],
   }
 
-  const result = await importWcOrder(wcOrder)
+  // o3d-tj6v r5: the fixture builds its own WooCommerce payloads, so there is no `?status=`
+  // query behind them and the default gate would judge them against whatever the fixture
+  // database's "Import order statuses" setting happens to be. Preauthorised: the fixture IS
+  // the status filter for its own orders.
+  const result = await importWcOrder(wcOrder, { createAdmission: 'preauthorised-by-status-query' })
   if (!result.success || !result.orderId) {
     throw new Error(result.error ?? 'Failed to import WC discount order')
   }
@@ -1543,6 +1586,7 @@ async function seedDailyBatchDiscountScenario() {
       taxRatePercent: 0.2,
       paidAt: new Date(),
       accountingInvoiceId: `manual-${suffix}`,
+      accountingInvoiceConnector: 'xero', // o3d-j625 r3: whose document the id is
     },
   })
 
@@ -1568,6 +1612,7 @@ async function seedDailyBatchDiscountScenario() {
       taxRatePercent: 0.2,
       paidAt: new Date(),
       accountingInvoiceId: `wc-${suffix}`,
+      accountingInvoiceConnector: 'xero', // o3d-j625 r3: whose document the id is
       shoppingLinks: {
         create: {
           connector: 'woocommerce',
@@ -1619,6 +1664,7 @@ async function seedUnpaidDailyBatchOrder() {
       taxRatePercent: 0.2,
       paidAt: null,
       accountingInvoiceId: `unpaid-${suffix}`,
+      accountingInvoiceConnector: 'xero', // o3d-j625 r3: whose document the id is
     },
   })
 

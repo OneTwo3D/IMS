@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto'
+import { guardedExternalFetch } from '../lib/security/guarded-external-fetch'
 import { execFileSync } from 'node:child_process'
 import { expect, test } from '@playwright/test'
 import type { Page } from '@playwright/test'
@@ -92,14 +93,14 @@ async function wcRequest(
   if (!wcUrl || !wcKey || !wcSecret) throw new Error('WooCommerce credentials are not configured in settings')
 
   const auth = Buffer.from(`${wcKey}:${wcSecret}`).toString('base64')
-  const res = await fetch(`${wcUrl.replace(/\/$/, '')}/wp-json/wc/v3${path}`, {
+  const res = await guardedExternalFetch(`${wcUrl.replace(/\/$/, '')}/wp-json/wc/v3${path}`, {
     ...init,
     headers: {
       Authorization: `Basic ${auth}`,
       'Content-Type': 'application/json',
       ...(init?.headers ?? {}),
     },
-  })
+  }, { connectorName: 'WooCommerce' })
 
   const text = await res.text()
   if (!res.ok) {
@@ -300,7 +301,7 @@ test.describe.serial('@external @wc @xero WooCommerce bundle refund to Xero', ()
           country, "isDefault", "defaultReturnWarehouse", active, "createdAt", "updatedAt"
         ) values (
           ${sqlString(tempWarehouseId)}, ${sqlString(tempWarehouseCode)}, ${sqlString(`WC Bundle Test ${suffix}`)}, 'STANDARD', true, true,
-          'GB', true, true, true, now(), now()
+          'GB', true, false, true, now(), now()
         )
         on conflict (id) do update
         set code = excluded.code,
@@ -308,7 +309,7 @@ test.describe.serial('@external @wc @xero WooCommerce bundle refund to Xero', ()
             "availableForSale" = true,
             "syncToStore" = true,
             "isDefault" = true,
-            "defaultReturnWarehouse" = true,
+            "defaultReturnWarehouse" = false,
             active = true,
             "updatedAt" = now();
       `)
@@ -689,6 +690,8 @@ test.describe.serial('@external @wc @xero WooCommerce bundle refund to Xero', ()
             "updatedAt" = now()
         where id = ${sqlString(baseProductId)};
       `)
+      // At most one warehouse may carry the default-return flag (partial unique index): clear it everywhere, then restore the original holder.
+      psql(`update warehouses set "defaultReturnWarehouse" = false where "defaultReturnWarehouse";`)
       for (const [warehouseId, syncToStore, isDefault, defaultReturnWarehouse] of warehouseStates) {
         psql(`
           update warehouses

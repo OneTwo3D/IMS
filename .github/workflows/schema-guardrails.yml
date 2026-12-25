@@ -2,52 +2,59 @@ name: Schema Guardrails
 
 on:
   pull_request:
-    paths:
-      - ".github/workflows/schema-guardrails.yml"
-      - ".github/pull_request_template.md"
-      - "docs/development.md"
-      - "package.json"
-      - "prisma/**"
-      - "scripts/validate-db.sh"
-      - "scripts/check-prisma-drift.mjs"
-      - "scripts/check-prisma-schema-scope.mjs"
-      - "tests/concurrency/**"
-      - "scripts/deploy.sh"
-      - "scripts/install.sh"
-      - "scripts/update.sh"
+    # o3d-fuls0: RUN ON EVERYTHING EXCEPT DOCUMENTATION, because an ALLOWLIST OF SUBJECTS CANNOT BE
+    # KEPT COMPLETE. This was a `paths:` list naming the tests (`tests/concurrency/**`,
+    # `tests/db/**`) and a hand-picked seven of their subjects (`lib/db/**` plus six named files).
+    # The two sets drifted, silently and by construction:
+    #   * `lib/settings-store.ts` was not listed, and 22 of the 38 concurrency files import it;
+    #   * `lib/connectors/mintsoft/sync/booked-in-service.ts` was not listed, and three concurrency files exist
+    #     only to pin it — o3d-h66s was covered solely because it happened to ADD a file under
+    #     `tests/concurrency/`, which is an accident of a branch's shape, not a policy;
+    #   * `lib/domain/accounting/posting-refusal-inbox.ts` was not listed, and o3d-j625's entire
+    #     discharge rule lives there.
+    # So the tier that pins locks and races did not run for changes to most of what it pins, and a
+    # later edit reintroducing o3d-h66s or o3d-btiw would have been caught by nothing CI runs.
+    #
+    # ADDING THE MISSING PATHS IS THE OPTION THAT PRODUCED THIS STATE. Every new subject would have
+    # to be remembered by whoever writes it, and a filter that is 90% complete reads exactly like one
+    # that is complete. Deriving the list from the tests' import closure was the other candidate; it
+    # spends a new generator and a new check — themselves things that rot — to save what the measured
+    # cost below shows is not worth saving.
+    #
+    # THE COST, MEASURED RATHER THAN ESTIMATED: on a successful run these jobs take 3m20s
+    # (fresh-db-drift) and 3m46s (db-backed-regressions), in parallel. Four minutes of CI on a PR is
+    # less than one missed lock regression.
+    #
+    # WHY DOCUMENTATION IS STILL EXCLUDED: a Markdown-only change cannot alter what any of these
+    # tests execute. `paths-ignore` skips the run only when EVERY changed file matches, so a PR that
+    # touches a doc AND a line of code still runs — which is the behaviour that matters.
+    paths-ignore:
+      - "**/*.md"
   push:
     branches:
       - main
       - development
-    paths:
-      - ".github/workflows/schema-guardrails.yml"
-      - "docs/development.md"
-      - "package.json"
-      - "prisma/**"
-      - "scripts/validate-db.sh"
-      - "scripts/check-prisma-drift.mjs"
-      - "scripts/check-prisma-schema-scope.mjs"
-      - "tests/concurrency/**"
-      - "scripts/deploy.sh"
-      - "scripts/install.sh"
-      - "scripts/update.sh"
+    # Same policy as the pull_request trigger above, and for the same reason — the rationale is
+    # written out there rather than twice here.
+    paths-ignore:
+      - "**/*.md"
 
 jobs:
   migration-scope:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22
+          node-version: 26
       - name: Verify migration/schema parity in the PR diff
         run: node scripts/check-prisma-schema-scope.mjs "origin/${{ github.base_ref }}" HEAD
 
   fresh-db-drift:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
@@ -65,15 +72,230 @@ jobs:
     env:
       DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ims_ci?schema=public
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
       - run: npm ci
       - run: npx prisma generate --schema prisma/schema.prisma
       - run: npx prisma migrate deploy --schema prisma/schema.prisma
       - name: Verify deployed database matches prisma/schema.prisma
         run: node scripts/check-prisma-drift.mjs
+      # The same hook scripts/deploy.sh runs between the migration and the start of
+      # the new build (o3d-2sm1.1). Running it here means a migration's declared
+      # verification queries are exercised against a real migrated database on every
+      # PR, instead of first being executed during a production cutover.
+      #
+      # --strict additionally FAILS when a migration named in
+      # prisma/migrations/verification-required.txt declares no verify.sql. The deploy
+      # scripts run the same hook without it: a missing file in the repository is a
+      # defect for the PR to fix, not a reason to refuse to start a built and migrated
+      # application. Until o3d-2sm1.2 this hook exited 0 having executed nothing at all.
+      - name: Run the migrations' post-migration verification checks
+        run: node scripts/run-migration-verifications.mjs --require-entry --strict
+      # The check that closes o3d-2sm1.5, exercised against a REAL migrated database rather
+      # than only against its own source text. `has_table_privilege(role, oid, 'SELECT,
+      # INSERT, UPDATE, DELETE')` is ANY and not ALL, so a comma-separated list answers TRUE
+      # for a read-only grant — a green check over a database the application cannot write.
+      # The test creates a role with SELECT and nothing else and requires the check to fail.
+      - name: Prove the application role can use what a migration creates
+        env:
+          RUN_DB_OBJECT_ACCESS_TEST: "1"
+        run: npx tsx --test --experimental-test-module-mocks tests/scripts/app-db-object-access.test.ts
+      # THE SESSION-LOCK GUARD NEEDS A ROUTE THAT IS NOT BEHIND DOCKER'S PORT NAT (o3d-2k5r).
+      #
+      # `services:` publishes the container's 5432 on the runner, and a connection to
+      # 127.0.0.1:5432 is carried by docker-proxy: it TERMINATES our socket and opens its own to
+      # the container. The backend then names its client as 172.18.0.1:<proxy's port> while this
+      # process's own socket is 127.0.0.1:<our port>, and `pgSessionLockConnectionConfig()`
+      # refuses -- a peer that is not ours is the same evidence a transaction-pooling proxy
+      # presents, and the module cannot tell the two apart from SQL or from Node, so it refuses
+      # both rather than trust a socket that may be re-pointed. That is this repository's own
+      # documented false positive on a NAT, and it landed on this repository's own pipeline: the
+      # payment-write lock regression failed here on every run.
+      #
+      # THE FIX IS THE ONE THE REFUSAL PRESCRIBES, and it is not to weaken the check. The service
+      # container's OWN bridge address is a direct route: host-to-container traffic leaves via the
+      # bridge interface and Docker's MASQUERADE rule excludes it (`! -o <bridge>`), so the
+      # backend sees 172.18.0.1:<our own port> -- our socket, byte for byte -- and the peer
+      # comparison passes. It is the same PostgreSQL as DATABASE_URL, so the override's
+      # shared-lock-space probe (an advisory lock taken over here must block a witness over there)
+      # passes too. DATABASE_URL stays on the published port, which is what the override is FOR:
+      # ordinary query traffic keeps its route, only the advisory-lock pools take the direct one.
+      #
+      # Verified before it was written, against a stand-in for the NAT: a plain TCP relay in front
+      # of a local PostgreSQL reproduces the refusal verbatim ("something between the two
+      # terminated the connection"), and adding DATABASE_SESSION_LOCK_URL for the same database on
+      # the direct port turns all 32 concurrency tests green.
+      - name: Resolve the postgres service's direct, non-NAT address
+        id: direct-db
+        run: |
+          ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' '${{ job.services.postgres.id }}')"
+          if [ -z "$ip" ]; then
+            echo "could not read the postgres service container's bridge address" >&2
+            exit 1
+          fi
+          if ! timeout 10 bash -c "until </dev/tcp/${ip}/5432; do sleep 1; done" 2>/dev/null; then
+            echo "the postgres service container is not reachable at ${ip}:5432" >&2
+            exit 1
+          fi
+          echo "url=${DATABASE_URL/@127.0.0.1:5432/@${ip}:5432}" >> "$GITHUB_OUTPUT"
+      # Every file of the concurrency tier (o3d-yvn8: the --import preload in
+      # `npm run test:concurrency`) refuses to seed or install DDL into any database that is not
+      # marked disposable: stamped with a database comment naming it, and named in
+      # IMS_CONCURRENCY_SCRATCH_DB. A name rule is not enough -- this product's tenant
+      # databases are `ims_<slug>` and its canonical one is `onetwoinventory`, so no naming
+      # convention can tell a scratch database from a live one (o3d-zzgp r6). `ims_ci` here is
+      # a postgres:16 service container created for this job and destroyed with it.
+      #
+      # THE NAME IS PASSED EXPLICITLY (o3d-zzgp r7, review HIGH-1): the stamper refuses to act on
+      # whatever DATABASE_URL happens to reach, so this line -- not the URL -- is what says which
+      # database this job means. It also refuses any database holding application data, which is
+      # why it must run AFTER `prisma migrate deploy` (migrations seed rows only in the three
+      # tables the stamper exempts) and BEFORE the tier seeds fixtures.
+      - name: Stamp the service database as disposable
+        run: npm run db:stamp-scratch -- ims_ci
       - name: Run DB-backed concurrency regressions
+        env:
+          # Scoped to THIS step on purpose. It must not reach a step that re-points DATABASE_URL at
+          # another database -- an override naming a different database is refused outright, by
+          # design, so a job-wide value would break such a step rather than help it.
+          DATABASE_SESSION_LOCK_URL: ${{ steps.direct-db.outputs.url }}
+          # The run's declaration, which the guard requires IN ADDITION to the stamp applied by
+          # the step above: it must name the connected database exactly.
+          IMS_CONCURRENCY_SCRATCH_DB: ims_ci
         run: npm run test:concurrency
+
+  # ===========================================================================================
+  # THE tests/db TIER, WHICH RAN NOWHERE (Codex r13/r18, HIGH)
+  # ===========================================================================================
+  # WHAT WAS WRONG. `tests/db/shopping-webhook-retention-evidence.test.ts` gates its one test on
+  # `RUN_DB_RETENTION_TESTS === '1'`, and NO checked-in workflow set it. `npm run test:unit`'s glob
+  # (`tests/**/*.test.ts`) collects the file on every CI run, so it reported a silent `# SKIP` inside
+  # a green suite — and that test is the only executable evidence that WooCommerce order payloads
+  # survive retention compaction. Nothing anywhere said it had not been executed.
+  #
+  # THE REST OF tests/db/ is mixed, and it is described by what gates it rather than counted: an
+  # earlier attempt at this comment described the directory wrongly and hid the defect next to it, and
+  # a later per-file census went stale as files were added.
+  #
+  #   * Many files gate tests on `RUN_DB_RETENTION_TESTS`, set below (with its REQUIRE_ half), so they
+  #     run here instead of skipping green.
+  #   * Some open a real connection whenever DATABASE_URL is set and skip only those tests when it is
+  #     not. Their live probes run here, against this job's database.
+  #   * A few never open one and run identically under `test:unit`.
+  #
+  # So this tier is NOT held back from `test:unit` as a block: part of it executes there and the rest
+  # reports `# SKIP`. docs/development.md says how to measure a file.
+  #
+  # The lesson is not "count the files again": a prose census goes stale silently. What enforces it
+  # now is MECHANICAL and answers a RUNTIME question: `npm run test:db` runs scripts/run-db-tier.mjs,
+  # whose skip census (scripts/db-tier-census.mjs) fails the run unless every file in tests/db/ executed
+  # at least one test and skipped none. A NEW gated file that invents a variable this job does not set, or
+  # an edit that drops or renames the RUN_/REQUIRE_ pair, therefore turns this job red instead of skipping
+  # green. Two earlier SYNTACTIC guards were withdrawn for asking whether source text reads a gate.
+  #
+  # WHY A SIBLING JOB AND NOT MORE STEPS ON `fresh-db-drift`. Both were available; the deciding
+  # facts are about the DATABASE and about what a red job means.
+  #
+  #   1. THE DATABASES MUST NOT BE THE SAME ONE. `fresh-db-drift`'s database IS its subject: it is
+  #      migrated and then compared against prisma/schema.prisma, and its later steps run the
+  #      migrations' own verification queries over it. This tier writes into transactions on the
+  #      database it is given, and future suites in it are expected to create scratch databases on
+  #      the same server. Sharing a service container would put a drift verdict downstream of a
+  #      domain suite's cleanup — the drift check would still be about a freshly migrated database
+  #      only for as long as that stayed true. A separate job gets a separate container and the
+  #      question stays clean.
+  #   2. A RED JOB SHOULD NAME ITS OWN SUBJECT. `fresh-db-drift` is already a five-link chain (drift
+  #      -> migration verifications -> object access -> direct-address resolution -> concurrency).
+  #      Appending a sixth means a domain regression is reported as a schema guardrail, and it means
+  #      this tier is reachable only after five other things pass — the mask that o3d-amy8 was
+  #      about, one workflow up.
+  #   3. IT COSTS NO WALL-CLOCK. The jobs run in parallel, so the duplicated `npm ci` +
+  #      `migrate deploy` is runner time and not time on the critical path.
+  #
+  # It is MODELLED ON `fresh-db-drift` and not on a new pattern: the same pinned action SHAs, the
+  # same `postgres:16` service with the same health check, the same generate-then-deploy prelude, and
+  # — as of r20 — the same direct-address resolution step, for the reason below.
+  #
+  # THE SUITES RUN AGAINST THE CONTAINER'S BRIDGE ADDRESS, NOT THE PUBLISHED PORT (Codex r19, HIGH).
+  # `tests/db/session-lock-affinity.test.ts` contains LIVE tests that build a deliberately interposed
+  # data path (a TCP relay of their own) and a deliberately DIRECT lock endpoint, and require
+  # `pgSessionLockConnectionConfig()` to admit the second. The direct endpoint is DATABASE_URL's own
+  # host and port. On `127.0.0.1:5432` that endpoint is not direct at all: it is carried by
+  # docker-proxy, which is the NAT the comment on `fresh-db-drift` above describes at length, and the
+  # affinity check refuses it. The job would then have gone RED on an unrelated false positive before
+  # ever reaching the retention verdict this whole tier exists to run — a red job that says nothing
+  # about its own subject. So the same `docker inspect` step resolves the service container's bridge
+  # address and the suites are given it as DATABASE_URL. Ordinary query traffic is indifferent to which
+  # of the two routes it takes; the affinity check is not, and it is the one with an opinion.
+  #
+  # It still deliberately does NOT take the DATABASE_SESSION_LOCK_URL override `fresh-db-drift` needs:
+  # nothing here reads that variable, and the live tests construct both of their endpoints themselves.
+  #
+  # SUPERUSER ON PURPOSE. The service's `POSTGRES_USER: postgres` is a superuser, which gives the
+  # connecting role CREATEDB and a route to the `postgres` maintenance database. The tier now needs
+  # both: the four locale tests in `tests/db/reconciliation-void-mirror-contradictions.test.ts`
+  # connect to `postgres`, CREATE an ICU `tr-TR` scratch database, migrate it and drop it.
+  db-backed-regressions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ims_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ims_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ims_ci?schema=public
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate --schema prisma/schema.prisma
+      - run: npx prisma migrate deploy --schema prisma/schema.prisma
+      # The bridge address, resolved exactly as `fresh-db-drift` resolves it, for the reason written
+      # above the job: the live session-lock tests in tests/db build their DIRECT endpoint out of
+      # DATABASE_URL, and the published port is not one.
+      - name: Resolve the postgres service's direct, non-NAT address
+        id: direct-db
+        run: |
+          ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' '${{ job.services.postgres.id }}')"
+          if [ -z "$ip" ]; then
+            echo "could not read the postgres service container's bridge address" >&2
+            exit 1
+          fi
+          if ! timeout 10 bash -c "until </dev/tcp/${ip}/5432; do sleep 1; done" 2>/dev/null; then
+            echo "the postgres service container is not reachable at ${ip}:5432" >&2
+            exit 1
+          fi
+          echo "url=${DATABASE_URL/@127.0.0.1:5432/@${ip}:5432}" >> "$GITHUB_OUTPUT"
+      # `test:db` is scripts/run-db-tier.mjs: it sets RUN_DB_RETENTION_TESTS=1 and REQUIRE_DB_RETENTION_TESTS=1,
+      # runs tests/db/**, and then fails the run if any file executed nothing or skipped a test (the one
+      # named exception is in scripts/db-tier-census.mjs). The census, not the variable pair, is what stops a
+      # gate from hiding.
+      # tests/db/outbound-shadow-retention.test.ts runs a whole-table compaction and seeds every writer confirmation, so it refuses any database that is not
+      # stamped disposable AND declared in IMS_CONCURRENCY_SCRATCH_DB (the concurrency tier's guard). `ims_ci` is a service container made for this job;
+      # the stamp must follow `migrate deploy` (it refuses a database holding application data) and precede the suites.
+      - name: Stamp the service database as disposable
+        run: npm run db:stamp-scratch -- ims_ci
+      - name: Run the DB-backed regression suites
+        env:
+          IMS_CONCURRENCY_SCRATCH_DB: ims_ci
+          # Scoped to THIS step. The steps above are migrating and generating against the same
+          # database through the published port, and re-pointing them would only add a way for the two
+          # to disagree. It is the SUITES that need the route the affinity check can accept.
+          DATABASE_URL: ${{ steps.direct-db.outputs.url }}
+        run: npm run test:db

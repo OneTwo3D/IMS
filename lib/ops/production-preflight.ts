@@ -3,7 +3,30 @@ import { isIP } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 
+import {
+  INSTANCE_ROLE_ENV_VAR,
+  instanceRoleOptions,
+  invalidInstanceRoleRefusal,
+  readInstanceIdentity,
+  undeclaredInstanceNotice,
+} from '@/lib/ops/instance-identity'
+import { getCspMode } from '@/lib/security/csp'
 import { checkFileScanHealth, type FileScanResult } from '@/lib/security/file-scan'
+import { RETIRED_ENV_VARS } from '@/lib/ops/retired-env-vars'
+import { resolvePackReportDir } from '@/lib/reconciliation-pack/constants'
+import { readProducerEnforcement } from '@/lib/security/producer-seam'
+import { explainProducerDisposition } from '@/lib/security/producer-disposition'
+import { PRODUCER_HOLD_ENFORCED_ENV } from '@/lib/security/producer-disposition-constants'
+import {
+  missingWmsPushStates,
+  pgConnectionConfig,
+  pinClientToMeasuredBackend,
+  WMS_PUSH_STATE_COLUMN,
+  WMS_PUSH_STATE_ENUM,
+  WMS_PUSH_STATE_ENUM_LABELS_SQL,
+  WMS_PUSH_STATE_TABLE,
+  wmsPushStateSchemaRefusal,
+} from '@/lib/domain/wms/push-state-schema-gate'
 
 export type PreflightStatus = 'pass' | 'fail' | 'warn'
 
@@ -25,9 +48,15 @@ type PreflightOptions = {
   env?: Env
   scanHealth?: (env: Env) => Promise<FileScanResult>
   dbConnect?: (databaseUrl: string) => Promise<void>
+  /**
+   * o3d-1izw: the database's OWN labels for the type `wms_order_push_links.state` is declared as.
+   * Injected so the check is testable without a server; the default asks the SHARED, column-
+   * anchored statement over the same connection string the connectivity check uses.
+   */
+  readWmsPushStates?: (databaseUrl: string) => Promise<readonly string[]>
 }
 
-const PLACEHOLDER_SUBSTRING_PATTERN = /(change[-_ ]?me|replace[-_ ]?me|example|yourdomain\.com|your[-_ ]?(secret|password|token)|<[^>]+>|\[[^\]]+\]|__[^_]+__)/i
+const PLACEHOLDER_SUBSTRING_PATTERN = /(change[-_ ]?(me|this|it|in[-_ ]?production)|please[-_ ]?change|(^|[-_ ])(dev|test|sample|placeholder|dummy|changeme)[-_ ]?secret|replace[-_ ]?me|example|yourdomain\.com|your[-_ ]?(secret|password|token)|<[^>]+>|\[[^\]]+\]|__[^_]+__)/i
 const PLACEHOLDER_EXACT_VALUES = new Set(['secret', 'password', 'password123', 'admin', 'test', 'todo'])
 
 function isTruthy(value: string | undefined): boolean {
@@ -183,6 +212,12 @@ async function checkDatabaseConnectivity(
     if (dbConnect) {
       await dbConnect(databaseUrl)
     } else {
+      // DELIBERATELY UNGUARDED, and it is the ONE runtime client that is (o3d-2k5r r23, Codex HIGH).
+      // This asks one question — can a TCP connection to this URL be opened and answered — and its
+      // only statement is `SELECT 1`, which resolves no object and so has no schema to be wrong
+      // about. Routing it through `pgConnectionConfig()` would make an unsupported schema name
+      // report itself as "database connectivity failed", which is the wrong check failing: the
+      // schema is `checkWmsPushStateSchema()` below, and that one IS guarded.
       const { Client } = await import('pg')
       const client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 5_000 })
       try {
@@ -196,6 +231,92 @@ async function checkDatabaseConnectivity(
   } catch {
     add(checks, 'fail', 'database-connectivity', 'PREFLIGHT_DB_CONNECT', 'Database connectivity check failed.')
   }
+}
+
+/**
+ * o3d-1izw — CAN THIS BUILD WRITE WHAT IT IS ABOUT TO WRITE?
+ *
+ * Asked of the COLUMN the value would be written to, via the one statement the runtime gate and the
+ * deploy check also use. Identifying the enum by name would let a same-named type in an unrelated
+ * schema pass all three at once — the gates are only independent if the question is right.
+ *
+ * A deploy that applied its migrations cannot fail this. A deploy that skipped them can, and so can
+ * an environment served straight from a working tree — the two ways this branch reaches a database
+ * that has never heard of `AMBIGUOUS_CREATE`. Without it the discovery is made by Postgres, inside
+ * the create claim that writes the value, once per sweep for ever.
+ *
+ * Rides on PREFLIGHT_DB_CONNECT because it needs the same live connection, and fails rather than
+ * warns: the WMS order-push sweep refuses to run at all in this state, which is an outage of
+ * fulfilment, not a nit.
+ */
+async function checkWmsPushStateSchema(
+  checks: PreflightCheck[],
+  env: Env,
+  databaseUrl: string | null,
+  readWmsPushStates?: (databaseUrl: string) => Promise<readonly string[]>,
+): Promise<void> {
+  if (!isTruthy(env.PREFLIGHT_DB_CONNECT)) return
+  if (!databaseUrl) return
+
+  let labels: readonly string[]
+  try {
+    if (readWmsPushStates) {
+      labels = await readWmsPushStates(databaseUrl)
+    } else {
+      // o3d-2k5r r19 — settle the non-ASCII startup-byte question against THIS server before the
+      // connection config is composed from the URL. A URL with no such bytes opens nothing; where
+      // there are some, the verdict this leaves behind is what pgConnectionConfig() consults, so a
+      // schema this deployment cannot carry is reported here with the rename procedure attached
+      // rather than as an opaque "could not read the catalogue".
+      const { establishStartupOptionByteSafety, nonAsciiStartupOptionCharacters } = await import(
+        '../db/database-url-schema.mjs'
+      )
+      if (nonAsciiStartupOptionCharacters(databaseUrl) !== '') {
+        await establishStartupOptionByteSafety(databaseUrl)
+      }
+
+      const { Client } = await import('pg')
+      // The search path is aligned with Prisma's deliberately: this check opens its OWN connection,
+      // and the shared statement resolves the table through whatever search path the asking
+      // connection has. A preflight that resolved `wms_order_push_links` to a different table from
+      // the application it is vouching for would be answering about the wrong object.
+      // The spread comes FIRST and carries the connection string with it: `pg` parses
+      // `connectionString` after the surrounding config, so an `options=` left inside the URL
+      // would overwrite the search path composed beside it (o3d-2k5r r10).
+      // `pinClientToMeasuredBackend` wraps `connect()` so this preflight cannot vouch for a backend
+      // the deployment probe above is not about (o3d-2k5r r22). It is a no-op for an ASCII pin.
+      const clientConfig = {
+        ...pgConnectionConfig(databaseUrl),
+        connectionTimeoutMillis: 5_000,
+      }
+      const client = pinClientToMeasuredBackend(new Client(clientConfig), clientConfig)
+      try {
+        await client.connect()
+        const result = await client.query<{ enumlabel: string }>(
+          WMS_PUSH_STATE_ENUM_LABELS_SQL,
+          [WMS_PUSH_STATE_TABLE, WMS_PUSH_STATE_COLUMN],
+        )
+        labels = result.rows.map((row) => row.enumlabel)
+      } finally {
+        await client.end().catch(() => undefined)
+      }
+    }
+  } catch (error) {
+    // An unreadable catalogue is not a clean one — and neither is a DATABASE_URL that names two
+    // schemas, which throws from the config composition above rather than picking one. The reason
+    // is carried through, because "could not read the catalogue" would send an operator looking at
+    // the database for a fault that is in the URL.
+    const because = error instanceof Error && error.message ? ` (${error.message})` : ''
+    add(checks, 'fail', 'wms-push-state-schema', WMS_PUSH_STATE_ENUM, `Could not read the enum ${WMS_PUSH_STATE_TABLE}.${WMS_PUSH_STATE_COLUMN} is declared as, so ${WMS_PUSH_STATE_ENUM} cannot be confirmed to carry what this build writes${because}. Release gate: o3d-1izw.`)
+    return
+  }
+
+  const missing = missingWmsPushStates(labels)
+  if (missing.length > 0) {
+    add(checks, 'fail', 'wms-push-state-schema', WMS_PUSH_STATE_ENUM, wmsPushStateSchemaRefusal(missing))
+    return
+  }
+  add(checks, 'pass', 'wms-push-state-schema', WMS_PUSH_STATE_ENUM, `The enum ${WMS_PUSH_STATE_TABLE}.${WMS_PUSH_STATE_COLUMN} is declared as carries every value this build writes.`)
 }
 
 async function checkWritableDirectory(checks: PreflightCheck[], label: string, directory: string): Promise<void> {
@@ -239,6 +360,28 @@ function getPreflightStorageDirectories(env: Env): Array<{ label: string; direct
     { label: 'invoicePdfStorage', directory: invoicePdfRoot },
     { label: 'backupStorage', directory: backupRoot },
   ]
+}
+
+const CONTAINER_STATE_ROOT = '/var/lib/onetwoinventory'
+
+/**
+ * The reconciliation pack's report chain must survive replacing the container. `RECONCILIATION_PACK_REPORT_DIR` unset is fine outside the
+ * container (the pack falls back to /var/tmp); set, it must be an absolute path (a set but invalid value is refused by the pack, never
+ * replaced by the default). Inside the container image, which says so with `IMS_RUNTIME=container` (the stage unit shares the
+ * `/var/lib/onetwoinventory` paths but is not a container, so the paths cannot tell), the directory must resolve under the state volume.
+ */
+export function checkPackReportDir(checks: PreflightCheck[], env: Env): void {
+  const name = 'RECONCILIATION_PACK_REPORT_DIR'
+  const resolved = resolvePackReportDir(env)
+  if (resolved === null) {
+    add(checks, 'fail', 'pack-report-dir', name, `${name} is set but is not an absolute directory path; the reconciliation pack would refuse to run.`)
+    return
+  }
+  if (envValue(env, 'IMS_RUNTIME') === 'container' && !(resolved === CONTAINER_STATE_ROOT || resolved.startsWith(`${CONTAINER_STATE_ROOT}/`))) {
+    add(checks, 'fail', 'pack-report-dir', name, `${name} must be under ${CONTAINER_STATE_ROOT} (the persistent state volume) in the container, so the report chain survives replacing it; it resolves to ${resolved}.`)
+    return
+  }
+  add(checks, 'pass', 'pack-report-dir', name, `The reconciliation pack report directory is ${resolved}.`)
 }
 
 function parseProxyEntries(value: string | undefined): string[] {
@@ -294,7 +437,7 @@ async function checkFileScanner(checks: PreflightCheck[], env: Env, scanHealth: 
     return
   }
   if (mode === 'disabled') {
-    add(checks, 'warn', 'file-scan-mode', 'FILE_SCAN_MODE', 'Invoice PDF scanning is explicitly disabled.')
+    add(checks, 'warn', 'file-scan-mode', 'FILE_SCAN_MODE', 'Upload malware scanning is disabled: uploaded files are stored without being scanned. Set FILE_SCAN_MODE=command (deploy/README.md, "Upload malware scanning").')
     return
   }
 
@@ -304,6 +447,25 @@ async function checkFileScanner(checks: PreflightCheck[], env: Env, scanHealth: 
     return
   }
   add(checks, 'fail', 'file-scan-mode', 'FILE_SCAN_MODE', `File scanner health check failed with status ${result.status}${result.reason ? ` (${result.reason})` : ''}.`)
+}
+
+/**
+ * A warning and never a failure, as for disabled upload scanning: opting out is a supported choice, and an
+ * install that already made it must keep passing its release gate.
+ */
+function checkCspMode(checks: PreflightCheck[], env: Env): void {
+  const value = envValue(env, 'CSP_MODE').toLowerCase()
+  const mode = getCspMode({ CSP_MODE: value })
+  if (mode !== 'enforce') {
+    const effect = mode === 'off' ? 'no policy is sent' : 'browsers report violations but block nothing'
+    add(checks, 'warn', 'csp-mode', 'CSP_MODE', `The Content-Security-Policy is not enforced (CSP_MODE=${mode}): ${effect}. Remove CSP_MODE or set it to enforce.`)
+    return
+  }
+  if (value && value !== 'enforce') {
+    add(checks, 'warn', 'csp-mode', 'CSP_MODE', `CSP_MODE=${value} is not a recognised value (enforce, report-only, off); the policy is enforced.`)
+    return
+  }
+  add(checks, 'pass', 'csp-mode', 'CSP_MODE', 'The Content-Security-Policy is enforced.')
 }
 
 function checkRestoreFlags(checks: PreflightCheck[], env: Env): void {
@@ -319,12 +481,119 @@ function checkRestoreFlags(checks: PreflightCheck[], env: Env): void {
   if (!anyEnabled) add(checks, 'pass', 'database-restore', 'ALLOW_DATABASE_RESTORE', 'Database restore flags are disabled.')
 }
 
-function checkLogLevel(checks: PreflightCheck[], env: Env): void {
-  if (envValue(env, 'LOG_LEVEL').toLowerCase() === 'debug') {
-    add(checks, 'warn', 'log-level', 'LOG_LEVEL', 'LOG_LEVEL is debug in production; revert after incident triage to avoid excessive sensitive metadata in logs.')
+/**
+ * Does this instance say what it is? (o3d-l89a)
+ *
+ * This preflight is the one place in the repo that already claims to know what a production instance
+ * looks like — it fails on `NODE_ENV !== 'production'` at the top — so it is where the declaration
+ * belongs. It is also the only place where asserting it costs a deploy step rather than a money path:
+ * preflight is run deliberately, before a release, and never in a request.
+ *
+ * THE THREE VERDICTS, and why they are not all the same severity:
+ *
+ *  - Present and NOT `production`: FAIL. Running the production preflight on an instance that has
+ *    declared itself stage is a mistake with no benign reading, and no existing host can hit it,
+ *    because no existing host sets the variable at all. This is the fail-closed half that ships today.
+ *  - Present and unrecognised, or contradicted by `E2E_TEST_MODE=1`: FAIL, for the same reason — the
+ *    operator stated something, and what they stated does not say "production".
+ *  - ABSENT: FAIL (step 2 of the rollout described in lib/ops/instance-identity.ts). In step 1
+ *    this was a WARN so that hosts alive at the time still passed while the line reached production's
+ *    .env; an undeclared instance now fails closed, because it cannot be told apart from a
+ *    production-shaped copy.
+ */
+function checkInstanceRole(checks: PreflightCheck[], env: Env): void {
+  const identity = readInstanceIdentity(env)
+
+  if (identity.invalidDeclaration) {
+    add(checks, 'fail', 'instance-role', INSTANCE_ROLE_ENV_VAR, invalidInstanceRoleRefusal(identity))
     return
   }
-  add(checks, 'pass', 'log-level', 'LOG_LEVEL', 'LOG_LEVEL is not debug.')
+
+  if (identity.undeclared) {
+    add(checks, 'fail', 'instance-role', INSTANCE_ROLE_ENV_VAR, undeclaredInstanceNotice(identity))
+    return
+  }
+
+  if (identity.e2eTestMode) {
+    add(
+      checks,
+      'fail',
+      'instance-role',
+      INSTANCE_ROLE_ENV_VAR,
+      `${INSTANCE_ROLE_ENV_VAR}=${identity.rawDeclaration} but E2E_TEST_MODE=1 — an end-to-end test rig `
+        + 'is never the production instance. Unset E2E_TEST_MODE on the production server, or run this '
+        + 'preflight somewhere else.',
+    )
+    return
+  }
+
+  if (identity.declaredRole !== 'production') {
+    add(
+      checks,
+      'fail',
+      'instance-role',
+      INSTANCE_ROLE_ENV_VAR,
+      `${INSTANCE_ROLE_ENV_VAR}=${identity.declaredRole} — this instance has declared itself something `
+        + `other than production, so the production preflight does not apply to it. Allowed values: `
+        + `${instanceRoleOptions()}.`,
+    )
+    return
+  }
+
+  add(checks, 'pass', 'instance-role', INSTANCE_ROLE_ENV_VAR, 'Instance is declared as production.')
+}
+
+function checkRetiredEnvVars(checks: PreflightCheck[], env: Env): void {
+  const present = Object.keys(RETIRED_ENV_VARS).filter((name) => envValue(env, name) !== '')
+  if (present.length === 0) {
+    add(checks, 'pass', 'retired-env-vars', 'Retired environment variables', 'No retired environment variables are set.')
+    return
+  }
+  for (const name of present) {
+    add(
+      checks,
+      'warn',
+      `retired-env-var:${name}`,
+      name,
+      `${name} is set but nothing reads it, so it is not in force. ${RETIRED_ENV_VARS[name]} Remove the line from .env to avoid implying a control that does not exist.`,
+    )
+  }
+}
+
+/** The Xero operations whose incumbent writer (Xeroom) must keep them: IMS shadows them only while the producer hold is enforced for xero. */
+const XERO_INCUMBENT_OWNED_OPERATIONS = ['sales.invoice', 'sales.invoice-update', 'sales.credit-note'] as const
+
+/**
+ * THE PRODUCER HOLD MUST BE ENFORCED FOR XERO WHILE XEROOM OWNS SALES INVOICES AND CREDIT NOTES.
+ *
+ * The writer-ownership map gives sales invoices, their updates and sales credit notes to Xeroom in the current phase, and IMS only SHADOWS them. That
+ * shadowing is the producer-side hold, and it exists only for a destination named in PRODUCER_HOLD_ENFORCED_DESTINATIONS: with the variable unset (the default,
+ * and what a reinstalled production gets unless it is carried over) every producer queues live and IMS would post the same documents Xeroom does. Fails loudly.
+ */
+function checkXeroProducerHold(checks: PreflightCheck[], env: Env): void {
+  const enforcement = readProducerEnforcement(env)
+  const enforcedForXero = enforcement.enforced && enforcement.destinations.has('xero')
+  if (enforcedForXero) {
+    if (enforcement.enforced && !enforcement.readable) {
+      add(checks, 'warn', 'producer-hold-xero', PRODUCER_HOLD_ENFORCED_ENV, `${PRODUCER_HOLD_ENFORCED_ENV} is set but cannot be read as a list of destinations, so EVERY destination is held. Fix the spelling.`)
+      return
+    }
+    add(checks, 'pass', 'producer-hold-xero', PRODUCER_HOLD_ENFORCED_ENV, 'The producer hold is enforced for Xero.')
+    return
+  }
+  // The owner is the current phase's owner (the phase follows from the grant and the live-from instant, never a setting of its own).
+  const owned = XERO_INCUMBENT_OWNED_OPERATIONS.filter((operation) => explainProducerDisposition('xero', operation, undefined, { env }).owner !== 'IMS')
+  if (owned.length === 0) {
+    add(checks, 'pass', 'producer-hold-xero', PRODUCER_HOLD_ENFORCED_ENV, 'The producer hold is not enforced for Xero, and the ownership map gives IMS every Xero sales invoice and credit note operation in the current phase.')
+    return
+  }
+  add(
+    checks,
+    'fail',
+    'producer-hold-xero',
+    PRODUCER_HOLD_ENFORCED_ENV,
+    `The ownership map says ${owned.join(', ')} ${owned.length === 1 ? 'is' : 'are'} not owned by IMS in the current phase (Xeroom owns sales invoices and credit notes), but ${PRODUCER_HOLD_ENFORCED_ENV} does not name xero (or all), so IMS would post those documents live beside Xeroom. Set ${PRODUCER_HOLD_ENFORCED_ENV}=xero (or all) in the environment file; see "Producer hold readiness" in docs/installation.md.`,
+  )
 }
 
 export async function runProductionPreflight(options: PreflightOptions = {}): Promise<PreflightResult> {
@@ -337,11 +606,14 @@ export async function runProductionPreflight(options: PreflightOptions = {}): Pr
     add(checks, 'pass', 'node-env', 'NODE_ENV', 'NODE_ENV is production.')
   }
 
+  checkInstanceRole(checks, env)
+
   checkSecret(checks, env, 'auth-secret', ['AUTH_SECRET', 'NEXTAUTH_SECRET'], 'Auth session secret')
   checkSecret(checks, env, 'cron-secret', ['CRON_SECRET'], 'Cron bearer secret')
   checkSettingsEncryptionKey(checks, env)
   const databaseUrl = checkDatabaseUrl(checks, env)
   await checkDatabaseConnectivity(checks, env, databaseUrl, options.dbConnect)
+  await checkWmsPushStateSchema(checks, env, databaseUrl, options.readWmsPushStates)
 
   const appUrl = parseRequiredUrl(checks, env, 'NEXT_PUBLIC_APP_URL')
   const authUrl = parseRequiredUrl(checks, env, 'AUTH_URL')
@@ -366,14 +638,18 @@ export async function runProductionPreflight(options: PreflightOptions = {}): Pr
     add(checks, 'fail', 'backup-dir', 'BACKUP_DIR', 'BACKUP_DIR must be explicitly configured in production.')
   }
 
+  checkPackReportDir(checks, env)
+
   await Promise.all(
     getPreflightStorageDirectories(env).map(({ label, directory }) => checkWritableDirectory(checks, label, directory)),
   )
 
   checkTrustedProxyConfig(checks, env)
   await checkFileScanner(checks, env, options.scanHealth ?? ((scanEnv) => checkFileScanHealth({ env: scanEnv })))
+  checkCspMode(checks, env)
   checkRestoreFlags(checks, env)
-  checkLogLevel(checks, env)
+  checkRetiredEnvVars(checks, env)
+  checkXeroProducerHold(checks, env)
 
   return {
     ok: !checks.some((check) => check.status === 'fail'),
@@ -388,5 +664,7 @@ export function formatPreflightResult(result: PreflightResult): string {
     lines.push(`- ${marker} ${check.name}: ${check.message}`)
   }
   lines.push(result.ok ? 'Production preflight passed.' : 'Production preflight failed.')
+  // A newline-joined preflight report. The separator is os.EOL, which the boundary guard cannot fold.
+  // wms-connector-boundary-ok: pr-680-wms-connector-removal: no element can be a connector-id fragment.
   return lines.join(os.EOL)
 }

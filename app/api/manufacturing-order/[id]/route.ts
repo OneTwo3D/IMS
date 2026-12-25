@@ -24,6 +24,8 @@ export async function GET(
   if (!hasPermission(session.user.role, 'manufacturing')) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 
   const { id } = await params
+  // Overhead cost lines are cost figures: the PDF omits the section for roles without inventory.prices (Warehouse), and nothing is read for it.
+  const canSeeCosts = hasPermission(session.user.role, 'inventory.prices')
 
   const order = await db.productionOrder.findUnique({
     where: { id },
@@ -63,14 +65,15 @@ export async function GET(
           country: true,
         },
       },
-      manufacturingCostLines: {
+      ...(canSeeCosts ? { manufacturingCostLines: {
         select: { description: true, amountForeign: true, accountCode: true, sortOrder: true },
-        orderBy: { sortOrder: 'asc' },
-      },
+        orderBy: { sortOrder: 'asc' as const },
+      } } : {}),
     },
   })
 
   if (!order) return NextResponse.json({ error: 'Not found' }, { status: 404 })
+  const costLines = 'manufacturingCostLines' in order ? order.manufacturingCostLines : []
 
   const tz = await getDisplayTimeZone()
   const branding = await getBranding()
@@ -81,7 +84,7 @@ export async function GET(
 
   const isDisassembly = order.orderType === 'DISASSEMBLY'
   const title = isDisassembly ? 'Disassembly Order' : 'Manufacturing Order'
-  const { doc } = createPdfDocument({ title: `${title} ${order.reference}` })
+  const { doc } = createPdfDocument({ title: `${title} ${order.reference}`, customFooter: tpl?.customFooter })
 
   const dateStr = formatDateTime(order.createdAt, { day: 'numeric', month: 'long', year: 'numeric' }, tz)
 
@@ -134,10 +137,10 @@ export async function GET(
 
   const columns: PdfTableColumn[] = [
     { label: '#', width: 25, align: 'right' },
-    { label: 'SKU', width: 70 },
-    { label: 'Component', width: 130 },
+    { label: 'SKU', width: 95 },
+    { label: 'Component', width: 120, wrap: true },
     { label: 'Barcode / EAN', width: 75 },
-    { label: 'MPN', width: 90 },
+    { label: 'MPN', width: 75 },
     { label: 'Per Unit', width: 50, align: 'right' },
     { label: 'Total Qty', width: 50, align: 'right' },
   ]
@@ -155,18 +158,18 @@ export async function GET(
   drawTable(doc, columns, rows, branding)
 
   // Manufacturing cost lines (per-run overhead)
-  if (order.manufacturingCostLines.length > 0) {
+  if (costLines.length > 0) {
     doc.y += 12
     doc.font('Helvetica-Bold').fontSize(9).fillColor('#333').text('Manufacturing Costs:', 50, doc.y)
     doc.y += 8
     const costColumns: PdfTableColumn[] = [
       { label: '#', width: 25, align: 'right' },
-      { label: 'Description', width: 270 },
+      { label: 'Description', width: 270, wrap: true },
       { label: 'Account', width: 95 },
       { label: `Amount (${order.currency})`, width: 105, align: 'right' },
     ]
     let costTotal = 0
-    const costRows = order.manufacturingCostLines.map((l, i) => {
+    const costRows = costLines.map((l, i) => {
       const amt = Number(l.amountForeign)
       costTotal += amt
       return [

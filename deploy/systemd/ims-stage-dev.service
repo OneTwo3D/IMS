@@ -1,20 +1,70 @@
+# Source of truth for the stage host's ims-stage-dev.service: scripts/install-stage-dev-service.sh installs
+# THIS file to /etc/systemd/system/. It holds no secrets (they are read from the tree's .env at start).
+#
+# IMS staging server — hardened dev mode (hot reload preserved).
+#
+# Since the stage move to production mode this unit is the ROLLBACK unit: ims-stage.service (next start) is the
+# stage unit. Both bind :3000, so only one is ever enabled (deploy/README.md, "Stage cutover").
+#
+# Kept on `next dev` deliberately so code changes on the working tree are served
+# immediately (this is a staging box iterated on live). Hardened vs the previous
+# root/0.0.0.0 unit: runs as the unprivileged `ims` user, out of /root, with
+# systemd sandboxing. Bind stays on all interfaces because the ingress proxy
+# (OpenLiteSpeed on the LAN) reaches this host over the LAN, not loopback.
+
 [Unit]
-Description=IMS Stage Development Server
+Description=IMS Stage Development Server (hardened dev; hot reload)
 After=network.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=/root/ims/onetwo3d-ims-isolated
-EnvironmentFile=-/root/ims/onetwo3d-ims-isolated/.env.local
+User=ims
+Group=ims
+
+WorkingDirectory=/opt/ims/onetwo3d-ims
+EnvironmentFile=-/opt/ims/onetwo3d-ims/.env
 Environment=NODE_ENV=development
+Environment=IMS_INSTANCE_ROLE=stage
 Environment=NEXT_PUBLIC_APP_URL=https://ims-stage.onetwo3d.co.uk
 Environment=AUTH_URL=https://ims-stage.onetwo3d.co.uk
 Environment=PORT=3000
 Environment=HOSTNAME=0.0.0.0
+# npm/next need a writable HOME + cache; keep them inside the (writable) app dir.
+Environment=HOME=/opt/ims/onetwo3d-ims
+Environment=NPM_CONFIG_CACHE=/opt/ims/onetwo3d-ims/.npm-cache
+
+# systemd applies EnvironmentFile= AFTER Environment=, so the `Environment=IMS_INSTANCE_ROLE=` above is only a default: a
+# `IMS_INSTANCE_ROLE=` line in the .env (a copied production .env, or one made from .env.example) silently wins and this instance
+# would read as the wrong role. This check sees the EFFECTIVE value (the same environment the app gets) and refuses to start unless
+# it is `stage` (compared case-insensitively, as the application lowercases the role); fix or remove the role line in the .env and restart. `$$` is systemd's escape for a literal `$`.
+ExecStartPre=/bin/sh -c 'case "$$(printf %s "$${IMS_INSTANCE_ROLE:-}" | tr A-Z a-z)" in stage) ;; *) echo "refusing to start: this unit is the stage instance but IMS_INSTANCE_ROLE is [$${IMS_INSTANCE_ROLE:-}], set by the .env, which overrides the unit. Fix or remove the IMS_INSTANCE_ROLE line in the .env." >&2; exit 1 ;; esac'
 ExecStart=/usr/bin/npm run dev -- --hostname 0.0.0.0 --port 3000
 Restart=always
 RestartSec=5
+
+# --- sandboxing (moderate: safe for a hot-reloading dev server) ---
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+# `full` protects /usr, /boot, /etc read-only while leaving the app's /opt tree
+# writable — avoids the strict-mode breakage risk for a dev server that compiles
+# and writes .next continuously.
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+# NOTE: no MemoryDenyWriteExecute (breaks the V8 JIT).
+
+# cron-spool: not granted
+# Deliberately no `SupplementaryGroups=crontab`; the stage host's installed unit has none either. Under
+# NoNewPrivileges=true the setgid transition on /usr/bin/crontab does not happen, so a Settings -> System -> Scheduler
+# save fails with a permission error under this unit and the host crontab is managed by hand (or by install.sh /
+# deploy.sh as root). To let the in-app Scheduler write it, add `SupplementaryGroups=crontab` and re-run
+# scripts/install-stage-dev-service.sh: under ProtectSystem=full (not strict) the spool stays writable, so only
+# SupplementaryGroups is needed, not the ReadWritePaths line ims-stage.service also carries.
 
 [Install]
 WantedBy=multi-user.target

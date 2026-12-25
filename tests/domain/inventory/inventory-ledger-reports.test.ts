@@ -62,6 +62,25 @@ test('inventoryLedgerReferenceHref maps source references to drill-through URLs'
   assert.equal(inventoryLedgerReferenceHref('ProductionOrder', 'mo-1'), '/manufacturing/mo-1')
   assert.equal(inventoryLedgerReferenceHref('StockTransfer', 'trf-1'), null)
   assert.equal(inventoryLedgerReferenceHref('Unknown', 'x'), null)
+  assert.equal(inventoryLedgerReferenceHref('WmsAsnMap', 'asn-1'), null)
+  assert.equal(inventoryLedgerReferenceHref('WmsAsnMap', 'asn-1', { sourceType: 'STOCK_TRANSFER', sourceId: 'trf-1' }), '/stock-control/transfers?transfer=trf-1#transfer-trf-1')
+  assert.equal(inventoryLedgerReferenceHref('WmsAsnMap', 'asn-1', { sourceType: 'PURCHASE_ORDER', sourceId: 'po-1' }), '/purchase-orders/po-1')
+  assert.equal(inventoryLedgerReferenceHref('WmsAsnMap', 'asn-1', { sourceType: 'STOCK_TRANSFER_LINE', sourceId: 'line-1' }), null)
+})
+
+test('getStockMovementLedgerReport links a WMS-booked transfer receipt to its transfer', async () => {
+  const product = { id: 'p1', sku: 'SKU-1', name: 'Widget', stockUnit: 'ea' }
+  const warehouse = { code: 'MAIN', name: 'Main' }
+  const client = {
+    ...movementClient([
+      { id: 'm1', type: 'TRANSFER_IN', productId: 'p1', product, fromWarehouseId: null, toWarehouseId: 'w1', fromWarehouse: null, toWarehouse: warehouse, qty: new Prisma.Decimal(1), unitCostBase: null, totalValueBase: null, referenceType: 'WmsAsnMap', referenceId: 'asn-1', note: null, createdAt: new Date('2026-01-01T00:00:00Z') },
+    ]),
+    wmsAsnMap: { async findMany() { return [{ id: 'asn-1', sourceType: 'STOCK_TRANSFER', sourceId: 'trf-1' }] } },
+  } as never
+
+  const report = await getStockMovementLedgerReport({}, { client })
+
+  assert.equal(report.rows[0]!.referenceHref, '/stock-control/transfers?transfer=trf-1#transfer-trf-1')
 })
 
 function matchesWhere(row: Record<string, unknown>, where: Record<string, unknown> | undefined): boolean {
@@ -185,8 +204,8 @@ test('getStockAdjustmentReport reason summary covers all filtered adjustments wh
 
 test('getStockTransferReport totals use the full filtered transfer set, not the display page', async () => {
   const transfers = [
-    { id: 't1', reference: 'TRF-1', status: 'IN_TRANSIT', fromWarehouse: { code: 'A', name: 'A' }, toWarehouse: { code: 'B', name: 'B' }, fromWarehouseId: 'a', toWarehouseId: 'b', dispatchedAt: new Date('2026-01-01T00:00:00Z'), completedAt: null, createdAt: new Date('2026-01-01T00:00:00Z'), lines: [{ qty: new Prisma.Decimal(10), qtyReceived: new Prisma.Decimal(0), sku: 'A', productName: 'A' }] },
-    { id: 't2', reference: 'TRF-2', status: 'RECEIVED', fromWarehouse: { code: 'A', name: 'A' }, toWarehouse: { code: 'B', name: 'B' }, fromWarehouseId: 'a', toWarehouseId: 'b', dispatchedAt: new Date('2026-01-02T00:00:00Z'), completedAt: new Date('2026-01-03T00:00:00Z'), createdAt: new Date('2026-01-02T00:00:00Z'), lines: [{ qty: new Prisma.Decimal(20), qtyReceived: new Prisma.Decimal(20), sku: 'B', productName: 'B' }] },
+    { id: 't1', reference: 'TRF-1', status: 'IN_TRANSIT', fromWarehouse: { code: 'A', name: 'A' }, toWarehouse: { code: 'B', name: 'B' }, fromWarehouseId: 'a', toWarehouseId: 'b', dispatchedAt: new Date('2026-01-01T00:00:00Z'), completedAt: null, createdAt: new Date('2026-01-01T00:00:00Z'), lines: [{ id: 'tl-1', qty: new Prisma.Decimal(10), qtyReceived: new Prisma.Decimal(0), sku: 'A', productName: 'A' }] },
+    { id: 't2', reference: 'TRF-2', status: 'RECEIVED', fromWarehouse: { code: 'A', name: 'A' }, toWarehouse: { code: 'B', name: 'B' }, fromWarehouseId: 'a', toWarehouseId: 'b', dispatchedAt: new Date('2026-01-02T00:00:00Z'), completedAt: new Date('2026-01-03T00:00:00Z'), createdAt: new Date('2026-01-02T00:00:00Z'), lines: [{ id: 'tl-2', qty: new Prisma.Decimal(20), qtyReceived: new Prisma.Decimal(20), sku: 'B', productName: 'B' }] },
   ]
   const client = {
     stockTransfer: {
@@ -200,6 +219,12 @@ test('getStockTransferReport totals use the full filtered transfer set, not the 
       async findMany() { return transfers.flatMap((transfer) => transfer.lines) },
     },
     stockMovement: {
+      async findMany() { return [] },
+    },
+    // o3d-zzgp: received is now a LANDED quantity, so the report asks for each line's
+    // WMS ASN rows. None of these lines has any, which is what keeps the figures below
+    // the same as before that change.
+    wmsAsnLineMap: {
       async findMany() { return [] },
     },
   } as never

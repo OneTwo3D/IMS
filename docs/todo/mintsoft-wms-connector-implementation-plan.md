@@ -230,6 +230,7 @@ enum WmsDiscrepancyCategory {
   BUNDLE_DERIVATION_CONFLICT
   BARCODE_CONFLICT
   BARCODE_BACKFILLED_FROM_WMS
+  INVALID_HS_CODE
 }
 
 enum WmsDiscrepancyStatus {
@@ -753,7 +754,7 @@ Phases 0–2 are the near-term target; Phases 3–7 are already sketched in `doc
 - `GET /api/Warehouse` → warehouse list
 - `POST /api/Product` and `PUT /api/Product/{id}` → product upsert; **confirm whether Mintsoft accepts the full customs/dimensions/image payload in one call and confirm barcode field name (`EAN`, `Barcode`, or other)**.
 - `GET /api/Product/StockLevels?warehouseId=...` → stock feed
-- `POST /api/ASN` + callback registration
+- `PUT /api/ASN` (there is no `POST /api/ASN`) — and **no callback registration exists**: Mintsoft has no `CallbackUrl` field anywhere in its API (o3d-vcw8, settled 2026-09-24; see `docs/mintsoft.md`)
 - `GET /api/Returns` polling
 - outbound shipment / status payloads — **confirm which order identity Mintsoft emits back** (`externalOrderNumber`, storefront order number, IMS order number, or another stable field). This determines how `orderLookupConnector` is validated in Phase 1.
 - Bundle API (or confirm there is no public bundle CRUD — gates Phase 4 scope)
@@ -809,7 +810,7 @@ Implement one shared function `runStockSyncForBinding(bindingId, triggeredBy)` t
 2. Creates a `WmsSyncJob` row with `type: 'STOCK_SYNC'`, `status: 'RUNNING'`.
 3. Calls `connector.fetchStockLevels(externalWarehouseId)`.
 4. For each returned `WmsStockLine`:
-   - resolve IMS product via `Product.findUnique({where: {sku}})` → if missing, record `UNMAPPED_SKU` discrepancy, continue.
+   - resolve IMS product via `Product.findUnique({where: {sku}})` → if missing, record a discrepancy and continue. The category depends on why it did not resolve (`classifyUnresolvedWmsSku`, 6oyu.17): a real SKU with no IMS product is `MISSING_IN_IMS` (create/import the product in IMS); a line with a blank SKU is `UNMAPPED_SKU` (no key to resolve against — fix the WMS product record).
    - load current IMS `StockLevel` for `(productId, warehouseId)`.
    - load `WmsStockSnapshot` (per `(connector, warehouseId, productId)`) — observational only, used for the diff report, not for the double-booking skip rule.
    - detect `RECEIPT_TIMING_CONFLICT` if the snapshot delta matches an open ASN's expected qty and PO line is still unreceived (join against `WmsAsnMap` + `PurchaseOrderLine.qtyReceived`).
@@ -1170,7 +1171,7 @@ No core changes needed. The `'mintsoft'` source is already supported at line 5.
 
 ### Deploy
 
-Use `scripts/deploy.sh` per memory `project_production_server.md` — never ad-hoc kill/build; apply the migration during build. Defaults are safe (plugin disabled, no bindings, no crons running).
+Use `scripts/deploy.sh` per memory `project_production_server.md` — never ad-hoc kill/build. The script builds first, then stops and drains every writer (service, stray processes, cron), and only then applies the migration; the migration is never applied while the predecessor is serving (o3d-2sm1.1). Defaults are safe (plugin disabled, no bindings, no crons running).
 
 ---
 

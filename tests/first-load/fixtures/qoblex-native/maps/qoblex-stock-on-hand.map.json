@@ -1,0 +1,230 @@
+{
+  "formatVersion": 1,
+  "source": "qoblex",
+  "datasets": {
+    "products": {
+      "rowsAboveHeader": 1,
+      "expectedHeaders": [
+        "Product",
+        "Sku",
+        "Barcode",
+        "State",
+        "Brand",
+        "Product Type",
+        "Supplier",
+        "Updated At",
+        "Moving Average Cost",
+        "Purchase Price",
+        "Wholesale Price",
+        "Retail Price",
+        "Retail Compare Price",
+        "Wholesale Compare Price",
+        "Total Cost",
+        "Quantity",
+        "Allocated Quantity",
+        "Available Quantity",
+        "Incoming Quantity",
+        "Buffer Quantity",
+        "On Back Order Quantity",
+        "Location Is Deleted",
+        "Quantity",
+        "Allocated Quantity",
+        "Available Quantity",
+        "Incoming Quantity",
+        "Buffer Quantity",
+        "Alert Level",
+        "Location Is Deleted",
+        "Quantity",
+        "Allocated Quantity",
+        "Available Quantity",
+        "Incoming Quantity",
+        "Buffer Quantity",
+        "Alert Level",
+        "Location Is Deleted",
+        "Quantity",
+        "Allocated Quantity",
+        "Available Quantity",
+        "Incoming Quantity",
+        "Buffer Quantity",
+        "Alert Level",
+        "Location Is Deleted",
+        "Quantity",
+        "Allocated Quantity",
+        "Available Quantity",
+        "Incoming Quantity",
+        "Buffer Quantity",
+        "Alert Level",
+        "Location Is Deleted",
+        "Quantity",
+        "Allocated Quantity",
+        "Available Quantity",
+        "Incoming Quantity",
+        "Buffer Quantity",
+        "Alert Level"
+      ],
+      "columns": {
+        "sku": "Sku",
+        "name": "Product",
+        "type": "Product Type",
+        "barcode": "Barcode",
+        "lifecycleStatus": "State"
+      },
+      "valueMaps": {
+        "type": {
+          "simple": "SIMPLE",
+          "variable": "VARIANT",
+          "kit": "KIT",
+          "bom": "BOM",
+          "non-inventory": "NON_INVENTORY"
+        },
+        "lifecycleStatus": {
+          "Active": "ACTIVE",
+          "Inactive": "EOL",
+          "Archived": "DRAFT"
+        }
+      },
+      "rowSelect": {
+        "column": "State",
+        "keep": [
+          "Active",
+          "Inactive",
+          "Archived"
+        ],
+        "skip": [
+          "Deleted"
+        ]
+      },
+      "nameColumn": "Product",
+      "nonStock": {
+        "column": "Product Type",
+        "value": "non-inventory"
+      },
+      "ghostRows": {
+        "column": "Product Type",
+        "ghost": "Unknown",
+        "quantityColumn": "Quantity"
+      }
+    },
+    "stock-lots": {
+      "rowsAboveHeader": 1,
+      "expectedHeaders": [
+        "Product",
+        "Sku",
+        "Barcode",
+        "State",
+        "Brand",
+        "Product Type",
+        "Supplier",
+        "Updated At",
+        "Moving Average Cost",
+        "Purchase Price",
+        "Wholesale Price",
+        "Retail Price",
+        "Retail Compare Price",
+        "Wholesale Compare Price",
+        "Total Cost",
+        "Quantity",
+        "Allocated Quantity",
+        "Available Quantity",
+        "Incoming Quantity",
+        "Buffer Quantity",
+        "On Back Order Quantity",
+        "Location Is Deleted",
+        "Quantity",
+        "Allocated Quantity",
+        "Available Quantity",
+        "Incoming Quantity",
+        "Buffer Quantity",
+        "Alert Level",
+        "Location Is Deleted",
+        "Quantity",
+        "Allocated Quantity",
+        "Available Quantity",
+        "Incoming Quantity",
+        "Buffer Quantity",
+        "Alert Level",
+        "Location Is Deleted",
+        "Quantity",
+        "Allocated Quantity",
+        "Available Quantity",
+        "Incoming Quantity",
+        "Buffer Quantity",
+        "Alert Level",
+        "Location Is Deleted",
+        "Quantity",
+        "Allocated Quantity",
+        "Available Quantity",
+        "Incoming Quantity",
+        "Buffer Quantity",
+        "Alert Level",
+        "Location Is Deleted",
+        "Quantity",
+        "Allocated Quantity",
+        "Available Quantity",
+        "Incoming Quantity",
+        "Buffer Quantity",
+        "Alert Level"
+      ],
+      "columns": {
+        "sku": "Sku",
+        "unitCost": "Moving Average Cost"
+      },
+      "constants": {
+        "currency": "GBP"
+      },
+      "rowSelect": [
+        {
+          "column": "Product Type",
+          "keep": [
+            "simple",
+            "variable",
+            "bom"
+          ],
+          "skip": [
+            "kit",
+            "non-inventory"
+          ]
+        },
+        {
+          "column": "State",
+          "keep": [
+            "Active",
+            "Inactive",
+            "Archived"
+          ],
+          "skip": [
+            "Deleted"
+          ]
+        }
+      ],
+      "wide": {
+        "blockStart": "after-label",
+        "warehouses": {
+          "1 MIL1": "MIL1",
+          "2 Cambridge Warehouse": "CBG",
+          "3 Restock": "RES",
+          "4 Quarantaine Cambridge": "QAR",
+          "5 RXT2": "RXT2"
+        },
+        "blockColumns": {
+          "qty": "Quantity"
+        },
+        "totals": {
+          "qty": "Quantity"
+        },
+        "uniqueBy": "sku"
+      },
+      "nameColumn": "Product",
+      "nonStock": {
+        "column": "Product Type",
+        "value": "non-inventory"
+      },
+      "ghostRows": {
+        "column": "Product Type",
+        "ghost": "Unknown",
+        "quantityColumn": "Quantity"
+      },
+      "blankStockIsZero": true
+    }
+  }
+}

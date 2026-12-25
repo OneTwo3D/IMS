@@ -1,9 +1,12 @@
+import { AccessDenied } from '@/components/auth/access-denied'
+import { authorizePage } from '@/lib/auth/server'
 import type { Metadata } from 'next'
 import Link from 'next/link'
 import { HardDrive, Clock, Cloud } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Card } from '@/components/ui/card'
 import { getSetting } from '@/app/actions/settings'
+import { isBackupScheduleEnabled } from '@/lib/domain/settings/backup-schedule-enabled'
 import { BackupRestore } from '@/components/settings/backup-restore'
 import { BackupScheduleSettings } from '@/components/settings/backup-schedule'
 import { BackupRemoteSettings } from '@/components/settings/backup-remote-settings'
@@ -23,6 +26,13 @@ export default async function BackupSettingsPage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>
 }) {
+  // o3d-512h: page-level authorization. The (dashboard) layout establishes only
+  // AUTHENTICATION, and the sidebar hiding a link is not a boundary — without
+  // this, any authenticated role that types the URL renders the page and its
+  // reads run. Must stay the FIRST statement so a denial performs no read.
+  const gate = await authorizePage('settings')
+  if (!gate.authorized) return <AccessDenied permission={gate.permission} />
+
   const params = await searchParams
   const raw = typeof params.tab === 'string' ? params.tab : undefined
   const activeTab: Tab = TABS.some((t) => t.key === raw) ? (raw as Tab) : 'backup'
@@ -97,6 +107,7 @@ export default async function BackupSettingsPage({
           <BackupRemoteSettings
             s3={storageData.s3}
             sftp={storageData.sftp}
+            encryptionEnabled={storageData.encryptionEnabled}
           />
         </Card>
       )}
@@ -109,14 +120,17 @@ export default async function BackupSettingsPage({
 // ---------------------------------------------------------------------------
 
 async function loadSchedule() {
-  const [schedEnabled, schedDays, schedMax, schedUpload] = await Promise.all([
-    getSetting('backup_schedule_enabled'),
+  // The switch shows what the SCHEDULER will do, resolved exactly as the crontab resolves it
+  // (Codex r20 HIGH). Reading `backup_schedule_enabled` alone meant that on an installation whose
+  // two enablement rows had diverged, this screen could show ON over a job with no cron line at all.
+  const [enabled, schedDays, schedMax, schedUpload] = await Promise.all([
+    isBackupScheduleEnabled(getSetting),
     getSetting('backup_retention_days'),
     getSetting('backup_max_count'),
     getSetting('backup_auto_upload'),
   ])
   return {
-    enabled: schedEnabled === 'true',
+    enabled,
     retentionDays: schedDays ?? '30',
     maxCount: schedMax ?? '10',
     autoUpload: schedUpload ?? '',
@@ -131,7 +145,7 @@ function maskSecret(value: string | null | undefined): { masked: string; hasValu
 async function loadStorage() {
   const [
     s3Endpoint, s3Region, s3Bucket, s3AccessKey, s3SecretKey, s3Prefix,
-    sftpHost, sftpPort, sftpUser, sftpPassword, sftpKey, sftpFingerprint, sftpPath,
+    sftpHost, sftpPort, sftpUser, sftpPassword, sftpKey, sftpFingerprint, sftpPath, encryption,
   ] = await Promise.all([
     getSetting('backup_s3_endpoint'),
     getSetting('backup_s3_region'),
@@ -146,6 +160,7 @@ async function loadStorage() {
     getSetting('backup_sftp_private_key'),
     getSetting('backup_sftp_host_fingerprint'),
     getSetting('backup_sftp_path'),
+    getSetting('backup_remote_encryption_enabled'),
   ])
 
   const s3SecretMasked = maskSecret(s3SecretKey)
@@ -153,6 +168,7 @@ async function loadStorage() {
   const sftpKeyMasked = maskSecret(sftpKey)
 
   return {
+    encryptionEnabled: encryption === 'true',
     s3: {
       endpoint: s3Endpoint ?? '',
       region: s3Region ?? '',

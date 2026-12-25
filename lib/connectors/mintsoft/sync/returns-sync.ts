@@ -1,6 +1,8 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
+import { toWmsMutationEventRow } from '@/lib/domain/wms/mutation-audit'
+import { scrubWmsError } from '@/lib/domain/wms/error-scrub'
 import { getWmsConnector } from '@/lib/connectors/wms/registry'
 import type { WmsReturnRecord } from '@/lib/connectors/wms/types'
 import { resolveOrderForExternalFulfillment } from '@/lib/fulfillment/external-fulfillment'
@@ -9,6 +11,8 @@ type ReturnsBinding = {
   id: string
   externalWarehouseId: string
   warehouseId: string
+  /** Null = returns go to the binding's own warehouse. */
+  returnsWarehouseId: string | null
   returnsMode: 'DISABLED' | 'POLL' | 'WEBHOOK'
   active: boolean
   connection: {
@@ -71,6 +75,16 @@ export function isMintsoftReturnFullyMatched(params: {
   return Boolean(params.orderId && params.productId && params.bindingId)
 }
 
+/**
+ * The IMS warehouse a binding's returns arrive at: its configured returns warehouse, else the binding's own warehouse (today's behaviour).
+ * Only the returns inbox uses this; stock sync, align-down and dispatch keep reading `warehouseId`.
+ */
+export function resolveBindingReturnsWarehouseId(binding: { warehouseId: string; returnsWarehouseId?: string | null } | null | undefined): string | null {
+  if (!binding) return null
+  return binding.returnsWarehouseId ?? binding.warehouseId
+}
+
+/** `bindingWarehouseId` is the binding's EFFECTIVE returns warehouse (resolveBindingReturnsWarehouseId). */
 export function resolveMintsoftReturnWarehouseId(params: {
   existingStatus: string | null
   existingWarehouseId: string | null
@@ -95,21 +109,83 @@ export function selectMintsoftReturnBinding(
   return bindings.length === 1 ? bindings[0] ?? null : null
 }
 
+export type MintsoftReturnFailureState = { earliestFailedReceivedAt: Date | null; replayFullWindow: boolean }
+
+/** Fold one failed return into the run's failure state: the earliest parseable failure is kept; an unplaceable one holds the cursor. */
+export function recordMintsoftReturnFailure(state: MintsoftReturnFailureState, receivedAt: string | null, notAfter?: Date): MintsoftReturnFailureState {
+  const failedAt = parseReceivedAt(receivedAt)
+  // A received time after the run's own start is impossible: timestamp skew (offsetless local time), so it is not trusted and holds the cursor.
+  if (!failedAt || (notAfter && failedAt > notAfter)) return { ...state, replayFullWindow: true }
+  if (!state.earliestFailedReceivedAt || failedAt < state.earliestFailedReceivedAt) {
+    return { ...state, earliestFailedReceivedAt: failedAt }
+  }
+  return state
+}
+
+export type MintsoftReturnInboxSaved = { id: string; productId: string | null; sku: string | null; erasedAt: Date | null }
+export type MintsoftReturnInboxLockedRow = { status: string; warehouseId: string | null } | null
+export type MintsoftReturnInboxWriteResult = MintsoftReturnInboxSaved & { outcome: 'written' | 'unchanged' }
+
+/**
+ * Writes the inbox row for one polled return, deciding on the status read UNDER the row lock. A RESTOCKED row is frozen (stock is booked against its
+ * product, order and warehouse, and the refund cover reads them): nothing is written. Every other status gets development's full refresh, which
+ * keeps the row's status.
+ */
+export async function writeMintsoftReturnInboxRow(
+  tx: Pick<Prisma.TransactionClient, 'wmsReturnsInbox'>,
+  input: {
+    inboxKey: Prisma.WmsReturnsInboxWhereUniqueInput
+    locked: MintsoftReturnInboxLockedRow
+    create: Prisma.WmsReturnsInboxUncheckedCreateInput
+    bindingWarehouseId: string | null
+    now: Date
+  },
+): Promise<MintsoftReturnInboxWriteResult> {
+  const select = { id: true, productId: true, sku: true, erasedAt: true }
+  if (input.locked?.status === 'RESTOCKED') {
+    const row = await tx.wmsReturnsInbox.findUnique({ where: input.inboxKey, select })
+    if (row) return { ...row, outcome: 'unchanged' }
+  }
+  const fields: Prisma.WmsReturnsInboxUncheckedUpdateInput = { ...input.create }
+  delete fields.connector
+  delete fields.externalReturnId
+  delete fields.status
+  const saved = await tx.wmsReturnsInbox.upsert({
+    where: input.inboxKey,
+    create: input.create,
+    update: {
+      ...fields,
+      warehouseId: resolveMintsoftReturnWarehouseId({
+        existingStatus: input.locked?.status ?? null,
+        existingWarehouseId: input.locked?.warehouseId ?? null,
+        bindingWarehouseId: input.bindingWarehouseId,
+      }),
+      updatedAt: input.now,
+    },
+    select,
+  })
+  return { id: saved.id, productId: saved.productId, sku: saved.sku, erasedAt: saved.erasedAt, outcome: 'written' }
+}
+
 export function resolveMintsoftReturnsNextCursor(params: {
   since: Date
   startedAt: Date
   earliestFailedReceivedAt: Date | null
   replayFullWindow: boolean
 }): Date {
-  if (params.replayFullWindow) {
-    return params.startedAt
-  }
+  // A failed return with no parseable timestamp cannot be placed on the timeline: hold the cursor where it was (the previous cursor is
+  // since + overlap) so every return in the window is polled again. Never move it forward past anything that failed.
+  const previousCursor = new Date(params.since.getTime() + RETURNS_SYNC_OVERLAP_MS)
+  const hasFailure = params.replayFullWindow || params.earliestFailedReceivedAt != null
+  if (!hasFailure) return params.startedAt
+  let next = params.startedAt
+  if (params.replayFullWindow && previousCursor < next) next = previousCursor
+  if (params.earliestFailedReceivedAt && params.earliestFailedReceivedAt < next) next = params.earliestFailedReceivedAt
+  // The floor applies on every path: never earlier than the previous cursor (the same window already returns the failure again).
+  const floor = previousCursor < params.startedAt ? previousCursor : params.startedAt
+  if (next < floor) next = floor
 
-  if (params.earliestFailedReceivedAt && params.earliestFailedReceivedAt < params.startedAt) {
-    return params.earliestFailedReceivedAt
-  }
-
-  return params.startedAt
+  return next
 }
 
 export async function resolveMintsoftReturnOrder(
@@ -139,6 +215,7 @@ async function getReturnsBindings(): Promise<ReturnsBinding[]> {
       id: true,
       externalWarehouseId: true,
       warehouseId: true,
+      returnsWarehouseId: true,
       returnsMode: true,
       active: true,
       connection: {
@@ -273,6 +350,53 @@ export function mapMintsoftReturnsInboxRow(row: {
   }
 }
 
+/**
+ * The sync-log row for a return that FAILED. Neither log row carries the raw warehouse record any more (only the return id); before that, a row carried it only when the return's effective order
+ * (the order its reference resolves to, or the one its inbox row is already linked to) is NOT erased, decided under that order's lock in the
+ * same transaction that writes the row. If the effective order cannot be determined (a lookup fails), the payload is left out: an error
+ * row must never be the way a name or address gets back in.
+ */
+async function writeReturnsErrorLog(jobId: string, record: WmsReturnRecord, error: unknown): Promise<void> {
+  let candidates: string[] = []
+  let determined = true
+  let markedErased = false
+  try {
+    const order = await resolveMintsoftReturnOrder(record.orderReference)
+    const row = await db.wmsReturnsInbox.findUnique({
+      where: { connector_externalReturnId: { connector: 'mintsoft', externalReturnId: record.externalReturnId } },
+      select: { orderId: true, erasedAt: true },
+    })
+    // The erasure's marker never goes away, so reading it outside the transaction is safe.
+    if (row?.erasedAt) markedErased = true
+    candidates = [...new Set([order?.id, row?.orderId].filter((id): id is string => Boolean(id)))].sort()
+  } catch {
+    determined = false
+  }
+  await db.$transaction(async (tx) => {
+    let erased = !determined || markedErased
+    for (const candidate of candidates) {
+      await tx.$queryRaw`SELECT id FROM "sales_orders" WHERE id = ${candidate} FOR UPDATE`
+      if ((await tx.salesOrder.findUnique({ where: { id: candidate }, select: { erasedAt: true } }))?.erasedAt) erased = true
+    }
+    await tx.wmsSyncLog.create({
+      data: {
+        jobId,
+        sku: trimToNull(record.sku),
+        productId: null,
+        action: 'error',
+        // For an erased OR undetermined effective order the reason is a fixed, identity-free line naming only the error CLASS: a parser or driver
+        // message can echo the rejected value, which is exactly the name or address that was erased.
+        reason: erased
+          ? `Return rejected: ${error instanceof Error ? error.name : 'UnknownError'}`
+          : scrubWmsError(error, 'Mintsoft returns sync error'),
+        // The raw warehouse record is NOT copied into the sync log (it holds the recipient; nothing reads it here, and the returns inbox keeps its own
+        // rawPayload for review). Only the return id, which is a reference and not personal data.
+        payload: (erased ? {} : { externalReturnId: record.externalReturnId }) as Prisma.InputJsonValue,
+      },
+    })
+  })
+}
+
 export async function runMintsoftReturnsSync(triggeredBy: string): Promise<MintsoftReturnsSyncResult> {
   const bindings = await getReturnsBindings()
   if (bindings.length === 0) {
@@ -318,7 +442,6 @@ export async function runMintsoftReturnsSync(triggeredBy: string): Promise<Mints
     skipped: 0,
     errors: 0,
   }
-  const logRows: Prisma.WmsSyncLogCreateManyInput[] = []
   let createdCount = 0
   let updatedCount = 0
   let maxReceivedAtSeen: Date | null = null
@@ -344,7 +467,7 @@ export async function runMintsoftReturnsSync(triggeredBy: string): Promise<Mints
         ])
         const binding = selectMintsoftReturnBinding(record, bindings)
         const reference = trimToNull(record.orderReference)
-        const reason = trimToNull(record.reason)
+        const reasonText = trimToNull(record.reason)
         const qty = record.qty == null ? null : new Prisma.Decimal(record.qty)
         const receivedAt = parseReceivedAt(record.receivedAt)
         const now = new Date()
@@ -352,13 +475,9 @@ export async function runMintsoftReturnsSync(triggeredBy: string): Promise<Mints
           maxReceivedAtSeen = receivedAt
         }
 
+        const inboxKey = { connector_externalReturnId: { connector: 'mintsoft', externalReturnId: record.externalReturnId } }
         const existing = await db.wmsReturnsInbox.findUnique({
-          where: {
-            connector_externalReturnId: {
-              connector: 'mintsoft',
-              externalReturnId: record.externalReturnId,
-            },
-          },
+          where: inboxKey,
           select: {
             id: true,
             status: true,
@@ -366,57 +485,89 @@ export async function runMintsoftReturnsSync(triggeredBy: string): Promise<Mints
           },
         })
 
-        const saved = await db.wmsReturnsInbox.upsert({
-          where: {
-            connector_externalReturnId: {
+        // ONE TRANSACTION: the order lock(s), the erasure marker and the inbox write. A return for an ERASED order is recorded (its structured
+        // columns reconcile the warehouse), but the warehouse's free text and raw payload are NOT read back in: the warehouse still holds the
+        // person's details, and re-reading them would undo the erasure. The decision is made on the EFFECTIVE order, locked first (order, then
+        // the inbox row: the erasure's own order, customer -> orders -> linked rows): the order this delivery resolves to, or, when it
+        // resolves to none (a redelivery with a missing order reference), the order the inbox row is ALREADY linked to. An established link is
+        // never cleared by an unresolved delivery.
+        let frozen = false
+        await db.$transaction(async (tx) => {
+          const current = await tx.wmsReturnsInbox.findUnique({ where: inboxKey, select: { orderId: true, erasedAt: true } })
+          const effectiveOrderId = order?.id ?? current?.orderId ?? null
+          const candidates = [...new Set([order?.id, current?.orderId].filter((id): id is string => Boolean(id)))].sort()
+          // A row an erasure cleared stays erased whatever the order resolves to now (the warehouse's reference may no longer resolve to the erased order).
+          let orderErased = current?.erasedAt != null
+          for (const candidate of candidates) {
+            await tx.$queryRaw`SELECT id FROM "sales_orders" WHERE id = ${candidate} FOR UPDATE`
+            if ((await tx.salesOrder.findUnique({ where: { id: candidate }, select: { erasedAt: true } }))?.erasedAt) orderErased = true
+          }
+          // THE INBOX ROW IS LOCKED TOO (after the orders, the erasure's own order: orders, then linked rows) and its marker re-read under that lock: a return with no
+          // order link has no order lock to wait on, and an erasure committing after the unlocked read above would otherwise be missed.
+          const lockedRow = await tx.$queryRaw<Array<{ erasedAt: Date | null; status: string; warehouseId: string | null }>>`SELECT "erasedAt", "status"::text AS "status", "warehouseId" FROM "wms_returns_inbox" WHERE "connector" = 'mintsoft' AND "externalReturnId" = ${record.externalReturnId} FOR UPDATE`
+          if (lockedRow[0]?.erasedAt) orderErased = true
+          const reason = orderErased ? null : reasonText
+          const rawPayload = (orderErased ? {} : (record.raw ?? {})) as Prisma.InputJsonValue
+          const saved = await writeMintsoftReturnInboxRow(tx, {
+            inboxKey,
+            locked: lockedRow[0] ?? null,
+            create: {
               connector: 'mintsoft',
               externalReturnId: record.externalReturnId,
+              orderId: effectiveOrderId,
+              productId: product?.id ?? null,
+              sku: trimToNull(record.sku),
+              qty,
+              reason,
+              reference,
+              warehouseId: resolveBindingReturnsWarehouseId(binding),
+              receivedAt,
+              rawPayload,
+              status: 'NEW',
             },
-          },
-          create: {
-            connector: 'mintsoft',
-            externalReturnId: record.externalReturnId,
-            orderId: order?.id ?? null,
-            productId: product?.id ?? null,
-            sku: trimToNull(record.sku),
-            qty,
-            reason,
-            reference,
-            warehouseId: binding?.warehouseId ?? null,
-            receivedAt,
-            rawPayload: (record.raw ?? {}) as Prisma.InputJsonValue,
-            status: 'NEW',
-          },
-          update: {
-            orderId: order?.id ?? null,
-            productId: product?.id ?? null,
-            sku: trimToNull(record.sku),
-            qty,
-            reason,
-            reference,
-            warehouseId: resolveMintsoftReturnWarehouseId({
-              existingStatus: existing?.status ?? null,
-              existingWarehouseId: existing?.warehouseId ?? null,
-              bindingWarehouseId: binding?.warehouseId ?? null,
+            bindingWarehouseId: resolveBindingReturnsWarehouseId(binding),
+            now,
+          })
+          frozen = saved.outcome === 'unchanged'
+          // THE SYNC LOG ROW IS WRITTEN IN THIS SAME TRANSACTION, under the same order lock, with the same decision: a log row used to carry the raw
+          // warehouse payload only when the effective order is NOT erased. For an erased order it carries identity-free structured fields only.
+          await tx.wmsSyncLog.create({
+            data: {
+              jobId: job.id,
+              sku: saved.sku,
+              productId: saved.productId,
+              action: saved.outcome === 'unchanged' ? 'noop' : existing ? 'updated' : 'created',
+              reason: [
+                order ? null : 'ORDER_UNMATCHED',
+                product ? null : 'SKU_UNMATCHED',
+                binding ? null : 'WAREHOUSE_UNMATCHED',
+              ].filter(Boolean).join(',') || 'MATCHED',
+              // No raw warehouse record in the log: see writeReturnsErrorLog. The inbox row above keeps it for review.
+              payload: (orderErased ? {} : { externalReturnId: record.externalReturnId }) as Prisma.InputJsonValue,
+            },
+          })
+          // THE AUDIT EVENT TOO, in this transaction: it carries the reason, so it is written under the same lock and with the same decision.
+          // A row that was not written (restocked) gets no audit event: it would claim values the row does not have.
+          if (saved.outcome !== 'unchanged') await tx.wmsMutationEvent.create({
+            data: toWmsMutationEventRow({
+              connector: 'mintsoft', direction: 'INBOUND', action: 'return_inbox', outcome: 'SUCCEEDED',
+              entityType: 'RETURN', entityId: saved.id, externalId: record.externalReturnId, jobId: job.id,
+              summary: existing
+                ? `Mintsoft return ${record.externalReturnId} updated in the returns inbox`
+                : `Mintsoft return ${record.externalReturnId} staged in the returns inbox`,
+              before: lockedRow[0] ? { status: lockedRow[0].status, warehouseId: lockedRow[0].warehouseId } : null,
+              after: { warehouseId: resolveBindingReturnsWarehouseId(binding), sku: saved.sku, qty, reason: saved.erasedAt ? null : reason, reference, orderMatched: Boolean(order), productMatched: Boolean(product) },
+              triggeredBy: 'returns-sync',
             }),
-            receivedAt,
-            rawPayload: (record.raw ?? {}) as Prisma.InputJsonValue,
-            updatedAt: now,
-          },
-          select: {
-            id: true,
-            productId: true,
-            sku: true,
-          },
+          })
         })
 
         if (existing) {
-          updatedCount += 1
+          if (!frozen) updatedCount += 1
         } else {
           createdCount += 1
           counters.corrected += 1
         }
-
         const fullyMatched = isMintsoftReturnFullyMatched({
           orderId: order?.id ?? null,
           productId: product?.id ?? null,
@@ -427,41 +578,15 @@ export async function runMintsoftReturnsSync(triggeredBy: string): Promise<Mints
         } else {
           counters.mismatched += 1
         }
-
-        logRows.push({
-          jobId: job.id,
-          sku: saved.sku,
-          productId: saved.productId,
-          action: existing ? 'updated' : 'created',
-          reason: [
-            order ? null : 'ORDER_UNMATCHED',
-            product ? null : 'SKU_UNMATCHED',
-            binding ? null : 'WAREHOUSE_UNMATCHED',
-          ].filter(Boolean).join(',') || 'MATCHED',
-          payload: (record.raw ?? {}) as Prisma.InputJsonValue,
-        })
       } catch (error) {
         counters.errors += 1
-        const failedReceivedAt = parseReceivedAt(record.receivedAt)
-        if (failedReceivedAt && (!earliestFailedReceivedAt || failedReceivedAt < earliestFailedReceivedAt)) {
-          earliestFailedReceivedAt = failedReceivedAt
-        } else {
-          replayFullWindow = true
-        }
-        logRows.push({
-          jobId: job.id,
-          sku: trimToNull(record.sku),
-          productId: null,
-          action: 'error',
-          reason: error instanceof Error ? error.message : 'Mintsoft returns sync error',
-          payload: (record.raw ?? {}) as Prisma.InputJsonValue,
-        })
+        const failures = recordMintsoftReturnFailure({ earliestFailedReceivedAt, replayFullWindow }, record.receivedAt, startedAt)
+        earliestFailedReceivedAt = failures.earliestFailedReceivedAt
+        replayFullWindow = failures.replayFullWindow
+        await writeReturnsErrorLog(job.id, record, error)
       }
     }
 
-    if (logRows.length > 0) {
-      await db.wmsSyncLog.createMany({ data: logRows })
-    }
 
     const status: 'SUCCEEDED' | 'PARTIAL' = counters.errors > 0 ? 'PARTIAL' : 'SUCCEEDED'
     const nextCursor = resolveMintsoftReturnsNextCursor({
@@ -503,7 +628,7 @@ export async function runMintsoftReturnsSync(triggeredBy: string): Promise<Mints
       errors: counters.errors,
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Mintsoft returns sync failed'
+    const message = scrubWmsError(error, 'Mintsoft returns sync failed')
     await completeReturnsJob(job.id, 'FAILED', counters, buildReturnsSummary({
       bindingCount: bindings.length,
       since,

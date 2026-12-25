@@ -18,6 +18,17 @@ If a changed migration intentionally uses one of the risky patterns below, add a
 
 Allowed marker patterns are `RENAME COLUMN`, `DROP COLUMN`, `ADD COLUMN NOT NULL`, and `NOT VALID`. Markers are per-pattern; a `RENAME COLUMN` marker does not suppress an unsafe `ADD COLUMN NOT NULL` in the same file. Avoid broad markers. The marker is a reviewer sign-off escape hatch, not a way to skip the rollout plan.
 
+## Expand-only marker (production deploy)
+
+The production blue/green deploy (`deploy/bin/deploy.sh`) keeps the previous release serving while the new one migrates, so it refuses (exit 3) any pending migration whose FIRST line is not the comment `-- expand-only`. `npm run check:migration-conventions` enforces the same rule in CI for every migration ADDED relative to the base branch (a migration renamed or copied into a new `prisma/migrations/<name>/migration.sql` path counts as added), so a missing marker fails the PR instead of forcing a maintenance deploy at release time. The first line is taken from the file as committed, untrimmed (as `head -n 1` would), so a leading blank line or space before the marker fails here as it does in the deploy. Existing migrations are not examined.
+
+```sql
+-- expand-only
+ALTER TABLE "products" ADD COLUMN "note" TEXT;
+```
+
+The recogniser is not duplicated: the check reads the `grep -Eq` pattern out of `LIST_MIGRATIONS_SCRIPT` in `deploy/bin/lib.sh`, which is the very script the deploy runs, so the two cannot drift. A migration that is genuinely contract (destructive) and will ship alone as a maintenance deploy (`--allow-contract-migration --maintenance`) carries a line `-- contract-migration: <reason>` instead; the deploy still treats it as non-expand-only.
+
 ## NOT NULL add-column
 
 Do not add a required column to an existing table with no default:
@@ -86,3 +97,7 @@ Never drop a column in the same deploy that removes the last app-code reference 
 3. Drop the column in a later migration.
 
 For historical connector fields, keep generic selectors/view models in app code so future connector work does not reintroduce direct dependency on deprecated column names.
+
+## `LIKE ... ESCAPE '\'` and `standard_conforming_strings`
+
+A migration that matches a literal underscore with `LIKE 'prefix\_%' ESCAPE '\'` (the two connector-purge migrations `20261122140000_purge_retired_accounting_settings` and `20261126120000_purge_retired_storefront_wms_settings`, and `20261107150000_erasure_raw_payload_projection`) reads `'\'` as a single backslash **only while `standard_conforming_strings` is `on`**. That is PostgreSQL's default since 9.1 and what every supported server (16 and 17) ships with. With it `off`, a backslash inside a plain string literal is an escape character, so `'\'` would swallow the closing quote and the statement would fail to parse (a loud failure, not a silent mis-match); `prisma migrate deploy` and the installer's own SQL (`scripts/install.sh` sets it `on`) run with it on. Applied migrations are not edited. A new migration that needs the pattern should either rely on the default as these do, or use `ESCAPE E'\\'`, which means the same under both settings.

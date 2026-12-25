@@ -1,9 +1,17 @@
 'use client'
 
-import { useState, useTransition, useEffect } from 'react'
+import { useSavedColumns } from '@/lib/react/use-saved-columns'
+import { SAVED_COLUMNS_KEYS, parseColumnList } from '@/lib/ui/saved-columns'
+import { INVOICING_STATE_LABELS, INVOICING_STATES, type InvoicingState } from '@/lib/domain/sales/invoicing-state-labels'
+import { useState, useEffect } from 'react'
 import Link from 'next/link'
-import type { SoRow, SoStatus } from '@/app/actions/sales'
-import { getSalesOrders } from '@/app/actions/sales'
+import { useRouter, usePathname, useSearchParams } from 'next/navigation'
+import { summariseFulfilment, FULFILMENT_TONE_CLASS } from '@/lib/domain/sales/fulfilment-summary'
+import type { SoListResult, SoRow, SoStatus } from '@/app/actions/sales'
+import { PaginationBar } from '@/components/ui/pagination-bar'
+import { ArchivedBadge, OrderListSummary } from '@/components/lists/order-list-summary'
+import { orderListHref, shouldResyncSearchInput, withSearchQuery, type OrderListUrlState } from '@/lib/domain/lists/order-list-url'
+import { WmsOrderStatusChip } from '@/components/sales/wms-order-status-chip'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
@@ -15,6 +23,9 @@ import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatMoney } from '@/lib/utils'
 import { countryName } from '@/lib/countries'
+import { SoBulkActionBar } from '@/components/sales/so-bulk-actions'
+import { StatusBadge } from '@/components/ui/status-badge'
+import { AwaitingPaymentBadge } from '@/components/sales/awaiting-payment-badge'
 
 const STATUS_LABELS: Record<SoStatus, string> = {
   DRAFT: 'Draft',
@@ -28,27 +39,11 @@ const STATUS_LABELS: Record<SoStatus, string> = {
   COMPLETED: 'Completed',
   DELIVERED: 'Delivered',
   CANCELLED: 'Cancelled',
-  REFUNDED: 'Refunded',
-  PARTIALLY_REFUNDED: 'Part. Refunded',
 }
 
-const STATUS_CLASS: Record<SoStatus, string> = {
-  DRAFT: 'bg-gray-100 text-gray-800 border-gray-200 dark:bg-gray-800 dark:text-gray-200',
-  PENDING_PAYMENT: 'bg-yellow-100 text-yellow-800 border-yellow-200 dark:bg-yellow-900 dark:text-yellow-200',
-  ON_HOLD: 'bg-muted text-muted-foreground border-muted',
-  PROCESSING: 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-900 dark:text-blue-200',
-  ALLOCATED: 'bg-cyan-100 text-cyan-800 border-cyan-200 dark:bg-cyan-900 dark:text-cyan-200',
-  PICKING: 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-900 dark:text-blue-200',
-  PACKING: 'bg-indigo-100 text-indigo-800 border-indigo-200 dark:bg-indigo-900 dark:text-indigo-200',
-  SHIPPED: 'bg-purple-100 text-purple-800 border-purple-200 dark:bg-purple-900 dark:text-purple-200',
-  COMPLETED: 'bg-green-100 text-green-800 border-green-200 dark:bg-green-900 dark:text-green-200',
-  DELIVERED: 'bg-emerald-100 text-emerald-800 border-emerald-200 dark:bg-emerald-900 dark:text-emerald-200',
-  CANCELLED: 'text-destructive border-destructive/30',
-  REFUNDED: 'bg-red-100 text-red-800 border-red-200 dark:bg-red-900 dark:text-red-200',
-  PARTIALLY_REFUNDED: 'bg-orange-100 text-orange-800 border-orange-200 dark:bg-orange-900 dark:text-orange-200',
-}
 
-const FILTER_STATUSES: SoStatus[] = ['DRAFT', 'PENDING_PAYMENT', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED']
+const INVOICING_FILTERS: readonly InvoicingState[] = INVOICING_STATES
+const FILTER_STATUSES: SoStatus[] = ['DRAFT', 'PENDING_PAYMENT', 'ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED']
 
 function timeAgo(iso: string): string {
   const diff = Date.now() - new Date(iso).getTime()
@@ -66,7 +61,7 @@ function timeAgo(iso: string): string {
 
 type ColKey = 'order' | 'customer' | 'status' | 'total' | 'warehouse' | 'created' | 'items'
   | 'source' | 'country' | 'payment' | 'shipping' | 'orderDate' | 'shippedDate'
-  | 'deliveredDate' | 'invoiceStatus' | 'stockStatus' | 'cogs' | 'profit'
+  | 'deliveredDate' | 'invoiceStatus' | 'stockStatus' | 'cogs' | 'profit' | 'wms' | 'wmsPush'
 
 type ColDef = { key: ColKey; label: string; align?: 'right' }
 
@@ -89,33 +84,63 @@ const ALL_COLUMNS: ColDef[] = [
   { key: 'stockStatus', label: 'Stock Status' },
   { key: 'cogs', label: 'COGS', align: 'right' },
   { key: 'profit', label: 'Profit %', align: 'right' },
+  { key: 'wms', label: 'WMS Status' },
+  { key: 'wmsPush', label: 'WMS Dispatch' },
 ]
 
-const DEFAULT_VISIBLE: ColKey[] = ['order', 'customer', 'status', 'total', 'warehouse', 'created', 'items']
-const FIXED_COLS: ColKey[] = ['order']
-const LS_KEY = 'so-list-cols'
-
-function loadCols(): ColKey[] {
-  if (typeof window === 'undefined') return DEFAULT_VISIBLE
-  try {
-    const raw = localStorage.getItem(LS_KEY)
-    if (raw) {
-      const arr = JSON.parse(raw) as string[]
-      const valid = ALL_COLUMNS.map((c) => c.key)
-      const filtered = arr.filter((k) => valid.includes(k as ColKey)) as ColKey[]
-      if (filtered.length > 0) return filtered
-    }
-  } catch { /* ignore */ }
-  return DEFAULT_VISIBLE
+const WMS_PUSH_TONE: Record<string, string> = {
+  SYNCED: 'bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200',
+  PENDING_CREATE: 'bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200',
+  HELD: 'bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200',
+  CANCELLED: 'bg-muted text-muted-foreground',
+  DEAD_LETTER: 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200',
+  PRE_CUTOVER: 'bg-muted text-muted-foreground',
 }
+const WMS_PUSH_LABEL: Record<string, string> = {
+  SYNCED: 'Pushed', PENDING_CREATE: 'Queued', PENDING_CANCEL: 'Cancelling', HELD: 'Held', CANCELLED: 'Cancelled', DEAD_LETTER: 'Failed', PRE_CUTOVER: 'Pre-cutover (bridge)',
+  // o3d-92fu: the payload could not be built from this order's own data — no push was attempted.
+  VALIDATION_FAILED: 'Payload invalid',
+}
+
+const DEFAULT_VISIBLE: ColKey[] = ['order', 'customer', 'status', 'total', 'warehouse', 'created', 'items']
+const COLUMN_KEYS = ALL_COLUMNS.map((c) => c.key)
+const FIXED_COLS: ColKey[] = ['order']
 
 // ---------------------------------------------------------------------------
 // Derivations
 // ---------------------------------------------------------------------------
 
+function FulfilmentChip({ so }: { so: SoRow }) {
+  const f = summariseFulfilment(so.status, so.shipmentStatuses, so.shipmentOutstandingQty)
+  if (!f) return null
+  return (
+    <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${FULFILMENT_TONE_CLASS[f.tone]}`}>
+      {f.label}
+    </span>
+  )
+}
+
+/** A quote is a draft with a flag: the badges say so, and say when its validity date has passed. */
+function QuoteBadges({ so }: { so: SoRow }) {
+  return (
+    <>
+      <span className="inline-flex items-center rounded-full border border-blue-300 bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-800 dark:border-blue-800 dark:bg-blue-950 dark:text-blue-200" title={so.quoteValidUntil ? `Valid until ${so.quoteValidUntil}` : undefined}>
+        Quote
+      </span>
+      {so.quoteExpired && (
+        <span className="inline-flex items-center rounded-full border border-red-300 bg-red-50 px-2 py-0.5 text-xs font-medium text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200" title={`Expired on ${so.quoteValidUntil}`}>
+          Expired
+        </span>
+      )}
+    </>
+  )
+}
+
 function invoiceStatus(so: SoRow): { label: string; cls: string } {
-  if (so.status === 'REFUNDED') return { label: 'Refunded', cls: 'bg-red-100 text-red-800' }
-  if (so.status === 'PARTIALLY_REFUNDED') return { label: 'Part. Refunded', cls: 'bg-orange-100 text-orange-800' }
+  // Refund state is orthogonal to the lifecycle status now — read refundStatus.
+  if (so.refundStatus === 'FULL') return { label: 'Refunded', cls: 'bg-red-100 text-red-800' }
+  if (so.refundStatus === 'PARTIAL') return { label: 'Part. Refunded', cls: 'bg-orange-100 text-orange-800' }
+  if (so.paidAt && so.paymentRemovedForeign) return { label: 'Part paid', cls: 'bg-amber-100 text-amber-800' }
   if (so.paidAt) return { label: 'Paid', cls: 'bg-green-100 text-green-800' }
   if (so.invoiceNumber) return { label: 'Invoiced', cls: 'bg-purple-100 text-purple-800' }
   return { label: 'Pending', cls: 'bg-gray-100 text-gray-800' }
@@ -138,14 +163,14 @@ function stockStatus(status: SoStatus): string {
 // ---------------------------------------------------------------------------
 
 type Props = {
-  initialOrders: SoRow[]
+  list: SoListResult
   currencySymbols?: Record<string, string>
   currencyPositions?: Record<string, 'PREFIX' | 'POSTFIX'>
+  /** This browser's saved column choice, read from its cookie by the page. */
+  savedColumns?: string | null
 }
 
-const COMPLETED_STATUSES: SoStatus[] = ['COMPLETED', 'DELIVERED']
-
-export function SoListClient({ initialOrders, currencySymbols = {}, currencyPositions = {} }: Props) {
+export function SoListClient({ list, currencySymbols = {}, currencyPositions = {}, savedColumns = null }: Props) {
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const fmtDate = (iso: string | null) => (iso ? formatDateTime(iso, { day: 'numeric', month: 'short', year: 'numeric' }) : '—')
@@ -153,21 +178,61 @@ export function SoListClient({ initialOrders, currencySymbols = {}, currencyPosi
   const symPos = (code: string) => currencyPositions[code] ?? (code === baseCurrency.code ? baseCurrency.symbolPosition : undefined)
   const fmtForeign = (value: number, code: string) => formatMoney(value, sym(code), symPos(code))
   const fmtBase = (value: number) => formatMoney(value, baseCurrency.symbol, baseCurrency.symbolPosition)
-  const [search, setSearch] = useState('')
-  const [statusFilters, setStatusFilters] = useState<Set<SoStatus>>(new Set())
-  const [completedOrders, setCompletedOrders] = useState<SoRow[] | null>(null)
-  const [fetching, startFetch] = useTransition()
+  // Search, status filter and page live in the URL and run in the database (all orders, not the newest 200).
+  const router = useRouter()
+  const pathname = usePathname()
+  const searchParams = useSearchParams()
+  const urlState: OrderListUrlState = {
+    q: searchParams.get('q') ?? '',
+    statuses: (searchParams.get('status') ?? '').split(',').filter(Boolean),
+    invoicing: (searchParams.get('invoicing') ?? '').split(',').filter(Boolean),
+    page: list.page,
+    showCompleted: searchParams.get('completed') === '1',
+    includeArchived: searchParams.get('archived') === '1',
+    invoiced: false,
+    returned: false,
+    quotes: searchParams.get('quotes') === '1',
+    customFieldKey: list.appliedCustomField?.key,
+    customFieldValue: list.appliedCustomField?.value,
+  }
+  const statusFilters = new Set(urlState.statuses as SoStatus[])
+  const invoicingFilters = new Set((urlState.invoicing ?? []) as InvoicingState[])
+  const [search, setSearch] = useState(urlState.q)
+  const [lastPushedQ, setLastPushedQ] = useState(urlState.q)
+  const [seenUrlQ, setSeenUrlQ] = useState(urlState.q)
+
+  function navigate(patch: Partial<OrderListUrlState>) {
+    router.push(orderListHref(pathname, { ...urlState, page: 1, ...patch }))
+  }
+
+  // Back/Forward (or a link) changed the address's q: show it in the box. Done during render (not in
+  // an effect) and only for a change we did not make ourselves, so typing is never overwritten.
+  if (urlState.q !== seenUrlQ) {
+    setSeenUrlQ(urlState.q)
+    if (shouldResyncSearchInput(urlState.q, lastPushedQ)) {
+      setLastPushedQ(urlState.q)
+      setSearch(urlState.q)
+    }
+  }
+
+  // Debounced: push the search to the address so the server queries every order. The address is built
+  // from the live query string when the timer fires, so a filter changed meanwhile is kept.
+  useEffect(() => {
+    const q = search.trim()
+    if (q === lastPushedQ) return
+    const t = setTimeout(() => {
+      setLastPushedQ(q)
+      router.push(withSearchQuery(pathname, window.location.search, q))
+    }, 400)
+    return () => clearTimeout(t)
+  }, [search, lastPushedQ, router, pathname])
 
   // Column visibility
-  const [visibleCols, setVisibleCols] = useState<ColKey[]>(loadCols)
+  const [storedCols, saveCols] = useSavedColumns(SAVED_COLUMNS_KEYS.salesOrders, savedColumns)
+  const visibleCols = parseColumnList(storedCols, COLUMN_KEYS, DEFAULT_VISIBLE)
   const [showColPicker, setShowColPicker] = useState(false)
   const [pickerDraft, setPickerDraft] = useState<Set<ColKey>>(new Set(visibleCols))
   const colSet = new Set(visibleCols)
-
-  // Persist to localStorage on change
-  useEffect(() => {
-    try { localStorage.setItem(LS_KEY, JSON.stringify(visibleCols)) } catch { /* ignore */ }
-  }, [visibleCols])
 
   function openColPicker() {
     setPickerDraft(new Set(visibleCols))
@@ -176,7 +241,7 @@ export function SoListClient({ initialOrders, currencySymbols = {}, currencyPosi
 
   function applyColPicker() {
     const ordered = ALL_COLUMNS.map((c) => c.key).filter((k) => pickerDraft.has(k))
-    setVisibleCols(ordered)
+    saveCols(ordered)
     setShowColPicker(false)
   }
 
@@ -190,37 +255,51 @@ export function SoListClient({ initialOrders, currencySymbols = {}, currencyPosi
   }
 
   function toggleStatus(s: SoStatus) {
-    setStatusFilters((prev) => {
-      const n = new Set(prev)
-      if (n.has(s)) n.delete(s); else n.add(s)
-      return n
-    })
-    // Lazy-fetch completed/delivered on first request
-    if (COMPLETED_STATUSES.includes(s) && completedOrders === null) {
-      startFetch(async () => {
-        const all = await getSalesOrders(200, { includeCompleted: true })
-        setCompletedOrders(all.filter((o) => COMPLETED_STATUSES.includes(o.status as SoStatus)))
-      })
-    }
+    const next = new Set(statusFilters)
+    if (next.has(s)) next.delete(s); else next.add(s)
+    navigate({ statuses: [...next] })
   }
 
-  const needsCompleted = COMPLETED_STATUSES.some((s) => statusFilters.has(s))
-  const orders = needsCompleted && statusFilters.size > 0
-    ? [...initialOrders, ...(completedOrders ?? [])].filter((o, i, arr) => arr.findIndex((x) => x.id === o.id) === i)
-    : initialOrders
+  function toggleInvoicing(s: InvoicingState) {
+    const next = new Set(invoicingFilters)
+    if (next.has(s)) next.delete(s); else next.add(s)
+    navigate({ invoicing: [...next] })
+  }
 
-  const filtered = orders.filter((so) => {
-    if (statusFilters.size > 0 && !statusFilters.has(so.status)) return false
-    if (search) {
-      const q = search.toLowerCase()
-      return (
-        so.displayOrderNumber.toLowerCase().includes(q) ||
-        (so.customerName ?? '').toLowerCase().includes(q) ||
-        (so.customerEmail ?? '').toLowerCase().includes(q)
-      )
-    }
-    return true
-  })
+  const filtered = list.rows
+
+  // Row selection for bulk actions. It is per page: ids that are no longer on the page (page change,
+  // filter, refresh after an action) drop out of it.
+  const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [seenRows, setSeenRows] = useState(list.rows)
+  if (seenRows !== list.rows) {
+    setSeenRows(list.rows)
+    const onPage = new Set(list.rows.map((r) => r.id))
+    const kept = [...selected].filter((id) => onPage.has(id))
+    if (kept.length !== selected.size) setSelected(new Set(kept))
+  }
+  const selectedIds = filtered.filter((r) => selected.has(r.id)).map((r) => r.id)
+  const allOnPageSelected = filtered.length > 0 && selectedIds.length === filtered.length
+  function toggleRow(id: string) {
+    setSelected((prev) => {
+      const n = new Set(prev)
+      if (n.has(id)) n.delete(id); else n.add(id)
+      return n
+    })
+  }
+  function toggleAllOnPage() {
+    setSelected(allOnPageSelected ? new Set() : new Set(filtered.map((r) => r.id)))
+  }
+  const searching = urlState.q.trim().length > 0
+  const hideNotices: string[] = []
+  if (list.queryTooShort) hideNotices.push('Type at least 3 characters to search. Shorter text only matches an exact order number.')
+  if (list.hides.completed && list.hiddenCompletedCount > 0) {
+    hideNotices.push(`${list.hiddenCompletedCount.toLocaleString('en-GB')} completed and delivered orders are hidden. Untick "Hide completed" to see them. Searching always includes them.`)
+  }
+  if (list.hides.archived && list.hiddenArchivedCount > 0) {
+    hideNotices.push(`${list.hiddenArchivedCount.toLocaleString('en-GB')} archived orders are hidden. Tick "Include archived" to see them. Searching always includes them.`)
+  }
+  const buildHref = (p: number) => orderListHref(pathname, { ...urlState, page: p })
 
   // ---------------------------------------------------------------------------
   // Cell renderers
@@ -234,6 +313,7 @@ export function SoListClient({ initialOrders, currencySymbols = {}, currencyPosi
             <Link href={`/sales/${so.id}`} className="hover:underline">
               {so.displayOrderNumber}
             </Link>
+            {so.archived && <ArchivedBadge />}
           </TableCell>
         )
       case 'customer':
@@ -245,10 +325,11 @@ export function SoListClient({ initialOrders, currencySymbols = {}, currencyPosi
         )
       case 'status':
         return (
-          <TableCell key={key}>
-            <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${STATUS_CLASS[so.status]}`}>
-              {STATUS_LABELS[so.status]}
-            </span>
+          <TableCell key={key} className="space-x-1">
+            <StatusBadge domain="salesOrder" status={so.status} size="sm" />
+            {so.awaitingPayment && <AwaitingPaymentBadge compact />}
+            {so.isQuote && <QuoteBadges so={so} />}
+            <FulfilmentChip so={so} />
           </TableCell>
         )
       case 'total':
@@ -328,19 +409,51 @@ export function SoListClient({ initialOrders, currencySymbols = {}, currencyPosi
           </TableCell>
         )
       }
+      case 'wms':
+        return (
+          <TableCell key={key}>
+            {so.wmsStatus ? <WmsOrderStatusChip status={so.wmsStatus} /> : <span className="text-muted-foreground text-xs">—</span>}
+          </TableCell>
+        )
+      case 'wmsPush':
+        return (
+          <TableCell key={key}>
+            {so.wmsPush ? (
+              <span
+                className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${WMS_PUSH_TONE[so.wmsPush.state] ?? 'bg-muted text-muted-foreground'}`}
+                title={so.wmsPush.lastError ?? undefined}
+              >
+                {WMS_PUSH_LABEL[so.wmsPush.state] ?? so.wmsPush.state}
+              </span>
+            ) : (
+              <span className="text-muted-foreground text-xs">—</span>
+            )}
+          </TableCell>
+        )
     }
   }
 
   // Visible column defs (preserving order)
-  const visCols = ALL_COLUMNS.filter((c) => colSet.has(c.key))
+  const costsHidden = list.rows.some((r) => r.costsHidden)
+  const isCostCol = (k: ColKey) => k === 'cogs' || k === 'profit'
+  const visCols = ALL_COLUMNS.filter((c) => colSet.has(c.key) && !(costsHidden && isCostCol(c.key)))
 
   return (
     <div className="space-y-3">
+      <div className="flex items-center gap-1" role="tablist" aria-label="Order type">
+        <Button role="tab" aria-selected={!urlState.quotes} variant={urlState.quotes ? 'outline' : 'default'} size="sm" className="h-8 text-xs" onClick={() => navigate({ quotes: false })}>
+          All orders
+        </Button>
+        <Button role="tab" aria-selected={urlState.quotes} variant={urlState.quotes ? 'default' : 'outline'} size="sm" className="h-8 text-xs" onClick={() => navigate({ quotes: true })}>
+          Quotes
+        </Button>
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative flex-1 min-w-48 max-w-xs">
           <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
           <Input
-            placeholder="Search order, customer…"
+            placeholder="Search order, customer, SKU, tracking…"
+            aria-label="Search sales orders"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             className="pl-8 h-8 text-sm"
@@ -359,15 +472,78 @@ export function SoListClient({ initialOrders, currencySymbols = {}, currencyPosi
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
+        <DropdownMenu>
+          <DropdownMenuTrigger render={<Button variant="outline" size="sm" className="h-8 text-xs" />}>
+            <Filter className="h-3.5 w-3.5 mr-1.5" />
+            {invoicingFilters.size === 0 ? 'Invoicing: all' : invoicingFilters.size === 1 ? INVOICING_STATE_LABELS[[...invoicingFilters][0]] : `${invoicingFilters.size} invoicing states`}
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start">
+            {INVOICING_FILTERS.map((s) => (
+              <DropdownMenuCheckboxItem key={s} checked={invoicingFilters.has(s)} onCheckedChange={() => toggleInvoicing(s)}>
+                {INVOICING_STATE_LABELS[s]}
+              </DropdownMenuCheckboxItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
+        {list.customFieldFilters.length > 0 && (
+          <select
+            aria-label="Filter by custom field"
+            className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+            value={list.appliedCustomField ? `${list.appliedCustomField.key}:${list.appliedCustomField.value}` : ''}
+            onChange={(e) => {
+              // The key is a slug (no colon), so the first colon separates it from the chosen value.
+              const at = e.target.value.indexOf(':')
+              const key = at > 0 ? e.target.value.slice(0, at) : ''
+              const value = at > 0 ? e.target.value.slice(at + 1) : ''
+              navigate(key && value ? { customFieldKey: key, customFieldValue: value } : { customFieldKey: undefined, customFieldValue: undefined })
+            }}
+          >
+            <option value="">Any custom field</option>
+            {list.customFieldFilters.map((field) => (
+              <optgroup key={field.key} label={field.label}>
+                {field.choices.map((choice) => (
+                  <option key={`${field.key}:${choice.value}`} value={`${field.key}:${choice.value}`}>{field.label}: {choice.label}</option>
+                ))}
+              </optgroup>
+            ))}
+          </select>
+        )}
+        <label
+          className="flex items-center gap-1.5 text-xs"
+          title={searching || statusFilters.size > 0 || invoicingFilters.size > 0 ? 'A search, a status pick or an invoicing pick always includes completed orders' : undefined}
+        >
+          <input
+            type="checkbox"
+            className="accent-primary h-3.5 w-3.5"
+            checked={!urlState.showCompleted && !searching && statusFilters.size === 0 && invoicingFilters.size === 0}
+            disabled={searching || statusFilters.size > 0 || invoicingFilters.size > 0}
+            onChange={(e) => navigate({ showCompleted: !e.target.checked })}
+          />
+          Hide completed
+        </label>
+        <label className="flex items-center gap-1.5 text-xs" title={searching ? 'A search always includes archived orders' : undefined}>
+          <input
+            type="checkbox"
+            className="accent-primary h-3.5 w-3.5"
+            checked={searching || urlState.includeArchived}
+            disabled={searching}
+            onChange={(e) => navigate({ includeArchived: e.target.checked })}
+          />
+          Include archived
+        </label>
         <Button variant="outline" size="sm" className="hidden h-8 md:inline-flex" onClick={openColPicker} title="Column settings">
           <Settings2 className="h-4 w-4" />
         </Button>
       </div>
 
-      {fetching && completedOrders === null ? (
-        <p className="text-sm text-muted-foreground py-8 text-center">Loading orders…</p>
-      ) : filtered.length === 0 ? (
-        <p className="text-sm text-muted-foreground py-8 text-center">No sales orders found.</p>
+      <OrderListSummary page={list.page} pageSize={list.pageSize} total={list.total} noun="sales orders" notices={hideNotices} />
+
+      <SoBulkActionBar selectedIds={selectedIds} onClear={() => setSelected(new Set())} />
+
+      {filtered.length === 0 ? (
+        <p className="text-sm text-muted-foreground py-8 text-center">
+          {searching ? `No sales orders match "${urlState.q.trim()}" in any order, including completed and archived.` : (urlState.quotes ? 'No quotes found.' : 'No sales orders found.')}
+        </p>
       ) : (
         <ResponsiveTableLayout
           mobile={(
@@ -377,19 +553,28 @@ export function SoListClient({ initialOrders, currencySymbols = {}, currencyPosi
                 return (
                   <MobileRecordCard key={so.id}>
                     <div className="flex items-start justify-between gap-3">
+                      <input
+                        type="checkbox"
+                        className="accent-primary mt-1 h-4 w-4"
+                        aria-label={`Select order ${so.displayOrderNumber}`}
+                        checked={selected.has(so.id)}
+                        onChange={() => toggleRow(so.id)}
+                      />
                       <div className="min-w-0 flex-1">
                         <Link href={`/sales/${so.id}`} className="font-mono text-sm font-medium text-primary hover:underline">
                           {so.displayOrderNumber}
                         </Link>
+                        {so.archived && <ArchivedBadge />}
                         <p className="mt-1 text-sm font-medium leading-tight">{so.customerName ?? '—'}</p>
                         {so.customerEmail && (
                           <p className="mt-0.5 text-xs text-muted-foreground break-all">{so.customerEmail}</p>
                         )}
                       </div>
                       <div className="flex flex-col items-end gap-2">
-                        <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${STATUS_CLASS[so.status]}`}>
-                          {STATUS_LABELS[so.status]}
-                        </span>
+                        <StatusBadge domain="salesOrder" status={so.status} size="sm" />
+                        {so.awaitingPayment && <AwaitingPaymentBadge compact />}
+            {so.isQuote && <QuoteBadges so={so} />}
+                        <FulfilmentChip so={so} />
                         <span className="text-sm font-semibold tabular-nums">
                           {fmtForeign(so.totalForeign, so.currency)}
                         </span>
@@ -423,6 +608,16 @@ export function SoListClient({ initialOrders, currencySymbols = {}, currencyPosi
             <Table containerClassName="max-h-[calc(100vh-16rem)] rounded-md border" className="min-w-[700px]">
               <TableHeader className="bg-muted/50">
                 <TableRow>
+                  <TableHead className="w-8">
+                    <input
+                      type="checkbox"
+                      className="accent-primary h-3.5 w-3.5"
+                      aria-label="Select all orders on this page"
+                      checked={allOnPageSelected}
+                      ref={(el) => { if (el) el.indeterminate = selectedIds.length > 0 && !allOnPageSelected }}
+                      onChange={toggleAllOnPage}
+                    />
+                  </TableHead>
                   {visCols.map((c) => (
                     <TableHead key={c.key} className={c.align === 'right' ? 'text-right' : undefined}>
                       {c.label}
@@ -433,11 +628,20 @@ export function SoListClient({ initialOrders, currencySymbols = {}, currencyPosi
               </TableHeader>
               <TableBody>
                 {filtered.map((so) => (
-                  <TableRow key={so.id}>
+                  <TableRow key={so.id} data-state={selected.has(so.id) ? 'selected' : undefined}>
+                    <TableCell className="w-8">
+                      <input
+                        type="checkbox"
+                        className="accent-primary h-3.5 w-3.5"
+                        aria-label={`Select order ${so.displayOrderNumber}`}
+                        checked={selected.has(so.id)}
+                        onChange={() => toggleRow(so.id)}
+                      />
+                    </TableCell>
                     {visCols.map((c) => renderCell(c.key, so))}
                     <TableCell>
-                      <Link href={`/sales/${so.id}`}>
-                        <ChevronRight className="h-4 w-4 text-muted-foreground" />
+                      <Link href={`/sales/${so.id}`} aria-label={`Open order ${so.orderNumber ?? so.id}`}>
+                        <ChevronRight aria-hidden="true" className="h-4 w-4 text-muted-foreground" />
                       </Link>
                     </TableCell>
                   </TableRow>
@@ -448,6 +652,8 @@ export function SoListClient({ initialOrders, currencySymbols = {}, currencyPosi
         />
       )}
 
+      <PaginationBar page={list.page} totalPages={list.pageCount} buildHref={buildHref} />
+
       {/* Column picker dialog */}
       <Dialog open={showColPicker} onOpenChange={setShowColPicker}>
         <DialogContent className="max-w-sm">
@@ -455,7 +661,7 @@ export function SoListClient({ initialOrders, currencySymbols = {}, currencyPosi
             <DialogTitle>Visible Columns</DialogTitle>
           </DialogHeader>
           <div className="grid grid-cols-2 gap-1 py-2">
-            {ALL_COLUMNS.map((c) => {
+            {ALL_COLUMNS.filter((c) => !(costsHidden && isCostCol(c.key))).map((c) => {
               const fixed = FIXED_COLS.includes(c.key)
               const checked = pickerDraft.has(c.key)
               return (

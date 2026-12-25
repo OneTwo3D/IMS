@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireApiAuth } from '@/lib/auth/server'
-import { csvResponse, toCsv } from '@/lib/csv'
+import { csvResponseWithNotices, toCsv, wantsCsvMetadataRows } from '@/lib/csv'
 import { db } from '@/lib/db'
 import {
   getBackorderDemandReport,
@@ -9,7 +9,16 @@ import {
 } from '@/lib/domain/inventory/replenishment-reports'
 import type { StockPositionFilters } from '@/lib/domain/inventory/stock-position-reports'
 import { canAccessReplenishmentReports } from '@/lib/security/replenishment-report-access'
+import { growthForCarry } from '@/lib/domain/inventory/forecast-growth'
+import { hasPermission } from '@/lib/permissions'
+import { sourceLimitCsvResponse } from '@/lib/csv-source-limit'
 import { isSourceScanTooLargeError } from '@/lib/security/source-scan-error'
+
+const EXPORT_COLUMNS: Record<string, string[]> = {
+  'reorder': ['sku', 'mpn', 'productName', 'productType', 'category', 'supplierName', 'supplierSku', 'neededFor', 'stockUnit', 'availableQty', 'warehouseAvailabilityBreakdown', 'inboundOpenPoQty', 'averageDailyDemand', 'leadTimeDays', 'safetyStockQty', 'reorderPoint', 'configuredReorderQty', 'suggestedReorderQty', 'abcClass', 'urgency', 'requiredReceiptDate', 'latestPoDate', 'latestPoOverdue', 'timingBasis', 'firstShortageDate', 'lateInboundQty', 'lateInboundDueDate', 'forecastSales', 'forecastMargin'],
+  'backorder': ['sku', 'mpn', 'productName', 'productType', 'category', 'suppliers', 'stockUnit', 'orderCount', 'orderedQty', 'committedQty', 'allocatedQty', 'backorderQty', 'inboundOpenPoQty', 'projectedFillDate', 'oldestOrderAt'],
+  'component-shortage': ['sku', 'mpn', 'productName', 'productType', 'category', 'suppliers', 'warehouseCode', 'warehouseName', 'stockUnit', 'productionOrderCount', 'requiredQty', 'availableQty', 'inboundOpenPoQty', 'shortageQty', 'earliestScheduledAt', 'outputProducts'],
+}
 
 const REPLENISHMENT_CSV_ROW_LIMIT = 50000
 
@@ -58,6 +67,10 @@ function filtersFromRequest(req: NextRequest): StockPositionFilters {
     urgency: urgency(one(req, 'urgency')),
     search: one(req, 'search')?.trim().slice(0, 100) || undefined,
     targetCoverWeeks: positiveInteger(one(req, 'targetCoverWeeks')),
+    // o3d-s8n.3: the CSV must carry the same demand the page showed.
+    ...(one(req, 'ignoreStockouts') === '1' ? { ignoreStockouts: true } : {}),
+    // the CSV carries the same growth-scaled demand the page showed (validated again in the report).
+    ...(growthForCarry(one(req, 'growthPercent')) !== undefined ? { growthPercent: growthForCarry(one(req, 'growthPercent')) } : {}),
   }
 }
 
@@ -80,13 +93,19 @@ export async function GET(req: NextRequest) {
   const type = req.nextUrl.searchParams.get('type') ?? 'reorder'
   const filters = filtersFromRequest(req)
   const date = new Date().toISOString().slice(0, 10)
+  // The CSV is data rows only. The report's notices (products left unplanned, estimated lead times) ride in a response header,
+  // and follow the data as `#` rows only with ?metadata=1 (the dashboard links) or ?notices=1.
+  const includeInBody = wantsCsvMetadataRows(req) || req.nextUrl.searchParams.get('notices') === '1'
 
   try {
     switch (type) {
     case 'reorder': {
       // audit-5f19: the CSV always lists every product (including zero-reorder),
       // even when the on-screen report is filtered to products needing replenishment.
-      const report = await getReorderReport({ ...filters, includeZero: true }, { paginate: false })
+      // forecast sales / margin are price and cost figures, gated like the PO margin (inventory.prices).
+      // Without the permission the two appended columns stay in the contract but are blank.
+      const canSeeMoney = hasPermission(session.user.role, 'inventory.prices')
+      const report = await getReorderReport({ ...filters, includeZero: true, ...(canSeeMoney ? { includeForecastMoney: true } : {}) }, { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
       const mpnByProductId = await loadMpnByProductId(report.rows.map((row) => row.productId))
@@ -111,8 +130,19 @@ export async function GET(req: NextRequest) {
         suggestedReorderQty: row.suggestedReorderQty,
         abcClass: row.abcClass ?? '',
         urgency: row.urgency,
+        requiredReceiptDate: row.requiredReceiptDate ?? '',
+        latestPoDate: row.latestPoDate ?? '',
+        latestPoOverdue: row.latestPoOverdue ? 'yes' : 'no',
+        timingBasis: row.timingBasis,
+        firstShortageDate: row.firstShortageDate ?? '',
+        lateInboundQty: row.lateInboundQty,
+        lateInboundDueDate: row.lateInboundDueDate ?? '',
+        // Appended LAST so every existing column keeps its position. A forward-looking estimate, base currency
+        // ex-VAT; the word "unavailable" (never 0) where the price or the cost history is missing.
+        forecastSales: row.forecastSales === undefined ? '' : row.forecastSales ?? 'unavailable',
+        forecastMargin: row.forecastMargin === undefined ? '' : row.forecastMargin ?? 'unavailable',
       }))
-      return csvResponse(toCsv(data, ['sku', 'mpn', 'productName', 'productType', 'category', 'supplierName', 'supplierSku', 'neededFor', 'stockUnit', 'availableQty', 'warehouseAvailabilityBreakdown', 'inboundOpenPoQty', 'averageDailyDemand', 'leadTimeDays', 'safetyStockQty', 'reorderPoint', 'configuredReorderQty', 'suggestedReorderQty', 'abcClass', 'urgency']), `reorder-${date}.csv`)
+      return csvResponseWithNotices(toCsv(data, EXPORT_COLUMNS['reorder']), `reorder-${date}.csv`, report.notices, { includeInBody })
     }
 
     case 'backorder': {
@@ -137,7 +167,7 @@ export async function GET(req: NextRequest) {
         projectedFillDate: row.projectedFillDate ?? '',
         oldestOrderAt: row.oldestOrderAt,
       }))
-      return csvResponse(toCsv(data, ['sku', 'mpn', 'productName', 'productType', 'category', 'suppliers', 'stockUnit', 'orderCount', 'orderedQty', 'committedQty', 'allocatedQty', 'backorderQty', 'inboundOpenPoQty', 'projectedFillDate', 'oldestOrderAt']), `backorder-${date}.csv`)
+      return csvResponseWithNotices(toCsv(data, EXPORT_COLUMNS['backorder']), `backorder-${date}.csv`, report.notices, { includeInBody })
     }
 
     case 'component-shortage': {
@@ -163,14 +193,14 @@ export async function GET(req: NextRequest) {
         earliestScheduledAt: row.earliestScheduledAt ?? '',
         outputProducts: row.outputProducts.join('; '),
       }))
-      return csvResponse(toCsv(data, ['sku', 'mpn', 'productName', 'productType', 'category', 'suppliers', 'warehouseCode', 'warehouseName', 'stockUnit', 'productionOrderCount', 'requiredQty', 'availableQty', 'inboundOpenPoQty', 'shortageQty', 'earliestScheduledAt', 'outputProducts']), `component-shortage-${date}.csv`)
+      return csvResponseWithNotices(toCsv(data, EXPORT_COLUMNS['component-shortage']), `component-shortage-${date}.csv`, report.notices, { includeInBody })
     }
 
     default:
       return NextResponse.json({ error: 'Unknown replenishment export type' }, { status: 400 })
     }
   } catch (error) {
-    if (isSourceScanTooLargeError(error)) return NextResponse.json({ error: error.message }, { status: 413 })
+    if (isSourceScanTooLargeError(error)) return sourceLimitCsvResponse(error, EXPORT_COLUMNS[type] ?? [], `${type}-${date}.csv`)
     throw error
   }
 }

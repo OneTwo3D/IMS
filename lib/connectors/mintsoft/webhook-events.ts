@@ -1,8 +1,12 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 
+const DISCARDED_STATUS = 'DISCARDED'
+
 export type MintsoftWebhookEventRecord = {
   id: string
   processedAt: Date | null
+  /** 'DISCARDED' = an operator closed it without applying it: a redelivery of it is a duplicate, never a reset. */
+  processingStatus?: string
 }
 
 export type PersistMintsoftWebhookEventInput = {
@@ -23,6 +27,8 @@ export type PersistMintsoftWebhookEventResult =
   | {
     status: 'duplicate'
     eventId: string
+    /** True when the earlier event was discarded by an operator (never applied), not processed. */
+    discarded?: true
   }
 
 export type MintsoftWebhookEventRepository = {
@@ -40,10 +46,11 @@ async function updateIfPending(
   event: MintsoftWebhookEventRecord,
   input: PersistMintsoftWebhookEventInput,
 ): Promise<PersistMintsoftWebhookEventResult | null> {
-  if (event.processedAt) {
+  if (event.processedAt || event.processingStatus === DISCARDED_STATUS) {
     return {
       status: 'duplicate',
       eventId: event.id,
+      ...(event.processedAt ? {} : { discarded: true as const }),
     }
   }
 
@@ -56,10 +63,11 @@ async function updateIfPending(
 
   const latest = await repository.findEvent(input.externalEventId)
   if (!latest) return null
-  if (latest.processedAt) {
+  if (latest.processedAt || latest.processingStatus === DISCARDED_STATUS) {
     return {
       status: 'duplicate',
       eventId: latest.id,
+      ...(latest.processedAt ? {} : { discarded: true as const }),
     }
   }
 

@@ -1,0 +1,139 @@
+# Hardened production-mode unit for the One Two Inventory STAGE host (ims-stage.onetwo3d.co.uk).
+#
+# Replaces ims-stage-dev.service (`next dev`). This unit runs a production build via `next start`
+# as the unprivileged `ims` user from /opt/ims/onetwo3d-ims, with systemd sandboxing. It binds
+# 0.0.0.0:3000 because the ingress proxy (OpenLiteSpeed on the LAN) reaches the stage host over
+# the LAN, not loopback - the same bind the dev unit had. On a host whose proxy is local, change
+# both HOSTNAME and the --hostname flag below to 127.0.0.1.
+#
+# Installed by scripts/install-stage-service.sh. See deploy/README.md for the cutover, the update
+# procedure (build is a separate, memory-hungry step) and the rollback to ims-stage-dev.service.
+
+[Unit]
+Description=One Two Inventory (production build)
+After=network.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# --- Identity: dedicated unprivileged account (never root) ---
+User=ims
+Group=ims
+
+# App must live outside /root so a non-root user can read it (e.g. /opt/ims).
+WorkingDirectory=/opt/ims/onetwo3d-ims
+EnvironmentFile=-/opt/ims/onetwo3d-ims/.env
+
+# --- Runtime configuration ---
+Environment=NODE_ENV=production
+Environment=IMS_INSTANCE_ROLE=stage
+Environment=NEXT_PUBLIC_APP_URL=https://ims-stage.onetwo3d.co.uk
+Environment=AUTH_URL=https://ims-stage.onetwo3d.co.uk
+Environment=PORT=3000
+# All interfaces: the ingress proxy is on another host (LAN). Keep this equal to the --hostname
+# flag on ExecStart (a local-proxy host would use 127.0.0.1 in both places).
+Environment=HOSTNAME=0.0.0.0
+# npm needs a writable HOME + cache; ProtectHome/ProtectSystem=strict leave only PrivateTmp writable.
+Environment=HOME=/tmp
+Environment=NPM_CONFIG_CACHE=/tmp/.npm-cache
+Environment=NPM_CONFIG_UPDATE_NOTIFIER=false
+
+# Persist backups under the managed StateDirectory below, not under the
+# (read-only) app tree. Xero tokens are encrypted in Postgres, so there is no
+# token file to place here.
+Environment=BACKUP_DIR=/var/lib/onetwoinventory/backups
+
+# Requires a prior `next build` (see deploy/README.md). Fails fast if the build
+# output is missing rather than silently falling back to dev.
+# systemd applies EnvironmentFile= AFTER Environment=, so the `Environment=IMS_INSTANCE_ROLE=` above is only a default: a
+# `IMS_INSTANCE_ROLE=` line in the .env (a copied production .env, or one made from .env.example) silently wins and this instance
+# would read as the wrong role. This check sees the EFFECTIVE value (the same environment the app gets) and refuses to start unless
+# it is `stage` (compared case-insensitively, as the application lowercases the role); fix or remove the role line in the .env and restart. `$$` is systemd's escape for a literal `$`.
+ExecStartPre=/bin/sh -c 'case "$$(printf %s "$${IMS_INSTANCE_ROLE:-}" | tr A-Z a-z)" in stage) ;; *) echo "refusing to start: this unit is the stage instance but IMS_INSTANCE_ROLE is [$${IMS_INSTANCE_ROLE:-}], set by the .env, which overrides the unit. Fix or remove the IMS_INSTANCE_ROLE line in the .env." >&2; exit 1 ;; esac'
+ExecStartPre=/usr/bin/test -d /opt/ims/onetwo3d-ims/.next
+ExecStart=/usr/bin/npm run start -- --hostname 0.0.0.0 --port 3000
+
+Restart=always
+RestartSec=5
+
+# --- systemd sandboxing ---
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# NOTE: do NOT set MemoryDenyWriteExecute — it breaks the V8 JIT.
+
+# systemd creates/owns /var/lib/onetwoinventory (0750) for the service user, and exports its
+# absolute path to the service as $STATE_DIRECTORY.
+#
+# LOAD-BEARING beyond the backups above: the crontab reconciliation lock
+# (lib/crontab-reconcile-lock.ts, and the matching `flock` in scripts/install.sh) lives at
+# $STATE_DIRECTORY/locks/.crontab-reconcile.lock. It has to — ProtectSystem=strict below leaves the
+# app tree read-only apart from the three ReadWritePaths=, so a lock file next to the app cannot even
+# be created, and the app and the installer would otherwise have no writable path they both derive.
+# systemd implicitly adds a StateDirectory to ReadWritePaths=, so this needs no entry of its own.
+#
+# The `locks` subdirectory and the file in it are root:root where scripts/install.sh created them —
+# this directory is owned by User= and must be, so a root-side write directly into it could be aimed
+# at any path by whoever holds that account (r24). The service opens the lock READ-ONLY; flock(2)
+# ignores the access mode. Where there was no installer the service creates both itself.
+# Removing this directive does not fail at deploy time: it fails at the first scheduler save, which
+# then refuses and reports that the scheduler may be behind.
+StateDirectory=onetwoinventory
+StateDirectoryMode=0750
+
+# ProtectSystem=strict makes the whole filesystem read-only except these. The
+# app writes its Next runtime cache (.next/cache: image optimisation, fetch cache - the only thing
+# `next start` writes in .next) and uploaded files inside its own tree; adjust
+# if you relocate uploads via UPLOAD_STORAGE_DIR / PUBLIC_UPLOAD_STORAGE_DIR.
+ReadWritePaths=/opt/ims/onetwo3d-ims/.next
+ReadWritePaths=/opt/ims/onetwo3d-ims/uploads
+ReadWritePaths=/opt/ims/onetwo3d-ims/public/uploads
+
+# --- The cron spool the Scheduler writes ---
+#
+# WITHOUT THESE TWO LINES THE SCHEDULER CANNOT READ OR WRITE THE CRONTAB UNDER THIS UNIT, and every
+# Settings -> System -> Scheduler save fails. Measured on the deployment host, same binary, three
+# runs differing only in the credentials, `crontab -l` as the service user:
+#
+#   ordinary exec                                     -> exit 0, crontab returned
+#   setpriv --no-new-privs (this unit)                -> exit 1, "crontabs/ims/: fopen: Permission denied"
+#   setpriv --no-new-privs --groups crontab (below)   -> exit 0, crontab returned
+#
+# Why: /usr/bin/crontab is `-rwxr-sr-x root crontab` and the spool is `drwx-wx--T root crontab`, so
+# the binary reaches the spool only through the group its setgid bit confers. `NoNewPrivileges=true`
+# makes the kernel IGNORE setuid/setgid bits on exec, so that transition does not happen and the
+# binary runs as plain ims:ims, which has no access to the spool whatsoever.
+#
+# NoNewPrivileges STAYS TRUE, and that is the point of fixing it this way. A supplementary group is
+# GRANTED by systemd while it is still root, before the exec — it is not GAINED by the exec, which
+# is the only thing NoNewPrivileges forbids. So the sandbox keeps the property that matters (nothing
+# this service execs can ever acquire more than the service already has) and loses nothing.
+#
+# THE TRADE-OFF, stated rather than assumed. Group `crontab` has `-wx` on the spool directory, so
+# this service can now create files there. It CANNOT read other users' crontabs (no `r` on the
+# directory, and the files are 0600), and it cannot delete or rename anyone else's (the directory is
+# sticky). It can create a file named after another user — but Debian cron (3.0pl1) refuses to run a
+# spool file whose owner does not match the user it is named for, logging WRONG FILE OWNER, so this
+# is not a route to running code as anyone else. What is genuinely conceded is that a compromise of
+# this service can write into a directory shared with every other user's schedule. That is a real
+# widening of the blast radius and it buys the Scheduler feature; an install that does not use the
+# in-app Scheduler should delete both lines and let the root-side installer own the crontab.
+SupplementaryGroups=crontab
+# ProtectSystem=strict makes /var read-only too, so the group alone is not enough.
+ReadWritePaths=/var/spool/cron/crontabs
+
+[Install]
+WantedBy=multi-user.target

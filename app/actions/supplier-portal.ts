@@ -1,5 +1,6 @@
 'use server'
 
+import { CLEARED_APPROVAL } from '@/lib/domain/purchasing/po-approval'
 import { revalidatePath } from 'next/cache'
 import { db } from '@/lib/db'
 import { auth } from '@/lib/auth'
@@ -7,17 +8,56 @@ import { logActivity } from '@/lib/activity-log'
 import { checkRateLimit } from '@/lib/rate-limit'
 import { roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import type { ProductLifecycleStatus } from '@/app/generated/prisma/client'
-import { assertSupplierOwnsResource, SupplierPortalAccessError } from '@/lib/security/supplier-portal-boundary'
+import { assertSupplierOwnsResource, SupplierPortalAccessError, type SupplierPortalContext } from '@/lib/security/supplier-portal-boundary'
+import { sessionAccessDenial } from '@/lib/auth/session-state'
+import { applyHeaderOrderDiscount, resolveHeaderOrderDiscountForeign } from '@/lib/domain/purchasing/order-discount'
+import { calcRequotedLineAmounts } from '@/lib/domain/purchasing/quote-line-amounts'
+import { SUPPLIER_QUOTABLE_STATUSES, SUPPLIER_RFQ_VIEWABLE_STATUSES, supplierSentPurchaseOrderWhere } from '@/lib/domain/purchasing/supplier-portal-visibility'
+import { planQuotedShipping, SUPPLIER_QUOTE_SHIPPING_SETTING_KEY, SUPPLIER_QUOTED_SHIPPING_DESCRIPTION, type RefusedShippingReplace } from '@/lib/domain/purchasing/quote-shipping'
+import { readPoEditFacts } from '@/lib/domain/purchasing/po-edit-plan'
 import { z } from 'zod'
 
 // ---------------------------------------------------------------------------
-// Auth helper — get supplier ID from session
+// Auth helper — the supplier portal's session gate
 // ---------------------------------------------------------------------------
 
-async function requireSupplier(): Promise<{ userId: string; supplierId: string } | null> {
+/**
+ * The gate every endpoint in this module sits behind (o3d-512h round 4).
+ *
+ * Codex round 4, finding 1: this used to read `auth()` and check only that the
+ * role was SUPPLIER and a supplierId was bound. That is the same function round
+ * 3 deleted from app/actions/allocation.ts for shadowing `requireAuth` — it
+ * accepted any session-shaped object with the right role, including:
+ *
+ *   * a REVOKED login (`sessionInvalidReason`): an admin deactivating the
+ *     supplier user, or "sign out all sessions", bumps sessionVersion /
+ *     forceLogoutAt, and the jwt callback stamps the reason on the very next
+ *     request — but nothing here read it, so the revoked token kept working
+ *     until it expired 30 days later;
+ *   * a REASSIGNED login: app/actions/users.ts bumps sessionVersion whenever
+ *     role or supplierId changes, so the old token carries the OLD supplierId
+ *     and, with the version mismatch ignored, kept reading the previous
+ *     company's RFQs and prices;
+ *   * a session with the password accepted and the SECOND FACTOR not yet
+ *     presented, which requireAuth sends to /2fa and this let straight through.
+ *
+ * The decision is now the shared one — lib/auth/session-state.ts:
+ * sessionAccessDenial — so this gate cannot drift from requireAuth again. What
+ * stays local is what is specific to this surface: the principal must be a
+ * SUPPLIER with a supplier bound, and every endpoint scopes its query to that
+ * supplierId (a supplier_portal permission proves nothing, because every
+ * supplier holds all of them).
+ *
+ * Returns null rather than throwing because that is this module's refusal shape:
+ * every caller null-checks it and returns an empty result without reading
+ * anything.
+ */
+async function requireSupplier(): Promise<SupplierPortalContext | null> {
   const session = await auth()
-  if (!session?.user || session.user.role !== 'SUPPLIER' || !session.user.supplierId) return null
-  return { userId: session.user.id, supplierId: session.user.supplierId }
+  if (sessionAccessDenial(session?.user)) return null
+  const user = session?.user
+  if (!user || user.role !== 'SUPPLIER' || !user.supplierId) return null
+  return { userId: user.id, supplierId: user.supplierId }
 }
 
 function sanitizeSupplierRef(value: string): string {
@@ -66,7 +106,8 @@ function roundDecimalString(value: ReturnType<typeof toDecimal>, precision: numb
 }
 
 // ---------------------------------------------------------------------------
-// Supplier's RFQs (DRAFT or RFQ_SENT purchase orders for this supplier)
+// Supplier's RFQs (purchase orders the buyer has sent and the supplier has not yet quoted).
+// A DRAFT is the buyer's unsent work and is never shown to the supplier.
 // ---------------------------------------------------------------------------
 
 export type SupplierPoRow = {
@@ -85,7 +126,7 @@ export async function getSupplierRfqs(): Promise<SupplierPoRow[]> {
   if (!ctx) return []
 
   const orders = await db.purchaseOrder.findMany({
-    where: { supplierId: ctx.supplierId, status: { in: ['DRAFT', 'RFQ_SENT'] } },
+    where: { supplierId: ctx.supplierId, status: { in: [...SUPPLIER_QUOTABLE_STATUSES] } },
     select: {
       id: true, reference: true, status: true, currency: true,
       expectedDelivery: true, supplierRef: true, createdAt: true,
@@ -111,7 +152,7 @@ export async function getSupplierOrders(): Promise<SupplierPoRow[]> {
   if (!ctx) return []
 
   const orders = await db.purchaseOrder.findMany({
-    where: { supplierId: ctx.supplierId, status: { notIn: ['DRAFT'] } },
+    where: { supplierId: ctx.supplierId, ...supplierSentPurchaseOrderWhere() },
     select: {
       id: true, reference: true, status: true, currency: true,
       expectedDelivery: true, supplierRef: true, createdAt: true,
@@ -209,7 +250,7 @@ export async function getSupplierRfqDetail(poId: string): Promise<{
     })
     if (!po) return null
     assertSupplierOwnsResource(ctx, po)
-    if (!['DRAFT', 'RFQ_SENT'].includes(po.status)) return null
+    if (!(SUPPLIER_RFQ_VIEWABLE_STATUSES as readonly string[]).includes(po.status)) return null
 
     // Get supplier SKUs
     const supplierProducts = await db.supplierProduct.findMany({
@@ -275,6 +316,8 @@ export async function submitSupplierQuote(
     const supplierRef = sanitizeSupplierRef(safeData.supplierRef)
     if (!supplierRef) return { success: false, error: 'Supplier reference is required' }
 
+    // Set inside the transaction when a buyer's Shipping line could not be replaced; reported after it commits.
+    const quoteOutcome: { refusedShippingReplace: RefusedShippingReplace | null } = { refusedShippingReplace: null }
     const po = await db.$transaction(async (tx) => {
       await tx.$queryRaw`
         SELECT id
@@ -284,8 +327,14 @@ export async function submitSupplierQuote(
         FOR UPDATE
       `
       const lockedPo = await tx.purchaseOrder.findFirst({
-        where: { id: poId, supplierId: ctx.supplierId, status: { in: ['DRAFT', 'RFQ_SENT'] } },
-        select: { id: true, supplierId: true, reference: true, currency: true, fxRateToBase: true },
+        where: { id: poId, supplierId: ctx.supplierId, status: { in: [...SUPPLIER_QUOTABLE_STATUSES] } },
+        select: {
+          id: true, supplierId: true, reference: true, currency: true, fxRateToBase: true,
+          discountStr: true, discountAmount: true, pricesIncludeVat: true,
+          // o3d-4rp: the order-level fallback rate for lines with no per-line taxRate override,
+          // mirroring createPurchaseOrder's orderDefaultCtx.rate.
+          taxRatePercent: true,
+        },
       })
       if (!lockedPo) throw new Error('RFQ not found or not accessible')
       assertSupplierOwnsResource(ctx, lockedPo)
@@ -297,23 +346,36 @@ export async function submitSupplierQuote(
       const effectiveFxRate = fxRate
       for (const line of safeData.lines) {
         // Verify line belongs to this PO (prevent cross-PO manipulation)
-        const poLine = await tx.purchaseOrderLine.findFirst({ where: { id: line.lineId, poId } })
+        const poLine = await tx.purchaseOrderLine.findFirst({
+          where: { id: line.lineId, poId },
+          // o3d-4rp: the line's own rate, falling back to the order rate — the same precedence
+          // resolvePurchaseLineTaxRates gives createPurchaseOrder.
+          select: { id: true, taxRate: { select: { rate: true } } },
+        })
         if (!poLine) continue
 
-        const qty = toDecimal(line.qty)
-        const unitPriceForeign = toDecimal(line.unitPrice)
-        const totalForeign = qty.mul(unitPriceForeign)
-        const unitCostBase = unitPriceForeign.div(effectiveFxRate)
-        const totalBase = totalForeign.div(effectiveFxRate)
+        // o3d-4rp: RECOMPUTE THE LINE TAX ON THE REQUOTED PRICE. Previously qty/unitCost/total were
+        // rewritten here and taxForeign/taxBase were left at the ORIGINAL RFQ prices, then summed
+        // into the PO tax totals and consumed by the o3d-lx1 header-discount split. See
+        // calcRequotedLineAmounts for the conventions.
+        const amounts = calcRequotedLineAmounts({
+          qty: line.qty,
+          quotedUnitPriceForeign: line.unitPrice,
+          taxRate: poLine.taxRate?.rate ?? lockedPo.taxRatePercent ?? 0,
+          pricesIncludeVat: lockedPo.pricesIncludeVat,
+          fxRateToBase: effectiveFxRate,
+        })
 
         await tx.purchaseOrderLine.update({
           where: { id: line.lineId },
           data: {
-            qty: roundDecimalString(qty, 4),
-            unitCostForeign: roundDecimalString(unitPriceForeign, 6),
-            unitCostBase: roundDecimalString(unitCostBase, 6),
-            totalForeign: roundDecimalString(totalForeign, 4),
-            totalBase: roundDecimalString(totalBase, 4),
+            qty: roundDecimalString(toDecimal(line.qty), 4),
+            unitCostForeign: roundDecimalString(amounts.unitCostForeign, 6),
+            unitCostBase: roundDecimalString(amounts.unitCostBase, 6),
+            totalForeign: roundDecimalString(amounts.totalForeign, 4),
+            totalBase: roundDecimalString(amounts.totalBase, 4),
+            taxForeign: roundDecimalString(amounts.taxForeign, 4),
+            taxBase: roundDecimalString(amounts.taxBase, 4),
           },
         })
       }
@@ -322,15 +384,77 @@ export async function submitSupplierQuote(
         where: { poId },
         select: { totalForeign: true, totalBase: true, taxForeign: true, taxBase: true },
       })
-      const subtotalForeign = updatedLines.reduce((sum, line) => sum.add(line.totalForeign), toDecimal(0))
-      const subtotalBase = updatedLines.reduce((sum, line) => sum.add(line.totalBase), toDecimal(0))
-      const taxForeign = updatedLines.reduce((sum, line) => sum.add(line.taxForeign), toDecimal(0))
-      const taxBase = updatedLines.reduce((sum, line) => sum.add(line.taxBase), toDecimal(0))
-      const shippingForeign = toDecimal(safeData.shippingCost)
-      const shippingBase = shippingForeign.div(effectiveFxRate)
+      const grossSubtotalForeign = updatedLines.reduce((sum, line) => sum.add(line.totalForeign), toDecimal(0))
+      const grossSubtotalBase = updatedLines.reduce((sum, line) => sum.add(line.totalBase), toDecimal(0))
+      const grossTaxForeign = updatedLines.reduce((sum, line) => sum.add(line.taxForeign), toDecimal(0))
+      const grossTaxBase = updatedLines.reduce((sum, line) => sum.add(line.taxBase), toDecimal(0))
+      let shippingForeign = toDecimal(safeData.shippingCost)
+      let shippingBase = shippingForeign.div(effectiveFxRate)
+      // Supplier-quoted shipping as a freight cost line (landed + billable), behind a setting that defaults OFF; see quote-shipping.ts.
+      const landQuotedShipping = (await tx.setting.findUnique({ where: { key: SUPPLIER_QUOTE_SHIPPING_SETTING_KEY }, select: { value: true } }))?.value === 'true'
+      let quotedShippingPlan: ReturnType<typeof planQuotedShipping> | null = null
+      if (landQuotedShipping) {
+        const costLines = await tx.freightCostLine.findMany({
+          where: { poId },
+          select: { id: true, description: true, amountForeign: true, vatable: true, kind: true, _count: { select: { invoiceLines: true } } },
+          orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
+        })
+        // Goods already landed against the order are only looked up when a buyer SHIPPING line could be replaced.
+        const hasBuyerShipping = costLines.some((c) => c.kind === 'SHIPPING' && c.description !== SUPPLIER_QUOTED_SHIPPING_DESCRIPTION)
+        const landed = hasBuyerShipping ? ((await readPoEditFacts(tx, poId))?.anyLanded ?? false) : false
+        quotedShippingPlan = planQuotedShipping({
+          shippingForeign,
+          fxRateToBase: effectiveFxRate,
+          vatRate: lockedPo.taxRatePercent ?? 0,
+          costLines: costLines.map(({ _count, ...c }) => ({ ...c, billed: _count.invoiceLines > 0 })),
+          landed,
+        })
+        quoteOutcome.refusedShippingReplace = quotedShippingPlan.refusedReplace
+        if (quotedShippingPlan.deleteIds.length > 0) {
+          await tx.freightCostLine.deleteMany({ where: { id: { in: quotedShippingPlan.deleteIds }, poId } })
+        }
+        if (quotedShippingPlan.create) {
+          await tx.freightCostLine.create({
+            data: { poId, ...quotedShippingPlan.create, distributionMethod: 'BY_VALUE' },
+          })
+        }
+        // The order's freight aggregate is the sum of its cost lines (buyer lines stay beside the supplier's shipping).
+        shippingForeign = quotedShippingPlan.directFreightForeign
+        shippingBase = quotedShippingPlan.directFreightBase
+      }
+
+      // o3d-lx1: reapply the RFQ's header discount to the requoted subtotal instead of leaving
+      // discountAmount orphaned (which overstated subtotalBase/totalBase). A percentage discount
+      // (discountStr like "10%") scales with the new prices; a fixed amount is kept (capped). The same
+      // net/VAT split as createPurchaseOrder is applied so subtotalBase/taxBase/totalBase stay consistent.
+      // Reapply in the SAME VAT convention the PO was created in (persisted per o3d-lx1), so a FIXED
+      // inclusive-VAT discount is treated as gross — not re-grossed-up as if it were net. Existing RFQs
+      // predating the column default to false (net), the typical purchase-order convention.
+      const inclVat = lockedPo.pricesIncludeVat
+      const orderDiscountForeign = resolveHeaderOrderDiscountForeign({
+        discountStr: lockedPo.discountStr,
+        originalDiscountForeign: Number(lockedPo.discountAmount ?? 0),
+        subtotalForeign: grossSubtotalForeign.toNumber(),
+        taxForeign: grossTaxForeign.toNumber(),
+        inclVat,
+      })
+      const netted = applyHeaderOrderDiscount({
+        subtotalForeign: grossSubtotalForeign.toNumber(),
+        subtotalBase: grossSubtotalBase.toNumber(),
+        taxForeign: grossTaxForeign.toNumber(),
+        taxBase: grossTaxBase.toNumber(),
+        orderDiscountForeign,
+        inclVat,
+        fxRate: effectiveFxRate.toNumber(),
+      })
+      const subtotalForeign = toDecimal(netted.subtotalForeign)
+      const subtotalBase = toDecimal(netted.subtotalBase)
+      // The buyer's vatable cost lines keep their VAT (it is not part of the line tax the requote recomputes).
+      const taxForeign = toDecimal(netted.taxForeign).add(quotedShippingPlan?.costLineVatForeign ?? 0)
+      const taxBase = toDecimal(netted.taxBase).add(quotedShippingPlan?.costLineVatBase ?? 0)
 
       const updated = await tx.purchaseOrder.updateMany({
-        where: { id: poId, supplierId: ctx.supplierId, status: { in: ['DRAFT', 'RFQ_SENT'] } },
+        where: { id: poId, supplierId: ctx.supplierId, status: { in: [...SUPPLIER_QUOTABLE_STATUSES] } },
         data: {
           subtotalForeign: roundDecimalString(subtotalForeign, 4),
           subtotalBase: roundDecimalString(subtotalBase, 4),
@@ -340,12 +464,15 @@ export async function submitSupplierQuote(
           totalBase: roundDecimalString(subtotalBase.add(taxBase).add(shippingBase), 4),
           directFreightForeign: roundDecimalString(shippingForeign, 4),
           directFreightBase: roundDecimalString(shippingBase, 4),
+          discountAmount: roundDecimalString(toDecimal(orderDiscountForeign), 4),
           supplierRef,
           expectedDelivery: safeData.expectedDelivery ? new Date(safeData.expectedDelivery) : null,
           notes: safeData.shippingMethod ? `Shipping: ${safeData.shippingMethod}` : undefined,
           // Admin review is still required before a binding PO is sent.
           status: 'QUOTE_RECEIVED',
           poSentAt: null,
+          // A new quote is new money: any earlier purchase-order approval no longer covers it.
+          ...CLEARED_APPROVAL,
         },
       })
       if (updated.count === 0) throw new Error('RFQ status changed while quote was being submitted')
@@ -359,6 +486,15 @@ export async function submitSupplierQuote(
       description: `Supplier submitted quote for ${po.reference} — ref: ${supplierRef}`,
       metadata: { supplierRef, shippingCost: safeData.shippingCost },
     })
+    const refusedShippingReplace = quoteOutcome.refusedShippingReplace
+    if (refusedShippingReplace) {
+      // A visible, operator-facing refusal row: the buyer's Shipping line was kept beside the supplier's (it is billed or landed).
+      await logActivity({
+        entityType: 'PURCHASE_ORDER', entityId: poId, action: 'supplier_quote_shipping_replace_refused', tag: 'purchase', level: 'WARNING',
+        description: `${po.reference}: ${refusedShippingReplace.message}`,
+        metadata: { reason: refusedShippingReplace.reason, costLineIds: refusedShippingReplace.lineIds },
+      })
+    }
     return { success: true }
   } catch (e) {
     if (e instanceof SupplierPortalAccessError) return { success: false, error: 'RFQ not found or not accessible' }

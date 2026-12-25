@@ -1,23 +1,22 @@
-import { NextResponse } from 'next/server'
-
 import { verifyCron } from '@/lib/cron-auth'
-import { CRON_RATE_LIMIT_FIVE_MINUTE_MAX, enforceCronRateLimit } from '@/lib/cron-rate-limit'
+import { enforceCronRateLimit } from '@/lib/cron-rate-limit'
 import { db } from '@/lib/db'
-import { getShopifySettings } from '@/lib/connectors/shopify/settings'
 import { isIntegrationPluginEnabled } from '@/lib/integration-plugins'
-import { processPendingShopifyWebhookEvents } from '@/lib/jobs/shopify/process-shopping-webhook-events'
 import { processPendingWcWebhookEvents } from '@/lib/jobs/woocommerce/process-shopping-webhook-events'
 import { getMaintenanceModeResponse } from '@/lib/maintenance-mode'
-import { appendCronRunId, cronRunResponseInit, runCronWithLogging } from '@/lib/ops/cron-run'
+import { runCronWithLogging } from '@/lib/ops/cron-run'
+import { cronRunResponse } from '@/lib/ops/cron-response'
+import { cronOutcome, type ShoppingDrain, type ShoppingTick, type TrackingReconcileDrain } from '@/lib/ops/cron-outcomes'
 
-type ConnectorTickResult = Record<string, unknown>
+type ConnectorTickResult = ShoppingTick
+type DrainResult = ShoppingDrain
 
 function normalizeCronError(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
 async function runConnectorTick(input: {
-  connector: 'woocommerce' | 'shopify'
+  connector: 'woocommerce'
   pluginDisabledReason: string
   syncDisabledReason: string
   getSyncEnabled: () => Promise<boolean>
@@ -57,29 +56,118 @@ async function runConnectorTick(input: {
   }
 }
 
+/**
+ * Drain the durable storefront-completion jobs (o3d-zvec.15): the retry path for a WooCommerce completion
+ * that failed (or never ran) after the order shipped. Gated on the plugin being enabled and NOT on
+ * `wc_sync_enabled` — the status push has never been gated by that setting, and an order must not stay
+ * `processing` in the storefront because inbound sync is switched off. Never throws.
+ */
+async function drainOrderCompletions(): Promise<DrainResult> {
+  try {
+    if (!(await isIntegrationPluginEnabled('woocommerce'))) {
+      return { skipped: true, reason: 'woocommerce_plugin_disabled' }
+    }
+    const { processShoppingOrderCompletions } = await import('@/lib/shopping')
+    return { ...(await processShoppingOrderCompletions()) }
+  } catch (error) {
+    console.warn('[shopping-webhook-inbox] order-completion drain failed', { error: normalizeCronError(error) })
+    return { skipped: false, error: normalizeCronError(error) }
+  }
+}
+
+/**
+ * Drain the durable storefront CANCEL / HOLD pushes (o3d-6ldlj), and surface any whose worker died. Same gate as
+ * the completion drain: the plugin being enabled, NOT `wc_sync_enabled` (an IMS cancellation must not stay
+ * unpushed because inbound sync is switched off). Separate from the completion drain so one failing never
+ * hides the other. Never throws.
+ */
+async function drainOrderStatusPushes(): Promise<DrainResult> {
+  try {
+    if (!(await isIntegrationPluginEnabled('woocommerce'))) {
+      return { skipped: true, reason: 'woocommerce_plugin_disabled' }
+    }
+    const { processShoppingOrderStatusPushes } = await import('@/lib/shopping')
+    return { ...(await processShoppingOrderStatusPushes()) }
+  } catch (error) {
+    console.warn('[shopping-webhook-inbox] order-status-push drain failed', { error: normalizeCronError(error) })
+    return { skipped: false, error: normalizeCronError(error) }
+  }
+}
+
+/**
+ * Re-push tracking a crash after a shipment's commit lost (o3d-ekujm). OFF unless `wc_tracking_reconcile_enabled` is `true`; every
+ * write passes the outbound hold. Same plugin gate as the other drains. Never throws.
+ */
+async function drainTrackingReconcile(): Promise<TrackingReconcileDrain> {
+  try {
+    if (!(await isIntegrationPluginEnabled('woocommerce'))) {
+      return { skipped: true, reason: 'woocommerce_plugin_disabled' }
+    }
+    const { reconcileShoppingTrackingPushes } = await import('@/lib/shopping')
+    return await reconcileShoppingTrackingPushes()
+  } catch (error) {
+    console.warn('[shopping-webhook-inbox] tracking reconcile failed', { error: normalizeCronError(error) })
+    return { skipped: false, error: normalizeCronError(error) }
+  }
+}
+
+/**
+ * Queue and drain the "show this order's invoice in My Account" publications. OFF unless `wc_invoice_document_enabled` is `true`; while it
+ * is not, nothing is queued, claimed or sent. Same plugin gate as the other drains, separate so one failing never hides another. Never throws.
+ */
+async function drainInvoiceDocumentPublications(): Promise<DrainResult> {
+  try {
+    if (!(await isIntegrationPluginEnabled('woocommerce'))) {
+      return { skipped: true, reason: 'woocommerce_plugin_disabled' }
+    }
+    const { processShoppingInvoiceDocumentPublications } = await import('@/lib/shopping')
+    return { ...(await processShoppingInvoiceDocumentPublications()) }
+  } catch (error) {
+    console.warn('[shopping-webhook-inbox] invoice-document publication drain failed', { error: normalizeCronError(error) })
+    return { skipped: false, error: normalizeCronError(error) }
+  }
+}
+
+/**
+ * Queue and drain the TrackShip re-fires: for a shipped, tracked order TrackShip has no shipment for, ask the storefront to register the tracking
+ * with TrackShip again, on a per-order back-off. OFF unless `trackship_refire_enabled` is `true`; while it is not, nothing is scanned, queued,
+ * claimed or sent. Same plugin gate as the other drains, separate so one failing never hides another. Never throws.
+ */
+async function drainTrackshipRefires(): Promise<DrainResult> {
+  try {
+    if (!(await isIntegrationPluginEnabled('woocommerce'))) {
+      return { skipped: true, reason: 'woocommerce_plugin_disabled' }
+    }
+    const { processShoppingTrackshipRefires } = await import('@/lib/shopping')
+    return { ...(await processShoppingTrackshipRefires({ batch: true })) }
+  } catch (error) {
+    console.warn('[shopping-webhook-inbox] TrackShip re-fire drain failed', { error: normalizeCronError(error) })
+    return { skipped: false, error: normalizeCronError(error) }
+  }
+}
+
 async function getWcSyncEnabled(): Promise<boolean> {
   const enabled = await db.setting.findUnique({ where: { key: 'wc_sync_enabled' } })
   return enabled?.value === 'true'
 }
 
-async function getShopifySyncEnabled(): Promise<boolean> {
-  const settings = await getShopifySettings()
-  return settings.shopify_sync_enabled === 'true'
-}
-
 export async function GET(request: Request) {
   const cronErr = await verifyCron(request)
   if (cronErr) return cronErr
-  const rateLimitErr = await enforceCronRateLimit('shopping-webhook-inbox', { request, max: CRON_RATE_LIMIT_FIVE_MINUTE_MAX })
+  const rateLimitErr = await enforceCronRateLimit('shopping-webhook-inbox', { request })
   if (rateLimitErr) return rateLimitErr
 
   const maintenance = await getMaintenanceModeResponse('cron')
   if (maintenance) return maintenance
 
-  const { runId, result } = await runCronWithLogging({
+  const { runId, result, outcomeClass, responseStatus } = await runCronWithLogging({
     jobName: 'shopping-webhook-inbox',
     run: async () => {
-      const [woocommerce, shopify] = await Promise.all([
+      // ONE CONNECTOR TICK TODAY. A second storefront was the other element of
+      // this Promise.all and is archived. The per-connector tick helper, its two gate reasons and the
+      // `connectors` envelope are deliberately kept: they are what a second storefront adds an
+      // element to, and the response shape operators and the cron log already read stays stable.
+      const [woocommerce] = await Promise.all([
         runConnectorTick({
           connector: 'woocommerce',
           pluginDisabledReason: 'woocommerce_plugin_disabled',
@@ -87,18 +175,18 @@ export async function GET(request: Request) {
           getSyncEnabled: getWcSyncEnabled,
           processPendingEvents: processPendingWcWebhookEvents,
         }),
-        runConnectorTick({
-          connector: 'shopify',
-          pluginDisabledReason: 'shopify_plugin_disabled',
-          syncDisabledReason: 'shopify_sync_disabled',
-          getSyncEnabled: getShopifySyncEnabled,
-          processPendingEvents: processPendingShopifyWebhookEvents,
-        }),
       ])
 
-      return { connectors: { woocommerce, shopify } } as Record<string, unknown>
+      const orderCompletions = await drainOrderCompletions()
+      const orderStatusPushes = await drainOrderStatusPushes()
+      const invoiceDocumentPublications = await drainInvoiceDocumentPublications()
+      const trackingReconcile = await drainTrackingReconcile()
+      const trackshipRefires = await drainTrackshipRefires()
+
+      return { connectors: { woocommerce: { ...woocommerce, orderCompletions, orderStatusPushes, invoiceDocumentPublications, trackingReconcile, trackshipRefires } } }
     },
+    outcomeOf: (result) => cronOutcome('shopping-webhook-inbox', result),
   })
 
-  return NextResponse.json(appendCronRunId(result, runId), cronRunResponseInit())
+  return cronRunResponse({ runId, result, outcomeClass, responseStatus })
 }

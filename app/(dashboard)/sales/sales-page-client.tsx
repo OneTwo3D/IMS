@@ -3,8 +3,7 @@
 import { useState } from 'react'
 import { Plus } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import type { SoRow } from '@/app/actions/sales'
-import type { ProductRow } from '@/app/actions/products'
+import type { SoListResult } from '@/app/actions/sales'
 import type { CurrencyRow } from '@/app/actions/currencies'
 import type { TaxRateRow } from '@/app/actions/settings'
 import type { CustomerRow } from '@/app/actions/customers'
@@ -19,20 +18,21 @@ import { SoFormDialog } from './so-form'
 type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 
 type Props = {
-  initialOrders: SoRow[]
-  products: ProductRow[]
+  /** This browser's saved column choice, read from its cookie by the page. */
+  savedColumns?: string | null
+  list: SoListResult
   warehouses: Warehouse[]
   currencies: CurrencyRow[]
   taxRates: TaxRateRow[]
   customers: CustomerRow[]
   stockLevels: Record<string, Record<string, StockLevelEntry>>
-  avgCogs: Record<string, number>
+  avgCogs: Record<string, number> | null
   users: UserOption[]
   currentUserName: string
   companyHomeCountry?: string | null
 }
 
-export function SalesPageClient({ initialOrders, products, warehouses, currencies, taxRates, customers, stockLevels, avgCogs, users, currentUserName, companyHomeCountry }: Props) {
+export function SalesPageClient({ list, warehouses, currencies, taxRates, customers, stockLevels, avgCogs, users, currentUserName, companyHomeCountry, savedColumns }: Props) {
   const baseCurrency = useBaseCurrency()
   const [showCreate, setShowCreate] = useState(false)
 
@@ -52,10 +52,9 @@ export function SalesPageClient({ initialOrders, products, warehouses, currencie
           </Button>
         </div>
       </div>
-      <SoListClient initialOrders={initialOrders} currencySymbols={currencySymbols} currencyPositions={currencyPositions} />
+      <SoListClient list={list} currencySymbols={currencySymbols} currencyPositions={currencyPositions} savedColumns={savedColumns} />
       {showCreate && (
         <SoFormDialog
-          products={products}
           warehouses={warehouses}
           currencies={currencies}
           taxRates={taxRates}

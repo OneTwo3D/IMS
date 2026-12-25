@@ -32,9 +32,6 @@ export const ALL_COLUMNS: { key: ColKey; label: string; defaultVisible: boolean 
   { key: 'updatedAt',            label: 'Updated',            defaultVisible: false },
 ]
 
-export const STORAGE_KEY = 'ims-product-table-cols'
-export const COLS_CHANGED_EVENT = 'ims-cols-changed'
-
 export function defaultVisibility(): Record<ColKey, boolean> {
   return Object.fromEntries(
     ALL_COLUMNS.map((c) => [c.key, c.defaultVisible])

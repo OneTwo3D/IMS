@@ -10,35 +10,44 @@ The main inventory page displays all products in a searchable, filterable table.
 ### Search and Filter
 
 - **Search** -- Type a SKU, product name, or barcode to find products instantly.
-- **Filter by Type** -- Narrow the list to a specific product type (Simple, Variable, Variant, Kit, BOM, Non-Inventory).
+- **Filter by Type** -- Narrow the list to a specific product type (Simple, Variable, Kit / Bundle, Bill of Materials, Non-Inventory). The **Type** column also tells you where a product sits: **Variant parent** (a Variable product), **Variant child** (an ordinary variant), **Variant child (Kit)** or **Variant child (BOM)** (a Kit or BOM generated under a Variable parent), and plain **Kit** or **BOM** for a standalone bundle or manufactured product.
+- **Filter by Category** -- Show only products in one reporting category.
 - **Filter by Lifecycle Status** -- Show products in a specific lifecycle state: **Draft**, **Active**, **EOL** (end of life), or **Archived**. See [Lifecycle Status](#lifecycle-status) below for what each state means.
 - **Filter by Preferred Supplier** -- Show only products linked to a specific supplier. Useful for supplier-scoped reorder planning.
 
 ### Bulk Actions
 
-Select multiple products using the checkboxes, then choose a bulk action:
+Select multiple products using the checkboxes, then choose a bulk action from the bar that appears:
 
-- **Delete** -- Permanently remove the selected products. Only available for products with no transactional history.
-- **Set lifecycle** -- Change the lifecycle status of selected products in bulk (e.g. mark a discontinued line as EOL). See [Lifecycle Status](#lifecycle-status).
+- **Deactivate** -- Marks the selected products as **EOL** (end of life) so they stop being re-ordered and are sold down. See [Lifecycle Status](#lifecycle-status). To set any other status, change it on the product page.
+- **Delete** -- Permanently remove the selected products. Products with order, stock or other activity, or with variants, are skipped, and the bar lists the SKUs that were skipped.
+- **Clear** -- Clear the selection.
 
 ### Column Visibility
 
 Click the **Columns** button to show or hide table columns. Your selection is saved in the browser so it persists between sessions. Available columns include:
 
-- **SKU**, **Name**, **Type**, **Lifecycle Status** — visible by default
+- **SKU**, **Name**, **Type**, **Status** (the lifecycle status) — visible by default
 - **Parent SKU**, **Barcode**, **MPN**, **Category**, **Dimensions**, **Weight** — hidden by default
 - **Preferred Supplier** — the supplier auto-recorded from the most recent purchase order (hidden by default; see [Preferred Supplier](#preferred-supplier))
-- **Regular Price**, **Sale Price**, **Tax Incl.** — pricing columns
+- **Regular Price** (visible by default), **Sale Price**, **Tax Incl.** — pricing columns. Prices and tax category are only shown and editable for roles holding the price permission (Admin, Manager, Finance); Warehouse users see them blank, cannot change them on the product form, and a CSV import containing price values is refused for them.
 - **Stock** — total on-hand quantity (visible by default)
-- **Allocated** — quantity reserved by active sales or manufacturing orders (amber when > 0)
-- **Available** — on hand minus allocated (red when negative)
-- **Incoming** — quantity expected from open purchase orders, in-transit transfers, manufacturing outputs, or WMS ASN evidence (blue)
-- **COGS Value** — total inventory value from FIFO cost layers
+- **Allocated** — quantity reserved by active sales or manufacturing orders (amber when > 0; hidden by default)
+- **Available** — on hand minus allocated (red when negative; hidden by default)
+- **Incoming** — quantity expected from open purchase orders, in-transit transfers, manufacturing outputs, or WMS ASN evidence (blue; hidden by default).
+  A purchase order line counts by what is still **outstanding** on it — quantity that has already landed (received, or booked in by the warehouse) is not counted again.
+  An in-transit transfer line is counted once, at what has **not** arrived yet — and "arrived"
+  includes units the WMS stock-sync alignment brought in, which raise stock and lay cost layers
+  without recording a receipt against the transfer line. A transfer the WMS has fully accounted
+  for therefore shows nothing incoming, and its own ASN is not added a second time on top.
+- **COGS Value** — total inventory value from FIFO cost layers (visible by default). Only roles holding the `inventory.prices` permission (Admin, Manager, Finance) see it; for Warehouse and Read-only users the column is not shown and the value is not sent to the browser. The same roles see the COGS value, average unit cost and **FIFO Cost Layers** card on a product page, and the `inventoryValue` column of the product CSV export (blank for other roles).
 - **Variants**, **Created**, **Updated** — additional metadata columns
 
 ### CSV Export
 
-Click **Export** to download the current filtered product list as a CSV file.
+The buttons above the list are **Template** (a blank import file with the guidance row), **Export CSV** (the current filtered product list; the price columns are present but blank unless your role has the inventory prices permission), **Import CSV** and **New Product**. To change many existing products through a spreadsheet, select them and use **Edit by CSV**; see [Products: Edit by CSV](products.md).
+
+If you have set up [custom fields](#custom-fields) for products, **Export CSV** adds one extra column for each field that is switched on, named `cf:` followed by the field's key (for example `cf:hazard_class`). They come after all the other columns, so existing columns keep their place. On **Import CSV**, a `cf:` column writes that field. As with every other column, **a blank cell means "leave this value as it is"**: it never clears a value (clear one on the product page). A value that does not suit the field's type, or is not one of a dropdown's choices, is reported against its row; the rest of that product's row still imports and the product keeps its other custom field values. A `cf:` column that does not match a field switched on for products is reported once and ignored. The **Template** file does not include `cf:` columns: add them yourself, or start from an export.
 
 
 ## CSV Templates & Import Rules
@@ -46,16 +55,133 @@ Click **Export** to download the current filtered product list as a CSV file.
 Every screen with a **Templates** menu (Inventory, Customers, Suppliers, Sales Orders, Purchase Orders, Stock Adjustments, Transfers, Stock Levels) follows the same conventions:
 
 - **Download a template** before importing. The template ships with the exact columns the importer expects.
-- The template includes a guidance row beginning with **`# REQUIRED`** in the first cell. Cells under each column show `REQUIRED` or `OPTIONAL` so you can see which fields must be filled. **Keep this row in the file** — the importer detects and skips it automatically.
+- The template includes a guidance row beginning with **`# REQUIRED`** in the first cell. Cells under each column show `REQUIRED` or `OPTIONAL` so you can see which fields must be filled. **Keep this row in the file** — the importer detects and skips it automatically. Only a row whose first cell starts with `#` followed by a space (such as `# REQUIRED`) is skipped as guidance; a SKU or name that starts with `#` (for example `#X`) is imported as data. Every row must have exactly as many cells as the header: a file with a short or long row, or a quote in the middle of an unquoted cell, is refused whole, with the line numbers, and nothing is imported.
 - **Empty cells do not overwrite existing values.** If you re-import a row to update one field, leave every other column blank and only fill the field you want changed. This makes partial updates safe.
 - To clear a value, use a sentinel like `NULL` or `-` per column where the importer documents it; a blank cell is read as "leave alone".
 
 These rules apply consistently across every CSV import in the app — if a screen has a Templates menu next to its Import button, the template, the guidance row, and the empty-cell behaviour all work the same way.
 
+**Component failures.** In a product import, a KIT or BOM row is saved before its components are applied. If its components or recipe are refused (invalid component, circular reference, orders in flight), the row stays counted as created or updated, the result says how many rows were saved without their components, the import is not reported as fully successful, and the messages say why. Fix those rows and re-import.
+
+**Row and file limits.** Every CSV importer accepts at most **10,000 rows** and **10 MB** per file.
+A file over 10 MB is refused outright and nothing is imported. A file with more than 10,000 rows is
+**not** refused — the first 10,000 rows are imported and the rest are dropped, with a single error
+line reading `File has more than 10000 rows — N row(s) skipped`. That line is the only notice you
+get, so check the import result rather than assuming a large file loaded whole. Split a larger
+catalogue into several files, and put a product's components in the same file as the product
+wherever you can (see below for what happens when you cannot).
+
+
+### Importing manufacturing recipes (BOM)
+
+A manufactured product's recipe rides in the products CSV's **`components`** column, in the form
+`COMPONENT-SKU:qty;OTHER-SKU:qty`. It is the same column Kits use, and on a `BOM`-type row it is
+what makes the product manufacturable.
+
+IMS keeps that recipe in two places, for two different sets of readers, and **the products CSV
+writes both in one step**: the fulfilment/consumption copy that build orders consume, and the
+planning copy that replenishment reports, reorder-MO generation and manufacturing analytics read.
+This matters because until both exist, a manufactured product is *sellable but invisible to
+planning* — nothing fails, the reorder report simply never suggests building it.
+
+Rules for the `components` column:
+
+- **Every component must exist as a product.** It can be created earlier in the same file, later in
+  the same file, or already be in IMS — order within one file does not matter, because components are
+  resolved after every row has been read. What does matter is that a component in *another* file
+  must be imported **first**.
+- **An unknown component SKU refuses the whole recipe for that row, not just that line.** You get
+  `Row N: component SKU "X" not found`, and the product is still created or updated — with **no
+  recipe at all**. This is the failure worth watching for: it does not stop the import, and a BOM
+  with no recipe looks perfectly normal on the product page. Re-import the row once the component
+  exists. A partial recipe is never written, which is deliberate: a recipe missing one component
+  would produce under-picked builds and mis-picked orders that nothing reports.
+- **Every part is `SKU:qty`, and the quantity is read strictly.** A plain positive number with a point
+  for the decimal mark and at most 4 decimal places (`1`, `2.5`, `0.0001`). A part with no `:`, a
+  quantity such as `1,5`, `2 units`, `3abc`, `1e3` or `-1`, or a zero quantity is refused, and as with
+  an unknown SKU the whole recipe for that row is refused (`Row N: invalid component "X": ...`).
+  The quantity is what follows the last `:`, so a component SKU that itself contains `:` (`PART:A:2`) is read as SKU `PART:A`.
+  The importer used to read a numeric prefix and to give a part with no `:` quantity 1, so a decimal
+  comma loaded as 1 with nothing reported.
+- **A circular recipe is refused.** A product cannot be a component of itself, directly or through a
+  chain. Both the fulfilment copy and the planning copy are checked, and a refusal writes neither.
+- **A BOM recipe can be re-imported at any time**, regardless of open sales orders — see the BOM
+  section below for why. A **Kit** recipe cannot, while orders are in flight against it.
+- Leaving `components` blank leaves an existing recipe alone. It does not clear it.
+
+**Checking that both copies agree.** Nothing in the database forces them to stay in step, so there
+is an explicit check:
+
+- `GET /api/export/bom-recipes` — the manufacturing recipes as IMS holds them, with a `bomClaimed`
+  column. A row with `bomClaimed=FALSE` came from somewhere other than an import and is **not**
+  maintained by it.
+- `GET /api/export/bom-recipes?drift=1` — every disagreement between the two copies, one row per
+  problem, with a plain-English `detail`.
+- `GET /api/export/bom-recipes?template=1` — a minimal worked example of the three columns a recipe
+  needs; import it through the **products** importer, not a separate one.
+- `npm run check:bom-recipes` — the same check from the command line. It exits non-zero when
+  anything disagrees, so it can gate a data load.
+
+**Two active recipes stops an import.** If a product somehow has more than one *active* manufacturing
+recipe — usually a legacy recipe left by an older data load — importing it is refused, and the message
+names the duplicate recipes. This is deliberate: planning adds up the components of every active recipe,
+so it would over-order for that product. Deactivate the duplicates (keep them, so past build orders
+still report correctly), leave one as the live recipe, and re-run the import.
+
+To do that, ask whoever administers the system to run the repair command — there is no button for it,
+because a stray duplicate recipe is a data-migration leftover rather than something you create in
+normal use:
+
+```
+npm run repair:duplicate-bom -- --list                # shows the duplicates and their ids
+npm run repair:duplicate-bom -- --bom <id> --dry-run  # says what would happen, changes nothing
+npm run repair:duplicate-bom -- --bom <id> --expect-db <name> --accept-name-only   # deactivates it
+```
+
+Confirming only the database *name* is not proof of which server you are on — a copy of the database has
+the same name, and it is also reached at the same address and port — so the command makes you say so
+explicitly with `--accept-name-only`, and records that in the activity log. Adding the host or the port
+does not remove the need for it, because a copy matches on those too. If you know the cluster's id (your installer should have recorded it), pin that instead
+and you do not need the acknowledgement:
+
+```
+npm run repair:duplicate-bom -- --bom <id> --expect-db <name> --expect-system-id <recorded id>
+```
+
+The last one asks you to confirm which database you are changing — either with `--expect-db`, or by
+typing the database name when it asks. It will not make the change without that, because a copy of the
+database contains the same recipe ids, so the id alone cannot tell a test copy from the real thing.
+
+Be aware that a copy also keeps the same *name*, so confirming the name is not proof of which server you
+are on. Before it writes, the command prints the server's address and cluster id as well; check those if
+there is any chance a copy of the database is in play.
+
+It will refuse if the recipe it is asked to deactivate is a product's live recipe, or the only active
+recipe another product has — in those cases nothing is changed and it tells you which product is in
+the way.
+
+**A retired recipe is not a disagreement.** The check only reports a circular recipe that *planning
+can actually reach* — an active recipe whose product is still a BOM. Retiring a recipe keeps its lines
+on purpose (see **Changing a product's type** below), so a retired line pointing back at a product
+that now consumes it is an ordinary state after a conversion, not a fault, and the check stays quiet
+about it.
+
+**Editing a recipe after import.** The product page's component editor writes both copies too, in
+one step, so editing an imported BOM keeps them in step — you do not have to re-import to keep
+planning correct.
+
+**Changing a product's type.** Converting a BOM to any non-manufactured type *retires* its
+manufacturing recipe: the recipe is marked inactive and stops being that product's recipe, but its
+lines are kept so past build orders still report correctly. Converting back to BOM re-adopts the same
+recipe and reactivates it — you do not end up with two. Converting a Kit to a BOM gives it a
+manufacturing recipe from the components it already had.
+
+Repair in every case is the same: re-import the affected products through the products CSV.
+
 
 ## Creating a Product
 
-Click **New Product** to open the product form. The following fields are available:
+Click **New Product** to open the product form. (On an existing product, in edit mode, the **Save Product** button sits in the page header, next to the product name, so it stays in view however far down the form you are.) The following fields are available:
 
 | Field | Description |
 |---|---|
@@ -63,9 +189,11 @@ Click **New Product** to open the product form. The following fields are availab
 | **Name** | The display name shown throughout the system. |
 | **Category** | Reporting category as a path with `>` as the nesting separator (e.g. `Apparel > T-Shirts`). Pick from the dropdown — it lists every known category as a full path — or type a new path and the system creates each missing segment on save. Two leaves with the same name under different parents (`Apparel > T-Shirts` vs `Promo > T-Shirts`) are distinct. Manage the full tree in **Settings > Inventory**. |
 | **Type** | The product type (see below). |
-| **Barcode** | An optional barcode or EAN for scanning. |
-| **HS Code** | The Harmonised System code for customs declarations. |
-| **Country of Origin** | The 2-letter ISO country code where the product is manufactured. |
+| **Barcode** | An optional barcode or EAN for scanning. This is the **GTIN** slot: a GTIN is a digits-only global trade number (8, 12, 13 or 14 digits with a correct GS1 check digit) that scanners and Google Merchant Center read. |
+| **MPN** | The manufacturer part number, for example `LN00000287`. It can contain letters, which a GTIN cannot, so it lives in its own field. See [Barcode versus MPN](#barcode-versus-mpn). |
+| **HS Code** | The Harmonised System / EU Combined Nomenclature code for customs declarations. For a code that reaches the warehouse it must be a declarable 8-digit 2026 EU CN code (see [HS Code Review](#hs-code-review)). |
+| **Country of Origin** | Pick the country where the product is manufactured from the list. Left blank, it is **not** stored as blank downstream: customs and the warehouse are sent **China (CN)** as the default, and the field says so. Choose a country to declare the true origin. |
+| **Customs Description** | A short goods description for customs paperwork. WooCommerce's native customs-description field accepts at most 35 characters (the warehouse's own limit is 50), so longer text is shortened at a word boundary. Angle brackets, emoji and symbols such as the trademark sign are removed. Use a plain product phrase, not a brand name or a word such as "parts". |
 | **Weight** | Product weight in kg, used for shipping and landed cost calculations. |
 | **Dimensions** | Width, height, and depth in cm. |
 | **Cost Price** | The default purchase cost (overridden by FIFO layers once stock is received). |
@@ -105,13 +233,65 @@ Bundle handling is component-driven:
 - nested kits are expanded to their leaf components for fulfillment coverage
 - allocations, shipment lines, dispatch, refunds, and stock returns all operate on the underlying components rather than on virtual kit stock
 
-To set up a Kit, use the component search to add products and specify the quantity of each component required per Kit.
+To set up a Kit, use the **Kit Components** editor on the product page: search for a product, add it, and enter the quantity of each component required per Kit. The search looks at the whole catalogue (SKU, name, barcode or MPN, in any capitals; a moment after you stop typing) and shows the best 15 matches, so type more of the SKU to narrow a long list. It offers Draft, Active and End of Life products of every type except Variable parents and Non-Inventory items, and leaves out the product itself and components already on the list. (The Bill of Materials editor searches the same way.) The quantity box steps in whole numbers (minimum 0); a line with a blank or zero quantity is ignored when you click **Save Kit Components**. A product can only appear once in the list. If another Kit or BOM already has exactly the same components and quantities, an amber **Duplicate component configuration** notice names it, which helps catch an accidentally copied recipe; it is a warning and does not stop you saving.
+
+**Components that are not stock-tracked.** A **Non-Inventory** component (a leaflet, gift wrap, a service or fee) puts no limit on the kit's stock: kit availability, the WooCommerce stock push, allocation and dispatch ignore it, and the packing slip lists it under "Also pack (not stock-tracked)". While the warehouse connector (Mintsoft) is switched on, such a kit is shown as 0 in the shop, because the warehouse bundle cannot include a part with no warehouse product. A Kit cannot be saved (in the editor, the CSV import or a BOM-to-Kit conversion) with a **Variable** parent as a component (choose a specific variation) or with only Non-Inventory components (make it a Non-Inventory product instead). A kit that already has either fails closed at 0 and cannot be allocated.
+
+A Kit's recipe is simply its component list. There is no separate stored "Kit" record, so nothing else needs maintaining; the older Kit tables have been removed. One visible consequence: the **Inventory Aging** report filtered to Type **Kit** is now empty and shows a notice saying virtual Kit SKUs hold no cost layers of their own. Age the component SKUs instead.
+
+**Kit components cannot be changed while sales orders are still in flight against them.** Allocation,
+shipment drafts, dispatch checks and stock reporting all read the kit's *current* component list, so
+changing it would retroactively change what an in-flight order is deemed to require — and an
+incomplete kit could then be dispatched without any warning. The editor refuses the save and names
+the orders involved; the same applies to a CSV import that carries a components column.
+
+An order blocks the edit only while its work is genuinely unfinished:
+
+- it holds allocations **and** is still open (draft, pending payment, on hold, processing, allocated,
+  picking or packing); or
+- it has a shipment sitting at **picking** or **packed**.
+
+Orders that are **shipped, completed or delivered do not block**, and neither does a pending shipment
+draft. To clear a refusal: deallocate, dispatch or cancel the named orders. A shipment already at
+picking or packed has no route back to draft and there is no per-shipment cancel, so dispatching it
+(or cancelling its order, which deletes it) is the way to clear that one. Alternatively, clone the
+product and change the copy.
+
+A **cancelled** order does not block on its allocations, but it does block if a picking or packed
+shipment is somehow still attached to it. Do **not** dispatch that shipment — it would ship goods for
+a cancelled sale, and IMS refuses the transition. Open the order and use **Discard shipments**, which
+deletes its remaining non-dispatched shipments (already-dispatched ones are kept; reverse those with
+a refund). The action is safe to repeat: with nothing left to discard it does nothing.
+
+**Changing a product between Kit and BOM is refused on the same terms**, in both the editor and the
+CSV import, because it changes whether fulfilment expands that product's components — including when
+the product is nested inside another kit and has no sales lines of its own.
+
+Two limits worth knowing:
+
+- The refusal is an early warning, not a lock. IMS's allocation and picking steps do not take the
+  component-graph lock, so an edit committed at the same instant as an allocation can still slip
+  past. What actually stops an incomplete kit leaving the building is a **recipe version** stamped on
+  every allocation: editing a kit's components — or its Kit/BOM type — moves the version on that
+  product and on every kit that contains it, and picking, shipment creation and dispatch all refuse
+  rows stamped with an older version. The message says so and tells you to **Re-Allocate** the order,
+  which rebuilds the rows against the current recipe. A second check at the same seams still refuses
+  a shipment whose components are not a complete, proportional set. The version is what catches an
+  edit that merely *scales* a recipe (say 2 of A + 1 of B becoming 4 of A + 2 of B): the old rows are
+  still perfectly proportional to the new recipe, so proportionality alone would let half a kit ship.
+- Reports over **completed** orders read today's recipe, not the one those orders shipped under.
 
 ### BOM (Bill of Materials)
 
 A product that is manufactured from components. Unlike a Kit, a BOM product holds its own stock. Components are consumed during a build order, and the finished product's stock increases.
 
-Use the component search to define the bill of materials, specifying the quantity of each component consumed per unit produced.
+Use the **Bill of Materials** editor on the product page to define the recipe (same whole-number quantity box and **Save Bill of Materials** button as for Kits), specifying the quantity of each component consumed per unit produced. To load recipes in bulk, use the products CSV's `components` column — see
+**Importing manufacturing recipes (BOM)** above.
+
+**A BOM's component list can be edited at any time**, regardless of open sales orders. Fulfilment
+treats a BOM as a stocked item and never expands its components, so changing the recipe cannot alter
+what any sales order requires. In-progress build orders keep the component snapshot they froze at
+start and are unaffected; the editor lists them so you know the change will not apply to them.
 
 ### Non-Inventory
 
@@ -122,8 +302,25 @@ A product that appears in sales and purchase orders but is not tracked in stock.
 
 Click any product to open its detail page. From here you can:
 
-- **Edit details** -- Update any of the product fields.
+- **Read the summary** -- The page opens as a read-only summary: key fields, stock levels and, for kits and BOMs, the component list. Nothing can be changed by accident.
+- **Edit details** -- Click **Edit** in the page header (or open the page with `?edit=1`), update the fields, then click **Save Product**. **Cancel** returns to the summary. **Save Product** does not save the Bill of Materials / Kit Components: they have their own **Save** button, and the page warns ("You have unsaved Bill of Materials changes") if you try to leave with unsaved component edits.
+- **HS Code Classification** -- Approve, edit or reject the proposed customs code in place (Simple, Variant, Kit and BOM products). See [HS Code Review](#hs-code-review).
 - **View stock levels** -- See on hand, allocated, available, and incoming quantities per warehouse.
+- **Adjust stock** -- Click **Adjust stock** under **Stock Levels** to open the stock adjustment form and correct a quantity; see [Stock Control](stock-control.md).
+- **Transfer stock** -- Click **Transfer stock** under **Stock Levels** (the button beside Adjust stock; the two sit side by side in one row, and opening one replaces the row with its form until you click Close) to move this product between two warehouses: pick the warehouses and the quantity, and see the stock in each warehouse. It saves a draft transfer; archived products have no such button. See [Warehouse Transfers](stock-control.md#warehouse-transfers).
+- **Stock Flow** -- The Stock Flow button beside the product name lists every stock movement for the product (date, type, warehouse, reference, note) with links back to the order, transfer or build order, and can be filtered.
+- **View in Store** -- Opens the product on the connected online store, when one is connected.
+- **Replenishment** -- Shows the lead time used for reorder planning, and whether it is set by hand, derived automatically from purchase order history, or the 14-day default. Set it with **Lead time (days)** in the product form; leave blank to use the automatic value.
+
+### Custom fields
+
+If your company has set up product fields in **Settings > Custom fields**, a **Custom fields** card appears on the product page (and on each variant's page), grouped by the field's group name. Each field has a type: text (free, or a dropdown of fixed choices), whole number, decimal number, yes / no, date, date and time (UTC), JSON or link. The value is checked on the server when you click **Save custom fields**: a number must be a number, a date a real date, a dropdown value one of the choices, and so on, and nothing is saved if any value is refused. A field marked **\*** is required: you cannot clear it once set.
+
+- **Variants keep their own values.** A variant does not inherit from its variable parent, and changing the parent never changes its variants.
+- **Who can change them.** Inventory edit permission. Everyone with inventory access can read them. Every change is written to the **Activity Log** with the old and new value.
+- **Internal only.** Custom fields are never sent to the online store, the warehouse system or the accounting system.
+- **New products.** The card appears once the product exists; the new-product form does not ask for custom fields. You can also fill them in with the CSV import (see [CSV Export](#csv-export)).
+- **Hidden fields.** When an administrator hides a field it disappears from the page and the CSV, but its values are kept and return if the field is shown again.
 
 ### Product Type Changes
 
@@ -143,19 +340,114 @@ This is especially important when changing a Bundle or BOM back to a Simple prod
 Variable parents and Non-Inventory products cannot be converted through the standard product editor.
 
 
+## Customs Data and HS Code Review
+
+Every product can carry three customs fields: **HS Code**, **Country of Origin** and **Customs Description**. They are sent to the warehouse so shipments leave with the right paperwork.
+
+### Where the customs fields come from
+
+- **Variants inherit from their parent.** When you generate variants (or Kit/BOM children) from a Variable product, each new child starts with the parent's HS code, country of origin and customs description. Change them on an individual variant afterwards if it differs. Children created earlier are not changed retroactively.
+- **WooCommerce import.** When the store supplies an HS code, country of origin or customs description for a product, the store's value wins and replaces the one in IMS if it differs. The store's native customs fields (commodity code, country of origin, description) are read first; where one is missing, the older HS code, country of origin and customs description product attributes are used, and for the description the previous longer text kept in the store's legacy customs-description field. When the store leaves one blank, IMS keeps what it has. A customs description longer than 35 characters is shortened. A store value IMS cannot use is ignored in favour of the next source and, if none is usable, treated as blank: an origin that is not a recognised country, an HS code of fewer than 8 digits, or a description with nothing left after cleaning. A new product left with no usable origin is created with China (CN) and a warning appears in its activity log. Variations imported from the store get the same fields, using the variation's own value and otherwise its parent's.
+- **Country of origin.** The field is a country picker. Blank means China is declared by default. If an old record holds an origin that is not a real country, the product form shows it as "invalid — choose a country" and will not save until you pick a real one. A bad origin that reaches the warehouse push is declared as China and raised as an open discrepancy until corrected.
+
+### CN8 check before the warehouse push
+
+Before a product is pushed to the warehouse (Mintsoft), its HS code is checked: it must be exactly **8 digits** and be a current 2026 EU CN code. Punctuation such as `3926.9090` is stripped before the check. If the code fails:
+
+- the product is still pushed, but **without** the commodity code;
+- an open **INVALID_HS_CODE** discrepancy is raised for the product, with a message saying the code is not a declarable 2026 CN8;
+- the discrepancy clears itself the next time the product syncs with a valid code.
+
+Fix it by correcting the code on the product (or by approving a valid proposal, below). See [Warehouse (Mintsoft)](warehouse.md).
+
+### Barcode versus MPN
+
+A GTIN and a part number are different kinds of identifier, and one field cannot hold both: WooCommerce's GTIN field keeps only digits, so `LN00000287` would be stored as `00000287`, which does not scan. A value also is not a GTIN just because it is all digits. A zero-padded internal counter such as `00000287` is not one: a real GTIN has fewer than four leading zeros and a valid check digit.
+
+**This is off by default.** Until an administrator turns on **Split product identifiers (GTIN / MPN)** on the **Sync** page (Products tab; setting `product_identifier_split_enabled`), IMS sends the warehouse and the storefront exactly what it always has, and nothing described below happens. The split is not live.
+
+When it is switched on:
+
+- **WooCommerce.** Only a real GTIN is sent as the product's GTIN. The MPN is written to the product's Yoast **MPN** identifier (the same place the WooCommerce/Mintsoft sync plugin writes it), on the variation itself for a variation. The other Yoast identifiers are preserved. If Yoast already holds an identifier in a shape IMS does not recognise, IMS leaves it alone and records that on the product's sync log entry.
+- **Mintsoft.** The GTIN is written to Mintsoft's **EAN** field and the part number to **UPC**. IMS reads Mintsoft's two fields by shape, not by which field held what, so a GTIN that was typed into UPC is still recognised.
+- **A code that fits neither slot is never dropped and never chosen between.** If a product has two different part numbers, two different GTINs, or IMS and Mintsoft disagree, IMS raises a **barcode conflict** under Open Discrepancies (Integrations > Mintsoft) that names every code. While it is open IMS writes **neither** Mintsoft field. Correct the product, or the warehouse record, and the conflict clears itself on the next sync.
+
+A read-only report, `scripts/report-identifier-reclassification.ts`, lists which existing barcodes the split would move to MPN and which would land in conflict. It changes no data.
+
+### HS Code Review
+
+The HS Code Review queue lists the HS codes proposed by the AI classifier, waiting for a person to approve them. Open it with the **HS codes to review (N)** button in the header of the Products page (Inventory > Products), where N is the number of pending proposals; the button is shown even when N is 0. It is not in the sidebar menu. The button appears only for roles that can edit products (Admin, Manager and Warehouse); Finance and Read-only users do not see it. The queue page has a **← Products** link at the top.
+
+How proposals arise:
+
+- A product with no HS code and no earlier proposal is classified in the background (Simple, Variant, Kit and BOM products that are not archived). The background sweep takes a small batch at a time, and each product is proposed at most once, so a proposal you rejected does not come back by itself. The sweep runs only when your administrator has scheduled it; it is not part of the built-in job list.
+- If the AI service is not reachable, or no key is configured, a simpler keyword-based suggestion is used instead, so the product still gets a proposal. The **Source** column shows which was used.
+- If a product's name, description or category changes while its proposal is still pending, the stale proposal is dropped and the product is re-classified later.
+- You can ask for a fresh classification at any time with **Re-classify** (queue) or **Classify** / **Re-classify** (product page).
+
+The queue lists pending proposals, least confident first:
+
+| Column | Meaning |
+|---|---|
+| **Product** | SKU and name. |
+| **Proposed code** | The suggested 8-digit CN code. A red **not declarable** badge means it is not a valid current 2026 CN8. |
+| **Confidence** | A band (**high** 85 and over, **medium** 60 to 84, **low** below 60) and a 0 to 100 score. The score is IMS's own check of the code against the CN list, the product's category and its description, not just the AI's self-reported confidence. |
+| **Flags** | Why the score is what it is, for example an invalid format, a code not in the 2026 list, a superseded code, a category that does not match the code's heading, or a brand-only description. |
+| **Source** | Which classifier produced it (AI, escalated AI, or keyword fallback). |
+| **Customs description** | The proposed goods description. When the product has none, the AI writes one as "article + key attribute" in English (for example "brass nozzle, 3D printer extruder"), at most 50 characters, without filler words such as "parts" or "accessories". A brand-only or empty answer is rejected and the keyword rule's description is used instead (or none if no rule matches). If the product already has a customs description, that value is shown unchanged. |
+
+Click **Review** to open a proposal. Read the reasoning, edit the code if needed, add an optional review note, then choose **Approve** or **Reject**.
+
+- **Approve** writes the code to the product's HS Code. It is refused (with a message) unless the code you are approving, after your edit, is a declarable 8-digit 2026 CN8 with no blocking flag (invalid format, not in 2026, or superseded). Approving only sets the HS code; it does not change the customs description. The proposed customs description is a suggestion only: it is never written to the product by the classifier, and a description set by an operator or imported from WooCommerce is never replaced.
+- **Reject** leaves the product untouched and closes the proposal.
+- If someone else reviewed the same proposal first, you are told it was already reviewed.
+
+The same proposal also appears in the **HS Code Classification** card on the product page, with **Approve**, **Reject** and **Re-classify** buttons. A product with no proposal shows a **Classify** button. Read-only roles can see the card but cannot act on it.
+
+
 ## Stock Levels
 
 Each product displays four stock figures per warehouse:
 
 - **On Hand** -- Total physical stock in the warehouse.
-- **Allocated** -- Quantity reserved by confirmed sales orders. Click the figure to see which orders hold the allocation.
-- **Available** -- On Hand minus Allocated.
-- **Incoming** -- Quantity on open purchase orders or inbound transfers. Click the figure to see the source POs or transfers.
+- **Allocated** -- Quantity reserved by sales orders (and by open manufacturing orders). An order holds its reservation until its shipment actually ships: a shipment that is picking or packed still holds it, and only the units not yet shipped count. Click the figure to see which orders hold the allocation.
+- **Available** -- On Hand minus Allocated. A warehouse of type **Quarantine** (unsellable returns, only while the condition check on returns is switched on) counts in On Hand but never in Available. See [Stock Control](stock-control.md#quarantine-unsellable-returns-switched-off-by-default).
+- **Incoming** -- Quantity on open purchase orders or inbound transfers, net of everything that has
+  already arrived by any route (a manual receipt, a WMS book-in, or a WMS stock-sync alignment).
+  Click the figure to see the source POs or transfers.
 
+### Channel buffer (hold stock back from the store)
+
+On a simple, variant or BOM product, the **Channel buffer by warehouse** card lets you hold a number of units back at a warehouse so they are never offered on connected sales channels (WooCommerce). The store is told **Available minus Buffer** for that warehouse, never below 0, before the warehouses are added together.
+
+- **It only changes what the store sees.** On Hand, Allocated and Available in IMS do not change, and the buffer does not stop IMS allocating the units to an IMS order (a buffer says what the store may sell, not what the warehouse may ship). The warehouse-system stock sync (Mintsoft) also keeps working on the real On Hand.
+- A buffer only has an effect at a warehouse marked **Sync to Store**; elsewhere the card shows "not synced".
+- Leave the box empty (or 0) for no buffer. Whole or decimal numbers of zero or more.
+- **A reason is required** whenever you change a buffer. Saving needs the **inventory edit** permission. Each change is recorded in the Activity Log (product entry) with who, when, the old value, the new value and the reason. Keep the reason about the stock, not about a customer.
+- Saving queues the normal stock push for that product, so the store figure updates within moments. If the push cannot be queued, the buffer is still saved, a warning is logged, and the next stock catch-up sends it.
+- Kit stock is worked out from its components, so set the buffer on the components.
+
+
+### Reorder thresholds by warehouse
+
+A product's **reorder point**, **safety stock** and **reorder quantity** are set once on the product and, until you say otherwise, every warehouse inherits them. On the product page, below **Stock Levels**, the **Reorder thresholds by warehouse** table lets you give one warehouse its own value, so a small satellite site is not held to the main site's alert level.
+
+- **Blank means inherit.** Leave a cell empty and that warehouse uses the product's value, which is shown in grey as the placeholder (a dash means the product has none set, so Reorder Planning works the reorder point out from demand and lead time). Typing a value overrides that one field for that one warehouse; the other two fields are unaffected. **0** is a real override (for example a reorder quantity of 0 opts that warehouse out), not the same as blank.
+- **Numbers only.** Zero or more, up to four decimal places. Clear a cell and save to go back to inheriting.
+- **Who can change it.** Needs inventory edit permission; other users see the values but cannot edit. Every change is written to the **Activity Log** (who, when, the old value and the new value, per field and warehouse).
+- **A warehouse with no stock yet** can still be given thresholds. Saving never creates or changes a stock record, so it cannot affect stock sync or availability.
+- **Two people editing.** Each cell remembers the value it had when the page loaded. If someone else changed a cell you edited in the meantime, that cell is not saved and a message names it (reload to see the current value); your other edits are saved, and cells you did not touch are never overwritten.
+- **Warehouses connected to a warehouse system (WMS, such as Mintsoft)** can be given overrides too. These thresholds are planning figures used only by IMS Reorder Planning. They are never sent to the warehouse system or to the store, and an override does not change what is synced.
+- **Where it is used.** Reorder Planning, when filtered to a warehouse (see Analytics > Replenishment). Kit and variable parents and non-inventory products have no per-warehouse table.
 
 ## FIFO Cost Layers
 
-Every time stock is received (from a purchase order or build order), a new FIFO cost layer is created recording the quantity and unit cost. When stock is sold or consumed, the oldest layers are used first. This ensures your cost of goods sold accurately reflects purchase prices over time.
+Every time stock comes in, a new FIFO cost layer is created recording the warehouse, the quantity and the unit cost. Layers are laid by purchase receipts (manual, warehouse book-in, or a Mintsoft Align To WMS increase), build orders (including the components a disassembly releases), opening stock, stock additions, transfer receipts and refund restocks. When stock is sold or consumed, the oldest layers in that warehouse are used first (a supplier return takes only the layers of the purchase-order line it returns). This ensures your cost of goods sold accurately reflects purchase prices over time.
+
+- **Landed cost** is added to the layers of the goods it belongs to, so cost of goods sold carries the all-in cost. A supplier credit cannot take a layer below 0.00 per line; the part the floor cannot absorb is reported on the purchase order.
+- **The product page** shows the **FIFO Cost Layers** card, the COGS value and the average unit cost to roles holding `inventory.prices` (Admin, Manager, Finance); other roles do not receive the figures.
+- A **Kit** holds no layers of its own (its components do), and a Non-Inventory product holds none at all.
+- The rules for choosing a cost when you add stock by hand are in [Stock Control](stock-control.md#single-adjustment).
 
 
 ## Lifecycle Status
@@ -171,7 +463,7 @@ Every product has a lifecycle status that controls whether it can be sold, purch
 
 ### Automatic transitions
 
-- **EOL → Archived (auto)** — when an EOL product has zero stock across every warehouse AND no incoming supply (no open PO lines, no in-transit transfers, no in-progress manufacturing for it, no WMS ASN evidence), a daily cron job auto-archives it. The activity log records the transition with the incoming-stock breakdown at archive time.
+- **EOL → Archived (auto)** — when an EOL product has zero stock across every warehouse AND no incoming supply (no open PO lines with quantity still outstanding, no in-transit transfers, no in-progress manufacturing for it, no WMS ASN evidence), a daily cron job auto-archives it. A purchase order line counts by what has not yet landed, so a fully received line no longer holds the product back. The activity log records the transition with the incoming-stock breakdown at archive time.
 
 ### When to use each state
 
@@ -223,7 +515,15 @@ When pricing a new PO, the system pre-fills the unit cost from the catalogue ent
 
 ## Variable Products -- Options and Variants
 
-When editing a Variable product, you define **options** (e.g. Size with values S, M, L and Colour with values Red, Blue). The system can then **generate variants** for every combination automatically. Each generated child SKU inherits the parent's details and can be customised individually.
+When editing a Variable product, you define **options** (e.g. Size with values S, M, L and Colour with values Red, Blue). The system can then **generate variants** for every combination automatically. Each generated child SKU inherits the parent's weight, dimensions and customs fields (HS code, country of origin, customs description) and can be customised individually.
+
+Save the options first, then use the **Generate as** selector next to **Generate Variants** to choose what the children are:
+
+- **Variant** (the default) -- ordinary stocked children.
+- **Kit / Bundle (virtual)** -- every child is created as a Kit.
+- **BOM (manufactured)** -- every child is created as a manufactured BOM product.
+
+Kit and BOM children are created **without components**. Open each child's own page and add its components in the Kit Components or Bill of Materials editor; until you do, it has no recipe. Combinations that already exist are skipped, so running the generator again only adds the missing ones. In the products list, these children are labelled **Variant child (Kit)** or **Variant child (BOM)**, to tell them apart from a standalone Kit or BOM.
 
 The child table on a Variable product's detail page shows each variant with its thumbnail, SKU, name, stock, allocated, available, incoming, price, and status. Click any child SKU to open its detail page.
 
@@ -250,7 +550,7 @@ When the product appears in a reorder forecast (Analytics > Reorder), the foreca
 - Open PO incoming stock (the forecast subtracts inbound PO quantity from the suggested reorder)
 - Average daily demand from sales history (the "velocity")
 - Lead-time days from the preferred supplier's catalogue entry (or a system default if not set)
-- Safety stock and configured reorder thresholds
+- Safety stock and configured reorder thresholds (the warehouse's own override when the report is filtered to a warehouse; see [Reorder thresholds by warehouse](#reorder-thresholds-by-warehouse))
 
 ### Reorder Evidence
 

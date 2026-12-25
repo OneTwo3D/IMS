@@ -47,7 +47,7 @@ High-risk domains need extra care:
 - landed cost
 - refunds
 - purchase orders
-- Xero and QuickBooks accounting
+- Xero accounting
 - WooCommerce sync
 - auth and authorization
 - cron jobs
@@ -76,7 +76,7 @@ The usual baseline before opening a PR is:
 npm run validate
 ```
 
-`npm run validate` runs linting, TypeScript type-checking, Prisma client generation, unit/security tests, workflow documentation checks, and the Prisma schema scope check against `origin/development`.
+`npm run validate` (`scripts/validate-local.sh`) runs every step even after a failure and prints a per-step summary: `prisma generate`, lint, type-check, the `check:*` guards (including `check:docs-required` and `check:server-action-guards`), unit/security tests, the workflow-docs check, the archive-sealed check and the Prisma schema scope check against `origin/development`.
 
 For schema, migration, Prisma, or database behavior changes, also run:
 
@@ -99,11 +99,17 @@ npx playwright test e2e/<relevant-spec>.spec.ts
 
 For GitHub Actions trigger or gating changes, validate both the static workflow checks and the event-specific behavior being changed. `npm run docs:workflows:check` does not simulate GitHub event payloads; push-trigger changes need either a real CI push run or focused tests that assert push and pull request event paths use the intended refs.
 
-Run `npm run validate:db` when a local `DATABASE_URL` is configured and the database is reachable.
+Run `npm run validate:db` when a local `DATABASE_URL` is configured and the database is reachable. Its
+last step, the DB-backed concurrency tier, is skipped with a SKIPPED notice unless
+`IMS_CONCURRENCY_SCRATCH_DB` is set. When it is set, the tier's guard still refuses any database that is
+not marked disposable for its own name (normally with `npm run db:stamp-scratch -- <database-name>`,
+which requires the name and refuses a database holding application data) and declared by that exact
+name — which your ordinary local database is not. CI runs that tier on every PR
+that touches it. See docs/development.md, "Database-backed tiers".
 
 ## Documentation Updates
 
-Documentation is part of the change, not a later cleanup. For every PR, check whether the change affects:
+Documentation is part of the change, not a later cleanup, and it is mandatory: the `docs-required` CI check fails a PR that changes behaviour-bearing code without a docs change, unless its changelog.d fragment carries a reasoned `Docs: none — <reason>` line. Code is the source of truth: where a doc disagrees with the code, fix the doc; if the code looks wrong, file a bead. The single list of paths, exclusions and opt-out rules is docs/development.md, "Documentation Updates". For every PR, check whether the change affects:
 
 - `README.md` for high-level user or setup entry points
 - `docs/development.md` for agent/developer workflow, validation, and guardrails
@@ -113,7 +119,7 @@ Documentation is part of the change, not a later cleanup. For every PR, check wh
 - `docs/workflows.md` and the workflow generator when status transitions change
 - `help-docs/` when user-facing screens, labels, available actions, or support workflows change
 
-If a behavior change intentionally has no documentation impact, say that explicitly in the PR summary or review response.
+If a behavior change intentionally has no documentation impact, add the `Docs: none — <reason>` line to the PR's changelog.d fragment; the check prints the reason it accepted.
 
 ## PR Process
 

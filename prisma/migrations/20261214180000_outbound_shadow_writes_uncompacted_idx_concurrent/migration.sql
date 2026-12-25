@@ -1,0 +1,11 @@
+-- expand-only
+-- The partial index "outbound_shadow_writes_uncompacted_idx" is built here with CREATE INDEX CONCURRENTLY, so shadow recording (inserts and upserts from the
+-- producer sweeps) is not blocked while it builds. The earlier migration 20261214150000 is a no-op (it used to run a plain, SHARE-locking CREATE INDEX; it was changed
+-- before any release). This statement is a no-op where the index already exists and is valid (a database that ran the original plain build), and the
+-- non-blocking build where it does not (every database that has not built it, and one whose build is dropped by the repair below). One statement in its
+-- own file, because CONCURRENTLY cannot run in a transaction. If an interrupted build leaves it INVALID the validation migration after this one fails the deploy and
+-- names the repair:
+--   DROP INDEX CONCURRENTLY IF EXISTS "outbound_shadow_writes_uncompacted_idx";
+--   then rerun `migrate deploy` (this file is recorded failed only if the build itself errors: `prisma migrate resolve --rolled-back` it first). ADDITIVE ONLY.
+-- prisma-schema-scope-ok: db-native partial index | reason: Prisma schema cannot represent a partial index (WHERE compacted_at IS NULL)
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "outbound_shadow_writes_uncompacted_idx" ON "outbound_shadow_writes" ("destination", "last_produced_at") WHERE "compacted_at" IS NULL;

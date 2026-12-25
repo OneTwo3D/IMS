@@ -17,7 +17,7 @@ The accounting rule for which units leave stock first. The unit you sell today i
 The accounting value of stock that has been dispatched to a customer. The system books COGS at shipment time by consuming FIFO cost layers oldest-first. COGS is what your profit-and-loss reports use for the "cost" side of margin.
 
 **Landed cost**
-The all-in cost of getting a unit of stock into your warehouse, including the supplier price plus freight, customs, duties, and other inbound charges. The system distributes landed-cost POs across the underlying goods POs so the cost layers reflect the true unit cost, not just the supplier invoice.
+The all-in cost of getting a unit of stock into your warehouse, including the supplier price plus freight, customs, duties, and other inbound charges. The system distributes landed-cost POs across the underlying goods POs so the cost layers reflect the true unit cost, not just the supplier invoice. A credit (negative) cost line reduces the cost, but a unit is never valued below zero. The part of a credit the stock cannot carry is reported; with the administrator switch `landed_cost_floor_cogs_enabled` on (off by default) it is also posted to cost of sales (FRS 102 s13.6), see *Recalculation after receipt* in [Purchasing](purchasing.md).
 
 **Stock unit**
 The unit of measure a product is counted in (pcs, kg, m, etc.). Distinct from `Purchase unit` — e.g. you might count a fabric in metres internally but buy it from the supplier as 100-metre rolls.
@@ -73,7 +73,7 @@ A pre-purchase document sent to a supplier asking them to quote prices on a list
 The point in the workflow where the supplier's goods physically arrive in your warehouse. Receiving creates FIFO cost layers and increments stock-on-hand. The PO moves to PARTIALLY_RECEIVED or RECEIVED depending on whether everything came in one shipment.
 
 **Landed-cost PO (freight PO)**
-A separate purchase order that captures shipping, customs, duties, and other inbound charges associated with one or more primary goods POs. The landed cost gets distributed across the primary POs' lines so the cost layers reflect the true all-in unit cost.
+A separate purchase order that captures shipping, customs, duties, and other inbound charges associated with one or more primary goods POs. The landed cost gets distributed across the primary POs' lines so the cost layers reflect the true all-in unit cost. Credit lines reduce that cost, floored at zero per unit.
 
 **Reorder evidence**
 Forecast metadata attached to a PO line generated from a supplier-scoped reorder draft. Records why the system suggested this quantity at this time (current stock, daily sales rate, lead-time days, etc.). Operators and auditors can replay the suggestion later.
@@ -105,17 +105,23 @@ A workflow that returns money to the customer and optionally restocks goods. Ref
 
 ## Accounting and FX
 
+**GR/IR (goods received, not invoiced)**
+The value of goods received against a purchase order that no supplier bill covers yet (and, for a prepaid supplier, the value billed before the goods arrived). IMS keeps it in its own GR/IR sub-ledger, valued at the purchase-order unit cost of the goods (freight and landed cost are not in it), and shows it per supplier and order, with its age, in **Analytics > GR/IR**. Posting it to Xero is a separate, off-by-default switch (see Xero Accounting Sync).
+
 **Base currency**
 The currency in which the system reports value (stock, COGS, revenue). Set once during initial setup. All multi-currency transactions are converted to base currency for valuation. **Cannot be changed without a database reset** once live data exists.
 
 **FX rate**
-Foreign exchange rate. The system stores rates as `1 base = X foreign currency`. Rates are fetched daily from the European Central Bank via frankfurter.dev and stamped on documents at creation time so the same rate is used end-to-end (storefront → IMS → Xero).
+Foreign exchange rate. The system stores rates as `1 base = X foreign currency`. Every rate IMS uses comes from its `fx_rates` table, filled daily from the source the **Exchange-rate source** setting (`fx_rate_source`) selects: Aelia, the store's currency switcher, is the exchange-rate master, and the European Central Bank rates via frankfurter.dev are the default until that setting is switched. Rates are stamped on documents at creation time so the same rate is used end-to-end (storefront → IMS → Xero).
 
 **fxRateToBase**
 The FX rate stored on a document (Sales Order, Purchase Order, Refund) that locks in the conversion the document was created under. Even if the daily rate changes tomorrow, this document's base-currency totals don't drift.
 
 **Realised FX gain/loss**
-The difference between the base-currency value of a foreign-currency invoice when it was issued vs when it was settled. The system books realised FX at payment time. Example: a EUR invoice booked at €1 = £0.85 but paid two months later at €1 = £0.88 books an £0.03/EUR FX gain.
+The difference between the base-currency value of a foreign-currency invoice when it was issued vs when it was settled. Xero books it at payment time, at the settlement rate IMS sends on the payment; IMS shows it on the FX Gain/Loss report for information and posts no journal for it. Example: a EUR invoice booked at €1 = £0.85 but paid two months later at €1 = £0.88 gives a £0.03/EUR FX gain.
+
+**Unrealised FX gain/loss**
+The change in base-currency value of a foreign-currency invoice, bill or bank balance that is still open, measured at today's rate. Xero calculates it itself in its reports (its Unrealised Currency Gains and Bank Revaluation accounts); IMS no longer posts revaluation journals for it.
 
 **VAT (sales tax)**
 Value Added Tax. Stored as a named rate (e.g. "UK Standard 20%") with a country code and Xero tax type. Each line on a sales or purchase order can use a different rate. The system supports both inclusive pricing (price includes VAT) and exclusive pricing (price is net, VAT added).
@@ -127,15 +133,15 @@ A separate ledger that feeds the main accounting system (Xero, in this case) in 
 Three daily batches the Xero sub-ledger posts each night:
 - **A1 — Revenue Deferral** — pulls back revenue that Xero auto-recognised when an invoice was paid, parking it in unearned revenue until goods actually ship.
 - **A2 — Inventory Reclassification** — moves the value of allocated stock from "Inventory Asset" to "Allocated Inventory" so the balance sheet reflects what's reserved vs available.
-- **B — Shipment Recognition** — at shipment, recognises the revenue (out of unearned) and books COGS (consuming FIFO cost layers).
+- **B — Shipment Recognition** — at shipment, recognises the revenue (out of unearned) and books COGS (consuming FIFO cost layers). A shipment that leaves before the order is paid books its COGS straight out of Inventory at shipment (revenue was already booked by the invoice), and A1/A2 skip what has already shipped when the order is paid.
 
 
 ## Integrations
 
 **Connector**
 A plugin that links the IMS to an external system. There are three categories:
-- **Shopping connectors** — WooCommerce, Shopify. Order intake.
-- **Accounting connectors** — Xero, QuickBooks. Journal posting.
+- **Shopping connectors** — WooCommerce. Order intake.
+- **Accounting connectors** — Xero. Journal posting.
 - **WMS connectors** — Mintsoft. Outbound warehouse management.
 
 **Webhook**
@@ -144,8 +150,26 @@ A push notification from an external system. When WooCommerce creates an order, 
 **Connection test gate**
 A check the system runs before activating an integration. Requires you to successfully test the credentials AND not change them after testing. If credentials change, you must re-test. Prevents the situation where sync silently fails because the credentials were wrong from the start.
 
+**Landed quantity**
+The units of a purchase-order or transfer line that have actually arrived in stock, by any route: a manual receipt, a warehouse book-in, or a warehouse stock-sync alignment. A line cannot be received by hand beyond what is still outstanding after the landed units.
+
+**Close short**
+Closing a part-received purchase order: the unreceived balance is dropped, received stock stays, and the order ends Closed (for example "Closed short: received 60 of 100"). Cancel and Close do the same on a part-received order.
+
+**Refund status**
+A second badge on a sales order showing whether it has been refunded, separate from its order status. An order can be Shipped and Partially refunded at the same time.
+
+**HS code / CN8**
+The customs commodity code for a product. The warehouse push needs a declarable 8-digit 2026 CN8 code; the HS Code Review queue (Inventory > Products > **HS codes to review**) is where suggested codes are approved.
+
+**Save & Apply**
+The button on Settings > System > Scheduler that writes the schedule to the server. Use it once after an upgrade that adds or changes a scheduled job.
+
+**Step-up re-authentication**
+A "Confirm it's you" prompt shown before a sensitive action when you have not signed in recently.
+
 **ASN — Advance Shipping Notice**
-A document that tells the warehouse what stock to expect from a supplier and when. Used in the WMS integration to reconcile booked-in stock against expected.
+A document that tells the warehouse what stock to expect from a supplier and when. Used in the WMS integration to reconcile booked-in stock against expected. See [Warehouse (Mintsoft)](warehouse.md).
 
 
 ## Security

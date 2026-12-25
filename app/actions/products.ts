@@ -1,18 +1,19 @@
 'use server'
 
+import { findKitComponentRefusal, isKitIgnoredComponentType } from '@/lib/products/kit-component-policy'
 import { revalidatePath } from 'next/cache'
+import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 import { redirect } from 'next/navigation'
-import { after } from 'next/server'
 import { z } from 'zod'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
-import { requireAuth, requirePermission } from '@/lib/auth/server'
+import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
 import { enqueueStockSync, pushProductMetadata } from '@/lib/shopping'
+import { toIsoCountryCode } from '@/lib/countries'
+import { invalidateStaleHsProposal } from '@/lib/trade/hs-classification-trigger'
 import { Prisma, ProductType } from '@/app/generated/prisma/client'
-import { runMintsoftProductSyncForProduct } from '@/lib/connectors/mintsoft/sync/product-sync'
-import { runBundleSyncForProduct } from '@/lib/connectors/mintsoft/sync/bundle-sync'
-import { isIntegrationPluginEnabled } from '@/lib/integration-plugins'
+import { scheduleWmsProductSync, isAnyWmsConnectorEnabled } from '@/lib/domain/wms/product-sync-dispatch'
 import {
   COMPONENT_PRODUCT_STATUSES,
   deriveLegacyActiveFromLifecycleStatus,
@@ -23,6 +24,52 @@ import {
 } from '@/lib/products/type-transforms'
 import { detectComponentCycle } from '@/lib/products/component-cycle'
 import {
+  BomRecipeRefusedError,
+  describeBomRecipeRefusal,
+  reconcileBomRecipeForProductType,
+  syncBomRecipeFromProductComponents,
+} from '@/lib/products/bom-recipe'
+import { blocksClearingInvalidOrigin } from '@/lib/products/country-of-origin'
+import { productSchema } from '@/lib/products/product-schema'
+import { buildProductListWhere } from '@/lib/products/list-filter'
+import { ProductBarcodeTwinError, findBarcodeTwin, lockProductBarcodes } from '@/lib/products/barcode-lock'
+import { ProductSkuTakenError, ProductStructureChangedError, lockProductSkusForWrite } from '@/lib/products/sku-write-lock'
+import { COMPONENT_GRAPH_WRITE_LOCK_KEY } from '@/lib/db/advisory-locks'
+// o3d-zzgp: every incoming-stock badge below asks "how much of this transfer line is
+// still coming", and the answer is `qty − LANDED`, not `qty − qtyReceived`. The WMS
+// stock-sync alignment lands units by crediting
+// `wms_asn_line_maps.qtyAccountedViaSnapshot` and never writes `qtyReceived`, so the
+// old expression showed units that were already on the shelf as still in transit.
+import {
+  aggregateTransferLineOutstandingQty,
+  hasOutstandingQty,
+  loadTransferLineOutstandingQty,
+  requireOutstandingQty,
+  transferOutstandingTotalEntries,
+} from '@/lib/domain/inventory/transfer-landed-quantity'
+// o3d-papk: the PO arms ask the same question for purchase-order lines: `qty − LANDED`. Alignment credits
+// wms_asn_line_maps and never writes purchase_order_lines.qtyReceived, so subtracting qtyReceived alone showed
+// units already on the shelf as still on order.
+import {
+  aggregatePurchaseOrderLineOutstandingQty,
+  hasPoOutstandingQty,
+  loadPurchaseOrderLineOutstandingQty,
+  purchaseOrderOutstandingTotalEntries,
+  requirePoLineOutstandingQty,
+} from '@/lib/domain/inventory/po-line-landed-quantity'
+import {
+  ComponentGraphInFlightSalesError,
+  bumpFulfillmentGraphVersions,
+  componentGraphMutationAffectsFulfillment,
+  describeComponentGraphEditBlockers,
+  findComponentGraphEditBlockers,
+} from '@/lib/products/component-graph-edit-guard'
+import {
+  RESERVATION_RELEASING_SHIPMENT_STATUS,
+  residualAllocationQty,
+  sumDispatchedQtyByAllocationScope,
+} from '@/lib/domain/inventory/reservation-residual'
+import {
   cleanProductCategoryName,
   listProductCategoryNodes,
   PRODUCT_CATEGORY_NAME_MAX_LENGTH,
@@ -30,6 +77,9 @@ import {
   type ProductCategoryNode,
 } from '@/lib/products/categories'
 import type { ProductLifecycleStatus, TaxCategory } from '@/app/generated/prisma/client'
+import { getBaseCurrencyCode, getFallbackCurrencyMeta } from '@/lib/base-currency'
+import { resolveFxRatesToBase } from '@/lib/currencies/fx-lookup'
+import { isQuarantineWarehouseType, loadQuarantineQtyByProduct, readReturnConditionCheckEnabled } from '@/lib/domain/inventory/quarantine-warehouse'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -67,7 +117,8 @@ export type ProductRow = {
   allocatedStock: string    // sum of reservedQty across all warehouses
   availableStock: string    // totalStock - allocatedStock
   incomingStock: string     // in-transit transfers + open PO lines
-  inventoryValue: string  // sum of remainingQty * unitCostBase
+  // sum of remainingQty * unitCostBase; null (never computed) for roles without inventory.prices
+  inventoryValue: string | null
   createdAt: Date
   updatedAt: Date
 }
@@ -82,6 +133,7 @@ export type ProductDetail = ProductRow & {
   depthCm: string | null
   hsCode: string | null
   countryOfOrigin: string | null
+  customsDescription: string | null
   variants: ProductRow[]
   stockByWarehouse: {
     warehouseId: string
@@ -91,10 +143,13 @@ export type ProductDetail = ProductRow & {
     reservedQty: string
     allocatedQty: string    // from active sales orders
     availableQty: string    // quantity - allocatedQty
+    /** Switch return_condition_check_enabled: a quarantine warehouse, whose stock is not sellable (availableQty is 0). Absent otherwise. */
+    quarantine?: boolean
     incomingTransferQty: string  // in-transit transfers arriving at this warehouse
     incomingPoQty: string        // open PO lines destined for this warehouse
   }[]
   incomingPoQty: string    // open PO lines with no warehouse assigned yet (unassigned)
+  // Always empty for roles without inventory.prices: unit costs are cost figures.
   costLayers: { id: string; receivedAt: Date; receivedQty: string; remainingQty: string; unitCostBase: string }[]
 }
 
@@ -127,42 +182,15 @@ export async function listProducts(params: {
   sort?: SortField
   dir?: SortDir
 }): Promise<ProductListResult> {
-  await requireAuth()
+  const session = await requireInternalUser()
+  const canSeePrices = hasPermission(session.user.role, 'inventory.prices')
   const page = Math.max(1, params.page ?? 1)
   const pageSize = params.pageSize ?? 50
   const sortField = params.sort ?? 'sku'
   const sortDir = params.dir ?? 'asc'
   const isComputedSort = !DB_SORT_FIELDS.has(sortField)
 
-  const where = {
-    ...(params.search
-      ? {
-          OR: [
-            { sku: { contains: params.search, mode: 'insensitive' as const } },
-            { name: { contains: params.search, mode: 'insensitive' as const } },
-            { barcode: { contains: params.search, mode: 'insensitive' as const } },
-            { mpn: { contains: params.search, mode: 'insensitive' as const } },
-            { variants: { some: { sku: { contains: params.search, mode: 'insensitive' as const } } } },
-            { variants: { some: { mpn: { contains: params.search, mode: 'insensitive' as const } } } },
-          ],
-        }
-      : {}),
-    // By default exclude VARIANT products; pass type='ALL' to include everything
-    ...(params.type === 'ALL'
-      ? {}
-      : params.type
-      ? { type: params.type as ProductType }
-      : { parentId: null }),
-    ...(params.lifecycleStatus && params.lifecycleStatus !== 'ALL'
-      ? { lifecycleStatus: params.lifecycleStatus }
-      : params.active === 'true'
-      ? { lifecycleStatus: { in: COMPONENT_PRODUCT_STATUSES } }
-      : params.active === 'false'
-      ? { lifecycleStatus: 'ARCHIVED' as const }
-      : {}),
-    ...(params.categoryId ? { categoryId: params.categoryId } : {}),
-    ...(params.supplierId ? { preferredSupplierId: params.supplierId } : {}),
-  }
+  const where = buildProductListWhere(params)
 
   const categoryNodes = await listProductCategoryNodes()
   const categoryPathById = new Map(categoryNodes.map((n) => [n.id, n.path] as const))
@@ -186,10 +214,11 @@ export async function listProducts(params: {
           },
         },
         stockLevels: { select: { quantity: true, reservedQty: true } },
-        costLayers: {
+        // Cost layers feed only the COGS Value figure, so they are not read at all without inventory.prices.
+        ...(canSeePrices ? { costLayers: {
           where: { remainingQty: { gt: 0 } },
           select: { remainingQty: true, unitCostBase: true },
-        },
+        } } : {}),
       },
       orderBy: isComputedSort ? { sku: 'asc' } : { [sortField]: sortDir },
       // For computed sorts, fetch all rows so we can sort in memory then paginate
@@ -207,30 +236,51 @@ export async function listProducts(params: {
 
   // Batch query incoming stock (transfers + POs) grouped by product
   const [incomingTransfers, incomingPOs] = await Promise.all([
-    db.stockTransferLine.groupBy({
-      by: ['productId'],
+    // Not a groupBy: the landed quantity is a per-LINE fact (it needs each line's own
+    // ASN rows), so an aggregate over the two columns cannot express it (o3d-zzgp).
+    db.stockTransferLine.findMany({
       where: { productId: { in: allProductIds }, transfer: { status: 'IN_TRANSIT' } },
-      _sum: { qty: true, qtyReceived: true },
+      select: { id: true, productId: true, qty: true, qtyReceived: true },
     }),
-    db.purchaseOrderLine.groupBy({
-      by: ['productId'],
+    // Not a groupBy, for the same reason as the transfer arm: the landed quantity is a per-LINE fact
+    // (o3d-papk).
+    db.purchaseOrderLine.findMany({
       where: {
         productId: { in: allProductIds },
-        po: { status: { in: ['DRAFT', 'RFQ_SENT', 'PO_SENT', 'PARTIALLY_RECEIVED'] }, type: 'GOODS' },
+        po: { status: { in: INCOMING_PO_STATUSES }, type: 'GOODS' },
       },
-      _sum: { qty: true, qtyReceived: true },
+      select: { id: true, productId: true, qty: true, qtyReceived: true, po: { select: { status: true } } },
     }),
   ])
 
+  const incomingTransferOutstanding = await loadTransferLineOutstandingQty(db, incomingTransfers)
   const incomingByProduct = new Map<string, number>()
-  for (const t of incomingTransfers) {
-    const remaining = Math.max(0, Number(t._sum.qty ?? 0) - Number(t._sum.qtyReceived ?? 0))
-    if (remaining > 0) incomingByProduct.set(t.productId, (incomingByProduct.get(t.productId) ?? 0) + remaining)
+  // o3d-zzgp round 2 (Codex MEDIUM): the per-product total is accumulated as BRANDED
+  // values and read out once, below. A `Map<string, number>` accumulator takes
+  // `Number(t.qty) - Number(t.qtyReceived)` just as happily as it takes a reading from
+  // the landed-quantity module, which is how the brand died on this line in round 1.
+  // `aggregateTransferLineOutstandingQty` accepts nothing but the branded value, and by
+  // the time the numbers come back out the transfer line is no longer in scope.
+  const incomingTransferTotals = aggregateTransferLineOutstandingQty(
+    incomingTransfers.map((t) => [t.productId, requireOutstandingQty(incomingTransferOutstanding, t.id)] as const),
+  )
+  for (const [productId, remaining] of transferOutstandingTotalEntries(incomingTransferTotals)) {
+    incomingByProduct.set(productId, (incomingByProduct.get(productId) ?? 0) + remaining)
   }
-  for (const po of incomingPOs) {
-    const remaining = Math.max(0, Number(po._sum.qty ?? 0) - Number(po._sum.qtyReceived ?? 0))
-    if (remaining > 0) incomingByProduct.set(po.productId, (incomingByProduct.get(po.productId) ?? 0) + remaining)
+  const incomingPoOutstanding = await loadPurchaseOrderLineOutstandingQty(
+    db,
+    incomingPOs.map((line) => ({ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
+  )
+  const incomingPoTotals = aggregatePurchaseOrderLineOutstandingQty(
+    incomingPOs.map((line) => [line.productId, requirePoLineOutstandingQty(incomingPoOutstanding, line.id)] as const),
+  )
+  for (const [productId, remaining] of purchaseOrderOutstandingTotalEntries(incomingPoTotals)) {
+    incomingByProduct.set(productId, (incomingByProduct.get(productId) ?? 0) + remaining)
   }
+
+  // Switch return_condition_check_enabled: quarantine stock is on hand but never available (an empty map with the switch off).
+  const quarantineByProduct = await loadQuarantineQtyByProduct(db, await readReturnConditionCheckEnabled(db), allProductIds)
+  const quarantineQty = (productId: string): number => quarantineByProduct.get(productId)?.toNumber() ?? 0
 
   const products: ProductRow[] = rawProducts.map((p) => {
     // Compute variant price range for VARIABLE products
@@ -256,7 +306,10 @@ export async function listProducts(params: {
       ? p.variants.reduce((sum, v) => sum + (incomingByProduct.get(v.id) ?? 0), 0)
       : (incomingByProduct.get(p.id) ?? 0)
 
-    const availableStock = totalStock - allocatedStock
+    const quarantinedStock = p.type === 'VARIABLE'
+      ? p.variants.reduce((sum, v) => sum + quarantineQty(v.id), 0)
+      : quarantineQty(p.id)
+    const availableStock = totalStock - allocatedStock - quarantinedStock
 
     return {
     id: p.id,
@@ -276,9 +329,9 @@ export async function listProducts(params: {
     heightCm: p.heightCm?.toString() ?? null,
     depthCm: p.depthCm?.toString() ?? null,
     imageUrl: p.imageUrl ?? p.parent?.imageUrl ?? null,
-    salesPriceBase: p.salesPriceBase?.toString() ?? null,
-    salePriceBase: p.salePriceBase?.toString() ?? null,
-    priceRange,
+    salesPriceBase: canSeePrices ? p.salesPriceBase?.toString() ?? null : null,
+    salePriceBase: canSeePrices ? p.salePriceBase?.toString() ?? null : null,
+    priceRange: canSeePrices ? priceRange : null,
     salesPriceTaxInclusive: p.salesPriceTaxInclusive,
     taxCategory: p.taxCategory,
     stockUnit: p.stockUnit,
@@ -290,9 +343,11 @@ export async function listProducts(params: {
     allocatedStock: allocatedStock.toFixed(2),
     availableStock: availableStock.toFixed(2),
     incomingStock: incomingStock.toFixed(2),
-    inventoryValue: p.costLayers
-      .reduce((sum, c) => sum + Number(c.remainingQty) * Number(c.unitCostBase), 0)
-      .toFixed(2),
+    inventoryValue: canSeePrices
+      ? (('costLayers' in p ? p.costLayers : []) as Array<{ remainingQty: Prisma.Decimal; unitCostBase: Prisma.Decimal }>)
+        .reduce((sum, c) => sum + Number(c.remainingQty) * Number(c.unitCostBase), 0)
+        .toFixed(2)
+      : null,
     createdAt: p.createdAt,
     updatedAt: p.updatedAt,
   }}
@@ -314,7 +369,8 @@ export async function listProducts(params: {
 }
 
 export async function getProduct(id: string): Promise<ProductDetail | null> {
-  await requireAuth()
+  const session = await requireInternalUser()
+  const canSeePrices = hasPermission(session.user.role, 'inventory.prices')
   const categoryNodes = await listProductCategoryNodes()
   const categoryPathById = new Map(categoryNodes.map((n) => [n.id, n.path] as const))
   const [p, activeOrderLines, inTransferLines, openPoLines] = await Promise.all([
@@ -333,13 +389,14 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
           orderBy: { sku: 'asc' },
         },
         stockLevels: {
-          include: { warehouse: { select: { id: true, code: true, name: true } } },
+          include: { warehouse: { select: { id: true, code: true, name: true, type: true } } },
           orderBy: { warehouse: { code: 'asc' } },
         },
-        costLayers: {
-          orderBy: { receivedAt: 'asc' },
+        // Cost layers are not read at all without inventory.prices.
+        ...(canSeePrices ? { costLayers: {
+          orderBy: { receivedAt: 'asc' as const },
           where: { remainingQty: { gt: 0 } },
-        },
+        } } : {}),
       },
     }),
     // Allocated: active sales order lines, grouped by shipFromWarehouseId
@@ -355,22 +412,23 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
     // Incoming via stock transfers (in-transit, arriving at destination warehouse)
     db.stockTransferLine.findMany({
       where: { productId: id, transfer: { status: 'IN_TRANSIT' } },
-      select: { qty: true, qtyReceived: true, transfer: { select: { toWarehouseId: true, toWarehouse: { select: { id: true, code: true, name: true } } } } },
+      select: { id: true, qty: true, qtyReceived: true, transfer: { select: { toWarehouseId: true, toWarehouse: { select: { id: true, code: true, name: true } } } } },
     }),
     // Incoming from open POs (grouped by destination warehouse)
     db.purchaseOrderLine.findMany({
       where: {
         productId: id,
         po: {
-          status: { in: ['DRAFT', 'RFQ_SENT', 'PO_SENT', 'PARTIALLY_RECEIVED'] },
+          status: { in: INCOMING_PO_STATUSES },
           type: 'GOODS',
         },
       },
-      select: { qty: true, qtyReceived: true, po: { select: { destinationWarehouseId: true, destinationWarehouse: { select: { id: true, code: true, name: true } } } } },
+      select: { id: true, qty: true, qtyReceived: true, po: { select: { status: true, destinationWarehouseId: true, destinationWarehouse: { select: { id: true, code: true, name: true } } } } },
     }),
   ])
 
   if (!p) return null
+  const costLayers: Array<{ id: string; receivedAt: Date; receivedQty: Prisma.Decimal; remainingQty: Prisma.Decimal; unitCostBase: Prisma.Decimal }> = 'costLayers' in p ? p.costLayers : []
 
   // Build per-warehouse maps
   const allocatedByWarehouse = new Map<string, number>()
@@ -379,26 +437,41 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
     allocatedByWarehouse.set(wid, (allocatedByWarehouse.get(wid) ?? 0) + Number(line.qty))
   }
 
-  const incomingTransferByWarehouse = new Map<string, number>()
+  const inTransferOutstanding = await loadTransferLineOutstandingQty(db, inTransferLines)
   const warehouseInfoMap = new Map<string, { id: string; code: string; name: string }>()
+  // Keyed by destination warehouse, and branded all the way through, for the same
+  // reason as in `listProducts` above (o3d-zzgp round 2, Codex MEDIUM).
+  const incomingTransferTotalsByWarehouse = aggregateTransferLineOutstandingQty(
+    inTransferLines.map((line) => [
+      line.transfer.toWarehouseId,
+      requireOutstandingQty(inTransferOutstanding, line.id),
+    ] as const),
+  )
   for (const line of inTransferLines) {
-    const wid = line.transfer.toWarehouseId
-    const remaining = Number(line.qty) - Number(line.qtyReceived)
-    if (remaining > 0) {
-      incomingTransferByWarehouse.set(wid, (incomingTransferByWarehouse.get(wid) ?? 0) + remaining)
-      if (line.transfer.toWarehouse) warehouseInfoMap.set(wid, line.transfer.toWarehouse)
-    }
+    if (!hasOutstandingQty(requireOutstandingQty(inTransferOutstanding, line.id))) continue
+    if (line.transfer.toWarehouse) warehouseInfoMap.set(line.transfer.toWarehouseId, line.transfer.toWarehouse)
   }
+  const incomingTransferByWarehouse = new Map<string, number>(
+    transferOutstandingTotalEntries(incomingTransferTotalsByWarehouse),
+  )
 
   // PO incoming grouped by destination warehouse (null = unassigned)
-  const incomingPoByWarehouse = new Map<string, number>()
+  const openPoOutstanding = await loadPurchaseOrderLineOutstandingQty(
+    db,
+    openPoLines.map((line) => ({ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
+  )
+  // Branded all the way through (o3d-papk), keyed by destination warehouse.
+  const openPoTotalsByWarehouse = aggregatePurchaseOrderLineOutstandingQty(
+    openPoLines.map((line) => [
+      line.po.destinationWarehouseId ?? '__unassigned__',
+      requirePoLineOutstandingQty(openPoOutstanding, line.id),
+    ] as const),
+  )
+  const incomingPoByWarehouse = new Map<string, number>(purchaseOrderOutstandingTotalEntries(openPoTotalsByWarehouse))
   for (const line of openPoLines) {
+    if (!hasPoOutstandingQty(requirePoLineOutstandingQty(openPoOutstanding, line.id))) continue
     const wid = line.po.destinationWarehouseId ?? '__unassigned__'
-    const remaining = Math.max(0, Number(line.qty) - Number(line.qtyReceived))
-    if (remaining > 0) {
-      incomingPoByWarehouse.set(wid, (incomingPoByWarehouse.get(wid) ?? 0) + remaining)
-      if (line.po.destinationWarehouse) warehouseInfoMap.set(wid, line.po.destinationWarehouse)
-    }
+    if (line.po.destinationWarehouse) warehouseInfoMap.set(wid, line.po.destinationWarehouse)
   }
   // Top-level incomingPoQty = only lines with no destination warehouse assigned
   const incomingPoQty = (incomingPoByWarehouse.get('__unassigned__') ?? 0).toFixed(2)
@@ -415,39 +488,55 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
   const variantIncomingMap = new Map<string, number>()
   if (variantIds.length > 0) {
     const [vTransfers, vPOs] = await Promise.all([
-      db.stockTransferLine.groupBy({
-        by: ['productId'],
+      // Per-line, not an aggregate, for the same reason as in `listProducts` above.
+      db.stockTransferLine.findMany({
         where: { productId: { in: variantIds }, transfer: { status: 'IN_TRANSIT' } },
-        _sum: { qty: true, qtyReceived: true },
+        select: { id: true, productId: true, qty: true, qtyReceived: true },
       }),
-      db.purchaseOrderLine.groupBy({
-        by: ['productId'],
+      db.purchaseOrderLine.findMany({
         where: {
           productId: { in: variantIds },
-          po: { status: { in: ['DRAFT', 'RFQ_SENT', 'PO_SENT', 'PARTIALLY_RECEIVED'] }, type: 'GOODS' },
+          po: { status: { in: INCOMING_PO_STATUSES }, type: 'GOODS' },
         },
-        _sum: { qty: true, qtyReceived: true },
+        select: { id: true, productId: true, qty: true, qtyReceived: true, po: { select: { status: true } } },
       }),
     ])
-    for (const t of vTransfers) {
-      const rem = Math.max(0, Number(t._sum.qty ?? 0) - Number(t._sum.qtyReceived ?? 0))
-      if (rem > 0) variantIncomingMap.set(t.productId, (variantIncomingMap.get(t.productId) ?? 0) + rem)
+    const vTransferOutstanding = await loadTransferLineOutstandingQty(db, vTransfers)
+    const vTransferTotals = aggregateTransferLineOutstandingQty(
+      vTransfers.map((t) => [t.productId, requireOutstandingQty(vTransferOutstanding, t.id)] as const),
+    )
+    for (const [productId, rem] of transferOutstandingTotalEntries(vTransferTotals)) {
+      variantIncomingMap.set(productId, (variantIncomingMap.get(productId) ?? 0) + rem)
     }
-    for (const po of vPOs) {
-      const rem = Math.max(0, Number(po._sum.qty ?? 0) - Number(po._sum.qtyReceived ?? 0))
-      if (rem > 0) variantIncomingMap.set(po.productId, (variantIncomingMap.get(po.productId) ?? 0) + rem)
+    const vPoOutstanding = await loadPurchaseOrderLineOutstandingQty(
+      db,
+      vPOs.map((line) => ({ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
+    )
+    const vPoTotals = aggregatePurchaseOrderLineOutstandingQty(
+      vPOs.map((line) => [line.productId, requirePoLineOutstandingQty(vPoOutstanding, line.id)] as const),
+    )
+    for (const [productId, rem] of purchaseOrderOutstandingTotalEntries(vPoTotals)) {
+      variantIncomingMap.set(productId, (variantIncomingMap.get(productId) ?? 0) + rem)
     }
   }
 
   // For KIT/BOM: compute unit cost from components; BOM also uses actual stock
   const isKitOrBom = p.type === 'KIT' || p.type === 'BOM'
-  const kitUnitCostBase = isKitOrBom ? await computeKitUnitCostBase(p.id) : 0
-  const fifoInventoryValue = p.costLayers
+  const kitUnitCostBase = isKitOrBom && canSeePrices ? await computeKitUnitCostBase(p.id) : 0
+  const fifoInventoryValue = costLayers
     .reduce((sum, c) => sum + Number(c.remainingQty) * Number(c.unitCostBase), 0)
   const totalStockQty = p.stockLevels.reduce((sum, s) => sum + Number(s.quantity), 0)
-  const inventoryValue = isKitOrBom
-    ? (p.type === 'BOM' ? kitUnitCostBase * totalStockQty : kitUnitCostBase).toFixed(2)
-    : fifoInventoryValue.toFixed(2)
+  // Switch return_condition_check_enabled: stock in a quarantine warehouse is on hand but never available (nothing changes with the switch off).
+  const conditionCheck = await readReturnConditionCheckEnabled(db)
+  const isQuarantineLevel = (level: { warehouse: { type: string } }): boolean => conditionCheck && isQuarantineWarehouseType(level.warehouse.type)
+  const quarantinedQty = p.stockLevels.filter(isQuarantineLevel).reduce((sum, s) => sum + Number(s.quantity), 0)
+  const variantQuarantine = await loadQuarantineQtyByProduct(db, conditionCheck, variantIds)
+  // Stock value and unit cost are cost figures: withheld here, on the server, for roles without inventory.prices.
+  const inventoryValue = !canSeePrices
+    ? null
+    : isKitOrBom
+      ? (p.type === 'BOM' ? kitUnitCostBase * totalStockQty : kitUnitCostBase).toFixed(2)
+      : fifoInventoryValue.toFixed(2)
 
   return {
     id: p.id,
@@ -466,6 +555,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
     mpn: p.mpn,
     hsCode: p.hsCode ?? null,
     countryOfOrigin: p.countryOfOrigin ?? null,
+    customsDescription: p.customsDescription ?? null,
     leadTimeDays: p.leadTimeDays ?? null,
     observedLeadTimeDays: p.observedLeadTimeDays ?? null,
     weight: p.weight?.toString() ?? null,
@@ -473,9 +563,9 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
     heightCm: p.heightCm?.toString() ?? null,
     depthCm: p.depthCm?.toString() ?? null,
     imageUrl: p.imageUrl ?? p.parent?.imageUrl ?? null,
-    salesPriceBase: p.salesPriceBase?.toString() ?? null,
-    salePriceBase: p.salePriceBase?.toString() ?? null,
-    priceRange: p.type === 'VARIABLE' && p.variants.length > 0 ? (() => {
+    salesPriceBase: canSeePrices ? p.salesPriceBase?.toString() ?? null : null,
+    salePriceBase: canSeePrices ? p.salePriceBase?.toString() ?? null : null,
+    priceRange: canSeePrices && p.type === 'VARIABLE' && p.variants.length > 0 ? (() => {
       const prices = p.variants.map((v) => Number(v.salesPriceBase)).filter((n) => n > 0)
       if (!prices.length) return null
       return { min: Math.min(...prices).toFixed(2), max: Math.max(...prices).toFixed(2) }
@@ -489,7 +579,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
     variantCount: p.variants.length,
     totalStock: totalStockQty.toFixed(2),
     allocatedStock: totalAllocated.toFixed(2),
-    availableStock: (totalStockQty - totalAllocated).toFixed(2),
+    availableStock: (totalStockQty - totalAllocated - quarantinedQty).toFixed(2),
     incomingStock: productIncoming.toFixed(2),
     inventoryValue,
     createdAt: p.createdAt,
@@ -512,8 +602,8 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
       heightCm: v.heightCm?.toString() ?? null,
       depthCm: v.depthCm?.toString() ?? null,
       imageUrl: v.imageUrl ?? p.imageUrl ?? null,
-      salesPriceBase: v.salesPriceBase?.toString() ?? null,
-      salePriceBase: v.salePriceBase?.toString() ?? null,
+      salesPriceBase: canSeePrices ? v.salesPriceBase?.toString() ?? null : null,
+      salePriceBase: canSeePrices ? v.salePriceBase?.toString() ?? null : null,
       priceRange: null,
       salesPriceTaxInclusive: v.salesPriceTaxInclusive,
       taxCategory: v.taxCategory,
@@ -530,10 +620,11 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
         .toFixed(2),
       availableStock: (
         v.stockLevels.reduce((sum, s) => sum + Number(s.quantity), 0) -
-        v.stockLevels.reduce((sum, s) => sum + Number(s.reservedQty), 0)
+        v.stockLevels.reduce((sum, s) => sum + Number(s.reservedQty), 0) -
+        (variantQuarantine.get(v.id)?.toNumber() ?? 0)
       ).toFixed(2),
       incomingStock: (variantIncomingMap.get(v.id) ?? 0).toFixed(2),
-      inventoryValue: '0.00',
+      inventoryValue: canSeePrices ? '0.00' : null,
       createdAt: v.createdAt,
       updatedAt: v.updatedAt,
     })),
@@ -544,11 +635,13 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
         const wid = s.warehouse.id
         const qty = Number(s.quantity)
         const reserved = Number(s.reservedQty)
-        const available = qty - reserved
+        const quarantine = isQuarantineLevel(s)
+        const available = quarantine ? 0 : qty - reserved
         return {
           warehouseId: wid,
           warehouseCode: s.warehouse.code,
           warehouseName: s.warehouse.name,
+          ...(quarantine ? { quarantine: true } : {}),
           quantity: qty.toFixed(2),
           reservedQty: s.reservedQty.toString(),
           allocatedQty: reserved.toFixed(2),
@@ -577,7 +670,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
       }
       return rows
     })(),
-    costLayers: p.costLayers.map((c) => ({
+    costLayers: !canSeePrices ? [] : costLayers.map((c) => ({
       id: c.id,
       receivedAt: c.receivedAt,
       receivedQty: c.receivedQty.toString(),
@@ -589,7 +682,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
 }
 
 export async function getVariableProducts() {
-  await requireAuth()
+  await requireInternalUser()
   return db.product.findMany({
     where: { type: 'VARIABLE', lifecycleStatus: { in: COMPONENT_PRODUCT_STATUSES } },
     select: { id: true, sku: true, name: true },
@@ -600,14 +693,14 @@ export async function getVariableProducts() {
 export async function listProductCategories(): Promise<ProductCategoryNode[]> {
   // Internal inventory/admin surface only. Re-check ownership/portal semantics
   // before reusing product reporting categories in supplier- or customer-facing UI.
-  await requireAuth()
+  await requireInternalUser()
   return listProductCategoryNodes()
 }
 
 export type ProductSupplierOption = { id: string; name: string }
 
 export async function listProductSupplierOptions(): Promise<ProductSupplierOption[]> {
-  await requireAuth()
+  await requireInternalUser()
   return db.supplier.findMany({
     where: { active: true },
     select: { id: true, name: true },
@@ -618,35 +711,6 @@ export async function listProductSupplierOptions(): Promise<ProductSupplierOptio
 // ---------------------------------------------------------------------------
 // Mutations
 // ---------------------------------------------------------------------------
-
-const productSchema = z.object({
-  sku: z.string().min(1).max(100),
-  name: z.string().min(1).max(255),
-  categoryName: z.string().max(PRODUCT_CATEGORY_NAME_MAX_LENGTH).optional().nullable(),
-  description: z.string().optional(),
-  type: z.nativeEnum(ProductType),
-  parentId: z.string().optional().nullable(),
-  preferredSupplierId: z.string().optional().nullable(),
-  preferredSupplierLocked: z.boolean().default(false),
-  barcode: z.string().optional().nullable(),
-  mpn: z.string().max(100).optional().nullable(),
-  hsCode: z.string().optional().nullable(),
-  countryOfOrigin: z.string().max(2).optional().nullable(),
-  weight: z.string().optional().nullable(),
-  salesPriceBase: z.string().optional().nullable(),
-  salePriceBase: z.string().optional().nullable(),
-  salesPriceTaxInclusive: z.boolean().default(false),
-  taxCategory: z.enum(['STANDARD', 'REDUCED', 'SECOND_REDUCED', 'ZERO', 'EXEMPT']).default('STANDARD'),
-  stockUnit: z.string().default('pcs'),
-  oversellAllowed: z.boolean().default(true),
-  imageUrl: z.string().optional().nullable(),
-  widthCm: z.string().optional().nullable(),
-  heightCm: z.string().optional().nullable(),
-  depthCm: z.string().optional().nullable(),
-  active: z.boolean().default(true),
-  lifecycleStatus: z.enum(['DRAFT', 'ACTIVE', 'EOL', 'ARCHIVED']).default('ACTIVE'),
-  leadTimeDays: z.string().optional().nullable(),
-})
 
 // Manual lead-time override: blank / non-numeric / <= 0 → null (use observed/default).
 function parseLeadTimeOverride(value: string | null | undefined): number | null {
@@ -660,61 +724,12 @@ export type ProductFormState = {
   message?: string
 }
 
-async function syncMintsoftProductBestEffort(productId: string): Promise<void> {
-  try {
-    if (!await isIntegrationPluginEnabled('mintsoft')) {
-      return
-    }
-    await runMintsoftProductSyncForProduct(productId, 'product_mutation')
-  } catch (syncError) {
-    console.error(syncError)
-  }
-}
-
-async function syncMintsoftBundleBestEffort(productId: string): Promise<void> {
-  try {
-    if (!await isIntegrationPluginEnabled('mintsoft')) {
-      return
-    }
-    await runBundleSyncForProduct(productId, 'product_mutation')
-  } catch (syncError) {
-    console.error(syncError)
-  }
-}
-
-async function syncMintsoftParentBundlesBestEffort(productId: string): Promise<void> {
-  try {
-    if (!await isIntegrationPluginEnabled('mintsoft')) {
-      return
-    }
-    const parents = await db.productComponent.findMany({
-      where: { componentId: productId },
-      select: { productId: true },
-    })
-    const unique = Array.from(new Set(parents.map((parent) => parent.productId)))
-    for (const parentId of unique) {
-      try {
-        await runBundleSyncForProduct(parentId, 'product_mutation')
-      } catch (error) {
-        console.error('[mintsoft bundle sync] parent KIT sync failed', parentId, error)
-      }
-    }
-  } catch (syncError) {
-    console.error(syncError)
-  }
-}
-
-function scheduleMintsoftProductSync(productId: string) {
-  after(() => syncMintsoftProductBestEffort(productId))
-  after(() => syncMintsoftBundleBestEffort(productId))
-  after(() => syncMintsoftParentBundlesBestEffort(productId))
-}
-
 export async function createProduct(
   _prev: ProductFormState,
   formData: FormData
 ): Promise<ProductFormState> {
   const session = await requirePermission('inventory.edit')
+  const canEditPrices = hasPermission(session.user.role, 'inventory.prices')
   const raw = {
     sku: ((formData.get('sku') as string) || '').trim(),
     name: formData.get('name') as string,
@@ -728,6 +743,7 @@ export async function createProduct(
     mpn: ((formData.get('mpn') as string) || '').trim() || null,
     hsCode: formData.get('hsCode') as string || null,
     countryOfOrigin: formData.get('countryOfOrigin') as string || null,
+    customsDescription: formData.get('customsDescription') as string || null,
     weight: formData.get('weight') as string || null,
     salesPriceBase: formData.get('salesPriceBase') as string || null,
     salePriceBase: formData.get('salePriceBase') as string || null,
@@ -772,7 +788,26 @@ export async function createProduct(
     return { errors: structureValidation.fieldErrors, message: structureValidation.message }
   }
 
-  const created = await db.$transaction(async (tx) => {
+  let created
+  try {
+    created = await db.$transaction(async (tx) => {
+    // o3d-42hw: join the per-SKU write protocol. The uniqueness check above ran OUTSIDE any
+    // transaction, so a WooCommerce import committing this SKU in between raised a P2002 on
+    // Product.sku — safe today only because o3d-gtk keeps that transient, at the cost of a
+    // wasted retry cycle, and the reason it cannot be classified permanent.
+    await lockProductSkusForWrite(tx, [data.sku])
+
+    // Re-checked under the lock: the check before the transaction is now only a fast path
+    // for the common case, and cannot be the thing the create relies on.
+    const raced = await tx.product.findUnique({ where: { sku: data.sku }, select: { id: true } })
+    if (raced) throw new ProductSkuTakenError(data.sku)
+
+    if (data.barcode) {
+      await lockProductBarcodes(tx, [data.barcode])
+      const twin = await findBarcodeTwin(tx, data.barcode, null)
+      if (twin) throw new ProductBarcodeTwinError(data.barcode, twin)
+    }
+
     const categoryId = await resolveProductCategoryIdByName(data.categoryName, { client: tx })
     return tx.product.create({
       data: {
@@ -788,12 +823,19 @@ export async function createProduct(
         barcode: data.barcode || null,
         mpn: data.mpn || null,
         hsCode: data.hsCode || null,
+        // o3d-vj5 (option a): store NULL for a blank origin — matching updateProduct — not a persisted
+        // CN default. A stored default is indistinguishable from a declared origin and blocks a later
+        // parent/WC correction (bhdm.7, superseding bhdm.5's create-time default). What is SENT is
+        // unchanged: the WMS/customs push resolves the CN fallback at send time
+        // (resolveMintsoftCountryOfManufacture), so only provenance is preserved. wms-connector-boundary-ok: o3d-vj5: prose reference to the connector-side resolver; no connector behaviour is taken here.
         countryOfOrigin: data.countryOfOrigin || null,
+        customsDescription: data.customsDescription || null,
         weight: data.weight ? data.weight : null,
-        salesPriceBase: data.salesPriceBase ? data.salesPriceBase : null,
-        salePriceBase: data.salePriceBase ? data.salePriceBase : null,
-        salesPriceTaxInclusive: data.salesPriceTaxInclusive,
-        taxCategory: data.taxCategory,
+        // inventory.prices gates the price and tax-category fields: without it a new product starts unpriced.
+        salesPriceBase: canEditPrices && data.salesPriceBase ? data.salesPriceBase : null,
+        salePriceBase: canEditPrices && data.salePriceBase ? data.salePriceBase : null,
+        salesPriceTaxInclusive: canEditPrices ? data.salesPriceTaxInclusive : false,
+        taxCategory: canEditPrices ? data.taxCategory : 'STANDARD',
         stockUnit: data.stockUnit,
         oversellAllowed: data.oversellAllowed,
         imageUrl: data.imageUrl || null,
@@ -805,7 +847,14 @@ export async function createProduct(
         leadTimeDays: parseLeadTimeOverride(data.leadTimeDays),
       },
     })
-  })
+    })
+  } catch (error) {
+    // The lock turned a P2002 race into a clean, reportable outcome — surface it exactly as
+    // the pre-transaction check does, so the form behaves identically either way.
+    if (error instanceof ProductSkuTakenError) return { errors: { sku: ['SKU already exists'] } }
+    if (error instanceof ProductBarcodeTwinError) return { errors: { barcode: [error.message] } }
+    throw error
+  }
 
   await logActivity({
     entityType: 'PRODUCT',
@@ -837,8 +886,8 @@ export async function createProduct(
   } catch (syncError) {
     console.error(syncError)
   }
-  if (hasPermission(session.user.role, 'sync') && await isIntegrationPluginEnabled('mintsoft')) {
-    scheduleMintsoftProductSync(created.id)
+  if (hasPermission(session.user.role, 'sync') && await isAnyWmsConnectorEnabled()) {
+    scheduleWmsProductSync(created.id)
   }
 
   revalidatePath('/inventory')
@@ -851,6 +900,7 @@ export async function updateProduct(
   formData: FormData
 ): Promise<ProductFormState> {
   const session = await requirePermission('inventory.edit')
+  const canEditPrices = hasPermission(session.user.role, 'inventory.prices')
   const raw = {
     sku: ((formData.get('sku') as string) || '').trim(),
     name: formData.get('name') as string,
@@ -864,6 +914,7 @@ export async function updateProduct(
     mpn: ((formData.get('mpn') as string) || '').trim() || null,
     hsCode: formData.get('hsCode') as string || null,
     countryOfOrigin: formData.get('countryOfOrigin') as string || null,
+    customsDescription: formData.get('customsDescription') as string || null,
     weight: formData.get('weight') as string || null,
     salesPriceBase: formData.get('salesPriceBase') as string || null,
     salePriceBase: formData.get('salePriceBase') as string || null,
@@ -909,7 +960,76 @@ export async function updateProduct(
     return { errors: structureValidation.fieldErrors, message: structureValidation.message }
   }
 
-  const updatedCategoryChange = await db.$transaction(async (tx) => {
+  // bhdm.7: if the persisted origin is a nonblank value that is not a valid country (a legacy bad row), a blank
+  // submission must NOT clear it — that would erase the evidence and let the WMS declare CN with the
+  // INVALID_COUNTRY_OF_ORIGIN discrepancy resolved, without anyone choosing a real country. Require a valid
+  // replacement. (A valid current origin, or a blank current origin, may still be cleared as before.)
+  const current = await db.product.findUnique({ where: { id }, select: { countryOfOrigin: true } })
+  if (blocksClearingInvalidOrigin(current?.countryOfOrigin, data.countryOfOrigin)) {
+    return {
+      errors: { countryOfOrigin: ['This product has an invalid stored country of origin — select a valid country to save.'] },
+      message: 'Select a valid country of origin',
+    }
+  }
+
+  let updatedCategoryChange
+  try {
+    updatedCategoryChange = await db.$transaction(async (tx) => {
+    // THE GRAPH LOCK FIRST, before the per-SKU locks and before anything is read or written. This edit
+    // can change the product's type (KIT -> BOM, SIMPLE -> BOM, BOM -> SIMPLE ...), which makes a Bom
+    // active or retires it and so adds or removes edges that planning walks, and the cycle check inside
+    // `reconcileBomRecipeForProductType` is only authoritative if no other graph writer can commit
+    // between that check and this commit. Same lock, same order (graph, then per-SKU) as
+    // `saveProductComponents`, the CSV passes and the manufacturing actions, which is what keeps the two
+    // lock families deadlock-free. Held for this one transaction.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${COMPONENT_GRAPH_WRITE_LOCK_KEY})`
+    // o3d-42hw. BOTH skus: a rename frees the old one and claims the new one, so a writer
+    // racing on either must serialize with this.
+    //
+    // The catch is that WHICH locks to take depends on the current sku, and reading it is
+    // itself unprotected — a concurrent rename between that read and the acquisition leaves
+    // us holding the lock for a sku this product no longer has. Acquiring in ascending id
+    // order is what keeps the multi-lock case deadlock-free, so the read cannot simply move
+    // after the first acquisition. Instead the choice is VERIFIED once the locks are held:
+    // if the sku moved, the lock set is wrong and this attempt is abandoned rather than
+    // proceeding on a guess.
+    const skuBefore = await tx.product.findUnique({ where: { id }, select: { sku: true } })
+    await lockProductSkusForWrite(tx, [data.sku, ...(skuBefore?.sku ? [skuBefore.sku] : [])])
+
+    const skuUnderLock = await tx.product.findUnique({ where: { id }, select: { sku: true } })
+    if ((skuUnderLock?.sku ?? null) !== (skuBefore?.sku ?? null)) {
+      throw new ProductStructureChangedError('Another writer renamed this product while it was being saved.')
+    }
+
+    // Re-checked under the lock. The pre-transaction check is a fast path for the common
+    // case; on its own it let a concurrent create take this SKU in between.
+    const skuTaken = await tx.product.findFirst({
+      where: { sku: data.sku, NOT: { id } },
+      select: { id: true },
+    })
+    if (skuTaken) throw new ProductSkuTakenError(data.sku)
+
+    // Before any row is written. Only a CHANGED barcode is judged: a product that already shares one with its other spelling
+    // stays editable.
+    if (data.barcode) {
+      await lockProductBarcodes(tx, [data.barcode])
+      const stored = await tx.product.findUnique({ where: { id }, select: { barcode: true } })
+      const twin = stored?.barcode === data.barcode ? null : await findBarcodeTwin(tx, data.barcode, id)
+      if (twin) throw new ProductBarcodeTwinError(data.barcode, twin)
+    }
+
+    // Re-validated under the lock, against `tx`. This is the worse half of the defect: the
+    // validation ran before the transaction and `type` / `parentId` were then written
+    // UNCONDITIONALLY, so a WooCommerce import committing in between was overwritten with
+    // structure decided against a state that no longer existed.
+    const revalidated = await validateProductStructureChange({
+      productId: id,
+      type: data.type,
+      parentId: data.parentId,
+      client: tx,
+    })
+    if (!revalidated.ok) throw new ProductStructureChangedError(revalidated.message ?? 'Product structure changed')
+
     const previous = await tx.product.findUnique({
       where: { id },
       select: {
@@ -920,6 +1040,36 @@ export async function updateProduct(
     const previousCategoryName = previous?.category?.name ?? null
     const categoryId = await resolveProductCategoryIdByName(data.categoryName, { client: tx })
 
+    // o3d-4kfh r5 (Codex finding 1): GUARD EVERY KIT-NESS CHANGE, AND DO IT BEFORE THE TYPE MOVES.
+    //
+    // r4 guarded only `clearComponents` — true solely when a component-bearing type becomes a
+    // non-component one — and it ran AFTER `tx.product.update` had already written the new type.
+    // KIT <-> BOM satisfies neither: both bear components, so `clearComponents` is false and no
+    // check ran at all. Flipping a NESTED inner KIT to BOM turns recursively-expanded components
+    // into a fulfilment leaf, instantly reinterpreting every existing allocation and PICKING
+    // shipment for every KIT above it against a different graph — and `validateProductStructureChange`
+    // cannot see it, because it counts open sales order lines on THIS product and a nested inner kit
+    // has none. Running after the write also meant the invalid state had already been committed to
+    // before any later transition could refuse it.
+    //
+    // KIT -> KIT (a rename, a price change) is NOT a KIT-ness change and must not be guarded, or
+    // every ordinary edit to a kit would be refused while any order is in flight.
+    const kitnessMutation = {
+      kind: 'kitness' as const,
+      currentType: revalidated.current?.type ?? data.type,
+      nextType: data.type,
+    }
+    if (componentGraphMutationAffectsFulfillment(kitnessMutation)) {
+      // Best-effort and NOT atomic — this path holds the component-graph and per-SKU locks, but the
+      // allocation/commitment writers take neither. See the guard
+      // module docstring: `validateCommittedShipmentCoverage` at every shipment transition including
+      // dispatch is the atomic backstop, and the CAS is filed as o3d-57b0.
+      const blockers = await findComponentGraphEditBlockers(tx, id, kitnessMutation)
+      if (blockers.length > 0) {
+        throw new ComponentGraphInFlightSalesError(describeComponentGraphEditBlockers(blockers))
+      }
+    }
+
     await tx.product.update({
       where: { id },
       data: {
@@ -928,7 +1078,7 @@ export async function updateProduct(
         categoryId,
         description: data.description || null,
         type: data.type,
-        parentId: structureValidation.normalizedParentId,
+        parentId: revalidated.normalizedParentId,
         preferredSupplierId: data.preferredSupplierId || null,
         preferredSupplierLocked: data.preferredSupplierLocked,
         preferredSupplierUpdatedAt:
@@ -938,12 +1088,20 @@ export async function updateProduct(
         barcode: data.barcode || null,
         mpn: data.mpn || null,
         hsCode: data.hsCode || null,
+        // Do NOT default origin on update: a deliberate clear must not silently overwrite a
+        // real country with CN (customs misdeclaration). New products default at create; the
+        // WMS product push still declares CN for any null origin, so customs stays covered (bhdm.5).
         countryOfOrigin: data.countryOfOrigin || null,
+        customsDescription: data.customsDescription || null,
         weight: data.weight ? data.weight : null,
-        salesPriceBase: data.salesPriceBase ? data.salesPriceBase : null,
-        salePriceBase: data.salePriceBase ? data.salePriceBase : null,
-        salesPriceTaxInclusive: data.salesPriceTaxInclusive,
-        taxCategory: data.taxCategory,
+        // inventory.prices gates the price and tax-category fields: without it the stored values are left
+        // untouched whatever the form submitted.
+        ...(canEditPrices ? {
+          salesPriceBase: data.salesPriceBase ? data.salesPriceBase : null,
+          salePriceBase: data.salePriceBase ? data.salePriceBase : null,
+          salesPriceTaxInclusive: data.salesPriceTaxInclusive,
+          taxCategory: data.taxCategory,
+        } : {}),
         stockUnit: data.stockUnit,
         oversellAllowed: data.oversellAllowed,
         imageUrl: data.imageUrl || null,
@@ -955,19 +1113,80 @@ export async function updateProduct(
         // Only touch the manual lead-time override when the form actually submitted the
         // field (blank → clear → null). A caller that omits it leaves the override as-is.
         ...(formData.has('leadTimeDays') ? { leadTimeDays: parseLeadTimeOverride(data.leadTimeDays) } : {}),
-        ...(structureValidation.clearExternalMapping ? { externalProductId: null } : {}),
+        ...(revalidated.clearExternalMapping ? { externalProductId: null } : {}),
       },
     })
 
-    if (structureValidation.clearComponents) {
+    if (revalidated.clearComponents) {
+      // Converting a component-bearing type to a non-component one deletes its components. When
+      // that loses KIT-ness the `kitnessMutation` guard above already refused, BEFORE the type was
+      // written; BOM -> SIMPLE reaches here unguarded on purpose, because fulfilment never expanded
+      // that BOM's components and deleting them changes no sales line's requirements.
       await tx.productComponent.deleteMany({ where: { productId: id } })
     }
+
+    // o3d-4kfh r6 (Codex finding 1): bump the fulfilment graph version for this product and every
+    // KIT above it, in the SAME transaction as the type write. The guard above is best-effort and
+    // can see an empty blocker set while a concurrent allocation is still open against the OLD
+    // recipe; that allocation stamped the old version, so commitment and dispatch refuse it. A
+    // no-op for a mutation that cannot change any sales line's requirements (BOM <-> SIMPLE).
+    await bumpFulfillmentGraphVersions(tx, id, kitnessMutation)
+
+    // o3d-zjsb5.9 round 2, finding 1b: the clearComponents delete left `BomItem` BEHIND. Placed
+    // AFTER the fulfilment-graph bump deliberately: that bump must stay adjacent to the write it
+    // describes (tests/products/component-graph-edit-guard.test.ts asserts the proximity), and the
+    // manufacturing mirror is separate bookkeeping that depends on neither. Reconciling on the
+    // type the transaction just wrote covers all four directions, which `clearComponents` alone
+    // cannot: it is FALSE for KIT -> BOM, where the components are kept and the product now needs a
+    // claimed Bom or planning has no recipe for it at all.
+    //
+    // LOCKING: this transaction took the component-graph lock before anything else (top of the
+    // transaction), so the cycle check inside the reconcile runs on a graph no other writer can change
+    // until this commit. The claim is additionally a compare-and-set.
+    const bomReconcile = await reconcileBomRecipeForProductType(tx, {
+      productId: id,
+      sku: data.sku,
+      type: data.type,
+      productName: data.name,
+    })
+    // THROWN for the same reason as in `saveProductComponents`: the type write and the component
+    // delete above are already in this transaction, so a return would commit them while refusing
+    // the recipe half.
+    // EXHAUSTIVE (round 8): listing the kinds meant round 8's new `active-duplicates` would have
+    // fallen straight through and committed. `synced`/`retired` are the only non-refusals.
+    if (bomReconcile.kind !== 'synced' && bomReconcile.kind !== 'retired') {
+      throw new BomRecipeRefusedError(describeBomRecipeRefusal(bomReconcile))
+    }
+
 
     return {
       from: previousCategoryName,
       to: data.categoryName ?? null,
     }
-  })
+    })
+  } catch (error) {
+    // Reported the same way the pre-transaction checks report, so the form behaves
+    // identically whether the conflict is caught before the lock or under it.
+    if (error instanceof ProductSkuTakenError) {
+      return { errors: { sku: ['SKU already in use by another product'] } }
+    }
+    if (error instanceof ProductBarcodeTwinError) return { errors: { barcode: [error.message] } }
+    // Before the ProductStructureChangedError branch: this is not a stale-read conflict and
+    // reloading will not help, so it must not be told to reload.
+    if (error instanceof ComponentGraphInFlightSalesError) {
+      return { message: error.message }
+    }
+    // Same placement argument as the branch above: a refused BOM recipe is not a stale read, so
+    // "reload and try again" would send the operator round a loop that cannot succeed — except for
+    // the contended-claim case, whose own message says to reload because there reloading DOES help.
+    if (error instanceof BomRecipeRefusedError) {
+      return { message: error.message }
+    }
+    if (error instanceof ProductStructureChangedError) {
+      return { message: `${error.message} Reload the product and try again.` }
+    }
+    throw error
+  }
 
   await logActivity({
     entityType: 'PRODUCT',
@@ -989,7 +1208,9 @@ export async function updateProduct(
   })
 
   try {
-    await pushProductMetadata(id)
+    const pushed = await pushProductMetadata(id)
+    // A failed push is recorded and retried by the reconcile cron (o3d-hqvrp.106); say so in the log rather than dropping the answer.
+    if (!pushed.success && !pushed.skipped && !pushed.shadowed) console.error(`[product-update] WooCommerce push failed for ${id}: ${pushed.error ?? 'unknown error'} (recorded for retry)`)
   } catch (syncError) {
     console.error(syncError)
   }
@@ -1000,8 +1221,15 @@ export async function updateProduct(
   } catch (syncError) {
     console.error(syncError)
   }
-  if (hasPermission(session.user.role, 'sync') && await isIntegrationPluginEnabled('mintsoft')) {
-    scheduleMintsoftProductSync(id)
+  if (hasPermission(session.user.role, 'sync') && await isAnyWmsConnectorEnabled()) {
+    scheduleWmsProductSync(id)
+  }
+  // If the classification-relevant fields changed, drop the stale HS-code proposal so the
+  // sweep re-classifies (6igm.5/.7). Best-effort — never block the product save.
+  try {
+    await invalidateStaleHsProposal(id)
+  } catch (hsError) {
+    console.error(hsError)
   }
 
   revalidatePath('/inventory')
@@ -1017,7 +1245,8 @@ export type ProductSupplierRow = {
   supplierId: string
   supplierName: string
   supplierSku: string | null
-  lastUnitCost: string   // in supplier currency, formatted
+  /** In supplier currency, formatted. null = withheld: the caller lacks inventory.prices (supplier purchase prices are cost figures). */
+  lastUnitCost: string | null
   currency: string
   currencySymbol: string
   baseEquivalent: string | null  // null = no FX rate stored
@@ -1027,7 +1256,28 @@ export type ProductSupplierRow = {
 }
 
 export async function getProductSuppliers(productId: string): Promise<ProductSupplierRow[]> {
-  await requireAuth()
+  const session = await requireInternalUser()
+  // Supplier purchase prices (and their base-currency equivalents) are cost figures: Warehouse and Read-only still see WHICH suppliers
+  // carry the product and their SKUs, but the price, FX rate and base equivalent are withheld here, before any FX lookup runs.
+  if (!hasPermission(session.user.role, 'inventory.prices')) {
+    const plain = await db.supplierProduct.findMany({
+      where: { productId },
+      select: { supplierId: true, supplierSku: true, currency: true, updatedAt: true, supplier: { select: { name: true } } },
+      orderBy: { updatedAt: 'desc' },
+    })
+    return plain.map((r) => ({
+      supplierId: r.supplierId,
+      supplierName: r.supplier.name,
+      supplierSku: r.supplierSku,
+      lastUnitCost: null,
+      currency: r.currency,
+      currencySymbol: r.currency,
+      baseEquivalent: null,
+      fxRate: null,
+      fxFetchedAt: null,
+      updatedAt: r.updatedAt,
+    }))
+  }
   const rows = await db.supplierProduct.findMany({
     where: { productId },
     include: {
@@ -1038,27 +1288,23 @@ export async function getProductSuppliers(productId: string): Promise<ProductSup
 
   if (rows.length === 0) return []
 
-  // Collect unique non-GBP currencies and look up latest FX rate + symbol for each
-  const currencies = [...new Set(rows.map((r) => r.currency).filter((c) => c !== 'GBP'))]
+  // Collect unique non-base currencies and look up the latest FX rate + symbol for each. The rate is the one central
+  // lookup (as of now): a currency with no usable rate (none, zero, an ambiguous tie) shows no base equivalent.
+  const baseCurrency = await getBaseCurrencyCode()
+  const currencies = [...new Set(rows.map((r) => r.currency).filter((c) => c !== baseCurrency))]
 
-  const symbolMap = new Map<string, string>([['GBP', '£']])
+  const symbolMap = new Map<string, string>([[baseCurrency, getFallbackCurrencyMeta(baseCurrency).symbol]])
   const currencyRows = await db.currency.findMany({
-    where: { code: { in: currencies } },
+    where: { code: { in: [...currencies, baseCurrency] } },
     select: { code: true, symbol: true },
   })
   for (const cr of currencyRows) symbolMap.set(cr.code, cr.symbol)
 
   const fxMap = new Map<string, { rate: number; fetchedAt: Date }>()
-  await Promise.all(
-    currencies.map(async (code) => {
-      const fx = await db.fxRate.findFirst({
-        where: { toCurrency: code },
-        orderBy: { fetchedAt: 'desc' },
-        select: { rate: true, fetchedAt: true },
-      })
-      if (fx) fxMap.set(code, { rate: Number(fx.rate), fetchedAt: fx.fetchedAt })
-    })
-  )
+  const outcomes = await resolveFxRatesToBase(db, { currencies, asOf: new Date(), baseCurrency })
+  for (const [code, outcome] of outcomes) {
+    if (outcome.ok) fxMap.set(code, { rate: outcome.rate.toNumber(), fetchedAt: outcome.fetchedAt })
+  }
 
   return rows.map((r) => {
     const cost = Number(r.lastUnitCost)
@@ -1067,7 +1313,7 @@ export async function getProductSuppliers(productId: string): Promise<ProductSup
     let fxRate: string | null = null
     let fxFetchedAt: Date | null = null
 
-    if (r.currency === 'GBP') {
+    if (r.currency === baseCurrency) {
       baseEquivalent = cost.toFixed(2)
       fxRate = '1'
     } else {
@@ -1231,7 +1477,7 @@ async function findMatchingProductComponentConfigurations(
 }
 
 export async function getProductComponents(productId: string): Promise<ProductComponentRow[]> {
-  await requireAuth()
+  await requireInternalUser()
   const rows = await db.productComponent.findMany({
     where: { productId },
     include: { component: { select: { id: true, sku: true, name: true } } },
@@ -1264,11 +1510,13 @@ export async function saveProductComponents(
   try {
     await requirePermission('inventory.edit')
 
-    const cycle = await detectComponentCycle(productId, components.map((c) => c.componentId))
-    if (cycle.kind === 'self') {
+    // Preflight only — the authoritative check runs under the graph lock below. Kept so the
+    // common rejection still returns a clean message without opening a transaction.
+    const preflight = await detectComponentCycle(productId, components.map((c) => c.componentId))
+    if (preflight.kind === 'self') {
       return { success: false, error: 'A product cannot be a component of itself' }
     }
-    if (cycle.kind === 'cycle') {
+    if (preflight.kind === 'cycle') {
       return { success: false, error: 'Circular reference detected — a component eventually references this product' }
     }
 
@@ -1284,17 +1532,139 @@ export async function saveProductComponents(
       select: { id: true, reference: true },
     })
 
-    await db.productComponent.deleteMany({ where: { productId } })
-    if (components.length > 0) {
-      await db.productComponent.createMany({
-        data: components.map((c, i) => ({
+    // o3d-t0zq. Two defects here, both closed by the same transaction.
+    //
+    // ATOMICITY: the delete and the create were separate top-level statements, so a reader
+    // landing between them saw a KIT with NO components — and a failure between them left it
+    // that way permanently.
+    //
+    // SERIALIZATION: the cycle check above ran outside any transaction or lock, so two
+    // concurrent saves could each validate and then both commit a cycle. The graph lock makes
+    // check-and-write atomic with respect to the graph being checked; see its docstring for
+    // why a per-product lock cannot do this.
+    const conflict = await db.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${COMPONENT_GRAPH_WRITE_LOCK_KEY})`
+
+      // BOTH families, graph first — the same order the CSV component pass uses, which is what
+      // keeps them deadlock-free. The graph lock alone is not enough: it serializes this
+      // against other COMPONENT writers, but the editor and the CSV conversion paths take only
+      // the PER-SKU lock, so they never contend with it. Without this, an editor could commit
+      // type=SIMPLE and delete the components between the type read below and the create,
+      // leaving a SIMPLE product with components (Codex review).
+      await lockProductSkusForWrite(tx, [_sku])
+
+      // Re-checked under the lock, against tx — the preflight above read a graph another
+      // writer may since have changed.
+      const cycle = await detectComponentCycle(productId, components.map((c) => c.componentId), tx)
+      if (cycle.kind === 'self') return 'self' as const
+      if (cycle.kind === 'cycle') return 'cycle' as const
+
+      // This never checked the product's own type at all, so it would happily write components
+      // onto a SIMPLE product — the state o3d-w998 stops the CSV import creating.
+      const current = await tx.product.findUnique({ where: { id: productId }, select: { sku: true, type: true } })
+      if (!current) return 'missing' as const
+      // The lock set was chosen from `_sku`, read before this transaction. If the product has
+      // been renamed since, the lock is held for a sku it no longer has — locked, but against
+      // the wrong thing.
+      if (current.sku !== _sku) return 'moved' as const
+      if (current.type !== 'KIT' && current.type !== 'BOM') return 'not-component-bearing' as const
+
+      // o3d-hqvrp.105: a KIT may not take a variable parent, and may not be made only of non-inventory
+      // items (see kit-component-policy). Checked under the graph lock, before any write.
+      if (current.type === 'KIT' && components.length > 0) {
+        const componentTypes = await tx.product.findMany({
+          where: { id: { in: components.map((c) => c.componentId) } },
+          select: { sku: true, type: true },
+        })
+        const refusal = findKitComponentRefusal(componentTypes)
+        if (refusal) return { kind: 'component-refused' as const, message: refusal }
+      }
+
+      // o3d-4kfh r5: REFUSE EARLY WHILE SALES WORK IS IN FLIGHT AGAINST THIS GRAPH.
+      //
+      // Every fulfilment consumer expands the CURRENT component graph, so re-composing a KIT that
+      // an order has already allocated or picked retroactively changes what that order requires —
+      // and no FLAT check can see it: the committed-coverage backstop compares per
+      // (line, warehouse, product), the dispatch cap only rejects leaves that EXCEED demand, and
+      // whole-kit coverage credits the half-kit that ships.
+      //
+      // BEST-EFFORT, NOT ATOMIC (r5 Codex finding 2). This transaction holds the component-graph
+      // advisory lock, but `allocateSalesOrder`, `confirmSalesOrderShipments` and PENDING -> PICKING
+      // take no such lock, so under MVCC an allocation can be committing against the OLD graph in
+      // parallel with this check and this edit. The atomic guarantee is
+      // `validateCommittedShipmentCoverage`, which runs under the sales order's row lock at every
+      // shipment transition including dispatch. A graph-version CAS is filed as o3d-57b0.
+      //
+      // `kind: 'components'` — this path never changes the type, so on a BOM it is a no-op by
+      // construction: fulfilment never reads a BOM's component list (r5 Codex finding 6), and a
+      // manufacturing recipe edit must not be refused for a sales reason.
+      const componentMutation = { kind: 'components' as const, currentType: current.type }
+      const blockers = await findComponentGraphEditBlockers(tx, productId, componentMutation)
+      if (blockers.length > 0) return { kind: 'in-flight-sales' as const, blockers }
+
+      await tx.productComponent.deleteMany({ where: { productId } })
+      if (components.length > 0) {
+        await tx.productComponent.createMany({
+          data: components.map((c, i) => ({
+            productId,
+            componentId: c.componentId,
+            qty: c.qty,
+            sortOrder: i,
+          })),
+        })
+      }
+      // o3d-4kfh r6: the CAS half — see the kitness path in updateProduct. A no-op on a BOM, whose
+      // component list no sales line expands.
+      await bumpFulfillmentGraphVersions(tx, productId, componentMutation)
+
+      // o3d-zjsb5.9 round 2, finding 1: THIS EDITOR IS THE PATH PEOPLE ACTUALLY USE, and it wrote
+      // only ONE of the two representations. The CSV component pass syncs both; this did not. So an
+      // imported BOM edited here left production consuming the new list (ProductComponent) while
+      // planning kept the old one (BomItem) — and the consistency check this branch adds would have
+      // spent its life reporting a defect the product created daily, which is worse than not having
+      // it.
+      //
+      // Same mechanism, same transaction, same `COMPONENT_GRAPH_WRITE_LOCK_KEY` held above, same
+      // source list that ProductComponent was just written from. BOM only: a KIT is consumed at
+      // sale and has no production order, so a Bom for one would be a recipe with no reader.
+      if (current.type === 'BOM') {
+        const bomOutcome = await syncBomRecipeFromProductComponents(tx, {
           productId,
-          componentId: c.componentId,
-          qty: c.qty,
-          sortOrder: i,
-        })),
-      })
+          sku: current.sku,
+          components: components.map((component) => ({
+            componentProductId: component.componentId,
+            qty: Number(component.qty),
+          })),
+        })
+        // THROWN, not returned. Every other refusal in this transaction happens BEFORE any write,
+        // so returning it commits an empty transaction and is fine. This one happens AFTER the
+        // `ProductComponent` write above, and a callback that RETURNS commits — so returning would
+        // land one representation of a recipe the other rejected, which is the exact split this
+        // change exists to prevent. The throw is caught below and reported as an ordinary refusal.
+        if (bomOutcome.kind !== 'written') {
+          throw new BomRecipeRefusedError(describeBomRecipeRefusal(bomOutcome))
+        }
+      }
+      return null
+    })
+    if (conflict === 'self') return { success: false, error: 'A product cannot be a component of itself' }
+    if (conflict === 'cycle') {
+      return { success: false, error: 'Circular reference detected — a component eventually references this product' }
     }
+    if (conflict === 'missing') return { success: false, error: 'Product not found' }
+    if (conflict === 'moved') {
+      return { success: false, error: 'This product was renamed while saving — reload and try again' }
+    }
+    if (conflict === 'not-component-bearing') {
+      return { success: false, error: 'This product is no longer a kit or BOM, so it cannot have components' }
+    }
+    if (conflict && typeof conflict === 'object' && conflict.kind === 'component-refused') {
+      return { success: false, error: conflict.message }
+    }
+    if (conflict && typeof conflict === 'object' && conflict.kind === 'in-flight-sales') {
+      return { success: false, error: describeComponentGraphEditBlockers(conflict.blockers) }
+    }
+
     const warnings = await findMatchingProductComponentConfigurations(productId, components)
     await logActivity({
       entityType: 'PRODUCT',
@@ -1334,10 +1704,10 @@ export type KitStockRow = {
 }
 
 export async function getKitStock(productId: string): Promise<KitStockRow[]> {
-  await requireAuth()
+  await requireInternalUser()
   const components = await db.productComponent.findMany({
     where: { productId },
-    include: { component: { select: { id: true, sku: true } } },
+    include: { component: { select: { id: true, sku: true, type: true } } },
   })
   if (components.length === 0) return []
 
@@ -1366,7 +1736,11 @@ export async function getKitStock(productId: string): Promise<KitStockRow[]> {
     let minQty = Infinity
     let limitingComponent: string | null = null
 
+    let stockLimited = false
     for (const comp of components) {
+      // o3d-hqvrp.105: non-inventory components impose no limit (same rule as the WooCommerce push).
+      if (isKitIgnoredComponentType(comp.component.type)) continue
+      stockLimited = true
       const required = Number(comp.qty)
       const available = Math.max(0, stockMap.get(comp.componentId)?.get(w.id) ?? 0)
       const canMake = required > 0 ? Math.floor(available / required) : 0
@@ -1381,8 +1755,8 @@ export async function getKitStock(productId: string): Promise<KitStockRow[]> {
       warehouseId: w.id,
       warehouseCode: w.code,
       warehouseName: w.name,
-      calculatedQty: minQty === Infinity ? 0 : minQty,
-      limitingComponent: minQty === Infinity ? null : limitingComponent,
+      calculatedQty: minQty === Infinity || !stockLimited ? 0 : minQty,
+      limitingComponent: minQty === Infinity || !stockLimited ? null : limitingComponent,
     }
   })
 }
@@ -1399,7 +1773,7 @@ export type ProductOptionRow = {
 }
 
 export async function getProductOptions(productId: string): Promise<ProductOptionRow[]> {
-  await requireAuth()
+  await requireInternalUser()
   return db.productOption.findMany({
     where: { productId },
     orderBy: { sortOrder: 'asc' },
@@ -1440,13 +1814,17 @@ export async function saveProductOptions(
 }
 
 export async function generateVariantsFromOptions(
-  productId: string
+  productId: string,
+  variantType: 'VARIANT' | 'KIT' | 'BOM' = 'VARIANT'
 ): Promise<{ created: number; skipped: number; error?: string }> {
   await requirePermission('inventory.edit')
+  if (variantType !== 'VARIANT' && variantType !== 'KIT' && variantType !== 'BOM') {
+    return { created: 0, skipped: 0, error: 'Invalid variant type' }
+  }
   const [product, options] = await Promise.all([
     db.product.findUnique({
       where: { id: productId },
-      select: { sku: true, name: true, type: true, weight: true, widthCm: true, heightCm: true, depthCm: true },
+      select: { sku: true, name: true, type: true, weight: true, widthCm: true, heightCm: true, depthCm: true, hsCode: true, countryOfOrigin: true, customsDescription: true },
     }),
     db.productOption.findMany({ where: { productId }, orderBy: { sortOrder: 'asc' } }),
   ])
@@ -1513,11 +1891,18 @@ export async function generateVariantsFromOptions(
       continue
     }
 
-    const createdVariant = await db.product.create({
+    // o3d-42hw: each variant create takes its own SKU lock and re-checks under it. The
+    // existingSkus set was built before this loop, so a WooCommerce import creating this
+    // variant SKU in between raised a P2002 that aborted the whole generation run.
+    const createdVariant = await db.$transaction(async (tx) => {
+      await lockProductSkusForWrite(tx, [sku])
+      const taken = await tx.product.findUnique({ where: { sku }, select: { id: true } })
+      if (taken) return null
+      return tx.product.create({
       data: {
         sku,
         name,
-        type: 'VARIANT',
+        type: variantType,
         parentId: productId,
         active: true,
         lifecycleStatus: 'ACTIVE',
@@ -1525,8 +1910,21 @@ export async function generateVariantsFromOptions(
         widthCm:  product.widthCm  ?? undefined,
         heightCm: product.heightCm ?? undefined,
         depthCm:  product.depthCm  ?? undefined,
+        // Variants inherit the parent's customs data; can be overridden per variant afterwards.
+        hsCode:             product.hsCode             ?? undefined,
+        // bhdm.7: normalise the inherited origin so a legacy reserved/noncanonical parent value (EU/ZZ/'ad') is
+        // never multiplied verbatim into new variant rows, bypassing productSchema.
+        countryOfOrigin:    toIsoCountryCode(product.countryOfOrigin) ?? undefined,
+        customsDescription: product.customsDescription ?? undefined,
       },
+      })
     })
+    // Another writer got there first. Counted as skipped, exactly as a SKU already present
+    // in `existingSkus` is — the outcome an operator sees is the same either way.
+    if (!createdVariant) {
+      skipped++
+      continue
+    }
     createdVariantIds.push(createdVariant.id)
     created++
   }
@@ -1757,7 +2155,7 @@ export type AllocationDetail = {
 }
 
 export async function getAllocationDetails(productId: string, warehouseId: string): Promise<AllocationDetail[]> {
-  await requireAuth()
+  await requireInternalUser()
   const [salesAllocs, moOrders] = await Promise.all([
     // Sales order allocations for this product from this warehouse
     db.orderAllocation.findMany({
@@ -1769,6 +2167,9 @@ export async function getAllocationDetails(productId: string, warehouseId: strin
         },
       },
       select: {
+        // o3d-4kfh: lineId is half the grain a dispatch is attributed at — a shipment line carries
+        // (lineId, productId) and its shipment the warehouseId — so it is needed to net below.
+        lineId: true,
         qty: true,
         order: { select: { id: true, externalOrderNumber: true, status: true } },
       },
@@ -1809,14 +2210,48 @@ export async function getAllocationDetails(productId: string, warehouseId: strin
     }),
   ])
 
+  // o3d-4kfh: this popup explains a stock level's RESERVED quantity, so it must report the LIVE
+  // reservation — `OrderAllocation.qty` is the order's whole claim, retained through dispatch. A
+  // partially shipped order commonly stays ALLOCATED, so a row of 10 with 5 already dispatched was
+  // reported as 10 reserved when only 5 of it still contributes to reservedQty.
+  const dispatchedByScope = sumDispatchedQtyByAllocationScope(
+    salesAllocs.length === 0
+      ? []
+      : (await db.shipmentLine.findMany({
+        where: {
+          productId,
+          lineId: { in: [...new Set(salesAllocs.map((alloc) => alloc.lineId))] },
+          shipment: { warehouseId, status: RESERVATION_RELEASING_SHIPMENT_STATUS },
+        },
+        select: {
+          lineId: true,
+          productId: true,
+          qty: true,
+          shipment: { select: { warehouseId: true } },
+        },
+      })).map((line) => ({
+        lineId: line.lineId,
+        productId: line.productId,
+        warehouseId: line.shipment.warehouseId,
+        qty: line.qty,
+      })),
+  )
+
   const results: AllocationDetail[] = []
 
   for (const alloc of salesAllocs) {
+    const liveQty = residualAllocationQty(
+      { lineId: alloc.lineId, productId, warehouseId, qty: alloc.qty },
+      dispatchedByScope,
+    ).toNumber()
+    // A fully dispatched row holds no reservation at all; listing it as a 0 would imply the
+    // reserved balance has a source it does not have.
+    if (liveQty <= 0) continue
     results.push({
       type: 'sales_order',
       id: alloc.order.id,
       reference: alloc.order.externalOrderNumber ?? alloc.order.id.slice(0, 8),
-      qty: Number(alloc.qty),
+      qty: liveQty,
       status: alloc.order.status,
     })
   }
@@ -1852,7 +2287,7 @@ export type IncomingDetail = {
 }
 
 export async function getIncomingDetails(productId: string, warehouseId: string): Promise<IncomingDetail[]> {
-  await requireAuth()
+  await requireInternalUser()
   const [poLines, transferLines] = await Promise.all([
     // PO lines incoming to this warehouse
     db.purchaseOrderLine.findMany({
@@ -1860,10 +2295,11 @@ export async function getIncomingDetails(productId: string, warehouseId: string)
         productId,
         po: {
           destinationWarehouseId: warehouseId,
-          status: { in: ['PO_SENT', 'PARTIALLY_RECEIVED'] },
+          status: { in: INCOMING_PO_STATUSES },
         },
       },
       select: {
+        id: true,
         qty: true,
         qtyReceived: true,
         po: { select: { id: true, reference: true, status: true, expectedDelivery: true } },
@@ -1879,6 +2315,7 @@ export async function getIncomingDetails(productId: string, warehouseId: string)
         },
       },
       select: {
+        id: true,
         qty: true,
         qtyReceived: true,
         transfer: { select: { id: true, reference: true, status: true } },
@@ -1888,9 +2325,16 @@ export async function getIncomingDetails(productId: string, warehouseId: string)
 
   const results: IncomingDetail[] = []
 
+  const poOutstanding = await loadPurchaseOrderLineOutstandingQty(
+    db,
+    poLines.map((line) => ({ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
+  )
   for (const line of poLines) {
-    const remaining = Number(line.qty) - Number(line.qtyReceived)
-    if (remaining > 0) {
+    // A per-LINE display row: the field on the serialised row has to be a number, so `hasPoOutstandingQty`
+    // and `.qtyNumber` are the output boundary (stated as a limit, as for the transfer arm below).
+    const outstanding = requirePoLineOutstandingQty(poOutstanding, line.id)
+    const remaining = outstanding.qtyNumber
+    if (hasPoOutstandingQty(outstanding)) {
       results.push({
         type: 'purchase_order',
         id: line.po.id,
@@ -1902,9 +2346,16 @@ export async function getIncomingDetails(productId: string, warehouseId: string)
     }
   }
 
+  const transferOutstanding = await loadTransferLineOutstandingQty(db, transferLines)
   for (const line of transferLines) {
-    const remaining = Number(line.qty) - Number(line.qtyReceived)
-    if (remaining > 0) {
+    // A per-LINE display row, so there is no aggregate to hold the brand in and the
+    // field on the serialised row has to be a number. `hasOutstandingQty` and
+    // `.qtyNumber` are the output boundary here; the behavioural regression test in
+    // tests/products-incoming-landed-quantity.ts is the guard for this one reader
+    // (o3d-zzgp round 2, Codex MEDIUM — stated as a limit, not claimed as prevention).
+    const outstanding = requireOutstandingQty(transferOutstanding, line.id)
+    const remaining = outstanding.qtyNumber
+    if (hasOutstandingQty(outstanding)) {
       results.push({
         type: 'transfer',
         id: line.transfer.id,

@@ -1,9 +1,23 @@
 'use client'
 
-import { useState, useTransition, useCallback, useEffect } from 'react'
+import { isQuarantineWarehouseType } from '@/lib/domain/inventory/quarantine-warehouse-type'
+import { INVOICING_STATE_CLASS, INVOICING_STATE_LABELS } from '@/lib/domain/sales/invoicing-state-labels'
+import { useState, useTransition, useCallback, useEffect, type ComponentProps } from 'react'
+import { useRenderSync, useResyncedState } from '@/lib/react/use-render-sync'
 import { useRouter } from 'next/navigation'
-import { Package, Truck, PackageCheck, Ban, Undo2, ChevronDown, ChevronRight, Loader2, FileText, Mail, Copy, Trash2, ExternalLink, CreditCard, Pencil, Settings2, Warehouse, AlertTriangle, Clock, EllipsisVertical } from 'lucide-react'
+import { Package, Truck, PackageCheck, Ban, Undo2, ChevronDown, ChevronRight, Loader2, FileText, Mail, Copy, Trash2, ExternalLink, CreditCard, Pencil, Settings2, Warehouse, AlertTriangle, Clock, EllipsisVertical, ArrowRightLeft } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { WmsOrderStatusChip } from '@/components/sales/wms-order-status-chip'
+import { DeleteSyncedDocument } from '@/components/accounting/delete-synced-document'
+import type { DocumentDeleteUiState } from '@/lib/domain/accounting/document-delete-service'
+import type { WmsOrderStatusView } from '@/app/actions/wms-order-status'
+import { WmsOrderPushChip } from '@/components/sales/wms-order-push-chip'
+import type { WmsOrderPushStateView } from '@/app/actions/wms-order-push'
+import { MergeCandidateBadge } from '@/components/sales/merge-candidate-badge'
+import { MergeHoldBadge } from '@/components/sales/merge-hold-badge'
+import { ShopRefundBadge } from '@/components/sales/shop-refund-badge'
+import type { ShopRefundBadgeView } from '@/app/actions/shop-refund-tasks'
+import type { MergeCandidateBadgeView, MergeHoldBadgeView } from '@/app/actions/wms-merge-candidates'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
@@ -13,14 +27,17 @@ import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu'
 import {
   updateSalesOrderStatus, createRefund, retryRefundAccounting, cloneSalesOrder, deleteSalesOrder,
-  updateSalesOrderNotes, generateInvoiceNumber,
-  addPayment, deletePayment,
-  type SoDetail, type SoStatus,
+  updateSalesOrderNotes, updateSalesOrderAddressesAndNotes, generateInvoiceNumber,
+  addPayment, deletePayment, reverseLedgerPayment, releaseWithdrawalHold, closeOrderWithoutRefund, previewReturnExchange,
+  type ReturnExchangeOffer, type ReturnExchangePreview, type SoDetail, type SoStatus,
 } from '@/app/actions/sales'
 import { sendSalesOrderEmail, sendInvoiceEmail } from '@/app/actions/email'
+import { convertQuoteToOrder, sendQuoteEmail } from '@/app/actions/sales-quotes'
+import { deleteRefund, getRefundDeleteEligibility, type RefundDeleteEligibility } from '@/app/actions/refund-delete'
 import {
   autoAllocateOrder, getOrderAllocations, getOrderShipments,
   deallocateOrder, confirmAllocations, updateAllocation, addAllocation,
+  discardCancelledOrderShipments, reopenShipmentForRepackAction,
   updateShipmentStatus, updateShipmentTracking,
   type AllocationRow, type FulfillmentRequirementRow, type ShipmentRow,
 } from '@/app/actions/allocation'
@@ -29,16 +46,37 @@ import type { RejectedAccountingDocumentUpdateWarning } from '@/lib/domain/accou
 import type { ProductType } from '@/app/generated/prisma/client'
 import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 import { isStockTrackedProductType } from '@/lib/domain/inventory/backorder-policy'
+import { resolveSalesOrderDeleteBlock } from '@/lib/domain/sales/order-delete-affordance'
+import { SHOP_DESYNC_WARNING, resolveSalesOrderEditBlock, resolveSalesOrderEditScope } from '@/lib/domain/sales/order-edit-affordance'
+import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
+import { exchangeDifference, exchangeDifferenceLabel, exchangeLineBadge, buildExchangeCatalogue } from '@/lib/domain/sales/return-exchange'
+import { SoFormDialog } from '../so-form'
+import { BookArrivalDialog } from '@/components/returns/book-arrival-dialog'
+import { CompletedOrderLeftoversPanel } from './completed-order-leftovers-panel'
+import { PeggedBadge, SoPegsCard } from '@/components/sales/so-pegs-card'
+import type { SalesOrderPegRow } from '@/app/actions/pegging'
+import { summariseFulfilment, FULFILMENT_TONE_CLASS } from '@/lib/domain/sales/fulfilment-summary'
+import { nextStatusActions } from '@/lib/domain/sales/status-flow'
+import { orderPackingSlipAvailable, packingSlipUrl } from '@/lib/domain/sales/packing-slip-scope'
+import { repackControlsFor } from '@/lib/domain/sales/repack-recovery-affordance'
+import type { ReturnReason } from '@/app/actions/return-reasons'
+import { buildRefundRequest, creditNoteAmounts, salesOrderMoneyView, type MoneyViewOrder } from '@/lib/domain/sales/sales-order-money-view'
 import { ProductLink } from '@/components/inventory/product-link'
 import { ProductThumb } from '@/components/inventory/product-thumb'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
+import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
+import { assertPaymentRegistrationNeverExistedAction } from '@/app/actions/payment-registration-assertion'
 import { hasPermission } from '@/lib/permissions'
 import { formatMoney } from '@/lib/utils'
 import { getTrackingUrl } from '@/lib/tracking'
 import { countryName, formatCountryDisplay } from '@/lib/countries'
+import { businessDateYmd } from '@/lib/business-date'
+import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
+import { StatusBadge } from '@/components/ui/status-badge'
+import { AwaitingPaymentBadge, AWAITING_PAYMENT_HINT } from '@/components/sales/awaiting-payment-badge'
 
-type WarehouseInfo = { id: string; code: string; name: string }
+type WarehouseInfo = { id: string; code: string; name: string; type?: string; isDefault?: boolean }
 
 // Client-side display helper. Server allocation paths use Decimal coverage in
 // lib/products/fulfillment-coverage.ts; this keeps Prisma Decimal out of the
@@ -78,6 +116,7 @@ type AllocationPanelLine = {
   productId: string | null
   sku: string
   description: string
+  imageUrl: string | null
   productType: ProductType | null
   oversellAllowed: boolean
   qty: number
@@ -85,8 +124,19 @@ type AllocationPanelLine = {
 type Props = {
   order: SoDetail
   warehouses: WarehouseInfo[]
+  /** The active configured return reasons the refund dialog offers. */
+  returnReasons?: ReturnReason[]
+  /** Switch return_condition_check_enabled: the refund dialog asks for the returned items' condition, and quarantine warehouses take no allocation. */
+  returnConditionCheckEnabled?: boolean
+  /** Switch refund_returns_in_transit_enabled: a refund restocks nothing, so the dialog asks no condition and offers no quarantine warehouse. */
+  returnsInTransitEnabled?: boolean
   currencies: CurrencyRow[]
   externalOrderLinks?: Array<{ label: string; url: string }>
+  wmsOrderStatus?: WmsOrderStatusView | null
+  wmsPushState?: WmsOrderPushStateView | null
+  mergeCandidate?: MergeCandidateBadgeView | null
+  mergeHold?: MergeHoldBadgeView | null
+  shopRefundDue?: ShopRefundBadgeView | null
   stockLevels: Record<string, Record<string, StockLevelEntry>>
   initialAllocations: AllocationRow[]
   initialShipments: ShipmentRow[]
@@ -100,37 +150,20 @@ type Props = {
   rejectedAccountingSyncs: RejectedAccountingDocumentUpdateWarning[]
   /** audit-H2: order is fully paid but its trigger won't auto-generate an invoice. */
   paidWithoutInvoice: boolean
+  /** The Settings switch behind Send quote (sales_quote_email_enabled). Off: a quote offers a PDF download only. */
+  quoteEmailEnabled?: boolean
+  /** The catalogue the Edit order dialog needs; loaded by the page only for a DRAFT (the only status that can be edited). */
+  editForm?: Omit<ComponentProps<typeof SoFormDialog>, 'order' | 'onClose' | 'warehouses' | 'currencies'>
+  /** Whether the refund dialog may record an exchange for this order (null for a person who cannot refund). */
+  exchangeOffer?: ReturnExchangeOffer | null
+  /** o3d-ngmt.21: whether to offer deleting the synced invoice, or why not. Undefined = nothing to show. */
+  invoiceDeleteState?: DocumentDeleteUiState
+  /** SO-to-PO pegging: this order's live pegs. */
+  pegs?: SalesOrderPegRow[]
 }
 
-const STATUS_LABELS: Record<SoStatus, string> = {
-  DRAFT: 'Draft', PENDING_PAYMENT: 'Pending Payment', ON_HOLD: 'On Hold',
-  PROCESSING: 'Processing', ALLOCATED: 'Allocated', PICKING: 'Picking', PACKING: 'Packing',
-  SHIPPED: 'Shipped', COMPLETED: 'Completed', DELIVERED: 'Delivered',
-  CANCELLED: 'Cancelled', REFUNDED: 'Refunded', PARTIALLY_REFUNDED: 'Part. Refunded',
-}
-const STATUS_CLASS: Record<SoStatus, string> = {
-  DRAFT: 'bg-gray-100 text-gray-800 border-gray-200 dark:bg-gray-800 dark:text-gray-200',
-  PENDING_PAYMENT: 'bg-yellow-100 text-yellow-800 border-yellow-200 dark:bg-yellow-900 dark:text-yellow-200',
-  ON_HOLD: 'bg-muted text-muted-foreground border-muted',
-  PROCESSING: 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-900 dark:text-blue-200',
-  ALLOCATED: 'bg-cyan-100 text-cyan-800 border-cyan-200 dark:bg-cyan-900 dark:text-cyan-200',
-  PICKING: 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-900 dark:text-blue-200',
-  PACKING: 'bg-indigo-100 text-indigo-800 border-indigo-200 dark:bg-indigo-900 dark:text-indigo-200',
-  SHIPPED: 'bg-purple-100 text-purple-800 border-purple-200 dark:bg-purple-900 dark:text-purple-200',
-  COMPLETED: 'bg-green-100 text-green-800 border-green-200 dark:bg-green-900 dark:text-green-200',
-  DELIVERED: 'bg-emerald-100 text-emerald-800 border-emerald-200 dark:bg-emerald-900 dark:text-emerald-200',
-  CANCELLED: 'bg-red-100 text-red-800 border-red-200 dark:bg-red-900 dark:text-red-200',
-  REFUNDED: 'bg-red-100 text-red-800 border-red-200 dark:bg-red-900 dark:text-red-200',
-  PARTIALLY_REFUNDED: 'bg-orange-100 text-orange-800 border-orange-200 dark:bg-orange-900 dark:text-orange-200',
-}
-// Status flow for orders WITH shipments (shipment-level picking/packing/shipping)
-const STATUS_FLOW_SHIPMENTS: Record<string, { label: string; icon: typeof Truck; target: SoStatus }[]> = {
-  DRAFT: [{ label: 'Process', icon: Package, target: 'PROCESSING' }],
-  PENDING_PAYMENT: [{ label: 'Process', icon: Package, target: 'PROCESSING' }],
-  PROCESSING: [{ label: 'Allocate', icon: Package, target: 'ALLOCATED' }],
-  SHIPPED: [{ label: 'Complete', icon: PackageCheck, target: 'COMPLETED' }],
-  COMPLETED: [{ label: 'Delivered', icon: PackageCheck, target: 'DELIVERED' }],
-}
+// Workflow buttons come from the shared flow (lib/domain/sales/status-flow.ts), which the list's bulk Advance also reads.
+const STATUS_ACTION_ICON: Partial<Record<SoStatus, typeof Truck>> = { PROCESSING: Package, ALLOCATED: Package, COMPLETED: PackageCheck, DELIVERED: PackageCheck }
 
 // Optional columns for the line items table
 type OptCol = 'cogs' | 'margin' | 'marginPct' | 'qtyOnHand' | 'qtyReturned' | 'qtyCancelled' | 'qtyShipped'
@@ -149,41 +182,113 @@ const ACCOUNTING_SYNC_TYPE_LABEL: Record<RejectedAccountingDocumentUpdateWarning
   PURCHASE_INVOICE_UPDATE: 'purchase invoice update',
 }
 
+/** The order as the money view reads it: the amounts as stored, on the basis they are stored in (SoRow.amountsIncludeVat). */
+function moneyViewOrderOf(so: SoDetail): MoneyViewOrder & { fxRateToBase: number; currencyMinorUnits: number; priorRefundLines: SoDetail['refunds'][number]['lines']; discount: { amount: number; amountsIncludeVat: boolean; split?: SoDetail['discountTaxSplit'] }; lines: (SoDetail['lines'][number])[] } {
+  return {
+    pricesIncludeVat: so.amountsIncludeVat,
+    taxRatePercent: so.taxRatePercent,
+    subtotalForeign: so.subtotalForeign,
+    discountAmount: so.discountAmount,
+    shippingForeign: so.shippingForeign,
+    taxForeign: so.taxForeign,
+    totalForeign: so.totalForeign,
+    storeCreditForeign: so.storeCreditForeign,
+    fxRateToBase: so.fxRateToBase,
+    currencyMinorUnits: so.currencyMinorUnits,
+    priorRefundLines: so.refunds.flatMap((r) => r.lines),
+    discount: { amount: so.discountAmount, amountsIncludeVat: so.amountsIncludeVat, split: so.discountTaxSplit },
+    lines: so.lines,
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Refund dialog
 // ---------------------------------------------------------------------------
-function RefundDialog({ order, warehouses, sym, onClose }: { order: SoDetail; warehouses: WarehouseInfo[]; sym: string; onClose: () => void }) {
+function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, conditionCheck = false, onClose }: { order: SoDetail; warehouses: WarehouseInfo[]; returnReasons: ReturnReason[]; sym: string; exchangeOffer: ReturnExchangeOffer | null; conditionCheck?: boolean; onClose: () => void }) {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
   const [reason, setReason] = useState('')
-  const [returnWhId, setReturnWhId] = useState(warehouses[0]?.id ?? '')
-  const [refundLines, setRefundLines] = useState(order.lines.map((l) => ({ ...l, qtyRefund: 0, refundAmount: 0 })))
+  const [returnReasonId, setReturnReasonId] = useState('')
+  // Nothing has shipped yet (the only orders that can take an exchange): there is no stock to return, and the server refuses a return warehouse before the order has shipped.
+  const [returnWhId, setReturnWhId] = useState(order.shipmentStatuses.includes('SHIPPED') ? pickDefaultWarehouseId(conditionCheck ? warehouses.filter((w) => !isQuarantineWarehouseType(w.type)) : warehouses) : '')
+  // Switch return_condition_check_enabled: the returned items' condition; unsellable goes to a quarantine warehouse.
+  const [returnCondition, setReturnCondition] = useState<'' | 'SELLABLE' | 'UNSELLABLE'>('')
+  const conditionWarehouses = conditionCheck && returnCondition ? warehouses.filter((w) => isQuarantineWarehouseType(w.type) === (returnCondition === 'UNSELLABLE')) : warehouses
+  const [refundLines, setRefundLines] = useState(order.lines.map((l) => ({ ...l, qtyRefund: 0 })))
   const [error, setError] = useState('')
   const [warning, setWarning] = useState('')
-  const totalRefund = refundLines.reduce((s, l) => s + l.refundAmount, 0)
+  // What is shown is what is sent and what the credit note posts: the line's stored NET pro rata, plus the VAT the ledger adds at the line's own rate.
+  const moneyOrder = moneyViewOrderOf(order)
+  const request = buildRefundRequest(moneyOrder, refundLines.map((l) => ({ lineId: l.id, qty: l.qtyRefund })))
+  const totalRefund = request.total
+  // EXCHANGE: replacement items recorded with the return (only when the order page offered it).
+  const exchangeOffered = exchangeOffer?.offered === true
+  const [exchangeOn, setExchangeOn] = useState(false)
+  const [exchangeLines, setExchangeLines] = useState<Array<{ productId: string; sku: string; name: string; qty: number; unitPrice: number }>>([])
+  const [exchangeSearch, setExchangeSearch] = useState('')
+  const [exchangePreview, setExchangePreview] = useState<ReturnExchangePreview | null>(null)
+  const [exchangeAcknowledged, setExchangeAcknowledged] = useState(false)
+  // Set when the server refused because the order carries a live credit note for a removed payment: the operator may confirm this refund is not that money.
+  const [removalNoteConflict, setRemovalNoteConflict] = useState(false)
+  const [removalNoteAcknowledged, setRemovalNoteAcknowledged] = useState(false)
+  const exchangePayload = exchangeLines.map((l) => ({ productId: l.productId, qty: l.qty, unitPriceForeign: l.unitPrice }))
+  const exchangePayloadKey = JSON.stringify(exchangePayload)
+  const exchangePricable = exchangeOn && exchangePayload.length > 0 && !exchangePayload.some((l) => !(l.qty > 0))
+  // Nothing to price (exchange off, no lines, or a line without a quantity): drop the stale preview in the same render.
+  useRenderSync([exchangePricable], () => { if (!exchangePricable) setExchangePreview(null) })
+  useEffect(() => {
+    if (!exchangePricable) return
+    let cancelled = false
+    const timer = setTimeout(() => { previewReturnExchange(order.id, exchangePayload).then((result) => { if (!cancelled) setExchangePreview(result) }).catch(() => { if (!cancelled) setExchangePreview({ success: false, error: 'The replacement could not be priced just now.' }) }) }, 300)
+    return () => { cancelled = true; clearTimeout(timer) }
+    // exchangePayloadKey stands for exchangePayload's content
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [exchangePricable, exchangePayloadKey, order.id])
+  const difference = exchangeOn && exchangePreview?.success && exchangePreview.replacementGross != null
+    ? exchangeDifference({ replacementGross: exchangePreview.replacementGross, creditNoteGross: totalRefund.gross })
+    : null
+  // The replacement search runs on the server (debounced, two characters or more), so the order page never loads the catalogue. The
+  // same rules as before apply: sellable stocked products, each starting at its price on this order's basis.
+  const exchangePicker = useProductPickerSearch('exchange', exchangeSearch.trim().length < 2 ? '' : exchangeSearch, { limit: 8, excludeIds: exchangeLines.map((l) => l.productId) })
+  const exchangeMatches = buildExchangeCatalogue(exchangePicker.results, { pricesIncludeVat: order.pricesIncludeVat, taxRatePercent: order.taxRatePercent, fxRateToBase: order.fxRateToBase })
+    .filter((p) => !exchangeLines.some((l) => l.productId === p.id))
   function handleConfirm() {
     setError('')
     setWarning('')
     const toRefund = refundLines.filter((l) => l.qtyRefund > 0)
     if (!toRefund.length) { setError('Select at least one line'); return }
     if (!reason.trim()) { setError('Reason is required'); return }
+    if (conditionCheck && returnWhId && !returnCondition) { setError('State the condition of the returned items (sellable or unsellable)'); return }
+    if (exchangeOn) {
+      if (exchangeLines.length === 0) { setError('Add at least one replacement item, or switch the exchange off'); return }
+      if (exchangeLines.some((l) => !(l.qty > 0))) { setError('Every replacement item needs a quantity above zero'); return }
+      if (exchangeOffer?.needsShopAcknowledgement && !exchangeAcknowledged) { setError('Confirm that the replacement items do not reach WooCommerce'); return }
+    }
     startTransition(async () => {
-      const result = await createRefund(order.id, toRefund.map((l) => ({
-        lineId: l.id,
-        productId: l.productId,
-        description: l.description,
-        qty: l.qtyRefund,
-        totalForeign: l.refundAmount,
-        totalBase: l.refundAmount / (order.fxRateToBase || 1),
-      })), reason, returnWhId || undefined)
+      const result = await createRefund(order.id, request.lines, reason, returnWhId || undefined, {
+        ...(returnReasonId ? { returnReasonId } : {}),
+        ...(conditionCheck && returnWhId && returnCondition ? { returnCondition } : {}),
+        ...(removalNoteAcknowledged ? { acknowledgeRemovalCreditNote: true } : {}),
+        ...(exchangeOn ? { exchange: { lines: exchangePayload, ...(exchangeOffer?.needsShopAcknowledgement ? { acknowledgeShopDesync: exchangeAcknowledged } : {}) } } : {}),
+      })
       if (result.success) {
         router.refresh()
-        if (result.warning) {
-          setWarning(result.warning)
+        // The server cuts the refund again under the order lock; if what it recorded differs from this preview, show the server's figure.
+        const drift = result.recordedNetForeign != null && Math.abs(result.recordedNetForeign - request.total.net) > 0.005
+        const driftNote = drift ? `The refund was recorded at ${formatMoney(result.recordedNetForeign!, sym)} net, not the ${formatMoney(request.total.net, sym)} previewed (an earlier refund landed first). The credit note shows the recorded figures.` : ''
+        // The exchange result keeps the dialog open with the difference stated: IMS charges and refunds nothing, so the operator is told what is left to settle.
+        const exchangeNote = result.exchange
+          ? `Exchange recorded: ${result.exchange.lineCount} replacement line(s) added to this order. ${exchangeDifferenceLabel(exchangeDifference({ replacementGross: result.exchange.replacementGrossForeign, creditNoteGross: totalRefund.gross }), (amount) => formatMoney(amount, sym))}`
+          : ''
+        if (result.warning || drift || exchangeNote) {
+          setWarning([exchangeNote, driftNote, result.warning].filter(Boolean).join(' '))
         } else {
           onClose()
         }
-      } else setError(result.error ?? 'Failed')
+      } else {
+        setRemovalNoteConflict(result.conflict === 'prior-removal-credit-note')
+        setError(result.error ?? 'Failed')
+      }
     })
   }
   return (
@@ -192,26 +297,119 @@ function RefundDialog({ order, warehouses, sym, onClose }: { order: SoDetail; wa
       <div className="space-y-4">
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div className="space-y-1.5"><Label>Reason *</Label><Input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="e.g. Customer request" className="h-9 text-sm" /></div>
+          {returnReasons.length > 0 && (
+            <div className="space-y-1.5"><Label>Return reason</Label>
+              <select value={returnReasonId} onChange={(e) => setReturnReasonId(e.target.value)} className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm">
+                <option value="">No category</option>
+                {returnReasons.map((r) => (<option key={r.id} value={r.id}>{r.name}</option>))}
+              </select></div>
+          )}
+          {conditionCheck && (
+            <div className="space-y-1.5"><Label>Condition of returned items</Label>
+              <select value={returnCondition} onChange={(e) => {
+                const next = e.target.value as '' | 'SELLABLE' | 'UNSELLABLE'
+                setReturnCondition(next)
+                // The warehouse must agree with the condition: unsellable into quarantine, sellable into an ordinary warehouse.
+                const current = warehouses.find((w) => w.id === returnWhId)
+                if (next && returnWhId && isQuarantineWarehouseType(current?.type) !== (next === 'UNSELLABLE')) {
+                  setReturnWhId(warehouses.find((w) => isQuarantineWarehouseType(w.type) === (next === 'UNSELLABLE'))?.id ?? '')
+                }
+              }} className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm">
+                <option value="">Select the condition</option>
+                <option value="SELLABLE">Sellable: back into stock</option>
+                <option value="UNSELLABLE">Unsellable: into quarantine</option>
+              </select></div>
+          )}
           <div className="space-y-1.5"><Label>Return to Warehouse</Label>
             <select value={returnWhId} onChange={(e) => setReturnWhId(e.target.value)} className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm">
               <option value="">No stock return</option>
-              {warehouses.map((w) => (<option key={w.id} value={w.id}>{w.code} — {w.name}</option>))}
+              {conditionWarehouses.map((w) => (<option key={w.id} value={w.id}>{formatWarehouseLabel(w)}{conditionCheck && isQuarantineWarehouseType(w.type) ? ' (quarantine)' : ''}</option>))}
             </select></div>
         </div>
         <Table className="rounded-md border"><TableHeader className="bg-muted/50"><TableRow>
           <TableHead className="text-xs">Product</TableHead>
           <TableHead className="text-xs text-right w-16">Ordered</TableHead>
           <TableHead className="text-xs text-right w-24">Refund Qty</TableHead>
-          <TableHead className="text-xs text-right w-28">Amount ({sym})</TableHead>
+          <TableHead className="text-xs text-right w-24">Net ({sym})</TableHead>
+          <TableHead className="text-xs text-right w-24">VAT ({sym})</TableHead>
+          <TableHead className="text-xs text-right w-28">Credit note incl. VAT ({sym})</TableHead>
         </TableRow></TableHeader><TableBody>
           {refundLines.map((l) => (<TableRow key={l.id}>
             <TableCell>{l.productId ? <ProductLink productId={l.productId} sku={l.sku} name={l.description} /> : l.description}</TableCell>
             <TableCell className="text-right tabular-nums">{l.qty}</TableCell>
-            <TableCell><Input type="number" min={0} max={l.qty} step={1} value={l.qtyRefund} onChange={(e) => { const q = Number(e.target.value) || 0; setRefundLines((p) => p.map((rl) => rl.id === l.id ? { ...rl, qtyRefund: q, refundAmount: q * l.unitPriceForeign } : rl)) }} className="h-7 text-sm text-right w-24 ml-auto font-mono" /></TableCell>
-            <TableCell className="text-right font-mono text-xs">{formatMoney(l.refundAmount, sym)}</TableCell>
+            <TableCell><Input type="number" min={0} max={l.qty} step={1} value={l.qtyRefund} onChange={(e) => { const q = Number(e.target.value) || 0; setRefundLines((p) => p.map((rl) => rl.id === l.id ? { ...rl, qtyRefund: q } : rl)) }} className="h-7 text-sm text-right w-24 ml-auto font-mono" /></TableCell>
+            <TableCell className="text-right font-mono text-xs">{formatMoney(request.perLine[l.id]?.net ?? 0, sym)}</TableCell>
+            <TableCell className="text-right font-mono text-xs">{formatMoney(request.perLine[l.id]?.vat ?? 0, sym)}</TableCell>
+            <TableCell className="text-right font-mono text-xs">{formatMoney(request.perLine[l.id]?.gross ?? 0, sym)}</TableCell>
           </TableRow>))}
         </TableBody></Table>
-        <div className="flex justify-end text-sm font-medium">Total: {formatMoney(totalRefund, sym)}</div>
+        <div className="flex flex-col items-end gap-0.5 text-sm">
+          {request.discountReversal.net !== 0 && (
+            <span className="text-xs text-muted-foreground">Order discount reversed: {formatMoney(request.discountReversal.gross, sym)} incl. VAT (net {formatMoney(request.discountReversal.net, sym)}), added by the server</span>
+          )}
+          <span className="text-xs text-muted-foreground">Net {formatMoney(totalRefund.net, sym)} + VAT {formatMoney(totalRefund.vat, sym)}</span>
+          <span className="font-medium">Credit note total (incl. VAT): {formatMoney(totalRefund.gross, sym)}</span>
+        </div>
+        {exchangeOffer?.enabled && !exchangeOffered && exchangeOffer.blockedReason && (
+          <p className="text-xs text-muted-foreground" data-testid="exchange-blocked-reason">{exchangeOffer.blockedReason}</p>
+        )}
+        {exchangeOffered && (
+          <div className="space-y-3 rounded-md border p-3" data-testid="exchange-section">
+            <label className="flex items-center gap-2 text-sm font-medium cursor-pointer">
+              <input type="checkbox" checked={exchangeOn} onChange={(e) => setExchangeOn(e.target.checked)} />
+              Replace the returned items (exchange)
+            </label>
+            {exchangeOn && (
+              <div className="space-y-3">
+                <p className="text-xs text-muted-foreground">The replacement items are added as new lines on this same order, linked to this refund, and are reserved, shipped and invoiced as usual. The credit note and the replacement net off; IMS does not charge or refund a difference.</p>
+                <div className="relative">
+                  <Input placeholder="Search a replacement product (SKU or name)…" value={exchangeSearch} onChange={(e) => setExchangeSearch(e.target.value)} className="h-8 text-sm" />
+                  {exchangeMatches.length > 0 && (
+                    <div className="absolute z-10 mt-1 w-full rounded-md border bg-background shadow">
+                      {exchangeMatches.map((p) => (
+                        <button type="button" key={p.id} className="block w-full px-3 py-1.5 text-left text-sm hover:bg-muted" onClick={() => { setExchangeLines((prev) => [...prev, { productId: p.id, sku: p.sku, name: p.name, qty: 1, unitPrice: p.defaultUnitPrice }]); setExchangeSearch('') }}>
+                          <span className="font-mono text-xs text-muted-foreground">{p.sku}</span> {p.name}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                {exchangeLines.length > 0 && (
+                  <Table className="rounded-md border"><TableHeader className="bg-muted/50"><TableRow>
+                    <TableHead className="text-xs">Replacement</TableHead>
+                    <TableHead className="text-xs text-right w-24">Qty</TableHead>
+                    <TableHead className="text-xs text-right w-32">Unit price ({sym}, {order.amountsIncludeVat ? 'incl.' : 'excl.'} VAT)</TableHead>
+                    <TableHead className="text-xs text-right w-28">Total incl. VAT ({sym})</TableHead>
+                    <TableHead className="w-8" />
+                  </TableRow></TableHeader><TableBody>
+                    {exchangeLines.map((l, index) => (
+                      <TableRow key={l.productId}>
+                        <TableCell className="text-sm"><span className="font-mono text-xs text-muted-foreground">{l.sku}</span> {l.name}</TableCell>
+                        <TableCell><Input type="number" min={0} step={1} value={l.qty} onChange={(e) => { const q = Number(e.target.value) || 0; setExchangeLines((prev) => prev.map((x) => x.productId === l.productId ? { ...x, qty: q } : x)) }} className="h-7 text-sm text-right w-20 ml-auto font-mono" /></TableCell>
+                        <TableCell><Input type="number" min={0} step={0.01} value={l.unitPrice} onChange={(e) => { const price = Number(e.target.value) || 0; setExchangeLines((prev) => prev.map((x) => x.productId === l.productId ? { ...x, unitPrice: price } : x)) }} className="h-7 text-sm text-right w-28 ml-auto font-mono" /></TableCell>
+                        <TableCell className="text-right font-mono text-xs">{exchangePreview?.success && exchangePreview.lines?.[index] ? formatMoney(exchangePreview.lines[index].gross, sym) : '…'}</TableCell>
+                        <TableCell><button type="button" aria-label={`Remove ${l.sku}`} className="text-muted-foreground hover:text-foreground" onClick={() => setExchangeLines((prev) => prev.filter((x) => x.productId !== l.productId))}>×</button></TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody></Table>
+                )}
+                {exchangePreview && !exchangePreview.success && <p className="text-sm text-destructive">{exchangePreview.error}</p>}
+                {exchangePreview?.success && exchangePreview.replacementGross != null && (
+                  <div className="flex flex-col items-end gap-0.5 text-sm" data-testid="exchange-recap">
+                    <span className="text-xs text-muted-foreground">Returned (credit note): {formatMoney(totalRefund.gross, sym)} · Replacement: {formatMoney(exchangePreview.replacementGross, sym)}</span>
+                    {difference && <span className="font-medium" data-testid="exchange-difference">{exchangeDifferenceLabel(difference, (amount) => formatMoney(amount, sym))}</span>}
+                  </div>
+                )}
+                {exchangeOffer?.needsShopAcknowledgement && (
+                  <label className="flex items-start gap-2 text-xs cursor-pointer" data-testid="exchange-shop-desync">
+                    <input type="checkbox" className="mt-0.5" checked={exchangeAcknowledged} onChange={(e) => setExchangeAcknowledged(e.target.checked)} />
+                    <span>{exchangeOffer.shopDesyncWarning}</span>
+                  </label>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         {warning && (
           <Alert>
             <AlertTriangle className="h-4 w-4" />
@@ -219,6 +417,12 @@ function RefundDialog({ order, warehouses, sym, onClose }: { order: SoDetail; wa
           </Alert>
         )}
         {error && <p className="text-sm text-destructive">{error}</p>}
+        {removalNoteConflict && (
+          <label className="flex items-start gap-2 text-sm">
+            <input type="checkbox" className="mt-0.5" checked={removalNoteAcknowledged} onChange={(e) => setRemovalNoteAcknowledged(e.target.checked)} />
+            <span>This refund is not the money removed from the payment. Record it as a separate refund (the order total less every refund, including that credit note, is still the limit), then press Confirm Refund again.</span>
+          </label>
+        )}
       </div>
       <DialogFooter>
         <Button type="button" variant="outline" onClick={onClose} disabled={isPending}>{warning ? 'Close' : 'Cancel'}</Button>
@@ -264,8 +468,114 @@ function NotesDialog({ order, onClose }: { order: SoDetail; onClose: () => void 
 }
 
 // ---------------------------------------------------------------------------
+// Edit addresses and notes (the one edit a dispatched order allows)
+// ---------------------------------------------------------------------------
+const ADDRESS_FIELDS: Array<[string, string]> = [['line1', 'Address line 1'], ['line2', 'Address line 2'], ['city', 'City'], ['county', 'County / state'], ['postcode', 'Postcode'], ['country', 'Country']]
+
+function AddressFields({ title, value, onChange }: { title: string; value: Record<string, string>; onChange: (next: Record<string, string>) => void }) {
+  return (
+    <div className="space-y-2">
+      <h3 className="text-sm font-medium">{title}</h3>
+      {ADDRESS_FIELDS.map(([key, label]) => (
+        <div key={key} className="space-y-1">
+          <Label className="text-xs text-muted-foreground">{label}</Label>
+          <Input value={value[key] ?? ''} onChange={(e) => onChange({ ...value, [key]: e.target.value })} className="h-8 text-sm" />
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function AddressesDialog({ order, onClose }: { order: SoDetail; onClose: () => void }) {
+  const router = useRouter()
+  const [isPending, startTransition] = useTransition()
+  const [billing, setBilling] = useState<Record<string, string>>({ ...((order.billingAddress ?? {}) as Record<string, string>) })
+  const [shipping, setShipping] = useState<Record<string, string>>({ ...((order.shippingAddress ?? {}) as Record<string, string>) })
+  const [notes, setNotes] = useState(order.notes ?? '')
+  const [internal, setInternal] = useState(order.internalNotes ?? '')
+  const [error, setError] = useState('')
+  const [confirmDesync, setConfirmDesync] = useState(false)
+  function save(acknowledged: boolean) {
+    if (order.hasExternalSource && !acknowledged) { setConfirmDesync(true); return }
+    startTransition(async () => {
+      const r = await updateSalesOrderAddressesAndNotes(order.id, { billingAddress: billing, shippingAddress: shipping, notes, internalNotes: internal }, order.updatedAt, order.hasExternalSource ? { acknowledgeShopDesync: acknowledged } : undefined)
+      if (r.success) { router.refresh(); onClose() } else setError(r.error ?? 'Failed')
+    })
+  }
+  return (
+    <Dialog open onOpenChange={() => {}}><DialogContent showCloseButton={false} className="max-w-2xl sm:max-w-2xl max-h-[90vh] overflow-y-auto">
+      <DialogHeader><DialogTitle>Edit addresses and notes</DialogTitle></DialogHeader>
+      <p className="text-xs text-muted-foreground">This order has been dispatched, so only its addresses and notes can change. Use Refund (or add a line) for a change to what was sent.</p>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <AddressFields title="Billing address" value={billing} onChange={setBilling} />
+        <AddressFields title="Shipping address" value={shipping} onChange={setShipping} />
+      </div>
+      <div className="space-y-1.5"><Label>Customer Notes</Label>
+        <Textarea value={notes} onChange={(e) => setNotes(e.target.value)} rows={2} className="text-sm resize-none" /></div>
+      <div className="space-y-1.5"><Label>Private Notes (internal only)</Label>
+        <Textarea value={internal} onChange={(e) => setInternal(e.target.value)} rows={2} className="text-sm resize-none" /></div>
+      {error && <p className="text-sm text-destructive">{error}</p>}
+      <DialogFooter>
+        <Button variant="outline" onClick={onClose} disabled={isPending}>Cancel</Button>
+        <Button onClick={() => save(false)} disabled={isPending}>{isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}Save</Button>
+      </DialogFooter>
+      {confirmDesync && (
+        <Dialog open onOpenChange={() => {}}><DialogContent showCloseButton={false}>
+          <DialogHeader><DialogTitle>This edit will not reach WooCommerce</DialogTitle></DialogHeader>
+          <p className="text-sm" data-testid="shop-desync-warning">{SHOP_DESYNC_WARNING}</p>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setConfirmDesync(false)}>Go back</Button>
+            <Button onClick={() => { setConfirmDesync(false); save(true) }}>Edit anyway</Button>
+          </DialogFooter>
+        </DialogContent></Dialog>
+      )}
+    </DialogContent></Dialog>
+  )
+}
+
+// ---------------------------------------------------------------------------
 // Add Payment dialog
 // ---------------------------------------------------------------------------
+// Delete refund dialog (o3d-ngmt.22). Shown only for a refund the server said is eligible; the server checks every rule again on confirm.
+function DeleteRefundDialog({ refund, onClose }: { refund: { id: string; creditNoteNumber: string | null }; onClose: () => void }) {
+  const router = useRouter()
+  const [reason, setReason] = useState('')
+  const [error, setError] = useState('')
+  const [isPending, startTransition] = useTransition()
+  function handleConfirm() {
+    setError('')
+    startTransition(async () => {
+      const result = await deleteRefund(refund.id, reason)
+      if (result.success) {
+        if (result.pending) alert('The credit note void has been queued. The refund and its stock stay as they are until the accounting system confirms the void; then the refund is removed. Check the sync page if it does not disappear.')
+        if (result.warning) alert(result.warning)
+        router.refresh()
+        onClose()
+      } else setError(result.error ?? 'Failed to delete the refund')
+    })
+  }
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open && !isPending) onClose() }}>
+      <DialogContent>
+        <DialogHeader><DialogTitle>Delete refund{refund.creditNoteNumber ? ` ${refund.creditNoteNumber}` : ''}</DialogTitle></DialogHeader>
+        <div className="space-y-3 text-sm">
+          <p>Use this only for a refund that was recorded in error. It removes the refund and undoes exactly what it did: any stock it returned goes back out, its cost-of-sales entry is reversed, and the credit note is voided in the accounting system (queued, not sent immediately).</p>
+          <p className="text-muted-foreground">This cannot be undone. To refund the customer again, record a new refund.</p>
+          <div className="space-y-1">
+            <Label htmlFor="delete-refund-reason">Reason (optional, kept in the audit record)</Label>
+            <Textarea id="delete-refund-reason" value={reason} onChange={(e) => setReason(e.target.value)} maxLength={500} rows={2} />
+          </div>
+          {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
+        </div>
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={onClose} disabled={isPending}>Cancel</Button>
+          <Button type="button" variant="destructive" onClick={handleConfirm} disabled={isPending}>{isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}Delete refund</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 function PaymentDialog({ orderId, refundId, creditNoteNumber, currency, defaultAmount, onClose }: { orderId: string; refundId?: string; creditNoteNumber?: string; currency: string; defaultAmount?: number; onClose: () => void }) {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
@@ -273,7 +583,7 @@ function PaymentDialog({ orderId, refundId, creditNoteNumber, currency, defaultA
   const [method, setMethod] = useState('')
   const [reference, setReference] = useState('')
   const [notes, setNotes] = useState('')
-  const [paidAt, setPaidAt] = useState(new Date().toISOString().slice(0, 10))
+  const [paidAt, setPaidAt] = useState(businessDateYmd(new Date()))
   const [error, setError] = useState('')
 
   function handleSave() {
@@ -292,17 +602,17 @@ function PaymentDialog({ orderId, refundId, creditNoteNumber, currency, defaultA
       <div className="space-y-3 text-sm">
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div className="space-y-1.5">
-            <Label>Amount ({currency}) *</Label>
-            <Input type="number" min="0.01" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} className="h-9 font-mono" />
+            <Label htmlFor="payment-amount">Amount ({currency}) *</Label>
+            <Input id="payment-amount" type="number" min="0.01" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} className="h-9 font-mono" />
           </div>
           <div className="space-y-1.5">
-            <Label>Date</Label>
-            <Input type="date" value={paidAt} onChange={(e) => setPaidAt(e.target.value)} className="h-9" />
+            <Label htmlFor="payment-date">Date</Label>
+            <Input id="payment-date" type="date" value={paidAt} onChange={(e) => setPaidAt(e.target.value)} className="h-9" />
           </div>
         </div>
         <div className="space-y-1.5">
-          <Label>Method</Label>
-          <select value={method} onChange={(e) => setMethod(e.target.value)} className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm">
+          <Label htmlFor="payment-method">Method</Label>
+          <select id="payment-method" value={method} onChange={(e) => setMethod(e.target.value)} className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm">
             <option value="">Select…</option>
             <option value="Bank Transfer">Bank Transfer</option>
             <option value="Card">Card</option>
@@ -314,12 +624,12 @@ function PaymentDialog({ orderId, refundId, creditNoteNumber, currency, defaultA
           </select>
         </div>
         <div className="space-y-1.5">
-          <Label>Reference / Transaction ID</Label>
-          <Input value={reference} onChange={(e) => setReference(e.target.value)} placeholder="Optional" className="h-9" />
+          <Label htmlFor="payment-reference">Reference / Transaction ID</Label>
+          <Input id="payment-reference" value={reference} onChange={(e) => setReference(e.target.value)} placeholder="Optional" className="h-9" />
         </div>
         <div className="space-y-1.5">
-          <Label>Notes</Label>
-          <Input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Optional" className="h-9" />
+          <Label htmlFor="payment-notes">Notes</Label>
+          <Input id="payment-notes" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Optional" className="h-9" />
         </div>
         {error && <p className="text-sm text-destructive">{error}</p>}
       </div>
@@ -331,19 +641,28 @@ function PaymentDialog({ orderId, refundId, creditNoteNumber, currency, defaultA
   )
 }
 
+/** The allocation rows' product link wraps (SKU, then name) instead of running under the right-hand block on a phone. */
+const WRAPPING_SKU_CLASS = 'font-mono text-sm font-medium break-all'
+const WRAPPING_NAME_CLASS = 'text-xs text-muted-foreground min-w-0 break-words'
+/** The status actions that start fulfilment: disabled while an imported shop order is unpaid. */
+const AWAITING_PAYMENT_BLOCKED_TARGETS: readonly string[] = ['PICKING', 'PACKING', 'SHIPPED']
+
 // ---------------------------------------------------------------------------
 // Allocation Panel
 // ---------------------------------------------------------------------------
 function AllocationPanel({
-  orderId, allocations, lines, warehouses, status, shipments, requirementsByLine, onRefresh,
+  orderId, allocations, lines, warehouses, status, shipments, requirementsByLine, refundedByLine, awaitingPayment, onRefresh,
 }: {
   orderId: string
+  /** An imported shop order with no payment recorded: stock may be reserved, but shipments cannot be created. */
+  awaitingPayment: boolean
   allocations: AllocationRow[]
   lines: AllocationPanelLine[]
   warehouses: WarehouseInfo[]
   status: SoStatus
   shipments: ShipmentRow[]
   requirementsByLine: Map<string, FulfillmentRequirementRow['requirements']>
+  refundedByLine: Map<string, number>
   onRefresh: () => void
 }) {
   const [isPending, startTransition] = useTransition()
@@ -376,8 +695,14 @@ function AllocationPanel({
       }))),
   )
 
-  // Find backordered lines (not fully allocated for remaining qty)
-  const allocatedByLine = calculateClientCoverageByLine(
+  // Find backordered lines (not fully allocated for remaining qty).
+  //
+  // o3d-4kfh: an OrderAllocation row covers its committed shipment lines as well as the
+  // outstanding demand — dispatch retains the row, and the allocator rewrites it to cover the
+  // commitments again. So the row quantity has to be netted by the SAME committed set that
+  // `remaining` below is netted by, or a line whose allocation is entirely consumed by a picked
+  // shipment reads as fully covered and its genuine backorder is never shown.
+  const rawAllocatedByLine = calculateClientCoverageByLine(
     requirementsByLine,
     allocations.map((allocation) => ({
       lineId: allocation.lineId,
@@ -390,9 +715,10 @@ function AllocationPanel({
     const requiresStock = !l.productType || isStockTrackedProductType(l.productType)
     if (!requiresStock) return []
     const committed = shipmentCommittedByLine.get(l.id) ?? 0
-    const remaining = Math.max(0, l.qty - committed)
+    const refunded = refundedByLine.get(l.id) ?? 0
+    const remaining = Math.max(0, l.qty - committed - refunded)
     if (remaining <= 0) return []
-    const allocated = allocatedByLine.get(l.id) ?? 0
+    const allocated = Math.max(0, (rawAllocatedByLine.get(l.id) ?? 0) - committed)
     const short = remaining - allocated
     if (short <= 0.0001) return []
     return [{ ...l, committed, remaining, allocated, short, backorderEligible: l.oversellAllowed }]
@@ -453,26 +779,36 @@ function AllocationPanel({
 
   return (
     <div className="rounded-md border overflow-x-auto">
-      <div className="border-b px-4 py-2 bg-muted/50 flex items-center justify-between">
+      <div className="border-b px-4 py-2 bg-muted/50 flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-sm font-medium flex items-center gap-2">
           <Warehouse className="h-4 w-4 text-muted-foreground" />
           Stock Allocation
         </h2>
-        <div className="flex items-center gap-1.5">
-          {['PROCESSING', 'ALLOCATED'].includes(status) && (
+        <div className="flex flex-wrap items-center justify-end gap-1.5">
+          {/*
+            o3d-0i5y r3: PICKING and PACKING are here because they are where a SHORT order is LEFT.
+            Since r1 an order whose shipments all despatched while it still owed quantity is not
+            promoted to SHIPPED — it keeps the pre-shipment status it had — and the warning it raises
+            tells the operator to "allocate and ship the remainder". These two buttons ARE that
+            remedy, so gating them to PROCESSING/ALLOCATED made the instruction impossible to follow
+            from the very states the hold produces. The panel itself only renders when quantity is
+            genuinely outstanding (see showAllocations), so this does not offer re-allocation on an
+            order that is merely mid-pick and fully covered.
+          */}
+          {['PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING'].includes(status) && (
             <Button variant="outline" size="sm" className="h-7 text-xs" onClick={handleReAllocate} disabled={isPending}>
               {isPending ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : null}
               {allocations.length > 0 ? 'Re-Allocate' : 'Auto-Allocate'}
             </Button>
           )}
-          {allocations.length > 0 && status === 'ALLOCATED' && (
+          {allocations.length > 0 && ['ALLOCATED', 'PICKING', 'PACKING'].includes(status) && (
             <Button size="sm" className="h-7 text-xs" onClick={() => {
               startTransition(async () => {
                 const result = await confirmAllocations(orderId)
                 if (result.success) onRefresh()
                 else setError(result.error ?? 'Failed')
               })
-            }} disabled={isPending}>
+            }} disabled={isPending || awaitingPayment} title={awaitingPayment ? AWAITING_PAYMENT_HINT : undefined}>
               {isPending ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : null}
               Create Shipments
             </Button>
@@ -497,8 +833,8 @@ function AllocationPanel({
       {/* Allocated items grouped by warehouse */}
       {[...byWarehouse.entries()].map(([whId, { code, name, allocs }]) => (
         <div key={whId} className="border-b last:border-b-0">
-          <div className="px-4 py-2 bg-muted/20 flex items-center justify-between">
-            <div className="flex items-center gap-2 text-sm">
+          <div className="px-4 py-2 bg-muted/20 flex flex-wrap items-center justify-between gap-x-2">
+            <div className="flex flex-wrap items-center gap-x-2 text-sm min-w-0">
               <span className="font-medium font-mono">{code}</span>
               <span className="text-muted-foreground">—</span>
               <span className="text-muted-foreground">{name}</span>
@@ -515,30 +851,30 @@ function AllocationPanel({
                 || Math.abs((lineRequirements[0]?.factor ?? 1) - 1) > 0.000001
               const covered = factor > 0 ? a.qty / factor : 0
               return (
-                <div key={a.id} className="px-4 py-2.5 flex items-center gap-3">
+                <div key={a.id} className="px-4 py-2.5 flex flex-wrap items-center gap-x-3 gap-y-1.5">
                   {a.imageUrl ? (
                     /* eslint-disable-next-line @next/next/no-img-element */
                     <img src={a.imageUrl} alt="" className="w-8 h-8 rounded object-cover shrink-0" />
                   ) : (
                     <div className="w-8 h-8 rounded bg-muted shrink-0" />
                   )}
-                  <div className="flex-1 min-w-0">
-                    <ProductLink productId={a.productId} sku={a.productSku} name={a.productName} />
+                  <div className="flex-1 min-w-[10rem] break-words [overflow-wrap:anywhere]">
+                    <ProductLink productId={a.productId} sku={a.productSku} name={a.productName} skuClassName={WRAPPING_SKU_CLASS} nameClassName={WRAPPING_NAME_CLASS} />
                     {a.lineSku && a.lineSku !== a.productSku && (
                       <p className="text-xs text-muted-foreground">For sales line {a.lineSku}</p>
                     )}
                   </div>
                   {isEditing ? (
-                    <div className="flex items-center gap-2">
+                    <div className="flex w-full flex-wrap items-center gap-2 pl-11 sm:w-auto sm:pl-0">
                       <select value={editWhId} onChange={(e) => setEditWhId(e.target.value)} className="h-7 rounded border border-input bg-background px-2 text-xs">
-                        {warehouses.map((w) => (<option key={w.id} value={w.id}>{w.code}</option>))}
+                        {warehouses.map((w) => (<option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>))}
                       </select>
                       <Input type="number" min={0} step={1} value={editQty} onChange={(e) => setEditQty(e.target.value)} className="h-7 w-16 text-xs text-right font-mono" />
                       <Button size="sm" className="h-7 text-xs" onClick={() => handleSaveEdit(a.id)} disabled={isPending}>Save</Button>
                       <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setEditingId(null)}>×</Button>
                     </div>
                   ) : (
-                    <div className="flex items-center gap-3">
+                    <div className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 pl-11 sm:w-auto sm:pl-0">
                       <span className="text-xs text-muted-foreground">
                         Component qty <span className="font-mono font-medium text-foreground">{a.qty}</span>
                         {factor > 0 && (
@@ -575,23 +911,28 @@ function AllocationPanel({
             {backorderLines.map((l) => {
               const isAdding = showAddLine === l.id
               return (
-                <div key={l.id} className="px-4 py-2.5 flex items-center gap-3">
-                  <div className="w-8 h-8 rounded bg-muted shrink-0" />
-                  <div className="flex-1 min-w-0">
-                    {l.productId ? <ProductLink productId={l.productId} sku={l.sku} name={l.description} /> : <span className="text-sm">{l.description}</span>}
+                <div key={l.id} className="px-4 py-2.5 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                  {l.imageUrl ? (
+                    /* eslint-disable-next-line @next/next/no-img-element */
+                    <img src={l.imageUrl} alt="" className="w-8 h-8 rounded object-cover shrink-0" />
+                  ) : (
+                    <div className="w-8 h-8 rounded bg-muted shrink-0" />
+                  )}
+                  <div className="flex-1 min-w-[10rem] break-words [overflow-wrap:anywhere]">
+                    {l.productId ? <ProductLink productId={l.productId} sku={l.sku} name={l.description} skuClassName={WRAPPING_SKU_CLASS} nameClassName={WRAPPING_NAME_CLASS} /> : <span className="text-sm">{l.description}</span>}
                   </div>
                   {isAdding ? (
-                    <div className="flex items-center gap-2">
+                    <div className="flex w-full flex-wrap items-center gap-2 pl-11 sm:w-auto sm:pl-0">
                       <select value={addWhId} onChange={(e) => setAddWhId(e.target.value)} className="h-7 rounded border border-input bg-background px-2 text-xs">
                         <option value="">Warehouse…</option>
-                        {warehouses.map((w) => (<option key={w.id} value={w.id}>{w.code}</option>))}
+                        {warehouses.map((w) => (<option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>))}
                       </select>
                       <Input type="number" min={1} step={1} value={addQty} onChange={(e) => setAddQty(e.target.value)} placeholder={String(l.short)} className="h-7 w-16 text-xs text-right font-mono" />
                       <Button size="sm" className="h-7 text-xs" onClick={() => l.productId && handleAddAllocation(l.id, l.productId)} disabled={isPending || !addWhId}>Add</Button>
                       <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setShowAddLine(null)}>×</Button>
                     </div>
                   ) : (
-                    <div className="flex items-center gap-3">
+                    <div className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 pl-11 sm:w-auto sm:pl-0">
                       <span className="text-xs text-muted-foreground">
                         Short <span className="font-mono font-medium text-destructive">{l.short}</span> of {l.remaining}
                       </span>
@@ -599,7 +940,7 @@ function AllocationPanel({
                         {l.backorderEligible ? (l.productType === 'KIT' ? 'Backorder (component-limited)' : 'Backorder') : 'Unallocated'}
                       </span>
                       {['PROCESSING', 'ALLOCATED'].includes(status) && l.productId && (
-                        <button type="button" className="text-xs text-primary hover:underline" onClick={() => { setShowAddLine(l.id); setAddWhId(warehouses[0]?.id ?? ''); setAddQty(String(l.short)) }}>
+                        <button type="button" className="text-xs text-primary hover:underline" onClick={() => { setShowAddLine(l.id); setAddWhId(pickDefaultWarehouseId(warehouses)); setAddQty(String(l.short)) }}>
                           Allocate
                         </button>
                       )}
@@ -622,12 +963,6 @@ function AllocationPanel({
 const SHIPMENT_STATUS_LABELS: Record<string, string> = {
   PENDING: 'Pending', PICKING: 'Picking', PACKED: 'Packed', SHIPPED: 'Shipped',
 }
-const SHIPMENT_STATUS_CLASS: Record<string, string> = {
-  PENDING: 'bg-yellow-100 text-yellow-800 border-yellow-200 dark:bg-yellow-900 dark:text-yellow-200',
-  PICKING: 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-900 dark:text-blue-200',
-  PACKED: 'bg-indigo-100 text-indigo-800 border-indigo-200 dark:bg-indigo-900 dark:text-indigo-200',
-  SHIPPED: 'bg-green-100 text-green-800 border-green-200 dark:bg-green-900 dark:text-green-200',
-}
 const SHIPMENT_FLOW: Record<string, { label: string; target: string }> = {
   PENDING: { label: 'Start Picking', target: 'PICKING' },
   PICKING: { label: 'Mark Packed', target: 'PACKED' },
@@ -636,11 +971,16 @@ const SHIPMENT_FLOW: Record<string, { label: string; target: string }> = {
 
 
 function ShipmentsPanel({
-  shipments, carriers, deliveryTrackingEnabled, onRefresh,
+  shipments, carriers, deliveryTrackingEnabled, orderId, orderStatus, awaitingPayment, onRefresh,
 }: {
+  /** An imported shop order with no payment recorded: the shipment actions are refused (server side too). */
+  awaitingPayment: boolean
   shipments: ShipmentRow[]
   carriers: string[]
   deliveryTrackingEnabled: boolean
+  orderId: string
+  /** o3d-4kfh r6: a CANCELLED order gets the discard repair instead of the forward actions. */
+  orderStatus: string
   onRefresh: () => void
 }) {
   const [isPending, startTransition] = useTransition()
@@ -649,6 +989,9 @@ function ShipmentsPanel({
   const [tracking, setTracking] = useState('')
   const [service, setService] = useState('')
   const [error, setError] = useState('')
+  // o3d-2k5: the reopen can SUCCEED and still leave work outstanding (the re-allocation refused, or
+  // did not complete). That is not an error and must not be shown as one — but it must be shown.
+  const [warning, setWarning] = useState('')
 
   function handleAdvance(shipmentId: string, target: string) {
     if (target === 'SHIPPED') {
@@ -683,6 +1026,66 @@ function ShipmentsPanel({
     })
   }
 
+  // o3d-2k5: the exit the packed-before-refund dispatch refusal names. Reverts the shipment to a
+  // PENDING draft and re-nets the order's allocations, so the Stock Allocation panel's "Create
+  // Shipments" button can rebuild it to what actually remains. That panel reappears because a
+  // PENDING shipment is excluded from `committedByLine`, so the order reads as unfulfilled again. The units still have to come out of the box in the warehouse — the
+  // confirmation says so, because nothing in the data can do that part.
+  function handleReopenForRepack(shipmentId: string, status: string) {
+    if (!window.confirm(
+      `This shipment is ${SHIPMENT_STATUS_LABELS[status] ?? status.toLowerCase()} — the goods have been picked`
+      + `${status === 'PACKED' ? ' and packed' : ''} in the warehouse.\n\n`
+      + 'Reopening turns it back into a pending draft and re-nets the order against refunds, so it can be '
+      + 'rebuilt to what remains. Any tracking number is kept on the draft.\n\n'
+      + 'Physically unpack the parcel before rebuilding. Continue?',
+    )) return
+    setError('')
+    setWarning('')
+    startTransition(async () => {
+      const result = await reopenShipmentForRepackAction(shipmentId)
+      if (!result.success) { setError(result.error ?? 'Failed'); return }
+      if (result.warning) setWarning(result.warning)
+      onRefresh()
+    })
+  }
+
+  /**
+   * o3d-2k5r r4 — the RESUME, which the action already implemented and no control could reach.
+   *
+   * Same action, deliberately: it treats an already-pending draft as a resume point and runs the
+   * re-allocation and refund-backstop resolution against it. Nothing is reverted here and nothing
+   * physical is implied, so the confirmation says what is actually about to happen rather than
+   * repeating the reopen's "unpack the parcel first".
+   */
+  function handleFinishRepackRecovery(shipmentId: string) {
+    if (!window.confirm(
+      'This order was left part-way through a repack recovery: the shipment was reopened, but the '
+      + 'order was never re-netted against the refund and the refunded units are still reserved.\n\n'
+      + 'Finishing it re-nets the order and releases that reservation. Nothing is unpacked and no '
+      + 'shipment is changed — rebuild the draft with "Create Shipments" afterwards.\n\nContinue?',
+    )) return
+    setError('')
+    setWarning('')
+    startTransition(async () => {
+      const result = await reopenShipmentForRepackAction(shipmentId)
+      if (!result.success) { setError(result.error ?? 'Failed'); return }
+      if (result.warning) setWarning(result.warning)
+      onRefresh()
+    })
+  }
+
+  // o3d-4kfh r6 (finding 4): the exit the component-graph refusal names. Dispatching a cancelled
+  // order's shipment is refused (it would ship goods for a cancelled sale) and CANCELLED has no
+  // transition to CANCELLED, so before this there was no way to clear the blocker at all.
+  function handleDiscardCancelledShipments() {
+    setError('')
+    startTransition(async () => {
+      const result = await discardCancelledOrderShipments(orderId)
+      if (result.success) onRefresh()
+      else setError(result.error ?? 'Failed')
+    })
+  }
+
   function handleEditTracking(shipment: ShipmentRow) {
     setError('')
     setShipDialogId(shipment.id)
@@ -691,20 +1094,49 @@ function ShipmentsPanel({
     setService(shipment.shippingService ?? '')
   }
 
+  const isCancelledOrder = orderStatus === 'CANCELLED'
+  const discardableCount = isCancelledOrder
+    ? shipments.filter((shipment) => shipment.status !== 'SHIPPED').length
+    : 0
+
   return (
     <div className="space-y-3">
       {error && <p className="text-sm text-destructive">{error}</p>}
+      {warning && (
+        <p className="text-sm text-amber-700 dark:text-amber-400 rounded-md border border-amber-300 dark:border-amber-800 px-3 py-2">
+          {warning}
+        </p>
+      )}
+      {discardableCount > 0 && (
+        <div className="rounded-md border border-destructive/40 px-4 py-2 flex items-center justify-between gap-3">
+          <p className="text-sm text-muted-foreground">
+            This order is cancelled but still has {discardableCount} non-dispatched shipment(s). They
+            cannot be picked, packed or dispatched, and they block component-graph edits for the
+            products on this order. Discarding deletes them; already-dispatched shipments are kept
+            (reverse those with a refund).
+          </p>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 text-xs text-destructive hover:text-destructive shrink-0"
+            onClick={handleDiscardCancelledShipments}
+            disabled={isPending}
+          >
+            {isPending ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : null}
+            Discard shipments
+          </Button>
+        </div>
+      )}
       {shipments.map((s) => {
-        const nextAction = SHIPMENT_FLOW[s.status]
+        // A cancelled order's shipments have no forward action: the transition is refused server-side.
+        const nextAction = isCancelledOrder ? undefined : SHIPMENT_FLOW[s.status]
         return (
           <div key={s.id} className="rounded-md border overflow-x-auto">
             <div className="px-4 py-2 bg-muted/50 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Truck className="h-4 w-4 text-muted-foreground" />
                 <span className="text-sm font-medium">Shipment from <span className="font-mono">{s.warehouseCode}</span></span>
-                <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${SHIPMENT_STATUS_CLASS[s.status] ?? ''}`}>
-                  {SHIPMENT_STATUS_LABELS[s.status] ?? s.status}
-                </span>
+                <StatusBadge domain="shipment" status={s.status} size="sm" />
                 {s.trackingNumber && (() => {
                   const url = deliveryTrackingEnabled ? getTrackingUrl(s.shippingService, s.trackingNumber) : null
                   return url ? (
@@ -717,12 +1149,65 @@ function ShipmentsPanel({
                 })()}
               </div>
               <div className="flex items-center gap-1.5">
+                {orderPackingSlipAvailable(orderStatus) && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={() => window.open(packingSlipUrl(orderId, s.id), '_blank')}
+                  >
+                    <Package className="h-3 w-3 mr-1" />Packing slip
+                  </Button>
+                )}
                 {nextAction && s.status !== 'SHIPPED' && (
-                  <Button size="sm" className="h-7 text-xs" onClick={() => handleAdvance(s.id, nextAction.target)} disabled={isPending}>
+                  <Button size="sm" className="h-7 text-xs" onClick={() => handleAdvance(s.id, nextAction.target)} disabled={isPending || awaitingPayment} title={awaitingPayment ? AWAITING_PAYMENT_HINT : undefined}>
                     {isPending ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : null}
                     {nextAction.label}
                   </Button>
                 )}
+{/* o3d-2k5 / o3d-2k5r r4: which control renders in which state is decided by
+                    repack-recovery-affordance.ts, not by conditions written out here — that is the
+                    thing that was wrong (the resume point had no control at all) and it has to be
+                    assertable without a browser. Reopen acts on a COMMITTED shipment; Finish repack
+                    recovery acts on a DRAFT whose order still owes the recovery's netting and refund
+                    backstop. They are mutually exclusive by construction. */}
+                {(() => {
+                  const controls = repackControlsFor({
+                    shipmentStatus: s.status,
+                    orderStatus: orderStatus,
+                    recoveryOutstanding: s.repackRecoveryOutstanding,
+                    orderHasCommittedShipment: s.orderHasCommittedShipment,
+                    orderHasUnreopenableCommitment: s.orderHasUnreopenableCommitment,
+                  })
+                  return (
+                    <>
+                      {controls.includes('reopen') && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-7 text-xs"
+                          onClick={() => handleReopenForRepack(s.id, s.status)}
+                          disabled={isPending}
+                        >
+                          {isPending ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : null}
+                          Reopen for repack
+                        </Button>
+                      )}
+                      {controls.includes('finish-recovery') && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-7 text-xs"
+                          onClick={() => handleFinishRepackRecovery(s.id)}
+                          disabled={isPending}
+                        >
+                          {isPending ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : null}
+                          Finish repack recovery
+                        </Button>
+                      )}
+                    </>
+                  )
+                })()}
                 {s.status === 'SHIPPED' && (
                   <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => handleEditTracking(s)} disabled={isPending}>
                     Edit Tracking
@@ -788,28 +1273,50 @@ function ShipmentsPanel({
 // ---------------------------------------------------------------------------
 // Main detail
 // ---------------------------------------------------------------------------
-export function SoDetailClient({ order: so, warehouses, currencies, externalOrderLinks, stockLevels, initialAllocations, initialShipments, fulfillmentRequirements, carriers, deliveryTrackingEnabled, accountingAvailable, accountingInvoiceUrlTemplate, accountingSyncEnabled, currentUserRole, rejectedAccountingSyncs, paidWithoutInvoice }: Props) {
+export function SoDetailClient({ order: so, warehouses, returnReasons = [], returnConditionCheckEnabled = false, returnsInTransitEnabled = false, currencies, externalOrderLinks, wmsOrderStatus, wmsPushState, mergeCandidate, mergeHold = null, shopRefundDue, stockLevels, initialAllocations, initialShipments, fulfillmentRequirements, carriers, deliveryTrackingEnabled, accountingAvailable, accountingInvoiceUrlTemplate, accountingSyncEnabled, currentUserRole, rejectedAccountingSyncs, paidWithoutInvoice, quoteEmailEnabled = false, editForm, exchangeOffer = null, pegs = [], invoiceDeleteState }: Props) {
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
   const [showRefund, setShowRefund] = useState(false)
+  const [showArrival, setShowArrival] = useState(false)
+  const [arrivalNotice, setArrivalNotice] = useState<string | null>(null)
   const [showNotes, setShowNotes] = useState(false)
+  const [showAddresses, setShowAddresses] = useState(false)
+  const [showEdit, setShowEdit] = useState(false)
   const [showRefunds, setShowRefunds] = useState(false)
   const [showColPicker, setShowColPicker] = useState(false)
   const [showInvoice, setShowInvoice] = useState(false)
   const [showPayment, setShowPayment] = useState<{ refundId?: string; creditNoteNumber?: string } | null>(null)
+  const [deleteEligibility, setDeleteEligibility] = useState<RefundDeleteEligibility | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; creditNoteNumber: string | null } | null>(null)
   const [visibleCols, setVisibleCols] = useState<Set<OptCol>>(new Set())
   const [error, setError] = useState('')
-  const [allocations, setAllocations] = useState<AllocationRow[]>(initialAllocations)
-  const [shipments, setShipments] = useState<ShipmentRow[]>(initialShipments)
+  const { promptReauth, stepUpDialog } = useStepUpReauth()
+  /**
+   * o3d-1vuv: a refusal from deletePayment, shown NEXT TO the receipt it refused rather than in the
+   * page-level error line far above the payments block. A refusal whose remedy is a button is
+   * useless if the operator cannot see both at once — and until this change the result of
+   * deletePayment was DISCARDED entirely, so the refusal would not have appeared anywhere at all.
+   */
+  const [paymentRefusal, setPaymentRefusal] = useState<{ paymentId: string; message: string; code?: string; assertableRegistrationIds?: string[] } | null>(null)
+  const [neverExistedReason, setNeverExistedReason] = useState('')
+  // o3d-1vuv: the payment reference an operator read off the invoice in the accounting system, for a
+  // registration that failed without recording one. IMS asks about THAT payment; it does not take the
+  // typing of it as a claim that anything was reversed.
+  const [assertedPaymentReference, setAssertedPaymentReference] = useState('')
+  // WHICH receipt is being resolved this way, held separately from the refusal CODE on purpose: the
+  // code changes with every answer the ledger gives ("that payment is on another invoice", "it is
+  // still AUTHORISED"), and a field that vanished on the first correctable mistake would put the
+  // operator straight back into the dead end this whole path exists to remove.
+  const [undecidedAttempt, setUndecidedAttempt] = useState<string | null>(null)
+  const [allocations, setAllocations] = useResyncedState<AllocationRow[]>(initialAllocations)
+  const [shipments, setShipments] = useResyncedState<ShipmentRow[]>(initialShipments)
   const requirementsByLine = new Map(fulfillmentRequirements.map((row) => [row.lineId, row.requirements]))
 
   // Sync client state from server props when router.refresh() delivers fresh data.
   // This eliminates the race between refreshAllocations() and router.refresh() —
   // whichever completes last, state ends up correct.
-  useEffect(() => { setAllocations(initialAllocations) }, [initialAllocations])
-  useEffect(() => { setShipments(initialShipments) }, [initialShipments])
 
   const symbolMap: Record<string, string> = { [baseCurrency.code]: baseCurrency.symbol }
   const positionMap: Record<string, 'PREFIX' | 'POSTFIX'> = { [baseCurrency.code]: baseCurrency.symbolPosition }
@@ -822,25 +1329,75 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
   const money = (n: number) => formatMoney(n, sym, symPos)
   const baseMoney = (n: number) => formatMoney(n, baseCurrency.symbol, baseCurrency.symbolPosition)
 
-  // VAT display helpers. All *Foreign totals on SalesOrder are stored NET.
-  // When the order was entered with tax-inclusive prices we display gross
-  // values (net * (1 + rate)) throughout the table so the figures match
-  // what the user typed in. discountAmount is stored in the raw input
-  // convention (gross when inclVat), matching the WC importer.
+  // ONE basis for every figure on this page (lib/domain/sales/sales-order-money-view.ts): the basis the order's amounts are STORED in
+  // (a WooCommerce order is net whatever the storefront displays), each line carrying its own VAT, shipping grossed up exactly as the
+  // invoice is sent. Nothing here multiplies by the header rate.
   const vatRate = so.taxRatePercent ?? 0
-  const inclVat = so.pricesIncludeVat && vatRate > 0
-  const toGross = (net: number) => inclVat ? net * (1 + vatRate) : net
-  const subtotalDisplay = toGross(so.subtotalForeign)
-  const shippingDisplay = toGross(so.shippingForeign)
-  const discountDisplay = so.discountAmount // already gross in inclVat mode
+  const moneyOrder = moneyViewOrderOf(so)
+  const view = salesOrderMoneyView(moneyOrder)
+  // A recorded credit note's VAT and gross are not stored: they are priced from the tax code the line posts under at TODAY's rate.
+  const ESTIMATE_NOTE = 'VAT estimated at the current tax rate; the accounting system holds the posted figure'
+  const hasLineVat = view.lines.some((l) => l.vat !== 0) || vatRate > 0
 
   const hasShipments = shipments.length > 0
   // Filter out Delivered action if delivery tracking is not enabled
-  const nextActions = (STATUS_FLOW_SHIPMENTS[so.status] ?? []).filter((a) => a.target !== 'DELIVERED' || deliveryTrackingEnabled)
+  // A quote is a draft that cannot be processed until it is converted (the server refuses the move too), so it offers Convert to order instead of Process.
+  const nextActions = (so.isQuote ? [] : nextStatusActions(so.status, deliveryTrackingEnabled)).map((a) => ({ ...a, icon: STATUS_ACTION_ICON[a.target] ?? Package }))
   const canCancel = ['DRAFT', 'PENDING_PAYMENT', 'ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING'].includes(so.status)
   const canDelete = ['DRAFT', 'PENDING_PAYMENT'].includes(so.status)
-  const canRefund = ['SHIPPED', 'COMPLETED', 'DELIVERED', 'PARTIALLY_REFUNDED'].includes(so.status)
+  // o3d-0zy: predict the o3d-5r8 delete refusal instead of letting the operator walk into it. Every
+  // non-draft order queues a sales invoice, so with accounting sync on, Delete on a PENDING_PAYMENT
+  // order always refuses and Cancel is the actual path. Disabled-with-a-reason rather than hidden:
+  // other blockers (WMS push link, daily batch, refunds) are still only known to the server.
+  const deleteBlock = resolveSalesOrderDeleteBlock({
+    status: so.status,
+    accountingInvoiceId: so.accountingInvoiceId ?? null,
+    accountingSyncEnabled,
+  })
+  // The same rule the updateSalesOrder action applies, so a disabled Edit says why instead of letting the operator walk into the refusal.
+  const editInput = {
+    status: so.status,
+    allocations: allocations.length,
+    shipments: shipments.length,
+    committedShipments: shipments.filter((shipment) => shipment.status !== 'PENDING').length,
+    shippedShipments: shipments.filter((shipment) => shipment.status === 'SHIPPED').length,
+    accountingInvoiceId: so.accountingInvoiceId ?? null,
+    wmsPush: so.wmsPush !== null,
+    hasExternalSource: so.hasExternalSource,
+    refunds: so.refunds.length,
+    refundStatus: so.refundStatus,
+    payments: so.payments.length,
+    paid: so.paidAt !== null,
+    storeCreditForeign: so.storeCreditForeign,
+    invoiceRecords: so.invoiceNumber ? 1 : 0,
+    productlessLines: so.lines.filter((l) => !l.productId).length,
+  }
+  const editBlock = resolveSalesOrderEditBlock(editInput)
+  // What the page offers: the full edit; only addresses and notes (a dispatched order); or nothing, with the reason.
+  const editScope = resolveSalesOrderEditScope(editInput)
+  // A confirmed edit re-reserves stock, so the server also asks for the permission to allocate (sales.process); a draft edit and an addresses-and-notes edit need only sales.create.
+  const canEditOrder = hasPermission(currentUserRole, 'sales.create') && (so.status === 'DRAFT' || editScope.scope === 'ADDRESS_NOTES' || hasPermission(currentUserRole, 'sales.process'))
+  // Refund is allowed once shipped, or to top up an already partially-refunded order.
+  // Reads the orthogonal refundStatus so it keeps working once a partial refund no
+  // longer forces the lifecycle status to PARTIALLY_REFUNDED (epic stage 3).
+  // An undispatched order is refundable here only to record an exchange (the one return that keeps the order alive), and only when the exchange is offered for it.
+  const canRefund = (['SHIPPED', 'COMPLETED', 'DELIVERED'].includes(so.status) && so.refundStatus !== 'FULL') || so.refundStatus === 'PARTIAL' || exchangeOffer?.offered === true
   const canRetryRefundAccounting = hasPermission(currentUserRole, 'sales.refund')
+  // Only goods that left can come back; also after a full refund, whose parcel may still be on its way.
+  const canBookArrival = hasPermission(currentUserRole, 'stock_control.adjust')
+    && (so.shipmentStatuses.includes('SHIPPED') || ['SHIPPED', 'COMPLETED', 'DELIVERED'].includes(so.status))
+  // o3d-ngmt.22: whether each refund can be deleted, asked of the server (which owns every rule). Nothing is asked, and no control shown, unless the refund
+  // permission is held and there is a refund; the server answers `enabled: false` while the switch is off.
+  const refundCount = so.refunds.length
+  const deleteEligibilityAsked = canRetryRefundAccounting && refundCount !== 0
+  // Nothing is asked (no permission or no refund): drop any earlier answer in the same render.
+  useRenderSync([deleteEligibilityAsked], () => { if (!deleteEligibilityAsked) setDeleteEligibility(null) })
+  useEffect(() => {
+    if (!deleteEligibilityAsked) return
+    let cancelled = false
+    getRefundDeleteEligibility(so.id).then((result) => { if (!cancelled) setDeleteEligibility(result) }).catch(() => { if (!cancelled) setDeleteEligibility(null) })
+    return () => { cancelled = true }
+  }, [so.id, refundCount, canRetryRefundAccounting, deleteEligibilityAsked])
 
   // Compute qty already committed in non-PENDING shipments for partial fulfillment
   const committedByLine = calculateClientCoverageByLine(
@@ -853,20 +1410,44 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
         qty: line.qty,
       }))),
   )
+  // Refunded quantities are no longer outstanding demand — exclude them from the
+  // "unfulfilled" check and the allocation panel's remaining/backorder math so a
+  // refunded line isn't offered for allocation.
+  const refundedByLine = new Map<string, number>()
+  for (const refund of so.refunds) {
+    for (const rl of refund.lines) {
+      if (!rl.salesOrderLineId || rl.qty <= 0) continue
+      refundedByLine.set(rl.salesOrderLineId, (refundedByLine.get(rl.salesOrderLineId) ?? 0) + rl.qty)
+    }
+  }
   const hasUnfulfilledLines = so.lines.some((l) => {
     if (!l.productId) return false
     const committed = committedByLine.get(l.id) ?? 0
-    return committed < l.qty
+    const refunded = refundedByLine.get(l.id) ?? 0
+    return committed + refunded < l.qty
   })
 
-  // Show allocation panel when PROCESSING/ALLOCATED AND (no shipments OR unfulfilled lines remain)
-  const showAllocations = ['PROCESSING', 'ALLOCATED'].includes(so.status) && (!hasShipments || hasUnfulfilledLines)
-  const showShipments = ['ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED'].includes(so.status) && hasShipments
+  // Show allocation panel when PROCESSING/ALLOCATED/PICKING/PACKING AND (no shipments OR unfulfilled
+  // lines remain).
+  //
+  // o3d-0i5y r3: PICKING/PACKING were added because they are the states a SHORT order is HELD in.
+  // The whole panel was hidden there, so an order that despatched everything raised against it while
+  // still owing quantity had no allocate button, no create-shipments button and no route forward at
+  // all — the r1 warning told the operator to ship the remainder from a screen that did not exist.
+  // `hasUnfulfilledLines` is what keeps this narrow: an order simply being picked, with every line
+  // covered by a committed shipment, shows nothing new.
+  const showAllocations = ['PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING'].includes(so.status) && (!hasShipments || hasUnfulfilledLines)
+  // o3d-4kfh r6 (Codex finding 4): CANCELLED is in the list too, but ONLY so the operator can see
+  // and discard shipments that are still sitting on a cancelled order. A cancelled order normally
+  // has none — `cancelSalesOrderFulfillmentState` deletes them in the same transaction as the
+  // cancel — but if one is there it blocks component-graph edits, it can no longer be advanced or
+  // dispatched, and hiding it left the refusal naming a repair the operator could not reach.
+  const showShipments = ['ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED'].includes(so.status) && hasShipments
 
   const refreshAllocations = useCallback(() => {
     getOrderAllocations(so.id).then(setAllocations)
     getOrderShipments(so.id).then(setShipments)
-  }, [so.id])
+  }, [so.id, setAllocations, setShipments])
 
   function handleStatusChange(target: SoStatus) {
     if (target === 'ALLOCATED') {
@@ -899,6 +1480,22 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
     })
   }
 
+  function handleCloseWithoutRefund() {
+    if (!confirm(
+      'Close this order WITHOUT a refund?\n\n'
+      + 'Part of it has shipped and its accounting invoice has been voided or deleted, so there is no invoice to credit. '
+      + 'The order becomes COMPLETED, the units that have not shipped are released back to stock, and the Allocated Inventory held for them is reversed. '
+      + 'No refund or credit note is created and WooCommerce is not told. This cannot be undone.',
+    )) return
+    setError('')
+    startTransition(async () => {
+      const result = await closeOrderWithoutRefund(so.id)
+      if (!result.success) { setError(result.error ?? 'Failed'); return }
+      if (result.warning) setError(result.warning)
+      router.refresh()
+    })
+  }
+
   function handleClone() {
     startTransition(async () => {
       const result = await cloneSalesOrder(so.id)
@@ -908,6 +1505,9 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
   }
 
   function handleDelete() {
+    // Belt and braces with the disabled button: the server refuses anyway, but there is no reason to
+    // send a request whose answer we already have.
+    if (deleteBlock) { setError(deleteBlock.reason); return }
     if (!confirm('Permanently delete this order?')) return
     startTransition(async () => {
       const result = await deleteSalesOrder(so.id)
@@ -922,6 +1522,44 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
   const invoiceBalance = so.totalForeign - totalPaid
   const isPaid = so.invoiceNumber != null && invoiceBalance <= 0.01
   const isPartiallyPaid = so.invoiceNumber != null && totalPaid > 0.01 && invoiceBalance > 0.01
+
+  // GREEN MEANS THE LEDGER AGREES (o3d-lgo.15). Everything above is IMS's own view of the money: a
+  // "Paid" badge said only that IMS was told it arrived. Registering the receipt against the accounting
+  // invoice is a separate sync that can fail, be cancelled, or never be queued at all — and this badge
+  // was an unconditional green over all three, so IMS claimed a settlement the ledger had no record of
+  // and nothing anywhere said so.
+  const settlement = so.settlement
+  const settlementSuffix =
+    settlement.status === 'AWAITING_LEDGER' ? ' · awaiting ledger'
+    : settlement.status === 'LEDGER_REJECTED' ? ' · LEDGER REJECTED'
+    : settlement.status === 'NOT_SENT' ? ' · NOT SENT TO LEDGER'
+    : settlement.status === 'PARTIALLY_SETTLED' ? ' · PART PAID IN LEDGER'
+    : settlement.status === 'LEDGER_UNMATCHED' ? ' · PAID IN LEDGER ONLY'
+    // Not "rejected" and not "not sent": an attempt was made and what the ledger did with it was
+    // never recorded. Naming it as either of the other two sends someone to the wrong place.
+    : settlement.status === 'LEDGER_UNDECIDED' ? ' · LEDGER OUTCOME UNKNOWN'
+    : settlement.status === 'OVER_SETTLED' ? ' · OVER-PAID IN LEDGER'
+    // o3d-nf9i r3: an operator's assertion is not the ledger's word. Shown as its own state so the
+    // badge never reads the same as a confirmed settlement.
+    : settlement.status === 'ASSERTED_UNVERIFIED' ? ' · ASSERTED, NOT VERIFIED'
+    // o3d-f709 r2: the registration was retired as if nothing had been sent and it still names the
+    // payment the ledger issued. Not "not sent" — that is the inverse of what the id says.
+    : settlement.status === 'LEDGER_UNRESOLVED' ? ' · RETIRED, PAYMENT UNRESOLVED'
+    // o3d-r948 r2: the ledger took the payment, and IMS cannot read what its own registration says
+    // that payment settled — so no amount has been compared. Not "part paid" (nothing measured a
+    // shortfall) and emphatically not a plain green "Paid".
+    : settlement.status === 'SETTLEMENT_AMOUNT_UNREADABLE' ? ' · AMOUNT NOT CHECKED'
+    : ''
+  // Neither badge above can speak for an order with no local payment rows, so the verdict needs its own
+  // chip whenever there is something to say: a disagreement, or a payment still on its way.
+  const standaloneSettlement =
+    !isPaid && !isPartiallyPaid && (settlement.discrepancy || settlement.status === 'AWAITING_LEDGER')
+  const settlementTone =
+    settlement.discrepancy
+      ? 'bg-red-100 text-red-800 border-red-200 dark:bg-red-900 dark:text-red-200'
+      : settlement.status === 'AWAITING_LEDGER'
+      ? 'bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-900 dark:text-amber-200'
+      : 'bg-green-100 text-green-800 border-green-200 dark:bg-green-900 dark:text-green-200'
 
   function handleGenerateInvoice() {
     startTransition(async () => {
@@ -953,6 +1591,35 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
     })
   }
 
+  function handleConvertQuote() {
+    setError('')
+    let overrideNote: string | undefined
+    if (so.quoteExpired) {
+      const note = window.prompt(`This quote expired on ${so.quoteValidUntil}. To convert it anyway, say why its prices still stand:`)
+      if (note === null) return
+      if (!note.trim()) { setError('A note is needed to convert an expired quote.'); return }
+      overrideNote = note.trim()
+    } else if (!confirm('Convert this quote to an order? It stays a draft (prices unchanged) until you confirm it.')) {
+      return
+    }
+    startTransition(async () => {
+      const result = await convertQuoteToOrder(so.id, overrideNote ? { overrideNote } : undefined)
+      if (result.success) router.refresh()
+      else setError(result.error ?? 'Failed to convert the quote')
+    })
+  }
+
+  function handleSendQuote() {
+    setError('')
+    startTransition(async () => {
+      const result = await sendQuoteEmail(so.id)
+      if (result.success) {
+        alert(result.alreadyQueued ? 'This quote is already queued for sending.' : 'Quote queued for ' + so.customerEmail + '. It is sent by the email queue, not instantly.')
+        router.refresh()
+      } else setError(result.error ?? 'Failed to queue the quote email')
+    })
+  }
+
   function handleEmailInvoice() {
     setError('')
     startTransition(async () => {
@@ -966,24 +1633,163 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
     <div className="space-y-4 max-w-5xl">
       {/* Status + Actions */}
       <div className="flex flex-wrap items-center gap-2">
-        <span className={`inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium ${STATUS_CLASS[so.status]}`}>
-          {STATUS_LABELS[so.status]}
+        <StatusBadge domain="salesOrder" status={so.status} label={so.isQuote ? 'Quote' : undefined} />
+        {so.awaitingPayment && <AwaitingPaymentBadge />}
+        {so.isQuote && (
+          <span className="text-sm text-muted-foreground">
+            {so.quoteValidUntil ? `Valid until ${so.quoteValidUntil}` : 'No validity date'}
+            {so.quoteSentAt ? `, queued for sending ${formatDateTime(so.quoteSentAt)}` : ''}
+          </span>
+        )}
+        {so.quoteExpired && (
+          <span className="inline-flex items-center rounded-full border border-red-300 bg-red-50 px-2 py-0.5 text-xs font-medium text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200">Expired</span>
+        )}
+        {(() => {
+          const fulfilment = summariseFulfilment(so.status, shipments.map((sh) => sh.status), so.shipmentOutstandingQty)
+          return fulfilment ? (
+            <span
+              className={`inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium ${FULFILMENT_TONE_CLASS[fulfilment.tone]}`}
+              title="Fulfilment progress, derived from this order's shipments"
+            >
+              {fulfilment.label}
+            </span>
+          ) : null
+        })()}
+        <span
+          data-testid="invoicing-state-badge"
+          className={`inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium ${INVOICING_STATE_CLASS[so.invoicingState]}`}
+          title="Whether an invoice exists for this order. Independent of the order status: a cancelled order keeps the state it had."
+        >
+          {INVOICING_STATE_LABELS[so.invoicingState]}
         </span>
+        {so.refundStatus !== 'NONE' && (
+          <span className={`inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium ${
+            so.refundStatus === 'FULL'
+              ? 'bg-red-100 text-red-800 border-red-200 dark:bg-red-900 dark:text-red-200'
+              : 'bg-orange-100 text-orange-800 border-orange-200 dark:bg-orange-900 dark:text-orange-200'
+          }`}>
+            {so.refundStatus === 'FULL' ? 'Fully refunded' : 'Partially refunded'}
+          </span>
+        )}
         {isPaid && (
-          <span className="inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium bg-green-100 text-green-800 border-green-200 dark:bg-green-900 dark:text-green-200">
-            Paid
+          <span
+            className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-sm font-medium ${settlementTone}`}
+            title={settlement.detail}
+          >
+            {settlement.discrepancy && <AlertTriangle className="h-3.5 w-3.5" />}
+            Paid{settlementSuffix}
           </span>
         )}
         {isPartiallyPaid && (
-          <span className="inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-900 dark:text-amber-200">
-            Part. Paid
+          <span
+            className="inline-flex items-center gap-1 rounded-full border px-3 py-1 text-sm font-medium bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-900 dark:text-amber-200"
+            title={settlement.detail}
+          >
+            {settlement.discrepancy && <AlertTriangle className="h-3.5 w-3.5" />}
+            Part. Paid{settlementSuffix}
+          </span>
+        )}
+        {standaloneSettlement && (
+          /*
+            THE VERDICT WHEN NEITHER BADGE ABOVE RENDERS. Both are derived from LOCAL payment rows, and an
+            imported paid order has none — WooCommerce sets paidAt and the receipt is registered straight
+            from the invoice follow-up. So the most common paid order in the system showed no badge, and
+            with it no settlement state: a rejected or unsent payment on exactly those orders would have
+            been invisible, which is the thing this whole change exists to prevent (Codex, PR #582 round 7).
+            LEDGER_UNMATCHED lands here too — nothing is paid locally, by definition.
+          */
+          <span
+            className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-sm font-medium ${settlementTone}`}
+            title={settlement.detail}
+          >
+            {settlement.discrepancy && <AlertTriangle className="h-3.5 w-3.5" />}
+            {settlement.status === 'LEDGER_UNMATCHED' ? 'PAID IN LEDGER ONLY'
+              // NOT prefixed "Paid": nothing here is paid, and the whole point of the state is that
+              // nobody can say what the ledger holds.
+              : settlement.status === 'LEDGER_UNDECIDED' ? 'LEDGER OUTCOME UNKNOWN'
+              : `Paid${settlementSuffix}`}
+          </span>
+        )}
+
+        {/* o3d-e1yb [wdraw]: a hold placed by an EU withdrawal request. It blocks
+            the inbound storefront status sync AND the WMS release pass, so
+            without this control the order stays held forever once the customer's
+            request is rejected. Deliberately an operator decision: releasing
+            re-pushes the goods to the warehouse. */}
+        {so.handLinkedStatusHold && (
+          <span
+            className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-3 py-1 text-sm font-medium text-amber-700 dark:text-amber-400"
+            title={`${so.handLinkedStatusHold.detail} ${so.handLinkedStatusHold.inWarehouse ? 'IMS does not cancel the warehouse order; the Exceptions page lists the task for it.' : 'This order is held from the warehouse until the row under Sync > Exceptions is marked handled.'}`}
+          >
+            <AlertTriangle className="h-3.5 w-3.5" />
+            {so.handLinkedStatusHold.inWarehouse
+              ? `${so.handLinkedStatusHold.kind === 'withdrawal' ? 'Withdrawal requested in WooCommerce' : 'Cancelled in WooCommerce'} — already sent to the warehouse: stop it in the warehouse system`
+              : so.handLinkedStatusHold.kind === 'unverified'
+                ? 'Held from the warehouse: WooCommerce status not verified — check it, then mark handled'
+                : `Held from the warehouse until handled (${so.handLinkedStatusHold.kind === 'withdrawal' ? 'withdrawal requested' : 'cancelled'} in WooCommerce)`}
+          </span>
+        )}
+
+        {so.withdrawalHoldAt && (
+          <span
+            className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-3 py-1 text-sm font-medium text-amber-700 dark:text-amber-400"
+            title={`The customer filed an EU right-of-withdrawal request on ${new Date(so.withdrawalHoldAt).toLocaleString()}. This order will not be sent to or released back to the warehouse until the hold is released.`}
+          >
+            <AlertTriangle className="h-3.5 w-3.5" />
+            Withdrawal hold
           </span>
         )}
 
         <div className="flex items-center gap-1.5 ml-auto flex-wrap">
+          {/* Withdrawal hold release — before the workflow actions, because
+              while it is set the workflow cannot move the order anyway. */}
+          {so.withdrawalHoldAt && hasPermission(currentUserRole, 'sales.process') && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={isPending}
+              onClick={() => {
+                if (!confirm(
+                  'Release the withdrawal hold?\n\n'
+                  + 'Only do this if the customer\u2019s withdrawal request was rejected or resolved. '
+                  + 'The order stays On Hold; moving it back to Processing then re-sends it to the warehouse.',
+                )) return
+                setError('')
+                startTransition(async () => {
+                  // The request THIS PAGE showed, so a newer withdrawal filed since it was drawn is
+                  // refused rather than silently cleared (o3d-rbyg r4).
+                  const res = await releaseWithdrawalHold(so.id, { generation: so.withdrawalHoldGeneration })
+                  if (!res.success) { setError(res.error ?? 'Could not release the withdrawal hold'); return }
+                  router.refresh()
+                })
+              }}
+            >
+              Release withdrawal hold
+            </Button>
+          )}
+
+          {/* Quote: the one click that makes it an order (a draft the operator then confirms), and the optional email. */}
+          {so.isQuote && hasPermission(currentUserRole, 'sales.create') && (
+            <Button size="sm" onClick={handleConvertQuote} disabled={isPending}>
+              {isPending ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <ArrowRightLeft className="h-4 w-4 mr-1" />}
+              Convert to order
+            </Button>
+          )}
+          {so.isQuote && quoteEmailEnabled && so.customerEmail && hasPermission(currentUserRole, 'sales.process') && (
+            <Button size="sm" variant="outline" onClick={handleSendQuote} disabled={isPending}>
+              <Mail className="h-4 w-4 mr-1" />Send quote
+            </Button>
+          )}
+
           {/* Workflow */}
           {nextActions.map((a) => (
-            <Button key={a.target} size="sm" onClick={() => handleStatusChange(a.target)} disabled={isPending}>
+            <Button
+              key={a.target}
+              size="sm"
+              onClick={() => handleStatusChange(a.target)}
+              disabled={isPending || (so.awaitingPayment && AWAITING_PAYMENT_BLOCKED_TARGETS.includes(a.target))}
+              title={so.awaitingPayment && AWAITING_PAYMENT_BLOCKED_TARGETS.includes(a.target) ? AWAITING_PAYMENT_HINT : undefined}
+            >
               {isPending ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <a.icon className="h-4 w-4 mr-1" />}
               {a.label}
             </Button>
@@ -993,7 +1799,7 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
               manual/unset trigger (paidWithoutInvoice), show ONLY the amber chip
               — suppress the plain generate button and the pending-sync chip so
               there is a single, unambiguous affordance. */}
-          {accountingAvailable && !so.invoiceNumber && !accountingSyncEnabled && !paidWithoutInvoice && (
+          {accountingAvailable && !so.isQuote && !so.invoiceNumber && !accountingSyncEnabled && !paidWithoutInvoice && (
             <Button variant="outline" size="sm" onClick={handleGenerateInvoice} disabled={isPending}>
               <FileText className="h-4 w-4 mr-1" />Generate Invoice
             </Button>
@@ -1021,10 +1827,25 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
               <Undo2 className="h-4 w-4 mr-1" />Refund
             </Button>
           )}
+          {canBookArrival && (
+            <Button type="button" variant="outline" size="sm" onClick={() => { setArrivalNotice(null); setShowArrival(true) }} disabled={isPending}>
+              <PackageCheck className="h-4 w-4 mr-1" />Book arrival
+            </Button>
+          )}
+          {arrivalNotice && <span role="status" className="text-xs text-muted-foreground">{arrivalNotice}</span>}
 
           <span className="w-px h-5 bg-border mx-0.5" />
 
-          {/* Notes / Delete / WC */}
+          {/* Edit order / Notes / Delete / WC */}
+          {canEditOrder && (
+            // The reason lives on the wrapper, not the button: a disabled button swallows pointer events in several browsers.
+            <span title={editBlock?.reason} className="inline-flex">
+              <Button variant="outline" size="sm" onClick={() => (editScope.scope === 'ADDRESS_NOTES' ? setShowAddresses(true) : setShowEdit(true))} disabled={isPending || editScope.scope === 'NONE' || (editScope.scope === 'FULL' && !editForm)} aria-describedby={editBlock ? 'edit-order-blocked-reason' : undefined}>
+                <Pencil className="h-4 w-4 mr-1" />{editScope.scope === 'ADDRESS_NOTES' ? 'Edit addresses & notes' : so.isQuote ? 'Edit quote' : 'Edit order'}
+              </Button>
+              {editBlock && <span id="edit-order-blocked-reason" className="sr-only">{editBlock.reason}</span>}
+            </span>
+          )}
           <Button variant="outline" size="sm" onClick={() => setShowNotes(true)}>
             <Pencil className="h-4 w-4 mr-1" />Notes
           </Button>
@@ -1033,38 +1854,81 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
               <ExternalLink className="h-4 w-4 mr-1" />{link.label}
             </Button>
           ))}
+          {wmsOrderStatus && (
+            <span className="inline-flex items-center self-center">
+              <WmsOrderStatusChip status={wmsOrderStatus} />
+            </span>
+          )}
+          {wmsPushState && (
+            <span className="inline-flex items-center self-center">
+              <WmsOrderPushChip orderId={so.id} push={wmsPushState} />
+            </span>
+          )}
+          {shopRefundDue && (
+            <span className="inline-flex items-center self-center">
+              <ShopRefundBadge view={shopRefundDue} />
+            </span>
+          )}
+          {mergeCandidate && (
+            <span className="inline-flex items-center self-center">
+              <MergeCandidateBadge view={mergeCandidate} />
+            </span>
+          )}
+          {mergeHold && (
+            <span className="inline-flex items-center self-center">
+              <MergeHoldBadge view={mergeHold} />
+            </span>
+          )}
           {canCancel && (
             <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={handleCancel} disabled={isPending}>
               <Ban className="h-4 w-4 mr-1" />Cancel
             </Button>
           )}
+          {so.noRefundClose && (
+            // Only for a partly shipped order whose invoice is gone (it cannot be cancelled, and a refund has no invoice to credit).
+            <span title="Part of this order shipped and its invoice was voided or deleted. Close it without a refund: it becomes Completed and the unshipped units are released." className="inline-flex">
+              <Button variant="outline" size="sm" onClick={handleCloseWithoutRefund} disabled={isPending}>
+                <Ban className="h-4 w-4 mr-1" />Close without refund
+              </Button>
+            </span>
+          )}
           {canDelete && (
-            <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={handleDelete} disabled={isPending}>
-              <Trash2 className="h-4 w-4 mr-1" />Delete
-            </Button>
+            // The title lives on the wrapper, not the button: a disabled button swallows pointer
+            // events in several browsers and would never show its own tooltip.
+            <span title={deleteBlock?.reason} className="inline-flex">
+              <Button
+                variant="outline"
+                size="sm"
+                className="text-destructive hover:text-destructive"
+                onClick={handleDelete}
+                disabled={isPending || deleteBlock !== null}
+              >
+                <Trash2 className="h-4 w-4 mr-1" />Delete
+              </Button>
+            </span>
           )}
 
           {/* More actions dropdown (PDF, Email, Clone) */}
           <DropdownMenu>
-            <DropdownMenuTrigger render={<Button variant="outline" size="sm" />}>
+            <DropdownMenuTrigger render={<Button variant="outline" size="sm" aria-label="More actions" />}>
               <EllipsisVertical className="h-4 w-4" />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               <DropdownMenuItem onClick={() => window.open(`/api/sales-order/${so.id}`, '_blank')}>
-                <FileText className="h-4 w-4 mr-1.5" />Order PDF
+                <FileText className="h-4 w-4 mr-1.5" />{so.isQuote ? 'Quote PDF' : 'Order PDF'}
               </DropdownMenuItem>
               {accountingAvailable && so.invoiceNumber && (
                 <DropdownMenuItem onClick={() => window.open(`/api/invoice/${so.id}`, '_blank')}>
                   <FileText className="h-4 w-4 mr-1.5" />Invoice PDF
                 </DropdownMenuItem>
               )}
-              {['PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED'].includes(so.status) && (
-                <DropdownMenuItem onClick={() => window.open(`/api/packing-slip/${so.id}`, '_blank')}>
+              {orderPackingSlipAvailable(so.status) && (
+                <DropdownMenuItem onClick={() => window.open(packingSlipUrl(so.id), '_blank')}>
                   <Package className="h-4 w-4 mr-1.5" />Packing Slip
                 </DropdownMenuItem>
               )}
               <DropdownMenuSeparator />
-              {so.customerEmail && (
+              {so.customerEmail && !so.isQuote && (
                 <DropdownMenuItem onClick={handleEmailOrder} disabled={isPending}>
                   <Mail className="h-4 w-4 mr-1.5" />Email Order
                 </DropdownMenuItem>
@@ -1096,6 +1960,7 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
                     {' '}
                     {ACCOUNTING_SYNC_TYPE_LABEL[sync.type]} failed on {formatDateTime(sync.createdAt)}
                     {sync.retryCount > 0 ? ` after ${sync.retryCount} retries` : ''}: {sync.errorMessage}
+                    {' '}{sync.standingNote}
                   </li>
                 ))}
               </ul>
@@ -1105,6 +1970,8 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
       )}
 
       {error && <p className="text-sm text-destructive">{error}</p>}
+      {/* o3d-1vuv: reverseLedgerPayment takes a FRESH session, so the step-up prompt has to be mounted. */}
+      {stepUpDialog}
 
       {/* Header info */}
       <div className="rounded-md border p-4 grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-3 text-sm">
@@ -1157,19 +2024,44 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
           ) : <p className="font-medium font-mono text-xs">{so.trackingNumber}</p>
         })()}</div>}
         {so.shippedAt && <div><span className="text-muted-foreground">Shipped</span><p className="font-medium">{formatDateTime(so.shippedAt, { day: 'numeric', month: 'long', year: 'numeric' })}</p></div>}
-        <div>
+        {!so.costsHidden && <div>
           <span className="text-muted-foreground">COGS</span>
           <p className="font-medium font-mono">{so.cogsBase != null ? baseMoney(so.cogsBase) : '—'}</p>
-        </div>
-        <div>
+        </div>}
+        {!so.costsHidden && <div>
           <span className="text-muted-foreground">Margin</span>
           <p className={`font-medium font-mono ${so.profitMarginPercent != null ? (so.profitMarginPercent >= 0 ? 'text-green-600' : 'text-red-600') : ''}`}>
             {so.profitMarginPercent != null ? `${so.profitMarginPercent.toFixed(1)}%` : '—'}
           </p>
-        </div>
+        </div>}
         {so.notes && <div className="col-span-2"><span className="text-muted-foreground">Customer Notes</span><p className="mt-0.5 whitespace-pre-wrap">{so.notes}</p></div>}
         {so.internalNotes && <div className="col-span-2"><span className="text-muted-foreground">Private Notes</span><p className="mt-0.5 whitespace-pre-wrap text-muted-foreground italic">{so.internalNotes}</p></div>}
       </div>
+      {so.wooDutyTax && (
+        <div className="mt-3 rounded-md border border-border p-3 text-sm" data-testid="woo-duty-tax">
+          <div className="mb-2 flex items-center gap-2">
+            <h3 className="text-sm font-medium">Duty and tax</h3>
+            <span className="text-xs text-muted-foreground">from WooCommerce (read-only; IMS does not recalculate these)</span>
+          </div>
+          <dl className="grid grid-cols-2 gap-x-6 gap-y-1 text-xs sm:grid-cols-3">
+            {so.wooDutyTax.iossNumber && <div><dt className="text-muted-foreground">IOSS number</dt><dd className="font-mono">{so.wooDutyTax.iossNumber}</dd></div>}
+            {so.wooDutyTax.deliveryTerm && <div><dt className="text-muted-foreground">Delivery term</dt><dd className="font-mono">{so.wooDutyTax.deliveryTerm}</dd></div>}
+            {so.wooDutyTax.dutyComponent && <div><dt className="text-muted-foreground">Duty</dt><dd className="font-mono">{sym}{so.wooDutyTax.dutyComponent}</dd></div>}
+            {so.wooDutyTax.taxComponent && <div><dt className="text-muted-foreground">Import VAT</dt><dd className="font-mono">{sym}{so.wooDutyTax.taxComponent}</dd></div>}
+            {so.wooDutyTax.handlingComponent && <div><dt className="text-muted-foreground">Handling fee (in duty)</dt><dd className="font-mono">{sym}{so.wooDutyTax.handlingComponent}</dd></div>}
+          </dl>
+          {so.lines.some((l) => l.wcCustomsUnitValue != null) && (
+            <div className="mt-2 text-xs">
+              <p className="text-muted-foreground">Customs value per unit (set in WooCommerce)</p>
+              <ul className="font-mono">
+                {so.lines.filter((l) => l.wcCustomsUnitValue != null).map((l) => (
+                  <li key={l.id}>{l.sku || l.description}: {sym}{l.wcCustomsUnitValue}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Lines table */}
       <div className="rounded-md border">
@@ -1181,7 +2073,7 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
             </Button>
             {showColPicker && (
               <div className="absolute right-0 top-8 z-20 bg-popover border rounded-md shadow-md p-2 space-y-1 w-44">
-                {OPT_COLUMNS.map((c) => (
+                {OPT_COLUMNS.filter((c) => !so.costsHidden || !['cogs', 'margin', 'marginPct'].includes(c.key)).map((c) => (
                   <label key={c.key} className="flex items-center gap-2 text-xs cursor-pointer hover:bg-muted rounded px-1 py-0.5">
                     <input type="checkbox" checked={visibleCols.has(c.key)} onChange={() => toggleCol(c.key)} className="rounded border-input" />
                     {c.label}
@@ -1197,10 +2089,10 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
               <TableHead className="w-12 px-2" />
               <TableHead className="px-4 text-xs">Product</TableHead>
               <TableHead className="px-4 text-xs text-right w-16">Qty</TableHead>
-              <TableHead className="px-4 text-xs text-right w-28">Unit Price ({sym})</TableHead>
+              <TableHead className="px-4 text-xs text-right w-28">Unit Price {view.basisLabel} ({sym})</TableHead>
               <TableHead className="px-4 text-xs text-right w-24">Discount</TableHead>
-              {vatRate > 0 && <TableHead className="px-4 text-xs text-right w-20">VAT ({sym})</TableHead>}
-              <TableHead className="px-4 text-xs text-right w-28">Total ({sym})</TableHead>
+              {hasLineVat && <TableHead className="px-4 text-xs text-right w-20">{view.vatIsAdditional ? 'VAT' : 'incl. VAT'} ({sym})</TableHead>}
+              <TableHead className="px-4 text-xs text-right w-28">Total {view.basisLabel} ({sym})</TableHead>
               {visibleCols.has('cogs') && <TableHead className="px-4 text-xs text-right w-20">COGS ({baseCurrency.code})</TableHead>}
               {visibleCols.has('margin') && <TableHead className="px-4 text-xs text-right w-20">Margin ({baseCurrency.code})</TableHead>}
               {visibleCols.has('marginPct') && <TableHead className="px-4 text-xs text-right w-16">Margin %</TableHead>}
@@ -1219,23 +2111,30 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
               const shipped = ['SHIPPED', 'COMPLETED', 'DELIVERED'].includes(so.status) ? line.qty : 0
               const cancelled = so.status === 'CANCELLED' ? line.qty : 0
               const returned = so.refunds?.reduce((s, r) => s + r.lines.filter((rl) => rl.productId === line.productId).reduce((s2, rl) => s2 + rl.qty, 0), 0) ?? 0
-              // In inclVat mode the stored totalForeign is NET — display gross
-              // (user-entered) values so Unit Price, VAT and Total all line up.
-              const lineTotalDisplay = toGross(line.totalForeign)
+              const lineView = view.lines[so.lines.indexOf(line)]
+              const lineTotalDisplay = lineView.total
               return (
                 <TableRow key={line.id}>
                   <TableCell className="w-12 px-2 py-1">
                     {line.productId && <ProductThumb productId={line.productId} imageUrl={line.imageUrl} name={line.description} />}
                   </TableCell>
-                  <TableCell className="px-4">{line.productId ? <ProductLink productId={line.productId} sku={line.sku} name={line.description} /> : <span className="text-sm">{line.description}</span>}</TableCell>
+                  <TableCell className="px-4">
+                    {line.productId ? <ProductLink productId={line.productId} sku={line.sku} name={line.description} /> : <span className="text-sm">{line.description}</span>}
+                    {pegs.some((peg) => peg.salesOrderLineId === line.id) && <PeggedBadge />}
+                    {line.exchangeForRefundId && (
+                      <span data-testid="exchange-line-badge" className="ml-2 inline-flex items-center rounded-sm border border-emerald-300 bg-emerald-50 px-1 py-0 text-[10px] font-medium text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200">
+                        {exchangeLineBadge(so.refunds.find((r) => r.id === line.exchangeForRefundId)?.creditNoteNumber ?? null)}
+                      </span>
+                    )}
+                  </TableCell>
                   <TableCell className="px-4 text-right tabular-nums">{line.qty}</TableCell>
                   <TableCell className="px-4 text-right tabular-nums font-mono text-xs">{formatMoney(line.unitPriceForeign, sym)}</TableCell>
                   <TableCell className="px-4 text-right tabular-nums font-mono text-xs text-destructive">{line.discountAmount > 0 ? (line.discountStr ?? formatMoney(-line.discountAmount, sym)) : '—'}</TableCell>
-                  {vatRate > 0 && (
+                  {hasLineVat && (
                     <TableCell className="px-4 text-right tabular-nums font-mono text-xs text-muted-foreground">
                       {formatMoney(line.taxForeign, sym)}
                       {line.taxRatePercent != null && Math.abs(line.taxRatePercent - vatRate) > 0.0001 && (
-                        <span className="ml-1 inline-flex items-center rounded-sm border border-amber-300 bg-amber-50 px-1 py-0 text-[10px] font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200">
+                        <span title={`This line is taxed at ${(line.taxRatePercent * 100).toFixed(line.taxRatePercent * 100 % 1 === 0 ? 0 : 1)}%; the order's default rate is ${(vatRate * 100).toFixed(0)}%`} className="ml-1 inline-flex items-center rounded-sm border border-amber-300 bg-amber-50 px-1 py-0 text-[10px] font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200">
                           {(line.taxRatePercent * 100).toFixed(line.taxRatePercent * 100 % 1 === 0 ? 0 : 1)}%
                         </span>
                       )}
@@ -1270,7 +2169,7 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
               // Align totals under the Total column. Base cols before Total =
               // img + Product + Qty + Unit Price + Discount (+ VAT) = 5 or 6.
               // Add optional columns after Total into the right-hand span.
-              const labelSpan = 5 + (vatRate > 0 ? 1 : 0)
+              const labelSpan = 5 + (hasLineVat ? 1 : 0)
               const rightSpan = 1
                 + (visibleCols.has('cogs') ? 1 : 0)
                 + (visibleCols.has('margin') ? 1 : 0)
@@ -1281,39 +2180,66 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
                 + (visibleCols.has('qtyOnHand') ? 1 : 0)
               return <>
                 <tr>
-                  <td colSpan={labelSpan} className="px-4 py-1.5 text-right text-muted-foreground">Subtotal</td>
-                  <td colSpan={rightSpan} className="px-4 py-1.5 text-right tabular-nums font-mono">{money(subtotalDisplay)}</td>
+                  <td colSpan={labelSpan} className="px-4 py-1.5 text-right text-muted-foreground">Subtotal ({view.basisLabel})</td>
+                  <td colSpan={rightSpan} className="px-4 py-1.5 text-right tabular-nums font-mono">{money(view.subtotal)}</td>
                 </tr>
-                {so.discountAmount > 0 && (
+                {view.orderDiscount > 0 && (
                   <tr>
-                    <td colSpan={labelSpan} className="px-4 py-1.5 text-right text-destructive">Order Discount</td>
-                    <td colSpan={rightSpan} className="px-4 py-1.5 text-right tabular-nums font-mono text-destructive">{money(-discountDisplay)}</td>
+                    <td colSpan={labelSpan} className="px-4 py-1.5 text-right text-destructive">Order Discount ({view.basisLabel})</td>
+                    <td colSpan={rightSpan} className="px-4 py-1.5 text-right tabular-nums font-mono text-destructive">{money(-view.orderDiscount)}</td>
                   </tr>
                 )}
-                {so.shippingForeign > 0 && (
+                {view.shipping > 0 && (
                   <tr>
-                    <td colSpan={labelSpan} className="px-4 py-1.5 text-right text-muted-foreground">Shipping{so.shippingService ? ` (${so.shippingService})` : ''}</td>
-                    <td colSpan={rightSpan} className="px-4 py-1.5 text-right tabular-nums font-mono">{money(shippingDisplay)}</td>
+                    <td colSpan={labelSpan} className="px-4 py-1.5 text-right text-muted-foreground">Shipping{so.shippingService ? ` (${so.shippingService})` : ''} ({view.basisLabel})</td>
+                    <td colSpan={rightSpan} className="px-4 py-1.5 text-right tabular-nums font-mono">{money(view.shipping)}</td>
                   </tr>
                 )}
-                {so.taxForeign > 0 && (
+                {view.vatIsAdditional && view.vat !== 0 && (
                   <tr>
-                    <td colSpan={labelSpan} className="px-4 py-1.5 text-right text-muted-foreground">{so.taxRateName ?? 'Tax'}{so.taxRatePercent != null ? ` (${(so.taxRatePercent * 100).toFixed(0)}%)` : ''}</td>
-                    <td colSpan={rightSpan} className="px-4 py-1.5 text-right tabular-nums font-mono">{money(so.taxForeign)}</td>
+                    <td colSpan={labelSpan} className="px-4 py-1.5 text-right text-muted-foreground">{so.taxRateName ?? 'VAT'}{so.taxRatePercent != null ? ` (${(so.taxRatePercent * 100).toFixed(0)}%)` : ''}</td>
+                    <td colSpan={rightSpan} className="px-4 py-1.5 text-right tabular-nums font-mono">{money(view.vat)}</td>
+                  </tr>
+                )}
+                {view.storeCredit > 0 && (
+                  <tr>
+                    <td colSpan={labelSpan} className="px-4 py-1.5 text-right text-muted-foreground">Store credit</td>
+                    <td colSpan={rightSpan} className="px-4 py-1.5 text-right tabular-nums font-mono">{money(-view.storeCredit)}</td>
                   </tr>
                 )}
                 <tr className="border-t">
-                  <td colSpan={labelSpan} className="px-4 py-2 text-right font-medium text-muted-foreground">Total</td>
+                  <td colSpan={labelSpan} className="px-4 py-2 text-right font-medium text-muted-foreground">Total (incl. VAT)</td>
                   <td colSpan={rightSpan} className="px-4 py-2 text-right tabular-nums font-mono">
                     <span className="font-semibold">{money(so.totalForeign)}</span>
                     {so.currency !== baseCurrency.code && <span className="text-muted-foreground font-normal text-xs ml-1">({baseMoney(so.totalBase)})</span>}
                   </td>
                 </tr>
+                {!view.vatIsAdditional && view.vat !== 0 && (
+                  <tr>
+                    <td colSpan={labelSpan} className="px-4 py-1 text-right text-xs text-muted-foreground">of which {so.taxRateName ?? 'VAT'}</td>
+                    <td colSpan={rightSpan} className="px-4 py-1 text-right tabular-nums font-mono text-xs text-muted-foreground">{money(view.vat)}</td>
+                  </tr>
+                )}
+                {!view.reconciles && (
+                  <tr>
+                    <td colSpan={labelSpan + rightSpan} className="px-4 py-2 text-right text-xs text-destructive">
+                      The figures above add up to {money(view.computedTotal)}, not the stored total {money(so.totalForeign)}: do not rely on this order until it is checked.
+                    </td>
+                  </tr>
+                )}
               </>
             })()}
           </tfoot>
         </Table>
       </div>
+
+      {/* SO-to-PO pegging */}
+      <SoPegsCard
+        lines={so.lines.map((l) => ({ id: l.id, productId: l.productId, sku: l.sku, description: l.description, qty: l.qty }))}
+        pegs={pegs}
+        canPeg={hasPermission(currentUserRole, 'sales.process')}
+        pegOpen={['PENDING_PAYMENT', 'ON_HOLD', 'PROCESSING', 'ALLOCATED'].includes(so.status)}
+      />
 
       {/* Allocation Panel */}
       {showAllocations && (
@@ -1321,12 +2247,19 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
           orderId={so.id}
           allocations={allocations}
           lines={so.lines}
-          warehouses={warehouses}
+          warehouses={returnConditionCheckEnabled ? warehouses.filter((w) => !isQuarantineWarehouseType(w.type)) : warehouses}
           status={so.status}
           shipments={shipments}
           requirementsByLine={requirementsByLine}
+          refundedByLine={refundedByLine}
+          awaitingPayment={so.awaitingPayment}
           onRefresh={() => { refreshAllocations(); router.refresh() }}
         />
+      )}
+
+      {/* Completed order leftovers: Admin / Manager only; renders nothing unless something is left to release or discard */}
+      {(so.status === 'COMPLETED' || so.status === 'DELIVERED') && (currentUserRole === 'ADMIN' || currentUserRole === 'MANAGER') && (
+        <CompletedOrderLeftoversPanel orderId={so.id} />
       )}
 
       {/* Shipments Panel */}
@@ -1335,6 +2268,9 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
           shipments={shipments}
           carriers={carriers}
           deliveryTrackingEnabled={deliveryTrackingEnabled}
+          orderId={so.id}
+          orderStatus={so.status}
+          awaitingPayment={so.awaitingPayment}
           onRefresh={() => { refreshAllocations(); router.refresh() }}
         />
       )}
@@ -1346,8 +2282,8 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
             <div className="flex items-center gap-2 text-sm font-medium">
               <FileText className="h-4 w-4 text-muted-foreground" />
               Invoice {so.invoiceNumber}
-              {isPaid && <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium bg-green-100 text-green-800 border-green-200 dark:bg-green-900 dark:text-green-200">Paid</span>}
-              {isPartiallyPaid && <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-900 dark:text-amber-200">Part. Paid</span>}
+              {isPaid && <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ${settlementTone}`} title={settlement.detail}>{settlement.discrepancy && <AlertTriangle className="h-3 w-3" />}Paid{settlementSuffix}</span>}
+              {isPartiallyPaid && <span className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-900 dark:text-amber-200" title={settlement.detail}>{settlement.discrepancy && <AlertTriangle className="h-3 w-3" />}Part. Paid{settlementSuffix}</span>}
             </div>
             <div className="flex items-center gap-1.5">
               <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setShowInvoice(true)}>
@@ -1368,6 +2304,22 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
               )}
             </div>
           </div>
+          {settlement.discrepancy && (
+            /* The whole point: say what the LEDGER thinks, in words someone can act on. The Balance
+               figure below is IMS's own arithmetic and will happily read "Settled" while the accounting
+               invoice is still outstanding — that gap is exactly what this line names. */
+            <p className="px-4 pt-2 text-[11px] text-red-700 dark:text-red-300">{settlement.detail}</p>
+          )}
+          {invoiceDeleteState?.show && (
+            <div className="px-4 pt-2">
+              <DeleteSyncedDocument kind="SALES_INVOICE" documentId={so.id} state={invoiceDeleteState} />
+            </div>
+          )}
+          {so.paymentRemovedForeign != null && so.paymentRemovedForeign > 0 && (
+            <p className="px-4 pt-2 text-[11px] text-amber-800 dark:text-amber-300" data-testid="payment-removed-notice">
+              The accounting ledger no longer holds {money(so.paymentRemovedForeign)} of this order&apos;s payment, so it is not fully paid. Revenue was not unwound: whether to credit the amount or write it off is decided by the order owner.
+            </p>
+          )}
           <div className="px-4 py-3 text-sm grid grid-cols-2 md:grid-cols-4 gap-4">
             <div>
               <span className="text-muted-foreground text-xs">Invoice Date</span>
@@ -1380,13 +2332,13 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
             <div>
               <span className="text-muted-foreground text-xs">Paid</span>
               <p className="font-medium font-mono">
-                {(() => { const invPayments = so.payments.filter((p) => !p.refundId); const paid = invPayments.reduce((s, p) => s + p.amount, 0); return money(paid) })()}
+                {(() => { const invPayments = so.payments.filter((p) => !p.refundId); const paid = invPayments.reduce((s, p) => s + p.amount, 0) - (so.paymentRemovedForeign ?? 0); return money(Math.max(0, paid)) })()}
               </p>
             </div>
             <div>
               <span className="text-muted-foreground text-xs">Balance</span>
-              <p className={`font-medium font-mono ${(() => { const paid = so.payments.filter((p) => !p.refundId).reduce((s, p) => s + p.amount, 0); return so.totalForeign - paid > 0.01 ? 'text-destructive' : 'text-green-600' })()}`}>
-                {(() => { const paid = so.payments.filter((p) => !p.refundId).reduce((s, p) => s + p.amount, 0); const bal = so.totalForeign - paid; return bal > 0.01 ? `${money(bal)} due` : 'Settled' })()}
+              <p className={`font-medium font-mono ${(() => { const paid = so.payments.filter((p) => !p.refundId).reduce((s, p) => s + p.amount, 0) - (so.paymentRemovedForeign ?? 0); return so.totalForeign - paid > 0.01 ? 'text-destructive' : 'text-green-600' })()}`}>
+                {(() => { const paid = so.payments.filter((p) => !p.refundId).reduce((s, p) => s + p.amount, 0) - (so.paymentRemovedForeign ?? 0); const bal = so.totalForeign - paid; return bal > 0.01 ? `${money(bal)} due` : 'Settled' })()}
               </p>
             </div>
           </div>
@@ -1401,18 +2353,175 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
             {so.payments.filter((p) => !p.refundId).length > 0 && (
               <div className="mt-2 space-y-1">
                 {so.payments.filter((p) => !p.refundId).map((p) => (
-                  <div key={p.id} className="flex items-center justify-between text-xs">
-                    <div className="flex items-center gap-2">
-                      <span className="text-muted-foreground">{formatDateTime(p.paidAt, { day: 'numeric', month: 'short', year: 'numeric' })}</span>
-                      {p.method && <span className="text-muted-foreground">{p.method}</span>}
-                      {p.reference && <span className="font-mono text-muted-foreground">{p.reference}</span>}
+                  <div key={p.id} className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <div className="flex items-center gap-2">
+                        <span className="text-muted-foreground">{formatDateTime(p.paidAt, { day: 'numeric', month: 'short', year: 'numeric' })}</span>
+                        {p.method && <span className="text-muted-foreground">{p.method}</span>}
+                        {p.reference && <span className="font-mono text-muted-foreground">{p.reference}</span>}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-medium">{money(p.amount)}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!confirm('Delete this payment?')) return
+                            setPaymentRefusal(null)
+                            setUndecidedAttempt(null)
+                            startTransition(async () => {
+                              // o3d-1vuv: the result used to be DISCARDED, so a refusal — and before
+                              // this change, the "reverse this in the ledger by hand" warning — reached
+                              // nobody. It is now shown against the receipt it refused.
+                              const result = await deletePayment(p.id, so.id)
+                              if (result.success) { router.refresh(); return }
+                              setPaymentRefusal({ paymentId: p.id, message: result.error ?? 'Failed to delete the payment.', code: result.code, assertableRegistrationIds: result.assertableRegistrationIds })
+                              setUndecidedAttempt(result.code === 'registration_attempt_undecided' ? p.id : null)
+                            })
+                          }}
+                          className="text-muted-foreground hover:text-destructive"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono font-medium">{money(p.amount)}</span>
-                      <button type="button" onClick={() => { if (confirm('Delete this payment?')) startTransition(async () => { await deletePayment(p.id, so.id); router.refresh() }) }} className="text-muted-foreground hover:text-destructive">
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                    </div>
+                    {paymentRefusal?.paymentId === p.id && (
+                      <div className="rounded border border-destructive/40 bg-destructive/5 p-2 space-y-2">
+                        <p className="text-xs text-destructive whitespace-pre-line">{paymentRefusal.message}</p>
+                        {paymentRefusal.code === 'ledger_holds_payment' && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-6 text-xs"
+                            disabled={isPending}
+                            onClick={() => startTransition(async () => {
+                              // IMS asks the accounting system whether the payment is really gone; it
+                              // does NOT take this click as a claim that it is. A refusal here names
+                              // what the ledger actually said.
+                              const run = () => reverseLedgerPayment(p.id, so.id)
+                              let result = await run()
+                              if (isFreshAuthFailure(result) && await promptReauth()) result = await run()
+                              if (isFreshAuthFailure(result)) {
+                                setPaymentRefusal({ paymentId: p.id, message: 'Sign in again to confirm a ledger reversal.' })
+                                return
+                              }
+                              if (result.success) { setPaymentRefusal(null); router.refresh(); return }
+                              setPaymentRefusal({ paymentId: p.id, message: result.error, code: result.code })
+                            })}
+                          >
+                            {isPending ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <Undo2 className="h-3 w-3 mr-1" />}
+                            I have reversed it — check and delete
+                          </Button>
+                        )}
+                        {paymentRefusal.assertableRegistrationIds && paymentRefusal.assertableRegistrationIds.length > 0 && currentUserRole === 'ADMIN' && (
+                          /*
+                            o3d-5fx28: AN ADMIN'S ASSERTION THAT THE PAYMENT NEVER EXISTED IN THE ACCOUNTING SYSTEM. For a retired registration nothing
+                            can prove it was never sent, and when it never reached the ledger there is no payment reference to supply. The admin's word
+                            is recorded against their name (audit row) and clears the block for this one entry; IMS checks nothing in the ledger.
+                          */
+                          <div className="space-y-2">
+                            <label className="block text-[11px] text-muted-foreground" htmlFor={`never-existed-${p.id}`}>
+                              Administrators only: I have checked the invoice in the accounting system and this payment never existed there. Why are you sure? (recorded against your name)
+                            </label>
+                            <input
+                              id={`never-existed-${p.id}`}
+                              type="text"
+                              value={neverExistedReason}
+                              onChange={(e) => setNeverExistedReason(e.target.value)}
+                              className="w-full rounded border bg-background px-2 py-1 text-xs"
+                            />
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-6 text-xs"
+                              disabled={isPending || neverExistedReason.trim().length < 10}
+                              onClick={() => startTransition(async () => {
+                                const ids = paymentRefusal.assertableRegistrationIds ?? []
+                                const run = async () => {
+                                  for (const id of ids) {
+                                    const r = await assertPaymentRegistrationNeverExistedAction(id, so.id, neverExistedReason)
+                                    if (!r.success) return r
+                                  }
+                                  return { success: true as const }
+                                }
+                                let result = await run()
+                                if (isFreshAuthFailure(result) && await promptReauth()) result = await run()
+                                if (isFreshAuthFailure(result)) {
+                                  setPaymentRefusal({ paymentId: p.id, message: 'Sign in again to record this assertion.', code: paymentRefusal.code, assertableRegistrationIds: ids })
+                                  return
+                                }
+                                if (!result.success) {
+                                  setPaymentRefusal({ paymentId: p.id, message: result.error, code: paymentRefusal.code, assertableRegistrationIds: ids })
+                                  return
+                                }
+                                setNeverExistedReason('')
+                                setPaymentRefusal({ paymentId: p.id, message: 'Recorded. The block is cleared: delete the payment again.', code: undefined })
+                                router.refresh()
+                              })}
+                            >
+                              Record that it never existed
+                            </Button>
+                          </div>
+                        )}
+                        {undecidedAttempt === p.id && (
+                          /*
+                            THE UNDECIDED ATTEMPT'S WAY OUT. Round 1 showed no control here at all,
+                            on the grounds that there is nothing to check — true of IMS acting alone,
+                            and it left the "a payment IS there" half of the remedy walking back into
+                            this same refusal. The missing fact is WHICH payment, and the operator is
+                            looking at it. So they may name it, and naming it decides nothing: IMS
+                            asks the accounting system about that payment and requires it to be on
+                            this invoice, on an invoice in this receipt's own currency — an amount in
+                            another currency is a different quantity of a different thing — for
+                            exactly this amount, and gone; and requires that no payment for that same
+                            amount is still standing on the invoice, since the amount cannot tell two
+                            of them apart. No reference, no button.
+                          */
+                          <div className="space-y-2">
+                            <label className="block text-[11px] text-muted-foreground" htmlFor={`asserted-ref-${p.id}`}>
+                              Payment reference from the accounting system (the payment you reversed on this invoice)
+                            </label>
+                            <input
+                              id={`asserted-ref-${p.id}`}
+                              type="text"
+                              value={assertedPaymentReference}
+                              onChange={(e) => setAssertedPaymentReference(e.target.value)}
+                              placeholder="e.g. 2f1c9b3e-0d4a-4e7b-9c2f-8a6d5e4b3c21"
+                              className="w-full rounded border bg-background px-2 py-1 text-xs font-mono"
+                            />
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-6 text-xs"
+                              disabled={isPending || assertedPaymentReference.trim().length === 0}
+                              onClick={() => startTransition(async () => {
+                                const reference = assertedPaymentReference.trim()
+                                const run = () => reverseLedgerPayment(p.id, so.id, reference)
+                                let result = await run()
+                                if (isFreshAuthFailure(result) && await promptReauth()) result = await run()
+                                if (isFreshAuthFailure(result)) {
+                                  setPaymentRefusal({ paymentId: p.id, message: 'Sign in again to confirm a ledger reversal.', code: paymentRefusal.code })
+                                  return
+                                }
+                                if (result.success) {
+                                  setPaymentRefusal(null)
+                                  setAssertedPaymentReference('')
+                                  setUndecidedAttempt(null)
+                                  router.refresh()
+                                  return
+                                }
+                                // The refusal is REPLACED by whatever the ledger said — "that payment
+                                // is on another invoice", "it is still AUTHORISED" — and the field is
+                                // kept, because the next thing the operator does is correct it.
+                                setPaymentRefusal({ paymentId: p.id, message: result.error, code: result.code })
+                              })}
+                            >
+                              {isPending ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <Undo2 className="h-3 w-3 mr-1" />}
+                              Check that payment and delete
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1434,13 +2543,37 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
                 <div className="flex items-center gap-2">
                   {r.creditNoteNumber && <span className="font-mono text-xs font-medium">{r.creditNoteNumber}</span>}
                   <span className="text-muted-foreground text-xs">{formatDateTime(r.refundedAt, { day: 'numeric', month: 'short', year: 'numeric' })}</span>
+                  <a href={`/api/credit-note/${r.id}`} target="_blank" rel="noreferrer" className="text-xs text-primary underline">PDF</a>
                 </div>
-                <span className="font-mono font-medium text-destructive">-{money(r.totalForeign)}</span>
+                <span className="font-mono font-medium text-destructive" title={ESTIMATE_NOTE}>≈ -{money(creditNoteAmounts(moneyOrder, r).total.gross)}</span>
               </div>
+              {r.returnReasonName && <p className="text-xs"><span className="text-muted-foreground">Return reason:</span> {r.returnReasonName}</p>}
+              {so.lines.some((l) => l.exchangeForRefundId === r.id) && (
+                <p className="text-xs" data-testid="exchange-recap-refund">
+                  <span className="text-muted-foreground">Exchange:</span> returned {r.lines.filter((rl) => rl.qty > 0).map((rl) => `${rl.qty} × ${rl.description}`).join(', ')}; replaced with {so.lines.filter((l) => l.exchangeForRefundId === r.id).map((l) => `${l.qty} × ${l.description}`).join(', ')}
+                </p>
+              )}
               {r.reason && <p className="text-xs"><span className="text-muted-foreground">Reason:</span> {r.reason}</p>}
-              <Table className="text-xs"><TableBody>{r.lines.map((rl) => (
-                <TableRow key={rl.id}><TableCell className="py-1 pr-4">{rl.description}</TableCell><TableCell className="py-1 pr-4 text-right tabular-nums">{rl.qty}</TableCell><TableCell className="py-1 text-right font-mono">{baseMoney(rl.totalBase)}</TableCell></TableRow>
-              ))}</TableBody></Table>
+              <Table className="text-xs">
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="py-1 pr-4 text-xs">Item</TableHead>
+                    <TableHead className="py-1 pr-4 text-xs text-right">Qty</TableHead>
+                    <TableHead className="py-1 pr-4 text-xs text-right">Unit Price excl. VAT</TableHead>
+                    <TableHead className="py-1 pr-4 text-xs text-right">VAT (est.)</TableHead>
+                    <TableHead className="py-1 text-xs text-right">Total incl. VAT (est.)</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>{r.lines.map((rl, rlIdx) => (
+                  <TableRow key={rl.id}>
+                    <TableCell className="py-1 pr-4">{rl.description}</TableCell>
+                    <TableCell className="py-1 pr-4 text-right tabular-nums">{rl.qty > 0 ? rl.qty : '—'}</TableCell>
+                    <TableCell className="py-1 pr-4 text-right font-mono tabular-nums">{rl.qty > 0 ? money(rl.unitPriceForeign) : '—'}</TableCell>
+                    <TableCell className="py-1 pr-4 text-right font-mono tabular-nums text-muted-foreground" title={rl.vatRateEstimated ? ESTIMATE_NOTE : undefined}>{rl.vatRateEstimated ? '≈ ' : ''}{money(creditNoteAmounts(moneyOrder, r).perLine[rlIdx].vat)}</TableCell>
+                    <TableCell className="py-1 text-right font-mono tabular-nums" title={rl.vatRateEstimated ? ESTIMATE_NOTE : undefined}>{rl.vatRateEstimated ? '≈ ' : ''}{money(creditNoteAmounts(moneyOrder, r).perLine[rlIdx].gross)}{rl.vatRateEstimated && <span className="ml-1 text-[10px] font-sans text-muted-foreground">estimated</span>}</TableCell>
+                  </TableRow>
+                ))}</TableBody>
+              </Table>
               {/* Credit note payments */}
               {accountingAvailable && r.payments.length > 0 && (
                 <div className="space-y-1 pt-1 border-t">
@@ -1452,10 +2585,36 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
                       </div>
                       <div className="flex items-center gap-2">
                         <span className="font-mono">{money(p.amount)}</span>
-                        <button type="button" onClick={() => { if (confirm('Delete?')) startTransition(async () => { await deletePayment(p.id, so.id); router.refresh() }) }} className="text-muted-foreground hover:text-destructive"><Trash2 className="h-3 w-3" /></button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!confirm('Delete?')) return
+                            setError('')
+                            startTransition(async () => {
+                              // A credit-note receipt settles a CREDIT NOTE, not this invoice, so it
+                              // has no INVOICE_PAYMENT registration and never hits the ledger-hold
+                              // refusal. It can still fail, and the failure used to be discarded.
+                              const result = await deletePayment(p.id, so.id)
+                              if (result.success) { router.refresh(); return }
+                              setError(result.error ?? 'Failed to delete the payment.')
+                            })
+                          }}
+                          className="text-muted-foreground hover:text-destructive"
+                        ><Trash2 className="h-3 w-3" /></button>
                       </div>
                     </div>
                   ))}
+                </div>
+              )}
+              {deleteEligibility?.enabled && deleteEligibility.refunds[r.id] && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {deleteEligibility.refunds[r.id].eligible ? (
+                    <Button variant="outline" size="sm" className="h-6 text-xs text-destructive" onClick={() => setDeleteTarget({ id: r.id, creditNoteNumber: r.creditNoteNumber })} disabled={isPending}>
+                      <Trash2 className="h-3 w-3 mr-1" />Delete refund
+                    </Button>
+                  ) : (
+                    <span className="text-xs text-muted-foreground" data-testid="refund-delete-refusal">Cannot be deleted: {deleteEligibility.refunds[r.id].refusals.map((refusal) => refusal.message).join(' ')}</span>
+                  )}
                 </div>
               )}
               {accountingAvailable && (
@@ -1477,8 +2636,14 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
       )}
 
       {/* Dialogs */}
-      {showRefund && <RefundDialog order={so} warehouses={warehouses} sym={sym} onClose={() => setShowRefund(false)} />}
+      {deleteTarget && <DeleteRefundDialog refund={deleteTarget} onClose={() => setDeleteTarget(null)} />}
+      {showArrival && <BookArrivalDialog order={{ orderId: so.id }} onClose={() => setShowArrival(false)} onDone={(message) => { setShowArrival(false); setArrivalNotice(message); router.refresh() }} />}
+      {showRefund && <RefundDialog order={so} warehouses={returnConditionCheckEnabled && returnsInTransitEnabled ? warehouses.filter((w) => !isQuarantineWarehouseType(w.type)) : warehouses} returnReasons={returnReasons} sym={sym} exchangeOffer={exchangeOffer} conditionCheck={returnConditionCheckEnabled && !returnsInTransitEnabled} onClose={() => setShowRefund(false)} />}
       {showNotes && <NotesDialog order={so} onClose={() => setShowNotes(false)} />}
+      {showAddresses && editScope.scope === 'ADDRESS_NOTES' && <AddressesDialog order={so} onClose={() => setShowAddresses(false)} />}
+      {showEdit && editForm && editScope.scope === 'FULL' && (
+        <SoFormDialog {...editForm} warehouses={warehouses} currencies={currencies} order={so} onClose={() => setShowEdit(false)} />
+      )}
       {accountingAvailable && showPayment && <PaymentDialog orderId={so.id} refundId={showPayment.refundId} creditNoteNumber={showPayment.creditNoteNumber} currency={so.currency} defaultAmount={!showPayment.refundId ? (invoiceBalance > 0.01 ? invoiceBalance : undefined) : undefined} onClose={() => setShowPayment(null)} />}
 
       {/* Invoice detail dialog */}
@@ -1498,7 +2663,10 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
               </div>
               <div>
                 <span className="text-muted-foreground text-xs">Status</span>
-                <p className="font-medium">{isPaid ? 'Paid' : isPartiallyPaid ? 'Partially Paid' : 'Unpaid'}</p>
+                <p className="font-medium">
+                  {isPaid ? 'Paid' : isPartiallyPaid ? 'Partially Paid' : 'Unpaid'}
+                  {settlementSuffix}
+                </p>
               </div>
               <div>
                 <span className="text-muted-foreground text-xs">Customer</span>
@@ -1516,14 +2684,14 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
                 <TableRow>
                   <TableHead className="text-xs">Description</TableHead>
                   <TableHead className="text-xs text-right w-16">Qty</TableHead>
-                  <TableHead className="text-xs text-right w-24">Unit Price</TableHead>
+                  <TableHead className="text-xs text-right w-24">Unit Price {view.basisLabel}</TableHead>
                   <TableHead className="text-xs text-right w-20">Discount</TableHead>
-                  <TableHead className="text-xs text-right w-20">Tax</TableHead>
-                  <TableHead className="text-xs text-right w-24">Total ({sym})</TableHead>
+                  <TableHead className="text-xs text-right w-20">{view.vatIsAdditional ? 'VAT' : 'incl. VAT'}</TableHead>
+                  <TableHead className="text-xs text-right w-24">Total {view.basisLabel} ({sym})</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {so.lines.map((line) => (
+                {so.lines.map((line, lineIdx) => (
                   <TableRow key={line.id}>
                     <TableCell>
                       {line.productId ? (
@@ -1536,16 +2704,18 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
                     <TableCell className="text-right font-mono text-xs">{line.unitPriceForeign.toFixed(2)}</TableCell>
                     <TableCell className="text-right font-mono text-xs text-destructive">{line.discountAmount > 0 ? `-${line.discountAmount.toFixed(2)}` : '—'}</TableCell>
                     <TableCell className="text-right font-mono text-xs">{line.taxForeign > 0 ? line.taxForeign.toFixed(2) : '—'}</TableCell>
-                    <TableCell className="text-right font-mono text-xs">{money(line.totalForeign)}</TableCell>
+                    <TableCell className="text-right font-mono text-xs">{money(view.lines[lineIdx].total)}</TableCell>
                   </TableRow>
                 ))}
               </TableBody>
               <tfoot className="border-t bg-muted/30 text-sm">
-                <tr><td colSpan={5} className="px-3 py-1.5 text-right text-muted-foreground">Subtotal</td><td className="px-3 py-1.5 text-right font-mono">{money(so.subtotalForeign)}</td></tr>
-                {so.discountAmount > 0 && <tr><td colSpan={5} className="px-3 py-1.5 text-right text-destructive">Discount</td><td className="px-3 py-1.5 text-right font-mono text-destructive">-{money(so.discountAmount)}</td></tr>}
-                {so.shippingForeign > 0 && <tr><td colSpan={5} className="px-3 py-1.5 text-right text-muted-foreground">Shipping</td><td className="px-3 py-1.5 text-right font-mono">{money(so.shippingForeign)}</td></tr>}
-                {so.taxForeign > 0 && <tr><td colSpan={5} className="px-3 py-1.5 text-right text-muted-foreground">{so.taxRateName ?? 'Tax'}{so.taxRatePercent != null ? ` (${(so.taxRatePercent * 100).toFixed(0)}%)` : ''}</td><td className="px-3 py-1.5 text-right font-mono">{money(so.taxForeign)}</td></tr>}
-                <tr className="border-t"><td colSpan={5} className="px-3 py-2 text-right font-medium">Total</td><td className="px-3 py-2 text-right font-mono font-semibold">{money(so.totalForeign)}{so.currency !== baseCurrency.code && <span className="text-muted-foreground font-normal text-xs ml-1">({baseMoney(so.totalBase)})</span>}</td></tr>
+                <tr><td colSpan={5} className="px-3 py-1.5 text-right text-muted-foreground">Subtotal ({view.basisLabel})</td><td className="px-3 py-1.5 text-right font-mono">{money(view.subtotal)}</td></tr>
+                {view.orderDiscount > 0 && <tr><td colSpan={5} className="px-3 py-1.5 text-right text-destructive">Discount ({view.basisLabel})</td><td className="px-3 py-1.5 text-right font-mono text-destructive">-{money(view.orderDiscount)}</td></tr>}
+                {view.shipping > 0 && <tr><td colSpan={5} className="px-3 py-1.5 text-right text-muted-foreground">Shipping ({view.basisLabel})</td><td className="px-3 py-1.5 text-right font-mono">{money(view.shipping)}</td></tr>}
+                {view.vatIsAdditional && view.vat !== 0 && <tr><td colSpan={5} className="px-3 py-1.5 text-right text-muted-foreground">{so.taxRateName ?? 'VAT'}{so.taxRatePercent != null ? ` (${(so.taxRatePercent * 100).toFixed(0)}%)` : ''}</td><td className="px-3 py-1.5 text-right font-mono">{money(view.vat)}</td></tr>}
+                {view.storeCredit > 0 && <tr><td colSpan={5} className="px-3 py-1.5 text-right text-muted-foreground">Store credit</td><td className="px-3 py-1.5 text-right font-mono">-{money(view.storeCredit)}</td></tr>}
+                <tr className="border-t"><td colSpan={5} className="px-3 py-2 text-right font-medium">Total (incl. VAT)</td><td className="px-3 py-2 text-right font-mono font-semibold">{money(so.totalForeign)}{so.currency !== baseCurrency.code && <span className="text-muted-foreground font-normal text-xs ml-1">({baseMoney(so.totalBase)})</span>}</td></tr>
+                {!view.vatIsAdditional && view.vat !== 0 && <tr><td colSpan={5} className="px-3 py-1 text-right text-xs text-muted-foreground">of which {so.taxRateName ?? 'VAT'}</td><td className="px-3 py-1 text-right font-mono text-xs text-muted-foreground">{money(view.vat)}</td></tr>}
               </tfoot>
             </Table>
 
@@ -1560,7 +2730,7 @@ export function SoDetailClient({ order: so, warehouses, currencies, externalOrde
                         {r.creditNoteNumber && <span className="font-mono text-xs font-medium">{r.creditNoteNumber}</span>}
                         <span className="text-muted-foreground text-xs">{formatDateTime(r.refundedAt, { day: 'numeric', month: 'short', year: 'numeric' })}</span>
                       </div>
-                      <span className="font-mono font-medium text-destructive">-{money(r.totalForeign)}</span>
+                      <span className="font-mono font-medium text-destructive" title={ESTIMATE_NOTE}>≈ -{money(creditNoteAmounts(moneyOrder, r).total.gross)}</span>
                     </div>
                     {r.reason && <p className="text-xs text-muted-foreground">{r.reason}</p>}
                     {r.lines.map((rl) => (

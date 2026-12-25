@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { getAllCronJobs } from '@/lib/cron-jobs'
+import { ledgerStanding, type LedgerStanding } from '@/lib/domain/accounting/ledger-standing'
 import type { CronJobDef } from '@/lib/cron-registry'
 import { getIntegrationPluginState, isIntegrationModuleVisible } from '@/lib/integration-plugins'
 import { checkFileScanHealth } from '@/lib/security/file-scan'
@@ -457,7 +458,10 @@ export function buildFxSyncHealthFromLastFetched(
   lastFetchedAt: string | null | undefined,
   now: Date = new Date(),
   attempt: FxSyncAttemptHealthInput = {},
+  /** Which source the freshness is judged for. 'aelia': `lastFetchedAt` is AELIA'S OWN last-update time of its rates (not the time IMS read them). */
+  source: 'frankfurter' | 'aelia' = 'frankfurter',
 ): LatestOperationHealthCheck {
+  const aelia = source === 'aelia'
   const attemptDetails = {
     lastAttemptAt: attempt.lastAttemptAt ?? null,
     lastAttemptStatus: attempt.lastAttemptStatus ?? null,
@@ -474,7 +478,7 @@ export function buildFxSyncHealthFromLastFetched(
       message: attempt.error ? `Latest FX fetch failed: ${attempt.error}` : 'Latest FX fetch failed',
       lastRunAt: attempt.lastAttemptAt ?? null,
       lastStatus: 'failed',
-      reference: 'frankfurter',
+      reference: source,
       details: attemptDetails,
     }
   }
@@ -495,7 +499,7 @@ export function buildFxSyncHealthFromLastFetched(
     return {
       status: 'warning',
       checkedAt: checkedAtFrom(now),
-      message: 'No FX rate fetch timestamp found',
+      message: aelia ? 'No Aelia rate update time found' : 'No FX rate fetch timestamp found',
       lastRunAt: null,
       lastStatus: null,
       reference: null,
@@ -508,7 +512,7 @@ export function buildFxSyncHealthFromLastFetched(
     return {
       status: 'warning',
       checkedAt: checkedAtFrom(now),
-      message: 'FX rate fetch timestamp is invalid',
+      message: aelia ? 'Aelia rate update time is invalid' : 'FX rate fetch timestamp is invalid',
       lastRunAt: null,
       lastStatus: null,
       reference: null,
@@ -522,10 +526,10 @@ export function buildFxSyncHealthFromLastFetched(
   return {
     status: stale ? 'warning' : 'ok',
     checkedAt: checkedAtFrom(now),
-    message: stale ? 'Latest FX fetch is stale' : undefined,
+    message: stale ? (aelia ? 'Aelia has not updated its exchange rates recently' : 'Latest FX fetch is stale') : undefined,
     lastRunAt: lastFetchedDate.toISOString(),
     lastStatus: stale ? 'stale' : 'fetched',
-    reference: 'frankfurter',
+    reference: source,
     details: {
       ageMs,
       staleAfterMs: FX_SYNC_STALE_AFTER_MS,
@@ -876,6 +880,18 @@ async function getLatestBackup(now: Date = new Date()): Promise<LatestOperationH
   }
 }
 
+/**
+ * The status the health page shows for the latest accounting batch row (o3d-1e7sl, D8). `SYNCED` is 'ok' to
+ * `LATEST_OPERATION_OK_STATUSES`, and an operator-typed SYNCED row (ASSERTED_POSTED) is not the connector's
+ * answer, so it is re-labelled with whose word it is and therefore stops matching the ok set: the page then
+ * shows a warning instead of a green batch nobody checked. Every other status is shown as it is - its own
+ * word (FAILED, CANCELLED, PENDING) already is not 'ok'.
+ */
+export function latestBatchStatusLabel(status: string, standing: LedgerStanding): string {
+  if (standing === 'SHADOW_NOT_SENT_BY_IMS') return 'SHADOWED (not sent by IMS: writes to the ledger are held)'
+  return standing === 'ASSERTED_POSTED' ? `${status} (asserted by an operator, not confirmed)` : status
+}
+
 async function getLatestAccountingBatch(now: Date = new Date()): Promise<LatestOperationHealthCheck> {
   try {
     const { db } = await import('@/lib/db')
@@ -888,16 +904,22 @@ async function getLatestAccountingBatch(now: Date = new Date()): Promise<LatestO
         status: true,
         createdAt: true,
         syncedAt: true,
+        // o3d-1e7sl (D8): the standing columns. A batch journal an operator typed an id into reads SYNCED to
+        // the page and was 'ok'; it is now a warning that says whose word it is (see latestBatchStatusLabel).
+        externalTransactionId: true,
+        settlementBasis: true,
+        abandonedBeforeRemoteCall: true,
       },
     })
 
     if (!latest) return warningLatest('No accounting batch sync log found', now)
 
+    const standing = ledgerStanding(latest)
     return latestOperation({
       lastRunAt: latest.syncedAt ?? latest.createdAt,
-      lastStatus: latest.status,
+      lastStatus: latestBatchStatusLabel(latest.status, standing),
       reference: latest.type,
-      details: { connector: latest.connector },
+      details: { connector: latest.connector, standing },
       now,
     })
   } catch (error) {
@@ -906,39 +928,72 @@ async function getLatestAccountingBatch(now: Date = new Date()): Promise<LatestO
   }
 }
 
+// b8i6.4: report the latest shopping sync per CONFIGURED connector, not just
+// WooCommerce, so a future second-storefront or dual setup isn't blind. The slot is
+// represented by the most stale configured connector (so a lagging connector
+// surfaces), with a per-connector breakdown in details. (Field/adapter name
+// kept as latestWooCommerceSync for back-compat with rollout-readiness + UI.)
 async function getLatestWooCommerceSync(now: Date = new Date()): Promise<LatestOperationHealthCheck> {
   try {
     const { db } = await import('@/lib/db')
-    const latest = await db.shoppingSyncLog.findFirst({
-      where: { connector: 'woocommerce' },
-      orderBy: { createdAt: 'desc' },
-      select: {
-        connector: true,
-        entityType: true,
-        status: true,
-        createdAt: true,
-        syncedAt: true,
-      },
-    })
+    const { listActiveShoppingConnectorInfo } = await import('@/lib/shopping')
+    const connectors = await listActiveShoppingConnectorInfo()
+    if (connectors.length === 0) return warningLatest('No shopping connector configured', now)
 
-    if (!latest) return warningLatest('No WooCommerce sync log found', now)
+    const perConnector = await Promise.all(connectors.map(async (c) => {
+      const latest = await db.shoppingSyncLog.findFirst({
+        where: { connector: c.id },
+        orderBy: { createdAt: 'desc' },
+        select: { connector: true, entityType: true, status: true, createdAt: true, syncedAt: true },
+      })
+      return { id: c.id, name: c.name, latest }
+    }))
+
+    const details = {
+      connectors: perConnector.map((p) => ({
+        connector: p.id,
+        lastRunAt: p.latest ? (p.latest.syncedAt ?? p.latest.createdAt).toISOString() : null,
+        status: p.latest?.status ?? 'NONE',
+      })),
+    }
+
+    // A configured connector that has NEVER synced is the worst case (blind), so
+    // it represents the slot as a warning rather than being excluded from the
+    // most-stale selection (Codex b8i6.4). null lastStatus => latestOperation
+    // returns 'warning'.
+    const missing = perConnector.filter((p) => !p.latest)
+    if (missing.length > 0) {
+      return latestOperation({
+        lastRunAt: null,
+        lastStatus: null,
+        reference: `no sync log: ${missing.map((m) => m.name).join(', ')}`,
+        details,
+        now,
+      })
+    }
+
+    const runAt = (p: (typeof perConnector)[number]) => p.latest!.syncedAt ?? p.latest!.createdAt
+    const oldest = perConnector.reduce((a, b) => (runAt(a) <= runAt(b) ? a : b))
 
     return latestOperation({
-      lastRunAt: latest.syncedAt ?? latest.createdAt,
-      lastStatus: latest.status,
-      reference: latest.entityType,
-      details: { connector: latest.connector },
+      lastRunAt: runAt(oldest),
+      lastStatus: oldest.latest!.status,
+      reference: oldest.latest!.entityType,
+      details,
       now,
     })
   } catch (error) {
-    console.error('Admin health WooCommerce sync check failed', error)
-    return errorLatest('WooCommerce sync check failed', now)
+    console.error('Admin health shopping sync check failed', error)
+    return errorLatest('Shopping sync check failed', now)
   }
 }
 
 async function getLatestFxSync(now: Date = new Date()): Promise<LatestOperationHealthCheck> {
   try {
     const { db } = await import('@/lib/db')
+    const { getFxRateSource } = await import('@/lib/currencies/fx-source')
+    // The FX source switch: with 'aelia' the freshness judged is Aelia's own update time, not the last frankfurter fetch.
+    const fxSource = await getFxRateSource()
     const [
       latestFetch,
       lastAttemptAt,
@@ -948,7 +1003,7 @@ async function getLatestFxSync(now: Date = new Date()): Promise<LatestOperationH
       skippedManualOverrides,
       lastError,
     ] = await Promise.all([
-      db.setting.findUnique({ where: { key: 'fx_last_fetched' }, select: { value: true } }),
+      db.setting.findUnique({ where: { key: fxSource === 'aelia' ? 'fx_aelia_last_update_at' : 'fx_last_fetched' }, select: { value: true } }),
       db.setting.findUnique({ where: { key: 'fx_last_fetch_attempt_at' }, select: { value: true } }),
       db.setting.findUnique({ where: { key: 'fx_last_fetch_attempt_status' }, select: { value: true } }),
       db.setting.findUnique({ where: { key: 'fx_last_fetch_retry_count' }, select: { value: true } }),
@@ -964,7 +1019,7 @@ async function getLatestFxSync(now: Date = new Date()): Promise<LatestOperationH
       failedCurrencies: splitCsvSetting(failedCurrencies?.value),
       skippedManualOverrideCurrencies: splitCsvSetting(skippedManualOverrides?.value),
       error: lastError?.value || null,
-    })
+    }, fxSource === 'aelia' ? 'aelia' : 'frankfurter')
   } catch (error) {
     console.error('Admin health FX sync check failed', error)
     return errorLatest('FX sync check failed', now)
@@ -978,18 +1033,33 @@ function splitCsvSetting(value: string | null | undefined): string[] {
 async function getIntegrationOutboxHealth(now: Date = new Date()): Promise<HealthCheck> {
   try {
     const { db } = await import('@/lib/db')
+    const { outboxBeforeCutoffWhere } = await import('@/lib/domain/integrations/outbox')
+    // THE WRITER-SIDE CUT-OFF. Jobs queued before a live destination's live-from instant are never delivered (the claim excludes them), so they
+    // are not "pending work that is falling behind": counting them would hold this check red for ever. They are reported by
+    // `npm run outbound:status` (pre-cutoff-queued) until `npm run retire:held-backlog` retires them. With the switch off this adds nothing.
+    const beforeCutoff = outboxBeforeCutoffWhere({ now })
+    const notBeforeCutoff = beforeCutoff ? { NOT: beforeCutoff } : {}
     const [statusCounts, oldestPending, oldestProcessing] = await Promise.all([
       db.integrationOutbox.groupBy({
         by: ['status'],
-        where: {
-          status: {
-            in: ['PENDING', 'PROCESSING', 'RETRYABLE_FAILED', 'PERMANENT_FAILED'],
+        // A dead letter stays counted whatever its age (a parked row IS one: an operator has to look). Only QUEUED jobs predating the cut-off leave the count.
+        where: beforeCutoff
+          ? {
+            OR: [
+              { status: 'PERMANENT_FAILED' },
+              { status: { in: ['PENDING', 'PROCESSING', 'RETRYABLE_FAILED'] }, NOT: beforeCutoff },
+            ],
+          }
+          : {
+            status: {
+              in: ['PENDING', 'PROCESSING', 'RETRYABLE_FAILED', 'PERMANENT_FAILED'],
+            },
           },
-        },
         _count: { _all: true },
       }),
       db.integrationOutbox.findFirst({
         where: {
+          ...notBeforeCutoff,
           status: 'PENDING',
           OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }],
         },
@@ -1085,6 +1155,8 @@ async function getMintsoftWebhookQueueHealth(now: Date = new Date()): Promise<He
         where: {
           connector: 'mintsoft',
           processedAt: null,
+          // An event an operator discarded is closed for good: it must not keep the queue amber.
+          processingStatus: { not: 'DISCARDED' },
         },
         orderBy: { receivedAt: 'asc' },
         select: { receivedAt: true },
@@ -1106,19 +1178,60 @@ async function getMintsoftWebhookQueueHealth(now: Date = new Date()): Promise<He
   }
 }
 
+const ACCOUNTING_EVENT_CUTOFF_KEYS_MAX_ROWS = 10_000
+
+/**
+ * THE WRITER-SIDE CUT-OFF FOR MIRRORED ACCOUNTING EVENTS. A queued accounting sync row created before its destination's live-from instant is never
+ * delivered by IMS (the same cut-off the integration-outbox check uses), so the PENDING event mirrored from it is not work falling behind. This
+ * returns the mirror idempotency keys of those still-queued pre-cut-off sync rows, so the check can leave their events out. Empty when no floor is in
+ * force (the switch is off, or the destination is not live), which leaves the check exactly as it was.
+ */
+export async function pendingAccountingEventKeysBeforeCutoff(
+  client: {
+    accountingSyncLog: {
+      findMany(args: { where: unknown; select: Record<string, true>; take: number }): Promise<Array<{
+        id: string; connector: string; type: string; referenceType: string; referenceId: string; payload: unknown
+      }>>
+    }
+  },
+  now: Date = new Date(),
+): Promise<string[]> {
+  const { xeroCutoffFloor, xeroNotBeforeCutoffWhere } = await import('@/lib/domain/accounting/xero-producer-seam')
+  const { mirroredAccountingEventIdempotencyKeys } = await import('@/lib/domain/accounting/accounting-event-mirror')
+  const beforeCutoff = xeroNotBeforeCutoffWhere(xeroCutoffFloor({ now })).NOT
+  if (!beforeCutoff) return []
+  const rows = await client.accountingSyncLog.findMany({
+    where: { AND: [beforeCutoff, { status: { in: ['PENDING', 'PROCESSING'] } }] },
+    select: { id: true, connector: true, type: true, referenceType: true, referenceId: true, payload: true },
+    take: ACCOUNTING_EVENT_CUTOFF_KEYS_MAX_ROWS,
+  })
+  const keys = new Set<string>()
+  for (const row of rows) {
+    try {
+      for (const key of mirroredAccountingEventIdempotencyKeys({ syncLogId: row.id, ...row })) keys.add(key)
+    } catch {
+      // A row whose key cannot be built owns no event.
+    }
+  }
+  return [...keys]
+}
+
 async function getAccountingEventsHealth(now: Date = new Date()): Promise<HealthCheck> {
   try {
     const { db } = await import('@/lib/db')
+    const preCutoffKeys = await pendingAccountingEventKeysBeforeCutoff(db as never, now)
+    const pendingFilter = preCutoffKeys.length > 0 ? { idempotencyKey: { notIn: preCutoffKeys } } : {}
     const [statusCounts, oldestPending] = await Promise.all([
       db.accountingEvent.groupBy({
         by: ['status'],
-        where: {
-          status: { in: ['PENDING', 'FAILED'] },
-        },
+        // A FAILED event stays counted whatever its age; only QUEUED events mirrored from a pre-cut-off sync row leave the pending count.
+        where: preCutoffKeys.length > 0
+          ? { OR: [{ status: 'FAILED' }, { status: 'PENDING', ...pendingFilter }] }
+          : { status: { in: ['PENDING', 'FAILED'] } },
         _count: { _all: true },
       }),
       db.accountingEvent.findFirst({
-        where: { status: 'PENDING' },
+        where: { status: 'PENDING', ...pendingFilter },
         orderBy: { createdAt: 'asc' },
         select: { createdAt: true },
       }),

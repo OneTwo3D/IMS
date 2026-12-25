@@ -1,141 +1,277 @@
 'use server'
 
-import { execFile } from 'child_process'
-import { revalidatePath } from 'next/cache'
+import { existsSync, readFileSync } from 'fs'
+import os from 'os'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { requirePermission } from '@/lib/auth/server'
-import { getAllCronJobs } from '@/lib/cron-jobs'
 import { getCronSecret } from '@/lib/cron-secret'
-import { getIntegrationPluginState, isIntegrationModuleVisible } from '@/lib/integration-plugins'
-import { getPublicAppUrl } from '@/lib/public-app-url'
-
-// Strict cron expression validation: 5 fields, only digits / * / , / - / /
-const CRON_RE = /^(\*|(\*\/)?[0-9]+([,-][0-9]+)*)( (\*|(\*\/)?[0-9]+([,-][0-9]+)*)){4}$/
+import {
+  validateCronSchedule,
+  emulateRuntimeSecretExtraction,
+  parseOtiCrontabStatus,
+  type OtiCrontabStatus,
+} from '@/lib/crontab-sync'
+import { describeEnabledCronJobs, readCronJobsAndSettings, reconcileCrontab, readOwnCrontabResult } from '@/lib/crontab-reconcile'
+import { isCrontabAccessDenied } from '@/lib/ops/manual-crontab'
+import { isContainerSchedulerMode } from '@/lib/ops/host-cron'
+// The BARREL, not @/lib/cron-registry: registration is an import side effect of the job modules,
+// so the registry is EMPTY unless something has imported them. Reading it bare would have mirrored
+// no legacy key and reported nothing.
+import { getAllCronJobs } from '@/lib/cron-jobs'
+import { serializeSettingValue } from '@/lib/settings-store'
+import { runPostCommit } from '@/lib/domain/post-commit'
+import { combinePostCommitOutcomes, type SettingSaveResult } from '@/lib/domain/settings/setting-save-outcome'
+import { lockPackScheduleSettings } from '@/lib/reconciliation-pack/schedule-lock'
+import { PACK_SCHEDULE_PHASES, PACK_SCHEDULE_SETTING_KEY, PACK_SCHEDULE_PHASE_SETTING, PACK_SCHEDULE_VENDOR_READS_SETTING } from '@/lib/reconciliation-pack/schedule-constants'
 
 /**
- * Reads all cron_* settings from the DB, generates the crontab block between
- * OTI markers, and writes it via `crontab -` (safe, no shell injection).
+ * Reconcile the OS crontab from the stored cron_* settings, behind the permission gate.
+ *
+ * The gate and the work are separate modules now (o3d-osl8 round 9, finding 4): the work lives in
+ * lib/crontab-reconcile.ts, and callers that have ALREADY run this same permission check call it
+ * directly rather than re-entering a gate whose failure mode is a thrown `NEXT_REDIRECT`.
+ *
+ * NO UI CALLS THIS TODAY, stated rather than implied. The operator recovery for a crontab that is
+ * behind is Settings -> System -> Scheduler -> Save & Apply, which goes through
+ * `saveCronJobSettings` below; the drift warnings on that page say so. The rounds 7-8 warning text
+ * said "use Sync crontab there", naming a button that was never built (corrected in
+ * lib/domain/integrations/scheduler-followup.ts). This export is kept as the gated entry point for
+ * an explicit re-sync, and it is the ONLY server action wrapping the ungated reconciliation.
  */
 export async function syncCrontab(): Promise<{ success: boolean; error?: string }> {
   await requirePermission('settings.company')
+  return reconcileCrontab()
+}
 
-  const secret = await getCronSecret()
-  if (!secret) {
-    return { success: false, error: 'Cron secret is not configured.' }
-  }
+export type CronJobSettingInput = {
+  settingKey: string
+  enabled: boolean
+  schedule: string
+}
 
-  const baseUrl = await getPublicAppUrl()
-  if (!baseUrl) {
-    return { success: false, error: 'Public app URL is not configured.' }
-  }
-  const pluginState = await getIntegrationPluginState()
-  const jobs = getAllCronJobs().filter((job) => isIntegrationModuleVisible(job.module, pluginState))
+/**
+ * SAVE EVERY SCHEDULED-JOB SETTING IN ONE TRANSACTION, THEN RECONCILE (o3d-osl8 round 9, finding 1).
+ *
+ * The scheduled-jobs editor used to fire `2 x jobs` parallel `setSetting` calls through
+ * `Promise.all`, then call `syncCrontab`. Two defects, one shape:
+ *
+ *   * PARTIAL COMMIT. `Promise.all` rejects on the first failure while the rest keep going, so a
+ *     failed save could leave an ARBITRARY SUBSET of the editor's rows stored — a crontab derived
+ *     from half of one operator edit — and the screen reported the whole save as failed.
+ *   * A COMMITTED WRITE REPORTED AS A FAILED SAVE. `setSetting` committed its upsert and then
+ *     awaited `logActivity` and `revalidatePath`; either rejecting rejected the action, and the
+ *     screen's outer catch rendered that as "an error occurred" over rows that are in the database.
+ *
+ * One transaction removes the first. The post-commit guard removes the second: nothing after the
+ * commit — the audit row, the cache revalidation, the crontab write — may reject this action.
+ */
+export async function saveCronJobSettings(jobs: CronJobSettingInput[]): Promise<SettingSaveResult> {
+  await requirePermission('settings.company')
 
-  // Read enabled/schedule settings for every registered job, plus legacy keys
-  const settingKeys = jobs.flatMap((j) => [
-    `cron_${j.settingKey}_enabled`,
-    `cron_${j.settingKey}_schedule`,
-  ])
-  const legacyKeys = jobs
-    .filter((j) => j.legacyEnabledKey)
-    .map((j) => j.legacyEnabledKey!)
+  // THE LEGACY ENABLEMENT ROW IS MIRRORED, NOT LEFT BEHIND (Codex r20 HIGH).
+  //
+  // A registry job may declare a `legacyEnabledKey` — the row the crontab consulted before the
+  // canonical `cron_<job>_enabled` existed, and which `buildOtiCrontabBlock` still falls back to
+  // while the canonical row is absent. For `backup` that legacy row is `backup_schedule_enabled`,
+  // and it is ALSO the row `/api/cron/backup` gates its own execution on. Writing only the
+  // canonical row therefore produced the exact disagreement the fallback was meant to prevent: the
+  // cron line installed, the route skipping every invocation, and neither screen showing anything
+  // wrong. Mirroring here is the other half of `saveBackupScheduleSettings`, which writes both rows
+  // from the Backup screen.
+  const legacyKeyBySettingKey = new Map(
+    getAllCronJobs()
+      .filter((job) => job.legacyEnabledKey)
+      .map((job) => [job.settingKey, job.legacyEnabledKey!]),
+  )
 
-  const rows = await db.setting.findMany({
-    where: { key: { in: [...settingKeys, ...legacyKeys] } },
+  const entries: Array<[string, string]> = jobs.flatMap((job) => {
+    const rows: Array<[string, string]> = [
+      [`cron_${job.settingKey}_enabled`, String(job.enabled)],
+      [`cron_${job.settingKey}_schedule`, job.schedule],
+    ]
+    const legacy = legacyKeyBySettingKey.get(job.settingKey)
+    if (legacy) rows.push([legacy, String(job.enabled)])
+    return rows
   })
-  const settings = new Map(rows.map((r) => [r.key, r.value]))
+  if (entries.length === 0) return { status: 'saved' }
 
-  // Build crontab lines
-  const lines: string[] = [
-    '# --- OTI CRON START ---',
-    '# Managed by One Two Inventory — do not edit manually',
-    `CRON_SECRET="${secret}"`,
-    `BASE_URL="${baseUrl}/api/cron"`,
-    '',
-  ]
-
+  // EVERY schedule is checked against the real cron field ranges BEFORE anything is written, in every mode: `99 * * * *` passes a
+  // shape check, would be stored, and in container mode would be installed on the host by a file nothing syntax-checks, where cron
+  // silently never runs the job.
+  const labelBySettingKey = new Map(getAllCronJobs().map((job) => [job.settingKey, job.label]))
   for (const job of jobs) {
-    const cronEnabled = settings.get(`cron_${job.settingKey}_enabled`)
-    let enabled: boolean
-    if (cronEnabled !== undefined) {
-      enabled = cronEnabled === 'true'
-    } else if (job.legacyEnabledKey) {
-      enabled = settings.get(job.legacyEnabledKey) === 'true'
-    } else {
-      enabled = job.defaultEnabled
+    const check = validateCronSchedule(job.schedule)
+    if (!check.ok) {
+      return { status: 'refused', error: `Invalid schedule for "${labelBySettingKey.get(job.settingKey) ?? job.settingKey}": ${check.error}. Nothing was saved.` }
     }
-    if (!enabled) continue
-
-    const schedule = settings.get(`cron_${job.settingKey}_schedule`) ?? job.defaultSchedule
-    if (!CRON_RE.test(schedule)) {
-      return { success: false, error: `Invalid cron schedule for ${job.label}: "${schedule}"` }
-    }
-
-    lines.push(
-      `# ${job.label}`,
-      `${schedule}  curl -sf -o /dev/null -H "Authorization: Bearer $CRON_SECRET" "$BASE_URL/${job.slug}" >> /var/log/oti-cron.log 2>&1`,
-      '',
-    )
   }
 
-  lines.push('# --- OTI CRON END ---')
+  // The scheduled reconciliation pack re-reads its switch, schedule, phase and vendor option under this fence just before it starts
+  // a run, so a save that changes any of them takes it first (and waits only for that short read, never for a running child).
+  const touchesPack = jobs.some((job) => job.settingKey === PACK_SCHEDULE_SETTING_KEY)
+  await db.$transaction(async (tx) => {
+    if (touchesPack) await lockPackScheduleSettings(tx)
+    for (const [key, value] of entries) {
+      await tx.setting.upsert({
+        where: { key },
+        create: { key, value: serializeSettingValue(key, value) },
+        update: { value: serializeSettingValue(key, value) },
+      })
+    }
+  })
 
-  // Read existing crontab, preserve lines outside our markers
-  const existingCrontab = await new Promise<string>((resolve) => {
-    execFile('crontab', ['-l'], { timeout: 5000 }, (err, stdout) => {
-      resolve(err ? '' : stdout)
+  // POST-COMMIT. Split in two so the warning sentence stays true about WHICH artefact lags.
+  // BOTH STEPS ALWAYS RUN (Codex r20 HIGH). Returning early on the local step meant a transient
+  // activity-log failure left the crontab un-reconciled — on the very screen whose whole purpose is
+  // to change it — under a warning that talked about the audit row instead.
+  const local = await runPostCommit(async () => {
+    await logActivity({
+      entityType: 'SETTING',
+      tag: 'settings',
+      action: 'updated',
+      description: `Updated scheduled job settings (${jobs.length} jobs)`,
+    })
+  }, 'Failed to record the scheduled-job change')
+
+  // The crontab write and the audit row it owes afterwards are DIFFERENT facts, and the
+  // reconciliation reports them separately (Codex r20 MEDIUM). Folding the follow-up into the
+  // local outcome is what stops a screen sending an operator to re-apply a crontab that is
+  // already correct.
+  let schedulerFollowUpError: string | null = null
+  const scheduler = await runPostCommit(async () => {
+    const result = await reconcileCrontab()
+    schedulerFollowUpError = result.followUpError ?? null
+    return result
+  }, 'Failed to sync crontab')
+
+  return combinePostCommitOutcomes({ local, scheduler, schedulerFollowUpError })
+}
+
+export type ReconciliationPackScheduleOptionsInput = {
+  /** P0, P1 or P2; the empty string clears the phase (the scheduled pack then refuses to run: there is no default phase). */
+  phase: string
+  /** Whether scheduled runs may read WooCommerce (`--vendor-reads-only`). Off unless an operator turns it on here. */
+  vendorReads: boolean
+}
+
+/**
+ * SAVE THE SCHEDULED RECONCILIATION PACK'S TWO OWN OPTIONS (phase, vendor reads).
+ *
+ * Whether the job is on, and when it runs, are the ordinary scheduled-job rows (`saveCronJobSettings`). These two are read
+ * by the job when it fires, so saving them needs no crontab write. They are saved here, validated, rather than through the
+ * generic settings writer: the phase is a closed set, and the vendor option decides whether a scheduled run contacts a
+ * vendor, so only the exact words `true` and `false` are ever stored.
+ */
+export async function saveReconciliationPackScheduleOptions(input: ReconciliationPackScheduleOptionsInput): Promise<SettingSaveResult> {
+  await requirePermission('settings.company')
+  const phase = typeof input?.phase === 'string' ? input.phase : null
+  if (phase === null || (phase !== '' && !(PACK_SCHEDULE_PHASES as readonly string[]).includes(phase))) {
+    throw new Error('The phase must be P0, P1 or P2, or empty.')
+  }
+  if (typeof input.vendorReads !== 'boolean') throw new Error('The WooCommerce option must be on or off.')
+
+  await db.$transaction(async (tx) => {
+    await lockPackScheduleSettings(tx)
+    if (phase === '') await tx.setting.deleteMany({ where: { key: PACK_SCHEDULE_PHASE_SETTING } })
+    else {
+      await tx.setting.upsert({
+        where: { key: PACK_SCHEDULE_PHASE_SETTING },
+        create: { key: PACK_SCHEDULE_PHASE_SETTING, value: serializeSettingValue(PACK_SCHEDULE_PHASE_SETTING, phase) },
+        update: { value: serializeSettingValue(PACK_SCHEDULE_PHASE_SETTING, phase) },
+      })
+    }
+    const vendor = String(input.vendorReads)
+    await tx.setting.upsert({
+      where: { key: PACK_SCHEDULE_VENDOR_READS_SETTING },
+      create: { key: PACK_SCHEDULE_VENDOR_READS_SETTING, value: serializeSettingValue(PACK_SCHEDULE_VENDOR_READS_SETTING, vendor) },
+      update: { value: serializeSettingValue(PACK_SCHEDULE_VENDOR_READS_SETTING, vendor) },
     })
   })
 
-  const START_MARKER = '# --- OTI CRON START ---'
-  const END_MARKER = '# --- OTI CRON END ---'
-  const startIdx = existingCrontab.indexOf(START_MARKER)
-  const endIdx = existingCrontab.indexOf(END_MARKER)
+  const local = await runPostCommit(async () => {
+    await logActivity({
+      entityType: 'SETTING',
+      tag: 'settings',
+      action: 'updated',
+      description: `Updated scheduled reconciliation pack options (phase ${phase === '' ? 'cleared' : phase}, WooCommerce reads ${input.vendorReads ? 'on' : 'off'})`,
+    })
+  }, 'Failed to record the scheduled reconciliation pack change')
+  return combinePostCommitOutcomes({ local, scheduler: { status: 'ok' } })
+}
 
-  let before = ''
-  let after = ''
+export type CrontabDriftStatus = OtiCrontabStatus & {
+  /** OS user whose crontab the app manages (the service user). */
+  osUser: string
+  /** Runtime-env mode only: does the .env pipeline still yield the ACTIVE secret? null otherwise. */
+  runtimeSecretMatches: boolean | null
+  /**
+   * THE READ ITSELF DID NOT RESOLVE (o3d-p9dq, Codex r29 HIGH #1). Non-null means every other
+   * field below it describes an EMPTY STRING this process invented, not the crontab: `blockPresent`
+   * is false because nothing was read, not because nothing is there. The caller must render this
+   * instead of the drift warnings, or it tells the operator their managed block is missing — and
+   * sends them to press the one button that used to overwrite the crontab it could not read.
+   */
+  readError: string | null
+  /** Container mode: cron runs on the host and this process cannot read or write it, so the crontab questions do not apply. */
+  hostManaged?: true
+  /** The app is not allowed to touch the crontab here, so it is maintained by hand. `jobs` are the switched-on ones. */
+  manualCrontab?: { jobs: string[] }
+}
 
-  if (startIdx !== -1 && endIdx !== -1) {
-    before = existingCrontab.slice(0, startIdx)
-    after = existingCrontab.slice(endIdx + END_MARKER.length)
-  } else {
-    before = existingCrontab
-    if (before && !before.endsWith('\n')) before += '\n'
+async function enabledCronJobNames(): Promise<string[]> {
+  const { jobs, settings } = await readCronJobsAndSettings()
+  return describeEnabledCronJobs(jobs, settings)
+}
+
+/**
+ * Drift inspection for the scheduler settings page (ryxy): reports whether
+ * the app user's crontab has a managed block, how it sources its secret, and
+ * whether an embedded secret is STALE (the silent-401 failure mode), plus any
+ * unmanaged /api/cron/ lines that will drift outside the app's control.
+ */
+export async function getCrontabStatus(): Promise<CrontabDriftStatus> {
+  await requirePermission('settings.company')
+  if (isContainerSchedulerMode()) {
+    // Cron runs on the host and the app can neither read nor write the app user's crontab here (there is no crontab binary), so none of
+    // the drift questions below apply; the page says so instead of reporting a missing block.
+    return { ...parseOtiCrontabStatus('', await getCronSecret()), osUser: os.userInfo().username, runtimeSecretMatches: null, readError: null, hostManaged: true }
+  }
+  const [read, secret] = await Promise.all([readOwnCrontabResult(), getCronSecret()])
+  if (!read.resolved) {
+    // Report the unanswered question as unanswered. Everything a drift panel would say about a
+    // crontab nobody read is a guess, and the guess this used to make was the alarming one.
+    return {
+      ...parseOtiCrontabStatus('', secret),
+      osUser: os.userInfo().username,
+      runtimeSecretMatches: null,
+      readError: read.reason,
+      ...(isCrontabAccessDenied(read.reason) ? { manualCrontab: { jobs: await enabledCronJobNames() } } : {}),
+    }
+  }
+  const status = parseOtiCrontabStatus(read.text, secret)
+
+  // Runtime-env blocks can drift too (Codex): an edited-but-not-restarted .env
+  // or a service-manager override makes the pipeline yield a value the app no
+  // longer accepts. Re-run the emulation against the .env path the cron line
+  // ACTUALLY reads (Codex r2: checking process.cwd()/.env could report a block
+  // pointing at a stale/other path as healthy).
+  let runtimeSecretMatches: boolean | null = null
+  if (status.secretMode === 'runtime-env' && status.runtimeEnvPath && secret) {
+    const envFilePath = status.runtimeEnvPath
+    try {
+      runtimeSecretMatches = existsSync(envFilePath)
+        ? emulateRuntimeSecretExtraction(readFileSync(envFilePath, 'utf8')) === secret
+        : false
+    } catch {
+      runtimeSecretMatches = false
+    }
   }
 
-  const newCrontab = before + lines.join('\n') + '\n' + after.replace(/^\n+/, '')
-
-  // Write via `crontab -` (stdin pipe, no shell injection)
-  const result = await new Promise<{ success: boolean; error?: string }>((resolve) => {
-    const proc = execFile('crontab', ['-'], { timeout: 5000 }, (err) => {
-      if (err) {
-        resolve({ success: false, error: `crontab write failed: ${err.message}` })
-      } else {
-        resolve({ success: true })
-      }
-    })
-    proc.stdin?.write(newCrontab)
-    proc.stdin?.end()
-  })
-
-  if (result.success) {
-    await logActivity({
-      entityType: 'SYSTEM',
-      tag: 'system',
-      action: 'crontab_sync',
-      description: 'Crontab synced from scheduled jobs settings',
-    })
-  } else {
-    await logActivity({
-      entityType: 'SYSTEM',
-      tag: 'system',
-      action: 'crontab_sync',
-      level: 'ERROR',
-      description: `Crontab sync failed: ${result.error}`,
-    })
+  return {
+    ...status,
+    osUser: os.userInfo().username,
+    runtimeSecretMatches,
+    readError: null,
   }
-
-  revalidatePath('/settings/system')
-  return result
 }

@@ -1,7 +1,13 @@
 'use client'
 
-import { useState, useTransition, useRef } from 'react'
+import { PurchaseOrderEmailSetting } from '@/components/settings/purchase-order-email'
+import { DocumentNumberingPanel } from '@/components/settings/document-numbering'
+import type { DocumentNumberingOverview } from '@/app/actions/document-numbering'
+import { SalesQuoteEmailSetting } from '@/components/settings/sales-quote-email'
+import { PoApprovalThresholdSetting } from '@/components/settings/po-approval-threshold'
+import { useState, useTransition, useRef, useEffect } from 'react'
 import { useRouter } from 'next/navigation'
+import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 import {
   Building2, Palette, Hash, Mail, FileText, Upload, Loader2, Check, Trash2, Camera, Eye,
 } from 'lucide-react'
@@ -33,12 +39,17 @@ type Props = {
   org: OrganisationData
   baseCurrencyLocked: boolean
   numbering: NumberingFormats
+  documentNumbering: DocumentNumberingOverview
   email: EmailSettings
   branding: BrandingColours
   templates: DocumentTemplateData[]
   shoppingConnectors: ShoppingConnectorSummary[]
   currencies: CurrencyRow[]
   testEmailDefault: string
+  purchaseOrderEmailEnabled: boolean
+  salesQuoteEmailEnabled: boolean
+  poApprovalThreshold: string
+  baseCurrency: string
 }
 
 const TABS = [
@@ -53,6 +64,7 @@ type Tab = (typeof TABS)[number]['key']
 
 const TEMPLATE_LABELS: Record<string, string> = {
   sales_order: 'Sales Order',
+  quote: 'Quote',
   purchase_order: 'Purchase Order',
   invoice: 'Invoice',
   packing_slip: 'Packing Slip',
@@ -61,21 +73,37 @@ const TEMPLATE_LABELS: Record<string, string> = {
   manufacturing_order: 'Manufacturing Order',
 }
 
-// All IANA timezones the runtime supports (modern browsers + Node 18+).
+// The full IANA list comes from the runtime (Intl.supportedValuesOf), which differs between the server's ICU and the browser's.
+// Rendering it during hydration made the server and client <option> lists differ, so the list is read after mount; until then
+// (and on the server) only a runtime-independent fallback plus the saved zone is rendered.
 const _intl = Intl as typeof Intl & { supportedValuesOf?: (key: 'timeZone') => string[] }
-const SUPPORTED_TIMEZONES: string[] = _intl.supportedValuesOf
-  ? _intl.supportedValuesOf('timeZone')
-  : ['Europe/London', 'UTC']
+const FALLBACK_TIMEZONES: string[] = ['Europe/London', 'UTC']
 
-export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, email, branding, templates, shoppingConnectors, currencies, testEmailDefault }: Props) {
+function useTimezones(current: string): string[] {
+  const [all, setAll] = useState<string[] | null>(null)
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- client-only value read after mount so hydration markup matches
+    setAll(_intl.supportedValuesOf ? _intl.supportedValuesOf('timeZone') : FALLBACK_TIMEZONES)
+  }, [])
+  const list = all ?? FALLBACK_TIMEZONES
+  return current && !list.includes(current) ? [current, ...list] : list
+}
+
+export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, documentNumbering, email, branding, templates, shoppingConnectors, currencies, testEmailDefault, purchaseOrderEmailEnabled, poApprovalThreshold, baseCurrency, salesQuoteEmailEnabled }: Props) {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
+  const [now, setNow] = useState<Date | null>(null)
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- the clock is read after mount so the server and client markup match
+    setNow(new Date())
+  }, [])
   const [isEmailPending, startEmailTransition] = useTransition()
   const [tab, setTab] = useState<Tab>('company')
   const [saved, setSaved] = useState<string | null>(null)
 
   // --- Company details state ---
   const [co, setCo] = useState(org)
+  const timezones = useTimezones(co.timezone)
   const [logoUrl, setLogoUrl] = useState(org.logoUrl)
   const [docLogoUrl, setDocLogoUrl] = useState(org.documentLogoUrl)
   const [uploading, setUploading] = useState(false)
@@ -93,6 +121,7 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, emai
   const [em, setEm] = useState(email)
   const [testEmail, setTestEmail] = useState(testEmailDefault)
   const [emailTestResult, setEmailTestResult] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
+  const { promptReauth, stepUpDialog } = useStepUpReauth()
 
   // --- Templates state ---
   const [tpls, setTpls] = useState(templates)
@@ -176,7 +205,8 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, emai
   function handleSaveEmail() {
     startEmailTransition(async () => {
       setEmailTestResult(null)
-      const result = await saveEmailSettings(em)
+      let result = await saveEmailSettings(em)
+      if (isFreshAuthFailure(result) && (await promptReauth())) result = await saveEmailSettings(em)
       if (!result.success) {
         setEmailTestResult({ type: 'error', message: result.error ?? 'Failed to save email settings.' })
         return
@@ -215,9 +245,10 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, emai
   function coField(key: keyof OrganisationData, label: string, opts?: { type?: string; span?: number }) {
     return (
       <div className={`space-y-1.5 ${opts?.span === 2 ? 'sm:col-span-2' : ''}`}>
-        <Label className="text-xs">{label}</Label>
+        <Label htmlFor={`co-field-${key}`} className="text-xs">{label}</Label>
         {key === 'country' ? (
           <CountrySelect
+            id={`co-field-${key}`}
             value={co.country}
             onChange={(value) => setCo((p) => ({ ...p, country: value }))}
             allowBlank={false}
@@ -225,16 +256,18 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, emai
           />
         ) : key === 'timezone' ? (
           <select
+            id={`co-field-${key}`}
             value={co.timezone}
             onChange={(e) => setCo((p) => ({ ...p, timezone: e.target.value }))}
             className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
           >
-            {SUPPORTED_TIMEZONES.map((tz) => (
+            {timezones.map((tz) => (
               <option key={tz} value={tz}>{tz}</option>
             ))}
           </select>
         ) : (
           <Input
+            id={`co-field-${key}`}
             type={opts?.type ?? 'text'}
             value={(co[key] as string) ?? ''}
             onChange={(e) => setCo((p) => ({ ...p, [key]: e.target.value || null }))}
@@ -247,6 +280,7 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, emai
 
   return (
     <div className="space-y-6 max-w-4xl">
+      {stepUpDialog}
       <div>
         <h1 className="text-2xl font-semibold">Company Settings</h1>
         <p className="mt-1 text-sm text-muted-foreground">
@@ -299,6 +333,7 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, emai
                   onClick={() => fileRef.current?.click()}
                   className="absolute inset-0 flex items-center justify-center bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
                   disabled={uploading}
+                  aria-label="Upload icon"
                 >
                   {uploading ? <Loader2 className="h-5 w-5 text-white animate-spin" /> : <Camera className="h-5 w-5 text-white" />}
                 </button>
@@ -332,6 +367,7 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, emai
                   onClick={() => docFileRef.current?.click()}
                   className="absolute inset-0 flex items-center justify-center bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
                   disabled={uploadingDoc}
+                  aria-label="Upload document logo"
                 >
                   {uploadingDoc ? <Loader2 className="h-5 w-5 text-white animate-spin" /> : <Camera className="h-5 w-5 text-white" />}
                 </button>
@@ -358,8 +394,8 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, emai
             {coField('vatNumber', 'VAT Number')}
             {coField('companyNumber', 'Company Number')}
             <div className="space-y-1.5">
-              <Label className="text-xs">Base Currency</Label>
-              <select
+              <Label htmlFor="co-base-currency" className="text-xs">Base Currency</Label>
+              <select id="co-base-currency"
                 value={co.baseCurrency}
                 onChange={(e) => setCo((p) => ({ ...p, baseCurrency: e.target.value }))}
                 className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm font-mono"
@@ -479,8 +515,8 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, emai
           <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground mb-2">Core Documents</h3>
           <div className="space-y-1 overflow-x-auto">
             {(() => {
-              const ymd = new Date().toISOString().slice(0, 10).replace(/-/g, '')
-              const year = new Date().getFullYear()
+              const ymd = now ? now.toISOString().slice(0, 10).replace(/-/g, '') : 'YYYYMMDD'
+              const year = now ? now.getFullYear() : 'YYYY'
               const rows: {
                 label: string
                 key: 'so_prefix' | 'po_prefix' | 'inv_prefix' | 'cn_prefix'
@@ -519,8 +555,8 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, emai
                     <div className="text-[11px] text-muted-foreground">{r.description}</div>
                   </div>
                   <div className="space-y-1">
-                    <Label className="text-xs">Prefix</Label>
-                    <Input
+                    <Label htmlFor={`co-prefix-${r.key}`} className="text-xs">Prefix</Label>
+                    <Input id={`co-prefix-${r.key}`}
                       value={num[r.key]}
                       onChange={(e) => setNum((p) => ({ ...p, [r.key]: e.target.value }))}
                       className="h-8 w-32 text-xs font-mono"
@@ -560,8 +596,8 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, emai
                     <div className="text-[11px] text-muted-foreground">Order and invoice numbers for imported orders</div>
                   </div>
                   <div className="space-y-1">
-                    <Label className="text-xs">Order Prefix</Label>
-                    <Input
+                    <Label htmlFor={`co-order-prefix-${c.id}`} className="text-xs">Order Prefix</Label>
+                    <Input id={`co-order-prefix-${c.id}`}
                       value={cp.orderPrefix}
                       onChange={(e) =>
                         setNum((p) => ({
@@ -574,8 +610,8 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, emai
                     />
                   </div>
                   <div className="space-y-1">
-                    <Label className="text-xs">Invoice Prefix</Label>
-                    <Input
+                    <Label htmlFor={`co-invoice-prefix-${c.id}`} className="text-xs">Invoice Prefix</Label>
+                    <Input id={`co-invoice-prefix-${c.id}`}
                       value={cp.invPrefix}
                       onChange={(e) =>
                         setNum((p) => ({
@@ -603,6 +639,7 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, emai
           </div>
         </Card>
       )}
+      {tab === 'numbering' && <DocumentNumberingPanel overview={documentNumbering} />}
 
       {/* ---- Email ---- */}
       {tab === 'email' && (
@@ -612,16 +649,16 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, emai
           </p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-lg">
             <div className="space-y-1.5 sm:col-span-2">
-              <Label className="text-xs">SMTP Host</Label>
-              <Input value={em.smtp_host} onChange={(e) => setEm((p) => ({ ...p, smtp_host: e.target.value }))} className="h-9" placeholder="smtp.example.com" />
+              <Label htmlFor="co-smtp-host" className="text-xs">SMTP Host</Label>
+              <Input id="co-smtp-host" value={em.smtp_host} onChange={(e) => setEm((p) => ({ ...p, smtp_host: e.target.value }))} className="h-9" placeholder="smtp.example.com" />
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">Port</Label>
-              <Input value={em.smtp_port} onChange={(e) => setEm((p) => ({ ...p, smtp_port: e.target.value }))} className="h-9" placeholder="587" />
+              <Label htmlFor="co-port" className="text-xs">Port</Label>
+              <Input id="co-port" value={em.smtp_port} onChange={(e) => setEm((p) => ({ ...p, smtp_port: e.target.value }))} className="h-9" placeholder="587" />
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">Security</Label>
-              <select
+              <Label htmlFor="co-security" className="text-xs">Security</Label>
+              <select id="co-security"
                 value={em.smtp_secure}
                 onChange={(e) => setEm((p) => ({ ...p, smtp_secure: e.target.value }))}
                 className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
@@ -632,48 +669,48 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, emai
               </select>
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">Username</Label>
-              <Input value={em.smtp_user} onChange={(e) => setEm((p) => ({ ...p, smtp_user: e.target.value }))} className="h-9" autoComplete="off" />
+              <Label htmlFor="co-username" className="text-xs">Username</Label>
+              <Input id="co-username" value={em.smtp_user} onChange={(e) => setEm((p) => ({ ...p, smtp_user: e.target.value }))} className="h-9" autoComplete="off" />
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">Password</Label>
-              <Input type="password" value={em.smtp_pass} onChange={(e) => setEm((p) => ({ ...p, smtp_pass: e.target.value }))} className="h-9" autoComplete="off" />
+              <Label htmlFor="co-password" className="text-xs">Password</Label>
+              <Input id="co-password" type="password" value={em.smtp_pass} onChange={(e) => setEm((p) => ({ ...p, smtp_pass: e.target.value }))} className="h-9" autoComplete="off" />
             </div>
             <div className="sm:col-span-2 border-t pt-3 mt-1" />
             <div className="space-y-1.5">
-              <Label className="text-xs">From Name</Label>
-              <Input value={em.from_name} onChange={(e) => setEm((p) => ({ ...p, from_name: e.target.value }))} className="h-9" placeholder="onetwoInventory" />
+              <Label htmlFor="co-from-name" className="text-xs">From Name</Label>
+              <Input id="co-from-name" value={em.from_name} onChange={(e) => setEm((p) => ({ ...p, from_name: e.target.value }))} className="h-9" placeholder="onetwoInventory" />
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">From Email</Label>
-              <Input type="email" value={em.from_email} onChange={(e) => setEm((p) => ({ ...p, from_email: e.target.value }))} className="h-9" placeholder="accounts@yourdomain.com" />
+              <Label htmlFor="co-from-email" className="text-xs">From Email</Label>
+              <Input id="co-from-email" type="email" value={em.from_email} onChange={(e) => setEm((p) => ({ ...p, from_email: e.target.value }))} className="h-9" placeholder="accounts@yourdomain.com" />
             </div>
             <div className="space-y-1.5 sm:col-span-2">
-              <Label className="text-xs">Reply-To</Label>
-              <Input type="email" value={em.reply_to} onChange={(e) => setEm((p) => ({ ...p, reply_to: e.target.value }))} className="h-9" placeholder="Optional" />
+              <Label htmlFor="co-reply-to" className="text-xs">Reply-To</Label>
+              <Input id="co-reply-to" type="email" value={em.reply_to} onChange={(e) => setEm((p) => ({ ...p, reply_to: e.target.value }))} className="h-9" placeholder="Optional" />
             </div>
             <div className="sm:col-span-2 border-t pt-3 mt-1" />
             <p className="sm:col-span-2 text-xs text-muted-foreground">Department email addresses — shown on documents as the contact for queries.</p>
             <div className="space-y-1.5">
-              <Label className="text-xs">Sales Email</Label>
-              <Input type="email" value={em.sales_email} onChange={(e) => setEm((p) => ({ ...p, sales_email: e.target.value }))} className="h-9" placeholder="sales@yourdomain.com" />
+              <Label htmlFor="co-sales-email" className="text-xs">Sales Email</Label>
+              <Input id="co-sales-email" type="email" value={em.sales_email} onChange={(e) => setEm((p) => ({ ...p, sales_email: e.target.value }))} className="h-9" placeholder="sales@yourdomain.com" />
               <p className="text-xs text-muted-foreground">Shown on invoices, sales orders, credit notes, packing slips</p>
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">Purchases Email</Label>
-              <Input type="email" value={em.purchases_email} onChange={(e) => setEm((p) => ({ ...p, purchases_email: e.target.value }))} className="h-9" placeholder="purchasing@yourdomain.com" />
+              <Label htmlFor="co-purchases-email" className="text-xs">Purchases Email</Label>
+              <Input id="co-purchases-email" type="email" value={em.purchases_email} onChange={(e) => setEm((p) => ({ ...p, purchases_email: e.target.value }))} className="h-9" placeholder="purchasing@yourdomain.com" />
               <p className="text-xs text-muted-foreground">Shown on purchase orders and RFQs</p>
             </div>
             <div className="space-y-1.5 sm:col-span-2">
-              <Label className="text-xs">Support Email</Label>
-              <Input type="email" value={em.support_email} onChange={(e) => setEm((p) => ({ ...p, support_email: e.target.value }))} className="h-9" placeholder="support@yourdomain.com" />
+              <Label htmlFor="co-support-email" className="text-xs">Support Email</Label>
+              <Input id="co-support-email" type="email" value={em.support_email} onChange={(e) => setEm((p) => ({ ...p, support_email: e.target.value }))} className="h-9" placeholder="support@yourdomain.com" />
               <p className="text-xs text-muted-foreground">General support contact</p>
             </div>
           </div>
           <div className="mt-4 grid grid-cols-1 gap-3 max-w-lg">
             <div className="space-y-1.5">
-              <Label className="text-xs">Test Email Recipient</Label>
-              <Input
+              <Label htmlFor="co-test-email-recipient" className="text-xs">Test Email Recipient</Label>
+              <Input id="co-test-email-recipient"
                 type="email"
                 value={testEmail}
                 onChange={(e) => setTestEmail(e.target.value)}
@@ -708,6 +745,28 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, emai
           <p className="text-sm text-muted-foreground">
             Customise header notes, footer text, terms, and display options for each document type.
           </p>
+          <Card className="p-4">
+            <h3 className="text-sm font-semibold mb-1">Email purchase orders to suppliers</h3>
+            <p className="text-xs text-muted-foreground mb-3">
+              Whether Confirm &amp; Send PO and Email PO send the PO PDF to the supplier. Off by default.
+            </p>
+            <PurchaseOrderEmailSetting currentValue={purchaseOrderEmailEnabled ? 'true' : 'false'} />
+          </Card>
+          <Card className="p-4">
+            <h3 className="text-sm font-semibold mb-1">Email quotes to customers</h3>
+            <p className="text-xs text-muted-foreground mb-3">
+              Whether Send quote emails the quote PDF to the customer. Off by default; with it off a quote can only be downloaded as a PDF.
+            </p>
+            <SalesQuoteEmailSetting currentValue={salesQuoteEmailEnabled ? 'true' : 'false'} />
+          </Card>
+          <Card className="p-4">
+            <h3 className="text-sm font-semibold mb-1">Purchase order approval threshold</h3>
+            <p className="text-xs text-muted-foreground mb-3">
+              A goods purchase order whose total, ex VAT and in {baseCurrency}, is at or above this amount must be approved by a user with the purchase approval permission
+              (not the order&apos;s creator) before it can be sent to the supplier. Leave blank (or 0) for no approval gate. Blank by default.
+            </p>
+            <PoApprovalThresholdSetting currentValue={poApprovalThreshold} baseCurrency={baseCurrency} />
+          </Card>
           {tpls.map((tpl) => {
             const isEditing = editingTpl === tpl.type
             return (
@@ -794,15 +853,17 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, emai
                         <Switch checked={tpl.showVat} onCheckedChange={(v) => updateTpl(tpl.type, 'showVat', v)} />
                         Show VAT
                       </label>
-                      <label className="flex items-center gap-2 text-xs">
-                        <Switch checked={tpl.showPaymentTerms} onCheckedChange={(v) => updateTpl(tpl.type, 'showPaymentTerms', v)} />
-                        Show Payment Terms
-                      </label>
+                      {tpl.type !== 'quote' && (
+                        <label className="flex items-center gap-2 text-xs">
+                          <Switch checked={tpl.showPaymentTerms} onCheckedChange={(v) => updateTpl(tpl.type, 'showPaymentTerms', v)} />
+                          Show Payment Terms
+                        </label>
+                      )}
                     </div>
-                    {tpl.showPaymentTerms && (
+                    {tpl.type !== 'quote' && tpl.showPaymentTerms && (
                       <div className="space-y-1.5 max-w-xs">
-                        <Label className="text-xs">Payment Terms Text</Label>
-                        <Input
+                        <Label htmlFor={`co-payment-terms-${tpl.type}`} className="text-xs">Payment Terms Text</Label>
+                        <Input id={`co-payment-terms-${tpl.type}`}
                           value={tpl.paymentTermsText}
                           onChange={(e) => updateTpl(tpl.type, 'paymentTermsText', e.target.value)}
                           className="h-8 text-xs"

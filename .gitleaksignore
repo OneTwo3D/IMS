@@ -1,0 +1,36 @@
+# Suppress reviewed false positives (narrow, per-finding fingerprints only).
+# These are deterministic idempotency-key test values in accounting-event tests,
+# confirmed not to be credentials. Do NOT broaden to a path/rule exclusion — new
+# or different secrets produce different fingerprints and must still fail the gate.
+a9b95f858ff43001af527147f8812bbe70612ab7:tests/domain/accounting/accounting-event.test.ts:generic-api-key:62
+7a5e92d878a80bcd0e7f49e529d0342c9fd2ef76:tests/domain/accounting/accounting-event.test.ts:generic-api-key:41
+# o3d-6ldlj: a test variable named completionKey2 (an outbox idempotency key built from a fake order id), not a credential.
+90a3d71134be9aed3fcaefcedb599be0f48d5b32:tests/concurrency/wc-order-status-jobs.concurrent.test.ts:generic-api-key:1096
+# o3d-31qrv: a placeholder multi-line value in a re-run test fixture (armor-header-shaped words around fake text), not a key; the fixture no longer contains it.
+04e46121af939da1790ed5c05e26b5432ac6682c:tests/scripts/env-rewrite-preservation.test.ts:private-key:176
+# o3d-kb3dq: a canary SAMPLE of the shape `curl -u user:pass` in the argv census's own rule test (the census exists to catch that shape); no real credential. The line no longer has the literal form.
+1afaaa1b3aa026b4d8920142793c10c58fd0ff13:tests/scripts/installer-secrets-argv.test.ts:curl-auth-user:219
+# o3d-kb3dq round 4: a canary SAMPLE of an unrecognised bearer-header cron line in the rewrite's refusal tests (the rewrite exists to refuse that shape); no real credential. Later lines build it by concatenation.
+f592b26a762a25caf541b7b0bc1706005c847225:tests/scripts/installer-secrets-argv.test.ts:curl-auth-header:570
+f592b26a762a25caf541b7b0bc1706005c847225:tests/scripts/cron-bearer-rewrite-upgrade-paths.test.ts:curl-auth-header:536
+# First-load apply runner tests: fixture order references (`orderKey: 'ZQSENT-PO-...'`) and key comparisons in synthetic tests; invented values, no credential. Later commits use named constants.
+66375dd5f56e631a2ffe03bcc9db20ad254b6b2c:tests/first-load/apply-helpers.ts:generic-api-key:56
+66375dd5f56e631a2ffe03bcc9db20ad254b6b2c:tests/first-load/apply-helpers.ts:generic-api-key:57
+66375dd5f56e631a2ffe03bcc9db20ad254b6b2c:tests/first-load/apply-helpers.ts:generic-api-key:58
+66375dd5f56e631a2ffe03bcc9db20ad254b6b2c:tests/first-load/apply-fingerprint.test.ts:generic-api-key:67
+66375dd5f56e631a2ffe03bcc9db20ad254b6b2c:tests/first-load/apply-fingerprint.test.ts:generic-api-key:95
+# Test-only fake cron secret ('0123456789') for the crontab builder in the reconciliation-pack schedule tests;
+# replaced by 'sekrit' in the next commit. Not a credential.
+bb4e9ee6f7a56110612dc1402384317f821f3495:tests/ops/reconciliation-pack-schedule-cron.test.ts:generic-api-key:21
+# WooCommerce shipping-line meta fixtures (an informational rate id under a key-named property) in the first commit of the courier-key change, not secrets; later commits build them through a helper.
+2635012e0186d3d7f48dc25bc1b7d7f0e7f9508f:tests/mintsoft-courier-key.test.ts:generic-api-key:122
+2635012e0186d3d7f48dc25bc1b7d7f0e7f9508f:tests/concurrency/mintsoft-courier-key-import.concurrent.test.ts:generic-api-key:69
+# Fake WooCommerce order-key fixture in the erasure raw-payload test (asserts the key is removed); not a credential.
+6d060c0fa0a9eacf0a002919ec7dc805404b5631:tests/concurrency/erasure-raw-payloads.concurrent.test.ts:generic-api-key:161
+# Reviewed false positive: the NAME of a settings row ("eu_vat_refund182_held_count") in the EU VAT declaration, not a credential.
+655f95b69cdd6306e356546fbe08674ac6a7b4be:lib/tax/eu-vat-seed.json:generic-api-key:52
+# Synthetic --plan-token test value (MSA- + zeros) in a superseded PR commit; the head builds it at runtime.
+a3a72f4a3cb753944091c95146496dfd82abcc55:tests/first-load/mintsoft-archive.test.ts:generic-api-key:114
+5d5ba78e7068622a583043b67fc63122af495d23:tests/returns-in-transit-action-gates.test.ts:generic-api-key:40
+# Synthetic first-load PO row (fake supplier/SKU data) in a superseded PR commit; the head marks the line gitleaks:allow.
+ae0b4d80351640dd321e1bae775dfbcd6de30815:tests/first-load/zero-cost-po-line.test.ts:generic-api-key:23

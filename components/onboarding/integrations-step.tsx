@@ -1,10 +1,12 @@
 'use client'
 
+import { ACCOUNTING_CONNECTORS } from '@/lib/connectors/accounting-registry'
 import { useEffect, useState } from 'react'
+import { useRenderSync, useResyncedState } from '@/lib/react/use-render-sync'
 import { useRouter, useSearchParams } from 'next/navigation'
 import {
-  Boxes, BookOpen, Calculator, CalendarClock, Check, ExternalLink,
-  Loader2, ShoppingCart, Store,
+  BookOpen, CalendarClock, Check, ExternalLink,
+  Loader2, ShoppingCart,
 } from 'lucide-react'
 import Link from 'next/link'
 import { Button } from '@/components/ui/button'
@@ -13,45 +15,45 @@ import { Label } from '@/components/ui/label'
 import { Card } from '@/components/ui/card'
 import { Switch } from '@/components/ui/switch'
 import { useStepUpReauth, isFreshAuthFailure, type MaybeFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
-import { saveShoppingConnectorCredentials, saveShopifyConnectorCredentials } from '@/app/actions/shopping-sync'
+import { saveShoppingConnectorCredentials } from '@/app/actions/shopping-sync'
 import { connectAccountingConnector, saveAccountingConnectionSettings } from '@/app/actions/accounting-sync'
-import { saveMintsoftConnectionSettings } from '@/app/actions/mintsoft-sync'
 import { saveOnboardingPluginState } from '@/app/actions/onboarding'
+import {
+  resolvePluginSelectionSaveView,
+  type PluginSelectionSaveView,
+} from '@/lib/domain/integrations/plugin-save-outcome'
+import { WmsOnboardingConnection } from '@/components/onboarding/wms-onboarding-connection'
 import type { IntegrationPluginState } from '@/lib/integration-plugins'
-import type { ShoppingConnectorCredentials, ShopifyConnectorCredentials } from '@/app/actions/shopping-sync'
-import type { AccountingConnectionStatus, AccountingConnectorId, AccountingConnectorSettingsMasked } from '@/app/actions/accounting-sync'
-import type { MintsoftOnboardingConnectionData } from '@/app/actions/mintsoft-sync'
+import { WMS_CONNECTOR_IDS } from '@/lib/connectors/wms/types'
+import type { ShoppingConnectorCredentials } from '@/app/actions/shopping-sync'
+import type { AccountingConnectionStatus, AccountingConnectorSettingsMasked } from '@/app/actions/accounting-sync'
+import type { WmsOnboardingConnectionData } from '@/app/actions/wms-onboarding'
 import type { PublicAppUrlInfo } from '@/lib/public-app-url'
 
 type Props = {
   pluginState: IntegrationPluginState
   wcCredentials: ShoppingConnectorCredentials
-  shopifyCredentials: ShopifyConnectorCredentials
   accountingSettings: AccountingConnectorSettingsMasked
   accountingStatus: AccountingConnectionStatus
-  mintsoftConnection: MintsoftOnboardingConnectionData
+  wmsConnection: WmsOnboardingConnectionData
   publicAppUrlInfo: PublicAppUrlInfo
   onPluginStateChange: (state: IntegrationPluginState) => void
   onConnectionStateChange: (state: {
     wc?: boolean
-    shopify?: boolean
     accounting?: boolean
-    mintsoft?: boolean
+    wms?: boolean
   }) => void
-  onReadyChange: (ready: boolean) => void
 }
 
 export function IntegrationsStep({
   pluginState: initialPluginState,
   wcCredentials: initialWcCreds,
-  shopifyCredentials: initialShopifyCreds,
   accountingSettings: initialAccountingSettings,
   accountingStatus: initialAccountingStatus,
-  mintsoftConnection: initialMintsoftConnection,
+  wmsConnection,
   publicAppUrlInfo,
   onPluginStateChange,
   onConnectionStateChange,
-  onReadyChange,
 }: Props) {
   const router = useRouter()
   const searchParams = useSearchParams()
@@ -67,12 +69,18 @@ export function IntegrationsStep({
     return result
   }
 
-  const [plugins, setPlugins] = useState(initialPluginState)
+  const [plugins, setPlugins] = useResyncedState(initialPluginState)
   const [error, setError] = useState('')
+  /**
+   * o3d-osl8 round 7, finding 1. Its own state, deliberately not `error`: the connector selection
+   * IS SAVED when this is set, and rendering it in the same red line as "your save was rejected"
+   * would tell the operator the opposite of what happened. Shown alongside the (unchanged, new)
+   * switches, with the recovery that actually applies.
+   */
+  const [schedulerWarning, setSchedulerWarning] = useState('')
   const [savingPlugins, setSavingPlugins] = useState(false)
   const [savingWc, setSavingWc] = useState(false)
-  const [savingShopify, setSavingShopify] = useState(false)
-  const [savingMintsoft, setSavingMintsoft] = useState(false)
+  const [wmsBusy, setWmsBusy] = useState(false)
   const [savingAccountingConnection, setSavingAccountingConnection] = useState(false)
   const [connectingAccounting, setConnectingAccounting] = useState(false)
 
@@ -83,69 +91,37 @@ export function IntegrationsStep({
   const [wcSaved, setWcSaved] = useState(false)
   const [wcMessage, setWcMessage] = useState('')
 
-  // Shopify credentials
-  const [shopifyDomain, setShopifyDomain] = useState(initialShopifyCreds.storeDomain)
-  const [shopifyToken, setShopifyToken] = useState(initialShopifyCreds.accessTokenMasked ? '' : initialShopifyCreds.adminApiAccessToken)
-  const [shopifyWebhookSecret, setShopifyWebhookSecret] = useState(initialShopifyCreds.webhookSecretMasked ? '' : initialShopifyCreds.webhookSecret)
-  const [shopifySaved, setShopifySaved] = useState(false)
-  const [shopifyMessage, setShopifyMessage] = useState('')
-
-  // Mintsoft credentials
-  const [mintsoftBaseUrl, setMintsoftBaseUrl] = useState(initialMintsoftConnection.connection.baseUrl)
-  const [mintsoftUsername, setMintsoftUsername] = useState(initialMintsoftConnection.connection.username)
-  const [mintsoftPassword, setMintsoftPassword] = useState(initialMintsoftConnection.connection.passwordMasked ? '' : initialMintsoftConnection.connection.password)
-  const [mintsoftWebhookSecret, setMintsoftWebhookSecret] = useState(initialMintsoftConnection.connection.webhookSecretMasked ? '' : initialMintsoftConnection.connection.webhookSecret)
-  const [mintsoftOrderLookupConnector, setMintsoftOrderLookupConnector] = useState(initialMintsoftConnection.connection.orderLookupConnector)
-  const [mintsoftSaved, setMintsoftSaved] = useState(false)
-  const [mintsoftMessage, setMintsoftMessage] = useState('')
 
   // Accounting credentials
-  const [acClientId, setAcClientId] = useState(initialAccountingSettings.client_id ?? initialAccountingSettings.xero_client_id ?? initialAccountingSettings.quickbooks_client_id ?? '')
+  const [acClientId, setAcClientId] = useState(initialAccountingSettings.client_id ?? initialAccountingSettings.xero_client_id ?? '')
   const [acClientSecret, setAcClientSecret] = useState(
     initialAccountingSettings.secretMasked
       ? ''
-      : (initialAccountingSettings.client_secret ?? initialAccountingSettings.xero_client_secret ?? initialAccountingSettings.quickbooks_client_secret ?? ''),
+      : (initialAccountingSettings.client_secret ?? initialAccountingSettings.xero_client_secret ?? ''),
   )
   const [acSaved, setAcSaved] = useState(false)
   const [accountingMessage, setAccountingMessage] = useState('')
   const [accountingConnectedLocal, setAccountingConnectedLocal] = useState(initialAccountingStatus.connected)
 
-  useEffect(() => {
-    setPlugins(initialPluginState)
-  }, [initialPluginState])
-
-  useEffect(() => {
+  // Re-sync the editable copies when router.refresh() hands in fresh server props.
+  useRenderSync([initialWcCreds], () => {
     setWcUrl(initialWcCreds.url)
     setWcKey(initialWcCreds.key)
     setWcSecret(initialWcCreds.secretMasked ? '' : initialWcCreds.secret)
-  }, [initialWcCreds])
+  })
 
-  useEffect(() => {
-    setShopifyDomain(initialShopifyCreds.storeDomain)
-    setShopifyToken(initialShopifyCreds.accessTokenMasked ? '' : initialShopifyCreds.adminApiAccessToken)
-    setShopifyWebhookSecret(initialShopifyCreds.webhookSecretMasked ? '' : initialShopifyCreds.webhookSecret)
-  }, [initialShopifyCreds])
-
-  useEffect(() => {
-    setMintsoftBaseUrl(initialMintsoftConnection.connection.baseUrl)
-    setMintsoftUsername(initialMintsoftConnection.connection.username)
-    setMintsoftPassword(initialMintsoftConnection.connection.passwordMasked ? '' : initialMintsoftConnection.connection.password)
-    setMintsoftWebhookSecret(initialMintsoftConnection.connection.webhookSecretMasked ? '' : initialMintsoftConnection.connection.webhookSecret)
-    setMintsoftOrderLookupConnector(initialMintsoftConnection.connection.orderLookupConnector)
-  }, [initialMintsoftConnection])
-
-  useEffect(() => {
-    setAcClientId(initialAccountingSettings.client_id ?? initialAccountingSettings.xero_client_id ?? initialAccountingSettings.quickbooks_client_id ?? '')
+  useRenderSync([initialAccountingSettings], () => {
+    setAcClientId(initialAccountingSettings.client_id ?? initialAccountingSettings.xero_client_id ?? '')
     setAcClientSecret(
       initialAccountingSettings.secretMasked
         ? ''
-        : (initialAccountingSettings.client_secret ?? initialAccountingSettings.xero_client_secret ?? initialAccountingSettings.quickbooks_client_secret ?? ''),
+        : (initialAccountingSettings.client_secret ?? initialAccountingSettings.xero_client_secret ?? ''),
     )
-  }, [initialAccountingSettings])
+  })
 
-  useEffect(() => {
+  useRenderSync([initialAccountingStatus.connected], () => {
     setAccountingConnectedLocal(initialAccountingStatus.connected)
-  }, [initialAccountingStatus.connected])
+  })
 
   const accountingSuccess = searchParams.get('accounting_success')
   const accountingCallbackError = searchParams.get('accounting_error')
@@ -153,6 +129,7 @@ export function IntegrationsStep({
   useEffect(() => {
     if (!accountingSuccess && !accountingCallbackError) return
 
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- syncs UI to the OAuth callback query params (external URL state), then refreshes the route, so it must run as an effect
     setConnectingAccounting(false)
     setSavingAccountingConnection(false)
 
@@ -178,8 +155,7 @@ export function IntegrationsStep({
       setSavingAccountingConnection(false)
       setSavingPlugins(false)
       setSavingWc(false)
-      setSavingShopify(false)
-      setSavingMintsoft(false)
+      setWmsBusy(false)
     }
 
     window.addEventListener('pageshow', resetTransientBusyState)
@@ -188,37 +164,72 @@ export function IntegrationsStep({
 
   function buildNextPlugins(current: IntegrationPluginState, key: keyof IntegrationPluginState, value: boolean): IntegrationPluginState {
     const next = { ...current, [key]: value }
-    if (key === 'woocommerce' && value) next.shopify = false
-    if (key === 'shopify' && value) next.woocommerce = false
-    if (key === 'xero' && value) next.quickbooks = false
-    if (key === 'quickbooks' && value) next.xero = false
+    // This is the OPTIMISTIC local copy only — the binding rule is `INTEGRATION_PLUGIN_EXCLUSIVITY_GROUPS`, evaluated by both writers under
+    // the selection lock against the state the write RESULTS in. With one accounting connector
+    // registered there is no pair to mirror here; a second one restores a group entry, and this
+    // function then has to mirror it again or the screen will optimistically show a state the
+    // writer will refuse.
     return next
   }
 
-  async function persistPlugins(nextPlugins: IntegrationPluginState, previousPlugins?: IntegrationPluginState) {
+  /**
+   * o3d-osl8 round 7, finding 1: THE ROLLBACK IS ONLY LEGAL FOR A REFUSAL.
+   *
+   * `saveOnboardingPluginState` commits every plugin flag in one locked transaction and only then
+   * reconciles the crontab. Its old `{ success: false }` covered both halves of that, and this
+   * function restored `previousPlugins` for either — so a scheduler failure left the wizard showing
+   * the OLD connector while the database, the runtime module gates and the next server render all
+   * used the NEW one. During an accounting-connector switch that is the dangerous direction: the
+   * operator believes one connector is still selected while another is what dispatches.
+   *
+   * The decision is now `resolvePluginSelectionSaveView`'s — pure, exhaustive over all four
+   * outcomes (including the REJECTION, which is not a refusal), and testable on its own. This
+   * function only applies what it returns.
+   */
+  function applySaveView(view: PluginSelectionSaveView) {
+    setPlugins(view.plugins)
+    setError(view.error)
+    setSchedulerWarning(view.schedulerWarning)
+    if (view.committed) onPluginStateChange(view.plugins)
+    return view.committed
+  }
+
+  async function persistPlugins(nextPlugins: IntegrationPluginState, previousPlugins: IntegrationPluginState) {
     const result = await saveOnboardingPluginState(nextPlugins)
-    if (!result.success) {
-      setError(result.error ?? 'Failed to save plugin settings')
-      if (previousPlugins) setPlugins(previousPlugins)
-      return false
-    }
-    onPluginStateChange(nextPlugins)
-    return true
+    return applySaveView(resolvePluginSelectionSaveView({
+      attempt: { kind: 'result', result },
+      requested: nextPlugins,
+      previous: previousPlugins,
+    }))
   }
 
   function togglePlugin(key: keyof IntegrationPluginState, value: boolean) {
-    if (savingPlugins || savingWc || savingShopify || savingMintsoft || savingAccountingConnection || connectingAccounting) return
+    if (savingPlugins || savingWc || wmsBusy || savingAccountingConnection || connectingAccounting) return
     const previousPlugins = plugins
     const nextPlugins = buildNextPlugins(previousPlugins, key, value)
     setError('')
+    setSchedulerWarning('')
     setPlugins(nextPlugins)
     setSavingPlugins(true)
     void (async () => {
       try {
         await persistPlugins(nextPlugins, previousPlugins)
       } catch (e) {
-        setPlugins(previousPlugins)
-        setError(e instanceof Error ? e.message : 'Failed to save')
+        // THE OUTCOME IS UNKNOWN, so the switches are NOT rolled back (round 7, finding 1, applied
+        // to the reject path as well as the return path). A rejected server action is a permission
+        // gate throwing, a transaction aborting — or a TRANSPORT failure that lost the reply after
+        // the write committed. Restoring `previousPlugins` asserts the first two; it is a claim
+        // this component cannot make, and it is wrong exactly when it matters.
+        //
+        // Nothing is refreshed here either, deliberately: `router.refresh()` reports no completion,
+        // so an automatic re-sync of these switches would be indistinguishable from them never
+        // having moved, and the operator would have no way to tell which state is stored. The
+        // instruction is explicit instead.
+        applySaveView(resolvePluginSelectionSaveView({
+          attempt: { kind: 'rejected', error: e },
+          requested: nextPlugins,
+          previous: previousPlugins,
+        }))
       } finally {
         setSavingPlugins(false)
       }
@@ -226,7 +237,7 @@ export function IntegrationsStep({
   }
 
   function handleSaveWcCredentials() {
-    if (savingPlugins || savingWc || savingShopify || savingMintsoft || savingAccountingConnection || connectingAccounting) return
+    if (savingPlugins || savingWc || wmsBusy || savingAccountingConnection || connectingAccounting) return
     setError('')
     setWcSaved(false)
     setWcMessage('')
@@ -251,69 +262,10 @@ export function IntegrationsStep({
     })()
   }
 
-  function handleSaveShopifyCredentials() {
-    if (savingPlugins || savingWc || savingShopify || savingMintsoft || savingAccountingConnection || connectingAccounting) return
-    setError('')
-    setShopifySaved(false)
-    setShopifyMessage('')
-    setSavingShopify(true)
-    void (async () => {
-      try {
-        const result = await withStepUp(() => saveShopifyConnectorCredentials(shopifyDomain, shopifyToken, shopifyWebhookSecret))
-        if (!result.success) {
-          setError(result.error ?? 'Failed to save Shopify credentials')
-          return
-        }
-        setShopifySaved(true)
-        setShopifyMessage(result.message ?? 'Connection verified and saved.')
-        onConnectionStateChange({ shopify: true })
-        router.refresh()
-        setTimeout(() => setShopifySaved(false), 2000)
-      } catch (e) {
-        setError(e instanceof Error ? e.message : 'Failed to save Shopify credentials')
-      } finally {
-        setSavingShopify(false)
-      }
-    })()
-  }
-
-  function handleSaveMintsoftConnection() {
-    if (savingPlugins || savingWc || savingShopify || savingMintsoft || savingAccountingConnection || connectingAccounting) return
-    setError('')
-    setMintsoftSaved(false)
-    setMintsoftMessage('')
-    setSavingMintsoft(true)
-    void (async () => {
-      try {
-        const result = await withStepUp(() => saveMintsoftConnectionSettings({
-          baseUrl: mintsoftBaseUrl,
-          username: mintsoftUsername,
-          password: mintsoftPassword,
-          webhookSecret: mintsoftWebhookSecret,
-          orderLookupConnector: mintsoftOrderLookupConnector,
-          active: true,
-        }))
-        if (!result.success) {
-          setError(result.error ?? 'Failed to save Mintsoft connection')
-          return
-        }
-        setMintsoftSaved(true)
-        setMintsoftMessage(result.message ?? 'Connection verified and saved.')
-        onConnectionStateChange({ mintsoft: true })
-        router.refresh()
-        setTimeout(() => setMintsoftSaved(false), 2000)
-      } catch (e) {
-        setError(e instanceof Error ? e.message : 'Failed to save Mintsoft connection')
-      } finally {
-        setSavingMintsoft(false)
-      }
-    })()
-  }
-
   function handleSaveAccountingConnection() {
-    if (savingPlugins || savingWc || savingShopify || savingMintsoft || savingAccountingConnection || connectingAccounting) return
-    const selectedAccountingConnector: AccountingConnectorId = plugins.quickbooks ? 'quickbooks' : 'xero'
-    const selectedAccountingLabel = selectedAccountingConnector === 'quickbooks' ? 'QuickBooks' : 'Xero'
+    if (savingPlugins || savingWc || wmsBusy || savingAccountingConnection || connectingAccounting) return
+    const selectedAccountingConnector = selectedAccountingDef.id
+    const selectedAccountingLabel = selectedAccountingDef.label
     setError('')
     setAcSaved(false)
     setAccountingMessage('')
@@ -338,9 +290,9 @@ export function IntegrationsStep({
   }
 
   function handleConnectAccounting() {
-    if (savingPlugins || savingWc || savingShopify || savingMintsoft || savingAccountingConnection || connectingAccounting) return
-    const selectedAccountingConnector: AccountingConnectorId = plugins.quickbooks ? 'quickbooks' : 'xero'
-    const selectedAccountingLabel = selectedAccountingConnector === 'quickbooks' ? 'QuickBooks' : 'Xero'
+    if (savingPlugins || savingWc || wmsBusy || savingAccountingConnection || connectingAccounting) return
+    const selectedAccountingConnector = selectedAccountingDef.id
+    const selectedAccountingLabel = selectedAccountingDef.label
     setError('')
     setConnectingAccounting(true)
     void (async () => {
@@ -368,44 +320,26 @@ export function IntegrationsStep({
     })()
   }
 
-  const hasShoppingConnector = plugins.woocommerce || plugins.shopify
-  const hasAccountingConnector = plugins.xero || plugins.quickbooks
-  const hasWmsConnector = plugins.mintsoft
-  const accountingLabel = plugins.quickbooks ? 'QuickBooks' : 'Xero'
+  const hasShoppingConnector = plugins.woocommerce
+  // DERIVED from the registry, so a newly registered connector is neither invisible to
+  // `hasAccountingConnector` nor mislabelled by `accountingLabel`. `selectedAccountingDef` is the ONE value the two save handlers key off, so the connector
+  // they write to and the name they put in the operator's message cannot disagree.
+  const enabledAccountingDef = ACCOUNTING_CONNECTORS.find((connector) => plugins[connector.id])
+  const hasAccountingConnector = !!enabledAccountingDef
+  const selectedAccountingDef = enabledAccountingDef ?? ACCOUNTING_CONNECTORS[0]
+  const wmsEnabled = WMS_CONNECTOR_IDS.some((id) => plugins[id])
+  const accountingLabel = selectedAccountingDef.label
   const hasPublicAppUrl = Boolean(publicAppUrlInfo.value)
   const hasSavedAccountingSecret = initialAccountingSettings.secretMasked
   const hasAccountingSecret = Boolean(acClientSecret.trim()) || hasSavedAccountingSecret
-  const busy = savingPlugins || savingWc || savingShopify || savingMintsoft || savingAccountingConnection || connectingAccounting
-  const availableMintsoftOrderLookupConnectors = [
+  const busy = savingPlugins || savingWc || wmsBusy || savingAccountingConnection || connectingAccounting
+  const availableWmsOrderLookupConnectors = [
     plugins.woocommerce ? 'woocommerce' : null,
-    plugins.shopify ? 'shopify' : null,
-  ].filter((value): value is 'woocommerce' | 'shopify' => value !== null)
-  const mintsoftOrderLookupRequired = availableMintsoftOrderLookupConnectors.length > 1
+  ].filter((value): value is 'woocommerce' => value !== null)
   const wcConnected = wcSaved || (!!initialWcCreds.url && !!initialWcCreds.key && initialWcCreds.secretMasked)
-  const shopifyConnected = shopifySaved || (!!initialShopifyCreds.storeDomain && initialShopifyCreds.accessTokenMasked)
   const accountingConnected = accountingConnectedLocal || initialAccountingStatus.connected
-  const mintsoftConnected = mintsoftSaved || initialMintsoftConnection.status.configured
   const wcConnectedLabel = wcUrl.trim() || initialWcCreds.url || 'WooCommerce store'
-  const shopifyConnectedLabel = shopifyDomain.trim() || initialShopifyCreds.storeDomain || 'Shopify store'
   const accountingConnectedLabel = initialAccountingStatus.tenantName || accountingLabel
-  const mintsoftConnectedLabel = mintsoftUsername.trim() || mintsoftBaseUrl.trim() || 'Mintsoft account'
-
-  useEffect(() => {
-    const ready =
-      (plugins.woocommerce ? wcConnected : true)
-      && (plugins.shopify ? shopifyConnected : true)
-      && ((plugins.xero || plugins.quickbooks) ? accountingConnected : true)
-      && (plugins.mintsoft ? mintsoftConnected : true)
-      && (plugins.woocommerce || plugins.shopify || plugins.xero || plugins.quickbooks || plugins.mintsoft)
-    onReadyChange(ready)
-  }, [
-    accountingConnected,
-    mintsoftConnected,
-    onReadyChange,
-    plugins,
-    shopifyConnected,
-    wcConnected,
-  ])
 
   return (
     <div className="space-y-6">
@@ -485,60 +419,6 @@ export function IntegrationsStep({
         )}
 
         <label className="flex items-start gap-3 cursor-pointer rounded-lg border p-3 hover:bg-muted/50 transition-colors">
-          <Switch checked={plugins.shopify} onCheckedChange={(v) => togglePlugin('shopify', v)} className="mt-0.5" disabled={busy} />
-          <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-2">
-              <Store className="h-4 w-4 text-green-600" />
-              <span className="text-sm font-medium">Shopify</span>
-            </div>
-            <p className="text-xs text-muted-foreground mt-0.5">Sync orders and products from your Shopify store</p>
-          </div>
-        </label>
-        {plugins.shopify && (
-          <Card className="p-4 space-y-4">
-            {shopifyConnected ? (
-              <div className="flex items-center gap-2 rounded-lg border border-green-200 bg-green-50 p-3 text-sm text-green-800">
-                <Check className="h-4 w-4" />
-                Connected to <strong>{shopifyConnectedLabel}</strong>
-              </div>
-            ) : null}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label className="text-xs">Store Domain</Label>
-                <Input value={shopifyDomain} onChange={(e) => setShopifyDomain(e.target.value)} placeholder="mystore.myshopify.com" className="h-9" />
-              </div>
-              <div className="space-y-1.5">
-                <Label className="text-xs">Admin API Access Token</Label>
-                <Input
-                  type="password"
-                  value={shopifyToken}
-                  onChange={(e) => setShopifyToken(e.target.value)}
-                  placeholder={initialShopifyCreds.accessTokenMasked ? '••••••••' : 'shpat_...'}
-                  className="h-9"
-                />
-              </div>
-              <div className="space-y-1.5 sm:col-span-2">
-                <Label className="text-xs">Webhook Secret</Label>
-                <Input
-                  type="password"
-                  value={shopifyWebhookSecret}
-                  onChange={(e) => setShopifyWebhookSecret(e.target.value)}
-                  placeholder={initialShopifyCreds.webhookSecretMasked ? '••••••••' : 'whsec_...'}
-                  className="h-9"
-                />
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-3">
-              <Button type="button" onClick={handleSaveShopifyCredentials} disabled={busy} size="sm">
-                {savingShopify ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : null}
-                {shopifySaved ? <><Check className="h-4 w-4 mr-1" />Verified</> : 'Save & Test Connection'}
-              </Button>
-              {shopifyMessage ? <span className="text-xs text-muted-foreground">{shopifyMessage}</span> : null}
-            </div>
-          </Card>
-        )}
-
-        <label className="flex items-start gap-3 cursor-pointer rounded-lg border p-3 hover:bg-muted/50 transition-colors">
           <Switch checked={plugins.xero} onCheckedChange={(v) => togglePlugin('xero', v)} className="mt-0.5" disabled={busy} />
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2">
@@ -611,172 +491,19 @@ export function IntegrationsStep({
           </Card>
         )}
 
-        <label className="flex items-start gap-3 cursor-pointer rounded-lg border p-3 hover:bg-muted/50 transition-colors">
-          <Switch checked={plugins.quickbooks} onCheckedChange={(v) => togglePlugin('quickbooks', v)} className="mt-0.5" disabled={busy} />
-          <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-2">
-              <Calculator className="h-4 w-4 text-green-700" />
-              <span className="text-sm font-medium">QuickBooks Online</span>
-            </div>
-            <p className="text-xs text-muted-foreground mt-0.5">Post journal entries and sync invoices to QuickBooks</p>
-          </div>
-        </label>
-        {plugins.quickbooks && (
-          <Card className="p-4 space-y-4">
-            {accountingConnected ? (
-              <div className="flex items-center gap-2 rounded-lg border border-green-200 bg-green-50 p-3 text-sm text-green-800">
-                <Check className="h-4 w-4" />
-                Connected to <strong>{accountingConnectedLabel}</strong>
-              </div>
-            ) : (
-              <>
-                {!hasPublicAppUrl && (
-                  <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
-                    Set a Public App URL in the Company Details step before connecting to QuickBooks.
-                  </div>
-                )}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1.5">
-                    <Label className="text-xs">Client ID</Label>
-                    <Input value={acClientId} onChange={(e) => setAcClientId(e.target.value)} className="h-9" />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label className="text-xs">Client Secret</Label>
-                    <Input
-                      type="password"
-                      value={acClientSecret}
-                      onChange={(e) => setAcClientSecret(e.target.value)}
-                      placeholder={initialAccountingSettings.secretMasked ? '••••••••' : ''}
-                      className="h-9"
-                    />
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-3">
-                  <Button type="button" onClick={handleSaveAccountingConnection} disabled={busy || !acClientId || !hasAccountingSecret || !hasPublicAppUrl} size="sm">
-                    {savingAccountingConnection ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : null}
-                    {acSaved ? <><Check className="h-4 w-4 mr-1" />Saved</> : 'Save OAuth Settings'}
-                  </Button>
-                  <Button type="button" onClick={handleConnectAccounting} disabled={busy || !acClientId || !hasAccountingSecret || !hasPublicAppUrl} size="sm" variant="outline">
-                    {connectingAccounting ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : null}
-                    Connect & Verify QuickBooks
-                  </Button>
-                  {accountingMessage ? <span className="text-xs text-muted-foreground">{accountingMessage}</span> : null}
-                </div>
-                <p className="text-xs text-muted-foreground">
-                  Saving stores the OAuth app credentials only. Connect & Verify completes OAuth and records the connection-test gate; onboarding cannot continue until QuickBooks is connected.
-                </p>
-              </>
-            )}
-            <p className="text-xs text-muted-foreground">
-              After connecting, you can complete account mapping and tax configuration in{' '}
-              <Link href="/sync" className="text-primary hover:underline inline-flex items-center gap-0.5">
-                Integrations <ExternalLink className="h-3 w-3" />
-              </Link>
-            </p>
-          </Card>
-        )}
-
-        <label className="flex items-start gap-3 cursor-pointer rounded-lg border p-3 hover:bg-muted/50 transition-colors">
-          <Switch checked={plugins.mintsoft} onCheckedChange={(v) => togglePlugin('mintsoft', v)} className="mt-0.5" disabled={busy} />
-          <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-2">
-              <Boxes className="h-4 w-4 text-amber-600" />
-              <span className="text-sm font-medium">Mintsoft</span>
-            </div>
-            <p className="text-xs text-muted-foreground mt-0.5">Enable the Mintsoft WMS connector and warehouse binding tools</p>
-          </div>
-        </label>
-        {plugins.mintsoft && (
-          <Card className="p-4 space-y-4">
-            {mintsoftConnected ? (
-              <div className="flex items-center gap-2 rounded-lg border border-green-200 bg-green-50 p-3 text-sm text-green-800">
-                <Check className="h-4 w-4" />
-                Connected to <strong>{mintsoftConnectedLabel}</strong>
-              </div>
-            ) : null}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1.5 sm:col-span-2">
-                <Label className="text-xs">Base URL</Label>
-                <Input
-                  value={mintsoftBaseUrl}
-                  onChange={(e) => setMintsoftBaseUrl(e.target.value)}
-                  placeholder="https://api.mintsoft.co.uk/"
-                  className="h-9"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label className="text-xs">Username</Label>
-                <Input
-                  value={mintsoftUsername}
-                  onChange={(e) => setMintsoftUsername(e.target.value)}
-                  placeholder="Mintsoft username"
-                  className="h-9"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label className="text-xs">Password</Label>
-                <Input
-                  type="password"
-                  value={mintsoftPassword}
-                  onChange={(e) => setMintsoftPassword(e.target.value)}
-                  placeholder={initialMintsoftConnection.connection.passwordMasked ? '••••••••' : 'Mintsoft password'}
-                  className="h-9"
-                />
-              </div>
-              <div className="space-y-1.5 sm:col-span-2">
-                <Label className="text-xs">Webhook Secret</Label>
-                <Input
-                  type="password"
-                  value={mintsoftWebhookSecret}
-                  onChange={(e) => setMintsoftWebhookSecret(e.target.value)}
-                  placeholder={initialMintsoftConnection.connection.webhookSecretMasked ? '••••••••' : 'Shared secret'}
-                  className="h-9"
-                />
-              </div>
-              <div className="space-y-1.5 sm:col-span-2">
-                <Label className="text-xs">Order Lookup Connector</Label>
-                <select
-                  value={mintsoftOrderLookupConnector}
-                  onChange={(e) => setMintsoftOrderLookupConnector(e.target.value as '' | 'woocommerce' | 'shopify')}
-                  className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
-                >
-                  <option value="">None</option>
-                  {availableMintsoftOrderLookupConnectors.includes('woocommerce') ? <option value="woocommerce">WooCommerce</option> : null}
-                  {availableMintsoftOrderLookupConnectors.includes('shopify') ? <option value="shopify">Shopify</option> : null}
-                </select>
-                <p className="text-xs text-muted-foreground">
-                  {mintsoftOrderLookupRequired
-                    ? 'Required because more than one shopping connector is enabled.'
-                    : availableMintsoftOrderLookupConnectors.length === 0
-                      ? 'Optional. You can set this later after enabling a shopping connector.'
-                      : 'Used to resolve storefront order numbers on Mintsoft callbacks.'}
-                </p>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-3">
-              <Button
-                type="button"
-                onClick={handleSaveMintsoftConnection}
-                disabled={busy || (mintsoftOrderLookupRequired && !mintsoftOrderLookupConnector)}
-                size="sm"
-              >
-                {savingMintsoft ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : null}
-                {mintsoftSaved ? <><Check className="h-4 w-4 mr-1" />Verified</> : 'Save & Test Connection'}
-              </Button>
-              {mintsoftMessage ? <span className="text-xs text-muted-foreground">{mintsoftMessage}</span> : null}
-              {initialMintsoftConnection.status.configured ? (
-                <span className="text-xs text-muted-foreground">Mintsoft connection is already configured.</span>
-              ) : null}
-            </div>
-            <p className="text-xs text-muted-foreground">
-              Warehouse bindings and stock-sync rules are configured after onboarding in{' '}
-              <Link href="/sync?connector=mintsoft" className="text-primary hover:underline inline-flex items-center gap-0.5">
-                Integrations <ExternalLink className="h-3 w-3" />
-              </Link>
-              .
-            </p>
-          </Card>
-        )}
+        <WmsOnboardingConnection
+          data={wmsConnection}
+          enabled={plugins[wmsConnection.connectorId]}
+          busy={busy}
+          availableOrderLookupConnectors={availableWmsOrderLookupConnectors}
+          withStepUp={withStepUp}
+          onToggle={(value) => togglePlugin(wmsConnection.connectorId, value)}
+          onBusyChange={setWmsBusy}
+          onConnected={() => {
+            onConnectionStateChange({ wms: true })
+          }}
+          onError={setError}
+        />
 
       </div>
 
@@ -804,8 +531,13 @@ export function IntegrationsStep({
       </div>
 
       {error && <p className="text-sm text-destructive">{error}</p>}
+      {/* Amber, not destructive, and worded as "saved, but": the selection above is durable and the
+          switches show it. Only the scheduler is behind. */}
+      {schedulerWarning && (
+        <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950">{schedulerWarning}</p>
+      )}
 
-      {!hasShoppingConnector && !hasAccountingConnector && !hasWmsConnector && (
+      {!hasShoppingConnector && !hasAccountingConnector && !wmsEnabled && (
         <p className="text-sm text-muted-foreground italic">
           No integrations selected. You can enable them at any time from Settings.
         </p>

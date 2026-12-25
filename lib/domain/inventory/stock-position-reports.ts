@@ -8,7 +8,9 @@ import {
   type ReservationBreakdownRow,
 } from '@/lib/domain/inventory/reservation-breakdown'
 import { roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
-import { startOfNextUtcDay } from '@/lib/domain/math/date-window'
+import { businessDateYmd } from '@/lib/business-date'
+import { startOfNextBusinessDay } from '@/lib/domain/inventory/inventory-snapshot'
+import { QUARANTINE_WAREHOUSE_TYPE, readReturnConditionCheckEnabled } from '@/lib/domain/inventory/quarantine-warehouse'
 
 const DEFAULT_PAGE_SIZE = 100
 const MIN_PAGE_SIZE = 50
@@ -54,6 +56,8 @@ export type StockPositionReportClient = {
   inventoryReservationSnapshot: FindManyDelegate
   inventoryReservationSnapshotRun: FindUniqueDelegate
   stockMovement: FindManyDelegate
+  /** Settings, for the switch return_condition_check_enabled. Optional: a client without it reads the switch as off. */
+  setting?: unknown
 }
 
 export type StockPositionReportDeps = {
@@ -80,6 +84,20 @@ export type StockPositionFilters = {
   // audit-32cl: target weeks of supply for the order-up-to suggested quantity
   // (reorder-report-only). Defaults to DEFAULT_TARGET_COVER_WEEKS when unset.
   targetCoverWeeks?: number
+  // o3d-s8n.3: reorder-report-only. Remove days with no on-hand stock (daily inventory snapshots) from the
+  // demand denominator. Default off.
+  ignoreStockouts?: boolean
+  // reorder-report-only. Growth percentage (-90..+500) scaling the calculated daily demand by
+  // 1 + growth/100 before everything is derived from it. Validated by resolveGrowthPercent; default 0 = no change.
+  growthPercent?: number
+  // reorder-report-only. Attach forecast quantity / sales / margin to the rows. Prices and cost,
+  // so callers set it only for roles holding inventory.prices.
+  includeForecastMoney?: boolean
+  // Stock value / unit cost on the stock-on-hand, inventory-aging and dead-stock reports (and the slow-stock report, which has its
+  // own filters type). Fail closed: value fields are present only when this is exactly true, so callers set it only for roles
+  // holding inventory.prices (see canViewStockValue in lib/security/stock-position-policy.ts). When false the value fields are
+  // OMITTED from rows, totals and summaries, not nulled, and no ordering is derived from value.
+  includeCost?: boolean
   page?: number
   pageSize?: number
 }
@@ -146,8 +164,9 @@ export type StockOnHandReportRow = {
   reservationQtySource: StockOnHandReservationQtySource
   reservationSnapshotDate: string | null
   reservationSourceCount: number | null
-  unitCostBase: string | null
-  totalValueBase: string
+  // Present only when the report was requested with includeCost (inventory.prices); omitted for other roles.
+  unitCostBase?: string | null
+  totalValueBase?: string
 }
 
 export type StockOnHandReservationQtySource =
@@ -175,13 +194,16 @@ export type StockOnHandReport = {
   currentReservationFallbackCount: number
   missingValueMovementCount: number
   orphanWarehouseMovementCount: number
+  currentValueDriftCount: number
+  postAsOfRevaluationCount: number
+  staleSnapshotCount: number
   rows: StockOnHandReportRow[]
   pageInfo: PageInfo
   totals: {
     quantity: string
     reservedQty: string
     availableQty: string
-    totalValueBase: string
+    totalValueBase?: string
   }
 }
 
@@ -361,6 +383,10 @@ function parseDateOnly(value: string | undefined, fallback: Date): Date {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return fallback
   const [year, month, day] = value.split('-').map(Number)
   return new Date(Date.UTC(year!, month! - 1, day!, 0, 0, 0, 0))
+}
+
+function businessDayLabel(instant: Date): Date {
+  return parseDateOnly(businessDateYmd(instant), instant)
 }
 
 function formatDateOnly(value: Date): string {
@@ -716,23 +742,18 @@ async function loadReservationSnapshotRun(
   }) as ReservationSnapshotRunReportRow | null
 }
 
-function isEndOfUtcDay(value: Date): boolean {
-  return value.getUTCHours() === 23 &&
-    value.getUTCMinutes() === 59 &&
-    value.getUTCSeconds() === 59 &&
-    value.getUTCMilliseconds() === 999
-}
-
 function isReservationSnapshotEligibleSource(source: string): boolean {
   return source === 'snapshot_forward_replay' || source === 'future_snapshot_reverse_replay'
 }
 
 function snapshotDateFromAsOf(asOf: string): Date | null {
-  // getOnHandAsOf date-only inputs return end-of-day UTC. Reservation snapshots
-  // are daily end-of-day evidence, so mid-day asOf values cannot use them.
+  // getOnHandAsOf date-only inputs return the last millisecond of the London business day (22:59:59.999Z in BST, 23:59:59.999Z in GMT). Reservation
+  // snapshots are daily end-of-day evidence labelled by that London day, so mid-day asOf values cannot use them.
   const value = new Date(asOf)
-  if (Number.isNaN(value.getTime()) || !isEndOfUtcDay(value)) return null
-  return new Date(Date.UTC(value.getUTCFullYear(), value.getUTCMonth(), value.getUTCDate()))
+  if (Number.isNaN(value.getTime())) return null
+  const [year, month, day] = businessDateYmd(value).split('-').map(Number)
+  const label = new Date(Date.UTC(year!, month! - 1, day!))
+  return startOfNextBusinessDay(label).getTime() - 1 === value.getTime() ? label : null
 }
 
 function reservationScopeFromCounts(input: {
@@ -825,6 +846,14 @@ export async function getStockOnHandReport(
     return reservationSnapshotRun == null
   })
   const reservedQtyByStock = await loadReservedQty(rowsNeedingLiveReservations, client)
+  // Switch return_condition_check_enabled: stock in a quarantine warehouse (its CURRENT type, also for an as-of date) is on hand but never
+  // available. Off, no query is made and every row is as before.
+  const quarantineWarehouseIds = await readReturnConditionCheckEnabled(client) && warehouseIds.length > 0
+    ? new Set((await client.warehouse.findMany({
+        where: { id: { in: [...new Set(warehouseIds)] }, type: QUARANTINE_WAREHOUSE_TYPE },
+        select: { id: true },
+      }) as Array<{ id: string }>).map((w) => w.id))
+    : new Set<string>()
 
   let reservationSnapshotCount = 0
   let missingReservationSnapshotCount = 0
@@ -849,7 +878,9 @@ export async function getStockOnHandReport(
         : reservationQtySource === 'snapshot_zero'
           ? ZERO
         : reservedQtyByStock.get(key) ?? ZERO
-      const availableQty = reservationSnapshot
+      const availableQty = quarantineWarehouseIds.has(row.warehouseId)
+        ? ZERO
+        : reservationSnapshot
         ? toDecimal(reservationSnapshot.availableQty)
         : reservationQtySource === 'snapshot_zero'
           ? quantity
@@ -891,11 +922,14 @@ export async function getStockOnHandReport(
       quantity: sum.quantity.add(toDecimal(row.quantity)),
       reservedQty: sum.reservedQty.add(toDecimal(row.reservedQty)),
       availableQty: sum.availableQty.add(toDecimal(row.availableQty)),
-      totalValueBase: sum.totalValueBase.add(toDecimal(row.totalValueBase)),
+      totalValueBase: sum.totalValueBase.add(toDecimal(row.totalValueBase ?? 0)),
     }),
     { quantity: ZERO, reservedQty: ZERO, availableQty: ZERO, totalValueBase: ZERO },
   )
-  const paged = options.paginate === false ? { rows, pageInfo: pageInfo(rows.length, 1, Math.max(rows.length, 1)) } : paginate(rows, filters)
+  // Value fields leave the server only for inventory.prices roles: strip them BEFORE paging so nothing downstream can see them.
+  const costVisible = filters.includeCost === true
+  const outputRows = costVisible ? rows : rows.map(stripStockOnHandValue)
+  const paged = options.paginate === false ? { rows: outputRows, pageInfo: pageInfo(outputRows.length, 1, Math.max(outputRows.length, 1)) } : paginate(outputRows, filters)
 
   return {
     asOf: asOfResult.asOf,
@@ -915,15 +949,23 @@ export async function getStockOnHandReport(
     currentReservationFallbackCount,
     missingValueMovementCount: asOfResult.missingValueMovementCount,
     orphanWarehouseMovementCount: asOfResult.orphanWarehouseMovementCount,
+    currentValueDriftCount: asOfResult.currentValueDriftCount,
+    postAsOfRevaluationCount: asOfResult.postAsOfRevaluationCount,
+    staleSnapshotCount: asOfResult.staleSnapshotCount,
     rows: paged.rows,
     pageInfo: paged.pageInfo,
     totals: {
       quantity: decimalString(totals.quantity),
       reservedQty: decimalString(totals.reservedQty),
       availableQty: decimalString(totals.availableQty),
-      totalValueBase: moneyString(totals.totalValueBase),
+      ...(costVisible ? { totalValueBase: moneyString(totals.totalValueBase) } : {}),
     },
   }
+}
+
+function stripStockOnHandValue(row: StockOnHandReportRow): StockOnHandReportRow {
+  const { unitCostBase: _unitCostBase, totalValueBase: _totalValueBase, ...rest } = row
+  return rest
 }
 
 export async function getStockAllocationReport(
@@ -1138,14 +1180,18 @@ export async function getNegativeStockReport(
   const getOnHandAsOf = options.deps?.getOnHandAsOf ?? defaultGetOnHandAsOf
   const now = options.now?.() ?? new Date()
   const defaultFrom = subtractDays(now, DEFAULT_NEGATIVE_STOCK_LOOKBACK_DAYS)
-  const dateFrom = parseDateOnly(filters.dateFrom, defaultFrom)
-  const dateTo = parseDateOnly(filters.dateTo, now)
-  const dateToExclusive = startOfNextUtcDay(dateTo)
-  // The opening balance is the end of the previous UTC day; movements inside
-  // dateFrom..dateTo are then replayed inclusively to find the trough.
+  // dateFrom/dateTo name London business days (the day convention getOnHandAsOf and the snapshots use), so the default window is the London day of
+  // `defaultFrom`/`now`, and the movement window below is bounded by London midnights, not UTC ones (an hour off in BST).
+  const dateFrom = parseDateOnly(filters.dateFrom, businessDayLabel(defaultFrom))
+  const dateTo = parseDateOnly(filters.dateTo, businessDayLabel(now))
+  // The opening balance is the end of the previous London day; movements inside
+  // dateFrom..dateTo are then replayed inclusively to find the trough. The window
+  // starts exactly where the opening balance ends, so no movement falls in the gap.
   const openingAsOf = subtractDays(dateFrom, 1)
+  const windowStart = startOfNextBusinessDay(openingAsOf)
+  const dateToExclusive = startOfNextBusinessDay(dateTo)
   const movementWhere: Prisma.StockMovementWhereInput = {
-    createdAt: { gte: dateFrom, lt: dateToExclusive },
+    createdAt: { gte: windowStart, lt: dateToExclusive },
     ...(filters.warehouseId
       ? { OR: [{ fromWarehouseId: filters.warehouseId }, { toWarehouseId: filters.warehouseId }] }
       : {}),

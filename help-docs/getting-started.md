@@ -21,11 +21,11 @@ Whether you manage a single warehouse or multiple locations, One Two Inventory g
 
 ### 1. Log In
 
-Use the credentials provided by your administrator. If you are the first user, follow the setup wizard at `/onboarding` to configure the system.
+Use the credentials provided by your administrator. If you have forgotten your password, click **Forgot password?** on the login page (see [User Management & Security](user-management.md#forgotten-password)). If you are the first user, follow the **Setup Wizard** (`/onboarding`) to configure the system.
 
 ### 2. Set Up Company Details
 
-Navigate to **Settings > Company** and enter your business name, address, base currency, and financial year start date.
+Navigate to **Settings > Company** and enter your business name, address, timezone and base currency; set the financial year start date in **Settings > Accounting** (the Setup Wizard has a step for each).
 
 Set the base currency carefully. It becomes the system's reporting and valuation currency and is intended to be chosen once for a fresh installation. Changing it later requires a database reset.
 
@@ -35,11 +35,11 @@ Go to **Settings > Inventory** and create at least one warehouse. Each warehouse
 
 ### 4. Connect Integrations (optional)
 
-If you use WooCommerce, Shopify, Xero, QuickBooks, or Mintsoft, connect them now from **Integrations**. After entering credentials, you must **click "Test Connection"** before sync activates — this is the system's safety net against silently running with bad credentials. See the [Setup Wizard Walkthrough](onboarding-walkthrough.md) for connector-specific instructions.
+If you use WooCommerce, Xero, or Mintsoft, switch them on in **Settings > System > Plugins** (the **Integrations** item then appears in the sidebar) and connect them from **Integrations**. After entering credentials, you must **click "Test Connection"** before sync activates — this is the system's safety net against silently running with bad credentials. Only one warehouse (WMS) connector can be on at a time. See the [Setup Wizard Walkthrough](onboarding-walkthrough.md) for connector-specific instructions.
 
 ### 5. Add Products
 
-Head to **Inventory** and click **New Product**. Fill in the SKU, name, product type, lifecycle status, and pricing. You can add products one at a time or import them in bulk via CSV.
+Open **Inventory > Products** and click **New Product**. Fill in the SKU, name, product type, lifecycle status, and pricing. You can add products one at a time or import them in bulk via CSV.
 
 For new products that aren't ready for sale yet, set **lifecycle status to Draft** — they can still be purchased but won't be sellable until you flip them to Active. See the [Glossary](glossary.md#lifecycle-status) for the full lifecycle.
 
@@ -55,22 +55,34 @@ The notification bell in the top bar shows system alerts and updates. Notificati
 
 Unread notifications are indicated by a badge on the bell icon. Click a notification to view its details or navigate to the relevant page.
 
+Administrators also receive alerts from the scheduled checks (for example failed accounting postings, goods stranded in transit, or a data feed that has stopped updating). See [Troubleshooting](troubleshooting.md).
+
 
 ## Navigation
+
+**The top bar.** From left to right it holds the sidebar button, three status pills, the search field, the notification bell, the light/dark switch and your user menu.
+
+- **Sidebar button** (the small panel icon). It hides the sidebar completely, so the page uses the full width, and shows it again. Your choice is remembered in this browser. On a phone the same button opens the menu as a drawer that closes when you pick a page or press Escape.
+- **Status pills.** *Needs action* is the total on the dashboard's Needs attention card (sync exceptions, failed accounting rows, paused receipts, stock discrepancies) and opens the dashboard, where the Needs attention card breaks it down by category with a link to each list. It is grey when nothing needs action. *Warnings* counts sales orders that are On Hold or Pending Payment, and *In progress* counts orders being processed, allocated, picked or packed; both open the sales order list already filtered. Each pill shows an icon, a number and a word, so you never have to tell them apart by colour alone. A pill is grey when its count is 0 and turns red (Needs action), amber (Warnings) or blue (In progress) only when there is something in it. Every pill is a link (keyboard focusable, with a visible focus ring; the screen-reader name is the visible text, for example "3 Warnings"); clicking *Needs action* opens the one list holding the items when they are all of one kind (for example the sync exceptions list), otherwise it scrolls to the Needs attention card (if you are already on the dashboard, the page is refreshed first so the card matches the number). A pill only appears if your role can act on it, and the numbers refresh every minute.
+- **Search.** Press `/` anywhere to jump to the search field, type at least three characters and pick a sales order (by number or customer), product (SKU or name), customer (name, company or e-mail) or purchase order (reference). Arrow keys and Enter work; Escape closes the list. Search only finds records and opens them.
 
 The sidebar organises the system into sections:
 
 | Section | Purpose |
 |---|---|
 | **Dashboard** | KPIs, charts, and operational summaries |
-| **Inventory** | Product catalogue, stock levels, and product details |
-| **Stock Control** | Adjustments and warehouse transfers |
-| **Purchasing** | Purchase orders, suppliers, and receiving |
-| **Sales** | Sales orders, allocation, shipments, and fulfilment |
+| **Inventory** | **Products** (the catalogue, stock levels and product details). Users who can edit products also get an **HS codes to review** button on the Products page, which opens the customs-code suggestions to approve |
+| **Stock Control** | **Stock Adjustments**, **Warehouse Transfers** and **Stock Counts** |
+| **Purchases** | **Purchase Orders** and **Suppliers** |
+| **Sales** | **Sales Orders** and **Customers** (allocation, shipments and fulfilment are on the order) |
+| **Analytics** | Sales, purchasing, and inventory reports (the reports you see depend on your role) |
 | **Manufacturing** | Build orders for BOM products |
-| **Integrations** | External shopping and accounting connectors. This section only appears when at least one integration plugin is enabled. |
-| **Analytics** | Sales, purchasing, and inventory reports |
-| **Settings** | Company, inventory, users, backup, system, and configuration |
+| **Integrations** | External shopping, accounting and warehouse connectors, plus sync problems and the exception inbox. This item only appears when at least one integration plugin is enabled |
+| **Activity** | The activity log: who did what, and when |
+| **Help** | These articles |
+| **Settings** | **Company**, **Inventory**, **Sales**, **Purchasing**, **Accounting** (only with an accounting integration), **Users**, **Backup & Restore**, **Erasure records** and **System** |
+
+You only see the sections your role allows (for example Settings is for administrators); see [User Management & Security](user-management.md).
 
 
 ## Key Concepts
@@ -124,6 +136,8 @@ The system auto-archives EOL products once stock and incoming supply hit zero. S
 | Sales workflows | [Sales Orders](sales.md) |
 | Purchasing workflows | [Purchasing](purchasing.md) |
 | Settings | [Settings](settings.md) |
+| Activity log | [Activity Log](activity-log.md) |
+| Personal-data erasure | [Personal-data erasure](erasure.md) |
 | WooCommerce integration | [WooCommerce Integration](woocommerce.md) |
 | Xero accounting sync | [Xero Accounting Sync](xero-sync.md) |
 | User roles & security | [User Management & Security](user-management.md) |

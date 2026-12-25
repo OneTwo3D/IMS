@@ -1,17 +1,20 @@
 'use client'
 
-import { useState, useEffect, useTransition } from 'react'
+import { useState, useTransition } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { Package, ArrowUp, ArrowDown, ArrowUpDown } from 'lucide-react'
+import { useSavedColumns } from '@/lib/react/use-saved-columns'
+import { SAVED_COLUMNS_KEYS, resolveColumnVisibility } from '@/lib/ui/saved-columns'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   Table, TableHeader, TableBody, TableRow, TableHead, TableCell,
 } from '@/components/ui/table'
 import { PaginationBar } from '@/components/ui/pagination-bar'
+import { ProductCsvEditDialog } from '@/components/inventory/product-csv-edit-dialog'
 import { bulkDeleteProducts, bulkDeactivateProducts } from '@/app/actions/products'
-import { ALL_COLUMNS, STORAGE_KEY, COLS_CHANGED_EVENT, defaultVisibility } from '@/components/inventory/product-columns'
+import { ALL_COLUMNS, defaultVisibility } from '@/components/inventory/product-columns'
 import type { ColKey } from '@/components/inventory/product-columns'
 import type { ProductRow } from '@/app/actions/products'
 import type { ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
@@ -38,6 +41,18 @@ const TYPE_COLOURS: Record<ProductType, 'default' | 'secondary' | 'outline'> = {
   NON_INVENTORY: 'outline',
 }
 
+// Type label reflects whether a product is a variant parent/child, and — for
+// KIT/BOM — whether it is a standalone bundle or a child variant (has a parent).
+function productTypeLabel(p: Pick<ProductRow, 'type' | 'parentSku'>): string {
+  switch (p.type) {
+    case 'VARIABLE': return 'Variant parent'
+    case 'VARIANT': return 'Variant child'
+    case 'KIT': return p.parentSku ? 'Variant child (Kit)' : 'Kit'
+    case 'BOM': return p.parentSku ? 'Variant child (BOM)' : 'BOM'
+    default: return TYPE_LABELS[p.type]
+  }
+}
+
 // Map column keys to server-side sort fields (only columns that support server sort)
 const SORTABLE: Partial<Record<ColKey, string>> = {
   sku: 'sku', name: 'name', type: 'type',
@@ -46,11 +61,19 @@ const SORTABLE: Partial<Record<ColKey, string>> = {
 }
 
 type Props = {
+  /** This browser's saved column choice, read from its cookie by the page. */
+  savedColumns?: string | null
   products: ProductRow[]
   total: number
   page: number
   pageSize: number
   searchParams: Record<string, string | undefined>
+  /** inventory.edit: shows Edit by CSV. */
+  canEdit?: boolean
+  /** inventory.prices: unlocks the price columns in Edit by CSV. */
+  canEditPrices?: boolean
+  /** inventory.prices: shows the COGS Value (stock value) column; the server sends no value to other roles. */
+  canSeeStockValue?: boolean
 }
 
 const STATUS_LABELS: Record<ProductLifecycleStatus, string> = {
@@ -67,17 +90,19 @@ const STATUS_VARIANTS: Record<ProductLifecycleStatus, 'default' | 'secondary' | 
   ARCHIVED: 'outline',
 }
 
-export function ProductTable({ products, total, page, pageSize, searchParams }: Props) {
+export function ProductTable({ products, total, page, pageSize, searchParams, canEdit = false, canEditPrices = false, canSeeStockValue = false, savedColumns = null }: Props) {
   const baseCurrency = useBaseCurrency()
   const fmtBase = (value: number) => formatMoney(value, baseCurrency.symbol, baseCurrency.symbolPosition)
   const router = useRouter()
-  const [visible, setVisible] = useState<Record<ColKey, boolean>>(defaultVisibility)
+  const [storedCols] = useSavedColumns(SAVED_COLUMNS_KEYS.products, savedColumns)
+  const visible = resolveColumnVisibility(defaultVisibility(), storedCols)
   const [, startTransition] = useTransition()
 
   // Multiselect state
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [bulkPending, setBulkPending] = useState(false)
   const [bulkMsg, setBulkMsg] = useState<string | null>(null)
+  const [csvEditOpen, setCsvEditOpen] = useState(false)
 
   const allPageIds = products.map((p) => p.id)
   const allSelected = allPageIds.length > 0 && allPageIds.every((id) => selectedIds.has(id))
@@ -131,20 +156,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams }: 
     } catch { setBulkMsg('An unexpected error occurred.'); setBulkPending(false) }
   }
 
-  // Load from localStorage on mount + listen for changes from filters column picker
-  useEffect(() => {
-    function load() {
-      try {
-        const stored = localStorage.getItem(STORAGE_KEY)
-        if (stored) setVisible(JSON.parse(stored))
-      } catch { /* ignore */ }
-    }
-    load()
-    window.addEventListener(COLS_CHANGED_EVENT, load)
-    return () => window.removeEventListener(COLS_CHANGED_EVENT, load)
-  }, [])
-
-  const visibleCols = ALL_COLUMNS.filter((c) => visible[c.key])
+  const visibleCols = ALL_COLUMNS.filter((c) => visible[c.key] && (canSeeStockValue || c.key !== 'inventoryValue'))
   const totalPages = Math.ceil(total / pageSize)
 
   const currentSort = searchParams.sort
@@ -207,7 +219,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams }: 
           </>
         )
       case 'type':
-        return <Badge variant={TYPE_COLOURS[p.type]}>{TYPE_LABELS[p.type]}</Badge>
+        return <Badge variant={TYPE_COLOURS[p.type]}>{productTypeLabel(p)}</Badge>
       case 'category':
         return p.categoryName ?? '—'
       case 'preferredSupplier':
@@ -257,6 +269,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams }: 
         { const val = Number(p.incomingStock); return val > 0 ? <span className="text-blue-600">+{val.toLocaleString()}</span> : '—' }
       case 'inventoryValue':
         if (p.type === 'VARIABLE' || p.type === 'NON_INVENTORY') return '—'
+        if (p.inventoryValue == null) return '—'
         return fmtBase(Number(p.inventoryValue))
       case 'variantCount':
         return p.variantCount > 0 ? p.variantCount : '—'
@@ -273,6 +286,31 @@ export function ProductTable({ products, total, page, pageSize, searchParams }: 
 
   return (
     <div className="space-y-3">
+      {canEdit && (
+        <div className="flex justify-end">
+          <Button size="sm" variant="outline" onClick={() => setCsvEditOpen(true)}>
+            Edit by CSV{selectedIds.size > 0 ? ` (${selectedIds.size} selected)` : ''}
+          </Button>
+        </div>
+      )}
+      {csvEditOpen && (
+        <ProductCsvEditDialog
+          open
+          onClose={() => setCsvEditOpen(false)}
+          selectedIds={[...selectedIds]}
+          filter={{
+            search: searchParams.search,
+            type: searchParams.type,
+            lifecycleStatus: searchParams.lifecycleStatus,
+            categoryId: searchParams.categoryId,
+            supplierId: searchParams.supplierId,
+          }}
+          filterTotal={total}
+          canEditPrices={canEditPrices}
+          onApplied={() => startTransition(() => router.refresh())}
+        />
+      )}
+
       {/* Bulk action bar */}
       {selectedIds.size > 0 && (
         <div className="flex flex-wrap items-center gap-3 px-3 py-2 rounded-lg border border-primary/30 bg-primary/5 text-sm">
@@ -313,7 +351,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams }: 
         {products.length === 0 ? (
           <div className="rounded-lg border border-border bg-card px-4 py-10 text-center text-muted-foreground">
             No products found.{' '}
-            <Link href="/inventory/new" className="text-primary hover:underline">
+            <Link href="/inventory/new" className="text-primary underline underline-offset-2">
               Add one
             </Link>
           </div>
@@ -328,7 +366,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams }: 
                   className="mt-2 h-4 w-4 shrink-0 accent-primary cursor-pointer"
                   aria-label={`Select ${p.sku}`}
                 />
-                <Link href={`/inventory/${p.id}`} className="shrink-0">
+                <Link href={`/inventory/${p.id}`} className="shrink-0" aria-label={p.name}>
                   {p.imageUrl ? (
                     /* eslint-disable-next-line @next/next/no-img-element */
                     <img
@@ -355,7 +393,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams }: 
                       </p>
                     </div>
                     <div className="flex flex-wrap gap-2">
-                      <Badge variant={TYPE_COLOURS[p.type]}>{TYPE_LABELS[p.type]}</Badge>
+                      <Badge variant={TYPE_COLOURS[p.type]}>{productTypeLabel(p)}</Badge>
                       <Badge variant={STATUS_VARIANTS[p.lifecycleStatus]}>{STATUS_LABELS[p.lifecycleStatus]}</Badge>
                     </div>
                   </div>
@@ -375,10 +413,12 @@ export function ProductTable({ products, total, page, pageSize, searchParams }: 
                       <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Stock</p>
                       <p className="mt-1 font-medium">{renderCell(p, 'totalStock')}</p>
                     </div>
-                    <div className="rounded-md bg-muted/50 px-2.5 py-2">
-                      <p className="text-[11px] uppercase tracking-wide text-muted-foreground">COGS Value</p>
-                      <p className="mt-1 font-medium">{renderCell(p, 'inventoryValue')}</p>
-                    </div>
+                    {canSeeStockValue && (
+                      <div className="rounded-md bg-muted/50 px-2.5 py-2">
+                        <p className="text-[11px] uppercase tracking-wide text-muted-foreground">COGS Value</p>
+                        <p className="mt-1 font-medium">{renderCell(p, 'inventoryValue')}</p>
+                      </div>
+                    )}
                     <div className="rounded-md bg-muted/50 px-2.5 py-2">
                       <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Updated</p>
                       <p className="mt-1 font-medium">{renderCell(p, 'updatedAt')}</p>
@@ -438,7 +478,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams }: 
               <TableRow>
                 <TableCell colSpan={visibleCols.length + 2} className="text-center text-muted-foreground py-10">
                   No products found.{' '}
-                  <Link href="/inventory/new" className="text-primary hover:underline">
+                  <Link href="/inventory/new" className="text-primary underline underline-offset-2">
                     Add one
                   </Link>
                 </TableCell>
@@ -458,7 +498,7 @@ export function ProductTable({ products, total, page, pageSize, searchParams }: 
                   </TableCell>
                   {/* Thumbnail — always visible */}
                   <TableCell className="w-12 px-2 py-1">
-                    <Link href={`/inventory/${p.id}`} className="block">
+                    <Link href={`/inventory/${p.id}`} className="block" aria-label={p.name}>
                       {p.imageUrl ? (
                         /* eslint-disable-next-line @next/next/no-img-element */
                         <img

@@ -11,10 +11,23 @@ import {
 function manufacturingClient(input: {
   orders: unknown[]
   movements: unknown[]
+  costLayers?: unknown[]
   productionOrderArgs?: unknown[]
   stockMovementArgs?: unknown[]
+  costLayerArgs?: unknown[]
+  products?: unknown[]
+  productArgs?: unknown[]
 }): ManufacturingAnalyticsClient {
   return {
+    product: {
+      async findMany(args?: unknown) {
+        input.productArgs?.push(args)
+        return input.products ?? [
+          { id: 'component-a', sku: 'COMP-A', name: 'Component A', stockUnit: 'pcs' },
+          { id: 'component-b', sku: 'COMP-B', name: 'Component B', stockUnit: 'pcs' },
+        ]
+      },
+    },
     productionOrder: {
       async findMany(args?: unknown) {
         input.productionOrderArgs?.push(args)
@@ -27,7 +40,34 @@ function manufacturingClient(input: {
         return input.movements
       },
     },
+    costLayer: {
+      async findMany(args?: unknown) {
+        input.costLayerArgs?.push(args)
+        return input.costLayers ?? []
+      },
+    },
   }
+}
+
+/** The recipe frozen at IN_PROGRESS: per output unit, component-a x2 and component-b x1. */
+const FROZEN_SNAPSHOT = [
+  { componentId: 'component-a', qty: 2 },
+  { componentId: 'component-b', qty: 1 },
+]
+
+/** A started order, which carries a frozen snapshot (variance is computed from it and only it). */
+function frozenOrder(overrides: Record<string, unknown> = {}) {
+  return assemblyOrder({ componentSnapshot: FROZEN_SNAPSHOT, ...overrides })
+}
+
+/** A started order for the WIP tests: its frozen snapshot mirrors the recipe given on the row unless one is supplied. */
+function wipOrder(overrides: Record<string, unknown> = {}) {
+  const order: Record<string, unknown> = assemblyOrder(overrides)
+  if (overrides.componentSnapshot === undefined) {
+    const recipe = ((order.outputProduct as unknown) as { productComponents?: Array<{ componentId: string; qty: unknown }> }).productComponents ?? []
+    order.componentSnapshot = recipe.map((c) => ({ componentId: c.componentId, qty: Number(c.qty) }))
+  }
+  return order
 }
 
 function assemblyOrder(overrides: Record<string, unknown> = {}) {
@@ -42,22 +82,18 @@ function assemblyOrder(overrides: Record<string, unknown> = {}) {
     startedAt: new Date('2026-05-03T00:00:00Z'),
     completedAt: new Date('2026-05-04T00:00:00Z'),
     createdAt: new Date('2026-05-01T00:00:00Z'),
-    outputProduct: { sku: 'FG-1', name: 'Finished good' },
-    warehouse: { code: 'MAIN', name: 'Main warehouse' },
-    bom: {
-      items: [
-        {
-          componentProductId: 'component-a',
-          qty: '2',
-          component: { id: 'component-a', sku: 'COMP-A', name: 'Component A', stockUnit: 'pcs' },
-        },
-        {
-          componentProductId: 'component-b',
-          qty: '1',
-          component: { id: 'component-b', sku: 'COMP-B', name: 'Component B', stockUnit: 'pcs' },
-        },
+    warehouseId: 'wh-main',
+    outputProductId: 'fg-1',
+    componentSnapshot: null,
+    outputProduct: {
+      sku: 'FG-1',
+      name: 'Finished good',
+      productComponents: [
+        { componentId: 'component-a', qty: '2' },
+        { componentId: 'component-b', qty: '1' },
       ],
     },
+    warehouse: { code: 'MAIN', name: 'Main warehouse' },
     ...overrides,
   }
 }
@@ -70,7 +106,7 @@ test('production variance compares BOM planned quantities with PRODUCTION_OUT co
     {},
     {
       client: manufacturingClient({
-        orders: [assemblyOrder()],
+        orders: [frozenOrder()],
         movements: [
           { referenceId: 'po-1', productId: 'component-a', qty: '22', totalValueBase: '110' },
           { referenceId: 'po-1', productId: 'component-b', qty: '7', totalValueBase: '35' },
@@ -112,8 +148,9 @@ test('production variance compares BOM planned quantities with PRODUCTION_OUT co
         orderType: 'ASSEMBLY',
         status: { in: ['IN_PROGRESS', 'COMPLETED'] },
         completedAt: {
-          gte: new Date('2026-05-01T00:00:00Z'),
-          lt: new Date('2026-06-01T00:00:00Z'),
+          // May 2026 is BST: the London day starts at 23:00Z the evening before (o3d-bo89l).
+          gte: new Date('2026-04-30T23:00:00Z'),
+          lt: new Date('2026-05-31T23:00:00Z'),
         },
       },
       orderBy: [{ completedAt: 'desc' }, { reference: 'asc' }],
@@ -131,18 +168,7 @@ test('production variance compares BOM planned quantities with PRODUCTION_OUT co
         createdAt: true,
         outputProduct: { select: { sku: true, name: true } },
         warehouse: { select: { code: true, name: true } },
-        bom: {
-          select: {
-            items: {
-              orderBy: { sortOrder: 'asc' },
-              select: {
-                componentProductId: true,
-                qty: true,
-                component: { select: { id: true, sku: true, name: true, stockUnit: true } },
-              },
-            },
-          },
-        },
+        componentSnapshot: true,
       },
     },
   )
@@ -170,7 +196,7 @@ test('WIP value includes consumed component value and ManufacturingCostLine tota
     {
       client: manufacturingClient({
         orders: [
-          assemblyOrder({
+          wipOrder({
             id: 'po-wip',
             reference: 'MO-WIP',
             status: 'IN_PROGRESS',
@@ -209,6 +235,9 @@ test('WIP value includes consumed component value and ManufacturingCostLine tota
       startedAt: true,
       completedAt: true,
       createdAt: true,
+      warehouseId: true,
+      outputProductId: true,
+      componentSnapshot: true,
       outputProduct: { select: { sku: true, name: true } },
       warehouse: { select: { code: true, name: true } },
       manufacturingCostLines: { select: { amountBase: true } },
@@ -225,6 +254,211 @@ test('WIP value includes consumed component value and ManufacturingCostLine tota
   assert.equal(report.totals.expectedOutputValueBase, '43')
 })
 
+test('WIP values reserved not-yet-consumed components at weighted-average current cost (scjz.31)', async () => {
+  const costLayerArgs: unknown[] = []
+  const report = await getWipReport(
+    {},
+    {},
+    {
+      client: manufacturingClient({
+        orders: [
+          wipOrder({
+            id: 'po-wip',
+            reference: 'MO-WIP',
+            status: 'IN_PROGRESS',
+            qtyPlanned: '10',
+            qtyProduced: '0',
+            startedAt: new Date('2026-05-29T00:00:00Z'),
+            manufacturingCostLines: [{ amountBase: '50' }],
+          }),
+        ],
+        // component-b partially consumed (4 of the 10 required); component-a not yet started.
+        movements: [
+          { referenceId: 'po-wip', productId: 'component-b', qty: '4', totalValueBase: '12' },
+        ],
+        // component-a weighted-average cost = (10*4 + 10*6)/20 = 5; component-b = 3.
+        costLayers: [
+          { productId: 'component-a', warehouseId: 'wh-main', remainingQty: '10', unitCostBase: '4' },
+          { productId: 'component-a', warehouseId: 'wh-main', remainingQty: '10', unitCostBase: '6' },
+          { productId: 'component-b', warehouseId: 'wh-main', remainingQty: '50', unitCostBase: '3' },
+        ],
+        costLayerArgs,
+      }),
+      now: () => new Date('2026-06-03T00:00:00Z'),
+    },
+  )
+
+  assert.equal(report.rows.length, 1)
+  // Reserved = component-a (20 req - 0 consumed) * 5 + component-b (10 req - 4 consumed) * 3
+  //          = 100 + 18 = 118
+  assert.equal(report.rows[0].reservedComponentValueBase, '118')
+  assert.equal(report.rows[0].consumedComponentValueBase, '12')
+  assert.equal(report.rows[0].manufacturingCostBase, '50')
+  // WIP = manufacturing 50 + consumed 12 + reserved 118 = 180
+  assert.equal(report.rows[0].wipValueBase, '180')
+  assert.equal(report.rows[0].expectedOutputValueBase, '180')
+  assert.equal(report.totals.reservedComponentValueBase, '118')
+  assert.equal(report.totals.wipValueBase, '180')
+  // Cost layers fetched in a single batched query scoped to the BOM components.
+  assert.equal(costLayerArgs.length, 1)
+  assert.deepEqual((costLayerArgs[0] as { where: unknown }).where, {
+    remainingQty: { gt: 0 },
+    OR: [
+      { productId: 'component-a', warehouseId: 'wh-main' },
+      { productId: 'component-b', warehouseId: 'wh-main' },
+    ],
+  })
+})
+
+test('WIP reservation walks layers FIFO, not weighted-average (scjz.31)', async () => {
+  const report = await getWipReport(
+    {},
+    {},
+    {
+      client: manufacturingClient({
+        orders: [
+          wipOrder({
+            id: 'po-fifo',
+            status: 'IN_PROGRESS',
+            qtyPlanned: '1',
+            qtyProduced: '0',
+            manufacturingCostLines: [],
+            // one component, 1 per unit -> reserve 1 unit
+            outputProduct: { sku: 'FG-1', name: 'Finished good', productComponents: [{ componentId: 'component-a', qty: '1' }] },
+          }),
+        ],
+        movements: [],
+        // oldest layer is cheap; weighted-average would be ~50.5, FIFO is 1.
+        costLayers: [
+          { productId: 'component-a', warehouseId: 'wh-main', remainingQty: '10', unitCostBase: '1' },
+          { productId: 'component-a', warehouseId: 'wh-main', remainingQty: '10', unitCostBase: '100' },
+        ],
+      }),
+      now: () => new Date('2026-06-03T00:00:00Z'),
+    },
+  )
+
+  assert.equal(report.rows[0].reservedComponentValueBase, '1')
+  assert.equal(report.rows[0].wipValueBase, '1')
+})
+
+test('WIP reservation uses the frozen componentSnapshot over the live BOM (scjz.31)', async () => {
+  const costLayerArgs: unknown[] = []
+  const report = await getWipReport(
+    {},
+    {},
+    {
+      client: manufacturingClient({
+        orders: [
+          wipOrder({
+            id: 'po-snap',
+            status: 'IN_PROGRESS',
+            qtyPlanned: '2',
+            qtyProduced: '0',
+            manufacturingCostLines: [],
+            // live components say component-a, but the order was started against component-c.
+            outputProduct: { sku: 'FG-1', name: 'Finished good', productComponents: [{ componentId: 'component-a', qty: '5' }] },
+            componentSnapshot: [{ componentId: 'component-c', qty: 3 }],
+          }),
+        ],
+        movements: [],
+        costLayers: [
+          { productId: 'component-c', warehouseId: 'wh-main', remainingQty: '100', unitCostBase: '4' },
+        ],
+        costLayerArgs,
+      }),
+      now: () => new Date('2026-06-03T00:00:00Z'),
+    },
+  )
+
+  // Snapshot: 3 per unit * 2 planned = 6 units @ 4 = 24 (component-a is ignored).
+  assert.equal(report.rows[0].reservedComponentValueBase, '24')
+  assert.deepEqual((costLayerArgs[0] as { where: { OR: unknown } }).where.OR, [{ productId: 'component-c', warehouseId: 'wh-main' }])
+})
+
+test('WIP values an in-progress disassembly from the output product, not its BOM (scjz.31)', async () => {
+  const costLayerArgs: unknown[] = []
+  const report = await getWipReport(
+    {},
+    {},
+    {
+      client: manufacturingClient({
+        orders: [
+          wipOrder({
+            id: 'po-disasm',
+            orderType: 'DISASSEMBLY',
+            status: 'IN_PROGRESS',
+            qtyPlanned: '3',
+            qtyProduced: '0',
+            outputProductId: 'fg-disasm',
+            manufacturingCostLines: [],
+            // BOM components are recovered at completion, not reserved -> must be ignored.
+          }),
+        ],
+        movements: [],
+        costLayers: [
+          { productId: 'fg-disasm', warehouseId: 'wh-main', remainingQty: '50', unitCostBase: '7' },
+          // a component layer that must NOT be drawn on
+          { productId: 'component-a', warehouseId: 'wh-main', remainingQty: '50', unitCostBase: '999' },
+        ],
+        costLayerArgs,
+      }),
+      now: () => new Date('2026-06-03T00:00:00Z'),
+    },
+  )
+
+  // 3 output units reserved @ 7 = 21; BOM component layer untouched.
+  assert.equal(report.rows[0].reservedComponentValueBase, '21')
+  assert.deepEqual((costLayerArgs[0] as { where: { OR: unknown } }).where.OR, [{ productId: 'fg-disasm', warehouseId: 'wh-main' }])
+})
+
+test('WIP depletes shared FIFO layers across in-progress orders (scjz.31)', async () => {
+  const report = await getWipReport(
+    {},
+    {},
+    {
+      client: manufacturingClient({
+        // Two orders, each reserving 10 of component-a in wh-main, started in order.
+        orders: [
+          wipOrder({
+            id: 'po-early',
+            reference: 'MO-EARLY',
+            status: 'IN_PROGRESS',
+            qtyPlanned: '10',
+            qtyProduced: '0',
+            startedAt: new Date('2026-05-01T00:00:00Z'),
+            manufacturingCostLines: [],
+            outputProduct: { sku: 'FG-1', name: 'Finished good', productComponents: [{ componentId: 'component-a', qty: '1' }] },
+          }),
+          wipOrder({
+            id: 'po-late',
+            reference: 'MO-LATE',
+            status: 'IN_PROGRESS',
+            qtyPlanned: '10',
+            qtyProduced: '0',
+            startedAt: new Date('2026-05-02T00:00:00Z'),
+            manufacturingCostLines: [],
+            outputProduct: { sku: 'FG-1', name: 'Finished good', productComponents: [{ componentId: 'component-a', qty: '1' }] },
+          }),
+        ],
+        movements: [],
+        costLayers: [
+          { productId: 'component-a', warehouseId: 'wh-main', remainingQty: '10', unitCostBase: '1' },
+          { productId: 'component-a', warehouseId: 'wh-main', remainingQty: '10', unitCostBase: '100' },
+        ],
+      }),
+      now: () => new Date('2026-06-03T00:00:00Z'),
+    },
+  )
+
+  const early = report.rows.find((row) => row.productionOrderReference === 'MO-EARLY')
+  const late = report.rows.find((row) => row.productionOrderReference === 'MO-LATE')
+  // Earliest-started order takes the cheap layer; the later one takes the next.
+  assert.equal(early?.reservedComponentValueBase, '10')
+  assert.equal(late?.reservedComponentValueBase, '1000')
+  assert.equal(report.totals.reservedComponentValueBase, '1010')
+})
+
 test('production variance scopes by completedAt and consumption-capable statuses', async () => {
   const productionOrderArgs: unknown[] = []
   const stockMovementArgs: unknown[] = []
@@ -234,13 +468,13 @@ test('production variance scopes by completedAt and consumption-capable statuses
     {
       client: manufacturingClient({
         orders: [
-          assemblyOrder({
+          frozenOrder({
             id: 'po-completed',
             reference: 'MO-COMP',
             createdAt: new Date('2026-01-15T00:00:00Z'),
             completedAt: new Date('2026-03-05T00:00:00Z'),
           }),
-          assemblyOrder({
+          frozenOrder({
             id: 'po-draft',
             reference: 'MO-DRAFT',
             status: 'DRAFT',
@@ -265,8 +499,9 @@ test('production variance scopes by completedAt and consumption-capable statuses
     orderType: 'ASSEMBLY',
     status: { in: ['IN_PROGRESS', 'COMPLETED'] },
     completedAt: {
+      // 1 March is GMT, 31 March is BST (clocks go forward on 29 March): London midnight is 00:00Z at the start and 23:00Z at the end (o3d-bo89l).
       gte: new Date('2026-03-01T00:00:00Z'),
-      lt: new Date('2026-04-01T00:00:00Z'),
+      lt: new Date('2026-03-31T23:00:00Z'),
     },
   })
   assert.deepEqual((stockMovementArgs[0] as { where: { referenceId: { in: string[] } } }).where.referenceId.in, ['po-completed'])
@@ -280,7 +515,7 @@ test('WIP report remains current-state and ignores date filters', async () => {
     {
       client: manufacturingClient({
         orders: [
-          assemblyOrder({
+          wipOrder({
             id: 'po-long-running',
             reference: 'MO-LONG',
             status: 'IN_PROGRESS',
@@ -308,7 +543,7 @@ test('WIP days since start uses decimal days for intraday work', async () => {
     {
       client: manufacturingClient({
         orders: [
-          assemblyOrder({
+          wipOrder({
             id: 'po-fast',
             reference: 'MO-FAST',
             status: 'IN_PROGRESS',
@@ -332,7 +567,7 @@ test('production variance handles no BOM items and no consumption movements expl
     {},
     {
       client: manufacturingClient({
-        orders: [assemblyOrder({ bom: { items: [] } })],
+        orders: [frozenOrder({ componentSnapshot: [] })],
         movements: [],
       }),
       now: () => new Date('2026-06-01T00:00:00Z'),
@@ -346,7 +581,7 @@ test('production variance handles no BOM items and no consumption movements expl
     {},
     {
       client: manufacturingClient({
-        orders: [assemblyOrder()],
+        orders: [frozenOrder()],
         movements: [],
       }),
       now: () => new Date('2026-06-01T00:00:00Z'),
@@ -376,13 +611,41 @@ test('source-row caps surface as typed actionable errors', async () => {
   )
 })
 
+test('WIP cost-layer scan is bounded by the source-row cap', async () => {
+  await assert.rejects(
+    () => getWipReport(
+      {},
+      {},
+      {
+        client: manufacturingClient({
+          orders: [
+            wipOrder({
+              id: 'po-wip',
+              status: 'IN_PROGRESS',
+              qtyPlanned: '1',
+              outputProduct: { sku: 'FG-1', name: 'Finished good', productComponents: [{ componentId: 'component-a', qty: '1' }] },
+            }),
+          ],
+          movements: [],
+          costLayers: Array.from({ length: 50001 }, () => ({
+            productId: 'component-a', warehouseId: 'wh-main', remainingQty: '1', unitCostBase: '1',
+          })),
+        }),
+        now: () => new Date('2026-06-03T00:00:00Z'),
+      },
+    ),
+    (error) => error instanceof ManufacturingAnalyticsSourceLimitError &&
+      error.message === 'WIP cost-layer source rows exceed 50,000; narrow the filters and retry.',
+  )
+})
+
 test('manufacturing analytics pagination can be disabled for CSV exports', async () => {
   const report = await getProductionVarianceReport(
     { pageSize: 50 },
     { paginate: false },
     {
       client: manufacturingClient({
-        orders: [assemblyOrder()],
+        orders: [frozenOrder()],
         movements: [],
       }),
       now: () => new Date('2026-06-01T00:00:00Z'),
@@ -394,4 +657,118 @@ test('manufacturing analytics pagination can be disabled for CSV exports', async
   assert.equal(report.pageInfo.totalPages, 1)
   assert.equal(report.pageInfo.hasNextPage, false)
   assert.equal(report.pageInfo.hasPreviousPage, false)
+})
+
+// ---------------------------------------------------------------------------
+// Frozen recipe (variance never reads the live Bom). The completed-order-then-re-import scenario runs
+// against a real database in tests/db/bom-claimed-recipe-readers.test.ts; these pin the rule itself.
+// ---------------------------------------------------------------------------
+
+test('production variance asks for the frozen snapshot and never selects the live Bom', async () => {
+  const productionOrderArgs: unknown[] = []
+  await getProductionVarianceReport({}, {}, {
+    client: manufacturingClient({ orders: [frozenOrder()], movements: [], productionOrderArgs }),
+    now: () => new Date('2026-06-01T00:00:00Z'),
+  })
+  const select = (productionOrderArgs[0] as { select: Record<string, unknown> }).select
+  assert.equal(select.componentSnapshot, true)
+  assert.equal('bom' in select, false, 'the live Bom must not be read for historical variance')
+})
+
+test('production variance plans from the snapshot even when the order row carries a different live recipe', async () => {
+  const report = await getProductionVarianceReport({}, {}, {
+    client: manufacturingClient({
+      // A stale live recipe riding on the row (as a re-import would have left it) must be ignored.
+      orders: [frozenOrder({ bom: { items: [{ componentProductId: 'component-a', qty: '99', component: { id: 'component-a', sku: 'COMP-A', name: 'x', stockUnit: 'pcs' } }] } })],
+      movements: [{ referenceId: 'po-1', productId: 'component-a', qty: '20', totalValueBase: '100' }],
+    }),
+    now: () => new Date('2026-06-01T00:00:00Z'),
+  })
+  assert.equal(report.rows.find((row) => row.componentSku === 'COMP-A')?.plannedQty, '20')
+})
+
+test('production variance excludes an order with no frozen recipe and names it, instead of using the live one', async () => {
+  for (const componentSnapshot of [null, 'garbage', [{ componentId: 'component-a', qty: -1 }], [{ qty: 1 }]]) {
+    const report = await getProductionVarianceReport({}, {}, {
+      client: manufacturingClient({
+        orders: [
+          assemblyOrder({ id: 'po-legacy', reference: 'MO-LEGACY', componentSnapshot }),
+          frozenOrder({ id: 'po-1', reference: 'MO-001' }),
+        ],
+        movements: [{ referenceId: 'po-1', productId: 'component-a', qty: '20', totalValueBase: '100' }],
+      }),
+      now: () => new Date('2026-06-01T00:00:00Z'),
+    })
+    assert.equal(report.rows.every((row) => row.productionOrderId === 'po-1'), true, `snapshot ${JSON.stringify(componentSnapshot)}`)
+    assert.equal(report.rows.length, 2)
+    const notice = report.notices.find((n) => /no frozen recipe/.test(n))
+    assert.ok(notice, 'the exclusion must be surfaced')
+    assert.match(notice, /1 order\(s\)/)
+    assert.match(notice, /MO-LEGACY/)
+    assert.doesNotMatch(notice, /MO-001/)
+  }
+})
+
+test('production variance has no no-frozen-recipe notice when every order is frozen, and an empty snapshot is a real zero-component recipe', async () => {
+  const report = await getProductionVarianceReport({}, {}, {
+    client: manufacturingClient({ orders: [frozenOrder({ componentSnapshot: [] })], movements: [] }),
+    now: () => new Date('2026-06-01T00:00:00Z'),
+  })
+  assert.equal(report.rows.length, 0)
+  assert.equal(report.notices.some((n) => /no frozen recipe/.test(n)), false)
+})
+
+test('WIP does not value a reservation from the live recipe when the snapshot is NULL or malformed, and names the order', async () => {
+  for (const componentSnapshot of [null, 'garbage', [{ componentId: 'component-a', qty: -1 }]]) {
+    const report = await getWipReport({}, {}, {
+      client: manufacturingClient({
+        orders: [assemblyOrder({
+          id: 'po-wip', reference: 'MO-NOSNAP', status: 'IN_PROGRESS', qtyPlanned: '10', qtyProduced: '0',
+          startedAt: new Date('2026-05-29T00:00:00Z'), componentSnapshot, manufacturingCostLines: [],
+          outputProduct: { sku: 'FG-1', name: 'Finished good', productComponents: [{ componentId: 'component-a', qty: '5' }] },
+        })],
+        movements: [],
+        costLayers: [{ productId: 'component-a', warehouseId: 'wh-main', remainingQty: '100', unitCostBase: '2' }],
+      }),
+      now: () => new Date('2026-06-03T00:00:00Z'),
+    })
+    assert.equal(report.rows[0].reservedComponentValueBase, '0', `snapshot ${JSON.stringify(componentSnapshot)} must not be valued from the live recipe (5 x 10 x 2)`)
+    const notice = report.notices.find((n) => /no usable frozen recipe/.test(n))
+    assert.ok(notice && notice.includes('MO-NOSNAP'))
+  }
+})
+
+test('WIP treats an empty snapshot as a real zero-component recipe (no reservation, no notice)', async () => {
+  const report = await getWipReport({}, {}, {
+    client: manufacturingClient({
+      orders: [assemblyOrder({ id: 'po-wip', status: 'IN_PROGRESS', qtyPlanned: '10', qtyProduced: '0', componentSnapshot: [], manufacturingCostLines: [] })],
+      movements: [],
+    }),
+    now: () => new Date('2026-06-03T00:00:00Z'),
+  })
+  assert.equal(report.rows[0].reservedComponentValueBase, '0')
+  assert.equal(report.notices.some((n) => /no usable frozen recipe/.test(n)), false)
+})
+
+test('production variance and WIP rows carry London dates beside the UTC instants (23:30Z on 31 July is 1 August)', async () => {
+  const late = {
+    scheduledAt: new Date('2026-07-31T23:30:00Z'),
+    startedAt: new Date('2026-07-31T23:45:00Z'),
+    completedAt: new Date('2026-07-31T23:50:00Z'),
+  }
+  const variance = await getProductionVarianceReport(
+    { dateFrom: '2026-08-01', dateTo: '2026-08-31' },
+    {},
+    { client: manufacturingClient({ orders: [frozenOrder(late)], movements: [{ referenceId: 'po-1', productId: 'component-a', qty: '16', totalValueBase: '80' }, { referenceId: 'po-1', productId: 'component-b', qty: '8', totalValueBase: '40' }] }), now: () => new Date('2026-11-20T12:00:00Z') },
+  )
+  assert.equal(variance.rows[0]?.completedAt, '2026-07-31T23:50:00.000Z')
+  assert.equal(variance.rows[0]?.completedDate, '2026-08-01')
+  assert.equal(variance.rows[0]?.scheduledDate, '2026-08-01')
+  const wip = await getWipReport(
+    {},
+    {},
+    { client: manufacturingClient({ orders: [wipOrder({ ...late, status: 'IN_PROGRESS', completedAt: null, manufacturingCostLines: [] })], movements: [] }), now: () => new Date('2026-11-20T12:00:00Z') },
+  )
+  assert.equal(wip.rows[0]?.startedDate, '2026-08-01')
+  assert.equal(wip.rows[0]?.scheduledDate, '2026-08-01')
 })

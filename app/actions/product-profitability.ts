@@ -2,12 +2,97 @@
 
 import { db } from '@/lib/db'
 import { requirePermission } from '@/lib/auth/server'
+import { assertOverviewAnalyticsAccess } from '@/lib/security/overview-analytics-access'
 import { allocateOrderDiscountBase, normalizeLineDiscountBase } from '@/lib/sales-currency'
-import type { ProductLifecycleStatus } from '@/app/generated/prisma/client'
+import { Prisma, type ProductLifecycleStatus } from '@/app/generated/prisma/client'
+import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
+import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
+import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
+import { refundLineBucket } from '@/lib/domain/sales/refund-basis-analytics'
+import { sumDecimalStrings } from '@/lib/domain/sales/decimal-string'
+import {
+  linearFigureBoundFromUnplacedCredit,
+  sumLinearFigureBounds,
+  type LinearFigureBoundInterval,
+} from '@/lib/domain/sales/derived-figure-bound'
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+
+/**
+ * ONE FINANCIAL YEAR'S FIGURES FOR ONE PRODUCT — THE PUBLIC VIEW MODEL (o3d-la3n r2).
+ *
+ * WHAT THIS TYPE DELIBERATELY NO LONGER CARRIES. Until round 2 a row published
+ * `…RefundBasisComplete` — a boolean — beside `refundsGrossBasis` and `refundsUnknownBasis`, the
+ * two ROUNDED signed buckets. Those three fields are precisely the inputs of the broken rule this
+ * branch removed (`!complete && gross + unknown >= 0 ⇒ ≤`), so while they remained on the wire the
+ * old classification was still reconstructible by any current or future reader, and its absence was
+ * a convention rather than a property of the type. The boolean is gone. It was redundant anyway:
+ * an exactly-zero credit entry is placeable on either basis and contributes nothing to `bound`,
+ * while every UNPLACEABLE entry is non-zero and moves an endpoint — so `bound` is
+ * `EXACT_LINEAR_FIGURE_BOUND` exactly when the flag would have been true, and it says strictly more.
+ *
+ * EVERY AMOUNT HERE IS UNROUNDED, and that is a contract, not an oversight (o3d-l4zz, folded in).
+ * The page re-sums an arbitrary filtered subset in the browser. Round the rows to cents first and
+ * the subtotal inherits every row's rounding error: two products with raw revenue £0.014 and £0.001
+ * of positive unplaced credit each publish £0.01, sum to £0.02, and the page prints "at most £0.02"
+ * over a completed-basis truth that lies in [£0.026, £0.028]. The relation itself fails, not merely
+ * the last penny. Sum these figures unrounded and round ONCE, at display, through
+ * `roundBoundedAmountForDisplay`, which rounds in the direction the relation allows.
+ */
+export type ProfitabilityFyFigures = {
+  /**
+   * Revenue net of NET-BASIS refunds only. o3d-iigc: this is built from ex-VAT line totals, so a
+   * GROSS-basis credit is not the same unit and an unstamped one cannot be placed at all; both are
+   * reported in the two fields below and left OUT of this figure rather than subtracted on a guess.
+   */
+  revenue: number
+  /**
+   * o3d-0868: THE EXACT `revenue` AND `profit`, as decimal strings. `revenue` and `profit` above are float64, which
+   * is exact only below 2^53 units of the last place; above ~9e13 a ceiling rounded from one can print BELOW the
+   * truth it bounds, and by then the precision is gone at the wire, not at the renderer. Every BOUNDED display (cell,
+   * footer, card, CSV, and the browser's filtered subtotal) therefore sums and rounds THESE, with no Number in
+   * the display path. THE LIMIT: the stored line totals and refunds are added as decimals, but the per-line
+   * discount add-back and the order-discount allocation come from float helpers, and the running sum is a
+   * 20-significant-digit Decimal, so the figure is exact only while it stays below about 1e14 (sub-cent
+   * beyond that, never more). It is not claimed exact above that. The numbers stay for sorting, filtering and tone, where a ~1e-16 relative error cannot matter.
+   */
+  revenueExact: string
+  profitExact: string
+  /** Basis-independent — no refund line reduces COGS — so it carries no bound of its own. */
+  cogs: number
+  /** `revenue - cogs`. Carries `bound` unchanged: COGS is fixed, so profit moves with revenue. */
+  profit: number
+  /** Basis-independent: quantity nets off every refund line whatever basis it was stamped with. */
+  qtySold: number
+  /**
+   * WHERE THE COMPLETE-BASIS `revenue` AND `profit` LIE RELATIVE TO THE ONES PUBLISHED HERE:
+   * `true = published + δ` for `δ` anywhere in this interval. The producer's finding, published so
+   * that no consumer re-derives it — and so that none of them can re-derive it wrongly.
+   *
+   * The INTERVAL and not a verdict, because a filtered subtotal's bound is the SUM of its rows'
+   * bounds and endpoints are what add. Fold with `sumLinearFigureBounds`, classify with
+   * `classifyLinearFigureBound` at the point of display.
+   */
+  bound: LinearFigureBoundInterval
+  /**
+   * As `bound`, for `profit` and `profitExact`. Profit, COGS and margin are taken over the orders whose cost is on record: historical
+   * orders (completed before the opening stock count, no cost booked, see lib/analytics/historical-orders.ts) are left out of them, so
+   * the profit's own refund credit, and therefore its own bound, can differ from the revenue's.
+   */
+  profitBound: LinearFigureBoundInterval
+  /** Orders in the FY that `profit` and `cogs` leave out (historical, no cost recorded). Revenue and `qtySold` include them. */
+  profitExcludedOrders: number
+  /**
+   * Refund value bucketed on the GROSS basis and left unsubtracted — DISCLOSURE ONLY, and a SIGNED
+   * total: +£120 and −£120 of gross-basis credit appear here as £0.00. No relation may be derived
+   * from it; that is what `bound` is for, and `bound` alone can tell those two cases apart.
+   */
+  refundsGrossBasis: number
+  /** As `refundsGrossBasis`, for credit whose basis was never proved. Disclosure only. */
+  refundsUnknownBasis: number
+}
 
 export type ProfitabilityRow = {
   productId: string
@@ -21,29 +106,23 @@ export type ProfitabilityRow = {
   salesPrice: number | null   // list / regular price
   salePrice: number | null    // discounted price
   latestCogs: number | null   // most recent cost layer unit cost
-  // Computed margin (from list price vs latest COGS)
+  // Computed margin (from list price vs latest COGS) — a RATIO, and no refund line touches either
+  // of its inputs, so it is deliberately unbounded and unmarked.
   unitMargin: number | null
   unitMarginPct: number | null
-  // Current FY
-  currentFyRevenue: number
-  currentFyCogs: number
-  currentFyProfit: number
-  currentFyQtySold: number
-  // Previous FY
-  previousFyRevenue: number
-  previousFyCogs: number
-  previousFyProfit: number
-  previousFyQtySold: number
+  currentFy: ProfitabilityFyFigures
+  previousFy: ProfitabilityFyFigures
 }
 
 export type ProfitabilitySummary = {
   totalProducts: number
-  currentFyRevenue: number
-  currentFyCogs: number
-  currentFyProfit: number
-  previousFyRevenue: number
-  previousFyCogs: number
-  previousFyProfit: number
+  /**
+   * The WHOLE table's figures — the unfiltered total, summed unrounded from the rows with its
+   * bound folded through the same `sumLinearFigureBounds` the browser's filtered subtotal uses, so
+   * a subtotal and the grand total cannot disagree about what a mark means.
+   */
+  currentFy: ProfitabilityFyFigures
+  previousFy: ProfitabilityFyFigures
   fyLabel: string       // e.g. "May 2025 – Apr 2026"
   prevFyLabel: string   // e.g. "May 2024 – Apr 2025"
 }
@@ -89,7 +168,7 @@ export async function getProductProfitability(): Promise<{
   rows: ProfitabilityRow[]
   summary: ProfitabilitySummary
 }> {
-  await requirePermission('analytics')
+  assertOverviewAnalyticsAccess((await requirePermission('analytics')).user.role)
 
   // 1. Organisation FY settings
   const org = await db.organisation.findFirst({
@@ -122,53 +201,93 @@ export async function getProductProfitability(): Promise<{
     }
   }
 
-  // 4. Sales data — fulfilled orders in both FY windows
-  const FULFILLED = ['SHIPPED', 'COMPLETED', 'DELIVERED', 'PARTIALLY_REFUNDED', 'REFUNDED'] as const
+  // 4. Sales data — invoiced orders (shared invoiced-revenue basis) in both FY windows
   const [currentFyOrders, previousFyOrders] = await Promise.all([
     db.salesOrder.findMany({
-      where: { status: { in: [...FULFILLED] }, createdAt: { gte: currentFyStart, lt: currentFyEnd } },
+      where: { ...INVOICED_ORDER_WHERE, createdAt: { gte: currentFyStart, lt: currentFyEnd } },
       select: {
         fxRateToBase: true, discountAmount: true, pricesIncludeVat: true, taxRatePercent: true,
-        shoppingLinks: { select: { connector: true } },
+        id: true, ...HISTORICAL_ORDER_MARKER_SELECT,
+        shoppingLinks: { select: { connector: true, handLinked: true } },
         lines: { select: { productId: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
-        refunds: { select: { lines: { select: { productId: true, qty: true, totalBase: true } } } },
+        refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true } } } },
       },
     }),
     db.salesOrder.findMany({
-      where: { status: { in: [...FULFILLED] }, createdAt: { gte: previousFyStart, lt: previousFyEnd } },
+      where: { ...INVOICED_ORDER_WHERE, createdAt: { gte: previousFyStart, lt: previousFyEnd } },
       select: {
         fxRateToBase: true, discountAmount: true, pricesIncludeVat: true, taxRatePercent: true,
-        shoppingLinks: { select: { connector: true } },
+        id: true, ...HISTORICAL_ORDER_MARKER_SELECT,
+        shoppingLinks: { select: { connector: true, handLinked: true } },
         lines: { select: { productId: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
-        refunds: { select: { lines: { select: { productId: true, qty: true, totalBase: true } } } },
+        refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true } } } },
       },
     }),
   ])
 
   // 5. Aggregate by product for each FY
-  type FyAgg = { revenue: number; cogs: number; qtySold: number }
+  /**
+   * THE INTERNAL AGGREGATION TYPE, which is where the bookkeeping the public view model must not
+   * carry now lives (o3d-la3n r2).
+   *
+   * `…Positive` is the unplaced credit's other interval endpoint, `Σ max(entry, 0)`, accumulated
+   * beside the signed bucket AT THE ENTRY. It has to be recorded here because by the time a bucket
+   * is a total there is no entry left to look at, and the signed total alone cannot tell "no
+   * credit" from "+£120 and −£120 of credit".
+   *
+   * There is no `refundBasisComplete` any more. `refundLineBucket` reports an exactly-zero amount
+   * as placeable on either basis and everything else on a foreign basis as unplaceable, so a
+   * non-placeable entry is by construction non-zero and moves one of these endpoints: the flag
+   * carried no information the two endpoints do not, and one fewer parallel fact is one fewer thing
+   * that can disagree with the other.
+   */
+  type FyAgg = {
+    revenue: number; cogs: number; qtySold: number
+    revenueExact: Prisma.Decimal; cogsExact: Prisma.Decimal
+    refundsGrossBasis: number; refundsUnknownBasis: number
+    refundsGrossBasisPositive: number; refundsUnknownBasisPositive: number
+  }
   function aggregateOrders(orders: typeof currentFyOrders): Map<string, FyAgg> {
     const map = new Map<string, FyAgg>()
     for (const order of orders) {
       const orderDiscountAllocations = allocateOrderDiscountBase(order, order.lines)
       for (const [lineIndex, line] of order.lines.entries()) {
         if (!line.productId) continue
-        const agg = map.get(line.productId) ?? { revenue: 0, cogs: 0, qtySold: 0 }
+        const agg = map.get(line.productId) ?? { revenue: 0, cogs: 0, qtySold: 0, revenueExact: new Prisma.Decimal(0), cogsExact: new Prisma.Decimal(0), refundsGrossBasis: 0, refundsUnknownBasis: 0, refundsGrossBasisPositive: 0, refundsUnknownBasisPositive: 0 }
         agg.revenue += Number(line.totalBase)
         agg.cogs += Number(line.cogsBase ?? 0)
         agg.qtySold += Number(line.qty)
         // Add back line discount (already subtracted from totalBase)
-        agg.revenue += normalizeLineDiscountBase(order, line.discountAmount, line.taxRate?.rate)
+        const discountAddBack = normalizeLineDiscountBase(order, line.discountAmount, line.taxRate?.rate)
+        agg.revenue += discountAddBack
         agg.revenue -= orderDiscountAllocations[lineIndex] ?? 0
+        // The exact twin (o3d-0868): the stored decimals are added as decimals; only the two per-line discount
+        // helpers hand back a number, and that is a single line's figure, not a running total.
+        agg.revenueExact = agg.revenueExact.add(new Prisma.Decimal(line.totalBase)).add(new Prisma.Decimal(discountAddBack)).sub(new Prisma.Decimal(orderDiscountAllocations[lineIndex] ?? 0))
+        agg.cogsExact = agg.cogsExact.add(new Prisma.Decimal(line.cogsBase ?? 0))
         map.set(line.productId, agg)
       }
-      // Subtract refunds
+      // Subtract refunds.
+      //
+      // o3d-iigc: `revenue` above is built from ex-VAT line totals, so only a NET-basis refund is
+      // the same unit. A GROSS one carries its VAT and would over-subtract; an unstamped one cannot
+      // be placed at all. Neither is converted — on a mixed-rate order the rate that produced the
+      // gross figure is not recoverable — so both are bucketed beside the revenue and the row is
+      // flagged, making `revenue` an upper bound rather than a number that is wrong in an
+      // undisclosed direction. Quantity is basis-independent, so qtySold keeps netting off every
+      // refund line.
       for (const refund of order.refunds) {
         for (const rl of refund.lines) {
           if (!rl.productId) continue
           const agg = map.get(rl.productId)
           if (agg) {
-            agg.revenue -= Number(rl.totalBase)
+            const amount = Number(rl.totalBase)
+            const placement = refundLineBucket(refund.totalsBasis, rl.totalBase)
+            // The positive part is taken from the ENTRY, beside the signed bucket (o3d-la3n).
+            const positive = Math.max(amount, 0)
+            if (placement.bucket === 'net') { agg.revenue -= amount; agg.revenueExact = agg.revenueExact.sub(new Prisma.Decimal(rl.totalBase)) }
+            else if (placement.bucket === 'gross') { agg.refundsGrossBasis += amount; agg.refundsGrossBasisPositive += positive }
+            else { agg.refundsUnknownBasis += amount; agg.refundsUnknownBasisPositive += positive }
             agg.qtySold -= Number(rl.qty)
           }
         }
@@ -179,8 +298,73 @@ export async function getProductProfitability(): Promise<{
 
   const currentFyMap = aggregateOrders(currentFyOrders)
   const previousFyMap = aggregateOrders(previousFyOrders)
+  // Profit and COGS are taken over the orders whose cost is on record (historical orders have none); revenue and quantity keep every order.
+  const owedDespatches = await loadOwedDespatchOrderIds()
+  const currentFyCostedOrders = ordersWithCostOnRecord(currentFyOrders, owedDespatches)
+  const previousFyCostedOrders = ordersWithCostOnRecord(previousFyOrders, owedDespatches)
+  const currentFyCostedMap = aggregateOrders(currentFyCostedOrders)
+  const previousFyCostedMap = aggregateOrders(previousFyCostedOrders)
+  const currentFyExcluded = currentFyOrders.length - currentFyCostedOrders.length
+  const previousFyExcluded = previousFyOrders.length - previousFyCostedOrders.length
 
   // 6. Build rows
+
+  /**
+   * ONE FY'S PUBLIC FIGURES FROM ONE FY'S INTERNAL AGGREGATE.
+   *
+   * Nothing is rounded here. The bound is minted from the ENTRY-LEVEL endpoints — never from
+   * `refundsGrossBasis + refundsUnknownBasis`, a signed sum in which +£120 and −£120 of gross-basis
+   * credit cancel to a zero that is not negative — and the amounts travel to the browser exactly as
+   * computed, because the page sums an arbitrary filtered subset of them and a sum of rounded rows
+   * can breach the very relation the bound publishes.
+   */
+  function fyFigures(agg: FyAgg | undefined, costed: FyAgg | undefined, excludedOrders: number): ProfitabilityFyFigures {
+    const revenue = agg?.revenue ?? 0
+    const revenueExact = agg?.revenueExact ?? new Prisma.Decimal(0)
+    // COGS and profit over the orders whose cost is on record.
+    const cogs = costed?.cogs ?? 0
+    const profitRevenue = costed?.revenue ?? 0
+    const profitRevenueExact = costed?.revenueExact ?? new Prisma.Decimal(0)
+    return {
+      revenue,
+      revenueExact: revenueExact.toFixed(),
+      profitExact: profitRevenueExact.sub(costed?.cogsExact ?? 0).toFixed(),
+      cogs,
+      profit: profitRevenue - cogs,
+      qtySold: agg?.qtySold ?? 0,
+      bound: linearFigureBoundFromUnplacedCredit([
+        { total: agg?.refundsGrossBasis ?? 0, positive: agg?.refundsGrossBasisPositive ?? 0 },
+        { total: agg?.refundsUnknownBasis ?? 0, positive: agg?.refundsUnknownBasisPositive ?? 0 },
+      ]),
+      profitBound: linearFigureBoundFromUnplacedCredit([
+        { total: costed?.refundsGrossBasis ?? 0, positive: costed?.refundsGrossBasisPositive ?? 0 },
+        { total: costed?.refundsUnknownBasis ?? 0, positive: costed?.refundsUnknownBasisPositive ?? 0 },
+      ]),
+      profitExcludedOrders: excludedOrders,
+      refundsGrossBasis: agg?.refundsGrossBasis ?? 0,
+      refundsUnknownBasis: agg?.refundsUnknownBasis ?? 0,
+    }
+  }
+
+  /** The whole table's figures: amounts summed unrounded, bounds folded endpoint by endpoint. */
+  function totalFyFigures(pick: (r: ProfitabilityRow) => ProfitabilityFyFigures): ProfitabilityFyFigures {
+    const parts = rows.map(pick)
+    const sum = (get: (f: ProfitabilityFyFigures) => number) => parts.reduce((s, f) => s + get(f), 0)
+    return {
+      revenue: sum((f) => f.revenue),
+      revenueExact: sumDecimalStrings(parts.map((f) => f.revenueExact)),
+      profitExact: sumDecimalStrings(parts.map((f) => f.profitExact)),
+      cogs: sum((f) => f.cogs),
+      profit: sum((f) => f.profit),
+      qtySold: sum((f) => f.qtySold),
+      bound: sumLinearFigureBounds(parts.map((f) => f.bound)),
+      profitBound: sumLinearFigureBounds(parts.map((f) => f.profitBound)),
+      profitExcludedOrders: parts.length > 0 ? parts[0].profitExcludedOrders : 0,
+      refundsGrossBasis: sum((f) => f.refundsGrossBasis),
+      refundsUnknownBasis: sum((f) => f.refundsUnknownBasis),
+    }
+  }
+
   const rows: ProfitabilityRow[] = []
 
   for (const p of products) {
@@ -196,14 +380,6 @@ export async function getProductProfitability(): Promise<{
       unitMarginPct = (unitMargin / effectivePrice) * 100
     }
 
-    const cfy = currentFyMap.get(p.id)
-    const pfy = previousFyMap.get(p.id)
-
-    const currentFyRevenue = Math.round((cfy?.revenue ?? 0) * 100) / 100
-    const currentFyCogs = Math.round((cfy?.cogs ?? 0) * 100) / 100
-    const previousFyRevenue = Math.round((pfy?.revenue ?? 0) * 100) / 100
-    const previousFyCogs = Math.round((pfy?.cogs ?? 0) * 100) / 100
-
     rows.push({
       productId: p.id,
       sku: p.sku,
@@ -213,30 +389,22 @@ export async function getProductProfitability(): Promise<{
       totalStock: p.stockLevels.reduce((s, sl) => s + Number(sl.quantity), 0),
       salesPrice,
       salePrice,
+      // Unit pricing is not summed by anything and carries no bound, so it is rounded at the source
+      // as it always was.
       latestCogs: latestCogs != null ? Math.round(latestCogs * 100) / 100 : null,
       unitMargin: unitMargin != null ? Math.round(unitMargin * 100) / 100 : null,
       unitMarginPct: unitMarginPct != null ? Math.round(unitMarginPct * 10) / 10 : null,
-      currentFyRevenue,
-      currentFyCogs,
-      currentFyProfit: Math.round((currentFyRevenue - currentFyCogs) * 100) / 100,
-      currentFyQtySold: Math.round((cfy?.qtySold ?? 0) * 100) / 100,
-      previousFyRevenue,
-      previousFyCogs,
-      previousFyProfit: Math.round((previousFyRevenue - previousFyCogs) * 100) / 100,
-      previousFyQtySold: Math.round((pfy?.qtySold ?? 0) * 100) / 100,
+      currentFy: fyFigures(currentFyMap.get(p.id), currentFyCostedMap.get(p.id), currentFyExcluded),
+      previousFy: fyFigures(previousFyMap.get(p.id), previousFyCostedMap.get(p.id), previousFyExcluded),
     })
   }
 
-  rows.sort((a, b) => b.currentFyRevenue - a.currentFyRevenue)
+  rows.sort((a, b) => b.currentFy.revenue - a.currentFy.revenue)
 
   const summary: ProfitabilitySummary = {
     totalProducts: rows.length,
-    currentFyRevenue: rows.reduce((s, r) => s + r.currentFyRevenue, 0),
-    currentFyCogs: rows.reduce((s, r) => s + r.currentFyCogs, 0),
-    currentFyProfit: rows.reduce((s, r) => s + r.currentFyProfit, 0),
-    previousFyRevenue: rows.reduce((s, r) => s + r.previousFyRevenue, 0),
-    previousFyCogs: rows.reduce((s, r) => s + r.previousFyCogs, 0),
-    previousFyProfit: rows.reduce((s, r) => s + r.previousFyProfit, 0),
+    currentFy: totalFyFigures((r) => r.currentFy),
+    previousFy: totalFyFigures((r) => r.previousFy),
     fyLabel,
     prevFyLabel,
   }

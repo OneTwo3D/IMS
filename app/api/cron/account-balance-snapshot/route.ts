@@ -1,20 +1,15 @@
-import { NextResponse } from 'next/server'
-
-import { syncXeroAccountBalanceSnapshots } from '@/lib/connectors/xero/account-balances'
+import { syncAccountingAccountBalanceSnapshots } from '@/lib/accounting'
 import { verifyCron } from '@/lib/cron-auth'
 import { enforceCronRateLimit, type CronRateLimitChecker } from '@/lib/cron-rate-limit'
 import { balanceDateString } from '@/lib/domain/accounting/account-balance-snapshots'
 import { getMaintenanceModeResponse } from '@/lib/maintenance-mode'
-import {
-  appendCronRunId,
-  cronRunResponseInit,
-  runCronWithLogging,
-  type CronRunLogWriter,
-} from '@/lib/ops/cron-run'
+import { runCronWithLogging, type CronRunLogWriter } from '@/lib/ops/cron-run'
+import { cronRunResponse } from '@/lib/ops/cron-response'
+import { cronOutcome } from '@/lib/ops/cron-outcomes'
 
 export const runtime = 'nodejs'
 
-type AccountBalanceSnapshotSync = typeof syncXeroAccountBalanceSnapshots
+type AccountBalanceSnapshotSync = typeof syncAccountingAccountBalanceSnapshots
 type AccountBalanceSnapshotCronResult = Awaited<ReturnType<AccountBalanceSnapshotSync>> & {
   balanceDate: string
 }
@@ -55,8 +50,8 @@ export async function handleAccountBalanceSnapshotCron(
   if (maintenance) return maintenance
 
   const now = options.now ?? (() => new Date())
-  const syncSnapshots = options.syncSnapshots ?? syncXeroAccountBalanceSnapshots
-  const { runId, result, responseStatus } = await runCronWithLogging({
+  const syncSnapshots = options.syncSnapshots ?? syncAccountingAccountBalanceSnapshots
+  const { runId, result, outcomeClass, responseStatus } = await runCronWithLogging({
     jobName: 'account-balance-snapshot',
     now,
     createRunId: options.createRunId,
@@ -65,7 +60,7 @@ export async function handleAccountBalanceSnapshotCron(
       const balanceDate = previousAccountBalanceSnapshotDate(now())
       return {
         balanceDate,
-        ...await syncSnapshots({ balanceDate, syncRunId: runId }),
+        ...await syncSnapshots({ balanceDate, syncRunId: runId, recordScheduledPullSuccess: true }),
       }
     },
     getOutcome: (result) => ({
@@ -74,12 +69,10 @@ export async function handleAccountBalanceSnapshotCron(
       statusReason: result.errors.length > 0 ? result.errors.join('; ') : null,
       responseStatus: result.errors.length > 0 ? 500 : 200,
     }),
+    outcomeOf: (result) => cronOutcome('account-balance-snapshot', result),
   })
 
-  return NextResponse.json(
-    appendCronRunId(result, runId),
-    cronRunResponseInit({ status: responseStatus ?? 200 }),
-  )
+  return cronRunResponse({ runId, result, outcomeClass, responseStatus })
 }
 
 export async function GET(request: Request) {

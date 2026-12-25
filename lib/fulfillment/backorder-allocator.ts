@@ -2,15 +2,8 @@ import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { enqueueStockSync } from '@/lib/shopping'
-import {
-  calculateCoverageByLine,
-  requirementsMapToRows,
-  type FulfillmentRequirement,
-} from '@/lib/products/fulfillment-coverage'
-import {
-  expandFulfillmentRequirementsDecimal,
-  loadFulfillmentProductGraph,
-} from '@/lib/products/kit-fulfillment'
+import { selectOrdersNeedingAllocation } from '@/lib/fulfillment/order-allocation-coverage'
+import { MOVED_STOCK_HOLD_REFUSAL } from '@/lib/domain/wms/moved-stock-hold'
 
 const BACKORDER_ELIGIBLE_STATUSES = ['PROCESSING', 'ALLOCATED'] as const
 
@@ -20,6 +13,7 @@ export type BackorderSource =
   | 'purchase_receipt'
   | 'transfer_receive'
   | 'transfer_cancel'
+  | 'transfer_dispatch'
   | 'stock_adjustment'
   | 'customer_return'
 
@@ -35,15 +29,25 @@ export type BackorderSource =
  *
  * Call this after a stock-increase operation and BEFORE enqueueStockSync
  * so the shopping portal sees the post-reservation availability. Errors
- * are logged per-order; never throws.
+ * are logged per-order; never throws. `queueStockSync: false` leaves the storefronts
+ * untouched (a system actor whose outbound pushes are held).
  */
 export async function allocateBackordersForProducts(
   productIds: string[],
-  context: { source: BackorderSource; referenceId?: string; referenceLabel?: string },
-): Promise<{ orderIds: string[]; allocated: number; errors: number }> {
-  const result = { orderIds: [] as string[], allocated: 0, errors: 0 }
+  context: { source: BackorderSource; referenceId?: string; referenceLabel?: string; queueStockSync?: boolean },
+): Promise<{ orderIds: string[]; allocated: number; skipped: number; errors: number }> {
+  const result = { orderIds: [] as string[], allocated: 0, skipped: 0, errors: 0 }
   const directIds = [...new Set(productIds.filter(Boolean))]
   if (directIds.length === 0) return result
+
+  // SO-to-PO pegging: stock that has just landed on a purchase-order line goes to the order pegged to it FIRST; the
+  // oldest-order-first pass below then hands out the remainder (and the pegged order is already covered, so it is skipped there).
+  if (context.source === 'purchase_receipt') {
+    const { allocatePeggedOrdersForProducts } = await import('@/lib/fulfillment/peg-allocator')
+    const pegPass = await allocatePeggedOrdersForProducts(directIds, { source: 'purchase_receipt', referenceId: context.referenceId, referenceLabel: context.referenceLabel })
+    // Counted into this result: the receipt's caller sees the failure, and the reallocation sweep retries the order.
+    result.errors += pegPass.errors
+  }
 
   // Walk only through KIT parents to every depth. BOM parents are treated
   // as leaf stock by expandFulfillmentRequirementsDecimal — receiving a BOM's
@@ -72,84 +76,50 @@ export async function allocateBackordersForProducts(
   const expanded = [...expandedSet]
   const directIdsSet = new Set(directIds)
 
-  // Exclude orders that already have any Shipment row. confirmAllocations
-  // creates PENDING ShipmentLines tied to specific warehouses/qtys; calling
-  // autoAllocateOrder here rebuilds OrderAllocation without touching those
-  // ShipmentLines, so the later dispatch would decrement stock against
-  // stale shipment rows. Let manual intervention handle those cases.
+  // Exclude orders that hold a COMMITTED (non-PENDING) shipment. Rebuilding OrderAllocation
+  // underneath a picked, packed or shipped commitment is the original hazard: the dispatch would
+  // decrement stock against rows that no longer match it.
+  //
+  // o3d-4kfh r5 (Codex finding 4): PENDING DRAFTS NO LONGER EXCLUDE THE ORDER. They used to —
+  // `shipments: { none: {} }` — because `autoAllocateOrder` rebuilt the rows without touching the
+  // draft ShipmentLines. `reconcilePendingShipments` closed that at the source: the rewrite retires
+  // exactly the drafts it unbacks and leaves the rest, tracking metadata included.
+  //
+  // Keeping the blanket exclusion after that actively broke the repair path it was written to
+  // protect. The overallocation rebalancer releases ONE (product, warehouse) row at a time, so
+  // trimming leaf A of an A+B kit leaves sibling B disproportionate, and THIS pass is what rebuilds
+  // it. Since the reconciler now RETAINS an unrelated still-backed PENDING draft, that retained
+  // draft made this filter skip the order entirely — B's reservation stranded, surfacing only as an
+  // integrity failure at confirm-for-picking, invisible to the flat census.
   const candidates = await db.salesOrder.findMany({
     where: {
       status: { in: [...BACKORDER_ELIGIBLE_STATUSES] },
       lines: { some: { productId: { in: expanded } } },
-      shipments: { none: {} },
+      shipments: { none: { status: { not: 'PENDING' } } },
+      // o3d-hqvrp.92: settled outside IMS: never backorder-allocated.
+      outsideImsFulfilmentAt: null,
     },
     select: {
       id: true,
       orderNumber: true,
       externalOrderNumber: true,
+      // o3d-jby: the shared coverage selector treats FULL as zero demand, matching
+      // allocateSalesOrder. Both callers must supply it or they disagree again.
+      refundStatus: true,
       lines: { select: { id: true, qty: true, productId: true } },
     },
     orderBy: { createdAt: 'asc' },
   })
   if (candidates.length === 0) return result
 
-  const candidateIds = candidates.map((o) => o.id)
-
-  // Build per-line requirements expressed in leaf (component) units so
-  // KIT lines can be compared in kit units below. For SIMPLE/BOM lines
-  // this degenerates to a single requirement of factor 1.
-  const lineProductIds = [
-    ...new Set(
-      candidates.flatMap((order) =>
-        order.lines.map((line) => line.productId).filter((id): id is string => !!id),
-      ),
-    ),
-  ]
-  const graph = await loadFulfillmentProductGraph(db, lineProductIds)
-  const requirementsByLine = new Map<string, FulfillmentRequirement[]>()
-  for (const order of candidates) {
-    for (const line of order.lines) {
-      if (!line.productId) continue
-      requirementsByLine.set(
-        line.id,
-        requirementsMapToRows(expandFulfillmentRequirementsDecimal(line.productId, 1, graph)),
-      )
-    }
-  }
-
-  // Coverage rows use OrderAllocation only (component units for KIT lines,
-  // BOM/SIMPLE units otherwise). Orders with any Shipment are already
-  // filtered out above, so there are no committed shipment rows to add.
-  const allocRows = await db.orderAllocation.findMany({
-    where: { orderId: { in: candidateIds } },
-    select: { orderId: true, lineId: true, productId: true, qty: true },
-  })
-
-  const coverageRowsByOrder = new Map<string, Array<{ lineId: string; productId: string; qty: number }>>()
-  for (const row of allocRows) {
-    const list = coverageRowsByOrder.get(row.orderId) ?? []
-    list.push({ lineId: row.lineId, productId: row.productId, qty: Number(row.qty) })
-    coverageRowsByOrder.set(row.orderId, list)
-  }
-
-  const needsAllocation = candidates.filter((order) => {
-    const coverageByLine = calculateCoverageByLine(
-      requirementsByLine,
-      coverageRowsByOrder.get(order.id) ?? [],
-    )
-    return order.lines.some((line) => {
-      if (!line.productId) return false
-      // Only retry if at least one of this line's leaf requirements is a
-      // directly-replenished product — otherwise a KIT parent whose
-      // bottleneck component is elsewhere would get its allocation
-      // needlessly rewritten without improving fulfillable qty.
-      const reqs = requirementsByLine.get(line.id) ?? []
-      const touchesReplenished = reqs.some((r) => directIdsSet.has(r.productId))
-      if (!touchesReplenished) return false
-      const coverage = coverageByLine.get(line.id) ?? 0
-      return Number(line.qty) > coverage + 1e-6
-    })
-  })
+  // Keep only orders with outstanding demand on a line whose leaf requirements touch a
+  // directly-replenished product — otherwise a KIT parent whose bottleneck component is elsewhere
+  // would get its allocation needlessly rewritten without improving fulfillable qty. Coverage is the
+  // shared, KIT-aware computation used by the periodic reallocation sweep too (o3d-9lx).
+  const needsAllocation = await selectOrdersNeedingAllocation(
+    candidates,
+    (_line, reqs) => reqs.some((r) => directIdsSet.has(r.productId)),
+  )
   if (needsAllocation.length === 0) return result
 
   const { autoAllocateOrder } = await import('@/app/actions/allocation')
@@ -168,20 +138,40 @@ export async function allocateBackordersForProducts(
   const BENIGN_ALLOC_ERRORS = new Set([
     'No stock available for allocation',
     'Order has existing shipments; reallocation refused',
+    // A transfer took this order's stock while the warehouse holds it: held until its operator task is done.
+    MOVED_STOCK_HOLD_REFUSAL,
   ])
   const syncProductIds = new Set<string>()
+  const skippedOrders: Array<{ orderId: string; orderRef: string; status: string | null }> = []
   for (const order of needsAllocation) {
     const orderRef = order.orderNumber ?? order.externalOrderNumber ?? order.id.slice(0, 8)
     try {
       const res = await autoAllocateOrder(order.id, {
         internalBypassToken: INTERNAL_ACTION_BYPASS,
         deferStockSync: true,
-        refuseIfShipmentsExist: true,
+        // o3d-4kfh r5: matches the candidate filter above — the under-lock re-check must ask the
+        // SAME question, or an order selected because its only shipment is a draft would be refused
+        // the moment the lock is granted and the strand would survive the fix.
+        refuseIfCommittedShipmentsExist: true,
+        // o3d-6ab: candidates were selected by status OUTSIDE the order lock. Re-assert it under the
+        // lock so an order that moved to ON_HOLD (or past PROCESSING) in that window is skipped rather
+        // than silently re-reserved. A skip returns no error, so it is counted as neither done nor failed.
+        requireStatusUnderLock: BACKORDER_ELIGIBLE_STATUSES,
+        logOnlyIfChanged: true,
       })
       for (const productId of res.syncProductIds ?? []) syncProductIds.add(productId)
-      if (res.success && (res.allocationCount ?? 0) > 0) {
+      if (res.success && (res.allocationCount ?? 0) > 0 && !res.unchanged) {
         result.allocated += 1
         result.orderIds.push(order.id)
+      } else if (res.skipped) {
+        skippedOrders.push({ orderId: order.id, orderRef, status: res.skippedStatus ?? null })
+        // The order left the eligible set between selection and the lock. Nothing was written, so
+        // this is neither a success nor a failure — but it DOES consume this one-shot replenishment
+        // trigger, and the status-transition path does not re-run allocation. The periodic
+        // reallocation sweep (o3d-9lx) is what picks the order up once it returns to PROCESSING;
+        // without it this skip would strand the order until an unrelated future stock event
+        // (o3d-lvcb). Counted so a repeatedly-skipped order is visible rather than invisible.
+        result.skipped += 1
       } else if (res.error && !BENIGN_ALLOC_ERRORS.has(res.error)) {
         result.errors += 1
         await logActivity({
@@ -208,12 +198,36 @@ export async function allocateBackordersForProducts(
     }
   }
 
-  if (syncProductIds.size > 0) {
+  if (syncProductIds.size > 0 && context.queueStockSync !== false) {
     try {
       await enqueueStockSync([...syncProductIds], 'IMS_CHANGE')
     } catch (syncError) {
       console.error(syncError)
+      // The storefront keeps its old quantities: reported in the result (the reallocation sweep's peg pass folds it into its run).
+      result.errors += 1
     }
+  }
+
+  // Publish the skips rather than only returning them: EVERY production caller awaits this
+  // function without reading its result, so a returned counter is discarded and a repeated
+  // eligibility race would leave no durable trace at all — the opposite of the visibility
+  // o3d-lvcb is claiming. WARNING, not ERROR: the reallocation sweep is expected to recover these,
+  // and a run of them showing up here is the signal that it is not.
+  if (skippedOrders.length > 0) {
+    await logActivity({
+      entityType: 'STOCK_ADJUSTMENT',
+      entityId: context.referenceId ?? context.source,
+      action: 'backorder_allocation_skipped',
+      tag: 'sales',
+      level: 'WARNING',
+      description: `Skipped ${skippedOrders.length} backordered order(s) that left the eligible set before the lock, after ${context.referenceLabel ?? context.source}; the reallocation sweep should pick them up`,
+      metadata: {
+        source: context.source,
+        referenceId: context.referenceId ?? null,
+        skippedCount: skippedOrders.length,
+        skipped: skippedOrders,
+      },
+    })
   }
 
   if (result.allocated > 0) {

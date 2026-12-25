@@ -12,6 +12,8 @@ import {
   type ProductComponentDuplicateMatch,
   type ProductComponentRow,
 } from '@/app/actions/products'
+import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
+import { BOM_UNSAVED_MESSAGE, bomLinesDirty } from '@/lib/inventory/product-page-mode'
 
 type SimpleProduct = { id: string; sku: string; name: string }
 
@@ -25,10 +27,9 @@ type Props = {
   productId: string
   productType: 'KIT' | 'BOM'
   initialComponents: ProductComponentRow[]
-  allProducts: SimpleProduct[]
 }
 
-export function KitConfigurator({ productId, productType, initialComponents, allProducts }: Props) {
+export function KitConfigurator({ productId, productType, initialComponents }: Props) {
   const router = useRouter()
   const [lines, setLines] = useState<ComponentLine[]>(
     initialComponents.length > 0
@@ -36,13 +37,20 @@ export function KitConfigurator({ productId, productType, initialComponents, all
       : []
   )
   const [nextKey, setNextKey] = useState(initialComponents.length)
+  const [savedLines, setSavedLines] = useState(
+    initialComponents.map((c) => ({ componentId: c.componentId, qty: c.qty })),
+  )
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState('')
   const [duplicateWarnings, setDuplicateWarnings] = useState<ProductComponentDuplicateMatch[]>([])
 
   const isBom = productType === 'BOM'
-  const options = allProducts.filter((p) => p.id !== productId)
-  const productMap = new Map(allProducts.map((p) => [p.id, p]))
+  // The names of the chosen components: the saved ones come with the page, new picks are remembered as they are made.
+  const [picked, setPicked] = useState<SimpleProduct[]>([])
+  const productMap = new Map<string, SimpleProduct>([
+    ...initialComponents.map((c): [string, SimpleProduct] => [c.componentId, { id: c.componentId, sku: c.componentSku, name: c.componentName }]),
+    ...picked.map((p): [string, SimpleProduct] => [p.id, p]),
+  ])
 
   function addLine() {
     setLines((prev) => [...prev, { key: nextKey, componentId: '', qty: '1' }])
@@ -91,6 +99,19 @@ export function KitConfigurator({ productId, productType, initialComponents, all
     }
   }, [productId, validLines])
 
+  const dirty = bomLinesDirty(savedLines, lines)
+
+  // Browser-level guard for reload / tab close / external navigation while BOM edits are unsaved.
+  useEffect(() => {
+    if (!dirty) return
+    function onBeforeUnload(e: BeforeUnloadEvent) {
+      e.preventDefault()
+      e.returnValue = BOM_UNSAVED_MESSAGE
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [dirty])
+
   async function handleSave() {
     setSaving(true)
     setMessage('')
@@ -101,6 +122,7 @@ export function KitConfigurator({ productId, productType, initialComponents, all
       )
       setSaving(false)
       if (result.success) {
+        setSavedLines(validLines.map((line) => ({ componentId: line.componentId, qty: line.qty })))
         setDuplicateWarnings(result.warnings ?? [])
         const inProgress = result.inProgressProductionOrders ?? []
         if (inProgress.length > 0) {
@@ -127,8 +149,20 @@ export function KitConfigurator({ productId, productType, initialComponents, all
   const selectedIds = new Set(lines.map((l) => l.componentId).filter(Boolean))
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-3" data-bom-dirty={dirty ? 'true' : 'false'}>
       <p className="text-xs text-muted-foreground">{hint}</p>
+      <p className="text-xs text-muted-foreground">
+        Saved separately: the <span className="font-medium">Save Product</span> button in the page header does not save these components. Use <span className="font-medium">Save {label}</span> below.
+      </p>
+      {dirty && (
+        <Alert className="border-amber-200 bg-amber-50 text-amber-950 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-100">
+          <AlertTriangle className="h-4 w-4 text-amber-700 dark:text-amber-300" />
+          <AlertTitle>Unsaved {label} changes</AlertTitle>
+          <AlertDescription className="text-amber-900 dark:text-amber-200">
+            You have unsaved Bill of Materials changes. They are lost if you leave this page or cancel editing; click Save {label} to keep them.
+          </AlertDescription>
+        </Alert>
+      )}
 
       {duplicateWarnings.length > 0 && (
         <Alert className="border-amber-200 bg-amber-50 text-amber-950 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-100">
@@ -167,15 +201,15 @@ export function KitConfigurator({ productId, productType, initialComponents, all
             <div key={line.key} className="grid grid-cols-[1fr_auto_auto] gap-2 items-center">
               <ComponentSearch
                 value={line.componentId}
-                options={options}
-                selectedIds={selectedIds}
+                excludeIds={[productId, ...selectedIds].filter((id) => id !== line.componentId)}
                 productMap={productMap}
                 onChange={(id) => updateLine(line.key, 'componentId', id)}
+                onPick={(product) => setPicked((prev) => [...prev, product])}
               />
               <Input
                 type="number"
-                min="0.0001"
-                step="0.0001"
+                min="0"
+                step="1"
                 value={line.qty}
                 onChange={(e) => updateLine(line.key, 'qty', e.target.value)}
                 className="h-8 text-sm w-24"
@@ -220,16 +254,17 @@ export function KitConfigurator({ productId, productType, initialComponents, all
 
 function ComponentSearch({
   value,
-  options,
-  selectedIds,
+  excludeIds,
   productMap,
   onChange,
+  onPick,
 }: {
   value: string
-  options: SimpleProduct[]
-  selectedIds: Set<string>
+  /** The product itself and the components on other lines. */
+  excludeIds: string[]
   productMap: Map<string, SimpleProduct>
   onChange: (id: string) => void
+  onPick: (product: SimpleProduct) => void
 }) {
   const [query, setQuery] = useState('')
   const [open, setOpen] = useState(false)
@@ -247,13 +282,10 @@ function ComponentSearch({
 
   const selected = value ? productMap.get(value) : null
 
-  const filtered = query
-    ? options.filter((p) => {
-        if (selectedIds.has(p.id) && p.id !== value) return false
-        const q = query.toLowerCase()
-        return p.sku.toLowerCase().includes(q) || p.name.toLowerCase().includes(q)
-      }).slice(0, 15)
-    : []
+  // The search runs on the server (debounced), so the page never loads the catalogue.
+  const { results: found, searching } = useProductPickerSearch('kit-component', query, { excludeIds, limit: 15 })
+  // The last answer may predate a pick on another line.
+  const results = found.filter((p) => !excludeIds.includes(p.id))
 
   if (selected && !open) {
     return (
@@ -284,14 +316,14 @@ function ComponentSearch({
       />
       {open && query && (
         <div className="absolute z-50 top-full mt-1 left-0 right-0 max-h-48 overflow-y-auto rounded-md border bg-popover shadow-lg">
-          {filtered.length === 0 ? (
-            <p className="px-3 py-2 text-xs text-muted-foreground">No products found.</p>
+          {results.length === 0 ? (
+            <p className="px-3 py-2 text-xs text-muted-foreground">{searching ? 'Searching…' : 'No products found.'}</p>
           ) : (
-            filtered.map((p) => (
+            results.map((p) => (
               <button
                 key={p.id}
                 type="button"
-                onClick={() => { onChange(p.id); setQuery(''); setOpen(false) }}
+                onClick={() => { onPick({ id: p.id, sku: p.sku, name: p.name }); onChange(p.id); setQuery(''); setOpen(false) }}
                 className="flex items-center w-full px-3 py-1.5 text-left hover:bg-muted/50 text-sm gap-2"
               >
                 <span className="font-mono text-xs text-muted-foreground w-24 shrink-0">{p.sku}</span>

@@ -1,10 +1,14 @@
+import { effectiveLineEta } from '@/lib/domain/purchasing/line-eta'
 import { Prisma, PurchaseOrderStatus } from '@/app/generated/prisma/client'
+import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 import { DEFAULT_BASE_CURRENCY, getBaseCurrencyCode } from '@/lib/base-currency'
 import { db } from '@/lib/db'
 import { roundMoney, roundQuantity, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
-import { dateOnly, defaultUtcDateWindow, elapsedDaysDecimal, exclusiveEndOfUtcDay, parseDateOnly, startOfUtcDay, subtractUtcDays } from '@/lib/domain/math/date-window'
+import { businessDateYmd } from '@/lib/business-date'
+import { dateOnly, elapsedDaysDecimal, exclusiveEndOfUtcDay, startOfUtcDay } from '@/lib/domain/math/date-window'
+import { londonPeriod, type LondonPeriod } from '@/lib/domain/math/london-period'
 import type { PageInfo } from '@/lib/domain/inventory/stock-position-reports'
-import { SourceScanTooLargeError, assertSourceLimit } from '@/lib/security/source-scan-error'
+import { SourceScanTooLargeError, assertSourceLimit, sourceLimitNotice } from '@/lib/security/source-scan-error'
 
 const DEFAULT_PAGE_SIZE = 100
 const MIN_PAGE_SIZE = 50
@@ -12,11 +16,9 @@ const MAX_PAGE_SIZE = 500
 const SOURCE_ROW_LIMIT = 50000
 const DEFAULT_PERIOD_DAYS = 30
 
-export const OPEN_PURCHASE_ORDER_STATUSES: PurchaseOrderStatus[] = [
-  PurchaseOrderStatus.PO_SENT,
-  PurchaseOrderStatus.PARTIALLY_RECEIVED,
-  PurchaseOrderStatus.SHIPPED,
-]
+// The Open-POs quantity report's "outstanding" set is the same committed-incoming-supply set — source it
+// from the single canonical constant so it can't drift (o3d-s8n.8).
+export const OPEN_PURCHASE_ORDER_STATUSES: PurchaseOrderStatus[] = INCOMING_PO_STATUSES
 
 const RECEIVED_PURCHASE_ORDER_STATUSES: PurchaseOrderStatus[] = [
   PurchaseOrderStatus.RECEIVED,
@@ -140,6 +142,8 @@ export type LeadTimeReportRow = {
   p95LeadTimeDays: string
   configuredLeadTimeDays: string
   latestReceiptAt: string
+  /** The London business day of `latestReceiptAt` (YYYY-MM-DD). */
+  latestReceiptDate: string
 }
 
 type OpenPoRow = {
@@ -157,6 +161,7 @@ type OpenPoRow = {
     qtyReturned: DecimalInput
     unitCostBase: DecimalInput
     landedUnitCostBase?: DecimalInput
+    expectedDelivery?: Date | null
   }>
 }
 
@@ -256,17 +261,13 @@ async function baseCurrencyFromDeps(deps?: PurchasingAnalyticsDeps): Promise<str
   return deps?.client ? DEFAULT_BASE_CURRENCY : getBaseCurrencyCode()
 }
 
-function period(filters: PurchasingAnalyticsFilters, now: Date): { dateFrom: Date; dateTo: Date; dateToExclusive: Date } {
-  const { dateFrom: defaultFrom, dateTo: defaultTo } = defaultUtcDateWindow(now, DEFAULT_PERIOD_DAYS)
-  const dateTo = parseDateOnly(filters.dateTo, defaultTo, { endOfDay: true })
-  const dateFrom = parseDateOnly(filters.dateFrom, defaultFrom)
-  return dateFrom.getTime() <= dateTo.getTime()
-    ? { dateFrom, dateTo, dateToExclusive: exclusiveEndOfUtcDay(dateTo) }
-    : { dateFrom: startOfUtcDay(dateTo), dateTo, dateToExclusive: exclusiveEndOfUtcDay(dateTo) }
+function period(filters: PurchasingAnalyticsFilters, now: Date): LondonPeriod {
+  return londonPeriod(filters, now, DEFAULT_PERIOD_DAYS)
 }
 
+/** The LONDON calendar month of an instant (YYYY-MM), so a PO received at 23:30Z on 31 July (BST) is August's spend, as the London-day period filter treats it. */
 function monthKey(date: Date): string {
-  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`
+  return businessDateYmd(date).slice(0, 7)
 }
 
 function clampPageSize(value: number | undefined): number {
@@ -297,12 +298,12 @@ export function emptyPurchasingAnalyticsReportForSourceLimit<Row>(
   const pageSize = clampPageSize(filters.pageSize)
   return {
     generatedAt: now.toISOString(),
-    dateFrom: dateOnly(window.dateFrom),
-    dateTo: dateOnly(window.dateTo),
+    dateFrom: dateOnly(window.fromLabel),
+    dateTo: dateOnly(window.toLabel),
     rows: [],
     pageInfo: pageInfo(0, filters.page, pageSize),
     totals,
-    notices: [error.message],
+    notices: [sourceLimitNotice(error)],
   }
 }
 
@@ -346,7 +347,7 @@ function percentile(values: Prisma.Decimal[], percentileRank: number): Prisma.De
 function generatedReport<Row>(
   rows: Row[],
   filters: PurchasingAnalyticsFilters,
-  window: { dateFrom: Date; dateTo: Date },
+  window: Pick<LondonPeriod, 'fromLabel' | 'toLabel'>,
   generatedAt: Date,
   totals: Record<string, string>,
   notices: string[],
@@ -355,8 +356,8 @@ function generatedReport<Row>(
   const paged = paginate(rows, filters, paginateRows)
   return {
     generatedAt: generatedAt.toISOString(),
-    dateFrom: dateOnly(window.dateFrom),
-    dateTo: dateOnly(window.dateTo),
+    dateFrom: dateOnly(window.fromLabel),
+    dateTo: dateOnly(window.toLabel),
     rows: paged.rows,
     pageInfo: paged.pageInfo,
     totals,
@@ -397,6 +398,7 @@ export async function getOpenPurchaseOrdersReport(
           qtyReturned: true,
           unitCostBase: true,
           landedUnitCostBase: true,
+          expectedDelivery: true,
         },
       },
     },
@@ -408,9 +410,15 @@ export async function getOpenPurchaseOrdersReport(
   const rows = orders.map<OpenPurchaseOrderReportRow>((order) => {
     let outstandingQty = new Prisma.Decimal(0)
     let outstandingValueBase = new Prisma.Decimal(0)
+    // The order's date is the earliest effective date (line's own, else the header's) among lines still to come.
+    let earliestEta: Date | null = null
     for (const line of order.lines) {
       const outstanding = Prisma.Decimal.max(new Prisma.Decimal(0), toDecimal(line.qty).sub(toDecimal(line.qtyReceived)).sub(toDecimal(line.qtyReturned)))
       outstandingQty = outstandingQty.add(outstanding)
+      if (outstanding.gt(0)) {
+        const eta = effectiveLineEta(line.expectedDelivery, order.expectedDelivery)
+        if (eta && (!earliestEta || eta.getTime() < earliestEta.getTime())) earliestEta = eta
+      }
       const unitCost = line.landedUnitCostBase != null && toDecimal(line.landedUnitCostBase).gt(0)
         ? line.landedUnitCostBase
         : line.unitCostBase
@@ -423,9 +431,9 @@ export async function getOpenPurchaseOrdersReport(
       supplierId: order.supplierId,
       supplierName: order.supplier.name,
       status: order.status,
-      poSentAt: order.poSentAt ? dateOnly(order.poSentAt) : null,
-      expectedDelivery: order.expectedDelivery ? dateOnly(order.expectedDelivery) : null,
-      overdue: Boolean(order.expectedDelivery && order.expectedDelivery.getTime() < startOfUtcDay(generatedAt).getTime() && outstandingQty.gt(0)),
+      poSentAt: order.poSentAt ? businessDateYmd(order.poSentAt) : null,
+      expectedDelivery: earliestEta ? dateOnly(earliestEta) : null,
+      overdue: Boolean(earliestEta && (earliestEta as Date).getTime() < startOfUtcDay(generatedAt).getTime() && outstandingQty.gt(0)),
       daysSinceSent: daysString(daysBetween(sentAt, generatedAt)),
       outstandingQty: qtyString(outstandingQty),
       outstandingValueBase: moneyString(outstandingValueBase, baseCurrency),
@@ -687,7 +695,7 @@ export async function getPurchasePriceVarianceReport(
         productName: line.product.name,
         categoryName: line.product.category?.name ?? null,
         poReference: line.po.reference,
-        receivedAt: line.po.receivedAt ? dateOnly(line.po.receivedAt) : null,
+        receivedAt: line.po.receivedAt ? businessDateYmd(line.po.receivedAt) : null,
         qty: qtyString(line.qty),
         actualLandedUnitCostBase: moneyString(actual, baseCurrency),
         referenceUnitCostBase: prior ? moneyString(prior, baseCurrency) : '0',
@@ -845,6 +853,7 @@ export async function getLeadTimeReport(
       p95LeadTimeDays: daysString(percentile(row.leadTimes, 95)),
       configuredLeadTimeDays: configuredByKey.get(`${row.supplierId}:${row.productId}`)?.toString() ?? '',
       latestReceiptAt: row.latestReceiptAt.toISOString(),
+      latestReceiptDate: businessDateYmd(row.latestReceiptAt),
     }
   })
   rows.sort((a, b) => toDecimal(b.p95LeadTimeDays).cmp(a.p95LeadTimeDays) || a.supplierName.localeCompare(b.supplierName) || a.sku.localeCompare(b.sku))
@@ -868,11 +877,13 @@ export async function getObservedLeadTimeP95ByProduct(
 ): Promise<Map<string, number>> {
   const client = (options.client ?? db) as unknown as Pick<PurchasingAnalyticsClient, 'purchaseReceipt'>
   const generatedAt = options.now?.() ?? new Date()
-  const window = {
-    dateFrom: options.dateFrom ?? subtractUtcDays(startOfUtcDay(generatedAt), 365),
-    dateTo: options.dateTo ?? defaultUtcDateWindow(generatedAt, 1).dateTo,
+  // Trailing 365 London days by default (the window the other purchasing reports use); explicit instants are honoured as given.
+  const defaultWindow = londonPeriod({}, generatedAt, 366)
+  const receiptWindow = {
+    dateFrom: options.dateFrom ?? defaultWindow.dateFrom,
+    dateTo: options.dateTo ?? defaultWindow.dateTo,
+    dateToExclusive: options.dateTo ? exclusiveEndOfUtcDay(options.dateTo) : defaultWindow.dateToExclusive,
   }
-  const receiptWindow = { ...window, dateToExclusive: exclusiveEndOfUtcDay(window.dateTo) }
   const receipts = await loadReceipts(client as PurchasingAnalyticsClient, receiptWindow)
   const byProduct = new Map<string, Prisma.Decimal[]>()
   for (const receipt of receipts) {

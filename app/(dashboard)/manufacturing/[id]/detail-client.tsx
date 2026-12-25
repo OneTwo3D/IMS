@@ -20,14 +20,10 @@ import {
 } from '@/app/actions/manufacturing'
 import { ProductThumb } from '@/components/inventory/product-thumb'
 import { ManufacturingCostLinesEditor } from '@/components/manufacturing/cost-lines-editor'
+import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
+import { StatusBadge } from '@/components/ui/status-badge'
 
-const STATUS_BADGE: Record<string, string> = {
-  DRAFT: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
-  IN_PROGRESS: 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300',
-  COMPLETED: 'bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-300',
-  CANCELLED: 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300',
-}
 
 const NEXT_STATUS: Record<string, { label: string; status: 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED'; icon: typeof Play; variant: 'default' | 'destructive' }[]> = {
   DRAFT: [
@@ -48,6 +44,7 @@ function fmtQty(value: number | null) {
 }
 
 export function ManufacturingOrderDetail({ order }: { order: OrderType }) {
+  const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const fmtDate = (iso: string | null) =>
     iso ? formatDateTime(iso, { day: 'numeric', month: 'short', year: 'numeric' }) : '—'
@@ -124,9 +121,7 @@ export function ManufacturingOrderDetail({ order }: { order: OrderType }) {
           <div>
             <div className="flex items-center gap-2">
               <h1 className="text-2xl font-semibold">{order.reference}</h1>
-              <Badge variant="secondary" className={`text-xs ${STATUS_BADGE[order.status] ?? ''}`}>
-                {order.status.replace('_', ' ')}
-              </Badge>
+              <StatusBadge domain="manufacturing" status={order.status} size="sm" />
               <Badge variant="secondary" className="text-xs">
                 {isDisassembly ? 'Disassembly' : 'Assembly'}
               </Badge>
@@ -308,15 +303,16 @@ export function ManufacturingOrderDetail({ order }: { order: OrderType }) {
       </div>
 
       {/* Manufacturing-cost lines (per-run overhead) */}
-      <ManufacturingCostLinesEditor
+      {!order.costsHidden && <ManufacturingCostLinesEditor
         productionOrderId={order.id}
         reference={order.reference}
         currency={order.currency}
+        baseCurrency={baseCurrency.code}
         fxRateToBase={order.fxRateToBase}
         initialLines={order.manufacturingCostLines}
         isCompleted={order.status === 'COMPLETED'}
         canEdit={order.status !== 'CANCELLED'}
-      />
+      />}
 
       {/* Components table */}
       <Card className="p-4">
@@ -396,7 +392,7 @@ export function ManufacturingOrderDetail({ order }: { order: OrderType }) {
               onChange={(e) => setCompletionQty(e.target.value)}
             />
             <p className="text-xs text-muted-foreground">
-              Planned {order.qtyPlanned}. Components are consumed at the planned BOM regardless, so a lower yield raises the per-unit cost of the good units.
+              Planned {order.qtyPlanned}. Completing always consumes the full planned BOM, so a lower figure is treated as <strong>yield loss</strong> (defective/scrapped output) and raises the per-unit cost of the remaining good units. If production was <strong>stopped early</strong> and components were not used, cancel the order or leave it In Progress instead — do not complete with a reduced quantity here.
             </p>
             {error && <p className="text-sm text-destructive" role="alert">{error}</p>}
           </div>

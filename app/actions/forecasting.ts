@@ -1,15 +1,29 @@
 'use server'
 
+import { claimDocumentNumber, mintCommittedDocumentNumber, retryWhenNumberTaken } from '@/lib/domain/numbering/mint'
+import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { db } from '@/lib/db'
 import { requirePermission } from '@/lib/auth/server'
+import { assertOverviewAnalyticsAccess } from '@/lib/security/overview-analytics-access'
 import { logActivity } from '@/lib/activity-log'
 import { REORDER_ELIGIBLE_PRODUCT_STATUSES } from '@/lib/products/lifecycle'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { resolvePurchaseOrderFxRateToBase } from '@/lib/domain/purchasing/purchase-order-fx'
-import { partitionReorderMoCandidates, type ReorderMoSkip } from '@/lib/domain/manufacturing/reorder-mo-planning'
-import { selectReorderPoCandidates, type ReorderPoSkip } from '@/lib/domain/purchasing/reorder-po-planning'
+import { productionOrderFxActivityMetadata, productionOrderFxCreateData, resolveProductionOrderFx } from '@/lib/domain/manufacturing/production-order-fx'
+import { resolveReorderCandidateFx, summariseReorderFxRun } from '@/lib/domain/manufacturing/reorder-mo-fx'
+import { claimedActiveBomIdsByProduct, partitionReorderMoCandidates, type ReorderMoSkip } from '@/lib/domain/manufacturing/reorder-mo-planning'
+import {
+  earliestLineDelivery,
+  reorderLineExpectedDelivery,
+  sanitizeSupplierOverrides,
+  selectReorderPoCandidates,
+  type ReorderPoSkip,
+} from '@/lib/domain/purchasing/reorder-po-planning'
+import { growthForCarry } from '@/lib/domain/inventory/forecast-growth'
 import type { StockPositionFilters } from '@/lib/domain/inventory/stock-position-reports'
 import { ProductType } from '@/app/generated/prisma/client'
+import { refuseRestrictedDestination } from '@/lib/domain/purchasing/po-warehouse-eligibility'
+import { isQuarantineTargetWarehouse, QUARANTINE_REORDER_REFUSAL, QUARANTINE_WAREHOUSE_TYPE, readReturnConditionCheckEnabled, sellableStockLevelWhere, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 
 // audit-pcc0: the filter subset the Reorder Planning page passes to the PO/MO
 // buttons so draft quantities are computed from the SAME getReorderReport the
@@ -17,7 +31,7 @@ import { ProductType } from '@/app/generated/prisma/client'
 // scope, ABC/urgency/search), instead of a separately-recomputed default.
 export type ReorderActionFilters = Pick<
   StockPositionFilters,
-  'warehouseId' | 'categoryId' | 'supplierId' | 'productType' | 'thresholdDays' | 'targetCoverWeeks' | 'abcClass' | 'urgency' | 'search'
+  'warehouseId' | 'categoryId' | 'supplierId' | 'productType' | 'thresholdDays' | 'targetCoverWeeks' | 'abcClass' | 'urgency' | 'search' | 'ignoreStockouts' | 'growthPercent'
 >
 
 // Server actions can't trust their argument — the ReorderActionFilters type is only a
@@ -39,6 +53,13 @@ function sanitizeReorderActionFilters(filters?: ReorderActionFilters): ReorderAc
     abcClass: f.abcClass === 'A' || f.abcClass === 'B' || f.abcClass === 'C' ? f.abcClass : undefined,
     urgency: f.urgency === 'critical' || f.urgency === 'reorder' || f.urgency === 'watch' ? f.urgency : undefined,
     search: typeof f.search === 'string' ? f.search.trim().slice(0, 100) || undefined : undefined,
+    // o3d-s8n.3: only ever the literal `true`, and only added when set, so a call without the toggle
+    // produces exactly the object (and the persisted evidence) it always did.
+    ...(f.ignoreStockouts === true ? { ignoreStockouts: true } : {}),
+    // validated server-side (non-numeric dropped, out-of-range clamped to -90..+500) and only added
+    // when not 0, so a call without growth produces exactly the object and evidence it always did. Drafts are
+    // computed from the same growth-scaled getReorderReport the operator saw.
+    ...(growthForCarry(f.growthPercent) !== undefined ? { growthPercent: growthForCarry(f.growthPercent) } : {}),
   }
 }
 
@@ -112,7 +133,7 @@ const DEFAULT_SETTINGS: ForecastSettings = {
 }
 
 export async function getForecastSettings(): Promise<ForecastSettings> {
-  await requirePermission('analytics')
+  assertOverviewAnalyticsAccess((await requirePermission('analytics')).user.role)
   const [row, retentionRow] = await Promise.all([
     db.setting.findUnique({ where: { key: 'forecast_settings' } }),
     db.setting.findUnique({ where: { key: 'forecast_retention_months' } }),
@@ -128,7 +149,10 @@ export async function getForecastSettings(): Promise<ForecastSettings> {
 }
 
 export async function saveForecastSettings(settings: ForecastSettings): Promise<void> {
-  await requirePermission('analytics')
+  // A write, and retentionMonths drives the demand-history purge: reading analytics is not enough
+  // (READONLY holds `analytics`). Same bar as creating a purchase order, the decision these settings feed.
+  assertOverviewAnalyticsAccess((await requirePermission('analytics')).user.role)
+  await requirePermission('purchasing.create')
   await db.$transaction([
     db.setting.upsert({
       where: { key: 'forecast_settings' },
@@ -183,12 +207,15 @@ function exponentialSmoothing(data: number[], alpha = 0.3): number {
 // ---------------------------------------------------------------------------
 
 export async function generateForecasts(options: GenerateForecastOptions = {}): Promise<ProductForecast[]> {
-  await requirePermission('analytics')
+  assertOverviewAnalyticsAccess((await requirePermission('analytics')).user.role)
   const settings = await getForecastSettings()
   const now = new Date()
   const reviewStart = new Date(now.getTime() - settings.reviewPeriodDays * 86400000)
   const priorStart = new Date(reviewStart.getTime() - settings.reviewPeriodDays * 86400000)
   const z = zScore(settings.serviceLevelPercent)
+
+  // Switch return_condition_check_enabled: quarantine stock is not available, so it never covers demand or delays a reorder (an empty filter with the switch off).
+  const sellableLevels = sellableStockLevelWhere(await readReturnConditionCheckEnabled(db))
 
   // 1. Get all stockable products with current stock levels
   const products = await db.product.findMany({
@@ -201,7 +228,7 @@ export async function generateForecasts(options: GenerateForecastOptions = {}): 
       id: true, sku: true, name: true, imageUrl: true, parent: { select: { imageUrl: true } }, stockUnit: true,
       preferredSupplierId: true,
       preferredSupplier: { select: { id: true, name: true } },
-      stockLevels: { select: { quantity: true, reservedQty: true } },
+      stockLevels: { where: sellableLevels, select: { quantity: true, reservedQty: true } },
     },
   })
 
@@ -239,9 +266,11 @@ export async function generateForecasts(options: GenerateForecastOptions = {}): 
     }
   }
 
-  // 4. Total revenue by product for ABC classification
+  // 4. Invoiced revenue by product for ABC classification (shared invoiced basis). This ranks
+  // products by revenue, so it uses the revenue basis; it is not the demand history, which
+  // lives in the velocity and replenishment readers and counts units, not turnover.
   const salesLines = await db.salesOrderLine.findMany({
-    where: { order: { status: { in: ['SHIPPED', 'COMPLETED'] } } },
+    where: { order: INVOICED_ORDER_WHERE },
     select: { productId: true, totalBase: true },
   })
   const revenueByProduct = new Map<string, number>()
@@ -404,19 +433,31 @@ export async function generateForecasts(options: GenerateForecastOptions = {}): 
 
 export async function createReorderPOs(
   productIds: string[],
-  options: { filters?: ReorderActionFilters } = {},
+  options: { filters?: ReorderActionFilters; supplierOverrides?: Record<string, string> } = {},
 ): Promise<{ success: boolean; poCount: number; skippedSupplierCount?: number; skippedProducts?: ReorderPoSkip[]; error?: string }> {
-  await requirePermission('purchasing.create')
+  const session = await requirePermission('purchasing.create')
+  const creatorId = session.user.id
   try {
     const generatedAt = new Date().toISOString()
     const actionFilters = sanitizeReorderActionFilters(options.filters)
+    // A warehouse with "Available in purchase orders" off cannot be a PO destination (po-warehouse-eligibility.ts).
+    const restrictedDestination = await refuseRestrictedDestination(db, actionFilters.warehouseId)
+    if (restrictedDestination) return { success: false, poCount: 0, error: restrictedDestination }
+    // Switch return_condition_check_enabled: a quarantine warehouse holds unsellable stock and is never a reorder destination.
+    if (actionFilters.warehouseId && await isQuarantineTargetWarehouse(db, actionFilters.warehouseId)) {
+      return { success: false, poCount: 0, error: QUARANTINE_REORDER_REFUSAL }
+    }
     // audit-pcc0: source draft-PO quantities from the SAME Reorder Planning report
     // the operator selected from (whole-unit order-up-to suggestedReorderQty, the
     // page's filters, inbound netting, lowest-cost supplier choice) — not the legacy
     // generateForecasts engine, which used a different quantity and urgency model.
     const { getReorderReport } = await import('@/lib/domain/inventory/replenishment-reports')
     const report = await getReorderReport(actionFilters as StockPositionFilters, { paginate: false })
-    const { bySupplier, skipped: skippedProducts } = selectReorderPoCandidates(report.rows, productIds)
+    const supplierOverrides = sanitizeSupplierOverrides(options.supplierOverrides, productIds)
+    const { bySupplier, skipped: skippedProducts } = selectReorderPoCandidates(report.rows, productIds, { supplierOverrides })
+    // The receipt location is the warehouse the report was filtered to. Unfiltered there is no defensible
+    // destination, so it stays null (never a first-warehouse guess: goods would go to the wrong site).
+    const destinationWarehouseId = actionFilters.warehouseId ?? null
 
     const baseCurrency = await getBaseCurrencyCode()
     // audit-M-mfg #2: double-click idempotency — skip suppliers that already have
@@ -425,6 +466,8 @@ export async function createReorderPOs(
     const recentReorderPos = await db.purchaseOrder.findMany({
       where: {
         supplierId: { in: [...bySupplier.keys()] },
+        // Two warehouses' reorder runs for one supplier are two legitimate POs.
+        destinationWarehouseId,
         status: 'DRAFT',
         createdAt: { gte: recentReorderPoCutoff },
         // Match the marker in internalNotes (current) OR notes (POs created by the
@@ -457,9 +500,9 @@ export async function createReorderPOs(
       })
       const priceMap = new Map(lastPrices.map((lp) => [lp.productId, Number(lp.lastUnitCost)]))
 
-      const ref = `PO-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`
-
+      const now = new Date()
       let subtotal = 0
+      const lineDates: Array<Date | null> = []
       const lineData = items.map((candidate, i) => {
         const row = candidate.row
         const qty = candidate.qty
@@ -468,11 +511,16 @@ export async function createReorderPOs(
         const unitCostBase = Math.round((unitCost / fxRate) * 1000000) / 1000000
         const totalBase = Math.round((total / fxRate) * 10000) / 10000
         subtotal += total
+        const delivery = reorderLineExpectedDelivery(row, now)
+        lineDates.push(delivery.expectedDelivery)
         const reorderEvidence = {
           source: 'reorder_planning',
           generatedAt,
           filters: actionFilters,
           supplierId,
+          defaultSupplierId: row.supplierId,
+          supplierOverridden: candidate.supplierOverridden,
+          destinationWarehouseId,
           productId: row.productId,
           sku: row.sku,
           averageDailyDemand: row.averageDailyDemand,
@@ -484,6 +532,13 @@ export async function createReorderPOs(
           safetyStockQty: row.safetyStockQty,
           suggestedReorderQty: row.suggestedReorderQty,
           urgency: row.urgency,
+          requiredReceiptDate: delivery.rawRequiredReceiptDate,
+          latestPoDate: row.latestPoDate,
+          latestPoOverdue: row.latestPoOverdue,
+          timingBasis: row.timingBasis,
+          earliestPossibleDate: delivery.earliestPossibleDate,
+          expectedDeliveryClamped: delivery.clamped,
+          expectedDeliveryBasis: delivery.basis,
         }
         return {
           productId: row.productId,
@@ -493,16 +548,23 @@ export async function createReorderPOs(
           taxForeign: 0, taxBase: 0,
           totalForeign: total,
           totalBase,
+          expectedDelivery: delivery.expectedDelivery,
           reorderEvidence,
           sortOrder: i,
         }
       })
       const subtotalBase = Math.round((subtotal / fxRate) * 10000) / 10000
 
-      await db.purchaseOrder.create({
+      // The reference comes from the purchase order pattern, minted in a transaction of its own, committed first (a failed create leaves a gap). A reorder order has always started from "PO-" whatever the configured prefix, so the default keeps doing that.
+      await retryWhenNumberTaken(async () => {
+      const reference = await mintCommittedDocumentNumber((run) => db.$transaction(run), 'purchase_order', { fallbackPrefix: 'PO-' })
+      return db.$transaction(async (tx) => {
+      await claimDocumentNumber(tx, 'purchase_order', reference)
+      return tx.purchaseOrder.create({
         data: {
-          reference: ref,
+          reference,
           type: 'GOODS',
+          createdById: creatorId,
           supplierId,
           currency,
           fxRateToBase: fxRate,
@@ -512,8 +574,14 @@ export async function createReorderPOs(
           totalForeign: subtotal,
           totalBase: subtotalBase,
           internalNotes: REORDER_PO_NOTE,
+          destinationWarehouseId,
+          // Each line carries its own date; the header is the earliest of them, null if any line is undated (an undated
+          // line would otherwise inherit the header's date).
+          expectedDelivery: earliestLineDelivery(lineDates),
           lines: { create: lineData },
         },
+      })
+      })
       })
       poCount++
     }
@@ -540,7 +608,7 @@ export async function createReorderPOs(
 // PurchaseOrder rows. For each selected BOM product the helper:
 //   - looks up the latest ProductionOrder to copy the manufacturer and
 //     warehouse (falling back to the first warehouse if none exists),
-//   - picks the most recently-updated active Bom for that product,
+//   - picks the product's CLAIMED active Bom (boms.productId), never by updatedAt,
 //   - re-runs getReorderReport to read the suggestedReorderQty consistent
 //     with the report the operator selected from, and
 //   - creates a DRAFT ProductionOrder for that quantity.
@@ -568,47 +636,39 @@ export async function createReorderMOs(
     // to copy. orderBy then keep-first wins so a single query covers it.
     const latestMoRows = await db.productionOrder.findMany({
       where: { outputProductId: { in: eligible } },
-      select: { outputProductId: true, warehouseId: true, manufacturerId: true },
+      select: { outputProductId: true, warehouseId: true, manufacturerId: true, currency: true },
       orderBy: { createdAt: 'desc' },
     })
-    const latestByProduct = new Map<string, { warehouseId: string; manufacturerId: string | null }>()
+    const latestByProduct = new Map<string, { warehouseId: string; manufacturerId: string | null; currency: string }>()
     for (const row of latestMoRows) {
       if (!latestByProduct.has(row.outputProductId)) {
         latestByProduct.set(row.outputProductId, {
           warehouseId: row.warehouseId,
           manufacturerId: row.manufacturerId,
+          currency: row.currency,
         })
       }
     }
 
-    // Active BOMs per product. We pick the most recently-updated active BOM
-    // that lists the product as a parent on any of its items — that's the
-    // BOM the operator most recently shaped, mirroring the "latest MO" pick.
-    const bomCandidates = await db.bom.findMany({
-      where: {
-        active: true,
-        items: { some: { parentProductId: { in: eligible } } },
-      },
-      select: {
-        id: true,
-        updatedAt: true,
-        items: { where: { parentProductId: { in: eligible } }, select: { parentProductId: true } },
-      },
-      orderBy: { updatedAt: 'desc' },
-    })
-    const bomIdByProduct = new Map<string, string>()
-    for (const bom of bomCandidates) {
-      for (const item of bom.items) {
-        if (!bomIdByProduct.has(item.parentProductId)) {
-          bomIdByProduct.set(item.parentProductId, bom.id)
-        }
-      }
-    }
+    // The CLAIMED active Bom per product (boms.productId = product). Not "latest updated Bom with an
+    // item for this parent": two Boms can list the same parent, and updatedAt would let a stray
+    // duplicate win over the recipe the product claims.
+    const bomIdByProduct = await claimedActiveBomIdsByProduct(db, eligible)
 
+    // Switch return_condition_check_enabled: never a quarantine warehouse, neither the copied one nor the fallback (empty filters with the switch off).
+    const conditionCheck = await readReturnConditionCheckEnabled(db)
     const fallbackWarehouse = await db.warehouse.findFirst({
+      ...(conditionCheck ? { where: sellableWarehouseWhere(true) } : {}),
       orderBy: { code: 'asc' },
       select: { id: true },
     })
+    const quarantineWarehouseIds = conditionCheck
+      ? new Set((await db.warehouse.findMany({ where: { type: QUARANTINE_WAREHOUSE_TYPE }, select: { id: true } })).map((w) => w.id))
+      : new Set<string>()
+    const moWarehouseFor = (productId: string): string | undefined => {
+      const copied = latestByProduct.get(productId)?.warehouseId
+      return copied && !quarantineWarehouseIds.has(copied) ? copied : fallbackWarehouse?.id
+    }
 
     // audit-M-mfg #2: double-click idempotency — skip products that already have
     // a DRAFT MO created in the last few minutes (a re-order minutes later is
@@ -625,13 +685,31 @@ export async function createReorderMOs(
       productIds: eligible,
       rowByProduct: new Map([...suggestedByProduct].map(([id, row]) => [id, { sku: row.sku, suggestedReorderQty: Number(row.suggestedReorderQty) }])),
       bomIdByProduct,
-      warehouseByProduct: new Map(eligible.map((id) => [id, latestByProduct.get(id)?.warehouseId ?? fallbackWarehouse?.id])),
+      warehouseByProduct: new Map(eligible.map((id) => [id, moWarehouseFor(id)])),
       recentDraftProductIds,
     })
 
+    // The order currency is fixed at create, so a re-order inherits the latest order's currency like its manufacturer (o3d-ags9b). A foreign
+    // currency is resolved through the one production-order lookup: the fx_rates table rate, or a refusal that skips the product; never 1.
+    const baseCurrency = await getBaseCurrencyCode()
     let moCount = 0
+    const fxSkipped: ReorderMoSkip[] = []
+    const fxLookupFailures: ReorderMoSkip[] = []
     for (const candidate of toCreate) {
       const latest = latestByProduct.get(candidate.productId)
+      // A lookup that throws (not a refusal) is a different failure from "no rate": it skips this product with its own reason and a sanitised
+      // detail, so MOs already raised in this run are still reported. The raw error goes to the console only.
+      const outcome = await resolveReorderCandidateFx(candidate, () => resolveProductionOrderFx(db, { currency: latest?.currency, baseCurrency, asOf: new Date() }))
+      if (outcome.kind === 'failed') {
+        console.error(`createReorderMOs: FX lookup failed for ${candidate.sku}`, outcome.error)
+        fxLookupFailures.push(outcome.skip)
+        continue
+      }
+      if (outcome.kind === 'unavailable') {
+        fxSkipped.push(outcome.skip)
+        continue
+      }
+      const fx = outcome.fx
       const reference = `MO-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`
       await db.productionOrder.create({
         data: {
@@ -643,6 +721,7 @@ export async function createReorderMOs(
           manufacturerId: latest?.manufacturerId ?? null,
           qtyPlanned: candidate.qtyPlanned,
           status: 'DRAFT',
+          ...productionOrderFxCreateData(fx, baseCurrency),
         },
       })
       await logActivity({
@@ -651,23 +730,32 @@ export async function createReorderMOs(
         tag: 'manufacturing',
         action: 'created',
         description: `Created draft MO ${reference} for ${candidate.sku} from reorder report (qty ${candidate.qtyPlanned})`,
-        metadata: { productId: candidate.productId, bomId: candidate.bomId, qtyPlanned: candidate.qtyPlanned, source: 'reorder_report' },
+        metadata: { productId: candidate.productId, bomId: candidate.bomId, qtyPlanned: candidate.qtyPlanned, source: 'reorder_report', ...productionOrderFxActivityMetadata(fx) },
       })
       moCount += 1
     }
 
     // audit-M-mfg #3: surface skipped products (no active BOM / no warehouse /
     // recent duplicate) so the operator knows why fewer MOs were created.
+    skipped.push(...fxSkipped, ...fxLookupFailures)
+    // A lookup that threw is one aggregated ERROR row, however many products it hit.
+    const fxRun = summariseReorderFxRun({ moCount, failures: fxLookupFailures })
+    if (fxRun.failureLog) {
+      await logActivity({ entityType: 'SYSTEM', action: 'reorder_mo_fx_lookup_failed', tag: 'manufacturing', level: 'ERROR', description: fxRun.failureLog.description, metadata: fxRun.failureLog.metadata })
+    }
+    // The skip log is written on a failed run too, so the audit trail shows which products were skipped and why.
     if (skipped.length > 0) {
       await logActivity({
         entityType: 'SYSTEM',
         action: 'reorder_mos_skipped',
         tag: 'manufacturing',
         level: 'WARNING',
-        description: `Reorder MO creation skipped ${skipped.length} product(s): ${skipped.map((s) => `${s.sku} (${s.reason})`).join(', ')}.`,
+        description: `Reorder MO creation skipped ${skipped.length} product(s): ${skipped.map((s) => `${s.sku} (${s.reason}${s.detail ? `: ${s.detail}` : ''})`).join(', ')}.`,
         metadata: { skipped },
       })
     }
+    // Nothing was created and a lookup threw: a system fault, not a set of skipped products, so the run fails (the skipped list still comes back).
+    if (fxRun.error) return { success: false, moCount: 0, skipped, error: fxRun.error }
     return { success: true, moCount, skipped }
   } catch (e) {
     return { success: false, moCount: 0, error: String(e) }

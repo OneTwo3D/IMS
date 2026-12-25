@@ -5,29 +5,40 @@ import {
   buildMintsoftWebhookReplayForAsnWhere,
   buildMintsoftWebhookRetryUpdate,
   buildMintsoftWebhookSweepWhere,
-  MINTSOFT_WEBHOOK_PROCESSING_STATUS,
-} from '../lib/domain/wms/booked-in-service.ts'
+  WMS_INBOUND_EVENT_PROCESSING_STATUS,
+} from '../lib/connectors/mintsoft/sync/booked-in-service.ts'
+import { resolveTransferLineLandedQty } from '../lib/domain/inventory/transfer-landed-quantity.ts'
 import {
   buildBookedInDryRun,
   reconcileBookedInQuantities,
+  resolveManualReceiptPool,
   sliceTransferSnapshotForReceipt,
 } from '../lib/domain/wms/asn-reconciliation.ts'
+
+/** o3d-papk: the manual-receipt pool is branded; a test builds one the way production does. */
+const poolOf = (lineQtyReceived: number, lineReconciledAcrossAsns = 0) =>
+  resolveManualReceiptPool({ lineQtyReceived, lineReconciledAcrossAsns, rowManualQtyBaseline: 0 })
+const NO_POOL = poolOf(0)
 
 test('reconcileBookedInQuantities only books the unaccounted delta from Mintsoft', () => {
   assert.deepEqual(
     reconcileBookedInQuantities({
       expectedQty: 100,
       currentReceivedQty: 60,
-      localReceivedQty: 20,
+      manualReceiptPool: poolOf(20),
       lastProcessedReceivedQty: 0,
       qtyAccountedViaSnapshot: 60,
       qtyAccountedViaReceipt: 0,
     }),
+    // o3d-papk: the snapshot credit covers its units FIRST (60 of them), so no manual receipt is needed to
+    // explain the rest. The old order took the manual 20 first and left landed 20 short of the stock added
+    // (Codex H1): qtyReceived must rise by the whole 60 here, because the 60 credited units are no longer
+    // counted by the snapshot arm once `qtyAccountedViaReceipt` has absorbed them.
     {
       currentReceivedQty: 60,
-      qtyReceived: 40,
-      reconciledManualQty: 20,
-      coveredBySnapshotQty: 40,
+      qtyReceived: 60,
+      reconciledManualQty: 0,
+      coveredBySnapshotQty: 60,
       stockQtyToAdd: 0,
       newlyProcessedQty: 60,
     },
@@ -37,7 +48,7 @@ test('reconcileBookedInQuantities only books the unaccounted delta from Mintsoft
     reconcileBookedInQuantities({
       expectedQty: 100,
       currentReceivedQty: 60,
-      localReceivedQty: 60,
+      manualReceiptPool: poolOf(60, 60),
       lastProcessedReceivedQty: 60,
       qtyAccountedViaSnapshot: 60,
       qtyAccountedViaReceipt: 60,
@@ -56,7 +67,7 @@ test('reconcileBookedInQuantities only books the unaccounted delta from Mintsoft
     reconcileBookedInQuantities({
       expectedQty: 100,
       currentReceivedQty: 60,
-      localReceivedQty: 0,
+      manualReceiptPool: NO_POOL,
       lastProcessedReceivedQty: 0,
       qtyAccountedViaSnapshot: 30,
       qtyAccountedViaReceipt: 0,
@@ -79,12 +90,14 @@ test('sliceTransferSnapshotForReceipt takes the next cost-layer slice after prio
         { costLayerId: 'layer-a', qty: 3, unitCostBase: 10 },
         { costLayerId: 'layer-b', qty: 4, unitCostBase: 12 },
       ],
-      alreadyReceivedQty: 2,
+      alreadyLanded: resolveTransferLineLandedQty({ transferLineId: 'tl-1', qtyReceived: 2, wmsAsnLines: [] }),
       qtyReceived: 3,
     }),
     [
-      { costLayerId: 'layer-a', qty: '1.000000', unitCostBase: '10.000000', orderAllocationId: undefined, shipmentLineId: undefined, source: undefined },
-      { costLayerId: 'layer-b', qty: '2.000000', unitCostBase: '12.000000', orderAllocationId: undefined, shipmentLineId: undefined, source: undefined },
+      // o3d-0i5y r9: `postedUnitCostBase` rides through every take, so a rewrite that moves units
+      // between rows carries the record of what was posted for them. A transfer slice never has one.
+      { costLayerId: 'layer-a', qty: '1.000000', unitCostBase: '10.000000', orderAllocationId: undefined, shipmentLineId: undefined, source: undefined, postedUnitCostBase: undefined },
+      { costLayerId: 'layer-b', qty: '2.000000', unitCostBase: '12.000000', orderAllocationId: undefined, shipmentLineId: undefined, source: undefined, postedUnitCostBase: undefined },
     ],
   )
 })
@@ -103,7 +116,7 @@ test('buildBookedInDryRun summarizes a safe ASN without warnings', () => {
         sku: 'SKU-1',
         expectedQty: 10,
         currentRemoteReceivedQty: 6,
-        localReceivedQty: 2,
+        manualReceiptPool: poolOf(2, 2),
         qtyAccountedViaSnapshot: 0,
         qtyAccountedViaReceipt: 2,
         lastProcessedReceivedQty: 2,
@@ -133,7 +146,7 @@ test('buildBookedInDryRun flags ambiguous ASNs before stock mutation', () => {
         sku: 'SKU-1',
         expectedQty: 10,
         currentRemoteReceivedQty: 12,
-        localReceivedQty: 0,
+        manualReceiptPool: NO_POOL,
         qtyAccountedViaSnapshot: 0,
         qtyAccountedViaReceipt: 0,
         lastProcessedReceivedQty: 0,
@@ -148,7 +161,7 @@ test('buildBookedInDryRun flags ambiguous ASNs before stock mutation', () => {
         sku: 'SKU-2',
         expectedQty: 10,
         currentRemoteReceivedQty: 4,
-        localReceivedQty: 0,
+        manualReceiptPool: NO_POOL,
         qtyAccountedViaSnapshot: 7,
         qtyAccountedViaReceipt: 0,
         lastProcessedReceivedQty: 7,
@@ -164,7 +177,7 @@ test('buildBookedInDryRun flags ambiguous ASNs before stock mutation', () => {
         sku: 'SKU-3',
         expectedQty: 10,
         currentRemoteReceivedQty: 5,
-        localReceivedQty: 0,
+        manualReceiptPool: NO_POOL,
         qtyAccountedViaSnapshot: 0,
         qtyAccountedViaReceipt: 0,
         lastProcessedReceivedQty: 0,
@@ -180,6 +193,7 @@ test('buildBookedInDryRun flags ambiguous ASNs before stock mutation', () => {
         sku: 'SKU-4',
         expectedQty: 2,
         currentRemoteReceivedQty: 1,
+        manualReceiptPool: NO_POOL,
       },
     ],
   })
@@ -211,6 +225,7 @@ test('buildBookedInDryRun treats missing localLineExists as unsafe', () => {
         sku: 'SKU-1',
         expectedQty: 10,
         currentRemoteReceivedQty: 5,
+        manualReceiptPool: NO_POOL,
       },
     ],
   })
@@ -228,7 +243,7 @@ test('buildBookedInDryRun only flags over-receipts outside the quantity toleranc
     productId: 'product-1',
     sku: 'SKU-1',
     expectedQty: 10,
-    localReceivedQty: 0,
+    manualReceiptPool: NO_POOL,
     qtyAccountedViaSnapshot: 0,
     qtyAccountedViaReceipt: 0,
     lastProcessedReceivedQty: 0,
@@ -281,6 +296,7 @@ test('buildBookedInDryRun preserves multiple warning codes on one line', () => {
         sku: 'SKU-1',
         expectedQty: 10,
         currentRemoteReceivedQty: 12,
+        manualReceiptPool: NO_POOL,
         qtyAccountedViaSnapshot: 8,
         lastProcessedReceivedQty: 8,
       },
@@ -300,7 +316,7 @@ test('buildMintsoftWebhookRetryUpdate schedules pending retry state in typed col
   assert.deepEqual(
     buildMintsoftWebhookRetryUpdate('pending', 'ASN not mapped yet', 0, now, () => 0.5),
     {
-      processingStatus: MINTSOFT_WEBHOOK_PROCESSING_STATUS.pendingRetry,
+      processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.pendingRetry,
       processingAttempts: 1,
       nextRetryAt: new Date('2026-05-14T10:01:00.000Z'),
       deadLetteredAt: null,
@@ -325,7 +341,7 @@ test('buildMintsoftWebhookRetryUpdate schedules failed retry state with failed b
   assert.deepEqual(
     buildMintsoftWebhookRetryUpdate('failed', 'remote API failed', 1, now, () => 0.5),
     {
-      processingStatus: MINTSOFT_WEBHOOK_PROCESSING_STATUS.failedRetry,
+      processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.failedRetry,
       processingAttempts: 2,
       nextRetryAt: new Date('2026-05-14T10:10:00.000Z'),
       deadLetteredAt: null,
@@ -340,7 +356,7 @@ test('buildMintsoftWebhookRetryUpdate dead-letters after max attempts', () => {
   assert.deepEqual(
     buildMintsoftWebhookRetryUpdate('pending', 'ASN never finalized', 11, now),
     {
-      processingStatus: MINTSOFT_WEBHOOK_PROCESSING_STATUS.dead,
+      processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.dead,
       processingAttempts: 12,
       nextRetryAt: null,
       deadLetteredAt: now,
@@ -358,12 +374,12 @@ test('buildMintsoftWebhookSweepWhere selects only pending or due retry events', 
       connector: 'mintsoft',
       processedAt: null,
       OR: [
-        { processingStatus: MINTSOFT_WEBHOOK_PROCESSING_STATUS.pending },
+        { processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.pending },
         {
           processingStatus: {
             in: [
-              MINTSOFT_WEBHOOK_PROCESSING_STATUS.pendingRetry,
-              MINTSOFT_WEBHOOK_PROCESSING_STATUS.failedRetry,
+              WMS_INBOUND_EVENT_PROCESSING_STATUS.pendingRetry,
+              WMS_INBOUND_EVENT_PROCESSING_STATUS.failedRetry,
             ],
           },
           nextRetryAt: { lte: now },
@@ -380,6 +396,34 @@ test('buildMintsoftWebhookReplayForAsnWhere includes dead-lettered unprocessed e
       connector: 'mintsoft',
       externalAsnId: 'asn-123',
       processedAt: null,
+      processingStatus: { not: 'DISCARDED' },
     },
   )
+})
+
+test('o3d-papk round 2: a line with something to apply against a CANCELLED/CLOSED parent raises parent_not_receivable; a settled line and a receivable parent do not', () => {
+  const base = {
+    asnLineMapId: 'line-map-1',
+    externalAsnLineId: 'remote-line-1',
+    sourceType: 'PURCHASE_ORDER_LINE',
+    sourceLineId: 'po-line-1',
+    productId: 'product-1',
+    sku: 'SKU-1',
+    expectedQty: 10,
+    manualReceiptPool: NO_POOL,
+    qtyAccountedViaSnapshot: 0,
+    qtyAccountedViaReceipt: 0,
+    lastProcessedReceivedQty: 0,
+    localLineExists: true,
+  }
+  const run = (line: Record<string, unknown>) => buildBookedInDryRun({
+    externalAsnId: 'asn-parent',
+    generatedAt: new Date('2026-10-02T00:00:00.000Z'),
+    lines: [{ ...base, ...line } as never],
+  }).lines[0]!.warnings
+  assert.deepEqual(run({ currentRemoteReceivedQty: 6, parentReceivable: false }), ['parent_not_receivable'], 'something to apply, parent not receivable')
+  assert.deepEqual(run({ currentRemoteReceivedQty: 6, parentReceivable: true }), [], 'receivable parent')
+  assert.deepEqual(run({ currentRemoteReceivedQty: 6 }), [], 'unspecified means not known to be unusable (a transfer line)')
+  assert.deepEqual(run({ currentRemoteReceivedQty: 6, lastProcessedReceivedQty: 6, qtyAccountedViaReceipt: 6, parentReceivable: false }), [], 'a settled line (no delta) does not drag its siblings into review')
+  console.log('# o3d-papk round 2: evaluated 4 dry-run lines')
 })

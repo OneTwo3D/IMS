@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { logActivity } from '@/lib/activity-log'
 import { requireApiFreshAdmin } from '@/lib/auth/server'
 import { db } from '@/lib/db'
-import { MINTSOFT_WEBHOOK_PROCESSING_STATUS } from '@/lib/domain/wms/booked-in-service'
+import { WMS_INBOUND_EVENT_PROCESSING_STATUS } from '@/lib/domain/wms/inbound-event-status'
 import { processMintsoftBookedInEvent } from '@/lib/jobs/wms/process-mintsoft-booked-in-event'
 import { requireAdminMutationHeader } from '@/lib/security/admin-mutation'
 
@@ -161,10 +161,15 @@ export function createAdminWmsReceiptReviewHandlers(deps: AdminWmsReceiptReviewH
       if (!event) return notFoundResponse()
       if (
         event.processedAt != null
-        || event.processingStatus !== MINTSOFT_WEBHOOK_PROCESSING_STATUS.requiresReview
+        || event.processingStatus !== WMS_INBOUND_EVENT_PROCESSING_STATUS.requiresReview
       ) {
         return notReviewableResponse()
       }
+
+      // The review the approver was shown (`event.reviewDetails.generatedAt` from GET). Optional here; an approval that would
+      // move stock out of another warehouse (transfer over-receipt) is refused back to review without it.
+      const body = await request.json().catch(() => null) as { reviewedGeneratedAt?: unknown } | null
+      const reviewedGeneratedAt = typeof body?.reviewedGeneratedAt === 'string' ? body.reviewedGeneratedAt : undefined
 
       const reviewedAt = deps.now?.() ?? new Date()
       const reviewedBy = authResult.user?.id
@@ -180,10 +185,10 @@ export function createAdminWmsReceiptReviewHandlers(deps: AdminWmsReceiptReviewH
         where: {
           id,
           processedAt: null,
-          processingStatus: MINTSOFT_WEBHOOK_PROCESSING_STATUS.requiresReview,
+          processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.requiresReview,
         },
         data: {
-          processingStatus: MINTSOFT_WEBHOOK_PROCESSING_STATUS.pending,
+          processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.pending,
           nextRetryAt: null,
           lastError: 'Mintsoft booked-in review approval in progress',
         },
@@ -194,13 +199,14 @@ export function createAdminWmsReceiptReviewHandlers(deps: AdminWmsReceiptReviewH
       try {
         result = await (deps.processEvent ?? processMintsoftBookedInEvent)(id, {
           approveReview: true,
+          ...(reviewedGeneratedAt ? { reviewedGeneratedAt } : {}),
         })
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Mintsoft booked-in review approval failed'
         await client.wmsInboundReceiptEvent.updateMany({
           where: { id, processedAt: null },
           data: {
-            processingStatus: MINTSOFT_WEBHOOK_PROCESSING_STATUS.requiresReview,
+            processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.requiresReview,
             lastError: message,
             reviewedAt: null,
             reviewedBy: null,
@@ -224,7 +230,7 @@ export function createAdminWmsReceiptReviewHandlers(deps: AdminWmsReceiptReviewH
         await client.wmsInboundReceiptEvent.updateMany({
           where: { id, processedAt: null },
           data: {
-            processingStatus: MINTSOFT_WEBHOOK_PROCESSING_STATUS.requiresReview,
+            processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.requiresReview,
             reviewedAt: null,
             reviewedBy: null,
           },
@@ -254,6 +260,7 @@ export function createAdminWmsReceiptReviewHandlers(deps: AdminWmsReceiptReviewH
           lineWarnings: lineWarningsFromReviewDetails(event.reviewDetails),
           outcome,
           resultStatus: result.status,
+          ...(result.status === 'requires_review' && result.refusalReasons ? { refusalReasons: result.refusalReasons } : {}),
         },
         resolveUser: false,
       })

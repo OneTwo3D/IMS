@@ -2,11 +2,12 @@ import type { Metadata } from 'next'
 import { notFound } from 'next/navigation'
 import Link from 'next/link'
 import { ChevronLeft } from 'lucide-react'
-import { getPurchaseOrder } from '@/app/actions/purchase-orders'
+import { getPurchaseOrder, getSupplierLastPrices } from '@/app/actions/purchase-orders'
 import { getRejectedAccountingDocumentUpdateWarnings } from '@/app/actions/accounting-sync'
-import { getMintsoftPurchaseOrderAsnState } from '@/app/actions/mintsoft-sync'
+import { getWmsPurchaseOrderAsnState } from '@/app/actions/wms-asn'
+import { unsupportedWmsAsnState } from '@/lib/connectors/wms/asn-types'
 import { getSuppliers } from '@/app/actions/suppliers'
-import { listProducts } from '@/app/actions/products'
+import { getPickerProductsByIds } from '@/app/actions/product-picker'
 import { getWarehouses } from '@/app/actions/stock'
 import { getCurrencies } from '@/app/actions/currencies'
 import { getTaxRates, getPurchaseUnits, getSetting } from '@/app/actions/settings'
@@ -16,7 +17,23 @@ import { isIntegrationPluginEnabled } from '@/lib/integration-plugins'
 import { DEFAULT_CARRIERS } from '@/lib/tracking'
 import { computePurchaseOrderOverBilling } from '@/lib/domain/purchasing/purchasing-reversal-alerts'
 import { computePrepaidReconciliation } from '@/lib/domain/purchasing/prepaid-reconciliation'
+import { getSession } from '@/lib/auth/server'
+import { hasPermission } from '@/lib/permissions'
+import { documentDeleteUiStates } from '@/lib/domain/accounting/document-delete-service'
+import { isPurchaseOrderEmailEnabled } from '@/lib/purchase-order-email'
+import { listOrderAttachments, canEditOrderAttachments, canViewOrderAttachments, visibleOrderAttachmentCategories, uploadableOrderAttachmentCategories } from '@/lib/domain/order-attachments'
+import { OrderAttachmentsCard } from '@/components/orders/order-attachments-card'
+import { getPurchaseOrderPegs } from '@/app/actions/pegging'
+import { PoPegsCard } from '@/components/sales/po-pegs-card'
 import { PoDetailClient } from './po-detail-client'
+import { PoPrepaymentFxCard } from './po-prepayment-fx-card'
+import { db } from '@/lib/db'
+import { getBaseCurrencyCode } from '@/lib/base-currency'
+import { isPurchaseEventFxEnabled } from '@/lib/domain/purchasing/purchase-event-fx-settings'
+import { getPurchaseOrderFxView } from '@/lib/domain/purchasing/purchase-receipt-fx'
+import { stockUnitsForeign } from '@/lib/domain/purchasing/purchase-bill-fx'
+import { readSavedColumns } from '@/lib/ui/saved-columns-server'
+import { SAVED_COLUMNS_KEYS } from '@/lib/ui/saved-columns'
 
 export const metadata: Metadata = { title: 'Purchase Order' }
 
@@ -24,10 +41,11 @@ type Props = { params: Promise<{ id: string }> }
 
 export default async function PurchaseOrderDetailPage({ params }: Props) {
   const { id } = await params
-  const [po, suppliers, productsResult, warehouses, currencies, taxRates, purchaseUnits, billUrlTemplate, organisation, carriersJson, accountingSettings, accountingAvailable, mintsoftAsnState] = await Promise.all([
+  const session = await getSession()
+  const showMargin = !!session && hasPermission(session.user.role, 'inventory.prices')
+  const [po, suppliers, warehouses, currencies, taxRates, purchaseUnits, billUrlTemplate, organisation, carriersJson, accountingSettings, accountingAvailable, wmsAsnState, poEmailEnabled] = await Promise.all([
     getPurchaseOrder(id),
     getSuppliers(),
-    listProducts({ pageSize: 1000, type: 'ALL', active: 'true' }),
     getWarehouses(),
     getCurrencies(true),
     getTaxRates(),
@@ -37,15 +55,26 @@ export default async function PurchaseOrderDetailPage({ params }: Props) {
     getSetting('shipping_carriers'),
     getAccountingSettings(),
     isIntegrationPluginEnabled('xero'),
-    getMintsoftPurchaseOrderAsnState(id),
+    // The ASN read needs `sync`, which Warehouse and Read-only lack: calling it unguarded threw and broke the whole page for them. Without it the order simply shows no ASN controls.
+    session && hasPermission(session.user.role, 'sync') ? getWmsPurchaseOrderAsnState(id) : Promise.resolve(unsupportedWmsAsnState(null)),
+    isPurchaseOrderEmailEnabled(),
   ])
 
   if (!po) notFound()
+  const pegs = await getPurchaseOrderPegs(id)
+  const pegLineLabels = Object.fromEntries(po.lines.map((l) => [l.id, l.sku]))
+  // Supplier SKU per product from the existing supplier-product mapping (the loader the PO form uses); a failed read leaves the column empty rather than breaking the page.
+  const supplierSkus: Record<string, string | null> = {}
+  try {
+    for (const [productId, row] of Object.entries(await getSupplierLastPrices(po.supplierId))) supplierSkus[productId] = row.supplierSku
+  } catch { /* column stays empty */ }
   const rejectedAccountingSyncs = await getRejectedAccountingDocumentUpdateWarnings([
     { referenceType: 'PurchaseOrder', referenceId: id },
     ...po.invoices.map((invoice) => ({ referenceType: 'PurchaseInvoice', referenceId: invoice.id })),
   ])
 
+  // o3d-ngmt.21: the Delete control for each synced bill — only for a user who may edit bills, with the switch on, and for a bill that reached Xero.
+  const billDeleteStates = await documentDeleteUiStates('PURCHASE_BILL', po.invoices.map((invoice) => invoice.id), !!session && hasPermission(session.user.role, 'purchasing.invoice'))
   let carriers: string[] = DEFAULT_CARRIERS
   try { if (carriersJson) carriers = JSON.parse(carriersJson) } catch { /* empty */ }
 
@@ -68,9 +97,27 @@ export default async function PurchaseOrderDetailPage({ params }: Props) {
     invoices: po.invoices.map((inv) => ({ lines: inv.lines.map((il) => ({ poLineId: il.poLineId, qtyBilled: il.qtyBilled, totalBase: il.totalBase })) })),
   })
 
-  const products = productsResult.products.filter(
-    (p) => !['VARIABLE', 'NON_INVENTORY', 'KIT'].includes(p.type) && (p.lifecycleStatus === 'ACTIVE' || p.lifecycleStatus === 'DRAFT'),
-  )
+  // Supporting documents: receiving paperwork (packing list, delivery note, certificate) is listed for every purchasing viewer; priced documents (supplier quote, pro-forma, other) only for a role that holds the purchase-price permission. The routes re-check each row's category.
+  const canViewAttachments = !!session && canViewOrderAttachments(session.user.role, 'purchase')
+  const attachments = canViewAttachments ? await listOrderAttachments('purchase', id, { categories: visibleOrderAttachmentCategories(session.user.role, 'purchase') }) : []
+  const canEditAttachments = !!session && canEditOrderAttachments(session.user.role, 'purchase')
+
+  // Per-event FX rates for purchasing (o3d-hqvrp.51): the Xero prepayment rate card, only while the switch is on and for a foreign order.
+  const baseCurrency = await getBaseCurrencyCode()
+  const showPrepaymentFx = po.currency.toUpperCase() !== baseCurrency.toUpperCase() && await isPurchaseEventFxEnabled(db)
+  const prepaymentFxFull = showPrepaymentFx ? await getPurchaseOrderFxView(id) : null
+  // The locked prepayment's TOTAL is a supplier payment amount: withheld here, on the server, without inventory.prices (the rate and receipts stay).
+  const prepaymentFx = prepaymentFxFull && !showMargin && prepaymentFxFull.lock ? { ...prepaymentFxFull, lock: { ...prepaymentFxFull.lock, prepaymentTotal: '' } } : prepaymentFxFull
+  // Per-event FX (step 3b): a new bill's lines are prefilled at the PO goods unit cost after the header discount (the price its stock part is billed
+  // at), so a bill keyed as prefilled carries no price variance equal to the discount.
+  const billUnitPrefillForeign = showPrepaymentFx
+    ? Object.fromEntries([...stockUnitsForeign({ subtotalForeign: po.subtotalForeign, lines: po.lines.map((l) => ({ id: l.id, unitCostForeign: l.unitCostForeign, totalForeign: l.totalForeign })) })]
+      .map(([lineId, unit]) => [lineId, unit.toNumber()]))
+    : undefined
+
+  // Only the products on this order's lines are read (the edit dialog takes each line's tax category from them); the dialog's
+  // product search runs on the server as the user types.
+  const { products: lineProducts } = await getPickerProductsByIds({ ids: po.lines.map((l) => l.productId), withFigures: false })
 
   return (
     <div className="space-y-4">
@@ -80,7 +127,17 @@ export default async function PurchaseOrderDetailPage({ params }: Props) {
         </Link>
         <h1 className="text-2xl font-semibold font-mono">{po.reference}</h1>
       </div>
-      <PoDetailClient po={po} suppliers={suppliers} products={products} warehouses={warehouses} currencies={currencies} taxRates={taxRates} purchaseUnits={purchaseUnits} carriers={carriers} companyHomeCountry={organisation?.country ?? null} accountingAvailable={accountingAvailable} accountingBillUrlTemplate={billUrlTemplate ?? accountingSettings.billUrlTemplate} mintsoftAsnState={mintsoftAsnState} rejectedAccountingSyncs={rejectedAccountingSyncs} overBilling={overBilling} prepaidReconciliation={prepaidReconciliation} />
+      <PoDetailClient po={po} suppliers={suppliers} lineProducts={lineProducts} warehouses={warehouses} currencies={currencies} taxRates={taxRates} purchaseUnits={purchaseUnits} carriers={carriers} companyHomeCountry={organisation?.country ?? null} showMargin={showMargin} accountingAvailable={accountingAvailable} accountingBillUrlTemplate={billUrlTemplate ?? accountingSettings.billUrlTemplate} wmsAsnState={wmsAsnState} rejectedAccountingSyncs={rejectedAccountingSyncs} overBilling={overBilling} prepaidReconciliation={prepaidReconciliation} poEmailEnabled={poEmailEnabled} supplierSkus={supplierSkus} canEditLineNotes={!!session && hasPermission(session.user.role, 'purchasing.create')} canApprove={!!session && hasPermission(session.user.role, 'purchasing.approve')} canCreate={!!session && hasPermission(session.user.role, 'purchasing.create')} canInvoice={!!session && hasPermission(session.user.role, 'purchasing.invoice')} isAdmin={session?.user.role === 'ADMIN'} currentUserId={session?.user.id} billDeleteStates={billDeleteStates} billUnitPrefillForeign={billUnitPrefillForeign} savedColumns={await readSavedColumns(SAVED_COLUMNS_KEYS.purchaseOrderLines)} />
+      {/* Same readable width as the text blocks above; the order lines are what use the full width. */}
+      <div className="max-w-6xl space-y-4">
+        {showPrepaymentFx && (
+          <PoPrepaymentFxCard poId={po.id} poReference={po.reference} currency={po.currency} baseCurrency={baseCurrency} fx={prepaymentFx} canRead={!!session && hasPermission(session.user.role, 'purchasing.invoice')} />
+        )}
+        <PoPegsCard pegs={pegs} lineLabels={pegLineLabels} />
+        {canViewAttachments && (
+          <OrderAttachmentsCard kind="purchase" orderId={po.id} attachments={attachments} canEdit={canEditAttachments} uploadCategories={session ? uploadableOrderAttachmentCategories(session.user.role, 'purchase') : []} />
+        )}
+      </div>
     </div>
   )
 }

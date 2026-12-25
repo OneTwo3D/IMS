@@ -6,15 +6,31 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
-import { setSetting } from '@/app/actions/settings'
+import { saveBackupTargetSettings } from '@/app/actions/backup'
+import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 
 type Props = {
   s3: { endpoint: string; region: string; bucket: string; accessKey: string; secretKey: string; secretKeyConfigured: boolean; prefix: string }
+  encryptionEnabled?: boolean
   sftp: { host: string; port: string; user: string; password: string; passwordConfigured: boolean; privateKey: string; privateKeyConfigured: boolean; hostFingerprint: string; path: string }
 }
 
-export function BackupRemoteSettings({ s3, sftp }: Props) {
+export function BackupRemoteSettings({ s3, sftp, encryptionEnabled = false }: Props) {
   const [isPending, startTransition] = useTransition()
+  const { promptReauth, stepUpDialog } = useStepUpReauth()
+  const [error, setError] = useState<string | null>(null)
+  const [encryptState, setEncrypt] = useState(encryptionEnabled)
+
+  // The backup target decides where the database dump is sent, so saving it needs a fresh sign-in
+  // (step-up). On staleness the action returns fresh_auth_required: prompt, then retry once.
+  async function saveTarget(values: Record<string, string>, savedKey: string) {
+    setError(null)
+    let result = await saveBackupTargetSettings(values)
+    if (isFreshAuthFailure(result) && (await promptReauth())) result = await saveBackupTargetSettings(values)
+    if (result.success) showSaved(savedKey)
+    else setError(result.error ?? 'Could not save the backup settings.')
+  }
+
   const [saved, setSaved] = useState<string | null>(null)
 
   const [s3State, setS3] = useState(s3)
@@ -50,19 +66,19 @@ export function BackupRemoteSettings({ s3, sftp }: Props) {
     }
 
     startTransition(async () => {
-      const ops = [
-        setSetting('backup_s3_endpoint', s3State.endpoint),
-        setSetting('backup_s3_region', s3State.region),
-        setSetting('backup_s3_bucket', s3State.bucket),
-        setSetting('backup_s3_access_key', s3State.accessKey),
-        setSetting('backup_s3_prefix', s3State.prefix),
-      ]
-      // Only save secret if user replaced the masked value
-      if (!isMasked(s3State.secretKey)) {
-        ops.push(setSetting('backup_s3_secret_key', s3State.secretKey))
+      // ONE transaction (o3d-osl8 round 9, finding 1). A Promise.all of six independent writes
+      // could store the bucket without the credentials, leaving the backup target pointed somewhere
+      // it cannot authenticate to while the screen showed a plain failure.
+      const values: Record<string, string> = {
+        backup_s3_endpoint: s3State.endpoint,
+        backup_s3_region: s3State.region,
+        backup_s3_bucket: s3State.bucket,
+        backup_s3_access_key: s3State.accessKey,
+        backup_s3_prefix: s3State.prefix,
       }
-      await Promise.all(ops)
-      showSaved('s3')
+      // Only save secret if user replaced the masked value
+      if (!isMasked(s3State.secretKey)) values.backup_s3_secret_key = s3State.secretKey
+      await saveTarget(values, 's3')
     })
   }
 
@@ -77,27 +93,51 @@ export function BackupRemoteSettings({ s3, sftp }: Props) {
     }
 
     startTransition(async () => {
-      const ops = [
-        setSetting('backup_sftp_host', sftpState.host),
-        setSetting('backup_sftp_port', sftpState.port),
-        setSetting('backup_sftp_user', sftpState.user),
-        setSetting('backup_sftp_host_fingerprint', sftpState.hostFingerprint),
-        setSetting('backup_sftp_path', sftpState.path),
-      ]
+      // ONE transaction (o3d-osl8 round 9, finding 1) — a host stored without its fingerprint is
+      // the same class of half-applied target as the S3 case above.
+      const values: Record<string, string> = {
+        backup_sftp_host: sftpState.host,
+        backup_sftp_port: sftpState.port,
+        backup_sftp_user: sftpState.user,
+        backup_sftp_host_fingerprint: sftpState.hostFingerprint,
+        backup_sftp_path: sftpState.path,
+      }
       // Only save secrets if user replaced the masked values
-      if (!isMasked(sftpState.password)) {
-        ops.push(setSetting('backup_sftp_password', sftpState.password))
-      }
-      if (!isMasked(sftpState.privateKey)) {
-        ops.push(setSetting('backup_sftp_private_key', sftpState.privateKey))
-      }
-      await Promise.all(ops)
-      showSaved('sftp')
+      if (!isMasked(sftpState.password)) values.backup_sftp_password = sftpState.password
+      if (!isMasked(sftpState.privateKey)) values.backup_sftp_private_key = sftpState.privateKey
+      await saveTarget(values, 'sftp')
     })
   }
 
   return (
     <div className="space-y-6">
+      {stepUpDialog}
+      {error && <p className="text-sm text-red-600">{error}</p>}
+      {/* Encryption */}
+      <div>
+        <label className="flex items-center gap-2 text-sm font-medium">
+          <input
+            type="checkbox"
+            checked={encryptState}
+            disabled={isPending}
+            onChange={(e) => {
+              const next = e.target.checked
+              setEncrypt(next)
+              startTransition(async () => { await saveTarget({ backup_remote_encryption_enabled: next ? 'true' : 'false' }, 'enc') })
+            }}
+          />
+          Encrypt backups before upload
+        </label>
+        <p className="text-[11px] text-muted-foreground mt-1">
+          Uploads the SQL backup as <code>.sql.enc</code> (AES-256-GCM). The key is read from the server environment
+          (<code>BACKUP_ENCRYPTION_KEY</code>, else <code>SETTINGS_ENCRYPTION_KEY</code>) and is never stored with the backup.
+          Keep a copy of that key in your secret store: without it an encrypted backup cannot be restored. See Help: Backup &amp; Restore for decrypting.
+        </p>
+        {saved === 'enc' && <span className="text-sm text-green-600 flex items-center gap-1"><Check className="h-3 w-3" />Saved</span>}
+      </div>
+
+      <div className="border-t" />
+
       {/* S3 */}
       <div>
         <div className="flex items-center gap-2 mb-3">

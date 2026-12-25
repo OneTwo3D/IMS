@@ -40,6 +40,57 @@
   --color-popover: var(--popover);
   --color-card-foreground: var(--card-foreground);
   --color-card: var(--card);
+  /* Semantic status + category tokens (docs/ui-guidelines.md). Class names: bg-danger-soft text-danger-ink,
+     bg-danger-solid text-danger-solid-fg, bg-cat-1-soft text-cat-1-ink, bg-cat-1 (non-text swatch). */
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-tint: var(--primary-tint);
+  --color-primary-tint-foreground: var(--primary-tint-foreground);
+  --color-surface-2: var(--surface-2);
+  --color-border-strong: var(--border-strong);
+  --color-danger-soft: var(--danger-soft);
+  --color-danger-ink: var(--danger-ink);
+  --color-danger-solid: var(--danger-solid);
+  --color-danger-solid-fg: var(--danger-solid-fg);
+  --color-warning-soft: var(--warning-soft);
+  --color-warning-ink: var(--warning-ink);
+  --color-warning-solid: var(--warning-solid);
+  --color-warning-solid-fg: var(--warning-solid-fg);
+  --color-success-soft: var(--success-soft);
+  --color-success-ink: var(--success-ink);
+  --color-success-solid: var(--success-solid);
+  --color-success-solid-fg: var(--success-solid-fg);
+  --color-info-soft: var(--info-soft);
+  --color-info-ink: var(--info-ink);
+  --color-info-solid: var(--info-solid);
+  --color-info-solid-fg: var(--info-solid-fg);
+  --color-neutral-soft: var(--neutral-soft);
+  --color-neutral-ink: var(--neutral-ink);
+  --color-neutral-solid: var(--neutral-solid);
+  --color-neutral-solid-fg: var(--neutral-solid-fg);
+  --color-cat-1-soft: var(--cat-1-soft);
+  --color-cat-1-ink: var(--cat-1-ink);
+  --color-cat-1: var(--cat-1);
+  --color-cat-2-soft: var(--cat-2-soft);
+  --color-cat-2-ink: var(--cat-2-ink);
+  --color-cat-2: var(--cat-2);
+  --color-cat-3-soft: var(--cat-3-soft);
+  --color-cat-3-ink: var(--cat-3-ink);
+  --color-cat-3: var(--cat-3);
+  --color-cat-4-soft: var(--cat-4-soft);
+  --color-cat-4-ink: var(--cat-4-ink);
+  --color-cat-4: var(--cat-4);
+  --color-cat-5-soft: var(--cat-5-soft);
+  --color-cat-5-ink: var(--cat-5-ink);
+  --color-cat-5: var(--cat-5);
+  --color-cat-6-soft: var(--cat-6-soft);
+  --color-cat-6-ink: var(--cat-6-ink);
+  --color-cat-6: var(--cat-6);
+  --color-cat-7-soft: var(--cat-7-soft);
+  --color-cat-7-ink: var(--cat-7-ink);
+  --color-cat-7: var(--cat-7);
+  --color-cat-8-soft: var(--cat-8-soft);
+  --color-cat-8-ink: var(--cat-8-ink);
+  --color-cat-8: var(--cat-8);
   --radius-sm: calc(var(--radius) * 0.6);
   --radius-md: calc(var(--radius) * 0.8);
   --radius-lg: var(--radius);
@@ -50,72 +101,170 @@
 }
 
 :root {
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.97 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
-  --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-  --ring: oklch(0.708 0 0);
-  --chart-1: oklch(0.87 0 0);
-  --chart-2: oklch(0.556 0 0);
-  --chart-3: oklch(0.439 0 0);
-  --chart-4: oklch(0.371 0 0);
-  --chart-5: oklch(0.269 0 0);
+  --background: #F6F7F9;
+  --foreground: #17202B;
+  --card: #FFFFFF;
+  --card-foreground: #17202B;
+  --popover: #FFFFFF;
+  --popover-foreground: #17202B;
+  --primary: #1D4ED8;
+  --primary-foreground: #FFFFFF;
+  --primary-hover: #1B44B8;
+  --primary-tint: #E5ECFF;
+  --primary-tint-foreground: #1B44B8;
+  --secondary: #EEF1F5;
+  --secondary-foreground: #17202B;
+  --muted: #EEF1F5;
+  --muted-foreground: #485466;
+  --surface-2: #EEF1F5;
+  --accent: #E5ECFF;
+  --accent-foreground: #1B44B8;
+  --destructive: #C62912;
+  --border: #D3D9E1;
+  --border-strong: #6B7686;
+  --input: #6B7686;
+  --ring: #0B3FD1;
+  --sidebar: #FFFFFF;
+  --sidebar-foreground: #2A3544;
+  --sidebar-primary: #1D4ED8;
+  --sidebar-primary-foreground: #FFFFFF;
+  --sidebar-accent: #E5ECFF;
+  --sidebar-accent-foreground: #1B44B8;
+  --sidebar-border: #D3D9E1;
+  --sidebar-ring: #0B3FD1;
+  --danger-soft: #FDECEA;
+  --danger-ink: #A8200F;
+  --danger-solid: #C62912;
+  --danger-solid-fg: #FFFFFF;
+  --warning-soft: #FFF1CC;
+  --warning-ink: #7A4300;
+  --warning-solid: #F5B301;
+  --warning-solid-fg: #231700;
+  --success-soft: #E3F5EA;
+  --success-ink: #0B6236;
+  --success-solid: #15803D;
+  --success-solid-fg: #FFFFFF;
+  --info-soft: #E5EEFF;
+  --info-ink: #1B44B8;
+  --info-solid: #1D5FD8;
+  --info-solid-fg: #FFFFFF;
+  --neutral-soft: #E9ECF0;
+  --neutral-ink: #3B4654;
+  --neutral-solid: #5A6676;
+  --neutral-solid-fg: #FFFFFF;
+  --cat-1-soft: #DDEEFA;
+  --cat-1-ink: #07507F;
+  --cat-1: #0072B2;
+  --cat-2-soft: #FBE8DA;
+  --cat-2-ink: #8A3A00;
+  --cat-2: #B84A00;
+  --cat-3-soft: #D9F2EA;
+  --cat-3-ink: #046346;
+  --cat-3: #007A5A;
+  --cat-4-soft: #F8E1EE;
+  --cat-4-ink: #7E2A5C;
+  --cat-4: #A6467F;
+  --cat-5-soft: #E4E2F5;
+  --cat-5-ink: #4B3F9E;
+  --cat-5: #6559C7;
+  --cat-6-soft: #EAF3D3;
+  --cat-6-ink: #3F5A07;
+  --cat-6: #5E8C0A;
+  --cat-7-soft: #D6F1F5;
+  --cat-7-ink: #0A5560;
+  --cat-7: #0E7C8C;
+  --cat-8-soft: #F1E6D8;
+  --cat-8-ink: #6B4415;
+  --cat-8: #8A5A1C;
+  --chart-1: var(--cat-1);
+  --chart-2: var(--cat-2);
+  --chart-3: var(--cat-3);
+  --chart-4: var(--cat-4);
+  --chart-5: var(--cat-5);
   --radius: 0.625rem;
-  --sidebar: oklch(0.985 0 0);
-  --sidebar-foreground: oklch(0.145 0 0);
-  --sidebar-primary: oklch(0.205 0 0);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.97 0 0);
-  --sidebar-accent-foreground: oklch(0.205 0 0);
-  --sidebar-border: oklch(0.922 0 0);
-  --sidebar-ring: oklch(0.708 0 0);
 }
 
 .dark {
-  --background: oklch(0.145 0 0);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.205 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.205 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.922 0 0);
-  --primary-foreground: oklch(0.205 0 0);
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
-  --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.556 0 0);
-  --chart-1: oklch(0.87 0 0);
-  --chart-2: oklch(0.556 0 0);
-  --chart-3: oklch(0.439 0 0);
-  --chart-4: oklch(0.371 0 0);
-  --chart-5: oklch(0.269 0 0);
-  --sidebar: oklch(0.205 0 0);
-  --sidebar-foreground: oklch(0.985 0 0);
-  --sidebar-primary: oklch(0.488 0.243 264.376);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.269 0 0);
-  --sidebar-accent-foreground: oklch(0.985 0 0);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.556 0 0);
+  --background: #0E1319;
+  --foreground: #E9EEF4;
+  --card: #161D26;
+  --card-foreground: #E9EEF4;
+  --popover: #161D26;
+  --popover-foreground: #E9EEF4;
+  --primary: #7AA2FF;
+  --primary-foreground: #0A1530;
+  --primary-hover: #9DBBFF;
+  --primary-tint: #1C2B52;
+  --primary-tint-foreground: #B5CDFF;
+  --secondary: #1D2631;
+  --secondary-foreground: #E9EEF4;
+  --muted: #1D2631;
+  --muted-foreground: #AEBACA;
+  --surface-2: #1D2631;
+  --accent: #1C2B52;
+  --accent-foreground: #B5CDFF;
+  --destructive: #FF8A7A;
+  --border: #2E3A48;
+  --border-strong: #8C99AA;
+  --input: #8C99AA;
+  --ring: #9DBBFF;
+  --sidebar: #121820;
+  --sidebar-foreground: #D3DBE6;
+  --sidebar-primary: #7AA2FF;
+  --sidebar-primary-foreground: #0A1530;
+  --sidebar-accent: #1C2B52;
+  --sidebar-accent-foreground: #B5CDFF;
+  --sidebar-border: #2E3A48;
+  --sidebar-ring: #9DBBFF;
+  --danger-soft: #3B1714;
+  --danger-ink: #FFB1A6;
+  --danger-solid: #FF8A7A;
+  --danger-solid-fg: #2A0804;
+  --warning-soft: #3A2A08;
+  --warning-ink: #F8CE72;
+  --warning-solid: #F0B43A;
+  --warning-solid-fg: #231700;
+  --success-soft: #11341F;
+  --success-ink: #86E0A8;
+  --success-solid: #4CC47C;
+  --success-solid-fg: #05210F;
+  --info-soft: #172A52;
+  --info-ink: #AFC8FF;
+  --info-solid: #7AA2FF;
+  --info-solid-fg: #0A1530;
+  --neutral-soft: #232C38;
+  --neutral-ink: #C5CFDB;
+  --neutral-solid: #8FA0B3;
+  --neutral-solid-fg: #0E1319;
+  --cat-1-soft: #12344A;
+  --cat-1-ink: #A8DBF8;
+  --cat-1: #56B4E9;
+  --cat-2-soft: #46260F;
+  --cat-2-ink: #FFC499;
+  --cat-2: #F29A52;
+  --cat-3-soft: #0F3A2C;
+  --cat-3-ink: #8EE5C4;
+  --cat-3: #2FC49A;
+  --cat-4-soft: #4A1F38;
+  --cat-4-ink: #F6B7DA;
+  --cat-4: #E58FC0;
+  --cat-5-soft: #2B2858;
+  --cat-5-ink: #C9C4FF;
+  --cat-5: #9C94F5;
+  --cat-6-soft: #2A3A0E;
+  --cat-6-ink: #CDE88F;
+  --cat-6: #A5CC4A;
+  --cat-7-soft: #0E3A42;
+  --cat-7-ink: #9BE3EF;
+  --cat-7: #43C0D6;
+  --cat-8-soft: #40301A;
+  --cat-8-ink: #E8CBA0;
+  --cat-8: #D1A560;
+  --chart-1: var(--cat-1);
+  --chart-2: var(--cat-2);
+  --chart-3: var(--cat-3);
+  --chart-4: var(--cat-4);
+  --chart-5: var(--cat-5);
 }
 
 @layer base {
@@ -127,5 +276,38 @@
   }
   html {
     @apply font-sans;
+    font-size: 16px;
   }
+  body {
+    line-height: 1.5;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      scroll-behavior: auto !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+/* Focus indicator: unlayered so it beats the per-component `outline-none` utilities, which would otherwise leave
+   only a half-transparent ring (below the 3:1 non-text contrast of WCAG 2.2 AA). Contrast-tested against every
+   surface in tests/ui/design-tokens-contrast.test.ts. */
+:focus-visible {
+  outline: 3px solid var(--ring);
+  outline-offset: 2px;
+}
+
+/* Sidebar toggled off: hidden completely (no icon rail, removed from the tab order); content takes the full width.
+   The attribute is set before first paint by the inline script in app/layout.tsx and kept in localStorage. */
+html[data-sidebar='collapsed'] .app-sidebar-slot {
+  display: none;
+}
+
+/* Numbers in tables and totals: tabular figures, right aligned (use on <td>/<th> of money and quantity columns). */
+.num {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
 }

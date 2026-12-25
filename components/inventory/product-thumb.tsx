@@ -9,7 +9,7 @@ interface ProductThumbProps {
 
 export function ProductThumb({ productId, imageUrl, name }: ProductThumbProps) {
   return (
-    <Link href={`/inventory/${productId}`} target="_blank" className="block shrink-0" onClick={(e) => e.stopPropagation()}>
+    <Link href={`/inventory/${productId}`} target="_blank" className="block shrink-0" aria-label={name ? `${name} (opens in a new tab)` : 'Open product in a new tab'} onClick={(e) => e.stopPropagation()}>
       {imageUrl ? (
         /* eslint-disable-next-line @next/next/no-img-element */
         <img

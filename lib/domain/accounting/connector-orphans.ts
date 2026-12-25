@@ -2,14 +2,24 @@
 // Cross-connector orphaned sync rows (audit-H4)
 //
 // AccountingSyncLog rows are stamped with their connector at queue time. When
-// the active accounting connector is switched (e.g. Xero → QuickBooks), any
+// the active accounting connector is switched to another one, any
 // PENDING/PROCESSING rows for the OUTGOING connector become invisible to both
 // processors (each only claims rows for its own connector) — they accumulate
 // silently forever. This module classifies those orphans so the sync dashboard
 // can surface them and offer a bulk-cancel. Pure functions over plain rows.
 // ---------------------------------------------------------------------------
 
-export type AccountingConnectorId = 'xero' | 'quickbooks'
+// o3d-remove-parked-connectors: this module DECLARED its own `AccountingConnectorId`, shadowing the
+// registry's with an identical-but-unlinked copy. It is re-exported from the registry instead, so the
+// two cannot drift and every existing importer keeps the spelling it already uses.
+//
+// AND THE SURFACE THIS MODULE IS FOR IS NOW UNREACHABLE BY A CONNECTOR SWITCH. With one accounting
+// connector registered there is no switch to strand rows, so `orphanGroups` can only be non-empty
+// for a connector this build no longer ships — rows stamped with a retired connector id. That is not a reason to delete it: the summary is
+// how those rows become visible and cancellable, and a second ledger reinstates the original case.
+import type { AccountingConnectorId } from '@/lib/connectors/accounting-registry'
+
+export type { AccountingConnectorId }
 
 /** Per-connector count of live (PENDING/PROCESSING) sync rows — the shape a Prisma groupBy yields. */
 export type ConnectorLiveCount = { connector: string; count: number }

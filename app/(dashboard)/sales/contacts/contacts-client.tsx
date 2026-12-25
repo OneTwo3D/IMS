@@ -4,6 +4,8 @@ import { useState, useTransition, useEffect, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { Plus, Pencil, X, Check, Loader2, Search, ShieldAlert, Settings2 } from 'lucide-react'
+import { useSavedColumns } from '@/lib/react/use-saved-columns'
+import { SAVED_COLUMNS_KEYS, resolveColumnVisibility } from '@/lib/ui/saved-columns'
 import { Button } from '@/components/ui/button'
 import { CountrySelect } from '@/components/ui/country-select'
 import { Input } from '@/components/ui/input'
@@ -11,12 +13,14 @@ import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
+import { getCustomerIdentity } from '@/app/actions/customer-identity'
 import { createCustomer, updateCustomer, importContactsCsv, anonymiseCustomer, type CustomerRow, type CustomerInput, type AddressData } from '@/app/actions/customers'
 import { CsvBar } from '@/components/ui/csv-bar'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatCountryDisplay } from '@/lib/countries'
 import { formatMoney } from '@/lib/utils'
+import { receivableBoundPrefix } from '@/lib/domain/sales/derived-figure-bound'
 
 // ---------------------------------------------------------------------------
 // Column definitions
@@ -43,7 +47,6 @@ const ALL_COLUMNS: { key: ColKey; label: string; defaultVisible: boolean; align?
   { key: 'notes', label: 'Notes', defaultVisible: false },
 ]
 
-const LS_KEY = 'customer-list-cols'
 
 function defaultVisibility(): Record<ColKey, boolean> {
   return Object.fromEntries(ALL_COLUMNS.map((c) => [c.key, c.defaultVisible])) as Record<ColKey, boolean>
@@ -205,16 +208,33 @@ function GdprDialog({ customer, onClose }: { customer: CustomerRow; onClose: () 
   const [isPending, startTransition] = useTransition()
   const [confirmation, setConfirmation] = useState('')
   const [error, setError] = useState('')
+  const [warning, setWarning] = useState('')
+  // The records of the person this erasure will cover are loaded when the dialog opens, shown, and SENT BACK with the request: the server refuses if they changed.
+  const [members, setMembers] = useState<Array<{ id: string; fullName: string; email: string | null }> | null>(null)
+  useEffect(() => {
+    let cancelled = false
+    void getCustomerIdentity(customer.id).then((identity) => {
+      if (cancelled) return
+      if (!identity) { setError('Customer not found'); return }
+      setMembers(identity.members.filter((m) => !m.anonymised).map((m) => ({ id: m.id, fullName: m.fullName, email: m.email })))
+    }).catch(() => { if (!cancelled) setError('Could not load the records of this person. Close and try again.') })
+    return () => { cancelled = true }
+  }, [customer.id])
 
   const expectedName = customer.fullName
-  const canConfirm = confirmation === expectedName
+  const canConfirm = confirmation === expectedName && members !== null
 
   function handleAnonymise() {
+    if (!members) return
     setError('')
     startTransition(async () => {
-      const result = await anonymiseCustomer(customer.id)
-      if (result.success) { router.refresh(); onClose() }
-      else setError(result.error ?? 'Anonymisation failed')
+      const result = await anonymiseCustomer(customer.id, members.map((m) => m.id))
+      if (result.success) {
+        router.refresh()
+        // An erasure that left open warehouse orders says so here, and stays open until the operator has read it.
+        if (result.warning) setWarning(result.warning)
+        else onClose()
+      } else setError(result.error ?? 'Anonymisation failed')
     })
   }
 
@@ -230,11 +250,23 @@ function GdprDialog({ customer, onClose }: { customer: CustomerRow; onClose: () 
         <div className="space-y-4 text-sm">
           <p className="text-muted-foreground">
             This will permanently anonymise all personal data for <strong>{customer.fullName}</strong>.
-            This action cannot be undone. Existing invoice PDFs will not be affected.
+            This action cannot be undone. Existing invoice PDFs will not be affected. If this person has a storefront account or orders and the storefront erasure request is switched on (Sync settings), clicking Anonymise also confirms a WooCommerce erasure request for them (no email is sent to the customer); if the storefront does not complete it, nothing is erased here and you can click Anonymise again.
           </p>
           <p className="text-muted-foreground">
             The following data will be cleared: name, email, phone, company, tax number, billing/shipping addresses, notes, and all linked order customer details.
           </p>
+          {members && members.length > 1 && (
+            <div role="note" className="space-y-1.5 rounded-md border border-destructive/40 p-3" data-testid="gdpr-cluster-members">
+              <p className="text-sm font-medium text-destructive">
+                This customer is merged with {members.length - 1} other record{members.length - 1 === 1 ? '' : 's'} (the same person). All {members.length} records and their orders will be anonymised:
+              </p>
+              <ul className="list-disc pl-5 text-sm">
+                {members.map((m) => (
+                  <li key={m.id}>{m.fullName || m.id}{m.email ? <span className="text-muted-foreground"> ({m.email})</span> : null}{m.id === customer.id ? <span className="text-muted-foreground"> (this record)</span> : null}</li>
+                ))}
+              </ul>
+            </div>
+          )}
           <div className="space-y-1.5">
             <Label className="text-xs">Type <strong>{expectedName}</strong> to confirm</Label>
             <Input
@@ -245,13 +277,16 @@ function GdprDialog({ customer, onClose }: { customer: CustomerRow; onClose: () 
             />
           </div>
           {error && <p className="text-destructive text-sm">{error}</p>}
+          {warning && <p role="alert" className="text-sm font-medium text-amber-700">{warning}</p>}
         </div>
         <DialogFooter>
+          {warning ? <Button onClick={onClose}>Close</Button> : (<>
           <Button variant="outline" onClick={onClose} disabled={isPending}>Cancel</Button>
           <Button variant="destructive" onClick={handleAnonymise} disabled={isPending || !canConfirm}>
             {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
             Anonymise
           </Button>
+          </>)}
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -262,9 +297,9 @@ function GdprDialog({ customer, onClose }: { customer: CustomerRow; onClose: () 
 // Main Component
 // ---------------------------------------------------------------------------
 
-type Props = { initialCustomers: CustomerRow[] }
+type Props = { initialCustomers: CustomerRow[]; initialSearch?: string; savedColumns?: string | null }
 
-export function ContactsClient({ initialCustomers }: Props) {
+export function ContactsClient({ initialCustomers, initialSearch = '', savedColumns = null }: Props) {
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const fmtDate = (iso: string | null) => (iso ? formatDateTime(iso, { day: 'numeric', month: 'short', year: 'numeric' }) : '—')
@@ -273,17 +308,11 @@ export function ContactsClient({ initialCustomers }: Props) {
   const [isPending, startTransition] = useTransition()
   const [editing, setEditing] = useState<CustomerRow | null | undefined>(undefined)
   const [gdprTarget, setGdprTarget] = useState<CustomerRow | undefined>(undefined)
-  const [search, setSearch] = useState('')
+  const [search, setSearch] = useState(initialSearch)
 
-  // Column visibility (lazy init from localStorage)
-  const [visible, setVisible] = useState<Record<ColKey, boolean>>(() => {
-    if (typeof window === 'undefined') return defaultVisibility
-    try {
-      const stored = localStorage.getItem(LS_KEY)
-      if (stored) return JSON.parse(stored)
-    } catch { /* ignore */ }
-    return defaultVisibility
-  })
+  // Column visibility
+  const [storedCols, saveCols] = useSavedColumns(SAVED_COLUMNS_KEYS.customers, savedColumns)
+  const visible = resolveColumnVisibility(defaultVisibility(), storedCols)
   const [pickerOpen, setPickerOpen] = useState(false)
   const pickerRef = useRef<HTMLDivElement>(null)
 
@@ -296,9 +325,7 @@ export function ContactsClient({ initialCustomers }: Props) {
   }, [pickerOpen])
 
   function toggleCol(key: ColKey, value: boolean) {
-    const next = { ...visible, [key]: value }
-    setVisible(next)
-    try { localStorage.setItem(LS_KEY, JSON.stringify(next)) } catch { /* noop */ }
+    saveCols({ ...visible, [key]: value })
   }
 
   const visibleCols = ALL_COLUMNS.filter((c) => visible[c.key])
@@ -341,8 +368,8 @@ export function ContactsClient({ initialCustomers }: Props) {
       case 'billingAddress': return formatAddr(c.billingAddress)
       case 'shippingAddress': return formatAddr(c.shippingAddress)
       case 'orders': return c.orderCount
-      case 'lifetimeValue': return c.lifetimeValueBase > 0 ? fmtBase(c.lifetimeValueBase) : '—'
-      case 'currentYearSales': return c.currentYearSalesBase > 0 ? fmtBase(c.currentYearSalesBase) : '—'
+      case 'lifetimeValue': return c.lifetimeValueBase > 0 ? `${c.lifetimeValueIndeterminate ? '≈ ' : c.lifetimeValueUpperBound ? '≤ ' : ''}${fmtBase(c.lifetimeValueBase)}` : '—'
+      case 'currentYearSales': return c.currentYearSalesBase > 0 ? `${receivableBoundPrefix(c.currentYearSalesBound)}${fmtBase(c.currentYearSalesBase)}` : '—'
       case 'lastOrder': return fmtDate(c.lastOrderAt)
       case 'status':
         return (

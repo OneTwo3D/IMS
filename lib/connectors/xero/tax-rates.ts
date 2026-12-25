@@ -1,5 +1,5 @@
 /**
- * Push IMS TaxRate definitions (with TaxComponents) to Xero.
+ * Xero TaxRate payload builder and reads. The write (push IMS TaxRates to Xero) is RETIRED: Xero is the tax-rate master.
  *
  * Multi-component IMS TaxRates can't be expressed as multiple per-line TaxTypes
  * on the invoice payload without distorting the goods total or per-component
@@ -8,12 +8,11 @@
  * sends one parent accountingTaxType for that rate, and Xero handles the
  * component-level VAT-return reporting.
  *
- * This module wraps Xero's POST /TaxRates endpoint. Xero matches by Name, so
- * the call is idempotent for the same Name + Status — re-running an unchanged
- * sync is safe.
+ * The POST /TaxRates write is retired (Xero is the tax-rate master); only the payload builder and the reads remain.
  */
 
-import { xeroPost } from './api'
+import { xeroGet } from './api'
+import { TAX_RATE_MASTER_REFUSAL } from '@/lib/accounting/tax-rate-master'
 
 export type XeroTaxComponent = {
   Name: string
@@ -63,23 +62,45 @@ export function buildXeroTaxRatePayload(input: {
   }
 }
 
+/**
+ * RETIRED WRITER: this no longer calls Xero. Xero is the tax-rate master (lib/accounting/tax-rate-master.ts), so the POST /TaxRates that
+ * used to live here is gone and no caller remains; the function stays so a stray caller gets the refusal instead of a missing export.
+ */
 export async function putXeroTaxRate(
-  input: {
+  _input: {
     name: string
     reportTaxType?: string | null
     components: ImsTaxRateComponentForXero[]
     status?: 'ACTIVE' | 'ARCHIVED'
   },
-  opts?: { idempotencyKey?: string },
+  _opts?: { idempotencyKey?: string },
 ): Promise<{ success: boolean; taxType?: string; error?: string }> {
-  const payload = { TaxRates: [buildXeroTaxRatePayload(input)] }
-  const res = await xeroPost<{ TaxRates: Array<{ TaxType: string; Name: string }> }>(
-    'TaxRates',
-    payload,
-    opts,
-  )
-  if (!res.ok || !res.data?.TaxRates?.length) {
-    return { success: false, error: res.error ?? 'Failed to push tax rate' }
+  return { success: false, error: TAX_RATE_MASTER_REFUSAL }
+}
+
+/**
+ * Fetch the live Xero TaxRates (with their TaxComponents) for drift detection.
+ * Excludes DELETED/ARCHIVED rates so a deleted Xero rate reads as missing-on-xero
+ * rather than a phantom match. Throws on an API failure so the sweeper can record
+ * the run as errored rather than silently report "no drift".
+ */
+export async function fetchXeroTaxRates(): Promise<XeroTaxRate[]> {
+  const res = await xeroGet<{ TaxRates?: XeroTaxRate[] }>('TaxRates')
+  if (!res.ok || !res.data) {
+    throw new Error(res.error ?? `Failed to fetch Xero tax rates (status ${res.status})`)
   }
-  return { success: true, taxType: res.data.TaxRates[0].TaxType }
+  return (res.data.TaxRates ?? []).filter((rate) => rate.Status !== 'DELETED' && rate.Status !== 'ARCHIVED')
+}
+
+/**
+ * The UNFILTERED body of GET /TaxRates (every rate, every status, every field), for the tax-rate master store, which validates it
+ * strictly before keeping any of it (tax-rate-list.ts). GET only. Throws on an API failure so the sweep records an error instead
+ * of storing nothing and calling it success.
+ */
+export async function fetchXeroTaxRatesBody(): Promise<unknown> {
+  const res = await xeroGet<unknown>('TaxRates')
+  if (!res.ok || res.data === undefined || res.data === null) {
+    throw new Error(res.error ?? `Failed to fetch Xero tax rates (status ${res.status})`)
+  }
+  return res.data
 }

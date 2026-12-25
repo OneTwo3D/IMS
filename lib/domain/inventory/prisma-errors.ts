@@ -29,6 +29,26 @@ const INVENTORY_CONSTRAINT_MESSAGES = [
     constraint: 'stock_movements_qty_nonnegative',
     message: 'Stock movement quantity must be zero or greater.',
   },
+  {
+    constraint: 'inventory_snapshots_qty_nonnegative',
+    message: 'Inventory snapshot rejected: a product has a negative stock quantity in a warehouse. Correct the stock level, then run the snapshot again.',
+  },
+  {
+    constraint: 'inventory_snapshots_value_base_nonnegative',
+    message: 'Inventory snapshot rejected: a product has a negative stock value in a warehouse. Check the unit costs of its FIFO cost layers, then run the snapshot again.',
+  },
+  {
+    constraint: 'inventory_snapshots_unit_cost_nonnegative',
+    message: 'Inventory snapshot rejected: a product has a negative unit cost in a warehouse. Check the unit costs of its FIFO cost layers, then run the snapshot again.',
+  },
+  {
+    constraint: 'inventory_snapshots_unit_cost_qty_consistency',
+    message: 'Inventory snapshot rejected: a row needs a unit cost when its quantity is above zero, and none when it is zero. Check the stock level and FIFO cost layers, then run the snapshot again.',
+  },
+  {
+    constraint: 'inventory_snapshots_snapshot_date_range',
+    message: 'Inventory snapshot rejected: the snapshot date must be from 1 January 2020 to 1 January 2100. Check the requested date and the server clock.',
+  },
 ] as const
 
 function collectInventoryErrorFragments(error: unknown): string[] {

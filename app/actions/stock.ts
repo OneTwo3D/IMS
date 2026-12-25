@@ -4,15 +4,17 @@ import { revalidatePath } from 'next/cache'
 import { cache } from 'react'
 import { z } from 'zod'
 import { db } from '@/lib/db'
-import { logActivity } from '@/lib/activity-log'
-import { requireAuth, requirePermission } from '@/lib/auth/server'
+import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
+import { requireInternalUser, requirePermission } from '@/lib/auth/server'
+import { canViewDashboardCostFigures } from '@/lib/security/dashboard-cost-redaction'
 import { wcFetch } from '@/lib/connectors/woocommerce/api'
-import { queueAccountingSync, getAccountingSettings } from '@/lib/accounting'
+import { accountingPostingVerdictForChart, getAccountingSettings } from '@/lib/accounting'
 import { enqueueStockSync } from '@/lib/shopping'
+import { getSettingValue } from '@/lib/settings-store'
 import { allocateBackordersForProducts } from '@/lib/fulfillment/backorder-allocator'
 import { releaseOverallocations } from '@/lib/fulfillment/overallocation-rebalancer'
 import type { Prisma } from '@/app/generated/prisma/client'
-import { cogsEntryDataFromConsumed, consumeFifoLayersStrict, createCostLayer, getAverageUnitCost, getHistoricalAverageUnitCost } from '@/lib/cost-layers'
+import { cogsEntryDataFromConsumed, consumeFifoLayersStrict, createCostLayer, getAverageUnitCost, getHistoricalAverageUnitCost, lockStockLevelRow } from '@/lib/cost-layers'
 import { decimalToNumber } from '@/lib/decimal'
 import {
   buildStockLevelMap,
@@ -22,98 +24,24 @@ import {
   type StockLevelMapScope,
 } from '@/lib/domain/inventory/stock-level-map'
 import { toInventoryConstraintMessage } from '@/lib/domain/inventory/prisma-errors'
-import { calculateAdjustmentStockDelta, assertAdjustmentEditFifoFeasible } from '@/lib/domain/inventory/stock-adjustment-edit'
-import { addMoney, toDecimal } from '@/lib/domain/math/decimal'
+import { adjustmentJournalMayHaveReachedLedger, calculateAdjustmentStockDelta, assertAdjustmentEditFifoFeasible } from '@/lib/domain/inventory/stock-adjustment-edit'
+import { addMoney, roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import {
   buildStockMovementValueFields,
   buildStockMovementValueFieldsFromConsumed,
 } from '@/lib/domain/inventory/stock-movement-value'
+import { applyStockAdjustment } from '@/lib/domain/inventory/stock-adjustment-apply'
+import { logStockSideEffectFailure, runStockAdjustmentFollowUps } from '@/lib/domain/inventory/stock-adjustment-followups'
+import {
+  defaultCostCapMessage,
+  editChangesValueRefusedMessage,
+  editNotPlainAdjustmentRefusedMessage,
+  getLatestLayerUnitCost,
+  MAX_DEFAULT_COST_PAIRS,
+  readStockAdjustmentReasonCostRequired,
+} from '@/lib/domain/inventory/stock-adjustment-policy'
 
 const STOCK_TX_OPTIONS = { maxWait: 5000, timeout: 20000 }
-
-// ---------------------------------------------------------------------------
-// Helpers for inventory adjustment accounting journal
-// ---------------------------------------------------------------------------
-
-/**
- * Compute a unit cost (GBP) for a product from its FIFO cost layers.
- * Used to value manual stock adjustments (write-offs, shrinkage, stock found)
- * when queuing the accounting journal. Returns the weighted average of
- * remaining layers; falls back to 0 if no layers exist.
- */
-async function getProductUnitCost(
-  tx: Prisma.TransactionClient,
-  productId: string,
-): Promise<number> {
-  const layers = await tx.costLayer.findMany({
-    where: { productId, remainingQty: { gt: 0 } },
-    select: { remainingQty: true, unitCostBase: true },
-  })
-  let totalQty = 0
-  let totalCost = 0
-  for (const l of layers) {
-    const q = Number(l.remainingQty)
-    totalQty += q
-    totalCost += q * Number(l.unitCostBase)
-  }
-  return totalQty > 0 ? totalCost / totalQty : 0
-}
-
-/**
- * Build the journal payload for an inventory adjustment.
- *
- *   qty > 0 (stock added, e.g. "stock found"):
- *     DR Inventory / CR reason.accountCode   — the reason account is a gain
- *
- *   qty < 0 (stock removed, e.g. "write-off", "shrinkage"):
- *     DR reason.accountCode / CR Inventory   — the reason account is an expense
- *
- * Returns null when there is nothing to post (no cost, no reason account,
- * or zero quantity).
- */
-function buildInventoryAdjustmentJournal(params: {
-  reasonAccountCode: string
-  inventoryAccountCode: string
-  productSku: string
-  productName: string
-  warehouseCode: string
-  warehouseName: string
-  qty: number
-  unitCost: number
-  note: string | null
-}): {
-  date: string
-  reference: string
-  narration: string
-  lines: Array<{ accountCode: string; description: string; debit?: number; credit?: number }>
-} | null {
-  const { reasonAccountCode, inventoryAccountCode, productSku, productName, warehouseCode, warehouseName, qty, unitCost, note } = params
-  if (qty === 0 || unitCost === 0 || !reasonAccountCode || !inventoryAccountCode) return null
-
-  const totalValue = Math.round(Math.abs(qty) * unitCost * 100) / 100
-  if (totalValue === 0) return null
-
-  const date = new Date().toISOString().slice(0, 10)
-  const directionLabel = qty > 0 ? 'increase' : 'decrease'
-  const reference = `Adj: ${productSku} ${qty > 0 ? '+' : ''}${qty} @ ${warehouseCode}`
-  const narration = [
-    `Stock ${directionLabel} — ${productName} @ ${warehouseName}`,
-    note,
-  ].filter(Boolean).join(' — ')
-  const description = `${productSku} ${qty > 0 ? '+' : ''}${qty} @ ${warehouseCode}`
-
-  const lines = qty > 0
-    ? [
-        { accountCode: inventoryAccountCode, description, debit: totalValue },
-        { accountCode: reasonAccountCode, description, credit: totalValue },
-      ]
-    : [
-        { accountCode: reasonAccountCode, description, debit: totalValue },
-        { accountCode: inventoryAccountCode, description, credit: totalValue },
-      ]
-
-  return { date, reference, narration, lines }
-}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -123,235 +51,12 @@ export type AdjustmentFormState = {
   errors?: Record<string, string[]>
   message?: string
   success?: boolean
+  /** The same submission had already been booked; nothing was written now. */
+  replayed?: boolean
 }
 
-export type ApplyStockAdjustmentInput = {
-  tx: Prisma.TransactionClient
-  productId: string
-  warehouseId: string
-  qty: number
-  reasonId?: string
-  note?: string | null
-}
-
-export type AppliedStockAdjustment = {
-  movementId: string
-  productSku: string
-  warehouseName: string
-}
-
-export type ApplyOpeningStockInput = {
-  tx: Prisma.TransactionClient
-  productId: string
-  warehouseId: string
-  qty: number
-  unitCostBase: number
-  note?: string | null
-}
-
-export async function applyStockAdjustment({
-  tx,
-  productId,
-  warehouseId,
-  qty,
-  reasonId,
-  note,
-}: ApplyStockAdjustmentInput): Promise<AppliedStockAdjustment> {
-  const isAddition = qty > 0
-  const absQty = Math.abs(qty).toString()
-
-  let reasonName: string | null = note || null
-  let accountCode: string | null = null
-
-  if (reasonId) {
-    const reason = await tx.adjustmentReason.findUnique({
-      where: { id: reasonId },
-      select: { name: true, accountCode: true },
-    })
-    if (reason) {
-      reasonName = note ? `${reason.name}: ${note}` : reason.name
-      accountCode = reason.accountCode
-    }
-  }
-
-  await tx.stockLevel.upsert({
-    where: { productId_warehouseId: { productId, warehouseId } },
-    create: { productId, warehouseId, quantity: 0 },
-    update: {},
-  })
-  await tx.$queryRaw`
-    SELECT "productId", "warehouseId"
-    FROM stock_levels
-    WHERE "productId" = ${productId}
-      AND "warehouseId" = ${warehouseId}
-    FOR UPDATE
-  `
-
-  let additionUnitCost: number | null = null
-  if (isAddition) {
-    const warehouseAvgCost = await getAverageUnitCost(tx, productId, warehouseId)
-    additionUnitCost = warehouseAvgCost > 0 ? warehouseAvgCost : await getHistoricalAverageUnitCost(tx, productId)
-  }
-
-  const movement = await tx.stockMovement.create({
-    data: {
-      type: 'ADJUSTMENT',
-      productId,
-      fromWarehouseId: isAddition ? null : warehouseId,
-      toWarehouseId: isAddition ? warehouseId : null,
-      qty: absQty,
-      note: reasonName,
-      ...(isAddition ? buildStockMovementValueFields({ qty: absQty, unitCostBase: additionUnitCost ?? 0 }) : {}),
-    },
-  })
-
-  await tx.stockLevel.upsert({
-    where: { productId_warehouseId: { productId, warehouseId } },
-    create: {
-      productId,
-      warehouseId,
-      quantity: isAddition ? absQty : `-${absQty}`,
-    },
-    update: {
-      quantity: {
-        increment: qty,
-      },
-    },
-  })
-
-  if (isAddition) {
-    await createCostLayer(tx, {
-      productId,
-      warehouseId,
-      qty: Math.abs(qty),
-      unitCostBase: additionUnitCost ?? 0,
-      receivedAt: movement.createdAt,
-      isOpeningStock: false,
-      adjustmentMovementId: movement.id,
-    })
-  } else {
-    const { consumed } = await consumeFifoLayersStrict(tx, productId, warehouseId, Math.abs(qty))
-    await tx.stockMovement.update({
-      where: { id: movement.id },
-      data: buildStockMovementValueFieldsFromConsumed(consumed, absQty),
-    })
-    if (consumed.length > 0) {
-      await tx.cogsEntry.createMany({
-        data: consumed.map((entry) => cogsEntryDataFromConsumed(movement.id, entry)),
-      })
-    }
-  }
-
-  const [product, warehouse] = await Promise.all([
-    tx.product.findUnique({ where: { id: productId }, select: { sku: true, name: true } }),
-    tx.warehouse.findUnique({ where: { id: warehouseId }, select: { code: true, name: true } }),
-  ])
-
-  if (accountCode) {
-    const settings = await getAccountingSettings()
-    const unitCost = await getProductUnitCost(tx, productId)
-    const journal = buildInventoryAdjustmentJournal({
-      reasonAccountCode: accountCode,
-      inventoryAccountCode: settings.inventoryAccount,
-      productSku: product?.sku ?? productId,
-      productName: product?.name ?? '',
-      warehouseCode: warehouse?.code ?? '',
-      warehouseName: warehouse?.name ?? '',
-      qty,
-      unitCost,
-      note: reasonName,
-    })
-    if (journal) {
-      await queueAccountingSync({
-        type: 'INVENTORY_ADJUSTMENT',
-        referenceType: 'StockMovement',
-        referenceId: movement.id,
-        payload: journal as unknown as Record<string, unknown>,
-      })
-    }
-  }
-
-  return {
-    movementId: movement.id,
-    productSku: product?.sku ?? productId,
-    warehouseName: warehouse?.name ?? warehouseId,
-  }
-}
-
-export async function applyOpeningStock({
-  tx,
-  productId,
-  warehouseId,
-  qty,
-  unitCostBase,
-  note,
-}: ApplyOpeningStockInput): Promise<AppliedStockAdjustment> {
-  if (!Number.isFinite(qty) || qty <= 0) {
-    throw new Error('Opening stock quantity must be greater than zero')
-  }
-  if (!Number.isFinite(unitCostBase) || unitCostBase < 0) {
-    throw new Error('Opening stock unit cost must be zero or greater')
-  }
-
-  await tx.stockLevel.upsert({
-    where: { productId_warehouseId: { productId, warehouseId } },
-    create: { productId, warehouseId, quantity: 0 },
-    update: {},
-  })
-  await tx.$queryRaw`
-    SELECT "productId", "warehouseId"
-    FROM stock_levels
-    WHERE "productId" = ${productId}
-      AND "warehouseId" = ${warehouseId}
-    FOR UPDATE
-  `
-  const existingOpeningLayer = await tx.costLayer.findFirst({
-    where: { productId, warehouseId, isOpeningStock: true },
-    select: { id: true },
-  })
-  if (existingOpeningLayer) {
-    throw new Error('Opening stock has already been applied for this product and warehouse')
-  }
-
-  const movement = await tx.stockMovement.create({
-    data: {
-      type: 'OPENING_STOCK',
-      productId,
-      toWarehouseId: warehouseId,
-      qty,
-      ...buildStockMovementValueFields({ qty, unitCostBase }),
-      note: note || null,
-    },
-  })
-
-  await tx.stockLevel.update({
-    where: { productId_warehouseId: { productId, warehouseId } },
-    data: {
-      quantity: { increment: qty },
-    },
-  })
-
-  await createCostLayer(tx, {
-    productId,
-    warehouseId,
-    qty,
-    unitCostBase,
-    receivedAt: movement.createdAt,
-    isOpeningStock: true,
-    adjustmentMovementId: movement.id,
-  })
-
-  const [product, warehouse] = await Promise.all([
-    tx.product.findUnique({ where: { id: productId }, select: { sku: true } }),
-    tx.warehouse.findUnique({ where: { id: warehouseId }, select: { name: true } }),
-  ])
-
-  return {
-    movementId: movement.id,
-    productSku: product?.sku ?? productId,
-    warehouseName: warehouse?.name ?? warehouseId,
-  }
-}
+// applyOpeningStock (an internal transaction-scoped helper) was relocated to
+// lib/domain/inventory/opening-stock.ts so it is not exposed as a server action.
 
 // ---------------------------------------------------------------------------
 // Single product adjustment
@@ -365,84 +70,90 @@ const adjustSchema = z.object({
   }),
   reasonId: z.string().optional(),
   note: z.string().optional(),
+  unitCostBase: z.string().optional().refine(
+    (v) => v == null || v === '' || (!isNaN(Number(v)) && Number(v) >= 0),
+    { message: 'Unit cost must be zero or greater' },
+  ),
 })
 
 export async function adjustStock(
   _prev: AdjustmentFormState,
   formData: FormData
 ): Promise<AdjustmentFormState> {
-  await requirePermission('stock_control.adjust')
+  const session = await requirePermission('stock_control.adjust')
   const parsed = adjustSchema.safeParse({
     productId: formData.get('productId'),
     warehouseId: formData.get('warehouseId'),
     qty: formData.get('qty'),
     reasonId: formData.get('reasonId') || undefined,
     note: formData.get('note') || undefined,
+    unitCostBase: formData.get('unitCostBase') || undefined,
   })
 
   if (!parsed.success) {
     return { errors: parsed.error.flatten().fieldErrors }
   }
 
-  const { productId, warehouseId, qty, reasonId, note } = parsed.data
+  const { productId, warehouseId, qty, reasonId, note, unitCostBase } = parsed.data
+  const unitCostBaseNum = unitCostBase != null && unitCostBase !== '' ? Number(unitCostBase) : undefined
   const qtyNum = Number(qty)
+  // 0tr0: per-submission idempotency token from the form (hidden field). Dedups a
+  // double-submit of this single adjustment; the movement key is derived from it +
+  // the payload inside applyStockAdjustment.
+  const idempotencyToken = (formData.get('idempotencyToken') || '').toString().trim() || undefined
 
-  let logSku = ''
   let logWarehouseName = ''
+  let replayed = false
+
+  // o3d-hqvrp.80 (flag, off by default): a removal into reserved stock releases the newest orders'
+  // allocations in the same transaction instead of being refused.
+  const releaseReservedForRemoval = qtyNum < 0 && (await getSettingValue('stock_adjustment_release_reserved')) === 'true'
+
+  // A change of the stock level to a new figure (changeStockLevel): one request key, and the figure it was made from.
+  const levelFrom = formData.get('levelFrom')
+  const levelTo = formData.get('levelTo')
 
   try {
+    const levelChange = typeof levelFrom === 'string' && typeof levelTo === 'string'
+      ? { fromQty: toDecimal(levelFrom), toQty: toDecimal(levelTo) }
+      : undefined
     await db.$transaction(async (tx) => {
       const applied = await applyStockAdjustment({
         tx,
+        releaseReservedForRemoval,
+        levelChange,
+        // Sent by scrapStock for the handheld scanner; it can only refuse more.
+        respectHolds: formData.get('respectHolds') === 'true',
         productId,
         warehouseId,
         qty: qtyNum,
         reasonId,
         note,
+        unitCostBase: unitCostBaseNum,
+        idempotencyToken,
+        // Goods in: one request key books at most once, even if a retry carries different content.
+        tokenBooksOnce: formData.get('idempotencyScope') === 'request',
       })
-      logSku = applied.productSku
       logWarehouseName = applied.warehouseName
-    })
+      replayed = applied.replayed === true
+      // Commits or rolls back with the booking: a repeat writes nothing, so an entry written afterwards could be lost for good.
+      if (!replayed) {
+        await logActivityInTransaction(tx, {
+          userId: session.user.id,
+          entityType: 'STOCK_ADJUSTMENT',
+          entityId: productId,
+          action: 'adjusted',
+          tag: 'stock',
+          description: `Adjusted stock for ${applied.productSku}: ${qtyNum} units at ${applied.warehouseName}`,
+        })
+      }
+    }, STOCK_TX_OPTIONS)
 
     revalidatePath(`/inventory/${productId}`)
     revalidatePath('/stock-control')
-
-    if (qtyNum > 0) {
-      try {
-        await allocateBackordersForProducts([productId], {
-          source: 'stock_adjustment',
-          referenceId: productId,
-          referenceLabel: `stock adjustment (+${qtyNum}) at ${logWarehouseName}`,
-        })
-      } catch (allocError) {
-        console.error(allocError)
-      }
-    } else if (qtyNum < 0) {
-      try {
-        await releaseOverallocations(
-          [{ productId, warehouseId }],
-          { source: 'stock_adjustment', referenceId: productId, referenceLabel: `stock adjustment (${qtyNum}) at ${logWarehouseName}` },
-        )
-      } catch (rebalanceError) {
-        console.error(rebalanceError)
-      }
-    }
-
-    try {
-      await enqueueStockSync([productId], 'IMS_CHANGE')
-    } catch (syncError) {
-      console.error(syncError)
-    }
-
-    await logActivity({
-      entityType: 'STOCK_ADJUSTMENT',
-      entityId: productId,
-      action: 'adjusted',
-      tag: 'stock',
-      description: `Adjusted stock for ${logSku}: ${qtyNum} units at ${logWarehouseName}`,
-    })
-
-    return { success: true }
+    // Run on a repeat too: the first attempt may have stopped after its commit, before this.
+    await runStockAdjustmentFollowUps({ productId, warehouseId, qty: qtyNum, warehouseName: logWarehouseName })
+    return replayed ? { success: true, replayed: true } : { success: true }
   } catch (e) {
     const message = toInventoryConstraintMessage(e, 'Failed to save adjustment. Please try again.')
     console.error(e)
@@ -469,6 +180,19 @@ export type BulkAdjustLine = {
   warehouseId: string
   reasonId: string   // '' = no reason selected
   qty: number
+  // Optional explicit base-currency unit cost for a positive line. Required (per
+  // cogs-audit scjz.2) when the product has no derivable cost basis, otherwise the
+  // line throws rather than booking £0 stock. Omit to use the derived average.
+  unitCostBase?: number | null
+  // tllm: a stable per-line identity from the client (a dialog-session key that
+  // survives retries of the same submission, unlike array position). Combined with
+  // the submission token it gives each line a distinct, retry-stable idempotency key
+  // — so two lines with identical content don't collapse to a single movement, and
+  // removing/reordering a line on retry can't shift another line's key.
+  lineId: string
+  // vzlk-2a: optional per-line free-text note (combined with the reason name on the
+  // movement, mirroring the single adjustment form).
+  note?: string | null
 }
 
 export type BulkAdjustFormState = {
@@ -477,40 +201,98 @@ export type BulkAdjustFormState = {
   count?: number
 }
 
+// rfdl: schema for a bulk-adjust line. qty must be finite (0 lines are filtered
+// out, not rejected, to match the prior lenient behaviour); unitCostBase, when
+// present, must be a finite number >= 0 (or null for the derived average).
+const bulkAdjustLineSchema = z.object({
+  productId: z.string().min(1, 'productId is required'),
+  warehouseId: z.string().min(1, 'warehouseId is required'),
+  reasonId: z.string(),
+  // tllm: stable per-line id, restricted to idempotency-key-safe characters so it
+  // can be composed into the per-line submission token without escaping.
+  lineId: z.string().min(1, 'lineId is required').regex(/^[A-Za-z0-9._-]+$/, 'lineId has invalid characters'),
+  note: z.string().max(500, 'Note must be 500 characters or fewer').nullable().optional(),
+  qty: z.number().refine(Number.isFinite, 'qty must be a finite number'),
+  unitCostBase: z
+    .number()
+    .refine(Number.isFinite, 'unitCostBase must be a finite number')
+    .nonnegative('unitCostBase must be zero or greater')
+    .nullable()
+    .optional(),
+})
+
 export async function bulkAdjustStock(
-  lines: BulkAdjustLine[]
+  lines: BulkAdjustLine[],
+  idempotencyToken?: string,
 ): Promise<BulkAdjustFormState> {
-  await requirePermission('stock_control.adjust')
-  const valid = lines.filter((l) => l.qty !== 0 && l.productId && l.warehouseId)
+  const session = await requirePermission('stock_control.adjust')
+
+  // rfdl: validate every line (parity with single adjustStock). Reject non-finite
+  // qty, negative unitCostBase, and missing/non-string ids before any write.
+  const parsed = z.array(bulkAdjustLineSchema).safeParse(lines)
+  if (!parsed.success) {
+    return { message: parsed.error.issues[0]?.message ?? 'Invalid bulk adjustment line.' }
+  }
+  const valid = parsed.data.filter((l) => l.qty !== 0 && l.productId && l.warehouseId)
 
   if (valid.length === 0) {
     return { message: 'No adjustments to save.' }
   }
 
-  // Pre-fetch all unique reasons
-  const reasonIds = [...new Set(valid.map((l) => l.reasonId).filter(Boolean))]
-  const reasons = reasonIds.length
-    ? await db.adjustmentReason.findMany({
-        where: { id: { in: reasonIds } },
-        select: { id: true, name: true, accountCode: true },
-      })
-    : []
-  const reasonMap = new Map(reasons.map((r) => [r.id, r]))
+  // Pre-fetch accounting settings ONCE for the whole batch (8biu: avoid a per-line
+  // getAccountingSettings() inside the transaction loop). The reason name is resolved
+  // per line inside applyStockAdjustment.
+  const accountingSettings = await getAccountingSettings()
+  // o3d-hqvrp.80 (flag, off by default). A one-line batch only: a longer one would take sales-order
+  // locks after an earlier line's stock-level lock, against the sales_orders -> stock_levels order.
+  const releaseReservedForRemoval = valid.length === 1
+    && valid[0].qty < 0
+    && (await getSettingValue('stock_adjustment_release_reserved')) === 'true'
 
   try {
     await db.$transaction(async (tx) => {
+      // The lines this call booked; on a repeat of the submission there are none.
+      const booked: typeof valid = []
       for (const line of valid) {
-        const reason = line.reasonId ? reasonMap.get(line.reasonId) : null
-        await applyStockAdjustment({
+        const applied = await applyStockAdjustment({
           tx,
+          releaseReservedForRemoval,
           productId: line.productId,
           warehouseId: line.warehouseId,
           qty: line.qty,
           reasonId: line.reasonId,
-          note: reason?.name ?? null,
+          // vzlk-2a: pass the per-line free-text note (not the reason name — that was
+          // double-counted, since applyStockAdjustment already prefixes the reason
+          // name, producing "Damaged: Damaged"). Now: reason name [+ ": <note>"].
+          note: line.note ?? null,
+          unitCostBase: line.unitCostBase,
+          settings: accountingSettings,
+          // 0tr0/tllm: per-line token = submission token + the line's STABLE client
+          // id (not its array position). applyStockAdjustment then keys the movement
+          // by a content fingerprint of that token + payload, so: a re-submitted batch
+          // dedups line-for-line; two lines with identical content stay distinct; and
+          // removing/reordering a line on retry can't shift a key onto another line.
+          idempotencyToken: idempotencyToken ? `${idempotencyToken}.${line.lineId}` : undefined,
+        })
+        if (!applied.replayed) booked.push(line)
+      }
+      // In the booking's transaction, so it cannot be lost after the commit.
+      if (booked.length > 0) {
+        await logActivityInTransaction(tx, {
+          userId: session.user.id,
+          entityType: 'STOCK_ADJUSTMENT',
+          action: 'bulk_adjusted',
+          tag: 'stock',
+          description: `Bulk adjusted stock for ${booked.length} products`,
+          // 27f9: record per-line detail so a bulk adjustment is auditable line-by-line
+          // (which product/warehouse/qty), not just an opaque "N products" summary.
+          metadata: {
+            lineCount: booked.length,
+            lines: booked.map((l) => ({ productId: l.productId, warehouseId: l.warehouseId, qty: l.qty, reasonId: l.reasonId || null })),
+          },
         })
       }
-    })
+    }, STOCK_TX_OPTIONS)
 
     revalidatePath('/stock-control')
     revalidatePath('/inventory')
@@ -532,7 +314,7 @@ export async function bulkAdjustStock(
           referenceLabel: `bulk stock adjustment (${valid.length} lines)`,
         })
       } catch (rebalanceError) {
-        console.error(rebalanceError)
+        await logStockSideEffectFailure('overallocation_release', rebalanceError)
       }
     }
     if (positiveProductIds.length > 0) {
@@ -542,7 +324,7 @@ export async function bulkAdjustStock(
           referenceLabel: `bulk stock adjustment (${valid.length} lines)`,
         })
       } catch (allocError) {
-        console.error(allocError)
+        await logStockSideEffectFailure('backorder_allocation', allocError)
       }
     }
 
@@ -552,15 +334,8 @@ export async function bulkAdjustStock(
         'IMS_CHANGE',
       )
     } catch (syncError) {
-      console.error(syncError)
+      await logStockSideEffectFailure('stock_sync_enqueue', syncError)
     }
-
-    await logActivity({
-      entityType: 'STOCK_ADJUSTMENT',
-      action: 'bulk_adjusted',
-      tag: 'stock',
-      description: `Bulk adjusted stock for ${valid.length} products`,
-    })
 
     return { success: true, count: valid.length }
   } catch (e) {
@@ -598,7 +373,7 @@ export type AdjustmentMovementRow = {
 }
 
 export async function getAdjustmentHistory(limit = 200): Promise<AdjustmentMovementRow[]> {
-  await requireAuth()
+  await requireInternalUser()
   const rows = await db.stockMovement.findMany({
     where: { type: 'ADJUSTMENT' },
     orderBy: { createdAt: 'desc' },
@@ -636,6 +411,14 @@ export async function getAdjustmentHistory(limit = 200): Promise<AdjustmentMovem
   })
 }
 
+/** The verdict that decides whether an inventory-adjustment journal would be posted (or is owed): the same one applyStockAdjustment uses. */
+async function accountingPostingAppliesToAdjustments(): Promise<boolean> {
+  const settings = await getAccountingSettings()
+  if (!settings.connector) return false
+  const { verdict } = await accountingPostingVerdictForChart(settings.connector, 'INVENTORY_ADJUSTMENT')
+  return verdict === 'post' || verdict === 'chart-retired'
+}
+
 export type UpdateAdjustmentResult = {
   success?: boolean
   message?: string
@@ -659,20 +442,34 @@ export async function updateAdjustmentMovement(
         where: { id },
         select: {
           id: true,
+          type: true,
           productId: true,
           fromWarehouseId: true,
           toWarehouseId: true,
           qty: true,
           createdAt: true,
+          referenceType: true,
+          referenceId: true,
+          totalValueBase: true,
           cogsEntries: {
             select: { id: true, costLayerId: true, qty: true },
           },
           adjustmentLayers: {
-            select: { id: true, receivedQty: true, remainingQty: true },
+            select: { id: true, receivedQty: true, remainingQty: true, unitCostBase: true },
           },
         },
       })
       if (!movement) throw new Error('Movement not found')
+      if (movement.type !== 'ADJUSTMENT') {
+        throw new Error('Only stock adjustments can be edited')
+      }
+      // o3d-jwa8m MED-3 (switch `stock_adjustment_reason_cost_required` on): only a PLAIN stock adjustment (one the adjustment form, bulk
+      // dialog or CSV import wrote: no reference) is editable in place. A supplier return, stock-count variance or WMS align-down
+      // carries a reference and its own journal or sub-ledger; an edit here would re-book it under none of those. Off: unchanged.
+      const reasonCostRequired = await readStockAdjustmentReasonCostRequired(tx)
+      if (reasonCostRequired && (movement.referenceType !== null || movement.referenceId !== null)) {
+        throw new Error(editNotPlainAdjustmentRefusedMessage(movement.referenceType))
+      }
 
       const oldIsAddition = movement.toWarehouseId !== null
       const oldWarehouseId = (oldIsAddition ? movement.toWarehouseId : movement.fromWarehouseId)!
@@ -689,6 +486,10 @@ export async function updateAdjustmentMovement(
         })
         return
       }
+
+      // The stock-level row lock goes FIRST, before the guards below read anything: a movement committing between a guard's read and the lock would otherwise pass it
+      // (the guards then judge a state that is already stale, and the edit re-books quantity, layers and COGS under it). The warehouse cannot change on an edit.
+      await lockStockLevelRow(tx, movement.productId, oldWarehouseId)
 
       const laterMovementCount = await tx.stockMovement.count({
         where: {
@@ -708,7 +509,35 @@ export async function updateAdjustmentMovement(
         )
       }
 
+      // ycnj: an in-place edit re-books qty/cost layers/COGS but cannot revise an
+      // accounting journal that was already posted for this movement — that would
+      // silently drift the GL sub-ledger from inventory. Block the edit once a
+      // journal exists; the operator posts a reversing adjustment (which carries
+      // its own compensating journal) instead.
+      // PENDING/PROCESSING/SYNCED block (posted or will post); FAILED also blocks because it
+      // can be re-queued by reconciliation and would then post the OLD value, drifting from the
+      // edited inventory.
+      //
+      // o3d-f709: AND SO DOES AN UNRESOLVED CANCELLED ROW. This used to read `status: { not:
+      // 'CANCELLED' }` under a comment saying a cancelled row is "deliberately abandoned — never
+      // re-queued, so they never reach the ledger". Abandonment is not a statement about the
+      // ledger: the processors post BEFORE they persist SYNCED, so a row abandoned after it was
+      // claimed may already carry a journal. The rule is stated once in `ledger-standing.ts`;
+      // only a row carrying its own proof of a pre-call abandonment stops blocking the edit.
+      const postedJournal = await adjustmentJournalMayHaveReachedLedger(tx, id)
+      if (postedJournal) {
+        throw new Error(
+          'This adjustment has been posted to accounting. Create a reversing adjustment ' +
+          'instead of editing it in place, so the ledger stays consistent.',
+        )
+      }
+
       const newWarehouseId = oldWarehouseId // warehouse can't be changed via edit
+      // Take the FOR UPDATE lock before any cost-sensitive read (stock level,
+      // candidate layers, average cost) so a concurrent consume between the read
+      // and the new layer's creation cannot cost it against stale state. The
+      // addition branch previously read getAverageUnitCost unlocked (scjz.3).
+      await lockStockLevelRow(tx, movement.productId, newWarehouseId)
       const currentLevel = await tx.stockLevel.findUnique({
         where: { productId_warehouseId: { productId: movement.productId, warehouseId: newWarehouseId } },
         select: { quantity: true, reservedQty: true },
@@ -801,14 +630,36 @@ export async function updateAdjustmentMovement(
 
       let nextMovementValueFields: ReturnType<typeof buildStockMovementValueFields> | ReturnType<typeof buildStockMovementValueFieldsFromConsumed>
       if (newIsAddition) {
-        const warehouseAvgCost = await getAverageUnitCost(tx, movement.productId, newWarehouseId)
-        const avgCost = warehouseAvgCost > 0 ? warehouseAvgCost : await getHistoricalAverageUnitCost(tx, movement.productId)
-        nextMovementValueFields = buildStockMovementValueFields({ qty: Math.abs(newSignedQty), unitCostBase: avgCost })
+        // ycnj: preserve the ORIGINAL addition layer's unit cost on a qty edit, so
+        // a re-booked addition isn't silently revalued at the current average
+        // (e.g. a £0 sample, or +10 @ £2 → +12, must keep £2 not become average).
+        // Only a removal→addition edit (no original addition layer to inherit a
+        // cost from) falls back to the derived warehouse/historical average.
+        const originalUnitCost = oldIsAddition ? Number(movement.adjustmentLayers[0]?.unitCostBase) : NaN
+        let unitCostBase: number | Prisma.Decimal
+        if (Number.isFinite(originalUnitCost) && originalUnitCost >= 0) {
+          unitCostBase = originalUnitCost
+        } else if (reasonCostRequired) {
+          // o3d-0ypv9 (switch on): a removal edited into an addition is valued at the latest cost layer's unit cost, never an
+          // average. With no costed layer to default to, the edit is refused: there is no unit cost box on an edit.
+          const latest = await getLatestLayerUnitCost(tx, movement.productId, newWarehouseId)
+          if (!latest) {
+            throw new Error(
+              'This edit would turn a removal into an addition, and the product has no cost layer with a cost to value it at. '
+              + 'Create a new adjustment with a unit cost instead of editing this one.',
+            )
+          }
+          unitCostBase = latest.unitCostBase
+        } else {
+          const warehouseAvgCost = await getAverageUnitCost(tx, movement.productId, newWarehouseId)
+          unitCostBase = warehouseAvgCost > 0 ? warehouseAvgCost : await getHistoricalAverageUnitCost(tx, movement.productId)
+        }
+        nextMovementValueFields = buildStockMovementValueFields({ qty: Math.abs(newSignedQty), unitCostBase })
         await createCostLayer(tx, {
           productId: movement.productId,
           warehouseId: newWarehouseId,
           qty: Math.abs(newSignedQty),
-          unitCostBase: avgCost,
+          unitCostBase,
           receivedAt: movement.createdAt,
           isOpeningStock: false,
           adjustmentMovementId: id,
@@ -833,6 +684,18 @@ export async function updateAdjustmentMovement(
           await tx.cogsEntry.createMany({
             data: consumed.map((entry) => cogsEntryDataFromConsumed(id, entry)),
           })
+        }
+      }
+
+      // o3d-jwa8m MED-3 (switch on): an in-place edit cannot post, revise or re-queue a journal, and an adjustment that was written at 0 (or
+      // as a removal of zero-cost layers) owes none, so an edit that moves its value to something the ledger should see would drift
+      // silently (+5 at 0 edited to -5: a valued removal with no journal and no inbox row). While accounting posting applies, an edit
+      // that changes the value (to the penny) is refused; the operator reverses it and enters the right adjustment. Rolls this transaction back.
+      if (reasonCostRequired) {
+        const oldValue = roundQuantity(toDecimal(movement.totalValueBase ?? 0), 2)
+        const newValue = roundQuantity(toDecimal(nextMovementValueFields.totalValueBase), 2)
+        if (!oldValue.eq(newValue) && await accountingPostingAppliesToAdjustments()) {
+          throw new Error(editChangesValueRefusedMessage())
         }
       }
 
@@ -866,7 +729,7 @@ export async function updateAdjustmentMovement(
             referenceLabel: `adjustment edit (net +${netDelta})`,
           })
         } catch (allocError) {
-          console.error(allocError)
+          await logStockSideEffectFailure('backorder_allocation', allocError)
         }
       } else if (netDelta < 0 && warehouseId) {
         try {
@@ -875,13 +738,13 @@ export async function updateAdjustmentMovement(
             { source: 'stock_adjustment', referenceId: id, referenceLabel: `adjustment edit (net ${netDelta})` },
           )
         } catch (rebalanceError) {
-          console.error(rebalanceError)
+          await logStockSideEffectFailure('overallocation_release', rebalanceError)
         }
       }
       try {
         await enqueueStockSync([movement.productId], 'IMS_CHANGE')
       } catch (syncError) {
-        console.error(syncError)
+        await logStockSideEffectFailure('stock_sync_enqueue', syncError)
       }
     }
 
@@ -939,10 +802,10 @@ export async function fetchWcImage(
 // ---------------------------------------------------------------------------
 
 export async function getWarehouses() {
-  await requireAuth()
+  await requireInternalUser()
   return db.warehouse.findMany({
     where: { active: true },
-    select: { id: true, code: true, name: true, type: true, country: true, contactName: true, email: true, phone: true, addressLine1: true, addressLine2: true, city: true, postcode: true, isDefault: true },
+    select: { id: true, code: true, name: true, type: true, country: true, contactName: true, email: true, phone: true, addressLine1: true, addressLine2: true, city: true, postcode: true, isDefault: true, availableForPurchaseOrders: true },
     orderBy: { code: 'asc' },
   })
 }
@@ -976,7 +839,7 @@ const readScopedStockLevelMap = cache(async (
 })
 
 export async function getScopedStockLevelMap(scope: StockLevelMapScope = {}): Promise<StockLevelMap> {
-  await requireAuth()
+  await requireInternalUser()
   if (isEmptyStockLevelMapScope(scope)) return {}
 
   const normalized = normalizeStockLevelMapScope(scope)
@@ -990,10 +853,23 @@ export async function getScopedStockLevelMap(scope: StockLevelMapScope = {}): Pr
 }
 
 /** Avg COGS per product from FIFO cost layers (weighted avg of remaining stock) */
-export async function getAvgCogsMap(): Promise<Record<string, number>> {
-  await requireAuth()
+/**
+ * Weighted-average remaining cost per product, for the sales-order form's
+ * indicative COGS/margin estimate ONLY (the single caller renders it client-side;
+ * it is never persisted, posted to a GL journal, or used to cost a movement). The
+ * JS-float accumulation below is therefore acceptable — this is NOT a GL path, so
+ * it is intentionally left as Number() math (4ve5: verified display-only, no drift
+ * risk). Anything that posts to accounting must use the Decimal engine instead.
+ */
+export async function getAvgCogsMap(productIds?: string[]): Promise<Record<string, number> | null> {
+  const session = await requireInternalUser()
+  // Unit costs are the Gross Margin report's data: the sales-order form's COGS/margin estimate is for the roles
+  // that may read that report. `null` tells the form to hide the estimate, not to show a zero cost.
+  if (!canViewDashboardCostFigures(session.user.role)) return null
+  // `productIds` scopes the read to the products on screen (the pickers); an empty list reads nothing, no list reads every product.
+  if (productIds && productIds.length === 0) return {}
   const layers = await db.costLayer.findMany({
-    where: { remainingQty: { gt: 0 } },
+    where: { remainingQty: { gt: 0 }, ...(productIds ? { productId: { in: productIds } } : {}) },
     select: { productId: true, remainingQty: true, unitCostBase: true },
   })
   const totals: Record<string, { cost: number; qty: number }> = {}
@@ -1022,12 +898,59 @@ export type AdjustmentReasonOption = {
 }
 
 export async function getActiveAdjustmentReasons(): Promise<AdjustmentReasonOption[]> {
-  await requireAuth()
+  await requireInternalUser()
   return db.adjustmentReason.findMany({
     where: { active: true },
     orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
     select: { id: true, name: true, accountCode: true },
   })
+}
+
+// ---------------------------------------------------------------------------
+// o3d-0ypv9: reason and unit cost required (switch `stock_adjustment_reason_cost_required`, off by default)
+// ---------------------------------------------------------------------------
+
+/** Whether the adjustment forms must offer no "No reason" choice and show the latest-layer cost default. */
+export async function getStockAdjustmentReasonCostRequired(): Promise<boolean> {
+  await requireInternalUser()
+  return readStockAdjustmentReasonCostRequired(db)
+}
+
+export type AdjustmentDefaultUnitCost = {
+  productId: string
+  warehouseId: string
+  /** The latest cost layer's unit cost (6dp, base currency), or null when there is none or the user may not see costs. */
+  unitCostBase: string | null
+  /** True when a default exists, even if its figure is withheld from this user. */
+  hasDefault: boolean
+  source: 'warehouse' | 'any_warehouse' | null
+}
+
+/**
+ * The unit cost a blank addition would be booked at with the switch on: the latest cost layer's unit cost in that warehouse,
+ * else in any warehouse. Read-only. The figure is withheld from roles that may not read cost figures; they still learn
+ * whether a default exists, so the form can say a unit cost must be entered.
+ */
+export async function getAdjustmentDefaultUnitCosts(
+  pairs: Array<{ productId: string; warehouseId: string }>,
+): Promise<AdjustmentDefaultUnitCost[]> {
+  const session = await requirePermission('stock_control.adjust')
+  if (pairs.length > MAX_DEFAULT_COST_PAIRS) throw new Error(defaultCostCapMessage(MAX_DEFAULT_COST_PAIRS))
+  const parsed = z.array(z.object({ productId: z.string().min(1), warehouseId: z.string().min(1) })).max(MAX_DEFAULT_COST_PAIRS).safeParse(pairs)
+  if (!parsed.success) return []
+  const showCost = canViewDashboardCostFigures(session.user.role)
+  const out: AdjustmentDefaultUnitCost[] = []
+  for (const pair of parsed.data) {
+    const latest = await getLatestLayerUnitCost(db, pair.productId, pair.warehouseId)
+    out.push({
+      productId: pair.productId,
+      warehouseId: pair.warehouseId,
+      unitCostBase: latest && showCost ? latest.unitCostBase.toFixed(6) : null,
+      hasDefault: latest != null,
+      source: latest?.source ?? null,
+    })
+  }
+  return out
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,7 +990,7 @@ export async function getProductStockFlow(
   filters?: StockFlowFilters,
   limit = 500
 ): Promise<StockFlowRow[]> {
-  await requireAuth()
+  await requireInternalUser()
 
   const where: Prisma.StockMovementWhereInput = { productId, referenceType: { notIn: ['WcHistorical', 'WcInitialImport', 'CsvHistorical'] } }
   if (filters?.types?.length) {

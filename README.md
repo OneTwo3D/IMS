@@ -2,7 +2,7 @@
 
 Inventory Management System — built with Next.js 16, TypeScript, Prisma 7, PostgreSQL, and Shadcn/UI.
 
-**Current release: v2.0.0** (2026-06-12) — major release covering VAT/tax profiles, bidirectional Xero invoice & TaxRate sync, manufacturing-aware reorder planning, end-to-end Decimal precision across landed cost / allocation / refund / COGS, and hardened cron + webhook authentication. See [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/OneTwo3D/IMS/releases) for the full delta; the in-app **Settings > System** page shows the same notes.
+**Current release: v5.1.0** (2026-11-18). It needs operator action: see the Operator actions list under 5.1.0 in [CHANGELOG.md](CHANGELOG.md). [GitHub Releases](https://github.com/OneTwo3D/IMS/releases) has the full delta; the in-app **Settings > System** page shows the same notes.
 
 ## Features
 
@@ -38,7 +38,7 @@ Inventory Management System — built with Next.js 16, TypeScript, Prisma 7, Pos
 - Allocation now distinguishes physical reservations from backorder demand; activity logs include the backorder breakdown
 - Stock reservation on allocation, release on ship/cancel/refund
 - Invoice generation (manual, auto on ship, or auto on paid — configurable)
-- Edits to invoices that have already pushed to Xero sync back as `SALES_INVOICE_UPDATE` (QuickBooks logs an explicit "not supported" warning)
+- Edits to invoices that have already pushed to Xero sync back as `SALES_INVOICE_UPDATE`
 - Payment tracking against invoices and credit notes
 - Automatic credit note numbers on refund
 - Order and invoice PDF generation, SMTP email, and packing slips
@@ -64,7 +64,7 @@ Inventory Management System — built with Next.js 16, TypeScript, Prisma 7, Pos
 
 ### Settings
 - VAT rate profiles in **Accounting**: ordered components, compound math, reverse-charge flag, reporting category. Connector-specific reverse-charge tax-type codes for the Xero swap
-- Multi-component VAT rates auto-sync to Xero TaxRates via the `TaxComponents` API on save (idempotent by `Name`); QBO logs a clear "not supported" warning
+- Multi-component VAT rates auto-sync to Xero TaxRates via the `TaxComponents` API on save (idempotent by `Name`)
 - Currencies and FX rates with daily auto-fetch cron
 - Landed cost distribution method default
 - Invoice generation trigger (manual/on shipped/on paid)
@@ -76,8 +76,7 @@ Inventory Management System — built with Next.js 16, TypeScript, Prisma 7, Pos
 - **Xero** — bidirectional accounting sync: AUTHORISED or DRAFT invoices at order time, `SALES_INVOICE_UPDATE` and `PURCHASE_INVOICE_UPDATE` on edits, daily batch sub-ledger journals (Group A1 / A2 / B), credit notes on refund with sub-ledger-aware reversal journals, payment polling, deep links from SO/PO detail pages, optional invoice PDF attachment. Failed updates surface as an amber alert on the related order/PO
 - **Xero TaxRate sync** — multi-component IMS `TaxRate` rows auto-push to Xero with the matching `TaxComponents` so the VAT return picks up the breakdown
 - **WooCommerce** — webhook or polling order import with multi-currency support, tax-class mapping, refund reversal, product sync, and stock push-back. Pending-FX queue retries store the full WC order snapshot for deterministic replay
-- **Mintsoft 3PL** — outbound stock-sync + ASN booked-in webhooks with HMAC-bound freshness timestamp, durable-persistence ack before responding, configurable sweeper, and queryable retry state; bundle/product verification crons keep IMS in sync with 3PL inventory
-- **QuickBooks** — invoice push, credit notes, daily batch sync; invoice update + TaxRate sync log "not supported" instead of silently failing
+- **WMS / 3PL (Mintsoft)** — a connector-agnostic WMS boundary (a generic connector contract behind dispatch facades, CI-guarded so no core flow hard-codes a vendor) with Mintsoft as the first connector. Outbound order-dispatch push (Phase 8): paid, ready-to-fulfil orders for WMS-bound warehouses are pushed to the WMS on a sweep, with courier mapping, idempotent create/update, hold/cancel propagation, and dead-letter retry; a live order-status chip on sales orders (cached sweep + on-demand refresh, deep-linked to the WMS admin). Plus outbound stock-sync + ASN booked-in webhooks with HMAC-bound freshness timestamp, durable-persistence ack before responding, configurable sweeper, and queryable retry state; bundle/product verification crons keep IMS in sync with 3PL inventory. See `docs/mintsoft.md` and `docs/wms-connector-boundary.md`
 - **SMTP** — outbound document delivery (orders, invoices, packing slips, notifications) with configurable from-name / from-email and per-department reply-to addresses
 
 ### CSV Import/Export
@@ -117,7 +116,7 @@ After the dev server starts, log in as the user you just created. The first visi
 For production deployments, also configure:
 
 - **CRON_SECRET** — required for the scheduled-job endpoints to authenticate (the system fails fast on startup if unset in production).
-- **Backup cron** — schedule `/api/cron/backup` daily; see [Backup & Restore](docs/backup-restore.md).
+- **Backup cron** — schedule `/api/cron/backup` daily (the installer's bootstrap crontab and the scheduler both default to 01:00; in the scheduler the job is off until enabled); see [Backup & Restore](docs/backup-restore.md).
 - **Multi-instance rate limits** — set `RATE_LIMIT_BACKEND=redis` and `REDIS_URL` if running multiple replicas.
 
 The [Installation & Deployment](docs/installation.md) guide covers the full deployment surface.
@@ -165,7 +164,8 @@ scripts/
 - [Migration Conventions](docs/migration-conventions.md)
 - [WooCommerce Integration](docs/woocommerce.md) (symlink → user-facing doc)
 - [Xero Accounting Sync](docs/xero-sync.md) (symlink → user-facing doc)
-- [Production Readiness Plan](docs/plan.md) — current roadmap
+- [Agent Workflow](docs/agent-workflow.md) — branching, validation and handoff rules for AI-assisted work
+- [Deployment units and container image](deploy/README.md) — systemd units, container image, production blue/green deploy
 
 ## License
 

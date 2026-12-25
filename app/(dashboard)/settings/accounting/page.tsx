@@ -1,13 +1,20 @@
+import { AccessDenied } from '@/components/auth/access-denied'
+import { authorizePage } from '@/lib/auth/server'
 import type { Metadata } from 'next'
 import Link from 'next/link'
 import { CalendarDays, Receipt, Coins, RefreshCw, ArrowLeftRight } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Card } from '@/components/ui/card'
 import { getSetting, getTaxRates } from '@/app/actions/settings'
+import { getAccountingConnectionStatus } from '@/app/actions/accounting-sync'
+import { getCurrentTaxRateDrift } from '@/lib/domain/accounting/tax-rate-drift-status'
 import { getCurrencies, getLatestFxRates, getFxPushLog, getFxHealth } from '@/app/actions/currencies'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { FinancialYearStartSetting } from '@/components/settings/financial-year-start'
 import { TaxRatesTable } from '@/components/settings/tax-rates-table'
+import { PurchaseTaxImportPanel } from '@/components/settings/purchase-tax-import-panel'
+import { TaxRekeyPanel } from '@/components/settings/tax-rekey-panel'
+import { VatDifferencePanel } from '@/components/settings/vat-difference-panel'
 import { CurrenciesTable } from '@/components/settings/currencies-table'
 import { FxScheduleSettings } from '@/components/settings/fx-schedule'
 import { FxRatesTable } from '@/components/settings/fx-rates-table'
@@ -28,6 +35,13 @@ export default async function AccountingSettingsPage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>
 }) {
+  // o3d-512h: page-level authorization. The (dashboard) layout establishes only
+  // AUTHENTICATION, and the sidebar hiding a link is not a boundary — without
+  // this, any authenticated role that types the URL renders the page and its
+  // reads run. Must stay the FIRST statement so a denial performs no read.
+  const gate = await authorizePage('settings.company')
+  if (!gate.authorized) return <AccessDenied permission={gate.permission} />
+
   const params = await searchParams
   const raw = typeof params.tab === 'string' ? params.tab : undefined
   const activeTab: Tab = TABS.some((t) => t.key === raw) ? (raw as Tab) : 'financial-year'
@@ -86,7 +100,10 @@ export default async function AccountingSettingsPage({
             Define VAT rates for sales and purchases. Rates marked &quot;Both&quot; apply to sales and purchases.
             {' '}These rates still apply even when no accounting connector is enabled.
           </p>
-          <TaxRatesTable taxRates={taxData.taxRates} />
+          <TaxRatesTable taxRates={taxData.taxRates} drift={taxData.drift?.byTaxRateId} accountingConnected={taxData.accountingConnected} />
+          <div className="mt-6"><PurchaseTaxImportPanel /></div>
+          <div className="mt-6"><TaxRekeyPanel /></div>
+          <div className="mt-6"><VatDifferencePanel /></div>
         </Card>
       )}
 
@@ -126,13 +143,9 @@ export default async function AccountingSettingsPage({
               <h2 className="text-base font-semibold">FX Rate Schedule</h2>
             </div>
             <p className="text-sm text-muted-foreground mb-4">
-              Configure automatic FX rate updates. Rates are fetched from the European Central Bank (ECB).
+              Rates are fetched from the European Central Bank (ECB).
             </p>
-            <FxScheduleSettings
-              enabled={currencyData.fxEnabled === 'true'}
-              intervalHours={currencyData.fxInterval ?? '24'}
-              lastFetched={currencyData.fxLastFetched}
-            />
+            <FxScheduleSettings lastFetched={currencyData.fxLastFetched} />
           </Card>
         </div>
       )}
@@ -150,18 +163,23 @@ async function loadFinancialYear() {
 }
 
 async function loadTaxRates() {
-  const taxRates = await getTaxRates(false)
-  return { taxRates }
+  const [taxRates, drift, accountingStatus] = await Promise.all([
+    getTaxRates(false),
+    getCurrentTaxRateDrift().catch(() => null),
+    getAccountingConnectionStatus().catch(() => ({ connected: false })),
+  ])
+  return { taxRates, drift, accountingConnected: accountingStatus.connected }
 }
 
 async function loadCurrencies() {
-  const [currencies, fxEnabled, fxInterval, fxLastFetched] = await Promise.all([
+  // `fx_schedule_enabled` / `fx_schedule_interval_hours` are NOT read here any more (Codex r20
+  // HIGH): nothing in the application ever read them, so the panel's switch and interval were
+  // controls that stored a value and changed nothing. The FX schedule is the `fx_rates` cron job.
+  const [currencies, fxLastFetched] = await Promise.all([
     getCurrencies(false),
-    getSetting('fx_schedule_enabled'),
-    getSetting('fx_schedule_interval_hours'),
     getSetting('fx_last_fetched'),
   ])
-  return { currencies, fxEnabled, fxInterval, fxLastFetched }
+  return { currencies, fxLastFetched }
 }
 
 async function loadFxRates() {

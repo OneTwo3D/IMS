@@ -7,6 +7,7 @@ import { NextResponse } from 'next/server'
 import { GET as publicHealthGet } from '../../app/api/health/route.ts'
 import { handleInvoicePdfRoute } from '../../app/api/invoices/[id]/route.ts'
 import { handleShoppingInvoicePdfRoute } from '../../app/api/shopping/[connector]/invoice-pdf/route.ts'
+import { handleShoppingCreditNotePdfRoute } from '../../app/api/shopping/[connector]/credit-note-pdf/route.ts'
 import { handleRfqGet, handleRfqGetRequest } from '../../app/api/rfq/[id]/route.ts'
 import { POST as e2eNotificationsPost } from '../../app/api/e2e/notifications/route.ts'
 import {
@@ -89,8 +90,10 @@ function wcWebhookEvent(overrides: Partial<{
     topic: overrides.topic ?? 'order.created',
     payloadHash: 'hash',
     payloadJson: overrides.payloadJson ?? { id: 123 },
+    originAttestation: 'unproven:not-applicable',
     status: WC_WEBHOOK_EVENT_STATUS.pending,
     attempts: 0,
+    claimGeneration: 0,
     nextAttemptAt: null,
     processedAt: null,
     lastError: null,
@@ -128,6 +131,8 @@ const MINTSOFT_SECRET = 'mintsoft-secret'
 function mintsoftConfig(secret: string = MINTSOFT_SECRET) {
   return {
     baseUrl: '',
+    authMode: 'credentials' as const,
+    staticApiKey: '',
     username: '',
     password: '',
     webhookSecret: secret,
@@ -154,6 +159,14 @@ function makeMintsoftDependencies(
   overrides: Partial<MintsoftBookedInWebhookRouteDependencies> = {},
 ): MintsoftBookedInWebhookRouteDependencies {
   return {
+    // o3d-hl8l: the route is now fenced by maintenance mode. These auth-behaviour cases run with
+    // the flag OFF, which is the state every one of them is about.
+    async getMaintenanceModeResponse() {
+      return null
+    },
+    recordMaintenanceRefusal() {
+      throw new Error('the fence must not fire with maintenance mode off')
+    },
     async getMintsoftApiConfiguration() {
       return mintsoftConfig()
     },
@@ -403,6 +416,43 @@ test('public shopping invoice PDF route rejects unsigned requests before order l
   )
 })
 
+test('public shopping credit note PDF route rejects unsigned requests before order lookup', async () => {
+  assertRouteAccess('/api/shopping/[connector]/credit-note-pdf', 'public-webhook')
+
+  await expectStatus(
+    'shopping credit note without signature',
+    handleShoppingCreditNotePdfRoute(
+      nextApiRouteRequest('/api/shopping/woocommerce/credit-note-pdf', {
+        method: 'POST',
+        body: JSON.stringify({ connector: 'woocommerce', externalOrderId: '123', externalRefundId: '9' }),
+      }),
+      { connector: 'woocommerce' },
+      {
+        async getPluginEnabled() {
+          return true
+        },
+        async getSecret() {
+          return 'secret'
+        },
+        async findOrder() {
+          throw new Error('Order lookup should not be reached without a valid signature')
+        },
+        async findRefund() {
+          throw new Error('Refund lookup should not be reached without a valid signature')
+        },
+        async consumeNonce() {
+          throw new Error('Nonce consumption should not be reached without a valid signature')
+        },
+        async loadCreditNotePdf() {
+          throw new Error('PDF storage should not be reached without a valid signature')
+        },
+        async auditAttempt() {},
+      },
+    ),
+    403,
+  )
+})
+
 test('public WooCommerce webhook rejects unsigned delivery before inbox persistence', async () => {
   assertRouteAccess('/api/webhooks/shopping/[connector]/[resource]', 'public-webhook')
 
@@ -489,6 +539,7 @@ test('public WooCommerce signed webhook is accepted into the inbox without inlin
     accepted: true,
     queued: true,
     duplicate: false,
+    deferred: false,
     eventId: 'wc-event-1',
   })
   assert.deepEqual(receipts, ['orders'])
@@ -496,10 +547,11 @@ test('public WooCommerce signed webhook is accepted into the inbox without inlin
   assert.equal((persisted[0] as { externalEventId?: string | null }).externalEventId, 'delivery-1')
 })
 
-test('public WooCommerce signed webhook skips persistence when processing gate is disabled', async () => {
+test('public WooCommerce signed webhook PERSISTS (deferred) when the processing gate is disabled (o3d-56b)', async () => {
   assertRouteAccess('/api/webhooks/shopping/[connector]/[resource]', 'public-webhook')
 
   const rawBody = JSON.stringify({ id: 123 })
+  const persisted: unknown[] = []
   const response = await handleWcWebhook(
     'orders',
     apiRouteRequest('/api/webhooks/shopping/woocommerce/orders', {
@@ -515,15 +567,32 @@ test('public WooCommerce signed webhook skips persistence when processing gate i
       async getWebhookProcessingGate() {
         return { enabled: false, reason: 'wc_sync_disabled' }
       },
+      async persistWebhookEvent(_repository, input) {
+        persisted.push(input)
+        return {
+          status: 'created',
+          event: wcWebhookEvent({
+            id: 'wc-event-disabled',
+            resource: input.resource,
+            externalEventId: input.externalEventId,
+            topic: input.topic,
+            payloadJson: input.payload,
+          }),
+        }
+      },
     }),
   )
 
   assert.equal(response.status, 202)
+  // A disabled gate must NOT silently discard the event — it is persisted for replay when sync is re-enabled.
+  assert.equal(persisted.length, 1)
   assert.deepEqual(await response.json(), {
     accepted: true,
-    queued: false,
-    skipped: true,
+    queued: true,
+    duplicate: false,
+    deferred: true,
     reason: 'wc_sync_disabled',
+    eventId: 'wc-event-disabled',
   })
 })
 
@@ -564,6 +633,7 @@ test('public WooCommerce duplicate webhook is acknowledged without queueing dupl
     accepted: true,
     queued: false,
     duplicate: true,
+    deferred: false,
     eventId: 'wc-event-existing',
   })
 })
@@ -799,11 +869,9 @@ test('supplier RFQ route allows own RFQ PDFs and rejects foreign RFQs', async ()
     hasPermission() {
       return false
     },
-    async findSupplierOwnedPurchaseOrder(id: string, supplierId: string) {
-      return id === 'rfq-owned' && supplierId === 'supplier-owned' ? { id } : null
-    },
-    async findPurchaseOrder(id: string) {
+    async findPurchaseOrder(id: string, supplierId?: string) {
       findPurchaseOrderCalls.push(id)
+      if (!(id === 'rfq-owned' && supplierId === 'supplier-owned')) return null
       return {
         reference: 'PO-001',
         currency: 'GBP',
@@ -849,7 +917,7 @@ test('supplier RFQ route allows own RFQ PDFs and rejects foreign RFQs', async ()
   const foreign = await handleRfqGet({ id: 'rfq-foreign' }, dependencies)
   assert.equal(foreign.status, 403)
   assert.deepEqual(await foreign.json(), { error: 'Forbidden' })
-  assert.deepEqual(findPurchaseOrderCalls, ['rfq-owned'])
+  assert.deepEqual(findPurchaseOrderCalls, ['rfq-owned', 'rfq-foreign'])
 })
 
 test('supplier RFQ route rejects supplier sessions without supplier ownership context', async () => {
@@ -861,7 +929,6 @@ test('supplier RFQ route rejects supplier sessions without supplier ownership co
       async authorize() {
         return session('SUPPLIER', { supplierId: null })
       },
-      findSupplierOwnedPurchaseOrder: unreachableAsync('findSupplierOwnedPurchaseOrder'),
       findPurchaseOrder: unreachableAsync('findPurchaseOrder'),
       renderPdf: unreachableAsync('renderPdf'),
     },
@@ -883,7 +950,6 @@ test('supplier RFQ route rejects non-suppliers without purchasing permission', a
       hasPermission() {
         return false
       },
-      findSupplierOwnedPurchaseOrder: unreachableAsync('findSupplierOwnedPurchaseOrder'),
       findPurchaseOrder: unreachableAsync('findPurchaseOrder'),
       renderPdf: unreachableAsync('renderPdf'),
     },
@@ -906,11 +972,8 @@ test('supplier RFQ route allows purchasing users to fetch RFQ PDFs', async () =>
       hasPermission(role, permission) {
         return role === 'MANAGER' && permission === 'purchasing'
       },
-      async findSupplierOwnedPurchaseOrder() {
-        ownershipLookupCalled = true
-        return null
-      },
-      async findPurchaseOrder() {
+      async findPurchaseOrder(_id: string, supplierId?: string) {
+        ownershipLookupCalled = supplierId !== undefined
         return {
           reference: 'PO-002',
           currency: 'GBP',
@@ -953,9 +1016,6 @@ test('supplier RFQ route returns not found when an owned RFQ is deleted before d
       async authorize() {
         return session('SUPPLIER', { supplierId: 'supplier-owned' })
       },
-      async findSupplierOwnedPurchaseOrder() {
-        return { id: 'rfq-owned' }
-      },
       async findPurchaseOrder() {
         return null
       },
@@ -963,8 +1023,9 @@ test('supplier RFQ route returns not found when an owned RFQ is deleted before d
     },
   )
 
-  assert.equal(response.status, 404)
-  assert.deepEqual(await response.json(), { error: 'Not found' })
+  // One scoped read: a supplier cannot tell "gone" from "not yours / not sent".
+  assert.equal(response.status, 403)
+  assert.deepEqual(await response.json(), { error: 'Forbidden' })
 })
 
 test('supplier RFQ route adapter resolves promised params before auth enforcement', async () => {
@@ -976,7 +1037,6 @@ test('supplier RFQ route adapter resolves promised params before auth enforcemen
       async authorize() {
         return session('SUPPLIER', { supplierId: null })
       },
-      findSupplierOwnedPurchaseOrder: unreachableAsync('findSupplierOwnedPurchaseOrder'),
       findPurchaseOrder: unreachableAsync('findPurchaseOrder'),
     },
   )

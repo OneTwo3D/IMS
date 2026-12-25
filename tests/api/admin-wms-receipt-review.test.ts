@@ -4,7 +4,7 @@ import test from 'node:test'
 import { NextRequest } from 'next/server'
 
 import { createAdminWmsReceiptReviewHandlers } from '../../app/api/admin/wms/receipt-events/[id]/review/route.ts'
-import { MINTSOFT_WEBHOOK_PROCESSING_STATUS } from '../../lib/domain/wms/booked-in-service.ts'
+import { WMS_INBOUND_EVENT_PROCESSING_STATUS } from '../../lib/domain/wms/inbound-event-status.ts'
 import { ADMIN_MUTATION_HEADER, ADMIN_MUTATION_HEADER_VALUE } from '../../lib/security/admin-mutation.ts'
 
 type MockEvent = {
@@ -27,7 +27,7 @@ function makeEvent(overrides: Partial<MockEvent> = {}): MockEvent {
     connector: 'mintsoft',
     externalEventId: 'webhook-1',
     externalAsnId: 'asn-1',
-    processingStatus: MINTSOFT_WEBHOOK_PROCESSING_STATUS.requiresReview,
+    processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.requiresReview,
     processedAt: null,
     lastError: 'Mintsoft booked-in review required: received_over_expected',
     reviewDetails: {
@@ -113,12 +113,14 @@ function makeClient(initialEvent: MockEvent | null) {
   }
 }
 
-function adminPostRequest(url: string): NextRequest {
+function adminPostRequest(url: string, body?: unknown): NextRequest {
   return new NextRequest(url, {
     method: 'POST',
     headers: {
       [ADMIN_MUTATION_HEADER]: ADMIN_MUTATION_HEADER_VALUE,
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
     },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   })
 }
 
@@ -237,7 +239,7 @@ test('admin WMS receipt review POST approves review and reruns processor in appr
 
 test('admin WMS receipt review POST rejects events not waiting for review', async () => {
   const { client, calls } = makeClient(makeEvent({
-    processingStatus: MINTSOFT_WEBHOOK_PROCESSING_STATUS.processed,
+    processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.processed,
     processedAt: new Date('2026-05-27T12:00:00.000Z'),
   }))
   const handlers = createAdminWmsReceiptReviewHandlers({
@@ -342,7 +344,7 @@ test('admin WMS receipt review POST does not stamp reviewed fields when processi
 
   assert.equal(response.status, 500)
   assert.equal(body.code, 'wms_receipt_review_approval_failed')
-  assert.equal(mock.event?.processingStatus, MINTSOFT_WEBHOOK_PROCESSING_STATUS.requiresReview)
+  assert.equal(mock.event?.processingStatus, WMS_INBOUND_EVENT_PROCESSING_STATUS.requiresReview)
   assert.equal(mock.event?.lastError, 'database timeout')
   assert.equal(mock.event?.reviewedAt, null)
   assert.equal(mock.event?.reviewedBy, null)
@@ -379,11 +381,32 @@ test('admin WMS receipt review POST reports approval attempts that still require
   assert.equal(response.status, 409)
   assert.equal(body.approved, false)
   assert.equal(body.result.status, 'requires_review')
-  assert.equal(mock.event?.processingStatus, MINTSOFT_WEBHOOK_PROCESSING_STATUS.requiresReview)
+  assert.equal(mock.event?.processingStatus, WMS_INBOUND_EVENT_PROCESSING_STATUS.requiresReview)
   assert.equal(mock.event?.reviewedAt, null)
   assert.equal(mock.event?.reviewedBy, null)
   const log = activityLogs[0] as { action: string; metadata: { outcome: string; resultStatus: string } }
   assert.equal(log.action, 'mintsoft_booked_in_review_approval_not_processed')
   assert.equal(log.metadata.outcome, 'not_processed')
   assert.equal(log.metadata.resultStatus, 'requires_review')
+})
+
+test('admin WMS receipt review POST passes the review the approver was shown (reviewedGeneratedAt) to the processor', async () => {
+  const mock = makeClient(makeEvent())
+  const processCalls: unknown[] = []
+  const handlers = createAdminWmsReceiptReviewHandlers({
+    client: mock.client,
+    now: () => new Date('2026-05-27T11:00:00.000Z'),
+    authorizeApprove: async () => ({ user: { id: 'admin-1' } }),
+    processEvent: async (eventId, options) => {
+      processCalls.push({ eventId, options })
+      return { status: 'processed', eventId, externalAsnId: 'asn-1', productIds: [] }
+    },
+    log: async () => {},
+  })
+  const response = await handlers.POST(
+    adminPostRequest('http://localhost/api/admin/wms/receipt-events/event-1/review', { reviewedGeneratedAt: '2026-05-27T10:00:00.000Z' }),
+    { params: Promise.resolve({ id: 'event-1' }) },
+  )
+  assert.equal(response.status, 200)
+  assert.deepEqual(processCalls, [{ eventId: 'event-1', options: { approveReview: true, reviewedGeneratedAt: '2026-05-27T10:00:00.000Z' } }])
 })

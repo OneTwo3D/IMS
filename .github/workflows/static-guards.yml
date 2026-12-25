@@ -1,0 +1,231 @@
+# o3d-ok6hk — THE STATIC `check:*` GUARDS, RUN UNCONDITIONALLY.
+#
+# A guard that never runs is the same defect as a guard that cannot fail. Before this workflow,
+# `check:documented-env-vars`, `check:wc-sync-row-predicates` and `check:fulfillment-requirement-seam`
+# were in NO workflow at all: they were reachable only through `npm run check:all`, which nothing
+# invokes (the two places that name it are comments). `check:wms-connector-boundary` ran only behind a
+# `paths:` filter, and `check:migration-conventions` only inside the Production Readiness `validate`
+# job, which is conditional on `classify_changes` and skips a diff whose every path is `*.md`,
+# `docs/*`, `.gitignore` or `CHANGELOG.md`. Markdown is exactly the subject of
+# `check:documented-env-vars`, so a docs-only diff was the one diff that could not reach it.
+#
+# This workflow follows archive-seal.yml (o3d-bddq) and server-action-auth-guard.yml (o3d-hic9): no
+# `paths:` filter, no `paths-ignore:`, no `needs:`, no job-level `if:`, no step-level `if:` and no
+# `continue-on-error`. tests/scripts/ci-guard-coverage.test.ts parses this file and fails if any of
+# those appears, or if any `check:*` script in package.json is run by no ungated workflow.
+#
+# The decimal-boundary, connector-fetch-boundary and wms-connector-boundary guards ALSO keep their own
+# path-filtered workflows. Those are not wrong for a code guard, but a hand-kept `paths:` list is a
+# second thing that can go stale (the same defect one level down), and each guard costs seconds. They
+# are repeated here so that coverage does not depend on a path list being right.
+#
+# ONE JOB PER GUARD, deliberately: GitHub skips the later steps of a job after the first failing step,
+# so seven steps in one job would let one red guard hide the other six. Separate jobs are independent;
+# tests/scripts/ci-guard-coverage.test.ts fails if an ungated job runs more than one check:* script.
+#
+# `fetch-depth: 0` is load-bearing for check:migration-conventions, which merge-bases against
+# origin/<base> and fails (does not pass) when it cannot. `npm ci` is needed because the
+# TypeScript-AST guards import `typescript`. No Prisma client, database or build is involved.
+name: Static Guards
+
+on:
+  pull_request:
+    branches:
+      - development
+  push:
+    branches:
+      - development
+
+permissions:
+  contents: read
+
+concurrency:
+  group: static-guards-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  documented-env-vars:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npm run check:documented-env-vars
+  wc-sync-row-predicates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npm run check:wc-sync-row-predicates
+  fulfillment-requirement-seam:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npm run check:fulfillment-requirement-seam
+  wms-connector-boundary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npm run check:wms-connector-boundary
+  changelog-fragments:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # A release/* pull request must have collected every changelog.d fragment into CHANGELOG.md.
+    # Other branches pass. Reads GITHUB_HEAD_REF; no install needed (node built-ins only).
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+      - run: npm run check:changelog-fragments
+  docs-required:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # A pull request that changes behaviour-bearing code (app/, lib/, components/, prisma schema and migrations,
+    # shipped scripts/ and deploy/) must change docs/ or help-docs/, or add a changelog.d fragment line
+    # `Docs: none — <reason>` (docs/development.md, "Documentation Updates"). Same base rule as
+    # migration-conventions: a pull request compares merge-base(origin/<base>, HEAD); a push compares the
+    # event's before..after (an all-zero before, a new branch, falls back to HEAD^ in the script). fetch-depth 0 is
+    # needed for the merge-base. Node built-ins only, no install.
+    #
+    # A PR must not be able to weaken its own gate: on pull_request the checkout is the PR's merge ref, so
+    # anything repo-controlled is the PR's. This job therefore does NOT use npm (npm run puts the PR's
+    # node_modules/.bin first on PATH and honours the PR's .npmrc: node-options, script-shell). It resolves absolute
+    # node and git paths right after setup-node, extracts the BASE branch's copy of the script to RUNNER_TEMP
+    # (push events: the checked-out copy), and runs it directly with NODE_OPTIONS unset. The PR's diff is read
+    # through git as data. tests/scripts/check-docs-required.test.ts pins this shape. The script imports only
+    # `node:` built-ins, so no repo file is loaded by it.
+    # Known limit: the workflow YAML itself still comes from the PR on pull_request. .github/CODEOWNERS names the
+    # gate files, but the only code owner is the account that opens the PRs, so it cannot become a binding second
+    # review; that hole stays open until a second reviewer identity or a ruleset-required workflow exists.
+    # The step has no `if:` (see the header); the push/pull_request split is a shell test.
+    env:
+      DOCS_REQUIRED_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+      - name: Resolve absolute node and git paths
+        run: |
+          set -euo pipefail
+          echo "NODE_BIN=$(command -v node)" >> "$GITHUB_ENV"
+          echo "GIT_BIN=$(command -v git)" >> "$GITHUB_ENV"
+      - name: Run the base branch's copy of the docs-required guard
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            "$GIT_BIN" show "origin/${GITHUB_BASE_REF}:scripts/check-docs-required.mjs" > "$RUNNER_TEMP/cdr.mjs"
+          else
+            cp scripts/check-docs-required.mjs "$RUNNER_TEMP/cdr.mjs"
+          fi
+          DOCS_REQUIRED_GIT_BIN="$GIT_BIN" /usr/bin/env -u NODE_OPTIONS "$NODE_BIN" "$RUNNER_TEMP/cdr.mjs"
+  migration-conventions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The script's own default base is origin/development, which on a PUSH to development is HEAD itself: an
+    # empty comparison that examined nothing (o3d-ok6hk). A pull request compares against its base branch; a
+    # push compares the event's before..after range. The script fails loudly on an empty or unresolvable range.
+    env:
+      MIGRATION_CONVENTION_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npm run check:migration-conventions
+  decimal-boundaries:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npm run check:decimal-boundaries
+  connector-fetch-boundaries:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npm run check:connector-fetch-boundaries
+  system-import-capability:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npm run check:system-import-capability
+  docs-subject-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # The unit tests whose SUBJECT is Markdown (they read docs/, help-docs/ or a *.md file and assert on its
+    # contents) otherwise run only inside the Production Readiness `validate` job, which a Markdown-only diff
+    # skips, so a docs-only change could break one with CI green. scripts/docs-subject-tests.mjs finds them by
+    # scan (a new docs-asserting test is covered the day it lands) and runs them under the same loaders as
+    # `npm run test:unit`. They need the generated Prisma client, not a database. Not a check:* script: it runs
+    # tests, and tests/scripts/docs-subject-tests.test.ts pins this job's shape.
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          # Some docs-subject tests read historical trees (git show <sha>:path), as in `validate`.
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate --schema prisma/schema.prisma
+      - run: node scripts/docs-subject-tests.mjs --run

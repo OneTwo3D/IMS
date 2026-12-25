@@ -52,6 +52,12 @@ test('WooCommerce pending FX queue lookup uses structured payload reason, not GB
     direction: 'FROM_CONNECTOR',
     status: 'PENDING',
     entityType: 'SalesOrder',
+    // o3d-xnwu r7: a queued order has no IMS order yet — that is WHY it is queued — and a REFUND PARK
+    // always names one. This clause is what keeps the two sets disjoint, and it is the half that does
+    // not depend on payload contents: `reason` on a park's payload is the raw WooCommerce refund's
+    // reason, which is free text a human types. Without this, a PENDING park whose operator wrote
+    // `missing_fx_rate` was selected by the FX retry sweep and stamped FAILED over its own error text.
+    entityId: null,
     externalId: 'wc-123',
     payload: {
       path: ['reason'],
@@ -82,7 +88,7 @@ test('WooCommerce pending FX payload is currency-agnostic and replayable', () =>
   })
   assert.equal(isQueuedWcOrderPayload(payload), true)
   assert.equal(isQueuedWcOrderPayload({ ...payload, reason: 'Missing GBP FX rate for EUR' }), false)
-  assert.equal(isQueuedWcOrderPayload({ ...payload, connector: 'shopify' }), false)
+  assert.equal(isQueuedWcOrderPayload({ ...payload, connector: 'retired-store' }), false)
   assert.equal(isQueuedWcOrderPayload({ ...payload, externalOrderNumber: 123 }), false)
   assert.equal(isQueuedWcOrderPayload({ ...payload, asOf: 0 }), false)
   assert.equal(isQueuedWcOrderPayload({ ...payload, order: { id: '987' } }), false)

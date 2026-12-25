@@ -3,7 +3,12 @@
  */
 
 import { db } from '@/lib/db'
+import {
+  accountingIdProvenanceFor, accountingIdProvenanceMatches, activeAccountingIdProvenance,
+} from '@/lib/connectors/accounting-id-provenance'
 import { xeroGet, xeroPost } from './api'
+
+const XERO_CONNECTOR = 'xero'
 
 type XeroContactResponse = {
   Contacts: Array<{
@@ -33,36 +38,36 @@ function buildWhereQuery(expression: string): string {
 }
 
 async function getStoredContactId(ref?: ContactRef): Promise<string | null> {
-  if (ref?.customerId) {
-    const row = await db.customer.findUnique({
-      where: { id: ref.customerId },
-      select: { accountingContactId: true },
-    })
-    return row?.accountingContactId ?? null
-  }
-
-  if (ref?.supplierId) {
-    const row = await db.supplier.findUnique({
-      where: { id: ref.supplierId },
-      select: { accountingContactId: true },
-    })
-    return row?.accountingContactId ?? null
-  }
-
-  return null
+  const row = ref?.customerId
+    ? await db.customer.findUnique({ where: { id: ref.customerId }, select: { accountingContactId: true, accountingContactProvenance: true } })
+    : ref?.supplierId
+      ? await db.supplier.findUnique({ where: { id: ref.supplierId }, select: { accountingContactId: true, accountingContactProvenance: true } })
+      : null
+  if (!row?.accountingContactId) return null
+  // Ignore an id issued by a different connector/org (o3d-6nd) — resolve it fresh instead.
+  const active = await activeAccountingIdProvenance(XERO_CONNECTOR)
+  if (!accountingIdProvenanceMatches(row.accountingContactProvenance, active)) return null
+  return row.accountingContactId
 }
 
-async function storeContactId(contactId: string, ref?: ContactRef): Promise<void> {
+export async function storeContactId(
+  contactId: string,
+  issuedByTenantId: string | undefined,
+  ref?: ContactRef,
+): Promise<void> {
   if (!contactId) return
+  // o3d-gfh, closed: the ISSUING tenant, taken from the request that produced this id, not a read of the
+  // token row after the fact — see the long note in xero/items.ts for why the resample was unsound.
+  const provenance = accountingIdProvenanceFor(XERO_CONNECTOR, issuedByTenantId)
   if (ref?.customerId) {
     await db.customer.update({
       where: { id: ref.customerId },
-      data: { accountingContactId: contactId },
+      data: { accountingContactId: contactId, accountingContactProvenance: provenance },
     }).catch(() => {})
   } else if (ref?.supplierId) {
     await db.supplier.update({
       where: { id: ref.supplierId },
-      data: { accountingContactId: contactId },
+      data: { accountingContactId: contactId, accountingContactProvenance: provenance },
     }).catch(() => {})
   }
 }
@@ -90,7 +95,7 @@ export async function findOrCreateContact(
     )
     if (emailRes.ok && emailRes.data?.Contacts?.length) {
       const contactId = emailRes.data.Contacts[0].ContactID
-      await storeContactId(contactId, ref)
+      await storeContactId(contactId, emailRes.tenantId, ref)
       return { success: true, contactId }
     }
   }
@@ -102,7 +107,7 @@ export async function findOrCreateContact(
 
   if (res.ok && res.data?.Contacts?.length) {
     const contactId = res.data.Contacts[0].ContactID
-    await storeContactId(contactId, ref)
+    await storeContactId(contactId, res.tenantId, ref)
     return { success: true, contactId }
   }
 
@@ -126,7 +131,7 @@ export async function findOrCreateContact(
 
     if (retryRes.ok && retryRes.data?.Contacts?.length) {
       const contactId = retryRes.data.Contacts[0].ContactID
-      await storeContactId(contactId, ref)
+      await storeContactId(contactId, retryRes.tenantId, ref)
       return { success: true, contactId }
     }
   }
@@ -135,6 +140,35 @@ export async function findOrCreateContact(
   }
 
   const contactId = createRes.data.Contacts[0].ContactID
-  await storeContactId(contactId, ref)
+  await storeContactId(contactId, createRes.tenantId, ref)
   return { success: true, contactId }
+}
+
+/**
+ * READ-ONLY twin of `findOrCreateContact`: the same lookups (the id already stored for a supplier/customer of THIS organisation, then the email, then the
+ * exact name), and NEVER a create. `contactId: null` means Xero answered and holds no such contact; a failed read is `success: false` (an unanswered
+ * question is not "no contact"). Does not store anything: the caller stores the link with `storeContactId` once it has confirmed it (per-event FX purchasing,
+ * where the link of a supplier is confirmed against the contact a Xero prepayment was paid to).
+ */
+export async function findXeroContactReadOnly(
+  name: string,
+  email?: string | null,
+  ref?: ContactRef,
+): Promise<{ success: true; contactId: string | null; tenantId?: string } | { success: false; error: string }> {
+  const storedContactId = await getStoredContactId(ref)
+  if (storedContactId) return { success: true, contactId: storedContactId }
+  const normalizedEmail = email?.trim().toLowerCase()
+  if (normalizedEmail) {
+    const emailRes = await xeroGet<XeroContactResponse>(
+      buildWhereQuery(`EmailAddress!=null&&EmailAddress=="${escapeXeroWhereValue(normalizedEmail)}"`),
+    )
+    if (!emailRes.ok) return { success: false, error: emailRes.error ?? 'the Xero contact read failed' }
+    if (emailRes.data?.Contacts?.length) return { success: true, contactId: emailRes.data.Contacts[0].ContactID, tenantId: emailRes.tenantId }
+  }
+  const searchName = normalizeContactName(name)
+  if (!searchName) return { success: true, contactId: null }
+  const res = await xeroGet<XeroContactResponse>(buildWhereQuery(`Name=="${escapeXeroWhereValue(searchName)}"`))
+  if (!res.ok) return { success: false, error: res.error ?? 'the Xero contact read failed' }
+  if (res.data?.Contacts?.length) return { success: true, contactId: res.data.Contacts[0].ContactID, tenantId: res.tenantId }
+  return { success: true, contactId: null, tenantId: res.tenantId }
 }

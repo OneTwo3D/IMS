@@ -1,0 +1,50 @@
+{
+  "formatVersion": 1,
+  "source": "qoblex",
+  "datasets": {
+    "purchase-order-lines": {
+      "expectedHeaders": [
+        "Product variant",
+        "SKU",
+        "Created on",
+        "Received on",
+        "Due On",
+        "Purchase Order",
+        "Status",
+        "Ordered Quantity",
+        "Received Quantity",
+        "Price",
+        "Discount (%)",
+        "Supplier",
+        "Supplier Reference"
+      ],
+      "columns": {
+        "orderKey": "Purchase Order",
+        "supplierName": "Supplier",
+        "status": "Status",
+        "sku": "SKU",
+        "qtyOrdered": "Ordered Quantity",
+        "qtyReceived": "Received Quantity",
+        "unitCostForeign": "Price",
+        "lineDiscountPercent": "Discount (%)",
+        "supplierRef": "Supplier Reference",
+        "createdOn": "Created on",
+        "expectedDelivery": "Due On"
+      },
+      "constants": {
+        "destinationWarehouseCode": "MIL1"
+      },
+      "dateFormats": {
+        "createdOn": "ddd, MMM D YYYY",
+        "expectedDelivery": "ddd, MMM D YYYY"
+      },
+      "valueMaps": {
+        "status": {
+          "Approved": "OPEN",
+          "PartiallyReceived": "OPEN",
+          "Closed": "CLOSED"
+        }
+      }
+    }
+  }
+}

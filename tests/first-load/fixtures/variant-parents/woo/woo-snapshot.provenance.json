@@ -1,0 +1,48 @@
+{
+  "formatVersion": 3,
+  "source": "woocommerce",
+  "origin": "https://synthetic.invalid",
+  "note": "SYNTHETIC fixture: no store was contacted",
+  "snapshotFile": {
+    "name": "woo-snapshot.json",
+    "sha256": "a50d1e7e19d60e96bb4e9cfb15b41442718637a1524396c5ac56469fce069ce7",
+    "bytes": 4176,
+    "payloadSha256": "c37c66c486c4679989bd115e1e473dbe639810482c2948b4f19d589f7cf49e69"
+  },
+  "formulaLeadingCells": 0,
+  "variantParentsFile": {
+    "name": "variant-parents.csv",
+    "sha256": "550cd9c3e1dcd7fc1943179ed1e0d624b688f8136dd281875e234dc8514dc436",
+    "rows": 8
+  },
+  "variantParentsInspectionFile": {
+    "name": "variant-parents.inspect.csv",
+    "sha256": "550cd9c3e1dcd7fc1943179ed1e0d624b688f8136dd281875e234dc8514dc436"
+  },
+  "proof": {
+    "allProducts": {
+      "statusTotals": {
+        "publish": 4,
+        "draft": 1,
+        "private": 1,
+        "pending": 0
+      }
+    },
+    "parents": {
+      "statusTotals": {
+        "publish": 4,
+        "draft": 1,
+        "private": 1,
+        "pending": 0
+      }
+    },
+    "variations": {
+      "statusTotals": {
+        "publish": 8,
+        "draft": 0,
+        "private": 0,
+        "pending": 0
+      }
+    }
+  }
+}

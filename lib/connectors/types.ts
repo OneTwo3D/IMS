@@ -1,9 +1,12 @@
 /**
  * Shared interfaces for platform connectors.
  *
- * Shopping connectors: WooCommerce, Shopify (future)
- * Accounting connectors: Xero (current), QuickBooks (future)
+ * Shopping connectors: WooCommerce
+ * Accounting connectors: Xero
  */
+
+import type { SalesNoTaxLineKind } from '@/lib/domain/accounting/sales-document-tax-types'
+import type { PurchaseNoTaxLineKind } from '@/lib/domain/accounting/purchase-document-tax-types'
 
 // ---------------------------------------------------------------------------
 // Shopping Connector
@@ -92,6 +95,8 @@ export type FxRatePushResult = {
   supported: boolean
   pushed: number
   errors: string[]
+  /** The store refused the push for good (helper plugin 1.3.0 retired the receiver): terminal, not a failure, never retried. */
+  retired?: true
 }
 
 export interface ShoppingConnector {
@@ -127,7 +132,7 @@ export interface ShoppingConnector {
 }
 
 // ---------------------------------------------------------------------------
-// Accounting Connector (Xero, QuickBooks future)
+// Accounting Connector (Xero)
 // ---------------------------------------------------------------------------
 
 export type JournalEntry = {
@@ -165,14 +170,39 @@ export type InvoiceLine = {
   accountCode: string
   taxType?: string
   /**
+   * Supplier bills only (per-event purchase FX PPV split, lib/domain/purchasing/purchase-bill-fx.ts): the line's exact 2dp amount and tax, sent as
+   * Xero's LineAmount and TaxAmount so that the stock line plus its price-variance line total exactly what the supplier's single line did. Absent =
+   * the ledger computes them, as for every other line.
+   */
+  lineAmount?: number
+  taxAmount?: number
+  /**
+   * Why this SALES line may carry no tax (taxType NONE). A sales invoice or credit-note line with no `taxType` is refused, and an
+   * explicit NONE is refused unless this names an allowed kind: lib/domain/accounting/sales-document-tax-types.ts. Never sent to
+   * the accounting system. A supplier bill or supplier credit-note line follows the same rule with its own kinds (lib/domain/accounting/purchase-document-tax-types.ts).
+   */
+  noTaxKind?: SalesNoTaxLineKind | PurchaseNoTaxLineKind
+  /**
+   * Sales CREDIT NOTES in the coupon-discount shape only (lib/domain/accounting/coupon-discount-shape.ts): the coupon discount this line hands back, in whole pennies. The line's `unitAmount`
+   * stays what the netted credit note would post; the connector sends the goods line at its full price (`unitAmount x quantity` plus this) and this amount as its own line on the discount
+   * account at the same tax type, the document's total and tax unchanged. Absent = the netted line, as ever.
+   */
+  couponDiscountShare?: number
+  /**
    * Per-line discount amount (in the invoice currency, same tax convention
    * as `unitAmount`). Generic across connectors — each connector decides how
    * to represent it in its target system:
-   *   - Xero sales invoices (ACCREC) → converted to `DiscountRate` %
-   *   - Xero bills (ACCPAY) → applied by reducing `UnitAmount`
-   *   - QuickBooks → maps to `DiscountRate` / `DiscountAmt`
+   *   - Xero sales invoices (ACCREC) → sent as `DiscountAmount`, unconverted. It used to be turned
+   *     into a `DiscountRate` percentage, which Xero stores to 2dp — so a small absolute discount
+   *     rounded to 0.00 and vanished (o3d-y14).
+   *   - Xero bills (ACCPAY) → applied by reducing `UnitAmount` (ACCPAY takes no line discount)
    */
   discountAmount?: number
+  /**
+   * Sales invoices in the coupon-discount shape only: the part of `discountAmount` that came from a storefront coupon. Only that part is moved to the discount account; the rest of the line
+   * discount (one an operator added by hand) stays netted on the line. Absent = the whole `discountAmount` is the coupon's.
+   */
+  couponDiscountAmount?: number
 }
 
 /**
@@ -185,8 +215,7 @@ export type InvoiceLine = {
  *   ⇒ `currencyRateToBase = 1.18`. This matches IMS's stored `fxRateToBase`.
  *
  * Each adapter inverts/translates as needed:
- *   - Xero `CurrencyRate` is `1 doc-ccy = X base` → `1 / currencyRateToBase`.
- *   - QuickBooks `ExchangeRate` is `1 doc-ccy = X base` → same as Xero.
+ *   - Xero `CurrencyRate` is ALSO `1 base = X doc-ccy` → `currencyRateToBase` as is (6 dp), never inverted.
  */
 export type InvoiceData = {
   invoiceNumber: string
@@ -197,8 +226,9 @@ export type InvoiceData = {
   currency: string
   /**
    * FX rate stamped on the document. See top-level convention comment.
-   * Optional — when omitted the accounting platform will fall back to its own
-   * daily rate, which is what we are trying to avoid.
+   * Optional ONLY for a base-currency document. A foreign-currency document without a usable rate is
+   * refused at the enqueue and again by the connector (o3d-q0x56.3): omitting it would make the
+   * accounting platform fall back to its own daily rate, which is what we are trying to avoid.
    */
   currencyRateToBase?: number
   lines: InvoiceLine[]
@@ -206,26 +236,47 @@ export type InvoiceData = {
   shippingDescription?: string
   shippingAccountCode?: string
   /**
-   * Tax type for the shipping line. Defaults to the connector's "no tax" code
-   * when omitted, but orders with a VAT rate should pass the matching
-   * accounting tax type so shipping is taxed at the same rate as the products.
+   * Tax type for the shipping line. REQUIRED when there is shipping: there is no
+   * "no tax" default, and an omitted type refuses the document. Pass the accounting
+   * tax type that taxes shipping at the rate the shop charged on it.
    */
   shippingTaxType?: string
   discountAmount?: number
   discountAccountCode?: string
   /**
    * Tax type for the order-level discount line. Should match the order's tax
-   * rate so the discount reduces the taxable base correctly. Defaults to the
-   * connector's "no tax" code when omitted.
+   * rate so the discount reduces the taxable base correctly. REQUIRED when there
+   * is a discount: there is no "no tax" default.
    */
   discountTaxType?: string
+  /**
+   * The order-level discount split by tax code, when its tax was apportioned across the lines' rates: the connector posts one negative discount line per part (same account) instead of one at
+   * `discountTaxType`. The amounts add up to `discountAmount`. Absent = the single line, exactly as before.
+   */
+  discountParts?: Array<{ amount: number; taxType?: string }>
   /**
    * When true, unit amounts on all lines (products, shipping, discount) are
    * treated as tax-inclusive by the accounting system. Defaults to exclusive.
    * Each connector maps this to its own native flag.
    */
   lineAmountsIncludeTax?: boolean
+  /**
+   * The IMS order total this document must come to. Set only when the setting `xero_round_to_order_total_enabled` is on: the connector then posts a Rounding line
+   * so the document's total equals it (bounded by the reconciliation tolerance). Not part of the document's posting key. Absent = no such line.
+   */
+  orderTotal?: number
+  /**
+   * The document MUST total `orderTotal` (a WooCommerce order accepted on the rounding allowance): when the connector cannot establish or post the difference, it refuses the
+   * document instead of posting it at its own figure.
+   */
+  orderTotalRequired?: boolean
   reference?: string
+  /**
+   * The SHAPE this sales invoice was built in (lib/domain/accounting/coupon-discount-shape.ts). When true, a line's per-line discount is NOT netted into the line: the line is sent at
+   * its gross and the discount is a separate negative line on `discountAccountCode` at the line's own tax type, the document's tax unchanged. Recorded on the invoice when it is built,
+   * so it never follows the switch as it stands later. Absent = the netted shape, as ever.
+   */
+  couponDiscountToAccount?: boolean
 }
 
 export type BillData = {
@@ -255,7 +306,16 @@ export type CreditNoteData = {
    * false/omit this. The flag exists to avoid hard-coding one mode.
    */
   lineAmountsIncludeTax?: boolean
+  /**
+   * The order total the invoice this credit note FULLY reverses was posted with (the invoice's own order total, not the setting's value now). Set only on a full-refund or chargeback credit note
+   * whose invoice carried one: the connector then posts the same Rounding line, so the credit note totals what the invoice does and its allocation does not fail. Absent = none.
+   */
+  orderTotal?: number
   reference?: string
+  /** The SHAPE this credit note was built in, as `InvoiceData.couponDiscountToAccount`: lines carrying a `couponDiscountShare` return it on `discountAccountCode`. Absent = the netted credit note, as ever. */
+  couponDiscountToAccount?: boolean
+  /** The account the coupon discount returns to (the one the invoice posted it on). Required when `couponDiscountToAccount` is set and a line carries a share. */
+  discountAccountCode?: string
 }
 
 export interface AccountingConnector {

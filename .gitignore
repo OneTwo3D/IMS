@@ -35,7 +35,13 @@ yarn-error.log*
 .env
 .env.local
 .env.*.local
+.env.bak*
 scripts/*.env
+
+# The crontab reconciliation lock (lib/crontab-reconcile-lock.ts) — an flock target created in a
+# `locks/` directory under the working directory when there is no systemd $STATE_DIRECTORY to put it
+# in. On a real install it lives under the state directory and is root-owned, not here.
+.crontab-reconcile.lock
 
 # vercel
 .vercel
@@ -64,3 +70,6 @@ AGENTS.local.md
 .dolt/
 *.db
 .beads-credential-key
+
+__pycache__/
+*.pyc

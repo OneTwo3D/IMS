@@ -87,24 +87,11 @@ test('sales order state machine allows current forward paths and blocks direct j
   )
 })
 
-test('sales order state machine allows refund status updates from current refund paths', () => {
-  for (const status of [
-    'DRAFT',
-    'PENDING_PAYMENT',
-    'ON_HOLD',
-    'PROCESSING',
-    'ALLOCATED',
-    'PICKING',
-    'PACKING',
-    'SHIPPED',
-    'COMPLETED',
-    'DELIVERED',
-  ] as const) {
-    assert.equal(canTransitionSalesOrder(status, 'PARTIALLY_REFUNDED'), true)
-    assert.equal(canTransitionSalesOrder(status, 'REFUNDED'), true)
-  }
-  assert.equal(canTransitionSalesOrder('PARTIALLY_REFUNDED', 'REFUNDED'), true)
-  assert.equal(canTransitionSalesOrder('REFUNDED', 'PARTIALLY_REFUNDED'), false)
+test('sales order lifecycle has no refund states (refund is the orthogonal refundStatus)', () => {
+  // REFUNDED / PARTIALLY_REFUNDED were retired from the lifecycle enum; refund state is
+  // tracked on SalesOrder.refundStatus and never via a lifecycle transition.
+  assert.equal(SALES_ORDER_STATUSES.includes('REFUNDED' as never), false)
+  assert.equal(SALES_ORDER_STATUSES.includes('PARTIALLY_REFUNDED' as never), false)
 })
 
 test('shipment state machine preserves pick-pack-ship sequence', () => {
@@ -135,6 +122,26 @@ test('purchase order state machine includes manual, receipt, return, and cancel 
   )
 })
 
+test('purchase order: every stage from RFQ onwards can be closed and cancelled, a part-received one both ways, and a return cannot strand the order', () => {
+  for (const from of ['RFQ_SENT', 'QUOTE_RECEIVED', 'PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED'] as const) {
+    assert.equal(canTransitionPurchaseOrder(from, 'CLOSED'), true, `${from} -> CLOSED`)
+    assert.equal(canTransitionPurchaseOrder(from, 'CANCELLED'), true, `${from} -> CANCELLED`)
+  }
+  // A draft was never ordered: Cancel is its only exit.
+  assert.equal(canTransitionPurchaseOrder('DRAFT', 'CLOSED'), false)
+  // A fully received order is closed, not cancelled (cancelling would imply the received stock goes).
+  assert.equal(canTransitionPurchaseOrder('RECEIVED', 'CANCELLED'), false)
+  // An order already stranded in PARTIALLY_RETURNED by an old return can be reopened, closed or cancelled.
+  for (const to of ['PARTIALLY_RECEIVED', 'CLOSED', 'CANCELLED', 'RETURNED'] as const) {
+    assert.equal(canTransitionPurchaseOrder('PARTIALLY_RETURNED', to), true, `PARTIALLY_RETURNED -> ${to}`)
+  }
+  for (const terminal of ['CLOSED', 'CANCELLED', 'RETURNED'] as const) {
+    for (const to of ['PARTIALLY_RECEIVED', 'CLOSED', 'CANCELLED', 'PO_SENT'] as const) {
+      assert.equal(canTransitionPurchaseOrder(terminal, to), false, `${terminal} -> ${to}`)
+    }
+  }
+})
+
 test('refund state machine documents the current derived lifecycle', () => {
   assert.equal(canTransitionRefund('RECORDED', 'CREDIT_NOTE_SYNCED'), true)
   assert.equal(canTransitionRefund('RECORDED', 'PAID'), true)
@@ -150,6 +157,7 @@ test('stock transfer state machine preserves dispatch-receive workflow', () => {
   assert.equal(canTransitionStockTransfer('DRAFT', 'IN_TRANSIT'), true)
   assert.equal(canTransitionStockTransfer('DRAFT', 'CANCELLED'), true)
   assert.equal(canTransitionStockTransfer('IN_TRANSIT', 'RECEIVED'), true)
+  assert.equal(canTransitionStockTransfer('IN_TRANSIT', 'CANCELLED'), true, 'cancelDispatchedTransfer performs it')
   assert.equal(canTransitionStockTransfer('DRAFT', 'RECEIVED'), false)
   assert.equal(canTransitionStockTransfer('RECEIVED', 'CANCELLED'), false)
   assert.throws(

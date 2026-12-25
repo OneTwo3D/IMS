@@ -7,6 +7,7 @@ import {
   type Decimal,
   type DecimalInput,
 } from '@/lib/domain/math/decimal'
+import { supplierCreditNoteAmountBase } from '@/lib/domain/purchasing/supplier-credit-note-amount'
 
 // ---------------------------------------------------------------------------
 // Auto-draft supplier credit note for goods returned from a billed PO
@@ -37,6 +38,11 @@ export type ReturnCreditNoteBill = {
   subtotalForeign: DecimalInput
   /** Bill GROSS total (incl-VAT), foreign. The over-credit ceiling. */
   totalForeign: DecimalInput
+  /**
+   * What is OWED to the supplier on the bill (lib/domain/purchasing/bill-net-payable.ts): the stored gross total less the VAT of its reverse-charge lines, which the bill accounts
+   * for itself. The credit is grossed up to, and capped at, this figure, not the stored total. Omitted = the stored total (a bill with no reverse-charge line).
+   */
+  netPayableForeign?: DecimalInput
   fxRateToBase: DecimalInput
   /**
    * Sum of amountForeign of ALL credit notes recorded against this bill (manual +
@@ -151,7 +157,7 @@ export function computeReturnCreditNoteDraft(input: {
   // credit is tax-inclusive like the bill it offsets. A zero net subtotal (no
   // VAT, or a degenerate bill) falls back to a 1:1 ratio.
   const subtotal = toDecimal(targetBill.subtotalForeign)
-  const grossTotal = toDecimal(targetBill.totalForeign)
+  const grossTotal = targetBill.netPayableForeign === undefined ? toDecimal(targetBill.totalForeign) : toDecimal(targetBill.netPayableForeign)
   const grossUpRatio = subtotal.gt(0) ? grossTotal.div(subtotal) : toDecimal(1)
   const overBilledGrossForeign = multiplyMoney(overBilledNetForeign, grossUpRatio)
 
@@ -181,7 +187,8 @@ export function computeReturnCreditNoteDraft(input: {
 
   const amountForeign = finalForeign.toNumber()
   const fxRateToBase = toDecimal(targetBill.fxRateToBase).toNumber()
-  const amountBase = roundQuantity(multiplyMoney(finalForeign, targetBill.fxRateToBase), 4).toNumber()
+  // fxRateToBase is foreign units per ONE base unit: DIVIDE (same helper as a manual supplier credit note).
+  const amountBase = supplierCreditNoteAmountBase(finalForeign.toString(), toDecimal(targetBill.fxRateToBase).toString()).toNumber()
 
   return {
     draft: { invoiceId: targetBill.invoiceId, amountForeign, amountBase, fxRateToBase },

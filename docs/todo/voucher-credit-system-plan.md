@@ -22,9 +22,7 @@ The current codebase already has the right top-level connector structure:
 - accounting facade: `lib/accounting.ts`
 - shared connector contracts: `lib/connectors/types.ts`
 - WooCommerce connector: `lib/connectors/woocommerce/index.ts`
-- Shopify connector: `lib/connectors/shopify/index.ts`
 - Xero connector: `lib/connectors/xero/index.ts`
-- QuickBooks connector: `lib/connectors/quickbooks/index.ts`
 
 This module should extend those abstractions, not bypass them.
 
@@ -33,11 +31,7 @@ This module should extend those abstractions, not bypass them.
 These official references should be treated as the starting point for connector implementation and payload validation:
 
 - WooCommerce REST API: <https://developer.woocommerce.com/docs/apis/rest-api/>
-- Shopify Admin GraphQL API: <https://shopify.dev/docs/api/admin-graphql/latest>
-- Shopify Gift Card API surface: <https://shopify.dev/docs/api/admin-graphql/latest/objects/GiftCard>
-- Shopify Store Credit Account API surface: <https://shopify.dev/docs/api/admin-graphql/2025-07/objects/storecreditaccount>
 - Xero Accounting API overview: <https://developer.xero.com/documentation/api/accounting/overview>
-- QuickBooks Online Accounting API overview: <https://developer.intuit.com/app/developer/qbo/docs/learn/explore-the-quickbooks-online-api>
 
 Useful WooCommerce extension references for likely first adapters:
 
@@ -195,7 +189,7 @@ These entities should preserve correlation to:
 - customers
 - external accounting records
 
-`customer_identity` should be keyed by source platform and source customer id, with optional merge relationships. Loyalty balances must not auto-merge across platforms. A customer may be represented in one IMS profile view, but Woo loyalty, Shopify loyalty, Woo gift cards, and Shopify store credit remain separate source instruments unless an explicit finance operation links them.
+`customer_identity` should be keyed by source platform and source customer id, with optional merge relationships. Loyalty balances must not auto-merge across platforms. A customer may be represented in one IMS profile view, but Woo loyalty, Woo gift cards, and any other platform's instruments remain separate source instruments unless an explicit finance operation links them.
 
 `accounting_profile` should use a discriminator-based shape rather than separate duplicated voucher and loyalty routing tables. Voucher and loyalty routing can still expose type-specific views in application code, but the underlying persistence model should avoid duplicated connector account fields.
 
@@ -349,9 +343,9 @@ Accounting policy for functional currency must also be explicit:
 - the functional-currency base amount for accounting posts defaults to current posting FX
 - any delta between original redemption functional amount and refund restoration functional amount must be posted to an explicit FX variance account
 
-This policy is the default for both Xero and QuickBooks mappers and avoids silent connector divergence.
+This policy is the default for accounting connector mappers and avoids silent connector divergence.
 
-Connector mappers should post in IMS functional currency by default and only rely on native Xero or QuickBooks multi-currency posting behavior when that is explicitly configured and tested for the tenant.
+Connector mappers should post in IMS functional currency by default and only rely on native Xero multi-currency posting behavior when that is explicitly configured and tested for the tenant.
 
 ### Display values
 
@@ -399,7 +393,7 @@ Loyalty expiry tranches are best-effort. Some sources will only support coarse e
 
 Business logic must emit connector-agnostic accounting events first.
 
-Connector logic then maps those normalized events into Xero and QuickBooks calls.
+Connector logic then maps those normalized events into Xero calls.
 
 Typical event coverage:
 
@@ -462,22 +456,6 @@ Normalization must distinguish Smart Coupons stored-value instruments from gener
 
 Current public Smart Coupons documentation confirms that store credit and gift certificates are represented as discount-type coupons. It does not expose a stable public metadata contract, so exact meta keys should be confirmed from the installed plugin code before the adapter schema is finalized rather than guessed in the plan.
 
-### Shopify
-
-Shopify should be treated as the first native platform implementation for:
-
-- gift cards
-- store credit accounts
-
-Shopify loyalty points should still use an app-adapter model because points are not a single native Shopify loyalty surface in the same way gift cards and store credit are.
-
-Required Shopify workstream:
-
-- add gift card ingestion and reconciliation
-- add store credit account sync and transaction mirror
-- normalize redemption and refund flows into shared IMS voucher and loyalty events
-- add app-level adapter hooks for non-native loyalty providers
-
 ### Xero
 
 Xero should consume normalized IMS accounting events and map them into:
@@ -488,17 +466,6 @@ Xero should consume normalized IMS accounting events and map them into:
 - reversals and sync-state updates
 
 Xero-specific behavior must stay behind the existing accounting connector boundary.
-
-### QuickBooks
-
-QuickBooks should implement the same normalized accounting event contract used by Xero, mapped into:
-
-- journal entries
-- invoices where relevant
-- credit memos where relevant
-- reversals and sync-state updates
-
-QuickBooks-specific behavior must also stay behind the accounting connector boundary.
 
 ## Implementation Workstreams
 
@@ -583,19 +550,6 @@ Exit criteria:
 
 - WooCommerce is fully represented in the baseline plan and can flow voucher and loyalty data into IMS through the shared event model
 
-### Workstream 5. Shopify integration
-
-Build:
-
-- Shopify gift card sync
-- Shopify store credit sync
-- Shopify native redemption and refund normalization
-- loyalty app adapter entry points
-
-Exit criteria:
-
-- Shopify native stored-value instruments can be mirrored and reconciled end-to-end
-
 ### Workstream 6. Loyalty sync ledger
 
 Build:
@@ -620,7 +574,6 @@ Build:
 - normalized accounting event persistence
 - account routing profiles
 - Xero event mapper
-- QuickBooks event mapper
 - retry and dead-letter flows
 - external sync status tracking
 - explicit FX variance posting
@@ -654,11 +607,10 @@ Recommended milestone order:
 1. core schema, event model, and voucher ledger
 2. reservation, concurrency, and customer identity foundations for stored value
 3. WooCommerce connector foundation for voucher, refund-credit, and loyalty ingestion
-4. Shopify native gift card and store credit ingestion
-5. WooCommerce extension adapters for Smart Coupons, gift card, and points plugins
-6. loyalty mirror and points-to-voucher bridge across both channels
-7. Xero and QuickBooks accounting adapters
-8. finance UI, reconciliation screens, admin controls, and backfill tooling
+4. WooCommerce extension adapters for Smart Coupons, gift card, and points plugins
+5. loyalty mirror and points-to-voucher bridge
+6. Xero accounting adapter
+7. finance UI, reconciliation screens, admin controls, and backfill tooling
 
 ## UI Plan
 
@@ -719,7 +671,7 @@ Must show:
 - WooCommerce extension-source mismatches explicitly
 - loyalty balance adjustments where source totals overrule mirrored history
 
-Dual-platform behavior is intentionally not a balance-unification feature in phase 1. WooCommerce and Shopify stored-value instruments can be shown in one customer-facing IMS view, but they remain separate source balances and separate redemption domains unless a later project explicitly introduces cross-platform value unification.
+Multi-platform behavior is intentionally not a balance-unification feature in phase 1. Stored-value instruments from different platforms can be shown in one customer-facing IMS view, but they remain separate source balances and separate redemption domains unless a later project explicitly introduces cross-platform value unification.
 
 ## Security and Controls
 
@@ -771,7 +723,7 @@ The implementation is complete when IMS can:
 - detect and link points-to-voucher conversions
 - classify vouchers as SPV, MPV, or discount
 - generate connector-agnostic accounting events
-- sync those accounting events to Xero and QuickBooks through the existing accounting seam
+- sync those accounting events to Xero through the existing accounting seam
 - expose voucher, loyalty, and reconciliation views in the IMS UI
 - prevent double-spend through reservation on stored-value instruments
 - keep per-platform loyalty balances separate unless explicitly linked by finance action
@@ -788,17 +740,16 @@ Chargeback policy defaults:
 Before engineering starts, confirm:
 
 1. which WooCommerce plugins are in scope first
-2. which Shopify loyalty apps or integration surfaces need adapter support first
-3. whether refund credits always create new vouchers or may top up existing customer credit instruments
-4. whether marketing stored-value vouchers are always contra-revenue or allow profile overrides
-5. whether any channels cannot support reserve / commit / release semantics for stored value
-6. whether encrypted full voucher-code storage is operationally required
-7. which jurisdictions require SPV / MPV support in the first release
-8. confirm the default MPV treatment for multi-jurisdiction tenants with external accountant review
-9. confirm refund-posting FX policy as current rate plus explicit variance account
-10. confirm loyalty mismatch resolution as source-wins plus reconciliation adjustment entries
-11. confirm customer identity model and whether any manual cross-platform merges are permitted
-12. confirm chargeback policy for gift-card-funded orders, gift-card purchases, and refund credits
+2. whether refund credits always create new vouchers or may top up existing customer credit instruments
+3. whether marketing stored-value vouchers are always contra-revenue or allow profile overrides
+4. whether any channels cannot support reserve / commit / release semantics for stored value
+5. whether encrypted full voucher-code storage is operationally required
+6. which jurisdictions require SPV / MPV support in the first release
+7. confirm the default MPV treatment for multi-jurisdiction tenants with external accountant review
+8. confirm refund-posting FX policy as current rate plus explicit variance account
+9. confirm loyalty mismatch resolution as source-wins plus reconciliation adjustment entries
+10. confirm customer identity model and whether any manual cross-platform merges are permitted
+11. confirm chargeback policy for gift-card-funded orders, gift-card purchases, and refund credits
 
 ## Status
 

@@ -3,13 +3,17 @@ import { Download } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { buttonVariants } from '@/components/ui/button-variants'
 import { Input } from '@/components/ui/input'
+import { ExportLink } from '@/components/export/export-link'
 import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import type { PageInfo } from '@/lib/domain/inventory/stock-position-reports'
 import type { SalesAnalyticsGroupBy, SalesCurrencyMode } from '@/lib/domain/sales/sales-fulfillment-analytics'
 import { cn } from '@/lib/utils'
 import { ReportPageTitle } from './report-page-title'
-import { appendParams, currentParams, toneClass, type SummaryTone } from './report-utils'
+import { ReportRowLimitAlert, REPORT_NOT_COMPUTED_TEXT } from './report-row-limit-alert'
+import { hasSourceLimitNotice, withoutSourceLimitNotices } from '@/lib/security/source-scan-error'
+import { BUSINESS_DAY_ZONE_LABEL } from '@/lib/business-date'
+import { appendParams, currentParams, toneClass, type SummaryTone, reportCsvHref } from './report-utils'
 
 export type SalesAnalyticsFilterValues = {
   dateFrom?: string
@@ -66,27 +70,30 @@ export function SalesAnalyticsReportPage<Row>({
   showCurrencyMode = false,
 }: SalesAnalyticsReportPageProps<Row>) {
   const params = currentParams(filters)
-  const csvHref = `/api/export/sales-analytics?${appendParams(params, { report: reportKey })}`
+  const csvHref = reportCsvHref('/api/export/sales-analytics', params, { report: reportKey })
   const previousHref = `?${appendParams(params, { page: pageInfo.page - 1 })}`
   const nextHref = `?${appendParams(params, { page: pageInfo.page + 1 })}`
 
+  const notComputed = hasSourceLimitNotice(notices)
   return (
     <div className="space-y-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
-          <ReportPageTitle title={title} description={description} notices={notices} />
+          <ReportPageTitle title={title} description={description} notices={withoutSourceLimitNotices(notices)} />
         </div>
-        <a href={csvHref} className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'w-fit')}>
+        <ExportLink href={csvHref} className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'w-fit')}>
           <Download className="mr-2 h-4 w-4" />
           CSV
-        </a>
+        </ExportLink>
       </div>
+
+      <ReportRowLimitAlert notices={notices} />
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {summary.map((item) => (
           <div key={item.label} className="rounded-md border p-3">
             <p className="text-xs text-muted-foreground">{item.label}</p>
-            <p className={`mt-1 text-xl font-semibold tabular-nums ${toneClass(item.tone)}`}>{item.value}</p>
+            <p className={`mt-1 text-xl font-semibold tabular-nums ${toneClass(item.tone)}`}>{notComputed ? '—' : item.value}</p>
           </div>
         ))}
       </div>
@@ -95,11 +102,11 @@ export function SalesAnalyticsReportPage<Row>({
         <input type="hidden" name="page" value="1" />
         <div className="grid gap-3 md:grid-cols-3 lg:grid-cols-6">
           <div className="space-y-1.5">
-            <Label htmlFor="dateFrom">From (UTC)</Label>
+            <Label htmlFor="dateFrom">From ({BUSINESS_DAY_ZONE_LABEL})</Label>
             <Input id="dateFrom" name="dateFrom" type="date" defaultValue={filters.dateFrom ?? ''} className="h-9" />
           </div>
           <div className="space-y-1.5">
-            <Label htmlFor="dateTo">To (UTC)</Label>
+            <Label htmlFor="dateTo">To ({BUSINESS_DAY_ZONE_LABEL})</Label>
             <Input id="dateTo" name="dateTo" type="date" defaultValue={filters.dateTo ?? ''} className="h-9" />
           </div>
           {showGroupBy && (
@@ -138,8 +145,8 @@ export function SalesAnalyticsReportPage<Row>({
 
       <div className="rounded-md border">
         <div className="flex items-center justify-between border-b bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-          <span>{pageInfo.totalRows.toLocaleString()} rows</span>
-          <span>Page {pageInfo.page} of {pageInfo.totalPages}</span>
+          <span>{notComputed ? 'Report not computed' : `${pageInfo.totalRows.toLocaleString()} rows`}</span>
+          {!notComputed && <span>Page {pageInfo.page} of {pageInfo.totalPages}</span>}
         </div>
         <Table containerClassName="max-h-[calc(100vh-22rem)]">
           <TableHeader className="bg-muted/50">
@@ -152,7 +159,7 @@ export function SalesAnalyticsReportPage<Row>({
           <TableBody>
             {rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={columns.length} className="py-8 text-center text-sm text-muted-foreground">No rows for the selected filters.</TableCell>
+                <TableCell colSpan={columns.length} className="py-8 text-center text-sm text-muted-foreground">{notComputed ? REPORT_NOT_COMPUTED_TEXT : 'No rows for the selected filters.'}</TableCell>
               </TableRow>
             ) : rows.map((row, index) => (
               <TableRow key={rowKey(row, index)}>
@@ -164,7 +171,7 @@ export function SalesAnalyticsReportPage<Row>({
             {rows.length > 0 && columns.some((column) => column.footer != null) && (
               <TableRow className="bg-muted/30 font-medium">
                 {columns.map((column) => (
-                  <TableCell key={column.key} className={column.align === 'right' ? 'text-right tabular-nums' : ''}>{column.footer ?? null}</TableCell>
+                  <TableCell key={column.key} className={column.align === 'right' ? 'text-right tabular-nums' : ''}>{notComputed ? (column.footer != null ? '—' : null) : (column.footer ?? null)}</TableCell>
                 ))}
               </TableRow>
             )}

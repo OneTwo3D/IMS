@@ -11,29 +11,34 @@ import {
 const REFUNDED_AT = new Date('2026-01-01T12:00:00.000Z')
 
 function order(overrides: Partial<RefundStatusOrderRow> = {}): RefundStatusOrderRow {
-  return {
+  const row: RefundStatusOrderRow = {
     id: 'order-1',
     orderNumber: 'SO-1',
     externalOrderNumber: null,
     status: 'SHIPPED',
+    refundStatus: 'NONE',
     totalBase: '100.00',
     refunds: [],
     ...overrides,
   }
+  // Default refunds to NET basis (the post-o3d-n8p norm); a test marks a legacy refund with
+  // totalsBasis: null explicitly to exercise the mixed-basis fallback.
+  row.refunds = row.refunds.map((refund) => ({ totalsBasis: 'NET' as const, ...refund }))
+  return row
 }
 
-test('clean refund status rows produce no findings', () => {
+test('clean refund disposition rows produce no findings', () => {
   const findings = evaluateRefundStatusReconciliationRows({
     sourceRowLimitReached: false,
     salesOrders: [
       order({
-        status: 'PARTIALLY_REFUNDED',
+        refundStatus: 'PARTIAL',
         refunds: [{ id: 'refund-1', creditNoteNumber: 'CN-1', totalBase: '25.00', refundedAt: REFUNDED_AT }],
       }),
       order({
         id: 'order-2',
         orderNumber: 'SO-2',
-        status: 'REFUNDED',
+        refundStatus: 'FULL',
         refunds: [{ id: 'refund-2', creditNoteNumber: 'CN-2', totalBase: '99.90', refundedAt: REFUNDED_AT }],
       }),
     ],
@@ -42,21 +47,21 @@ test('clean refund status rows produce no findings', () => {
   assert.deepEqual(findings, [])
 })
 
-test('refund status reconciliation pins full-refund threshold and zero-total behavior', () => {
+test('refund disposition reconciliation pins full-refund threshold and zero-total behavior', () => {
   const findings = evaluateRefundStatusReconciliationRows({
     sourceRowLimitReached: false,
     salesOrders: [
       order({
         id: 'order-threshold',
         orderNumber: 'SO-THRESHOLD',
-        status: 'REFUNDED',
+        refundStatus: 'FULL',
         totalBase: '100.00',
         refunds: [{ id: 'refund-threshold', creditNoteNumber: 'CN-THRESHOLD', totalBase: '99.90', refundedAt: REFUNDED_AT }],
       }),
       order({
         id: 'order-zero-total',
         orderNumber: 'SO-ZERO',
-        status: 'REFUNDED',
+        refundStatus: 'FULL',
         totalBase: '0.00',
         refunds: [{ id: 'refund-zero', creditNoteNumber: 'CN-ZERO', totalBase: '0.00', refundedAt: REFUNDED_AT }],
       }),
@@ -66,14 +71,14 @@ test('refund status reconciliation pins full-refund threshold and zero-total beh
   assert.deepEqual(findings, [])
 })
 
-test('refund status reconciliation applies negative correction totals to the effective refund sum', () => {
+test('refund disposition reconciliation applies negative correction totals to the effective refund sum', () => {
   const findings = evaluateRefundStatusReconciliationRows({
     sourceRowLimitReached: false,
     salesOrders: [
       order({
         id: 'order-corrected',
         orderNumber: 'SO-CORRECTED',
-        status: 'REFUNDED',
+        refundStatus: 'FULL',
         totalBase: '100.00',
         refunds: [
           { id: 'refund-full', creditNoteNumber: 'CN-FULL', totalBase: '100.00', refundedAt: REFUNDED_AT },
@@ -85,30 +90,33 @@ test('refund status reconciliation applies negative correction totals to the eff
 
   assert.equal(findings.length, 1)
   assert.equal(findings[0]?.code, 'sales_order_refund_status_mismatch')
-  assert.equal((findings[0]?.details as { expectedStatus: string }).expectedStatus, 'PARTIALLY_REFUNDED')
+  assert.equal((findings[0]?.details as { expectedDisposition: string }).expectedDisposition, 'PARTIAL')
   assert.equal((findings[0]?.details as { refundedTotalBase: string }).refundedTotalBase, '90')
 })
 
-test('refund status reconciliation flags stale and unsupported refund statuses', () => {
+test('refund disposition reconciliation flags stale and unsupported dispositions', () => {
   const findings = evaluateRefundStatusReconciliationRows({
     sourceRowLimitReached: false,
     salesOrders: [
+      // Has a refund (implies PARTIAL) but refundStatus is still NONE → mismatch.
       order({
         id: 'order-refund-row-status-open',
         orderNumber: 'SO-OPEN',
-        status: 'SHIPPED',
+        refundStatus: 'NONE',
         refunds: [{ id: 'refund-open', creditNoteNumber: 'CN-OPEN', totalBase: '10.00', refundedAt: REFUNDED_AT }],
       }),
+      // Fully refunded by records but marked PARTIAL → mismatch.
       order({
         id: 'order-full-status-partial',
         orderNumber: 'SO-FULL',
-        status: 'PARTIALLY_REFUNDED',
+        refundStatus: 'PARTIAL',
         refunds: [{ id: 'refund-full', creditNoteNumber: 'CN-FULL', totalBase: '100.00', refundedAt: REFUNDED_AT }],
       }),
+      // Marked FULL but no refund rows → without_refunds.
       order({
         id: 'order-refunded-without-rows',
         orderNumber: 'SO-NO-REFUNDS',
-        status: 'REFUNDED',
+        refundStatus: 'FULL',
       }),
     ],
   })
@@ -125,12 +133,12 @@ test('refund status reconciliation flags stale and unsupported refund statuses',
   ])
   assert.deepEqual(findings.map((finding) => finding.severity), ['critical', 'critical', 'critical'])
   assert.deepEqual(
-    findings.slice(0, 2).map((finding) => (finding.details as { expectedStatus: string }).expectedStatus),
-    ['PARTIALLY_REFUNDED', 'REFUNDED'],
+    findings.slice(0, 2).map((finding) => (finding.details as { expectedDisposition: string }).expectedDisposition),
+    ['PARTIAL', 'FULL'],
   )
 })
 
-test('refund status reconciliation reports source row cap and caps collected rows', async () => {
+test('refund disposition reconciliation reports source row cap and caps collected rows', async () => {
   const requestedArgs: unknown[] = []
   const client: RefundStatusReconciliationClient = {
     salesOrder: {
@@ -154,8 +162,9 @@ test('refund status reconciliation reports source row cap and caps collected row
   assert.deepEqual(requestedArgs, [{
     where: {
       OR: [
-        { status: { in: ['REFUNDED', 'PARTIALLY_REFUNDED'] } },
-        { refunds: { some: {} } },
+        { refundStatus: { not: 'NONE' } },
+        // A soft-deleted refund (owner decision 2026-11-18) is a kept audit row, not a refund: it neither counts toward nor hides a status.
+        { refunds: { some: { deletedAt: null } } },
       ],
     },
     orderBy: { id: 'asc' },
@@ -165,16 +174,82 @@ test('refund status reconciliation reports source row cap and caps collected row
       orderNumber: true,
       externalOrderNumber: true,
       status: true,
+      refundStatus: true,
       totalBase: true,
+      taxBase: true,
       refunds: {
+        where: { deletedAt: null },
         orderBy: { refundedAt: 'asc' },
         select: {
           id: true,
           creditNoteNumber: true,
           totalBase: true,
           refundedAt: true,
+          totalsBasis: true,
         },
       },
     },
   }])
+})
+
+test('a fully-refunded taxable order with only NET refunds is FULL; a legacy GROSS refund falls back to the gross basis (o3d-w00 #3 / o3d-n8p)', () => {
+  // NET-basis: gross 120, tax 20, net 100; a net-100 refund is a FULL refund vs the net total.
+  const netFindings = evaluateRefundStatusReconciliationRows({
+    sourceRowLimitReached: false,
+    salesOrders: [
+      order({
+        id: 'order-net', orderNumber: 'SO-NET', refundStatus: 'FULL', totalBase: '120.00', taxBase: '20.00',
+        refunds: [{ id: 'r-net', creditNoteNumber: 'CN-NET', totalBase: '100.00', refundedAt: REFUNDED_AT, totalsBasis: 'NET' }],
+      }),
+    ],
+  })
+  assert.deepEqual(netFindings, [], 'a full net refund of a taxable order reconciles as FULL')
+
+  // Legacy refund (null basis) with a plausible status (FULL/PARTIAL): the sum mixes units so FULL vs
+  // PARTIAL is unknowable — surface an explicit UNKNOWN warning for manual review, NOT a false mismatch.
+  const legacyFindings = evaluateRefundStatusReconciliationRows({
+    sourceRowLimitReached: false,
+    salesOrders: [
+      order({
+        id: 'order-legacy', orderNumber: 'SO-LEGACY', refundStatus: 'FULL', totalBase: '120.00', taxBase: '20.00',
+        refunds: [{ id: 'r-legacy', creditNoteNumber: 'CN-LEGACY', totalBase: '100.00', refundedAt: REFUNDED_AT, totalsBasis: null }],
+      }),
+    ],
+  })
+  assert.equal(legacyFindings.length, 1)
+  assert.equal(legacyFindings[0]?.code, 'sales_order_refund_status_unknown_basis')
+  assert.equal(legacyFindings[0]?.severity, 'warning')
+
+  // Basis-INDEPENDENT corruption: a positive refund with refundStatus=NONE is wrong regardless of basis —
+  // still flagged critical even on an unknown basis (must not be suppressed by the UNKNOWN skip).
+  const noneFindings = evaluateRefundStatusReconciliationRows({
+    sourceRowLimitReached: false,
+    salesOrders: [
+      order({
+        id: 'order-none', orderNumber: 'SO-NONE', refundStatus: 'NONE', totalBase: '120.00', taxBase: '20.00',
+        refunds: [{ id: 'r-none', creditNoteNumber: 'CN-NONE', totalBase: '50.00', refundedAt: REFUNDED_AT, totalsBasis: null }],
+      }),
+    ],
+  })
+  assert.equal(noneFindings.length, 1)
+  assert.equal(noneFindings[0]?.code, 'sales_order_refund_status_mismatch')
+  assert.equal(noneFindings[0]?.severity, 'critical')
+
+  // A positive legacy refund + a negative correction sum to ZERO, but a positive refund row still exists
+  // with refundStatus=NONE — must stay CRITICAL, not be downgraded to a warning by the aggregate == 0.
+  const nettedNoneFindings = evaluateRefundStatusReconciliationRows({
+    sourceRowLimitReached: false,
+    salesOrders: [
+      order({
+        id: 'order-netted', orderNumber: 'SO-NETTED', refundStatus: 'NONE', totalBase: '120.00', taxBase: '20.00',
+        refunds: [
+          { id: 'r-pos', creditNoteNumber: 'CN-POS', totalBase: '50.00', refundedAt: REFUNDED_AT, totalsBasis: null },
+          { id: 'r-neg', creditNoteNumber: 'CN-NEG', totalBase: '-50.00', refundedAt: REFUNDED_AT, totalsBasis: null },
+        ],
+      }),
+    ],
+  })
+  assert.equal(nettedNoneFindings.length, 1)
+  assert.equal(nettedNoneFindings[0]?.code, 'sales_order_refund_status_mismatch')
+  assert.equal(nettedNoneFindings[0]?.severity, 'critical')
 })

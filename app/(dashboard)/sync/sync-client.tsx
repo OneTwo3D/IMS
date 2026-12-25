@@ -1,6 +1,7 @@
 'use client'
 
 import { useState, useTransition, useEffect, useCallback, useRef } from 'react'
+import { getFxRateSourceSetting } from '@/app/actions/currencies'
 import { useRouter } from 'next/navigation'
 import { Loader2, RefreshCw, Check, AlertTriangle, ArrowDownToLine, ArrowUpFromLine, Trash2, Download, CheckCircle2, Eye, EyeOff, KeyRound, Copy } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -12,10 +13,12 @@ import { useStepUpReauth, isFreshAuthFailure, type MaybeFreshAuthFailure } from 
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
 import {
   createShoppingWebhooks,
+  revokePreviousShoppingWebhookSecret,
   resetShoppingProductIdCache,
   pushShoppingFxRatesNow,
   saveShoppingConnectorCredentials,
   saveShoppingSyncSettings,
+  saveShoppingStockBaseline,
   testShoppingConnectorCredentials,
   triggerShoppingManualSync,
   upsertShoppingStatusMapping,
@@ -25,7 +28,10 @@ import {
   type ShoppingSyncSettings,
   type ShoppingTaxRateMappingRow,
 } from '@/app/actions/shopping-sync'
+import { receivedWithin, useNow } from '@/lib/react/use-now'
+import { parseWcSyncOrderStatuses } from '@/lib/connectors/woocommerce/order-status-filter'
 import { UnifiedTaxRateMapper } from '@/components/settings/unified-tax-rate-mapper'
+import { StoreTaxRateMappingCard } from '@/components/settings/store-tax-rate-mapping-card'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 
 type Props = {
@@ -35,13 +41,21 @@ type Props = {
   logs: ShoppingSyncLogRow[]
   taxRates: { id: string; name: string }[]
   shoppingCredentials: ShoppingConnectorCredentials
-  /** audit-wrwr: whether Xero is the connected accounting connector (for the unified tax mapper). */
-  xeroConnected: boolean
+  /** ADMIN only: replace the store URL, API keys, webhook secret and erasure login. The actions re-check. */
+  canManageConnection: boolean
+  /** audit-wrwr: whether the active accounting connector is connected (for the unified tax mapper). */
+  accountingConnected: boolean
 }
 
+// Refund state is the orthogonal refundStatus now, not a lifecycle status — a WC
+// 'refunded' order maps to a lifecycle status and its refund flows through the refund
+// records. So REFUNDED/PARTIALLY_REFUNDED are not offered as mapping targets.
+// SHIPPED is also excluded (o3d-gz6): it must reflect a REAL dispatch (a shipment row), not a
+// storefront status — mapping a WC status straight into SalesOrder.status=SHIPPED mints
+// "false-SHIPPED" orders that then can't be cancelled. The server action rejects it too.
 const IMS_STATUSES = [
   'DRAFT', 'PENDING_PAYMENT', 'ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING',
-  'SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED', 'REFUNDED', 'PARTIALLY_REFUNDED',
+  'COMPLETED', 'DELIVERED', 'CANCELLED',
 ]
 
 const WC_STATUSES = ['pending', 'failed', 'on-hold', 'processing', 'completed', 'cancelled', 'refunded']
@@ -110,14 +124,19 @@ type WcProductSyncProgress = {
   currentPage: number
   totalPages: number
   errors: string[]
+  /** o3d-xbt: failures a re-run can never clear. Optional — a progress row written before the split has none. */
+  permanentErrors?: string[]
 }
 
 function formatWcProductSyncProgress(progress: WcProductSyncProgress): { detail: string; isError: boolean } {
+  const blocked = progress.permanentErrors?.length ?? 0
   if (progress.totalProducts > 0) {
     const parts = [`Imported ${progress.productsImported} of ${progress.totalProducts} products`]
     if (progress.productsSkipped > 0) parts.push(`${progress.productsSkipped} skipped`)
     if (progress.errors.length > 0) parts.push(`${progress.errors.length} errors`)
-    return { detail: parts.join(' · '), isError: progress.errors.length > 0 }
+    // Worded so it does not read as "try again": a re-run is the one thing that cannot help.
+    if (blocked > 0) parts.push(`${blocked} blocked (needs an operator)`)
+    return { detail: parts.join(' · '), isError: progress.errors.length > 0 || blocked > 0 }
   }
 
   return {
@@ -180,6 +199,68 @@ function EnvOverrideNotice({ overrides }: { overrides: Record<string, string> })
 // onetwoInventory Helper plugin — install + FX push controls
 // ---------------------------------------------------------------------------
 
+function ErasureRequestCard({
+  enabled,
+  user,
+  passwordSet,
+  canManageConnection,
+  onSave,
+}: {
+  enabled: boolean
+  user: string
+  passwordSet: boolean
+  canManageConnection: boolean
+  onSave: (values: { enabled: boolean; user: string; password: string }) => Promise<{ success: boolean; error?: string }>
+}) {
+  const [on, setOn] = useState(enabled)
+  const [userName, setUserName] = useState(user)
+  const [password, setPassword] = useState('')
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null)
+  const [saving, setSaving] = useState(false)
+  async function save() {
+    setSaving(true)
+    setMessage(null)
+    try {
+      const r = await onSave({ enabled: on, user: userName.trim(), password })
+      setMessage(r.success ? { ok: true, text: 'Saved.' } : { ok: false, text: r.error ?? 'Could not save.' })
+      if (r.success) setPassword('')
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <Card className="p-6 space-y-3">
+      <h2 className="text-base font-semibold">Storefront erasure request (Anonymise)</h2>
+      <p className="text-xs text-muted-foreground">
+        When on, <strong>Anonymise</strong> on a contact that has a storefront account or orders first asks WooCommerce to run its own personal-data erasure request (the o3d-privacy plugin&apos;s
+        <code className="mx-1 rounded bg-muted px-1 py-0.5">erasure-api</code> module, which must be enabled on the store). The operator&apos;s click confirms the request; the customer is not emailed.
+        IMS erases locally only after the storefront request completed. Off by default. Use a dedicated WordPress user with its own application password. It must pass both <em>erase_others_personal_data</em> and <em>delete_users</em>, which in WordPress means an Administrator-equivalent role (a role with only the first capability does not work), so protect this credential as shop-admin.
+      </p>
+      <label className="flex items-center gap-2 text-sm cursor-pointer">
+        <input type="checkbox" checked={on} onChange={(e) => setOn(e.target.checked)} className="rounded border-input" />
+        <span>Ask the storefront to erase on Anonymise</span>
+      </label>
+      {!canManageConnection && (
+        <p className="text-xs text-muted-foreground">Only an administrator can change the WordPress user name and application password.</p>
+      )}
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div className="space-y-1.5">
+          <Label className="text-xs">WordPress user name</Label>
+          <Input value={userName} onChange={(e) => setUserName(e.target.value)} className="h-9" autoComplete="off" disabled={!canManageConnection} />
+        </div>
+        <div className="space-y-1.5">
+          <Label className="text-xs">Application password {passwordSet ? '(set; leave blank to keep)' : ''}</Label>
+          <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="h-9" autoComplete="new-password" disabled={!canManageConnection} />
+        </div>
+      </div>
+      <div className="flex items-center gap-2">
+        <Button onClick={save} disabled={saving}>{saving && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}Save</Button>
+        {message && <span className={`text-sm ${message.ok ? 'text-green-600' : 'text-destructive'}`}>{message.text}</span>}
+      </div>
+    </Card>
+  )
+}
+
 function HelperPluginCard({
   webhookSecret,
   fxPushEnabled,
@@ -194,6 +275,13 @@ function HelperPluginCard({
   const formatDateTime = useFormatDateTime()
   const [pushing, setPushing] = useState(false)
   const [pushResult, setPushResult] = useState<{ ok: boolean; text: string } | null>(null)
+  // The FX source switch: with 'aelia' the push is disabled (Aelia owns the rates; IMS never writes them to the store).
+  const [aeliaSource, setAeliaSource] = useState(false)
+  useEffect(() => {
+    let cancelled = false
+    getFxRateSourceSetting().then((source) => { if (!cancelled) setAeliaSource(source === 'aelia') }).catch(() => undefined)
+    return () => { cancelled = true }
+  }, [])
 
   async function handlePushNow() {
     setPushing(true)
@@ -245,11 +333,13 @@ function HelperPluginCard({
         <div>
           <h3 className="text-sm font-medium">2. Enable FX rate push</h3>
           <p className="text-xs text-muted-foreground mt-1">
-            When enabled, IMS sends the daily FX rates (frankfurter / ECB) to the helper plugin
-            after each fetch. The helper plugin makes them available to Aelia Currency Switcher
-            and any other plugin reading the <code className="bg-muted px-1 rounded">wc_aelia_currencyswitcher_exchange_rate</code> filter,
-            so the storefront, IMS, and Xero converge on the same rate.
+            Retired: helper plugin 1.3.0 refuses every rate push and no longer overrides Aelia&apos;s rates (Aelia is the exchange-rate master). With an older plugin, IMS sends the daily FX rates (frankfurter / ECB) after each fetch.
           </p>
+          {aeliaSource && (
+            <p className="text-xs text-amber-700 mt-2 dark:text-amber-300">
+              Disabled: the FX source is Aelia (Settings → Accounting → FX Rates). Aelia owns the exchange rates; IMS reads them and never pushes rates to the store.
+            </p>
+          )}
           <div className="flex items-center gap-3 pt-2">
             <label className="flex items-center gap-2 text-sm cursor-pointer">
               <input
@@ -257,7 +347,7 @@ function HelperPluginCard({
                 checked={fxPushEnabled}
                 onChange={(e) => onFxPushToggle(e.target.checked)}
                 className="rounded border-input"
-                disabled={!webhookSecret}
+                disabled={!webhookSecret || aeliaSource}
               />
               <span>Push FX rates daily</span>
             </label>
@@ -268,7 +358,7 @@ function HelperPluginCard({
             )}
           </div>
           <div className="flex items-center gap-2 pt-3">
-            <Button variant="outline" size="sm" onClick={handlePushNow} disabled={pushing || !fxPushEnabled}>
+            <Button variant="outline" size="sm" onClick={handlePushNow} disabled={pushing || !fxPushEnabled || aeliaSource}>
               {pushing ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5 mr-1" />}
               Push Now
             </Button>
@@ -306,12 +396,16 @@ function WebhookSecretField({
   value,
   onChange,
   hadSecretOnLoad,
+  canManageConnection,
   onSave,
+  onRevokePrevious,
 }: {
   value: string
   onChange: (v: string) => void
   hadSecretOnLoad: boolean
+  canManageConnection: boolean
   onSave: (secret: string) => Promise<void>
+  onRevokePrevious: () => Promise<{ success: boolean; error?: string }>
 }) {
   // freshlyGenerated tracks whether the user just generated a secret in this session
   const [freshlyGenerated, setFreshlyGenerated] = useState(false)
@@ -321,7 +415,11 @@ function WebhookSecretField({
   const [setupingWebhooks, setSetupingWebhooks] = useState(false)
   const [webhookResult, setWebhookResult] = useState<string | null>(null)
   const [webhookError, setWebhookError] = useState(false)
-  const hasSecret = !!value
+  const [revoking, setRevoking] = useState(false)
+  const [revokeResult, setRevokeResult] = useState<{ text: string; isError: boolean } | null>(null)
+  // A configured secret is never sent to the client, so presence comes from the
+  // load-time flag; `value` is only non-empty when freshly generated this session.
+  const hasSecret = !!value || hadSecretOnLoad
 
   async function handleGenerate() {
     const secret = generateSecret()
@@ -354,6 +452,20 @@ function WebhookSecretField({
       setWebhookResult(String(e))
     } finally {
       setSetupingWebhooks(false)
+    }
+  }
+
+  async function handleRevokePrevious() {
+    if (!window.confirm('Revoke the previous webhook secret now? Webhooks that still sign with the old secret will be refused immediately. Run "Setup Webhooks in WooCommerce" first if you have not, unless the old secret leaked.')) return
+    setRevoking(true)
+    setRevokeResult(null)
+    try {
+      const result = await onRevokePrevious()
+      setRevokeResult(result.success ? { text: 'The previous secret is revoked.', isError: false } : { text: result.error ?? 'Could not revoke the previous secret.', isError: true })
+    } catch (e) {
+      setRevokeResult({ text: String(e), isError: true })
+    } finally {
+      setRevoking(false)
     }
   }
 
@@ -428,14 +540,30 @@ function WebhookSecretField({
           )}
           {!freshlyGenerated && hadSecretOnLoad && (
             <p className="text-xs text-muted-foreground">
-              A webhook secret is configured. The secret cannot be revealed — regenerate if you need a new one.
+              {canManageConnection
+                ? 'A webhook secret is configured. The secret cannot be revealed — regenerate if you need a new one.'
+                : 'A webhook secret is configured. Only an administrator can replace or revoke it.'}
             </p>
           )}
+          {canManageConnection && (<>
           <Button variant="outline" size="sm" onClick={handleGenerate} disabled={saving}>
             {saving ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <KeyRound className="h-3.5 w-3.5 mr-1" />}
             {saving ? 'Saving...' : 'Regenerate Secret'}
           </Button>
+          <div className="flex items-center gap-2">
+            <Button variant="outline" size="sm" onClick={handleRevokePrevious} disabled={revoking}>
+              {revoking ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <KeyRound className="h-3.5 w-3.5 mr-1" />}
+              {revoking ? 'Revoking...' : 'Revoke previous secret now'}
+            </Button>
+            <span className="text-xs text-muted-foreground">After a rotation the old secret stays valid for 48 hours. Use this if the old secret leaked.</span>
+            {revokeResult && (
+              <span className={`text-xs ${revokeResult.isError ? 'text-destructive' : 'text-green-600'}`}>{revokeResult.text}</span>
+            )}
+          </div>
+          </>)}
         </div>
+      ) : !canManageConnection ? (
+        <p className="text-xs text-muted-foreground">No webhook secret is configured. Only an administrator can generate one.</p>
       ) : (
         <div className="space-y-2">
           <p className="text-xs text-muted-foreground">
@@ -455,7 +583,7 @@ function WebhookSecretField({
   )
 }
 
-export function SyncClient({ settings: init, statusMappings, logs, shoppingCredentials, xeroConnected }: Props) {
+export function SyncClient({ settings: init, statusMappings, logs, shoppingCredentials, canManageConnection, accountingConnected }: Props) {
   const router = useRouter()
   const formatDateTime = useFormatDateTime()
   const { promptReauth, stepUpDialog } = useStepUpReauth()
@@ -472,6 +600,28 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
   const [isPending, startTransition] = useTransition()
   const [s, setS] = useState(init)
   const [saved, setSaved] = useState(false)
+  const [baselineText, setBaselineText] = useState(init.wc_stock_baseline_at ?? '')
+  // router.refresh() (after a rebind, say) hands down a new `init`; the field follows the server value, never a stale one.
+  const [baselineSeen, setBaselineSeen] = useState(init.wc_stock_baseline_at ?? '')
+  if (baselineSeen !== (init.wc_stock_baseline_at ?? '')) {
+    setBaselineSeen(init.wc_stock_baseline_at ?? '')
+    setBaselineText(init.wc_stock_baseline_at ?? '')
+  }
+  // The server-side value of the stock-push toggle. Ticking the checkbox only
+  // mutates local state (`s`), but the manual push runs against the SAVED
+  // setting — pushing with an unsaved toggle is guaranteed to no-op on the
+  // server gate, so the button blocks until Save Settings has persisted it.
+  // Resynced from the prop during render (React's derived-state adjustment
+  // pattern) so an out-of-band save (another tab/session) followed by
+  // router.refresh() doesn't leave the button falsely blocked.
+  const serverStockSyncEnabled = init.wc_stock_sync_enabled === 'true'
+  const [savedStockSyncEnabled, setSavedStockSyncEnabled] = useState(serverStockSyncEnabled)
+  const [lastServerStockSyncEnabled, setLastServerStockSyncEnabled] = useState(serverStockSyncEnabled)
+  if (lastServerStockSyncEnabled !== serverStockSyncEnabled) {
+    setLastServerStockSyncEnabled(serverStockSyncEnabled)
+    setSavedStockSyncEnabled(serverStockSyncEnabled)
+  }
+  const isStockPushUnsaved = s.wc_stock_sync_enabled === 'true' && !savedStockSyncEnabled
   const [connectionMessage, setConnectionMessage] = useState<string | null>(null)
   const [connectionError, setConnectionError] = useState(false)
   const [testingConnection, setTestingConnection] = useState(false)
@@ -482,16 +632,9 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
   const [wcSecret, setWcSecret] = useState(shoppingCredentials.secret)
   const wcConfigured = !!wcUrl && !!wcKey && !!wcSecret
   const initialImportDone = s.wc_initial_import_completed === 'true'
-  const orderWebhookActive = (() => {
-    if (!s.wc_webhook_secret || !s.wc_order_webhook_last_received_at) return false
-    const receivedAt = Date.parse(s.wc_order_webhook_last_received_at)
-    return Number.isFinite(receivedAt) && (Date.now() - receivedAt) <= 24 * 60 * 60 * 1000
-  })()
-  const productWebhookActive = (() => {
-    if (!s.wc_webhook_secret || !s.wc_product_webhook_last_received_at) return false
-    const receivedAt = Date.parse(s.wc_product_webhook_last_received_at)
-    return Number.isFinite(receivedAt) && (Date.now() - receivedAt) <= 24 * 60 * 60 * 1000
-  })()
+  const now = useNow()
+  const orderWebhookActive = s.wc_webhook_secret_set === 'true' && receivedWithin(s.wc_order_webhook_last_received_at, now, 24 * 60 * 60 * 1000)
+  const productWebhookActive = s.wc_webhook_secret_set === 'true' && receivedWithin(s.wc_product_webhook_last_received_at, now, 24 * 60 * 60 * 1000)
   const [tab, setTab] = useState<TabId>('connection')
 
   // Initial import progress polling
@@ -500,6 +643,11 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
     message: string
     activeOrdersImported: number
     activeOrdersSkipped: number
+    /** Orders a guard blocked, each recorded under Sync > Exceptions. Absent on progress saved before the field existed. */
+    ordersBlocked?: number
+    /** Blocked orders that need a MANUAL import (the exact store-credit check refused them); a subset of ordersBlocked. */
+    manualImportOrders?: Array<{ orderNumber: string; reason: string; difference: string; tolerance: string; currency: string }>
+    manualImportTotal?: number
     totalOrders: number
     currentPage: number
     totalPages: number
@@ -620,6 +768,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
   // Check progress on mount if not completed yet
   useEffect(() => {
     if (wcConfigured && !initialImportDone) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- mount poll: the fetch is awaited, so state is only set after the response, never synchronously in the effect
       pollProgress().then((/* void */) => {
         // If running, start polling
       })
@@ -629,6 +778,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
 
   useEffect(() => {
     if (!wcConfigured) return undefined
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- mount poll: the fetch is awaited, so state is only set after the response, never synchronously in the effect
     void pollProductSyncProgress()
     return stopProductPolling
   }, [pollProductSyncProgress, stopProductPolling, wcConfigured])
@@ -648,6 +798,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
 
   useEffect(() => {
     if (!wcConfigured) return undefined
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- mount poll: the fetch is awaited, so state is only set after the response, never synchronously in the effect
     void pollStockSyncProgress()
     return stopStockPolling
   }, [pollStockSyncProgress, stopStockPolling, wcConfigured])
@@ -720,6 +871,15 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
   }
 
   async function handleStockSync() {
+    // Belt-and-braces behind the disabled button: the server gate reads the
+    // SAVED setting, so a push with an unsaved toggle can only no-op.
+    if (isStockPushUnsaved) {
+      setSyncResult({
+        text: 'Stock push is still disabled on the server — click "Save Settings" first, then push.',
+        isError: true,
+      })
+      return
+    }
     setSyncResult(null)
     setStockSyncStarting(true)
     stockSyncStartedByUserRef.current = true
@@ -797,14 +957,30 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
     }
   }
 
+  function handleSaveBaseline() {
+    startTransition(async () => {
+      const result = await withStepUp(() => saveShoppingStockBaseline(baselineText.trim()))
+      if (!result.success) {
+        setSyncResult({ text: `Error: ${result.error ?? 'Failed to save the stock baseline.'}`, isError: true })
+        return
+      }
+      setSyncResult({ text: baselineText.trim() === '' ? 'Stock baseline cleared.' : 'Stock baseline saved.', isError: false })
+      router.refresh()
+    })
+  }
+
   function handleSaveSettings() {
     setSaved(false)
     startTransition(async () => {
-      const settingsResult = await withStepUp(() => saveShoppingSyncSettings(s))
+      // A non-administrator does not send the connection fields back: a stale echo of one would count as a change.
+      const { wc_webhook_secret, wc_erasure_api_user, wc_erasure_api_password, ...ordinary } = s
+      const values = canManageConnection ? { ...ordinary, wc_webhook_secret, wc_erasure_api_user, wc_erasure_api_password } : ordinary
+      const settingsResult = await withStepUp(() => saveShoppingSyncSettings(values))
       if (!settingsResult.success) {
         setSyncResult({ text: `Error: ${settingsResult.error ?? 'Failed to save sync settings.'}`, isError: true })
         return
       }
+      setSavedStockSyncEnabled(s.wc_stock_sync_enabled === 'true')
       router.refresh()
       setSyncResult(null)
       setSaved(true)
@@ -859,8 +1035,12 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
     })
   }
 
-  let orderStatuses: string[] = []
-  try { orderStatuses = JSON.parse(s.wc_sync_order_statuses) } catch { orderStatuses = ['processing'] }
+  // Parsed by the SAME function the importer uses, so what the checkboxes show
+  // and what gets fetched cannot disagree — including the empty case, which the
+  // old inline JSON.parse rendered as "nothing ticked" while the fetch read it
+  // as "every status".
+  const orderStatuses = parseWcSyncOrderStatuses(s.wc_sync_order_statuses)
+  const noOrderStatusesSelected = orderStatuses.length === 0
 
   // Only show non-connection tabs when WC is configured
   const visibleTabs = wcConfigured ? TABS : TABS.filter((t) => t.id === 'connection')
@@ -895,10 +1075,15 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
         <Card className="p-6 space-y-4">
           <h2 className="text-base font-semibold">Connection</h2>
           <p className="text-xs text-muted-foreground">
-            Enter your WooCommerce store URL and REST API credentials. Generate API keys in WooCommerce → Settings → Advanced → REST API.
+            {canManageConnection
+              ? 'Enter your WooCommerce store URL and REST API credentials. Generate API keys in WooCommerce → Settings → Advanced → REST API.'
+              : 'Only an administrator can change the WooCommerce store URL and API keys.'}
           </p>
           <EnvOverrideNotice overrides={shoppingCredentials.envOverrides} />
-          <div className="grid grid-cols-1 gap-3 max-w-lg">
+          {!canManageConnection && (
+            <p className="text-sm">Store URL: <span className="font-mono">{wcUrl || 'not set'}</span></p>
+          )}
+          {canManageConnection && <div className="grid grid-cols-1 gap-3 max-w-lg">
             <div className="space-y-1.5">
               <Label>Store URL</Label>
               <Input
@@ -917,7 +1102,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
               <Label>Consumer Secret</Label>
               <Input type="password" value={wcSecret} onChange={(e) => setWcSecret(e.target.value)} placeholder="cs_..." className="h-9 text-sm font-mono" />
             </div>
-          </div>
+          </div>}
           {wcConfigured && (
             <p className="text-xs text-green-600 flex items-center gap-1"><Check className="h-3 w-3" />Connected to {wcUrl}</p>
           )}
@@ -928,7 +1113,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
               {shoppingCredentials.connectionTest.message ? ` — ${shoppingCredentials.connectionTest.message}` : ''}
             </p>
           )}
-          <div className="flex items-center gap-2 pt-2">
+          {canManageConnection && <div className="flex items-center gap-2 pt-2">
             <Button variant="outline" onClick={handleTestConnection} disabled={isPending || testingConnection}>
               {testingConnection ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <RefreshCw className="h-4 w-4 mr-2" />}Test Connection
             </Button>
@@ -940,12 +1125,30 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                 {connectionMessage}
               </span>
             )}
-          </div>
+          </div>}
         </Card>
 
         {wcConfigured && (
+          <ErasureRequestCard
+            enabled={s.wc_erasure_request_enabled === 'true'}
+            user={s.wc_erasure_api_user}
+            passwordSet={s.wc_erasure_api_password_set === 'true'}
+            canManageConnection={canManageConnection}
+            onSave={async ({ enabled, user, password }) => {
+              const r = await withStepUp(() => saveShoppingSyncSettings({
+                wc_erasure_request_enabled: enabled ? 'true' : 'false',
+                ...(canManageConnection ? { wc_erasure_api_user: user } : {}),
+                ...(password ? { wc_erasure_api_password: password } : {}),
+              }))
+              if (r.success) setS({ ...s, wc_erasure_request_enabled: enabled ? 'true' : 'false', wc_erasure_api_user: user, wc_erasure_api_password_set: password || s.wc_erasure_api_password_set === 'true' ? 'true' : 'false' })
+              return { success: r.success, error: 'error' in r ? (r as { error?: string }).error : undefined }
+            }}
+          />
+        )}
+
+        {wcConfigured && (
           <HelperPluginCard
-            webhookSecret={s.wc_webhook_secret}
+            webhookSecret={s.wc_webhook_secret_set === 'true' ? 'configured' : ''}
             fxPushEnabled={s.wc_fx_push_enabled === 'true'}
             lastFxPushAt={s.last_wc_fx_push_at}
             onFxPushToggle={async (enabled) => {
@@ -987,6 +1190,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                 <div className="flex flex-wrap gap-4 text-xs text-muted-foreground">
                   <span>Imported: {importProgress.activeOrdersImported}</span>
                   <span>Skipped: {importProgress.activeOrdersSkipped}</span>
+                  {(importProgress.ordersBlocked ?? 0) > 0 && <span>Blocked (see Exceptions): {importProgress.ordersBlocked}</span>}
                   {importProgress.errors.length > 0 && <span className="text-destructive">Errors: {importProgress.errors.length}</span>}
                 </div>
               </div>
@@ -997,6 +1201,20 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                   <span className="text-sm">Import completed</span>
                 </div>
                 <p className="text-xs text-muted-foreground">{importProgress.message}</p>
+                {(importProgress.manualImportOrders?.length ?? 0) > 0 && (
+                  <div className="space-y-1 text-xs">
+                    <p className="font-medium">Orders that need a manual import ({importProgress.manualImportTotal ?? importProgress.manualImportOrders?.length})</p>
+                    <ul className="list-disc pl-5 text-muted-foreground">
+                      {importProgress.manualImportOrders?.map((o) => (
+                        <li key={o.orderNumber}>#{o.orderNumber}: {o.reason}; difference {o.difference} {o.currency} (allowed {o.tolerance})</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                <Button size="sm" variant="outline" onClick={handleStartInitialImport} disabled={importStarting}>
+                  {importStarting ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <RefreshCw className="h-3 w-3 mr-1" />}
+                  Re-import active orders
+                </Button>
               </div>
             ) : importProgress?.status === 'error' ? (
               <div className="space-y-2">
@@ -1013,8 +1231,17 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
             ) : (
               <div className="space-y-3">
                 <p className="text-xs text-muted-foreground">
-                  Import active WooCommerce orders (processing, pending, on-hold) as sales orders. This does not create demand data or accounting entries. Historical sales data for forecasting can be imported from the Forecast page.
+                  Import WooCommerce orders as sales orders, using the statuses selected under Order
+                  Sync below{noOrderStatusesSelected ? '' : <> — currently <strong>{orderStatuses.join(', ')}</strong></>}.
+                  This does not create demand data or accounting entries. Historical sales data for
+                  forecasting can be imported from the Forecast page.
                 </p>
+                {noOrderStatusesSelected && (
+                  <p className="text-xs text-destructive">
+                    No import order statuses are selected under Order Sync below, so this import has
+                    nothing to fetch. Tick at least one status and save before running it.
+                  </p>
+                )}
                 <Button size="sm" onClick={handleStartInitialImport} disabled={importStarting}>
                   {importStarting ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <Download className="h-3 w-3 mr-1" />}
                   Import Active Orders
@@ -1035,6 +1262,38 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
               </div>
             </label>
 
+            <label className="flex items-start gap-3 cursor-pointer">
+              <input type="checkbox" checked={s.wc_order_divergence_detection_enabled === 'true'} onChange={(e) => setS({ ...s, wc_order_divergence_detection_enabled: e.target.checked ? 'true' : 'false' })} className="mt-1 rounded border-input" />
+              <div>
+                <span className="text-sm font-medium">Report orders edited in WooCommerce</span>
+                <p className="text-xs text-muted-foreground">Off by default. When on, IMS compares each updated WooCommerce order with the IMS order (items, quantities, prices, shipping, discount, tax and total, with refunds taken out) and lists any difference under Sync &gt; Exceptions. It only reports: nothing is changed in IMS, WooCommerce or the warehouse.</p>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-3 cursor-pointer">
+              <input type="checkbox" checked={s.wc_order_amendment_write_enabled === 'true'} onChange={(e) => setS({ ...s, wc_order_amendment_write_enabled: e.target.checked ? 'true' : 'false' })} className="mt-1 rounded border-input" />
+              <div>
+                <span className="text-sm font-medium">Act on orders reduced in WooCommerce</span>
+                <p className="text-xs text-muted-foreground">Off by default; needs the report above to be on. Latest edit wins, line by line. When a PAID order is reduced in WooCommerce, IMS records the reduction through the refund path (credit note, stock released) and never edits the paid amount. When the warehouse has started picking, IMS sends nothing and raises a warehouse task instead. A paid order that is INCREASED in WooCommerce (more units, an added item, a higher price) is not changed in IMS: an operator task names the lines and the difference. Other differences stay on the exceptions list.</p>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-3 cursor-pointer">
+              <input type="checkbox" checked={s.wc_order_amendment_unpaid_rewrite_enabled === 'true'} onChange={(e) => setS({ ...s, wc_order_amendment_unpaid_rewrite_enabled: e.target.checked ? 'true' : 'false' })} className="mt-1 rounded border-input" />
+              <div>
+                <span className="text-sm font-medium">Rewrite unpaid orders edited in WooCommerce</span>
+                <p className="text-xs text-muted-foreground">Off by default; needs the report above to be on. When an UNPAID order is edited in WooCommerce before the warehouse picks it, IMS rewrites its lines and totals to exactly what WooCommerce shows (WooCommerce&apos;s own figures, nothing re-priced). It refuses, and lists the order under Sync &gt; Exceptions, when it cannot take the edit exactly (an unknown SKU, a tax or total that does not add up, a different currency, an order already invoiced). At or after picking it raises a warehouse task instead. A paid order is never rewritten; IMS never writes order lines or totals back to WooCommerce.</p>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-3 cursor-pointer">
+              <input type="checkbox" checked={s.wc_ast_provider_mapping_enabled === 'true'} onChange={(e) => setS({ ...s, wc_ast_provider_mapping_enabled: e.target.checked ? 'true' : 'false' })} className="mt-1 rounded border-input" />
+              <div>
+                <span className="text-sm font-medium">Map couriers to tracking providers</span>
+                <p className="text-xs text-muted-foreground">Off by default. When on, the tracking IMS writes to a WooCommerce order names the Advanced Shipment Tracking provider (for example royal-mail or ups) so the customer&apos;s tracking link and branding work. FedEx-labelled orders are written as FedEx and Click &amp; Drop orders as Royal Mail. A courier IMS does not know is written as before and counted in the activity log.</p>
+              </div>
+            </label>
+
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-1.5">
                 <Label>Import order statuses</Label>
@@ -1049,15 +1308,54 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                     </label>
                   ))}
                 </div>
+                <p className="text-xs text-muted-foreground">
+                  Decides which orders IMS <strong>takes on</strong>. It applies to every import that
+                  fetches orders from WooCommerce — Import Active Orders above, the polling sweep and the
+                  backup reconciliation — and to orders pushed by the order webhook, which are imported
+                  only if they arrive in a selected status. Reconciliation also fetches{' '}
+                  <code>completed</code> so a finished order is never stranded, and customer withdrawal
+                  statuses are always included.
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  An order in an unselected status is skipped, not lost: if it later moves into a
+                  selected status it is imported then, and every skipped order is remembered by its
+                  WooCommerce order number and re-checked every 15 minutes — so when you tick a
+                  status, the orders that were skipped while it was unticked are imported within the
+                  next quarter of an hour whether or not WooCommerce ever sends them again. Once IMS
+                  has an order it keeps following it whatever status it moves to afterwards — this
+                  setting never stops updates to an order
+                  you already have.
+                </p>
+                {noOrderStatusesSelected && (
+                  <p className="text-xs text-destructive">
+                    No statuses selected — nothing will be imported, by fetch or by webhook. Tick at
+                    least one status and save.
+                  </p>
+                )}
               </div>
               <div className="space-y-1.5">
-                <Label className={orderWebhookActive ? 'text-muted-foreground' : ''}>Polling interval (minutes)</Label>
-                <Input type="number" min={1} value={s.wc_sync_interval_minutes} onChange={(e) => setS({ ...s, wc_sync_interval_minutes: e.target.value })} className="h-9 text-sm w-24" disabled={orderWebhookActive} />
+                {/*
+                  o3d-potv: this used to be an editable minutes input bound to the
+                  wc_sync_interval_minutes setting, which nothing read. The sweep runs on the
+                  WooCommerce Reconcile cron schedule and always did, so the field is replaced by a
+                  pointer at the control that works rather than by a second copy of it. The removed
+                  key is deliberately spelled without the `s.` binding form so a guard can tell a
+                  gravestone from a resurrection.
+                */}
+                <Label>Polling cadence</Label>
+                <p className="text-xs text-muted-foreground">
+                  How often IMS sweeps WooCommerce is the <strong>WooCommerce Reconcile</strong>{' '}
+                  schedule (daily at 04:00 unless you change it), edited in{' '}
+                  <a href="/settings/system?tab=scheduler" className="underline underline-offset-2">
+                    Settings → System → Scheduler
+                  </a>
+                  . There is no separate interval here.
+                </p>
                 {orderWebhookActive && (
-                  <p className="text-xs text-muted-foreground">Primary order polling is disabled — orders are received in real-time via webhook (last received: {formatDateTime(s.wc_order_webhook_last_received_at)}). Cron now acts only as backup reconciliation, roughly daily.</p>
+                  <p className="text-xs text-muted-foreground">Orders are received in real-time via webhook (last received: {formatDateTime(s.wc_order_webhook_last_received_at)}), so that sweep acts only as backup reconciliation.</p>
                 )}
-                {s.wc_webhook_secret && !orderWebhookActive && (
-                  <p className="text-xs text-amber-600">Webhook secret is set but no recent order webhook has been received — polling reconciliation is still active.</p>
+                {s.wc_webhook_secret_set === 'true' && !orderWebhookActive && (
+                  <p className="text-xs text-amber-600">Webhook secret is set but no recent order webhook has been received — the sweep is the only route orders are arriving by, at whatever cadence the WooCommerce Reconcile schedule sets.</p>
                 )}
               </div>
             </div>
@@ -1065,10 +1363,12 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
             <WebhookSecretField
               value={s.wc_webhook_secret}
               onChange={(v) => setS({ ...s, wc_webhook_secret: v })}
-              hadSecretOnLoad={!!init.wc_webhook_secret}
+              hadSecretOnLoad={init.wc_webhook_secret_set === 'true'}
+              canManageConnection={canManageConnection}
               onSave={async (secret) => {
                 await withStepUp(() => saveShoppingSyncSettings({ wc_webhook_secret: secret }))
               }}
+              onRevokePrevious={() => withStepUp(() => revokePreviousShoppingWebhookSecret())}
             />
             <EnvOverrideNotice
               overrides={
@@ -1087,7 +1387,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                 <span className="text-xs text-muted-foreground">Complete initial import first</span>
               )}
               {s.last_wc_order_sync_at && (
-                <span className="text-xs text-muted-foreground">Last order intake: {formatDateTime(s.last_wc_order_sync_at)}</span>
+                <span className="text-xs text-muted-foreground">Last order sweep position: {formatDateTime(s.last_wc_order_sync_at)}</span>
               )}
               {s.last_wc_order_reconcile_at && (
                 <span className="text-xs text-muted-foreground">Last reconcile: {formatDateTime(s.last_wc_order_reconcile_at)}</span>
@@ -1124,6 +1424,25 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
               <input type="checkbox" checked={s.wc_sync_product_enabled === 'true'} onChange={(e) => setS({ ...s, wc_sync_product_enabled: e.target.checked ? 'true' : 'false' })} className="rounded border-input" />
               <span className="text-sm font-medium">Enable product sync</span>
             </label>
+            <label className="flex items-start gap-3 cursor-pointer">
+              <input type="checkbox" checked={s.product_identifier_split_enabled === 'true'} onChange={(e) => setS({ ...s, product_identifier_split_enabled: e.target.checked ? 'true' : 'false' })} className="mt-1 rounded border-input" />
+              <div>
+                <span className="text-sm font-medium">Split product identifiers (GTIN / MPN)</span>
+                <p className="text-xs text-muted-foreground">Off by default. When on, IMS sends only a real GTIN to WooCommerce&apos;s GTIN field and the part number to the Yoast MPN field, and writes the GTIN to the warehouse EAN field and the part number to the warehouse UPC field. Applies to both connectors.</p>
+              </div>
+            </label>
+            <div className="space-y-1">
+              <Label htmlFor="wc-product-pull-excluded-skus">Never create these SKUs from WooCommerce</Label>
+              <textarea
+                id="wc-product-pull-excluded-skus"
+                rows={4}
+                value={s.wc_product_pull_excluded_skus ?? ''}
+                onChange={(e) => setS({ ...s, wc_product_pull_excluded_skus: e.target.value })}
+                placeholder={'One SKU per line'}
+                className="w-full rounded border border-input px-2 py-1 font-mono text-xs"
+              />
+              <p className="text-xs text-muted-foreground">The WooCommerce product pull (and product webhook) will not create an IMS product for these SKUs. A variable product on the list is skipped with all its variations; a listed variation is skipped on its own. Matching ignores case and surrounding spaces. A product already in IMS is still updated. Takes effect on the next pull after you save.</p>
+            </div>
             {s.wc_sync_product_enabled === 'true' && (
               <div className="space-y-2">
                 <Label>Direction</Label>
@@ -1151,7 +1470,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                   <p className="text-xs text-muted-foreground">Primary product polling is disabled — products are updated via webhook (last received: {formatDateTime(s.wc_product_webhook_last_received_at)}). Cron only runs backup reconciliation.</p>
                 )}
                 {s.last_wc_product_sync_at && (
-                  <p className="text-xs text-muted-foreground">Last product intake: {formatDateTime(s.last_wc_product_sync_at)}</p>
+                  <p className="text-xs text-muted-foreground">Last product sweep position: {formatDateTime(s.last_wc_product_sync_at)}</p>
                 )}
                 {s.last_wc_product_reconcile_at && (
                   <p className="text-xs text-muted-foreground">Last product reconcile: {formatDateTime(s.last_wc_product_reconcile_at)}</p>
@@ -1179,8 +1498,42 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                     <p className="text-xs text-muted-foreground">Pushes the next FIFO unit cost to WooCommerce&apos;s native Cost of Goods Sold field</p>
                   </div>
                 </label>
+                <label className="flex items-center gap-3 cursor-pointer">
+                  <input type="checkbox" checked={s.wc_back_in_stock_date_enabled === 'true'} onChange={(e) => setS({ ...s, wc_back_in_stock_date_enabled: e.target.checked ? 'true' : 'false' })} className="rounded border-input" />
+                  <div>
+                    <span className="text-sm font-medium">Include estimated back-in-stock date</span>
+                    <p className="text-xs text-muted-foreground">For out-of-stock products, pushes the earliest committed supplier arrival date (never a past or undated one) as the _oti_eta_date product meta. Clears it when stock returns.</p>
+                  </div>
+                </label>
+                <label className="flex items-center gap-3">
+                  <input type="number" max={365} step={1} value={s.wc_back_in_stock_date_buffer_days ?? '3'} onChange={(e) => setS({ ...s, wc_back_in_stock_date_buffer_days: e.target.value })} className="w-20 rounded border border-input px-2 py-1 text-sm" />
+                  <div>
+                    <span className="text-sm font-medium">Back-in-stock buffer (days)</span>
+                    <p className="text-xs text-muted-foreground">Days added to the supplier ETA before the date is shown to customers. Default 3.</p>
+                  </div>
+                </label>
+                <div className="space-y-1">
+                  <span className="text-sm font-medium">Stock baseline</span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <input
+                      type="text"
+                      aria-label="Stock baseline (ISO timestamp with offset)"
+                      placeholder="2026-06-01T09:30:00Z"
+                      value={baselineText}
+                      onChange={(e) => setBaselineText(e.target.value)}
+                      className="w-64 rounded border border-input px-2 py-1 text-sm font-mono"
+                    />
+                    <Button size="sm" variant="outline" disabled={isPending || baselineText.trim() === (init.wc_stock_baseline_at ?? '')} onClick={handleSaveBaseline}>Save baseline</Button>
+                  </div>
+                  <p className="text-xs text-muted-foreground">When you counted or opened IMS stock for this store, as a UTC time ending in Z (or with an explicit offset such as +01:00). Completed WooCommerce orders IMS never imported that were completed before this moment stop holding back stock pushes. Saved on its own (not by Save Settings), needs a recent sign-in, and changing it makes IMS re-read all completed orders. Leave empty if unsure.</p>
+                </div>
+                {isStockPushUnsaved && (
+                  <p className="text-xs text-amber-600">
+                    Stock push is not enabled on the server yet — click Save Settings below before pushing.
+                  </p>
+                )}
                 <div className="flex items-center gap-2 flex-wrap">
-                  <Button size="sm" variant="outline" onClick={() => handleSync('stock')} disabled={isPending || stockSyncBusy}>
+                  <Button size="sm" variant="outline" onClick={() => handleSync('stock')} disabled={isPending || stockSyncBusy || isStockPushUnsaved}>
                     {stockSyncBusy ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <ArrowUpFromLine className="h-3 w-3 mr-1" />}
                     Push Stock Now
                   </Button>
@@ -1227,9 +1580,12 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
         </div>
       )}
 
-      {/* Tax Rates tab — audit-wrwr: unified WC/Xero/IMS mapper */}
+      {/* Tax Rates tab — audit-wrwr: unified WC/accounting/IMS mapper */}
       {tab === 'tax' && (
-        <UnifiedTaxRateMapper context="settings" wcConnected={wcConfigured} xeroConnected={xeroConnected} />
+        <div className="space-y-4">
+          <StoreTaxRateMappingCard />
+          <UnifiedTaxRateMapper context="settings" wcConnected={wcConfigured} accountingConnected={accountingConnected} />
+        </div>
       )}
 
       {/* Status Mapping tab */}

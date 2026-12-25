@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireApiAuth } from '@/lib/auth/server'
 import { db } from '@/lib/db'
-import { toCsv, csvResponse } from '@/lib/csv'
+import { toCsv, csvResponseFor } from '@/lib/csv'
 import {
   getNegativeStockReport,
   getStockAllocationReport,
@@ -9,10 +9,25 @@ import {
   type StockPositionFilters,
 } from '@/lib/domain/inventory/stock-position-reports'
 import { getDeadStockReport, getInventoryAgingReport, InventoryHealthSourceLimitError } from '@/lib/domain/inventory/inventory-health-reports'
+import { getSlowStockReport, parseMinValue, parseNonNegativeInteger, type SlowStockFilters } from '@/lib/domain/inventory/slow-stock-report'
 import { stockPositionApiAccessDenied } from '@/lib/security/stock-position-access'
+import { canViewStockValue } from '@/lib/security/stock-position-policy'
+import { sourceLimitCsvResponse } from '@/lib/csv-source-limit'
+
+const EXPORT_COLUMNS: Record<string, string[]> = {
+  'inventory-aging': ['sku', 'mpn', 'productName', 'productType', 'category', 'suppliers', 'warehouseCode', 'warehouseName', 'stockUnit', 'bucket', 'minAgeDays', 'maxAgeDays', 'qty', 'valueBase', 'source'],
+  // valueBase is dropped for roles without inventory.prices (see columnsFor).
+  'slow-stock': ['sku', 'mpn', 'productName', 'productType', 'category', 'suppliers', 'warehouseCode', 'stockUnit', 'qty', 'valueBase', 'oldestLayerAt', 'oldestLayerAgeDays', 'ageBand', 'lastSaleAt', 'daysSinceLastSale', 'soldQtyInWindow', 'ratePer30Days', 'monthsOfCover'],
+  'dead-stock': ['sku', 'mpn', 'productName', 'productType', 'category', 'suppliers', 'warehouseCode', 'warehouseName', 'stockUnit', 'qty', 'valueBase', 'daysSinceLastSale', 'lastSaleAt', 'firstStockedAt'],
+}
 
 const STOCK_POSITION_CSV_ROW_LIMIT = 50000
 export const STOCK_ON_HAND_CSV_HEADERS = ['sku', 'mpn', 'productName', 'productType', 'category', 'suppliers', 'warehouseCode', 'warehouseName', 'stockUnit', 'quantity', 'reservedQty', 'availableQty', 'unitCostBase', 'totalValueBase', 'reservationQtySource', 'reservationSnapshotDate', 'reservationSourceCount']
+// unitCostBase and totalValueBase are dropped for roles without inventory.prices.
+const COST_COLUMNS = new Set(['valueBase', 'unitCostBase', 'totalValueBase'])
+function columnsFor(columns: string[], includeCost: boolean): string[] {
+  return includeCost ? columns : columns.filter((column) => !COST_COLUMNS.has(column))
+}
 
 type StockPositionExportDeps = {
   requireApiAuth: typeof requireApiAuth
@@ -22,6 +37,7 @@ type StockPositionExportDeps = {
   getNegativeStockReport: typeof getNegativeStockReport
   getInventoryAgingReport: typeof getInventoryAgingReport
   getDeadStockReport: typeof getDeadStockReport
+  getSlowStockReport: typeof getSlowStockReport
   loadMpnByProductId: typeof loadMpnByProductId
 }
 
@@ -39,8 +55,9 @@ function one(req: NextRequest, key: string): string | undefined {
   return req.nextUrl.searchParams.get(key) ?? undefined
 }
 
-function stockPositionFilters(req: NextRequest): StockPositionFilters {
+function stockPositionFilters(req: NextRequest, includeCost: boolean): StockPositionFilters {
   return {
+    includeCost,
     asOf: one(req, 'asOf'),
     dateFrom: one(req, 'dateFrom') ?? one(req, 'from'),
     dateTo: one(req, 'dateTo') ?? one(req, 'to'),
@@ -51,6 +68,25 @@ function stockPositionFilters(req: NextRequest): StockPositionFilters {
     includeZero: one(req, 'includeZero') === '1',
     thresholdDays: positiveInteger(one(req, 'thresholdDays')),
   }
+}
+
+function slowStockFilters(req: NextRequest, includeCost: boolean): SlowStockFilters {
+  const minValue = one(req, 'minValue')
+  return {
+    warehouseId: one(req, 'warehouseId'),
+    categoryId: one(req, 'categoryId'),
+    supplierId: one(req, 'supplierId'),
+    productType: one(req, 'productType') as SlowStockFilters['productType'],
+    perWarehouse: one(req, 'perWarehouse') === '1',
+    minAgeDays: parseNonNegativeInteger(one(req, 'minAgeDays')),
+    noSaleDays: parseNonNegativeInteger(one(req, 'noSaleDays')),
+    minValueBase: includeCost && parseMinValue(minValue) ? minValue : undefined,
+    includeCost,
+  }
+}
+
+function slowStockColumns(includeCost: boolean): string[] {
+  return includeCost ? EXPORT_COLUMNS['slow-stock'] : EXPORT_COLUMNS['slow-stock'].filter((column) => column !== 'valueBase')
 }
 
 function positiveInteger(value: string | undefined): number | undefined {
@@ -75,6 +111,7 @@ const defaultStockPositionExportDeps: StockPositionExportDeps = {
   getNegativeStockReport,
   getInventoryAgingReport,
   getDeadStockReport,
+  getSlowStockReport,
   loadMpnByProductId,
 }
 
@@ -88,12 +125,14 @@ export async function getStockPositionExportResponse(
   const denied = resolvedDeps.accessDenied(session)
   if (denied) return denied
 
+  // Stock value and unit cost are cost figures: only inventory.prices roles get them, in the data and in the export columns.
+  const includeCost = canViewStockValue(session.user.role)
   const type = req.nextUrl.searchParams.get('type') ?? 'stock-on-hand'
   const date = new Date().toISOString().slice(0, 10)
 
   switch (type) {
     case 'stock-on-hand': {
-      const report = await resolvedDeps.getStockOnHandReport(stockPositionFilters(req), { paginate: false })
+      const report = await resolvedDeps.getStockOnHandReport(stockPositionFilters(req, includeCost), { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
       const mpnByProductId = await resolvedDeps.loadMpnByProductId(report.rows.map((r) => r.productId))
@@ -110,21 +149,20 @@ export async function getStockPositionExportResponse(
         quantity: r.quantity,
         reservedQty: r.reservedQty,
         availableQty: r.availableQty,
-        unitCostBase: r.unitCostBase ?? '',
-        totalValueBase: r.totalValueBase,
+        ...(includeCost ? { unitCostBase: r.unitCostBase ?? '', totalValueBase: r.totalValueBase ?? '' } : {}),
         reservationQtySource: r.reservationQtySource,
         reservationSnapshotDate: r.reservationSnapshotDate ?? '',
         reservationSourceCount: r.reservationSourceCount ?? 'unknown',
       }))
-      return csvResponse(
-        toCsv(data, STOCK_ON_HAND_CSV_HEADERS),
+      return csvResponseFor(req, 
+        toCsv(data, columnsFor(STOCK_ON_HAND_CSV_HEADERS, includeCost)),
         `stock-on-hand-${date}.csv`,
         { asOf: report.asOf, source: report.source, generatedAt: report.generatedAt },
       )
     }
 
     case 'stock-allocations': {
-      const report = await resolvedDeps.getStockAllocationReport(stockPositionFilters(req), { paginate: false })
+      const report = await resolvedDeps.getStockAllocationReport(stockPositionFilters(req, includeCost), { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
       const mpnByProductId = await resolvedDeps.loadMpnByProductId(report.rows.map((r) => r.productId))
@@ -146,7 +184,7 @@ export async function getStockPositionExportResponse(
         stockLevelReservedQty: r.stockLevelReservedQty,
         driftQty: r.driftQty,
       }))
-      return csvResponse(
+      return csvResponseFor(req, 
         toCsv(data, ['sku', 'mpn', 'productName', 'productType', 'category', 'warehouseCode', 'warehouseName', 'source', 'referenceId', 'referenceLabel', 'expectedDate', 'ageBucket', 'stockUnit', 'reservedQty', 'stockLevelReservedQty', 'driftQty']),
         `stock-allocations-${date}.csv`,
         { generatedAt: report.generatedAt },
@@ -154,7 +192,7 @@ export async function getStockPositionExportResponse(
     }
 
     case 'negative-stock': {
-      const report = await resolvedDeps.getNegativeStockReport(stockPositionFilters(req), { paginate: false })
+      const report = await resolvedDeps.getNegativeStockReport(stockPositionFilters(req, includeCost), { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
       const mpnByProductId = await resolvedDeps.loadMpnByProductId(report.rows.map((r) => r.productId))
@@ -174,7 +212,7 @@ export async function getStockPositionExportResponse(
         lastMovementAt: r.lastMovementAt ?? '',
         movementCount: r.movementCount,
       }))
-      return csvResponse(
+      return csvResponseFor(req, 
         toCsv(data, ['sku', 'mpn', 'productName', 'productType', 'category', 'warehouseCode', 'warehouseName', 'stockUnit', 'status', 'currentQty', 'minimumQty', 'firstNegativeAt', 'lastMovementAt', 'movementCount']),
         `negative-stock-${date}.csv`,
         { dateFrom: report.dateFrom, dateTo: report.dateTo, generatedAt: report.generatedAt },
@@ -182,12 +220,12 @@ export async function getStockPositionExportResponse(
     }
 
     case 'inventory-aging': {
-      const report = await resolvedDeps.getInventoryAgingReport(stockPositionFilters(req), { paginate: false }).catch((error: unknown) => {
+      const report = await resolvedDeps.getInventoryAgingReport(stockPositionFilters(req, includeCost), { paginate: false }).catch((error: unknown) => {
         if (error instanceof InventoryHealthSourceLimitError) return error
         throw error
       })
       if (report instanceof InventoryHealthSourceLimitError) {
-        return NextResponse.json({ error: report.message }, { status: 413 })
+        return sourceLimitCsvResponse(report, columnsFor(EXPORT_COLUMNS['inventory-aging'], includeCost), `inventory-aging-${date}.csv`)
       }
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
@@ -206,19 +244,19 @@ export async function getStockPositionExportResponse(
         minAgeDays: r.minAgeDays,
         maxAgeDays: r.maxAgeDays ?? '',
         qty: r.qty,
-        valueBase: r.valueBase,
+        ...(includeCost ? { valueBase: r.valueBase ?? '' } : {}),
         source: r.source,
       }))
-      return csvResponse(toCsv(data, ['sku', 'mpn', 'productName', 'productType', 'category', 'suppliers', 'warehouseCode', 'warehouseName', 'stockUnit', 'bucket', 'minAgeDays', 'maxAgeDays', 'qty', 'valueBase', 'source']), `inventory-aging-${date}.csv`)
+      return csvResponseFor(req, toCsv(data, columnsFor(EXPORT_COLUMNS['inventory-aging'], includeCost)), `inventory-aging-${date}.csv`)
     }
 
     case 'dead-stock': {
-      const report = await resolvedDeps.getDeadStockReport(stockPositionFilters(req), { paginate: false }).catch((error: unknown) => {
+      const report = await resolvedDeps.getDeadStockReport(stockPositionFilters(req, includeCost), { paginate: false }).catch((error: unknown) => {
         if (error instanceof InventoryHealthSourceLimitError) return error
         throw error
       })
       if (report instanceof InventoryHealthSourceLimitError) {
-        return NextResponse.json({ error: report.message }, { status: 413 })
+        return sourceLimitCsvResponse(report, columnsFor(EXPORT_COLUMNS['dead-stock'], includeCost), `dead-stock-${date}.csv`)
       }
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
@@ -234,12 +272,55 @@ export async function getStockPositionExportResponse(
         warehouseName: r.warehouseName,
         stockUnit: r.stockUnit,
         qty: r.qty,
-        valueBase: r.valueBase,
+        ...(includeCost ? { valueBase: r.valueBase ?? '' } : {}),
         daysSinceLastSale: r.daysSinceLastSale ?? '',
         lastSaleAt: r.lastSaleAt ?? '',
         firstStockedAt: r.firstStockedAt ?? '',
       }))
-      return csvResponse(toCsv(data, ['sku', 'mpn', 'productName', 'productType', 'category', 'suppliers', 'warehouseCode', 'warehouseName', 'stockUnit', 'qty', 'valueBase', 'daysSinceLastSale', 'lastSaleAt', 'firstStockedAt']), `dead-stock-${date}.csv`)
+      return csvResponseFor(req, toCsv(data, columnsFor(EXPORT_COLUMNS['dead-stock'], includeCost)), `dead-stock-${date}.csv`)
+    }
+
+    case 'slow-stock': {
+      const columns = slowStockColumns(includeCost)
+      const report = await resolvedDeps.getSlowStockReport(slowStockFilters(req, includeCost), { paginate: false }).catch((error: unknown) => {
+        if (error instanceof InventoryHealthSourceLimitError) return error
+        throw error
+      })
+      if (report instanceof InventoryHealthSourceLimitError) {
+        return sourceLimitCsvResponse(report, columns, `slow-stock-${date}.csv`)
+      }
+      const oversized = rejectOversizedExport(report.pageInfo.totalRows)
+      if (oversized) return oversized
+      const mpnByProductId = await resolvedDeps.loadMpnByProductId(report.rows.map((r) => r.productId))
+      const data = report.rows.map((r) => ({
+        sku: r.sku,
+        mpn: mpnByProductId.get(r.productId) ?? '',
+        productName: r.productName,
+        productType: r.productType,
+        category: r.categoryName ?? '',
+        suppliers: r.supplierNames.join('; '),
+        warehouseCode: r.warehouseCode,
+        stockUnit: r.stockUnit,
+        qty: r.qty,
+        ...(includeCost ? { valueBase: r.valueBase ?? '' } : {}),
+        oldestLayerAt: r.oldestLayerAt ?? '',
+        oldestLayerAgeDays: r.oldestLayerAgeDays ?? '',
+        ageBand: r.ageBand ?? '',
+        lastSaleAt: r.lastSaleAt ?? '',
+        daysSinceLastSale: r.daysSinceLastSale ?? '',
+        soldQtyInWindow: r.soldQtyInWindow,
+        ratePer30Days: r.ratePer30Days,
+        monthsOfCover: r.monthsOfCover ?? '',
+        quarantineQty: r.quarantineQty ?? '',
+      }))
+      // Switch return_condition_check_enabled: a quarantineQty column is added only when some row holds quarantine stock, so an
+      // export with the switch off (or no quarantine stock) has exactly the columns of before.
+      const exportColumns = report.rows.some((r) => r.quarantineQty) ? [...columns, 'quarantineQty'] : columns
+      return csvResponseFor(req, toCsv(data, exportColumns), `slow-stock-${date}.csv`, {
+        generatedAt: report.generatedAt,
+        rateWindowDateFrom: report.rateWindowDateFrom,
+        rateWindowDateTo: report.rateWindowDateTo,
+      })
     }
 
     default:

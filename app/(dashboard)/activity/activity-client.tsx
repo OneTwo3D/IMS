@@ -18,7 +18,10 @@ import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
 import { getActivityLogs, type ActivityLogRow } from '@/app/actions/activity-log'
+import { actorLabel } from '@/lib/mobile/scanner-actor'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
+import { minutesSince, useNow } from '@/lib/react/use-now'
+import { supersedingRemedyForStoredIncident } from '@/lib/domain/accounting/unrecorded-posted-document'
 
 const LEVEL_TABS = [
   { key: null, label: 'All' },
@@ -60,6 +63,7 @@ type Props = {
 
 export function ActivityClient({ initialRows, initialTotal, availableTags }: Props) {
   const formatDateTime = useFormatDateTime()
+  const now = useNow()
   const [rows, setRows] = useState(initialRows)
   const [total, setTotal] = useState(initialTotal)
   const [isPending, startTransition] = useTransition()
@@ -131,8 +135,7 @@ export function ActivityClient({ initialRows, initialTotal, availableTags }: Pro
   }
 
   function relativeTime(iso: string) {
-    const diff = Date.now() - new Date(iso).getTime()
-    const mins = Math.floor(diff / 60000)
+    const mins = minutesSince(iso, now)
     if (mins < 1) return 'just now'
     if (mins < 60) return `${mins}m ago`
     const hrs = Math.floor(mins / 60)
@@ -260,8 +263,24 @@ export function ActivityClient({ initialRows, initialTotal, availableTags }: Pro
                       {row.tag}
                     </Badge>
                   </TableCell>
-                  <TableCell>{row.description}</TableCell>
-                  <TableCell className="text-muted-foreground">{row.userName ?? 'System'}</TableCell>
+                  <TableCell>
+                    {row.description}
+                    {/*
+                      THE REMEDY THIS VERSION WOULD WRITE, WHEN THE STORED ONE IS NOT IT (o3d-batch-ret
+                      r13). An unrecorded-posted-document record is rendered once and stored, and is
+                      exempt from retention and from the factory reset — so a record written by an older
+                      binary keeps that binary's remedy for ever, including the one that told an operator
+                      to open a bill this record never named. This prints the current one beside it, and
+                      prints nothing at all when the stored text already contains it.
+                    */}
+                    {supersedingRemedyForStoredIncident(row) && (
+                      <p className="mt-1.5 text-xs font-medium">
+                        THIS RECORD WAS WRITTEN BY AN EARLIER VERSION OF IMS. WHERE THE TWO DISAGREE, THIS
+                        IS THE REMEDY THIS VERSION WRITES: {supersedingRemedyForStoredIncident(row)}
+                      </p>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-muted-foreground">{actorLabel(row.userName, row.metadata)}</TableCell>
                 </TableRow>
                 {expandedId === row.id && row.metadata != null && (
                   <TableRow className="bg-muted/20">

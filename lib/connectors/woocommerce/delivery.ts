@@ -7,7 +7,11 @@ import { connectorFetch } from '@/lib/security/connector-fetch'
 import { getWcCredentials } from './api'
 import type { DeliveryStatus } from '../types'
 
-export async function getWcDeliveryStatus(externalOrderId: number): Promise<DeliveryStatus | null> {
+/**
+ * `strictDeliveredOnly`: for an order with no tracking number, only the Woo status `delivered` counts. The usual
+ * `completed` => delivered fallback must not apply there: IMS completes the Woo order itself when it ships it.
+ */
+export async function getWcDeliveryStatus(externalOrderId: number, opts: { strictDeliveredOnly?: boolean } = {}): Promise<DeliveryStatus | null> {
   try {
     const creds = await getWcCredentials()
     if (!creds) return null
@@ -36,7 +40,15 @@ export async function getWcDeliveryStatus(externalOrderId: number): Promise<Deli
       carrier = first.tracking_provider
     }
 
-    const status = trackshipStatus?.value ?? (order.status === 'completed' ? 'delivered' : null)
+    // A Woo order status of `delivered` (set by the TrackShip plugin or by hand) is delivery
+    // evidence in its own right and wins over a stale `_trackship_status`. It is only a signal:
+    // checkDeliveryStatus() asks about orders IMS already holds as SHIPPED, so it can advance
+    // SHIPPED -> DELIVERED and never forces DELIVERED onto an order IMS has not shipped.
+    const status = order.status === 'delivered'
+      ? 'delivered'
+      : opts.strictDeliveredOnly
+        ? null
+        : (trackshipStatus?.value ?? (order.status === 'completed' ? 'delivered' : null))
     if (!status) return null
 
     return {
@@ -50,12 +62,12 @@ export async function getWcDeliveryStatus(externalOrderId: number): Promise<Deli
   }
 }
 
-export async function getWcDeliveryStatusForSalesOrder(orderId: string): Promise<DeliveryStatus | null> {
+export async function getWcDeliveryStatusForSalesOrder(orderId: string, opts: { strictDeliveredOnly?: boolean } = {}): Promise<DeliveryStatus | null> {
   const link = await db.shoppingOrderLink.findFirst({
     where: { connector: 'woocommerce', orderId },
     select: { externalOrderId: true },
   })
 
   if (!link?.externalOrderId) return null
-  return getWcDeliveryStatus(Number(link.externalOrderId))
+  return getWcDeliveryStatus(Number(link.externalOrderId), opts)
 }

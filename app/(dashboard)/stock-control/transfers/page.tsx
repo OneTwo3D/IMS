@@ -1,33 +1,33 @@
 import type { Metadata } from 'next'
-import { getMintsoftTransferAsnStates } from '@/app/actions/mintsoft-sync'
+import { getWmsTransferAsnStates } from '@/app/actions/wms-asn'
 import { getWarehouses, getScopedStockLevelMap } from '@/app/actions/stock'
-import { listProducts } from '@/app/actions/products'
+import { getPickerProductsByIds } from '@/app/actions/product-picker'
 import { getTransfers } from '@/app/actions/transfers'
+import { db } from '@/lib/db'
+import { listSkipWmsGoodsInPairs } from '@/lib/domain/wms/transfer-skip-goods-in'
 import { TransfersClient } from './transfers-client'
 
 export const metadata: Metadata = { title: 'Warehouse Transfers' }
 
-export default async function WarehouseTransfersPage() {
-  const [warehouses, { products }, transfers] = await Promise.all([
+export default async function WarehouseTransfersPage({ searchParams }: { searchParams: Promise<{ transfer?: string | string[] }> }) {
+  // A link to one transfer (see transferHref) names it, so it is loaded however old it is.
+  const { transfer: named } = await searchParams
+  const [warehouses, transfers, skipGoodsInPairs] = await Promise.all([
     getWarehouses(),
-    listProducts({ active: 'true', type: 'ALL', pageSize: 1000 }),
-    getTransfers(),
+    getTransfers(undefined, typeof named === 'string' ? named : undefined),
+    listSkipWmsGoodsInPairs(db),
   ])
+  // Only the products already on a transfer are read here (their images, and their stock for the line table). The dialog's
+  // product search runs on the server as the user types, so the catalogue is never loaded into the page.
+  const lineProductIds = Array.from(new Set(transfers.flatMap((transfer) => transfer.lines.map((line) => line.productId))))
+  const { products: lineProducts } = await getPickerProductsByIds({ ids: lineProductIds, withFigures: false })
+  const productImages = Object.fromEntries(lineProducts.map((product) => [product.id, product.imageUrl]))
   const isStockableProduct = (product: { type: string }) => (
     product.type !== 'VARIABLE' && product.type !== 'NON_INVENTORY' && product.type !== 'KIT'
   )
-  const stockable = products.filter(isStockableProduct)
-  const productById = new Map(products.map((product) => [product.id, product]))
-  const stockProductIds = Array.from(new Set([
-    ...stockable.map((product) => product.id),
-    ...transfers.flatMap((transfer) => transfer.lines.map((line) => line.productId))
-      .filter((productId) => {
-        const product = productById.get(productId)
-        return !product || isStockableProduct(product)
-      }),
-  ]))
-  const [mintsoftAsnStates, stockLevels] = await Promise.all([
-    getMintsoftTransferAsnStates(transfers.map((transfer) => transfer.id)),
+  const stockProductIds = lineProducts.filter(isStockableProduct).map((product) => product.id)
+  const [wmsAsnStates, stockLevels] = await Promise.all([
+    getWmsTransferAsnStates(transfers.map((transfer) => transfer.id)),
     getScopedStockLevelMap({
       productIds: stockProductIds,
       warehouseIds: Array.from(new Set([
@@ -40,10 +40,11 @@ export default async function WarehouseTransfersPage() {
   return (
     <TransfersClient
       warehouses={warehouses}
-      products={stockable}
+      productImages={productImages}
       initialTransfers={transfers}
-      mintsoftAsnStates={mintsoftAsnStates}
+      wmsAsnStates={wmsAsnStates}
       stockLevels={stockLevels}
+      skipGoodsInPairs={skipGoodsInPairs}
     />
   )
 }

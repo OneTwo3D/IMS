@@ -1,14 +1,20 @@
 'use server'
 
-import {
-  getXeroDailyBatchHistory,
-  getXeroDailyBatchPreview,
-  refreshXeroDailyBatchPreview,
-  type DailyBatchHistoryDay,
-  type DailyBatchPreview,
+import { getActiveAccountingConnectorInfo } from '@/lib/accounting'
+import { requirePermission } from '@/lib/auth/server'
+import type {
+  DailyBatchHistoryDay,
+  DailyBatchPreview,
 } from '@/app/actions/xero-daily-batch'
 
-export type AccountingBatchPreview = DailyBatchPreview
+/**
+ * Generic daily-batch preview. `groupBPreviewed` is `false` when the active
+ * connector does not yet compute a group-B (shipment revenue + COGS) preview
+ * (a connector whose group B preview is deferred — 2t0q): the UI must then NOT treat a zero
+ * group B as "nothing pending", since the batch still posts B at run time.
+ * Omitted/undefined means group B is previewed normally (Xero).
+ */
+export type AccountingBatchPreview = DailyBatchPreview & { groupBPreviewed?: boolean }
 
 export type AccountingBatchHistoryEntry = {
   id: string
@@ -21,6 +27,14 @@ export type AccountingBatchHistoryEntry = {
   externalTransactionId: string | null
   errorMessage: string | null
   retryCount: number
+  /**
+   * Codex round 6: the row's STANDING, so a SYNCED row an operator settled is not shown as if the ledger confirmed it.
+   * `standingLabel` is null for a confirmed or queued row (the status says it all); `standingDetail` is the tooltip.
+   */
+  standingLabel?: string | null
+  standingDetail?: string
+  /** o3d-e2mz: the attempt this row is on, for the panel's per-row retry. Absent for connectors that stamp none. */
+  attemptRevision?: number
   lines: Array<{ accountCode: string; description: string; debit: number; credit: number }>
 }
 
@@ -46,6 +60,9 @@ function mapHistoryEntry(
     externalTransactionId: entry.externalTransactionId,
     errorMessage: entry.errorMessage,
     retryCount: entry.retryCount,
+    attemptRevision: entry.attemptRevision,
+    standingLabel: entry.standingLabel,
+    standingDetail: entry.standingDetail,
     lines: entry.lines,
   }
 }
@@ -59,19 +76,74 @@ function mapHistoryDay(day: DailyBatchHistoryDay): AccountingBatchHistoryDay {
   }
 }
 
+// Daily-batch preview/history are connector-owned read surfaces: each queries
+// its own connector's DAILY_BATCH_* sync logs and settings. Xero
+// provides one; connectors without a surface get an honest empty result
+// rather than bleeding another connector's batch data into the UI. The
+// daily-batch *poster* still runs per active connector via
+// /api/cron/accounting-daily-batch.
+function emptyAccountingBatchPreview(): AccountingBatchPreview {
+  return {
+    generatedAt: new Date().toISOString(),
+    cachedFor: 0,
+    groupA1: { orderCount: 0, totalRevenue: 0, orders: [] },
+    groupA2: { orderCount: 0, totalCost: 0, orders: [] },
+    groupB: { shipmentCount: 0, totalRevenue: 0, totalCogs: 0, shipments: [] },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Connector dispatchers (o3d-512h)
+//
+// Same shape, and the same defect, as the accounting-sync.ts dispatchers: these
+// resolve the active connector and hand off to a guarded daily-batch action, and
+// the `accounting-batch.ts:*` allowlist entry justified having no guard of their
+// own with "connector facade -> guarded daily-batch actions".
+//
+// That was false on the fall-through path. When NEITHER connector is active each
+// of these answers from this module — `emptyAccountingBatchPreview()` / `[]` —
+// so there is no delegate and therefore no guard, and getActiveAccountingConnectorInfo
+// (a database-backed plugin-state read) has already run on behalf of a principal
+// that may not read anything here.
+//
+// Every branch's delegate agrees on requirePermission('sync')
+// (xero-daily-batch.ts today), so this is an exact
+// match rather than a choice: ADMIN and MANAGER keep every path they had, and
+// WAREHOUSE / FINANCE / READONLY / SUPPLIER lose a fall-through answer and a
+// plugin-state read they could never have used.
+// ---------------------------------------------------------------------------
+
 export async function getAccountingBatchPreview(
   opts?: { force?: boolean },
 ): Promise<AccountingBatchPreview> {
-  return getXeroDailyBatchPreview(opts)
+  await requirePermission('sync')
+  const connector = await getActiveAccountingConnectorInfo()
+  if (connector?.id === 'xero') {
+    const { getXeroDailyBatchPreview } = await import('@/app/actions/xero-daily-batch')
+    return getXeroDailyBatchPreview(opts)
+  }
+  return emptyAccountingBatchPreview()
 }
 
 export async function getAccountingBatchHistory(
   days = 30,
 ): Promise<AccountingBatchHistoryDay[]> {
-  const rows = await getXeroDailyBatchHistory(days)
-  return rows.map(mapHistoryDay)
+  await requirePermission('sync')
+  const connector = await getActiveAccountingConnectorInfo()
+  if (connector?.id === 'xero') {
+    const { getXeroDailyBatchHistory } = await import('@/app/actions/xero-daily-batch')
+    const rows = await getXeroDailyBatchHistory(days)
+    return rows.map(mapHistoryDay)
+  }
+  return []
 }
 
 export async function refreshAccountingBatchPreview(): Promise<AccountingBatchPreview> {
-  return refreshXeroDailyBatchPreview()
+  await requirePermission('sync')
+  const connector = await getActiveAccountingConnectorInfo()
+  if (connector?.id === 'xero') {
+    const { refreshXeroDailyBatchPreview } = await import('@/app/actions/xero-daily-batch')
+    return refreshXeroDailyBatchPreview()
+  }
+  return emptyAccountingBatchPreview()
 }

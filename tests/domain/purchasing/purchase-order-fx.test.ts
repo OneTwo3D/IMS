@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
-  PURCHASE_ORDER_FX_OVERRIDE_TOLERANCE,
   resolvePurchaseOrderFxRateToBase,
 } from '@/lib/domain/purchasing/purchase-order-fx'
 import {
@@ -11,50 +10,37 @@ import {
   rebasePurchaseOrderStoredBaseAmountsWithParentUpdate,
   type PurchaseOrderFxRebaseTransactionDb,
 } from '@/lib/domain/purchasing/purchase-order-fx-rebase'
+import { fakeFxClient } from '@/tests/helpers/fx-fake-client'
 import { updatePurchaseOrderFxRateOnly } from '@/lib/domain/purchasing/purchase-order-fx-update'
 
 function createClient(rate: number | null) {
-  return {
-    fxRate: {
-      findFirst: async () => rate == null
-        ? null
-        : { rate, fetchedAt: new Date('2026-06-10T00:00:00.000Z') },
-    },
-  }
+  return fakeFxClient(rate == null ? [] : [{ fromCurrency: 'GBP', toCurrency: 'EUR', rate, fetchedAt: new Date('2026-06-10T00:00:00.000Z') }])
 }
 
-test('purchase-order FX resolver defaults to the latest stored rate when input is missing', async () => {
-  const resolved = await resolvePurchaseOrderFxRateToBase(createClient(1.18) as never, {
-    currency: 'EUR',
-    baseCurrency: 'GBP',
-    asOf: new Date('2026-06-11T00:00:00.000Z'),
-    inputRateToBase: undefined,
-  })
+const ASOF = new Date('2026-06-11T00:00:00.000Z')
 
-  assert.equal(resolved, 1.18)
+// [mutation: re-add an input-rate parameter that wins over the table, or a tolerance band that lets a near rate through]
+test('purchase-order FX resolver returns the table rate and has no input rate to prefer: a rate field passed anyway is ignored', async () => {
+  const input = { currency: 'EUR', baseCurrency: 'GBP', asOf: ASOF }
+  assert.equal(await resolvePurchaseOrderFxRateToBase(createClient(1.18) as never, input), 1.18)
+  assert.deepEqual(Object.keys(input).sort(), ['asOf', 'baseCurrency', 'currency'], 'the resolver\'s input has no rate field')
+  for (const stray of [1.18 * 1.01, 1.18 * 1.5, 0.5]) {
+    const resolved = await resolvePurchaseOrderFxRateToBase(createClient(1.18) as never, { ...input, inputRateToBase: stray } as never)
+    assert.equal(resolved, 1.18, `a near (${stray}) or far rate is never stored`)
+  }
 })
 
-test('purchase-order FX resolver accepts manual overrides inside the tolerance band', async () => {
-  const resolved = await resolvePurchaseOrderFxRateToBase(createClient(1.18) as never, {
-    currency: 'EUR',
-    baseCurrency: 'GBP',
-    asOf: new Date('2026-06-11T00:00:00.000Z'),
-    inputRateToBase: 1.18 * (1 + PURCHASE_ORDER_FX_OVERRIDE_TOLERANCE - 0.0001),
-  })
-
-  assert.equal(resolved, 1.18 * (1 + PURCHASE_ORDER_FX_OVERRIDE_TOLERANCE - 0.0001))
-})
-
-test('purchase-order FX resolver rejects stale or mistyped manual overrides outside the tolerance band', async () => {
-  await assert.rejects(
-    () => resolvePurchaseOrderFxRateToBase(createClient(1.18) as never, {
-      currency: 'EUR',
-      baseCurrency: 'GBP',
-      asOf: new Date('2026-06-11T00:00:00.000Z'),
-      inputRateToBase: 1.40,
-    }),
-    /differs by 18\.64% from the latest GBP rate 1\.18/,
-  )
+// [mutation: pick the first row, the highest fetchedAt overall (ignoring asOf), or ignore manualOverride rows]
+test('purchase-order FX resolver: the latest row on or before the instant wins, so a manual override row (the latest) wins, and clearing it (a newer row) restores the feed', async () => {
+  const rows = [
+    { fromCurrency: 'GBP', toCurrency: 'EUR', rate: 1.18, fetchedAt: new Date('2026-06-01T06:00:00.000Z'), source: 'frankfurter', manualOverride: false },
+    { fromCurrency: 'GBP', toCurrency: 'EUR', rate: 1.30, fetchedAt: new Date('2026-06-05T09:00:00.000Z'), source: 'manual', manualOverride: true },
+  ]
+  const at = (iso: string) => resolvePurchaseOrderFxRateToBase(fakeFxClient(rows) as never, { currency: 'EUR', baseCurrency: 'GBP', asOf: new Date(iso) })
+  assert.equal(await at('2026-06-04T00:00:00.000Z'), 1.18, 'before the pin: the feed rate')
+  assert.equal(await at('2026-06-11T00:00:00.000Z'), 1.30, 'the admin\'s pinned override is the latest row, so it IS the rate')
+  const cleared = [...rows, { fromCurrency: 'GBP', toCurrency: 'EUR', rate: 1.19, fetchedAt: new Date('2026-06-08T06:00:00.000Z'), source: 'frankfurter', manualOverride: false }]
+  assert.equal(await resolvePurchaseOrderFxRateToBase(fakeFxClient(cleared) as never, { currency: 'EUR', baseCurrency: 'GBP', asOf: ASOF }), 1.19, 'a newer non-override row clears the pin')
 })
 
 test('purchase-order FX resolver requires a stored non-base-currency rate', async () => {
@@ -74,7 +60,7 @@ test('purchase-order FX resolver forces base-currency purchase orders to rate 1'
     baseCurrency: 'GBP',
     asOf: new Date('2026-06-11T00:00:00.000Z'),
     inputRateToBase: 1.40,
-  })
+  } as never)
 
   assert.equal(resolved, 1)
 })
@@ -215,14 +201,40 @@ function cloneRebaseState(state: RebaseTestState): RebaseTestState {
   }
 }
 
+/**
+ * The ORDER in which the transaction touched things, so a test can assert the parent lock came before
+ * any child write (o3d-6nd55 r3). Round 3 of o3d-6nd55 found three writers of `purchase_orders` and its
+ * two cost-row children taking the CHILDREN FIRST, which deadlocks against the WMS alignment's
+ * parent-then-children order. This one — the fx rebase — is fixed by
+ * `lockPurchaseOrdersWithCostRows` inside `rebasePurchaseOrderStoredBaseAmountsWithParentUpdate`, and
+ * this trace is what stops the fix being removed silently.
+ */
 function createTransactionalRebaseDb(
   state: RebaseTestState,
   options: { throwOnParentUpdate?: boolean } = {},
 ) {
+  const trace: string[] = []
   return {
+    trace,
     $transaction: async <T>(fn: (tx: PurchaseOrderFxRebaseTransactionDb<RebaseTestState['purchaseOrder']>) => Promise<T>) => {
       const txState = cloneRebaseState(state)
       const tx: PurchaseOrderFxRebaseTransactionDb<RebaseTestState['purchaseOrder']> = {
+        // The lock statements the helper issues. Recorded, not just accepted: `$queryRaw` became a
+        // REQUIRED member of this type precisely so the lock is taken inside the writing function, and a
+        // double that swallowed it would hide the fix being deleted.
+        $queryRaw: (async (strings: unknown, ...values: unknown[]) => {
+          const sql = Array.isArray(strings) ? (strings as string[]).join('?') : String(strings)
+          const table = /purchase_order_lines/.test(sql)
+            ? 'purchase_order_lines'
+            : /freight_cost_lines/.test(sql)
+              ? 'freight_cost_lines'
+              : /purchase_orders/.test(sql)
+                ? 'purchase_orders'
+                : 'other'
+          trace.push(`lock:${table}`)
+          void values
+          return []
+        }) as PurchaseOrderFxRebaseTransactionDb<RebaseTestState['purchaseOrder']>['$queryRaw'],
         purchaseOrderLine: {
           findMany: async () => txState.lines.map((line) => ({
             id: line.id,
@@ -231,6 +243,7 @@ function createTransactionalRebaseDb(
             taxForeign: line.taxForeign,
           })),
           update: async ({ where, data }) => {
+            trace.push('write:purchase_order_lines')
             const line = txState.lines.find((candidate) => candidate.id === where.id)
             assert.ok(line)
             Object.assign(line, data)
@@ -243,6 +256,7 @@ function createTransactionalRebaseDb(
             amountForeign: line.amountForeign,
           })),
           update: async ({ where, data }) => {
+            trace.push('write:freight_cost_lines')
             const line = txState.freightCostLines.find((candidate) => candidate.id === where.id)
             assert.ok(line)
             Object.assign(line, data)
@@ -251,6 +265,7 @@ function createTransactionalRebaseDb(
         },
         purchaseOrder: {
           update: async ({ data }) => {
+            trace.push('write:purchase_orders')
             if (options.throwOnParentUpdate) {
               throw new Error('parent update failed')
             }
@@ -295,8 +310,9 @@ test('purchase-order FX rebase commits child and parent base updates in one tran
     ],
   }
 
+  const transactionalDb = createTransactionalRebaseDb(state)
   const po = await rebasePurchaseOrderStoredBaseAmountsWithParentUpdate(
-    createTransactionalRebaseDb(state),
+    transactionalDb,
     'po-1',
     {
       subtotalForeign: '120',
@@ -320,6 +336,39 @@ test('purchase-order FX rebase commits child and parent base updates in one tran
   assert.equal(state.lines[0]?.totalBase, 83.3333)
   assert.equal(state.lines[0]?.taxBase, 16.6667)
   assert.equal(state.freightCostLines[0]?.amountBase, 10)
+
+  // ─── o3d-6nd55 r3: THE PARENT IS LOCKED BEFORE ANY CHILD IS WRITTEN ───
+  //
+  // This rebase used to write the lines and the freight cost lines and only then update the parent
+  // order, i.e. it acquired the CHILDREN and then wanted the PARENT. The WMS stock-sync alignment
+  // takes them the other way round — it must, since it has to hold the parent before it can trust
+  // what its cost rows say — so the pair was a deadlock: PostgreSQL aborts one side, failing either an
+  // operator's fx edit or a SKU's alignment. Found by the writer census in
+  // lib/domain/wms/transfer-asn-lock-order.ts, which round 3 required after two examples turned out
+  // not to be every participant.
+  //
+  // WHAT THIS ASSERTS, AND WHAT IT DOES NOT. It asserts the ACQUISITION ORDER inside this function
+  // against a recording double: the three lock statements come first, `purchase_orders` first of all,
+  // and every write follows them. It does NOT prove the absence of a deadlock against a real
+  // PostgreSQL — that is what
+  // tests/concurrency/mintsoft-align-up-stock-receipt-journal.concurrent.test.ts's interleaving arm
+  // does, on real row locks, for the freight-cost-edit path. This one is the cheap universal check
+  // that the lock has not simply been deleted.
+  const trace = transactionalDb.trace
+  console.log(`[o3d-6nd55 r3] fx rebase acquisition trace: ${JSON.stringify(trace)}`)
+  const firstWrite = trace.findIndex((entry) => entry.startsWith('write:'))
+  const parentLock = trace.indexOf('lock:purchase_orders')
+  assert.notEqual(parentLock, -1, 'the parent order must be locked at all — the lock statement is absent')
+  assert.notEqual(firstWrite, -1, 'PRECONDITION: the rebase must have written something, or this proves nothing')
+  assert.ok(
+    parentLock < firstWrite,
+    `the parent lock must precede every child write; trace was ${JSON.stringify(trace)}`,
+  )
+  assert.deepEqual(
+    trace.slice(0, 3),
+    ['lock:purchase_orders', 'lock:purchase_order_lines', 'lock:freight_cost_lines'],
+    'and the three locks must be taken in the one documented order, parent first',
+  )
 })
 
 test('purchase-order FX rebase rolls back child base updates when parent update fails', async () => {
@@ -392,7 +441,7 @@ test('purchase-order FX rebase rolls back child base updates when parent update 
 
 test('purchase-order rate-only update re-resolves stored FX rate and persists rebased values', async () => {
   const asOf = new Date('2026-06-11T12:00:00.000Z')
-  const fxRateQueries: unknown[] = []
+  const fx = fakeFxClient([{ fromCurrency: 'GBP', toCurrency: 'EUR', rate: 1.18, fetchedAt: new Date('2026-06-11T00:00:00.000Z') }])
   const state: RebaseTestState = {
     purchaseOrder: {
       currency: 'GBP',
@@ -419,12 +468,8 @@ test('purchase-order rate-only update re-resolves stored FX rate and persists re
   }
   const db = {
     ...createTransactionalRebaseDb(state),
-    fxRate: {
-      findFirst: async (args: unknown) => {
-        fxRateQueries.push(args)
-        return { rate: 1.18, fetchedAt: new Date('2026-06-11T00:00:00.000Z') }
-      },
-    },
+    fxRate: fx.fxRate as never,
+    setting: fx.setting as never,
   }
 
   const po = await updatePurchaseOrderFxRateOnly(
@@ -445,16 +490,9 @@ test('purchase-order rate-only update re-resolves stored FX rate and persists re
     },
   )
 
-  assert.deepEqual(fxRateQueries, [
-    {
-      where: {
-        fromCurrency: 'GBP',
-        toCurrency: 'EUR',
-        fetchedAt: { lte: asOf },
-      },
-      orderBy: { fetchedAt: 'desc' },
-      select: { rate: true, fetchedAt: true },
-    },
+  // the central lookup's query: latest fetchedAt per currency on or before asOf, base GBP, then the rows at that instant
+  assert.deepEqual(fx.calls.filter((c) => c.op === 'fxRate.groupBy').map((c) => (c.args as { where: unknown }).where), [
+    { fromCurrency: 'GBP', toCurrency: { in: ['EUR'] }, fetchedAt: { lte: asOf } },
   ])
   assert.deepEqual(po, {
     currency: 'EUR',

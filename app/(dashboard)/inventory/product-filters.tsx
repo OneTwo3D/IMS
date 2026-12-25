@@ -3,6 +3,8 @@
 import { useRouter, usePathname } from 'next/navigation'
 import { useTransition, useCallback, useState, useEffect } from 'react'
 import { Search, Settings2 } from 'lucide-react'
+import { useSavedColumns } from '@/lib/react/use-saved-columns'
+import { SAVED_COLUMNS_KEYS, resolveColumnVisibility } from '@/lib/ui/saved-columns'
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import { Button } from '@/components/ui/button'
@@ -12,7 +14,7 @@ import {
   DropdownMenuContent,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { ALL_COLUMNS, STORAGE_KEY, COLS_CHANGED_EVENT, defaultVisibility } from '@/components/inventory/product-columns'
+import { ALL_COLUMNS, defaultVisibility } from '@/components/inventory/product-columns'
 import type { ColKey } from '@/components/inventory/product-columns'
 
 type Props = {
@@ -23,31 +25,24 @@ type Props = {
   supplierId?: string
   productCategories: { id: string; name: string; parentId: string | null; path: string }[]
   supplierOptions: { id: string; name: string }[]
+  /** inventory.prices: offers the COGS Value column in the column picker. */
+  canSeeStockValue?: boolean
+  /** This browser's saved column choice, read from its cookie by the page. */
+  savedColumns?: string | null
 }
 
-export function ProductFilters({ search, type, lifecycleStatus, categoryId, supplierId, productCategories, supplierOptions }: Props) {
+export function ProductFilters({ search, type, lifecycleStatus, categoryId, supplierId, productCategories, supplierOptions, canSeeStockValue = false, savedColumns = null }: Props) {
   const router = useRouter()
   const pathname = usePathname()
   const [isPending, startTransition] = useTransition()
 
-  // Column picker state (lazy init from localStorage)
-  const [visible, setVisible] = useState<Record<ColKey, boolean>>(() => {
-    if (typeof window === 'undefined') return defaultVisibility
-    try {
-      const stored = localStorage.getItem(STORAGE_KEY)
-      if (stored) return JSON.parse(stored)
-    } catch { /* ignore */ }
-    return defaultVisibility
-  })
+  // Column picker state, shared with the table through the saved choice
+  const [storedCols, saveCols] = useSavedColumns(SAVED_COLUMNS_KEYS.products, savedColumns)
+  const visible = resolveColumnVisibility(defaultVisibility(), storedCols)
   const [searchValue, setSearchValue] = useState(() => search ?? '')
 
   function toggleCol(key: ColKey, value: boolean) {
-    const next = { ...visible, [key]: value }
-    setVisible(next)
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
-      window.dispatchEvent(new Event(COLS_CHANGED_EVENT))
-    } catch { /* noop */ }
+    saveCols({ ...visible, [key]: value })
   }
 
   const update = useCallback(
@@ -168,7 +163,6 @@ export function ProductFilters({ search, type, lifecycleStatus, categoryId, supp
                 variant="outline"
                 size="sm"
                 className="h-8"
-                aria-label="Column settings"
               />
             }
           >
@@ -176,7 +170,7 @@ export function ProductFilters({ search, type, lifecycleStatus, categoryId, supp
             Columns
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-56">
-            {ALL_COLUMNS.map((c) => (
+            {ALL_COLUMNS.filter((c) => canSeeStockValue || c.key !== 'inventoryValue').map((c) => (
               <DropdownMenuCheckboxItem
                 key={c.key}
                 checked={!!visible[c.key]}

@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useTransition, useEffect, useCallback } from 'react'
+import { useState, useTransition, useEffect, useCallback, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import {
   Search, Plus, Download, Filter, ChevronLeft, ChevronRight,
@@ -31,13 +31,16 @@ import {
   type SupplierOption,
 } from '@/app/actions/manufacturing'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
+import { buildGuardedCsv } from '@/lib/csv-escape'
+import { getCurrencies, type CurrencyRow } from '@/app/actions/currencies'
+import { useBaseCurrency } from '@/components/providers/base-currency-provider'
+import { decideCurrencyDefault, missingRateBackstop } from '@/lib/domain/manufacturing/supplier-currency-default'
+import { useFormFxRate } from '@/components/currencies/use-form-fx-rate'
+import { FxRateInput, FxRateNotice } from '@/components/currencies/fx-rate-field'
+import { FX_RATE_CHANGED_MO_FORM_MESSAGE, fxBlocksSubmit, isFxRateChangedError, usableRate } from '@/lib/currencies/form-fx-rate'
+import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
+import { StatusBadge } from '@/components/ui/status-badge'
 
-const STATUS_BADGE: Record<string, string> = {
-  DRAFT: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
-  IN_PROGRESS: 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300',
-  COMPLETED: 'bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-300',
-  CANCELLED: 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300',
-}
 
 const STATUS_OPTIONS = ['ALL', 'DRAFT', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'] as const
 const TYPE_OPTIONS = ['ALL', 'ASSEMBLY', 'DISASSEMBLY'] as const
@@ -100,11 +103,11 @@ export function ManufacturingClient({ initialRows, initialTotal }: Props) {
   function handlePage(p: number) { setPage(p); refresh({ p }) }
 
   function handleExport() {
-    const header = 'Reference,Type,SKU,Product,Warehouse,Manufacturer,Planned,Produced,Status,Created'
-    const csv = rows.map((r) =>
-      [r.reference, r.orderType, r.productSku, `"${r.productName}"`, r.warehouseName, r.manufacturerName ?? '', r.qtyPlanned, r.qtyProduced, r.status, r.createdAt.slice(0, 10)].join(',')
-    )
-    const blob = new Blob([header + '\n' + csv.join('\n')], { type: 'text/csv' })
+    const header = ['Reference', 'Type', 'SKU', 'Product', 'Warehouse', 'Manufacturer', 'Planned', 'Produced', 'Status', 'Created']
+    const csv = buildGuardedCsv(header, rows.map((r) =>
+      [r.reference, r.orderType, r.productSku, r.productName, r.warehouseName, r.manufacturerName ?? '', r.qtyPlanned, r.qtyProduced, r.status, r.createdAt.slice(0, 10)]
+    ))
+    const blob = new Blob([csv], { type: 'text/csv' })
     const a = document.createElement('a')
     a.href = URL.createObjectURL(blob)
     a.download = `manufacturing-orders-${new Date().toISOString().slice(0, 10)}.csv`
@@ -204,9 +207,7 @@ export function ManufacturingClient({ initialRows, initialTotal }: Props) {
                 <TableCell className="text-right">{r.qtyPlanned}</TableCell>
                 <TableCell className="text-right">{r.qtyProduced}</TableCell>
                 <TableCell>
-                  <Badge variant="secondary" className={`text-xs font-normal ${STATUS_BADGE[r.status] ?? ''}`}>
-                    {r.status.replace('_', ' ')}
-                  </Badge>
+                  <StatusBadge domain="manufacturing" status={r.status} size="sm" />
                 </TableCell>
                 <TableCell className="text-muted-foreground text-xs">{fmtDate(r.createdAt)}</TableCell>
               </TableRow>
@@ -269,6 +270,26 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
   const [scheduledAt, setScheduledAt] = useState('')
   const [notes, setNotes] = useState('')
 
+  // Order currency for foreign-currency cost lines. A new order is in the base currency until a foreign one is chosen and its table rate is read;
+  // the rate is display only, the server stores the fx_rates rate (never an invented 1).
+  const baseCurrency = useBaseCurrency()
+  const [currencies, setCurrencies] = useState<CurrencyRow[]>([])
+  const [currenciesFailed, setCurrenciesFailed] = useState(false)
+  const [currency, setCurrency] = useState(baseCurrency.code)
+  // The currency follows the manufacturer until the user picks one themselves; currencySource is the manufacturer it was last set from.
+  const [currencyTouched, setCurrencyTouched] = useState(false)
+  const [currencySource, setCurrencySource] = useState<string | null>(null)
+  // Why a manufacturer's currency was not applied (its rate is missing), shown under the currency so the revert is not silent.
+  const [currencyNote, setCurrencyNote] = useState<string | null>(null)
+  // Defaulted currencies whose rate came back missing: not defaulted to again (the lookup the table said was usable disagreed).
+  const [rejectedCurrencies, setRejectedCurrencies] = useState<ReadonlySet<string>>(new Set())
+  const { fx, fxFor, load: loadFxRate } = useFormFxRate({ state: 'base' })
+  // The currency the rate in `fx` was requested for. Right after a render-time default the rate is still the previous currency's, so it counts as not loaded.
+  const fxCurrent = (fxFor ?? baseCurrency.code) === currency
+  const fxRate = fx && fxCurrent ? usableRate(fx) : null
+  // A manual manufacturer pick: the late last-manufacturer pre-fill must not overwrite it.
+  const manufacturerPickedRef = useRef(false)
+
   // Computed stock info
   const [maxUnits, setMaxUnits] = useState<number | null>(null)
   const [componentStocks, setComponentStocks] = useState<{ componentId: string; available: number; needed: number }[]>([])
@@ -276,9 +297,12 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
 
   // Load reference data
   useEffect(() => {
+    // Currencies load on their own: a failure there leaves the order in the base currency instead of emptying the whole dialog.
+    getCurrencies(true, { withUsable: true }).then(setCurrencies).catch(() => { setCurrenciesFailed(true) })
     Promise.all([getBomProducts(), getWarehouses(), getSuppliers()]).then(([p, w, s]) => {
       setBomProducts(p)
       setWarehouses(w)
+      setWarehouseId((cur) => cur || pickDefaultWarehouseId(w))
       setSuppliers(s)
       setLoading(false)
     }).catch(() => { setLoading(false) })
@@ -325,9 +349,13 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
   // When product changes, preselect last manufacturer
   useEffect(() => {
     if (!selectedProduct) return
+    // A manufacturer picked for the previous product must not block this product's last-manufacturer pre-fill.
+    manufacturerPickedRef.current = false
+    let cancelled = false
     getLastManufacturer(selectedProduct.id).then((id) => {
-      if (id) setManufacturerId(id)
+      if (!cancelled && id && !manufacturerPickedRef.current) setManufacturerId(id)
     }).catch(() => {})
+    return () => { cancelled = true }
   }, [selectedProduct])
 
   const filteredProducts = bomProducts.filter((p) => {
@@ -339,8 +367,52 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
   const qtyNum = parseInt(qty) || 0
   const stockInsufficient = maxUnits !== null && qtyNum > maxUnits
 
+  function handleCurrencyPick(code: string) {
+    setCurrencyTouched(true)
+    setCurrencySource(null)
+    setCurrencyNote(null)
+    setCurrency(code)
+  }
+
+  // The manufacturer's currency is the natural order currency. It is a default, not a rule: it applies to a manual manufacturer pick and to the
+  // last-manufacturer pre-fill alike (both just set manufacturerId), only while the user has not chosen a currency, and only when picking it
+  // will not block Create (the base currency, or an active currency whose row carries a usable table rate). A manufacturer with no such
+  // currency puts back the base currency the default had replaced.
+  // Adjusted while rendering (like the stock reset above); the rate itself is read by the effect below once the currency has changed.
+  const decision = decideCurrencyDefault({
+    touched: currencyTouched,
+    loading,
+    supplier: manufacturerId ? suppliers.find((s) => s.id === manufacturerId) : undefined,
+    baseCurrency: baseCurrency.code,
+    currencies,
+    rejected: rejectedCurrencies,
+    currency,
+    currencySource,
+  })
+  if (decision.action === 'set') {
+    setCurrency(decision.currency)
+    setCurrencySource(decision.source)
+    setCurrencyNote(null)
+  } else if (decision.action === 'reset') {
+    setCurrency(baseCurrency.code)
+    setCurrencySource(null)
+  } else {
+    // Backstop: a defaulted currency the lookup cannot rate after all goes back to base instead of leaving Create blocked, with a visible note.
+    // A rate that could not be read at all (a transient fault) does not count as "no rate".
+    const backstop = missingRateBackstop({ touched: currencyTouched, currencySource, fxCurrent, fx, currency, baseCurrency: baseCurrency.code })
+    if (backstop) {
+      setRejectedCurrencies(new Set(rejectedCurrencies).add(backstop.reject))
+      setCurrency(baseCurrency.code)
+      setCurrencySource(null)
+      setCurrencyNote(backstop.note)
+    }
+  }
+
+  const baseCode = baseCurrency.code
+  useEffect(() => { loadFxRate(currency, currency === baseCode) }, [currency, baseCode, loadFxRate])
+
   function handleCreate() {
-    if (!selectedProduct || !warehouseId || qtyNum <= 0) return
+    if (!selectedProduct || !warehouseId || qtyNum <= 0 || fxBlocksSubmit(fx) || !fxCurrent) return
     setError(null)
     startTransition(async () => {
       const result = await createManufacturingOrder({
@@ -351,9 +423,14 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
         qtyPlanned: qtyNum,
         scheduledAt: scheduledAt || null,
         notes: notes || null,
+        // Sent only for a foreign currency: a base-currency order sends none, and the server records the organisation's base currency at rate 1.
+        ...(currency !== baseCurrency.code && { currency, expectedFxRate: fxRate ?? undefined }),
       })
       if (result.success) {
         onCreated()
+      } else if (isFxRateChangedError(result.error)) {
+        loadFxRate(currency, currency === baseCurrency.code)
+        setError(FX_RATE_CHANGED_MO_FORM_MESSAGE)
       } else {
         setError(result.error ?? 'Failed to create order.')
       }
@@ -458,7 +535,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
                 >
                   <option value="">Select warehouse...</option>
                   {warehouses.map((w) => (
-                    <option key={w.id} value={w.id}>{w.name} ({w.code})</option>
+                    <option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>
                   ))}
                 </select>
               </div>
@@ -466,7 +543,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
                 <Label className="text-xs">Manufacturer (optional)</Label>
                 <select
                   value={manufacturerId}
-                  onChange={(e) => setManufacturerId(e.target.value)}
+                  onChange={(e) => { manufacturerPickedRef.current = true; setManufacturerId(e.target.value) }}
                   className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
                 >
                   <option value="">None / In-house</option>
@@ -571,6 +648,32 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
               </div>
             </div>
 
+            {/* Currency / FX rate (table rate): for foreign-currency cost lines on this order */}
+            <div className="space-y-1.5">
+              <Label className="text-xs">Currency / FX Rate (table rate)</Label>
+              <div className="flex gap-2">
+                <select
+                  value={currency}
+                  onChange={(e) => handleCurrencyPick(e.target.value)}
+                  aria-label="Order currency"
+                  className="w-28 h-9 rounded-md border border-input bg-background px-3 text-sm font-mono"
+                >
+                  <option value={baseCurrency.code}>{baseCurrency.code} {baseCurrency.symbol}</option>
+                  {currencies.filter((c) => c.code !== baseCurrency.code).map((c) => (
+                    <option key={c.code} value={c.code}>{c.code} {c.symbol}</option>
+                  ))}
+                </select>
+                <div className="flex-1 relative">
+                  <span className="absolute left-3 top-2 text-xs text-muted-foreground">1 {baseCurrency.code} =</span>
+                  <FxRateInput fx={fx} className="pl-16 h-9 font-mono text-sm" disabled={currency === baseCurrency.code} />
+                </div>
+              </div>
+              <FxRateNotice fx={fx} />
+              {currencySource && <p className="text-xs text-muted-foreground">Currency set from {currencySource}</p>}
+              {currencyNote && !currencySource && <p className="text-xs text-amber-600">{currencyNote}</p>}
+              {currenciesFailed && <p className="text-xs text-muted-foreground">Other currencies could not be loaded, so this order can only be raised in {baseCurrency.code}. Reopen the dialog to try again.</p>}
+            </div>
+
             {/* Notes */}
             <div className="space-y-1.5">
               <Label className="text-xs">Notes</Label>
@@ -594,7 +697,7 @@ function CreateOrderDialog({ onClose, onCreated }: { onClose: () => void; onCrea
           <Button variant="outline" onClick={onClose} disabled={isPending}>Cancel</Button>
           <Button
             onClick={handleCreate}
-            disabled={isPending || !selectedProduct || !warehouseId || qtyNum <= 0}
+            disabled={isPending || !selectedProduct || !warehouseId || qtyNum <= 0 || fxBlocksSubmit(fx) || !fxCurrent}
           >
             {isPending && <Loader2 className="h-4 w-4 mr-1 animate-spin" />}
             Create Order

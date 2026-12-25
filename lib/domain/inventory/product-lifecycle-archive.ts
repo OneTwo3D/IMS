@@ -1,13 +1,26 @@
 import { Prisma } from '@/app/generated/prisma/client'
+import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 
 import { db } from '@/lib/db'
+import { wmsAsnAwaitingUnitsWhere } from '@/lib/domain/wms/asn-awaiting-units'
 import { toDecimal } from '@/lib/domain/math/decimal'
+import {
+  loadPurchaseOrderLineOutstandingQty,
+  requirePoLineOutstandingQty,
+  sumPurchaseOrderLineOutstandingQty,
+} from '@/lib/domain/inventory/po-line-landed-quantity'
+import {
+  loadTransferLineOutstandingQty,
+  requireOutstandingQty,
+  sumTransferLineOutstandingQty,
+} from '@/lib/domain/inventory/transfer-landed-quantity'
 
-const OPEN_PO_STATUSES = ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED'] as const
+const OPEN_PO_STATUSES = INCOMING_PO_STATUSES
 const OPEN_PRODUCTION_STATUSES = ['DRAFT', 'IN_PROGRESS'] as const
 // Only WMS-confirmed ASNs count as incoming stock. Pre-confirmation create states
-// can dead-letter indefinitely and should not block EOL auto-archive forever.
-const OPEN_WMS_ASN_STATUSES = ['OPEN', 'PARTIALLY_BOOKED_IN'] as const
+// can dead-letter indefinitely and should not block EOL auto-archive forever. BOOKED_IN with
+// closedAt null still counts: the warehouse status is written before the receipt is applied
+// (see lib/domain/wms/asn-awaiting-units.ts).
 
 export type ProductIncomingStockBreakdown = {
   purchaseOrders: string
@@ -58,14 +71,16 @@ export async function getProductIncomingStock(
         productId,
         po: { type: 'GOODS', status: { in: [...OPEN_PO_STATUSES] } },
       },
-      select: { qty: true, qtyReceived: true },
+      // `id` and the order's status so the landed quantity can be loaded for these exact lines (o3d-papk).
+      select: { id: true, qty: true, qtyReceived: true, po: { select: { status: true } } },
     }),
     client.stockTransferLine.findMany({
       where: {
         productId,
         transfer: { status: 'IN_TRANSIT' },
       },
-      select: { qty: true, qtyReceived: true },
+      // `id` so the landed quantity can be loaded for these exact lines (o3d-zzgp).
+      select: { id: true, qty: true, qtyReceived: true },
     }),
     client.productionOrder.findMany({
       where: {
@@ -77,31 +92,88 @@ export async function getProductIncomingStock(
     client.wmsAsnLineMap.findMany({
       where: {
         productId,
-        asn: { status: { in: [...OPEN_WMS_ASN_STATUSES] } },
+        asn: wmsAsnAwaitingUnitsWhere(),
       },
-      select: { expectedQty: true, qtyAccountedViaSnapshot: true, qtyAccountedViaReceipt: true },
+      // `sourceType`/`sourceLineId` so an ASN row that MIRRORS a transfer line this
+      // function is already counting can be told apart from one that stands alone
+      // (o3d-zzgp).
+      select: {
+        sourceType: true,
+        sourceLineId: true,
+        expectedQty: true,
+        qtyAccountedViaSnapshot: true,
+        qtyAccountedViaReceipt: true,
+      },
     }),
   ])
 
-  const purchaseOrders = poLines.reduce(
-    (sum, line) => sum.add(Prisma.Decimal.max(0, toDecimal(line.qty).minus(line.qtyReceived))),
-    new Prisma.Decimal(0),
+  // o3d-papk: `qty − qtyReceived` is not "outstanding" for a PO line either. The WMS alignment lands units
+  // by crediting wms_asn_line_maps.qtyAccountedViaSnapshot and never writes qtyReceived, so a line landed
+  // entirely that way read as fully outstanding. Outstanding is `qty − landed`.
+  const outstandingByPoLineId = await loadPurchaseOrderLineOutstandingQty(
+    client,
+    poLines.map((line) => ({ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
   )
-  const stockTransfers = transferLines.reduce(
-    (sum, line) => sum.add(Prisma.Decimal.max(0, toDecimal(line.qty).minus(line.qtyReceived))),
-    new Prisma.Decimal(0),
+  const purchaseOrders = new Prisma.Decimal(sumPurchaseOrderLineOutstandingQty(
+    poLines.map((line) => requirePoLineOutstandingQty(outstandingByPoLineId, line.id)),
+  ).toString())
+  // o3d-zzgp. TWO defects in one expression, and fixing either alone leaves a wrong
+  // number:
+  //
+  //  (a) `qty − qtyReceived` is not "outstanding". The WMS stock-sync alignment
+  //      brings units in and lays their cost layers by crediting
+  //      `wms_asn_line_maps.qtyAccountedViaSnapshot`; it never touches `qtyReceived`.
+  //      A line landed entirely that way read as fully outstanding.
+  //  (b) an in-transit transfer line with an open ASN was counted TWICE — once here
+  //      and again in the `wmsAsn` arm below, which sums the SAME ASN rows.
+  //
+  // Fixing (a) alone would have halved the over-statement and left the double-count;
+  // fixing (b) alone would have left a fully-aligned line reading as 100% incoming.
+  // Both together give: the transfer line is the authority for every line whose
+  // parent transfer is IN_TRANSIT, and its ASN rows are that line's mirror.
+  const outstandingByTransferLineId = await loadTransferLineOutstandingQty(client, transferLines)
+  const stockTransfers = sumTransferLineOutstandingQty(
+    transferLines.map((line) => requireOutstandingQty(outstandingByTransferLineId, line.id)),
   )
   const productionOrders = productionRows.reduce(
     (sum, order) => sum.add(Prisma.Decimal.max(0, toDecimal(order.qtyPlanned).minus(order.qtyProduced))),
     new Prisma.Decimal(0),
   )
+  // The ASN arm covers only what the arms above do NOT already speak for. An ASN row
+  // whose source transfer line is in `transferLines` is a mirror of a quantity the
+  // `stockTransfers` arm has just counted, so counting it again is the (b) above.
+  //
+  // The exclusion is keyed on the LINE BEING PRESENT, not on its outstanding quantity
+  // being positive: a line that has fully landed while its sibling keeps the transfer
+  // IN_TRANSIT contributes zero here AND zero there, which is right — its units have
+  // arrived. Keying it on "outstanding > 0" would let the mirror row re-assert them.
+  //
+  // A row whose parent transfer is NOT in-transit (received, or cancelled with the
+  // ASN left open) is not excluded, because no arm above counted it and it is then
+  // the only evidence that something is still due in.
+  //
+  // THE SAME HOLDS FOR PURCHASE-ORDER ASN ROWS (o3d-papk). A PO line has its own landed-quantity
+  // definition now, so the `purchaseOrders` arm above is the authority for every line whose parent order is
+  // open and its ASN rows are that line's mirror; counting a row again here would be the same double-count
+  // the transfer arm closed. A row whose order is NOT open (received, cancelled with the ASN left open) is
+  // not excluded, because no arm above counted it.
+  const transferLineIdsCountedAbove = new Set(transferLines.map((line) => line.id))
+  const purchaseLineIdsCountedAbove = new Set(poLines.map((line) => line.id))
   const wmsAsn = asnLines.reduce(
-    (sum, line) => sum.add(Prisma.Decimal.max(
-      0,
-      toDecimal(line.expectedQty)
-        .minus(line.qtyAccountedViaSnapshot)
-        .minus(line.qtyAccountedViaReceipt),
-    )),
+    (sum, line) => {
+      if (line.sourceType === 'STOCK_TRANSFER_LINE' && transferLineIdsCountedAbove.has(line.sourceLineId)) {
+        return sum
+      }
+      if (line.sourceType === 'PURCHASE_ORDER_LINE' && purchaseLineIdsCountedAbove.has(line.sourceLineId)) {
+        return sum
+      }
+      return sum.add(Prisma.Decimal.max(
+        0,
+        toDecimal(line.expectedQty)
+          .minus(line.qtyAccountedViaSnapshot)
+          .minus(line.qtyAccountedViaReceipt),
+      ))
+    },
     new Prisma.Decimal(0),
   )
   const total = purchaseOrders.add(stockTransfers).add(productionOrders).add(wmsAsn)

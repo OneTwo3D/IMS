@@ -14,13 +14,13 @@ const base: CreditNoteData = {
   currency: 'EUR',
   currencyRateToBase: 0.85,
   lines: [
-    { description: 'Duplicate freight bill credit', quantity: 1, unitAmount: 120, accountCode: '6200', taxType: 'NONE' },
+    { description: 'Duplicate freight bill credit', quantity: 1, unitAmount: 120, accountCode: '6200', taxType: 'NONE', noTaxKind: 'no-vat-rate' },
   ],
   reference: 'PO-FREIGHT-9',
 }
 
 test('builds an ACCPAYCREDIT (purchase) credit note, not a sales one', () => {
-  const body = buildXeroPurchaseCreditNote(base, 'AUTHORISED', 'contact-123')
+  const body = buildXeroPurchaseCreditNote(base, 'AUTHORISED', 'contact-123', 'GBP')
   assert.equal(body.Type, XERO_PURCHASE_CREDIT_NOTE_TYPE)
   assert.equal(XERO_PURCHASE_CREDIT_NOTE_TYPE, 'ACCPAYCREDIT')
   assert.deepEqual(body.Contact, { ContactID: 'contact-123' })
@@ -31,7 +31,7 @@ test('builds an ACCPAYCREDIT (purchase) credit note, not a sales one', () => {
 })
 
 test('maps line items with the expense account code + tax type', () => {
-  const body = buildXeroPurchaseCreditNote(base, 'DRAFT', 'c1')
+  const body = buildXeroPurchaseCreditNote(base, 'DRAFT', 'c1', 'GBP')
   const lines = body.LineItems as Array<Record<string, unknown>>
   assert.equal(lines.length, 1)
   assert.equal(lines[0].AccountCode, '6200')
@@ -40,20 +40,19 @@ test('maps line items with the expense account code + tax type', () => {
   assert.equal(body.LineAmountTypes, 'Exclusive') // lineAmountsIncludeTax omitted
 })
 
-test('defaults a missing line tax type to NONE (Xero mandates TaxType)', () => {
-  const body = buildXeroPurchaseCreditNote(
+test('a missing line tax type is REFUSED, not defaulted to NONE (ACC-H3)', () => {
+  assert.throws(() => buildXeroPurchaseCreditNote(
     { ...base, lines: [{ description: 'x', quantity: 1, unitAmount: 10, accountCode: '6200' }] },
     'AUTHORISED',
     'c1',
-  )
-  const lines = body.LineItems as Array<Record<string, unknown>>
-  assert.equal(lines[0].TaxType, 'NONE')
+    'GBP',
+  ), /NOTHING WAS SENT\. Supplier credit note SCN-001 was refused: no tax type on line 1 "x"/)
 })
 
 test('stamps the IMS FX rate and omits Reference when absent', () => {
-  const withRate = buildXeroPurchaseCreditNote(base, 'AUTHORISED', 'c1')
+  const withRate = buildXeroPurchaseCreditNote(base, 'AUTHORISED', 'c1', 'GBP')
   assert.ok('CurrencyRate' in withRate, 'CurrencyRate should be stamped when currencyRateToBase is set')
 
-  const noRef = buildXeroPurchaseCreditNote({ ...base, reference: undefined }, 'AUTHORISED', 'c1')
+  const noRef = buildXeroPurchaseCreditNote({ ...base, reference: undefined }, 'AUTHORISED', 'c1', 'GBP')
   assert.equal('Reference' in noRef, false)
 })

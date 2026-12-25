@@ -1,5 +1,6 @@
 'use client'
 
+import { ACCOUNTING_CONNECTORS } from '@/lib/connectors/accounting-registry'
 import { useCallback, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import {
@@ -25,9 +26,11 @@ import type { CurrencyRow } from '@/app/actions/currencies'
 import type { TaxRateRow } from '@/app/actions/settings'
 import type { WarehouseRow } from '@/app/actions/settings'
 import type { IntegrationPluginState } from '@/lib/integration-plugins'
-import type { ShoppingConnectorCredentials, ShopifyConnectorCredentials } from '@/app/actions/shopping-sync'
+import { WMS_CONNECTOR_IDS } from '@/lib/connectors/wms/types'
+import { isIntegrationsStepReady } from '@/lib/domain/onboarding/integrations-step-readiness'
+import type { ShoppingConnectorCredentials } from '@/app/actions/shopping-sync'
 import type { AccountingConnectionStatus, AccountingConnectorSettingsMasked } from '@/app/actions/accounting-sync'
-import type { MintsoftOnboardingConnectionData } from '@/app/actions/mintsoft-sync'
+import type { WmsOnboardingConnectionData } from '@/app/actions/wms-onboarding'
 import type { EmailSettings } from '@/app/actions/company'
 import type { PublicAppUrlInfo } from '@/lib/public-app-url'
 
@@ -58,10 +61,9 @@ type Props = {
   pluginState: IntegrationPluginState
   productCount: number
   wcCredentials: ShoppingConnectorCredentials
-  shopifyCredentials: ShopifyConnectorCredentials
   accountingSettings: AccountingConnectorSettingsMasked
   accountingStatus: AccountingConnectionStatus
-  mintsoftConnection: MintsoftOnboardingConnectionData
+  wmsConnection: WmsOnboardingConnectionData
   emailSettings: EmailSettings
   publicAppUrlInfo: PublicAppUrlInfo
   suggestedPublicAppUrl: string | null
@@ -81,10 +83,9 @@ export function OnboardingClient({
   pluginState: initialPluginState,
   productCount,
   wcCredentials,
-  shopifyCredentials,
   accountingSettings,
   accountingStatus,
-  mintsoftConnection,
+  wmsConnection,
   emailSettings,
   publicAppUrlInfo,
   suggestedPublicAppUrl,
@@ -104,17 +105,14 @@ export function OnboardingClient({
   const [pluginDraft, setPluginDraft] = useState<{ base: IntegrationPluginState; value: IntegrationPluginState } | null>(null)
   const [companyConfiguredOverride, setCompanyConfiguredOverride] = useState<{ base: boolean; value: boolean } | null>(null)
   const [currencyConfiguredOverride, setCurrencyConfiguredOverride] = useState<{ base: boolean; value: boolean } | null>(null)
-  const [integrationsReadyOverride, setIntegrationsReadyOverride] = useState<boolean | null>(null)
   const [integrationConnectedOverride, setIntegrationConnectedOverride] = useState<{
     wc: boolean | null
-    shopify: boolean | null
     accounting: boolean | null
-    mintsoft: boolean | null
+    wms: boolean | null
   }>({
     wc: null,
-    shopify: null,
     accounting: null,
-    mintsoft: null,
+    wms: null,
   })
   const [finishing, setFinishing] = useState(false)
   const [finishError, setFinishError] = useState('')
@@ -142,11 +140,15 @@ export function OnboardingClient({
   }
 
   const wcConnected = integrationConnectedOverride.wc ?? (!!wcCredentials.url && !!wcCredentials.key && !!wcCredentials.secretMasked)
-  const shopifyConnected = integrationConnectedOverride.shopify ?? (!!shopifyCredentials.storeDomain && !!shopifyCredentials.accessTokenMasked)
   const accountingConnected = integrationConnectedOverride.accounting ?? accountingStatus.connected
-  const mintsoftConnected = integrationConnectedOverride.mintsoft ?? mintsoftConnection.status.configured
+  const wmsEnabled = WMS_CONNECTOR_IDS.some((id) => plugins[id])
+  // DERIVED from the registry, like `wmsEnabled`, so the label always names the connector that is
+  // actually enabled rather than a hard-coded default.
+  const enabledAccountingConnector = ACCOUNTING_CONNECTORS.find((connector) => plugins[connector.id])
+  const accountingEnabled = !!enabledAccountingConnector
+  const activeAccountingLabel = enabledAccountingConnector?.label ?? 'accounting'
+  const wmsConnected = integrationConnectedOverride.wms ?? wmsConnection.configured
   const hasTaxRates = taxRates.some((rate) => rate.active)
-  const anyIntegrationsEnabled = plugins.woocommerce || plugins.shopify || plugins.xero || plugins.quickbooks || plugins.mintsoft
   const hasAdditionalWarehouses = warehouses.length > 1
 
   function isStepReady(index: number) {
@@ -155,13 +157,9 @@ export function OnboardingClient({
     if (key === 'currency') return currencyConfigured
     if (key === 'tax') return hasTaxRates || taxTouched
     if (key === 'integrations') {
-      if (integrationsReadyOverride != null) return integrationsReadyOverride
-      if (!anyIntegrationsEnabled) return false
-      if (plugins.woocommerce && !wcConnected) return false
-      if (plugins.shopify && !shopifyConnected) return false
-      if ((plugins.xero || plugins.quickbooks) && !accountingConnected) return false
-      if (plugins.mintsoft && !mintsoftConnected) return false
-      return true
+      // THE ONE RULE (lib/domain/onboarding/integrations-step-readiness.ts), fed from props and the connection overrides the step reports
+      // up: no second copy of it here, and no child-reported override that is still null on the first render and on SSR.
+      return isIntegrationsStepReady(plugins, { woocommerce: wcConnected, accounting: accountingConnected, wms: wmsConnected })
     }
     if (key === 'warehouses') return hasAdditionalWarehouses || warehousesTouched
     if (key === 'products') return productsImported
@@ -227,15 +225,13 @@ export function OnboardingClient({
 
   const handleIntegrationConnectionStateChange = useCallback((updates: {
     wc?: boolean
-    shopify?: boolean
     accounting?: boolean
-    mintsoft?: boolean
+    wms?: boolean
   }) => {
     setIntegrationConnectedOverride((prev) => ({
       wc: updates.wc ?? prev.wc,
-      shopify: updates.shopify ?? prev.shopify,
       accounting: updates.accounting ?? prev.accounting,
-      mintsoft: updates.mintsoft ?? prev.mintsoft,
+      wms: updates.wms ?? prev.wms,
     }))
   }, [])
 
@@ -266,8 +262,7 @@ export function OnboardingClient({
     router.push('/dashboard')
   }
 
-  const shoppingEnabled = plugins.woocommerce || plugins.shopify
-  const accountingEnabled = plugins.xero || plugins.quickbooks
+  const shoppingEnabled = plugins.woocommerce
 
   return (
     <div className="max-w-5xl mx-auto">
@@ -358,7 +353,7 @@ export function OnboardingClient({
                 <UnifiedTaxRateMapper
                   context="onboarding"
                   wcConnected={plugins.woocommerce && wcConnected}
-                  xeroConnected={plugins.xero && accountingConnected}
+                  accountingConnected={plugins.xero && accountingConnected}
                   onChanged={() => setTaxTouched(true)}
                 />
               </div>
@@ -369,14 +364,12 @@ export function OnboardingClient({
               <IntegrationsStep
                 pluginState={plugins}
                 wcCredentials={wcCredentials}
-                shopifyCredentials={shopifyCredentials}
                 accountingSettings={accountingSettings}
                 accountingStatus={accountingStatus}
-                mintsoftConnection={mintsoftConnection}
+                wmsConnection={wmsConnection}
                 publicAppUrlInfo={publicAppUrlInfo}
                 onPluginStateChange={handlePluginStateChange}
                 onConnectionStateChange={handleIntegrationConnectionStateChange}
-                onReadyChange={setIntegrationsReadyOverride}
               />
             )}
 
@@ -400,8 +393,6 @@ export function OnboardingClient({
                 shoppingConnectorEnabled={shoppingEnabled}
                 wcEnabled={plugins.woocommerce}
                 wcConnected={wcConnected}
-                shopifyEnabled={plugins.shopify}
-                shopifyConnected={shopifyConnected}
                 productCount={productCount}
                 onImported={() => setProductsImported(true)}
               />
@@ -482,7 +473,7 @@ export function OnboardingClient({
                 </div>
 
                 {/* Integration follow-up reminders */}
-                {(shoppingEnabled || accountingEnabled) && (
+                {(shoppingEnabled || accountingEnabled || wmsEnabled) && (
                   <div className="rounded-lg border border-blue-200 bg-blue-50 p-4 space-y-2">
                     <h3 className="text-sm font-medium text-blue-900">Next Steps for Integrations</h3>
                     <ul className="text-sm text-blue-800 space-y-1.5">
@@ -501,7 +492,7 @@ export function OnboardingClient({
                         <li className="flex items-start gap-2">
                           <ArrowRight className="h-3.5 w-3.5 mt-0.5 shrink-0" />
                           <span>
-                            Complete the {plugins.quickbooks ? 'QuickBooks' : 'Xero'} OAuth connection in{' '}
+                            Complete the {activeAccountingLabel} OAuth connection in{' '}
                             <Link href="/sync" className="font-medium hover:underline inline-flex items-center gap-0.5">
                               Integrations <ExternalLink className="h-3 w-3" />
                             </Link>
@@ -516,6 +507,29 @@ export function OnboardingClient({
                             <Link href="/sync" className="font-medium hover:underline inline-flex items-center gap-0.5">
                               Integrations <ExternalLink className="h-3 w-3" />
                             </Link>
+                          </span>
+                        </li>
+                      )}
+                      {wmsEnabled && (
+                        <li className="flex items-start gap-2">
+                          <ArrowRight className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                          <span>
+                            Bind a warehouse to your WMS and set the courier mapping / dispatch options in{' '}
+                            <Link href="/sync" className="font-medium hover:underline inline-flex items-center gap-0.5">
+                              Integrations <ExternalLink className="h-3 w-3" />
+                            </Link>
+                          </span>
+                        </li>
+                      )}
+                      {wmsEnabled && (
+                        <li className="flex items-start gap-2">
+                          <ArrowRight className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                          <span>
+                            Enable <span className="font-medium">WMS Order Dispatch Push</span> (off by default) in{' '}
+                            <Link href="/settings/system?tab=scheduler" className="font-medium hover:underline inline-flex items-center gap-0.5">
+                              System Settings → Scheduler <ExternalLink className="h-3 w-3" />
+                            </Link>{' '}
+                            so paid, ready-to-fulfil orders push to the WMS automatically.
                           </span>
                         </li>
                       )}

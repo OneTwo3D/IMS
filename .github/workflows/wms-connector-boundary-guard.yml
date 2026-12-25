@@ -1,0 +1,40 @@
+name: WMS Connector Boundary Guard
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/wms-connector-boundary-guard.yml"
+      - "app/**"
+      - "components/**"
+      - "lib/**"
+      - "package-lock.json"
+      - "package.json"
+      - "scripts/check-wms-connector-boundary.mjs"
+  push:
+    branches:
+      - development
+    paths:
+      - ".github/workflows/wms-connector-boundary-guard.yml"
+      - "app/**"
+      - "components/**"
+      - "lib/**"
+      - "package-lock.json"
+      - "package.json"
+      - "scripts/check-wms-connector-boundary.mjs"
+
+jobs:
+  wms-connector-boundary-guard:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+          cache: npm
+      # The guard parses TypeScript with the compiler's own scanner rather than
+      # hand-rolling a tokenizer, so it imports `typescript` and needs the dev
+      # dependencies installed. It only walks leaf tokens - no TypeChecker and no
+      # generated Prisma client - so unlike check:server-action-guards it does not
+      # need `prisma generate`.
+      - run: npm ci
+      - run: npm run check:wms-connector-boundary

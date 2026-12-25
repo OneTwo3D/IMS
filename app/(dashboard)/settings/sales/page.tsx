@@ -1,9 +1,15 @@
+import { AccessDenied } from '@/components/auth/access-denied'
+import { authorizePage } from '@/lib/auth/server'
 import type { Metadata } from 'next'
-import { AlertTriangle, FileText, ShieldAlert, Truck } from 'lucide-react'
+import { AlertTriangle, FileText, Mail, PackageX, Repeat2, ShieldAlert, Truck } from 'lucide-react'
 import { Card } from '@/components/ui/card'
-import { getSetting } from '@/app/actions/settings'
+import { getReturnConditionCheckStatus, getSetting } from '@/app/actions/settings'
 import { getRecentInvoicePdfTokenSecurityEvents, getRecentTaxRateFallbackEvents } from '@/app/actions/activity-log'
 import { InvoiceTriggerSetting } from '@/components/settings/invoice-trigger'
+import { DispatchEmailSetting } from '@/components/settings/dispatch-email'
+import { CrmTimelineEmailsSetting } from '@/components/settings/crm-timeline-emails'
+import { ReturnExchangeSetting } from '@/components/settings/return-exchange'
+import { ReturnConditionCheckStatus } from '@/components/settings/return-condition-check'
 import { DeliveryTrackingSettings } from '@/components/settings/delivery-tracking'
 import { isIntegrationPluginEnabled } from '@/lib/integration-plugins'
 import { formatDateTime } from '@/lib/format-datetime'
@@ -12,8 +18,20 @@ import { getDisplayTimeZone } from '@/lib/display-timezone'
 export const metadata: Metadata = { title: 'Sales Settings' }
 
 export default async function SalesSettingsPage() {
+  // o3d-512h: page-level authorization. The (dashboard) layout establishes only
+  // AUTHENTICATION, and the sidebar hiding a link is not a boundary — without
+  // this, any authenticated role that types the URL renders the page and its
+  // reads run. Must stay the FIRST statement so a denial performs no read.
+  const gate = await authorizePage('settings.company')
+  if (!gate.authorized) return <AccessDenied permission={gate.permission} />
+
   const [
     invoiceTrigger,
+    dispatchEmailEnabled,
+    storefrontCustomerEmailEnabled,
+    returnExchangeEnabled,
+    returnConditionCheck,
+    crmTimelineEmailsEnabled,
     trackingEnabled,
     trackingSource,
     trackshipKey,
@@ -23,6 +41,11 @@ export default async function SalesSettingsPage() {
     recentInvoicePdfTokenSecurityEvents,
   ] = await Promise.all([
     getSetting('invoice_trigger'),
+    getSetting('dispatch_email_enabled'),
+    getSetting('storefront_customer_email_enabled'),
+    getSetting('return_exchange_enabled'),
+    getReturnConditionCheckStatus(),
+    getSetting('crm_timeline_emails_enabled'),
     getSetting('delivery_tracking_enabled'),
     getSetting('delivery_tracking_source'),
     getSetting('trackship_api_key'),
@@ -52,6 +75,50 @@ export default async function SalesSettingsPage() {
           Configure when sales order invoices are automatically generated.
         </p>
         <InvoiceTriggerSetting currentValue={invoiceTrigger ?? 'manual'} />
+      </Card>
+
+      <Card className="p-6">
+        <div className="flex items-center gap-2 mb-4">
+          <Mail className="h-4 w-4 text-muted-foreground" />
+          <h2 className="text-base font-semibold">Dispatch Email</h2>
+        </div>
+        <p className="text-sm text-muted-foreground mb-4">
+          Send direct (non-storefront) customers a dispatch notification with tracking when their order ships.
+        </p>
+        <DispatchEmailSetting currentValue={dispatchEmailEnabled ?? 'false'} storefrontValue={storefrontCustomerEmailEnabled ?? 'false'} />
+      </Card>
+
+      <Card className="p-6">
+        <div className="flex items-center gap-2 mb-4">
+          <Repeat2 className="h-4 w-4 text-muted-foreground" />
+          <h2 className="text-base font-semibold">Exchanges inside a return</h2>
+        </div>
+        <p className="text-sm text-muted-foreground mb-4">
+          Let the refund dialog record replacement items together with the return. They become new lines on the same order, linked to the refund.
+        </p>
+        <ReturnExchangeSetting currentValue={returnExchangeEnabled ?? 'false'} />
+      </Card>
+
+      <Card className="p-6">
+        <div className="flex items-center gap-2 mb-4">
+          <PackageX className="h-4 w-4 text-muted-foreground" />
+          <h2 className="text-base font-semibold">Condition check on returns</h2>
+        </div>
+        <p className="text-sm text-muted-foreground mb-4">
+          Ask for the condition of returned items when they are restocked, and keep unsellable items in a quarantine warehouse (a warehouse of type Quarantine) until they are written off or moved back to stock. An administrator switch, set from the command line.
+        </p>
+        <ReturnConditionCheckStatus enabled={returnConditionCheck.enabled} issues={returnConditionCheck.issues} />
+      </Card>
+
+      <Card className="p-6">
+        <div className="flex items-center gap-2 mb-4">
+          <Mail className="h-4 w-4 text-muted-foreground" />
+          <h2 className="text-base font-semibold">Emails on the customer timeline</h2>
+        </div>
+        <p className="text-sm text-muted-foreground mb-4">
+          Show the emails IMS sent for a customer&apos;s orders on the customer page timeline.
+        </p>
+        <CrmTimelineEmailsSetting currentValue={crmTimelineEmailsEnabled ?? 'false'} />
       </Card>
 
       {woocommerceEnabled && (

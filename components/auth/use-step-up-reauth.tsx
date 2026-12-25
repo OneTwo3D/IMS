@@ -107,7 +107,7 @@ export function useStepUpReauth() {
           </DialogTitle>
           <DialogDescription>
             For security, please re-enter your password to continue. This is required
-            when changing sensitive settings.
+            before sensitive actions.
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={handleSubmit} className="space-y-4">

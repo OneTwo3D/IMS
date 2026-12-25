@@ -1,0 +1,42 @@
+/**
+ * Stable hash of the classification-relevant product fields (6igm.5). The classifier's proposal
+ * only depends on name / description / category, so we hash just those (normalised) — an edit to
+ * price, stock, or anything else won't change the hash and therefore won't trigger a costly
+ * re-classification. Mirrors the hs-code-woo plugin's Classifier\fields_hash cost control.
+ */
+import { createHash } from 'crypto'
+
+export type HsClassificationFields = {
+  name: string
+  description?: string | null
+  categoryPath?: string | null
+}
+
+const norm = (value: string | null | undefined): string =>
+  (value ?? '').trim().toLowerCase().replace(/\s+/g, ' ')
+
+/** SHA-256 over the normalised name/description/category, joined by a NUL separator. */
+export function hsClassificationFieldsHash(fields: HsClassificationFields): string {
+  const payload = [norm(fields.name), norm(fields.description), norm(fields.categoryPath)].join('\x00')
+  return createHash('sha256').update(payload).digest('hex')
+}
+
+/**
+ * Whether a PENDING proposal is stale and should be dropped for re-classification. True when it
+ * has no baseline hash (a pre-migration proposal — heal it once) OR the fields changed.
+ */
+export function shouldInvalidateHsProposal(storedHash: string | null | undefined, currentHash: string): boolean {
+  return !storedHash || storedHash !== currentHash
+}
+
+/**
+ * Whether to skip re-classifying (no API call) because a fresh PENDING proposal already reflects
+ * the current fields. Never skips a forced re-classify or a proposal without a baseline hash.
+ */
+export function shouldSkipHsReclassification(
+  storedHash: string | null | undefined,
+  currentHash: string,
+  force: boolean,
+): boolean {
+  return !force && !!storedHash && storedHash === currentHash
+}

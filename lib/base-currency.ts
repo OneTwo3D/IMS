@@ -1,4 +1,5 @@
 import { db } from '@/lib/db'
+import type { PrismaClient } from '@/app/generated/prisma/client'
 import type { CurrencySymbolPos } from '@/app/generated/prisma/enums'
 
 export const DEFAULT_BASE_CURRENCY = 'GBP'
@@ -22,9 +23,20 @@ export function getFallbackCurrencyMeta(code: string): { name: string; symbol: s
   return FALLBACK_CURRENCY_META[code] ?? { name: code, symbol: code, symbolPosition: 'PREFIX' }
 }
 
-export async function getBaseCurrencyCode(): Promise<string> {
-  const org = await db.organisation.findFirst({ select: { baseCurrency: true } })
+/**
+ * The base currency, read through a CALLER-SUPPLIED client so a domain check running inside a
+ * transaction resolves it from the same snapshot — and by the same rule, including the fallback — as
+ * the credit-note payload builder that reads it with `getBaseCurrencyCode()` (o3d-w00, Codex r10 #3).
+ * Two definitions of "is this order in the base currency?" is two answers to "what does this credit
+ * note post".
+ */
+export async function resolveBaseCurrencyCode(client: { organisation: Pick<PrismaClient['organisation'], 'findFirst'> }): Promise<string> {
+  const org = await client.organisation.findFirst({ select: { baseCurrency: true } })
   return org?.baseCurrency ?? DEFAULT_BASE_CURRENCY
+}
+
+export async function getBaseCurrencyCode(): Promise<string> {
+  return resolveBaseCurrencyCode(db)
 }
 
 export async function getBaseCurrencyDisplay(): Promise<BaseCurrencyDisplay> {
@@ -44,7 +56,23 @@ export async function getBaseCurrencyDisplay(): Promise<BaseCurrencyDisplay> {
   return { code, symbol: fallback.symbol, symbolPosition: fallback.symbolPosition }
 }
 
-export async function isBaseCurrencyLocked(): Promise<boolean> {
+/** The client `isBaseCurrencyLocked` reads through: the global one, or a transaction. */
+export type BaseCurrencyLockClient = Pick<PrismaClient, 'setting' | 'product' | 'supplier' | 'customer' | 'purchaseOrder' | 'salesOrder' | 'stockMovement'>
+
+/**
+ * Whether the base currency can no longer be changed. A caller that is INSIDE a transaction (the FX table lock's) MUST pass that transaction: the global client would need a second pooled
+ * connection while the first is held, and with the pool full of waiters for the same lock the holder never gets one (a deadlock until the pool's acquisition timeout).
+ */
+export async function isBaseCurrencyLocked(client?: BaseCurrencyLockClient): Promise<boolean> {
+  if (client) {
+    // One transaction runs one query at a time.
+    const setting = await client.setting.findUnique({ where: { key: 'base_currency_locked' }, select: { value: true } })
+    if (setting?.value === 'true') return true
+    for (const count of [() => client.product.count(), () => client.supplier.count(), () => client.customer.count(), () => client.purchaseOrder.count(), () => client.salesOrder.count(), () => client.stockMovement.count()]) {
+      if ((await count()) > 0) return true
+    }
+    return false
+  }
   const [setting, counts] = await Promise.all([
     db.setting.findUnique({ where: { key: 'base_currency_locked' }, select: { value: true } }),
     Promise.all([

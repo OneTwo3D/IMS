@@ -9,6 +9,7 @@ import {
   type LatestAccountingReconciliationRun,
   type RolloutReadinessAdapters,
 } from '../../lib/ops/rollout-readiness.ts'
+import type { ReconciliationHistory } from '../../lib/ops/reconciliation-proof.ts'
 import {
   type AdminHealthResponse,
   type HealthLevel,
@@ -191,6 +192,8 @@ test('rollout readiness reports blockers for active P0 rollout conditions', asyn
     'wms-webhook-queue:dead',
     'accounting-events:failed',
     'accounting-reconciliation:failed',
+    // A FAILED newest run is also refused as proof of completeness (o3d-6e4v): it never counts as a complete run.
+    'accounting-reconciliation:newest-run-not-completed',
   ]
   assert.equal(blockerIds.size, expectedBlockerIds.length)
   for (const expectedId of expectedBlockerIds) {
@@ -205,6 +208,8 @@ test('rollout readiness handler uses precondition-failed for blocked and warning
   })
   const warningHandler = createRolloutReadinessHandler({
     authorize: async () => null,
+    resolveOverrideActor: async () => ({ id: 'admin-1' }),
+    recordOverride: async () => true,
     collect: async () => collectRolloutReadiness(createAdapters({
       latestAccountingReconciliationRun: null,
     })),
@@ -327,15 +332,20 @@ function createAdapters(overrides: {
   preflight?: PreflightResult
   adminHealth?: AdminHealthResponse
   latestAccountingReconciliationRun?: LatestAccountingReconciliationRun | null
+  history?: ReconciliationHistory | (() => Promise<ReconciliationHistory>)
 } = {}): RolloutReadinessAdapters {
   return {
     now: () => FIXED_DATE,
     runPreflight: async () => overrides.preflight ?? createPreflight(),
     collectAdminHealth: async () => overrides.adminHealth ?? createAdminHealth(),
-    latestAccountingReconciliationRun: async () =>
-      overrides.latestAccountingReconciliationRun === undefined
+    accountingReconciliationSnapshot: async () => ({
+      latest: overrides.latestAccountingReconciliationRun === undefined
         ? createReconciliationRun()
         : overrides.latestAccountingReconciliationRun,
+      history: typeof overrides.history === 'function'
+        ? await overrides.history()
+        : overrides.history ?? { runs: [], overflow: false, recordedBeforeNewest: false },
+    }),
   }
 }
 
@@ -348,7 +358,7 @@ function createPreflight(checks: PreflightCheck[] = [
   }
 }
 
-function createReconciliationRun(): LatestAccountingReconciliationRun {
+function createReconciliationRun(overrides: Partial<LatestAccountingReconciliationRun> = {}): LatestAccountingReconciliationRun {
   return {
     id: 'recon-1',
     status: 'COMPLETED',
@@ -356,6 +366,11 @@ function createReconciliationRun(): LatestAccountingReconciliationRun {
     warningCount: 0,
     criticalCount: 0,
     createdAt: FIXED_DATE.toISOString(),
+    // o3d-6e4v: a clean run RECORDS that it was complete — `[]`, never NULL — over its 90-day window.
+    fromDate: '2026-01-31T10:00:00.000Z',
+    toDate: FIXED_DATE.toISOString(),
+    truncations: [],
+    ...overrides,
   }
 }
 
@@ -446,3 +461,149 @@ function okLatest(lastStatus: string) {
     reference: 'ok-ref',
   }
 }
+
+// ---------------------------------------------------------------------------------------------
+// o3d-65f4b: audited admin-only override, unreadable invariant counts block, not-recorded escalation.
+// ---------------------------------------------------------------------------------------------
+
+function warningCollect() {
+  return () => collectRolloutReadiness(createAdapters({ latestAccountingReconciliationRun: null }))
+}
+const WARN_URL = 'https://ims.example.test/api/admin/rollout-readiness?allowWarnings=true'
+
+test('[o3d-65f4b] allowWarnings is refused with 403 when no admin actor resolves, and collects nothing', async () => {
+  let collected = false
+  const audits: unknown[] = []
+  for (const resolveOverrideActor of [undefined, async () => null]) {
+    const handler = createRolloutReadinessHandler({
+      authorize: async () => null,
+      collect: async () => { collected = true; return warningCollect()() },
+      resolveOverrideActor,
+      recordOverride: async (entry) => { audits.push(entry); return true },
+    })
+    const response = await handler(new Request(WARN_URL))
+    assert.equal(response.status, 403)
+  }
+  assert.equal(collected, false)
+  assert.deepEqual(audits, [])
+})
+
+test('[o3d-65f4b] an admin override of a warnings-only report is audited (who, when, which warnings) and then applied', async () => {
+  const audits: Array<{ actorId: string; at: string; warnings: Array<{ id: string }> }> = []
+  const handler = createRolloutReadinessHandler({
+    authorize: async () => null,
+    collect: warningCollect(),
+    resolveOverrideActor: async () => ({ id: 'admin-1' }),
+    recordOverride: async (entry) => { audits.push(entry); return true },
+  })
+  const response = await handler(new Request(WARN_URL))
+  assert.equal(response.status, 200)
+  assert.equal(audits.length, 1)
+  assert.equal(audits[0]!.actorId, 'admin-1')
+  assert.ok(Number.isFinite(Date.parse(audits[0]!.at)))
+  assert.ok(audits[0]!.warnings.length > 0)
+  // Without the flag nothing is written and the warning still answers 412.
+  const plain = await handler(new Request('https://ims.example.test/api/admin/rollout-readiness'))
+  assert.equal(plain.status, 412)
+  assert.equal(audits.length, 1)
+})
+
+test('[o3d-65f4b] if the audit row cannot be written the override is NOT applied', async () => {
+  for (const recordOverride of [async () => false, async () => { throw new Error('db down') }]) {
+    const handler = createRolloutReadinessHandler({
+      authorize: async () => null,
+      collect: warningCollect(),
+      resolveOverrideActor: async () => ({ id: 'admin-1' }),
+      recordOverride,
+    })
+    const response = await handler(new Request(WARN_URL))
+    assert.equal(response.status, 412)
+    assert.equal(response.headers.get('X-Readiness-Override'), 'not-applied-audit-failed')
+  }
+})
+
+test('[o3d-65f4b] a blocked report is never overridden and writes no audit row', async () => {
+  const audits: unknown[] = []
+  const handler = createRolloutReadinessHandler({
+    authorize: async () => null,
+    collect: async () => collectRolloutReadiness(createAdapters({
+      preflight: createPreflight([{ id: 'database-url', name: 'DATABASE_URL', status: 'fail', message: 'required' }]),
+    })),
+    resolveOverrideActor: async () => ({ id: 'admin-1' }),
+    recordOverride: async (entry) => { audits.push(entry); return true },
+  })
+  assert.equal((await handler(new Request(WARN_URL))).status, 412)
+  assert.deepEqual(audits, [])
+})
+
+test('[o3d-65f4b] an unreadable invariant count shape is a BLOCKER that allowWarnings cannot pass', async () => {
+  const health = createAdminHealth()
+  health.checks.latestInvariantCheck = {
+    ...health.checks.latestInvariantCheck,
+    status: 'warning',
+    message: 'Invariant check count payload is unrecognized',
+    lastRunAt: FIXED_DATE.toISOString(),
+    criticalCount: 0,
+    countShape: 'mismatch',
+  }
+  const report = await collectRolloutReadiness(createAdapters({ adminHealth: health }))
+  assert.equal(report.status, 'blocked')
+  assert.ok(report.blockers.some((finding) => finding.id === 'latest-invariant-check:count-shape-unreadable'))
+  assert.equal(report.warnings.some((finding) => finding.id === 'latest-invariant-check'), false)
+  const audits: unknown[] = []
+  const handler = createRolloutReadinessHandler({
+    authorize: async () => null,
+    collect: async () => report,
+    resolveOverrideActor: async () => ({ id: 'admin-1' }),
+    recordOverride: async (entry) => { audits.push(entry); return true },
+  })
+  assert.equal((await handler(new Request(WARN_URL))).status, 412)
+  assert.deepEqual(audits, [])
+})
+
+test('[o3d-65f4b] "no invariant run found" (no run, shape unknown) stays a warning', async () => {
+  const health = createAdminHealth()
+  health.checks.latestInvariantCheck = {
+    ...health.checks.latestInvariantCheck,
+    status: 'warning',
+    lastRunAt: null,
+    criticalCount: 0,
+    countShape: 'mismatch',
+  }
+  const report = await collectRolloutReadiness(createAdapters({ adminHealth: health }))
+  assert.equal(report.status, 'warning')
+})
+
+test('rollout readiness: exactly one active default return warehouse of a return type is silent; zero, several or an unreadable read block; a wrong type warns', async () => {
+  const run = (defaultReturnWarehouse: RolloutReadinessAdapters['defaultReturnWarehouse']) => collectRolloutReadiness({ ...createAdapters(), defaultReturnWarehouse })
+  const wh = (code: string, type = 'QUARANTINE', active = true) => ({ id: code, code, type, active })
+  const { evaluateDefaultReturnWarehouse } = await import('../../lib/domain/inventory/default-return-warehouse.ts')
+
+  const good = await run(async () => evaluateDefaultReturnWarehouse([wh('RES', 'RESTOCK')]))
+  assert.equal(good.status, 'ready')
+  // The quarantine default (the owner's choice) cannot coexist with the condition-check switch: a warning whether the switch is off or on.
+  const quarantineOff = await run(async () => evaluateDefaultReturnWarehouse([wh('QAR')], { conditionCheckEnabled: false }))
+  assert.deepEqual(quarantineOff.warnings.map((f) => f.id), ['default-return-warehouse:condition-check-conflict'])
+  assert.match(quarantineOff.warnings[0]!.message, /cannot be turned on/)
+  const quarantineOn = await run(async () => evaluateDefaultReturnWarehouse([wh('QAR')], { conditionCheckEnabled: true }))
+  assert.match(quarantineOn.warnings[0]!.message, /is ON/)
+
+  const none = await run(async () => evaluateDefaultReturnWarehouse([]))
+  assert.equal(none.status, 'blocked')
+  assert.deepEqual(none.blockers.map((f) => f.id), ['default-return-warehouse:none'])
+  assert.match(none.blockers[0]!.message, /restocks nothing and reverses no cost of goods sold/)
+
+  const several = await run(async () => evaluateDefaultReturnWarehouse([wh('DEFAULT', 'STANDARD'), wh('QAR')]))
+  assert.deepEqual(several.blockers.map((f) => f.id), ['default-return-warehouse:multiple'])
+  assert.match(several.blockers[0]!.message, /DEFAULT, QAR/)
+
+  const wrongType = await run(async () => evaluateDefaultReturnWarehouse([wh('DEFAULT', 'STANDARD')]))
+  assert.equal(wrongType.status, 'warning')
+  assert.deepEqual(wrongType.warnings.map((f) => f.id), ['default-return-warehouse:type'])
+
+  const unreadable = await run(async () => { throw new Error('db down') })
+  assert.deepEqual(unreadable.blockers.map((f) => f.id), ['default-return-warehouse:unreadable'])
+
+  const absent = await collectRolloutReadiness(createAdapters())
+  assert.deepEqual(absent.blockers, [], 'an adapter set without the check judges nothing')
+})

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# No real sleeping. With $STUB/sleep_kills_parent the calling script is killed on its first sleep: a crash in the middle of the drain wait.
+[ ! -e "${STUB:-/nonexistent}/sleep_kills_parent" ] || kill -9 "$PPID"
+# It does move the fake clock (IMS_UPTIME_FILE, centiseconds kept) by the time asked for.
+if [ -f "${IMS_UPTIME_FILE:-}" ]; then
+  awk -v add="${1:-0}" '{ printf "%.2f %s\n", $1 + add, $2 }' "$IMS_UPTIME_FILE" > "$IMS_UPTIME_FILE.new" && mv "$IMS_UPTIME_FILE.new" "$IMS_UPTIME_FILE"
+fi
+exit 0

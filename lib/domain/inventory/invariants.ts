@@ -1,14 +1,25 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { parseCostLayerSnapshot } from '@/lib/cost-layer-snapshots'
-import { toDecimal } from '@/lib/domain/math/decimal'
+import { toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 // decimal-boundary-ok: report-only (inventory invariant finding details)
 import { decimalToNumber, type DecimalLike } from '@/lib/decimal'
 import {
   loadReservationSourceRows,
   type ReservationBreakdownRow,
 } from '@/lib/domain/inventory/reservation-breakdown'
+import { RESERVATION_RELEASING_SHIPMENT_STATUS } from '@/lib/domain/inventory/reservation-residual'
 import { HISTORICAL_IMPORT_REFERENCE_TYPES } from '@/lib/domain/inventory/stock-movement-value'
+import {
+  findDisproportionateFulfillmentComponent,
+  type DecimalFulfillmentRequirement,
+} from '@/lib/products/fulfillment-coverage'
+import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
+import {
+  FulfillmentRequirementSnapshotError,
+  lineFulfillmentRequirements,
+  parseFulfillmentRequirementSnapshot,
+} from '@/lib/products/fulfillment-requirement-snapshot'
 
 export type InventoryInvariantSeverity = 'info' | 'warning' | 'critical'
 
@@ -134,12 +145,36 @@ export type InventoryInvariantStrandedTransferRow = {
   lines: Array<{ id: string; productId: string; qty: DecimalLike }>
 }
 
+/** An allocation row at the grain it and `ShipmentLine` share (o3d-4kfh). */
+export type InventoryInvariantAllocationRow = {
+  lineId: string
+  productId: string
+  warehouseId: string
+  qty: DecimalLike
+}
+
+/** A COMMITTED (non-PENDING) shipment line, at that same grain. */
+export type InventoryInvariantCommittedShipmentLineRow = {
+  lineId: string
+  productId: string
+  qty: DecimalLike
+  product: Pick<ProductSnapshot, 'sku'>
+  shipment: { orderId: string; warehouseId: string }
+}
+
 export type InventoryInvariantRows = {
   stockLevels: InventoryInvariantStockLevelRow[]
   costLayers: InventoryInvariantCostLayerRow[]
   stockMovements: InventoryInvariantStockMovementRow[]
   shippedShipmentLines: InventoryInvariantShipmentLineRow[]
   reservationSources?: ReservationBreakdownRow[]
+  /**
+   * o3d-4kfh r3: the two sides of the committed-coverage census. BOTH must be present for the
+   * check to run — an allocation set without its shipment lines (or the reverse) would report
+   * every commitment as unbacked. Undefined means "not collected", exactly like the two above.
+   */
+  orderAllocations?: InventoryInvariantAllocationRow[]
+  committedShipmentLines?: InventoryInvariantCommittedShipmentLineRow[]
   /**
    * Transfers stranded IN_TRANSIT (audit-C5). The caller (collector) applies the
    * status + age filter; the evaluator emits a per-line finding for each row here.
@@ -176,8 +211,123 @@ type InventoryInvariantClient = {
   }
 }
 
+/**
+ * The capability {@link collectUnreadableFulfillmentPinFindings} needs: pinned sales lines, read in
+ * id-ordered keyset pages. Its own type so a fixture that cannot answer it is a compile error.
+ */
+export type InventoryInvariantFulfillmentPinClient = {
+  salesOrderLine: {
+    findMany(args: unknown): Promise<Array<{
+      id: string
+      orderId: string
+      productId: string | null
+      sku: string | null
+      fulfillmentRequirements: unknown
+    }>>
+  }
+}
+
 export type InventoryInvariantSqlClient = {
   $queryRaw<T = unknown>(query: Prisma.Sql): Promise<T>
+}
+
+const FULFILLMENT_PIN_PAGE_SIZE = 1000
+
+/**
+ * Detector for a sales line whose pinned fulfilment-requirement snapshot cannot be used, independent
+ * of shipment state or product type. `SalesOrderLine.fulfillmentRequirements` is fail-closed on every
+ * decision path: a present-but-unreadable pin throws rather than being answered from the live graph.
+ * That is deliberate, and this check is what makes it observable without touching any write path.
+ *
+ *  - `sales_line_fulfillment_pin_unreadable`: the pin is present and `parseFulfillmentRequirementSnapshot`
+ *    rejects it (the sweep skips such an order and reports it; this finds it before the sweep does).
+ *  - `sales_line_fulfillment_pin_product_mismatch`: the pin parses but was captured for a different
+ *    product than the line now references, so it is not evidence about this line.
+ *
+ * An ABSENT pin (never allocated, or pre-snapshot) is healthy and is not reported.
+ */
+export async function collectUnreadableFulfillmentPinFindings(
+  client: InventoryInvariantFulfillmentPinClient,
+): Promise<InventoryInvariantFinding[]> {
+  const findings: InventoryInvariantFinding[] = []
+  let cursor: string | undefined
+  for (;;) {
+    const rows = await client.salesOrderLine.findMany({
+      where: { fulfillmentRequirements: { not: Prisma.DbNull }, ...(cursor ? { id: { gt: cursor } } : {}) },
+      orderBy: { id: 'asc' },
+      take: FULFILLMENT_PIN_PAGE_SIZE,
+      select: { id: true, orderId: true, productId: true, sku: true, fulfillmentRequirements: true },
+    })
+    for (const row of rows) {
+      if (row.fulfillmentRequirements == null) continue
+      try {
+        const snapshot = parseFulfillmentRequirementSnapshot(row.fulfillmentRequirements, row.id)
+        if (snapshot && snapshot.productId !== row.productId) {
+          findings.push({
+            severity: 'warning',
+            code: 'sales_line_fulfillment_pin_product_mismatch',
+            message: `The pinned fulfilment requirements for sales line ${row.sku || row.id} were captured for a different product than the line now references`,
+            details: {
+              orderId: row.orderId,
+              lineId: row.id,
+              lineSku: row.sku ?? null,
+              lineProductId: row.productId,
+              pinProductId: snapshot.productId,
+            },
+          })
+        }
+      } catch (error) {
+        if (!(error instanceof FulfillmentRequirementSnapshotError)) throw error
+        findings.push({
+          severity: 'warning',
+          code: 'sales_line_fulfillment_pin_unreadable',
+          message: `The pinned fulfilment requirements for sales line ${row.sku || row.id} cannot be read`,
+          details: {
+            orderId: row.orderId,
+            lineId: row.id,
+            lineSku: row.sku ?? null,
+            reason: error instanceof Error ? error.message : String(error),
+          },
+        })
+      }
+    }
+    if (rows.length < FULFILLMENT_PIN_PAGE_SIZE) break
+    cursor = rows[rows.length - 1].id
+  }
+  return findings
+}
+
+/**
+ * The capability {@link collectDisproportionateCommittedKitFindings} needs (o3d-aqke): committed
+ * shipment lines WITH their sales line's product, and the product read the fulfilment graph walk
+ * issues. Declared as its own type rather than folded into `InventoryInvariantClient` so a fixture
+ * that cannot answer it is a compile error at the call site instead of a silently skipped census.
+ */
+export type InventoryInvariantKitGraphClient = {
+  shipmentLine: {
+    findMany(args: unknown): Promise<Array<{
+      lineId: string
+      productId: string
+      qty: DecimalInput
+      product: { sku: string }
+      line: {
+        productId: string | null
+        sku: string | null
+        description: string
+        /**
+         * o3d-kouj's per-line pin (PR #625), selected unconditionally. Optional only so a double
+         * may omit it: an absent pin is the pre-snapshot state, which
+         * {@link lineFulfillmentRequirements} answers from the current graph, exactly as this
+         * census did before the column existed.
+         */
+        fulfillmentRequirements?: unknown
+      } | null
+      shipment: { orderId: string; warehouseId: string }
+    }>>
+  }
+  product: {
+    findMany(args: unknown): Promise<unknown[]>
+  }
 }
 
 type InventoryInvariantSqlFindingRow = {
@@ -354,6 +504,20 @@ function sumReservationSources(
     totals.set(key, current)
   }
   return totals
+}
+
+/**
+ * Can this client answer the KIT proportionality census? Production's `db` always can; a hand-rolled
+ * fixture may not, and the report says so in the return value rather than quietly dropping a check.
+ */
+function isKitGraphInvariantClient(client: unknown): client is InventoryInvariantKitGraphClient {
+  const candidate = client as Partial<InventoryInvariantKitGraphClient> | null
+  return typeof candidate?.shipmentLine?.findMany === 'function'
+    && typeof candidate?.product?.findMany === 'function'
+}
+
+function isFulfillmentPinInvariantClient(client: unknown): client is InventoryInvariantFulfillmentPinClient {
+  return typeof (client as Partial<InventoryInvariantFulfillmentPinClient> | null)?.salesOrderLine?.findMany === 'function'
 }
 
 function isSqlInventoryInvariantClient(client: unknown): client is InventoryInvariantSqlClient {
@@ -537,6 +701,79 @@ export function evaluateInventoryInvariantRows(
           delta: -sourceTotal.qty,
           sourceCount: sourceTotal.sourceCount,
           sampleReferences: sourceTotal.sampleReferences,
+        },
+      })
+    }
+  }
+
+  // o3d-4kfh r3: is every committed shipment line backed by an allocation row big enough to cover
+  // it? See the SQL branch of the same name for why nothing else can see this: every consumer
+  // computes `qty − committed` floored at zero, so an over-commitment vanishes rather than
+  // overflowing, and the reservation census credits only the residual that still exists.
+  //
+  // FLAT check only (per line/warehouse/product) — the KIT proportionality half needs the
+  // fulfillment requirement graph and lives in `findUncoveredCommittedShipment`, which runs at
+  // validateAllocationIntegrity and (o3d-4kfh r4) at EVERY shipment transition including dispatch,
+  // not just PENDING -> PICKING. This sweep is still FLAT and deliberately so: expanding the graph
+  // here means a recursive walk over product_components, which the paged SQL collector below cannot
+  // do without a recursive CTE. So a disproportionate committed KIT set is caught at the transition
+  // seams and refused at the component editor, but is NOT reported by this census.
+  //
+  // o3d-4kfh r6: nor is proportionality itself sufficient at those seams. A UNIFORM rescale of a kit
+  // (2xA + 1xB -> 4xA + 2xB) leaves an A=2/B=1 commitment exactly proportional to the NEW recipe at
+  // coverage 0.5, so every graph-aware check passes while half a kit ships. What refuses that is the
+  // graph-version CAS (`findStaleFulfillmentGraphAllocation`): allocations stamp
+  // `Product.fulfillmentGraphVersion` and commitment/dispatch reject a stamp that no longer matches.
+  // A STALE STAMP IS ALSO NOT REPORTED BY THIS CENSUS — it surfaces only when someone tries to pick
+  // or dispatch. Adding it would need the allocation rows joined to products, which this collector
+  // does not load.
+  if (rows.orderAllocations && rows.committedShipmentLines) {
+    const allocationScopeKey = (row: { lineId: string; warehouseId: string; productId: string }) =>
+      `${row.lineId}|${row.warehouseId}|${row.productId}`
+    const allocatedByScope = new Map<string, number>()
+    for (const allocation of rows.orderAllocations) {
+      const key = allocationScopeKey(allocation)
+      allocatedByScope.set(key, (allocatedByScope.get(key) ?? 0) + decimalToNumber(allocation.qty))
+    }
+    const committedByScope = new Map<string, {
+      lineId: string
+      productId: string
+      warehouseId: string
+      orderId: string
+      sku: string
+      qty: number
+    }>()
+    for (const shipmentLine of rows.committedShipmentLines) {
+      const scope = {
+        lineId: shipmentLine.lineId,
+        productId: shipmentLine.productId,
+        warehouseId: shipmentLine.shipment.warehouseId,
+      }
+      const key = allocationScopeKey(scope)
+      const current = committedByScope.get(key) ?? {
+        ...scope,
+        orderId: shipmentLine.shipment.orderId,
+        sku: shipmentLine.product.sku,
+        qty: 0,
+      }
+      current.qty += decimalToNumber(shipmentLine.qty)
+      committedByScope.set(key, current)
+    }
+    for (const [key, committed] of committedByScope) {
+      const allocatedQty = allocatedByScope.get(key) ?? 0
+      if (!greaterThanWithTolerance(committed.qty, allocatedQty, tolerance)) continue
+      findings.push({
+        severity: 'critical',
+        code: 'allocation_committed_shipment_uncovered',
+        productId: committed.productId,
+        warehouseId: committed.warehouseId,
+        message: `Committed shipment quantity exceeds the allocation backing it for ${committed.sku}`,
+        details: {
+          lineId: committed.lineId,
+          sku: committed.sku,
+          committedQty: committed.qty,
+          allocatedQty,
+          delta: committed.qty - allocatedQty,
         },
       })
     }
@@ -850,7 +1087,16 @@ export async function collectInventoryInvariantRows(
   // audit-C5: transfers stranded IN_TRANSIT past the threshold (status + age
   // filter applied here so the evaluator stays pure).
   const strandedTransferCutoff = new Date(Date.now() - STRANDED_TRANSFER_DAYS * 24 * 60 * 60 * 1000)
-  const [stockLevels, costLayers, stockMovements, shippedShipmentLines, reservationSources, strandedTransfers] = await Promise.all([
+  const [
+    stockLevels,
+    costLayers,
+    stockMovements,
+    shippedShipmentLines,
+    reservationSources,
+    strandedTransfers,
+    orderAllocations,
+    committedShipmentLines,
+  ] = await Promise.all([
     client.stockLevel.findMany({
       select: {
         id: true,
@@ -937,7 +1183,7 @@ export async function collectInventoryInvariantRows(
         shipment: {
           status: 'SHIPPED',
           order: {
-            status: { not: 'REFUNDED' },
+            refundStatus: { not: 'FULL' },
           },
         },
       },
@@ -978,9 +1224,38 @@ export async function collectInventoryInvariantRows(
           },
         })
       : Promise.resolve(undefined),
+    // o3d-4kfh r3: the two sides of the committed-coverage census. Collected as a PAIR — the
+    // evaluator refuses to run on one without the other, because an allocation set with no shipment
+    // lines (or the reverse) would read as either "everything unbacked" or "nothing committed".
+    client.orderAllocation
+      ? client.orderAllocation.findMany({
+          select: { lineId: true, productId: true, warehouseId: true, qty: true },
+        }) as Promise<InventoryInvariantAllocationRow[]>
+      : Promise.resolve(undefined),
+    client.orderAllocation
+      ? client.shipmentLine.findMany({
+          where: { shipment: { status: { not: 'PENDING' } } },
+          select: {
+            lineId: true,
+            productId: true,
+            qty: true,
+            product: { select: { sku: true } },
+            shipment: { select: { orderId: true, warehouseId: true } },
+          },
+        }) as unknown as Promise<InventoryInvariantCommittedShipmentLineRow[]>
+      : Promise.resolve(undefined),
   ])
 
-  return { stockLevels, costLayers, stockMovements, shippedShipmentLines, reservationSources, strandedTransfers }
+  return {
+    stockLevels,
+    costLayers,
+    stockMovements,
+    shippedShipmentLines,
+    reservationSources,
+    strandedTransfers,
+    orderAllocations,
+    committedShipmentLines,
+  }
 }
 
 function sqlFifoProductTypes(): Prisma.Sql {
@@ -1142,17 +1417,28 @@ function buildSqlInventoryInvariantQuery(options: Required<Pick<InventoryInvaria
         ${stockProductFilter}
         ${stockWarehouseFilter}
     ),
-    active_shipment_lines AS (
+    -- Shipment quantity per allocation row, in BOTH readings the contract defines (o3d-4kfh):
+    --   "dispatchedQty" — the SHARED RESERVATION_RELEASING_SHIPMENT_STATUS, i.e. what has actually
+    --     given reservation back. reservedQty is decremented ONLY on the transition to SHIPPED, so
+    --     netting a PICKING/PACKED shipment out of knownReservedQty invented a
+    --     stock_reserved_source_mismatch for every order sitting in the pick/pack window, and — now
+    --     that the release paths share this definition — would have made them under-release and
+    --     strand reservation on the stock level.
+    --   "committedQty" — every non-PENDING line, i.e. what the warehouse is holding against this
+    --     order. Used only by the zero-demand branch below.
+    -- Deliberately NOT filtered by order status: the zero-demand branch needs the committed lines
+    -- of exactly the orders the active branch excludes, and (lineId, productId, warehouseId) never
+    -- spans two orders, so nothing can be miscredited.
+    committed_shipment_lines AS (
       SELECT
         sl."lineId",
         sl."productId",
         s."warehouseId",
-        SUM(sl.qty) AS qty
+        SUM(sl.qty) AS "committedQty",
+        COALESCE(SUM(sl.qty) FILTER (WHERE s.status::text = ${RESERVATION_RELEASING_SHIPMENT_STATUS}), 0) AS "dispatchedQty"
       FROM "shipment_lines" sl
       INNER JOIN "shipments" s ON s.id = sl."shipmentId"
-      INNER JOIN "sales_orders" so ON so.id = s."orderId"
-      WHERE s.status <> 'PENDING'
-        AND so.status NOT IN ('CANCELLED', 'REFUNDED')
+      WHERE s.status::text <> 'PENDING'
         ${activeShipmentProductFilter}
         ${activeShipmentWarehouseFilter}
       GROUP BY sl."lineId", sl."productId", s."warehouseId"
@@ -1161,19 +1447,57 @@ function buildSqlInventoryInvariantQuery(options: Required<Pick<InventoryInvaria
       SELECT
         oa."productId",
         oa."warehouseId",
-        SUM(GREATEST(oa.qty - COALESCE(asl.qty, 0), 0)) AS qty
+        SUM(GREATEST(oa.qty - COALESCE(csl."dispatchedQty", 0), 0)) AS qty
       FROM "order_allocations" oa
       INNER JOIN "sales_orders" so ON so.id = oa."orderId"
-      LEFT JOIN active_shipment_lines asl
-        ON asl."lineId" = oa."lineId"
-       AND asl."productId" = oa."productId"
-       AND asl."warehouseId" = oa."warehouseId"
+      LEFT JOIN committed_shipment_lines csl
+        ON csl."lineId" = oa."lineId"
+       AND csl."productId" = oa."productId"
+       AND csl."warehouseId" = oa."warehouseId"
       WHERE oa.qty > 0
-        AND so.status NOT IN ('CANCELLED', 'REFUNDED')
+        AND so.status <> 'CANCELLED'
+        AND so."refundStatus" <> 'FULL'
         ${allocationProductFilter}
         ${allocationWarehouseFilter}
       GROUP BY oa."productId", oa."warehouseId"
-      HAVING SUM(GREATEST(oa.qty - COALESCE(asl.qty, 0), 0)) > ${toleranceSql}
+      HAVING SUM(GREATEST(oa.qty - COALESCE(csl."dispatchedQty", 0), 0)) > ${toleranceSql}
+
+      UNION ALL
+
+      -- o3d-4kfh: ZERO-DEMAND ORDERS STILL HOLD THEIR COMMITTED RESERVATION.
+      --
+      -- A CANCELLED or fully-refunded order has no outstanding demand, which is why the branch
+      -- above excludes it. But a full refund on an order that already has a PICKING or PACKED
+      -- shipment leaves the COMMITTED portion reserved on the stock level: allocation retains the
+      -- committed set (see allocateSalesOrder), and only dispatch decrements reservedQty. Omitting
+      -- it made knownReservedQty short by exactly that amount and reported a correctly-held
+      -- reservation as a critical stock_reserved_source_mismatch.
+      --
+      -- Credited for the still-committed portion ONLY — LEAST(residual, committed − dispatched).
+      -- Any stale outstanding quantity above that has no demand and no shipment behind it: that
+      -- part IS a leak, and it must keep showing up as a mismatch.
+      SELECT
+        oa."productId",
+        oa."warehouseId",
+        SUM(LEAST(
+          GREATEST(oa.qty - COALESCE(csl."dispatchedQty", 0), 0),
+          GREATEST(COALESCE(csl."committedQty", 0) - COALESCE(csl."dispatchedQty", 0), 0)
+        )) AS qty
+      FROM "order_allocations" oa
+      INNER JOIN "sales_orders" so ON so.id = oa."orderId"
+      LEFT JOIN committed_shipment_lines csl
+        ON csl."lineId" = oa."lineId"
+       AND csl."productId" = oa."productId"
+       AND csl."warehouseId" = oa."warehouseId"
+      WHERE oa.qty > 0
+        AND (so.status = 'CANCELLED' OR so."refundStatus" = 'FULL')
+        ${allocationProductFilter}
+        ${allocationWarehouseFilter}
+      GROUP BY oa."productId", oa."warehouseId"
+      HAVING SUM(LEAST(
+        GREATEST(oa.qty - COALESCE(csl."dispatchedQty", 0), 0),
+        GREATEST(COALESCE(csl."committedQty", 0) - COALESCE(csl."dispatchedQty", 0), 0)
+      )) > ${toleranceSql}
 
       UNION ALL
 
@@ -1305,6 +1629,51 @@ function buildSqlInventoryInvariantQuery(options: Required<Pick<InventoryInvaria
       WHERE ABS(COALESCE(sl."reservedQty", 0) - COALESCE(rt."knownReservedQty", 0)) > ${toleranceSql}
         ${reservationProductFilter}
         ${reservationWarehouseFilter}
+
+      UNION ALL
+
+      -- o3d-4kfh r3: A COMMITMENT LARGER THAN THE ALLOCATION ROW BEHIND IT.
+      --
+      -- The contract runs one way: OrderAllocation.qty covers outstanding demand PLUS every
+      -- committed (non-PENDING) shipment line at that (line, warehouse, product). Every consumer
+      -- takes it on trust and computes qty - committed floored at zero, so a commitment ABOVE its
+      -- row does not overflow anywhere — it silently disappears, and the units come out of whatever
+      -- shared (product, warehouse) reservedQty is there at dispatch time. The reservation census
+      -- above cannot see it either: it credits only the residual, which is exactly the part that
+      -- still exists.
+      --
+      -- Reuses committed_shipment_lines, so it is scoped by the same product/warehouse filters and
+      -- the same non-PENDING definition as the reservation branches.
+      --
+      -- LIMIT: this is the FLAT check (per (line, warehouse, product)). It does NOT verify that a
+      -- KIT's committed components are a complete proportional set — that needs the fulfillment
+      -- requirement graph, which is a recursive expansion this sweep does not load. The proportional
+      -- half is enforced where the graph is available: validateAllocationIntegrity and (o3d-4kfh r4)
+      -- EVERY shipment transition including dispatch (findUncoveredCommittedShipment), plus the
+      -- component-graph edit refusal that stops the mutation creating it in the first place, plus
+      -- (o3d-4kfh r6) the graph-version CAS that catches the uniform rescale proportionality cannot
+      -- see. The SCHEDULED SWEEP ITSELF REMAINS FLAT and reports neither.
+      SELECT
+        'allocation_committed_shipment_uncovered:' || csl."lineId" || ':' || csl."warehouseId" || ':' || csl."productId" AS "sortKey",
+        'critical'::text AS severity,
+        'allocation_committed_shipment_uncovered'::text AS code,
+        csl."productId",
+        csl."warehouseId",
+        'Committed shipment quantity exceeds the allocation backing it for ' || p.sku AS message,
+        jsonb_build_object(
+          'lineId', csl."lineId",
+          'sku', p.sku,
+          'committedQty', csl."committedQty",
+          'allocatedQty', COALESCE(oa.qty, 0),
+          'delta', csl."committedQty" - COALESCE(oa.qty, 0)
+        ) AS details
+      FROM committed_shipment_lines csl
+      INNER JOIN "products" p ON p.id = csl."productId"
+      LEFT JOIN "order_allocations" oa
+        ON oa."lineId" = csl."lineId"
+       AND oa."productId" = csl."productId"
+       AND oa."warehouseId" = csl."warehouseId"
+      WHERE csl."committedQty" - COALESCE(oa.qty, 0) > ${toleranceSql}
 
       UNION ALL
 
@@ -1667,7 +2036,7 @@ function buildSqlInventoryInvariantQuery(options: Required<Pick<InventoryInvaria
       INNER JOIN "sales_orders" so ON so.id = s."orderId"
       INNER JOIN "products" p ON p.id = sl."productId"
       WHERE s.status = 'SHIPPED'
-        AND so.status <> 'REFUNDED'
+        AND so."refundStatus" <> 'FULL'
         AND p.type::text IN (${sqlFifoProductTypes()})
         AND sl.qty > ${toleranceSql}
         AND CASE
@@ -1710,7 +2079,7 @@ function buildSqlInventoryInvariantQuery(options: Required<Pick<InventoryInvaria
           'fromWarehouseId', st."fromWarehouseId",
           'dispatchedAt', st."dispatchedAt",
           'qty', stl.qty::float8,
-          'thresholdDays', ${STRANDED_TRANSFER_DAYS}
+          'thresholdDays', ${STRANDED_TRANSFER_DAYS}::int
         ) AS details
       FROM "stock_transfers" st
       INNER JOIN "stock_transfer_lines" stl ON stl."transferId" = st.id
@@ -1739,6 +2108,225 @@ function buildSqlInventoryInvariantQuery(options: Required<Pick<InventoryInvaria
     LIMIT ${limit}
     ${offset}
   `
+}
+
+/**
+ * THE KIT HALF OF THE COMMITTED-COVERAGE CENSUS (o3d-aqke).
+ *
+ * WHAT WAS MISSING. `allocation_committed_shipment_uncovered` — both the SQL branch and the
+ * row-mode branch above — is FLAT: it compares committed quantity against the allocation row per
+ * (lineId, warehouseId, productId) and never expands the fulfilment graph. A KIT committed as
+ * 2xA + 1xB against a 2xA + 2xB recipe is covered product-by-product on every one of those pairs
+ * while being HALF A KIT. The transition seams catch it — `findUncoveredCommittedShipment` runs at
+ * every shipment status change including dispatch, and the component editor refuses the mutation
+ * that creates it — but the scheduled census reported nothing, so a set that got in by any other
+ * route (direct SQL, a future writer, a repaired row) stayed invisible until someone tried to ship.
+ *
+ * WHY NOT THE `WITH RECURSIVE` CTE THE ISSUE SKETCHED. It would put a SECOND implementation of the
+ * fulfilment expansion into the codebase, in a second language, and that expansion is not a
+ * one-liner: the KIT/BOM split (a BOM is a fulfilment LEAF), `sortOrder`, cycle handling, the
+ * non-positive-quantity rule and the `?? 0` defaults would all have to be restated in SQL and kept
+ * in step with the TypeScript by hand — the same argument `loadFulfillmentProductGraph` already
+ * makes for not expressing the WALK as a CTE. It is also the version that could not be tested:
+ * a recursive CTE cannot run in a mock-based unit suite, which is exactly why this issue sat
+ * blocked. Reusing the ONE expander keeps the census and the enforcement seams answering the same
+ * question by construction, and makes the pass testable with the same doubles everything else uses.
+ *
+ * SO THIS RUNS IN BOTH COLLECTION MODES, as a pass of its own rather than a branch of either
+ * collector: SQL mode reaches it because it is wired in `runInventoryInvariantReport`, not because
+ * the query grew.
+ *
+ * SCOPED TO KIT LINES AT THE DATABASE. A line whose product is SIMPLE, VARIANT or BOM expands to a
+ * single requirement of factor 1 and is proportional by construction, so only sales lines on a KIT
+ * product are read at all. That is what keeps an unpaged read affordable.
+ *
+ * JUDGED AT THE PERSISTED SCALE (o3d-i4qd). `ShipmentLine.qty` is `Decimal(12,4)` and a kit
+ * requirement is a product of `Decimal(12,4)` factors, so an exact proportionality test would
+ * report every fractional kit ever shipped. Same helper, same bands, as the seams.
+ *
+ * IT ASKS THE PIN, NOT THE CURRENT GRAPH, WHERE ONE EXISTS (o3d-aqke, Codex r1 finding 3). Every
+ * row this census reads belongs to a COMMITTED shipment, and a line holding one is a line o3d-kouj
+ * has pinned: its requirements were frozen at allocation and cannot move again. Expanding the
+ * current graph for such a line therefore judges the shipment against a recipe it was never
+ * allocated from — reporting healthy rows as broken after any component edit, and (the money
+ * direction) reporting a genuinely half-shipped kit as proportional after a uniform rescale, which
+ * is the precise escape o3d-kouj exists to close. The pin is read through o3d-kouj's own seam,
+ * `lineFulfillmentRequirements` — imported, not re-implemented and not injected, so this census
+ * cannot drift from the thirteen other readers of the same question — and NOTHING here quantises
+ * it: the stored side is a set of factors, the computed side is the band, and the single rounding
+ * stays where o3d-i4qd put it. A line with no pin is answered from the current graph by that same
+ * function, which is exactly what this census did before the column existed.
+ *
+ * WHAT IT STILL DOES NOT REPORT: a STALE GRAPH STAMP. `findStaleFulfillmentGraphAllocation` catches
+ * a uniform rescale, which is proportional on the numbers and therefore invisible to this pass too;
+ * surfacing it here needs the allocation rows joined to their products and is not attempted.
+ */
+export async function collectDisproportionateCommittedKitFindings(
+  client: InventoryInvariantKitGraphClient,
+  options: { warehouseId?: string } = {},
+): Promise<InventoryInvariantFinding[]> {
+  const shipmentLines = await client.shipmentLine.findMany({
+    where: {
+      shipment: {
+        status: { not: 'PENDING' },
+        ...(options.warehouseId ? { warehouseId: options.warehouseId } : {}),
+      },
+      // Only a KIT sales line can be disproportionate; everything else is one requirement of 1.
+      line: { product: { type: 'KIT' } },
+    },
+    select: {
+      lineId: true,
+      productId: true,
+      qty: true,
+      product: { select: { sku: true } },
+      line: {
+        select: {
+          productId: true,
+          sku: true,
+          description: true,
+          // Unconditional: the column shipped with o3d-kouj (PR #625), so every client this census
+          // can be handed has it. It was briefly selected only when a resolver was injected, which
+          // is a conditional this branch removed along with the seam.
+          fulfillmentRequirements: true,
+        },
+      },
+      shipment: { select: { orderId: true, warehouseId: true } },
+    },
+  })
+  if (shipmentLines.length === 0) return []
+
+  const rootProductIds = [
+    ...new Set(shipmentLines.map((row) => row.line?.productId).filter((id): id is string => !!id)),
+  ]
+
+  const unreadablePinFindings: InventoryInvariantFinding[] = []
+  let requirementsByLine: Map<string, DecimalFulfillmentRequirement[]>
+  try {
+    const graph = await loadFulfillmentProductGraph(
+      client as unknown as Parameters<typeof loadFulfillmentProductGraph>[0],
+      rootProductIds,
+    )
+    requirementsByLine = new Map()
+    // One finding per LINE, not per shipment row: a line with four committed component rows would
+    // otherwise report the same unreadable pin four times, and the pin is a property of the line.
+    const unreadablePinLineIds = new Set<string>()
+    for (const row of shipmentLines) {
+      if (!row.line?.productId) continue
+      if (requirementsByLine.has(row.lineId) || unreadablePinLineIds.has(row.lineId)) continue
+      try {
+        requirementsByLine.set(
+          row.lineId,
+          lineFulfillmentRequirements(
+            { id: row.lineId, productId: row.line.productId, fulfillmentRequirements: row.line.fulfillmentRequirements },
+            graph,
+          ),
+        )
+      } catch (error) {
+        // A line whose pin cannot be read is NOT judged against the current graph — that is the
+        // exact substitution o3d-kouj forbids, and it would be made silently, on the one line that
+        // already has something wrong with it. It is reported instead, and left out of the census.
+        unreadablePinLineIds.add(row.lineId)
+        unreadablePinFindings.push({
+          severity: 'warning',
+          code: 'allocation_committed_kit_pin_unreadable',
+          warehouseId: row.shipment.warehouseId,
+          message: `The pinned fulfilment requirements for sales line ${row.line.sku || row.line.description || row.lineId} could not be read, so its committed components were not judged`,
+          details: {
+            orderId: row.shipment.orderId,
+            lineId: row.lineId,
+            lineSku: row.line.sku ?? null,
+            reason: error instanceof Error ? error.message : String(error),
+          },
+        })
+      }
+    }
+  } catch (error) {
+    // A census must not take the whole report down because the catalogue is mid-edit or too deep
+    // to walk. Report the gap instead of throwing — a silent skip is how a check stops being one.
+    return [{
+      severity: 'warning',
+      code: 'allocation_committed_kit_census_unavailable',
+      warehouseId: options.warehouseId,
+      message: 'The committed-kit proportionality census could not expand the component graph',
+      details: {
+        reason: error instanceof Error ? error.message : String(error),
+        rootProductCount: rootProductIds.length,
+      },
+    }]
+  }
+
+  // Per (line, warehouse) — the grain a kit is shipped at: one shipment belongs to one warehouse,
+  // and its component lines are only a complete kit together.
+  const groups = new Map<string, {
+    lineId: string
+    warehouseId: string
+    orderId: string
+    lineLabel: string
+    quantities: Map<string, Prisma.Decimal>
+    // o3d-aqke (Codex r1 finding 1): how many separately rounded `ShipmentLine.qty` rows each
+    // component's total is the sum of. A component shipped across three partials is three
+    // roundings, and the one-ulp band that describes a single row does not describe their sum.
+    rowCounts: Map<string, number>
+    skuByProductId: Map<string, string>
+  }>()
+  for (const row of shipmentLines) {
+    if (!requirementsByLine.has(row.lineId)) continue
+    const key = `${row.lineId}|${row.shipment.warehouseId}`
+    const group = groups.get(key) ?? {
+      lineId: row.lineId,
+      warehouseId: row.shipment.warehouseId,
+      orderId: row.shipment.orderId,
+      lineLabel: row.line?.sku || row.line?.description || row.lineId,
+      quantities: new Map<string, Prisma.Decimal>(),
+      rowCounts: new Map<string, number>(),
+      skuByProductId: new Map<string, string>(),
+    }
+    group.quantities.set(
+      row.productId,
+      (group.quantities.get(row.productId) ?? new Prisma.Decimal(0)).add(toDecimal(row.qty)),
+    )
+    group.rowCounts.set(row.productId, (group.rowCounts.get(row.productId) ?? 0) + 1)
+    group.skuByProductId.set(row.productId, row.product.sku)
+    groups.set(key, group)
+  }
+
+  const findings: InventoryInvariantFinding[] = [...unreadablePinFindings]
+  for (const group of groups.values()) {
+    const requirements = requirementsByLine.get(group.lineId) ?? []
+    if (requirements.length === 0) continue
+    const breach = findDisproportionateFulfillmentComponent(
+      requirements,
+      group.quantities,
+      group.rowCounts,
+    )
+    if (!breach) continue
+    findings.push({
+      severity: 'critical',
+      code: 'allocation_committed_kit_disproportionate',
+      productId: breach.productId,
+      warehouseId: group.warehouseId,
+      message: `Committed shipment components for ${group.lineLabel} in warehouse ${group.warehouseId} are not a complete kit`,
+      details: {
+        orderId: group.orderId,
+        lineId: group.lineId,
+        lineSku: group.lineLabel,
+        shortComponentId: breach.productId,
+        shortComponentSku: group.skuByProductId.get(breach.productId) ?? null,
+        conflictsWithComponentId: breach.conflictsWithProductId,
+        components: requirements.map((requirement) => ({
+          productId: requirement.productId,
+          sku: group.skuByProductId.get(requirement.productId) ?? null,
+          requiredPerKit: requirement.factor.toString(),
+          committedQty: decimalToNumber(group.quantities.get(requirement.productId) ?? new Prisma.Decimal(0)),
+        })),
+      },
+    })
+  }
+
+  return findings.sort((left, right) => (
+    `${left.code}:${left.details && typeof left.details === 'object' && 'lineId' in left.details ? String((left.details as { lineId: unknown }).lineId) : ''}:${left.warehouseId}`
+      .localeCompare(`${right.code}:${right.details && typeof right.details === 'object' && 'lineId' in right.details ? String((right.details as { lineId: unknown }).lineId) : ''}:${right.warehouseId}`)
+  ))
 }
 
 export async function collectSqlInventoryInvariantFindingsPage(
@@ -1860,11 +2448,48 @@ export async function runInventoryInvariantReport(options: {
           nextCursor: null,
         }
 
+  // o3d-aqke: the KIT half of the committed-coverage census, run in BOTH modes because it is a
+  // pass over the fulfilment graph rather than a branch of either collector.
+  //
+  // NOT run under a `productId` filter, deliberately: proportionality is a property of a COMPLETE
+  // component set, so answering it from a set filtered down to one component would be answering a
+  // different question — and answering it wrongly, since every other component would read as zero.
+  // A warehouse filter is safe (the grain is already per (line, warehouse)) and is passed through.
+  //
+  // NOT subject to the paging cap either. The read is scoped to committed shipment lines on KIT
+  // sales lines, which is a small fraction of the census's other inputs; capping it would mean a
+  // truncated first page could hide every kit finding behind a wall of cost-layer noise.
+  //
+  // Run against the SAME object the collection used — `options.sqlClient` in SQL mode, the row
+  // client otherwise — never against the module-level `db` behind a caller's back. A caller that
+  // supplied only a `$queryRaw` double is asking for that double to answer the whole report; going
+  // around it to the real database would be a surprise, and in a test it is a live connection.
+  const kitGraphClient = collectionMode === 'sql' ? (options.sqlClient ?? client) : client
+  const kitFindings = options.severity != null && options.severity !== 'critical'
+    ? []
+    : options.productId == null && isKitGraphInvariantClient(kitGraphClient)
+      ? await collectDisproportionateCommittedKitFindings(kitGraphClient, {
+        warehouseId: options.warehouseId,
+      })
+      : []
+  // A warning-severity census over every pinned sales line; like the kit census it is a pass of its
+  // own rather than a branch of either collector, and is skipped when the caller narrows to a
+  // product (the pin is per line) to a warehouse (a pin has none), or to critical-only.
+  const pinFindings = options.severity != null && options.severity !== 'warning'
+    ? []
+    : options.productId == null && options.warehouseId == null && isFulfillmentPinInvariantClient(kitGraphClient)
+      ? await collectUnreadableFulfillmentPinFindings(kitGraphClient)
+      : []
+  const extraFindings = [...kitFindings, ...pinFindings]
+  const findings = extraFindings.length > 0
+    ? [...collection.findings, ...extraFindings]
+    : collection.findings
+
   return {
     checkedAt: new Date().toISOString(),
-    findings: collection.findings,
+    findings,
     truncated: collection.truncated,
     nextCursor: collection.nextCursor,
-    summary: buildSummary(collection.findings),
+    summary: buildSummary(findings),
   }
 }

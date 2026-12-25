@@ -1,4 +1,5 @@
 import type { LeadTimeReportRow } from '@/lib/domain/purchasing/purchasing-analytics'
+import { requirePurchasingAnalyticsAccess } from '@/lib/security/purchasing-analytics-page-access'
 import { PurchasingAnalyticsReportPage, type PurchasingAnalyticsColumn } from '../_components/purchasing-analytics-report'
 import { loadLeadTimeReportForPage, purchasingAnalyticsFiltersForUi, purchasingAnalyticsFiltersFromSearch, type PurchasingAnalyticsSearchParams } from '../_components/purchasing-analytics-page-utils'
 
@@ -15,10 +16,11 @@ const columns: Array<PurchasingAnalyticsColumn<LeadTimeReportRow>> = [
   { key: 'p50', label: 'P50 days', align: 'right', render: (row) => row.p50LeadTimeDays },
   { key: 'p95', label: 'P95 days', align: 'right', render: (row) => row.p95LeadTimeDays },
   { key: 'configured', label: 'Configured days', align: 'right', render: (row) => row.configuredLeadTimeDays || 'Unset' },
-  { key: 'latest', label: 'Latest receipt', render: (row) => row.latestReceiptAt.slice(0, 10) },
+  { key: 'latest', label: 'Latest receipt', render: (row) => row.latestReceiptDate },
 ]
 
 export default async function LeadTimeAnalyticsPage({ searchParams }: Props) {
+  await requirePurchasingAnalyticsAccess()
   const filters = purchasingAnalyticsFiltersFromSearch(await searchParams)
   const report = await loadLeadTimeReportForPage(filters)
   return (

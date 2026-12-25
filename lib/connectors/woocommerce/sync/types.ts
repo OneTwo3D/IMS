@@ -40,6 +40,8 @@ export type WcShippingLine = {
   total: string
   total_tax: string
   taxes: { id: number; total: string }[]
+  /** Present on REST v3; carries the storefront's courier key (`_o3d_courier_key`). */
+  meta_data?: WcMeta[]
 }
 
 export type WcCouponLine = {
@@ -47,6 +49,13 @@ export type WcCouponLine = {
   code: string
   discount: string      // discount amount
   discount_tax: string
+  /**
+   * Where WooCommerce records WHICH KIND of coupon this was: `coupon_info` (8.7+, a JSON string
+   * `[id, code, discount_type, amount]`) or the legacy `coupon_data` (an object carrying
+   * `discount_type`). Optional because older payloads and fixtures carry none; the classifier treats
+   * an absent type as "unknown", never as "discount".
+   */
+  meta_data?: WcMeta[]
 }
 
 export type WcFeeLine = {
@@ -56,6 +65,8 @@ export type WcFeeLine = {
   total: string
   total_tax: string
   taxes?: { id: number; total: string }[]
+  /** Item meta. The wclc plugin marks its fee lines here (`_wclc_fee`, `_wclc_fee_kind`); absent on older payloads. */
+  meta_data?: WcMeta[]
 }
 
 export type WcTaxLine = {
@@ -82,6 +93,8 @@ export type WcRefundRef = {
 
 export type WcFullOrder = {
   id: number
+  /** The helper plugin's captured withdrawal request id, a TOP-LEVEL response field (never meta_data, so a round-tripping client cannot persist it). */
+  _oti_wdraw_request_id?: number | string | null
   parent_id: number
   number: string
   order_key: string
@@ -137,6 +150,8 @@ export type WcRefundLineItem = {
   sku: string
   meta_data: WcMeta[]
   refund_total: number
+  /** The tax the refund returned on this item, per WooCommerce tax rate id. */
+  taxes?: { id: number; total: string }[]
 }
 
 export type WcRefund = {
@@ -151,6 +166,8 @@ export type WcRefund = {
   meta_data: WcMeta[]
   line_items: WcRefundLineItem[]
   shipping_lines?: WcShippingLine[]
+  /** A refunded fee: WooCommerce reports its net and tax negative, like the other refund lines. */
+  fee_lines?: { id?: number; name?: string; total?: string; total_tax?: string; taxes?: { id: number; total: string }[]; meta_data?: WcMeta[] }[]
 }
 
 export type WcFullProduct = {
@@ -160,6 +177,7 @@ export type WcFullProduct = {
   permalink: string
   date_created: string
   date_modified: string
+  date_modified_gmt?: string
   type: string // simple, grouped, external, variable
   status: string // draft, pending, private, publish
   featured: boolean
@@ -185,12 +203,15 @@ export type WcFullProduct = {
   dimensions: { length: string; width: string; height: string }
   categories: { id: number; name: string; slug: string }[]
   tags: { id: number; name: string; slug: string }[]
-  images: { id: number; src: string; name: string; alt: string }[]
-  attributes: { id: number; name: string; position: number; visible: boolean; variation: boolean; options: string[] }[]
+  images: { id: number; src: string; name: string; alt: string; date_modified_gmt?: string }[]
+  attributes: { id: number; name: string; slug?: string; position: number; visible: boolean; variation: boolean; options: string[] }[]
   variations: number[]
   meta_data: WcMeta[]
   parent_id: number
   global_unique_id?: string  // WC 9.2+ native GTIN/EAN/UPC/ISBN field
+  customs_commodity_code?: string  // WC 11.3 native customs fields
+  customs_country_of_origin?: string  // ISO 3166-1 alpha-2
+  customs_description?: string  // <= 35 chars, plain text
 }
 
 export type WcVariation = {
@@ -207,11 +228,17 @@ export type WcVariation = {
   stock_status: string
   weight: string
   dimensions: { length: string; width: string; height: string }
-  images: { id: number; src: string; name: string; alt: string }[]  // WC variation: single-element array
+  /** wc/v3 variations carry one picture as `image` (null/absent when none); `images` is not sent. */
+  image?: { id: number; src: string; name: string; alt: string; date_modified_gmt?: string } | null
+  images?: { id: number; src: string; name: string; alt: string; date_modified_gmt?: string }[]
+  date_modified_gmt?: string
   attributes: { id: number; name: string; option: string }[]
   meta_data: WcMeta[]
   parent_id: number
   global_unique_id?: string
+  customs_commodity_code?: string  // in view context a variation inherits its parent's value
+  customs_country_of_origin?: string
+  customs_description?: string
 }
 
 export type WcTrackingItem = {
@@ -226,6 +253,8 @@ export type SyncResult = {
   synced: number
   skipped: number
   errors: string[]
+  /** Things that went wrong AFTER the run's real work committed (they never hold a cursor and never fail the run): for example the drain of deferred order comparisons. */
+  warnings?: string[]
 }
 
 export type StockSyncResult = SyncResult & {
@@ -241,4 +270,40 @@ export type StockSyncResult = SyncResult & {
   message: string
   /** Up to 10 SKUs that could not be matched in WC — shown to operators. */
   unmatchedSkuSample: string[]
+  /**
+   * The run was refused before any work started (stock sync disabled in
+   * settings, missing credentials, or no syncToStore warehouses). Distinct
+   * from a benign "nothing to push" no-op: an operator-requested push that
+   * aborts must surface as a failure, and a queued job must be retained.
+   */
+  aborted?: boolean
+  /**
+   * A credentials rebind aborted the push part-way: how many pushes were never attempted, and the notice for it. Carried on the result,
+   * NOT only as the last entry of `errors`, because a reader that truncates `errors` (the manual sync screen shows 20) would drop it.
+   * Distinct from `aborted` (a refusal before any work started, "nothing was pushed").
+   */
+  abortedRemaining?: number
+  abortNotice?: string
+  /**
+   * The producer-side hold kept this push as a shadow instead of sending it. Always accompanies `aborted`. NOT a failure to
+   * retry, NOT queued, NOT pushed: nothing was sent and nothing is waiting.
+   */
+  shadowed?: boolean
+  /**
+   * Set only on a run given a `chunk` window in which EVERY candidate reached a completed outcome (not on a refusal, an outage,
+   * a mid-run abort, or any failed SKU lookup, preflight page, cleared stale mapping or failed push entry): the window was handled, and `nextCursor` is the id to resume after, or null when the window was the last one.
+   */
+  chunk?: { nextCursor: string | null; totalCandidates: number }
+  /**
+   * The outbound-write hold (no grant, or a grant for another store) refuses WooCommerce writes from this process, so the push
+   * stopped before it read anything. Always accompanies `aborted`. Nothing was sent. NOT a reconciliation: callers must not stamp it.
+   */
+  held?: boolean
+  /**
+   * The `wc_stock_sync_enabled` setting is off, so the push was refused before it started. Always accompanies `aborted`. Nothing was sent.
+   * A queued job that meets it is kept without spending an attempt: an operator's switch is not a failure of the work.
+   */
+  settingDisabled?: boolean
+  /** Variable parents skipped this pass because their variation list could not be read completely (reported, not a window error). */
+  skippedParents?: string[]
 }

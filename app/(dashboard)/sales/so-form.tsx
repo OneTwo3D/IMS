@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useTransition } from 'react'
+import { useEffect, useRef, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { Search, X, Plus, Loader2, AlertTriangle } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -9,36 +9,50 @@ import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
-import { createSalesOrder } from '@/app/actions/sales'
+import { createSalesOrder, updateSalesOrder, type SoDetail } from '@/app/actions/sales'
+import { DEFAULT_QUOTE_VALIDITY_DAYS, addDaysYmd, ymdInZone } from '@/lib/domain/sales/sales-quote'
 import { createCustomer, type CustomerRow, type AddressData } from '@/app/actions/customers'
-import type { ProductRow } from '@/app/actions/products'
+import type { PickerProduct } from '@/app/actions/product-picker'
+import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
 import type { CurrencyRow } from '@/app/actions/currencies'
 import type { TaxRateRow, UserOption } from '@/app/actions/settings'
 import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 import { ProductLink } from '@/components/inventory/product-link'
 import { formatCountryDisplay, toIsoCountryCode } from '@/lib/countries'
 import { formatMoney } from '@/lib/utils'
+import { INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE, inclusivePricesWithoutOrderRate } from '@/lib/domain/sales/sales-order-vat-basis'
 import type { TaxCategory } from '@/app/generated/prisma/client'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
+import { useFormFxRate } from '@/components/currencies/use-form-fx-rate'
+import { FxRateInput, FxRateNotice } from '@/components/currencies/fx-rate-field'
+import { SHOP_DESYNC_WARNING } from '@/lib/domain/sales/order-edit-affordance'
+import { FX_RATE_CHANGED_FORM_MESSAGE, convertAnchored, convertDiscountAnchored, fxBlocksSubmit, isFxRateChangedError, usableRate, type MoneyAnchor } from '@/lib/currencies/form-fx-rate'
+import { defaultWarehouseId as pickDefaultWarehouseId } from '@/lib/warehouse-default'
 
 type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 
 type Props = {
-  products: ProductRow[]
+  /** The products already on the order being edited (their tax category seeds the lines). The product search itself runs on the server. */
+  lineProducts?: PickerProduct[]
   warehouses: Warehouse[]
   currencies: CurrencyRow[]
   taxRates: TaxRateRow[]
   customers: CustomerRow[]
+  /** Stock and average cost for the products already on the order; products added through the search bring their own. */
   stockLevels: Record<string, Record<string, StockLevelEntry>>
-  avgCogs: Record<string, number>
+  avgCogs: Record<string, number> | null
   users: UserOption[]
   currentUserName: string
   companyHomeCountry?: string | null
+  /** Edit mode: the DRAFT order to pre-fill from; Save writes it through updateSalesOrder instead of creating a new order. */
+  order?: SoDetail
   onClose: () => void
 }
 
 type LineItem = {
   key: string
+  /** The saved order line this one continues (an edit), so the server keeps that row and its WooCommerce line item id. */
+  orderLineId?: string
   productId: string
   sku: string
   name: string
@@ -137,48 +151,114 @@ function formatAddr(a: AddressData | null): string {
   return [a.line1, a.line2, a.city, a.postcode, formatCountryDisplay(a.country)].filter(Boolean).join(', ')
 }
 
-export function SoFormDialog({ products, warehouses, currencies, taxRates, customers, stockLevels, avgCogs, users, currentUserName, companyHomeCountry, onClose }: Props) {
+/** The form lines for a saved order. A line whose stored rate is not what the resolver would pick today is kept as a manual override; the rest re-resolve as the order is edited. */
+function editLinesFromOrder(order: SoDetail, products: PickerProduct[], taxRates: TaxRateRow[], homeCountry: string | null): LineItem[] {
+  const selected = taxRates.find((t) => t.active && t.name === order.taxRateName)
+  const orderDefault = { id: selected?.id ?? null, name: selected?.name ?? null, rate: selected?.rate ?? 0 }
+  const country = (order.shippingAddress as { country?: string | null } | null)?.country
+    ?? (order.billingAddress as { country?: string | null } | null)?.country
+    ?? homeCountry
+  return order.lines.map((l) => {
+    const category: TaxCategory = products.find((p) => p.id === l.productId)?.taxCategory ?? 'STANDARD'
+    const resolved = resolveRateClientSide(category, country, taxRates, 'SALES', orderDefault)
+    const auto = resolved.taxRateId === l.taxRateId
+    return {
+      key: makeKey(),
+      orderLineId: l.id,
+      productId: l.productId ?? '',
+      sku: l.sku,
+      name: l.description,
+      qty: l.qty,
+      unitPrice: l.unitPriceForeign,
+      discount: l.discountStr ?? (l.discountAmount > 0 ? String(l.discountAmount) : ''),
+      productCategory: category,
+      taxRateId: l.taxRateId,
+      taxRateValue: l.taxRatePercent ?? 0,
+      taxRateName: l.taxRateName,
+      taxRateWarning: auto ? resolved.warning : null,
+      taxRateAutoResolved: auto,
+    }
+  })
+}
+
+/** Shipping as the form shows it: the stored net figure, grossed up by the order's rate when prices include VAT. */
+function editShippingFromOrder(order: SoDetail): number {
+  const vat = order.taxRatePercent ?? 0
+  const gross = order.pricesIncludeVat && vat > 0 ? order.shippingForeign * (1 + vat) : order.shippingForeign
+  return Math.round(gross * 100) / 100
+}
+
+export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRates, customers, stockLevels: initialStockLevels, avgCogs: initialAvgCogs, users, currentUserName, companyHomeCountry, order, onClose }: Props) {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
   const baseCurrency = useBaseCurrency()
 
   // Customer
   const [allCustomers, setAllCustomers] = useState(customers)
-  const [customerId, setCustomerId] = useState('')
-  const [customerName, setCustomerName] = useState('')
-  const [customerEmail, setCustomerEmail] = useState('')
+  const editing = order !== undefined
+  // A confirmed (not draft) order being edited, and an order that came from the shop: the latter must be warned, and its save confirmed, before IMS writes an edit WooCommerce will never see.
+  const editingConfirmed = editing && order.status !== 'DRAFT'
+  const shopLinked = editing && order.hasExternalSource
+  const [showDesyncConfirm, setShowDesyncConfirm] = useState(false)
+  const [customerId, setCustomerId] = useState(order?.customerId ?? '')
+  const [customerName, setCustomerName] = useState(order?.customerName ?? '')
+  const [customerEmail, setCustomerEmail] = useState(order?.customerEmail ?? '')
   const [showNewCustomer, setShowNewCustomer] = useState(false)
   const [newCustName, setNewCustName] = useState('')
   const [creatingCust, setCreatingCust] = useState(false)
-  const [billingAddr, setBillingAddr] = useState('')
-  const [shippingAddr, setShippingAddr] = useState('')
-  const [billingAddrObj, setBillingAddrObj] = useState<Record<string, string> | null>(null)
-  const [shippingAddrObj, setShippingAddrObj] = useState<Record<string, string> | null>(null)
+  const [billingAddr, setBillingAddr] = useState(order ? formatAddr((order.billingAddress ?? null) as AddressData | null) : '')
+  const [shippingAddr, setShippingAddr] = useState(order ? formatAddr((order.shippingAddress ?? null) as AddressData | null) : '')
+  const [billingAddrObj, setBillingAddrObj] = useState<Record<string, string> | null>((order?.billingAddress ?? null) as Record<string, string> | null)
+  const [shippingAddrObj, setShippingAddrObj] = useState<Record<string, string> | null>((order?.shippingAddress ?? null) as Record<string, string> | null)
 
   // Order
-  const [currency, setCurrency] = useState(baseCurrency.code)
-  const [fxRate, setFxRate] = useState(1)
+  const [currency, setCurrency] = useState(order?.currency ?? baseCurrency.code)
+  // The rate comes from the fx_rates table through a server action; a missing rate blocks submit and is never replaced by 1.
+  // Editing a foreign-currency order reads today's table rate on open (below); submit stays blocked until it arrives.
+  const { fx, load: loadFxRate } = useFormFxRate(order && order.currency !== baseCurrency.code ? null : { state: 'base' })
+  const fxRate = fx ? usableRate(fx) : null // null while loading or when the currency has no rate: base-currency figures show a dash
+  // The rate the line prices are currently expressed at (1 while in the base currency), so a currency change can re-price them.
+  // An order being edited is priced at the rate it was saved at.
+  const pricedAtRate = useRef(order && order.currency !== baseCurrency.code ? order.fxRateToBase : 1)
+  const moneyAnchors = useRef(new Map<string, MoneyAnchor>())
+  const latest = useRef({ lines: [] as LineItem[], orderDiscount: '', shippingAmount: 0, fees: [] as FeeLine[] })
   // Pre-select the default warehouse (falls back to the first one).
   const [warehouseId, setWarehouseId] = useState(
-    warehouses.find((w) => w.isDefault)?.id ?? warehouses[0]?.id ?? '',
+    order ? (order.shipFromWarehouseId ?? '') : pickDefaultWarehouseId(warehouses),
   )
-  const [expectedDelivery, setExpectedDelivery] = useState('')
-  const [salesRep, setSalesRep] = useState(currentUserName)
-  const [notes, setNotes] = useState('')
-  const [internalNotes, setInternalNotes] = useState('')
-  const [taxRateId, setTaxRateId] = useState('')
-  const [pricesIncludeVat, setPricesIncludeVat] = useState(true)
+  // A quote is a draft with a validity date (o3d-ngmt.16). Editing a quote keeps it a quote; a new order may be saved as one.
+  const editingQuote = order?.isQuote === true
+  const [quoteValidUntil, setQuoteValidUntil] = useState(
+    order?.quoteValidUntil ?? addDaysYmd(ymdInZone(new Date(), Intl.DateTimeFormat().resolvedOptions().timeZone), DEFAULT_QUOTE_VALIDITY_DAYS),
+  )
+  const [expectedDelivery, setExpectedDelivery] = useState(order?.expectedDelivery ? order.expectedDelivery.slice(0, 10) : '')
+  const [salesRep, setSalesRep] = useState(order ? (order.salesRep ?? currentUserName) : currentUserName)
+  const [notes, setNotes] = useState(order?.notes ?? '')
+  const [internalNotes, setInternalNotes] = useState(order?.internalNotes ?? '')
+  const [taxRateId, setTaxRateId] = useState(order ? (taxRates.find((t) => t.active && t.name === order.taxRateName)?.id ?? '') : '')
+  const [pricesIncludeVat, setPricesIncludeVat] = useState(order ? order.pricesIncludeVat : true)
 
   // Lines
-  const [lines, setLines] = useState<LineItem[]>([])
+  const [lines, setLines] = useState<LineItem[]>(() => (order ? editLinesFromOrder(order, lineProducts, taxRates, companyHomeCountry ?? null) : []))
   const [productSearch, setProductSearch] = useState('')
   const [showSearch, setShowSearch] = useState(false)
+  // Server-side search (debounced, capped at 20); stock and cost for each match arrive with it and are kept for the lines.
+  const productPicker = useProductPickerSearch('sales-order', productSearch, { stockLevels: initialStockLevels, avgCogs: initialAvgCogs, excludeIds: lines.map((l) => l.productId) })
+  const stockLevels = productPicker.stockLevels
+  const avgCogs = productPicker.avgCogs
 
   // Shipping, fees & discount
-  const [shippingAmount, setShippingAmount] = useState(0)
-  const [shippingService, setShippingService] = useState('')
+  // The order stores shipping (+ fees) NET and as one figure; the form shows it as entered (gross when prices include VAT) with no separate fee rows.
+  const [shippingAmount, setShippingAmount] = useState(() => (order ? editShippingFromOrder(order) : 0))
+  const [shippingService, setShippingService] = useState(order?.shippingService ?? '')
   const [fees, setFees] = useState<FeeLine[]>([])
-  const [orderDiscount, setOrderDiscount] = useState('')
+  const [orderDiscount, setOrderDiscount] = useState(order ? (order.discountStr ?? (order.discountAmount > 0 ? String(order.discountAmount) : '')) : '')
+  useEffect(() => { latest.current = { lines, orderDiscount, shippingAmount, fees } }, [lines, orderDiscount, shippingAmount, fees])
+  // Editing: read the table rate of the order's foreign currency once. The lines stay as saved; the rate guards the write.
+  useEffect(() => {
+    if (order && order.currency !== baseCurrency.code) loadFxRate(order.currency, false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, on open
+  }, [])
 
   const [error, setError] = useState('')
 
@@ -214,13 +294,34 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
   const symPos = positionMap[currency] ?? 'PREFIX'
   const money = (n: number) => formatMoney(n, sym, symPos)
 
-  const rateMap: Record<string, number> = { [baseCurrency.code]: 1 }
-  for (const c of currencies) if (c.latestRate != null) rateMap[c.code] = c.latestRate
-
   function setCurrencyAndRate(code: string) {
     setCurrency(code)
-    if (code === baseCurrency.code) setFxRate(1)
-    else if (rateMap[code]) setFxRate(rateMap[code])
+    loadFxRate(code, code === baseCurrency.code, (r) => {
+      const next = usableRate(r)
+      // No rate: the lines keep the prices they have (still in the previous currency) and submit is blocked until a currency with a rate is chosen.
+      if (next === null) return
+      const from = pricedAtRate.current
+      pricedAtRate.current = next
+      if (from === next) return
+      // Every absolute money amount is restated; percentage discounts stay percentages.
+      // Each field remembers its full-precision base amount (moneyAnchors), so A -> B -> A returns the original figure instead of compounding the rounding.
+      const cur = latest.current
+      const anchors = moneyAnchors.current
+      const num = (key: string, v: number) => {
+        const r = convertAnchored(v, anchors.get(key), from, next)
+        if (r.anchor) anchors.set(key, r.anchor)
+        return r.value
+      }
+      const disc = (key: string, v: string) => {
+        const r = convertDiscountAnchored(v, anchors.get(key), from, next)
+        if (r.anchor) anchors.set(key, r.anchor)
+        return r.value
+      }
+      setLines(cur.lines.map((l) => ({ ...l, unitPrice: num(`p:${l.key}`, l.unitPrice), discount: disc(`d:${l.key}`, l.discount) })))
+      setOrderDiscount(disc('orderDisc', cur.orderDiscount))
+      setShippingAmount(num('ship', cur.shippingAmount))
+      setFees(cur.fees.map((f) => ({ ...f, amount: num(`f:${f.key}`, f.amount) })))
+    })
   }
 
   function handleCustomerChange(id: string) {
@@ -274,7 +375,7 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
     }
   }
 
-  function addProduct(p: ProductRow) {
+  function addProduct(p: PickerProduct) {
     if (lines.some((l) => l.productId === p.id)) return
     const resolved = resolveForCategory(p.taxCategory)
     const lineRate = resolved.taxRateValue
@@ -285,7 +386,7 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
     const dbIsGross = !!p.salesPriceTaxInclusive && lineRate > 0
     const net = dbIsGross ? dbPrice / (1 + lineRate) : dbPrice
     const display = pricesIncludeVat && lineRate > 0 ? net * (1 + lineRate) : net
-    const priceInCurrency = display * (currency === baseCurrency.code ? 1 : fxRate)
+    const priceInCurrency = display * (currency === baseCurrency.code ? 1 : pricedAtRate.current)
     setLines((prev) => [
       ...prev,
       {
@@ -464,31 +565,37 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
   // fees + total VAT. Earlier code double-counted shipping/fees VAT by
   // adding it both via totalVat and separately.
   const grandTotal = lineSubtotal + shippingNet + feesNet + totalVat
-  const totalCogs = lines.reduce((s, l) => s + l.qty * (avgCogs[l.productId] ?? 0), 0)
+  const totalCogs = lines.reduce((s, l) => s + l.qty * (avgCogs?.[l.productId] ?? 0), 0)
   const totalLineDiscounts = lines.reduce((s, l) => s + parseDiscount(l.discount, l.qty * l.unitPrice), 0)
   const totalAllDiscounts = totalLineDiscounts + orderDiscountAmount
 
-  const filteredProducts = products.filter((p) => {
-    if (!productSearch) return true
-    const q = productSearch.toLowerCase()
-    return p.sku.toLowerCase().includes(q) || p.name.toLowerCase().includes(q)
-  }).slice(0, 20)
+  const filteredProducts = productPicker.results
 
-  function handleSubmit(isDraft: boolean = false) {
+  function handleSubmit(isDraft: boolean = false, shopDesyncAcknowledged: boolean = false, asQuote: boolean = false) {
     setError('')
+    if (asQuote && !quoteValidUntil) { setError('Enter the date the quote is valid until'); return }
     if (!customerId && !customerName.trim()) { setError('Select or enter a customer'); return }
     if (!lines.length) { setError('Add at least one product'); return }
+    if (fxBlocksSubmit(fx)) { setError(fx?.state === 'missing' ? fx.message : 'The exchange rate is still loading'); return }
+    // The server refuses this too; saying so here saves the round trip (see lib/domain/sales/sales-order-vat-basis.ts).
+    if (inclusivePricesWithoutOrderRate({ pricesIncludeVat, orderRate: vatRate, anyLineCarriesVat: lines.some((l) => l.taxRateValue > 0) })) {
+      setError(INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE)
+      return
+    }
+
+    // THE DESYNC WARNING: an order from the shop is confirmed here before anything is sent to the server, which refuses an unacknowledged edit anyway.
+    if (shopLinked && !shopDesyncAcknowledged) { setShowDesyncConfirm(true); return }
 
     startTransition(async () => {
       const resolvedName = customerName || allCustomers.find((c) => c.id === customerId)?.fullName || ''
-      const result = await createSalesOrder({
+      const payload = {
         customerId: customerId || undefined,
         customerName: resolvedName,
         billingAddress: billingAddrObj ?? undefined,
         shippingAddress: shippingAddrObj ?? undefined,
         customerEmail: customerEmail || undefined,
         currency,
-        fxRateToBase: fxRate,
+        expectedFxRate: fxRate ?? undefined,
         shipFromWarehouseId: warehouseId || undefined,
         expectedDelivery: expectedDelivery || undefined,
         salesRep: salesRep || undefined,
@@ -503,10 +610,12 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
         orderDiscountForeign: orderDiscountAmount,
         orderDiscountStr: orderDiscount || undefined,
         isDraft,
+        ...(asQuote ? { isQuote: true, quoteValidUntil } : {}),
         lines: lines.map((l) => {
           const gross = l.qty * l.unitPrice
           const disc = parseDiscount(l.discount, gross)
           return {
+            orderLineId: l.orderLineId,
             productId: l.productId,
             sku: l.sku,
             description: l.name,
@@ -517,11 +626,31 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
             taxRateId: l.taxRateAutoResolved ? null : l.taxRateId, // only send explicit overrides
           }
         }),
-      })
+      }
+      if (order) {
+        const edited = await updateSalesOrder(order.id, payload, order.updatedAt, shopLinked ? { acknowledgeShopDesync: shopDesyncAcknowledged } : undefined)
+        if (edited.success) {
+          if (edited.postCommitWarnings?.length) window.alert(`The order was saved, but: ${edited.postCommitWarnings.join('; ')}`)
+          router.refresh()
+          onClose()
+        } else if (isFxRateChangedError(edited.error)) {
+          setCurrencyAndRate(currency)
+          setError(FX_RATE_CHANGED_FORM_MESSAGE)
+        } else {
+          setError(edited.error ?? 'Failed to save the order')
+        }
+        return
+      }
+      const result = await createSalesOrder(payload)
       if (result.success && result.order) {
+        if (result.postCommitWarnings?.length) window.alert(`The order was created, but: ${result.postCommitWarnings.join('; ')}`)
         router.refresh()
         onClose()
         router.push(`/sales/${result.order.id}`)
+      } else if (isFxRateChangedError(result.error)) {
+        // The table rate moved after the form read it: read it again, re-price from the rate the lines are at, and say so.
+        setCurrencyAndRate(currency)
+        setError(FX_RATE_CHANGED_FORM_MESSAGE)
       } else {
         setError(result.error ?? 'Failed to create order')
       }
@@ -532,7 +661,7 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
     <Dialog open onOpenChange={() => {}}>
       <DialogContent showCloseButton={false} className="w-[95vw] sm:w-[80vw] max-w-[95vw] sm:max-w-[80vw]">
         <DialogHeader>
-          <DialogTitle>New Sales Order</DialogTitle>
+          <DialogTitle>{editing ? (editingQuote ? 'Edit Quote' : editingConfirmed ? 'Edit Order' : 'Edit Draft Order') : 'New Sales Order'}</DialogTitle>
         </DialogHeader>
 
         <div className="space-y-6">
@@ -565,16 +694,17 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
                 )}
               </div>
               <div className="space-y-1.5">
-                <Label>Currency{currency !== baseCurrency.code ? ' / FX Rate' : ''}</Label>
+                <Label>Currency{currency !== baseCurrency.code ? ' / FX Rate (table rate)' : ''}</Label>
                 <div className="flex gap-2">
                   <select value={currency} onChange={(e) => setCurrencyAndRate(e.target.value)} className={`${currency === baseCurrency.code ? 'w-full' : 'w-28'} h-9 rounded-md border border-input bg-background px-3 text-sm font-mono`}>
                     <option value={baseCurrency.code}>{baseCurrency.code} {baseCurrency.symbol}</option>
                     {currencies.filter((c) => c.code !== baseCurrency.code).map((c) => (<option key={c.code} value={c.code}>{c.code} {c.symbol}</option>))}
                   </select>
                   {currency !== baseCurrency.code && (
-                    <Input type="number" min="0.0001" step="0.0001" value={fxRate} onChange={(e) => setFxRate(Number(e.target.value) || 1)} className="flex-1 min-w-0 h-9 font-mono text-sm" />
+                    <FxRateInput fx={fx} className="flex-1 min-w-0 h-9 font-mono text-sm" />
                   )}
                 </div>
+                <FxRateNotice fx={fx} />
               </div>
               <div className="space-y-1.5">
                 <Label>Ship From Warehouse</Label>
@@ -583,6 +713,12 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
                   {warehouses.map((w) => (<option key={w.id} value={w.id}>{w.code} — {w.name}</option>))}
                 </select>
               </div>
+              {(!editing || editingQuote) && (
+                <div className="space-y-1.5">
+                  <Label>{editingQuote ? 'Quote valid until' : 'Quote valid until (Save as quote only)'}</Label>
+                  <Input type="date" value={quoteValidUntil} onChange={(e) => setQuoteValidUntil(e.target.value)} className="h-9 text-sm" />
+                </div>
+              )}
               <div className="space-y-1.5">
                 <Label>Delivery Date</Label>
                 <Input type="date" value={expectedDelivery} onChange={(e) => setExpectedDelivery(e.target.value)} className="h-9 text-sm" />
@@ -602,12 +738,11 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
                       <option key={t.id} value={t.id}>{t.name} ({(t.rate * 100).toFixed(0)}%)</option>
                     ))}
                   </select>
-                  {taxRateId && (
-                    <label className="flex items-center gap-1.5 text-sm whitespace-nowrap cursor-pointer">
-                      <input type="checkbox" checked={pricesIncludeVat} onChange={(e) => toggleIncludeVat(e.target.checked)} className="rounded border-input" />
-                      Incl. VAT
-                    </label>
-                  )}
+                  {/* Always shown: with "No VAT" it used to be hidden while the (default) ticked state still applied, so the prices were read as gross with no way to see or change that. */}
+                  <label className="flex items-center gap-1.5 text-sm whitespace-nowrap cursor-pointer">
+                    <input type="checkbox" checked={pricesIncludeVat} onChange={(e) => toggleIncludeVat(e.target.checked)} className="rounded border-input" />
+                    Incl. VAT
+                  </label>
                 </div>
               </div>
               <div className="space-y-1.5">
@@ -648,7 +783,7 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
                     <TableHead className="text-xs text-center w-24">Discount</TableHead>
                     <TableHead className="text-xs text-center w-32">VAT</TableHead>
                     <TableHead className="text-xs text-right w-24">Total ({sym})</TableHead>
-                    <TableHead className="text-xs text-right w-20">COGS ({baseCurrency.code})</TableHead>
+                    {avgCogs !== null && <TableHead className="text-xs text-right w-20">COGS ({baseCurrency.code})</TableHead>}
                     <TableHead className="w-8" />
                   </TableRow>
                 </TableHeader>
@@ -658,7 +793,7 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
                     const grossTotal = line.qty * line.unitPrice
                     const discAmount = parseDiscount(line.discount, grossTotal)
                     const lineTotal = grossTotal - discAmount
-                    const cogs = (avgCogs[line.productId] ?? 0) * line.qty
+                    const cogs = (avgCogs?.[line.productId] ?? 0) * line.qty
                     return (
                       <TableRow key={line.key}>
                         <TableCell>
@@ -708,7 +843,7 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
                           </div>
                         </TableCell>
                         <TableCell className="text-right font-mono text-xs">{money(lineTotal)}</TableCell>
-                        <TableCell className="text-right font-mono text-xs text-muted-foreground">{formatMoney(cogs, baseCurrency.symbol, baseCurrency.symbolPosition)}</TableCell>
+                        {avgCogs !== null && <TableCell className="text-right font-mono text-xs text-muted-foreground">{formatMoney(cogs, baseCurrency.symbol, baseCurrency.symbolPosition)}</TableCell>}
                         <TableCell>
                           <button type="button" onClick={() => setLines((p) => p.filter((l) => l.key !== line.key))} className="text-muted-foreground hover:text-destructive">
                             <X className="h-4 w-4" />
@@ -863,17 +998,21 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
                     <span>Total</span>
                     <span className="font-mono">
                       {money(grandTotal)}
-                      {currency !== baseCurrency.code && <span className="text-muted-foreground font-normal ml-2">({formatMoney(grandTotal / fxRate, baseCurrency.symbol, baseCurrency.symbolPosition)})</span>}
+                      {currency !== baseCurrency.code && <span className="text-muted-foreground font-normal ml-2">({fxRate === null ? '—' : formatMoney(grandTotal / fxRate, baseCurrency.symbol, baseCurrency.symbolPosition)})</span>}
                     </span>
                   </div>
+                  {avgCogs !== null && (
+                    <>
                   <div className="flex justify-between text-muted-foreground border-t pt-1">
                     <span>Est. COGS</span>
                     <span className="font-mono">{formatMoney(totalCogs, baseCurrency.symbol, baseCurrency.symbolPosition)}</span>
                   </div>
                   <div className="flex justify-between text-muted-foreground">
                     <span>Est. Margin</span>
-                    <span className="font-mono">{formatMoney((lineSubtotal / fxRate) - totalCogs, baseCurrency.symbol, baseCurrency.symbolPosition)}</span>
+                    <span className="font-mono">{fxRate === null ? '—' : formatMoney((lineSubtotal / fxRate) - totalCogs, baseCurrency.symbol, baseCurrency.symbolPosition)}</span>
                   </div>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
@@ -884,16 +1023,43 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
 
         <DialogFooter>
           <Button variant="outline" onClick={onClose} disabled={isPending}>Cancel</Button>
-          <Button variant="outline" onClick={() => handleSubmit(true)} disabled={isPending}>
-            {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
-            Save as Draft
-          </Button>
-          <Button onClick={() => handleSubmit(false)} disabled={isPending}>
-            {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
-            Create Order
-          </Button>
+          {editing ? (
+            <Button onClick={() => handleSubmit(true, false, editingQuote)} disabled={isPending || fxBlocksSubmit(fx)}>
+              {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+              Save changes
+            </Button>
+          ) : (
+            <>
+              <Button variant="outline" onClick={() => handleSubmit(true)} disabled={isPending || fxBlocksSubmit(fx)}>
+                {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+                Save as Draft
+              </Button>
+              <Button variant="outline" onClick={() => handleSubmit(true, false, true)} disabled={isPending || fxBlocksSubmit(fx)} title="A quote reserves no stock and is not sent to the warehouse or invoiced; convert it to an order when the customer accepts.">
+                {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+                Save as quote
+              </Button>
+              <Button onClick={() => handleSubmit(false)} disabled={isPending || fxBlocksSubmit(fx)}>
+                {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+                Create Order
+              </Button>
+            </>
+          )}
         </DialogFooter>
       </DialogContent>
+      {showDesyncConfirm && (
+        <Dialog open onOpenChange={() => {}}>
+          <DialogContent showCloseButton={false}>
+            <DialogHeader>
+              <DialogTitle>This edit will not reach WooCommerce</DialogTitle>
+            </DialogHeader>
+            <p className="text-sm" data-testid="shop-desync-warning">{SHOP_DESYNC_WARNING}</p>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setShowDesyncConfirm(false)}>Go back</Button>
+              <Button onClick={() => { setShowDesyncConfirm(false); handleSubmit(true, true) }}>Edit anyway</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
     </Dialog>
   )
 }

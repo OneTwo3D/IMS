@@ -1,24 +1,72 @@
 'use server'
 
 import { db } from '@/lib/db'
+import { outstandingPoValueBase } from '@/lib/domain/purchasing/outstanding-po-value'
+import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
 import { getSetting } from '@/app/actions/settings'
 import { requirePermission } from '@/lib/auth/server'
+import { canViewDashboardCostFigures, projectTopProduct, redactDashboardCostFigures } from '@/lib/security/dashboard-cost-redaction'
+import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
+import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder } from '@/lib/analytics/historical-orders'
+import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { normalizeLineDiscountBase, normalizeOrderDiscountBase } from '@/lib/sales-currency'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { formatDateTime } from '@/lib/format-datetime'
+import { marginFigureBound, netLinearFigureBound, refundLineBucket, type DerivedFigureBound } from '@/lib/domain/sales/refund-basis-analytics'
+import { roundScaledForBound } from '@/lib/domain/sales/derived-figure-bound'
+import { linearFigureBoundFromUnplacedCredit } from '@/lib/domain/sales/derived-figure-bound'
+import { readReturnConditionCheckEnabled, sellableStockLevelWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
+/**
+ * o3d-iigc round 5: BEST SELLERS WAS THE SIXTH REFUND-BLIND SURFACE.
+ *
+ * Rounds 1-4 each declared an enumeration complete and each missed one. Round 4's own note reached
+ * this figure and filed it as a NAMING problem — "`netRevenue` never subtracts refunds at all" —
+ * which is exactly backwards: a figure called net revenue that has never seen a refund is the same
+ * defect as one that subtracted a credit in the wrong unit, only louder. It was published bare, it
+ * ranked the list, and the card links straight to the sales-statistics report where the same
+ * product's net revenue IS refund-aware, so the two surfaces disagreed by the whole credit.
+ *
+ * It is now built exactly like that report's rows: refund LINES bucketed by their stamped basis,
+ * only the NET bucket subtracted, the other two carried beside the figure, and the figure marked.
+ * `qtyRefunded`/`netQty` are EXACT and carry no marker — quantity is basis-independent, so netting
+ * it off needs no conversion and refusing it would be this branch's other failure mode.
+ */
 export type TopProduct = {
   productId: string
   sku: string
   name: string
+  /**
+   * Ex-VAT line revenue less its discounts less its NET-BASIS credits only. When
+   * `refundBasisComplete` is false this is an UPPER BOUND, too high by at most
+   * `refundsGrossBasis + refundsUnknownBasis` — and note that the LIST ORDER inherits that, since
+   * the ranking is by this figure.
+   */
   netRevenue: number
+  /** NET-basis refund value, the only kind subtracted from `netRevenue`. */
+  refundsNetBasis: number
+  /** Refund value recorded on the GROSS basis. Reported, never subtracted from an ex-VAT figure. */
+  refundsGrossBasis: number
+  /** Refund value whose basis was never proved. Reported, never guessed at. */
+  refundsUnknownBasis: number
+  /** False when any of this product's credit could not be placed on the net basis. */
+  refundBasisComplete: boolean
+  /** Which way `netRevenue`'s error runs. `netRevenue - k` for non-negative k, so it is linear. */
+  netRevenueBound: DerivedFigureBound
+  /** Units sold in the period, BEFORE returns. */
   qtySold: number
+  /** Units credited back. Basis-independent, so this is exact whatever the credits' basis. */
+  qtyRefunded: number
+  /** `qtySold - qtyRefunded`. Exact — never marked. */
+  netQty: number
   marginPct: number
+  /** Margin is a RATIO: see marginFigureBound. Never derived from `refundBasisComplete`. */
+  marginPctBound: DerivedFigureBound
 }
 
 export type KpiSummary = {
@@ -26,18 +74,66 @@ export type KpiSummary = {
   ordersCurrent: number
   grossSalesCurrent: number
   discountsCurrent: number
+  /**
+   * NET-basis refund value only. o3d-iigc: this used to be every refund's totalBase regardless of
+   * basis, subtracted from an ex-VAT sales figure — so a legacy GROSS credit removed its VAT too.
+   */
   refundsCurrent: number
+  /** Refund value recorded on the GROSS basis. EXCLUDED from netSalesCurrent — it is not net. */
+  refundsGrossBasisCurrent: number
+  /** Refund value whose basis was never proved. EXCLUDED rather than guessed at. */
+  refundsUnknownBasisCurrent: number
+  /**
+   * False when the period carried refund value that could not be placed on the net basis. The
+   * figures that move ONE-FOR-ONE with net sales — netSalesCurrent, profitCurrent, avgOrderValue —
+   * are then UPPER BOUNDS, too high by at most refundsGrossBasisCurrent + refundsUnknownBasisCurrent.
+   * marginCurrent is a RATIO and is NOT covered by this flag: see marginBoundCurrent.
+   */
+  refundBasisCompleteCurrent: boolean
+  /**
+   * o3d-7jfq: WHICH RELATION netSalesCurrent / profitCurrent / avgOrderValue bear to the true
+   * figures. The flag above says unplaced credit EXISTS; it cannot say which side of the published
+   * number the truth is on, and the cards used to read `≤` straight off it. Where the unsubtracted
+   * credit contains a negative entry — two opposite gross credits, say — there is no ceiling, and
+   * this is `indeterminate` rather than a claim the arithmetic does not support.
+   */
+  netSalesBoundCurrent: DerivedFigureBound
   netSalesCurrent: number
   cogsCurrent: number
   profitCurrent: number
+  /** As netSalesBoundCurrent, for profitCurrent: profit is taken over the orders whose cost is on record, so its unsubtracted credit can differ. */
+  profitBoundCurrent: DerivedFigureBound
   marginCurrent: number
+  /**
+   * o3d-iigc round 4: which way marginCurrent's error runs, or that it is not established. Marking
+   * a ratio `≤` because its denominator is bounded is a claim the arithmetic does not support —
+   * marginFigureBound carries the case analysis.
+   */
+  marginBoundCurrent: DerivedFigureBound
+  /**
+   * Orders in the period that profitCurrent / cogsCurrent / marginCurrent leave out: historical orders, completed before the
+   * opening stock count, which carry no cost (lib/analytics/historical-orders.ts). Revenue, order counts and units keep them.
+   */
+  profitExcludedOrdersCurrent: number
+  /** Net sales of those orders: the step that carries the Cash Bridge from Net Sales to the profit, which is taken without them. */
+  profitExcludedNetSalesCurrent: number
+  /** As netSalesBoundCurrent, for profitExcludedNetSalesCurrent: from the excluded orders' own unsubtracted credit. */
+  profitExcludedNetSalesBoundCurrent: DerivedFigureBound
   shippingCurrent: number
   // Comparison period
   ordersComparison: number
   grossSalesComparison: number
+  /** As refundBasisCompleteCurrent, for the comparison period. */
+  refundBasisCompleteComparison: boolean
+  /** As netSalesBoundCurrent, for the comparison period. */
+  netSalesBoundComparison: DerivedFigureBound
   netSalesComparison: number
   cogsComparison: number
   marginComparison: number
+  /** As marginBoundCurrent, for the comparison period. */
+  marginBoundComparison: DerivedFigureBound
+  /** As profitExcludedOrdersCurrent, for the comparison period. */
+  profitExcludedOrdersComparison: number
   // Other KPIs
   totalProducts: number
   activeProducts: number
@@ -57,9 +153,30 @@ export type ChartPoint = {
   netSales: number
   cogs: number
   marginPct: number
+  /**
+   * o3d-iigc: this bucket held refund value that is not on the net basis, so netSales left it out
+   * rather than subtracting it in the wrong unit. It says NOTHING about marginPct; that is
+   * marginPctBound's job.
+   *
+   * o3d-7jfq: WAS A BOOLEAN, AND A BOOLEAN COULD ONLY EVER SAY `≤`. A bucket whose unsubtracted
+   * credit contains a negative entry has no ceiling — the true netSales may be ABOVE the published
+   * one — and `netSalesUpperBound: !refundBasisComplete` printed one anyway. Three-valued now, from
+   * the same interval the margin marker beside it is classified from.
+   */
+  netSalesBound: DerivedFigureBound
+  /**
+   * o3d-iigc round 4: the bucket's own margin classification. Carried PER BUCKET rather than taken
+   * from the period, because a period whose margin is a sound upper bound can contain a day whose
+   * margin is indeterminate, and the chart tooltip reads the bucket.
+   */
+  marginPctBound: DerivedFigureBound
   compNetSales: number
   compCogs: number
   compMarginPct: number
+  /** As netSalesBound, for the comparison bucket. */
+  compNetSalesBound: DerivedFigureBound
+  /** As marginPctBound, for the comparison bucket. */
+  compMarginPctBound: DerivedFigureBound
 }
 
 export type IncomingPO = {
@@ -140,7 +257,6 @@ function getComparisonRange(from: Date, to: Date, mode: CompareMode, fyMonth: nu
   }
 }
 
-const COMPLETED_STATUSES: ('SHIPPED' | 'COMPLETED' | 'PARTIALLY_REFUNDED' | 'REFUNDED')[] = ['SHIPPED', 'COMPLETED', 'PARTIALLY_REFUNDED', 'REFUNDED']
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 
 // ---------------------------------------------------------------------------
@@ -160,8 +276,11 @@ export async function getDashboardData(
   incomingPOs: IncomingPO[]
   periodLabel: string
   compLabel: string
+  /** False when the caller's role may not see COGS, profit, margin or inventory value: those figures are zeroed. */
+  costFiguresVisible: boolean
 }> {
-  await requirePermission('dashboard')
+  const session = await requirePermission('dashboard')
+  const costFiguresVisible = canViewDashboardCostFigures(session.user.role)
   const tz = await getDisplayTimeZone()
   const fyStartStr = await getSetting('financial_year_start') ?? '04-06'
   const [fyMonth, fyDay] = fyStartStr.split('-').map(Number)
@@ -173,40 +292,59 @@ export async function getDashboardData(
   // Fetch all data needed — go back far enough to cover comparison range
   const fetchFrom = new Date(Math.min(compFrom.getTime(), periodFrom.getTime(), now.getTime() - 2 * 365 * 86400000))
 
+  // Switch return_condition_check_enabled: stock in a quarantine warehouse is not sellable, so the stock KPIs leave it out (an empty filter with the switch off).
+  const sellableLevels = sellableStockLevelWhere(await readReturnConditionCheckEnabled(db))
   const [orders, products, openPOs, pendingSales, , costLayers, incomingPOData, allRecent] = await Promise.all([
     db.salesOrder.findMany({
-      where: { status: { in: COMPLETED_STATUSES }, createdAt: { gte: fetchFrom } },
+      where: {
+        createdAt: { gte: fetchFrom },
+        // Invoiced revenue basis, shared with Sales Stats, Sales Analytics and AR Aging.
+        ...INVOICED_ORDER_WHERE,
+      },
       select: {
         id: true, externalOrderNumber: true, customerName: true, status: true, createdAt: true,
+        ...HISTORICAL_ORDER_MARKER_SELECT,
         totalBase: true, subtotalBase: true, shippingBase: true, discountAmount: true, fxRateToBase: true, pricesIncludeVat: true, taxRatePercent: true,
-        shoppingLinks: { select: { connector: true } },
+        shoppingLinks: { select: { connector: true, handLinked: true } },
         lines: { select: { cogsBase: true, qty: true, totalBase: true, discountAmount: true, productId: true, sku: true, description: true, taxRate: { select: { rate: true } } } },
-        refunds: { select: { totalBase: true } },
+        // o3d-iigc round 5: the refund LINES are what Best Sellers needs — the header total says
+        // nothing about which product was credited. `totalsBasis` lives on the header and governs
+        // its lines (verified in round 2: the basis audit requires header/line reconciliation).
+        refunds: { where: { deletedAt: null }, select: { totalsBasis: true, totalBase: true, lines: { select: { productId: true, qty: true, totalBase: true } } } },
       },
       orderBy: { createdAt: 'desc' },
     }),
     db.product.findMany({
-      select: { id: true, lifecycleStatus: true, stockLevels: { select: { quantity: true, reservedQty: true } } },
+      // o3d-iigc round 5: sku/name are read by the Best Sellers list so a product that appears there
+      // ONLY through a refund line still has a label. Without them such a row rendered blank.
+      select: { id: true, sku: true, name: true, lifecycleStatus: true, stockLevels: { where: sellableLevels, select: { quantity: true, reservedQty: true } } },
     }),
+    // Open POs KPI (o3d-1di): the canonical COMMITTED-incoming set (includes SHIPPED, excludes the
+    // RFQ_SENT/QUOTE_RECEIVED quote pipeline) so this agrees with the incoming card and the
+    // product/replenishment views. Line qty/received drive the outstanding (not whole) value below.
     db.purchaseOrder.findMany({
-      where: { type: 'GOODS', status: { in: ['PO_SENT', 'PARTIALLY_RECEIVED', 'RFQ_SENT'] } },
-      select: { totalBase: true },
+      where: { type: 'GOODS', status: { in: INCOMING_PO_STATUSES } },
+      select: {
+        subtotalBase: true,
+        lines: { select: { qty: true, qtyReceived: true, unitCostBase: true } },
+      },
     }),
     db.salesOrder.findMany({
       where: { status: { in: ['DRAFT', 'PENDING_PAYMENT', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING'] } },
       select: { totalBase: true },
     }),
     db.salesOrderRefund.findMany({
-      where: { refundedAt: { gte: periodFrom, lte: periodTo } },
+      where: { refundedAt: { gte: periodFrom, lte: periodTo }, deletedAt: null },
       select: { totalBase: true },
     }),
     db.costLayer.findMany({
       where: { remainingQty: { gt: 0 } },
       select: { remainingQty: true, unitCostBase: true },
     }),
-    // Next 5 incoming purchase orders
+    // Next 5 incoming purchase orders (o3d-s8n.8: use the canonical incoming set so a SHIPPED PO does
+    // not vanish from this card while still counting as Incoming on the product/replenishment views).
     db.purchaseOrder.findMany({
-      where: { type: 'GOODS', status: { in: ['PO_SENT', 'PARTIALLY_RECEIVED'] } },
+      where: { type: 'GOODS', status: { in: INCOMING_PO_STATUSES } },
       select: {
         id: true, reference: true, status: true, totalBase: true, expectedDelivery: true, createdAt: true,
         supplier: { select: { name: true } },
@@ -228,53 +366,123 @@ export async function getDashboardData(
   // Period helpers
   function ordersInRange(from: Date, to: Date) { return orders.filter((o) => o.createdAt >= from && o.createdAt <= to) }
 
-  type OrderAgg = { gross: number; discounts: number; refunds: number; net: number; cogs: number; shipping: number }
+  type OrderAgg = {
+    gross: number; discounts: number; refunds: number
+    refundsGrossBasis: number; refundsUnknownBasis: number; refundBasisComplete: boolean
+    /**
+     * o3d-7jfq: `Σ max(entry, 0)` for the two buckets a NET figure cannot place. The signed totals
+     * beside them cancel — +120 and −120 of gross-basis credit make a bucket of zero, and zero is
+     * not negative, so every classifier fed that sum answered `upper` about a figure that can move
+     * 120 either way. The positive part is recorded AT THE ENTRY, in the loop below, because that
+     * is the last place an individual credit exists.
+     */
+    refundsGrossBasisPositive: number; refundsUnknownBasisPositive: number
+    net: number; cogs: number; shipping: number
+  }
   function aggregate(list: typeof orders): OrderAgg {
     let gross = 0, discounts = 0, refunds = 0, cogs = 0, shipping = 0
+    let refundsGrossBasis = 0, refundsUnknownBasis = 0, refundBasisComplete = true
+    let refundsGrossBasisPositive = 0, refundsUnknownBasisPositive = 0
     for (const o of list) {
       const lineTotal = o.lines.reduce((s, l) => s + Number(l.totalBase), 0)
       const lineDisc = o.lines.reduce((sum, line) => sum + normalizeLineDiscountBase(o, line.discountAmount, line.taxRate?.rate), 0)
       const orderDisc = normalizeOrderDiscountBase(o, o.lines)
       gross += lineTotal + lineDisc + orderDisc
       discounts += lineDisc + orderDisc
-      refunds += o.refunds.reduce((s, r) => s + Number(r.totalBase), 0)
+      // o3d-iigc: `gross` and `discounts` above are built from ex-VAT line totals, so `net` is a NET
+      // figure and only a NET-basis refund is the same unit. A GROSS credit over-subtracts by its
+      // whole VAT and an unstamped one cannot be placed at all; both are counted separately and left
+      // OUT of `net`, which is then flagged as an upper bound rather than quietly wrong.
+      for (const r of o.refunds) {
+        const amount = Number(r.totalBase)
+        const placement = refundLineBucket(r.totalsBasis, r.totalBase)
+        const positive = Math.max(amount, 0)
+        if (placement.bucket === 'net') refunds += amount
+        else if (placement.bucket === 'gross') { refundsGrossBasis += amount; refundsGrossBasisPositive += positive }
+        else { refundsUnknownBasis += amount; refundsUnknownBasisPositive += positive }
+        if (!placement.placeableOnNetBasis) refundBasisComplete = false
+      }
       cogs += o.lines.reduce((s, l) => s + Number(l.cogsBase ?? 0), 0)
       shipping += Number(o.shippingBase ?? 0)
     }
     const net = gross - discounts - refunds
-    return { gross, discounts, refunds, net, cogs, shipping }
+    return { gross, discounts, refunds, refundsGrossBasis, refundsUnknownBasis, refundBasisComplete, refundsGrossBasisPositive, refundsUnknownBasisPositive, net, cogs, shipping }
   }
+
+  /** The interval an aggregate's unplaced credit leaves, both ends. */
+  const unplacedOf = (agg: OrderAgg) => linearFigureBoundFromUnplacedCredit([
+    { total: agg.refundsGrossBasis, positive: agg.refundsGrossBasisPositive },
+    { total: agg.refundsUnknownBasis, positive: agg.refundsUnknownBasisPositive },
+  ])
 
   const currentOrders = ordersInRange(periodFrom, periodTo)
   const compOrders = ordersInRange(compFrom, compTo)
   const cur = aggregate(currentOrders)
   const comp = aggregate(compOrders)
+  // PROFIT, MARGIN AND COGS are taken over the orders whose cost is on record: historical orders (completed before the opening stock count, no
+  // cost booked) would otherwise count as revenue at zero cost. Revenue, counts and units above keep them.
+  const owedDespatches = await loadOwedDespatchOrderIds()
+  const costedOf = (list: typeof orders) => list.filter((o) => !isHistoricalOrder(o, owedDespatches))
+  const curCosted = aggregate(costedOf(currentOrders))
+  const compCosted = aggregate(costedOf(compOrders))
+  const curExcluded = aggregate(currentOrders.filter((o) => isHistoricalOrder(o, owedDespatches)))
 
   const r2 = (v: number) => Math.round(v * 100) / 100
+  // A figure published with a bound mark is rounded toward it (`≤` up, `≥` down); unmarked, as r2 / one decimal.
+  const money = (v: number, bound: DerivedFigureBound) => roundScaledForBound(v * 100, 100, bound)
+  const marginPctOf = (net: number, cogs: number, bound: DerivedFigureBound) => (net > 0 ? roundScaledForBound(((net - cogs) / net) * 1000, 10, bound) : 0)
+
+  const netSalesBoundCurrent = netLinearFigureBound({ basisComplete: cur.refundBasisComplete, unplaced: unplacedOf(cur) })
+  const netSalesBoundComparison = netLinearFigureBound({ basisComplete: comp.refundBasisComplete, unplaced: unplacedOf(comp) })
+  const profitBoundCurrent = netLinearFigureBound({ basisComplete: curCosted.refundBasisComplete, unplaced: unplacedOf(curCosted) })
+  const profitExcludedNetSalesBoundCurrent = netLinearFigureBound({ basisComplete: curExcluded.refundBasisComplete, unplaced: unplacedOf(curExcluded) })
+  const marginBoundCurrent = marginFigureBound({
+    netRevenue: curCosted.net, cogs: curCosted.cogs,
+    unplaced: unplacedOf(curCosted),
+    basisComplete: curCosted.refundBasisComplete,
+  })
+  const marginBoundComparison = marginFigureBound({
+    netRevenue: compCosted.net, cogs: compCosted.cogs,
+    unplaced: unplacedOf(compCosted),
+    basisComplete: compCosted.refundBasisComplete,
+  })
 
   const kpi: KpiSummary = {
     ordersCurrent: currentOrders.length,
     grossSalesCurrent: r2(cur.gross),
     discountsCurrent: r2(cur.discounts),
     refundsCurrent: r2(cur.refunds),
-    netSalesCurrent: r2(cur.net),
-    cogsCurrent: r2(cur.cogs),
-    profitCurrent: r2(cur.net - cur.cogs),
-    marginCurrent: cur.net > 0 ? Math.round(((cur.net - cur.cogs) / cur.net) * 1000) / 10 : 0,
+    refundsGrossBasisCurrent: r2(cur.refundsGrossBasis),
+    refundsUnknownBasisCurrent: r2(cur.refundsUnknownBasis),
+    refundBasisCompleteCurrent: cur.refundBasisComplete,
+    netSalesBoundCurrent,
+    netSalesCurrent: money(cur.net, netSalesBoundCurrent),
+    cogsCurrent: r2(curCosted.cogs),
+    profitCurrent: money(curCosted.net - curCosted.cogs, profitBoundCurrent),
+    profitBoundCurrent,
+    marginCurrent: marginPctOf(curCosted.net, curCosted.cogs, marginBoundCurrent),
+    marginBoundCurrent,
+    profitExcludedOrdersCurrent: currentOrders.length - costedOf(currentOrders).length,
+    profitExcludedNetSalesCurrent: money(cur.net - curCosted.net, profitExcludedNetSalesBoundCurrent),
+    profitExcludedNetSalesBoundCurrent,
     shippingCurrent: r2(cur.shipping),
     ordersComparison: compOrders.length,
     grossSalesComparison: r2(comp.gross),
-    netSalesComparison: r2(comp.net),
-    cogsComparison: r2(comp.cogs),
-    marginComparison: comp.net > 0 ? Math.round(((comp.net - comp.cogs) / comp.net) * 1000) / 10 : 0,
+    refundBasisCompleteComparison: comp.refundBasisComplete,
+    netSalesBoundComparison,
+    netSalesComparison: money(comp.net, netSalesBoundComparison),
+    cogsComparison: r2(compCosted.cogs),
+    marginComparison: marginPctOf(compCosted.net, compCosted.cogs, marginBoundComparison),
+    marginBoundComparison,
+    profitExcludedOrdersComparison: compOrders.length - costedOf(compOrders).length,
     totalProducts: products.length,
     activeProducts: products.filter((p) => p.lifecycleStatus === 'ACTIVE').length,
     inventoryValue: r2(inventoryValue),
     openPurchaseOrders: openPOs.length,
-    openPOValue: r2(openPOs.reduce((s, po) => s + Number(po.totalBase), 0)),
+    openPOValue: r2(outstandingPoValueBase(openPOs)),
     pendingSalesOrders: pendingSales.length,
     pendingSalesValue: r2(pendingSales.reduce((s, so) => s + Number(so.totalBase), 0)),
-    avgOrderValue: currentOrders.length > 0 ? r2(cur.net / currentOrders.length) : 0,
+    avgOrderValue: currentOrders.length > 0 ? money(cur.net / currentOrders.length, netSalesBoundCurrent) : 0,
     lowStockCount: 0,
     outOfStockCount: 0,
   }
@@ -297,12 +505,31 @@ export async function getDashboardData(
   function makePoint(label: string, curOrders: typeof orders, compOrders: typeof orders): ChartPoint {
     const c = aggregate(curOrders)
     const p = aggregate(compOrders)
+    // Margin and COGS over the orders whose cost is on record (see curCosted above); sales keep every order.
+    const cc = aggregate(costedOf(curOrders))
+    const pc = aggregate(costedOf(compOrders))
+    const netSalesBound = netLinearFigureBound({ basisComplete: c.refundBasisComplete, unplaced: unplacedOf(c) })
+    const marginPctBound = marginFigureBound({
+      netRevenue: cc.net, cogs: cc.cogs,
+      unplaced: unplacedOf(cc),
+      basisComplete: cc.refundBasisComplete,
+    })
+    const compNetSalesBound = netLinearFigureBound({ basisComplete: p.refundBasisComplete, unplaced: unplacedOf(p) })
+    const compMarginPctBound = marginFigureBound({
+      netRevenue: pc.net, cogs: pc.cogs,
+      unplaced: unplacedOf(pc),
+      basisComplete: pc.refundBasisComplete,
+    })
     return {
       label,
-      grossSales: r2(c.gross), netSales: r2(c.net), cogs: r2(c.cogs),
-      marginPct: c.net > 0 ? Math.round(((c.net - c.cogs) / c.net) * 1000) / 10 : 0,
-      compNetSales: r2(p.net), compCogs: r2(p.cogs),
-      compMarginPct: p.net > 0 ? Math.round(((p.net - p.cogs) / p.net) * 1000) / 10 : 0,
+      grossSales: r2(c.gross), netSales: money(c.net, netSalesBound), cogs: r2(cc.cogs),
+      marginPct: marginPctOf(cc.net, cc.cogs, marginPctBound),
+      netSalesBound,
+      marginPctBound,
+      compNetSales: money(p.net, compNetSalesBound), compCogs: r2(pc.cogs),
+      compMarginPct: marginPctOf(pc.net, pc.cogs, compMarginPctBound),
+      compNetSalesBound,
+      compMarginPctBound,
     }
   }
 
@@ -342,21 +569,114 @@ export async function getDashboardData(
   // ---------------------------------------------------------------------------
   // Top 10 products (in selected period)
   // ---------------------------------------------------------------------------
-  const productMap = new Map<string, TopProduct & { totalCogs: number }>()
-  for (const o of currentOrders) {
+  /**
+   * What the accumulation needs and the published row does not carry.
+   *
+   * `totalCogs` is the margin's numerator offset; the two `*Positive` fields are `Σ max(entry, 0)`
+   * for the buckets a NET figure cannot place — the interval's other endpoint, recorded at the
+   * entry because the published bucket columns are signed sums that have already cancelled
+   * (o3d-7jfq). They stay OFF `TopProduct`: what a consumer needs is the verdict, and the verdict
+   * is `netRevenueBound`.
+   */
+  type TopProductWorking = { totalCogs: number; refundsGrossBasisPositive: number; refundsUnknownBasisPositive: number }
+  const productLabels = new Map(products.map((p) => [p.id, p]))
+  /**
+   * The per-product accumulation over ONE order list. Run over every order for the ranking, revenue and units, and again over the orders whose cost
+   * is on record for the ratio; a historical order carries revenue and no cost, so it must not sit in its denominator.
+   */
+  function buildTopProducts(list: typeof currentOrders) {
+  const productMap = new Map<string, TopProduct & TopProductWorking>()
+  function topProductRow(productId: string, sku: string, name: string): TopProduct & TopProductWorking {
+    const existing = productMap.get(productId)
+    // A row created by a refund line before its sales line was seen (or with no sales line at all)
+    // starts unlabelled; fill the label in the moment one becomes available rather than leaving the
+    // blank row the first writer happened to create.
+    if (existing) {
+      if (!existing.sku && sku) existing.sku = sku
+      if (!existing.name && name) existing.name = name
+      return existing
+    }
+    const info = productLabels.get(productId)
+    const created: TopProduct & TopProductWorking = {
+      productId, sku: sku || info?.sku || '', name: name || info?.name || '',
+      netRevenue: 0, refundsNetBasis: 0, refundsGrossBasis: 0, refundsUnknownBasis: 0,
+      refundBasisComplete: true, netRevenueBound: 'exact',
+      qtySold: 0, qtyRefunded: 0, netQty: 0, marginPct: 0, marginPctBound: 'exact', totalCogs: 0,
+      refundsGrossBasisPositive: 0, refundsUnknownBasisPositive: 0,
+    }
+    productMap.set(productId, created)
+    return created
+  }
+  for (const o of list) {
     for (const l of o.lines) {
       if (!l.productId) continue
-      if (!productMap.has(l.productId)) {
-        productMap.set(l.productId, { productId: l.productId, sku: l.sku ?? '', name: l.description, netRevenue: 0, qtySold: 0, marginPct: 0, totalCogs: 0 })
-      }
-      const row = productMap.get(l.productId)!
+      const row = topProductRow(l.productId, l.sku ?? '', l.description)
       row.netRevenue += Number(l.totalBase)
       row.qtySold += Number(l.qty)
       row.totalCogs += Number(l.cogsBase ?? 0)
     }
+    // o3d-iigc round 5. `netRevenue` above is a sum of ex-VAT line totals, so only a NET-basis
+    // credit is the same unit. A GROSS one carries its whole VAT; an unstamped one cannot be placed
+    // at all. Neither is converted — on a mixed-rate order the rate that produced the gross figure
+    // is not recoverable — so both are bucketed beside the figure and the row is flagged.
+    //
+    // A refund line for a product with NO sales line in this period creates its own row rather than
+    // being dropped: dropping it would silently restore the blindness for exactly the product whose
+    // whole period was credited back, and a product that is all returns is precisely what a
+    // best-sellers list must not rank on gross sales alone.
+    for (const refund of o.refunds) {
+      for (const rl of refund.lines) {
+        if (!rl.productId) continue
+        const row = topProductRow(rl.productId, '', '')
+        row.qtyRefunded += Number(rl.qty)
+        const amount = Number(rl.totalBase)
+        const placement = refundLineBucket(refund.totalsBasis, rl.totalBase)
+        const positive = Math.max(amount, 0)
+        if (placement.bucket === 'net') { row.refundsNetBasis += amount; row.netRevenue -= amount }
+        else if (placement.bucket === 'gross') { row.refundsGrossBasis += amount; row.refundsGrossBasisPositive += positive }
+        else { row.refundsUnknownBasis += amount; row.refundsUnknownBasisPositive += positive }
+        if (!placement.placeableOnNetBasis) row.refundBasisComplete = false
+      }
+    }
   }
-  const topProducts = Array.from(productMap.values())
-    .map((p) => ({ ...p, netRevenue: Math.round(p.netRevenue * 100) / 100, marginPct: p.netRevenue > 0 ? Math.round(((p.netRevenue - p.totalCogs) / p.netRevenue) * 1000) / 10 : 0 }))
+  return Array.from(productMap.values())
+    .map((p) => {
+      // Classified from the UNROUNDED figures: the classification is about which side of the
+      // published number the truth lies on, and the figure is then rounded toward that side.
+      // o3d-7jfq: and from the INTERVAL, not from `refundsGrossBasis + refundsUnknownBasis` — a
+      // product credited +120 on the gross basis and −120 on it again summed to zero, and a `≤` came
+      // out of a figure that may be 120 above the published one. The list is RANKED on that figure,
+      // so the false claim reached the ordering too.
+      const unplaced = linearFigureBoundFromUnplacedCredit([
+        { total: p.refundsGrossBasis, positive: p.refundsGrossBasisPositive },
+        { total: p.refundsUnknownBasis, positive: p.refundsUnknownBasisPositive },
+      ])
+      const netRevenueBound = netLinearFigureBound({ basisComplete: p.refundBasisComplete, unplaced })
+      const marginPctBound = marginFigureBound({
+        netRevenue: p.netRevenue, cogs: p.totalCogs,
+        unplaced,
+        basisComplete: p.refundBasisComplete,
+      })
+      return {
+        ...p,
+        netRevenueBound,
+        marginPctBound,
+        netQty: Math.round((p.qtySold - p.qtyRefunded) * 1000) / 1000,
+        netRevenue: money(p.netRevenue, netRevenueBound),
+        refundsNetBasis: r2(p.refundsNetBasis),
+        refundsGrossBasis: r2(p.refundsGrossBasis),
+        refundsUnknownBasis: r2(p.refundsUnknownBasis),
+        marginPct: marginPctOf(p.netRevenue, p.totalCogs, marginPctBound),
+      }
+    })
+  }
+  const topProductsCosted = new Map(buildTopProducts(costedOf(currentOrders)).map((p) => [p.productId, p]))
+  const topProducts = buildTopProducts(currentOrders)
+    .map((p) => {
+      // The margin comes from the cost-on-record set; a product sold ONLY through historical orders has no cost basis, so it shows no margin.
+      const costed = topProductsCosted.get(p.productId)
+      return { ...p, marginPct: costed?.marginPct ?? 0, marginPctBound: costed?.marginPctBound ?? ('exact' as DerivedFigureBound) }
+    })
     .sort((a, b) => b.netRevenue - a.netRevenue)
     .slice(0, 10)
 
@@ -397,5 +717,10 @@ export async function getDashboardData(
     previous_period: 'Previous Period', previous_year: 'Previous Year', previous_fy: 'Previous FY',
   }
 
-  return { kpi, chartData, topProducts, recentOrders, incomingPOs, periodLabel: periodLabels[period], compLabel: compLabels[compareMode] }
+  const safeTopProducts = topProducts.map(projectTopProduct) as TopProduct[]
+  const visible = costFiguresVisible ? { kpi, chartData, topProducts: safeTopProducts } : redactDashboardCostFigures({ kpi, chartData, topProducts: safeTopProducts })
+  // Purchase order values are supplier-cost figures too: withheld (0) with the other cost figures, and the page draws no amount for them.
+  if (!costFiguresVisible) visible.kpi = { ...visible.kpi, openPOValue: 0 }
+  const shownIncomingPOs = costFiguresVisible ? incomingPOs : incomingPOs.map((po) => ({ ...po, totalBase: 0 }))
+  return { ...visible, recentOrders, incomingPOs: shownIncomingPOs, periodLabel: periodLabels[period], compLabel: compLabels[compareMode], costFiguresVisible }
 }

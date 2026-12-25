@@ -1,15 +1,21 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { LandedCostMethod } from '@/app/generated/prisma/client'
+import { LandedCostMethod, Prisma } from '@/app/generated/prisma/client'
+import { roundExact } from '@/lib/domain/math/exact-figure'
+import { toDecimal } from '@/lib/domain/math/decimal'
 import {
   aggregateCogsRows,
   aggregateInventoryTurnoverRows,
+  aggregateInventoryTurnoverTotalAverage,
   aggregateLandedCostMethods,
   assertInventoryTurnoverSourceLimit,
   getInventoryTurnoverReport,
   inventoryCostingFiltersFromSearch,
+  inventoryGlVarianceFromSnapshot,
   InventoryTurnoverSourceLimitError,
+  resolveCogsRevenueKeys,
   type CogsAggregationInput,
+  type CogsRevenueRowInput,
   type InventoryTurnoverCogsAggregationInput,
   type InventoryTurnoverSnapshotAggregationInput,
   type LandedCostAggregationInput,
@@ -123,11 +129,12 @@ describe('inventory costing report aggregations', () => {
     const [row] = aggregateCogsRows(rows, 'product')
 
     assert.equal(row?.groupKey, 'product-a')
-    assert.equal(row?.qty, '3')
-    assert.equal(row?.cogsBase, '7.750000')
-    assert.equal(row?.revenueBase, '30.000000')
-    assert.equal(row?.grossMarginBase, '22.250000')
-    assert.equal(row?.grossMarginPct, '74.17')
+    assert.equal(row?.qty.exactString(), '3')
+    assert.equal(row?.cogsBase.exactString(), '7.75')
+    assert.equal(row?.revenueBase?.exactString(), '30')
+    assert.equal(row?.grossMarginBase?.exactString(), '22.25')
+    // Exact 22.25 / 30 x 100 = 74.1666…, rounded once to two decimals, as the page and the CSV print it.
+    assert.equal(row?.grossMarginPct == null ? null : roundExact(row.grossMarginPct, 2, row.grossMarginPctBound ?? 'exact'), '74.17')
     assert.equal(row?.revenueCaptured, true)
   })
 
@@ -169,9 +176,88 @@ describe('inventory costing report aggregations', () => {
 
     const [row] = aggregateCogsRows(rows, 'product')
 
-    assert.equal(row?.cogsBase, '7.000000')
-    assert.equal(row?.revenueBase, '10.000000')
-    assert.equal(row?.grossMarginBase, '3.000000')
+    assert.equal(row?.cogsBase.exactString(), '7')
+    assert.equal(row?.revenueBase?.exactString(), '10')
+    assert.equal(row?.grossMarginBase?.exactString(), '3')
+    assert.equal(row?.revenueCaptured, true)
+  })
+
+  it('allocates a split-warehouse line revenue by qty across groups instead of double-counting', () => {
+    // One order line for product-a, 2 units: 1 from WH-A, 1 from WH-B, line
+    // revenue 300. Counting full revenue in each warehouse group would report a
+    // 600 total (double-count). Qty-proportional allocation gives 150 per group.
+    const rows: CogsAggregationInput[] = [
+      {
+        id: 'movement-a',
+        qty: '1',
+        cogsBase: '100',
+        productId: 'product-a',
+        sku: 'A-001',
+        productName: 'Widget A',
+        categoryName: 'Widgets',
+        warehouseId: 'warehouse-a',
+        warehouseCode: 'WHA',
+        warehouseName: 'Warehouse A',
+        customerName: 'Customer One',
+        channel: 'woocommerce',
+        revenueKey: 'order-1:product-a',
+        revenueBase: '300',
+      },
+      {
+        id: 'movement-b',
+        qty: '1',
+        cogsBase: '120',
+        productId: 'product-a',
+        sku: 'A-001',
+        productName: 'Widget A',
+        categoryName: 'Widgets',
+        warehouseId: 'warehouse-b',
+        warehouseCode: 'WHB',
+        warehouseName: 'Warehouse B',
+        customerName: 'Customer One',
+        channel: 'woocommerce',
+        revenueKey: 'order-1:product-a',
+        revenueBase: '300',
+      },
+    ]
+
+    const rowsByGroup = aggregateCogsRows(rows, 'warehouse')
+    const byCode = new Map(rowsByGroup.map((row) => [row.warehouseCode, row]))
+    assert.equal(byCode.get('WHA')?.revenueBase?.exactString(), '150')
+    assert.equal(byCode.get('WHB')?.revenueBase?.exactString(), '150')
+    // Per-group revenue now sums to the true line revenue, not 2x.
+    const totalRevenue = rowsByGroup.reduce((sum, row) => sum + Number(row.revenueBase?.exactString() ?? 0), 0)
+    assert.equal(totalRevenue, 300)
+
+    // Grouping that keeps the line in a single group still shows full revenue.
+    const [productRow] = aggregateCogsRows(rows, 'product')
+    assert.equal(productRow?.revenueBase?.exactString(), '300')
+  })
+
+  it('still counts revenue for matched rows that carry no revenue key', () => {
+    const rows: CogsAggregationInput[] = [
+      {
+        id: 'movement-1',
+        qty: '1',
+        cogsBase: '4',
+        productId: 'product-a',
+        sku: 'A-001',
+        productName: 'Widget A',
+        categoryName: 'Widgets',
+        warehouseId: null,
+        warehouseCode: null,
+        warehouseName: null,
+        customerName: null,
+        channel: null,
+        revenueKey: null,
+        revenueBase: '10',
+      },
+    ]
+
+    const [row] = aggregateCogsRows(rows, 'product')
+
+    assert.equal(row?.revenueBase?.exactString(), '10')
+    assert.equal(row?.grossMarginBase?.exactString(), '6')
     assert.equal(row?.revenueCaptured, true)
   })
 
@@ -250,7 +336,7 @@ describe('inventory costing report aggregations', () => {
 
     const [row] = aggregateCogsRows(rows, 'product')
 
-    assert.equal(row?.cogsBase, '7.000000')
+    assert.equal(row?.cogsBase.exactString(), '7')
     assert.equal(row?.revenueBase, null)
     assert.equal(row?.grossMarginBase, null)
     assert.equal(row?.revenueCaptured, false)
@@ -471,6 +557,53 @@ describe('inventory costing report aggregations', () => {
     ])
   })
 
+  it('computes total average inventory value window-wide, not as a sum of per-group averages', () => {
+    // Group A: 1000/day over 30 days (per-group avg 1000). Group B: 1000/day over
+    // the first 5 days (per-group avg 1000). Summing per-group averages gives 2000;
+    // the correct portfolio average is the window-wide daily total / distinct days:
+    // (5*2000 + 25*1000) / 30 = 35000/30 = 1166.666667.
+    const snapshotRows: InventoryTurnoverSnapshotAggregationInput[] = []
+    for (let day = 1; day <= 30; day++) {
+      const snapshotDate = `2026-05-${String(day).padStart(2, '0')}`
+      snapshotRows.push({
+        id: `a-${day}`,
+        snapshotDate,
+        inventoryValueBase: '1000',
+        productId: 'product-a',
+        sku: 'A-001',
+        productName: 'Widget A',
+        categoryName: null,
+        warehouseId: 'warehouse-a',
+        warehouseCode: 'WHA',
+        warehouseName: 'Warehouse A',
+        suppliers: [],
+      })
+      if (day <= 5) {
+        snapshotRows.push({
+          id: `b-${day}`,
+          snapshotDate,
+          inventoryValueBase: '1000',
+          productId: 'product-b',
+          sku: 'B-001',
+          productName: 'Widget B',
+          categoryName: null,
+          warehouseId: 'warehouse-a',
+          warehouseCode: 'WHA',
+          warehouseName: 'Warehouse A',
+          suppliers: [],
+        })
+      }
+    }
+
+    // Each per-group row would report a 1000 average (the wrong-denominator trap).
+    const rows = aggregateInventoryTurnoverRows([], snapshotRows, 'product', 30)
+    assert.deepEqual(rows.map((row) => row.averageInventoryValueBase).sort(), ['1000.000000', '1000.000000'])
+
+    const total = aggregateInventoryTurnoverTotalAverage(snapshotRows, 'product')
+    assert.equal(total.snapshotDayCount, 30)
+    assert.equal(total.averageInventoryValueBase.toFixed(6), '1166.666667')
+  })
+
   it('rejects inventory turnover source scans over the configured cap', () => {
     assert.doesNotThrow(() => assertInventoryTurnoverSourceLimit(100000, 100000, 'COGS'))
     assert.throws(
@@ -579,5 +712,103 @@ describe('inventory costing report aggregations', () => {
     assert.equal(report.rows.length, 0)
     assert.equal(report.totals.cogsBase, '0.000000')
     assert.match(report.notices.join('\n'), /excluded from supplier grouping/)
+  })
+})
+
+describe('resolveCogsRevenueKeys (scjz.67 line-granularity revenue)', () => {
+  const linked = (lineId: string, lineProductId: string | null, lineTotalBase: string) => ({
+    lineId,
+    lineProductId,
+    lineTotalBase,
+  })
+
+  it('keys revenue per sales line when every COGS row of the pair is line-linked', () => {
+    // Order with two same-product lines at different prices, shipped from two
+    // warehouses. The blended order:product figure would split 150/150; the
+    // line link recovers the true 100/200.
+    const rows: CogsRevenueRowInput[] = [
+      { orderId: 'order-1', productId: 'product-a', shipmentLine: linked('line-1', 'product-a', '100') },
+      { orderId: 'order-1', productId: 'product-a', shipmentLine: linked('line-2', 'product-a', '200') },
+    ]
+    const blended = new Map([['order-1:product-a', new Prisma.Decimal('300')]])
+    const resolved = resolveCogsRevenueKeys(rows, blended)
+    assert.deepEqual(resolved.map((r) => r.revenueKey), ['L:line-1', 'L:line-2'])
+    assert.equal(resolved[0]?.revenueBase?.toString(), '100')
+    assert.equal(resolved[1]?.revenueBase?.toString(), '200')
+  })
+
+  it('end-to-end: same-product two-line two-warehouse order reports each line revenue (not blended)', () => {
+    const resolved = resolveCogsRevenueKeys(
+      [
+        { orderId: 'order-1', productId: 'product-a', shipmentLine: linked('line-1', 'product-a', '100') },
+        { orderId: 'order-1', productId: 'product-a', shipmentLine: linked('line-2', 'product-a', '200') },
+      ],
+      new Map([['order-1:product-a', new Prisma.Decimal('300')]]),
+    )
+    const base = {
+      qty: '1', cogsBase: '50', productId: 'product-a', sku: 'A-001', productName: 'Widget A',
+      categoryName: 'Widgets', customerName: 'Customer One', channel: 'woocommerce', warehouseName: 'WH',
+    }
+    const rows: CogsAggregationInput[] = [
+      { id: 'm-a', warehouseId: 'wh-a', warehouseCode: 'WHA', ...base, ...resolved[0]! },
+      { id: 'm-b', warehouseId: 'wh-b', warehouseCode: 'WHB', ...base, ...resolved[1]! },
+    ]
+    const byCode = new Map(aggregateCogsRows(rows, 'warehouse').map((row) => [row.warehouseCode, row]))
+    assert.equal(byCode.get('WHA')?.revenueBase?.exactString(), '100')
+    assert.equal(byCode.get('WHB')?.revenueBase?.exactString(), '200')
+  })
+
+  it('falls back to the blended order:product key for the whole pair when any row is unlinked', () => {
+    const rows: CogsRevenueRowInput[] = [
+      { orderId: 'order-1', productId: 'product-a', shipmentLine: linked('line-1', 'product-a', '100') },
+      { orderId: 'order-1', productId: 'product-a', shipmentLine: null },
+    ]
+    const blended = new Map([['order-1:product-a', new Prisma.Decimal('300')]])
+    const resolved = resolveCogsRevenueKeys(rows, blended)
+    assert.deepEqual(resolved.map((r) => r.revenueKey), ['order-1:product-a', 'order-1:product-a'])
+    assert.equal(resolved[0]?.revenueBase?.toString(), '300')
+    assert.equal(resolved[1]?.revenueBase?.toString(), '300')
+  })
+
+  it('keeps blended fallback for kit-component dispatch (line product != movement product)', () => {
+    // Kit component: dispatch links to the kit line but carries the component
+    // productId, so line-level keying is not applied — preserves today's
+    // behaviour (uncaptured when no component sales line exists).
+    const rows: CogsRevenueRowInput[] = [
+      { orderId: 'order-1', productId: 'component-a', shipmentLine: linked('kit-line', 'kit-product', '500') },
+    ]
+    const resolved = resolveCogsRevenueKeys(rows, new Map())
+    assert.equal(resolved[0]?.revenueKey, 'order-1:component-a')
+    assert.equal(resolved[0]?.revenueBase, null)
+  })
+
+  it('returns a null key for non-sales-order COGS rows', () => {
+    const resolved = resolveCogsRevenueKeys(
+      [{ orderId: null, productId: 'product-a', shipmentLine: null }],
+      new Map(),
+    )
+    assert.equal(resolved[0]?.revenueKey, null)
+    assert.equal(resolved[0]?.revenueBase, null)
+  })
+})
+
+describe('inventory valuation GL variance needs a GL balance dated EXACTLY the valuation date', () => {
+  const snap = (iso: string) => ({ balanceDate: new Date(`${iso}T00:00:00.000Z`), amountBase: toDecimal('100.00') })
+  it('uses a balance dated asOf', () => {
+    const r = inventoryGlVarianceFromSnapshot(snap('2026-10-25'), '2026-10-25', toDecimal('90.00'), '630')
+    assert.equal(r.glBalanceBase?.toFixed(2), '100.00')
+    assert.equal(r.glVarianceBase?.toFixed(2), '-10.00')
+    assert.deepEqual(r.notices, [])
+  })
+  it('does NOT present an earlier day\'s balance as the variance for asOf', () => {
+    const r = inventoryGlVarianceFromSnapshot(snap('2026-10-24'), '2026-10-25', toDecimal('90.00'), '630')
+    assert.equal(r.glBalanceBase, null)
+    assert.equal(r.glVarianceBase, null)
+    assert.match(r.notices[0]!, /dated 2026-10-24, not 2026-10-25/)
+  })
+  it('no balance at all is blank with the existing notice', () => {
+    const r = inventoryGlVarianceFromSnapshot(null, '2026-10-25', toDecimal('90.00'), '630')
+    assert.equal(r.glVarianceBase, null)
+    assert.match(r.notices[0]!, /No stored GL balance snapshot/)
   })
 })

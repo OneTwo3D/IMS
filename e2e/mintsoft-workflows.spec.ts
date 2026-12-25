@@ -202,7 +202,7 @@ test.describe('Mintsoft integration workflows', () => {
       )
 
       await page.reload()
-      const notificationBadge = page.locator('button[aria-label="Notifications"] > span')
+      const notificationBadge = page.locator('button[aria-label^="Notifications"] > span')
       await expect(notificationBadge).toHaveText(/\d+/)
       await page.getByRole('button', { name: 'Notifications' }).click()
       await expect(page.getByText('Mintsoft stock discrepancies detected')).toBeVisible()

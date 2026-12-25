@@ -1,9 +1,11 @@
 'use client'
 
-import { useState, useTransition, useEffect, useMemo } from 'react'
+import { useState, useTransition, useEffect, useMemo, useRef } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { X, Plus, Pencil, Truck, PackageCheck, Ban, Undo2, ChevronDown, ChevronRight, Loader2, FileText, Mail, Receipt, Upload, Ship, ExternalLink, CreditCard, CheckCircle2, AlertTriangle } from 'lucide-react'
+import { useSavedColumns } from '@/lib/react/use-saved-columns'
+import { SAVED_COLUMNS_KEYS } from '@/lib/ui/saved-columns'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -20,6 +22,11 @@ import {
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
 import {
   advancePoStatus,
+  approvePurchaseOrder,
+  reconcileRetiredAsnCredit,
+  confirmAndSendPurchaseOrder,
+  sendPurchaseOrderEmail,
+  sendRfqEmail,
   updatePoTracking,
   cancelPurchaseOrder,
   receivePurchaseOrder,
@@ -30,81 +37,93 @@ import {
   markBillPaid,
   getBillPaymentAccounts,
   type PoDetail,
-  type PoStatus,
   type InvoiceRow,
 } from '@/app/actions/purchase-orders'
 import type {
-  MintsoftCreatePurchaseOrderAsnInput,
-  MintsoftPurchaseOrderAsnState,
-} from '@/app/actions/mintsoft-sync'
-import { createMintsoftPurchaseOrderAsn } from '@/app/actions/mintsoft-sync'
+  WmsCreateAsnInput,
+  WmsPurchaseOrderAsnState,
+} from '@/lib/connectors/wms/asn-types'
+import { createWmsPurchaseOrderAsn } from '@/app/actions/wms-asn'
+import { AsnBookedInRecheck } from '@/components/wms/asn-booked-in-recheck'
+import { AsnReservationRetire } from '@/components/wms/asn-reservation-retire'
+import { ForeignAsnMarksPanel } from '@/components/wms/foreign-asn-marks'
 import { getTrackingUrl } from '@/lib/tracking'
+import { buildRfqMailtoLink } from '@/lib/domain/purchasing/rfq-mailto'
 import type { AccountingBankAccount } from '@/lib/accounting'
 import type { RejectedAccountingDocumentUpdateWarning } from '@/lib/domain/accounting/rejected-sync-warnings'
 import type { PurchaseOrderOverBillingSummary } from '@/lib/domain/purchasing/purchasing-reversal-alerts'
 import type { PrepaidReconciliationSummary } from '@/lib/domain/purchasing/prepaid-reconciliation'
-import type { PurchaseOrderConsumedCostSummary } from '@/lib/domain/purchasing/po-cancellation'
 import type { SupplierRow } from '@/app/actions/suppliers'
-import type { ProductRow } from '@/app/actions/products'
+import type { PickerProduct } from '@/app/actions/product-picker'
 import type { CurrencyRow } from '@/app/actions/currencies'
 import type { TaxRateRow, PurchaseUnitRow } from '@/app/actions/settings'
 import { ProductLink } from '@/components/inventory/product-link'
+import { DeleteSyncedDocument } from '@/components/accounting/delete-synced-document'
+import type { DocumentDeleteUiState } from '@/lib/domain/accounting/document-delete-service'
 import { ProductThumb } from '@/components/inventory/product-thumb'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
+import { formatCalendarDate } from '@/lib/format-datetime'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatMoney } from '@/lib/utils'
+import { selectablePoWarehouses } from '@/lib/domain/purchasing/po-warehouse-eligibility'
+import { PO_LINE_OPTIONAL_COLS, parsePoLineCols, type PoLineOptionalCol } from '@/lib/domain/purchasing/po-line-columns'
 import { PoFormDialog } from '../po-form'
+import { MARGIN_BLOCK_ERROR_PREFIX, marginBlockMessageForDisplay } from '@/lib/domain/purchasing/margin-threshold-constants'
+import { PoLineNote } from '../po-line-note'
 import { SupplierCreditNotesCard } from './supplier-credit-notes-card'
+import { businessDateYmd } from '@/lib/business-date'
+import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
+import { StatusBadge } from '@/components/ui/status-badge'
 
-type Warehouse = { id: string; code: string; name: string }
+type Warehouse = { id: string; code: string; name: string; availableForPurchaseOrders?: boolean; isDefault?: boolean }
 
 type Props = {
   po: PoDetail
   suppliers: SupplierRow[]
-  products: ProductRow[]
+  /** The products on this order's lines (the edit dialog seeds line tax from them); the dialog's product search runs on the server. */
+  lineProducts: PickerProduct[]
   warehouses: Warehouse[]
   currencies: CurrencyRow[]
   taxRates: TaxRateRow[]
   purchaseUnits: PurchaseUnitRow[]
   carriers: string[]
   companyHomeCountry?: string | null
+  /** Internal margin column in the edit dialog; true only for a user holding `inventory.prices`. */
+  showMargin?: boolean
   accountingAvailable: boolean
   accountingBillUrlTemplate: string
-  mintsoftAsnState: MintsoftPurchaseOrderAsnState
+  wmsAsnState: WmsPurchaseOrderAsnState
   rejectedAccountingSyncs: RejectedAccountingDocumentUpdateWarning[]
   overBilling: PurchaseOrderOverBillingSummary
   prepaidReconciliation: PrepaidReconciliationSummary
+  /** Setting `purchase_order_email_enabled` (default off): whether Confirm & Send PO and Email PO mail the supplier. */
+  poEmailEnabled: boolean
+  /** o3d-ngmt.21: per bill id, whether to offer deleting the synced bill, or why not. */
+  billDeleteStates?: Record<string, DocumentDeleteUiState>
+  /**
+   * Per-event FX (step 3b): the unit price a new bill line is prefilled with, per order line, while the switch is on for this foreign order: the PO
+   * goods unit cost after the order's header discount (what the bill's stock part is billed at), so an unchanged bill carries no price variance.
+   * Absent = the line's own unit cost, as before.
+   */
+  billUnitPrefillForeign?: Record<string, number>
+  /** This browser's saved column choice, read from its cookie by the page. */
+  savedColumns?: string | null
+  /** May this user write the internal per-line notes (purchasing.create). */
+  canEditLineNotes?: boolean
+  /** The signed-in user holds `purchasing.approve` (the server re-checks it, and that they are not the order's creator). */
+  canApprove?: boolean
+  /** purchasing.create: the Edit and Edit Costs buttons. The server re-checks; this only stops offering a button that would be refused. */
+  canCreate?: boolean
+  /** purchasing.invoice: the Create Bill and Edit bill buttons. */
+  canInvoice?: boolean
+  /** The administrator-only "close short anyway" is shown only to an administrator. */
+  isAdmin?: boolean
+  currentUserId?: string
+  /** Supplier SKU per product id, from the supplier's product mapping (getSupplierLastPrices). */
+  supplierSkus?: Record<string, string | null>
 }
 
-const STATUS_LABELS: Record<PoStatus, string> = {
-  DRAFT: 'Draft',
-  RFQ_SENT: 'RFQ Sent',
-  QUOTE_RECEIVED: 'Quote Received',
-  PO_SENT: 'PO Sent',
-  SHIPPED: 'Shipped',
-  PARTIALLY_RECEIVED: 'Partially Received',
-  RECEIVED: 'Received',
-  CLOSED: 'Closed',
-  INVOICED: 'Invoiced',
-  PARTIALLY_RETURNED: 'Partially Returned',
-  RETURNED: 'Returned',
-  CANCELLED: 'Cancelled',
-}
 
-const STATUS_CLASS: Record<PoStatus, string> = {
-  DRAFT: 'bg-muted text-muted-foreground border-muted',
-  RFQ_SENT: 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200 border-yellow-200',
-  QUOTE_RECEIVED: 'bg-cyan-100 text-cyan-800 dark:bg-cyan-900 dark:text-cyan-200 border-cyan-200',
-  PO_SENT: 'bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200 border-blue-200',
-  SHIPPED: 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900 dark:text-indigo-200 border-indigo-200',
-  PARTIALLY_RECEIVED: 'bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-200 border-orange-200',
-  RECEIVED: 'bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200 border-green-200',
-  CLOSED: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200 border-emerald-200',
-  INVOICED: 'bg-purple-100 text-purple-800 dark:bg-purple-900 dark:text-purple-200 border-purple-200',
-  PARTIALLY_RETURNED: 'bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-200 border-orange-200',
-  RETURNED: 'bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300 border-gray-200',
-  CANCELLED: 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200 border-red-200',
-}
 
 const ACCOUNTING_SYNC_TYPE_LABEL: Record<RejectedAccountingDocumentUpdateWarning['type'], string> = {
   SALES_INVOICE_UPDATE: 'sales invoice update',
@@ -142,8 +161,18 @@ function ReceiveDialog({
   const [error, setError] = useState('')
   // audit-H7: require explicit confirmation when receiving into a non-destination warehouse.
   const [confirmDivergence, setConfirmDivergence] = useState(false)
+  // The receipt committed, but the zero floor held some units at 0.00 (a negative landed cost larger than the
+  // goods cost). The dialog stays open so the operator reads it; it carries IMS's one shared sentence.
+  const [receivedWarnings, setReceivedWarnings] = useState<string[]>([])
+  // opys: stable idempotency token for this receive submission. Created lazily on
+  // first submit and reused across double-clicks / retries so the server dedups a
+  // double-booked receipt; reset only after a confirmed success.
+  const idempotencyTokenRef = useRef<string | null>(null)
 
-  const defaultWarehouseId = po.destinationWarehouseId ?? warehouses[0]?.id ?? ''
+  // Warehouses with "Available in purchase orders" off are not offered, except the order's own destination (kept, with a warning).
+  const receiptWarehouses = selectablePoWarehouses(warehouses, po.destinationWarehouseId)
+  const destinationRestricted = Boolean(po.destinationWarehouseId && warehouses.find((w) => w.id === po.destinationWarehouseId)?.availableForPurchaseOrders === false)
+  const defaultWarehouseId = po.destinationWarehouseId ?? pickDefaultWarehouseId(receiptWarehouses)
   const destinationWarehouseName = po.destinationWarehouseId
     ? warehouses.find((w) => w.id === po.destinationWarehouseId)?.name ?? '(unknown warehouse)'
     : null
@@ -192,6 +221,9 @@ function ReceiveDialog({
       return
     }
 
+    if (!idempotencyTokenRef.current) {
+      idempotencyTokenRef.current = crypto.randomUUID()
+    }
     startTransition(async () => {
       const result = await receivePurchaseOrder(
         po.id,
@@ -201,11 +233,16 @@ function ReceiveDialog({
           warehouseId: l.warehouseId,
         })),
         receiptNotes || undefined,
-        { confirmWarehouseDivergence: confirmDivergence },
+        {
+          confirmWarehouseDivergence: confirmDivergence,
+          idempotencyToken: idempotencyTokenRef.current ?? undefined,
+        },
       )
       if (result.success) {
+        idempotencyTokenRef.current = null
         router.refresh()
-        onClose()
+        if (result.warnings && result.warnings.length > 0) setReceivedWarnings(result.warnings)
+        else onClose()
       } else {
         setError(result.error ?? 'Failed to receive goods')
       }
@@ -223,7 +260,7 @@ function ReceiveDialog({
     <Dialog open onOpenChange={() => {}}>
       <DialogContent
         showCloseButton={false}
-        className="flex max-h-[85vh] w-full max-w-4xl flex-col gap-0 overflow-hidden p-0 sm:max-w-4xl"
+        className="flex max-h-[85vh] w-full max-w-4xl flex-col gap-0 overflow-hidden p-0 sm:max-w-4xl max-sm:top-0 max-sm:left-0 max-sm:h-dvh max-sm:max-h-dvh max-sm:max-w-none max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-none"
       >
         <DialogHeader className="shrink-0 border-b px-5 py-4">
           <DialogTitle>Receive Goods — {po.reference}</DialogTitle>
@@ -236,9 +273,15 @@ function ReceiveDialog({
 
         {/* Only this middle region scrolls — the header and footer stay put. */}
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-4">
+          {destinationRestricted && (
+            <p className="rounded-md border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
+              {destinationWarehouseName} is marked as not available for purchase orders. This order already points at it, so you can still receive into it; new orders cannot use it.
+            </p>
+          )}
           <div className="rounded-md border">
-            <Table className="w-full table-fixed">
-              <TableHeader className="bg-muted/40">
+            {/* Phone: each line is a stacked card (the table elements are re-laid out with CSS, one DOM). */}
+            <Table className="w-full table-fixed max-sm:block">
+              <TableHeader className="bg-muted/40 max-sm:hidden">
                 <TableRow>
                   <TableHead className="px-3 text-xs">Product</TableHead>
                   <TableHead className="px-3 text-xs text-right w-16">Ordered</TableHead>
@@ -248,18 +291,18 @@ function ReceiveDialog({
                   <TableHead className="px-3 text-xs w-44">Warehouse</TableHead>
                 </TableRow>
               </TableHeader>
-              <TableBody>
+              <TableBody className="max-sm:block">
                 {receiptLines.map((l) => (
-                  <TableRow key={l.poLineId} className="align-top">
-                    <TableCell className="px-3 py-2">
+                  <TableRow key={l.poLineId} className="align-top max-sm:grid max-sm:grid-cols-3 max-sm:gap-x-3 max-sm:gap-y-2 max-sm:p-3">
+                    <TableCell className="px-3 py-2 max-sm:col-span-3 max-sm:block max-sm:p-0">
                       <div className="flex min-w-0">
                         <ProductLink productId={l.productId} sku={l.sku} name={l.productName} />
                       </div>
                     </TableCell>
-                    <TableCell className="px-3 py-2 text-right tabular-nums text-muted-foreground">{l.qtyOrdered}</TableCell>
-                    <TableCell className="px-3 py-2 text-right tabular-nums text-muted-foreground">{l.qtyAlreadyReceived}</TableCell>
-                    <TableCell className="px-3 py-2 text-right tabular-nums font-medium">{l.qtyRemaining}</TableCell>
-                    <TableCell className="px-3 py-2">
+                    <TableCell className="px-3 py-2 text-right tabular-nums text-muted-foreground max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-[11px] max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)] max-sm:text-left" data-label="Ordered">{l.qtyOrdered}</TableCell>
+                    <TableCell className="px-3 py-2 text-right tabular-nums text-muted-foreground max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-[11px] max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)] max-sm:text-left" data-label="Received">{l.qtyAlreadyReceived}</TableCell>
+                    <TableCell className="px-3 py-2 text-right tabular-nums font-medium max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-[11px] max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)] max-sm:text-left" data-label="Remaining">{l.qtyRemaining}</TableCell>
+                    <TableCell className="px-3 py-2 max-sm:col-span-3 max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-[11px] max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)]" data-label="Receive now">
                       <Input
                         type="number"
                         min={0}
@@ -267,18 +310,18 @@ function ReceiveDialog({
                         step={1}
                         value={l.qtyToReceive}
                         onChange={(e) => updateLine(l.poLineId, 'qtyToReceive', Number(e.target.value))}
-                        className="h-8 text-sm text-right w-full font-mono"
+                        className="h-8 text-sm text-right w-full font-mono max-sm:h-11 max-sm:text-base"
                       />
                     </TableCell>
-                    <TableCell className="px-3 py-2">
+                    <TableCell className="px-3 py-2 max-sm:col-span-3 max-sm:block max-sm:p-0 max-sm:before:mb-0.5 max-sm:before:block max-sm:before:text-[11px] max-sm:before:text-muted-foreground max-sm:before:content-[attr(data-label)]" data-label="Warehouse">
                       <select
                         value={l.warehouseId}
                         onChange={(e) => updateLine(l.poLineId, 'warehouseId', e.target.value)}
-                        className={`h-8 w-full rounded-md border bg-background px-2 text-xs ${lineDiverges(l) ? 'border-amber-400 ring-1 ring-amber-300 dark:border-amber-600' : 'border-input'}`}
+                        className={`h-8 w-full rounded-md border bg-background px-2 text-xs max-sm:h-11 max-sm:text-base ${lineDiverges(l) ? 'border-amber-400 ring-1 ring-amber-300 dark:border-amber-600' : 'border-input'}`}
                       >
                         <option value="">Select…</option>
-                        {warehouses.map((w) => (
-                          <option key={w.id} value={w.id}>{w.code} — {w.name}</option>
+                        {receiptWarehouses.map((w) => (
+                          <option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>
                         ))}
                       </select>
                       {lineDiverges(l) && (
@@ -318,6 +361,12 @@ function ReceiveDialog({
             </label>
           )}
 
+          {receivedWarnings.length > 0 && (
+            <div role="status" className="space-y-1 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
+              <p className="font-medium">The goods were received. Some units were valued at 0.00:</p>
+              {receivedWarnings.map((warning) => <p key={warning}>{warning}</p>)}
+            </div>
+          )}
           {error && <p className="text-sm text-destructive">{error}</p>}
         </div>
 
@@ -334,11 +383,17 @@ function ReceiveDialog({
             <span className="mr-1 text-xs text-muted-foreground">
               {totalToReceive > 0 ? `${totalToReceive} unit${totalToReceive === 1 ? '' : 's'} across ${receiptLines.filter((l) => l.qtyToReceive > 0).length} line(s)` : 'Nothing to receive yet'}
             </span>
-            <Button variant="outline" onClick={onClose} disabled={isPending}>Cancel</Button>
-            <Button onClick={handleConfirm} disabled={isPending || totalToReceive <= 0}>
-              {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
-              Confirm Receipt
-            </Button>
+            {receivedWarnings.length > 0 ? (
+              <Button onClick={onClose}>Close</Button>
+            ) : (
+              <>
+                <Button variant="outline" onClick={onClose} disabled={isPending}>Cancel</Button>
+                <Button onClick={handleConfirm} disabled={isPending || totalToReceive <= 0}>
+                  {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+                  Confirm Receipt
+                </Button>
+              </>
+            )}
           </div>
         </DialogFooter>
       </DialogContent>
@@ -380,7 +435,7 @@ function ReturnDialog({
   // submission collapse to one server-side return (deduped via a unique key).
   const idempotencyKey = useMemo(() => crypto.randomUUID(), [])
 
-  const defaultWarehouseId = po.destinationWarehouseId ?? warehouses[0]?.id ?? ''
+  const defaultWarehouseId = po.destinationWarehouseId ?? pickDefaultWarehouseId(selectablePoWarehouses(warehouses, po.destinationWarehouseId))
 
   const [returnLines, setReturnLines] = useState<ReturnLineState[]>(
     po.lines
@@ -506,7 +561,7 @@ function ReturnDialog({
                       >
                         <option value="">Select…</option>
                         {warehouses.map((w) => (
-                          <option key={w.id} value={w.id}>{w.code} — {w.name}</option>
+                          <option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>
                         ))}
                       </select>
                     </TableCell>
@@ -548,22 +603,29 @@ function ReturnDialog({
   )
 }
 
-function MintsoftAsnDialog({
+function WmsAsnDialog({
   po,
+  connectorLabel,
+  foreignAsnMarks,
+  canManage,
   onClose,
 }: {
   po: PoDetail
+  connectorLabel: string
+  foreignAsnMarks: WmsPurchaseOrderAsnState['foreignAsnMarks']
+  canManage: boolean
   onClose: () => void
 }) {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
-  const [packagingType, setPackagingType] = useState<NonNullable<MintsoftCreatePurchaseOrderAsnInput['packagingType']>>('PARCEL')
+  const [packagingType, setPackagingType] = useState<NonNullable<WmsCreateAsnInput['packagingType']>>('PARCEL')
   const [packageCount, setPackageCount] = useState('1')
   const [eta, setEta] = useState(po.expectedDelivery?.slice(0, 10) ?? '')
   const [supplierReference, setSupplierReference] = useState(po.supplierRef ?? '')
   const [carrier, setCarrier] = useState('')
   const [autoCallback, setAutoCallback] = useState(true)
   const [error, setError] = useState('')
+  const [markableAsnIds, setMarkableAsnIds] = useState<string[]>([])
 
   const outstandingLines = po.lines.filter((line) => line.qtyToReceive > 0)
 
@@ -577,14 +639,14 @@ function MintsoftAsnDialog({
     }
 
     startTransition(async () => {
-      const result = await createMintsoftPurchaseOrderAsn(po.id, {
+      const result = await createWmsPurchaseOrderAsn(po.id, {
         packagingType,
         packageCount: parsedPackageCount,
         eta: eta || null,
         supplierReference: supplierReference || null,
         carrier: carrier || null,
         autoCallback,
-      } satisfies MintsoftCreatePurchaseOrderAsnInput)
+      } satisfies WmsCreateAsnInput)
 
       if (result.success) {
         router.refresh()
@@ -592,7 +654,8 @@ function MintsoftAsnDialog({
         return
       }
 
-      setError(result.error ?? 'Failed to create Mintsoft ASN')
+      setMarkableAsnIds(result.markableAsnIds ?? [])
+      setError(result.error ?? `Failed to create ${connectorLabel} ASN`)
     })
   }
 
@@ -602,9 +665,9 @@ function MintsoftAsnDialog({
     }}>
       <DialogContent showCloseButton={false} className="max-w-3xl sm:max-w-3xl">
         <DialogHeader>
-          <DialogTitle>Create Mintsoft ASN</DialogTitle>
+          <DialogTitle>Create {connectorLabel} ASN</DialogTitle>
           <DialogDescription>
-            Mintsoft will receive the PO&apos;s outstanding quantities in base stock units. The callback can be disabled if this warehouse is not ready to process booked-in webhooks yet.
+            {connectorLabel} will receive the PO&apos;s outstanding quantities in base stock units. The callback can be disabled if this warehouse is not ready to process booked-in webhooks yet.
           </DialogDescription>
         </DialogHeader>
 
@@ -630,9 +693,9 @@ function MintsoftAsnDialog({
 
           <div className="grid gap-3 md:grid-cols-2">
             <div className="space-y-1.5">
-              <Label htmlFor="mintsoftPackagingType">Packaging Type</Label>
+              <Label htmlFor="wmsPackagingType">Packaging Type</Label>
               <Select
-                id="mintsoftPackagingType"
+                id="wmsPackagingType"
                 value={packagingType}
                 onChange={(event) => setPackagingType(event.target.value as typeof packagingType)}
                 className="h-9 rounded-md px-3"
@@ -643,9 +706,9 @@ function MintsoftAsnDialog({
               </Select>
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="mintsoftPackageCount">Package Count</Label>
+              <Label htmlFor="wmsPackageCount">Package Count</Label>
               <Input
-                id="mintsoftPackageCount"
+                id="wmsPackageCount"
                 type="number"
                 min={1}
                 step={1}
@@ -654,27 +717,27 @@ function MintsoftAsnDialog({
               />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="mintsoftEta">ETA</Label>
+              <Label htmlFor="wmsEta">ETA</Label>
               <Input
-                id="mintsoftEta"
+                id="wmsEta"
                 type="date"
                 value={eta}
                 onChange={(event) => setEta(event.target.value)}
               />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="mintsoftCarrier">Carrier</Label>
+              <Label htmlFor="wmsCarrier">Carrier</Label>
               <Input
-                id="mintsoftCarrier"
+                id="wmsCarrier"
                 value={carrier}
                 onChange={(event) => setCarrier(event.target.value)}
                 placeholder="e.g. DPD, DHL Freight"
               />
             </div>
             <div className="space-y-1.5 md:col-span-2">
-              <Label htmlFor="mintsoftSupplierReference">Supplier Reference</Label>
+              <Label htmlFor="wmsSupplierReference">Supplier Reference</Label>
               <Input
-                id="mintsoftSupplierReference"
+                id="wmsSupplierReference"
                 value={supplierReference}
                 onChange={(event) => setSupplierReference(event.target.value)}
                 placeholder="Optional supplier or shipment reference"
@@ -692,19 +755,27 @@ function MintsoftAsnDialog({
             <span>
               <span className="font-medium">Enable booked-in callback</span>
               <span className="block text-muted-foreground">
-                When enabled, Mintsoft will call back into IMS when the ASN is booked in so the PO receipt can be reconciled automatically.
+                When enabled, IMS expects a booked-in callback so the PO receipt can be reconciled automatically. The callback URL cannot be sent on the ASN &mdash; {connectorLabel} has no such field &mdash; so it must be configured in {connectorLabel} itself; this only checks that IMS is ready to receive it.
               </span>
             </span>
           </label>
 
           {error && <p className="text-sm text-destructive">{error}</p>}
+          <ForeignAsnMarksPanel
+            sourceType="PURCHASE_ORDER"
+            sourceId={po.id}
+            markableAsnIds={markableAsnIds}
+            marks={foreignAsnMarks ?? []}
+            canManage={canManage}
+            connectorLabel={connectorLabel}
+          />
         </div>
 
         <DialogFooter>
           <Button variant="outline" onClick={onClose} disabled={isPending}>Cancel</Button>
           <Button onClick={handleConfirm} disabled={isPending}>
             {isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-            Create Mintsoft ASN
+            Create {connectorLabel} ASN
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -746,10 +817,12 @@ type BillCostLineState = {
 function BillDialog({
   po,
   currencies,
+  unitPrefillForeign,
   onClose,
 }: {
   po: PoDetail
   currencies: CurrencyRow[]
+  unitPrefillForeign?: Record<string, number>
   onClose: () => void
 }) {
   const baseCurrency = useBaseCurrency()
@@ -792,7 +865,7 @@ function BillDialog({
           qtyReceived: l.qtyReceived,
           alreadyBilled: l.qtyBilled,
           remaining,
-          unitCostForeign: l.unitCostForeign,
+          unitCostForeign: unitPrefillForeign?.[l.id] ?? l.unitCostForeign,
           selected: true,
           qtyBilled,
           // Per-line tax rate: use the saved per-line rate when set (mixed-VAT
@@ -821,7 +894,7 @@ function BillDialog({
 
   // Step 2 fields
   const [invoiceNumber, setInvoiceNumber] = useState('')
-  const [invoiceDate, setInvoiceDate] = useState(new Date().toISOString().slice(0, 10))
+  const [invoiceDate, setInvoiceDate] = useState(businessDateYmd(new Date()))
   const [dueDate, setDueDate] = useState('')
   const [notes, setNotes] = useState('')
   const [uploading, setUploading] = useState(false)
@@ -887,13 +960,14 @@ function BillDialog({
     }
   }
 
-  function handleConfirm() {
+  function handleConfirm(allowDuplicateInvoiceNumber = false) {
     setError('')
     if (!hasAnySelection) { setError('Select at least one line'); return }
     if (!invoiceDate) { setError('Invoice date is required'); return }
 
     startTransition(async () => {
       const result = await createInvoice(po.id, {
+        allowDuplicateInvoiceNumber: allowDuplicateInvoiceNumber || undefined,
         invoiceNumber: invoiceNumber || undefined,
         invoiceDate,
         dueDate: dueDate || undefined,
@@ -917,8 +991,14 @@ function BillDialog({
         ],
       })
       if (result.success) {
+        // Per-event FX: a bill valued at the exchange-rate table rate while Xero sync is on is saved, and the operator is told why.
+        if (result.warning) window.alert(result.warning)
         router.refresh()
         onClose()
+      } else if (result.duplicateInvoiceNumber) {
+        // A bill with this supplier invoice number already exists for the supplier: bill again only on an explicit confirmation.
+        if (window.confirm(`${result.error ?? 'Duplicate supplier invoice number.'}\n\nCreate this bill anyway?`)) handleConfirm(true)
+        else setError(result.error ?? 'Duplicate supplier invoice number')
       } else {
         setError(result.error ?? 'Failed to create bill')
       }
@@ -1170,7 +1250,7 @@ function BillDialog({
               Next
             </Button>
           ) : (
-            <Button onClick={handleConfirm} disabled={isPending}>
+            <Button onClick={() => handleConfirm()} disabled={isPending}>
               {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
               Confirm Bill
             </Button>
@@ -1475,7 +1555,7 @@ function PayBillDialog({
   const [accounts, setAccounts] = useState<AccountingBankAccount[]>([])
   const [loadingAccounts, setLoadingAccounts] = useState(true)
   const [bankAccountId, setBankAccountId] = useState('')
-  const [paymentDate, setPaymentDate] = useState(new Date().toISOString().slice(0, 10))
+  const [paymentDate, setPaymentDate] = useState(businessDateYmd(new Date()))
   const [reference, setReference] = useState(invoice.invoiceNumber ?? '')
 
   const sym = po.currency === baseCurrency.code ? baseCurrency.symbol : po.currency
@@ -1533,9 +1613,14 @@ function PayBillDialog({
               <span className="font-medium">{invoice.invoiceNumber ?? '(no number)'}</span>
             </div>
             <div className="flex justify-between mt-1">
-              <span className="text-muted-foreground">Amount</span>
-              <span className="font-mono font-medium">{money(invoice.totalForeign)}</span>
+              <span className="text-muted-foreground">Amount to pay</span>
+              <span className="font-mono font-medium" data-testid="pay-bill-net-payable">{money(invoice.netPayableForeign)}</span>
             </div>
+            {invoice.netPayableForeign < invoice.totalForeign && (
+              <div className="flex justify-between mt-1 text-xs text-muted-foreground" data-testid="pay-bill-gross">
+                <span>Bill total {money(invoice.totalForeign)}, less {money(invoice.totalForeign - invoice.netPayableForeign)} reverse-charge VAT the bill accounts for itself</span>
+              </div>
+            )}
           </div>
 
           <div>
@@ -1616,6 +1701,8 @@ function PayBillDialog({
 
 type FreightCostEditLine = {
   key: string
+  /** The stored cost line this row edits (absent for a line added in this dialog). The server matches by it. */
+  id?: string
   description: string
   amountForeign: number
   vatable: boolean
@@ -1625,16 +1712,28 @@ type FreightCostEditLine = {
 function EditFreightCostsDialog({
   po,
   currencies,
+  taxRates,
   onClose,
 }: {
   po: PoDetail
   currencies: CurrencyRow[]
+  taxRates: TaxRateRow[]
   onClose: () => void
 }) {
   const baseCurrency = useBaseCurrency()
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
   const [error, setError] = useState('')
+  // After a successful save the dialog closes once the refreshed order arrives (its fingerprint differs from the one the dialog
+  // opened with) or after a short timeout, whichever is first, so a reopen never carries the stale lines and the dialog never sticks.
+  const [saved, setSaved] = useState(false)
+  const [openedFingerprint] = useState(() => po.freightCostLinesFingerprint)
+  useEffect(() => {
+    if (!saved) return
+    if (po.freightCostLinesFingerprint !== openedFingerprint) { onClose(); return }
+    const timer = setTimeout(onClose, 3000)
+    return () => clearTimeout(timer)
+  }, [saved, po.freightCostLinesFingerprint, openedFingerprint, onClose])
 
   const symbolMap: Record<string, string> = { [baseCurrency.code]: baseCurrency.symbol }
   const positionMap: Record<string, 'PREFIX' | 'POSTFIX'> = { [baseCurrency.code]: baseCurrency.symbolPosition }
@@ -1649,10 +1748,15 @@ function EditFreightCostsDialog({
   // Initialize from existing linked freight data (we get cost lines from linkedFreightPos)
   // For a FREIGHT type PO we need to fetch its own cost lines — but we don't have them directly
   // We'll use the PO's direct freight info and allow editing
+  // This dialog is positive-only (credits are entered as supplier credit notes). A stored line that is zero or a
+  // credit is therefore NOT editable here: it is listed read-only and sent back to the server unchanged (saving
+  // replaces the order's lines, so leaving it out would silently delete it).
+  const lockedLines = po.freightCostLines.filter((cl) => cl.amountForeign <= 0)
   const [costLines, setCostLines] = useState<FreightCostEditLine[]>(() => {
     if (po.freightCostLines.length > 0) {
-      return po.freightCostLines.map((cl) => ({
+      return po.freightCostLines.filter((cl) => cl.amountForeign > 0).map((cl) => ({
         key: Math.random().toString(36).slice(2),
+        id: cl.id,
         description: cl.description,
         amountForeign: cl.amountForeign,
         vatable: cl.vatable,
@@ -1665,7 +1769,17 @@ function EditFreightCostsDialog({
     return []
   })
 
-  const subtotal = costLines.reduce((s, cl) => s + cl.amountForeign, 0)
+  // The order's VAT rate. Starts at the rate the order recorded; an order that was charged no VAT starts at "No VAT".
+  // An order that was charged VAT but never recorded the rate starts UNSET and sends nothing: the server refuses it
+  // and says why, rather than this dialog guessing a rate or zeroing the VAT.
+  const purchaseTaxRates = taxRates.filter((t) => t.usedFor === 'PURCHASE' || t.usedFor === 'BOTH')
+  const rateUnrecorded = po.taxRatePercent == null && po.taxForeign > 0
+  const [taxRateId, setTaxRateId] = useState(() => {
+    if (po.taxRatePercent == null) return rateUnrecorded ? '__unset' : ''
+    return purchaseTaxRates.find((t) => Math.abs(t.rate - (po.taxRatePercent ?? 0)) < 0.00005)?.id ?? '__recorded'
+  })
+
+  const subtotal = costLines.reduce((s, cl) => s + cl.amountForeign, 0) + lockedLines.reduce((s, cl) => s + cl.amountForeign, 0)
 
   function handleSave() {
     setError('')
@@ -1673,16 +1787,31 @@ function EditFreightCostsDialog({
     startTransition(async () => {
       const result = await updateFreightPoCosts(
         po.id,
-        costLines.filter((cl) => cl.amountForeign > 0).map((cl) => ({
-          description: cl.description,
-          amountForeign: cl.amountForeign,
-          vatable: cl.vatable,
-          distributionMethod: cl.distributionMethod,
-        })),
+        [
+          ...costLines.filter((cl) => cl.amountForeign > 0).map((cl) => ({
+            ...(cl.id ? { id: cl.id } : {}),
+            description: cl.description,
+            amountForeign: cl.amountForeign,
+            vatable: cl.vatable,
+            distributionMethod: cl.distributionMethod,
+          })),
+          ...lockedLines.map((cl) => ({
+            id: cl.id,
+            description: cl.description,
+            amountForeign: cl.amountForeign,
+            vatable: cl.vatable,
+            distributionMethod: cl.distributionMethod,
+          })),
+        ],
+        // '__recorded' = keep the stored rate (no matching tax-rate row); '__unset' = nothing chosen.
+        taxRateId === '__recorded' || taxRateId === '__unset'
+          ? undefined
+          : (purchaseTaxRates.find((t) => t.id === taxRateId)?.rate ?? 0),
+        openedFingerprint,
       )
       if (result.success) {
         router.refresh()
-        onClose()
+        setSaved(true)
       } else {
         setError(result.error ?? 'Failed to update costs')
       }
@@ -1752,6 +1881,31 @@ function EditFreightCostsDialog({
             <Plus className="h-3 w-3 mr-1" />Add Cost Line
           </Button>
 
+          <div className="space-y-1.5">
+            <Label>VAT Rate</Label>
+            <select
+              value={taxRateId}
+              onChange={(e) => setTaxRateId(e.target.value)}
+              className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm"
+            >
+              {taxRateId === '__unset' && <option value="__unset">Choose a VAT rate…</option>}
+              {taxRateId === '__recorded' && <option value="__recorded">Recorded rate ({((po.taxRatePercent ?? 0) * 100).toFixed(2)}%)</option>}
+              <option value="">No VAT</option>
+              {purchaseTaxRates.map((t) => (
+                <option key={t.id} value={t.id}>{t.name} ({(t.rate * 100).toFixed(0)}%)</option>
+              ))}
+            </select>
+          </div>
+
+          {lockedLines.length > 0 && (
+            <div className="rounded-md border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
+              <p className="font-medium">Credit and zero lines cannot be edited here and are kept as they are:</p>
+              {lockedLines.map((cl) => (
+                <p key={cl.id} className="font-mono">{cl.description || '(no description)'}: {fMoney(cl.amountForeign)}</p>
+              ))}
+            </div>
+          )}
+
           <div className="flex justify-end text-sm font-medium">
             <span>Total: {fMoney(subtotal)}</span>
           </div>
@@ -1761,7 +1915,7 @@ function EditFreightCostsDialog({
 
         <DialogFooter>
           <Button variant="outline" onClick={onClose} disabled={isPending}>Cancel</Button>
-          <Button onClick={handleSave} disabled={isPending}>
+          <Button onClick={handleSave} disabled={isPending || saved}>
             {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
             Update &amp; Recalculate
           </Button>
@@ -1857,10 +2011,109 @@ function ShipDialog({
 }
 
 // ---------------------------------------------------------------------------
+// Close / cancel confirmation. Says what will happen, with the numbers on the page.
+// ---------------------------------------------------------------------------
+
+function RetirePoDialog({
+  po,
+  intent,
+  onClose,
+  onDone,
+}: {
+  po: PoDetail
+  intent: 'close' | 'cancel'
+  onClose: () => void
+  onDone: (result: { notice?: string; warnings?: string[] }) => void
+}) {
+  const [isPending, startTransition] = useTransition()
+  const [error, setError] = useState('')
+  const received = po.lines.reduce((sum, l) => sum + l.qtyReceived, 0)
+  const ordered = po.lines.reduce((sum, l) => sum + l.qty, 0)
+  const due = po.lines.reduce((sum, l) => sum + Math.max(0, l.qty - l.qtyReceived), 0)
+  const hasReceived = received > 0
+  const fullyReceived = hasReceived && due <= 0.0001
+
+  // A fully received order has nothing to cancel: either button closes it, and the dialog says so.
+  const closes = intent === 'close' || fullyReceived
+  const title = hasReceived && !fullyReceived
+    ? (intent === 'close' ? 'Close short' : 'Cancel the unreceived balance')
+    : (closes ? 'Close this purchase order' : 'Cancel this purchase order')
+
+  const needsReconcile = error.includes('not yet booked into this order')
+
+  function reconcile() {
+    startTransition(async () => {
+      const result = await reconcileRetiredAsnCredit(po.id)
+      if (result.success) setError(`${result.message ?? 'Reconciled.'} You can now ${intent === 'close' ? 'close' : 'cancel'} the order.`)
+      else setError(result.error ?? 'Failed')
+    })
+  }
+
+  function confirm() {
+    setError('')
+    startTransition(async () => {
+      const result = intent === 'close' ? await advancePoStatus(po.id, 'CLOSED') : await cancelPurchaseOrder(po.id)
+      if (result.success) onDone({ notice: result.notice, warnings: result.warnings })
+      else setError(result.error ?? 'Failed')
+    })
+  }
+
+  return (
+    <Dialog open onOpenChange={() => {}}>
+      <DialogContent showCloseButton={false} className="max-w-lg sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{title} — {po.reference}</DialogTitle>
+        </DialogHeader>
+        <div className="space-y-3 text-sm">
+          {hasReceived && !fullyReceived ? (
+            <>
+              <p>
+                Received <span className="font-medium">{received}</span> of <span className="font-medium">{ordered}</span> units.
+                The <span className="font-medium">{due}</span> still due will be dropped and no longer counted as incoming.
+              </p>
+              <p>
+                The <span className="font-medium">{received}</span> already received <span className="font-medium">stay in stock at their cost</span>.
+                Nothing is taken out of stock and no accounting entry is made. {intent === 'cancel' ? 'Cancel and Close do the same thing on a part-received order, and the order ends as Closed.' : ''}
+              </p>
+              <p className="text-muted-foreground">
+                To take received goods back out of stock, use <span className="font-medium">Return Items</span> first (a return keeps the order open), then close it.
+                Received goods that are not billed yet can still be billed afterwards.
+              </p>
+            </>
+          ) : fullyReceived ? (
+            <p>Close this purchase order? Everything ordered has been received. Nothing else is expected, and a closed order cannot be reopened or have goods returned against it.</p>
+          ) : intent === 'cancel' ? (
+            <p>Cancel this purchase order? Nothing has been received, so stock and accounts are unchanged. An order with a supplier bill cannot be cancelled; credit the bill first.</p>
+          ) : (
+            <p>Close this purchase order? Nothing has been received, so stock and accounts are unchanged. The order stops counting as incoming and cannot be reopened.</p>
+          )}
+          <p className="text-xs text-muted-foreground">
+            If the warehouse has an open ASN for this order, book it in or retire it first; the order cannot be {closes ? 'closed' : 'cancelled'} while it is open.
+          </p>
+          {error && <p className="text-sm text-destructive">{error}</p>}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose} disabled={isPending}>Keep order open</Button>
+          {needsReconcile && (
+            <Button variant="outline" onClick={reconcile} disabled={isPending}>Reconcile warehouse receipt</Button>
+          )}
+          <Button variant={closes ? 'default' : 'destructive'} onClick={confirm} disabled={isPending}>
+            {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+            {hasReceived && !fullyReceived ? 'Drop the balance' : (closes ? 'Close order' : 'Cancel order')}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+// ---------------------------------------------------------------------------
 // Main detail component
 // ---------------------------------------------------------------------------
 
-export function PoDetailClient({ po: initialPo, suppliers, products, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, accountingAvailable, accountingBillUrlTemplate, mintsoftAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation }: Props) {
+export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, lineProducts, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canApprove = false, canCreate = false, canInvoice = false, isAdmin = false, currentUserId, billDeleteStates, billUnitPrefillForeign, savedColumns = null }: Props) {
+  // The ASN table's action column: the viewer's own actions, or a retire offer on a row of another connector (no ASN support needed).
+  const showAsnActions = wmsAsnState.canManage || wmsAsnState.existingAsns.some((asn) => asn.canRetireReservation)
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const router = useRouter()
@@ -1878,13 +2131,24 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
   const symPos = positionMap[po.currency] ?? 'PREFIX'
   const money = (n: number) => formatMoney(n, sym, symPos)
   const baseMoney = (n: number) => formatMoney(n, baseCurrency.symbol, baseCurrency.symbolPosition)
+  // The server withheld every money figure (Warehouse, Read-only): no price column, totals block, landed-cost or freight amounts are drawn.
+  const showCosts = !po.costsHidden
+
+  // Optional Order Lines columns (Barcode, Supplier SKU), remembered in this browser (same approach as the PO list's column picker).
+  const [storedLineCols, saveLineCols] = useSavedColumns(SAVED_COLUMNS_KEYS.purchaseOrderLines, savedColumns)
+  const lineCols = parsePoLineCols(storedLineCols)
+  function toggleLineCol(key: PoLineOptionalCol) {
+    saveLineCols(lineCols.includes(key) ? lineCols.filter((k) => k !== key) : [...lineCols, key])
+  }
+  const showBarcodeCol = lineCols.includes('barcode')
+  const showSupplierSkuCol = lineCols.includes('supplierSku')
 
   const [editing, setEditing] = useState(false)
   const [showReceive, setShowReceive] = useState(false)
   const [showReturn, setShowReturn] = useState(false)
   const [showBill, setShowBill] = useState(false)
   const [showShip, setShowShip] = useState(false)
-  const [showMintsoftAsn, setShowMintsoftAsn] = useState(false)
+  const [showWmsAsn, setShowWmsAsn] = useState(false)
   const [showEditTracking, setShowEditTracking] = useState(false)
   const [showEditFreight, setShowEditFreight] = useState(false)
   const [showReceipts, setShowReceipts] = useState(false)
@@ -1894,30 +2158,76 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
   const [editBillFor, setEditBillFor] = useState<InvoiceRow | null>(null)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-  const [cancelConsumedCost, setCancelConsumedCost] = useState<PurchaseOrderConsumedCostSummary | null>(null)
+  const [warnings, setWarnings] = useState<string[]>([])
+  // Block-mode minimum margin (o3d-hqvrp.380): set when the server refused to confirm the order, so an override note can be entered.
+  const [sendMarginBlocked, setSendMarginBlocked] = useState(false)
+  const [sendOverrideNote, setSendOverrideNote] = useState('')
+  const [retireIntent, setRetireIntent] = useState<'close' | 'cancel' | null>(null)
 
-  const canEdit = po.status === 'DRAFT'
+  // Edit / Close / Cancel at every stage (lib/domain/workflows/purchase-order-state.ts is the server's table). Edit: Draft through
+  // Part-received (a freight order keeps its own Edit Costs and is only editable here as a draft). Close and Cancel: while unreceived and
+  // when part-received. On a part-received order both drop the balance and keep the received stock.
+  const canEdit = po.type === 'FREIGHT'
+    ? po.status === 'DRAFT'
+    : ['DRAFT', 'RFQ_SENT', 'QUOTE_RECEIVED', 'PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED'].includes(po.status)
   const canRfq = po.status === 'DRAFT' || po.status === 'RFQ_SENT'
   const canAdvanceToQuoteReceived = po.status === 'RFQ_SENT'
   const canAdvanceToOrdered = po.status === 'DRAFT' || po.status === 'QUOTE_RECEIVED'
+  const canEmailPo = poEmailEnabled && (po.status === 'PO_SENT' || po.status === 'SHIPPED' || po.status === 'PARTIALLY_RECEIVED')
   const canShip = po.status === 'PO_SENT'
   const canReceive = ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED'].includes(po.status)
   const canReturn = ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'RECEIVED', 'INVOICED', 'PARTIALLY_RETURNED'].includes(po.status)
-  const canClose = po.status === 'RECEIVED'
+  const canClose = ['RFQ_SENT', 'QUOTE_RECEIVED', 'PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'PARTIALLY_RETURNED', 'RECEIVED', 'INVOICED'].includes(po.status)
   const hasBillableProduct = po.lines.some((l) => l.qty - l.qtyBilled > 0)
   const hasBillableCost = po.freightCostLines.some((c) => c.amountForeign - c.amountBilled > 0)
   const hasBillableItems = hasBillableProduct || hasBillableCost
-  const canBill = ['PO_SENT', 'SHIPPED', 'RFQ_SENT', 'PARTIALLY_RECEIVED', 'RECEIVED', 'PARTIALLY_RETURNED'].includes(po.status) && hasBillableItems
-  const canCancel = po.status === 'DRAFT' || po.status === 'PARTIALLY_RECEIVED'
+  const canBill = ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'RECEIVED', 'PARTIALLY_RETURNED', 'CLOSED'].includes(po.status) && hasBillableItems
+  const canCancel = ['DRAFT', 'RFQ_SENT', 'QUOTE_RECEIVED', 'PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'PARTIALLY_RETURNED'].includes(po.status)
+  const receivedQtyTotal = po.lines.reduce((sum, l) => sum + l.qtyReceived, 0)
+  const orderedQtyTotal = po.lines.reduce((sum, l) => sum + l.qty, 0)
+  const closedShort = po.status === 'CLOSED' && receivedQtyTotal > 0 && po.lines.some((l) => l.qty - l.qtyReceived > 0.0001)
   const hasRemaining = po.lines.some((l) => l.qtyToReceive > 0)
   const hasReturnable = po.lines.some((l) => l.qtyReceived - l.qtyReturned > 0)
 
   function handleAdvanceToOrdered() {
     setError('')
+    setNotice('')
     startTransition(async () => {
-      const result = await advancePoStatus(po.id, 'PO_SENT')
-      if (result.success) router.refresh()
-      else setError(result.error ?? 'Failed')
+      // Confirms the order first, then queues the PO PDF email; a missing supplier address or a failed enqueue leaves the order confirmed.
+      const result = await confirmAndSendPurchaseOrder(po.id, sendOverrideNote.trim() ? { marginOverrideNote: sendOverrideNote.trim() } : undefined)
+      if (result.success) {
+        setSendMarginBlocked(false)
+        setSendOverrideNote('')
+        setNotice(result.send?.message ?? 'The order is confirmed.')
+        router.refresh()
+      } else {
+        setSendMarginBlocked(!!result.error?.startsWith(MARGIN_BLOCK_ERROR_PREFIX))
+        setError(marginBlockMessageForDisplay(result.error ?? 'Failed'))
+      }
+    })
+  }
+
+  function handleApprove() {
+    setError('')
+    setNotice('')
+    startTransition(async () => {
+      const result = await approvePurchaseOrder(po.id)
+      if (result.success) {
+        setNotice('The purchase order is approved. It can now be sent to the supplier.')
+        router.refresh()
+      } else setError(result.error ?? 'Failed')
+    })
+  }
+
+  function handleEmailPo() {
+    setError('')
+    setNotice('')
+    startTransition(async () => {
+      const result = await sendPurchaseOrderEmail(po.id)
+      if (result.success) {
+        setNotice(result.send?.message ?? 'The PO email is queued.')
+        router.refresh()
+      } else setError(result.error ?? 'Failed')
     })
   }
 
@@ -1939,57 +2249,51 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
     })
   }
 
-  function handleClose() {
-    if (!confirm('Close this purchase order? This is a terminal status.')) return
-    setError('')
-    startTransition(async () => {
-      const result = await advancePoStatus(po.id, 'CLOSED')
-      if (result.success) router.refresh()
-      else setError(result.error ?? 'Failed')
-    })
-  }
-
-  function getRfqMailtoLink() {
-    const email = supplier?.email
-    if (!email) return null
-    const subject = encodeURIComponent(`Request for Quotation — ${po.reference}`)
-    const body = encodeURIComponent(
-      `Dear ${supplier?.contactName || supplier?.name || 'Supplier'},\n\n` +
-      `Please find attached our Request for Quotation ${po.reference}.\n\n` +
-      `We would appreciate your best prices for the listed items, ` +
-      `including lead time and shipping costs.\n\n` +
-      `Kind regards`
-    )
-    return `mailto:${email}?subject=${subject}&body=${body}`
-  }
-
-  function handleCancel() {
-    if (!confirm('Cancel this purchase order?')) return
+  function handleEmailRfq() {
     setError('')
     setNotice('')
-    setCancelConsumedCost(null)
     startTransition(async () => {
-      const result = await cancelPurchaseOrder(po.id)
-      if (result.success) {
-        if (result.notice) setNotice(result.notice)
-        if (result.consumedCost && Number(result.consumedCost.consumedQty) > 0) {
-          setCancelConsumedCost(result.consumedCost)
-        }
+      const result = await sendRfqEmail(po.id)
+      if (result.send?.status === 'disabled' && supplier?.email) {
+        // Emailing from IMS is switched off: open the operator's mail client. A mailto: cannot attach, so the text says to attach the PDF.
+        setNotice('Emailing from IMS is switched off, so your mail client was opened. Attach the RFQ PDF downloaded from this page before sending.')
+        window.location.href = buildRfqMailtoLink({ email: supplier.email, reference: po.reference, supplierName: supplier.contactName || supplier.name || 'Supplier' })
+      } else if (result.success) {
+        setNotice(result.send?.message ?? 'The RFQ email is queued.')
         router.refresh()
-      }
-      else setError(result.error ?? 'Failed')
+      } else setError(result.error ?? 'Failed')
     })
   }
 
   const supplier = suppliers.find((s) => s.id === po.supplierId)
 
+  // The page uses the full width, so the actions, order summary and tables can use a wide screen; blocks of running text are capped one by one (max-w-6xl).
   return (
-    <div className="space-y-4 max-w-6xl">
+    <div className="space-y-4">
       {/* Status + Actions bar */}
       <div className="flex flex-wrap items-center gap-3">
-        <span className={`inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium ${STATUS_CLASS[po.status]}`}>
-          {STATUS_LABELS[po.status]}
-        </span>
+        <StatusBadge domain="purchaseOrder" status={po.status} />
+        {po.approvalState === 'AWAITING' && (
+          <span
+            className="inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium bg-amber-100 text-amber-900 dark:bg-amber-900 dark:text-amber-100 border-amber-200"
+            title="This order is at or above the approval threshold and cannot be sent to the supplier until an approver approves it."
+          >
+            Awaiting approval
+          </span>
+        )}
+        {po.approvalState === 'APPROVED' && po.approvedAt && (
+          <span className="inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200 border-green-200">
+            Approved{po.approvedByName ? ` by ${po.approvedByName}` : ''} on {new Date(po.approvedAt).toLocaleDateString()}
+          </span>
+        )}
+        {closedShort && (
+          <span
+            className="inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium bg-amber-100 text-amber-900 dark:bg-amber-900 dark:text-amber-100 border-amber-200"
+            title="The unreceived balance was dropped. The goods received stay in stock at their cost."
+          >
+            Closed short: received {receivedQtyTotal} of {orderedQtyTotal}
+          </span>
+        )}
         {po.isInvoiced && po.status !== 'INVOICED' && (
           <span className="inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium bg-purple-100 text-purple-800 dark:bg-purple-900 dark:text-purple-200 border-purple-200">
             Invoiced
@@ -2005,8 +2309,17 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
             Returned
           </span>
         )}
-        <div className="flex items-center gap-2 ml-auto">
-          {canEdit && !editing && (
+        <div className="flex flex-wrap items-center justify-end gap-2 ml-auto">
+          {po.approvalState === 'AWAITING' && canApprove && !editing && (
+            po.createdById && po.createdById === currentUserId ? (
+              <span className="text-xs text-muted-foreground">You created this order, so another approver must approve it.</span>
+            ) : (
+              <Button size="sm" onClick={handleApprove} disabled={isPending}>
+                {isPending ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <CheckCircle2 className="h-4 w-4 mr-1" />}Approve
+              </Button>
+            )
+          )}
+          {canCreate && canEdit && !editing && (
             <Button variant="outline" size="sm" onClick={() => setEditing(true)}>
               <Pencil className="h-4 w-4 mr-1" />Edit
             </Button>
@@ -2017,7 +2330,7 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
                 <FileText className="h-4 w-4 mr-1" />RFQ PDF
               </Button>
               {supplier?.email && (
-                <Button variant="outline" size="sm" onClick={() => { const link = getRfqMailtoLink(); if (link) window.location.href = link }}>
+                <Button variant="outline" size="sm" onClick={handleEmailRfq} disabled={isPending} title="Emails the RFQ PDF to the supplier from IMS">
                   <Mail className="h-4 w-4 mr-1" />Email RFQ
                 </Button>
               )}
@@ -2029,6 +2342,16 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
               )}
             </>
           )}
+          {!editing && (
+            <Button variant="outline" size="sm" onClick={() => window.open(`/api/purchase-order/${po.id}`, '_blank')}>
+              <FileText className="h-4 w-4 mr-1" />PO PDF
+            </Button>
+          )}
+          {canEmailPo && !editing && (
+            <Button variant="outline" size="sm" onClick={handleEmailPo} disabled={isPending}>
+              {isPending ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Mail className="h-4 w-4 mr-1" />}Email PO
+            </Button>
+          )}
           {canAdvanceToQuoteReceived && !editing && (
             <Button variant="secondary" size="sm" onClick={handleAdvanceToQuoteReceived} disabled={isPending}>
               {isPending ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <CheckCircle2 className="h-4 w-4 mr-1" />}
@@ -2036,7 +2359,7 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
             </Button>
           )}
           {canAdvanceToOrdered && !editing && (
-            <Button size="sm" onClick={handleAdvanceToOrdered} disabled={isPending}>
+            <Button size="sm" onClick={handleAdvanceToOrdered} disabled={isPending} title={poEmailEnabled ? undefined : 'Emailing POs to suppliers is switched off (Settings > Documents): this confirms the PO only.'}>
               {isPending ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Truck className="h-4 w-4 mr-1" />}
               Confirm &amp; Send PO
             </Button>
@@ -2051,15 +2374,15 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
               <PackageCheck className="h-4 w-4 mr-1" />Receive Goods
             </Button>
           )}
-          {mintsoftAsnState.pluginEnabled && mintsoftAsnState.canManage && (
+          {wmsAsnState.pluginEnabled && wmsAsnState.canManage && (
             <Button
               variant="outline"
               size="sm"
-              onClick={() => setShowMintsoftAsn(true)}
-              disabled={isPending || !mintsoftAsnState.canCreate}
-              title={mintsoftAsnState.canCreate ? undefined : (mintsoftAsnState.blockedReason ?? undefined)}
+              onClick={() => setShowWmsAsn(true)}
+              disabled={isPending || !wmsAsnState.canCreate}
+              title={wmsAsnState.canCreate ? undefined : (wmsAsnState.blockedReason ?? undefined)}
             >
-              <Upload className="h-4 w-4 mr-1" />Create Mintsoft ASN
+              <Upload className="h-4 w-4 mr-1" />Create {wmsAsnState.connectorLabel} ASN
             </Button>
           )}
           {canReturn && hasReturnable && (
@@ -2067,38 +2390,47 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
               <Undo2 className="h-4 w-4 mr-1" />Return Items
             </Button>
           )}
-          {accountingAvailable && canBill && (
+          {canInvoice && accountingAvailable && canBill && (
             <Button variant="outline" size="sm" onClick={() => setShowBill(true)} disabled={isPending}>
               <Receipt className="h-4 w-4 mr-1" />Create Bill
             </Button>
           )}
-          {po.type === 'FREIGHT' && po.status !== 'CANCELLED' && (
+          {canCreate && po.type === 'FREIGHT' && po.status !== 'CANCELLED' && (
             <Button variant="outline" size="sm" onClick={() => setShowEditFreight(true)} disabled={isPending}>
               <Pencil className="h-4 w-4 mr-1" />Edit Costs
             </Button>
           )}
           {canClose && !editing && (
-            <Button variant="secondary" size="sm" onClick={handleClose} disabled={isPending}>
-              {isPending ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <CheckCircle2 className="h-4 w-4 mr-1" />}
-              Close PO
+            <Button variant="secondary" size="sm" onClick={() => setRetireIntent('close')} disabled={isPending}>
+              <CheckCircle2 className="h-4 w-4 mr-1" />{receivedQtyTotal > 0 && hasRemaining ? 'Close short' : 'Close PO'}
             </Button>
           )}
           {canCancel && !editing && (
-            <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={handleCancel} disabled={isPending}>
-              <Ban className="h-4 w-4 mr-1" />Cancel PO
+            <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={() => setRetireIntent('cancel')} disabled={isPending}>
+              <Ban className="h-4 w-4 mr-1" />{receivedQtyTotal > 0 && hasRemaining ? 'Cancel balance' : 'Cancel PO'}
             </Button>
           )}
         </div>
       </div>
 
       {error && <p className="text-sm text-destructive">{error}</p>}
+      {sendMarginBlocked && showMargin && (
+        <div className="rounded-md border border-destructive/40 bg-destructive/5 p-3 text-xs space-y-2 max-w-xl" data-testid="po-send-margin-override">
+          <Label htmlFor="sendOverrideNote" className="text-xs">Override note</Label>
+          <Textarea id="sendOverrideNote" value={sendOverrideNote} onChange={(e) => setSendOverrideNote(e.target.value)} rows={2} maxLength={500} placeholder="Why is this order acceptable below the minimum margin?" className="text-sm resize-none" />
+          <p className="text-muted-foreground">Recorded on the order with your name and the time. Internal only.</p>
+          <Button size="sm" disabled={isPending || sendOverrideNote.trim().length < 5} onClick={handleAdvanceToOrdered}>
+            Confirm and send with override
+          </Button>
+        </div>
+      )}
       {notice && <p className="text-sm text-emerald-700 dark:text-emerald-300">{notice}</p>}
       {/* This banner covers RETURNED billed goods (→ auto-created credit note);
           the prepaid-reconciliation banner below covers genuine NON-delivery.
           They are distinct concerns and no longer overlap, so both can show
           (incl. for prepaid suppliers). */}
       {overBilling.hasOverBilling && (
-        <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
+        <div className="max-w-6xl rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
           <div className="flex gap-2">
             <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
             <div className="space-y-2">
@@ -2124,7 +2456,7 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
       )}
       {/* audit-C1b: prepaid supplier billed beyond what arrived. */}
       {prepaidReconciliation.hasShortfall && (
-        <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
+        <div className="max-w-6xl rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
           <div className="flex gap-2">
             <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
             <div className="space-y-2">
@@ -2148,28 +2480,24 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
       {/* audit-C1b: prepaid PO where goods received exceed what was billed — a
           balancing (final) bill may still be due. */}
       {prepaidReconciliation.isPrepaidSupplier && prepaidReconciliation.hasUnderBilled && !prepaidReconciliation.hasShortfall && (
-        <div className="rounded-md border border-blue-300 bg-blue-50 p-3 text-sm text-blue-950 dark:border-blue-800 dark:bg-blue-950/30 dark:text-blue-100">
+        <div className="max-w-6xl rounded-md border border-blue-300 bg-blue-50 p-3 text-sm text-blue-950 dark:border-blue-800 dark:bg-blue-950/30 dark:text-blue-100">
           <p>
             Prepaid reconciliation: goods received on this PO exceed what has been billed so far — a balancing (final) supplier bill may still be due.
           </p>
         </div>
       )}
-      {cancelConsumedCost && (
-        <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
+      {warnings.length > 0 && (
+        <div className="max-w-6xl rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
           <div className="flex gap-2">
             <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
             <div className="space-y-1">
-              <p className="font-medium">
-                {cancelConsumedCost.consumedQty} unit(s) had already been sold or used from this PO before cancellation.
-                {' '}{formatMoney(Number(cancelConsumedCost.consumedValueBase), baseCurrency.symbol, baseCurrency.symbolPosition)} of COGS
-                remains booked against the now-cancelled receipt. Review with finance — IMS does not reverse COGS for units that have left stock.
-              </p>
+              {warnings.map((w) => <p key={w}>{w}</p>)}
             </div>
           </div>
         </div>
       )}
       {rejectedAccountingSyncs.length > 0 && (
-        <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
+        <div className="max-w-6xl rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
           <div className="flex gap-2">
             <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
             <div className="space-y-2">
@@ -2181,6 +2509,7 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
                     {' '}
                     {ACCOUNTING_SYNC_TYPE_LABEL[sync.type]} failed on {formatDateTime(sync.createdAt)}
                     {sync.retryCount > 0 ? ` after ${sync.retryCount} retries` : ''}: {sync.errorMessage}
+                    {' '}{sync.standingNote}
                   </li>
                 ))}
               </ul>
@@ -2223,7 +2552,7 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
             <span className="text-muted-foreground">Expected Delivery</span>
             <p className="font-medium">
               {po.expectedDelivery
-                ? formatDateTime(po.expectedDelivery, { day: 'numeric', month: 'long', year: 'numeric' })
+                ? formatCalendarDate(po.expectedDelivery, { day: 'numeric', month: 'long', year: 'numeric' })
                 : '—'}
             </p>
           </div>
@@ -2273,38 +2602,62 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
           )}
         </div>
 
+      {retireIntent && (
+        <RetirePoDialog
+          po={po}
+          intent={retireIntent}
+          onClose={() => setRetireIntent(null)}
+          onDone={(result) => {
+            setRetireIntent(null)
+            setError('')
+            setNotice(result.notice ?? '')
+            setWarnings(result.warnings ?? [])
+            router.refresh()
+          }}
+        />
+      )}
+
       {/* Edit dialog — reuses the New PO dialog in edit mode */}
       {editing && (
         <PoFormDialog
           suppliers={suppliers}
-          products={products}
+          lineProducts={lineProducts}
           warehouses={warehouses}
           currencies={currencies}
           taxRates={taxRates}
           purchaseUnits={purchaseUnits}
           companyHomeCountry={companyHomeCountry}
+          showMargin={showMargin}
           existingPo={po}
           onClose={() => { setEditing(false); router.refresh() }}
         />
       )}
 
-      {(mintsoftAsnState.pluginEnabled || mintsoftAsnState.existingAsns.length > 0) && (
+      {(wmsAsnState.pluginEnabled || wmsAsnState.existingAsns.length > 0) && (
         <div className="rounded-md border p-4 space-y-3">
           <div>
             <div>
-              <h2 className="text-sm font-medium">Mintsoft ASN</h2>
+              <h2 className="text-sm font-medium">{wmsAsnState.connectorLabel} ASN</h2>
               <p className="text-sm text-muted-foreground">
-                Destination warehouse: {mintsoftAsnState.destinationWarehouseCode ?? '—'}
-                {mintsoftAsnState.bindingExternalWarehouseId ? ` · Mintsoft warehouse ${mintsoftAsnState.bindingExternalWarehouseId}` : ''}
+                Destination warehouse: {wmsAsnState.destinationWarehouseCode ?? '—'}
+                {wmsAsnState.bindingExternalWarehouseId ? ` · ${wmsAsnState.connectorLabel} warehouse ${wmsAsnState.bindingExternalWarehouseId}` : ''}
               </p>
             </div>
           </div>
 
-          {!mintsoftAsnState.canCreate && mintsoftAsnState.blockedReason && (
-            <p className="text-sm text-muted-foreground">{mintsoftAsnState.blockedReason}</p>
+          {!wmsAsnState.canCreate && wmsAsnState.blockedReason && (
+            <p className="text-sm text-muted-foreground">{wmsAsnState.blockedReason}</p>
           )}
 
-          {mintsoftAsnState.existingAsns.length > 0 ? (
+          <ForeignAsnMarksPanel
+            sourceType="PURCHASE_ORDER"
+            sourceId={po.id}
+            marks={wmsAsnState.foreignAsnMarks ?? []}
+            canManage={wmsAsnState.canManage}
+            connectorLabel={wmsAsnState.connectorLabel}
+          />
+
+          {wmsAsnState.existingAsns.length > 0 ? (
             <Table className="min-w-[640px]">
               <TableHeader>
                 <TableRow>
@@ -2314,12 +2667,16 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
                   <TableHead className="text-xs text-right">Expected</TableHead>
                   <TableHead className="text-xs text-right">Received</TableHead>
                   <TableHead className="text-xs">Created</TableHead>
+                  {showAsnActions && <TableHead className="text-xs text-right">Booked in</TableHead>}
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {mintsoftAsnState.existingAsns.map((asn) => (
+                {wmsAsnState.existingAsns.map((asn) => (
                   <TableRow key={asn.id}>
-                    <TableCell className="font-mono text-xs font-medium">{asn.externalAsnId}</TableCell>
+                    <TableCell className="font-mono text-xs font-medium">
+                      {asn.externalAsnId}
+                      {asn.connectorLabel && <div className="font-sans font-normal text-muted-foreground">{asn.connectorLabel}</div>}
+                    </TableCell>
                     <TableCell className="text-xs">
                       <div className="font-medium">{asn.status}</div>
                       <div className="text-muted-foreground">
@@ -2332,43 +2689,73 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
                     <TableCell className="text-xs text-muted-foreground">
                       {formatDateTime(asn.createdAt, { day: 'numeric', month: 'short', year: 'numeric' })}
                     </TableCell>
+                    {showAsnActions && (
+                      <TableCell className="text-right">
+                        {asn.canRetireReservation ? (
+                          <AsnReservationRetire asnMapId={asn.id} connectorLabel={asn.connectorLabel ?? wmsAsnState.connectorLabel} isAdmin={isAdmin} />
+                        ) : asn.connectorLabel || !wmsAsnState.canManage ? null : (
+                        <AsnBookedInRecheck
+                          externalAsnId={asn.externalAsnId}
+                          lastCallbackAt={asn.lastCallbackAt}
+                          closed={Boolean(asn.closedAt)}
+                          connectorLabel={wmsAsnState.connectorLabel}
+                          canCloseShort={asn.status === 'PARTIALLY_BOOKED_IN'}
+                          isAdmin={isAdmin}
+                        />
+                        )}
+                      </TableCell>
+                    )}
                   </TableRow>
                 ))}
               </TableBody>
             </Table>
           ) : (
-            <p className="text-sm text-muted-foreground">No Mintsoft ASN has been created for this purchase order yet.</p>
+            <p className="text-sm text-muted-foreground">No {wmsAsnState.connectorLabel} ASN has been created for this purchase order yet.</p>
           )}
         </div>
       )}
 
       {/* Lines table */}
       <div className="rounded-md border">
-          <div className="border-b px-4 py-2 bg-muted/50">
+          <div className="border-b px-4 py-2 bg-muted/50 flex items-center justify-between gap-2">
             <h2 className="text-sm font-medium">Order Lines</h2>
+            <details className="relative text-xs">
+              <summary className="cursor-pointer select-none text-muted-foreground hover:text-foreground">Columns</summary>
+              <div className="absolute right-0 z-20 mt-1 w-44 space-y-1 rounded-md border bg-background p-2 shadow-md">
+                {PO_LINE_OPTIONAL_COLS.map((c) => (
+                  <label key={c.key} className="flex items-center gap-2">
+                    <input type="checkbox" checked={lineCols.includes(c.key)} onChange={() => toggleLineCol(c.key)} className="rounded" />
+                    {c.label}
+                  </label>
+                ))}
+              </div>
+            </details>
           </div>
           <Table className="min-w-[800px]">
             <TableHeader className="bg-muted/30">
               <TableRow>
                 <TableHead className="w-12 px-2" />
-                <TableHead className="px-4 text-xs">Product</TableHead>
+                <TableHead className="w-full px-4 text-xs">Product</TableHead>
+                {showBarcodeCol && <TableHead className="px-4 text-xs">Barcode</TableHead>}
+                {showSupplierSkuCol && <TableHead className="px-4 text-xs">Supplier SKU</TableHead>}
                 <TableHead className="px-4 text-xs text-right w-44">Qty</TableHead>
-                <TableHead className="px-4 text-xs text-right w-32">
+                {showCosts && <TableHead className="px-4 text-xs text-right w-32">
                   Unit Cost ({sym})
-                </TableHead>
-                {po.lines.some((l) => l.discountAmount > 0) && (
+                </TableHead>}
+                {showCosts && po.lines.some((l) => l.discountAmount > 0) && (
                   <TableHead className="px-4 text-xs text-right w-24">Discount</TableHead>
                 )}
-                {po.currency !== baseCurrency.code && (
+                {showCosts && po.currency !== baseCurrency.code && (
                   <TableHead className="px-4 text-xs text-right w-28">Unit Cost (£)</TableHead>
                 )}
-                {po.totalLandedCostBase > 0 && (
+                {showCosts && (po.totalLandedCostBase !== 0 || po.landedCostFloors.length > 0) && (
                   <TableHead className="px-4 text-xs text-right w-28">Gross Cost (£)</TableHead>
                 )}
-                <TableHead className="px-4 text-xs text-right w-28">Total ({sym})</TableHead>
+                <TableHead className="px-4 text-xs text-right w-28" title="The line's own date, else the order's Expected Delivery">Expected</TableHead>
+                {showCosts && <TableHead className="px-4 text-xs text-right w-28">Total ({sym})</TableHead>}
                 <TableHead className="px-4 text-xs text-right w-20">Received</TableHead>
                 <TableHead className="px-4 text-xs text-right w-20">Returned</TableHead>
-                <TableHead className="px-4 text-xs text-right w-20">On Hand</TableHead>
+                <TableHead className="px-4 text-xs text-right w-20">Net Received</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -2378,8 +2765,14 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
                     <ProductThumb productId={line.productId} imageUrl={line.imageUrl} name={line.productName} />
                   </TableCell>
                   <TableCell className="px-4">
-                    <ProductLink productId={line.productId} sku={line.sku} name={line.productName} />
+                    {/* The name wraps (ProductLink truncates on one line by default), so a long name does not force the table to scroll sideways. */}
+                    <div className="min-w-56">
+                      <ProductLink productId={line.productId} sku={line.sku} name={line.productName} nameClassName="text-xs text-muted-foreground" />
+                      <PoLineNote lineId={line.id} initial={line.notes} canEdit={canEditLineNotes} />
+                    </div>
                   </TableCell>
+                  {showBarcodeCol && <TableCell className="px-4 font-mono text-xs whitespace-nowrap" data-testid="po-line-barcode">{line.barcode ?? ''}</TableCell>}
+                  {showSupplierSkuCol && <TableCell className="px-4 font-mono text-xs whitespace-nowrap" data-testid="po-line-supplier-sku">{supplierSkus[line.productId] ?? ''}</TableCell>}
                   <TableCell className="px-4 text-right tabular-nums whitespace-nowrap">
                     {line.purchaseUnitQty != null ? (
                       <span>
@@ -2388,43 +2781,59 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
                       </span>
                     ) : line.qty}
                   </TableCell>
-                  <TableCell className="px-4 text-right tabular-nums font-mono text-xs">{line.unitCostForeign.toFixed(2)}</TableCell>
-                  {po.lines.some((l) => l.discountAmount > 0) && (
+                  {showCosts && <TableCell className="px-4 text-right tabular-nums font-mono text-xs">{line.unitCostForeign.toFixed(2)}</TableCell>}
+                  {showCosts && po.lines.some((l) => l.discountAmount > 0) && (
                     <TableCell className="px-4 text-right tabular-nums font-mono text-xs text-destructive">
                       {line.discountAmount > 0 ? (line.discountStr ?? formatMoney(-line.discountAmount, sym)) : '—'}
                     </TableCell>
                   )}
-                  {po.currency !== baseCurrency.code && (
+                  {showCosts && po.currency !== baseCurrency.code && (
                     <TableCell className="px-4 text-right tabular-nums font-mono text-xs text-muted-foreground">
                       {baseMoney(line.unitCostBase)}
                     </TableCell>
                   )}
-                  {po.totalLandedCostBase > 0 && (
+                  {showCosts && (po.totalLandedCostBase !== 0 || po.landedCostFloors.length > 0) && (
                     <TableCell className="px-4 text-right tabular-nums font-mono text-xs font-medium">
                       {baseMoney(line.grossUnitCostBase)}
+                      {po.landedCostFloors.some((floor) => floor.lineId === line.id) && (
+                        <span
+                          title={po.landedCostFloors.find((floor) => floor.lineId === line.id)?.message}
+                          className="ml-1 inline-flex items-center rounded-sm border border-amber-300 bg-amber-50 px-1 py-0 text-[10px] font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200"
+                        >
+                          floored at 0
+                        </span>
+                      )}
                     </TableCell>
                   )}
-                  <TableCell className="px-4 text-right tabular-nums font-mono text-xs">
+                  <TableCell className="px-4 text-right tabular-nums text-xs whitespace-nowrap" data-testid="po-line-eta">
+                    {line.effectiveDelivery
+                      ? formatCalendarDate(line.effectiveDelivery, { day: 'numeric', month: 'short', year: 'numeric' })
+                      : '—'}
+                    {line.expectedDelivery && (
+                      <span className="ml-1 text-[10px] text-muted-foreground" title="This line has its own date">(line)</span>
+                    )}
+                  </TableCell>
+                  {showCosts && <TableCell className="px-4 text-right tabular-nums font-mono text-xs">
                     {money(line.totalForeign)}
                     {line.taxRatePercent != null && po.taxRatePercent != null && Math.abs(line.taxRatePercent - po.taxRatePercent) > 0.0001 && (
                       <span className="ml-1 inline-flex items-center rounded-sm border border-amber-300 bg-amber-50 px-1 py-0 text-[10px] font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200">
                         {(line.taxRatePercent * 100).toFixed(line.taxRatePercent * 100 % 1 === 0 ? 0 : 1)}%
                       </span>
                     )}
-                  </TableCell>
+                  </TableCell>}
                   <TableCell className="px-4 text-right tabular-nums text-green-700 dark:text-green-400">{line.qtyReceived > 0 ? line.qtyReceived : '—'}</TableCell>
                   <TableCell className="px-4 text-right tabular-nums text-orange-600 dark:text-orange-400">{line.qtyReturned > 0 ? line.qtyReturned : '—'}</TableCell>
                   <TableCell className="px-4 text-right tabular-nums">{line.qtyRemaining > 0 ? line.qtyRemaining : '—'}</TableCell>
                 </TableRow>
               ))}
             </TableBody>
-            <tfoot className="border-t bg-muted/30 text-sm">
+            {showCosts && <tfoot className="border-t bg-muted/30 text-sm">
               {(() => {
                 const hasDiscountCol = po.lines.some((l) => l.discountAmount > 0)
-                // Columns before "Total ({sym})": 4 always present (thumbnail, Product,
-                // Qty, Unit Cost {sym}) plus each conditional column. labelSpan must
+                // Columns before "Total ({sym})": 5 always present (thumbnail, Product,
+                // Qty, Unit Cost {sym}, Expected) plus each conditional column (Barcode and Supplier SKU when shown). labelSpan must
                 // equal that count so the amount cell lands under the Total header.
-                const labelSpan = 4 + (hasDiscountCol ? 1 : 0) + (po.currency !== baseCurrency.code ? 1 : 0) + (po.totalLandedCostBase > 0 ? 1 : 0)
+                const labelSpan = 5 + (showBarcodeCol ? 1 : 0) + (showSupplierSkuCol ? 1 : 0) + (hasDiscountCol ? 1 : 0) + (po.currency !== baseCurrency.code ? 1 : 0) + ((po.totalLandedCostBase !== 0 || po.landedCostFloors.length > 0) ? 1 : 0)
                 // Total discount = sum of line discounts + order-level
                 // discount. The stored `subtotalForeign` is already
                 // post-discount; we surface the breakdown for clarity.
@@ -2476,20 +2885,20 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
                   </tr>
                 </>
               })()}
-            </tfoot>
+            </tfoot>}
           </Table>
         </div>
 
       {/* Receipts */}
       {/* Linked Freight / Landed Cost POs */}
       {po.linkedFreightPos.length > 0 && (
-        <div className="rounded-md border overflow-x-auto">
+        <div className="max-w-6xl rounded-md border overflow-x-auto">
           <div className="px-4 py-2 bg-muted/50 text-sm font-medium flex items-center gap-2">
             <Ship className="h-4 w-4 text-muted-foreground" />
             Linked Landed Cost POs ({po.linkedFreightPos.length})
-            <span className="ml-auto text-xs text-muted-foreground font-normal">
+            {showCosts && <span className="ml-auto text-xs text-muted-foreground font-normal">
               Total landed cost: {baseMoney(po.totalLandedCostBase)}
-            </span>
+            </span>}
           </div>
           <div className="divide-y">
             {po.linkedFreightPos.map((fl) => (
@@ -2500,11 +2909,11 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
                   </a>
                   <div className="flex items-center gap-3 text-xs">
                     <span className="text-muted-foreground">{fl.freightPo.supplierName}</span>
-                    <span className="font-mono font-medium">{baseMoney(fl.freightPo.totalBase)}</span>
+                    {showCosts && <span className="font-mono font-medium">{baseMoney(fl.freightPo.totalBase)}</span>}
                     <span className="text-muted-foreground">({fl.method})</span>
                   </div>
                 </div>
-                {fl.freightPo.costLines.map((cl, i) => (
+                {showCosts && fl.freightPo.costLines.map((cl, i) => (
                   <div key={i} className="flex items-center justify-between text-xs text-muted-foreground pl-4">
                     <span>{cl.description}</span>
                     <span className="font-mono">{baseMoney(cl.amountBase)}</span>
@@ -2518,7 +2927,7 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
 
       {/* Linked Primary POs (shown on FREIGHT POs) */}
       {po.linkedPrimaryPos.length > 0 && (
-        <div className="rounded-md border overflow-x-auto">
+        <div className="max-w-6xl rounded-md border overflow-x-auto">
           <div className="px-4 py-2 bg-muted/50 text-sm font-medium flex items-center gap-2">
             <Ship className="h-4 w-4 text-muted-foreground" />
             Linked Primary POs ({po.linkedPrimaryPos.length})
@@ -2531,7 +2940,7 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
                 </a>
                 <div className="flex items-center gap-3 text-xs">
                   <span className="text-muted-foreground">{pp.supplierName}</span>
-                  <span className="font-mono font-medium">{baseMoney(pp.totalBase)}</span>
+                  {showCosts && <span className="font-mono font-medium">{baseMoney(pp.totalBase)}</span>}
                 </div>
               </div>
             ))}
@@ -2540,7 +2949,7 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
       )}
 
       {po.receipts.length > 0 && (
-        <div className="rounded-md border overflow-x-auto">
+        <div className="max-w-6xl rounded-md border overflow-x-auto">
           <button
             type="button"
             className="w-full flex items-center justify-between px-4 py-2 bg-muted/50 hover:bg-muted/70 text-sm font-medium"
@@ -2582,7 +2991,7 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
 
       {/* Returns history */}
       {po.returns.length > 0 && (
-        <div className="rounded-md border overflow-x-auto">
+        <div className="max-w-6xl rounded-md border overflow-x-auto">
           <button
             type="button"
             className="w-full flex items-center justify-between px-4 py-2 bg-muted/50 hover:bg-muted/70 text-sm font-medium"
@@ -2616,7 +3025,7 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
                             <ProductLink productId={rl.productId} sku={rl.sku} name={rl.productName} />
                           </TableCell>
                           <TableCell className="py-1 pr-4 text-right tabular-nums">{rl.qtyReturned}</TableCell>
-                          <TableCell className="py-1 text-muted-foreground">{rl.warehouseId ?? '—'}</TableCell>
+                          <TableCell className="py-1 text-muted-foreground">{rl.warehouseName ?? rl.warehouseId ?? '—'}</TableCell>
                         </TableRow>
                       ))}
                     </TableBody>
@@ -2643,9 +3052,9 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
         <ReceiveDialog po={po} warehouses={warehouses} onClose={() => setShowReceive(false)} />
       )}
 
-      {/* Mintsoft ASN dialog */}
-      {showMintsoftAsn && (
-        <MintsoftAsnDialog po={po} onClose={() => setShowMintsoftAsn(false)} />
+      {/* WMS ASN dialog */}
+      {showWmsAsn && (
+        <WmsAsnDialog po={po} connectorLabel={wmsAsnState.connectorLabel} foreignAsnMarks={wmsAsnState.foreignAsnMarks} canManage={wmsAsnState.canManage} onClose={() => setShowWmsAsn(false)} />
       )}
 
       {/* Return dialog */}
@@ -2655,7 +3064,7 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
 
       {/* Bill dialog */}
       {accountingAvailable && showBill && (
-        <BillDialog po={po} currencies={currencies} onClose={() => setShowBill(false)} />
+        <BillDialog po={po} currencies={currencies} unitPrefillForeign={billUnitPrefillForeign} onClose={() => setShowBill(false)} />
       )}
 
       {/* Pay Bill dialog */}
@@ -2669,7 +3078,7 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
 
       {/* Edit Freight Costs dialog */}
       {showEditFreight && (
-        <EditFreightCostsDialog po={po} currencies={currencies} onClose={() => setShowEditFreight(false)} />
+        <EditFreightCostsDialog po={po} currencies={currencies} taxRates={taxRates} onClose={() => setShowEditFreight(false)} />
       )}
 
       {/* Invoices / Bills history */}
@@ -2693,16 +3102,65 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
                         {inv.invoiceNumber ?? 'No invoice number'}
                       </span>
                       {inv.paidAt && (
-                        <span className="inline-flex items-center gap-1 rounded-full border border-green-200 bg-green-50 px-2 py-0.5 text-[10px] font-medium text-green-700 dark:bg-green-900/30 dark:text-green-300 dark:border-green-800">
-                          <CheckCircle2 className="h-3 w-3" />
+                        /*
+                          Green means the LEDGER agrees (o3d-lgo.15). Paying a bill in IMS only queues the
+                          payment; that sync can fail, be cancelled, or never be queued — and this badge
+                          used to read an unconditional green "Paid" over all three, so IMS claimed a
+                          settlement Xero had never recorded and nothing said so.
+                        */
+                        <span
+                          className={
+                            'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ' +
+                            (inv.settlement.discrepancy
+                              ? 'border-red-200 bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300 dark:border-red-800'
+                              : inv.settlement.status === 'AWAITING_LEDGER'
+                              ? 'border-amber-200 bg-amber-50 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300 dark:border-amber-800'
+                              : 'border-green-200 bg-green-50 text-green-700 dark:bg-green-900/30 dark:text-green-300 dark:border-green-800')
+                          }
+                          title={inv.settlement.detail}
+                        >
+                          {inv.settlement.discrepancy
+                            ? <AlertTriangle className="h-3 w-3" />
+                            : <CheckCircle2 className="h-3 w-3" />}
                           Paid
                           {inv.paymentAccountName && ` · ${inv.paymentAccountName}`}
+                          {inv.settlement.status === 'AWAITING_LEDGER' && ' · awaiting ledger'}
+                          {inv.settlement.status === 'LEDGER_REJECTED' && ' · LEDGER REJECTED'}
+                          {inv.settlement.status === 'NOT_SENT' && ' · NOT SENT TO LEDGER'}
+                          {inv.settlement.status === 'PARTIALLY_SETTLED' && ' · PART PAID IN LEDGER'}
+                          {inv.settlement.status === 'OVER_SETTLED' && ' · OVER-PAID IN LEDGER'}
+                          {/* o3d-nf9i r3: an operator's assertion is not the ledger's word. */}
+                          {inv.settlement.status === 'ASSERTED_UNVERIFIED' && ' · ASSERTED, NOT VERIFIED'}
+                          {/* o3d-f709 r2: retired as if nothing was sent, and still naming the
+                              payment the ledger issued. */}
+                          {inv.settlement.status === 'LEDGER_UNRESOLVED' && ' · RETIRED, PAYMENT UNRESOLVED'}
+                          {/* o3d-r948 r2: the registration states a figure IMS will not read, so no
+                              amount has been compared against the bill total. */}
+                          {inv.settlement.status === 'SETTLEMENT_AMOUNT_UNREADABLE' && ' · AMOUNT NOT CHECKED'}
+                          {inv.settlement.status === 'LEDGER_UNDECIDED' && ' · LEDGER OUTCOME UNKNOWN'}
+                        </span>
+                      )}
+                      {!inv.paidAt && (inv.settlement.status === 'LEDGER_UNMATCHED' || inv.settlement.status === 'LEDGER_UNDECIDED') && (
+                        /* Not paid HERE, but the ledger holds a payment for it — or was ASKED to and
+                           never said what happened. Without its own chip the disagreement pointing
+                           this way would be the one nobody could see, since the badge above only
+                           renders for a bill IMS believes is paid. The undecided case is the one that
+                           used to read as an ordinary unpaid bill with nothing to look at. */
+                        <span
+                          className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium border-red-200 bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300 dark:border-red-800"
+                          title={inv.settlement.detail}
+                        >
+                          <AlertTriangle className="h-3 w-3" />
+                          {inv.settlement.status === 'LEDGER_UNMATCHED' ? 'PAID IN LEDGER ONLY' : 'LEDGER OUTCOME UNKNOWN'}
                         </span>
                       )}
                     </div>
                     <div className="flex items-center gap-3 text-xs text-muted-foreground">
                       <span>{formatDateTime(inv.invoiceDate, { day: 'numeric', month: 'short', year: 'numeric' })}</span>
-                      <span className="font-mono font-medium text-foreground">{money(inv.totalForeign)}</span>
+                      <span className="font-mono font-medium text-foreground">{money(inv.netPayableForeign)}</span>
+                      {inv.netPayableForeign < inv.totalForeign && (
+                        <span title="The bill total includes reverse-charge VAT the bill accounts for itself; the net payable is what is owed to the supplier.">(gross {money(inv.totalForeign)})</span>
+                      )}
                       {inv.supplierInvoiceUrl && (
                         <a
                           href={`/api${inv.supplierInvoiceUrl}`}
@@ -2723,7 +3181,7 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
                           <ExternalLink className="h-3 w-3" />Accounting
                         </a>
                       )}
-                      {!inv.paidAt && (
+                      {canInvoice && !inv.paidAt && (
                         <>
                           <Button
                             variant="outline"
@@ -2747,6 +3205,7 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
                           </Button>
                         </>
                       )}
+                      <DeleteSyncedDocument kind="PURCHASE_BILL" documentId={inv.id} state={billDeleteStates?.[inv.id]} />
                     </div>
                   </div>
                   {inv.paidAt && (
@@ -2754,6 +3213,10 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
                       Paid {formatDateTime(inv.paidAt, { day: 'numeric', month: 'short', year: 'numeric' })}
                       {inv.paymentReference ? ` · ref ${inv.paymentReference}` : ''}
                     </p>
+                  )}
+                  {inv.settlement.discrepancy && (
+                    /* The whole point: say what the ledger thinks, in words someone can act on. */
+                    <p className="text-[11px] text-red-700 dark:text-red-300">{inv.settlement.detail}</p>
                   )}
                   {inv.notes && <p className="text-muted-foreground text-xs">{inv.notes}</p>}
                   <Table className="text-xs">
@@ -2790,3 +3253,4 @@ export function PoDetailClient({ po: initialPo, suppliers, products, warehouses,
     </div>
   )
 }
+

@@ -4,45 +4,36 @@ import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { cn } from '@/lib/utils'
 import type { LucideIcon } from 'lucide-react'
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { isNavItemActive } from './nav-active'
 
 interface NavItemProps {
   href: string
   label: string
   icon: LucideIcon
-  collapsed?: boolean
   badge?: number
+  /** Other paths that belong to this item (e.g. a page reached from it) and so also highlight it. */
+  alsoActiveFor?: readonly string[]
   onNavigate?: () => void
 }
 
-export function NavItem({ href, label, icon: Icon, collapsed, badge, onNavigate }: NavItemProps) {
+export function NavItem({ href, label, icon: Icon, badge, alsoActiveFor, onNavigate }: NavItemProps) {
   const pathname = usePathname()
-  const isActive = pathname === href || pathname.startsWith(href + '/')
+  const isActive = isNavItemActive(pathname, href, alsoActiveFor)
 
+  // Active = tinted background, bold primary-tint text and a 4 px bar on the left (colour is not the only cue).
   const linkClass = cn(
-    'flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors',
-    'hover:bg-accent hover:text-accent-foreground',
-    isActive ? 'bg-accent text-accent-foreground' : 'text-muted-foreground',
-    collapsed && 'justify-center px-2',
+    'relative flex min-h-10 items-center gap-3 rounded-lg px-3 py-2 text-base font-semibold transition-colors',
+    isActive
+      ? 'bg-sidebar-accent text-sidebar-accent-foreground before:absolute before:inset-y-1.5 before:left-0 before:w-1 before:rounded-full before:bg-sidebar-primary'
+      : 'text-sidebar-foreground hover:bg-muted',
   )
 
-  if (collapsed) {
-    return (
-      <Tooltip>
-        <TooltipTrigger render={<Link href={href} className={linkClass} onClick={onNavigate} />}>
-          <Icon className="h-4 w-4 shrink-0" />
-        </TooltipTrigger>
-        <TooltipContent side="right">{label}</TooltipContent>
-      </Tooltip>
-    )
-  }
-
   return (
-    <Link href={href} className={linkClass} onClick={onNavigate}>
-      <Icon className="h-4 w-4 shrink-0" />
+    <Link href={href} className={linkClass} onClick={onNavigate} aria-current={isActive ? 'page' : undefined}>
+      <Icon aria-hidden="true" className="size-5 shrink-0" />
       <span className="truncate">{label}</span>
       {badge != null && badge > 0 && (
-        <span className="ml-auto flex h-5 min-w-5 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold text-primary-foreground">
+        <span className="ml-auto flex h-6 min-w-6 items-center justify-center rounded-full bg-danger-soft px-1.5 text-sm font-bold text-danger-ink ring-1 ring-inset ring-current">
           {badge > 99 ? '99+' : badge}
         </span>
       )}

@@ -7,13 +7,21 @@
  * each connector's order import code read its own prefix keys in a uniform
  * way, without hardcoding WooCommerce assumptions.
  *
- * Add a new entry here when a new shopping connector lands (e.g. Shopify,
- * BigCommerce). No changes required to the Numbering UI — it reads this list.
+ * Add a new entry here when a new shopping connector lands (e.g. BigCommerce).
+ * No changes required to the Numbering UI — it reads this list.
+ *
+ * ONE ENTRY TODAY. A second storefront entry was archived — see
+ * archive/connectors/README.md and the removal notes under docs/archive/. The list, the id
+ * union, the parser and the prefix reader are all still driven by the list rather than by a
+ * WooCommerce literal, so a second entry needs no edit here beyond the entry itself. What a union of
+ * one costs is stated in that note: `tests/connectors/shopping-contract.test.ts` can still hand a
+ * fictitious id to the generic helpers, but nothing routes a second id through the thirteen
+ * dispatches in lib/shopping.ts, because no second id exists.
  */
 
 import { db } from '@/lib/db'
 
-export type ShoppingConnectorId = 'woocommerce' | 'shopify'
+export type ShoppingConnectorId = 'woocommerce'
 
 export type ShoppingConnectorDef = {
   id: ShoppingConnectorId
@@ -45,21 +53,28 @@ export const SHOPPING_CONNECTORS: readonly ShoppingConnectorDef[] = [
     legacyOrderKeys: ['wc_order_prefix', 'order_number_prefix'],
     legacyInvKeys: ['wc_inv_prefix', 'wc_invoice_prefix'],
   },
-  {
-    id: 'shopify',
-    label: 'Shopify',
-    orderKey: 'shopify_order_prefix',
-    invKey: 'shopify_inv_prefix',
-    defaultOrder: '',
-    defaultInv: 'INSH-',
-    available: true,
-  },
 ] as const
 
 export function getShoppingConnector(id: ShoppingConnectorId): ShoppingConnectorDef {
   const def = SHOPPING_CONNECTORS.find((c) => c.id === id)
   if (!def) throw new Error(`Unknown shopping connector: ${id}`)
   return def
+}
+
+/**
+ * Resolve a caller-supplied connector value (e.g. a request param) to a known
+ * ShoppingConnectorId. An empty/absent value falls back to `fallback` (default
+ * WooCommerce, for back-compat with endpoints that predate connector routing);
+ * an unknown non-empty value returns null so the caller can reject it (400).
+ * (b8i6.5)
+ */
+export function parseShoppingConnectorId(
+  raw: unknown,
+  fallback: ShoppingConnectorId = 'woocommerce',
+): ShoppingConnectorId | null {
+  if (raw === undefined || raw === null || raw === '') return fallback
+  if (typeof raw !== 'string') return null
+  return SHOPPING_CONNECTORS.some((c) => c.id === raw) ? (raw as ShoppingConnectorId) : null
 }
 
 /**

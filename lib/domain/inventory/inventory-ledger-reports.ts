@@ -1,8 +1,14 @@
 import { Prisma, StockCountStatus, StockMovementType, StockTransferStatus } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
-import { startOfNextUtcDay } from '@/lib/domain/math/date-window'
+import { businessDayWindow, startOfNextBusinessDay } from '@/lib/domain/inventory/inventory-snapshot'
 import type { PageInfo } from '@/lib/domain/inventory/stock-position-reports'
+import {
+  loadTransferLineLandedQty,
+  requireLandedQty,
+  sumTransferLineLandedQty,
+} from '@/lib/domain/inventory/transfer-landed-quantity'
+import { transferHref } from '@/lib/inventory/transfer-url'
 
 const DEFAULT_PAGE_SIZE = 100
 const MIN_PAGE_SIZE = 50
@@ -41,6 +47,9 @@ export type InventoryLedgerFilters = {
   status?: string
   reference?: string
   minValue?: string
+  // Stock value / unit cost / write-off value. Fail closed: value fields are present (and minValue applies) only when exactly true,
+  // so callers set it only for roles holding inventory.prices (canViewStockValue). Otherwise value fields are omitted, not nulled.
+  includeCost?: boolean
   page?: number
   pageSize?: number
 }
@@ -66,7 +75,10 @@ type InventoryLedgerFilterParseOptions = {
   includeMinValue?: boolean
 }
 
-type InventoryLedgerReportClient = Pick<typeof db, 'stockMovement' | 'adjustmentReason' | 'product' | 'stockTransfer' | 'stockTransferLine' | 'stockCount' | 'stockCountLine'>
+// `wmsAsnLineMap` is here because the transfer report's received column is a LANDED
+// quantity, and landed counts the WMS alignment credit on the line's ASN rows as well
+// as `qtyReceived` (o3d-zzgp). A test client that omits it no longer type-checks.
+type InventoryLedgerReportClient = Pick<typeof db, 'stockMovement' | 'adjustmentReason' | 'product' | 'stockTransfer' | 'stockTransferLine' | 'stockCount' | 'stockCountLine' | 'wmsAsnLineMap' | 'wmsAsnMap'>
 
 type InventoryLedgerReportOptions = {
   paginate?: boolean
@@ -88,9 +100,10 @@ export type InventoryLedgerReportRow = {
   direction: 'in' | 'out' | 'neutral'
   qty: string
   signedQty: string
-  unitCostBase: string | null
-  totalValueBase: string
-  signedValueBase: string
+  // unitCostBase, totalValueBase and signedValueBase are present only with includeCost (inventory.prices).
+  unitCostBase?: string | null
+  totalValueBase?: string
+  signedValueBase?: string
   referenceType: string | null
   referenceId: string | null
   referenceLabel: string
@@ -107,9 +120,9 @@ export type InventoryLedgerReport = {
     openingQty: string
     movementQty: string
     closingQty: string
-    openingValueBase: string
-    movementValueBase: string
-    closingValueBase: string
+    openingValueBase?: string
+    movementValueBase?: string
+    closingValueBase?: string
   }
   generatedAt: string
 }
@@ -121,9 +134,9 @@ export type StockAdjustmentReportRow = InventoryLedgerReportRow & {
 
 export type StockAdjustmentReport = Omit<InventoryLedgerReport, 'rows'> & {
   rows: StockAdjustmentReportRow[]
-  reasonSummary: Array<{ reasonName: string; count: number; qty: string; valueBase: string }>
-  userSummary: Array<{ userName: string; count: number; valueBase: string; captured: boolean }>
-  skuSummary: Array<{ sku: string; productName: string; count: number; qty: string; valueBase: string }>
+  reasonSummary: Array<{ reasonName: string; count: number; qty: string; valueBase?: string }>
+  userSummary: Array<{ userName: string; count: number; valueBase?: string; captured: boolean }>
+  skuSummary: Array<{ sku: string; productName: string; count: number; qty: string; valueBase?: string }>
 }
 
 export type StockTransferReportRow = {
@@ -145,7 +158,7 @@ export type StockTransferReportRow = {
   driftQty: string
   movementOutQty: string
   movementInQty: string
-  movementValueBase: string
+  movementValueBase?: string
   href: string
 }
 
@@ -158,7 +171,7 @@ export type StockTransferReport = {
     driftQty: string
     inTransitCount: number
     overdueCount: number
-    movementValueBase: string
+    movementValueBase?: string
   }
   generatedAt: string
 }
@@ -175,7 +188,7 @@ export type StockCountReportRow = {
   expectedQty: string
   countedQty: string | null
   varianceQty: string
-  linkedAdjustmentValueBase: string | null
+  linkedAdjustmentValueBase?: string | null
   adjustmentEvidence: 'linked' | 'missing'
   completedAt: string | null
   createdAt: string
@@ -188,7 +201,7 @@ export type StockCountReport = {
     expectedQty: string
     countedQty: string
     varianceQty: string
-    linkedAdjustmentValueBase: string
+    linkedAdjustmentValueBase?: string
     missingAdjustmentEvidenceRows: number
     repeatOffenderSkus: number
   }
@@ -325,9 +338,21 @@ export function movementDirection(row: MovementEvidence): 'in' | 'out' | 'neutra
   return 'neutral'
 }
 
-export function inventoryLedgerReferenceHref(referenceType: string | null, referenceId: string | null): string | null {
+/** What a `WmsAsnMap` reference stands for: the document the warehouse ASN was raised for. */
+export type AsnReferenceSource = { sourceType: string; sourceId: string }
+
+export function inventoryLedgerReferenceHref(
+  referenceType: string | null,
+  referenceId: string | null,
+  asnSource?: AsnReferenceSource,
+): string | null {
   if (!referenceType || !referenceId) return null
   switch (referenceType) {
+    case 'WmsAsnMap':
+      // A line-level source holds a line id, which no page is addressed by.
+      if (asnSource?.sourceType === 'STOCK_TRANSFER') return transferHref(asnSource.sourceId)
+      if (asnSource?.sourceType === 'PURCHASE_ORDER') return `/purchase-orders/${asnSource.sourceId}`
+      return null
     case 'PurchaseOrder':
       return `/purchase-orders/${referenceId}`
     case 'SalesOrder':
@@ -349,9 +374,11 @@ function dateRangeWhere(filters: Pick<InventoryLedgerFilters, 'dateFrom' | 'date
   const from = parseDateOnly(filters.dateFrom)
   const to = parseDateOnly(filters.dateTo)
   if (!from && !to) return undefined
+  // The dates name LONDON business days (the days as-of valuation and snapshots are labelled by), so the window is [end of the day before `from`, end of
+  // `to`): in BST that starts and ends at 23:00Z, in GMT at 00:00Z. A UTC-day window put the 23:00Z-24:00Z hour on a different day from the valuation.
   return {
-    ...(from ? { gte: from } : {}),
-    ...(to ? { lt: startOfNextUtcDay(to) } : {}),
+    ...(from ? { gte: businessDayWindow(from, from).gte } : {}),
+    ...(to ? { lt: startOfNextBusinessDay(to) } : {}),
   }
 }
 
@@ -360,7 +387,7 @@ function movementWhere(filters: InventoryLedgerFilters, dateOverride?: Prisma.Da
   const product = normalizeTextFilter(filters.product)
   const reference = normalizeTextFilter(filters.reference)
   const type = normalizeMovementType(filters.type)
-  const minValue = filters.minValue && Number.isFinite(Number(filters.minValue)) ? Number(filters.minValue) : null
+  const minValue = filters.includeCost === true && filters.minValue && Number.isFinite(Number(filters.minValue)) ? Number(filters.minValue) : null
   const createdAt = dateOverride ?? dateRangeWhere(filters)
 
   if (createdAt) and.push({ createdAt })
@@ -474,7 +501,7 @@ function mapMovementRow(row: {
   referenceType: string | null
   referenceId: string | null
   note: string | null
-}): InventoryLedgerReportRow {
+}, asnSources: ReadonlyMap<string, AsnReferenceSource>): InventoryLedgerReportRow {
   const warehouse = movementWarehouse(row)
   const signedQty = signedMovementQty(row)
   const signedValue = signedMovementValue(row)
@@ -497,7 +524,7 @@ function mapMovementRow(row: {
     referenceType: row.referenceType,
     referenceId: row.referenceId,
     referenceLabel: movementReferenceLabel(row.referenceType, row.referenceId),
-    referenceHref: inventoryLedgerReferenceHref(row.referenceType, row.referenceId),
+    referenceHref: inventoryLedgerReferenceHref(row.referenceType, row.referenceId, asnSources.get(row.referenceId ?? '')),
     note: row.note,
   }
 }
@@ -531,11 +558,23 @@ export async function getStockMovementLedgerReport(
   ])
   const from = parseDateOnly(filters.dateFrom)
   const opening = from
-    ? await movementTotals(client, movementWhere(filters, { lt: from }))
+    ? await movementTotals(client, movementWhere(filters, { lt: businessDayWindow(from, from).gte }))
     : { qty: ZERO, valueBase: ZERO }
 
+  const asnIds = [...new Set(rows.flatMap((row) => (row.referenceType === 'WmsAsnMap' && row.referenceId ? [row.referenceId] : [])))]
+  const asns = asnIds.length > 0
+    ? await client.wmsAsnMap.findMany({ where: { id: { in: asnIds } }, select: { id: true, sourceType: true, sourceId: true } })
+    : []
+  const asnSources = new Map<string, AsnReferenceSource>(asns.map((asn) => [asn.id, asn]))
+
+  const costVisible = filters.includeCost === true
   return {
-    rows: rows.map(mapMovementRow),
+    rows: rows.map((row) => {
+      const mapped = mapMovementRow(row, asnSources)
+      if (costVisible) return mapped
+      const { unitCostBase: _unitCostBase, totalValueBase: _totalValueBase, signedValueBase: _signedValueBase, ...rest } = mapped
+      return rest
+    }),
     pageInfo: info,
     dateFrom: from?.toISOString().slice(0, 10) ?? null,
     dateTo: parseDateOnly(filters.dateTo)?.toISOString().slice(0, 10) ?? null,
@@ -543,9 +582,11 @@ export async function getStockMovementLedgerReport(
       openingQty: decimalString(opening.qty),
       movementQty: decimalString(movement.qty),
       closingQty: decimalString(opening.qty.add(movement.qty)),
-      openingValueBase: moneyString(opening.valueBase),
-      movementValueBase: moneyString(movement.valueBase),
-      closingValueBase: moneyString(opening.valueBase.add(movement.valueBase)),
+      ...(costVisible ? {
+        openingValueBase: moneyString(opening.valueBase),
+        movementValueBase: moneyString(movement.valueBase),
+        closingValueBase: moneyString(opening.valueBase.add(movement.valueBase)),
+      } : {}),
     },
     generatedAt: new Date().toISOString(),
   }
@@ -577,8 +618,8 @@ export async function getStockAdjustmentReport(
     return { ...row, reasonName: reason.reasonName, reasonMatched: reason.matched }
   })
   const [reasonSummary, skuSummary] = await Promise.all([
-    getAdjustmentReasonSummary(client, adjustmentFilters, reasons),
-    getAdjustmentSkuSummary(client, adjustmentFilters),
+    getAdjustmentReasonSummary(client, adjustmentFilters, reasons, filters.includeCost === true),
+    getAdjustmentSkuSummary(client, adjustmentFilters, filters.includeCost === true),
   ])
 
   const totalCount = await client.stockMovement.count({ where: movementWhere(adjustmentFilters) })
@@ -587,7 +628,7 @@ export async function getStockAdjustmentReport(
     ...ledger,
     rows,
     reasonSummary,
-    userSummary: [{ userName: 'Not captured on StockMovement', count: totalCount, valueBase: ledger.totals.movementValueBase, captured: false }],
+    userSummary: [{ userName: 'Not captured on StockMovement', count: totalCount, ...(filters.includeCost === true ? { valueBase: ledger.totals.movementValueBase } : {}), captured: false }],
     skuSummary,
   }
 }
@@ -596,6 +637,7 @@ async function getAdjustmentReasonSummary(
   client: InventoryLedgerReportClient,
   filters: InventoryLedgerFilters,
   reasons: Array<{ name: string }>,
+  costVisible: boolean,
 ): Promise<StockAdjustmentReport['reasonSummary']> {
   const grouped = await client.stockMovement.groupBy({
     by: ['note'],
@@ -612,15 +654,19 @@ async function getAdjustmentReasonSummary(
     current.valueBase = current.valueBase.add(row._sum.totalValueBase == null ? ZERO : toDecimal(row._sum.totalValueBase))
     totals.set(reason.reasonName, current)
   }
+  // Without inventory.prices the top-10 is chosen by count, not value, so the ordering cannot leak value.
   return [...totals.entries()]
-    .map(([reasonName, value]) => ({ reasonName, count: value.count, qty: decimalString(value.qty), valueBase: moneyString(value.valueBase) }))
-    .sort((a, b) => toDecimal(b.valueBase).cmp(toDecimal(a.valueBase)) || a.reasonName.localeCompare(b.reasonName))
+    .sort(([aName, a], [bName, b]) => (costVisible
+      ? b.valueBase.cmp(a.valueBase) || aName.localeCompare(bName)
+      : b.count - a.count || aName.localeCompare(bName)))
+    .map(([reasonName, value]) => ({ reasonName, count: value.count, qty: decimalString(value.qty), ...(costVisible ? { valueBase: moneyString(value.valueBase) } : {}) }))
     .slice(0, 10)
 }
 
 async function getAdjustmentSkuSummary(
   client: InventoryLedgerReportClient,
   filters: InventoryLedgerFilters,
+  costVisible: boolean,
 ): Promise<StockAdjustmentReport['skuSummary']> {
   const grouped = await client.stockMovement.groupBy({
     by: ['productId'],
@@ -636,15 +682,18 @@ async function getAdjustmentSkuSummary(
   return grouped
     .map((row) => {
       const product = productById.get(row.productId)
-      return {
+      const value = row._sum.totalValueBase == null ? ZERO : toDecimal(row._sum.totalValueBase)
+      return { value, row: {
         sku: product?.sku ?? row.productId,
         productName: product?.name ?? row.productId,
         count: row._count._all,
         qty: decimalString(row._sum.qty == null ? ZERO : toDecimal(row._sum.qty)),
-        valueBase: moneyString(row._sum.totalValueBase == null ? ZERO : toDecimal(row._sum.totalValueBase)),
-      }
+        ...(costVisible ? { valueBase: moneyString(value) } : {}),
+      } }
     })
-    .sort((a, b) => toDecimal(b.valueBase).cmp(toDecimal(a.valueBase)) || a.sku.localeCompare(b.sku))
+    // Without inventory.prices the top-10 is chosen by count, not value, so the ordering cannot leak value.
+    .sort((a, b) => (costVisible ? b.value.cmp(a.value) : b.row.count - a.row.count) || a.row.sku.localeCompare(b.row.sku))
+    .map(({ row }) => row)
     .slice(0, 10)
 }
 
@@ -691,7 +740,8 @@ export async function getStockTransferReport(
     include: {
       fromWarehouse: { select: { code: true, name: true } },
       toWarehouse: { select: { code: true, name: true } },
-      lines: { select: { qty: true, qtyReceived: true, sku: true, productName: true } },
+      // `id` so the landed quantity can be loaded for these exact lines (o3d-zzgp).
+      lines: { select: { id: true, qty: true, qtyReceived: true, sku: true, productName: true } },
     },
   })
   const ids = transfers.map((transfer) => transfer.id)
@@ -709,7 +759,7 @@ export async function getStockTransferReport(
   const [allTransferLines, allMovements] = await Promise.all([
     client.stockTransferLine.findMany({
       where: { transfer: where },
-      select: { qty: true, qtyReceived: true },
+      select: { id: true, qty: true, qtyReceived: true },
     }),
     allIds.length
       ? client.stockMovement.findMany({
@@ -718,6 +768,15 @@ export async function getStockTransferReport(
         })
       : Promise.resolve([]),
   ])
+  // o3d-zzgp: the received and drift columns are a LANDED-quantity question. They
+  // read `qtyReceived` alone, so a transfer the WMS stock-sync alignment brought in
+  // entirely — that path credits `wms_asn_line_maps.qtyAccountedViaSnapshot` and never
+  // touches `qtyReceived` — reported nothing received and 100% drift. Loaded for the
+  // page's lines and, separately, for every line behind the totals, because the
+  // totals are computed over the unpaginated set.
+  const landedByPageLineId = await loadTransferLineLandedQty(client, transfers.flatMap((transfer) => transfer.lines))
+  const landedByAllLineId = await loadTransferLineLandedQty(client, allTransferLines)
+
   const movementByTransfer = new Map<string, { outQty: Decimal; inQty: Decimal; valueBase: Decimal }>()
   for (const movement of movements) {
     if (!movement.referenceId) continue
@@ -730,7 +789,9 @@ export async function getStockTransferReport(
 
   const rows = transfers.map((transfer): StockTransferReportRow => {
     const requestedQty = transfer.lines.reduce((sum, line) => sum.add(toDecimal(line.qty)), ZERO)
-    const receivedQty = transfer.lines.reduce((sum, line) => sum.add(toDecimal(line.qtyReceived)), ZERO)
+    const receivedQty = sumTransferLineLandedQty(
+      transfer.lines.map((line) => requireLandedQty(landedByPageLineId, line.id)),
+    )
     const movement = movementByTransfer.get(transfer.id) ?? { outQty: ZERO, inQty: ZERO, valueBase: ZERO }
     const start = transfer.dispatchedAt ?? transfer.createdAt
     const end = transfer.completedAt ?? now
@@ -755,13 +816,15 @@ export async function getStockTransferReport(
       driftQty: decimalString(requestedQty.sub(receivedQty)),
       movementOutQty: decimalString(movement.outQty),
       movementInQty: decimalString(movement.inQty),
-      movementValueBase: moneyString(movement.valueBase),
+      ...(filters.includeCost === true ? { movementValueBase: moneyString(movement.valueBase) } : {}),
       href: `/stock-control/transfers?reference=${encodeURIComponent(transfer.reference)}`,
     }
   })
 
   const totalRequested = allTransferLines.reduce((sum, row) => sum.add(toDecimal(row.qty)), ZERO)
-  const totalReceived = allTransferLines.reduce((sum, row) => sum.add(toDecimal(row.qtyReceived)), ZERO)
+  const totalReceived = sumTransferLineLandedQty(
+    allTransferLines.map((row) => requireLandedQty(landedByAllLineId, row.id)),
+  )
   const totalValue = allMovements.reduce((sum, row) => sum.add(row.totalValueBase == null ? ZERO : toDecimal(row.totalValueBase)), ZERO)
   const inTransitCount = await client.stockTransfer.count({ where: transferWhere(filters, { in: ['DRAFT', 'IN_TRANSIT'] }) })
   return {
@@ -773,7 +836,7 @@ export async function getStockTransferReport(
       driftQty: decimalString(totalRequested.sub(totalReceived)),
       inTransitCount,
       overdueCount: rows.filter((row) => row.overdue).length,
-      movementValueBase: moneyString(totalValue),
+      ...(filters.includeCost === true ? { movementValueBase: moneyString(totalValue) } : {}),
     },
     generatedAt: new Date().toISOString(),
   }
@@ -884,7 +947,7 @@ export async function getStockCountReport(
       expectedQty: decimalString(toDecimal(line.expectedQty)),
       countedQty: counted == null ? null : decimalString(counted),
       varianceQty: decimalString(variance),
-      linkedAdjustmentValueBase: movementValue == null ? null : moneyString(movementValue),
+      ...(filters.includeCost === true ? { linkedAdjustmentValueBase: movementValue == null ? null : moneyString(movementValue) } : {}),
       adjustmentEvidence: movementValue == null ? 'missing' : 'linked',
       completedAt: count.completedAt?.toISOString() ?? null,
       createdAt: count.createdAt.toISOString(),
@@ -900,7 +963,7 @@ export async function getStockCountReport(
       expectedQty: decimalString(totalsAggregate._sum.expectedQty == null ? ZERO : toDecimal(totalsAggregate._sum.expectedQty)),
       countedQty: decimalString(totalsAggregate._sum.countedQty == null ? ZERO : toDecimal(totalsAggregate._sum.countedQty)),
       varianceQty: decimalString(totalsAggregate._sum.variance == null ? ZERO : toDecimal(totalsAggregate._sum.variance)),
-      linkedAdjustmentValueBase: moneyString(linkedValue),
+      ...(filters.includeCost === true ? { linkedAdjustmentValueBase: moneyString(linkedValue) } : {}),
       missingAdjustmentEvidenceRows,
       repeatOffenderSkus: repeatGroups.length,
     },
