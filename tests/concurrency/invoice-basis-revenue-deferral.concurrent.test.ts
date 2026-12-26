@@ -1379,6 +1379,7 @@ test('no-refund close: a return case waiting for the unshipped units to be stopp
   try {
     const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'deleted-and-unwound')
     const service = await import('@/lib/domain/returns/service')
+    await rig.db.setting.upsert({ where: { key: 'return_cases_enabled' }, create: { key: 'return_cases_enabled', value: 'true' }, update: { value: 'true' } })
     const opened = await service.openReturnCase({ orderId: fx.orderId, kind: 'RETURN', idempotencyKey: `nrc-${fx.orderId}`, lines: [{ salesOrderLineId: fx.lineId, qty: 2 }] }, 'SUPPORT', new Date(), rig.appDb as never)
     const lines = await rig.db.returnCaseLine.findMany({ where: { caseId: opened.id }, select: { id: true } })
     await service.approveReturnCase(opened.id, { actorId: null, lines: lines.map((line) => ({ caseLineId: line.id, route: 'CANCEL' as const })) }, new Date(), rig.appDb as never)
@@ -1388,6 +1389,7 @@ test('no-refund close: a return case waiting for the unshipped units to be stopp
     assert.equal((await closeOrder(rig, fx.orderId)).outcome, 'closed')
     assert.deepEqual(await caseRow(), { stage: 'CLOSED', outcome: 'NO_REFUND' })
   } finally {
+    await rig.db.setting.deleteMany({ where: { key: 'return_cases_enabled' } })
     await clean(rig, fixtures)
     await close(rig)
   }

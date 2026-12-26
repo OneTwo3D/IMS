@@ -287,7 +287,8 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
       const lineId = o.lineIds[0]!
       await ship(o.id, [{ lineId, productId: partA, qty: 2 }, { lineId, productId: partB, qty: 3 }])
       const [before_] = await readReturnableLines(db, o.id)
-      assert.deepEqual([before_!.unshipped, before_!.shipped], ['1', '2'])
+      // One kit left whole; of the second only some parts did, so it can be neither cancelled nor waited for whole.
+      assert.deepEqual([before_!.unshipped, before_!.shipped], ['1', '1'])
       await assert.rejects(service.openReturnCase({ orderId: o.id, kind: 'RETURN', idempotencyKey: randomUUID(), lines: [{ salesOrderLineId: lineId, qty: 1, componentProductId: partB }] }, 'WEBSHOP', now), refusedWith('invalid_input'))
       await assert.rejects(open(o.id, [{ salesOrderLineId: lineId, qty: 5, componentProductId: partB }]), refusedWith('not_available'))
       const part = await open(o.id, [{ salesOrderLineId: lineId, qty: 3, componentProductId: partB }])

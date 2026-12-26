@@ -191,14 +191,13 @@ export async function assertCasesWithinOrderMoney(tx: Tx, orderId: string, caseI
       + sum(amounts.filter((amount) => amount.salesOrderLineId === lineId).map((amount) => number(amount.agreedNet)))
     if (exceeds(stated, sum(onLine.filter((unit) => unit.discountable).map((unit) => unit.money)), left)) refuse(`Only ${shown(left)} is left to refund for one of the items or fees of this case.`)
   }
-  if (mine.owedAmounts.some((amount) => amount.kind === 'SHIPPING')) {
-    const left = number(claims.order.shippingForeign) - sum(claims.prior.filter((row) => row.lineKind === 'shipping').map((row) => number(row.totalForeign)))
-    if (exceeds(sum(amounts.filter((amount) => amount.kind === 'SHIPPING').map((amount) => number(amount.agreedNet))), 0, left)) refuse(`Only ${shown(left)} of shipping is left to refund.`)
-  }
+  // Shipping is never paid beyond what is left of it (case-refund.ts), so no more than that is claimed by it.
+  const shippingLeft = Math.max(0, number(claims.order.shippingForeign) - sum(claims.prior.filter((row) => row.lineKind === 'shipping').map((row) => number(row.totalForeign))))
+  const shipping = Math.min(shippingLeft, sum(amounts.filter((amount) => amount.kind === 'SHIPPING').map((amount) => number(amount.agreedNet))))
   // Item prices are before the order discount; stated money is what is paid.
   const listed = sum([...claims.orderLines.values()].map((line) => number(line.totalForeign))) + number(claims.order.shippingForeign)
   const share = listed > 0 ? Math.min(1, (limits.netOrderTotal * fx) / listed) : 1
-  const stated = sum(items.filter((unit) => !unit.discountable).map((unit) => unit.money)) + sum(amounts.map((amount) => number(amount.agreedNet)))
+  const stated = sum(items.filter((unit) => !unit.discountable).map((unit) => unit.money)) + shipping + sum(amounts.filter((amount) => amount.kind !== 'SHIPPING').map((amount) => number(amount.agreedNet)))
   const left = limits.stillRefundable * fx
   if (exceeds(stated, sum(items.filter((unit) => unit.discountable).map((unit) => unit.money)) * share, left)) refuse(`Only ${shown(left)} is left to refund on this order.`)
 }

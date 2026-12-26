@@ -154,7 +154,7 @@ async function toListRows(client: Prisma.TransactionClient, rows: readonly Row[]
   const parts = new Map((partIds.length === 0 ? [] : await client.product.findMany({ where: { id: { in: partIds } }, select: { id: true, sku: true } })).map((part) => [part.id, part.sku]))
 
   // The question shows on the cases that asked for a refund (case-shop-payment-view.ts); only those say "answer it".
-  const asked = new Set((await readOpenShopQuestions(client, rows.map((row) => row.order.id))).filter((question) => !question.storeCredit).map((question) => question.orderId))
+  const asked = new Set((await readOpenShopQuestions(client, rows.map((row) => row.order.id), { includeRetrying: true })).filter((question) => !question.storeCredit).map((question) => question.orderId))
   const everAsked = new Set(asked.size === 0 ? [] : (await client.salesOrderRefund.findMany({
     // soft-delete exception: a withdrawn request still keeps the question on its case.
     where: { returnCaseId: { in: rows.filter((row) => asked.has(row.order.id)).map((row) => row.id) } }, select: { returnCaseId: true },

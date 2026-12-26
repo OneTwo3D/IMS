@@ -57,6 +57,8 @@ export type CaseShopState = {
   waiting: CaseShopRefund[]
   /** Refunds of the order's return cases recorded as paid in the shop, whose shop refund has not arrived. */
   paidInShop: CaseShopRefund[]
+  /** Refunds of the order's cases recorded as paid from the bank: no shop refund is expected for them. */
+  paidFromBank: CaseShopRefund[]
   /** Open "Refund in WooCommerce" tasks of refunds that belong to no case. */
   other: OpenShopRefund[]
   /** Refunds of the order's cases that a shop refund has already been linked to. */
@@ -85,7 +87,7 @@ export async function readCaseShopState(client: StateClient, orderId: string): P
   const postedCodes = await readPostedInvoiceTaxCodes(client as never, orderId, order.accountingInvoiceId)
   const state: CaseShopState = {
     orderId, orderNumber: order.externalOrderNumber ?? order.orderNumber ?? orderId, currency: order.currency,
-    waiting: [], paidInShop: [], other: open.filter((task) => !refunds.some((refund) => refund.id === task.refundId)), linked: [],
+    waiting: [], paidInShop: [], paidFromBank: [], other: open.filter((task) => !refunds.some((refund) => refund.id === task.refundId)), linked: [],
   }
   for (const refund of refunds) {
     if (refund.storeCreditRefund) continue
@@ -97,9 +99,9 @@ export async function readCaseShopState(client: StateClient, orderId: string): P
       continue
     }
     const waiting = refund.paymentState === REFUND_PAYMENT_WAITING
-    if (!waiting && !(refund.paymentState === REFUND_PAYMENT_SETTLED && openIds.has(refund.id))) continue
+    if (!waiting && refund.paymentState !== REFUND_PAYMENT_SETTLED) continue
     const entry: CaseShopRefund = { refundId: refund.id, caseId, caseNumber, waiting, gross: await gross(), creditNoteNumber: refund.creditNoteNumber, requestedDay: businessDateYmd(refund.refundedAt) }
-    ;(waiting ? state.waiting : state.paidInShop).push(entry)
+    ;(waiting ? state.waiting : openIds.has(refund.id) ? state.paidInShop : state.paidFromBank).push(entry)
   }
   return state
 }
@@ -111,7 +113,9 @@ const sameAmount = (gross: Decimal | null, amount: Decimal, currency: string): b
 export function decideCaseShopRefund(state: CaseShopState | null, shopRefund: { wcRefundId: number; amount: Decimal; storeCredit: boolean }): CaseShopDecision {
   if (!state) return { kind: 'not-case' }
   const { wcRefundId, amount, storeCredit } = shopRefund
-  const { currency, waiting, paidInShop, other } = state
+  const { currency, waiting, paidInShop, paidFromBank, other } = state
+  // A shop refund of nothing moves no money: there is nothing to ask a person about.
+  if (amount.isZero()) return { kind: 'not-case' }
   const expected = [...waiting, ...paidInShop]
   const money = (value: Decimal | null) => (value === null ? 'an amount IMS cannot work out' : `${value.toFixed(currencyMinorUnits(currency))} ${currency}`)
   const head = `WooCommerce refund ${wcRefundId} (${money(amount)}) on order ${state.orderNumber} was NOT recorded and nothing was linked.`
@@ -124,6 +128,10 @@ export function decideCaseShopRefund(state: CaseShopState | null, shopRefund: { 
   if (expected.length === 0) {
     // A second shop refund of an amount already matched to a case: money may have been paid twice, so a person looks.
     const twice = state.linked.filter((entry) => entry.externalRefundId !== wcRefundId && sameAmount(entry.gross, amount, currency))
+    const bank = paidFromBank.filter((entry) => sameAmount(entry.gross, amount, currency))
+    if (twice.length === 0 && bank.length > 0) {
+      return { kind: 'park', message: `${head} Return case ${cases(bank)} already recorded a payment of this amount from the bank. If this is that payment, say so; if it is a second payment, record it as a separate refund. ${CASE_PARK_MARK}` }
+    }
     if (twice.length === 0) return { kind: 'not-case' }
     return {
       kind: 'park',
@@ -134,7 +142,7 @@ export function decideCaseShopRefund(state: CaseShopState | null, shopRefund: { 
   const equal = expected.filter((entry) => sameAmount(entry.gross, amount, currency))
   // An open refund of no case that is, or may be, for this amount makes it a person's choice.
   const rivals = other.filter((task) => task.grossForeign === null || (task.currency === currency && sameAmount(toDecimal(task.grossForeign), amount, currency)))
-  if (equal.length === 1 && rivals.length === 0) {
+  if (equal.length === 1 && rivals.length === 0 && !paidFromBank.some((entry) => sameAmount(entry.gross, amount, currency))) {
     const [refund] = equal
     if (refund.waiting && waiting.length === 1) return { kind: 'link', refund }
     if (!refund.waiting) return { kind: 'link-only', refund }

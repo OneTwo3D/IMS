@@ -66,7 +66,7 @@ async function ledger(w: CaseRefundWorld, refundId: string) {
 
 const readPayments = async (w: CaseRefundWorld, caseId: string) =>
   (await import('@/lib/domain/returns/case-shop-payment-view')).readCaseShopPayments(w.db as never, w.s.orderId, caseId)
-const answer = async (w: CaseRefundWorld, input: { caseId: string; parkId: string; refundId?: string; answer: 'PAID_THIS' | 'REST_FOLLOWS' | 'SEPARATE' }, deps: { queue?: () => Promise<string | undefined> } = {}) =>
+const answer = async (w: CaseRefundWorld, input: { caseId: string; parkId: string; refundId?: string; answer: 'PAID_THIS' | 'REST_FOLLOWS' | 'ONLY_THIS' | 'SEPARATE' }, deps: { queue?: () => Promise<string | undefined> } = {}) =>
   (await import('@/lib/domain/returns/case-shop-payment')).answerCaseShopPayment(w.db as never, { actorId: null, ...input }, deps)
 const markPaid = async (w: CaseRefundWorld, caseId: string, refundId: string, how: { paidIn?: 'BANK' | 'SHOP'; paidGross?: number } = {}) =>
   (await import('@/lib/domain/returns/case-refund-payment')).markCaseRefundPaid({ caseId, refundId, day: today(), reference: 'bank 1', actorId: null, ...how })
@@ -422,11 +422,17 @@ test('paid by bank: the task closes and a later shop refund is its own; refunded
       assert.equal(await openTasks(w), paidIn === 'BANK' ? 0 : 1, paidIn)
       const before = await ledger(w, refundId)
       const id = wcId()
-      assert.equal((await shop.deliver(shopRefund(id, 20))).outcome, 'applied', paidIn)
+      // Paid from the bank, a shop refund of the very amount may be that payment or a second one: a person says.
+      assert.equal((await shop.deliver(shopRefund(id, 20))).outcome, paidIn === 'BANK' ? 'quarantined-refusal' : 'applied', paidIn)
       const rows = await liveRefunds(w)
       if (paidIn === 'BANK') {
-        assert.equal(rows.length, 2)
-        assert.equal((await refundRow(w, refundId)).externalRefundId, null)
+        assert.equal(rows.length, 1)
+        const [payment] = await readPayments(w, caseId)
+        assert.deepEqual(payment!.choices.map((choice) => [choice.refundId, choice.canPay]), [[refundId, true]])
+        await answer(w, { caseId, parkId: payment!.parkId, refundId, answer: 'PAID_THIS' })
+        assert.equal((await liveRefunds(w)).length, 1)
+        assert.equal((await refundRow(w, refundId)).externalRefundId, id)
+        assert.deepEqual(await ledger(w, refundId), before, 'nothing is booked a second time')
       } else {
         assert.equal(rows.length, 1)
         assert.equal((await refundRow(w, refundId)).externalRefundId, id)
@@ -703,4 +709,45 @@ test('one-stop-shop: another amount is refused with the figure to type, and with
       assert.deepEqual([paid.accountingRetryRequired, paid.accountingWarning, await creditNotes(w, made.refundId)], [false, null, 1], 'and its entries are queued')
     })))
   }
+})
+
+test('less paid than was recorded by hand: nothing is credited on top unasked; "only this" links it and says what to correct', { skip }, async () => {
+  await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
+    await w.batch()
+    const { caseId, refundId } = await requested(w)
+    await markPaid(w, caseId, refundId, { paidIn: 'SHOP' })
+    const before = await ledger(w, refundId)
+    const id = wcId()
+    assert.equal((await shop.deliver(shopRefund(id, 15))).outcome, 'quarantined-refusal')
+    const [payment] = await readPayments(w, caseId)
+    assert.deepEqual(payment!.choices.map((choice) => [choice.canPay, choice.paidLessThanRecorded]), [[false, true]])
+    const result = await answer(w, { caseId, parkId: payment!.parkId, refundId, answer: 'ONLY_THIS' })
+    assert.match(result.warning ?? '', /Correct the credit note and the payment in the accounting system by 5\.00 GBP/)
+    assert.equal((await liveRefunds(w)).length, 1)
+    assert.equal((await refundRow(w, refundId)).externalRefundId, id)
+    assert.deepEqual(await ledger(w, refundId), before)
+    assert.equal((await parks(w)).length, 0)
+  }))
+})
+
+test('a shop refund of nothing opens no question and blocks nothing', { skip }, async () => {
+  await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
+    await w.batch()
+    const { caseId, refundId } = await requested(w)
+    await shop.deliver(shopRefund(wcId(), 0))
+    assert.deepEqual(await readPayments(w, caseId), [])
+    await markPaid(w, caseId, refundId, { paidIn: 'BANK' })
+    assert.equal((await refundRow(w, refundId)).paymentState, 'SETTLED')
+  }))
+})
+
+test('a parked shop refund that is being read again is still shown, with nothing to answer', { skip }, async () => {
+  await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
+    await w.batch()
+    const { caseId } = await requested(w)
+    await shop.deliver(shopRefund(wcId(), 15))
+    await w.db.shoppingSyncLog.updateMany({ where: { entityId: w.s.orderId, status: 'QUARANTINED' }, data: { status: 'PENDING' } })
+    const [payment] = await readPayments(w, caseId)
+    assert.deepEqual([payment!.retrying, payment!.choices], [true, []])
+  }))
 })
