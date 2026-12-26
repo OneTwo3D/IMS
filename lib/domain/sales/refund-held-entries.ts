@@ -24,6 +24,20 @@ export type RefundOrderStampField = typeof REFUND_ORDER_STAMP_FIELDS[number]
 
 export const REFUND_ORDER_STAMP_SELECT = Object.fromEntries(REFUND_ORDER_STAMP_FIELDS.map((field) => [field, true])) as Record<RefundOrderStampField, true>
 
+/** The marks to write back on an order that stops being refunded in full: those it has lost, from what a waiting refund saw before it. */
+export function orderStampsToRestore(
+  current: Partial<Record<RefundOrderStampField, unknown>>,
+  marks: ReadonlyArray<RefundHeldEntries['stampsBefore']>,
+): Pick<Prisma.SalesOrderUncheckedUpdateInput, RefundOrderStampField> {
+  const restore: Partial<Record<RefundOrderStampField, Date | string>> = {}
+  for (const field of REFUND_ORDER_STAMP_FIELDS) {
+    if (current[field] != null) continue
+    const value = marks.find((mark) => mark[field] != null)?.[field]
+    if (value != null) restore[field] = field.endsWith('Date') || field.endsWith('At') ? new Date(value) : value
+  }
+  return restore as Pick<Prisma.SalesOrderUncheckedUpdateInput, RefundOrderStampField>
+}
+
 export type RefundHeldEntries = {
   version: 1
   unearned: unknown[]

@@ -64,6 +64,47 @@ export function shopRefundQuery(input: { orderNumber: string; creditNoteNumber: 
     + 'The typed reason is on the IMS order. When IMS imports the refund you make in WooCommerce it does not link it on its own, because IMS cannot tell it from a separate refund. It lists it under parked refunds, where you confirm that it settles this credit note (no second credit note is raised and this task is marked done) or record it as a separate refund.'
 }
 
+/** What a recorded refund comes to including tax, in the order currency, by the lines as they stand; null when it cannot be priced. */
+export async function readRefundGrossForeign(
+  tx: Pick<Prisma.TransactionClient, 'salesOrderRefund' | 'taxRate'>,
+  refundId: string,
+  postedCodes: PostedInvoiceTaxCodes | null,
+): Promise<Decimal | null> {
+  const refund = await tx.salesOrderRefund.findUniqueOrThrow({
+    where: { id: refundId },
+    select: { order: { select: { currency: true } }, lines: { select: { totalForeign: true, accountingTaxType: true, reverseCharge: true } } },
+  })
+  const rates = postedAwareRateIndex(await tx.taxRate.findMany({ where: { usedFor: { not: 'PURCHASE' } }, select: { accountingTaxType: true, rate: true } }), postedCodes)
+  return refundGrossForeign(refund.lines, rates, refund.order.currency)
+}
+
+/** A refund's money was corrected while it waited: its open task must ask for the corrected amount, or the shop refund can never be matched to it. */
+export async function reviseShopRefundTask(
+  tx: Pick<Prisma.TransactionClient, 'wmsOperatorTask' | 'salesOrderRefund' | 'taxRate'>,
+  input: { refundId: string; postedCodes: PostedInvoiceTaxCodes | null; paidByHandOn?: string },
+): Promise<void> {
+  const task = await tx.wmsOperatorTask.findFirst({
+    where: { connector: SHOP_REFUND_CONNECTOR, reason: 'SHOP_REFUND_DUE', externalOrderId: input.refundId, status: 'OPEN' },
+    select: { id: true, payload: true },
+  })
+  const shopRefund = task ? shopRefundOf(task.payload) : null
+  if (!task || !shopRefund) return
+  const refund = await tx.salesOrderRefund.findUniqueOrThrow({ where: { id: input.refundId }, select: { totalForeign: true } })
+  const gross = await readRefundGrossForeign(tx, input.refundId, input.postedCodes)
+  const digits = currencyMinorUnits(shopRefund.currency)
+  const revised = { ...shopRefund, grossForeign: gross === null ? null : gross.toFixed(digits), netForeign: toDecimal(refund.totalForeign).toFixed(digits) }
+  const payload = task.payload as unknown as WmsOperatorTaskPayload
+  await tx.wmsOperatorTask.update({
+    where: { id: task.id },
+    data: {
+      // A payment recorded by hand leaves the task open, so a shop refund that WAS that payment is still matched to it rather than credited again.
+      queryText: (input.paidByHandOn ? `IMS records this refund as paid by hand on ${input.paidByHandOn}. Do NOT pay it again. If that payment is a WooCommerce refund, confirm it under parked refunds; otherwise mark this task done. ` : '')
+        + shopRefundQuery({ orderNumber: payload.orderNumber ?? '', ...revised }),
+      payload: { ...payload, shopRefund: revised } as unknown as Prisma.InputJsonValue,
+    },
+  })
+}
+
 /**
  * Raise the task, once per IMS refund. Called inside the refund's own transaction: the refund and its task commit together or not at all.
  * Returns true when a new task was written.

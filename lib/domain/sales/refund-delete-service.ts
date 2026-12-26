@@ -73,7 +73,7 @@ async function inTransaction<T>(client: RefundDeleteClient, fn: (tx: Tx) => Prom
   return isTx(client) ? fn(client) : (client as typeof db).$transaction(fn, { maxWait: 5000, timeout: 30000 })
 }
 
-const SYNC_ROW_SELECT = {
+export const SYNC_ROW_SELECT = {
   id: true,
   type: true,
   status: true,
@@ -421,7 +421,7 @@ export type RefundDeleteResult =
   | { success: true; pending?: boolean; alreadyDeleted: boolean; orderId: string | null; creditNoteNumber: string | null; productIds: string[]; voidQueued: boolean; counterJournalQueued: boolean }
   | { success: false; error: string; refusals: RefundDeleteRefusal[] }
 
-function swappedLines(payload: Record<string, unknown>): Array<Record<string, unknown>> | null {
+export function swappedLines(payload: Record<string, unknown>): Array<Record<string, unknown>> | null {
   const lines = payload.lines
   if (!Array.isArray(lines) || lines.length === 0) return null
   const swapped: Array<Record<string, unknown>> = []

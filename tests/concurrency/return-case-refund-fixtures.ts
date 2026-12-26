@@ -89,7 +89,7 @@ export async function withCaseRefunds(options: WorldOptions & OrderMoney, body: 
       }),
       refundNet: async (code: string) => {
         const ids = (await db.salesOrderRefund.findMany({ where: { orderId: w.s.orderId }, select: { id: true } })).map((row) => row.id)
-        const rows = await db.accountingSyncLog.findMany({ where: { referenceId: { in: ids }, status: { notIn: ['CANCELLED', 'FAILED'] } }, select: { payload: true } })
+        const rows = await db.accountingSyncLog.findMany({ where: { referenceId: { in: ids }, type: { not: 'CREDIT_NOTE' }, status: { notIn: ['CANCELLED', 'FAILED'] } }, select: { payload: true } })
         return rows.flatMap((row) => (row.payload as { lines?: Array<{ accountCode: string; debit?: number; credit?: number }> }).lines ?? [])
           .reduce((sum, line) => sum + (line.accountCode === code ? (line.debit ?? 0) - (line.credit ?? 0) : 0), 0)
       },
