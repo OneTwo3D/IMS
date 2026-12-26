@@ -1690,7 +1690,7 @@ export function ExceptionsClient({ data }: Props) {
                         <CheckCircle2 className="h-3 w-3 mr-1" />Close this row
                       </Button>
                     ) : null}
-                    {(row.clearing === 'manual' || row.clearing === 'retried' || row.clearing === 'cancelled') && row.handPostClaim === null && !row.closable ? (
+                    {(row.clearing === 'manual' || row.clearing === 'retried' || row.clearing === 'cancelled') && row.handPostClaim === null && !row.closable && !row.alreadyPosted ? (
                       <Button
                         type="button"
                         variant="outline"
@@ -1711,7 +1711,7 @@ export function ExceptionsClient({ data }: Props) {
                         Being settled by hand by {row.handPostClaim.byName ?? 'another operator'} since {formatDateTime(row.handPostClaim.at)}.
                       </div>
                     ) : null}
-                    {row.handPostClaim?.mine ? (
+                    {row.handPostClaim?.mine && !row.alreadyPosted ? (
                       <Button
                         type="button"
                         variant="outline"

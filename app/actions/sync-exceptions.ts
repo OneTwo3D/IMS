@@ -93,6 +93,7 @@ import {
   closeRecordedRefundCreditNoteRefusal,
   readRefundCreditNoteRowState,
   refundCreditNoteRowText,
+  refundCreditNoteAlreadyPostedText,
 } from '@/lib/domain/accounting/refund-credit-note-refusal'
 import { isCreditNotePostingEnabled } from '@/lib/domain/sales/refund-credit-note-evidence'
 import type { RefundRowRef } from '@/lib/domain/accounting/posting-refusal-copy'
@@ -795,6 +796,8 @@ export type AccountingPostingRefusalRow = {
   closable: boolean
   /** Replaces the kind's "how it clears" sentence where that is no longer true of this row. */
   clearingNow: string | null
+  /** The refund already has its credit note: nothing on this row may be posted by hand. */
+  alreadyPosted: boolean
   id: string
   type: string
   referenceType: string
@@ -2198,6 +2201,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
             refundRef: refundRefOf(refunds, row),
             closable: creditNoteView?.closable === true,
             clearingNow: creditNoteView?.clearingNow ?? null,
+            alreadyPosted: creditNoteView?.alreadyPosted === true,
             previouslyMarked,
             firstRefusedAt: row.firstRefusedAt.toISOString(),
             lastRefusedAt: row.lastRefusedAt.toISOString(),
@@ -2229,7 +2233,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
             // so a row that already carries the preamble is returned as it is.
             remedy: withHandPostSafety(creditNoteView?.remedy ?? row.remedy),
             // A row that can be closed asks for no hand posting: the credit note is already recorded as posted.
-            handPostOrder: clearing === null || clearing === 'auto' || creditNoteView?.closable === true
+            handPostOrder: clearing === null || clearing === 'auto' || creditNoteView?.closable === true || creditNoteView?.alreadyPosted === true
               ? null
               : handPostOrderFor({ queuedRow, state: 'loaded', earlierPostingDetails, retiredUnproven, type: row.type, claim: handPostClaim }),
           }
@@ -2287,6 +2291,7 @@ async function loadUnconfirmedPostingRefusals(): Promise<AccountingPostingRefusa
     refundRef: refundRefOf(refunds, claim.key),
     closable: false,
     clearingNow: null,
+    alreadyPosted: false,
     id: claim.id,
     type: claim.key.type,
     referenceType: claim.key.referenceType,
@@ -2699,7 +2704,7 @@ async function loadRefundCreditNoteRowViews(
   rows: ReadonlyArray<{ id: string; kind: string | null; referenceId: string; handPostClaimedAt: Date | null }>,
   refunds: LoadedRowRefunds,
 ) {
-  const views = new Map<string, { remedy: string | null; closable: boolean; clearingNow: string | null }>()
+  const views = new Map<string, { remedy: string | null; closable: boolean; clearingNow: string | null; alreadyPosted?: true }>()
   const own = rows.filter((row) => row.kind === 'refund_credit_note')
   if (own.length === 0) return views
   const postingEnabled = await isCreditNotePostingEnabled()
@@ -2716,9 +2721,13 @@ async function loadRefundCreditNoteRowViews(
     }
     const state = await readRefundCreditNoteRowState(db, row.referenceId, refund.accountingCreditNoteId)
     const retryShown = refund.accountingRetryRequired
-    const remedy = state ? refundCreditNoteRowText(state, { postingEnabled, retryShown }) : null
+    // A credit note stored on the refund exists: whatever the row was written for, it must not ask for another one by hand.
+    const alreadyPosted = state?.kind === 'posted' && refund.accountingCreditNoteId !== null
+    const remedy = alreadyPosted
+      ? refundCreditNoteAlreadyPostedText(refund.creditNoteNumber ?? refund.accountingCreditNoteId!, { retryShown, claimed: row.handPostClaimedAt !== null })
+      : state ? refundCreditNoteRowText(state, { postingEnabled, retryShown }) : null
     const closable = !retryShown && state?.kind === 'posted' && row.handPostClaimedAt === null
-    views.set(row.id, { remedy, closable, clearingNow: remedy ? REFUND_CREDIT_NOTE_ROW_CLEARING_NOW : null })
+    views.set(row.id, { remedy, closable, clearingNow: remedy ? REFUND_CREDIT_NOTE_ROW_CLEARING_NOW : null, ...(alreadyPosted ? { alreadyPosted } : {}) })
   }
   return views
 }

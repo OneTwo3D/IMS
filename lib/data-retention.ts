@@ -14,6 +14,7 @@ import { POSTABLE_ACCOUNTING_SYNC_STATUSES } from '@/lib/domain/accounting/posta
 import { WC_REFUND_PARK_RECOVERED_ACTION, WC_REFUND_PARK_VERIFICATION_MIGRATION } from '@/lib/domain/sales/refund-park-recovery'
 import { openWcCompletionRefusalRowSql, openWcHandLinkedStatusRowSql, openWcOrderEditDriftRowSql, pendingAdmissionRefusalRowSql, recoveryAccusedRowSql, unresolvedWcOrderRowSql } from '@/lib/domain/sales/wc-sync-row-families'
 import { EXTERNAL_DOCUMENT_EVIDENCE_WHERE } from '@/lib/domain/accounting/external-document-evidence'
+import { requeueableRecordEvidenceWhere } from '@/lib/domain/accounting/requeueable-record-evidence'
 import { ledgerStanding, namesADocument } from '@/lib/domain/accounting/ledger-standing'
 import { invoiceRowTombstonePayload, POSTED_INVOICE_RECORD_WHERE, postedInvoicePayloadProjection } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { REMOTE_MONEY_EVIDENCE_TYPES } from '@/lib/domain/accounting/remote-money-evidence'
@@ -211,6 +212,8 @@ export async function purgeExpiredData(): Promise<{
   const syncMonths = settings.retention_sync_logs_months
   if (syncMonths > 0) {
     const cutoff = monthsAgo(syncMonths)
+    // Read once, before either pass: a mark set after this read is on a refund whose rows were all settled long ago (requeueable-record-evidence.ts).
+    const requeueableWhere = await requeueableRecordEvidenceWhere(db)
     const [wc, acct] = await Promise.all([
       // RAW, AND NOT A `deleteMany`, FOR ONE REASON (o3d-xnwu r15, Codex HIGH): the second exemption
       // below is a fact held in ANOTHER TABLE, and Prisma cannot express it. Reading the witness ids
@@ -434,6 +437,8 @@ export async function purgeExpiredData(): Promise<{
             { NOT: EXTERNAL_DOCUMENT_EVIDENCE_WHERE },
             // Owner ruling 2026-11-28: the posted invoice records (the rows a refund reads the posted tax codes from) are never deleted, stated here rather than left to the exemption above. They are compacted to a projection by the pass below, not exempt from it.
             { NOT: POSTED_INVOICE_RECORD_WHERE },
+            // The posted rows of a record that can still queue them again: without them it would post them twice.
+            { NOT: requeueableWhere },
           ],
         },
       }),
@@ -569,6 +574,7 @@ export async function purgeExpiredData(): Promise<{
             UNRESOLVED_BACK_REFERENCE_EVIDENCE_WHERE,
             UNRESOLVED_ABANDONED_CLAIM_WHERE,
             EXTERNAL_DOCUMENT_EVIDENCE_WHERE,
+            requeueableWhere,
           ],
         },
       ],
