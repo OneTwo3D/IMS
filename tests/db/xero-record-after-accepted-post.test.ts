@@ -47,6 +47,8 @@ async function load() {
     import('../../lib/domain/sales/invoicing-state.ts'),
     import('../../lib/domain/accounting/back-reference.ts'),
   ])
+  // Before the first write of this file.
+  await (await import('../helpers/xero-orphan-jobs.ts')).clearOrphanedXeroJobs(db)
   return { db, processor, mirror, invoicing, obligation }
 }
 async function deps() { return (loaded ??= await load()) }

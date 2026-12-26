@@ -95,6 +95,8 @@ async function load() {
     import('../../lib/security/producer-disposition-constants.ts'),
     import('../../lib/domain/accounting/xero-producer-seam.ts'),
   ])
+  // Before the first write of this file.
+  await (await import('../helpers/xero-orphan-jobs.ts')).clearOrphanedXeroJobs(db)
   return { db, processor, outbox, stockJobs, invoiceJobs, snapshot, constants, seam }
 }
 async function deps() { return (loaded ??= await load()) }
