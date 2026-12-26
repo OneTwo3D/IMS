@@ -6,7 +6,8 @@
  * Only VIES's own explicit no is a no (`valid: false`, or its `INVALID_INPUT`). Every other fault and every reply that cannot be read is
  * `unavailable`. The fault names are those of the VIES WSDL.
  */
-import { askNumberService, tidyNumber, unavailable, type AskDeps, type NumberCheck } from './ask'
+import { askNumberService, unavailable, type AskDeps, type NumberCheck } from './ask'
+import { tidyNumber } from './tidy-number'
 
 export const VIES_CHECK_URL = 'https://ec.europa.eu/taxation_customs/vies/rest-api/check-vat-number'
 

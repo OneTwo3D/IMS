@@ -5,7 +5,8 @@
  */
 import { parseXml, type XmlNode } from '@/lib/first-load/lifecycle-review/xlsx'
 
-import { askNumberService, tidyNumber, unavailable, type AskDeps, type NumberCheck } from './ask'
+import { askNumberService, unavailable, type AskDeps, type NumberCheck } from './ask'
+import { tidyNumber } from './tidy-number'
 
 export const EOS_CHECK_URL = 'https://ec.europa.eu/taxation_customs/dds2/eos/validation/services/validation'
 
