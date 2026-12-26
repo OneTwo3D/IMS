@@ -26,6 +26,7 @@ import {
   derivePurchaseOrderReceiptStatus,
   loadPurchaseOrderLineLandedQty,
   PO_LANDED_QTY_EPSILON,
+  purchaseOrderLineBillableOrderedQty,
   purchaseOrderLineRemainder,
   purchaseOrderOrderedGoodsIn,
   requirePoLineLandedQty,
@@ -143,6 +144,21 @@ async function revalueFreight(
   })
   await tx.landedCostLink.updateMany({ where: { primaryPoId: po.id, ...CONTRIBUTING_LANDED_COST_LINK_WHERE }, data: { allocated: true } })
   return recalc
+}
+
+/**
+ * A line with billed units closed is billed up to its cap, which is what undoing takes for granted. Read under the order's lock: if the
+ * bills and the ordered quantity no longer agree (the quantity was changed since), nothing is undone.
+ */
+async function assertBilledToCap(tx: Prisma.TransactionClient, po: LockedPo, poLineId: string): Promise<void> {
+  const line = po.lines.find((l) => l.id === poLineId)!
+  if (!toDecimal(line.qtyClosedBilled).gt(0)) return
+  const sum = await tx.purchaseInvoiceLine.aggregate({ where: { poLineId }, _sum: { qtyBilled: true } })
+  const billed = toDecimal(sum._sum.qtyBilled ?? 0)
+  const cap = purchaseOrderLineBillableOrderedQty(line)
+  if (billed.sub(cap).abs().gt(PO_LANDED_QTY_EPSILON)) {
+    throw new PoShortClosingRefusal(`${line.product.sku} is billed for ${num(billed)} but the order now allows ${num(cap)}, so this closing cannot be undone safely. Correct the ordered quantity or the bills first.`, 409)
+  }
 }
 
 /** The order's receipt status after a line's expected quantity changed. */
@@ -502,6 +518,7 @@ export async function undoPoLineShortClosingInTx(tx: Prisma.TransactionClient, i
     select: { id: true },
   })
   if (later) throw new PoShortClosingRefusal(LATER_SHORT_CLOSING_REFUSAL, 409)
+  await assertBilledToCap(tx, po, closing.poLineId)
 
   const noteIds = closing.bills.flatMap((piece) => (piece.creditNoteId ? [piece.creditNoteId] : [])).sort()
   if (noteIds.length > 0) {

@@ -113,7 +113,7 @@ test('with nothing closed every result is what the earlier formulas give', () =>
     const basis = landedAllocationBasis({ qty, qtyClosedShort: 0, totalBase: qty * 3 })
     assert.deepEqual(basis, { qty, totalBase: qty * 3 })
 
-    const editLine = { qty, landedQty: landed, billedQty: billed, returnedQty: returned, qtyReopened: reopened, qtyReplaced: replaced, qtyClosedShort: 0, qtyClosedBilled: 0, receiptLineCount: 0, closingCount: 0 }
+    const editLine = { qty, landedQty: landed, billedQty: billed, returnedQty: returned, qtyReopened: reopened, qtyReplaced: replaced, qtyClosedShort: 0, qtyClosedBilled: 0, receiptLineCount: 0 }
     assert.equal(lineQtyFloor(editLine), Math.max(max0(D(landed).sub(replaced)).toNumber(), billed, max0(D(returned).sub(reopened)).toNumber(), 0))
     assert.equal(lineIsTouched(editLine), landed > 0.0001 || billed > 0.0001 || returned > 0.0001)
 
@@ -150,7 +150,7 @@ test('close short: billed units already closed as missing are not ahead of recei
 })
 
 test('order edit: closed units stay part of the line, and billed closings freeze the prices', () => {
-  const base = { qty: 10, landedQty: 0, billedQty: 0, returnedQty: 0, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0, receiptLineCount: 0, closingCount: 0 }
+  const base = { qty: 10, landedQty: 0, billedQty: 0, returnedQty: 0, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0, receiptLineCount: 0 }
   assert.equal(lineIsTouched({ ...base, qtyClosedShort: 2 }), true)
   assert.equal(lineQtyFloor({ ...base, qtyClosedShort: 2 }), 2)
   assert.equal(lineQtyFloor({ ...base, landedQty: 5, qtyClosedShort: 2 }), 7)

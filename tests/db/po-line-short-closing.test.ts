@@ -39,6 +39,9 @@ test('closing missing units of a purchase order line', { skip }, async (t) => {
       const closed = await f.close(po, { qty: 2, resolution })
       assert.deepEqual([closed.billedQty, closed.creditNotes.length, closed.journalledBase, closed.poStatus], [0, 0, null, 'RECEIVED'])
       assert.deepEqual([(await f.grirRows(po)).length, await f.sit(po), await f.journals(po)], [rows, -80, []])
+      // Received when the goods arrived, not when the last missing units were closed.
+      const arrived = await db.purchaseReceipt.findFirstOrThrow({ where: { poId: po.id } })
+      assert.deepEqual((await db.purchaseOrder.findUniqueOrThrow({ where: { id: po.id } })).receivedAt, arrived.receivedAt)
       assert.match((await f.tryBill(po, 9)).error ?? '', /closed as missing and cannot be billed/)
       await f.bill(po, 8)
       assert.deepEqual([await f.sit(po), await f.grir(po)], [0, 0])
@@ -182,6 +185,15 @@ test('closing missing units of a purchase order line', { skip }, async (t) => {
     assert.equal(await f.layerValue(po), 100)
     await f.undo(closed.closingId)
     assert.equal(await f.layerValue(po), 96)
+  })
+
+  await t.test('4.7 a layer that records its goods cost is revalued over the 8 as well', async () => {
+    const po = await f.mkOrder()
+    await f.receive(po, 8)
+    await f.freight(po, 20)
+    await db.costLayer.updateMany({ where: { productId: po.productId }, data: { goodsUnitCostBase: 10 } })
+    await f.close(po, { qty: 2 })
+    assert.equal(await f.layerValue(po), 100)
   })
 
   await t.test('4.7 freight that comes after closing goes wholly on the 8; freight still open is received by the closing', async () => {
@@ -535,15 +547,54 @@ test('closing missing units of a purchase order line', { skip }, async (t) => {
     }
   })
 
-  await t.test('a line with a closing, even an undone one, stays on the order', async () => {
+  await t.test('undo checks that a line with billed units closed is still billed to its cap', async () => {
+    const po = await f.mkOrder()
+    await f.receive(po, 8)
+    await f.bill(po, 10)
+    const closed = await f.close(po, { qty: 2 })
+    // As a later quantity increase would leave it.
+    await db.purchaseOrderLine.update({ where: { id: po.lineId }, data: { qty: 12 } })
+    const rows = (await f.grirRows(po)).length
+    await assert.rejects(f.undo(closed.closingId), /billed for 10 but the order now allows 12/)
+    assert.deepEqual([(await f.grirRows(po)).length, (await f.lineFacts(po)).closed, (await f.journals(po)).length], [rows, 2, 1])
+    await db.purchaseOrderLine.update({ where: { id: po.lineId }, data: { qty: 10 } })
+    await f.undo(closed.closingId)
+  })
+
+  await t.test('a line with a closing, even an undone one, cannot be deleted', async () => {
     const po = await f.mkOrder()
     await f.receive(po, 8)
     const closed = await f.close(po, { qty: 2 })
     await f.undo(closed.closingId)
-    const { readPoEditFacts, lineIsTouched } = await import('@/lib/domain/purchasing/po-edit-plan')
-    const facts = await db.$transaction((tx) => readPoEditFacts(tx, po.id))
-    const line = facts!.lines[0]!
-    assert.equal(line.closingCount, 1)
-    assert.equal(lineIsTouched({ ...line, landedQty: 0, billedQty: 0, returnedQty: 0, receiptLineCount: 0, qtyClosedShort: 0 }), true)
+    await assert.rejects(db.purchaseOrderLine.delete({ where: { id: po.lineId } }), /foreign key|Foreign key/)
+  })
+
+  await t.test('a confirmed Xero delete of a bill stops for review when units were closed after it was asked for', async () => {
+    const po = await f.mkOrder()
+    await f.receive(po, 8)
+    const billId = await f.bill(po, 10)
+    await f.close(po, { qty: 2 })
+    const externalDocumentId = randomUUID()
+    await db.accountingDocumentDeletion.create({ data: { kind: 'PURCHASE_BILL', referenceType: 'PurchaseOrder', referenceId: po.id, documentId: billId, externalDocumentId, originalNumber: 'x', releasedNumber: 'x', requestedById: f.userId, snapshot: { purchaseOrderId: po.id } } })
+    const { completeAccountingDocumentDeletion } = await import('@/lib/domain/accounting/document-delete-service')
+    assert.equal(await completeAccountingDocumentDeletion(externalDocumentId), 'needs-review')
+    const row = await db.accountingDocumentDeletion.findUniqueOrThrow({ where: { externalDocumentId } })
+    assert.deepEqual((row.snapshot as any).lateActivity, ['closed missing units'])
+    assert.equal(await db.purchaseInvoice.count({ where: { id: billId } }), 1)
+  })
+
+  await t.test('a refund draft for closed units is not a hand-entered credit and not a posted credit without units', async () => {
+    const po = await f.mkOrder()
+    await f.receive(po, 8)
+    await f.bill(po, 10)
+    const closed = await f.close(po, { qty: 2, resolution: 'SUPPLIER_REFUND' })
+    await f.giveBack(po, 1)
+    assert.equal(await db.activityLog.count({ where: { entityId: po.id, action: 'return_credit_check_hand_entered' } }), 0)
+    await f.post(closed.creditNotes[0]!.id)
+    const { orderCreditUnits } = await import('@/lib/domain/purchasing/credited-units')
+    const { SHORT_CLOSING_CREDIT_SELECT } = await import('@/lib/domain/purchasing/short-closing-credit')
+    const notes = await db.supplierCreditNote.findMany({ where: { poId: po.id, status: 'POSTED' }, select: { status: true, isReturnGenerated: true, returnedUnits: true, shortClosingBills: SHORT_CLOSING_CREDIT_SELECT } })
+    assert.equal(notes.length, 1)
+    assert.equal(orderCreditUnits(notes).postedWithoutUnits, false)
   })
 })

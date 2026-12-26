@@ -520,12 +520,10 @@ export async function returnCreditAllocation(
   })
   const netQty = new Map<string, Decimal>()
   const creditedQty = new Map<string, Decimal>()
-  const settledShortQty = new Map<string, Decimal>()
   for (const row of history) {
     if (!row.poLineId) continue
     const qty = toDecimal(row._sum.qtyDelta)
     netQty.set(row.poLineId, (netQty.get(row.poLineId) ?? new Prisma.Decimal(0)).add(qty))
-    if ((GRIR_SHORT_SOURCE_TYPES as readonly string[]).includes(row.sourceType)) settledShortQty.set(row.poLineId, (settledShortQty.get(row.poLineId) ?? new Prisma.Decimal(0)).add(qty))
     if (row.sourceType === 'SUPPLIER_CREDIT_NOTE') creditedQty.set(row.poLineId, (creditedQty.get(row.poLineId) ?? new Prisma.Decimal(0)).add(qty))
   }
   if (units) {
@@ -543,9 +541,7 @@ export async function returnCreditAllocation(
       .sub(creditedQty.get(line.id) ?? 0)
     return {
       id: line.id,
-      // Units closed as missing whose refund credit is not posted yet are that credit's to clear, not a return's.
-      billedNotReceived: Prisma.Decimal.max(0, (netQty.get(line.id) ?? new Prisma.Decimal(0)).neg().sub(purchaseOrderLineAwaitingReplacementQty(line))
-        .sub(Prisma.Decimal.max(0, toDecimal(line.qtyClosedBilled).sub(settledShortQty.get(line.id) ?? 0)))),
+      billedNotReceived: Prisma.Decimal.max(0, (netQty.get(line.id) ?? new Prisma.Decimal(0)).neg().sub(purchaseOrderLineAwaitingReplacementQty(line))),
       returnedNotCredited: scope ? Prisma.Decimal.min(scope.get(line.id)!, uncredited) : uncredited,
       billedUnitBase: billedUnit.get(line.id) ?? new Prisma.Decimal(0),
     }
