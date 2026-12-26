@@ -13,7 +13,7 @@ import { fakePaymentProvider } from '../helpers/cart-payment-fixtures'
  *
  *   arm 1  two equal notifications at once: one state change (20 times)
  *   arm 2  authorised and failed at once, each order forced: PAID in the end (10 times each)
- *   arm 3  two calls to pay one checkout: one payment, one reference, PAID once (20 times)
+ *   arm 3  two calls to pay one checkout: both at the provider at once, one payment, one reference, PAID once (20 times); and one after the other
  *   arm 4  paying against the basket's expiry, each order forced
  *   arm 5  paying against the erasure of the person, each order forced
  *   arm 6  money for a failed checkout against a new start of the same basket: at most one live checkout (20 times)
@@ -100,8 +100,20 @@ test('arm 3: two calls to pay one checkout at once', { skip: !RUN }, async () =>
     const c = await started()
     const provider = fakePaymentProvider()
     const at = [new Date(), new Date(Date.now() + 1)]
-    // The second waits for the basket before the first has asked anyone: both ask, and both apply.
-    const results = await inOrder(c.cart.id, () => payNow(c, provider, at[0]), () => payNow(c, provider, at[1]))
+    // Neither is answered by the provider before both have asked it: so both passed the first transaction while nothing was applied yet. The order in
+    // which two waiters get a row would not ensure that: the first can take the row again, to apply, before the second has had it at all.
+    let asked = 0
+    let open!: () => void
+    const bothAsked = new Promise<void>((resolve) => { open = resolve })
+    const start = provider.start
+    provider.start = async (request) => {
+      asked += 1
+      if (asked === 2) open()
+      await bothAsked
+      return start(request)
+    }
+    // A call that ends without having asked opens the gate, so that the other is not left waiting and the assertions say what happened.
+    const results = await Promise.all(at.map((instant) => payNow(c, provider, instant).finally(open)))
     const paid = { ok: true, status: 'PAID', redirectUrl: null }
     assert.deepEqual(results, [paid, paid], `round ${i}`)
     const after = await row(c.id)
@@ -111,6 +123,17 @@ test('arm 3: two calls to pay one checkout at once', { skip: !RUN }, async () =>
     await notify(provider, c.id, 'authorised')
     assert.deepEqual((await row(c.id)).paidAt, after.paidAt, `round ${i}`)
   }
+})
+
+test('arm 3: a second call to pay after the first applied its result asks nobody', { skip: !RUN }, async () => {
+  const c = await started()
+  const provider = fakePaymentProvider()
+  const at = new Date()
+  assert.deepEqual(await payNow(c, provider, at), { ok: true, status: 'PAID', redirectUrl: null })
+  const second = await payNow(c, provider, new Date(at.getTime() + 1))
+  assert.deepEqual(second.ok ? second : [second.code, second.details], ['already_paid', { checkoutId: c.id }])
+  const after = await row(c.id)
+  assert.deepEqual([provider.starts.length, provider.asked.length, provider.payments(), after.status, after.paidAt?.getTime()], [1, 0, 1, 'PAID', at.getTime()])
 })
 
 /** How many sessions of this database are waiting for a lock. */
