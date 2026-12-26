@@ -1,0 +1,217 @@
+/**
+ * THE ANSWERS TO "PAID 45.00, REQUESTED 48.00", on the return case. The caller has checked `sales.refund`.
+ *
+ * PAID_THIS     the shop refund is the payment of that case refund: corrected to what was paid where it differs, linked and recorded once.
+ * REST_FOLLOWS  the same, and a second request for the difference (only when less was paid).
+ * SEPARATE      the shop refund is imported as its own refund by the ordinary route; the case's refund keeps waiting.
+ *
+ * Each closes the parked row too, and each can be repeated without effect.
+ */
+import type { db as appDb } from '@/lib/db'
+import { businessDateYmd as businessDay } from '@/lib/business-date'
+import { logActivityInTransaction } from '@/lib/activity-log'
+import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
+import { currencyMinorUnits, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { ReturnCaseError } from '@/lib/domain/returns/errors'
+import { requestOwedCaseRest, type RestIntent } from '@/lib/domain/returns/case-shop-payment-rest'
+import { restageReturnCase } from '@/lib/domain/returns/stage'
+import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
+import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
+import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
+import { netForPaidGross } from '@/lib/domain/sales/refund-paid-gross'
+import { isExternalRefundIdUniqueConflict } from '@/lib/domain/sales/refund-idempotency'
+import { REFUND_PAYMENT_SETTLED, REFUND_PAYMENT_WAITING } from '@/lib/domain/sales/refund-payment-hold'
+import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
+import {
+  finishSettledRefund, prepareRefundSettlement, queueSettledRefundAccounting, recordRefundSettlementTx, SettlementRefused, SETTLEMENT_TX_OPTIONS,
+} from '@/lib/domain/sales/refund-settlement'
+import { CASE_PARK_MARK, SHOP_REFUND_LINKED_EVENT, SHOP_REFUND_REST_EVENT, STORE_CREDIT_PARK_MARK, shopRefundDay } from '@/lib/domain/sales/shop-refund-case-link'
+import { closeShopRefundTask, readRefundGrossForeign } from '@/lib/domain/sales/shop-refund-tasks'
+
+export type ShopPaymentAnswer = 'PAID_THIS' | 'REST_FOLLOWS' | 'SEPARATE'
+
+export type AnswerShopPaymentInput = {
+  caseId: string
+  parkId: string
+  /** The case's refund the answer is about; not needed for SEPARATE. */
+  refundId?: string | null
+  answer: ShopPaymentAnswer
+  actorId: string | null
+}
+
+export type AnswerShopPaymentResult = { alreadyAnswered: boolean; warning?: string }
+
+export type AnswerShopPaymentDeps = { queue?: (refundId: string) => Promise<string | undefined> }
+
+function refuse(message: string): never {
+  throw new ReturnCaseError('payment_refused', message)
+}
+
+const ELSEWHERE = 'This WooCommerce refund has been recorded as something else in the meantime. Nothing was changed.'
+const GONE = 'This WooCommerce refund is no longer waiting for an answer. Nothing was changed.'
+
+function parkedRefund(payload: unknown): { amount: Decimal; dateCreated: unknown } | null {
+  const stated = (payload as { amount?: unknown } | null)?.amount
+  if (typeof stated !== 'string' && typeof stated !== 'number') return null
+  if (String(stated).trim() === '') return null
+  const amount = toDecimal(String(stated).trim()).abs()
+  return amount.isFinite() && amount.gt(0) ? { amount, dateCreated: (payload as { date_created?: unknown }).date_created } : null
+}
+
+export async function answerCaseShopPayment(client: typeof appDb, input: AnswerShopPaymentInput, deps: AnswerShopPaymentDeps = {}): Promise<AnswerShopPaymentResult> {
+  if (!(await readReturnCasesEnabled(client))) throw new ReturnCaseError('switched_off', 'return cases are switched off')
+  const found = await client.returnCase.findUnique({ where: { id: input.caseId }, select: { orderId: true, number: true } })
+  if (!found) throw new ReturnCaseError('case_not_found', 'return case not found')
+  const orderId = found.orderId
+  const parkWhere = { id: input.parkId, entityType: 'SalesOrder', entityId: orderId }
+  const park = await client.shoppingSyncLog.findFirst({ where: parkWhere, select: { externalId: true, payload: true, status: true, errorMessage: true } })
+  const wcRefundId = Number(park?.externalId)
+  if (!park || !Number.isSafeInteger(wcRefundId) || wcRefundId <= 0) refuse(GONE)
+
+  const closePark = () => client.shoppingSyncLog.updateMany({
+    where: { ...activeRefundParkWhere(), externalId: String(wcRefundId), entityId: orderId },
+    data: { status: 'SYNCED', syncedAt: new Date(), errorMessage: null },
+  })
+
+  // Answered before (a repeat, a redelivery, the parked row): finish what may be left, change nothing else.
+  // soft-delete exception (identity check): a shop refund already recorded is never recorded again.
+  const repeated = async (): Promise<AnswerShopPaymentResult | null> => {
+    const held = await client.salesOrderRefund.findFirst({ where: { externalRefundId: wcRefundId }, select: { id: true, orderId: true, returnCaseId: true } })
+    if (!held) return null
+    const same = held.orderId === orderId && (input.answer === 'SEPARATE' ? held.returnCaseId === null : held.id === input.refundId)
+    if (!same) refuse(ELSEWHERE)
+    // A separate refund is recorded by the import, which leaves the parked row: closed here, also after a stop in between.
+    if (input.answer === 'SEPARATE') await closePark()
+    const accounting = await finishSettledRefund(client, held.id)
+    const rest = input.answer === 'REST_FOLLOWS' ? await requestOwedCaseRest(client, input.caseId, wcRefundId) : undefined
+    const warning = [accounting, rest].filter(Boolean).join(' ')
+    return { alreadyAnswered: true, ...(warning ? { warning } : {}) }
+  }
+  const before = await repeated()
+  if (before) return before
+  const marked = (row: { status: string; errorMessage: string | null }) => row.status === 'QUARANTINED' && row.errorMessage?.includes(CASE_PARK_MARK) === true
+  if (!marked(park)) refuse(GONE)
+
+  if (input.answer === 'SEPARATE') {
+    const link = await client.shoppingOrderLink.findFirst({ where: { orderId, connector: 'woocommerce' }, select: { externalOrderId: true } })
+    if (!link) refuse('This order is no longer linked to a WooCommerce order.')
+    const { syncWcRefund } = await import('@/lib/connectors/woocommerce/sync/refund-sync')
+    const result = await syncWcRefund(Number(link.externalOrderId), park.payload as never, { db: client, separateFromCase: true })
+    if (result.outcome === 'applied' || result.outcome === 'already-applied') {
+      await closePark()
+      return { alreadyAnswered: result.outcome === 'already-applied' }
+    }
+    refuse(result.error ?? 'The WooCommerce refund could not be recorded. See Sync > Exceptions.')
+  }
+
+  if (!input.refundId) refuse('Choose the refund this payment was for.')
+  const refundId = input.refundId
+  if (park.errorMessage?.includes(STORE_CREDIT_PARK_MARK)) refuse('This WooCommerce refund is store credit, not money, so it cannot pay this refund.')
+  const paid = parkedRefund(park.payload)
+  if (!paid) refuse('The parked WooCommerce refund has no usable amount. Retry it under Sync > Exceptions first.')
+  const prepared = await prepareRefundSettlement()
+
+  let unfinished: boolean
+  try {
+    unfinished = await client.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${REFUND_ACCOUNTING_LOCK_KEY})`
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wc_refund:${wcRefundId}`}))`
+      await lockSalesOrder(tx, orderId)
+      const fresh = await tx.shoppingSyncLog.findFirst({ where: parkWhere, select: { status: true, errorMessage: true } })
+      // soft-delete exception (identity check): as above, under the locks.
+      const taken = await tx.salesOrderRefund.findFirst({ where: { externalRefundId: wcRefundId }, select: { id: true } })
+      if (taken || !fresh || !marked(fresh)) throw new SettlementRefused(GONE)
+      const refund = await tx.salesOrderRefund.findFirst({
+        where: { id: refundId, returnCaseId: input.caseId, orderId, deletedAt: null, externalRefundId: null, storeCreditRefund: false },
+        select: {
+          paymentState: true, paidGrossForeign: true, refundedAt: true, totalForeign: true, totalBase: true,
+          order: { select: { currency: true, accountingInvoiceId: true } },
+          lines: { orderBy: { id: 'asc' }, select: { salesOrderLineId: true, productId: true, description: true, lineKind: true, returnCaseLineId: true, totalForeign: true, totalBase: true } },
+        },
+      })
+      const waiting = refund?.paymentState === REFUND_PAYMENT_WAITING
+      if (!refund || !(waiting || refund.paymentState === REFUND_PAYMENT_SETTLED)) throw new SettlementRefused('That refund request is no longer waiting for this payment. Nothing was changed.')
+      const digits = currencyMinorUnits(refund.order.currency)
+      const postedCodes = await readPostedInvoiceTaxCodes(tx as never, orderId, refund.order.accountingInvoiceId)
+      const asked = refund.paidGrossForeign != null ? toDecimal(refund.paidGrossForeign) : await readRefundGrossForeign(tx, refundId, postedCodes)
+      if (!asked) throw new SettlementRefused('The amount including VAT cannot be worked out for this refund.')
+      const amount = paid.amount.toDecimalPlaces(digits)
+      const equal = amount.equals(asked)
+      if (!waiting && !equal) throw new SettlementRefused(`This refund is already recorded as paid with ${asked.toFixed(digits)} including VAT. Nothing was changed.`)
+      if (input.answer === 'REST_FOLLOWS' && !(waiting && amount.lt(asked))) throw new SettlementRefused('A rest follows only when less was paid than was requested.')
+
+      const linked = await tx.salesOrderRefund.updateMany({ where: { id: refundId, externalRefundId: null, deletedAt: null }, data: { externalRefundId: wcRefundId } })
+      if (linked.count === 0) throw new SettlementRefused(GONE)
+      await closeShopRefundTask(tx, refundId, input.actorId)
+      await tx.shoppingSyncLog.updateMany({
+        where: { ...activeRefundParkWhere(), externalId: String(wcRefundId), entityId: orderId },
+        data: { status: 'SYNCED', syncedAt: new Date(), errorMessage: null },
+      })
+      await restageReturnCase(tx, input.caseId, { code: SHOP_REFUND_LINKED_EVENT, now: new Date(), actorId: input.actorId, data: { refundId, externalRefundId: wcRefundId } })
+
+      let queue = false
+      if (waiting) {
+        const paidNet = equal ? toDecimal(refund.totalForeign) : netForPaidGross(refund.totalForeign, asked, amount)
+        if (input.answer === 'REST_FOLLOWS') {
+          const intent: RestIntent = { wcRefundId, fromRefundId: refundId, actorId: input.actorId, lines: restLines(refund, paidNet) }
+          await restageReturnCase(tx, input.caseId, { code: SHOP_REFUND_REST_EVENT, now: new Date(), actorId: input.actorId, data: intent as never })
+        }
+        const settled = await recordRefundSettlementTx(tx, {
+          refundId, how: 'WOOCOMMERCE', paidNetForeign: paidNet.toNumber(), day: shopRefundDay(paid.dateCreated, businessDay(refund.refundedAt)),
+          entered: { paidGross: amount, actorId: input.actorId },
+        }, prepared)
+        if (!settled.ok) throw new SettlementRefused(settled.error)
+        queue = settled.unfinished
+      }
+      await logActivityInTransaction(tx, {
+        userId: input.actorId,
+        entityType: 'SALES_ORDER',
+        entityId: orderId,
+        tag: 'sync',
+        action: 'wc_refund_confirmed_settles_ims_refund',
+        level: 'INFO',
+        description: `WooCommerce refund ${wcRefundId} (${amount.toFixed(digits)} ${refund.order.currency}) was confirmed by a person on return case ${found.number} as the payment of its refund of ${asked.toFixed(digits)}.`
+          + (input.answer === 'REST_FOLLOWS' ? ` A second request is made for the remaining ${asked.sub(amount).toFixed(digits)}.` : '')
+          + (waiting ? ' No second credit note was raised.' : ' Nothing was booked again.'),
+        metadata: { shoppingSyncLogId: input.parkId, externalRefundId: wcRefundId, imsRefundId: refundId, returnCaseId: input.caseId },
+      })
+      return queue
+    }, SETTLEMENT_TX_OPTIONS)
+  } catch (error) {
+    if (!(error instanceof SettlementRefused) && !isExternalRefundIdUniqueConflict(error)) throw error
+    // A parallel answer may have done exactly this.
+    const after = await repeated()
+    if (after) return after
+    refuse(error instanceof SettlementRefused ? error.message : ELSEWHERE)
+  }
+
+  const accounting = unfinished ? await (deps.queue ?? queueSettledRefundAccounting)(refundId) : undefined
+  const rest = input.answer === 'REST_FOLLOWS' ? await requestOwedCaseRest(client, input.caseId, wcRefundId) : undefined
+  const warning = [accounting, rest].filter(Boolean).join(' ')
+  return { alreadyAnswered: false, ...(warning ? { warning } : {}) }
+}
+
+/** The difference, spread over what the refund was made of (the order discount is inside those figures), the rounding on the largest. */
+function restLines(
+  refund: { totalForeign: unknown; totalBase: unknown; lines: ReadonlyArray<{ salesOrderLineId: string | null; productId: string | null; description: string; lineKind: string | null; returnCaseLineId: string | null; totalForeign: unknown; totalBase: unknown }> },
+  paidNet: Decimal,
+): RestIntent['lines'] {
+  const restForeign = toDecimal(refund.totalForeign as never).sub(paidNet).toDecimalPlaces(4)
+  const restBase = toDecimal(refund.totalBase as never).mul(restForeign).div(toDecimal(refund.totalForeign as never)).toDecimalPlaces(4)
+  const rows = refund.lines.filter((line) => line.lineKind !== 'discount' && toDecimal(line.totalForeign as never).gt(0))
+  const sumForeign = rows.reduce((sum, line) => sum.add(toDecimal(line.totalForeign as never)), toDecimal(0))
+  const sumBase = rows.reduce((sum, line) => sum.add(toDecimal(line.totalBase as never)), toDecimal(0))
+  const lines = rows.map((line) => ({
+    salesOrderLineId: line.salesOrderLineId,
+    productId: line.productId,
+    description: line.description,
+    shipping: line.lineKind === 'shipping',
+    caseLineId: line.returnCaseLineId,
+    totalForeign: toDecimal(line.totalForeign as never).mul(restForeign).div(sumForeign).toDecimalPlaces(4),
+    totalBase: toDecimal(line.totalBase as never).mul(restBase).div(sumBase).toDecimalPlaces(4),
+  }))
+  const largest = lines.reduce((best, line) => (line.totalForeign.gt(best.totalForeign) ? line : best), lines[0]!)
+  largest.totalForeign = largest.totalForeign.add(restForeign.sub(lines.reduce((sum, line) => sum.add(line.totalForeign), toDecimal(0))))
+  largest.totalBase = largest.totalBase.add(restBase.sub(lines.reduce((sum, line) => sum.add(line.totalBase), toDecimal(0))))
+  return lines.map((line) => ({ ...line, totalForeign: line.totalForeign.toNumber(), totalBase: line.totalBase.toNumber() })).filter((line) => line.totalForeign > 0)
+}

@@ -15,6 +15,7 @@ mock.module('@/lib/db', {
       salesOrderRefundDeletion: {
         findMany: async () => rows,
         updateMany: async ({ where }: { where: { refundId: string } }) => { done.push(where.refundId); return { count: 1 } },
+        update: async ({ where, data }: { where: { refundId: string }; data: { reversal: unknown } }) => { rows.find((each) => each.refundId === where.refundId)!.reversal = data.reversal },
       },
       salesOrderRefund: {
         count: async ({ where }: { where: { id: string } }) => {
@@ -63,4 +64,25 @@ test('out of time, one row is still done each run', async () => {
   rows = [row('a'), row('b')]
   assert.deepEqual(await sweep({ budgetMs: 0 }), { completed: 1, owed: 0, newlyOwed: 0 })
   assert.deepEqual(done, ['a'])
+})
+
+test('a row that always fails goes to the back, so a newer one is not kept waiting', async (t) => {
+  t.mock.method(console, 'error', () => {})
+  reset()
+  rows = [row('broken'), row('newer')]
+  breaks = new Set(['broken'])
+  assert.deepEqual(await sweep({ budgetMs: 0 }), { completed: 0, owed: 1, newlyOwed: 1 })
+  assert.deepEqual(await sweep({ budgetMs: 0 }), { completed: 1, owed: 0, newlyOwed: 0 })
+  assert.deepEqual(done, ['newer'])
+})
+
+test('fifty rows that keep failing do not keep the next one out of the run after', async (t) => {
+  t.mock.method(console, 'error', () => {})
+  reset()
+  const failing = Array.from({ length: 50 }, (_, index) => `broken-${index}`)
+  rows = [...failing.map(row), row('newer')]
+  breaks = new Set(failing)
+  assert.deepEqual(await sweep(), { completed: 0, owed: 50, newlyOwed: 50 })
+  assert.deepEqual((await sweep()).completed, 1)
+  assert.deepEqual(done, ['newer'])
 })

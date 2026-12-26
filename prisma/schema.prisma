@@ -3061,6 +3061,9 @@ model SalesOrderRefund {
   /// switch is on and the order is on an EU scheme; NULL for a manual or chargeback refund (which state nothing) and for every row written before the column existed.
   /// The scheme credit note's one VAT line is this less the net of its lines.
   statedGrossForeign Decimal? @db.Decimal(18, 4) @map("stated_gross_foreign")
+  /// What was paid back for a refund that waited for its payment, VAT included, in the ORDER's currency: as a person entered it or the shop refund states it, else what
+  /// the lines came to. Shown to staff and customer. NOT read by any accounting code (statedGrossForeign above is). NULL for every other refund.
+  paidGrossForeign Decimal? @db.Decimal(18, 4) @map("paid_gross_foreign")
   /// IOSS credit notes, rate 182: the tax a WooCommerce refund states across ALL its rate ids (the EAS compliance plugin books a refund's VAT under its own rate 182), in the order currency. Written only when the refund carried tax on rate 182, the Sales Invoices
   /// switch is on and the order is on an EU scheme; NULL for every other refund and every row written before the column existed.
   eas182StatedTaxForeign Decimal? @db.Decimal(18, 4) @map("eas182_stated_tax_foreign")

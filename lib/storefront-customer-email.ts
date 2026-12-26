@@ -40,7 +40,7 @@ const SUBJECT: Record<StorefrontEmailKindName, (ref: string) => string> = {
 /** The activity written when a held order's release is refused as history: the source of the hand-send `--paid-since` list. */
 export const RELEASE_NOT_SENT_ACTION = 'storefront_confirmation_not_sent_on_release'
 
-type EmailParams = { name: StorefrontEmailKindName; kind: string; orderId: string; shipmentId?: string; releasedAt?: Date }
+type EmailParams = { name: StorefrontEmailKindName; kind: string; orderId: string; shipmentId?: string; releasedAt?: Date; heldUntil?: Date }
 type InTxOutcome = { queued: false; reason: string } | { queued: true; ref: string }
 
 /**
@@ -88,6 +88,7 @@ async function decideAndQueueUnderLock(tx: Prisma.TransactionClient, params: Ema
         placedAt: order.externalCreatedAt ?? order.createdAt,
         shippedAt: order.shippedAt,
         releasedAt: params.releasedAt ?? null,
+        heldUntil: params.heldUntil ?? null,
       }
       : null,
     shipment,
@@ -169,8 +170,11 @@ export type ReleaseClaimResult = { claimed: boolean; queued: boolean; reason?: s
 export async function claimAndQueueConfirmationOnReleaseInTx(
   tx: Prisma.TransactionClient,
   orderId: string,
-  options?: { releasedAt?: Date },
+  options?: { releasedAt?: Date; heldUntil?: Date },
 ): Promise<ReleaseClaimResult> {
+  // `releasedAt` is when the order was paid. `heldUntil` says IMS itself let the order go (a return case): then no payment was reported by the shop by
+  // this release, so the hand-send lists keep the order under CHECK, never under paid.
+  const storeReported = options?.releasedAt !== undefined && options.heldUntil === undefined
   const claim = await tx.salesOrder.updateMany({ where: { id: orderId, confirmationOnReleasePendingAt: { not: null } }, data: { confirmationOnReleasePendingAt: null } })
   if (claim.count !== 1) return { claimed: false, queued: false, reason: 'no_marker', afterCommit: null }
   // A refusal of the release is recorded durably, in this transaction, for the step W hand-send lists (`npm run storefront:hand-send`):
@@ -188,8 +192,8 @@ export async function claimAndQueueConfirmationOnReleaseInTx(
       action: RELEASE_NOT_SENT_ACTION,
       tag: 'sales',
       level: 'INFO',
-      description: `The order confirmation was not queued on release (${reason}); ${options?.releasedAt ? 'the store reported it paid' : 'no payment was reported by the store'}.`,
-      metadata: { reason, paidObserved: options?.releasedAt !== undefined, ...(options?.releasedAt ? { releasedAt: options.releasedAt.toISOString() } : {}) },
+      description: `The order confirmation was not queued on release (${reason}); ${storeReported ? 'the store reported it paid' : 'no payment was reported by the store'}.`,
+      metadata: { reason, paidObserved: storeReported, ...(storeReported ? { releasedAt: options!.releasedAt!.toISOString() } : {}) },
     })
   }
   const switchRow = await tx.setting.findUnique({ where: { key: STOREFRONT_CUSTOMER_EMAIL_SETTING_KEY }, select: { value: true } })
@@ -199,7 +203,7 @@ export async function claimAndQueueConfirmationOnReleaseInTx(
   }
   const stampRow = await tx.setting.findUnique({ where: { key: STOREFRONT_CUSTOMER_EMAIL_ENABLED_AT_KEY }, select: { value: true } })
   const outcome = await decideAndQueueUnderLock(tx, {
-    name: 'confirmation', kind: STOREFRONT_CONFIRMATION_KIND, orderId, ...(options?.releasedAt ? { releasedAt: options.releasedAt } : {}),
+    name: 'confirmation', kind: STOREFRONT_CONFIRMATION_KIND, orderId, ...(options?.releasedAt ? { releasedAt: options.releasedAt } : {}), ...(options?.heldUntil ? { heldUntil: options.heldUntil } : {}),
   }, { enabledAt: parseStorefrontEmailEnabledAt(stampRow?.value), skipDuplicates: true })
   if (!outcome.queued) {
     if (outcome.reason === 'before_switch_on') await record('before_switch_on')

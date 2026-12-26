@@ -226,6 +226,8 @@ test('CONFIRM of a refund that was waiting for its payment records the payment, 
   const imsRefundId = made.success ? made.createdRefund.id : ''
   const read = () => w.db.salesOrderRefund.findUniqueOrThrow({ where: { id: imsRefundId }, select: { paymentState: true, settledAt: true } })
   assert.equal((await read()).paymentState, 'WAITING')
+  // The shop refund below is dated 17 November: the request has to be older, a payment is never dated before it.
+  await w.db.salesOrderRefund.update({ where: { id: imsRefundId }, data: { refundedAt: new Date('2026-11-01T10:00:00Z') } })
   const { deps } = syncDeps(w)
   const wcId = 440000 + Math.floor(Math.random() * 9000)
   assert.equal((await w.syncWcRefund(seed.wcOrderId, wcRefund(wcId, '120.00'), deps)).outcome, 'quarantined-refusal')

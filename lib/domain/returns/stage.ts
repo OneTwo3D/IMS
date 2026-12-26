@@ -132,7 +132,7 @@ export const RETURN_CASE_FACTS_SELECT = {
     where: { deletedAt: null },
     select: {
       id: true, refundedAt: true, paymentState: true, settledAt: true, storeCreditRefund: true, totalForeign: true, totalsBasis: true,
-      statedGrossForeign: true, storefrontAmountForeign: true,
+      statedGrossForeign: true, storefrontAmountForeign: true, paidGrossForeign: true,
     },
   },
 } satisfies Prisma.ReturnCaseSelect

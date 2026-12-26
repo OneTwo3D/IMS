@@ -93,6 +93,8 @@ export type StorefrontEmailEligibilityInput = {
     shippedAt?: Date | null
     /** Confirmation only: set when the order moved to processing from a held status (PENDING_PAYMENT / ON_HOLD). The age and switch-on anchor then. */
     releasedAt?: Date | null
+    /** Confirmation only: when IMS itself let the order go, if later than the payment (a return case's hold). The 48 hours run from here. */
+    heldUntil?: Date | null
   } | null
   /** The shipment, for the partial kind. */
   shipment?: { status: string; shippedAt: Date | null; orderId: string } | null
@@ -124,7 +126,7 @@ export function evaluateStorefrontEmailEligibility(input: StorefrontEmailEligibi
     // A released held order is judged on its release (the storefront's paid time); any other order on its placement.
     const anchor = order.releasedAt ?? order.placedAt
     if (anchor.getTime() < enabledMs) return { eligible: false, reason: 'before_switch_on' }
-    if (input.now.getTime() - anchor.getTime() > STOREFRONT_CONFIRMATION_MAX_AGE_MS) return { eligible: false, reason: 'too_old' }
+    if (input.now.getTime() - (order.heldUntil ?? anchor).getTime() > STOREFRONT_CONFIRMATION_MAX_AGE_MS) return { eligible: false, reason: 'too_old' }
   } else if (input.kind === 'delivered') {
     if (order.status !== 'DELIVERED') return { eligible: false, reason: 'wrong_status' }
     // Age is judged by the despatch; an order with no despatch time recorded stands on its placement time.

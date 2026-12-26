@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto'
 
 import type { Prisma, ReturnCaseAmountKind } from '@/app/generated/prisma/client'
 import { getAccountingSettings } from '@/lib/accounting'
+import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { db } from '@/lib/db'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
@@ -121,6 +122,8 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
   if (order.status === 'CANCELLED') refuse('The order is cancelled: refund it from the order instead.')
   const fx = number(order.fxRateToBase) || 1
   const minorUnits = currencyMinorUnits(order.currency)
+  // A share of a base figure is rounded as the base currency is: rounded as a yen order is, 0.21 GBP would be nothing.
+  const baseMinorUnits = currencyMinorUnits(await resolveBaseCurrencyCode(client))
   const toBase = (foreign: number) => (fx === 1 ? foreign : round(foreign / fx, 4))
   const orderLines = new Map(order.lines.map((line) => [line.id, line]))
   const priorLines = order.refunds.flatMap((refund) => refund.lines)
@@ -193,7 +196,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       proposed = Math.min(max, Math.max(0, shareOf(number(orderLine.totalForeign), prior.qty, payable, ordered, minorUnits)))
       // The rest of the line in one currency is the rest of it in the other.
       const baseLeft = Math.max(0, round(number(orderLine.totalBase) - prior.base, 4))
-      proposedBase = proposed === 0 ? 0 : proposed >= max ? baseLeft : fx === 1 ? proposed : Math.min(baseLeft, shareOf(number(orderLine.totalBase), prior.qty, payable, ordered, minorUnits))
+      proposedBase = proposed === 0 ? 0 : proposed >= max ? baseLeft : fx === 1 ? proposed : Math.min(baseLeft, shareOf(number(orderLine.totalBase), prior.qty, payable, ordered, baseMinorUnits))
     }
     const foreign = amountFor(key, proposed, max)
     const base = foreign === proposed ? proposedBase : toBase(foreign)
