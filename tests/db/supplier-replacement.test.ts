@@ -676,7 +676,7 @@ test('supplier replacements', { skip }, async (t) => {
   })
 
   await t.test('other credits on the bill: the person is told the draft is smaller, or that there is none', async () => {
-    for (const [manual, drafted, told] of [[900, [100], /for less than is owed/], [1000, [], /No draft supplier credit note was created, because other credit notes/], [100, [200], null]] as const) {
+    for (const [manual, drafted, told] of [[900, [100], /for less than is owed/], [1000, [], /No draft supplier credit note was created, because other credit notes/], [100, [200], /covers only this return/]] as const) {
       const po = await mkOrder()
       await receive(po, 10)
       await bill(po, 10)
@@ -685,8 +685,7 @@ test('supplier replacements', { skip }, async (t) => {
       await giveBack(po, 2)
       const result = await convert(po)
       assert.equal(result.success, true, result.error)
-      if (told) assert.match(result.notice!, told)
-      else assert.equal(result.notice, undefined)
+      assert.match(result.notice!, told)
       assert.deepEqual((await credits(po)).filter((c) => c.isReturnGenerated).map((c) => Number(c.amountForeign)), drafted)
     }
   })

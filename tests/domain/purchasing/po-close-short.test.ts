@@ -31,6 +31,7 @@ function fakeTx(po: { status: PurchaseOrderStatus; lines: FakeLine[]; invoiceLin
         po.status = data.status
       },
     },
+    landedCostLink: { findMany: async () => [] },
     wmsAsnLineMap: {
       // findLiveAsnBlocks selects `asn`; the landed-quantity loader does not. Same method, two shapes.
       findMany: async (args: { select: Record<string, unknown> }) => {

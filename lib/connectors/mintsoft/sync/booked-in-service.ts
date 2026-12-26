@@ -1,4 +1,5 @@
 import type { Prisma } from '@/app/generated/prisma/client'
+import { linkedFreightOrderIds, receiveCompletedFreightForGoodsOrders } from '@/lib/domain/purchasing/linked-freight-receipt'
 import { db } from '@/lib/db'
 import { reconcileLandedFloorCogsForWmsTx, reportLandedFloorCogsResults, type LandedFloorCogsResult } from '@/lib/domain/purchasing/landed-floor-cogs'
 import {
@@ -741,10 +742,11 @@ export async function processBookedInEvent(
         tx,
         discoveredTransferParents.map((line) => line.transferId),
       )
-      const lockedPurchaseOrderIds = await lockPurchaseOrders(
-        tx,
-        discoveredPurchaseParents.map((line) => line.poId),
-      )
+      // The linked freight orders are locked with them: this book-in may complete them (linked-freight-receipt.ts).
+      const lockedPurchaseOrderIds = await lockPurchaseOrders(tx, [
+        ...discoveredPurchaseParents.map((line) => line.poId),
+        ...await linkedFreightOrderIds(tx, discoveredPurchaseParents.map((line) => line.poId)),
+      ])
 
       // STEP 3 — the ASN header, which this transaction updates once the lines are
       // done. `finalizePendingAsn` locks the header first and updates line rows
@@ -1733,6 +1735,8 @@ export async function processBookedInEvent(
             },
           })
         }
+
+        await receiveCompletedFreightForGoodsOrders(tx, [poId])
 
         // ─── o3d-8f0p6: THE RECEIPT JOURNAL, IN THE SAME TRANSACTION AS THE STOCK ───
         //
