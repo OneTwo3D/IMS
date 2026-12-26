@@ -96,6 +96,7 @@ The IMS's own webshop is not open: its cart engine is switched off (see the cart
 - **Customer:** the signed-in customer, or the one with the same e-mail, or a new one.
 - **Sales invoice** queued as the order is written, where the accounting sync is on.
 - It has **no shop order number** and no link to WooCommerce: nothing about it is sent to the store. Its activity log says that it came from a webshop checkout.
+- **E-mails:** no order confirmation is sent yet; the webshop's own e-mails have to do that before the shop opens. The invoice e-mail goes to the customer as for any order with an e-mail address, where it is switched on.
 
 ## Quotations
 

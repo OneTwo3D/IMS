@@ -17,11 +17,11 @@ export const rateCandidate = (countryCode: string, rate = 0.2, over: Partial<Tax
   usedFor: 'SALES', isCompound: false, reverseCharge: false, reportingCategory: null, components: [], ...over,
 })
 
-export type QuotedProduct = { id: string; price: string; quantity?: number; virtual?: boolean }
+export type QuotedProduct = { id: string; price: string; sale?: string; quantity?: number; virtual?: boolean }
 
-const productFact = ({ id, price, virtual = false }: QuotedProduct): ProductFact => ({
+const productFact = ({ id, price, sale, virtual = false }: QuotedProduct): ProductFact => ({
   productId: id, sku: `SKU-${id}`, name: `Item ${id}`, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
-  salesPriceBase: price, salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
+  salesPriceBase: price, salePriceBase: sale ?? null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
   parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: ['847780'], countryOfOrigin: 'GB', weightKg: null, oversellAllowed: false,
   lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual,
 })

@@ -91,7 +91,10 @@ export function readWcCustomerVat(order: WcFullOrder): string | null {
 // Customer mapping
 // ---------------------------------------------------------------------------
 
-export function mapWcCustomer(order: WcFullOrder) {
+/** What a customer is found or made from: a webshop checkout has these of an order too. */
+type WcOrderParty = Pick<WcFullOrder, 'customer_id' | 'billing' | 'shipping'>
+
+export function mapWcCustomer(order: WcOrderParty) {
   const b = order.billing
   // WooCommerce's anonymisation placeholders ("[deleted]", deleted@site.invalid) are not identity: they are dropped here so they can
   // never become a customer's name or the email an existing customer is matched on (which would merge unrelated people). For ANY order.
@@ -117,7 +120,7 @@ export function mapWcCustomer(order: WcFullOrder) {
  * a customer erased at any other point in the import. Without `client` it behaves as before: an erased match is a returning customer and a
  * fresh one is created.
  */
-export async function upsertCustomer(order: WcFullOrder, client?: Prisma.TransactionClient): Promise<string | null> {
+export async function upsertCustomer(order: WcOrderParty, client?: Prisma.TransactionClient): Promise<string | null> {
   const cust = mapWcCustomer(order)
   if (!cust.firstName && !cust.lastName && !cust.email) return null
   const c = (client ?? db) as Prisma.TransactionClient

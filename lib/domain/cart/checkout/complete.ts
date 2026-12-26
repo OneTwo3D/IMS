@@ -1,10 +1,9 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { resolveSettlementFxRateToBase } from '@/lib/accounting-fx'
-import { logActivity } from '@/lib/activity-log'
+import { logActivityInTransaction } from '@/lib/activity-log'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { atMost, TooSlow } from '@/lib/connectors/deadline'
 import { upsertCustomer } from '@/lib/connectors/woocommerce/sync/field-mapping'
-import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
 import { db } from '@/lib/db'
 import { CustomerAnonymisedError, lockCustomerForOrderLink } from '@/lib/domain/erasure/customer-link'
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
@@ -27,14 +26,14 @@ import type { CompleteQuote } from '../quote/types'
 import { lockHeldProducts } from './holds'
 import { checkoutParties, headerTaxRate, orderWriteFromQuote } from './order-from-quote'
 import { PROVIDER_TIMEOUT_MS } from './pay'
-import { readFrozenInput, type FrozenInput } from './support'
+import { readFrozenInput, RECOVERY_BACKOFF_MINUTES, type FrozenInput } from './support'
 
 /**
  * A PAID CHECKOUT BECOMES ONE SALES ORDER (docs/cart-engine.md, "Completion"; docs/sales.md, "Webshop orders").
  *
  * One transaction writes the order, its paid state, its queued invoice and the end of the checkout and basket, so all of them exist or none does.
- * The checkout's status is judged under its row lock and `sales_order_id` is unique, so an order once written is never written again. Allocation,
- * the capture and the activity entry follow the commit. Nothing here logs or stores more than codes and ids.
+ * The checkout's status is judged under its row lock and `sales_order_id` is unique, so an order once written is never written again. Allocation
+ * and the capture follow the commit. Nothing here logs or stores more than codes, ids and the kind of an error.
  *
  * LOCK ORDER as for all code of the webshop (holds.ts): the customer's row, the basket's row, the checkout's row, then the products. An order that
  * EXISTS is locked before its checkout, as the erasure does.
@@ -108,7 +107,7 @@ async function customerOf(tx: Prisma.TransactionClient, input: FrozenInput): Pro
     return input.customer.customerId
   }
   const { billing, shipping } = checkoutParties(input)
-  const id = await upsertCustomer({ customer_id: 0, billing, shipping } as unknown as WcFullOrder, tx)
+  const id = await upsertCustomer({ customer_id: 0, billing, shipping }, tx)
   await lockCustomerForOrderLink(tx, id)
   return id
 }
@@ -220,8 +219,10 @@ async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, bas
     const answer = await settled(tx, locked)
     if (answer || !locked) throw new Refused(answer ?? refuse('not_found'))
     const frozen = readFrozenInput(locked.frozenInput)
+    if (!frozen) throw new UnreadableInput()
     // The customer was chosen by the input read before the locks: one that changed since is tried again.
-    if (!frozen || frozen.contact.email !== input.contact.email) throw new Error('cart_checkout_input_moved')
+    const owner = ({ customer }: FrozenInput) => (customer.kind === 'customer' ? customer.customerId : null)
+    if (frozen.contact.email !== input.contact.email || owner(frozen) !== owner(input)) throw new Error('cart_checkout_input_moved')
 
     const paidAt = locked.paidAt ?? now
     const quote = await withExportRates(tx, quoteOf(locked), frozen)
@@ -248,10 +249,10 @@ async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, bas
       where: { id: locked.id },
       data: {
         status: 'COMPLETED', salesOrderId: order.id, completedAt: now, frozenInput: Prisma.DbNull, captureState: toCapture ? 'pending' : null,
-        lastErrorCode: null, nextAttemptAt: null,
+        needsAttentionAt: null, lastErrorCode: null, nextAttemptAt: null,
       },
     })
-    // The order holds the person's data now: the basket keeps none of it.
+    // The basket keeps none of the person's data: the order holds it, but for the EORI, which it has no column for (CROSS_BORDER_INVOICING_READY).
     if (locked.cartId !== null) {
       await tx.cart.update({
         where: { id: locked.cartId },
@@ -261,6 +262,12 @@ async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, bas
         },
       })
     }
+    const reference = getSalesOrderReference(order)
+    await logActivityInTransaction(tx, {
+      userId: null, entityType: 'SALES_ORDER', entityId: order.id, action: 'created', tag: 'sales', level: 'INFO',
+      description: `Created sales order ${reference} from a webshop checkout`,
+      metadata: { orderNumber: reference, totalBase: Number(order.totalBase), currency: order.currency, source: 'webshop', checkoutId: locked.id },
+    })
     // Last, and after the order's lock: a later step captures store credit between the order and its invoice.
     await lockSalesOrder(tx, order.id)
     await queueSalesInvoiceForOrder(order.id, { client: tx as unknown as typeof db, enqueueInTx: true })
@@ -268,21 +275,41 @@ async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, bas
   }, ORDER_TX_OPTIONS)
 }
 
+/** The frozen input cannot be read, so no later try can make the order. */
+class UnreadableInput extends Error {
+  override readonly name = 'UnreadableInput'
+}
+
 /** A code for staff, never the error's text: it may name the person. */
 function failureCode(error: unknown): string {
+  if (error instanceof UnreadableInput) return 'frozen_input_unreadable'
   if (error instanceof CustomerAnonymisedError) return 'customer_erased'
   if (error instanceof SalesInvoiceDoesNotReconcileError || error instanceof SalesInvoiceExtraNotMappedError || error instanceof SalesInvoiceNotQueuedError) return 'invoice_not_queued'
   return 'completion_failed'
 }
 
-/** Counted on the checkout, which stays PAID, to be tried again after 2, 4, 8 ... minutes and at most an hour. */
+/** For the log: the error's class and the database's code, which name no person. */
+function errorKind(error: unknown): string {
+  if (!(error instanceof Error)) return typeof error
+  const { code, meta } = error as { code?: unknown; meta?: { code?: unknown } }
+  const codes = [code, meta?.code].filter((part): part is string => typeof part === 'string' && /^[A-Za-z0-9_]{1,20}$/.test(part))
+  return [error.constructor.name, ...codes].join(' ')
+}
+
+/** Failures that no later try can heal: for staff from the first one. */
+const FLAGGED_AT_ONCE: readonly string[] = ['frozen_input_unreadable', 'customer_erased']
+
+/** Counted on the checkout, which stays PAID, to be tried again after the next step of RECOVERY_BACKOFF_MINUTES. */
 async function recordFailure(row: Row, error: unknown, now: Date) {
   const code = failureCode(error)
-  console.error(`[cart] checkout ${row.id} was not completed: ${code}`)
-  const wait = Math.min(2 ** (row.completeAttempts + 1), 60) * 60_000
+  console.error(`[cart] checkout ${row.id} was not completed: ${code} (${errorKind(error)})`)
+  const wait = RECOVERY_BACKOFF_MINUTES[Math.min(row.completeAttempts, RECOVERY_BACKOFF_MINUTES.length - 1)]! * 60_000
   await db.cartCheckout.updateMany({
     where: { id: row.id, status: 'PAID', ...NOT_HELD },
-    data: { completeAttempts: { increment: 1 }, lastErrorCode: code, nextAttemptAt: new Date(now.getTime() + wait) },
+    data: {
+      completeAttempts: { increment: 1 }, nextAttemptAt: new Date(now.getTime() + wait),
+      ...(FLAGGED_AT_ONCE.includes(code) ? flagged(row, code, now) : { lastErrorCode: code }),
+    },
   })
 }
 
@@ -306,7 +333,7 @@ export async function completeCheckout(checkoutId: string, now: Date, options: C
   let order: Awaited<ReturnType<typeof writeOrder>>
   try {
     const input = readFrozenInput(row.frozenInput)
-    if (!input) throw new Error('cart_checkout_input_unreadable')
+    if (!input) throw new UnreadableInput()
     const baseCurrency = await getBaseCurrencyCode()
     const { getNumberingFormats } = await import('@/app/actions/company')
     const numbering = await getNumberingFormats({ internalBypassToken: INTERNAL_ACTION_BYPASS })
@@ -322,17 +349,15 @@ export async function completeCheckout(checkoutId: string, now: Date, options: C
   }
 
   const reference = getSalesOrderReference(order)
-  // The order exists from here on, whatever follows: what fails is seen and tried again by its own means.
-  try {
-    await allocateNewOrder({ id: order.id, reference }, { internalBypassToken: INTERNAL_ACTION_BYPASS, onReconciledInTx: releaseHolds(row.id) })
-    await captureCheckoutPayment(row.id, now, options)
-    await logActivity({
-      entityType: 'SALES_ORDER', entityId: order.id, action: 'created', tag: 'sales', level: 'INFO',
-      description: `Created sales order ${reference} from a webshop checkout`,
-      metadata: { orderNumber: reference, totalBase: Number(order.totalBase), currency: order.currency, source: 'webshop', checkoutId: row.id },
-    })
-  } catch (error) {
-    console.error(`[cart] checkout ${row.id}: order ${order.id} was made, a step after it failed: ${failureCode(error)}`)
+  // The order exists from here on, whatever follows: what fails is seen and tried again by its own means, and does not stop the other step.
+  const after = async (step: string, run: () => Promise<unknown>) => {
+    try {
+      await run()
+    } catch (error) {
+      console.error(`[cart] checkout ${row.id}: order ${order.id} was made, ${step} failed: ${errorKind(error)}`)
+    }
   }
+  await after('its allocation', () => allocateNewOrder({ id: order.id, reference }, { internalBypassToken: INTERNAL_ACTION_BYPASS, onReconciledInTx: releaseHolds(row.id) }))
+  await after('its capture', () => captureCheckoutPayment(row.id, now, options))
   return { ok: true, orderId: order.id, orderNumber: reference, replayed: false }
 }

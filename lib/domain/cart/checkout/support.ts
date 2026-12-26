@@ -7,8 +7,15 @@ import type { CompleteQuote, Money, QuoteAddress, QuoteInput } from '../quote/ty
 
 /** What can be checked out, and what a checkout keeps of what was priced (docs/cart-engine.md, "Checkout start and stock holds"). */
 
-/** False while a sale across a border cannot be invoiced: only domestic baskets and exports delivered duty unpaid are checked out. */
+/**
+ * False while a sale across a border cannot be invoiced: only domestic baskets and exports delivered duty unpaid are checked out. Before it is
+ * lifted the completion must put on the order what such a sale needs: the EORI (which the sales order has no column for), the IOSS number, the
+ * delivery term and `businessIdUnverified`.
+ */
 export const CROSS_BORDER_INVOICING_READY: boolean = false
+
+/** The minutes until a checkout that could not be completed is tried again, one for each failure; the last one holds from then on. */
+export const RECOVERY_BACKOFF_MINUTES = [5, 10, 20, 40, 80] as const
 
 export type FrozenInput = QuoteInput & { contact: { name: string | null; email: string | null; phone: string | null } }
 

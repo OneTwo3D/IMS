@@ -4,8 +4,7 @@ import test, { mock } from 'node:test'
 import type { PaymentProvider } from '@/lib/domain/cart/providers/payment'
 import { couponFact } from '../helpers/cart-checkout-fixtures'
 import { completionShop } from '../helpers/cart-completion-world'
-import { rateCandidate, type QuoteSpec } from '../helpers/cart-order-fixtures'
-import type { CompleteQuote } from '@/lib/domain/cart/quote/types'
+import { rateCandidate, TEN_PERCENT_PRICE_RULE, type QuoteSpec } from '../helpers/cart-order-fixtures'
 import type { fakePaymentProvider } from '../helpers/cart-payment-fixtures'
 
 /**
@@ -21,6 +20,8 @@ process.env.SETTINGS_ENCRYPTION_KEY ||= 'a'.repeat(64)
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
 
+/** 20% off the REGULAR price, as a coupon: on a sale item it beats, the unit price goes back up from the sale price to the regular one. */
+const RAISING_RULE = { ...TEN_PERCENT_PRICE_RULE, applyAs: 'cart_coupon' as const, type: 'simple' as const, adjustment: { type: 'percentage' as const, value: '20' } }
 const DDU_DUTY = { ddpCountries: [], includeHandling: true, transportMode: 'courier' as const, preferentialRates: false, exportCountry: 'GB' }
 const EXPORT = { country: 'US', input: { shipTo: { country: 'US', state: 'NY', postcode: '10001' } }, facts: { dutyConfig: DDU_DUTY } }
 
@@ -35,6 +36,9 @@ test('completing a checkout', { skip }, async (t) => {
   const { queueSalesInvoiceForOrder } = await import('@/lib/domain/sales/sales-invoice-queue')
   const { resolvePushRecipient } = await import('@/lib/domain/wms/push-recipient')
   const { recordNoShipmentReleases } = await import('@/lib/domain/accounting/no-shipment-release')
+  const { planInvoiceCustomerFollowUps } = await import('@/lib/domain/accounting/cancelled-order-followup')
+  const { allocateNewOrder } = await import('@/lib/domain/sales/order-creation')
+  const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
   const customers = world.customers
   t.after(world.cleanUp)
 
@@ -86,6 +90,14 @@ test('completing a checkout', { skip }, async (t) => {
     const activity = await db.activityLog.findMany({ where: { entityId: order.id, action: 'created' } })
     assert.equal(activity.length, 1)
     assert.match(activity[0]!.description, /webshop/)
+    // Nothing is told to the customer, the shop or the warehouse. The invoice e-mail follows the posting of the invoice, which needs no shop link.
+    assert.deepEqual([
+      await db.emailOutbox.count({ where: { referenceId: order.id } }), await db.shoppingSyncLog.count({ where: { entityId: order.id } }),
+      await db.wmsOrderPushLink.count({ where: { orderId: order.id } }), await db.wmsOrderStatusSnapshot.count({ where: { orderId: order.id } }),
+      (await db.accountingSyncLog.findMany({ where: { referenceId: order.id }, select: { type: true } })).map((entry) => entry.type),
+    ], [0, 0, 0, 0, ['SALES_INVOICE']])
+    const followUps = planInvoiceCustomerFollowUps({ status: order.status, customerEmail: order.customerEmail, hasWooCommerceLink: order.shoppingLinks.length > 0 })
+    assert.deepEqual([followUps.email, followUps.note], [true, false])
     assert.ok(!JSON.stringify(activity).includes('Lovelace'))
     // The warehouse push reads the recipient from the order as it reads an imported one.
     const recipient = resolvePushRecipient(order)
@@ -274,29 +286,30 @@ test('completing a checkout', { skip }, async (t) => {
   await t.test('the invoice is queued and reconciles for every case', async (tt) => {
     const three = async (price: string) => (await Promise.all([item(price), item(price), item(price)])).map((p) => ({ ...p, quantity: 3 }))
     const virtual = { ...(await item('10.00', 0, { type: 'NON_INVENTORY' })), virtual: true }
-    // The third entry rewrites the quoted lines: a rule that raises a price, which no rule of the fixtures does on its own.
-    const cases: [string, QuoteSpec, Partial<CompleteQuote['lines'][number]>?][] = [
+    const cases: [string, QuoteSpec][] = [
       ['domestic with a coupon', { products: [{ ...(await item('4.99')), quantity: 3 }, await item('12.49')], coupon: true }],
       ['3 x 4.99 with a price rule', { products: [{ ...(await item('4.99')), quantity: 3 }], priceRule: true, shippingNet: '0.00' }],
       ['a price rule and a coupon', { products: await three('4.99'), priceRule: true, coupon: true }],
       ['three lines with remainder pennies', { products: await three('4.99'), priceRule: true }],
       ['shown parts a penny under the total', { products: [await item('1.11'), await item('1.11'), await item('1.11')] }],
-      ['a rule that raises the price', { products: [{ ...(await item('10.00')), price: '10.50', quantity: 2 }] }, { unitPrice: '10.00', ruleDiscount: '-1.00', rulePriceChange: '-1.00' }],
+      ['a rule that raises the price', { products: [{ ...(await item('10.00')), sale: '9.00', quantity: 2 }], facts: { rules: { ok: true, rules: [RAISING_RULE] } } }],
       ['free shipping', { products: [await item('20.00')], shippingNet: '0.00' }],
       ['only virtual goods', { products: [virtual], input: { shippingOptionId: null } }],
       ['foreign currency', { products: await three('4.99'), currency: 'EUR', fxRate: '1.17' }],
       ['fees', { products: [await item('20.00')], country: 'DE', currency: 'EUR', fxRate: '1.17', rates: [rateCandidate('DE', 0.2, { id: shop.made.rates[1]!, name: `${shop.RUN} de` })], facts: { euFeeConfig: {}, dutyConfig: DDU_DUTY } }],
       ['export without duties paid', { products: [await item('20.00')], ...EXPORT }],
     ]
-    for (const [name, spec, altered] of cases) {
+    for (const [name, spec] of cases) {
       await tt.test(name, async () => {
         const c = await paid(spec)
-        if (altered) await db.cartCheckout.update({ where: { id: c.id }, data: { frozenQuote: { ...c.quote, lines: c.quote.lines.map((line) => ({ ...line, ...altered })) } as never } })
         await completed(c.id)
         const order = await orderOf(c.id)
         assert.equal(order.totalForeign.toFixed(2), c.quote.amountDue)
         assert.equal((await invoices(order.id)).length, 1)
-        if (altered) assert.deepEqual(order.lines.map((l) => [l.unitPriceForeign.toFixed(2), l.discountAmount.toFixed(2)]), [['10.50', '0.00']])
+        if (name === 'a rule that raises the price') {
+          assert.ok(Number(c.quote.lines[0]!.rulePriceChange) < 0, c.quote.lines[0]!.rulePriceChange)
+          assert.deepEqual(order.lines.map((l) => [l.unitPriceForeign.toFixed(2), l.discountAmount.toFixed(2), l.totalForeign.toFixed(2)]), [['10.00', '4.00', '16.00']])
+        }
         await db.$transaction((tx) => queueSalesInvoiceForOrder(order.id, { checkOnly: true, client: tx as unknown as typeof db }))
       })
     }
@@ -312,23 +325,131 @@ test('completing a checkout', { skip }, async (t) => {
     assert.deepEqual([order.lines.map((l) => l.taxForeign.toFixed(2)), order.taxForeign.toFixed(2), order.taxRateName], [['0.00'], '0.00', null])
   })
 
-  await t.test('a failure leaves the checkout PAID with the attempt counted and no error text, and nothing written', async () => {
+  await t.test('a failure leaves the checkout PAID with the attempt counted and no error text, and nothing written', async (tt) => {
     const c = await paid({ products: [await item()] })
     // A total the lines cannot add up to: the invoice refuses, and the order goes with it.
     await db.cartCheckout.update({ where: { id: c.id }, data: { frozenQuote: { ...c.quote, amountDue: '999.00' } as never } })
     const rows = await written()
-    for (const attempt of [1, 2]) {
+    for (const [attempt, minutes] of [[1, 5], [2, 10]] as const) {
       const now = new Date()
       const fake = provider()
+      const logged = tt.mock.method(console, 'error', () => {})
       const result = await completeCheckout(c.id, now, { provider: fake })
+      // The log names the checkout, a code and the kind of error, and nothing of the person.
+      assert.deepEqual(logged.mock.calls.map((call) => call.arguments), [[`[cart] checkout ${c.id} was not completed: invoice_not_queued (SalesInvoiceDoesNotReconcileError)`]])
+      logged.mock.restore()
       assert.deepEqual(result, { ok: false, code: 'failed', message: 'The order could not be completed yet.' })
       const after = await row(c.id)
       assert.deepEqual([after.status, after.completeAttempts, after.lastErrorCode, after.needsAttentionAt, after.salesOrderId, after.holds.length, after.frozenInput !== null], ['PAID', attempt, 'invoice_not_queued', null, null, 1, true])
-      assert.ok(after.nextAttemptAt! > now)
+      assert.equal(after.nextAttemptAt!.getTime() - now.getTime(), minutes * 60_000)
       assert.equal(fake.calls(), 0)
       assert.deepEqual(await written(), rows)
     }
     assert.equal((await db.cart.findUniqueOrThrow({ where: { id: c.cart.id } })).status, 'ACTIVE')
+  })
+
+  /** While `run` runs, every insert into the table fails. */
+  async function failingInserts(table: 'payments' | 'order_allocations', run: () => Promise<void>) {
+    await db.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION cart_test_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'cart test'; END $$`)
+    await db.$executeRawUnsafe(`CREATE TRIGGER cart_test_fail BEFORE INSERT ON "${table}" FOR EACH ROW EXECUTE FUNCTION cart_test_fail()`)
+    try {
+      await run()
+    } finally {
+      await db.$executeRawUnsafe(`DROP TRIGGER cart_test_fail ON "${table}"`)
+      await db.$executeRawUnsafe(`DROP FUNCTION cart_test_fail()`)
+    }
+  }
+  const entries = (orderId: string) => db.activityLog.count({ where: { entityId: orderId, action: 'created' } })
+
+  await t.test('a step that fails after the commit costs neither the order, its entry, nor the other steps', async (tt) => {
+    tt.mock.method(console, 'error', () => {})
+    const uncapturable = await paid({ products: [await item()] })
+    await failingInserts('payments', async () => {
+      const result = await complete(uncapturable.id)
+      assert.ok(result.ok)
+      assert.deepEqual([(await row(uncapturable.id)).captureState, await entries(result.orderId), (await orderOf(uncapturable.id)).allocations.length], ['pending', 1, 1])
+    })
+    const again = await completed(uncapturable.id)
+    assert.deepEqual([again.replayed, await entries(again.orderId)], [true, 1])
+
+    const unallocatable = await paid({ products: [await item()] })
+    await failingInserts('order_allocations', async () => {
+      const result = await complete(unallocatable.id)
+      assert.ok(result.ok)
+      const checkout = await row(unallocatable.id)
+      // The holds are left to lapse.
+      assert.deepEqual([checkout.captureState, checkout.holds.length, await entries(result.orderId), (await orderOf(unallocatable.id)).allocations.length], ['captured', 1, 1, 0])
+    })
+  })
+
+  await t.test('allocating a completed order again changes nothing', async () => {
+    const c = await paid({ products: [await item()] })
+    await completed(c.id)
+    const order = await orderOf(c.id)
+    await allocateNewOrder({ id: order.id, reference: order.orderNumber! }, { internalBypassToken: INTERNAL_ACTION_BYPASS })
+    const after = await orderOf(c.id)
+    assert.deepEqual([after.allocations.map((a) => [a.productId, Number(a.qty)]), after.status], [order.allocations.map((a) => [a.productId, Number(a.qty)]), order.status])
+  })
+
+  await t.test('a completion that succeeds takes the checkout off the list of those that need attention', async () => {
+    const c = await paid({ products: [await item()] }, { needsAttentionAt: new Date(), lastErrorCode: 'completion_failed', completeAttempts: 5 })
+    await completed(c.id)
+    const checkout = await row(c.id)
+    assert.deepEqual([checkout.lastErrorCode, checkout.needsAttentionAt], [null, null])
+  })
+
+  await t.test('what no retry can heal is flagged at once, and keeps its first instant', async (tt) => {
+    tt.mock.method(console, 'error', () => {})
+    const erasedCustomer = await db.customer.create({ data: { firstName: 'Gone', lastName: 'Person', email: email(), gdprAnonymisedAt: new Date() }, select: { id: true } })
+    customers.push(erasedCustomer.id)
+    const erased = await paid({ products: [await item()], input: { customer: { kind: 'customer', customerId: erasedCustomer.id } } })
+    const unreadable = await paid({ products: [await item()] }, { frozenInput: { lines: 'gone' } })
+    const rows = await written()
+    for (const [c, code] of [[erased, 'customer_erased'], [unreadable, 'frozen_input_unreadable']] as const) {
+      const first = new Date()
+      for (const [attempt, now] of [[1, first], [2, new Date(first.getTime() + 60_000)]] as const) {
+        assert.equal((await completeCheckout(c.id, now, { provider: null })).ok, false)
+        const after = await row(c.id)
+        assert.deepEqual([after.status, after.lastErrorCode, after.needsAttentionAt?.getTime(), after.completeAttempts], ['PAID', code, first.getTime(), attempt], code)
+      }
+    }
+    assert.deepEqual(await written(), rows)
+  })
+
+  await t.test('the backoff ends at 80 minutes', async (tt) => {
+    tt.mock.method(console, 'error', () => {})
+    for (const [attempts, minutes] of [[2, 20], [3, 40], [4, 80], [9, 80]] as const) {
+      const c = await paid({ products: [await item()] }, { completeAttempts: attempts, frozenInput: {} })
+      const now = new Date()
+      await completeCheckout(c.id, now, { provider: null })
+      assert.equal((await row(c.id)).nextAttemptAt!.getTime() - now.getTime(), minutes * 60_000)
+    }
+  })
+
+  await t.test('an input that changed between the read and the locks is not made into an order', async (tt) => {
+    tt.mock.method(console, 'error', () => {})
+    const [one, other] = await Promise.all([1, 2].map(() => db.customer.create({ data: { firstName: 'Known', lastName: 'Person', email: email() }, select: { id: true } })))
+    customers.push(one!.id, other!.id)
+    for (const change of ['e-mail', 'customer'] as const) {
+      const c = await paid({ products: [await item()], ...(change === 'customer' ? { input: { customer: { kind: 'customer' as const, customerId: one!.id } } } : {}) })
+      const moved = change === 'e-mail' ? { ...c.input, contact: { ...c.input.contact, email: email() } } : { ...c.input, customer: { kind: 'customer', customerId: other!.id } }
+      const rows = await written()
+      let completing: ReturnType<typeof complete> | undefined
+      await db.$transaction(async (holder) => {
+        await holder.$queryRaw`SELECT "id" FROM "carts" WHERE "id" = ${c.cart.id} FOR UPDATE`
+        completing = complete(c.id)
+        for (let tries = 0; ; tries++) {
+          const [waiting] = await db.$queryRaw<{ count: number }[]>`SELECT count(*)::int AS "count" FROM pg_stat_activity WHERE "datname" = current_database() AND "wait_event_type" = 'Lock'`
+          if (waiting!.count > 0) break
+          assert.ok(tries < 200, 'the completion never waited for the basket')
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        }
+        await holder.cartCheckout.update({ where: { id: c.id }, data: { frozenInput: moved as never } })
+      }, { timeout: 20_000 })
+      assert.equal((await completing!).ok, false, change)
+      assert.deepEqual([(await row(c.id)).status, (await row(c.id)).lastErrorCode], ['PAID', 'completion_failed'], change)
+      assert.deepEqual(await written(), rows, change)
+    }
   })
 
   await t.test('not found, not paid, and a completed checkout whose order is gone', async () => {
@@ -374,7 +495,7 @@ test('completing a checkout', { skip }, async (t) => {
     await db.stockLevel.updateMany({ where: { productId: p.id }, data: { reservedQty: 1 } })
     await completed(c.id)
     const order = await orderOf(c.id)
-    assert.deepEqual([order.allocations.length, order.status, (await row(c.id)).status], [0, 'PROCESSING', 'COMPLETED'])
+    assert.deepEqual([order.allocations.length, order.status, (await row(c.id)).status, (await row(c.id)).holds.length], [0, 'PROCESSING', 'COMPLETED', 0])
     assert.ok((await db.activityLog.count({ where: { entityId: order.id, action: { in: ['backorder_recorded', 'allocation_failed'] } } })) > 0)
   })
 
