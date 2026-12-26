@@ -31,7 +31,7 @@ export async function closedUnitsCreditQuestion(
     where: {
       closing: { undoneAt: null, poLine: { poId: input.poId } },
       OR: [
-        { closing: { resolution: 'WRITTEN_OFF' } },
+        // Also every written-off piece: those never have a credit note.
         { creditNoteId: null },
         { creditNote: { status: 'DRAFT' } },
       ],
