@@ -102,6 +102,18 @@ world('units an old-route refund brought back are not booked in a second time', 
   assertBooks(books)
 })
 
+world('money back first, then an old-route refund with the goods: the booking takes the units that one did not', { lines: [4], layers: twoLayers }, async (w) => {
+  await w.batch(); await w.ship(); await w.batch()
+  await w.s.refund(2, { noWarehouse: true, inIms: true })
+  await w.s.refund(2, { inIms: true })
+  const restocked = await w.db.costLayer.findMany({ where: { productId: w.s.productId, returnMovementId: { not: null } }, select: { receivedQty: true, unitCostBase: true } })
+  const restockedValue = restocked.reduce((sum, layer) => sum + Number(layer.receivedQty) * Number(layer.unitCostBase), 0)
+  const [booked] = await w.book(0, 2)
+  // 4 + 4 + 6 + 6 left the warehouse: between them the two routes bring back exactly that.
+  assert.equal(restockedValue + Number(booked!.value), 20, `restocked ${restockedValue}, booked ${booked!.value}`)
+  assert.equal((await w.books()).cogs, 0)
+})
+
 world('after a booking no old route brings the same units back', { lines: [4], layers: twoLayers }, async (w) => {
   await w.batch(); await w.ship(); await w.batch()
   await w.book(0, 3)
