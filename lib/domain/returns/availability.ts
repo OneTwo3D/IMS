@@ -87,15 +87,24 @@ export function computeAvailability(line: LineUnits, claims: readonly UnitClaim[
   }
   const free = split(brokenKits)
   const shippedBeforeParts = split(ZERO).shipped
-  // A kit only part of which was sent cannot be waited for whole: its parts that left are claimed one by one.
-  const partSent = atLeastZero(line.shipped.sub(line.shippedWhole ?? line.shipped))
+  // Whole units on their way back or paid back: what they take of each part is no longer there for another claim.
+  const takenWhole = atLeastZero(line.shipped.sub(shippedBeforeParts))
+  // A kit only part of which was sent cannot be waited for whole. The whole ones left are those every part of which left and
+  // is claimed by nobody: a part claimed on its own comes out of the half sent kit where that one has it.
+  let shipped = free.shipped
+  if (line.shippedWhole && line.despatched.size > 0) {
+    for (const requirement of line.requirements) {
+      if (!requirement.factor.gt(0)) continue
+      const loose = (line.despatched.get(requirement.productId) ?? ZERO).sub(takenWhole.mul(requirement.factor)).sub(partClaimed(requirement.productId))
+      shipped = smaller(shipped, atLeastZero(loose.div(requirement.factor).floor()))
+    }
+  }
   return {
     unshipped: free.unshipped,
-    shipped: atLeastZero(free.shipped.sub(partSent)),
+    shipped,
     component: (productId) => {
       const factor = line.requirements.find((requirement) => requirement.productId === productId)?.factor ?? ZERO
       // A part comes back only as far as that part was despatched, less what whole units on their way back already take.
-      const takenWhole = atLeastZero(line.shipped.sub(shippedBeforeParts))
       const despatched = atLeastZero((line.despatched.get(productId) ?? ZERO).sub(takenWhole.mul(factor)))
       return atLeastZero(smaller(shippedBeforeParts.mul(factor), despatched).sub(partClaimed(productId)))
     },

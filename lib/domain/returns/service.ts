@@ -439,6 +439,9 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
   const decisions: Array<{ salesOrderLineId: string; componentProductId: string | null; route: string | null; qty: string }> = []
   let approvedUnits = toDecimal(0)
   let anyReturn = false
+  // For the money check below: whether this approval states money of its own, or takes units that are not already here.
+  let statedMoney = false
+  let unbookedUnits = false
   // Goods already booked in (a case where they came before the decision) can only be approved as coming back.
   const booked = new Set((await tx.returnCaseReceipt.findMany({ where: { reversedAt: null, caseLine: { caseId: found.id } }, select: { caseLineId: true } })).map((receipt) => receipt.caseLineId))
 
@@ -465,6 +468,8 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
       decisions.push({ salesOrderLineId: line.salesOrderLineId, componentProductId: line.componentProductId, route: null, qty: '0' })
       continue
     }
+    if (agreed?.gt(0)) statedMoney = true
+    if (!booked.has(line.id)) unbookedUnits = true
     const orderLine = units.get(line.salesOrderLineId)
     if (!orderLine) invalid(`order line ${line.salesOrderLineId} is no longer on this order`)
     assertReadable(orderLine!)
@@ -541,8 +546,9 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
   if (approvedUnits.isZero() && (amounts ?? found.amounts).length === 0) throw new ReturnCaseError('nothing_approved', 'nothing is approved: reject the case instead')
 
   await tx.returnCase.update({ where: { id: found.id }, data: { decidedAt: now, decidedById: input.actorId, rmaIssuedAt: anyReturn ? now : null } })
-  // Goods already booked in are approved whatever is left: they are here.
-  if (booked.size === 0) await assertCasesWithinOrderMoney(tx, found.orderId, found.id)
+  // Goods already booked in are approved by their units whatever is left, as they are here. Money stated beside them or on
+  // them, and units not booked in, are held to what the order has left.
+  if (booked.size === 0 || unbookedUnits || statedMoney || (amounts ?? found.amounts).length > 0) await assertCasesWithinOrderMoney(tx, found.orderId, found.id)
   // Units of an order that was never sent to a warehouse need nobody's confirmation.
   await autoConfirmStoppedInTx(tx, found.orderId, found.id)
   return restageReturnCase(tx, found.id, {

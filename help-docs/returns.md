@@ -43,7 +43,7 @@ Use **New case** on the list, or **Open return or refund** on an order. Choose t
 - A case needs an order: a quote cannot have one and shows no button. Orders in any status can.
 - A line shows how many units can still be taken. Units that another open case already holds are not offered again, and an order refunded in full (also by amount only) has none left.
 - A unit and its money are claimed once. While a case holds units or money (also before it is approved), a refund made on the order page cannot take them: the refusal names the case. All cases of an order together cannot claim more money than the order has left. A case of the kind "not known" holds nothing until it is decided.
-- Of a kit of which only part has been sent, only the parts that left can come back: choose the single parts. It cannot be cancelled or come back as a whole kit.
+- Of a kit of which only part has been sent, only the parts that left can come back: choose the single parts. It cannot be cancelled or come back as a whole kit. The kits of the line that left complete can still come back whole, as long as no claim on a single part has used one of their parts.
 - A withdrawal is recorded as the customer made it, even above the quantity ordered. The case never claims more than the line has.
 - A line whose stock records cannot be read is shown with an explanation and cannot be chosen.
 

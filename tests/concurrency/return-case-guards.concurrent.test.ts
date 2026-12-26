@@ -300,3 +300,42 @@ test('case refunds with VAT are rounded together: 8.42, 8.42, 8.42 and 24.74 ask
     assert.deepEqual(shown, figures)
   })
 })
+
+const approveWith = async (w: CaseRefundWorld, input: { lines?: Array<{ caseLineId: string; approvedQty?: number; agreedNet?: number }>; amounts?: Array<{ kind: 'GOODWILL'; agreedNet: number }> }) =>
+  w.service.approveReturnCase(w.caseId, { actorId: null, ...input }, new Date())
+const undecided = async (w: CaseRefundWorld) => {
+  const found = await w.db.returnCase.findUniqueOrThrow({ where: { id: w.caseId }, include: { lines: true, amounts: true } })
+  return [found.decidedAt, found.amounts.length, ...found.lines.map((line) => line.agreedNet)]
+}
+
+test('goods booked in do not let stated money past the order: goodwill and agreed amounts are still capped', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await w.batch()
+    await w.ship([5])
+    await w.batch()
+    await w.openCase('UNKNOWN', [3])
+    await w.book(0, 3)
+    // 3 units booked are 30 of the 50.
+    await assert.rejects(() => approveWith(w, { amounts: [{ kind: 'GOODWILL', agreedNet: 21 }] }), /is left to refund/)
+    await assert.rejects(() => approveWith(w, { lines: [{ caseLineId: w.caseLines[0]!, agreedNet: 51 }] }), /is left to refund/)
+    assert.deepEqual(await undecided(w), [null, 0, null])
+    await approveWith(w, { amounts: [{ kind: 'GOODWILL', agreedNet: 20 }] })
+    assert.notEqual((await undecided(w))[0], null)
+  })
+})
+
+test('goods booked in are approved without stated money even where other money leaves no room; an unbooked line beside them is checked', { skip }, async () => {
+  await withCaseRefunds({ lines: [5, 5], layers: [{ wh: 'A' as const, qty: 10, cost: 4 }] }, async (w) => {
+    await w.batch()
+    await w.ship([5, 5])
+    await w.batch()
+    await w.openCase('UNKNOWN', [2, 2])
+    await w.book(0, 2)
+    // Another case states 90 of the 100.
+    await request(w, 0, goodwill(90))
+    await assert.rejects(() => approveWith(w, {}), /is left to refund/)
+    assert.deepEqual(await undecided(w), [null, 0, null, null])
+    await approveWith(w, { lines: [{ caseLineId: w.caseLines[1]!, approvedQty: 0 }] })
+    assert.notEqual((await undecided(w))[0], null)
+  })
+})

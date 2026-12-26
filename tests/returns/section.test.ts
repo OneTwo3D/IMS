@@ -184,3 +184,61 @@ test('units confirmed stopped take their part of what is left of a line, and the
   const waiting = (stopped: number, unitsLeft: number) => unstoppedQty({ route: 'CANCEL', approvedQty: toDecimal(3), stoppedQty: toDecimal(stopped), refundedQty: toDecimal(0), unitsLeft: toDecimal(unitsLeft) } as never).toFixed()
   assert.deepEqual([waiting(0, 1), waiting(1, 1), waiting(1, 5), waiting(3, 5)], ['1', '0', '2', '0'])
 })
+
+/** Kits of `factors` parts per kit, `ordered` of them, with `sent` units of each part despatched. */
+async function kitOf(ordered: number, factors: Record<string, number>, sent: Record<string, number>) {
+  const { computeAvailability } = await import('../../lib/domain/returns/availability.ts')
+  const D = (value: number) => toDecimal(value)
+  const parts = Object.keys(factors)
+  const units = (round: (value: number) => number) => parts.map((part) => round((sent[part] ?? 0) / factors[part]!))
+  const line = {
+    salesOrderLineId: 'l1', productId: 'kit', sku: null, description: 'kit', ordered: D(ordered),
+    shipped: D(Math.min(ordered, Math.max(...units(Math.ceil)))), shippedWhole: D(Math.min(ordered, ...units(Math.floor))),
+    despatched: new Map(parts.map((part) => [part, D(sent[part] ?? 0)])), unreadable: false, neverShips: false,
+    requirements: parts.map((part) => ({ productId: part, factor: D(factors[part]!) })), refundedOutside: D(0), cancelledOutside: D(0),
+  }
+  type Claim = ['kit' | string, number, ('CANCEL' | 'RETURN' | null)?]
+  return (claims: Claim[] = [], over: Partial<typeof line> = {}) => {
+    const free = computeAvailability({ ...line, ...over }, claims.map(([of, qty, route]) => (
+      { salesOrderLineId: 'l1', componentProductId: of === 'kit' ? null : of, route: route === undefined ? 'RETURN' as const : route, qty: D(qty) })))
+    return [free.unshipped.toNumber(), free.shipped.toNumber(), ...parts.map((part) => free.component(part).toNumber())]
+  }
+}
+
+// Each row reads [kits not to send, whole kits back, parts A back, parts B back].
+test('a part claimed from the half sent kit leaves the complete kit claimable whole', async () => {
+  const free = await kitOf(2, { a: 1, b: 1 }, { a: 2, b: 1 })
+  assert.deepEqual(free([['a', 1]]), [0, 1, 1, 1])
+  // The only other B is in the complete kit: claiming it breaks that kit.
+  assert.deepEqual(free([['b', 1]]), [0, 0, 2, 0])
+  assert.deepEqual(free([['a', 2]]), [0, 0, 0, 1])
+  assert.deepEqual(free([['kit', 1]]), [0, 0, 1, 0])
+  assert.deepEqual(free([['kit', 1], ['a', 1]]), [0, 0, 0, 0])
+  assert.deepEqual(free([['a', 1], ['kit', 1]]), [0, 0, 0, 0])
+})
+
+test('whole kits left are counted from the parts sent, whatever the factor', async () => {
+  // Two kits of two A and one B: three A and one B left.
+  const free = await kitOf(2, { a: 2, b: 1 }, { a: 3, b: 1 })
+  assert.deepEqual(free(), [0, 1, 3, 1])
+  assert.deepEqual(free([['a', 1]]), [0, 1, 2, 1])
+  assert.deepEqual(free([['a', 2]]), [0, 0, 1, 1])
+  assert.deepEqual(free([['b', 1]]), [0, 0, 3, 0])
+  assert.deepEqual(free([['kit', 1]]), [0, 0, 1, 0])
+})
+
+test('the half sent kit under undecided claims and refunds made elsewhere', async () => {
+  // Three ordered: one complete, one with its A only, one not sent.
+  const free = await kitOf(3, { a: 1, b: 1 }, { a: 2, b: 1 })
+  assert.deepEqual(free(), [1, 1, 2, 1])
+  assert.deepEqual(free([['a', 1]]), [1, 1, 1, 1])
+  // An undecided claim takes the unsent kit first, then a sent one.
+  assert.deepEqual(free([['kit', 1, null]]), [0, 1, 2, 1])
+  assert.deepEqual(free([['kit', 2, null]]), [0, 0, 1, 0])
+  assert.deepEqual(free([['kit', 1, null], ['a', 1]]), [0, 1, 1, 1])
+  const D = (value: number) => toDecimal(value)
+  // One cancelled by a refund made outside a case is the unsent one; one that came back is one of the sent.
+  assert.deepEqual(free([], { refundedOutside: D(1), cancelledOutside: D(1) }), [0, 1, 2, 1])
+  assert.deepEqual(free([['a', 1]], { refundedOutside: D(1), cancelledOutside: D(1) }), [0, 1, 1, 1])
+  assert.deepEqual(free([], { refundedOutside: D(2), cancelledOutside: D(1) }), [0, 0, 1, 0])
+})
