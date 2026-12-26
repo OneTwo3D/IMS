@@ -49,6 +49,8 @@ async function load() {
     },
   })
   const [{ db }, processor] = await Promise.all([import('../../lib/db/index.ts'), import('../../lib/connectors/xero/sync-processor.ts')])
+  // Before the first write of this file.
+  await (await import('../helpers/xero-orphan-jobs.ts')).clearOrphanedXeroJobs(db)
   return { db, processor }
 }
 async function deps() { return (loaded ??= await load()) }

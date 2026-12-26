@@ -11,6 +11,11 @@
 // EXECUTE at least one test, and did it report no skips? That does not care how a gate is spelled, whether
 // it is read in the file or in a helper, or whether the variable exists at all - only whether the tests ran.
 //
+// PARTS. CI runs tests/db as parallel jobs (`DB_TIER_SHARD=k/n`, one part each). The census of a part expects
+// exactly the files of that part, and works that list out here itself (tierFiles + shardFiles), not from a list
+// the wrapper hands it. That every part is run at all is the workflow's matrix, pinned in
+// tests/scripts/db-tier-census.test.ts.
+//
 // SCOPE. The `test:db` invocation, where the expectation really is zero skips (the database is there).
 // `test:unit` also globs tests/db/** but without a database, where skips are the normal state; it never
 // loads this reporter.
@@ -18,6 +23,7 @@
 // This module is BOTH the node:test reporter (default export, loaded by scripts/run-db-tier.mjs) and the
 // pure evaluator (`evaluateCensus`), so tests/scripts/db-tier-census.test.ts drives the very function that
 // decides the verdict.
+import { createHash } from 'node:crypto'
 import { mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
@@ -33,6 +39,75 @@ export function tierFiles(repoRoot, dir = 'tests/db') {
   }
   walk(path.join(repoRoot, dir))
   return out
+}
+
+/**
+ * Measured seconds of the files that take much longer than the rest, used only to balance the parts: a missing or outdated entry costs
+ * balance and never drops a file.
+ */
+export const SLOW_FILE_SECONDS = {
+  'tests/db/reconciliation-void-mirror-contradictions.test.ts': 108,
+  'tests/db/mobile-shared-pin.test.ts': 62,
+  'tests/db/despatch-snapshot-followups.test.ts': 29,
+  'tests/db/return-parcel-ledger.test.ts': 29,
+  'tests/db/supplier-replacement.test.ts': 24,
+  'tests/db/despatch-switch-prerequisites.test.ts': 21,
+  'tests/db/mobile-pairing.test.ts': 21,
+  'tests/db/mobile-api-parcel.test.ts': 20,
+  'tests/db/mobile-api.test.ts': 20,
+  'tests/db/wc-first-seen-settled-outside-ims.test.ts': 20,
+  'tests/db/readiness-gate-read-only.test.ts': 19,
+  'tests/db/crm-identity.test.ts': 18,
+  'tests/db/refund-coupon-share-concurrency.test.ts': 18,
+  'tests/db/mobile-api-supplier-returns.test.ts': 17,
+  'tests/db/producer-held-drain.test.ts': 17,
+  'tests/db/storefront-mapping-stamp.test.ts': 16,
+  'tests/db/invoice-document-fetch.test.ts': 15,
+  'tests/db/mobile-api-returns.test.ts': 15,
+  'tests/db/return-arrival-book.test.ts': 15,
+}
+
+/** `k/n` as `{ k, n }`, 1 <= k <= n. Anything else, the empty string included, throws. */
+export function parseShard(value) {
+  const match = /^(\d+)\/(\d+)$/.exec(value)
+  const k = Number(match?.[1])
+  const n = Number(match?.[2])
+  if (!match || k < 1 || k > n) throw new Error(`DB_TIER_SHARD must be written k/n with 1 <= k <= n, got ${JSON.stringify(value)}`)
+  return { k, n }
+}
+
+/**
+ * Part `k` of `n` of `files` (repository-relative, forward slashes), in the order given.
+ *
+ * The files on the slow list are dealt heaviest first into the part with the fewest listed seconds, ties by name. Every other file goes where
+ * the sha1 of its path, modulo `n`, says. So editing, adding or removing an unlisted file moves no other file: the tier can depend on which
+ * files ran before, and a change to one test should not reorder the rest. The price is that the parts are only roughly equal.
+ *
+ * @param {string[]} files
+ * @param {number} k
+ * @param {number} n
+ * @returns {string[]}
+ */
+export function shardFiles(files, k, n) {
+  const listed = files.filter((file) => Object.hasOwn(SLOW_FILE_SECONDS, file))
+  listed.sort((a, b) => SLOW_FILE_SECONDS[b] - SLOW_FILE_SECONDS[a] || (a < b ? -1 : a > b ? 1 : 0))
+  const load = Array.from({ length: n }, () => 0)
+  const partOfListed = new Map()
+  for (const file of listed) {
+    const lightest = load.indexOf(Math.min(...load))
+    load[lightest] += SLOW_FILE_SECONDS[file]
+    partOfListed.set(file, lightest)
+  }
+  const hashed = (file) => Number(BigInt(`0x${createHash('sha1').update(file).digest('hex')}`) % BigInt(n))
+  return files.filter((file) => (partOfListed.get(file) ?? hashed(file)) === k - 1)
+}
+
+/** The files a run of the tier must cover: all of it, or with `shard` (the `k/n` string) that part. */
+export function filesToRun(repoRoot, dir, shard) {
+  const all = tierFiles(repoRoot, dir)
+  if (shard === undefined) return all
+  const { k, n } = parseShard(shard)
+  return shardFiles(all, k, n)
 }
 
 /**
@@ -111,7 +186,7 @@ export function evaluateCensus({ expected, tally, allowedSkips = ALLOWED_SKIPS, 
     if (entry.executed === 0) problems.push(`${file}: executed ZERO tests`)
   }
   const known = new Set(expected)
-  for (const file of tally.keys()) if (!known.has(file)) problems.push(`${file}: ran but is not under the tier directory the census expects`)
+  for (const file of tally.keys()) if (!known.has(file)) problems.push(`${file}: ran but is not expected: outside the tier directory, or a file of another part`)
   return { ok: problems.length === 0, problems }
 }
 
@@ -121,7 +196,7 @@ export default async function* dbTierCensusReporter(source) {
   for await (const event of source) recordEvent(tally, event)
   const root = process.env.DB_TIER_ROOT ?? process.cwd()
   const dir = process.env.DB_TIER_DIR ?? 'tests/db'
-  const expected = tierFiles(root, dir).map((rel) => path.join(root, rel))
+  const expected = filesToRun(root, dir, process.env.DB_TIER_SHARD).map((rel) => path.join(root, rel))
   const verdict = evaluateCensus({ expected, tally, root })
   const executed = [...tally.values()].reduce((sum, entry) => sum + entry.executed, 0)
   const out = process.env.DB_TIER_CENSUS_OUT

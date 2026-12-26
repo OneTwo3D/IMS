@@ -65,8 +65,8 @@ import { buildAccountingEventIdempotencyKey } from '../../lib/domain/accounting/
  * were checked in in a form that never ran, and a reader of the CI log had nothing to tell them so.
  *
  * WHAT IS DIFFERENT NOW (o3d-n3yt, and the landing of this file on development). `npm run test:db`
- * runs `tests/db/**`, and the `db-backed-regressions` job in `.github/workflows/schema-guardrails.yml`
- * runs that script against a freshly migrated database. But the script sets exactly ONE pair:
+ * runs `tests/db/**`, and the `db-backed-regressions-part` jobs in `.github/workflows/schema-guardrails.yml`
+ * run that script against a freshly migrated database. But the script sets exactly ONE pair:
  * `RUN_DB_RETENTION_TESTS=1 REQUIRE_DB_RETENTION_TESTS=1`. This file was written on a branch whose
  * `test:db` also set `RUN_DB_MIGRATION_TESTS`/`REQUIRE_DB_MIGRATION_TESTS`; that pair never reached
  * development (its other reader, the void-basis backfill test, was dropped with the backfill), so
@@ -85,7 +85,7 @@ import { buildAccountingEventIdempotencyKey } from '../../lib/domain/accounting/
  * once something has set the `REQUIRE_` half, so it sees an edit that drops the `RUN_` half alone.
  * An edit that drops BOTH halves from `test:db`, or RENAMES the pair, or re-gates this file onto a
  * variable that script does not set, puts all sixteen tests back into `# SKIP` inside a green
- * `db-backed-regressions` job with nothing raised anywhere — and a RENAME is, bit for bit, the defect
+ * `db-backed-regressions-part` job with nothing raised anywhere — and a RENAME is, bit for bit, the defect
  * this pair exists to repair. So do not read an unset pair as merely "an ordinary local run": locally
  * it is exactly that, but it is also what such a `package.json` edit leaves behind, and there it is a
  * green tick over an unexecuted suite. Nothing here can catch that shape, because a file that skips
