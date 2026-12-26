@@ -70,6 +70,12 @@ function sanitizeSupplierRef(value: string): string {
     .slice(0, 120)
 }
 
+/**
+ * An id as a supplier's browser sends it. The `string` type of an argument is not enforced on a server action, and an object
+ * reaches Prisma as a FILTER (`{ not: '' }`), which would match other suppliers' rows wherever a query is keyed on the id alone.
+ */
+const portalIdSchema = z.string().min(1).max(100)
+
 const supplierQuoteSchema = z.object({
   supplierRef: z.string().trim().min(1).max(120),
   expectedDelivery: z.string()
@@ -236,6 +242,7 @@ export async function getSupplierRfqDetail(poId: string): Promise<{
 } | null> {
   const ctx = await requireSupplier()
   if (!ctx) return null
+  if (!portalIdSchema.safeParse(poId).success) return null
 
   try {
     const po = await db.purchaseOrder.findUnique({
@@ -317,6 +324,7 @@ export async function submitSupplierQuote(
     const rl = await checkRateLimit(`supplier-quote:${ctx.supplierId}`, 20, 5 * 60_000)
     if (!rl.allowed) return { success: false, error: `Too many quote updates. Try again in ${rl.retryAfterSec}s.` }
 
+    if (!portalIdSchema.safeParse(poId).success) return { success: false, error: 'RFQ not found or not accessible' }
     const parsed = supplierQuoteSchema.safeParse(data)
     if (!parsed.success) return { success: false, error: parsed.error.issues[0]?.message ?? 'Invalid quote data' }
     const safeData = parsed.data
@@ -529,6 +537,7 @@ export async function submitProductEdit(
     const ctx = await requireSupplier()
     if (!ctx) return { success: false, error: 'Unauthorized' }
 
+    if (!portalIdSchema.safeParse(productId).success) return { success: false, error: 'Product not accessible' }
     const parsed = supplierProductEditSchema.safeParse(data)
     if (!parsed.success) return { success: false, error: parsed.error.issues[0]?.message ?? 'Invalid product edit data' }
     const safeData = parsed.data
