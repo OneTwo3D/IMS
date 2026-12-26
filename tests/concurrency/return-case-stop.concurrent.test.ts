@@ -3,6 +3,7 @@
  * and a dispatch that arrives anyway.
  */
 import './scratch-database-setup'
+import './no-warehouse-connected'
 
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'

@@ -3,6 +3,7 @@
  * claims, money or units that have run out, holds and payments in either order, a withdrawal whose follow-up did not happen.
  */
 import './scratch-database-setup'
+import './no-warehouse-connected'
 
 import assert from 'node:assert/strict'
 import test from 'node:test'

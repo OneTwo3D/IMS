@@ -3,6 +3,7 @@
  * finished order must show follow from the units sent and the money kept, whatever the order of the steps.
  */
 import './scratch-database-setup'
+import './no-warehouse-connected'
 
 import assert from 'node:assert/strict'
 import test from 'node:test'

@@ -3,6 +3,7 @@
  * after the refund, and the hold let go by a case that closes through goods-in.
  */
 import './scratch-database-setup'
+import './no-warehouse-connected'
 
 import assert from 'node:assert/strict'
 import test from 'node:test'

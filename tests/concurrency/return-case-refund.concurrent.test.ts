@@ -1,5 +1,6 @@
 /** Requesting a refund from a return case, against a real database and through the app's own refund action. */
 import './scratch-database-setup'
+import './no-warehouse-connected'
 
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'

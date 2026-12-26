@@ -4,6 +4,7 @@
  * RETURN_REFUND_SEEDS widens the random run.
  */
 import './scratch-database-setup'
+import './no-warehouse-connected'
 
 import assert from 'node:assert/strict'
 import test from 'node:test'

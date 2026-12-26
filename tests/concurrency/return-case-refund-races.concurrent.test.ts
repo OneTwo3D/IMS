@@ -3,6 +3,7 @@
  * no money goes back twice and the books agree with what was sent and paid.
  */
 import './scratch-database-setup'
+import './no-warehouse-connected'
 
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
