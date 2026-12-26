@@ -55,6 +55,8 @@ type Props = {
     taxCategory?: 'STANDARD' | 'REDUCED' | 'SECOND_REDUCED' | 'ZERO' | 'EXEMPT'
     stockUnit?: string
     oversellAllowed?: boolean
+    webshopPreorder?: boolean
+    soldFree?: boolean
     active?: boolean
     lifecycleStatus?: 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED'
     leadTimeDays?: number | null
@@ -64,6 +66,8 @@ type Props = {
   onClose?: () => void
   title?: string
   inline?: boolean
+  /** The role holds inventory.prices. The server checks it again on save. */
+  canEditPrices?: boolean
 }
 
 const PRODUCT_TYPES = [
@@ -89,7 +93,7 @@ function normalizeCategoryOption(value: string) {
     .toLocaleLowerCase('en-US')
 }
 
-export function ProductForm({ action, variableProducts, productCategories, supplierOptions, defaultValues, stockUnitOptions, onClose, title, inline }: Props) {
+export function ProductForm({ action, variableProducts, productCategories, supplierOptions, defaultValues, stockUnitOptions, onClose, title, inline, canEditPrices = true }: Props) {
   const baseCurrency = useBaseCurrency()
   const [state, formAction, isPending] = useActionState(action, {})
 
@@ -127,6 +131,8 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
     taxCategory:          defaultValues?.taxCategory          ?? 'STANDARD',
     stockUnit:            defaultValues?.stockUnit            ?? 'pcs',
     oversellAllowed:      defaultValues?.oversellAllowed      ?? true,
+    webshopPreorder:      defaultValues?.webshopPreorder      ?? false,
+    soldFree:             defaultValues?.soldFree             ?? false,
     imageUrl:             defaultValues?.imageUrl             ?? '',
     widthCm:              defaultValues?.widthCm              ?? '',
     heightCm:             defaultValues?.heightCm             ?? '',
@@ -209,6 +215,12 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
   const categoryMatchesExisting = cleanedCategoryPath.length > 0
     && (productCategories ?? []).some((category) => normalizeCategoryOption(category.path) === normalizeCategoryOption(cleanedCategoryPath))
   const willCreateCategory = cleanedCategoryPath.length > 0 && !categoryMatchesExisting
+
+  // The price the webshop would sell at (the sale price where it is below the list price), and whether it comes to 0.
+  const list = fields.salesPriceBase === '' ? null : Number(fields.salesPriceBase)
+  const sale = fields.salePriceBase === '' ? null : Number(fields.salePriceBase)
+  const selling = list === null ? null : sale !== null && sale < list ? sale : list
+  const unmarkedZero = !fields.soldFree && selling !== null && selling >= 0 && selling.toFixed(2) === '0.00'
 
   const formContent = (
     <form ref={attachForm} id="product-detail-form" action={formAction} onSubmit={confirmBeforeSave} className="space-y-6">
@@ -520,6 +532,34 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
             />
           </div>
         </div>
+        {/* Not without the price permission: the action sends no value then, as it sends no prices. */}
+        {canEditPrices && (
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                id="soldFree"
+                checked={fields.soldFree}
+                onChange={(ev) => set('soldFree', ev.target.checked)}
+                aria-describedby="soldFree-help"
+                className="h-4 w-4"
+              />
+              <Label htmlFor="soldFree" className="cursor-pointer">
+                Sold free of charge
+              </Label>
+            </div>
+            {/* Posted as a word, so that a form without the box (no price permission, a variable parent) leaves the stored value. */}
+            <input type="hidden" name="soldFree" value={fields.soldFree ? 'true' : 'false'} />
+            <p id="soldFree-help" className="text-xs text-muted-foreground">
+              The webshop refuses a product with a price of 0 unless this is ticked.
+            </p>
+            {unmarkedZero && (
+              <p role="status" className="text-sm text-destructive">
+                This product has a price of 0 and is not marked, so the webshop refuses it.
+              </p>
+            )}
+          </div>
+        )}
         <div className="flex items-center gap-2">
           <input
             type="checkbox"
@@ -576,6 +616,30 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
           <option value="false">Stop selling</option>
           <option value="true">Continue selling</option>
         </Select>
+        <p className="text-xs text-muted-foreground">For backorders of orders in IMS. The webshop goes by Webshop pre-order instead.</p>
+        {/* A variable parent is never in a basket: its variants have their own mark. */}
+        {fields.type !== 'VARIABLE' && (
+          <div className="space-y-1.5 pt-2">
+            <div className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                id="webshopPreorder"
+                checked={fields.webshopPreorder}
+                onChange={(ev) => set('webshopPreorder', ev.target.checked)}
+                aria-describedby="webshopPreorder-help"
+                className="h-4 w-4"
+              />
+              <Label htmlFor="webshopPreorder" className="cursor-pointer">
+                Webshop pre-order
+              </Label>
+            </div>
+            {/* Posted as a word, so that a form without the box leaves the stored value. */}
+            <input type="hidden" name="webshopPreorder" value={fields.webshopPreorder ? 'true' : 'false'} />
+            <p id="webshopPreorder-help" className="text-xs text-muted-foreground">
+              When sold out, the webshop still sells this product as a pre-order. Without the tick it shows as out of stock.
+            </p>
+          </div>
+        )}
       </div>
       </div>
 

@@ -63,6 +63,8 @@ async function load() {
     import('../../lib/connectors/woocommerce/sync/held-order-invoice-obligation.ts'),
     import('../../lib/domain/sales/invoicing-state.ts'),
   ])
+  // Before the first write of this file.
+  await (await import('../helpers/xero-orphan-jobs.ts')).clearOrphanedXeroJobs(db)
   return { db, processor, accounting, obligation, invoicing }
 }
 

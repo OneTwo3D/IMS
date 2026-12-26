@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { createRequire } from 'node:module'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
-import { ALLOWED_SKIPS, evaluateCensus } from '../../scripts/db-tier-census.mjs'
+import { ALLOWED_SKIPS, evaluateCensus, shardFiles, SLOW_FILE_SECONDS, tierFiles } from '../../scripts/db-tier-census.mjs'
 
 /**
  * o3d-dzsd / o3d-7zes - the tests/db RUNTIME SKIP CENSUS, driven the way it runs: a real node:test run over
@@ -17,12 +19,14 @@ import { ALLOWED_SKIPS, evaluateCensus } from '../../scripts/db-tier-census.mjs'
  * `env` alias, a file that registers no tests, a file that fails to load. Not one of them is recognised by
  * its text; each is caught because its tests did not execute.
  */
+// js-yaml ships no types here; so it is loaded untyped, as tests/scripts/ci-guard-coverage.test.ts does.
+const yaml = createRequire(path.join(process.cwd(), 'package.json'))('js-yaml') as { load: (source: string) => unknown }
 const repoRoot = process.cwd()
 const reporter = path.join(repoRoot, 'scripts', 'db-tier-census.mjs')
 
 type Fixture = Record<string, string>
 
-function runCensus(fixture: Fixture): { ok: boolean; problems: string[]; executed: number; stdout: string; status: number | null } {
+function runCensus(fixture: Fixture, options: { run?: string[]; shard?: string } = {}): { ok: boolean; problems: string[]; executed: number; stdout: string; status: number | null } {
   const root = mkdtempSync(path.join(os.tmpdir(), 'db-tier-census-'))
   try {
     for (const [name, body] of Object.entries(fixture)) {
@@ -32,7 +36,9 @@ function runCensus(fixture: Fixture): { ok: boolean; problems: string[]; execute
     const verdictFile = path.join(root, 'verdict.json')
     const env: NodeJS.ProcessEnv = { ...process.env, DB_TIER_ROOT: root, DB_TIER_DIR: 'tier', DB_TIER_CENSUS_OUT: verdictFile, NODE_OPTIONS: '' }
     delete env.NODE_TEST_CONTEXT
-    const files = Object.keys(fixture).filter((name) => name.endsWith('.test.ts')).map((name) => path.join(root, 'tier', name))
+    delete env.DB_TIER_SHARD
+    if (options.shard !== undefined) env.DB_TIER_SHARD = options.shard
+    const files = (options.run ?? Object.keys(fixture).filter((name) => name.endsWith('.test.ts'))).map((name) => path.join(root, 'tier', name))
     const run = spawnSync(
       process.execPath,
       ['--experimental-strip-types', '--no-warnings', '--test', '--test-reporter', reporter, '--test-reporter-destination', 'stdout', ...files],
@@ -161,4 +167,171 @@ test('the allowlist is by EXACT NAME with a per-file ceiling: it excuses no othe
     false,
     'the allowance names one file; the same test name skipping anywhere else fails',
   )
+})
+
+/** THE PARTS. `DB_TIER_SHARD=k/n` splits a tier so CI can run it as parallel jobs; no file may fall between them. */
+const partsOf = (files: string[], n: number) => Array.from({ length: n }, (_, index) => shardFiles(files, index + 1, n))
+const partOf = (files: string[], n: number) => new Map(partsOf(files, n).flatMap((part, index) => part.map((file) => [file, index + 1] as const)))
+
+test('for n = 1..5 the parts of the real tests/db list are disjoint and together are the whole list', () => {
+  const all = tierFiles(repoRoot)
+  for (let n = 1; n <= 5; n++) {
+    const parts = partsOf(all, n)
+    assert.deepEqual(parts.flat().sort(), [...all].sort(), `n=${n}: every file exactly once`)
+    for (const part of parts) {
+      assert.ok(part.length > 0, `n=${n}: no part is empty`)
+      assert.deepEqual(part, all.filter((file) => part.includes(file)), 'a part keeps the order of the list')
+    }
+    assert.deepEqual(partsOf([...all].reverse(), n).map((part) => part.sort()), parts.map((part) => [...part].sort()), 'the split does not depend on the order given')
+  }
+})
+
+test('an unlisted file goes to the part its name hashes to: sha1 of the repository-relative path, modulo n', () => {
+  for (const file of tierFiles(repoRoot).filter((name) => !(name in SLOW_FILE_SECONDS))) {
+    for (let n = 2; n <= 5; n++) {
+      const expected = Number(BigInt(`0x${createHash('sha1').update(file).digest('hex')}`) % BigInt(n)) + 1
+      assert.equal(partOf([file], n).get(file), expected, `${file} of ${n}`)
+    }
+  }
+})
+
+test('adding or removing an unlisted file moves no other file', () => {
+  const all = tierFiles(repoRoot)
+  const removed = all.find((file) => !(file in SLOW_FILE_SECONDS))
+  assert.ok(removed)
+  const added = 'tests/db/brand-new-file.test.ts'
+  const changed = [...all.filter((file) => file !== removed), added].sort()
+  for (let n = 2; n <= 5; n++) {
+    const before = partOf(all, n)
+    const after = partOf(changed, n)
+    assert.equal(partsOf(changed, n).filter((part) => part.includes(added)).length, 1, 'the new file lands in exactly one part')
+    for (const file of all) if (file !== removed) assert.equal(after.get(file), before.get(file), `${file} of ${n} did not move`)
+  }
+})
+
+test('the listed files are spread by their seconds, and a listed file the tier does not have is not invented', () => {
+  const listed = Object.keys(SLOW_FILE_SECONDS)
+  const load = partsOf(listed, 3).map((part) => part.reduce((sum, file) => sum + (SLOW_FILE_SECONDS as Record<string, number>)[file], 0))
+  assert.ok(Math.max(...load) - Math.min(...load) <= Math.max(...Object.values(SLOW_FILE_SECONDS)), `${load}`)
+  const one = ['tests/db/unlisted.test.ts', listed[1]]
+  assert.deepEqual(partsOf(one, 3).flat().sort(), [...one].sort())
+})
+
+test('every weight entry names an existing file', () => {
+  const entries = Object.entries(SLOW_FILE_SECONDS)
+  assert.ok(entries.length > 0)
+  for (const [file, seconds] of entries) {
+    assert.ok(existsSync(path.join(repoRoot, file)), `${file} is listed with a weight and does not exist`)
+    assert.ok(Number.isFinite(seconds) && (seconds as number) > 0, file)
+  }
+})
+
+/** The real wrapper and reporter, copied into a throwaway repo root: nothing of this repo's tiers can run from there. */
+function runWrapper(fixture: Fixture, shard: string) {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'db-tier-wrapper-'))
+  try {
+    for (const script of ['run-db-tier.mjs', 'db-tier-census.mjs']) {
+      mkdirSync(path.join(root, 'scripts'), { recursive: true })
+      copyFileSync(path.join(repoRoot, 'scripts', script), path.join(root, 'scripts', script))
+    }
+    symlinkSync(path.join(repoRoot, 'node_modules'), path.join(root, 'node_modules'))
+    mkdirSync(path.join(root, 'tests', 'db'), { recursive: true })
+    writeFileSync(path.join(root, 'tests', 'no-outbound-network.cjs'), '')
+    for (const [name, body] of Object.entries(fixture)) writeFileSync(path.join(root, 'tests', 'db', name), body)
+    const env: NodeJS.ProcessEnv = { ...process.env, DB_TIER_SHARD: shard, NODE_OPTIONS: '' }
+    delete env.NODE_TEST_CONTEXT
+    return spawnSync(process.execPath, [path.join(root, 'scripts', 'run-db-tier.mjs')], { cwd: root, encoding: 'utf8', env, timeout: 120_000 })
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+test('the wrapper runs only the files of its part, and the census it ends with agrees', () => {
+  // By name hash, tests/db/a.test.ts is part 1 of 2 and tests/db/c.test.ts is part 2; the latter fails if it runs.
+  const fixture = { 'a.test.ts': EXECUTES, 'c.test.ts': `import test from 'node:test'\ntest('runs', () => { throw new Error('c') })\n` }
+  assert.deepEqual(shardFiles(['tests/db/a.test.ts', 'tests/db/c.test.ts'], 1, 2), ['tests/db/a.test.ts'])
+  const first = runWrapper(fixture, '1/2')
+  assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`)
+  assert.match(first.stdout, /db-tier census: OK - 1 files, 1 tests executed/)
+  assert.notEqual(runWrapper(fixture, '2/2').status, 0, 'the other part runs the failing file')
+})
+
+test('a malformed part, or one with no files, exits 1 with a message before anything runs', () => {
+  for (const shard of ['', 'x', '1', '1/', '/3', '0/3', '4/3', '1/0', '0/0', '-1/3', '1.5/3', '1/3/3', ' 1/3', '1/3 ']) {
+    const run = runWrapper({ 'a.test.ts': EXECUTES }, shard)
+    assert.equal(run.status, 1, JSON.stringify(shard))
+    assert.match(run.stderr, /DB_TIER_SHARD/, JSON.stringify(shard))
+    assert.equal(run.stdout, '', `${JSON.stringify(shard)}: nothing ran`)
+  }
+  const empty = runWrapper({ 'a.test.ts': EXECUTES }, '2/2')
+  assert.equal(empty.status, 1)
+  assert.match(empty.stderr, /DB_TIER_SHARD.*no files|no files.*DB_TIER_SHARD/)
+  assert.equal(empty.stdout, '')
+})
+
+test('the census of a part flags a missing file of that part and a file of another part', () => {
+  const fixture = { 'a.test.ts': EXECUTES, 'b.test.ts': EXECUTES, 'c.test.ts': EXECUTES, 'd.test.ts': EXECUTES }
+  const names = Object.keys(fixture).map((name) => `tier/${name}`)
+  const [mine, theirs] = [1, 2].map((k) => shardFiles(names, k, 2).map((name) => name.slice('tier/'.length)))
+  assert.ok(mine.length >= 2 && theirs.length >= 1, `PRECONDITION: ${mine} / ${theirs}`)
+  const clean = runCensus(fixture, { shard: '1/2', run: mine })
+  assert.deepEqual(clean.problems, [])
+  const missing = runCensus(fixture, { shard: '1/2', run: mine.slice(1) })
+  assert.equal(missing.ok, false)
+  assert.equal(missing.problems.length, 1)
+  assert.ok(missing.problems[0].includes(`${mine[0]}: reported NO tests`), missing.problems[0])
+  const foreign = runCensus(fixture, { shard: '1/2', run: [...mine, theirs[0]] })
+  assert.equal(foreign.ok, false)
+  assert.equal(foreign.problems.length, 1)
+  assert.ok(foreign.problems[0].includes(`${theirs[0]}: ran but is not`), foreign.problems[0])
+})
+
+type Step = { name?: string; run?: string; env?: Record<string, string>; if?: string; 'continue-on-error'?: unknown }
+type Job = {
+  name?: string
+  needs?: string | string[]
+  if?: string
+  env?: Record<string, string>
+  services?: Record<string, unknown>
+  strategy?: { 'fail-fast'?: boolean; matrix?: Record<string, unknown> }
+  'timeout-minutes'?: number
+  'continue-on-error'?: unknown
+  steps: Step[]
+}
+
+test('the workflow runs every part of 3, and db-backed-regressions passes only when all of them did', () => {
+  // THE GUARD AGAINST A DROPPED PART: a matrix that lists fewer than k/3 for every k leaves files that run nowhere.
+  const workflow = yaml.load(readFileSync(path.join(repoRoot, '.github', 'workflows', 'schema-guardrails.yml'), 'utf8')) as { jobs: Record<string, Job> }
+  const part = workflow.jobs['db-backed-regressions-part']
+  assert.ok(part, 'the matrix job exists')
+  assert.deepEqual(part.strategy, { 'fail-fast': false, matrix: { shard: ['1/3', '2/3', '3/3'] } })
+  assert.equal(part['timeout-minutes'], 45)
+  assert.ok(part.services?.postgres, 'each part has its own database')
+  assert.equal(part.if, undefined)
+  assert.equal(part['continue-on-error'], undefined)
+  const testSteps = part.steps.filter((step) => step.run?.trim() === 'npm run test:db')
+  assert.equal(testSteps.length, 1)
+  assert.equal(testSteps[0].env?.DB_TIER_SHARD, '${{ matrix.shard }}')
+  assert.equal(testSteps[0].if, undefined)
+  assert.equal(testSteps[0]['continue-on-error'], undefined)
+  assert.equal(part.env?.DB_TIER_SHARD, undefined, 'the part is set on the test step only')
+  assert.equal(part.steps.filter((step) => step.env?.DB_TIER_SHARD !== undefined).length, 1)
+  // Anywhere else (workflow env, another job's env, a run line) it would cut that tier to a part of its files and stay green.
+  assert.equal(JSON.stringify(workflow).match(/DB_TIER_SHARD/g)?.length, 1, 'the variable appears on that one step and nowhere else')
+
+  const gate = workflow.jobs['db-backed-regressions']
+  assert.ok(gate, 'the job a branch rule can require keeps its key')
+  assert.equal(gate.name, undefined, 'and its name')
+  assert.deepEqual([gate.needs].flat(), ['db-backed-regressions-part'])
+  assert.equal(gate.if, 'always()')
+  assert.equal(gate['continue-on-error'], undefined)
+  assert.equal(gate.steps.length, 1)
+  const [step] = gate.steps
+  assert.equal(step.if, undefined)
+  assert.equal(step['continue-on-error'], undefined)
+  assert.deepEqual(step.env, { PARTS_RESULT: '${{ needs.db-backed-regressions-part.result }}' })
+  for (const [result, passes] of [['success', true], ['failure', false], ['cancelled', false], ['skipped', false], ['', false]] as const) {
+    const run = spawnSync('bash', ['-eo', 'pipefail', '-c', step.run ?? 'exit 99'], { encoding: 'utf8', env: { ...process.env, PARTS_RESULT: result } })
+    assert.equal(run.status === 0, passes, `result ${JSON.stringify(result)}`)
+  }
 })

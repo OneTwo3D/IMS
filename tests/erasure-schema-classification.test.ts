@@ -52,7 +52,9 @@ function modelsLinkedToCustomerOrOrder(): string[] {
 /** The two tables that point at an order only by a reference id (referenceType / referenceId, an action url), so no relation finds them. */
 const LINKED_BY_REFERENCE_ID = ['EmailOutbox', 'Notification', 'PushEvent', 'EmailSuppression', 'WmsMutationEvent', 'WmsSyncLog', 'StorefrontOrderErasureObligation', 'StorefrontCustomerErasureTombstone', 'ShoppingWebhookEvent', 'ShoppingSyncLog', 'AccountingSyncLog', 'AccountingEvent', 'AccountingEventLog', 'RefusedAction', 'XeroPaymentMatch', 'SalesOrderRefundDeletion', 'CustomerMergeEvent', 'CustomerClusterErasure', 'WcOrderDivergence', 'WcOrderDivergenceRecheck',
   // no order link at all: listed so that their operator-typed text keeps a verdict
-  'QuarantineHold', 'PurchaseOrderLineShortNote', 'PurchaseOrderLineShortClosing', 'PurchaseOrderLineShortClosingBill']
+  'QuarantineHold', 'PurchaseOrderLineShortNote', 'PurchaseOrderLineShortClosing', 'PurchaseOrderLineShortClosingBill',
+  // a shop basket and its lines: `customerId` is a plain column (a foreign key would let a guest's basket block a delete)
+  'Cart', 'CartLine']
 
 test('every table with a relation path to Customer or SalesOrder is classified, column by column, and a new linked table fails here', () => {
   const models = parseModels()
@@ -136,6 +138,8 @@ const IDENTIFIER_COLUMNS: Record<string, 'erased' | 'retained' | 'surrogate' | '
   'XeroPaymentMatch.bankAccountId': 'not-customer',
   'SalesOrder.customerId': 'surrogate',
   'ShoppingCustomerLink.customerId': 'surrogate',
+  // the IMS customer a basket belongs to (no foreign key)
+  'Cart.customerId': 'surrogate',
   // not customer data: suppliers, products, ledger accounts, staff users, purchasing documents
   'Product.accountingItemId': 'not-customer',
   'Supplier.accountingContactId': 'not-customer',

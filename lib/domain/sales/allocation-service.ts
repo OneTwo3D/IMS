@@ -4508,6 +4508,8 @@ export async function allocateSalesOrder(
       // b8i6.1: any shopping connector (not just WooCommerce) — a storefront order
       // allocates only from storefront-synced warehouses regardless of connector.
       shoppingLinks: { select: { id: true }, take: 1 },
+      // A webshop order has no link to a shop, and is a storefront order all the same.
+      cartCheckout: { select: { id: true } },
       status: true,
       shipFromWarehouseId: true,
       lines: {
@@ -4532,7 +4534,7 @@ export async function allocateSalesOrder(
   })
   if (!so) return noAllocationResult('Order not found')
 
-  const isShoppingOrder = so.shoppingLinks.length > 0
+  const isShoppingOrder = so.shoppingLinks.length > 0 || so.cartCheckout != null
   const orderRef = so.orderNumber ?? so.externalOrderNumber ?? so.id.slice(0, 8)
   const allWarehouses = await client.warehouse.findMany({
     where: {

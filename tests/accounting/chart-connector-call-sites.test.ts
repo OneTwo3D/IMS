@@ -173,6 +173,7 @@ test('[o3d-j625] the census names the sites it examined, so a shrinking sweep is
   for (const expected of [
     'app/actions/purchase-orders.ts',
     'app/actions/sales.ts',
+    'lib/domain/sales/sales-invoice-queue.ts',
     // (lib/connectors/woocommerce/sync/order-import.ts moved to the transactional census: both its invoice enqueues run in order-locked transactions.)
     // (lib/domain/inventory/stock-adjustment-apply.ts moved to the transactional census in r6, review M3.)
   ]) {
@@ -315,8 +316,8 @@ function siteCarrying(sites: Site[], marker: string): Site {
 }
 
 test('[o3d-j625 SITE 1: the sales invoice] the row is routed by the SAME settings object the line account codes come from', () => {
-  const source = productionSources().find(([file]) => file === 'app/actions/sales.ts')
-  assert.ok(source, 'app/actions/sales.ts was not scanned')
+  const source = productionSources().find(([file]) => file === 'lib/domain/sales/sales-invoice-queue.ts')
+  assert.ok(source, 'lib/domain/sales/sales-invoice-queue.ts was not scanned')
   const sites = facadeCallSites(source[0], source[1])
 
   const site = siteCarrying(sites, 'sales-invoice:')
@@ -336,14 +337,15 @@ test('[o3d-j625 SITE 1: the sales invoice] the row is routed by the SAME setting
   // builder further down satisfied every assertion even if this function read another object.
   const blanked = blankNonCode(source[1])
   const declAt = blanked.indexOf('async function queueSalesInvoiceForOrder')
-  assert.ok(declAt >= 0, 'queueSalesInvoiceForOrder is no longer declared in app/actions/sales.ts')
+  assert.ok(declAt >= 0, 'queueSalesInvoiceForOrder is no longer declared in lib/domain/sales/sales-invoice-queue.ts')
   const paramsAt = blanked.indexOf('(', declAt)
   const afterParams = paramsAt + balancedFrom(blanked, paramsAt).length
   const bodyAt = blanked.indexOf('{', afterParams)
   assert.ok(bodyAt > 0, 'could not locate the body of queueSalesInvoiceForOrder')
   const fn = balancedFrom(blanked, bodyAt)
   assert.ok(
-    fn.length > 200 && fn.length < blanked.length / 2 && !fn.includes('openRefundAccountingObligationLedger('),
+    // (The function is most of its file, so the bound is that no other top-level declaration lies inside the slice.)
+    fn.length > 200 && !/\n(?:export |async function |function |const |class )/.test(fn),
     `the slice must be exactly this function's body, not a span running into later functions (got ${fn.length} chars)`,
   )
   for (const code of ['salesAccount', 'shippingAccount', 'discountAccount']) {
@@ -564,6 +566,7 @@ test('[o3d-j625 r2] the transactional census names the files it examined, so a s
     'app/actions/manufacturing.ts',
     'app/actions/purchase-orders.ts',
     'app/actions/sales.ts',
+    'lib/domain/sales/sales-invoice-queue.ts',
     'lib/accounting-fx-revaluation.ts',
     'lib/accounting.ts',
     'lib/cost-layers.ts',

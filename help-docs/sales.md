@@ -86,6 +86,20 @@ WooCommerce orders always enter the IMS as **Processing**. When WooCommerce mark
 
 WooCommerce works out duty, import VAT and the delivery terms; IMS **never recalculates them**. For a WooCommerce order the order page shows a read-only **Duty and tax** panel, labelled "from WooCommerce", with what the store reported: the **IOSS number** and **delivery term** (IOSS_DDP or DDP) IMS recorded from the order's EU VAT treatment, the **duty**, **import VAT** and (when there is one) **handling fee** the store recorded, and any **customs value per unit** set on an order line in WooCommerce. A value the store did not report is simply not shown, and the panel does not appear when there is nothing to show. These values cannot be edited in IMS. When the order is edited in WooCommerce they follow on the next order update; if the store removes one, it disappears here too. Orders imported before this feature show nothing until WooCommerce next updates them.
 
+## Webshop orders
+
+The IMS's own webshop is not open: its cart engine is switched off (see the cart engine settings), and nothing creates such orders yet. Once it is, a paid checkout becomes one sales order, much like an imported shop order that arrived paid:
+
+- **Status** Processing, then Allocated where there is stock in a warehouse that serves the store (active, available for sale and synced to the store). What is short stays as a backorder.
+- **Paid**, with the payment recorded once the money is captured. An order that shows as paid without a payment is usually one whose capture is still outstanding, and the payment appears by itself: **record it by hand only when the checkout is flagged for it** (the capture failed, or there is no exchange rate for the currency), after checking the money with the payment provider. A checkout is also flagged when the captured money does not fit the order: another amount or currency, a paid date that was removed, a payment already recorded, or an order cancelled meanwhile. A cancelled order's money is not captured.
+- **Amounts** are those the customer was shown at checkout. The unit price is after any price rule, the line discount is the coupon's share, and a line can differ by 0.01 from unit price times quantity, because pennies are shared between the lines so that they add up to the total. Fees (for example EU duty or handling) are lines of their own without a product.
+- **Customer:** the signed-in customer, or the one with the same e-mail, or a new one.
+- **Sales invoice** queued as the order is written, where the accounting sync is on. It is dated the day of the payment (London), and its coupon discount is posted as an imported order's: on the discount account where that setting is on.
+- The order keeps the **coupon codes**, and a goods line that a warranty coupon makes free is marked as a warranty replacement, as on an imported order. The invoice is judged by the codes as they were at checkout, also where the discount field of the order is changed before the invoice is queued.
+- It has **no shop order number** and no link to WooCommerce: nothing about it is sent to the store. Its activity log says that it came from a webshop checkout.
+- **Editing it:** it is a shop order. Its VAT is left as the checkout worked it out: shipping does not take the goods' rate when no VAT rate is chosen. Editing only its addresses checks the destination as for an order made by hand: moving it out of an export destination warns you that its VAT rates were not chosen again. An order you make by hand, and one you joined to a shop order by hand, behave as before.
+- **E-mails:** no order confirmation is sent yet; the webshop's own e-mails have to do that before the shop opens. The invoice e-mail goes to the customer as for any order with an e-mail address, where it is switched on.
+
 ## Quotations
 
 A **quote** is an offer you send a customer before they order. In IMS a quote is a **Draft** order with a quote flag, a validity date and (once sent) the time it was queued for sending. It is not a new status, so every rule that applies to a Draft applies to it unchanged:

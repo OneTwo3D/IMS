@@ -37,6 +37,26 @@ const eslintConfig = defineConfig([
       ],
     },
   },
+  // The cart engine (lib/domain/cart) is switched off and may import IMS domain code; the rest of lib/ may not depend on it.
+  // Flat config replaces a rule's options when a later block matches the same file, so a further no-restricted-imports
+  // block for lib/ must carry this pattern too.
+  {
+    files: ["lib/**/*.{ts,tsx}"],
+    ignores: ["lib/domain/cart/**"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            {
+              group: ["@/lib/domain/cart", "@/lib/domain/cart/**"],
+              message: "IMS code may not depend on the cart engine. See docs/cart-engine.md.",
+            },
+          ],
+        },
+      ],
+    },
+  },
   // Override default ignores of eslint-config-next.
   globalIgnores([
     // Default ignores of eslint-config-next:

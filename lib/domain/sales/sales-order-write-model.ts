@@ -17,7 +17,7 @@ import { roundQuantity, toDecimal, type DecimalInput } from '@/lib/domain/math/d
 import { allocateOrderDiscountBase } from '@/lib/sales-currency'
 import { buildDiscountTaxSplit, type DiscountTaxSplitEntry } from '@/lib/domain/sales/discount-tax-split'
 
-function roundDecimalNumber(value: DecimalInput, precision: number): number {
+export function roundDecimalNumber(value: DecimalInput, precision: number): number {
   return roundQuantity(value, precision).toNumber()
 }
 

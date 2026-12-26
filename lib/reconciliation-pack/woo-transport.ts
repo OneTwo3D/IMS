@@ -5,18 +5,19 @@
  * answer, bounds the response size and time, and runs the outbound-write hold on each hop. On top of that, this module gives the
  * seam a `hopGate` that refuses, before anything is sent, every request that is not exactly
  *
- *     GET  <store base>/wp-json/wc/v3/(orders|products|taxes)?<only status, page, per_page, orderby, order, _fields>
+ *     GET  <store base>/wp-json/wc/v3/<a listed collection, see isWooReadCollection>?<only the parameters of WOO_READ_PARAMS>
  *
- * with plain-valued parameters and the store's own origin, and `refuseRedirects`, so a redirect is an error and its target is never
+ * on the store's own origin, with plain-valued parameters (the one exception: `code`, on `coupons` only, may be any printable text), and
+ * `refuseRedirects`, so a redirect is an error and its target is never
  * requested. The method is not a parameter of this module at all: a write cannot be asked for through it. The credentials are read
  * only on the first request (woo-credentials.ts) and only into the Authorization header; nothing about a response but its status,
  * the two pagination headers and the parsed JSON is returned, and no error text, URL or body is kept.
  */
 
 import {
-  WOO_READ_COLLECTIONS,
   WOO_READ_PARAMS,
   WOO_REQUEST_TIMEOUT_MS,
+  isWooReadCollection,
   type WooCollection,
 } from '@/lib/reconciliation-pack/constants'
 import type { WooCredentials } from '@/lib/reconciliation-pack/woo-credentials'
@@ -24,6 +25,10 @@ import type { WooGetPort, WooPage } from '@/lib/reconciliation-pack/woo-source'
 import { connectorFetch, type ConnectorFetchOptions } from '@/lib/security/connector-fetch'
 
 const PARAM_VALUE_RE = /^[A-Za-z0-9_,.-]{1,128}$/
+/** A field list is longer than any other value. */
+const FIELDS_VALUE_RE = /^[A-Za-z0-9_,.-]{1,512}$/
+/** A coupon code is free text (URL-encoded in the query): anything without a control character. */
+export const WOO_CODE_VALUE_RE = /^[^\u0000-\u001f\u007f]{1,128}$/
 
 export type WooTransportDeps = {
   /** Reads the credentials on first use. null = not configured / not trusted: no request is made. */
@@ -43,10 +48,11 @@ export function wooHopRefusal(base: URL, hop: { method: string; url: URL; redire
   const prefix = `${base.pathname.replace(/\/+$/, '')}/wp-json/wc/v3/`
   if (!hop.url.pathname.startsWith(prefix)) return 'path'
   const collection = hop.url.pathname.slice(prefix.length)
-  if (!(WOO_READ_COLLECTIONS as readonly string[]).includes(collection)) return 'path'
+  if (!isWooReadCollection(collection)) return 'path'
   const seen = new Set<string>()
   for (const [name, value] of hop.url.searchParams) {
-    if (!(WOO_READ_PARAMS as readonly string[]).includes(name) || seen.has(name) || !PARAM_VALUE_RE.test(value)) return 'parameter'
+    if (!(WOO_READ_PARAMS as readonly string[]).includes(name) || seen.has(name) || (name === 'code' && collection !== 'coupons')) return 'parameter'
+    if (!(name === 'code' ? WOO_CODE_VALUE_RE : name === '_fields' ? FIELDS_VALUE_RE : PARAM_VALUE_RE).test(value)) return 'parameter'
     seen.add(name)
   }
   return null
@@ -92,7 +98,7 @@ export function createWooGetPort(deps: WooTransportDeps): WooGetPort {
   return {
     async get(collection: WooCollection, params: Readonly<Record<string, string>>): Promise<WooPage> {
       try {
-        if (!(WOO_READ_COLLECTIONS as readonly string[]).includes(collection)) return { ok: false }
+        if (!isWooReadCollection(collection)) return { ok: false }
         credentials ??= deps.readCredentials().catch(() => null)
         const creds = await credentials
         if (creds === null) return { ok: false }

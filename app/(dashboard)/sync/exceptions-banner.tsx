@@ -35,6 +35,7 @@ export function ExceptionsBanner({ summary }: { summary: ExceptionInboxSummary }
     summary.refusedActionsOpen > 0 ? `${summary.refusedActionsOpen} refused or stalled action(s)` : null,
     summary.wcOrderDivergencesOpen > 0 ? `${summary.wcOrderDivergencesOpen} WooCommerce order(s) that no longer match IMS` : null,
     summary.wcDeletedOrderHoldsOpen > 0 ? `${summary.wcDeletedOrderHoldsOpen} WooCommerce order(s) deleted there that still hold stock pushes` : null,
+    summary.cartCheckoutsOpen > 0 ? `${summary.cartCheckoutsOpen} webshop checkout(s) to check` : null,
     summary.orderReconcileDrift > 0 ? `${summary.orderReconcileDrift} order reconcile drift(s)` : null,
   ].filter(Boolean)
 

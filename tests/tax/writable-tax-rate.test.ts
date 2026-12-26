@@ -63,7 +63,8 @@ test('the rows the answer rests on are locked FOR SHARE before they are read, in
 
 // ---- the census: every writer of a tax rate id uses the helper ----------------------------------------------------------
 const WRITERS: Array<[string, RegExp, string, number]> = [
-  ['app/actions/sales.ts', /resolveLinesTaxRates\(tx, lineData\)/, 'sales order create, order edit (lines) and the exchange inside a return (its replacement lines, under the refund transaction), each in its own writing transaction', 3],
+  ['app/actions/sales.ts', /resolveLinesTaxRates\(tx, lineData\)/, 'order edit (lines) and the exchange inside a return (its replacement lines, under the refund transaction), each in its own writing transaction', 2],
+  ['lib/domain/sales/order-creation.ts', /resolveLinesTaxRates\(tx, write\.lines\)/, 'sales order create, in the creating transaction, on the lines that are written', 1],
   ['app/actions/sales.ts', /resolveWritableTaxRateIds\(tx, so\.lines/, 'sales order clone, in its transaction', 1],
   ['app/actions/purchase-orders.ts', /resolveLinesTaxRates\(tx, lineData\)/, 'purchase order create (lines), in the creating transaction', 1],
   ['app/actions/purchase-orders.ts', /resolveWritableTaxRateIds\(client, overrideIds/, 'purchase order create / edit (overrides; the edit passes its tx)', 1],
@@ -84,5 +85,5 @@ test('CENSUS: every writer that persists a tax rate id resolves it through the s
     assert.equal((text.match(new RegExp(pattern.source, 'g')) ?? []).length, times, `${what}: expected ${times} site(s)`)
   }
   // Never the pooled client: a lock taken on `db` is released before the write, which is the split read/write this census exists to prevent.
-  for (const file of ['app/actions/suppliers.ts', 'app/actions/wc-sync.ts', 'lib/connectors/woocommerce/sync/taxes.ts', 'app/actions/sales.ts']) assert.doesNotMatch(readFileSync(file, 'utf8'), /resolveWritableTaxRateIds?\(db,/, `${file}: resolve inside the writing transaction, not on the pooled client`)
+  for (const file of ['app/actions/suppliers.ts', 'app/actions/wc-sync.ts', 'lib/connectors/woocommerce/sync/taxes.ts', 'app/actions/sales.ts', 'lib/domain/sales/order-creation.ts']) assert.doesNotMatch(readFileSync(file, 'utf8'), /resolveWritableTaxRateIds?\(db,/, `${file}: resolve inside the writing transaction, not on the pooled client`)
 })

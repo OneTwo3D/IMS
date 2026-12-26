@@ -38,7 +38,8 @@ function fakeDb(initial: Record<string, string> = {}, opts: { failAudit?: boolea
       },
     },
   })
-  const live = make(settings, audits)
+  // The base currency, which the surcharge parser needs.
+  const live = { ...make(settings, audits), organisation: { findFirst: async () => ({ baseCurrency: 'GBP' }) } }
   return {
     settings, audits, get transactions() { return transactions },
     /** A write that bypasses the command (SQL, a restore): the stored value changes and so does the row's version. */
@@ -74,9 +75,63 @@ const SET = ['--by', 'jan', '--reason', 'switchover step M']
 
 test('allowlist contains exactly the switches that exist on development, and none is a credential', () => {
   assert.deepEqual([...SYSTEM_SWITCH_KEYS].sort(), [
-    'first_load_mintsoft_archive_enabled', 'landed_cost_floor_cogs_enabled', 'mintsoft_align_up_requires_receipt_evidence', 'mintsoft_asn_send_supplier_enabled', 'mintsoft_asn_supplier_required', 'mintsoft_parent_sku_delete_enabled', 'mintsoft_product_parity_enabled', 'mintsoft_supplier_create_enabled', 'mobile_api_enabled', 'purchase_event_fx_rates_enabled', 'refund_delete_enabled', 'refund_returns_in_transit_enabled', 'return_case_late_goods_days', 'return_case_late_unanswered_days', 'return_case_late_unpaid_days', 'return_cases_enabled', 'return_condition_check_enabled', 'sales_order_discount_tax_apportion_enabled', 'stock_adjustment_reason_cost_required', 'stock_adjustment_release_reserved', 'storefront_customer_email_enabled', 'trackship_refire_enabled', 'wc_invoice_document_enabled', 'wc_invoice_note_enabled', 'wc_order_amendment_unpaid_rewrite_enabled', 'wc_order_amendment_write_enabled', 'wc_refund_credit_note_parity_enabled', 'wc_release_unpaid_pending_reservations_enabled', 'wc_withdrawal_outcome_enabled', 'wms_despatch_date_enabled', 'wms_despatch_quantity_check_enabled', 'wms_merge_candidate_mode', 'wms_merge_hold_enabled', 'wms_mixed_warehouse_push_enabled', 'wms_refund_remainder_task_enabled', 'wms_sku_rename_remap_enabled', 'xero_coupon_demo_checks_passed', 'xero_coupon_discount_account_enabled', 'xero_coupon_reclass_journals_posted', 'xero_credit_note_allocation_enabled', 'xero_credit_note_duplicate_check_enabled', 'xero_defer_unpaid_invoiced_revenue_enabled', 'xero_parallel_draft_invoice_prefix', 'xero_parallel_draft_sales_invoices_enabled', 'xero_refund_payment_cash_out_date_enabled', 'xero_store_credit_settlement_enabled',
+    'cart_comparison_enabled', 'cart_comparison_max_orders_per_run', 'cart_comparison_trade_roles', 'cart_currency_surcharges', 'cart_duty_daily_call_budget', 'cart_duty_ddp_countries', 'cart_duty_include_handling', 'cart_duty_live_alert_calls', 'cart_duty_preferential_rates', 'cart_duty_timeout_ms', 'cart_duty_transport_mode', 'cart_engine_enabled', 'cart_eu_fee_settings', 'cart_free_shipping_methods', 'cart_payment_provider', 'cart_shipping_daily_call_budget', 'cart_shipping_timeout_ms', 'first_load_mintsoft_archive_enabled', 'landed_cost_floor_cogs_enabled', 'mintsoft_align_up_requires_receipt_evidence', 'mintsoft_asn_send_supplier_enabled', 'mintsoft_asn_supplier_required', 'mintsoft_parent_sku_delete_enabled', 'mintsoft_product_parity_enabled', 'mintsoft_supplier_create_enabled', 'mobile_api_enabled', 'purchase_event_fx_rates_enabled', 'refund_delete_enabled', 'refund_returns_in_transit_enabled', 'return_case_late_goods_days', 'return_case_late_unanswered_days', 'return_case_late_unpaid_days', 'return_cases_enabled', 'return_condition_check_enabled', 'sales_order_discount_tax_apportion_enabled', 'stock_adjustment_reason_cost_required', 'stock_adjustment_release_reserved', 'storefront_customer_email_enabled', 'trackship_refire_enabled', 'wc_invoice_document_enabled', 'wc_invoice_note_enabled', 'wc_order_amendment_unpaid_rewrite_enabled', 'wc_order_amendment_write_enabled', 'wc_refund_credit_note_parity_enabled', 'wc_release_unpaid_pending_reservations_enabled', 'wc_withdrawal_outcome_enabled', 'wms_despatch_date_enabled', 'wms_despatch_quantity_check_enabled', 'wms_merge_candidate_mode', 'wms_merge_hold_enabled', 'wms_mixed_warehouse_push_enabled', 'wms_refund_remainder_task_enabled', 'wms_sku_rename_remap_enabled', 'xero_coupon_demo_checks_passed', 'xero_coupon_discount_account_enabled', 'xero_coupon_reclass_journals_posted', 'xero_credit_note_allocation_enabled', 'xero_credit_note_duplicate_check_enabled', 'xero_defer_unpaid_invoiced_revenue_enabled', 'xero_parallel_draft_invoice_prefix', 'xero_parallel_draft_sales_invoices_enabled', 'xero_refund_payment_cash_out_date_enabled', 'xero_store_credit_settlement_enabled',
   ])
   for (const k of SYSTEM_SWITCH_KEYS) assert.equal(SENSITIVE_SETTING_KEYS.has(k), false)
+})
+
+test('the comparison switch refuses to turn on while the engine is off', async () => {
+  const argv = ['--key', 'cart_comparison_enabled', '--value', 'true', ...SET, '--yes', '--confirm-admin']
+  const refused = await run('set', argv)
+  assert.equal(refused.code, 3)
+  assert.match(refused.err, /cart_engine_enabled/)
+  assert.equal(refused.f.transactions, 0)
+  assert.equal(refused.f.settings.size, 0)
+  const ok = await run('set', argv, fakeDb({ cart_engine_enabled: 'true' }))
+  assert.equal(ok.code, 0, ok.err)
+  assert.equal(ok.f.settings.get('cart_comparison_enabled')!.value, 'true')
+})
+
+test('the EU fee settings are stored as checked JSON, and anything else is refused', async () => {
+  const set = (value: string) => run('set', ['--key', 'cart_eu_fee_settings', '--value', value, ...SET, '--yes', '--confirm-admin'])
+  const ok = await set('{ "uhfOverThreshold": "dutify" }')
+  assert.equal(ok.code, 0, ok.err)
+  assert.equal(ok.f.settings.get('cart_eu_fee_settings')!.value, '{"uhfOverThreshold":"dutify"}')
+  for (const value of ['', '[]', '{"misspelt":1}', '{"dutyPerUnit":3}']) assert.equal((await set(value)).code, 3, value)
+})
+
+test('the comparison settings: a cap from 1 to 200, and role slugs separated by commas', async () => {
+  const set = (key: string, value: string) => run('set', ['--key', key, '--value', value, ...SET, '--yes', '--confirm-admin'])
+  assert.equal((await set('cart_comparison_max_orders_per_run', '200')).code, 0)
+  for (const value of ['0', '201', '2.5', 'x']) assert.equal((await set('cart_comparison_max_orders_per_run', value)).code, 3, value)
+  const roles = await set('cart_comparison_trade_roles', ' wholesale, trade-b ')
+  assert.equal(roles.code, 0, roles.err)
+  assert.equal(roles.f.settings.get('cart_comparison_trade_roles')!.value, 'wholesale,trade-b')
+  for (const value of ['a b', 'a;b']) assert.equal((await set('cart_comparison_trade_roles', value)).code, 3, value)
+})
+
+test('the cart payment provider is none or the dummy, and needs the admin confirmation', async () => {
+  const set = (value: string) => run('set', ['--key', 'cart_payment_provider', '--value', value, ...SET, '--yes', '--confirm-admin'])
+  for (const value of ['dummy', '']) {
+    const ok = await set(value)
+    assert.deepEqual([ok.code, ok.f.settings.get('cart_payment_provider')?.value], [0, value], ok.err)
+  }
+  for (const value of ['stripe', 'Dummy', 'dummy,x']) assert.equal((await set(value)).code, 3, value)
+  const unconfirmed = await run('set', ['--key', 'cart_payment_provider', '--value', 'dummy', ...SET, '--yes'])
+  assert.equal(unconfirmed.code, 3)
+  assert.equal(unconfirmed.f.settings.get('cart_payment_provider'), undefined)
+})
+
+test('the engine switch refuses to turn off while the comparison switch is on', async () => {
+  const argv = ['--key', 'cart_engine_enabled', '--value', 'false', ...SET, '--yes', '--confirm-admin']
+  const refused = await run('set', argv, fakeDb({ cart_engine_enabled: 'true', cart_comparison_enabled: 'true' }))
+  assert.equal(refused.code, 3)
+  assert.match(refused.err, /cart_comparison_enabled/)
+  assert.equal(refused.f.transactions, 0)
+  assert.equal(refused.f.settings.get('cart_engine_enabled')!.value, 'true')
+  const ok = await run('set', argv, fakeDb({ cart_engine_enabled: 'true', cart_comparison_enabled: 'false' }))
+  assert.equal(ok.code, 0, ok.err)
+  assert.equal(ok.f.settings.get('cart_engine_enabled')!.value, 'false')
 })
 
 // [mutation: the first-load archive switch defaults on, or is not ADMIN] (it lets an operator command write to the LIVE warehouse)
@@ -876,4 +931,129 @@ test('with no database URL in the environment it says so, instead of a bare erro
     if (saved !== undefined) process.env.DATABASE_URL = saved
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+// --- The JSON-valued settings of the cart engine ---
+
+const JSON_SET = (key: string, value: string, ...flags: string[]) => ['--key', key, '--value', value, ...SET, ...flags]
+const WRITE = ['--yes', '--confirm-admin']
+// The labels in the other languages are stand-ins.
+const METHOD = { id: 'free_shipping:127', labels: { en: 'Free shipping', de: 'DE', fr: 'FR', es: 'ES' }, courierKey: null, countries: ['GB'], requires: 'either', minAmount: '30', ignoreDiscounts: true }
+
+test('the two cart settings are registered under the keys their readers use, as ADMIN JSON values', async () => {
+  const { CART_CURRENCY_SURCHARGES_KEY, CART_FREE_SHIPPING_METHODS_KEY } = await import('../lib/domain/cart/settings')
+  for (const [key, empty] of [[CART_CURRENCY_SURCHARGES_KEY, '{}'], [CART_FREE_SHIPPING_METHODS_KEY, '[]']] as const) {
+    const def = findSwitch(key)
+    assert.deepEqual([def?.kind, def?.defaultValue, def?.adminOnly], ['json', empty, true], key)
+  }
+})
+
+test('a JSON value is stored re-serialised from what was parsed, with an audit entry, so no key is stored twice', async () => {
+  const r = await run('set', JSON_SET('cart_currency_surcharges', ' { "EUR": "5", "USD":"2", "EUR": "2" } ', ...WRITE))
+  assert.equal(r.code, 0, r.err)
+  assert.equal(r.f.settings.get('cart_currency_surcharges')!.value, '{"EUR":"2","USD":"2"}')
+  assert.equal(r.f.audits.length, 1)
+  assert.equal((r.f.audits[0]!.data.metadata as Record<string, unknown>).newValue, '{"EUR":"2","USD":"2"}')
+
+  const methods = await run('set', JSON_SET('cart_free_shipping_methods', JSON.stringify([METHOD], null, 2), ...WRITE))
+  assert.equal(methods.code, 0, methods.err)
+  assert.equal(methods.f.settings.get('cart_free_shipping_methods')!.value, JSON.stringify([METHOD]))
+  assert.equal(methods.f.audits.length, 1)
+  assert.equal((methods.f.audits[0]!.data.metadata as Record<string, unknown>).newValue, JSON.stringify([METHOD]))
+})
+
+test('a JSON value is written only with --yes and --confirm-admin', async () => {
+  const value = '{"EUR":"2"}'
+  const dry = await run('set', JSON_SET('cart_currency_surcharges', value))
+  assert.equal(dry.code, 0, dry.err)
+  assert.match(dry.out, /Dry run/)
+  assert.match(dry.out, /has no settings screen/)
+  assert.doesNotMatch(dry.out, /in the screen/)
+  const methodsDry = await run('set', JSON_SET('cart_free_shipping_methods', JSON.stringify([METHOD])))
+  assert.match(methodsDry.out, /has no settings screen/)
+  const noAdmin = await run('set', JSON_SET('cart_currency_surcharges', value, '--yes'))
+  assert.equal(noAdmin.code, 3)
+  assert.match(noAdmin.err, /--confirm-admin/)
+  for (const r of [dry, noAdmin]) assert.deepEqual([r.f.transactions, r.f.settings.size, r.f.audits.length], [0, 0, 0])
+})
+
+test('an invalid JSON value is refused by the key\'s own parser and nothing is written', async () => {
+  const cases: [string, string, string[]][] = [
+    ['cart_currency_surcharges', '{"EUR":"2"}', ['', 'nonsense', '{"EUR":2}', '{"GBP":"2"}', '{"eur":"2"}', '{"EUR":"21"}', '{"EUR":"2.005"}', '[]', 'null', '{"__proto__":"2"}']],
+    ['cart_free_shipping_methods', JSON.stringify([METHOD]), ['', '{}', '[1]', JSON.stringify([{ ...METHOD, minAmount: null }]), JSON.stringify([{ ...METHOD, labels: { en: 'x' } }]), JSON.stringify([METHOD, METHOD])]],
+  ]
+  for (const [key, stored, bad] of cases) {
+    for (const value of bad) {
+      const r = await run('set', JSON_SET(key, value, ...WRITE), fakeDb({ [key]: stored }))
+      assert.equal(r.code, 3, `${key} ${value}`)
+      assert.ok(r.err.startsWith(`${key} must be `), r.err)
+      assert.match(r.err, /Nothing was written/)
+      assert.deepEqual([r.f.transactions, r.f.audits.length, r.f.settings.get(key)!.value], [0, 0, stored], value)
+    }
+  }
+})
+
+test('the registry alone never accepts a JSON value: the command must pass the key\'s parser', () => {
+  const def = findSwitch('cart_currency_surcharges')!
+  assert.equal(validateSwitchValue(def, '{}').ok, false)
+  assert.equal(validateSwitchValue(def, '{}', () => false).ok, false)
+  assert.deepEqual(validateSwitchValue(def, '{ }', () => true), { ok: true, value: '{}' })
+})
+
+test('settings:get shows a JSON value, and says when the stored one cannot be read', async () => {
+  const good = await run('get', ['--key', 'cart_currency_surcharges'], fakeDb({ cart_currency_surcharges: '{"EUR":"2"}' }))
+  assert.equal(good.code, 0, good.err)
+  assert.match(good.out, /stored: {4}\{"EUR":"2"\}\n {2}effective: \{"EUR":"2"\}\n {2}default: {3}\{\}/)
+  const unset = await run('get', ['--key', 'cart_free_shipping_methods'])
+  assert.match(unset.out, /effective: \[\]/)
+  const bad = await run('get', ['--key', 'cart_currency_surcharges'], fakeDb({ cart_currency_surcharges: '{"EUR":2}' }))
+  assert.equal(bad.code, 0, bad.err)
+  assert.match(bad.out, /effective: none: the stored value is not valid/)
+})
+
+
+// --- The plain cart settings of the providers ---
+
+test('the cart provider settings are ADMIN values, checked as their readers read them, and stored normalised', async () => {
+  const good: [string, string, string][] = [
+    ['cart_shipping_timeout_ms', '1', '1'], ['cart_shipping_timeout_ms', '60000', '60000'], ['cart_shipping_daily_call_budget', '0', '0'],
+    ['cart_duty_timeout_ms', '1000', '1000'], ['cart_duty_timeout_ms', '30000', '30000'], ['cart_duty_daily_call_budget', '25', '25'],
+    ['cart_duty_live_alert_calls', '100', '100'], ['cart_duty_ddp_countries', ' ch, us,', 'CH,US'], ['cart_duty_ddp_countries', '', ''],
+    ['cart_duty_transport_mode', 'postal', 'postal'], ['cart_duty_preferential_rates', 'false', 'false'], ['cart_duty_include_handling', 'true', 'true'],
+  ]
+  for (const [key, value, stored] of good) {
+    const r = await run('set', ['--key', key, '--value', value, ...SET, '--yes', '--confirm-admin'], fakeDb({ [key]: 'before' }))
+    assert.equal(r.code, 0, `${key} ${value}: ${r.err}`)
+    assert.equal(r.f.settings.get(key)!.value, stored, key)
+    assert.equal(findSwitch(key)!.adminOnly, true, key)
+  }
+  const bad: [string, string][] = [
+    ['cart_shipping_timeout_ms', '0'], ['cart_shipping_timeout_ms', '60001'], ['cart_shipping_daily_call_budget', '-1'], ['cart_shipping_daily_call_budget', '1.5'],
+    ['cart_duty_timeout_ms', '999'], ['cart_duty_timeout_ms', '30001'], ['cart_duty_daily_call_budget', 'ten'], ['cart_duty_live_alert_calls', ''],
+    ['cart_duty_ddp_countries', 'UK'], ['cart_duty_ddp_countries', 'CH;US'], ['cart_duty_transport_mode', 'air'], ['cart_duty_transport_mode', 'Courier'],
+    ['cart_duty_preferential_rates', 'TRUE'], ['cart_duty_include_handling', '1'],
+  ]
+  for (const [key, value] of bad) {
+    const r = await run('set', ['--key', key, '--value', value, ...SET, '--yes', '--confirm-admin'])
+    assert.equal(r.code, 3, `${key} ${value}`)
+    assert.equal(r.f.settings.size, 0, key)
+  }
+  const read = await run('get', ['--key', 'cart_duty_include_handling'])
+  assert.match(read.out, /default:\s+none/)
+  const unreadable = await run('get', ['--key', 'cart_duty_timeout_ms'], fakeDb({ cart_duty_timeout_ms: 'soon' }))
+  assert.match(unreadable.out, /effective:\s+none: the stored value is not valid/)
+  const dry = await run('set', ['--key', 'cart_duty_daily_call_budget', '--value', '5', ...SET])
+  assert.match(dry.out, /has no settings screen/)
+})
+
+test('the cart provider setting keys are the ones the readers use', async () => {
+  const cart = await import('../lib/domain/cart/settings')
+  const calcurates = await import('../lib/connectors/calcurates/rates-client')
+  const dutify = await import('../lib/connectors/dutify/landed-cost-client')
+  const shipping = await import('../lib/domain/cart/providers/calcurates-shipping')
+  const duty = await import('../lib/domain/cart/providers/dutify-duty')
+  for (const key of [
+    ...Object.values(cart.CART_DUTY_SETTINGS), calcurates.SHIPPING_BUDGET_SETTING, shipping.SHIPPING_TIMEOUT_SETTING, duty.DUTY_TIMEOUT_SETTING,
+    dutify.DUTY_BUDGET_SETTING, dutify.DUTY_ALERT_SETTING,
+  ]) assert.ok(findSwitch(key), key)
 })

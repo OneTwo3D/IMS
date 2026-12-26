@@ -135,6 +135,8 @@ export default async function ProductDetailPage({
     ['Weight', product.weight != null ? String(product.weight) : dash],
     ['Dimensions (W x H x D cm)', dims.some((d) => d != null) ? dims.map((d) => d ?? '?').join(' x ') : dash],
     ['Oversell allowed', product.oversellAllowed ? 'Yes' : 'No'],
+    ['Webshop pre-order', product.webshopPreorder ? 'Yes' : 'No'],
+    ['Sold free of charge', canSeeStockValue ? (product.soldFree ? 'Yes' : 'No') : dash],
     ['Lead time', `${product.leadTimeDays ?? product.observedLeadTimeDays ?? 14} days`],
   ]
 
@@ -240,6 +242,8 @@ export default async function ProductDetailPage({
                 taxCategory: product.taxCategory,
                 stockUnit: product.stockUnit,
                 oversellAllowed: product.oversellAllowed,
+                webshopPreorder: product.webshopPreorder,
+                soldFree: product.soldFree ?? undefined,
                 active: product.active,
                 lifecycleStatus: product.lifecycleStatus,
                 leadTimeDays: product.leadTimeDays,
@@ -249,6 +253,7 @@ export default async function ProductDetailPage({
               productCategories={productCategories}
               supplierOptions={supplierOptions}
               inline
+              canEditPrices={canSeeStockValue}
             />
           </Card>
           ) : (

@@ -522,6 +522,21 @@ All reset options require a typed confirmation to prevent accidental data loss.
 
 If you need to change the organisation base currency after setup, use a database reset and reconfigure the system from scratch.
 
+### Cart engine (built, switched off)
+
+IMS has two switches for its own cart engine, which will price a basket in IMS. Both are **off**. While they are off the pages **Cart test quote** and **Cart comparison** do not exist and the jobs `cart-comparison`, `cart-expiry` and `cart-checkout-recovery` do nothing. To put the comparison to work, an administrator follows `docs/ops/cart-comparison-rollout.md`.
+
+- `cart_engine_enabled` (off by default): the cart engine itself.
+- `cart_comparison_enabled` (off by default): the comparison of the engine's quotes with shop orders. It can only be turned on while `cart_engine_enabled` is on, and `cart_engine_enabled` cannot be turned off while it is on.
+
+Both are administrator switches with no settings screen: they are set on the server with `npm run settings:set ... --yes --confirm-admin`.
+
+The cart engine reads `cart_currency_surcharges` (default `{}`). Shop prices are kept in the base currency (GBP); a price in another currency is the GBP price converted at the day's exchange rate, plus that currency's **surcharge**, a percentage. The value is a JSON object of currency code to percentage written as text, for example `{"EUR":"2","USD":"2","NOK":"2"}`. A currency that is not named has no surcharge. Each code is three capital letters and not the base currency (GBP); each percentage is from 0 to 20 with at most 2 decimals. If the stored value does not follow these rules, no currency except the base currency (GBP) can be priced. The surcharge changes shop prices only: it never changes the accounting exchange rate, invoices, Xero or stock values. There is no screen for this setting yet; it is set on the server with `npm run settings:set` (below).
+
+The cart engine also reads `cart_free_shipping_methods` (default `[]`): a JSON array of the free shipping methods, each with `id` (as the shop writes it on an order, for example `free_shipping:127`), `labels` (`en`, `de`, `fr`, `es`), `courierKey` (the courier service that sends a free order, or `null`), `countries` (two-letter codes, or `["*"]` for every country no other method names), `requires` (`none`, `coupon`, `min_amount`, `either` or `both`), `minAmount` (GBP as text, compared including VAT; needed for `min_amount`, `either` and `both`, otherwise it may be `null`) and `ignoreDiscounts` (`true`: compared before discounts). No two methods may share an id or a country. A stored value that does not follow these rules is treated as not known, not as "no free shipping". Do not fill it until the translated labels and the courier service are known. While the cart engine is off (`cart_engine_enabled`), nothing uses this setting; while it is on, the test quote and the comparison with shop orders use it. No checkout or shop does.
+
+Both values are set with `npm run settings:set -- --key <key> --value '<JSON>' --by <name> --reason "<text>" --yes --confirm-admin`; without `--yes` it is a dry run. The value is checked by the same rules that read it, an invalid one is refused and nothing is written, and it is stored written out again from what was read (so a key given twice keeps the last value). `npm run settings:get -- --key <key>` shows it and says when the stored value cannot be read.
+
 ### Cron jobs
 
 The system relies on scheduled jobs to keep external systems in sync and to maintain data hygiene. They are managed on **Settings > System > Scheduler**: each job has an on/off switch and a frequency, grouped by area (System, WooCommerce, Xero, Mintsoft and WMS groups only appear when that plugin is on). Change what you need and press **Save & Apply**; the system writes the schedule into the server's crontab. Each cron endpoint requires the `CRON_SECRET` bearer header in the request.
@@ -569,6 +584,9 @@ Defaults are what the Scheduler shows until you change them. "On" means switched
 | `/api/cron/wms-order-status` | Refresh cached WMS order statuses that power the sales-list status chips | Every 15 min | Off |
 | `/api/cron/wms-order-reconcile` | Daily order-level check of IMS against the WMS (orders never pushed, deleted in the WMS, cancelled but still active there) | Daily at 05:30 | Off |
 | `/api/cron/wms-watchdog` | Hourly checks for purchase-order receipts overdue with no warehouse booking, and warehouse bindings whose stock sync went quiet; alerts administrators once per breach | Hourly (at :15) | On |
+| `/api/cron/cart-comparison` | Price new store orders with the cart engine and record how the amounts differ. For testing the engine; does nothing unless the cart engine and its comparison are both switched on | Hourly (at :17) | Off |
+| `/api/cron/cart-checkout-recovery` | Finish webshop payments, orders and captures that were interrupted, end checkouts whose time has passed, and notify the administrators of those that need a check. Does nothing unless the cart engine is switched on | Every 5 minutes | Off |
+| `/api/cron/cart-expiry` | Expire old webshop baskets, remove their contact details and addresses, and delete them 30 days later. Does nothing unless the cart engine is switched on | Daily at 03:23 | Off |
 | `/api/cron/email-outbox` | Send queued emails | Hourly | Not in the Scheduler list; schedule it from the server's own cron |
 | `/api/cron/hs-classify` | Background HS-code classification sweep | Every 15-30 min | Not in the Scheduler list; schedule it from the server's own cron |
 

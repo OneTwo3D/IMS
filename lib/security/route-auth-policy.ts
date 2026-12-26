@@ -8,6 +8,7 @@ export type ApiRouteAccess =
   | 'xero-oauth'
   | 'internal-dev-only'
   | 'mobile-device'
+  | 'shop-service'
 
 export type ApiRoutePolicyEntry = {
   access: ApiRouteAccess
@@ -242,6 +243,18 @@ export const apiRouteAuthPolicy = {
   '/api/backup/upload-remote': {
     access: 'admin-fresh',
     reason: 'Remote backup upload is restricted through requireApiFreshAdmin.',
+  },
+  '/api/cron/cart-checkout-recovery': {
+    access: 'cron-secret',
+    reason: 'Cron endpoint guarded by verifyCron.',
+  },
+  '/api/cron/cart-comparison': {
+    access: 'cron-secret',
+    reason: 'Cron endpoint guarded by verifyCron.',
+  },
+  '/api/cron/cart-expiry': {
+    access: 'cron-secret',
+    reason: 'Cron endpoint guarded by verifyCron.',
   },
   '/api/cron/accounting-daily-batch': {
     access: 'cron-secret',
@@ -620,6 +633,46 @@ export const apiRouteAuthPolicy = {
     access: 'authenticated',
     reason: 'Requires an authenticated admin, finance, or manager role before serving uploaded invoice PDFs.',
   },
+  '/api/shop/v1/carts/[id]/checkout': {
+    access: 'shop-service',
+    reason: 'Shop API: shop service credential (shopRoute) and the basket owner header, else 404; prices one basket, holds its stock and freezes a checkout.',
+  },
+  '/api/shop/v1/checkouts/[id]': {
+    access: 'shop-service',
+    reason: 'Shop API: shop service credential (shopRoute) and the owner header of its basket, else 404; reads the state of one checkout.',
+  },
+  '/api/shop/v1/checkouts/[id]/complete': {
+    access: 'shop-service',
+    reason: 'Shop API: shop service credential (shopRoute) and the owner header of its basket, else 404; makes the sales order of a paid checkout.',
+  },
+  '/api/shop/v1/checkouts/[id]/pay': {
+    access: 'shop-service',
+    reason: 'Shop API: shop service credential (shopRoute) and the owner header of its basket, else 404; asks the payment provider to take the amount of one checkout.',
+  },
+  '/api/shop/v1/payments/dummy/notify': {
+    access: 'public-webhook',
+    reason: 'Public: the test payment provider calls it without a credential; its HMAC signature over the raw body is verified, 404 while cart_engine_enabled is off and on a production or undeclared instance, rate limited by sender only where a trusted proxy gives the address (without one there is no limit in the IMS).',
+  },
+  '/api/shop/v1/carts': {
+    access: 'shop-service',
+    reason: 'Shop API: authenticated by the shop service credential (shopRoute), 404 while cart_engine_enabled is off; creates a basket, for a guest or for the customer the webshop names.',
+  },
+  '/api/shop/v1/carts/[id]': {
+    access: 'shop-service',
+    reason: 'Shop API: shop service credential (shopRoute) and the basket owner header, else 404; reads and changes one basket with its contact data and addresses.',
+  },
+  '/api/shop/v1/carts/[id]/lines': {
+    access: 'shop-service',
+    reason: 'Shop API: shop service credential (shopRoute) and the basket owner header, else 404; replaces the lines of one basket.',
+  },
+  '/api/shop/v1/carts/[id]/quote': {
+    access: 'shop-service',
+    reason: 'Shop API: shop service credential (shopRoute) and the basket owner header, else 404; prices one basket, which can ask billed providers, and writes nothing.',
+  },
+  '/api/shop/v1/meta': {
+    access: 'shop-service',
+    reason: 'Shop API: authenticated by the shop service credential (shopRoute), 404 while cart_engine_enabled is off; the enabled currencies and the hold time, no customer data.',
+  },
   '/api/webhooks/mintsoft/asn-booked-in': {
     access: 'public-webhook',
     reason: 'Public Mintsoft webhook endpoint; verifies plugin enablement, shared signature, and fresh signed timestamp.',
@@ -646,6 +699,7 @@ export const apiRouteAccessValues = [
   'xero-oauth',
   'internal-dev-only',
   'mobile-device',
+  'shop-service',
 ] as const satisfies readonly ApiRouteAccess[]
 
 export function getApiRoutePolicy(route: string): ApiRoutePolicyEntry | undefined {

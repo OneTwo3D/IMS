@@ -94,9 +94,9 @@ export async function findUnbookedOrders(
     id: true,
     orderNumber: true,
     externalOrderNumber: true,
-    lines: { select: { id: true, orderId: true, productId: true, externalFeeItemId: true, qty: true, product: { select: { type: true } } } },
+    lines: { select: { id: true, orderId: true, productId: true, externalFeeItemId: true, wclcFeeKind: true, qty: true, product: { select: { type: true } } } },
   } satisfies Prisma.SalesOrderSelect
-  const confirmed = async (where: Prisma.SalesOrderWhereInput, blocks: (lines: Array<{ id: string; qty: unknown; productId: string | null; externalFeeItemId: number | null; product: { type: string } | null }>, refunded: Map<string, Prisma.Decimal>) => boolean) => {
+  const confirmed = async (where: Prisma.SalesOrderWhereInput, blocks: (lines: Array<{ id: string; qty: unknown; productId: string | null; externalFeeItemId: number | null; wclcFeeKind: string | null; product: { type: string } | null }>, refunded: Map<string, Prisma.Decimal>) => boolean) => {
     const ids = (await db.salesOrder.findMany({ where: { AND: [closed, where] }, select: { id: true } })).map((order) => order.id)
     const hits: UnbookedOrder[] = []
     for (let at = 0; at < ids.length; at += NOTHING_TO_SHIP_PAGE) {

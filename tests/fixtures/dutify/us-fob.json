@@ -1,0 +1,214 @@
+{
+  "data": {
+    "id": "b1c22fe7-a451-4e87-a321-c5c7521fdb84",
+    "type": "landed_cost_result",
+    "attributes": {
+      "created_at": "2026-07-30T10:03:00.665Z",
+      "description": "IMS cart engine",
+      "export_country_name": "United Kingdom",
+      "import_country_name": "USA",
+      "import_state": "CA",
+      "import_type": "private",
+      "mode_of_transport": "courier",
+      "currency_code": "USD",
+      "shipping_total": "32.8",
+      "insurance_total": "0.0",
+      "duty_total": "0.0",
+      "excise_total": "0.0",
+      "handling_fee_total": "0.0",
+      "sales_tax_total": "0.0",
+      "additional_tax_and_charges_total": "75.51",
+      "combined_duties_total": "75.51",
+      "landed_cost_total": "302.5"
+    },
+    "relationships": {
+      "line_items": {
+        "data": [
+          {
+            "id": "6479696",
+            "type": "landed_cost_result_item"
+          }
+        ]
+      },
+      "additional_tax_and_charges_items": {
+        "data": [
+          {
+            "id": "1998930",
+            "type": "additional_tax_and_charge"
+          },
+          {
+            "id": "1998931",
+            "type": "additional_tax_and_charge"
+          },
+          {
+            "id": "1998932",
+            "type": "additional_tax_and_charge"
+          }
+        ]
+      },
+      "notes": {
+        "data": [
+          {
+            "id": "20195876",
+            "type": "calculation_note"
+          },
+          {
+            "id": "20195877",
+            "type": "calculation_note"
+          },
+          {
+            "id": "20195878",
+            "type": "calculation_note"
+          },
+          {
+            "id": "20195879",
+            "type": "calculation_note"
+          }
+        ]
+      }
+    }
+  },
+  "included": [
+    {
+      "id": "20195871",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "25% Section 301 tariff on goods originating from China",
+        "category": "additional_tax"
+      }
+    },
+    {
+      "id": "20195872",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "12.5% Section 301 forced-labor tariff on foreign-origin items",
+        "category": "additional_tax"
+      }
+    },
+    {
+      "id": "20195873",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "0.0% Sales Tax",
+        "category": "sales_tax"
+      }
+    },
+    {
+      "id": "20195874",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "Dutify does not include sales tax on landed cost calculations to the US as sales tax is not collected at the time of import. However, Customs and Border Protection make import declarations available to state tax representatives so importers should file with their local tax authority.",
+        "category": "sales_tax"
+      }
+    },
+    {
+      "id": "20195875",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "Duty is 0.0%.",
+        "category": "general"
+      }
+    },
+    {
+      "id": "6479696",
+      "type": "landed_cost_result_item",
+      "attributes": {
+        "origin_country_name": "China",
+        "certificate_of_origin": false,
+        "product_title": "3D printer extruder hotend assembly",
+        "product_classification_name": "3D Printer Parts (for metals)",
+        "hs_code": "8485909000",
+        "item_quantity": 1,
+        "external_id": "ref-us-1",
+        "currency_code": "USD",
+        "item_value": "194.19",
+        "total_value": "194.19"
+      },
+      "relationships": {
+        "notes": {
+          "data": [
+            {
+              "id": "20195871",
+              "type": "calculation_note"
+            },
+            {
+              "id": "20195872",
+              "type": "calculation_note"
+            },
+            {
+              "id": "20195873",
+              "type": "calculation_note"
+            },
+            {
+              "id": "20195874",
+              "type": "calculation_note"
+            },
+            {
+              "id": "20195875",
+              "type": "calculation_note"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "20195876",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "This import exceeds the US$0.00 duty de minimis.",
+        "category": "general"
+      }
+    },
+    {
+      "id": "20195877",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "Merchandise Processing Fee (MPF) - Informal Entry by Air",
+        "category": "additional_charge"
+      }
+    },
+    {
+      "id": "20195878",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "This import exceeds the US$0.00 Sales Tax de minimis.",
+        "category": "general"
+      }
+    },
+    {
+      "id": "20195879",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "Your shipping carrier may charge additional handling or clearance fees. Contact your carrier for more information.",
+        "category": "general"
+      }
+    },
+    {
+      "id": "1998930",
+      "type": "additional_tax_and_charge",
+      "attributes": {
+        "name": "Merchandise Processing Fee (MPF) - Informal Entry by Air",
+        "currency_code": "USD",
+        "total_value": "2.69"
+      }
+    },
+    {
+      "id": "1998931",
+      "type": "additional_tax_and_charge",
+      "attributes": {
+        "name": "25% Section 301 tariff on goods originating from China",
+        "currency_code": "USD",
+        "total_value": "48.55"
+      }
+    },
+    {
+      "id": "1998932",
+      "type": "additional_tax_and_charge",
+      "attributes": {
+        "name": "12.5% Section 301 forced-labor tariff on foreign-origin items",
+        "currency_code": "USD",
+        "total_value": "24.27"
+      }
+    }
+  ]
+}

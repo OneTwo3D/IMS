@@ -72,7 +72,8 @@ echo json_encode(['out' => $out, 'defined' => DONOTCACHEPAGE, 'actions' => $GLOB
 test('the filter is registered on rest_post_dispatch with the request, every GET route is in the filtered namespace, and the PDF output marks itself before exit', () => {
   assert.match(PHP, /^add_filter\('rest_post_dispatch', 'oti_never_cache_signed_reads', 10, 3\);$/m)
   const gets = [...PHP.matchAll(/register_rest_route\(([A-Z_]+), '([^']+)', \[\s*'methods'\s*=>\s*'GET'/g)]
-  assert.deepEqual(gets.map((m) => [m[1], m[2]]), [['OTI_FX_NAMESPACE', '/aelia-rates'], ['OTI_FX_NAMESPACE', '/invoice-pdf/(?P<order_id>\\d+)'], ['OTI_FX_NAMESPACE', '/incumbents']])
+  assert.deepEqual(gets.map((m) => [m[1], m[2]]), [['OTI_FX_NAMESPACE', '/aelia-rates'], ['OTI_FX_NAMESPACE', '/invoice-pdf/(?P<order_id>\\d+)'], ['OTI_FX_NAMESPACE', '/incumbents'],
+    ...['discount-rules', 'customer-roles', 'fixed-price-products', 'catalogue-map'].map((r) => ['OTI_FX_NAMESPACE', `/cart-reference/${r}`])])
   assert.match(phpFunction('oti_proxy_invoice_pdf'), /oti_mark_response_uncacheable\(null[\s\S]*echo \$pdf;\s*exit;/)
 })
 

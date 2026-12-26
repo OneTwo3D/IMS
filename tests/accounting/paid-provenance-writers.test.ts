@@ -124,6 +124,7 @@ test('[o3d-psrx r2] EVERY writer of SalesOrder.paidAt names unregisteredPaidAt i
   const files = new Set(writers.map((w) => w.file))
   for (const expected of [
     'app/actions/sales.ts',                                 // markSalesOrderPaid, addPayment, receipt removal
+    'lib/domain/cart/checkout/complete.ts',                 // a webshop checkout's order, paid when it is written
     'lib/connectors/woocommerce/sync/order-import.ts',      // the initial import AND the paid-later update
     'lib/connectors/xero/payment-poller.ts',                // forward pass + the reversal's clear
     'lib/connectors/xero/payment-reconcile.ts',             // the backlog sweep

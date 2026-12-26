@@ -199,7 +199,8 @@ Click **New Product** to open the product form. (On an existing product, in edit
 | **Cost Price** | The default purchase cost (overridden by FIFO layers once stock is received). |
 | **Sell Price** | The default selling price. |
 | **Stock Unit** | The unit of measure (e.g. each, kg, metre). |
-| **Oversell** | Whether the product may be sold when available stock is zero. |
+| **Oversell** | Whether an order in IMS may be backordered when available stock is zero. The webshop does not read it. |
+| **Webshop pre-order** | Whether the webshop still sells the product, as a pre-order, when it is sold out. |
 | **Image URL** | A link to the product image, displayed on the product detail page and in PDFs. |
 
 

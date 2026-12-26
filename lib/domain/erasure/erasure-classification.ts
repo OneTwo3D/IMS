@@ -114,6 +114,18 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   },
   // o3d-iil0b: which returns-inbox arrival (and how many of its units) a refund adopted. Ids and a quantity only.
   SalesOrderRefundInboxAdoption: { erased: [], notPersonal: ['refundId', 'inboxId'], retained: {} },
+  // A shop basket and its lines. No relation to Customer (`customerId` is a plain column), so both are listed by name in the schema test. The contact
+  // data, the addresses and the codes are a person's; `guestTokenHash` is a hash of a random token, or `erased:<random id>`, which names nobody.
+  Cart: { erased: ['vatNumber', 'eori', 'contactName', 'contactEmail', 'contactPhone', 'shipTo', 'billTo', 'codes'], notPersonal: ['id', 'customerId', 'guestTokenHash', 'channel', 'currency', 'customerType', 'shippingOptionId'], retained: {} },
+  CartLine: { erased: [], notPersonal: ['id', 'cartId', 'productId'], retained: {} },
+  // A checkout of a basket and the stock it holds. `frozenInput` is what the person entered. `frozenQuote` is kept: it holds products, amounts, ids and
+  // codes of the engine, and no name, address, e-mail, phone, business identifier or coupon code (tests/db/cart-checkout-start.test.ts).
+  CartCheckout: { erased: ['frozenInput'], notPersonal: ['id', 'cartId', 'frozenQuote', 'quoteHash', 'currency', 'paymentProvider', 'paymentReference', 'captureState', 'salesOrderId', 'lastErrorCode', 'couponCodes', 'businessIdCheckedById'], retained: {} },
+  CartStockHold: { erased: [], notPersonal: ['id', 'checkoutId', 'productId'], retained: {} },
+  // Cart comparison results. `parts` holds amounts and `trace` holds SKUs, amounts, ids and codes only (an allowlist, lib/domain/cart/comparison/
+  // trace-redaction.ts, whose tests prove that no name, address, e-mail, VAT number or coupon code gets through); `marks` holds code words
+  // and `shopMarkup` the currency plugin's markup (a percentage or number, `none` or `unreadable`).
+  CartComparisonResult: { erased: [], notPersonal: ['id', 'salesOrderId', 'kind', 'status', 'cause', 'skipReason', 'region', 'currency', 'parts', 'marks', 'shopMarkup', 'wooScheme', 'imsScheme', 'trace'], retained: {} },
   // CRM customer identity: the insert-only merge / unmerge audit. Ids only (the pair of customer ids and the staff user who decided); no name, email or free text,
   // so there is nothing to erase, and the rows are KEPT by an erasure (the audit trail of who was joined to whom must survive). No foreign keys: it is reached by id.
   CustomerMergeEvent: { erased: [], notPersonal: ['customerId', 'otherCustomerId', 'decidedByUserId'], retained: {} },

@@ -943,6 +943,7 @@ const NOT_CARRIED: Record<string, string> = {
   WC_ADMISSION_REFUSAL_TTL_DAYS: 'optional tuning knob (days before a status-only WooCommerce admission refusal is retired, default 30); absent = the default, so a drop is harmless and no secret is involved',
   DB_TIER_ROOT: 'test-harness plumbing between scripts/run-db-tier.mjs and its census reporter (repo root to scan); never an install setting',
   DB_TIER_DIR: 'test-harness override of the census directory, used only by tests/scripts/db-tier-census.test.ts fixtures; never an install setting',
+  DB_TIER_SHARD: 'test-harness input: which part of a database tier to run (k/n), set by the CI workflow on its test step; never an install setting',
   DB_TIER_CENSUS_OUT: 'test-harness plumbing: the file the census reporter writes its verdict to; never an install setting',
   GITHUB_HEAD_REF: 'set by GitHub Actions on pull requests; read only by scripts/check-changelog-fragments.mjs in CI',
   LEGACY_UNTRUSTED_FORWARDED_FOR: 'temporary migration aid that RELAXES a default (trust the right-most X-Forwarded-For with no trusted proxies configured); deliberately not carried, so a re-run falls back to the strict default and the operator re-adds it knowingly',
@@ -982,6 +983,7 @@ const NOT_CARRIED: Record<string, string> = {
   WOO_URL: 'recorder tooling (scripts/record-woo-store.ts reads its own mode-600 env file, never the process environment of a deployment)',
   WOO_CONSUMER_KEY: 'recorder tooling (see WOO_URL)',
   WOO_CONSUMER_SECRET: 'recorder tooling (see WOO_URL)',
+  WOO_WEBHOOK_SECRET: 'recorder tooling (see WOO_URL)',
   // cutover tooling paths: written by the cutover scripts, not by an operator
   OTI_CRONTAB_LOCK_PATH: 'cutover tooling path', OTI_CRONTAB_LOCK_WAIT_MS: 'cutover tooling', OTI_CRON_LOG_PATH: 'cutover tooling path', OTI_CUTOVER_STATE_ROOT: 'cutover tooling path',
   // loosening settings whose absence TIGHTENS: dropping is fail-closed, the value stays in the backup

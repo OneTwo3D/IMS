@@ -112,6 +112,8 @@ export type ProductRow = {
   taxCategory: TaxCategory
   stockUnit: string
   oversellAllowed: boolean
+  webshopPreorder: boolean
+  soldFree: boolean | null // withheld (null) without inventory.prices, as the prices are
   active: boolean
   lifecycleStatus: ProductLifecycleStatus
   variantCount: number
@@ -338,6 +340,8 @@ export async function listProducts(params: {
     taxCategory: p.taxCategory,
     stockUnit: p.stockUnit,
     oversellAllowed: p.oversellAllowed,
+    webshopPreorder: p.webshopPreorder,
+    soldFree: canSeePrices ? p.soldFree : null,
     active: p.active,
     lifecycleStatus: p.lifecycleStatus,
     variantCount: p.variants.length,
@@ -576,6 +580,8 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
     taxCategory: p.taxCategory,
     stockUnit: p.stockUnit,
     oversellAllowed: p.oversellAllowed,
+    webshopPreorder: p.webshopPreorder,
+    soldFree: canSeePrices ? p.soldFree : null,
     active: p.active,
     lifecycleStatus: p.lifecycleStatus,
     variantCount: p.variants.length,
@@ -611,6 +617,8 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
       taxCategory: v.taxCategory,
       stockUnit: v.stockUnit,
       oversellAllowed: v.oversellAllowed,
+      webshopPreorder: v.webshopPreorder,
+      soldFree: canSeePrices ? v.soldFree : null,
       active: v.active,
       lifecycleStatus: v.lifecycleStatus,
       variantCount: 0,
@@ -765,6 +773,8 @@ export async function createProduct(
     taxCategory: (formData.get('taxCategory') as string) || 'STANDARD',
     stockUnit: (formData.get('stockUnit') as string) || 'pcs',
     oversellAllowed: formData.get('oversellAllowed') === 'true',
+    webshopPreorder: formData.has('webshopPreorder') ? formData.get('webshopPreorder') === 'true' : undefined,
+    soldFree: formData.has('soldFree') ? formData.get('soldFree') === 'true' : undefined,
     imageUrl: formData.get('imageUrl') as string || null,
     widthCm: formData.get('widthCm') as string || null,
     heightCm: formData.get('heightCm') as string || null,
@@ -850,8 +860,10 @@ export async function createProduct(
         salePriceBase: canEditPrices && data.salePriceBase ? data.salePriceBase : null,
         salesPriceTaxInclusive: canEditPrices ? data.salesPriceTaxInclusive : false,
         taxCategory: canEditPrices ? data.taxCategory : 'STANDARD',
+        soldFree: canEditPrices && data.soldFree === true,
         stockUnit: data.stockUnit,
         oversellAllowed: data.oversellAllowed,
+        webshopPreorder: data.webshopPreorder === true,
         imageUrl: data.imageUrl || null,
         widthCm: data.widthCm || null,
         heightCm: data.heightCm || null,
@@ -936,6 +948,8 @@ export async function updateProduct(
     taxCategory: (formData.get('taxCategory') as string) || 'STANDARD',
     stockUnit: (formData.get('stockUnit') as string) || 'pcs',
     oversellAllowed: formData.get('oversellAllowed') === 'true',
+    webshopPreorder: formData.has('webshopPreorder') ? formData.get('webshopPreorder') === 'true' : undefined,
+    soldFree: formData.has('soldFree') ? formData.get('soldFree') === 'true' : undefined,
     imageUrl: formData.get('imageUrl') as string || null,
     widthCm: formData.get('widthCm') as string || null,
     heightCm: formData.get('heightCm') as string || null,
@@ -1119,10 +1133,12 @@ export async function updateProduct(
           salesPriceBase: data.salesPriceBase ? data.salesPriceBase : null,
           salePriceBase: data.salePriceBase ? data.salePriceBase : null,
           salesPriceTaxInclusive: data.salesPriceTaxInclusive,
+          ...(data.soldFree === undefined ? {} : { soldFree: data.soldFree }),
           taxCategory: data.taxCategory,
         } : {}),
         stockUnit: data.stockUnit,
         oversellAllowed: data.oversellAllowed,
+        ...(data.webshopPreorder === undefined ? {} : { webshopPreorder: data.webshopPreorder }),
         imageUrl: data.imageUrl || null,
         widthCm: data.widthCm || null,
         heightCm: data.heightCm || null,

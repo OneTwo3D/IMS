@@ -208,7 +208,7 @@ async function walkOnce<T extends { id: string }>(w: Walker, collection: WooColl
     w.requests += 1
     let response: WooPage
     try {
-      response = await w.port.get(collection, { ...extra, page: String(page), per_page: String(w.perPage), orderby: 'id', order: 'asc', _fields: extra._fields ?? FIELDS[collection] })
+      response = await w.port.get(collection, { ...extra, page: String(page), per_page: String(w.perPage), orderby: 'id', order: 'asc', _fields: extra._fields ?? FIELDS[collection as keyof typeof FIELDS] })
     } catch {
       throw new Stop('SOURCE_UNREADABLE')
     }

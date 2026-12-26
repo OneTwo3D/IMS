@@ -21,9 +21,8 @@ on:
     # spends a new generator and a new check — themselves things that rot — to save what the measured
     # cost below shows is not worth saving.
     #
-    # THE COST, MEASURED RATHER THAN ESTIMATED: on a successful run these jobs take 3m20s
-    # (fresh-db-drift) and 3m46s (db-backed-regressions), in parallel. Four minutes of CI on a PR is
-    # less than one missed lock regression.
+    # THE COST: these jobs take tens of minutes of runner time, run in parallel (the tests/db tier in
+    # parts, so that no one job reaches its time limit). That is less than one missed lock regression.
     #
     # WHY DOCUMENTATION IS STILL EXCLUDED: a Markdown-only change cannot alter what any of these
     # tests execute. `paths-ignore` skips the run only when EVERY changed file matches, so a PR that
@@ -191,10 +190,10 @@ jobs:
   #
   # The lesson is not "count the files again": a prose census goes stale silently. What enforces it
   # now is MECHANICAL and answers a RUNTIME question: `npm run test:db` runs scripts/run-db-tier.mjs,
-  # whose skip census (scripts/db-tier-census.mjs) fails the run unless every file in tests/db/ executed
-  # at least one test and skipped none. A NEW gated file that invents a variable this job does not set, or
-  # an edit that drops or renames the RUN_/REQUIRE_ pair, therefore turns this job red instead of skipping
-  # green. Two earlier SYNTACTIC guards were withdrawn for asking whether source text reads a gate.
+  # whose skip census (scripts/db-tier-census.mjs) fails the run unless every file it was to run (all
+  # of tests/db/, or with DB_TIER_SHARD that part of it) executed at least one test and skipped none.
+  # A NEW gated file that invents a variable this job does not set, or an edit that drops or renames the
+  # RUN_/REQUIRE_ pair, therefore turns this job red instead of skipping green. Two earlier SYNTACTIC guards were withdrawn for asking whether source text reads a gate.
   #
   # WHY A SIBLING JOB AND NOT MORE STEPS ON `fresh-db-drift`. Both were available; the deciding
   # facts are about the DATABASE and about what a red job means.
@@ -238,7 +237,16 @@ jobs:
   # connecting role CREATEDB and a route to the `postgres` maintenance database. The tier now needs
   # both: the four locale tests in `tests/db/reconciliation-void-mirror-contradictions.test.ts`
   # connect to `postgres`, CREATE an ICU `tr-TR` scratch database, migrate it and drop it.
-  db-backed-regressions:
+  #
+  # IN THREE PARTS. One database takes one test file at a time, and the whole tier that way no longer fits
+  # the time limit. Each part is its own job with its own service container and runs its share of the files
+  # (DB_TIER_SHARD). `db-backed-regressions` below is the one result: it passes only if every part passed.
+  # The matrix must list k/n for every k; tests/scripts/db-tier-census.test.ts pins it.
+  db-backed-regressions-part:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/3', '2/3', '3/3']
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -283,9 +291,9 @@ jobs:
           fi
           echo "url=${DATABASE_URL/@127.0.0.1:5432/@${ip}:5432}" >> "$GITHUB_OUTPUT"
       # `test:db` is scripts/run-db-tier.mjs: it sets RUN_DB_RETENTION_TESTS=1 and REQUIRE_DB_RETENTION_TESTS=1,
-      # runs tests/db/**, and then fails the run if any file executed nothing or skipped a test (the one
-      # named exception is in scripts/db-tier-census.mjs). The census, not the variable pair, is what stops a
-      # gate from hiding.
+      # runs this part of tests/db/**, and then fails the run if any of its files executed nothing or
+      # skipped a test (the one named exception is in scripts/db-tier-census.mjs). The census, not the
+      # variable pair, is what stops a gate from hiding.
       # tests/db/outbound-shadow-retention.test.ts runs a whole-table compaction and seeds every writer confirmation, so it refuses any database that is not
       # stamped disposable AND declared in IMS_CONCURRENCY_SCRATCH_DB (the concurrency tier's guard). `ims_ci` is a service container made for this job;
       # the stamp must follow `migrate deploy` (it refuses a database holding application data) and precede the suites.
@@ -298,4 +306,22 @@ jobs:
           # database through the published port, and re-pointing them would only add a way for the two
           # to disagree. It is the SUITES that need the route the affinity check can accept.
           DATABASE_URL: ${{ steps.direct-db.outputs.url }}
+          DB_TIER_SHARD: ${{ matrix.shard }}
         run: npm run test:db
+
+  db-backed-regressions:
+    needs: db-backed-regressions-part
+    # always(): a skipped job counts as a passing check, so this one must run and judge a failed, cancelled
+    # or skipped part itself.
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every part of the DB-backed suites to have passed
+        env:
+          PARTS_RESULT: ${{ needs.db-backed-regressions-part.result }}
+        run: |
+          if [ "$PARTS_RESULT" != "success" ]; then
+            echo "db-backed-regressions-part: ${PARTS_RESULT:-no result}" >&2
+            exit 1
+          fi

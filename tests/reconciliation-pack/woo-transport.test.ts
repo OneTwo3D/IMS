@@ -77,7 +77,7 @@ test('a full order and tax-rate walk over loopback is GET only, to the listed co
 })
 
 // [mutation: wooHopRefusal's method check removed]
-test('the hop gate refuses everything but a GET to one of three collections on the store origin with the listed parameters', () => {
+test('the hop gate refuses everything but a GET to a listed collection on the store origin with the listed parameters', () => {
   const base = new URL('https://shop.example')
   const hop = (url: string, method = 'GET', redirectCount = 0) => wooHopRefusal(base, { method, url: new URL(url), redirectCount })
   const good = 'https://shop.example/wp-json/wc/v3/orders?status=processing&page=1&per_page=100&orderby=id&order=asc&_fields=id,status,currency,total,date_created_gmt'
@@ -87,9 +87,9 @@ test('the hop gate refuses everything but a GET to one of three collections on t
   for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'get', '']) assert.equal(hop(good, method), 'method', method)
   assert.equal(hop(good, 'GET', 1), 'redirect')
   for (const url of [
-    'https://shop.example/wp-json/wc/v3/orders/12', 'https://shop.example/wp-json/wc/v3/orders/12/notes', 'https://shop.example/wp-json/wc/v3/orders/', 'https://shop.example/wp-json/wc/v3/coupons',
+    'https://shop.example/wp-json/wc/v3/orders/12', 'https://shop.example/wp-json/wc/v3/orders/12/notes', 'https://shop.example/wp-json/wc/v3/orders/', 'https://shop.example/wp-json/wc/v3/coupons/12',
     'https://shop.example/wp-json/wc/v3/customers', 'https://shop.example/wp-json/wc/v3/system_status', 'https://shop.example/wp-json/wc/v3', 'https://shop.example/wp-json/wc/v2/orders', 'https://shop.example/wp-json/wp/v2/users',
-    'https://shop.example/wp-json/wc/v3/orders/../customers', 'https://shop.example/wp-json/wc/v3/products/1/variations', 'https://shop.example/wp-json/wc/v3/Orders', 'https://shop.example/other', 'https://shop.example/',
+    'https://shop.example/wp-json/wc/v3/orders/../customers', 'https://shop.example/wp-json/wc/v3/products/1/variations', 'https://shop.example/wp-json/wc/v3/shipping/zones/1', 'https://shop.example/wp-json/wc/v3/shipping/zones/1/methods/2', 'https://shop.example/wp-json/wc/v3/shipping_methods', 'https://shop.example/wp-json/wc/v3/Orders', 'https://shop.example/other', 'https://shop.example/',
   ]) assert.equal(hop(url), 'path', url)
   for (const url of [
     'https://shop.example/wp-json/wc/v3/orders?context=edit', 'https://shop.example/wp-json/wc/v3/orders?consumer_key=x', 'https://shop.example/wp-json/wc/v3/orders?_method=DELETE', 'https://shop.example/wp-json/wc/v3/orders?status=a&status=b',
@@ -282,4 +282,35 @@ test('requestedFields and projectToRequested, directly', () => {
   assert.equal(typeof projectToRequested({ id: 1, billing: {} }, want), 'symbol')
   // a non-object row is not this function's to judge (the parsers refuse it)
   assert.deepEqual(projectToRequested([1, 'x', null], want), [1, 'x', null])
+})
+
+test('coupons and shipping/zones are allowed GET collections', () => {
+  const base = new URL('https://shop.example')
+  const hop = (path: string) => wooHopRefusal(base, { method: 'GET', url: new URL(`https://shop.example/wp-json/wc/v3/${path}`), redirectCount: 0 })
+  for (const path of ['coupons?code=a&_fields=id', 'shipping/zones?_fields=id,order', 'shipping/zones/0/locations', 'shipping/zones/13/methods']) assert.equal(hop(path), null, path)
+})
+
+test('POST, PUT and DELETE to coupons are refused', () => {
+  const base = new URL('https://shop.example')
+  for (const method of ['POST', 'PUT', 'DELETE']) {
+    for (const path of ['coupons', 'shipping/zones', 'shipping/zones/13/methods']) {
+      assert.equal(wooHopRefusal(base, { method, url: new URL(`https://shop.example/wp-json/wc/v3/${path}`), redirectCount: 0 }), 'method', `${method} ${path}`)
+    }
+  }
+})
+
+test('the code parameter is allowed on coupons only', () => {
+  const base = new URL('https://shop.example')
+  const hop = (path: string) => wooHopRefusal(base, { method: 'GET', url: new URL(`https://shop.example/wp-json/wc/v3/${path}`), redirectCount: 0 })
+  assert.equal(hop('coupons?code=a%20b%26c'), null, 'a code may hold characters no other parameter may')
+  for (const path of ['orders?code=a', 'products?code=a', 'shipping/zones?code=a', 'coupons?code=', 'coupons?code=a&code=b', `coupons?code=${'a'.repeat(129)}`, 'coupons?code=a%0Ab', 'coupons?search=a']) assert.equal(hop(path), 'parameter', path)
+})
+
+test('a long _fields list is sent, other parameters stay short', async () => {
+  const rig = await double((_req, res) => json(res, []))
+  const port = portFor(rig)
+  const fields = Array.from({ length: 30 }, (_, i) => `field_number_${i}`).join(',')
+  assert.ok((await port.get('coupons', { code: 'test-code', _fields: fields })).ok)
+  assert.equal(wooHopRefusal(new URL('https://shop.example'), { method: 'GET', url: new URL(`https://shop.example/wp-json/wc/v3/coupons?_fields=${'a'.repeat(513)}`), redirectCount: 0 }), 'parameter')
+  assert.equal(rig.seen.length, 1)
 })

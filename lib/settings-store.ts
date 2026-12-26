@@ -93,6 +93,9 @@ export const RETIRED_CREDENTIAL_SETTING_KEYS: readonly string[] = [
 
 export const SENSITIVE_SETTING_KEYS = new Set([
   'backup_s3_secret_key',
+  'calcurates_website_key', // the Calcurates website key (lib/connectors/calcurates/rates-client.ts)
+  'dutify_api_key', // the Dutify API key (lib/connectors/dutify/landed-cost-client.ts)
+  'cart_dummy_payment_secret', // signs the notifications of the dummy payment provider (lib/domain/cart/providers/dummy-payment.ts)
   'backup_sftp_password',
   'backup_sftp_private_key',
   'email_smtp_pass',

@@ -9,8 +9,13 @@ import {
   writeSwitch,
   adminRefusal,
   crossKeyRefusal,
+  type SwitchDefinition,
   type SwitchWriteClient,
 } from '@/lib/domain/settings/system-switches'
+import { CART_FREE_SHIPPING_METHODS_KEY, parseFreeShippingMethods } from '@/lib/domain/cart/quote/free-shipping'
+import { parseEuFeeSettings } from '@/lib/domain/cart/quote/steps/duty-fees'
+import { CART_EU_FEE_SETTINGS_KEY } from '@/lib/domain/cart/settings'
+import { CART_CURRENCY_SURCHARGES_KEY, parseSurcharges } from '@/lib/domain/cart/quote/shop-rate'
 
 /**
  * `npm run settings:get -- --key <k>`   read only: the stored value, the default, the last audit entry and who wrote it.
@@ -21,12 +26,24 @@ import {
  * The Mintsoft supplier switches are ADMIN with a fresh sign-in in the screen. A shell has no session, so ADMIN authority is ASSUMED from shell
  * access, and writing one needs --confirm-admin as well as --yes; the audit entry records the operator (--by) and that ADMIN was assumed.
  *
+ * The JSON-valued settings are checked by their readers' own parsers and stored as parsed and written out again.
+ *
  * Only the allowlisted system-managed switches in lib/domain/settings/system-switches.ts; credentials are refused. Never prints a secret.
  * Exit codes: 0 ok, 3 usage or refused input, 5 failed.
  */
 
 type Logger = Pick<typeof console, 'log' | 'error'>
-type CliDb = SwitchWriteClient & Parameters<typeof readSwitch>[0]
+type CliDb = SwitchWriteClient & Parameters<typeof readSwitch>[0] & { organisation?: unknown }
+
+/** The reader's parser of each JSON-valued setting. A key without one here has every value refused. */
+async function jsonParser(def: SwitchDefinition, db: CliDb): Promise<((value: string) => boolean) | undefined> {
+  if (def.key === CART_EU_FEE_SETTINGS_KEY) return (value) => parseEuFeeSettings(value).ok
+  if (def.key === CART_FREE_SHIPPING_METHODS_KEY) return (value) => parseFreeShippingMethods(value).ok
+  if (def.key !== CART_CURRENCY_SURCHARGES_KEY) return undefined
+  const { resolveBaseCurrencyCode } = await import('@/lib/base-currency')
+  const baseCurrency = await resolveBaseCurrencyCode(db as unknown as Parameters<typeof resolveBaseCurrencyCode>[0])
+  return (value) => parseSurcharges(value, baseCurrency).ok
+}
 
 export type SettingsCliOptions = {
   mode: 'get' | 'set'
@@ -77,9 +94,12 @@ export async function runSettingsCli(options: SettingsCliOptions): Promise<numbe
   let reason = ''
   if (options.mode === 'set') {
     if (values.value === undefined) { stderr.error(usage); return 3 }
-    const valid = validateSwitchValue(def, values.value)
-    if (!valid.ok) { stderr.error(valid.error); return 3 }
-    proposed = valid.value
+    // A JSON value is checked further down: one of its parsers needs the base currency, from the database.
+    if (def.kind !== 'json') {
+      const valid = validateSwitchValue(def, values.value)
+      if (!valid.ok) { stderr.error(valid.error); return 3 }
+      proposed = valid.value
+    }
     by = (values.by ?? '').trim()
     reason = (values.reason ?? '').trim()
     if (!by || by.length > SWITCH_BY_MAX || by.includes('@')) { stderr.error(`--by must be a name (1-${SWITCH_BY_MAX} characters, not an e-mail address).`); return 3 }
@@ -95,11 +115,17 @@ export async function runSettingsCli(options: SettingsCliOptions): Promise<numbe
 
   try {
     const db = options.db ?? ((await import('@/lib/db')).db as unknown as CliDb)
+    if (def.kind === 'json' && options.mode === 'set') {
+      const valid = validateSwitchValue(def, values.value!, await jsonParser(def, db))
+      if (!valid.ok) { stderr.error(valid.error); return 3 }
+      proposed = valid.value
+    }
     const current = await readSwitch(db, def)
     if (options.mode === 'get') {
+      const unreadable = def.kind === 'json' && current.stored !== null && !(await jsonParser(def, db))?.(current.stored)
       stdout.log(`${def.key}`)
       stdout.log(`  stored:    ${current.stored === null ? '(no row)' : current.stored}`)
-      stdout.log(`  effective: ${current.effective}`)
+      stdout.log(`  effective: ${unreadable ? 'none: the stored value is not valid, so the reader treats it as not known' : current.effective}`)
       stdout.log(`  default:   ${current.defaultValue}`)
       const a = current.lastAudit
       stdout.log(a
@@ -163,7 +189,7 @@ export async function runSettingsCli(options: SettingsCliOptions): Promise<numbe
     }
     if (def.adminOnly && yes && !confirmAdmin) { stderr.error(adminRefusal(def)); return 3 }
     if (!yes) {
-      if (def.adminOnly) stdout.log(`${def.key} is an ADMIN switch in the screen; writing it needs --yes --confirm-admin (ADMIN authority is assumed from shell access).`)
+      if (def.adminOnly) stdout.log(`${def.key} ${def.noScreen ? 'is an ADMIN setting and has no settings screen' : 'is an ADMIN switch in the screen'}; writing it needs --yes --confirm-admin (ADMIN authority is assumed from shell access).`)
       stdout.log(`Dry run. ${def.key}: current ${current.stored === null ? `(no row, default ${def.defaultValue})` : current.stored}, proposed ${proposed}${current.stored === proposed ? (def.turnOnInterlock === 'purchase-fx-bill-writer' && proposed === 'true' ? ' (no change; the checks passed, and --yes records an audit entry of the re-assertion)' : ' (no change)') : ''}.`)
       stdout.log(`By ${by}: ${reason}`)
       for (const line of advisories) stdout.log(line)

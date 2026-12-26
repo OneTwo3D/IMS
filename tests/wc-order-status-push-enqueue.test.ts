@@ -145,9 +145,12 @@ test('o3d-6ldlj (census): every WooCommerce-driven caller of the transition pass
 
 test('o3d-6ldlj (census): the manual action no longer fires an un-awaited, never-retried status push; its enqueue sites are the cancel, the hold and the hold release', () => {
   const src = readFileSync('app/actions/sales.ts', 'utf8')
-  // Absence checks are universal: nothing in this file may push a status directly any more.
-  assert.equal(src.includes('pushSalesOrderStatus'), false, 'no direct pushSalesOrderStatus left in sales.ts')
-  assert.equal(src.includes('shopping_status_push_failed'), false, 'and no log-and-forget failure path')
+  // Absence checks are universal: nothing in this file, or in the order creation and invoice queueing moved out of it, may push a status directly any more.
+  for (const file of ['app/actions/sales.ts', 'lib/domain/sales/order-creation.ts', 'lib/domain/sales/sales-invoice-queue.ts']) {
+    const text = readFileSync(file, 'utf8')
+    assert.equal(text.includes('pushSalesOrderStatus'), false, `no direct pushSalesOrderStatus left in ${file}`)
+    assert.equal(text.includes('shopping_status_push_failed'), false, `and no log-and-forget failure path in ${file}`)
+  }
   const sites = [...src.matchAll(/scheduleManualStatusPush\([^)]*\{[^}]*target:\s*'([A-Z_]+)'/g)].map((m) => m[1])
   assert.deepEqual(sites.sort(), ['CANCELLED', 'ON_HOLD', 'RELEASED_FROM_HOLD'], `the enqueue sites, found ${JSON.stringify(sites)}`)
   assert.equal([...src.matchAll(/attemptShoppingStatusPushAfterCommit\(/g)].length, 1, 'one post-commit attempt site')

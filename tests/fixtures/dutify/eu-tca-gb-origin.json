@@ -1,0 +1,126 @@
+{
+  "data": {
+    "id": "1a1cae23-b878-40b0-ae11-644940b75492",
+    "type": "landed_cost_result",
+    "attributes": {
+      "created_at": "2026-07-30T10:03:01.134Z",
+      "description": "IMS cart engine",
+      "export_country_name": "United Kingdom",
+      "import_country_name": "Germany",
+      "import_state": "",
+      "import_type": "private",
+      "mode_of_transport": "courier",
+      "currency_code": "EUR",
+      "shipping_total": "32.8",
+      "insurance_total": "0.0",
+      "duty_total": "0.0",
+      "excise_total": "0.0",
+      "handling_fee_total": "0.0",
+      "sales_tax_total": "37.98",
+      "additional_tax_and_charges_total": "0.0",
+      "combined_duties_total": "37.98",
+      "landed_cost_total": "237.9"
+    },
+    "relationships": {
+      "line_items": {
+        "data": [
+          {
+            "id": "6479697",
+            "type": "landed_cost_result_item"
+          }
+        ]
+      },
+      "additional_tax_and_charges_items": {
+        "data": []
+      },
+      "notes": {
+        "data": [
+          {
+            "id": "20195882",
+            "type": "calculation_note"
+          },
+          {
+            "id": "20195883",
+            "type": "calculation_note"
+          },
+          {
+            "id": "20195884",
+            "type": "calculation_note"
+          }
+        ]
+      }
+    }
+  },
+  "included": [
+    {
+      "id": "20195880",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "19.0% VAT",
+        "category": "sales_tax"
+      }
+    },
+    {
+      "id": "20195881",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "Duty free under EU\u2013UK Trade and Cooperation Agreement (TCA). The EU-UK Trade and Cooperation Agreement between the EU and the UK provides for zero tariffs and zero quotas on all goods that comply with the appropriate rules of origin. To benefit from preferential tariffs, you must hold proof that the goods comply with the rules of origin. Further information is available here: https://www.gov.uk/guidance/general-rules-to-determine-the-origin-your-products-for-trade-between-the-uk-and-eu",
+        "category": "general"
+      }
+    },
+    {
+      "id": "6479697",
+      "type": "landed_cost_result_item",
+      "attributes": {
+        "origin_country_name": "United Kingdom",
+        "certificate_of_origin": true,
+        "product_title": "3D printer extruder hotend assembly",
+        "product_classification_name": "3D Printer Parts (for metals)",
+        "hs_code": "8485909090",
+        "item_quantity": 1,
+        "external_id": "ref-tca-1",
+        "currency_code": "EUR",
+        "item_value": "167.12",
+        "total_value": "167.12"
+      },
+      "relationships": {
+        "notes": {
+          "data": [
+            {
+              "id": "20195880",
+              "type": "calculation_note"
+            },
+            {
+              "id": "20195881",
+              "type": "calculation_note"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "20195882",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "This import exceeds the \u20ac150.00 duty de minimis.",
+        "category": "general"
+      }
+    },
+    {
+      "id": "20195883",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "This import exceeds the \u20ac0.00 VAT de minimis.",
+        "category": "general"
+      }
+    },
+    {
+      "id": "20195884",
+      "type": "calculation_note",
+      "attributes": {
+        "note": "Your shipping carrier may charge additional handling or clearance fees. Contact your carrier for more information.",
+        "category": "general"
+      }
+    }
+  ]
+}

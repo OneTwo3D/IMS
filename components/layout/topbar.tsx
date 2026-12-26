@@ -72,6 +72,8 @@ const SECTION_TITLES: Array<{ prefix: string; title: string }> = [
   { prefix: '/purchase-orders', title: 'Purchase Orders' },
   { prefix: '/sales/contacts', title: 'Customers' },
   { prefix: '/sales/store-credit-warnings', title: 'Store-credit warnings' },
+  { prefix: '/sales/cart-quote', title: 'Cart test quote' },
+  { prefix: '/sales/cart-comparison', title: 'Cart comparison' },
   { prefix: '/sales/returns', title: 'Returns (RMA)' },
   { prefix: '/sales', title: 'Sales Orders' },
   { prefix: '/manufacturing', title: 'Manufacturing' },

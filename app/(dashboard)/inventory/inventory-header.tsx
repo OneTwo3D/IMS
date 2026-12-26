@@ -25,9 +25,11 @@ type Props = {
   supplierOptions: SupplierOption[]
   /** Pending HS code proposals; null when the user cannot edit products (no button). */
   hsReviewCount: number | null
+  /** May the person set prices? The new product form offers the price fields and the free-of-charge box by it. */
+  canEditPrices: boolean
 }
 
-export function InventoryHeader({ total, variableProducts, stockUnitOptions, productCategories, supplierOptions, hsReviewCount }: Props) {
+export function InventoryHeader({ total, variableProducts, stockUnitOptions, productCategories, supplierOptions, hsReviewCount, canEditPrices }: Props) {
   const hsReview = hsReviewButton(hsReviewCount)
   const router = useRouter()
   const [showCreate, setShowCreate] = useState(false)
@@ -109,6 +111,7 @@ export function InventoryHeader({ total, variableProducts, stockUnitOptions, pro
           supplierOptions={supplierOptions}
           onClose={() => setShowCreate(false)}
           title="New Product"
+          canEditPrices={canEditPrices}
         />
       )}
     </>

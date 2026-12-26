@@ -1,0 +1,252 @@
+{
+  "request": {
+    "promoCode": null,
+    "shipTo": {
+      "country": "GB",
+      "city": "Testford",
+      "contactName": null,
+      "companyName": "",
+      "contactPhone": "",
+      "regionCode": "",
+      "regionName": null,
+      "postalCode": "ZZ1 1ZZ",
+      "addressLine1": "1 Sample Road",
+      "addressLine2": "",
+      "vatNumber": null
+    },
+    "products": [
+      {
+        "quoteItemId": 70001,
+        "sku": "DEMO-HOTEND",
+        "price": 5.5,
+        "quantity": 2,
+        "weight": 0.35,
+        "origins": [
+          {
+            "origin": "3PL"
+          }
+        ],
+        "attributes": {
+          "sku": "DEMO-HOTEND",
+          "length": 12,
+          "width": 8,
+          "height": 5,
+          "date_created": 1700000000,
+          "date_modified": 1700000100,
+          "status": "publish",
+          "is_featured": false,
+          "catalog_visibility": "visible",
+          "price": 9.5,
+          "regular_price": 9.5,
+          "sale_price": 0,
+          "date_on_sale_from": null,
+          "date_on_sale_to": null,
+          "total_sales": 3,
+          "managing_stock": true,
+          "is_in_stock": true,
+          "backorders_allowed": false,
+          "is_backorder": false,
+          "low_stock_amount": null,
+          "is_sold_individually": false,
+          "purchase_note": "",
+          "virtual": false,
+          "downloadable": false,
+          "categories": [
+            4101,
+            4102
+          ],
+          "tags": [],
+          "shipping_class": "medium-items"
+        }
+      },
+      {
+        "quoteItemId": 70002,
+        "sku": "DEMO-FRAME",
+        "price": 21.25,
+        "quantity": 1,
+        "weight": 1.2,
+        "origins": [
+          {
+            "origin": "CBG"
+          }
+        ],
+        "attributes": {
+          "sku": "DEMO-FRAME",
+          "length": 40,
+          "width": 30,
+          "height": 6,
+          "date_created": 1700000000,
+          "date_modified": 1700000100,
+          "status": "publish",
+          "is_featured": false,
+          "catalog_visibility": "visible",
+          "price": 9.5,
+          "regular_price": 9.5,
+          "sale_price": 0,
+          "date_on_sale_from": null,
+          "date_on_sale_to": null,
+          "total_sales": 3,
+          "managing_stock": true,
+          "is_in_stock": true,
+          "backorders_allowed": false,
+          "is_backorder": false,
+          "low_stock_amount": null,
+          "is_sold_individually": false,
+          "purchase_note": "",
+          "virtual": false,
+          "downloadable": false,
+          "categories": [
+            4103
+          ],
+          "tags": [],
+          "shipping_class": "large-items"
+        }
+      }
+    ],
+    "customerGroup": "guest",
+    "estimate": false
+  },
+  "response": {
+    "origins": [
+      {
+        "origin": {
+          "id": 1,
+          "name": "Example warehouse one"
+        },
+        "products": [
+          {
+            "quoteItemId": 1,
+            "quantity": 2
+          }
+        ]
+      },
+      {
+        "origin": {
+          "id": 2,
+          "name": "Example warehouse two"
+        },
+        "products": [
+          {
+            "quoteItemId": 2,
+            "quantity": 1
+          }
+        ]
+      }
+    ],
+    "shippingOptions": {
+      "flatRates": [],
+      "freeShipping": [],
+      "tableRates": [
+        {
+          "id": 9001,
+          "name": "Example Post",
+          "displayName": null,
+          "success": true,
+          "priority": null,
+          "message": null,
+          "methods": [
+            {
+              "id": 8001,
+              "code": "m8001",
+              "name": "Example Post Tracked 24",
+              "displayName": null,
+              "additionalText": null,
+              "success": true,
+              "priority": null,
+              "message": null,
+              "rate": {
+                "cost": 7.15,
+                "currency": "GBP",
+                "tax": null,
+                "estimatedDeliveryDate": null
+              },
+              "trace": null
+            }
+          ]
+        },
+        {
+          "id": 9002,
+          "name": "Example Parcel",
+          "displayName": null,
+          "success": true,
+          "priority": null,
+          "message": null,
+          "methods": [
+            {
+              "id": 8002,
+              "code": "m8002",
+              "name": "Example Parcel Next Day",
+              "displayName": null,
+              "additionalText": null,
+              "success": true,
+              "priority": null,
+              "message": null,
+              "rate": {
+                "cost": 6.4,
+                "currency": "GBP",
+                "tax": null,
+                "estimatedDeliveryDate": null
+              },
+              "trace": null
+            },
+            {
+              "id": 8003,
+              "code": "m8003",
+              "name": "Example Parcel Saturday",
+              "displayName": null,
+              "additionalText": null,
+              "success": false,
+              "priority": null,
+              "message": "Not on this day",
+              "rate": null,
+              "trace": null
+            }
+          ]
+        }
+      ],
+      "carriers": [
+        {
+          "id": 501,
+          "providerCode": "example",
+          "carrierCode": "example",
+          "name": "Example Carrier",
+          "displayName": null,
+          "success": false,
+          "priority": null,
+          "message": null,
+          "trace": null,
+          "rates": [
+            {
+              "services": [
+                {
+                  "id": 601,
+                  "code": "s",
+                  "serviceCode": "X",
+                  "name": "Example Express",
+                  "displayName": null,
+                  "additionalText": [],
+                  "success": false,
+                  "priority": null,
+                  "message": null,
+                  "rate": null,
+                  "trace": null,
+                  "products": []
+                }
+              ],
+              "success": false,
+              "rate": null,
+              "message": null
+            }
+          ]
+        }
+      ],
+      "inStorePickups": [],
+      "rateShopping": [],
+      "mergedShippingOptions": [],
+      "cheapestMergedShippingOptions": []
+    },
+    "metadata": {
+      "deliveryDates": null
+    }
+  }
+}

@@ -1,6 +1,7 @@
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { SENSITIVE_SETTING_KEYS } from '@/lib/settings-store'
 import { COUPON_DISCOUNT_ENABLED_AT_KEY, COUPON_DISCOUNT_SWITCH_KEY, COUPON_RECLASS_JOURNALS_POSTED_KEY, COUPON_DEMO_CHECKS_PASSED_KEY } from '@/lib/domain/accounting/coupon-discount-shape'
+import { CART_TRANSPORT_MODES, isTransportMode, parseCountryList } from '@/lib/domain/settings/cart-setting-values'
 import { WMS_MERGE_CANDIDATE_MODES, WMS_MERGE_CANDIDATE_MODE_SETTING } from '@/lib/domain/wms/merge-candidate-mode'
 
 /**
@@ -14,6 +15,10 @@ import { WMS_MERGE_CANDIDATE_MODES, WMS_MERGE_CANDIDATE_MODE_SETTING } from '@/l
  * `=== 'true'`): `TRUE`, `1`, `yes` and a typo all read OFF, so this module refuses them instead of storing a value that would silently mean off.
  * The merge-candidate mode accepts the two values its screen accepts (`off`, `flag`; case and surrounding space ignored, stored lower case), and
  * refuses the reserved `hold`, which the reader would store-and-ignore.
+ *
+ * JSON VALUES. Two cart-engine settings are JSON documents. This module cannot import their parsers (nothing under `lib/` outside the cart engine may
+ * import it), so the command passes the key's own parser to `validateSwitchValue`; without one a JSON value is refused. What is stored is the parsed
+ * value written out again, so a key given twice cannot be stored.
  *
  * AN ALLOWLIST, NOT A DENYLIST. A key that is not listed is refused, and so is every key in the encrypted-settings set (a credential), before
  * anything is read or written, with a message that never echoes a stored value.
@@ -29,7 +34,7 @@ import { WMS_MERGE_CANDIDATE_MODES, WMS_MERGE_CANDIDATE_MODE_SETTING } from '@/l
  */
 
 /** `days` is a whole number of days from 1 to 999; its `allowed` list is empty. */
-export type SwitchKind = 'boolean' | 'enum' | 'days'
+export type SwitchKind = 'boolean' | 'enum' | 'json' | 'value' | 'days'
 
 const DAYS_VALUE = /^[1-9]\d{0,2}$/
 
@@ -37,6 +42,12 @@ export type SwitchDefinition = {
   readonly key: string
   readonly kind: SwitchKind
   readonly allowed: readonly string[]
+  /** `json` and `value`: what a refusal says the value must be. */
+  readonly valueRule?: string
+  /** `value` only: the text to store, or null where the value is not usable. */
+  readonly parse?: (raw: string) => string | null
+  /** No settings screen holds this setting; the dry run says so. */
+  readonly noScreen?: boolean
   /** What the reader assumes when no row exists. */
   readonly defaultValue: string
   /** Switches that must already be `true` / a given value before this one may be turned on. */
@@ -67,6 +78,24 @@ const BOOLEAN_VALUES = ['true', 'false'] as const
 const booleanSwitch = (key: string, requires?: SwitchDefinition['requires'], adminOnly?: boolean): SwitchDefinition => ({
   key, kind: 'boolean', allowed: BOOLEAN_VALUES, defaultValue: 'false', requires, adminOnly,
 })
+
+const jsonSetting = (key: string, defaultValue: string, valueRule: string): SwitchDefinition => ({
+  key, kind: 'json', allowed: [], defaultValue, valueRule, adminOnly: true, noScreen: true,
+})
+
+const valueSetting = (key: string, defaultValue: string, valueRule: string, parse: (raw: string) => string | null): SwitchDefinition => ({
+  key, kind: 'value', allowed: [], defaultValue, valueRule, parse, adminOnly: true, noScreen: true,
+})
+
+const roleSlugs = (raw: string) => {
+  const roles = raw.split(',').map((role) => role.trim()).filter(Boolean)
+  return roles.every((role) => /^[a-z0-9_-]{1,64}$/i.test(role)) ? roles.join(',') : null
+}
+const wholeBetween = (min: number, max: number) => (raw: string) => (/^\d{1,9}$/.test(raw) && Number(raw) >= min && Number(raw) <= max ? raw : null)
+const callCount = (key: string, defaultValue: string) => valueSetting(key, defaultValue, 'a whole number from 0 to 999999999', wholeBetween(0, 999_999_999))
+const timeLimit = (key: string, defaultValue: string, min: number, max: number) =>
+  valueSetting(key, defaultValue, `a whole number of milliseconds from ${min} to ${max}`, wholeBetween(min, max))
+const cartBoolean = (key: string, defaultValue: string): SwitchDefinition => ({ ...booleanSwitch(key, undefined, true), defaultValue, noScreen: true })
 
 // Literals, not imports of the connector's constants: that module imports the database client, which this registry (and its tests) must not load.
 // tests/settings-cli.test.ts holds them equal to the connector's exported constants.
@@ -173,6 +202,32 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   booleanSwitch(RETURN_CASES_SWITCH, undefined, true),
   // Master switch of the scanner API (/api/mobile/v1/*): off answers 404 on every route. ADMIN: it opens an authenticated surface on the public internet.
   booleanSwitch('mobile_api_enabled', undefined, true),
+  // The cart engine and the comparison of its quotes with shop orders; the readers are in lib/domain/cart/settings.ts. ADMIN: they switch on a second way of pricing a sale.
+  booleanSwitch('cart_engine_enabled', undefined, true),
+  booleanSwitch('cart_comparison_enabled', [{ key: 'cart_engine_enabled', value: 'true', why: 'the comparison run prices orders with the cart engine' }], true),
+  // Two values of the cart engine, ADMIN because they change what a basket costs: the surcharge on converted prices and the free shipping methods.
+  // Their keys and parsers are in lib/domain/cart/; literals here, held equal by tests.
+  jsonSetting('cart_currency_surcharges', '{}', 'a JSON object of currency code (three capital letters, not the base currency) to percentage written as text, from "0" to "20" with at most 2 decimals, for example {"EUR":"2"}'),
+  jsonSetting('cart_free_shipping_methods', '[]', 'a JSON array of free shipping methods, each with id ("free_shipping:<number>"), labels (en, de, fr, es), courierKey (text or null), countries, requires (none, coupon, min_amount, either or both), minAmount (text, or null where no minimum is needed) and ignoreDiscounts, with no id or country in two methods (see docs/cart-engine.md)'),
+  // The comparison run's cap and trade roles, and the EU customs fee settings the engine prices with. ADMIN: they change what the run does and
+  // what a basket costs. Literals, held equal to the readers' keys by tests.
+  valueSetting('cart_comparison_max_orders_per_run', '25', 'a whole number from 1 to 200', wholeBetween(1, 200)),
+  valueSetting('cart_comparison_trade_roles', '', 'WordPress role slugs separated by commas, or empty for none', roleSlugs),
+  jsonSetting('cart_eu_fee_settings', 'none: not set, and the comparison run is then refused', 'a JSON object of the EU customs fee settings: dutyPerUnit, uhfPerUnit, thresholdEur and dutyFallbackPercent as text, hsDigits as a whole number, dutyEnabled, uhfEnabled, chargeUncoded and dutyFeeLineTaxable as true or false, uhfOverThreshold as "wclc" or "dutify", uhfEffective as an ISO date; {} states that the built-in values apply (see docs/cart-engine.md)'),
+  // The plain settings of the cart engine's shipping and duty providers (lib/domain/cart/, lib/connectors/calcurates/, lib/connectors/dutify/).
+  // ADMIN: they change what a basket costs and what the providers bill. Literals, held equal to the readers' keys by tests.
+  timeLimit('cart_shipping_timeout_ms', '10000', 1, 60_000),
+  callCount('cart_shipping_daily_call_budget', '50'),
+  timeLimit('cart_duty_timeout_ms', '8000', 1000, 30_000),
+  callCount('cart_duty_daily_call_budget', '25'),
+  callCount('cart_duty_live_alert_calls', '100'),
+  valueSetting('cart_duty_ddp_countries', '', 'country codes (ISO 3166-1 alpha-2) separated by commas, or empty for none', (raw) => parseCountryList(raw)?.join(',') ?? null),
+  valueSetting('cart_duty_transport_mode', 'courier', `one of: ${CART_TRANSPORT_MODES.join(', ')}`, (raw) => (isTransportMode(raw) ? raw : null)),
+  cartBoolean('cart_duty_preferential_rates', 'false'),
+  cartBoolean('cart_duty_include_handling', 'none: not set, and a duty fee is then refused'),
+  // Who takes the money of a webshop checkout: none, or the dummy, which takes none and runs only on an instance declared as not production
+  // (lib/domain/cart/providers/). ADMIN: it lets a basket become a paid order. A literal, held equal to the reader's key by a test.
+  valueSetting('cart_payment_provider', '', "'dummy' (takes no money: never where the accounting sync posts to the real ledger), or empty for none", (raw) => (raw === '' || raw === 'dummy' ? raw : null)),
   booleanSwitch('trackship_refire_enabled'),
   booleanSwitch('wc_withdrawal_outcome_enabled'),
   // The order discount of a manual order is taxed at its lines' rates (and the invoice, refund and VAT report follow). ADMIN: it changes the tax IMS stores on new orders and the lines it posts to the LIVE ledger. Off keeps the header-rate treatment byte for byte.
@@ -348,8 +403,26 @@ export function resolveSwitchKey(key: string | undefined): { ok: true; def: Swit
   return { ok: true, def }
 }
 
-/** Normalise and validate a proposed value the way the owning reader and screen do. */
-export function validateSwitchValue(def: SwitchDefinition, raw: string): { ok: true; value: string } | SwitchRefusal {
+/** Parsed and written out again, or null where the text is not JSON. */
+function canonicalJsonText(raw: string): string | null {
+  try {
+    return JSON.stringify(JSON.parse(raw))
+  } catch {
+    return null
+  }
+}
+
+/** Normalise and validate a proposed value the way the owning reader and screen do. `accepts` is the reader's parser of a `json` value. */
+export function validateSwitchValue(def: SwitchDefinition, raw: string, accepts?: (value: string) => boolean): { ok: true; value: string } | SwitchRefusal {
+  if (def.kind === 'value') {
+    const value = def.parse!(raw)
+    return value === null ? { ok: false, error: `${def.key} must be ${def.valueRule}. Nothing was written.` } : { ok: true, value }
+  }
+  if (def.kind === 'json') {
+    const value = canonicalJsonText(raw)
+    if (value === null || !accepts?.(value)) return { ok: false, error: `${def.key} must be ${def.valueRule}. Nothing was written.` }
+    return { ok: true, value }
+  }
   if (def.kind === 'enum') {
     const value = raw.trim().toLowerCase()
     if (!def.allowed.includes(value)) return { ok: false, error: `${def.key} must be one of: ${def.allowed.join(', ')}.` }
@@ -367,6 +440,8 @@ export function validateSwitchValue(def: SwitchDefinition, raw: string): { ok: t
 /** The value a reader would use for a stored row: the stored value, or the default when unset. */
 export function effectiveValue(def: SwitchDefinition, stored: string | null | undefined): string {
   if (stored === null || stored === undefined) return def.defaultValue
+  if (def.kind === 'json') return stored
+  if (def.kind === 'value') return def.parse!(stored) ?? 'none: the stored value is not valid'
   if (def.kind === 'enum') return stored.trim().toLowerCase() === 'flag' ? 'flag' : 'off'
   if (def.kind === 'days') return DAYS_VALUE.test(stored) ? stored : def.defaultValue
   return stored === 'true' ? 'true' : 'false'

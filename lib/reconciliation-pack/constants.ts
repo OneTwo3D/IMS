@@ -457,10 +457,15 @@ export const WOO_MIN_REQUEST_INTERVAL_MS = 250
 /** One request's ceiling. */
 export const WOO_REQUEST_TIMEOUT_MS = 60_000
 /** The only collections the vendor transport will ask for. */
-export const WOO_READ_COLLECTIONS = ['orders', 'products', 'taxes'] as const
-export type WooCollection = (typeof WOO_READ_COLLECTIONS)[number]
-/** The only query parameters a request may carry. */
-export const WOO_READ_PARAMS = ['status', 'page', 'per_page', 'orderby', 'order', '_fields', 'after', 'before'] as const
+export const WOO_READ_COLLECTIONS = ['orders', 'products', 'taxes', 'coupons', 'shipping/zones'] as const
+export type WooCollection = (typeof WOO_READ_COLLECTIONS)[number] | `shipping/zones/${number}/${'locations' | 'methods'}`
+/** The only paths under a numbered record the transport will ask for: a zone's locations and methods. */
+const WOO_READ_SUBCOLLECTION_RE = /^shipping\/zones\/(?:0|[1-9][0-9]{0,17})\/(?:locations|methods)$/
+export function isWooReadCollection(path: string): boolean {
+  return (WOO_READ_COLLECTIONS as readonly string[]).includes(path) || WOO_READ_SUBCOLLECTION_RE.test(path)
+}
+/** The only query parameters a request may carry. `code` is allowed on `coupons` alone. */
+export const WOO_READ_PARAMS = ['status', 'page', 'per_page', 'orderby', 'order', '_fields', 'after', 'before', 'code'] as const
 
 // ---------------------------------------------------------------------------------------------
 // R12 (VAT per country, reporting category and period): the period rule, the Xero reads and their bounds.

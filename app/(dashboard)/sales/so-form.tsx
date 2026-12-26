@@ -124,7 +124,7 @@ function formatAddr(a: AddressData | null): string {
   return [a.line1, a.line2, a.city, a.postcode, formatCountryDisplay(a.country)].filter(Boolean).join(', ')
 }
 
-/** A manual order: not from a storefront (a hand-linked order was made by hand). Only there does shipping take the goods' rate when no VAT rate is chosen. */
+/** A manual order, as the server decides it (`SoDetail.shopOrder`). Only there does shipping take the goods' rate when no VAT rate is chosen. */
 function isManualOrder(order: SoDetail | undefined): boolean {
   return !order?.shopOrder
 }

@@ -315,8 +315,8 @@ test('[o3d-j625 r7] every kind that is not AUTO is markable, and no AUTO kind is
  * producer in a file that is already listed changes the count and fails the test.
  */
 const MANUAL_PRODUCERS: Record<string, Record<string, number>> = {
-  sales_invoice_order: { 'app/actions/sales.ts': 2, 'lib/connectors/woocommerce/sync/order-import.ts': 2 },
-  sales_invoice_import: { 'app/actions/sales.ts': 2, 'lib/connectors/woocommerce/sync/order-import.ts': 2 },
+  sales_invoice_order: { 'lib/domain/sales/sales-invoice-queue.ts': 2, 'lib/connectors/woocommerce/sync/order-import.ts': 2 },
+  sales_invoice_import: { 'lib/domain/sales/sales-invoice-queue.ts': 2, 'lib/connectors/woocommerce/sync/order-import.ts': 2 },
   stock_adjustment_journal: { 'lib/domain/inventory/stock-adjustment-apply.ts': 1 },
   refund_adoption_reclass_journal: {},
   returns_inbox_restock_journal: { 'lib/domain/sales/return-restock-cost.ts': 1 },

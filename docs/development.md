@@ -128,7 +128,7 @@ reached a listener on this machine's own routable address while that sentence wa
 | **a child that is a known network client** | `curl`, `wget`, `nc`, `telnet`, `ssh`, `rsync` and similar, and `git fetch`/`pull`/`push`/`clone`/`ls-remote`, are refused at the spawn boundary — nothing can be installed inside a binary that is not Node. |
 | **NOT covered: any other non-Node child** | `psql -h <remote>`, `bash -c 'exec 3<>/dev/tcp/…'`, or a binary the denylist does not name. This is the honest residual. |
 | **NOT covered: an environment rebuilt outside `node:child_process`** | a shell that unsets `NODE_OPTIONS` and then execs Node. `tests/no-outbound-network.test.ts` does exactly that as its negative control, so the "the listener saw nothing" assertions in that file are known not to be vacuous. |
-| **The ONE exemption: the DECLARED database endpoint** | The suite is *configured* with a database, and in CI that database is a service container on a Docker **bridge** address, not loopback — `db-backed-regressions` re-points `DATABASE_URL` at it and the concurrency job re-points `DATABASE_SESSION_LOCK_URL` at it. The trap parses the postgres URLs the environment declares (`DATABASE_URL`, `DIRECT_URL`, `SHADOW_DATABASE_URL`, `DEPLOY_ADMIN_DATABASE_URL`, `DATABASE_SESSION_LOCK_URL`, `UNIX_SOCKET_DATABASE_URL`) **once, at load**, and permits exactly the `(host, port)` pairs they name. Nothing else: a different port on the same declared host is refused, and an **absent** URL permits **nothing** — "no `DATABASE_URL`" can never become "allow everything". It is not a heuristic (`port === 5432`) and not a hardcoded bridge range; change the configured host and the permitted host moves with it, which `tests/no-outbound-network.test.ts` asserts by doing exactly that. Round 9 wired the trap into the two DB tiers without this and turned two CI jobs red (o3d-bhvu round 10). |
+| **The ONE exemption: the DECLARED database endpoint** | The suite is *configured* with a database, and in CI that database is a service container on a Docker **bridge** address, not loopback — each `db-backed-regressions-part` job re-points `DATABASE_URL` at it and the concurrency job re-points `DATABASE_SESSION_LOCK_URL` at it. The trap parses the postgres URLs the environment declares (`DATABASE_URL`, `DIRECT_URL`, `SHADOW_DATABASE_URL`, `DEPLOY_ADMIN_DATABASE_URL`, `DATABASE_SESSION_LOCK_URL`, `UNIX_SOCKET_DATABASE_URL`) **once, at load**, and permits exactly the `(host, port)` pairs they name. Nothing else: a different port on the same declared host is refused, and an **absent** URL permits **nothing** — "no `DATABASE_URL`" can never become "allow everything". It is not a heuristic (`port === 5432`) and not a hardcoded bridge range; change the configured host and the permitted host moves with it, which `tests/no-outbound-network.test.ts` asserts by doing exactly that. Round 9 wired the trap into the two DB tiers without this and turned two CI jobs red (o3d-bhvu round 10). |
 | **NOT covered: UDP and raw `dgram`** | DNS lookups still resolve — a lookup sends a name, not our data. |
 | **Why it is `.cjs`, and why it carries an `eslint-disable`** | `--require` is the only thing that installs anything in a worker thread, it cannot load ESM on the Node versions `package.json` allows, and a `.ts` trap would need `tsx` resolvable in every child — so the file is CommonJS and uses `require`. It is the only `.cjs` file in the repository, so rather than exempting `**/*.cjs` in `eslint.config.mjs` it carries a file-scoped `eslint-disable @typescript-eslint/no-require-imports` with the reason. Without it `npm run lint` — and therefore `npm run validate` and CI's `validate` job — is RED on five errors (o3d-bhvu round 10; it had been red since the trap was added, because rounds 2-9 ran `check:all` and `build` but never `validate`). |
 | **Known wart** | a refused IP literal is destroyed on the next tick rather than synchronously (throwing would break every caller that handles `'error'`), so `http2.connect()` emits one spurious `'connect'` on the session before the error. Nothing is sent. |
@@ -147,7 +147,7 @@ npm run test:concurrency   # scripts/run-db-tier.mjs concurrency: RUN_DB_CONCURR
 npm run test:db            # scripts/run-db-tier.mjs: tests/db/** + the skip census (RUN_/REQUIRE_DB_RETENTION_TESTS=1)
 ```
 
-`tests/db/outbound-shadow-retention.test.ts` refuses to run (it throws on load of its first test) unless the connected database carries the disposable stamp for its own name and is declared (the concurrency tier's two facts; not its empty-database probe, because the other files of this tier have already written rows): `npm run db:stamp-scratch -- <name>` after migrating, then `IMS_CONCURRENCY_SCRATCH_DB=<name> npm run test:db`. It runs the whole-table shadow compaction (which clears the live-since stamp of every destination that is not live under the test environment) and seeds every writer confirmation, neither of which can be scoped to its probe rows. CI stamps `ims_ci` for the job.
+`tests/db/outbound-shadow-retention.test.ts` refuses to run (it throws on load of its first test) unless the connected database carries the disposable stamp for its own name and is declared (the concurrency tier's two facts; not its empty-database probe, because the other files of this tier have already written rows): `npm run db:stamp-scratch -- <name>` after migrating, then `IMS_CONCURRENCY_SCRATCH_DB=<name> npm run test:db`. It runs the whole-table shadow compaction (which clears the live-since stamp of every destination that is not live under the test environment) and seeds every writer confirmation, neither of which can be scoped to its probe rows. The files that call `clearOrphanedXeroJobs` (below), and its own test, refuse an unstamped or undeclared database the same way. CI stamps `ims_ci` for the job.
 
 `npm run test:db` also runs ONE FILE AT A TIME (`--test-concurrency=1`). The files in `tests/db/` share
 one database and several mutate rows no file owns (the `settings` plugin and account-mapping rows, tax rates,
@@ -156,6 +156,27 @@ in different orders and fail each other with `40P01 deadlock detected`, with a f
 file's write, and with the reset tests' `pg_terminate_backend` signalling a connection a neighbour was using.
 Measured on a scratch cluster over the 15 settings-writing files at concurrency 15: 12 failures in 5 runs;
 serial, none. `tests/db-tier-serial.test.ts` pins the flag.
+
+**CI runs `tests/db/` in three parts.** `DB_TIER_SHARD=k/n` (1 <= k <= n) makes `scripts/run-db-tier.mjs`
+run only part `k` of `n`; unset runs the whole tier. It works for `test:concurrency` too, but CI uses it for
+`test:db` only. A malformed value, or a part with no files, exits 1 before anything runs. Within a part the
+files still run one at a time. To run one part locally, on a scratch database prepared as described below:
+
+```bash
+DB_TIER_SHARD=2/3 npm run test:db
+```
+
+The split (`shardFiles` in `scripts/db-tier-census.mjs`) puts each file in exactly one part. The slow files
+listed with their measured seconds in `SLOW_FILE_SECONDS` are dealt heaviest first into the part with the
+fewest listed seconds. Every other file goes to the part given by the sha1 of its repository-relative path,
+modulo n. Editing, adding or removing an unlisted file therefore moves no other file, a new file needs no
+entry, and a stale entry costs only balance. The parts are only roughly equal; changing the list or the
+number of parts moves files between parts.
+
+Files of one part share a database, so a test must not depend on what another file left behind. The files
+that drain the Xero queue and then look for their own job call `clearOrphanedXeroJobs`
+(`tests/helpers/xero-orphan-jobs.ts`) before their first write: it deletes the still-claimable
+`xero/accounting.post` jobs whose sync row is gone, which would otherwise fill the bounded drain.
 
 A third, **opt-in and explicitly invoked** file lives outside every glob: `tests/manual/`. Nothing
 collects it, so it can drive real server actions against a real database without making `test:unit`
@@ -524,7 +545,7 @@ About `startup-option-verdict-across-bundles`, which needs a build as well as a 
 
 `RUN_DB_RETENTION_TESTS` was invented by one file in `tests/db/` and set by nothing for as long as it
 existed, so that file skipped inside a green CI job (Codex r18, HIGH). `npm run test:db` above is the
-invocation that now sets it, and the `db-backed-regressions` job below is what runs that invocation.
+invocation that now sets it, and the `db-backed-regressions-part` jobs below are what run that invocation.
 **Nothing mechanical stops the NEXT gate doing the same thing** — see the NOT ENFORCED list below,
 and o3d-dzsd.
 
@@ -532,9 +553,10 @@ and o3d-dzsd.
 that still reads as green, which is precisely how the retention evidence went unexecuted. Both
 database tiers are run in CI by `.github/workflows/schema-guardrails.yml`: `tests/concurrency/**` by
 the `fresh-db-drift` job, and `npm run test:db` — which globs `tests/db/**` — by the
-`db-backed-regressions` job, which stands up its own `postgres:16` service, migrates it, and runs the
-script against it. The two jobs deliberately do not share a database; the reason is written out above
-the second job.
+`db-backed-regressions-part` matrix job, in three parts, each of which stands up its own `postgres:16`
+service, migrates it, and runs its part of the script against it. The `db-backed-regressions` job runs no
+tests: it runs always and fails unless every part succeeded, so it is the one result to require. The tier
+and `fresh-db-drift` deliberately do not share a database; the reason is written out above the part job.
 
 WHAT THAT DOES AND DOES NOT BUY YOU. State it precisely, because the looser version of this sentence
 ("the job runs `tests/db/**`") was true of the glob and false of what executed:
@@ -552,12 +574,15 @@ WHAT THAT DOES AND DOES NOT BUY YOU. State it precisely, because the looser vers
 * **ENFORCED: every file in `tests/db/` ran, and none was skipped (o3d-dzsd, o3d-7zes).** `test:db` is
   `node scripts/run-db-tier.mjs`, which runs the tier and then holds it to the **skip census**
   (`scripts/db-tier-census.mjs`, a node:test reporter): every `*.test.ts` file on disk under `tests/db`
+  (with `DB_TIER_SHARD`, every file of that part; a file of another part that ran is a failure too)
   must have EXECUTED at least one test and reported NO skips, or the run exits non-zero. It asks a
   **runtime** question, so it does not care how a gate is spelled or where it is read: a pair renamed, BOTH
   halves of the pair dropped, a gate on a variable nobody sets, an `env` alias, a gate read in a helper, a
   file that registers no tests or fails to load - each leaves tests unexecuted and is caught for that, not
   for its text. The verdict is read back from a file the reporter writes, so a reporter that did not load
   is a failure too. `tests/scripts/db-tier-census.test.ts` drives it over fixtures of each shape.
+  A census sees one part only. That every part is run is the workflow matrix, which the same test file
+  pins to `1/3`, `2/3`, `3/3`, together with the final job accepting only `success`.
   **Two things it still does not do.** It does not prove the tests assert anything (see the last bullet),
   and three skips are allowed there, by exact test name with a per-file ceiling (`ALLOWED_SKIPS`), because the
   environment cannot run them: the two built-artifact legs of `startup-option-verdict-across-bundles` (no
@@ -568,14 +593,15 @@ WHAT THAT DOES AND DOES NOT BUY YOU. State it precisely, because the looser vers
 * **ENFORCED, in addition, for `RUN_DB_RETENTION_TESTS` ALONE.** `test:db` still sets it together with
   `REQUIRE_DB_RETENTION_TESTS`, and the files that carry the `REQUIRE_` tripwire throw on load if handed
   that half without their own. That is a second, narrower net under the census, not the only one.
-* **NOT ENFORCED: that `test:db` still runs the wrapper in CI.** `tests/scripts/db-tier-census.test.ts`
-  asserts `package.json`'s `test:db` is exactly `node scripts/run-db-tier.mjs`, but an edit to the workflow
-  step that stops calling `npm run test:db` is the job-existence hole below.
-* **NOT ENFORCED: that the job keeps existing.** o3d-11rf r13 through r16 attempted that with a
+* **ENFORCED: that the part job still calls `npm run test:db`.** `tests/scripts/db-tier-census.test.ts`
+  asserts `package.json`'s `test:db` is exactly `node scripts/run-db-tier.mjs`, and reads the workflow: the
+  matrix, the test step that runs `npm run test:db` with `DB_TIER_SHARD`, and the final job. It reads the
+  YAML; it does not observe a run.
+* **NOT ENFORCED: that the jobs really run the suites.** o3d-11rf r13 through r16 attempted that with a
   standing guard that read the workflow to prove the job really invoked the script; the guard was
   withdrawn, because it kept admitting deterministic states in which the job was green and the suites
-  never ran. An edit that deletes the job or renames the script is caught by review and by nothing
-  else. **o3d-n3yt** carries this one. What IS enforced, since o3d-fuls0, is the trigger: the two
+  never ran. The check of the matrix and the final job above catches a dropped part or a deleted job, not
+  every such state. **o3d-n3yt** carries this one. What IS enforced, since o3d-fuls0, is the trigger: the two
   tests in `tests/scripts/deploy-order.test.ts` named after that issue require both events to be
   `paths-ignore: ["**/*.md"]` and refuse any surviving `paths:` allowlist, because `paths` and
   `paths-ignore` on the same event make the workflow invalid and an invalid workflow does not run at
@@ -591,7 +617,7 @@ WHAT THAT DOES AND DOES NOT BUY YOU. State it precisely, because the looser vers
   behind a gate assert anything.
 
 The skip census (o3d-dzsd, o3d-7zes) is the replacement for the two withdrawn syntactic guards; the
-remaining open hole is **o3d-n3yt**, the job's continued existence.
+remaining open hole is **o3d-n3yt**, that CI really runs the suites.
 
 `test:db` still sets **`REQUIRE_DB_RETENTION_TESTS=1`** alongside `RUN_DB_RETENTION_TESTS=1`. A gated file
 that finds the `REQUIRE_` half set and its own half not throws on load instead of skipping. Run by hand

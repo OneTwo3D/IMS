@@ -1,0 +1,29 @@
+{
+  "data": {
+    "export_country_code": "GB",
+    "import_country_code": "US",
+    "import_state_code": "CA",
+    "input_currency_code": "USD",
+    "description": "IMS cart engine",
+    "mode_of_transport": "courier",
+    "import_type": "private",
+    "shipping_cost": 32.8,
+    "line_items": [
+      {
+        "origin_country_code": "CN",
+        "certificate_of_origin": false,
+        "unit_price": 194.19,
+        "quantity": 1,
+        "product_title": "3D printer extruder hotend assembly",
+        "external_id": "ref-us-1",
+        "product_classification_hs": "848590",
+        "measurements": [
+          {
+            "unit_name": "kg",
+            "value": 0.5
+          }
+        ]
+      }
+    ]
+  }
+}

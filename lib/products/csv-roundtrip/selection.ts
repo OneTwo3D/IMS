@@ -21,7 +21,7 @@ const PAGE = 2_000
 const SELECT = {
   id: true, sku: true, name: true, description: true, barcode: true, mpn: true, countryOfOrigin: true,
   weight: true, widthCm: true, heightCm: true, depthCm: true, imageUrl: true,
-  salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, stockUnit: true, oversellAllowed: true,
+  salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, stockUnit: true, oversellAllowed: true, webshopPreorder: true, soldFree: true,
   preferredSupplierId: true, preferredSupplierLocked: true, categoryId: true, lifecycleStatus: true, updatedAt: true,
 } as const
 

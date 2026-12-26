@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
+import ts from 'typescript'
 
 import { balancedFrom, blankNonCode, productionSources, ROOT, SHORTHAND, topLevelProperty, walk, WRITE_OPS } from '../accounting/paid-provenance-scan'
 import { lockOrderNamedTaxRate, NamedTaxRateGoneError } from '../../lib/tax/writable-tax-rate'
@@ -18,7 +19,121 @@ import { lockOrderNamedTaxRate, NamedTaxRateGoneError } from '../../lib/tax/writ
  * of the column are found separately. A writer it cannot classify fails the test.
  */
 
-type Site = { file: string; line: number; op: string; receiver: string; data: string | null; name: string | null; locked: boolean }
+type Site = { file: string; line: number; op: string; receiver: string; data: string | null; name: string | null; locked: boolean; inTx: string | null }
+
+/**
+ * A SHARED WRITER THAT RUNS IN ITS CALLER'S TRANSACTION (`export async function <name>InTx(tx: Prisma.TransactionClient, …)`) opens none of its own: its body is the transaction callback. A write
+ * counts only INSIDE the balanced braces of that body, so a lock in an earlier function never counts, whatever shape the later declaration takes. Its callers are held to a transaction by the caller census below.
+ */
+function inTxWriter(code: string, before: number): { name: string; at: number } | null {
+  for (const decl of code.matchAll(/^export async function ([\w$]+InTx)\b[^(]*\(\s*tx: Prisma\.TransactionClient\b/gm)) {
+    const open = code.indexOf('(', decl.index)
+    const body = bodyBrace(code, open + balancedFrom(code, open).length)
+    if (body !== -1 && before > body && before < body + balancedFrom(code, body).length) return { name: decl[1]!, at: decl.index }
+  }
+  return null
+}
+
+/** The `{` that opens a function body, from just after its parameter list: the braces of a return type (inside `<…>`, or straight after the `:`) are passed over. */
+function bodyBrace(code: string, from: number): number {
+  let angle = 0
+  let last = ''
+  for (let i = from; i < code.length; i++) {
+    const ch = code[i]!
+    if (ch === '<') angle++
+    else if (ch === '>' && code[i - 1] !== '=') angle--
+    else if (ch === '{') {
+      if (angle === 0 && last !== ':') return i
+      i += balancedFrom(code, i).length - 1
+    }
+    if (!/\s/.test(ch)) last = code[i]!
+  }
+  return -1
+}
+
+const namesTx = (name: ts.BindingName): boolean =>
+  ts.isIdentifier(name) ? name.text === 'tx' : name.elements.some((element) => ts.isBindingElement(element) && namesTx(element.name))
+
+/** Whether an assignment with this left side writes the name `tx`: the name itself, or a destructuring pattern that binds it. `a.tx = …` does not. */
+function assignsTx(target: ts.Node): boolean {
+  if (ts.isIdentifier(target)) return target.text === 'tx'
+  if (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target) || ts.isAsExpression(target) || ts.isSpreadElement(target) || ts.isSpreadAssignment(target)) return assignsTx(target.expression)
+  if (ts.isArrayLiteralExpression(target)) return target.elements.some(assignsTx)
+  if (ts.isBinaryExpression(target)) return assignsTx(target.left) // an element of a pattern with a default
+  if (!ts.isObjectLiteralExpression(target)) return false
+  return target.properties.some((property) =>
+    ts.isShorthandPropertyAssignment(property) ? property.name.text === 'tx' : assignsTx(ts.isPropertyAssignment(property) ? property.initializer : property))
+}
+
+/** Whether `fn` is the callback handed to a `$transaction(...)` call, with `tx` as its first parameter. */
+function isTransactionCallback(fn: ts.SignatureDeclaration): boolean {
+  const call = fn.parent
+  const first = fn.parameters[0]?.name
+  return ts.isCallExpression(call) && call.arguments[0] === (fn as ts.Node) && /(^|\.)\$transaction$/.test(call.expression.getText()) &&
+    first !== undefined && ts.isIdentifier(first) && first.text === 'tx'
+}
+
+/**
+ * Whether `tx` at `node` is the parameter of a `$transaction` callback: the innermost function that has a parameter `tx` is one, and nothing in it
+ * declares another `tx` (a `const`, `let`, `var` or catch binding anywhere in that callback is refused, whatever its block) or assigns to it
+ * (`tx = db`, `tx ||= db`, a destructuring assignment, `for (tx of …)` or `for (tx in …)`).
+ */
+function transactionTx(node: ts.Node): boolean {
+  for (let at: ts.Node = node.parent; at; at = at.parent) {
+    if (!ts.isFunctionLike(at) || !at.parameters.some((parameter) => namesTx(parameter.name))) continue
+    if (!isTransactionCallback(at)) return false
+    const rebinds = (inner: ts.Node): boolean =>
+      (ts.isVariableDeclaration(inner) && namesTx(inner.name)) ||
+      // A loop over an existing name assigns to it; a loop with its own declaration is the line above.
+      ((ts.isForOfStatement(inner) || ts.isForInStatement(inner)) && !ts.isVariableDeclarationList(inner.initializer) && assignsTx(inner.initializer)) ||
+      (ts.isBinaryExpression(inner) && inner.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && inner.operatorToken.kind <= ts.SyntaxKind.LastAssignment && assignsTx(inner.left)) ||
+      (ts.forEachChild(inner, rebinds) ?? false)
+    return !rebinds(at)
+  }
+  return false
+}
+
+/** An import that keeps the name: `import { name }` (with or without a default import before the braces) or `const { name } = await import(...)`. */
+function plainImport(node: ts.Node): boolean {
+  const parent = node.parent
+  if (ts.isImportSpecifier(parent)) return parent.propertyName === undefined
+  if (!ts.isBindingElement(parent) || parent.propertyName !== undefined || !ts.isObjectBindingPattern(parent.parent)) return false
+  const value = ts.isVariableDeclaration(parent.parent.parent) ? parent.parent.parent.initializer : undefined
+  return value !== undefined && ts.isAwaitExpression(value) && ts.isCallExpression(value.expression) && value.expression.expression.kind === ts.SyntaxKind.ImportKeyword
+}
+
+/**
+ * The calls of `name` in one source that are not inside a `$transaction((tx) => …)` callback with that `tx` as their first argument, and every other
+ * mention of the name that is neither its declaration nor a plain import: an alias or a handed-on value could be called with anything. The name in
+ * brackets (`m['name']`) counts. Not seen: a name put together at run time.
+ */
+export function callsOutsideTransaction(source: string, name: string): { calls: number; outside: number[] } {
+  if (!source.includes(name)) return { calls: 0, outside: [] }
+  const file = ts.createSourceFile('census.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  let calls = 0
+  const outside: number[] = []
+  const visit = (node: ts.Node): void => {
+    const bracketed = ts.isStringLiteralLike(node) && ts.isElementAccessExpression(node.parent) && node.parent.argumentExpression === node
+    if ((ts.isIdentifier(node) || bracketed) && (node as ts.Identifier).text === name) judge(node)
+    ts.forEachChild(node, visit)
+  }
+  const judge = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node.parent) && node.parent.name === node) return
+    if (plainImport(node)) return
+    // `name(…)`, `m.name(…)` and `m['name'](…)`.
+    let callee = node
+    if (ts.isElementAccessExpression(node.parent) || (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) callee = node.parent
+    const call = callee.parent
+    if (ts.isCallExpression(call) && call.expression === callee) {
+      calls++
+      const first = call.arguments[0]
+      if (first && ts.isIdentifier(first) && first.text === 'tx' && transactionTx(call)) return
+    }
+    outside.push(file.getLineAndCharacterOfPosition(node.getStart()).line + 1)
+  }
+  visit(file)
+  return { calls, outside }
+}
 
 /** The `taxRateName` write sites of one source (every salesOrder write whose data names the column, plus any whose data cannot be read in a file that mentions the column). */
 export function salesOrderNameSites(file: string, source: string): Site[] {
@@ -45,14 +160,17 @@ export function salesOrderNameSites(file: string, source: string): Site[] {
       }
       const name = data === null ? null : topLevelProperty(data, 'taxRateName')
       // The lock must sit in the SAME transaction callback, before the write, on the value the write persists.
-      const txStart = code.lastIndexOf('$transaction(', m.index)
+      const opened = code.lastIndexOf('$transaction(', m.index)
+      const writer = inTxWriter(code, m.index)
+      const inTx = writer && writer.at > opened ? writer : null
+      const txStart = inTx ? inTx.at : opened
       const segment = txStart === -1 ? '' : code.slice(txStart, m.index)
       const lock = segment.match(/lockOrderNamedTaxRate\s*\(\s*(tx)\s*,\s*([^,)]*)/)
       // The call also locks the order's LINE rates in the same statement (lock order: one statement, ascending id).
       const lockArgs = lock === null ? '' : balancedFrom(segment, segment.indexOf('(', lock.index!))
       const written = name === SHORTHAND ? 'taxRateName' : (name ?? '')
       const locked = lock !== null && m[1] === 'tx' && written !== '' && written.includes(lock[2]!.trim()) && /\blineRateIds\s*:[^,}]*taxRateId/.test(lockArgs)
-      sites.push({ file, line, op: m[2]!, receiver: m[1]!, data, name, locked })
+      sites.push({ file, line, op: m[2]!, receiver: m[1]!, data, name, locked, inTx: inTx?.name ?? null })
     }
   }
   return sites
@@ -83,10 +201,10 @@ const EXEMPT_RAW: Readonly<Record<string, string>> = {
 }
 
 const EXPECTED_LOCKED = [
-  'app/actions/sales.ts',                                // createSalesOrder (the form, the CSV import and the API go through it)
   'app/actions/sales.ts',                                // updateSalesOrder (the draft edit)
   'app/actions/sales.ts',                                // cloneSalesOrder
   'lib/connectors/woocommerce/sync/order-import.ts',     // the WooCommerce order import
+  'lib/domain/sales/order-creation.ts',                  // createSalesOrderInTx, for createSalesOrder (the form, the CSV import and the API go through it)
 ]
 
 function censusSites(): Site[] {
@@ -107,6 +225,20 @@ test('the census reaches every writer of SalesOrder.taxRateName and each non-exe
   assert.deepEqual(unlocked, [], 'these write SalesOrder.taxRateName without lockOrderNamedTaxRate(tx, <the persisted name>) earlier in the same transaction')
   // The exemptions are real writers (not stale entries), so the table cannot silently outlive its reason.
   for (const file of Object.keys(EXEMPT_FILES)) assert.ok(writers.some((s) => s.file === file), `${file} is exempt but no longer writes taxRateName: remove the entry`)
+})
+
+test('every caller of a shared in-transaction writer of the column hands it the transaction of a $transaction callback', () => {
+  const names = [...new Set(censusSites().filter((s) => s.name !== null && s.inTx !== null).map((s) => s.inTx!))]
+  assert.deepEqual(names, ['createSalesOrderInTx'])
+  for (const name of names) {
+    let calls = 0
+    for (const [file, source] of allSources()) {
+      const found = callsOutsideTransaction(source, name)
+      calls += found.calls
+      assert.deepEqual(found.outside, [], `${file}: ${name} may only be imported plainly and called with the tx of a $transaction callback, or its locks are released before the write`)
+    }
+    assert.ok(calls > 0, `${name} has no caller: the check above would be vacuous`)
+  }
 })
 
 test('the raw-SQL writers of the column are exactly the exempt rate-editor refresh, whose only callers (the editor and the operator switch-on) hold the edited rate\'s row lock first', () => {
@@ -172,6 +304,65 @@ test('the detector accepts a locked writer and reports each unlocked shape', () 
     assert.equal(sites.length, 1, `${label}: one writer found`)
     assert.equal(sites[0]!.locked, false, `${label}: reported as unlocked`)
   }
+  // The shared in-transaction writer: its body is the transaction, and only its own lock counts.
+  const lockLine = `  await lockOrderNamedTaxRate(tx, write.taxRateName, { lineRateIds: write.lines.map((l) => l.taxRateId) })\n`
+  const shared = (name: string, inner: string): string => `export async function ${name}<S extends Prisma.SalesOrderSelect>(\n  tx: Prisma.TransactionClient,\n  write: W,\n) {\n${inner}  return tx.salesOrder.create({ data: { taxRateName: write.taxRateName } })\n}\n`
+  assert.deepEqual(sitesOf(shared('makeInTx', lockLine)).map((s) => [s.locked, s.inTx]), [[true, 'makeInTx']])
+  assert.deepEqual(sitesOf(shared('makeInTx', '')).map((s) => s.locked), [false], 'an InTx writer with no lock')
+  assert.deepEqual(sitesOf(`export async function otherInTx(tx: Prisma.TransactionClient, write: W) {\n${lockLine}}\n${shared('makeInTx', '')}`).map((s) => s.locked), [false], 'the lock of an earlier function')
+  assert.deepEqual(sitesOf(shared('make', lockLine)).map((s) => s.locked), [false], 'a function that is not named as an in-transaction writer')
+  assert.deepEqual(callsOutsideTransaction(`await db.$transaction((tx) => makeInTx(tx, w), O)\nawait makeInTx(db, w)\nawait makeInTx(tx, w)`, 'makeInTx'), { calls: 3, outside: [2, 3] })
+  // The lock and the write count only INSIDE the body of the InTx function: a later declaration the start-of-declaration scan does not know is not part of it.
+  const unlockedWrite = `  async run(tx, write) {\n    return tx.salesOrder.create({ data: { taxRateName: write.taxRateName } })\n  }\n`
+  for (const [label, after] of [
+    ['export default', `export default async function later(tx: Prisma.TransactionClient, write: W) {\n  return tx.salesOrder.create({ data: { taxRateName: write.taxRateName } })\n}\n`],
+    ['abstract class', `export abstract class Later {\n${unlockedWrite}}\n`],
+  ] as const) {
+    assert.deepEqual(sitesOf(`${shared('makeInTx', lockLine)}${after}`).map((s) => [s.locked, s.inTx]), [[true, 'makeInTx'], [false, null]], label)
+  }
+  // A return type with braces in it does not hide the body.
+  const typed = `export async function typedInTx(tx: Prisma.TransactionClient, write: W): Promise<Row<{ select: S }>> {\n${lockLine}  return tx.salesOrder.create({ data: { taxRateName: write.taxRateName } })\n}\n`
+  assert.deepEqual(sitesOf(typed).map((s) => [s.locked, s.inTx]), [[true, 'typedInTx']])
+  // The caller census: a plain import and a direct call are the only mentions allowed besides the declaration.
+  assert.deepEqual(callsOutsideTransaction(`import { other, makeInTx } from './m'\nawait db.$transaction(async (tx) => { await makeInTx(tx, w) })`, 'makeInTx'), { calls: 1, outside: [] })
+  assert.deepEqual(callsOutsideTransaction(`export async function makeInTx(tx: T, w: W) {}`, 'makeInTx'), { calls: 0, outside: [] })
+  for (const [label, src] of [
+    ['an import alias', `import { makeInTx as make } from './m'`],
+    ['a local alias', `const make = makeInTx`],
+    ['handed on as a value', `await run(makeInTx)`],
+  ] as const) {
+    assert.deepEqual(callsOutsideTransaction(src, 'makeInTx'), { calls: 0, outside: [1] }, label)
+  }
+  // A callback inside the span with its own parameter `tx` is not the transaction.
+  for (const [label, inner] of [
+    ['a braced arrow', `rows.map(async (tx) => { await makeInTx(tx, w) })`],
+    ['an expression arrow', `rows.map(tx => makeInTx(tx, w))`],
+    ['a second parameter', `rows.map((row, tx) => makeInTx(tx, w))`],
+    ['a function expression', `rows.map(async function (tx: T) { await makeInTx(tx, w) })`],
+  ] as const) {
+    assert.deepEqual(callsOutsideTransaction(`await db.$transaction(async (tx) => {\n  ${inner}\n})`, 'makeInTx'), { calls: 1, outside: [2] }, label)
+  }
+  assert.deepEqual(callsOutsideTransaction(`await db.$transaction(async (tx) => {\n  rows.map((tx) => tx.id)\n  await makeInTx(tx, w)\n})`, 'makeInTx'), { calls: 1, outside: [] }, 'a shadowing callback that has ended')
+
+  for (const [label, inner] of [
+    ['a local tx', `const tx = db\n  await makeInTx(tx, w)`],
+    ['a destructured tx', `const { tx } = input\n  await makeInTx(tx, w)`],
+    ['a method', `const o = { async run(tx: T) { await makeInTx(tx, w) } }\n  await o.run(db)`],
+    ['tx assigned anew', `tx = db\n  await makeInTx(tx, w)`],
+    ['tx assigned where unset', `tx ||= db\n  await makeInTx(tx, w)`],
+    ['tx assigned by a pattern', `;({ tx } = input)\n  await makeInTx(tx, w)`],
+    ['tx the variable of a for-of', `for (tx of clients) await makeInTx(tx, w)`],
+    ['tx the variable of a for-in', `for (tx in input) await makeInTx(tx, w)`],
+    ['tx bound by a pattern in a for-of', `for ([tx] of pairs) await makeInTx(tx, w)`],
+    ['nested parentheses in the parameters', `const run = async (tx: T, g = h()) => makeInTx(tx, w)\n  await run(db)`],
+  ] as const) {
+    assert.equal(callsOutsideTransaction(`await db.$transaction(async (tx) => {\n  ${inner}\n})`, 'makeInTx').outside.length, 1, label)
+  }
+  assert.deepEqual(callsOutsideTransaction(`await m['makeInTx'](db, w)`, 'makeInTx'), { calls: 1, outside: [1] }, 'the name inside brackets')
+  assert.deepEqual(callsOutsideTransaction(`import d, { makeInTx } from './m'\nawait db.$transaction(async (tx) => { await makeInTx(tx, w) })`, 'makeInTx'), { calls: 1, outside: [] }, 'a default import before the braces')
+  assert.deepEqual(callsOutsideTransaction(`const { makeInTx } = await import('./m')\nawait db.$transaction(async (tx) => { await makeInTx(tx, w) })`, 'makeInTx'), { calls: 1, outside: [] }, 'a dynamic import')
+  assert.deepEqual(callsOutsideTransaction(`const { makeInTx: make } = await import('./m')`, 'makeInTx'), { calls: 0, outside: [1] }, 'a renamed dynamic import')
+
   // A write that does not set the column is not a writer.
   assert.deepEqual(sitesOf(wrap(`    return tx.salesOrder.update({ where: { id: 'a' }, data: { status: 'DRAFT' } })`)), [])
   // Raw SQL is found by its own scan.

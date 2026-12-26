@@ -15,6 +15,7 @@ import { readFileSync } from 'node:fs'
 
 const ORDER_IMPORT = 'lib/connectors/woocommerce/sync/order-import.ts'
 const SALES_ACTIONS = 'app/actions/sales.ts'
+const SALES_INVOICE_QUEUE = 'lib/domain/sales/sales-invoice-queue.ts'
 
 function source(path: string): string {
   return readFileSync(path, 'utf8')
@@ -194,9 +195,10 @@ test('the release CONFIRMS the sync row exists before it calls the invoice relea
 })
 
 test('the IMS-side queue posts the number the order already carries', () => {
-  const src = source(SALES_ACTIONS)
-  const start = src.indexOf('async function queueSalesInvoiceForOrder(')
-  const body = src.slice(start, src.indexOf('\nexport async function updateSalesOrderStatus', start))
+  const src = source(SALES_INVOICE_QUEUE)
+  const start = src.indexOf('export async function queueSalesInvoiceForOrder(')
+  assert.ok(start >= 0, 'the queue function is declared here')
+  const body = src.slice(start) // the last declaration of its file
   assert.ok(body.includes('resolveSalesInvoiceNumberForPost({'), 'must resolve through the shared helper')
   assert.ok(body.includes('persistedInvoiceNumber: so.invoiceNumber,'), 'must feed it the persisted number')
   assert.ok(body.includes('invoiceNumber: accountingInvoiceNumber,'), 'must post the resolved number')

@@ -1,0 +1,639 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import type { StartResult } from '@/lib/domain/cart/checkout/start'
+import { checkoutShop, couponFact, type DepsOptions } from '../helpers/cart-checkout-fixtures'
+
+/** STARTING A CHECKOUT (lib/domain/cart/checkout) against a real database. GATED on RUN_DB_RETENTION_TESTS (npm run test:db). */
+const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
+if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
+  throw new Error('REQUIRE_DB_RETENTION_TESTS=1 but RUN_DB_RETENTION_TESTS is not 1, so every test in tests/db/cart-checkout-start.test.ts would have been skipped')
+}
+
+const MINUTE = 60_000
+const TOTAL = '37.69' // two at 13.73 and 3.95 shipping, both with 20% VAT
+
+function started(result: StartResult) {
+  assert.ok(result.ok, JSON.stringify(result))
+  return result
+}
+function refused(result: StartResult, code: string) {
+  assert.ok(!result.ok, JSON.stringify(result))
+  assert.equal(result.code, code, JSON.stringify(result))
+  return result as Extract<StartResult, { ok: false; message: string }>
+}
+
+test('starting a checkout', { skip }, async (t) => {
+  const shop = await checkoutShop()
+  t.after(shop.cleanUp)
+  const { db, service, deps, basket, checkouts, rowCounts, product, kit, stock, warehouse } = shop
+  const { startCheckout } = await import('@/lib/domain/cart/checkout/start')
+  const { availableForBaskets, endCheckout, lockHeldProducts } = await import('@/lib/domain/cart/checkout/holds')
+  const { checkoutSupport, frozenInputOf, readFrozenInput } = await import('@/lib/domain/cart/checkout/support')
+  const { quoteHash } = await import('@/lib/domain/cart/quote/quote-hash')
+  const { testBalanceLedger } = await import('@/lib/domain/cart/providers/balance-ledger')
+
+  type Basket = Awaited<ReturnType<typeof basket>>
+  const start = (b: Basket, total = TOTAL, options: DepsOptions = {}, more: { now?: Date; clock?: () => Date; currency?: string; ledger?: ReturnType<typeof testBalanceLedger>; cartId?: string; owner?: Basket['owner'] } = {}) =>
+    startCheckout({ cartId: more.cartId ?? b.id, owner: more.owner ?? b.owner, expectedTotal: total, expectedCurrency: more.currency ?? 'GBP', deps: deps(options), now: more.now ?? new Date(), clock: more.clock ?? (more.now && (() => more.now!)), ledger: more.ledger })
+
+  const stocked = async (name: string, quantity: number, data: object = {}) => {
+    const id = await product(name, { salesPriceBase: '13.73', ...data })
+    await stock(id, quantity)
+    return id
+  }
+  const two = async (name: string, quantity = 50, data: object = {}) => {
+    const id = await stocked(name, quantity, data)
+    return { productId: id, cart: await basket([{ productId: id, quantity: 2 }]) }
+  }
+  const available = async (productId: string, now = new Date()) => (await db.$transaction((tx) => availableForBaskets(tx, [productId], now))).get(productId)!.toFixed()
+
+  await t.test('a complete quote whose amount due equals the caller\'s is frozen', async () => {
+    const { productId, cart } = await two('frozen')
+    const now = new Date()
+    const result = started(await start(cart, TOTAL, {}, { now }))
+    assert.equal(result.resumed, false)
+    assert.deepEqual(result.checkout, { id: result.checkout.id, status: 'STARTED', cartId: cart.id, cartVersion: cart.view.version, amountDue: TOTAL, currency: 'GBP', holdExpiresAt: new Date(now.getTime() + 15 * MINUTE).toISOString() })
+    const [row, ...others] = await checkouts(cart.id)
+    assert.equal(others.length, 0)
+    assert.equal(row!.id, result.checkout.id)
+    assert.deepEqual([row!.status, row!.cartVersion, row!.amountDue.toFixed(2), row!.currency, row!.holdExpiresAt.getTime(), row!.salesOrderId, row!.paymentProvider], [
+      'STARTED', cart.view.version, TOTAL, 'GBP', now.getTime() + 15 * MINUTE, null, null,
+    ])
+    assert.deepEqual(row!.frozenQuote, JSON.parse(JSON.stringify(result.quote)))
+    assert.equal(row!.quoteHash, quoteHash(result.quote))
+    assert.equal(result.quote.amountDue, TOTAL)
+    assert.deepEqual(row!.holds.map((hold) => [hold.productId, hold.quantity.toFixed(), hold.expiresAt.getTime()]), [[productId, '2', now.getTime() + 15 * MINUTE]])
+    // What is frozen reads back as it was priced.
+    assert.deepStrictEqual(readFrozenInput(row!.frozenInput), frozenInputOf(cart.view, now))
+  })
+
+  await t.test('the frozen input survives the round trip through the column, and anything else is not one', async () => {
+    const { cart } = await two('roundtrip')
+    const view = { ...cart.view, customerId: 'c1', owner: 'customer' as const, billTo: { country: 'GB', line1: 'x', state: null }, codes: ['A'], vatNumber: 'GB1', eori: null }
+    const input = frozenInputOf(view, new Date('2026-12-25T10:00:00.000Z'))
+    assert.deepStrictEqual(readFrozenInput(JSON.parse(JSON.stringify(input))), input)
+    assert.equal(input.pricedAt, '2026-12-25T10:00:00.000Z')
+    assert.deepStrictEqual(readFrozenInput({ ...input, locale: 'de' }), { ...input, locale: 'de' })
+    for (const bad of [null, 5, [], {}, { ...input, lines: [{ productId: 1, quantity: 1 }] }, { ...input, contact: null }, { ...input, pricedAt: 'soon' }, { ...input, customer: { kind: 'x' } }, { ...input, shipTo: { houseName: 'x' } }, { ...input, locale: 'xx' }]) {
+      assert.equal(readFrozenInput(bad as never), null, JSON.stringify(bad))
+    }
+  })
+
+  await t.test('a different total returns the new quote and stops', async () => {
+    const { cart } = await two('other-total')
+    const before = await rowCounts()
+    for (const total of ['37.68', '', 'abc', '-37.69']) {
+      const result = await start(cart, total)
+      assert.ok(!result.ok && result.code === 'total_changed', JSON.stringify(result))
+      assert.equal(result.quote.status, 'complete')
+    }
+    assert.deepEqual(await rowCounts(), before)
+    // Compared as money: a longer spelling of the same amount is the same.
+    started(await start(cart, '37.690'))
+  })
+
+  await t.test('with credit the amount due is compared', async () => {
+    const id = await stocked('credit', 50)
+    const cart = await basket([{ productId: id, quantity: 2 }], { codes: ['GIFT'] })
+    const options: DepsOptions = { coupons: [couponFact(0, 'store_credit', '30.00')], balances: [{ index: 0, balance: '30.00', currency: 'GBP' }] }
+    const ledger = testBalanceLedger({ IMS_INSTANCE_ROLE: 'development' })
+    const full = await start(cart, TOTAL, options, { ledger })
+    assert.ok(!full.ok && full.code === 'total_changed', JSON.stringify(full))
+    const result = started(await start(cart, '7.69', options, { ledger }))
+    assert.deepEqual([result.checkout.amountDue, result.quote.totals.grandTotal, result.quote.credit.total], ['7.69', TOTAL, '30.00'])
+    assert.equal((await checkouts(cart.id))[0]!.amountDue.toFixed(2), '7.69')
+  })
+
+  await t.test('a quote with credit applied is refused without a ledger', async () => {
+    const id = await stocked('credit-no-ledger', 50)
+    const cart = await basket([{ productId: id, quantity: 2 }], { codes: ['GIFT'] })
+    const before = await rowCounts()
+    const result = refused(await start(cart, '7.69', { coupons: [couponFact(0, 'store_credit', '30.00')], balances: [{ index: 0, balance: '30.00', currency: 'GBP' }] }), 'store_credit_not_supported')
+    assert.deepEqual(result.details, { creditTotal: '30.00' })
+    assert.deepEqual(await rowCounts(), before)
+  })
+
+  await t.test('a different currency is total_changed', async () => {
+    const { cart } = await two('other-currency')
+    const before = await rowCounts()
+    const result = await start(cart, TOTAL, {}, { currency: 'EUR' })
+    assert.ok(!result.ok && result.code === 'total_changed', JSON.stringify(result))
+    assert.deepEqual(await rowCounts(), before)
+  })
+
+  await t.test('an incomplete quote cannot be checked out', async () => {
+    const { cart } = await two('incomplete')
+    const before = await rowCounts()
+    const result = await start(cart, TOTAL, { shippingNet: false })
+    assert.ok(!result.ok && result.code === 'incomplete', JSON.stringify(result))
+    assert.ok(result.quote.status === 'incomplete' && result.quote.reasons.includes('shipping_unavailable'), JSON.stringify(result.quote))
+    assert.deepEqual(await rowCounts(), before)
+  })
+
+  const free = (minAmount: string | null, requires: 'either' | 'min_amount' | 'coupon'): DepsOptions['overrides'] => ({
+    freeShipping: { ok: true, methods: [{ id: 'free_shipping:127', labels: { en: 'Free', de: 'Frei', fr: 'Gratuit', es: 'Gratis' }, courierKey: null, countries: ['GB'], requires, minAmount, ignoreDiscounts: false }] },
+  })
+
+  await t.test('a basket with the free-shipping option chosen starts, also while the provider fails', async () => {
+    const id = await stocked('free', 50)
+    const cart = await basket([{ productId: id, quantity: 2 }], { shippingOptionId: 'free_shipping:127' })
+    const result = started(await start(cart, '32.95', { shippingNet: false, overrides: free('20', 'min_amount') }))
+    assert.deepEqual([result.quote.shipping?.net, result.quote.totals.shippingNet, result.quote.amountDue], ['0.00', '0.00', '32.95'])
+    assert.deepEqual((await checkouts(cart.id))[0]!.frozenQuote, JSON.parse(JSON.stringify(result.quote)))
+  })
+
+  await t.test('a basket that no longer qualifies for its free option is not started', async () => {
+    const id = await stocked('unfree', 50)
+    const cart = await basket([{ productId: id, quantity: 2 }], { shippingOptionId: 'free_shipping:127' })
+    const before = await rowCounts()
+    // The goods are below the threshold, and then: the coupon that granted it is gone.
+    for (const overrides of [free('500', 'min_amount'), free(null, 'coupon')]) {
+      const result = await start(cart, '32.95', { overrides })
+      assert.ok(!result.ok && result.code === 'incomplete', JSON.stringify(result))
+      assert.ok(result.quote.status === 'incomplete' && result.quote.reasons.includes('shipping_option_unknown'), JSON.stringify(result.quote))
+    }
+    assert.deepEqual(await rowCounts(), before)
+  })
+
+  // Facts that let a basket shipped abroad quote complete.
+  const abroad: DepsOptions['overrides'] = {
+    thresholdFx: { ok: true, currency: 'EUR', rate: '1.2' },
+    dutyConfig: { ddpCountries: ['US'], includeHandling: false, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' },
+    euFeeConfig: {},
+  }
+  /** The total of a quote of the basket, as the caller would have been shown it. */
+  const totalOf = async (cart: Basket, options: DepsOptions) => {
+    const quoted = await service.quoteCart(cart.id, cart.owner, deps(options), new Date())
+    assert.ok(quoted.ok && quoted.value.quote.status === 'complete', JSON.stringify(quoted))
+    return quoted.value.quote
+  }
+
+  await t.test('stage 4 checks out domestic baskets and exports delivered duty unpaid only', async () => {
+    const id = await product('abroad', { salesPriceBase: '20.00', hsCode: '847780', countryOfOrigin: 'CN', weight: '0.5' })
+    await stock(id, 100)
+    const norway: DepsOptions = { overrides: { ...abroad, thresholdFx: { ok: true, currency: 'NOK', rate: '13' } } }
+    const business: DepsOptions = { overrides: abroad, businessId: { state: 'valid', identifier: { kind: 'vat_number', value: 'DE123456789' } } }
+    const cases: [string, string, number, DepsOptions, object, [string, string | null]][] = [
+      ['eu_ioss', 'DE', 1, { overrides: abroad }, {}, ['eu_ioss', 'DDP']],
+      ['eu_ddp', 'DE', 20, { overrides: abroad }, {}, ['eu_ddp', 'DDP']],
+      ['voec', 'NO', 1, norway, {}, ['voec', 'DDP']],
+      ['eu_business', 'DE', 1, business, { customerType: 'business', vatNumber: 'DE123456789' }, ['eu_business', 'DDU']],
+      ['export DDP', 'US', 1, { overrides: abroad }, {}, ['export', 'DDP']],
+    ]
+    for (const [name, country, quantity, options, patch, expected] of cases) {
+      const cart = await basket([{ productId: id, quantity }], { shipTo: { country, postcode: '10115' }, ...patch })
+      const quoted = await totalOf(cart, options)
+      assert.deepEqual([quoted.treatment?.scheme, quoted.treatment?.deliveryTerms], expected, name)
+      const before = await rowCounts()
+      const result = refused(await start(cart, quoted.amountDue, options), 'cross_border_not_supported')
+      assert.deepEqual(result.details, { scheme: expected[0], deliveryTerms: expected[1] }, name)
+      assert.deepEqual(await rowCounts(), before, name)
+    }
+    for (const [country, expected] of [['AU', ['export', 'DDU']], ['GB', ['domestic', null]]] as const) {
+      const cart = await basket([{ productId: id, quantity: 1 }], { shipTo: { country, postcode: '2000' } })
+      const quoted = await totalOf(cart, { overrides: abroad })
+      assert.deepEqual([quoted.treatment?.scheme, quoted.treatment?.deliveryTerms], expected)
+      started(await start(cart, quoted.amountDue, { overrides: abroad }))
+    }
+  })
+
+  await t.test('a foreign-currency basket with no exchange rate is not started, and the support check is a second guard', async () => {
+    const { cart } = await two('no-rate')
+    // Without a rate the engine prices no line, so a start answers incomplete before the support check is reached.
+    const foreign = await two('no-rate-eur')
+    await db.cart.update({ where: { id: foreign.cart.id }, data: { currency: 'EUR' } })
+    const before = await rowCounts()
+    const result = await start(foreign.cart, TOTAL, { overrides: { fx: { ok: false } } }, { currency: 'EUR' })
+    assert.ok(!result.ok && result.code === 'incomplete', JSON.stringify(result))
+    assert.ok(result.quote.status === 'incomplete' && result.quote.reasons.includes('no_exchange_rate'), JSON.stringify(result.quote))
+    assert.deepEqual(await rowCounts(), before)
+    const quoted = await totalOf(cart, {})
+    assert.deepEqual(checkoutSupport(quoted, cart.view), { ok: true })
+    const answer = checkoutSupport({ ...quoted, currency: 'EUR', fxRateToBase: null }, cart.view)
+    assert.ok(!answer.ok)
+    assert.deepEqual([answer.code, answer.details], ['no_exchange_rate', { currency: 'EUR' }])
+  })
+
+  await t.test('no contact email or no ship-to name is contact_missing', async () => {
+    const id = await stocked('contact', 50)
+    for (const [contact, missing] of [
+      [{ name: null, email: 'ada@example.test', phone: '1' }, ['contact.name']],
+      [{ name: 'Ada', email: null, phone: '1' }, ['contact.email']],
+      [{ name: null, email: null, phone: null }, ['contact.name', 'contact.email']],
+    ] as const) {
+      const cart = await basket([{ productId: id, quantity: 2 }], { contact: { ...contact } })
+      const before = await rowCounts()
+      assert.deepEqual(refused(await start(cart), 'contact_missing').details, { missing: [...missing] })
+      assert.deepEqual(await rowCounts(), before)
+    }
+  })
+
+  await t.test('a sold-out product with oversellAllowed true and no mark is out_of_stock', async () => {
+    const id = await stocked('short', 1, { oversellAllowed: true })
+    const cart = await basket([{ productId: id, quantity: 2 }])
+    const before = await rowCounts()
+    const result = refused(await start(cart), 'out_of_stock')
+    assert.deepEqual(result.shortages, [{ productId: id, available: '1', lineIndexes: [0] }])
+    assert.deepEqual(await rowCounts(), before)
+  })
+
+  await t.test('with the mark it starts and gets a hold row', async () => {
+    const id = await stocked('preorder', 0, { webshopPreorder: true, oversellAllowed: false })
+    const cart = await basket([{ productId: id, quantity: 2 }])
+    started(await start(cart))
+    assert.deepEqual((await checkouts(cart.id))[0]!.holds.map((hold) => [hold.productId, hold.quantity.toFixed()]), [[id, '2']])
+    assert.equal(await available(id), '0', 'never below nothing')
+  })
+
+  await t.test('a marked product with stock is unchanged', async () => {
+    const { productId, cart } = await two('preorder-stocked', 5, { webshopPreorder: true })
+    started(await start(cart))
+    assert.deepEqual((await checkouts(cart.id))[0]!.holds.map((hold) => [hold.productId, hold.quantity.toFixed()]), [[productId, '2']])
+    assert.equal(await available(productId), '3')
+  })
+
+  await t.test('the mark is read in the transaction of the start, not from what was priced', async () => {
+    const id = await stocked('unmarked-meanwhile', 0, { webshopPreorder: true })
+    const cart = await basket([{ productId: id, quantity: 2 }])
+    const whilePricing = async () => { await db.product.update({ where: { id }, data: { webshopPreorder: false } }) }
+    assert.deepEqual(refused(await start(cart, TOTAL, { whilePricing }), 'out_of_stock').shortages, [{ productId: id, available: '0', lineIndexes: [0] }])
+  })
+
+  await t.test('another basket\'s live hold reduces what this one sees; an expired hold does not', async () => {
+    const id = await stocked('held', 3)
+    const first = await basket([{ productId: id, quantity: 2 }])
+    const second = await basket([{ productId: id, quantity: 2 }])
+    const now = new Date()
+    started(await start(first, TOTAL, {}, { now }))
+    assert.equal(await available(id, now), '1')
+    assert.deepEqual(refused(await start(second, TOTAL, {}, { now }), 'out_of_stock').shortages, [{ productId: id, available: '1', lineIndexes: [0] }])
+    const later = new Date(now.getTime() + 15 * MINUTE)
+    assert.equal(await available(id, later), '3', 'a hold ends at its instant')
+    started(await start(second, TOTAL, {}, { now: later }))
+  })
+
+  await t.test('holds do not touch stock_levels.reservedQty', async () => {
+    const id = await stocked('reserved', 5)
+    await stock(id, 5, 1)
+    const cart = await basket([{ productId: id, quantity: 2 }])
+    const levels = () => db.stockLevel.findMany({ where: { productId: id } })
+    const before = await levels()
+    started(await start(cart))
+    assert.deepEqual(await levels(), before)
+    assert.equal(await available(id), '2')
+  })
+
+  await t.test('a warehouse with more reserved than present does not reduce another', async () => {
+    // The database refuses such a row (stock_levels_reserved_qty_lte_quantity), so the rows are handed in: the floor does not rest on the constraint.
+    const rows = [{ productId: 'p', quantity: '1', reservedQty: '4' }, { productId: 'p', quantity: '3', reservedQty: '0' }]
+    const tx = { setting: db.setting, stockLevel: { findMany: async () => rows }, cartStockHold: { findMany: async () => [] } }
+    assert.equal((await availableForBaskets(tx as never, ['p'], new Date())).get('p')!.toFixed(), '3')
+  })
+
+  await t.test('only the shop\'s warehouses count', async () => {
+    const id = await product('two-warehouses', { salesPriceBase: '13.73' })
+    await stock(id, 1, 1, await warehouse())
+    await stock(id, 3, 0, await warehouse())
+    await stock(id, 50, 0, await warehouse({ syncToStore: false }))
+    await stock(id, 50, 0, await warehouse({ availableForSale: false }))
+    await stock(id, 50, 0, await warehouse({ active: false }))
+    assert.equal(await available(id), '3')
+    await db.setting.create({ data: { key: 'return_condition_check_enabled', value: 'true' } })
+    try {
+      await stock(id, 50, 0, await warehouse({ type: 'QUARANTINE' }))
+      assert.equal(await available(id), '3', 'quarantine stock is not sellable with the switch on')
+    } finally {
+      await db.setting.delete({ where: { key: 'return_condition_check_enabled' } })
+    }
+  })
+
+  await t.test('a kit holds its components, added to the component bought alone', async () => {
+    const part = await stocked('part', 5)
+    const set = await kit('set', [[part, '2']], { salesPriceBase: '13.73' })
+    const cart = await basket([{ productId: set, quantity: 1 }, { productId: part, quantity: 1 }])
+    started(await start(cart))
+    assert.deepEqual((await checkouts(cart.id))[0]!.holds.map((hold) => [hold.productId, hold.quantity.toFixed()]), [[part, '3']])
+    // Five in stock and three held: a second such basket is short, on both lines that need the part.
+    const other = await basket([{ productId: set, quantity: 1 }, { productId: part, quantity: 1 }])
+    assert.deepEqual(refused(await start(other), 'out_of_stock').shortages, [{ productId: part, available: '2', lineIndexes: [0, 1] }])
+  })
+
+  await t.test('a marked kit with a short component starts; the same component bought by itself without the mark in the same basket refuses', async () => {
+    const part = await stocked('short-part', 1)
+    const set = await kit('preorder-set', [[part, '2']], { salesPriceBase: '13.73', webshopPreorder: true })
+    const alone = await basket([{ productId: set, quantity: 2 }])
+    started(await start(alone))
+    assert.deepEqual((await checkouts(alone.id))[0]!.holds.map((hold) => [hold.productId, hold.quantity.toFixed()]), [[part, '4']])
+    await db.cartStockHold.deleteMany({ where: { productId: part } })
+    const both = await basket([{ productId: set, quantity: 1 }, { productId: part, quantity: 1 }])
+    // Only the line without the mark is named.
+    assert.deepEqual(refused(await start(both), 'out_of_stock').shortages, [{ productId: part, available: '1', lineIndexes: [1] }])
+  })
+
+  await t.test('a kit takes no mark from its components: every line needs its own', async () => {
+    const part = await stocked('marked-part', 0, { webshopPreorder: true })
+    const set = await kit('unmarked-set', [[part, '1']], { salesPriceBase: '13.73' })
+    const cart = await basket([{ productId: set, quantity: 2 }])
+    assert.deepEqual(refused(await start(cart), 'out_of_stock').shortages, [{ productId: part, available: '0', lineIndexes: [0] }])
+  })
+
+  await t.test('a variant takes no mark from its parent', async () => {
+    const parent = await product('marked-parent', { type: 'VARIABLE', webshopPreorder: true })
+    const variant = await stocked('unmarked-variant', 0, { type: 'VARIANT', parentId: parent })
+    const cart = await basket([{ productId: variant, quantity: 2 }])
+    assert.deepEqual(refused(await start(cart), 'out_of_stock').shortages, [{ productId: variant, available: '0', lineIndexes: [0] }])
+  })
+
+  await t.test('a product without stock keeping gets no hold and never blocks', async () => {
+    const service_ = await product('service', { type: 'NON_INVENTORY', salesPriceBase: '13.73' })
+    const cart = await basket([{ productId: service_, quantity: 2 }])
+    started(await start(cart))
+    assert.deepEqual((await checkouts(cart.id))[0]!.holds, [])
+  })
+
+  await t.test('a basket of virtual goods only is checked out without shipping and without holds', async () => {
+    const id = await product('download', { salesPriceBase: '13.73' })
+    const cart = await basket([{ productId: id, quantity: 2 }], { shippingOptionId: null })
+    const result = started(await start(cart, '32.95', { virtual: [id] }))
+    assert.deepEqual([result.quote.shipping, result.quote.totals.shippingNet], [null, '0.00'])
+    assert.deepEqual((await checkouts(cart.id))[0]!.holds, [])
+  })
+
+  await t.test('start twice with the same total returns the same checkout with resumed true and one set of holds', async () => {
+    const { cart } = await two('twice')
+    const now = new Date()
+    const first = started(await start(cart, TOTAL, {}, { now }))
+    // Nothing is priced again: a provider that now fails is not asked, and the hold is not extended.
+    let asked = 0
+    const again = started(await start(cart, '37.690', { shippingNet: false, whilePricing: async () => { asked += 1 } }, { now: new Date(now.getTime() + MINUTE) }))
+    assert.equal(asked, 0)
+    assert.deepEqual(again, { ...first, resumed: true, quote: JSON.parse(JSON.stringify(first.quote)) })
+    const rows = await checkouts(cart.id)
+    assert.deepEqual([rows.length, rows[0]!.holds.length], [1, 1])
+  })
+
+  await t.test('a new total ends the started checkout and starts another', async () => {
+    const { cart, productId } = await two('reprice')
+    const first = started(await start(cart))
+    await db.product.update({ where: { id: productId }, data: { salesPriceBase: '20.00' } })
+    const second = started(await start(cart, '52.74'))
+    const rows = await checkouts(cart.id)
+    assert.deepEqual(rows.map((row) => [row.id, row.status, row.holds.length, row.frozenInput !== null]), [
+      [first.checkout.id, 'CANCELLED', 0, false], [second.checkout.id, 'STARTED', 1, true],
+    ])
+  })
+
+  await t.test('a start after the hold passed expires the old checkout and starts a new one', async () => {
+    const { cart } = await two('passed', 2)
+    const now = new Date()
+    const first = started(await start(cart, TOTAL, {}, { now }))
+    const second = started(await start(cart, TOTAL, {}, { now: new Date(now.getTime() + 15 * MINUTE) }))
+    assert.equal(second.resumed, false)
+    const rows = await checkouts(cart.id)
+    assert.deepEqual(rows.map((row) => [row.id, row.status, row.holds.length, row.frozenInput !== null]), [
+      [first.checkout.id, 'EXPIRED', 0, false], [second.checkout.id, 'STARTED', 1, true],
+    ])
+  })
+
+  await t.test('every refusal leaves the rows as they were, also with an older started checkout', async () => {
+    const id = await stocked('untouched', 50)
+    const cart = await basket([{ productId: id, quantity: 2 }])
+    const old = started(await start(cart))
+    await db.product.update({ where: { id }, data: { salesPriceBase: '20.00' } })
+    const snapshot = async () => [await rowCounts(), (await checkouts(cart.id)).map((row) => [row.id, row.status, row.frozenInput !== null, row.holds.map((hold) => hold.quantity.toFixed())])]
+    const before = await snapshot()
+    const unchanged = async (result: StartResult, code: string) => {
+      assert.ok(!result.ok && result.code === code, JSON.stringify(result))
+      assert.deepEqual(await snapshot(), before, code)
+    }
+    await unchanged(await start(cart, '1.00'), 'total_changed')
+    await unchanged(await start(cart, '1.00', { shippingNet: false }), 'incomplete')
+    await unchanged(await start(cart, '52.74', {}, { owner: { kind: 'guest', token: 'x' } }), 'not_found')
+    await unchanged(await start(cart, '52.74', {}, { cartId: 'no-such-basket' }), 'not_found')
+    await stock(id, 1)
+    await unchanged(await start(cart, '52.74'), 'out_of_stock')
+    await stock(id, 50)
+    await db.cart.update({ where: { id: cart.id }, data: { contactEmail: null } })
+    await unchanged(await start(cart, '52.74'), 'contact_missing')
+    await db.cart.update({ where: { id: cart.id }, data: { contactEmail: 'ada@example.test', codes: ['GIFT'] } })
+    await unchanged(await start(cart, '22.74', { coupons: [couponFact(0, 'store_credit', '30.00')], balances: [{ index: 0, balance: '30.00', currency: 'GBP' }] }), 'store_credit_not_supported')
+    await db.cart.update({ where: { id: cart.id }, data: { codes: [] } })
+    await unchanged(await start(cart, '52.74', { whilePricing: async () => { await db.cart.update({ where: { id: cart.id }, data: { version: { increment: 1 } } }) } }), 'basket_changed')
+    await db.cart.update({ where: { id: cart.id }, data: { shipTo: { country: 'US', postcode: '10001' } } })
+    const quoted = await totalOf(cart, { overrides: abroad })
+    await unchanged(await start(cart, quoted.amountDue, { overrides: abroad }), 'cross_border_not_supported')
+    assert.equal((await checkouts(cart.id))[0]!.id, old.checkout.id)
+  })
+
+  await t.test('a basket that is not the caller\'s, not active or past its date is not_found, before anything is priced', async () => {
+    const { cart } = await two('closed')
+    let asked = 0
+    const options: DepsOptions = { whilePricing: async () => { asked += 1 } }
+    const other = await two('closed-other')
+    refused(await start(cart, TOTAL, options, { owner: other.cart.owner }), 'not_found')
+    refused(await start(cart, TOTAL, options, { now: new Date(Date.parse(cart.view.expiresAt)) }), 'not_found')
+    for (const status of ['CONVERTED', 'EXPIRED'] as const) {
+      await db.cart.update({ where: { id: cart.id }, data: { status } })
+      refused(await start(cart, TOTAL, options), 'not_found')
+    }
+    assert.equal(asked, 0)
+    assert.deepEqual(await checkouts(cart.id), [])
+  })
+
+  await t.test('a basket changed while it was priced is priced again once, then basket_changed', async () => {
+    const { cart } = await two('moving')
+    let changes = 1
+    const bump = async () => { await db.cart.update({ where: { id: cart.id }, data: { version: { increment: 1 } } }) }
+    let asked = 0
+    const options: DepsOptions = { whilePricing: async () => { asked += 1; if (changes-- > 0) await bump() } }
+    const result = started(await start(cart, TOTAL, options))
+    assert.equal(asked, 2)
+    assert.equal((await checkouts(cart.id))[0]!.cartVersion, cart.view.version + 1)
+
+    await db.cartCheckout.deleteMany({ where: { id: result.checkout.id } })
+    asked = 0
+    changes = 2
+    const lost = refused(await start(cart, TOTAL, options), 'basket_changed')
+    assert.equal(asked, 2)
+    assert.deepEqual(lost.details, { currentVersion: cart.view.version + 3 })
+    assert.deepEqual(await checkouts(cart.id), [])
+  })
+
+  await t.test('editing the basket cancels a STARTED checkout and deletes its holds', async () => {
+    const { cart, productId } = await two('edited')
+    const first = started(await start(cart))
+    // An invalid edit, and a stale one, cancel nothing.
+    assert.equal((await service.updateCart(cart.id, cart.owner, cart.view.version, { vatNumber: 'z'.repeat(41) })).ok, false)
+    assert.equal((await service.updateCart(cart.id, cart.owner, 1, {})).ok, false)
+    assert.equal((await checkouts(cart.id))[0]!.status, 'STARTED')
+    const edited = await service.replaceCartLines(cart.id, cart.owner, cart.view.version, [{ productId, quantity: 3 }])
+    assert.ok(edited.ok, JSON.stringify(edited))
+    const [row] = await checkouts(cart.id)
+    assert.deepEqual([row!.id, row!.status, row!.frozenInput, row!.holds, row!.cartVersion], [first.checkout.id, 'CANCELLED', null, [], cart.view.version])
+    assert.notEqual(row!.cartVersion, edited.value.version, 'a checkout behind its basket')
+    assert.equal(await available(productId), '50')
+  })
+
+  for (const status of ['PAYMENT_PENDING', 'PAID'] as const) {
+    await t.test(`editing while ${status} is checkout_in_progress and changes nothing, and no other checkout starts`, async () => {
+      const { cart, productId } = await two(`pay-${status}`)
+      const first = started(await start(cart))
+      await db.cartCheckout.update({ where: { id: first.checkout.id }, data: { status } })
+      const snapshot = async () => [await db.cart.findUniqueOrThrow({ where: { id: cart.id }, include: { lines: true } }), await checkouts(cart.id)]
+      const before = await snapshot()
+      for (const result of [
+        await service.replaceCartLines(cart.id, cart.owner, cart.view.version, [{ productId, quantity: 3 }]),
+        await service.updateCart(cart.id, cart.owner, cart.view.version, { eori: 'GB1' }),
+      ]) {
+        assert.deepEqual(result, { ok: false, code: 'checkout_in_progress', message: 'A payment for this basket is under way or made, so the basket cannot be changed.', details: { status, checkoutId: first.checkout.id } })
+      }
+      assert.deepEqual(refused(await start(cart), 'checkout_in_progress').details, { status, checkoutId: first.checkout.id })
+      assert.deepEqual(refused(await start(cart, '1.00'), 'checkout_in_progress').details, { status, checkoutId: first.checkout.id })
+      assert.deepEqual(await snapshot(), before)
+    })
+  }
+
+  await t.test('a checkout that ends without an order keeps no personal data', async () => {
+    for (const to of ['CANCELLED', 'EXPIRED', 'FAILED'] as const) {
+      const { cart } = await two(`ended-${to}`)
+      const first = started(await start(cart))
+      const end = () => db.$transaction((tx) => endCheckout(tx, first.checkout.id, ['STARTED'], to))
+      assert.equal(await end(), true)
+      const [row] = await checkouts(cart.id)
+      assert.deepEqual([row!.status, row!.frozenInput, row!.holds], [to, null, []])
+      assert.equal(await end(), false, 'compare-and-set on the status')
+    }
+  })
+
+  await t.test('a virtual line of a mixed basket holds nothing and is never short', async () => {
+    const shipped = await stocked('mixed-shipped', 5)
+    const card = await product('mixed-card', { salesPriceBase: '13.73' }) // no stock at all
+    const cart = await basket([{ productId: card, quantity: 2 }, { productId: shipped, quantity: 2 }])
+    const quoted = await totalOf(cart, { virtual: [card] })
+    assert.deepEqual(quoted.lines.map((line) => [line.productId, line.virtual]), [[card, true], [shipped, false]])
+    started(await start(cart, quoted.amountDue, { virtual: [card] }))
+    assert.deepEqual((await checkouts(cart.id))[0]!.holds.map((hold) => [hold.productId, hold.quantity.toFixed()]), [[shipped, '2']])
+  })
+
+  await t.test('a virtual product inside a kit follows the line of the kit', async () => {
+    const card = await stocked('kit-card', 5)
+    const set = await kit('card-set', [[card, '1']], { salesPriceBase: '13.73' })
+    const cart = await basket([{ productId: set, quantity: 2 }])
+    started(await start(cart, TOTAL, { virtual: [card] }))
+    assert.deepEqual((await checkouts(cart.id))[0]!.holds.map((hold) => [hold.productId, hold.quantity.toFixed()]), [[card, '2']])
+  })
+
+  await t.test('a kit whose components cannot be expanded is refused with its lines, and nothing is written', async () => {
+    const plain = await stocked('broken-plain', 5)
+    const outer = await product('broken-outer', { type: 'KIT', salesPriceBase: '13.73' })
+    const inner = await kit('broken-inner', [[outer, '1']])
+    await db.productComponent.create({ data: { productId: outer, componentId: inner, qty: '1' } }) // a cycle: damaged data
+    const cart = await basket([{ productId: plain, quantity: 1 }, { productId: outer, quantity: 1 }])
+    const before = await rowCounts()
+    const result = refused(await start(cart), 'kit_not_usable')
+    assert.deepEqual(result.details, { lineIndexes: [1] })
+    assert.deepEqual(await rowCounts(), before)
+  })
+
+  await t.test('the product locks are taken in the order of the lock keys', async () => {
+    const ids = Array.from({ length: 12 }, (_, i) => `lock-order-${i}`)
+    const keyOf = async (text: string) => (await db.$queryRaw<{ key: number }[]>`SELECT hashtext(${text}) AS "key"`)[0]!.key
+    const expected = (await Promise.all(ids.map((id) => keyOf(`cart_hold:${id}`)))).sort((a, b) => a - b)
+    const taken: unknown[] = []
+    await db.$transaction(async (tx) => {
+      await lockHeldProducts({
+        $queryRaw: tx.$queryRaw.bind(tx),
+        $executeRaw: (strings: TemplateStringsArray, ...values: unknown[]) => { taken.push(values[0]); return tx.$executeRaw(strings, ...values) },
+      } as never, ids)
+    })
+    const keys = await Promise.all(taken.map((value) => (typeof value === 'string' ? keyOf(value) : Number(value))))
+    assert.deepEqual(keys, expected)
+  })
+
+  await t.test('the hold and which holds still count are judged by the time read under the locks', async () => {
+    const id = await stocked('late', 3)
+    const first = await basket([{ productId: id, quantity: 2 }])
+    const second = await basket([{ productId: id, quantity: 2 }])
+    const now = new Date()
+    started(await start(first, TOTAL, {}, { now }))
+    // The second was priced at `now` and got its locks when the first hold had ended.
+    const later = new Date(now.getTime() + 15 * MINUTE)
+    const result = started(await start(second, TOTAL, {}, { now, clock: () => later }))
+    assert.equal(result.checkout.holdExpiresAt, new Date(later.getTime() + 15 * MINUTE).toISOString())
+    const [row] = await checkouts(second.id)
+    assert.equal(row!.holds[0]!.expiresAt.toISOString(), result.checkout.holdExpiresAt)
+    assert.equal(result.quote.pricedAt, now.toISOString(), 'the pricing keeps its own instant')
+  })
+
+  for (const [name, outer] of [['a provider that fails', { shippingNet: false }], ['another price', { shippingNet: '5.00' }]] as const) {
+    await t.test(`a second start whose pricing meets ${name} while the first commits answers the first's checkout`, async () => {
+      const { cart } = await two(`double-${outer.shippingNet}`)
+      let first: StartResult | null = null
+      const second = started(await start(cart, TOTAL, { ...outer, whilePricing: async () => { first = await start(cart) } }))
+      assert.equal(second.resumed, true)
+      assert.equal(second.checkout.id, started(first!).checkout.id)
+      assert.equal((await checkouts(cart.id)).length, 1)
+    })
+  }
+
+  await t.test('a checkout that reaches payment while another start is pricing stops that start', async () => {
+    const { cart, productId } = await two('paying-meanwhile')
+    const first = started(await start(cart))
+    await db.product.update({ where: { id: productId }, data: { salesPriceBase: '20.00' } })
+    const result = refused(await start(cart, '52.74', {
+      whilePricing: async () => { await db.cartCheckout.update({ where: { id: first.checkout.id }, data: { status: 'PAYMENT_PENDING' } }) },
+    }), 'checkout_in_progress')
+    assert.deepEqual(result.details, { status: 'PAYMENT_PENDING', checkoutId: first.checkout.id })
+    assert.deepEqual((await checkouts(cart.id)).map((row) => [row.id, row.status, row.holds.length]), [[first.checkout.id, 'PAYMENT_PENDING', 1]])
+  })
+
+  await t.test('a contact removed while the basket is priced, without a new version, is contact_missing', async () => {
+    const { cart } = await two('erased-meanwhile')
+    const before = await rowCounts()
+    const result = refused(await start(cart, TOTAL, { whilePricing: async () => { await db.cart.update({ where: { id: cart.id }, data: { contactEmail: null } }) } }), 'contact_missing')
+    assert.deepEqual(result.details, { missing: ['contact.email'] })
+    assert.deepEqual(await rowCounts(), before)
+  })
+
+  await t.test('a basket claimed by another owner while it was priced is not answered to the former guest', async () => {
+    for (const [name, options] of [['incomplete', { shippingNet: false as const }], ['total_changed', { shippingNet: '4.95' }]] as const) {
+      const { cart } = await two(`claimed-${name}`)
+      const result = refused(await start(cart, TOTAL, { ...options, whilePricing: async () => { await db.cart.update({ where: { id: cart.id }, data: { guestTokenHash: null, customerId: 'someone-else' } }) } }), 'not_found')
+      assert.equal('quote' in result, false, name)
+    }
+  })
+
+  await t.test('the frozen quote holds nothing personal', async () => {
+    const personal = {
+      name: 'Zebedee Quixote', email: 'zebedee.quixote@private.test', phone: '+44 7700 900999', line1: '17 Marzipan Crescent', line2: 'Flat Xylophone',
+      city: 'Quimbleton', postcode: 'CB99 9QZ', company: 'Quixote Widgets Ltd', vat: 'GB999888777', eori: 'GB999888777000', code: 'ZEBEDEE-SECRET-10', unknown: 'QUIXOTE-GIFT',
+    }
+    const id = await product('private', { salesPriceBase: '12.49', salePriceBase: '9.99' })
+    await stock(id, 50)
+    const rules: DepsOptions['rules'] = { ok: true, rules: [{ id: 'r1', priority: 1, exclusive: false, filters: [{ kind: 'all_products' }], conditions: [], modifiedAt: null, applyAs: 'cart_coupon', dateFrom: null, dateTo: null, type: 'simple', adjustment: { type: 'percentage', value: '5' } }] }
+    const withCodes: DepsOptions[] = [
+      { rules, coupons: [{ index: 0, state: 'not_found' }, { index: 1, state: 'not_found' }] },
+      { rules, coupons: [couponFact(0, 'percent', '10'), { index: 1, state: 'not_found' }] },
+    ]
+    const seen: string[] = []
+    for (const options of withCodes) {
+      const address = { country: 'GB', line1: personal.line1, line2: personal.line2, city: personal.city, postcode: personal.postcode, company: personal.company }
+      const cart = await basket([{ productId: id, quantity: 2 }], {
+        customerType: 'business', vatNumber: personal.vat, eori: personal.eori, codes: [personal.code, personal.unknown],
+        contact: { name: personal.name, email: personal.email, phone: personal.phone }, shipTo: address, billTo: address,
+      })
+      const quoted = await totalOf(cart, options)
+      started(await start(cart, quoted.amountDue, options))
+      const [row] = await checkouts(cart.id)
+      const frozenInput = JSON.stringify(row!.frozenInput)
+      const frozenQuote = JSON.stringify(row!.frozenQuote).toLowerCase()
+      seen.push(...quoted.trace.map((entry) => entry.code))
+      for (const [field, value] of Object.entries(personal)) {
+        assert.ok(frozenInput.includes(value), `PRECONDITION: the basket held the ${field}`)
+        assert.ok(!frozenQuote.includes(value.toLowerCase()), `the frozen quote holds the ${field}`)
+      }
+    }
+    assert.ok(seen.includes('sale_price_kept'), `PRECONDITION: the trace of the rules was frozen (${seen.join(' ')})`)
+  })
+})

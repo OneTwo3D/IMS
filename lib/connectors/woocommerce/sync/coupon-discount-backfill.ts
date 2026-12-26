@@ -59,7 +59,7 @@
  * something an accountant will see", and answered exhaustively:
  *
  *   DIRECT readers of `SalesOrder.discountAmount`
- *   1. `queueSalesInvoiceForOrder` (app/actions/sales.ts) — SALES_INVOICE / SALES_INVOICE_UPDATE.
+ *   1. `queueSalesInvoiceForOrder` (lib/domain/sales/sales-invoice-queue.ts) — SALES_INVOICE / SALES_INVOICE_UPDATE.
  *      Reads and builds the payload outside any lock. FENCED by `findStaleOrderLevelDiscount`.
  *   2. `importWcOrder` (order-import.ts) — SALES_INVOICE on import, from the value it just wrote.
  *      Same route, so FENCED by the same check.

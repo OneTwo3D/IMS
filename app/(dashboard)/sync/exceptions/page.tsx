@@ -16,6 +16,8 @@ import { ScannedReturnTasksSection } from './scanned-return-tasks-section'
 import { listRefusedActions } from '@/app/actions/refused-actions'
 import { RefusedActionsSection } from './refused-actions-section'
 import { WcOrderDivergencesSection } from './wc-order-divergences-section'
+import { listCartCheckoutsNeedingAttention } from '@/app/actions/cart-checkouts'
+import { CartCheckoutsSection } from './cart-checkouts-section'
 
 export const metadata: Metadata = {
   title: 'Sync Exceptions',
@@ -23,9 +25,9 @@ export const metadata: Metadata = {
 
 export const dynamic = 'force-dynamic'
 
-export default async function SyncExceptionsPage({ searchParams }: { searchParams: Promise<{ gcPage?: string; wqPage?: string; srPage?: string; rdPage?: string; srtPage?: string }> }) {
-  const { gcPage, wqPage, srPage, rdPage, srtPage } = await searchParams
-  const [data, giftCardPage, operatorTaskPage, shopRefundPage, refusedActionPage, divergencePage, refundDeletePage, deletedHoldPage, session, scannedReturnPage] = await Promise.all([
+export default async function SyncExceptionsPage({ searchParams }: { searchParams: Promise<{ gcPage?: string; wqPage?: string; srPage?: string; rdPage?: string; srtPage?: string; ccPage?: string }> }) {
+  const { gcPage, wqPage, srPage, rdPage, srtPage, ccPage } = await searchParams
+  const [data, giftCardPage, operatorTaskPage, shopRefundPage, refusedActionPage, divergencePage, refundDeletePage, deletedHoldPage, session, scannedReturnPage, cartCheckoutPage] = await Promise.all([
     getExceptionInboxData(),
     listGiftCardLinesToResolve(Number.parseInt(gcPage ?? '0', 10) || 0),
     listWmsOperatorTasks(Number.parseInt(wqPage ?? '0', 10) || 0),
@@ -36,9 +38,11 @@ export default async function SyncExceptionsPage({ searchParams }: { searchParam
     listWcDeletedOrderHolds(),
     getSession(),
     listScannedReturnTasks(Number.parseInt(srtPage ?? '0', 10) || 0),
+    listCartCheckoutsNeedingAttention(Number.parseInt(ccPage ?? '0', 10) || 0),
   ])
   return (
     <div className="space-y-4">
+      <CartCheckoutsSection data={cartCheckoutPage} />
       <RefundDeleteTasksSection data={refundDeletePage} />
       <ShopRefundTasksSection data={shopRefundPage} />
       <WmsOperatorTasksSection data={operatorTaskPage} />

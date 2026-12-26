@@ -14,6 +14,8 @@ import {
   handleMintsoftBookedInWebhook,
   type MintsoftBookedInWebhookRouteDependencies,
 } from '../../app/api/webhooks/mintsoft/asn-booked-in/route.ts'
+import { handleDummyNotification, type DummyNotificationDependencies } from '../../app/api/shop/v1/payments/dummy/notify/route.ts'
+import { applyPaymentNotification } from '../../lib/domain/cart/checkout/pay.ts'
 import { verifyCron } from '../../lib/cron-auth.ts'
 import { handleWcWebhook, type WcWebhookDependencies } from '../../lib/connectors/woocommerce/webhooks.ts'
 import { WC_WEBHOOK_EVENT_STATUS } from '../../lib/connectors/woocommerce/webhook-inbox.ts'
@@ -451,6 +453,38 @@ test('public shopping credit note PDF route rejects unsigned requests before ord
     ),
     403,
   )
+})
+
+test('public dummy payment notification: no route while off or not allowed, limited before the body, refused unsigned before any lookup', async () => {
+  assertRouteAccess('/api/shop/v1/payments/dummy/notify', 'public-webhook')
+
+  let verified = 0
+  const provider = { id: 'dummy', async verifyNotification() { verified += 1; return { ok: false as const } } }
+  const limited: string[] = []
+  const dependencies = (over: Partial<DummyNotificationDependencies> = {}): DummyNotificationDependencies => ({
+    isEnabled: async () => true,
+    provider: () => provider as never,
+    checkRateLimit: async (key) => { limited.push(key); return { allowed: true, retryAfterSec: 0, remaining: 1 } },
+    apply: applyPaymentNotification,
+    clientIp: () => '192.0.2.1',
+    ...over,
+  })
+  const request = () => apiRouteRequest('/api/shop/v1/payments/dummy/notify', { method: 'POST', body: JSON.stringify({ reference: 'dummy_1', state: 'authorised' }) })
+  const sent = async (over: Partial<DummyNotificationDependencies>, status: number) => {
+    const req = request()
+    const response = await handleDummyNotification(req, dependencies(over))
+    assert.deepEqual([response.status, await response.text(), response.headers.get('cache-control')], [status, 'done', 'no-store'])
+    return req.bodyUsed
+  }
+  assert.equal(await sent({ isEnabled: async () => false }, 404), false)
+  assert.equal(await sent({ provider: () => null }, 404), false)
+  assert.deepEqual([limited, verified], [[], 0])
+  assert.equal(await sent({ checkRateLimit: async () => ({ allowed: false, retryAfterSec: 30, remaining: 0 }) }, 429), false)
+  assert.equal(await sent({}, 400), true)
+  assert.deepEqual([limited, verified], [['shop-notify:192.0.2.1'], 1])
+  // Where no trusted proxy gives a sender's address there is no limit here: a shared key would let one sender shut the provider out.
+  assert.equal(await sent({ clientIp: () => null }, 400), true)
+  assert.deepEqual([limited, verified], [['shop-notify:192.0.2.1'], 2])
 })
 
 test('public WooCommerce webhook rejects unsigned delivery before inbox persistence', async () => {
