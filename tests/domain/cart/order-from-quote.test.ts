@@ -4,7 +4,7 @@ import test from 'node:test'
 import { neverShips } from '@/lib/domain/accounting/no-shipment-release'
 import { headerTaxRate, orderWriteFromQuote, toPennies } from '@/lib/domain/cart/checkout/order-from-quote'
 import type { CompleteQuote } from '@/lib/domain/cart/quote/types'
-import { quoted, rateCandidate, type QuoteSpec } from '../../helpers/cart-order-fixtures'
+import { quoted, rateCandidate, TEN_PERCENT_COUPON, type QuoteSpec } from '../../helpers/cart-order-fixtures'
 
 /** THE SALES ORDER OF A PAID CHECKOUT (lib/domain/cart/checkout/order-from-quote): the quote's figures as order columns. Pure. */
 
@@ -15,8 +15,8 @@ const BASKET = [{ id: 'A', price: '4.99', quantity: 3 }, { id: 'B', price: '12.4
 const method = { id: 'free_shipping:127', labels: { en: 'Free delivery', de: 'x', fr: 'x', es: 'x' }, courierKey: null, countries: ['GB'], requires: 'none' as const, minAmount: null, ignoreDiscounts: false }
 const FREE_SHIPPING = { shippingId: method.id, facts: { freeShipping: { ok: true as const, methods: [method] }, shipping: { ok: true as const, value: [] } } }
 
-const write = ({ quote, input }: ReturnType<typeof quoted>, paidAt: Date | null = PAID_AT) =>
-  orderWriteFromQuote({ quote, input, orderNumber: 'SO-1', baseCurrency: 'GBP', paidAt, taxRateName: 'VAT GB' })
+const write = ({ quote, input }: ReturnType<typeof quoted>, paidAt: Date | null = PAID_AT, warrantyCouponCodes: string[] = []) =>
+  orderWriteFromQuote({ quote, input, orderNumber: 'SO-1', baseCurrency: 'GBP', paidAt, taxRateName: 'VAT GB', warrantyCouponCodes })
 const of = (spec: QuoteSpec) => write(quoted(spec))
 const text = (value: unknown) => String(value)
 const money = (value: unknown) => Number(value).toFixed(2)
@@ -145,7 +145,7 @@ test('status is PROCESSING when paid; line-allocated discounts, assessed store c
   assert.deepEqual([paid.data.status, paid.data.discountModel, money(paid.data.storeCreditForeign), paid.data.storeCreditAssessment], ['PROCESSING', 'LINE_ALLOCATED', '0.00', 'ASSESSED'])
   assert.equal(write(made, null).data.status, 'PENDING_PAYMENT')
   assert.equal(paid.externalOrderNumber, null)
-  for (const key of ['shoppingLinks', 'paidAt', 'unregisteredPaidAt', 'discountStr']) assert.equal(key in paid.data, false, key)
+  for (const key of ['shoppingLinks', 'paidAt', 'unregisteredPaidAt']) assert.equal(key in paid.data, false, key)
   assert.deepEqual([paid.queueInvoice, paid.allowMissingTaxRate, paid.orderNumber, paid.customerId], [false, false, 'SO-1', null])
 })
 
@@ -184,4 +184,22 @@ test('a fee line of a webshop order never ships, and the other shapes are judged
   assert.equal(line({}), false) // goods not matched to a product may be physical
   assert.equal(line({ productId: 'p', product: { type: 'NON_INVENTORY' } }), true)
   assert.equal(line({ productId: 'p', product: { type: 'SIMPLE' }, wclcFeeKind: 'duty_fee' }), false)
+})
+
+test('the order keeps the codes it was priced with and the line discounts, as the import writes them', () => {
+  const made = quoted({ products: BASKET, coupon: true })
+  const input = { ...made.input, codes: [' SPRING10 ', 'refused', 'CREDIT'] }
+  const quote: CompleteQuote = { ...made.quote, rejectedCodes: [{ index: 1, reason: 'expired' }], credit: { applied: [{ index: 2, amount: '0.00' }], total: '0.00' } }
+  const order = write({ quote, input })
+  assert.equal(order.data.discountStr, 'spring10')
+  assert.deepEqual(order.lines.map((l) => [l.discountStr, l.warrantyReplacement]), [['1.50', false], ['1.25', false]])
+  const none = of({ products: BASKET })
+  assert.deepEqual([none.data.discountStr, ...none.lines.map((l) => l.discountStr)], [null, null, null])
+})
+
+test('a goods line that a warranty coupon makes free is marked, a fee line and a charged line are not', () => {
+  const free = quoted({ products: [{ id: 'A', price: '10.00' }], coupon: true, facts: { coupons: [{ ...TEN_PERCENT_COUPON, amount: '100' }] } })
+  assert.deepEqual(write(free, PAID_AT, ['x']).lines.map((l) => l.warrantyReplacement), [true])
+  assert.deepEqual(write(free, PAID_AT, ['other']).lines.map((l) => l.warrantyReplacement), [false])
+  assert.deepEqual(write(quoted({ products: [{ id: 'A', price: '10.00' }], coupon: true }), PAID_AT, ['x']).lines.map((l) => l.warrantyReplacement), [false])
 })

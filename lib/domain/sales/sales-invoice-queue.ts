@@ -3,6 +3,7 @@
  * every caller has made its own permission check, and it must not be re-exported from a 'use server' module.
  */
 import { businessDateYmd } from '@/lib/business-date'
+import { readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
 import { originalSalesInvoiceDay, salesInvoiceUpdateDateDecision } from '@/lib/domain/accounting/document-date'
 import { readPostedSalesInvoiceDate } from '@/lib/domain/accounting/posted-invoice-date'
 import { assertNoPendingDeletion } from '@/lib/domain/accounting/document-delete-pending'
@@ -15,7 +16,7 @@ import { postingIsOwed, reportPostingNotQueued } from '@/lib/domain/accounting/e
 import { recordAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { accountingPayloadKey } from '@/lib/accounting/payload-key'
 import { rateBinding, resolveSalesLineTaxType } from '@/lib/accounting/reverse-charge'
-import { COUPON_DISCOUNT_PAYLOAD_KEY, resolveOrderCouponShape } from '@/lib/domain/accounting/coupon-discount-shape'
+import { COUPON_DISCOUNT_PAYLOAD_KEY, orderTakesCouponDiscountShape, readCouponDiscountShapeEffective, resolveOrderCouponShape } from '@/lib/domain/accounting/coupon-discount-shape'
 import { multiComponentTaxRateNames } from '@/lib/accounting/multi-component-warning'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { isStoredUntaxedFee } from '@/lib/domain/accounting/eu-vat-treatment'
@@ -72,6 +73,10 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
       ledgerTotalPinned: true,
       storeCreditForeign: true,
       accountingInvoiceId: true,
+      // A webshop order: its first invoice takes the date of the payment and the coupon-discount shape an imported order's would.
+      cartCheckout: { select: { id: true } },
+      paidAt: true,
+      discountStr: true,
       // The invoice's document date is the storefront creation day (else the stamp written when the first post went out): an UPDATE keeps it.
       externalCreatedAt: true,
       invoicedAt: true,
@@ -230,6 +235,9 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   // The decision is the facade's own (xeroProducerSeamVerdict: the chart's connector, the update type and a payload carrying the date it would send), and the facade refuses a `dateUnknown` payload that is not a shadow (a backstop).
   // The hold not enforced (legacy) sends only when the enqueue would not answer not-configured: Xero is the chart and the document's connector and the update type is switched on.
   const today = businessDateYmd(new Date())
+  // A WEBSHOP ORDER'S first invoice is dated the day of the payment, as an imported one is dated the day of the shop order, not the day it was made.
+  const firstWebshopInvoice = Boolean(so.cartCheckout) && !so.accountingInvoiceId
+  const paidDay = firstWebshopInvoice && so.paidAt ? businessDateYmd(so.paidAt) : null
   let dateUnknown = false
   if (documentDay === null) {
     const typeEnabled = settings.connector === 'xero' ? await isAccountingSyncTypeEnabledFor('xero', 'SALES_INVOICE_UPDATE').catch(() => true) : false
@@ -253,13 +261,33 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   // (each discounted line gross, its discount on the discount account) instead of netting the discount back into sales. Read from the order's own invoice rows, not the switch; an invoice shape that cannot be established leaves the
   // update unstamped and the poster refuses it (nothing is sent). An order that never carried the stamp reads two cheap rows and is built exactly as before.
   const updateCouponShape = so.accountingInvoiceId ? await resolveOrderCouponShape(reader as unknown as Parameters<typeof resolveOrderCouponShape>[0], so.id) : null
+  // The same rule as the importer's, decided when the invoice is first queued; a later build reads back what was decided.
+  let couponShaped = updateCouponShape?.shape === 'new'
+  if (firstWebshopInvoice) {
+    const rows = reader as unknown as Parameters<typeof resolveOrderCouponShape>[0]
+    const queued = await rows.accountingSyncLog.findFirst({ where: { type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: so.id }, select: { id: true } })
+    couponShaped = queued
+      ? (await resolveOrderCouponShape(rows, so.id)).shape === 'new'
+      : orderTakesCouponDiscountShape({
+          effective: await readCouponDiscountShapeEffective(reader),
+          discountAccount: settings.discountAccount,
+          hasStoreCredit: Number(so.storeCreditForeign ?? 0) > 0,
+          // The codes of a webshop order are coupons: an order with store credit is not completed, and the quote refuses an unknown kind.
+          coupons: (so.discountStr ?? '').split(',').map((code) => code.trim()).filter(Boolean).map((code) => ({ code, kind: 'DISCOUNT' })),
+          warrantyCodes: (await readWarrantySettings(reader)).codes,
+          lines: so.lines.map((l) => ({
+            quantity: Number(l.qty), unitAmount: Number(l.unitPriceForeign), discountAmount: Number(l.discountAmount ?? 0),
+            couponDiscountAmount: l.couponDiscountAmount === null ? null : Number(l.couponDiscountAmount),
+          })),
+        })
+  }
   const payload = {
-    ...(updateCouponShape?.shape === 'new' ? { [COUPON_DISCOUNT_PAYLOAD_KEY]: true as const } : {}),
+    ...(couponShaped ? { [COUPON_DISCOUNT_PAYLOAD_KEY]: true as const } : {}),
     invoiceNumber: accountingInvoiceNumber,
     contactName: so.customerName ?? 'Unknown',
     contactEmail: so.customerEmail ?? undefined,
     // An UPDATE of a posted invoice keeps the ORIGINAL document date (an edit or a return-exchange on 2 Oct must not move a 30 Sep invoice into the next VAT period); see originalSalesInvoiceDay.
-    date: documentDay ?? today,
+    date: paidDay ?? documentDay ?? today,
     ...(dateUnknown ? { dateUnknown: true } : {}),
     currency: so.currency,
     // Stamp IMS's FX rate on the document so Xero doesn't apply
@@ -299,8 +327,8 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
         ...(keptPostedCode && l.taxRateId ? { postedFromRateId: l.taxRateId, postedFromRateBasis: 'sales_line' } : rateBinding(l.taxRateId, 'sales_line')),
         ...(isNoTaxFee ? { noTaxKind: 'fee-no-tax' as const } : {}),
         discountAmount: discForeign > 0 ? discForeign : undefined,
-        // Only on a coupon-shaped update: the part of the discount that is the coupon's, so a discount added by hand after import stays netted. A line that never recorded one is absent (its whole discount is the coupon's).
-        ...(updateCouponShape?.shape === 'new' && l.couponDiscountAmount !== null && l.couponDiscountAmount !== undefined ? { couponDiscountAmount: Number(l.couponDiscountAmount) } : {}),
+        // Only on a coupon-shaped document built here: the part of the discount that is the coupon's, so a discount added by hand after import stays netted. A line that never recorded one is absent (its whole discount is the coupon's).
+        ...(couponShaped && l.couponDiscountAmount !== null && l.couponDiscountAmount !== undefined ? { couponDiscountAmount: Number(l.couponDiscountAmount) } : {}),
       }
     }),
     shippingAmount: shippingSendForeign > 0 ? shippingSendForeign : undefined,

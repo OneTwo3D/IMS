@@ -5,6 +5,7 @@ import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { atMost, TooSlow } from '@/lib/connectors/deadline'
 import { upsertCustomer } from '@/lib/connectors/woocommerce/sync/field-mapping'
 import { db } from '@/lib/db'
+import { readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
 import { CustomerAnonymisedError, lockCustomerForOrderLink } from '@/lib/domain/erasure/customer-link'
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 import { toDecimal } from '@/lib/domain/math/decimal'
@@ -228,7 +229,8 @@ async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, bas
     const quote = await withExportRates(tx, quoteOf(locked), frozen)
     const rateId = headerTaxRate(quote).taxRateId
     const rate = rateId === null ? null : await tx.taxRate.findUnique({ where: { id: rateId }, select: { name: true } })
-    const write = orderWriteFromQuote({ quote, input: frozen, orderNumber, baseCurrency, paidAt, taxRateName: rate?.name ?? null })
+    const { codes: warrantyCouponCodes } = await readWarrantySettings(tx)
+    const write = orderWriteFromQuote({ quote, input: frozen, orderNumber, baseCurrency, paidAt, taxRateName: rate?.name ?? null, warrantyCouponCodes })
     // As the import: the order ships from the default storefront warehouse.
     const warehouse = await tx.warehouse.findFirst({
       where: { active: true, syncToStore: true, ...sellableWarehouseWhere(await readReturnConditionCheckEnabled(tx)) },

@@ -1,5 +1,6 @@
 import { mapWcAddress } from '@/lib/connectors/woocommerce/sync/field-mapping'
 import type { WcAddress } from '@/lib/connectors/woocommerce/sync/types'
+import { deriveWarrantyStamp, orderHasWarrantyCoupon } from '@/lib/domain/accounting/warranty-coupons'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import type { NewOrderLine, NewOrderWrite } from '@/lib/domain/sales/order-creation'
 import { requireDecimal, sumExact, toMoney } from '../quote/money'
@@ -85,6 +86,12 @@ export function checkoutParties(input: FrozenInput): { customerName: string; bil
   return { customerName: name, billing: address(billing), shipping: address(shipping), hasBilling: billing !== null, hasShipping: shipping !== null }
 }
 
+/** The coupon codes the order was priced with, lower case as the shop writes them: each entered code but the refused ones and the store credit. */
+function couponCodes(quote: CompleteQuote, input: FrozenInput): string[] {
+  const others = new Set([...quote.rejectedCodes, ...quote.credit.applied].map((code) => code.index))
+  return input.codes.flatMap((code, index) => (others.has(index) ? [] : [code.trim().toLowerCase()]))
+}
+
 export function orderWriteFromQuote(args: {
   quote: CompleteQuote
   input: FrozenInput
@@ -92,8 +99,11 @@ export function orderWriteFromQuote(args: {
   baseCurrency: string
   paidAt: Date | null
   taxRateName: string | null // of `headerTaxRate`
+  warrantyCouponCodes: ReadonlyArray<string> // the configured ones (`readWarrantySettings`)
 }): NewOrderWrite {
   const { quote, input, orderNumber, baseCurrency, paidAt, taxRateName } = args
+  const codes = couponCodes(quote, input)
+  const warranty = orderHasWarrantyCoupon(codes, args.warrantyCouponCodes)
   const rate = quote.currency === baseCurrency ? toDecimal(1) : requireDecimal(quote.fxRateToBase!)
   const base = (foreign: Decimal | string, scale = AMOUNT_SCALE) => toDecimal(foreign).div(rate).toDecimalPlaces(scale).toFixed()
 
@@ -112,7 +122,11 @@ export function orderWriteFromQuote(args: {
     unitPriceForeign: values.unitPrice.toFixed(),
     unitPriceBase: base(values.unitPrice, RATE_SCALE),
     discountAmount: values.discount.toFixed(),
+    discountStr: values.discount.gt(0) ? values.discount.toFixed(2) : null,
     couponDiscountAmount: values.couponDiscount,
+    warrantyReplacement: deriveWarrantyStamp({
+      orderHasWarrantyCoupon: warranty, isFeeLine: values.productId === null, qty: values.quantity, unitPriceForeign: values.unitPrice.toNumber(), discountAmount: values.discount.toNumber(),
+    }),
     taxRateId: values.taxRateId,
     taxForeign: values.tax,
     taxBase: base(values.tax),
@@ -165,6 +179,7 @@ export function orderWriteFromQuote(args: {
       pricesIncludeVat: false,
       totalForeign: quote.amountDue,
       totalBase: base(quote.amountDue),
+      discountStr: codes.length > 0 ? codes.join(', ') : null,
       discountAmount: 0, // every discount is on its line
       discountModel: 'LINE_ALLOCATED',
       storeCreditForeign: quote.credit.total,

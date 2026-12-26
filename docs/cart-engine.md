@@ -679,6 +679,8 @@ Two cases are not covered: a checkout without an order that was deleted with its
 
 **A failure** leaves the checkout `PAID` with `completeAttempts` counted, `lastErrorCode` (`customer_erased`, `frozen_input_unreadable`, `invoice_not_queued` or `completion_failed`) and `nextAttemptAt`, after 5, 10, 20, 40 and then 80 minutes (`RECOVERY_BACKOFF_MINUTES`). No later try can heal `customer_erased` or `frozen_input_unreadable`, so those set `needsAttentionAt` at once. A completion that succeeds clears the flag. No error text is stored or logged; the log has the code, the error's class and the database's code.
 
+**Coupons and the invoice.** The order keeps the codes it was priced with (`discountStr`, lower case) and the `warrantyReplacement` stamp of the import. When the invoice of an order with a checkout is first queued it takes the day of `paidAt` (London) and, by the rule the importer uses (`orderTakesCouponDiscountShape`), the coupon-discount shape; a later build of the same invoice keeps the shape that was decided. Only the quote's coupon part moves to the discount account: the change of a discount rule stays netted in sales.
+
 **The activity entry** (`created`, "from a webshop checkout") is written in the order's transaction.
 
 **After the commit** the order is allocated, and the checkout's holds are deleted in the transaction that reserves the units, so that they are counted once (if no allocation commits, the holds lapse on their own); then the money is captured. A step that fails does not take the order back, nor does it stop the other.

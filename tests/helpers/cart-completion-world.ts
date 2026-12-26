@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { checkoutShop } from './cart-checkout-fixtures'
 import { fakePaymentProvider } from './cart-payment-fixtures'
-import { quoted, rateCandidate, type QuotedProduct, type QuoteSpec } from './cart-order-fixtures'
+import { quoted, rateCandidate, TEN_PERCENT_COUPON, type QuotedProduct, type QuoteSpec } from './cart-order-fixtures'
 
 /**
  * A SHOP WHOSE CHECKOUTS ARE COMPLETED: `checkoutShop` with the accounting sync on (so that every invoice is really queued and reconciled), the rates
@@ -87,5 +87,5 @@ export async function completionShop() {
     if (before.length > 0) await db.setting.createMany({ data: before.map(({ key, value }) => ({ key, value })) })
   }
 
-  return { shop, item, paid, email, rates, provider, customers, orderIds, cleanUp }
+  return { shop, item, paid, email, rates, provider, coupon: TEN_PERCENT_COUPON, customers, orderIds, cleanUp }
 }

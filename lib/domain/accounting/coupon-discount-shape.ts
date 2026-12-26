@@ -6,10 +6,10 @@
  * posted GROSS on the sales account and its coupon discount is a separate negative line on the discount account at the line's own tax type; the tax of the document does
  * not change (lib/connectors/xero/coupon-discount-lines.ts).
  *
- * THE SHAPE IS RECORDED PER INVOICE. The importer stamps `_couponDiscountToAccount: true` on the invoice payload it builds, and that stamp (not the switch as it stands later)
+ * THE SHAPE IS RECORDED PER INVOICE. The importer (and, for a webshop order, the first queueing of its invoice) stamps `_couponDiscountToAccount: true` on the invoice payload it builds, and that stamp (not the switch as it stands later)
  * decides how the connector posts it, how a held invoice is released, and whether a refund or credit note may be raised against it (refunds, credit notes, chargebacks and invoice updates all take the shape of the invoice they act on, see below). An invoice built before the switch has no stamp and keeps its posted (netted) shape for life, so a credit note against it is unchanged.
  *
- * SCOPE (owner decisions): coupons only (a manual or CSV line discount is never reclassified: only the storefront importer stamps the payload); the existing
+ * SCOPE (owner decisions): coupons only (a manual or CSV line discount is never reclassified: only the storefront importer and a webshop order's invoice are stamped); the existing
  * `xero_discount_account` setting is reused; a line discounted to nothing (a free warranty replacement or giveaway) is not a discount and stays netted; an order using one of
  * EXCLUDED_COUPON_CODES, store credit or a coupon of unknown type stays wholly on the old shape; an order with no coupon behind its line reductions (a hand-edited price) too.
  */
@@ -98,6 +98,26 @@ export function couponLineTakesDiscountShape(line: { quantity: number; unitAmoun
   // The coupon-attributed part, when the line records one (an update of an invoice whose line carries a discount added by hand): nothing to move when it is nothing.
   if (line.couponDiscountAmount === undefined || line.couponDiscountAmount === null) return true
   return Math.round(line.couponDiscountAmount * 100) > 0
+}
+
+/**
+ * THE ONE RULE for whether an order's invoice is built in the new shape, for the importer's and for a webshop order's first: the switch is effective, a
+ * discount account is mapped, no store credit paid part of the order, every coupon on it is a genuine one (`couponsAllowDiscountShape`) and at least
+ * one line is actually discounted.
+ */
+export function orderTakesCouponDiscountShape(order: {
+  effective: boolean | undefined
+  discountAccount: string | null | undefined
+  hasStoreCredit: boolean
+  coupons: ReadonlyArray<{ code: string; kind: string }>
+  warrantyCodes: ReadonlyArray<string>
+  lines: ReadonlyArray<Parameters<typeof couponLineTakesDiscountShape>[0]>
+}): boolean {
+  return order.effective === true
+    && !!order.discountAccount
+    && !order.hasStoreCredit
+    && couponsAllowDiscountShape(order.coupons, order.warrantyCodes)
+    && order.lines.some(couponLineTakesDiscountShape)
 }
 
 /**

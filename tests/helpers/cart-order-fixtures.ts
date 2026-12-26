@@ -32,12 +32,12 @@ export const TEN_PERCENT_PRICE_RULE: DiscountRule = {
   type: 'simple', adjustment: { type: 'percentage', value: '10' },
 }
 
-export const TEN_PERCENT_COUPON: CouponFact = {
+export const TEN_PERCENT_COUPON = {
   index: 0, state: 'found', kind: 'percent', amount: '10', expiresAt: null, minimumSpend: null, maximumSpend: null,
   productIds: [], excludedProductIds: [], categoryIds: [], excludedCategoryIds: [],
   excludeSaleItems: false, individualUse: false, freeShipping: false, origin: 'ordinary', perCurrency: {},
   usageLimitReached: false, emailRestricted: false, modifiedAt: null,
-}
+} satisfies CouponFact
 
 export type QuoteSpec = {
   products: QuotedProduct[]

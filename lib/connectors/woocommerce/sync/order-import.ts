@@ -51,7 +51,7 @@ import {
 } from './field-mapping'
 import { assertNoOrderPostingInFlightForReview } from '@/lib/domain/accounting/store-credit-posting-fence'
 import { deriveWarrantyStamp, orderHasWarrantyCoupon as orderHasWarrantyCoupon_, readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
-import { COUPON_DISCOUNT_PAYLOAD_KEY, couponLineTakesDiscountShape, couponsAllowDiscountShape, readCouponDiscountShapeEffective } from '@/lib/domain/accounting/coupon-discount-shape'
+import { COUPON_DISCOUNT_PAYLOAD_KEY, orderTakesCouponDiscountShape, readCouponDiscountShapeEffective } from '@/lib/domain/accounting/coupon-discount-shape'
 import { checkWcStoreCreditReconciles, countWcRoundedComponents, classifyWcCouponLines, describeWcCouponRefusal, planWcOrderCoupons, wcReportedOrderAmounts, wcUpdateNeedsStoreCreditReview, type WcCouponCurrencies } from './coupon-classification'
 import { recordRefusedAction, REFUSED_ACTION_ENTITY_SALES_ORDER } from '@/lib/domain/refused-actions'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
@@ -2385,13 +2385,15 @@ export function buildWcInvoiceCore(p: {
   warrantyCouponCodes?: ReadonlyArray<string>
 }): Record<string, unknown> {
   const { wcOrder, mappedLines, ratesNow, invoiceTaxTypes, settings, documentTotalsToTheOrder, hasStoreCredit, unreconciledReason } = p
-  // THE DISCOUNT SHAPE OF THIS INVOICE (lib/domain/accounting/coupon-discount-shape.ts): stamped only when the switch is effective, a discount account is mapped, every coupon on the order is a genuine
-  // one (no store credit, no unknown type, no warranty/giveaway code), no store credit paid part of it, and at least one line is actually discounted (a line discounted to nothing is a free item, not a discount).
-  const couponShape = p.couponDiscountToAccount === true
-    && !!settings.discountAccount
-    && !hasStoreCredit
-    && couponsAllowDiscountShape(classifyWcCouponLines(wcOrder.coupon_lines ?? [], wcOrder.meta_data, wcOrder.fee_lines).lines, p.warrantyCouponCodes ?? [])
-    && mappedLines.some((l) => couponLineTakesDiscountShape({ quantity: l.qty, unitAmount: l.unitPriceForeign, discountAmount: l.discountAmount }))
+  // THE DISCOUNT SHAPE OF THIS INVOICE: the one rule of lib/domain/accounting/coupon-discount-shape.ts.
+  const couponShape = orderTakesCouponDiscountShape({
+    effective: p.couponDiscountToAccount,
+    discountAccount: settings.discountAccount,
+    hasStoreCredit,
+    coupons: classifyWcCouponLines(wcOrder.coupon_lines ?? [], wcOrder.meta_data, wcOrder.fee_lines).lines,
+    warrantyCodes: p.warrantyCouponCodes ?? [],
+    lines: mappedLines.map((l) => ({ quantity: l.qty, unitAmount: l.unitPriceForeign, discountAmount: l.discountAmount })),
+  })
   const { lineAmountsIncludeTax, shippingAmount, orderLevelDiscountAmount } = p.amounts
   const lineRateNow = (idx: number) => (p.lineRateIds[idx] ? ratesNow.get(p.lineRateIds[idx]!) : undefined)
   const shippingRateNow = p.shippingRateId ? ratesNow.get(p.shippingRateId) : undefined
