@@ -25,7 +25,8 @@ export type RestLine = {
   totalForeign: number
   totalBase: number
 }
-export type RestIntent = { wcRefundId: number; fromRefundId: string; actorId: string | null; lines: RestLine[] }
+/** `discount`: the share of the order discount the rest reverses, per tax rate where it was taxed per rate. */
+export type RestIntent = { wcRefundId: number; fromRefundId: string; actorId: string | null; lines: RestLine[]; discount?: Array<{ taxRateId: string | null; foreign: number; base: number }> }
 
 const keyOf = (wcRefundId: number) => `rest:${wcRefundId}`
 
@@ -67,6 +68,7 @@ async function requestRest(client: Client, caseId: string, intent: RestIntent): 
   const key = keyOf(intent.wcRefundId)
   const request: ReturnCaseRefundRequest = {
     discountable: lines.map(() => false),
+    discountParts: intent.discount ?? [],
     check: async (tx) => ((await readOwedCaseRests(tx, caseId)).some((owed) => owed.wcRefundId === intent.wcRefundId) ? null : 'This refund has already been requested.'),
     apply: async (tx, created) => {
       await tx.salesOrderRefund.update({ where: { id: created.refundId }, data: { returnCaseId: caseId } })

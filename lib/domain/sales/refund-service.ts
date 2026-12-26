@@ -5246,6 +5246,8 @@ export async function orderDiscountReversalParts(
  */
 export type ReturnCaseRefundRequest = {
   discountable: readonly boolean[]
+  /** Given: the order discount this refund reverses (positive figures), instead of the share worked out from its rows. */
+  discountParts?: ReadonlyArray<{ taxRateId: string | null; foreign: number; base: number }>
   check: (tx: Prisma.TransactionClient) => Promise<string | null>
   apply: (tx: Prisma.TransactionClient, created: { refundId: string; lineIds: readonly string[] }) => Promise<void>
 }
@@ -5683,10 +5685,14 @@ export async function createSalesOrderRefund(
         && (input.returnCaseRequest ? input.returnCaseRequest.discountable[index] === true : l.qty > 0))
       const refundedNetByLine = new Map<string, number>()
       for (const l of sold) refundedNetByLine.set(l.lineId!, (refundedNetByLine.get(l.lineId!) ?? 0) + (l.totalForeign ?? 0))
-      const reversal = await orderDiscountReversalParts(tx, {
-        orderId: input.orderId, order: so, fxRate, refundedNetByLine, caseRefund: Boolean(input.returnCaseRequest),
-        postedInvoiceCodes: postedInvoiceCodes,
-      })
+      const given = input.returnCaseRequest?.discountParts
+      const split = given ? parseDiscountTaxSplit(so.discountTaxSplit) : null
+      const reversal = given
+        ? { parts: given.map((part) => ({ foreign: part.foreign, base: part.base, entry: split?.find((entry) => (entry.taxRateId ?? '') === part.taxRateId) })) }
+        : await orderDiscountReversalParts(tx, {
+          orderId: input.orderId, order: so, fxRate, refundedNetByLine, caseRefund: Boolean(input.returnCaseRequest),
+          postedInvoiceCodes: postedInvoiceCodes,
+        })
       if ('error' in reversal) return { error: reversal.error } as const
       // Each share posts on the code the INVOICE posted that rate's discount part on (discountSplitEntryTaxType, the one derivation): the group's own code, else the order default rate's (the same
       // active-rate-by-name lookup the invoice and the snapshot below make), so a group with no code of its own (the no-rate lines) is reversed on the code its sale was discounted on.

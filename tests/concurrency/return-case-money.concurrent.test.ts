@@ -161,3 +161,63 @@ test('an undecided claim of a single part claims no money, so goodwill up to the
     assert.equal(await w.db.returnCase.count({ where: { orderId: w.s.orderId } }), 2)
   })
 })
+
+test('agreed amounts on a discounted order are paid to the penny, and the claims after them in full', { skip }, async () => {
+  // 5 units of 10 with 25 off: 2 units agreed at 8, then 3 units at half price.
+  await withCaseRefunds({ ...five, discount: 25, vat: 0.2 }, async (w) => {
+    await w.batch()
+    const service = await import('@/lib/domain/returns/service')
+    const agreed = await request(w, 2)
+    const line = await w.db.returnCaseLine.findFirstOrThrow({ where: { caseId: agreed }, select: { id: true } })
+    await service.approveReturnCase(agreed, { actorId: null, lines: [{ caseLineId: line.id, route: 'CANCEL', agreedNet: 8 }] }, new Date(), w.db)
+    assert.equal(await refundOf(w, agreed), 8)
+    assert.equal(await refundOf(w, await w.open('CANCEL', 3)), 15)
+  })
+})
+
+test('"the rest follows" carries the rest of the order discount with it: sales, discount and VAT come out as one refund would', { skip }, async () => {
+  for (const vat of [0, 0.2]) {
+    await withCaseRefunds({ ...five, discount: 25, vat }, async (w) => {
+      await w.batch()
+      // 4 units: 40 at their price, 20 off. The shop pays 12 of the 20 net.
+      const caseId = await w.open('CANCEL', 4)
+      const { refundId } = await w.request(caseId)
+      await w.post()
+      const { markCaseRefundPaid } = await import('@/lib/domain/returns/case-refund-payment')
+      const orderNumber = Number.parseInt(randomUUID().replace(/\D/g, '').padEnd(8, '1').slice(0, 8), 10)
+      await w.db.shoppingOrderLink.create({ data: { orderId: w.s.orderId, connector: 'woocommerce', externalOrderId: String(orderNumber) } })
+      const { syncWcRefund } = await import('@/lib/connectors/woocommerce/sync/refund-sync')
+      const at = `${new Date().toISOString().slice(0, 10)}T10:00:00`
+      const gross = r2(12 * (1 + vat))
+      try {
+        await syncWcRefund(orderNumber, { id: 1_000_000 + Math.floor(Math.random() * 900_000_000), parent_id: 1, date_created: at, date_created_gmt: at, amount: gross.toFixed(2), reason: '', refunded_by: 1, refunded_payment: true, meta_data: [], line_items: [], shipping_lines: [], fee_lines: [] } as never, { db: w.db as never })
+        const { readCaseShopPayments } = await import('@/lib/domain/returns/case-shop-payment-view')
+        const [payment] = await readCaseShopPayments(w.db as never, w.s.orderId, caseId)
+        const { answerCaseShopPayment } = await import('@/lib/domain/returns/case-shop-payment')
+        await answerCaseShopPayment(w.db as never, { actorId: null, caseId, parkId: payment!.parkId, refundId, answer: 'REST_FOLLOWS' })
+        await w.post()
+      } finally {
+        await w.db.shoppingSyncLog.deleteMany({ where: { entityId: w.s.orderId } })
+      }
+      const refunds = await w.refunds()
+      const figures = refunds.map((refund) => {
+        const of = (kind: string) => r2(refund.lines.filter((row) => row.lineKind === kind).reduce((sum, row) => sum + n(row.totalForeign), 0))
+        return { sale: of('sale'), discount: of('discount'), total: r2(n(refund.totalForeign)) }
+      })
+      assert.deepEqual(figures, [{ sale: 24, discount: -12, total: 12 }, { sale: 16, discount: -8, total: 8 }], `vat ${vat}`)
+      const rest = refunds[1]!
+      await markCaseRefundPaid({ caseId, refundId: rest.id, day: new Date().toISOString().slice(0, 10), reference: 'bank 2', actorId: null, paidIn: 'BANK' })
+      await w.post()
+      const paid = await w.db.salesOrderRefund.findMany({ where: { orderId: w.s.orderId, deletedAt: null }, select: { paidGrossForeign: true } })
+      assert.equal(r2(paid.reduce((sum, row) => sum + n(row.paidGrossForeign), 0)), r2(20 * (1 + vat)))
+      // Its credit note: sales at the items' price and the discount account for its share, both at the order's VAT.
+      const note = await w.db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: rest.id, type: 'CREDIT_NOTE' }, select: { payload: true } })
+      assert.deepEqual(
+        (note.payload as { lines: Array<{ accountCode: string; unitAmount: number; taxRatePosted: number }> }).lines.map((row) => [row.accountCode, row.unitAmount, row.taxRatePosted]),
+        [['4000', 16, vat], ['4020', -8, vat]],
+      )
+      // The last unit, with the discount that is left for it.
+      assert.equal(await refundOf(w, await w.open('CANCEL', 1)), 5)
+    })
+  }
+})

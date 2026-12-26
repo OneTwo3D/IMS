@@ -110,7 +110,7 @@ Otherwise nothing is booked, the case shows the question, and the refund is also
 |---|---|
 | **This paid it** (the amounts agree) | The WooCommerce refund is attached to the request and the payment is recorded. |
 | **45.00 is right** (the amounts differ) | The request is corrected to what was paid, then recorded as paid. |
-| **The rest follows** (less was paid) | The same, and a second request is made for the difference, waiting for its own payment. |
+| **The rest follows** (less was paid) | The same, and a second request is made for the difference, waiting for its own payment. On an order with a discount the second request carries the rest of the discount. |
 | **Only 18.00 was paid** (the request is recorded as paid with more) | The record was wrong. The WooCommerce refund is attached and nothing is booked; correct the credit note and the payment in the accounting system by the difference shown. |
 | **This is a separate refund** | The WooCommerce refund is recorded on its own. The case's request keeps waiting. If it takes units or money the case claims, the case asks about that. |
 
