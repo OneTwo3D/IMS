@@ -351,7 +351,7 @@ async function handEnteredCreditWarnings(tx: Prisma.TransactionClient, po: Locke
   const list = byHand
     .map((note) => `${note.creditNoteNumber ?? note.reference} (${toDecimal(note.amountForeign).toFixed(2)} ${note.currency}, ${note.status.toLowerCase()})`)
     .join(', ')
-  return [`${po.reference} already has a supplier credit note entered by hand: ${list}. Check first that it does not already pay for these units; if it does, undo this closing.`]
+  return [`${po.reference} already has a supplier credit note: ${list}. Check first that it does not already pay for these units; if it does, undo this closing.`]
 }
 
 async function readSavedClosing(
@@ -489,7 +489,7 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
         transitBase, reference: `Not delivered: ${po.reference}`, narration,
       })
       if (!posted && roundQuantity(transitBase, 2).gt(0)) {
-        warnings.push(`Accounting posting is off or no accounting system is connected, so no journal was written and ${roundQuantity(transitBase, 2).toFixed(2)} stays in Stock in Transit. To post it: turn posting on, undo this closing and close the units again.`)
+        warnings.push(`Accounting posting is off or no accounting system is connected, so no journal was written and ${roundQuantity(transitBase, 2).toFixed(2)} stays in Stock in Transit. To move it: turn posting on, undo this closing, then close the units once more.`)
       }
       if (posted) {
         journalledBase = posted.amount.toNumber()

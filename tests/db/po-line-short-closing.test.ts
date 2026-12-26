@@ -269,7 +269,7 @@ test('closing missing units of a purchase order line', { skip }, async (t) => {
       const hand = await f.orders.recordSupplierFreightCreditNote({ poId: po.id, purchaseInvoiceId: billId, amountForeign: 20, reason: 'missing', creditNoteNumber })
       assert.equal(hand.success, true, hand.error)
       const closed = await f.close(po, { qty: 2, resolution })
-      assert.match(closed.warnings.join(' '), new RegExp(`entered by hand: ${creditNoteNumber} \\(20\\.00 GBP, draft\\).*Check first`))
+      assert.match(closed.warnings.join(' '), new RegExp(`already has a supplier credit note: ${creditNoteNumber} \\(20\\.00 GBP, draft\\).*Check first`))
     }
     // The closing's own refund drafts are not hand-entered credits.
     const po = await f.mkOrder()
