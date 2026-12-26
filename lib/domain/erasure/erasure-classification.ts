@@ -354,7 +354,7 @@ ERASURE_CLASSIFICATION.QuarantineHold = {
 
 ERASURE_CLASSIFICATION.PurchaseOrderLineShortClosing = {
   erased: [],
-  notPersonal: ['requestId', 'poLineId', 'source', 'reasonId', 'accountCode', 'journalKey', 'journalConnector', 'journalTransitAccount', 'createdById', 'undoneById', 'undoRequestId'],
+  notPersonal: ['requestId', 'poLineId', 'source', 'reasonId', 'accountCode', 'journalKey', 'journalConnector', 'journalTransitAccount', 'createdById', 'undoneById', 'undoRequestId', 'warnings'],
   retained: {
     note: 'operator-typed note on closed missing units of a supplier order line, kept as history like other operator audit text. That it holds no customer detail is a convention, NOT something IMS checks',
     undoNote: 'operator-typed note on reopening them, on the same terms',
