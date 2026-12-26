@@ -2,7 +2,7 @@
  * REFUNDS MADE OUTSIDE A RETURN CASE, AND WHAT CASES STILL OWE. One unit, and one sum of money, is paid back once.
  *
  * An operator's refund of the order may take only what no open case still claims (`operatorRefundBesideCases`: approved,
- * and while the switch is on also those not yet decided). The cases of an order together never claim more money than the
+ * and while the switch is on also requests not yet decided). The cases of an order together never claim more money than the
  * order has left (`assertCasesWithinOrderMoney`). A
  * refund that has already happened (a shop refund, a chargeback, an order amendment) is always recorded; where it takes
  * what a case claims, the case gets a question, and the units it gave back are marked on the case so they are not paid
@@ -26,11 +26,15 @@ export type BesideRow = { lineId?: string | null; qty: number; totalForeign?: nu
 
 const number = (value: unknown): number => toDecimal((value ?? 0) as never).toNumber()
 
-/** `undecided`: also cases nobody has decided yet, by what was asked. */
-async function readClaims(tx: Tx, orderId: string, options: { exceptRefundId?: string; undecided?: boolean } = {}) {
+/**
+ * `undecided`: also requests nobody has decided yet, by what was asked. A "not known" case (goods that came back and nobody
+ * asked for anything) claims nothing until it is decided, unless it is `own`.
+ */
+async function readClaims(tx: Tx, orderId: string, options: { exceptRefundId?: string; undecided?: boolean; own?: string } = {}) {
   const { exceptRefundId } = options
+  const requested: Prisma.ReturnCaseWhereInput = { OR: [{ decidedAt: { not: null } }, { kind: { not: 'UNKNOWN' } }, ...(options.own ? [{ id: options.own }] : [])] }
   const cases = await tx.returnCase.findMany({
-    where: { orderId, ...(options.undecided ? {} : { decidedAt: { not: null } }), rejectedAt: null, withdrawnAt: null, stage: { not: 'CLOSED' } },
+    where: { orderId, AND: [options.undecided ? requested : { decidedAt: { not: null } }], rejectedAt: null, withdrawnAt: null, stage: { not: 'CLOSED' } },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     select: {
       id: true, number: true, openQuestion: true, kind: true, createdAt: true, decidedAt: true,
@@ -150,7 +154,7 @@ export async function operatorRefundBesideCases(tx: Tx, orderId: string, rows: r
  * it and nobody has decided does not count against it.
  */
 export async function assertCasesWithinOrderMoney(tx: Tx, orderId: string, caseId: string): Promise<void> {
-  const claims = await readClaims(tx, orderId, { undecided: true })
+  const claims = await readClaims(tx, orderId, { undecided: true, own: caseId })
   const mine = claims?.cases.find((entry) => entry.id === caseId)
   if (!claims || !mine) return
   const counted = claims.cases.filter((entry) => entry.id === caseId || !(entry.decidedAt === null && entry.kind === 'WITHDRAWAL'
@@ -163,8 +167,8 @@ export async function assertCasesWithinOrderMoney(tx: Tx, orderId: string, caseI
   const fx = number(claims.order.fxRateToBase) || 1
   // A part of a kit has no price of its own: it is checked in units only.
   const units = (entry: Claims['cases'][number]) => entry.units.filter((unit) => unit.componentProductId === null)
-  const amounts = counted.flatMap((entry) => entry.owedAmounts)
   const items = counted.flatMap(units)
+  const amounts = counted.flatMap((entry) => entry.owedAmounts)
   const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0)
   const refuse = (what: string): never => {
     const others = counted.filter((entry) => entry.id !== caseId && (entry.units.length > 0 || entry.owedAmounts.length > 0))
@@ -172,27 +176,31 @@ export async function assertCasesWithinOrderMoney(tx: Tx, orderId: string, caseI
     throw new ReturnCaseError('not_available', `${what}${also}`)
   }
   const shown = (value: number) => `${Math.max(0, value).toFixed(2)} ${order.currency} without VAT`
-  const myAmounts = mine.owedAmounts.filter((amount) => number(amount.agreedNet) > 0)
-  const touched = new Set([...units(mine).filter((unit) => unit.money > 0).map((unit) => unit.salesOrderLineId), ...myAmounts.flatMap((amount) => (amount.salesOrderLineId ? [amount.salesOrderLineId] : []))])
+  // An item at its own price is only ever paid as far as money is left (case-refund.ts), so it cannot claim too much on its
+  // own: units whose money already went back are still cancelled, for 0. Money somebody STATED (an agreed amount, goodwill,
+  // a fee, shipping) must fit beside the items.
+  const exceeds = (stated: number, listed: number, left: number) => stated > 0 && stated + Math.min(listed, Math.max(0, left)) > left + 0.02
+  const touched = new Set([...units(mine).map((unit) => unit.salesOrderLineId), ...mine.owedAmounts.flatMap((amount) => (amount.salesOrderLineId ? [amount.salesOrderLineId] : []))])
+  if (touched.size === 0 && mine.owedAmounts.length === 0) return
   for (const lineId of touched) {
     const line = claims.orderLines.get(lineId)
     if (!line) continue
     const left = number(line.totalForeign) - sum(claims.prior.filter((row) => row.salesOrderLineId === lineId && row.lineKind !== 'shipping').map((row) => number(row.totalForeign)))
-    const claimed = sum(items.filter((unit) => unit.salesOrderLineId === lineId).map((unit) => unit.money))
+    const onLine = items.filter((unit) => unit.salesOrderLineId === lineId)
+    const stated = sum(onLine.filter((unit) => !unit.discountable).map((unit) => unit.money))
       + sum(amounts.filter((amount) => amount.salesOrderLineId === lineId).map((amount) => number(amount.agreedNet)))
-    if (claimed > left + 0.01) refuse(`Only ${shown(left)} is left to refund for one of the items or fees of this case.`)
+    if (exceeds(stated, sum(onLine.filter((unit) => unit.discountable).map((unit) => unit.money)), left)) refuse(`Only ${shown(left)} is left to refund for one of the items or fees of this case.`)
   }
-  if (myAmounts.some((amount) => amount.kind === 'SHIPPING')) {
+  if (mine.owedAmounts.some((amount) => amount.kind === 'SHIPPING')) {
     const left = number(claims.order.shippingForeign) - sum(claims.prior.filter((row) => row.lineKind === 'shipping').map((row) => number(row.totalForeign)))
-    if (sum(amounts.filter((amount) => amount.kind === 'SHIPPING').map((amount) => number(amount.agreedNet))) > left + 0.01) refuse(`Only ${shown(left)} of shipping is left to refund.`)
+    if (exceeds(sum(amounts.filter((amount) => amount.kind === 'SHIPPING').map((amount) => number(amount.agreedNet))), 0, left)) refuse(`Only ${shown(left)} of shipping is left to refund.`)
   }
-  if (touched.size === 0 && myAmounts.length === 0) return
-  // Line values are before the order discount; agreed amounts and amounts without an item are what is paid.
-  const listed = sum([...claims.order.lines].map((line) => number(line.totalForeign))) + number(claims.order.shippingForeign)
+  // Item prices are before the order discount; stated money is what is paid.
+  const listed = sum([...claims.orderLines.values()].map((line) => number(line.totalForeign))) + number(claims.order.shippingForeign)
   const share = listed > 0 ? Math.min(1, (limits.netOrderTotal * fx) / listed) : 1
-  const claimed = sum(items.map((unit) => (unit.discountable ? unit.money * share : unit.money))) + sum(amounts.map((amount) => number(amount.agreedNet)))
+  const stated = sum(items.filter((unit) => !unit.discountable).map((unit) => unit.money)) + sum(amounts.map((amount) => number(amount.agreedNet)))
   const left = limits.stillRefundable * fx
-  if (claimed > left + 0.02) refuse(`Only ${shown(left)} is left to refund on this order.`)
+  if (exceeds(stated, sum(items.filter((unit) => unit.discountable).map((unit) => unit.money)) * share, left)) refuse(`Only ${shown(left)} is left to refund on this order.`)
 }
 
 /**
