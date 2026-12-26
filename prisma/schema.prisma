@@ -2181,6 +2181,9 @@ model SupplierCreditNote {
   // return-credit top-up net only against prior RETURN credits (not manual
   // allowances), so a manual credit can't silently suppress return credit.
   isReturnGenerated     Boolean                  @default(false)
+  /// The units of each order line a return credit was drafted for ({poLineId: quantity}); what billing and GR/IR count a posted credit
+  /// for. NULL = not recorded (a manual credit, an older row, a draft cut short by other credits): it covers no units.
+  returnedUnits         Json?                    @map("returned_units")
   /// Per-event FX (switch `purchase_event_fx_rates_enabled`): which rule set this credit's rate. 'BILL' = the bill it reverses was valued under the
   /// switch, so the credit takes that bill's exact rate; 'FX_TABLE' = a credit with no bill, at the fx_rates rate on its own date. NULL = as before.
   fxRateSource          String?                  @map("fx_rate_source")

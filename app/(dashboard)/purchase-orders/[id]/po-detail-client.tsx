@@ -51,7 +51,7 @@ import { getTrackingUrl } from '@/lib/tracking'
 import { buildRfqMailtoLink } from '@/lib/domain/purchasing/rfq-mailto'
 import type { AccountingBankAccount } from '@/lib/accounting'
 import type { RejectedAccountingDocumentUpdateWarning } from '@/lib/domain/accounting/rejected-sync-warnings'
-import { purchaseBillDialogCap } from '@/lib/domain/purchasing/bill-dialog-cap'
+import { purchaseBillDialogCap, purchaseBillQtyCap } from '@/lib/domain/purchasing/bill-dialog-cap'
 import type { PurchaseOrderOverBillingSummary } from '@/lib/domain/purchasing/purchasing-reversal-alerts'
 import type { PrepaidReconciliationSummary } from '@/lib/domain/purchasing/prepaid-reconciliation'
 import type { SupplierRow } from '@/app/actions/suppliers'
@@ -879,7 +879,7 @@ function BillDialog({
   // receiving — the deposit / pro-forma flow. The server enforces the same
   // rule in validatePurchaseInvoiceLineLimits; the cap here keeps the UI
   // from offering quantities the server will reject.
-  const billableCap = (l: { qty: number; qtyKept: number; qtyBilled: number }) => purchaseBillDialogCap(l, po.supplierPrepaid)
+  const billableCap = (l: { qty: number; qtyKept: number; qtyBilled: number; qtyCredited: number }) => purchaseBillDialogCap(l, po.supplierPrepaid)
   const [billLines, setBillLines] = useState<BillLineState[]>(
     po.lines
       .filter((l) => billableCap(l) > 0)
@@ -1355,7 +1355,7 @@ function EditBillDialog({
       .map((line) => {
         const poLine = po.lines.find((pl) => pl.id === line.poLineId)
         if (!poLine) return [line.poLineId as string, line.qtyBilled]
-        const capTotal = po.supplierPrepaid ? poLine.qty : poLine.qtyKept
+        const capTotal = purchaseBillQtyCap(poLine, poLine.qtyBilled, po.supplierPrepaid)
         const billedOnOtherInvoices = poLine.qtyBilled - line.qtyBilled
         const policyAllowed = Math.max(0, capTotal - billedOnOtherInvoices)
         return [line.poLineId as string, Math.min(poLine.qty - billedOnOtherInvoices, Math.max(policyAllowed, line.qtyBilled))]

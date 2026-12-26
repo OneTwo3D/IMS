@@ -398,6 +398,14 @@ defective goods already sent back.
 
 Units returned for [replacement](#asking-the-supplier-for-a-replacement) still count towards the billable quantity while the replacement is awaited, because the supplier owes the goods, not the money: it can bill them. Receiving the replacement does not add to what can be billed. Units returned for credit do not count.
 
+#### Billing a later delivery after a supplier credit
+
+Example: 10 ordered, 4 received and billed, 1 of them returned for credit, then the other 6 arrive. Once the return's supplier credit note is **posted**, the unit it took back no longer counts as billed, so the 6 can be billed (4 billed, 1 credited, 9 kept).
+
+- Only a **posted** credit note drafted by a return counts. While it is a draft, post it first.
+- A credit note recorded by hand is money only: it frees no units, whatever its amount.
+- A return credit note also frees none when IMS could not tell which units it pays for (other credit notes had already used part of the bill, so the draft was for less than was owed). The refusal then says so: bill what is offered and ask Finance to enter the rest of the supplier's bill in the accounting system.
+
 For **prepaid / deposit suppliers**, tick **Prepaid / deposit supplier** on the supplier record
 (Purchases > Suppliers > Edit). Bills for that supplier's POs may then be raised up to the
 full **ordered** quantity before anything is received — the deposit / pro-forma flow. The ordered
@@ -407,6 +415,8 @@ If a prepaid PO is billed for more than has been received (paid 100, received 90
 **Prepaid reconciliation** banner with the units and value billed but not delivered, per line: chase the
 delivery or claim a supplier credit for the shortfall. It is a warning, not a block. When more has been
 received than billed, the banner says a balancing (final) bill may still be due.
+
+**Supplier credits.** One rule, `purchaseBillQtyCap` (`lib/domain/purchasing/bill-dialog-cap.ts`), used by both bill dialogs and by the server check on create and edit: units covered by a **posted** return credit note no longer count as billed (never more of them than are billed, or than are returned for credit; never above the ordered quantity). The units are recorded on the note when the return drafts it (`supplier_credit_notes.returned_units`, `lib/domain/purchasing/credited-units.ts`) and the GR/IR sub-ledger clears exactly those units when the note is posted. No units are recorded on a hand-entered note, or on a draft cut short by other credits (then none of the order's later drafts record units either); such a note frees nothing and the refusal says so. Money is never converted into units.
 
 ### Which orders can be billed
 

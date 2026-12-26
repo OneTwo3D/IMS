@@ -7,7 +7,7 @@ import {
   type Decimal,
   type DecimalInput,
 } from '@/lib/domain/math/decimal'
-import { purchaseOrderLineKeptQty, type PoLineQty } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { purchaseOrderLineCreditableReturnedQty, purchaseOrderLineKeptQty, type PoLineQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { supplierCreditNoteAmountBase } from '@/lib/domain/purchasing/supplier-credit-note-amount'
 
 // ---------------------------------------------------------------------------
@@ -77,6 +77,11 @@ export type ReturnCreditNoteDraft = {
   /** amountForeign × the bill's fx rate, base currency. */
   amountBase: number
   fxRateToBase: number
+  /**
+   * The units of each order line this credit is for, to be stored with it. Present only when `coveredUnits` was given and the draft is
+   * not cut short: a credit for less than is owed cannot say which units it pays for.
+   */
+  returnedUnits?: Record<string, string>
 }
 
 export type ReturnCreditNoteComputation = {
@@ -112,6 +117,11 @@ const EPSILON = 0.0001
 export function computeReturnCreditNoteDraft(input: {
   poLines: ReturnCreditNotePoLine[]
   bills: ReturnCreditNoteBill[]
+  /**
+   * Units per order line that the order's earlier return credits (draft or posted) already record; null when one of them records none,
+   * so what is covered cannot be told. Omitted: no units are worked out.
+   */
+  coveredUnits?: ReadonlyMap<string, number> | null
 }): ReturnCreditNoteComputation {
   if (input.bills.length === 0) return { draft: null, suppressedForeign: 0 }
 
@@ -138,11 +148,19 @@ export function computeReturnCreditNoteDraft(input: {
   // contributed to an over-billed line.
   let overBilledNetForeign = toDecimal(0)
   const contributingBillIds = new Set<string>()
+  const newUnits: Record<string, string> = {}
   for (const [poLineId, billed] of billedByLine) {
     if (billed.qty.lte(0)) continue
     const netReceived = netReceivedByLine.get(poLineId) ?? toDecimal(0)
     const overBilledQty = subtractMoney(billed.qty, netReceived)
     if (overBilledQty.lte(0)) continue
+    const poLine = input.poLines.find((l) => l.poLineId === poLineId)
+    if (input.coveredUnits && poLine) {
+      // Only units that went back for credit: a bill ahead of receipt is over-billed by units that never left.
+      const creditable = purchaseOrderLineCreditableReturnedQty({ qtyReturned: toDecimal(poLine.qtyReturned), qtyReopened: poLine.qtyReopened })
+      const units = subtractMoney(overBilledQty.gt(creditable) ? creditable : overBilledQty, input.coveredUnits.get(poLineId) ?? 0)
+      if (units.gt(0)) newUnits[poLineId] = roundQuantity(units, 4).toString()
+    }
     const avgNetUnitForeign = billed.netForeign.div(billed.qty)
     overBilledNetForeign = addMoney(overBilledNetForeign, multiplyMoney(overBilledQty, avgNetUnitForeign))
     for (const billId of billed.billIds) contributingBillIds.add(billId)
@@ -195,7 +213,10 @@ export function computeReturnCreditNoteDraft(input: {
   const amountBase = supplierCreditNoteAmountBase(finalForeign.toString(), toDecimal(targetBill.fxRateToBase).toString()).toNumber()
 
   return {
-    draft: { invoiceId: targetBill.invoiceId, amountForeign, amountBase, fxRateToBase },
+    draft: {
+      invoiceId: targetBill.invoiceId, amountForeign, amountBase, fxRateToBase,
+      ...(input.coveredUnits && suppressedForeign === 0 ? { returnedUnits: newUnits } : {}),
+    },
     suppressedForeign,
   }
 }

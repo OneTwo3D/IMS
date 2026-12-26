@@ -20,6 +20,7 @@ import {
 import { buildReplacementValueRows, type ReplacementReturnLine } from '@/lib/domain/purchasing/replacement-value'
 import { buildStockMovementValueFieldsFromConsumed } from '@/lib/domain/inventory/stock-movement-value'
 import { addMoney, multiplyMoney, roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
+import { creditedUnitsOfLine, orderCreditUnits, parseReturnedUnits } from '@/lib/domain/purchasing/credited-units'
 import { supplierCreditCeilingForeign } from '@/lib/domain/purchasing/supplier-credit-cap'
 import {
   billCreditRate,
@@ -166,8 +167,10 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
       lines: { select: { poLineId: true, qtyBilled: true, totalBase: true, totalForeign: true, taxRateValue: true, taxReverseCharge: true } },
     },
   })
+  const postedCredits = await tx.supplierCreditNote.findMany({ where: { poId: id }, select: { status: true, isReturnGenerated: true, returnedUnits: true } })
+  const creditUnits = orderCreditUnits(postedCredits)
   const overBillingComputed = computePurchaseOrderOverBilling({
-    lines: billingLines.map((l) => ({ id: l.id, productId: l.productId, sku: l.product?.sku ?? null, qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced })),
+    lines: billingLines.map((l) => ({ id: l.id, productId: l.productId, sku: l.product?.sku ?? null, qtyCredited: creditedUnitsOfLine(creditUnits.posted.get(l.id), l), qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced })),
     invoices: billingInvoices.map((inv) => ({ id: inv.id, invoiceNumber: inv.invoiceNumber, totalBase: inv.totalBase, lines: inv.lines })),
   })
 
@@ -198,7 +201,19 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
         returnCreditedByInvoice.set(c.purchaseInvoiceId, (returnCreditedByInvoice.get(c.purchaseInvoiceId) ?? 0) + amount)
       }
     }
+    // What the earlier return credits record they cover. One that records nothing leaves it unknown, and this draft records nothing either.
+    const earlierReturnCredits = returnCreditedByInvoice.size === 0 ? [] : await tx.supplierCreditNote.findMany({
+      where: { poId: id, isReturnGenerated: true },
+      select: { returnedUnits: true },
+    })
+    let coveredUnits: Map<string, number> | null = new Map()
+    for (const earlier of earlierReturnCredits) {
+      const units = parseReturnedUnits(earlier.returnedUnits)
+      if (!units || !coveredUnits) { coveredUnits = null; continue }
+      for (const [poLineId, qty] of units) coveredUnits.set(poLineId, (coveredUnits.get(poLineId) ?? 0) + qty)
+    }
     const { draft, suppressedForeign, severalBills: overSeveralBills = false } = computeReturnCreditNoteDraft({
+      coveredUnits,
       poLines: billingLines.map((l) => ({ poLineId: l.id, qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced })),
       bills: billingInvoices.map((inv) => ({
         invoiceId: inv.id,
@@ -236,6 +251,7 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
           reason: `Supplier return ${returnRef}${reason ? ` — ${reason}` : ''}`,
           status: 'DRAFT',
           isReturnGenerated: true,
+          ...(draft.returnedUnits ? { returnedUnits: draft.returnedUnits } : {}),
           createdBy: input.userId,
         },
         select: { id: true },
