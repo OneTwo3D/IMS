@@ -428,3 +428,13 @@ test('a plugin FX field that is present but unreadable is an unreadable figure (
     assert.equal(d.kind === 'REFUSE' && d.code, 'order_figure_unreadable', mode)
   }
 })
+
+test('Norway per-item facts: the line quantity and the plugin threshold basis are read', () => {
+  const lines = readWcEuVatFacts(wcOrder({ line_items: [{ id: 1, total: '10.00', quantity: 2, meta_data: [] }, { id: 2, total: '10.00', meta_data: [] }] as never })).goodsLines
+  assert.deepEqual(lines.map((l) => l.quantity), ['2', undefined])
+  const basis = (value?: unknown) => readWcEuVatFacts(wcOrder({ meta_data: value === undefined ? [] : [meta('_o3d_ioss_threshold_basis', value)] })).pluginThresholdBasis
+  assert.equal(basis(), 'absent')
+  assert.equal(basis(''), 'absent')
+  assert.equal(basis('item'), 'item')
+  for (const other of ['order', 'ITEM', 'redacted', 1]) assert.equal(basis(other), 'unknown', String(other))
+})

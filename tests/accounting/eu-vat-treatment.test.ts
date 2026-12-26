@@ -63,9 +63,9 @@ function build(row: FixtureRow, opts: { goodsSubtotal: string; destination?: str
       }]
   const nok = destination === 'NO'
   const input: EuVatRegimeInput = {
-    unreadable: [], mode: 'decide', giftCardFlag: 'off', pluginFx: { state: 'absent' }, pluginFxConflict: false,
+    unreadable: [], mode: 'decide', giftCardFlag: 'off', pluginThresholdBasis: 'absent', pluginFx: { state: 'absent' }, pluginFxConflict: false,
     shippingCountry: destination || 'GB', billingCountry: destination || 'GB', currency: opts.currency ?? (nok ? 'NOK' : 'EUR'),
-    goodsLines: [{ total: goodsNet.toString(), voucher: 'no' }], rates, orderTax: vat.toString(),
+    goodsLines: [{ total: goodsNet.toString(), quantity: '1', voucher: 'no' }], rates, orderTax: vat.toString(),
     vatExempt: opts.exempt ?? 'no', vatRecord: { state: 'absent' }, eas: { state: 'absent' },
     thresholdFx: { state: 'ok', rate: '1', sameCurrency: true, asOf: '2026-11-01T00:00:00.000Z', source: 'same currency' },
     accounts: { ioss: '821', ddp: '232' }, pluginVatAccount: null, overThresholdDutyFee: false,
