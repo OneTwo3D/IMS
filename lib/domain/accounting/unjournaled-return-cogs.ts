@@ -1,7 +1,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { parseCostLayerSnapshot } from '@/lib/cost-layer-snapshots'
 import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
-import { clearAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
+import { clearAccountingPostingRefusal, restateOutstandingRefusalRemedy, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { addMoney, multiplyMoney, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 
 /**
@@ -53,7 +53,7 @@ export const caseCostSideName = (warranty: boolean): string => (warranty ? 'the 
  * credits no other shipment of the booking either, or part of it would be posted twice.
  */
 export const caseBatchPassedRemedy = (warranty: boolean): string =>
-  `The nightly batch has journaled a shipment of these units without crediting them, so it will not credit this booking. Post DR Inventory / CR ${caseCostSideName(warranty)} by hand for the whole amount of this entry, then mark it handled. Releasing the claim does not hand it back to the batch.`
+  withHandPostSafety(`The nightly batch has journaled a shipment of these units without crediting them, so it will not credit this booking. Post DR Inventory / CR ${caseCostSideName(warranty)} by hand for the whole amount of this entry, then mark it handled. Releasing the claim does not hand it back to the batch.`)
 
 /** A unit of a case booking as its receipt records it; `costed: false` = not in COGS when it was booked. */
 type CaseUnit = { shipmentLineId: string | null; qty: string; unitCostBase: string | null; costed?: boolean }
@@ -181,10 +181,7 @@ async function loadCaseCredits(
     if (owed?.resolvedAt && owed.resolution !== 'queued') continue
     const line = await tx.salesOrderLine.findUnique({ where: { id: receipt.caseLine.salesOrderLineId }, select: { warrantyReplacement: true } })
     if (owed && !owed.resolvedAt && (owed.handPostClaimedAt !== null || await caseBatchPassed(tx, receipt.unitCosts, new Set(batch.keys())))) {
-      await tx.accountingPostingRefusal.updateMany({
-        where: { ...key, resolvedAt: null },
-        data: { remedy: withHandPostSafety(caseBatchPassedRemedy(line?.warrantyReplacement === true)) },
-      })
+      await restateOutstandingRefusalRemedy(tx as unknown as PostingRefusalClient, key, caseBatchPassedRemedy(line?.warrantyReplacement === true))
       continue
     }
     const mine: UnjournaledReturnCredit[] = []

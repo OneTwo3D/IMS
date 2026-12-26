@@ -1147,6 +1147,14 @@ export async function clearAccountingPostingRefusal(
  * nothing else on this path does.
  */
 /**
+ * The same debt, now with a different thing to do about it: rewrites only what an outstanding row tells the person, also
+ * while they hold its claim. Never touches the claim, the counts or whether the row is resolved.
+ */
+export async function restateOutstandingRefusalRemedy(client: PostingRefusalClient, key: PostingRefusalKey, remedy: string): Promise<void> {
+  await client.accountingPostingRefusal.updateMany({ where: { ...key, resolvedAt: null }, data: { remedy } })
+}
+
+/**
  * o3d-j625 r32 — STAMP "a postponement happened here that nothing counted", through a client that is not the
  * transaction which just failed.
  *

@@ -5,7 +5,6 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { caseBatchPassed, caseBatchPassedRemedy, caseUncostedRefusalKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
-import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
 import { RETURN_CASE_GOODS_IN_REFERENCE, RETURN_CASE_UNDO_REFERENCE } from '@/lib/domain/returns/goods-in-posting'
 import { pickReturnUnits, readOrderUnits } from '@/lib/domain/returns/goods-in-units'
 
@@ -184,7 +183,7 @@ async function readPostingProblems(
       if (await caseBatchPassed(client, receipt.unitCosts)) {
         const salesOrderLineId = lines.find((line) => line.id === receipt.caseLineId)!.salesOrderLineId
         const orderLine = await client.salesOrderLine.findUnique({ where: { id: salesOrderLineId }, select: { warrantyReplacement: true } })
-        remedy = withHandPostSafety(caseBatchPassedRemedy(orderLine?.warrantyReplacement === true))
+        remedy = caseBatchPassedRemedy(orderLine?.warrantyReplacement === true)
       } else if (entry.handPostClaimedAt === null) {
         scheduled.push({ receiptId: entry.referenceId, text: `The accounting journal for ${units(entry.referenceId)} will be made by the nightly batch once the order is invoiced. Nothing needs doing.` })
         continue
