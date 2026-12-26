@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 
 import type { Prisma } from '@/app/generated/prisma/client'
 import { checkoutShop } from './cart-checkout-fixtures'
+import { fakePaymentProvider } from './cart-payment-fixtures'
 import { quoted, rateCandidate, type QuotedProduct, type QuoteSpec } from './cart-order-fixtures'
 
 /**
@@ -56,6 +57,16 @@ export async function completionShop() {
     return { id, cart, address, ...made }
   }
 
+  /** The fake provider, for checkouts it never started: a capture answers in the checkout's currency. */
+  function provider() {
+    const fake = fakePaymentProvider()
+    fake.capture = async (reference, amount) => {
+      const { currency } = await db.cartCheckout.findFirstOrThrow({ where: { paymentReference: reference }, select: { currency: true } })
+      return { ok: true, amount, currency }
+    }
+    return fake
+  }
+
   const orderIds = async () => (await db.salesOrder.findMany({ where: { lines: { some: { productId: { in: shop.made.products } } } }, select: { id: true } })).map((o) => o.id)
 
   async function cleanUp() {
@@ -76,5 +87,5 @@ export async function completionShop() {
     if (before.length > 0) await db.setting.createMany({ data: before.map(({ key, value }) => ({ key, value })) })
   }
 
-  return { shop, item, paid, email, rates, customers, orderIds, cleanUp }
+  return { shop, item, paid, email, rates, provider, customers, orderIds, cleanUp }
 }

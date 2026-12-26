@@ -79,5 +79,6 @@
 - A paid webshop checkout can be made into one sales order in code: with its paid state, queued sales invoice and allocation in the shop's warehouses, and the payment recorded once it is captured. Checkouts with store credit or with money in question are left for staff. No route or job calls it.
 - Queueing a sales invoice no longer fails for a caller without a signed-in session.
 - A fee line of a webshop order counts as never shipping, as an imported one does, so the deferred revenue of an order of virtual goods with a fee is released.
+- The capture of a webshop payment judges the checkout and the order again after the provider answers: money in question or of a cancelled order is not captured, a flag set meanwhile is kept, a receipt is never written twice, and captured money that gets no receipt is flagged.
 
 Docs: none — internal refactor moving sales order creation and invoice queueing into lib/domain/sales; no behaviour changes.

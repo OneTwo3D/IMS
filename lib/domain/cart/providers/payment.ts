@@ -12,6 +12,8 @@ export type { PaymentState }
  */
 export interface PaymentProvider {
   readonly id: string
+  /** The way of paying, as staff read it on the order. */
+  readonly title: string
   /**
    * Idempotent by `checkoutId` ALONE, also for simultaneous calls and where `returnUrl` or `hint` differ: it answers the same reference and takes no
    * second payment. A reference is never that of another checkout, at any provider.
@@ -19,7 +21,8 @@ export interface PaymentProvider {
   start(req: { checkoutId: string; amount: Money; currency: string; returnUrl: string | null; hint?: string }): Promise<{ reference: string; state: PaymentState; amount: Money; currency: string; redirectUrl: string | null }>
   /** `redirectUrl`: where a customer goes to finish a payment that is still pending. */
   status(reference: string): Promise<{ state: PaymentState; amount: Money; currency: string; redirectUrl?: string | null }>
-  capture(reference: string, amount: Money): Promise<{ ok: boolean; code?: string }>
+  /** Success says what was taken, as `start` says what was authorised. */
+  capture(reference: string, amount: Money): Promise<{ ok: true; amount: Money; currency: string } | { ok: false; code?: string }>
   /**
    * `key` names one refund of this payment: the same key again is that refund and gets the first answer, also a refusal; with another amount it is
    * refused.
@@ -29,8 +32,12 @@ export interface PaymentProvider {
   verifyNotification(req: { headers: Headers; rawBody: Uint8Array }): Promise<{ ok: true; reference: string; state: PaymentState; amount: Money; currency: string } | { ok: false }>
 }
 
-/** The provider the setting names, or none: no setting, an unknown value, or the dummy where it may not run. */
+/** The provider of that id, or none: an unknown one, or the dummy where it may not run. */
+export function paymentProviderById(id: string | null | undefined): PaymentProvider | null {
+  return id === 'dummy' && dummyPaymentAllowed(process.env) ? dummyPaymentProvider() : null
+}
+
+/** The provider the setting names, or none. For a new payment: a checkout that has one keeps it (`paymentProviderById`). */
 export async function resolvePaymentProvider(): Promise<PaymentProvider | null> {
-  if ((await getSettingValue(CART_PAYMENT_PROVIDER_KEY)) !== 'dummy') return null
-  return dummyPaymentAllowed(process.env) ? dummyPaymentProvider() : null
+  return paymentProviderById(await getSettingValue(CART_PAYMENT_PROVIDER_KEY))
 }

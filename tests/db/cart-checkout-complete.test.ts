@@ -6,7 +6,7 @@ import { couponFact } from '../helpers/cart-checkout-fixtures'
 import { completionShop } from '../helpers/cart-completion-world'
 import { rateCandidate, type QuoteSpec } from '../helpers/cart-order-fixtures'
 import type { CompleteQuote } from '@/lib/domain/cart/quote/types'
-import { fakePaymentProvider } from '../helpers/cart-payment-fixtures'
+import type { fakePaymentProvider } from '../helpers/cart-payment-fixtures'
 
 /**
  * COMPLETING A PAID CHECKOUT (lib/domain/cart/checkout/complete) against a real database, with the accounting sync on so that the invoice is really
@@ -44,7 +44,7 @@ test('completing a checkout', { skip }, async (t) => {
     include: { lines: { orderBy: { id: 'asc' } }, payments: true, paidEvents: true, shoppingLinks: true, shipFromWarehouse: true, allocations: true },
   })
   const invoices = (orderId: string) => db.accountingSyncLog.findMany({ where: { referenceId: orderId, type: 'SALES_INVOICE' } })
-  const provider = () => fakePaymentProvider() as PaymentProvider & ReturnType<typeof fakePaymentProvider>
+  const provider = () => world.provider() as PaymentProvider & ReturnType<typeof fakePaymentProvider>
   const complete = (checkoutId: string, using: PaymentProvider | null = provider(), now = new Date()) => completeCheckout(checkoutId, now, { provider: using })
   async function completed(checkoutId: string, using?: PaymentProvider | null) {
     const result = await complete(checkoutId, using)
@@ -65,14 +65,14 @@ test('completing a checkout', { skip }, async (t) => {
     const captured: unknown[] = []
     fake.capture = (async (reference: string, amount: string) => {
       captured.push([reference, amount, (await db.cartCheckout.findUniqueOrThrow({ where: { id } })).status])
-      return { ok: true }
+      return { ok: true, amount, currency: 'GBP' }
     }) as never
     const result = await completed(id, fake)
     assert.equal(result.replayed, false)
     const order = await orderOf(id)
     assert.equal(order.id, result.orderId)
     assert.equal(order.orderNumber, result.orderNumber)
-    assert.deepEqual([order.status === 'ALLOCATED' || order.status === 'PROCESSING', order.totalForeign.toFixed(2), order.taxForeign.toFixed(2), order.shippingForeign.toFixed(2), order.paymentMethod], [true, '37.69', '6.28', '3.95', 'fake'])
+    assert.deepEqual([order.status === 'ALLOCATED' || order.status === 'PROCESSING', order.totalForeign.toFixed(2), order.taxForeign.toFixed(2), order.shippingForeign.toFixed(2), order.paymentMethod, order.paymentMethodTitle], [true, '37.69', '6.28', '3.95', 'fake', 'Fake payment'])
     assert.deepEqual([order.paidAt?.getTime(), order.unregisteredPaidAt !== null, order.externalOrderNumber, order.shoppingLinks.length], [paidAt.getTime(), true, null, 0])
     assert.deepEqual(order.paidEvents.map((e) => [e.source, e.paidAt?.getTime(), e.previousPaidAt]), [['cart-checkout', paidAt.getTime(), null]])
     assert.deepEqual(order.payments.map((pay) => [pay.amount.toFixed(2), pay.currency, pay.method, pay.reference, pay.paidAt.getTime(), Number(pay.settlementRateToBase)]), [['37.69', 'GBP', 'fake', `fake_${id}`, paidAt.getTime(), 1]])
@@ -122,6 +122,130 @@ test('completing a checkout', { skip }, async (t) => {
     const result = await completeCheckout(c.id, new Date(), { provider: { ...provider(), capture: () => new Promise(() => {}) }, providerTimeoutMs: 20 })
     assert.ok(result.ok)
     assert.equal((await row(c.id)).captureState, 'pending')
+  })
+
+  /** A completed checkout whose capture is still to be asked. */
+  async function uncaptured(over: Parameters<typeof paid>[1] = {}) {
+    const c = await paid({ products: [await item()] }, over)
+    await completed(c.id, null)
+    return { ...c, order: await orderOf(c.id) }
+  }
+  const capture = async (id: string, using: PaymentProvider | null = provider(), now = new Date()) => {
+    const { captureCheckoutPayment } = await import('@/lib/domain/cart/checkout/complete')
+    return captureCheckoutPayment(id, now, { provider: using, providerTimeoutMs: 1000 })
+  }
+  const flagOf = async (id: string) => {
+    const checkout = await row(id)
+    return [checkout.captureState, checkout.lastErrorCode, checkout.needsAttentionAt?.getTime() ?? null]
+  }
+  const receipts = (orderId: string) => db.payment.count({ where: { orderId } })
+  const answering = (answer: object, during: () => Promise<unknown> = async () => {}) =>
+    ({ ...provider(), capture: async () => { await during(); return answer } }) as unknown as PaymentProvider
+  const AS_ASKED = { ok: true, amount: '16.74', currency: 'GBP' }
+
+  await t.test('the capture says what it did', async () => {
+    const c = await uncaptured()
+    assert.deepEqual(await capture(c.id, null), { result: 'pending', reason: 'no_provider' })
+    assert.deepEqual(await capture(c.id, { ...provider(), id: 'other' }), { result: 'pending', reason: 'other_provider' })
+    assert.deepEqual(await capture(c.id, { ...provider(), capture: async () => { throw new Error('down') } }), { result: 'pending', reason: 'provider_error' })
+    const { captureCheckoutPayment } = await import('@/lib/domain/cart/checkout/complete')
+    let answered = false
+    const late = { ...provider(), capture: () => new Promise<never>((resolve) => { setTimeout(() => { answered = true; resolve(AS_ASKED as never) }, 100) }) }
+    assert.deepEqual(await captureCheckoutPayment(c.id, new Date(), { provider: late, providerTimeoutMs: 10 }), { result: 'pending', reason: 'timeout' })
+    // An answer that arrives after the limit changes nothing: the capture is asked again.
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    assert.deepEqual([answered, ...await flagOf(c.id), await receipts(c.order.id)], [true, 'pending', null, null, 0])
+    assert.deepEqual(await capture(c.id), { result: 'captured' })
+    assert.deepEqual(await capture(c.id), { result: 'skipped', reason: 'not_due' })
+    assert.deepEqual(await capture('nothing'), { result: 'skipped', reason: 'not_due' })
+    const refused = await uncaptured()
+    assert.deepEqual(await capture(refused.id, answering({ ok: false, code: 'declined' })), { result: 'failed' })
+  })
+
+  await t.test('the provider stored on the checkout is asked, not the one the setting names', async () => {
+    const before = process.env.IMS_INSTANCE_ROLE
+    process.env.IMS_INSTANCE_ROLE = 'stage'
+    try {
+      // No setting names a provider here. The dummy does not know the reference, so it refuses: it was asked.
+      const c = await paid({ products: [await item()] }, { paymentProvider: 'dummy' })
+      assert.ok((await completeCheckout(c.id, new Date())).ok)
+      assert.deepEqual([(await row(c.id)).captureState, (await row(c.id)).lastErrorCode], ['failed', 'capture_failed'])
+      assert.equal((await orderOf(c.id)).paymentMethodTitle, 'Test payment')
+    } finally {
+      if (before === undefined) delete process.env.IMS_INSTANCE_ROLE
+      else process.env.IMS_INSTANCE_ROLE = before
+    }
+  })
+
+  await t.test('money in question, or a cancelled order, is not captured', async () => {
+    const at = new Date('2026-12-01T00:00:00Z')
+    for (const code of ['payment_mismatch', 'payment_reversed', 'duplicate_payment', 'input_gone', 'payment_unclear']) {
+      const c = await uncaptured()
+      await db.cartCheckout.update({ where: { id: c.id }, data: { needsAttentionAt: at, lastErrorCode: code } })
+      const fake = provider()
+      let asked = 0
+      fake.capture = (async () => { asked++; return AS_ASKED }) as never
+      assert.deepEqual(await capture(c.id, fake), { result: 'skipped', reason: 'held' }, code)
+      assert.deepEqual([asked, ...await flagOf(c.id), await receipts(c.order.id)], [0, 'pending', code, at.getTime(), 0])
+    }
+    const cancelled = await uncaptured()
+    await db.salesOrder.update({ where: { id: cancelled.order.id }, data: { status: 'CANCELLED' } })
+    let asked = 0
+    const now = new Date()
+    assert.deepEqual(await capture(cancelled.id, answering(AS_ASKED, async () => { asked++ }), now), { result: 'skipped', reason: 'order_cancelled' })
+    assert.deepEqual([asked, ...await flagOf(cancelled.id), await receipts(cancelled.order.id)], [0, 'pending', 'order_cancelled', now.getTime(), 0])
+  })
+
+  await t.test('a flag set while the provider was asked is kept, and reversed money gets no receipt', async () => {
+    const at = new Date('2026-12-01T00:00:00Z')
+    for (const [code, answer, state, written] of [
+      ['payment_reversed', AS_ASKED, 'captured', 0],
+      ['duplicate_payment', AS_ASKED, 'captured', 1],
+      ['payment_mismatch', AS_ASKED, 'captured', 1],
+      ['duplicate_payment', { ok: false, code: 'declined' }, 'failed', 0],
+      ['payment_reversed', { ok: true, amount: '1.00', currency: 'GBP' }, 'captured', 0],
+    ] as const) {
+      const c = await uncaptured()
+      const flag = () => db.cartCheckout.update({ where: { id: c.id }, data: { needsAttentionAt: at, lastErrorCode: code } })
+      await capture(c.id, answering(answer, flag))
+      assert.deepEqual([...await flagOf(c.id), await receipts(c.order.id)], [state, code, at.getTime(), written], `${code} ${state}`)
+    }
+  })
+
+  await t.test('captured money that gets no receipt is flagged: the paid date gone, a receipt there, another amount or currency', async () => {
+    const now = new Date()
+    const noDate = await uncaptured()
+    assert.deepEqual(await capture(noDate.id, answering(AS_ASKED, () => db.salesOrder.update({ where: { id: noDate.order.id }, data: { paidAt: null } })), now), { result: 'captured' })
+    assert.deepEqual([...await flagOf(noDate.id), await receipts(noDate.order.id)], ['captured', 'paid_date_removed', now.getTime(), 0])
+
+    // A receipt recorded by hand while the capture was outstanding.
+    const byHand = await uncaptured()
+    await db.payment.create({ data: { orderId: byHand.order.id, amount: '16.74', method: 'Bank Transfer' } })
+    await capture(byHand.id, provider(), now)
+    assert.deepEqual([...await flagOf(byHand.id), await receipts(byHand.order.id)], ['captured', 'receipt_exists', now.getTime(), 1])
+    // A credit-note payment is no receipt.
+    const refunded = await uncaptured()
+    const refund = await db.salesOrderRefund.create({ data: { orderId: refunded.order.id, totalForeign: 1, totalBase: 1 }, select: { id: true } })
+    await db.payment.create({ data: { orderId: refunded.order.id, refundId: refund.id, amount: '-1.00' } })
+    await capture(refunded.id)
+    assert.deepEqual([...await flagOf(refunded.id), await receipts(refunded.order.id)], ['captured', null, null, 2])
+    await db.payment.deleteMany({ where: { orderId: refunded.order.id } })
+    await db.salesOrderRefund.delete({ where: { id: refund.id } })
+
+    for (const answer of [{ ok: true, amount: '16.73', currency: 'GBP' }, { ok: true, amount: '16.74', currency: 'EUR' }]) {
+      const c = await uncaptured()
+      assert.deepEqual(await capture(c.id, answering(answer), now), { result: 'captured' })
+      assert.deepEqual([...await flagOf(c.id), await receipts(c.order.id)], ['captured', 'payment_mismatch', now.getTime(), 0], JSON.stringify(answer))
+    }
+    // The same amount written otherwise is the same amount.
+    const same = await uncaptured()
+    await capture(same.id, answering({ ok: true, amount: '16.740', currency: 'GBP' }))
+    assert.deepEqual([...await flagOf(same.id), await receipts(same.order.id)], ['captured', null, null, 1])
+
+    // Cancelled while the provider was asked: the money was taken, so it is on the order, and staff are told.
+    const cancelled = await uncaptured()
+    await capture(cancelled.id, answering(AS_ASKED, () => db.salesOrder.update({ where: { id: cancelled.order.id }, data: { status: 'CANCELLED' } })), now)
+    assert.deepEqual([...await flagOf(cancelled.id), await receipts(cancelled.order.id)], ['captured', 'order_cancelled', now.getTime(), 1])
   })
 
   await t.test('nothing to pay: no receipt and nothing to capture', async () => {

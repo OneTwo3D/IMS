@@ -4,7 +4,6 @@ import test, { mock } from 'node:test'
 
 import type { PaymentProvider } from '@/lib/domain/cart/providers/payment'
 import { completionShop } from '../helpers/cart-completion-world'
-import { fakePaymentProvider } from '../helpers/cart-payment-fixtures'
 
 /**
  * COMPLETING A CHECKOUT, many at once (lib/domain/cart/checkout/complete), against a real database. No session is mocked: completion runs without one.
@@ -31,7 +30,7 @@ test('completing checkouts at once', SKIP, async (t) => {
   const { eraseCustomerPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
   t.after(world.cleanUp)
 
-  const provider = () => fakePaymentProvider() as PaymentProvider
+  const provider = () => world.provider() as PaymentProvider
   const counts = async (orderId: string) => [
     await db.payment.count({ where: { orderId } }),
     await db.accountingSyncLog.count({ where: { referenceId: orderId, type: 'SALES_INVOICE' } }),
@@ -71,7 +70,7 @@ test('completing checkouts at once', SKIP, async (t) => {
       const c = await paid({ ...rateless, products: [p] }, held === 'basket' ? { paidAt: new Date('2000-01-01T00:00:00Z') } : {})
       const result = await completeCheckout(c.id, new Date(), { provider: null })
       assert.ok(result.ok)
-      let capturing: Promise<void> | undefined
+      let capturing: Promise<unknown> | undefined
       await db.$transaction(async (holder) => {
         if (held === 'order') await holder.$queryRaw`SELECT "id" FROM "sales_orders" WHERE "id" = ${result.orderId} FOR UPDATE`
         else await holder.$queryRaw`SELECT "id" FROM "carts" WHERE "id" = ${c.cart.id} FOR UPDATE`

@@ -9,6 +9,7 @@ export function fakePaymentProvider(state: PaymentState = 'authorised') {
   const payments = new Map<string, Payment>()
   const fake = {
     id: 'fake',
+    title: 'Fake payment',
     redirect: 'https://pay.example.invalid/hosted' as string,
     failing: null as Error | null,
     starts: [] as Parameters<PaymentProvider['start']>[0][],
@@ -30,7 +31,7 @@ export function fakePaymentProvider(state: PaymentState = 'authorised') {
       const payment = payments.get(reference)!
       return { ...payment, redirectUrl: payment.state === 'pending' ? fake.redirect : null }
     },
-    capture: async () => ({ ok: true }),
+    capture: async (reference: string, amount: string) => ({ ok: true as const, amount, currency: payments.get(reference)?.currency ?? 'GBP' }),
     refund: async () => ({ ok: true }),
     verifyNotification: async ({ headers, rawBody }: { headers: Headers; rawBody: Uint8Array }) => {
       if (headers.get('x-fake-signature') !== 'good') return { ok: false as const }

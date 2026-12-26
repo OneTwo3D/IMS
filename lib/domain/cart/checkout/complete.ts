@@ -2,7 +2,7 @@ import { Prisma } from '@/app/generated/prisma/client'
 import { resolveSettlementFxRateToBase } from '@/lib/accounting-fx'
 import { logActivity } from '@/lib/activity-log'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
-import { atMost } from '@/lib/connectors/deadline'
+import { atMost, TooSlow } from '@/lib/connectors/deadline'
 import { upsertCustomer } from '@/lib/connectors/woocommerce/sync/field-mapping'
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
 import { db } from '@/lib/db'
@@ -21,7 +21,7 @@ import { salesOrderDestinationCountry } from '@/lib/tax/export-order-zero-rate'
 import { resolveLineTaxRateBatch } from '@/lib/tax/resolve-rate'
 import { isStorableText } from '../basket/input'
 import { lockCartForPayment } from '../basket/service'
-import { resolvePaymentProvider, type PaymentProvider } from '../providers/payment'
+import { paymentProviderById, type PaymentProvider } from '../providers/payment'
 import { requireDecimal } from '../quote/money'
 import type { CompleteQuote } from '../quote/types'
 import { lockHeldProducts } from './holds'
@@ -44,10 +44,19 @@ export type CompleteResult =
   | { ok: true; orderId: string; orderNumber: string; replayed: boolean }
   | { ok: false; code: 'not_found' | 'not_paid' | 'failed'; message: string }
 
-export type CompleteOptions = { provider?: PaymentProvider | null; providerTimeoutMs?: number } // no provider given: the one the setting names
+export type CompleteOptions = { provider?: PaymentProvider | null; providerTimeoutMs?: number } // no provider given: the one the checkout stores
+
+/** What a call of `captureCheckoutPayment` did. `pending`: the capture is to be asked again. `skipped`: none was asked for. */
+export type CaptureResult =
+  | { result: 'captured' | 'failed' }
+  | { result: 'pending'; reason: 'no_provider' | 'other_provider' | 'timeout' | 'provider_error' }
+  | { result: 'skipped'; reason: 'not_due' | 'held' | 'order_cancelled' }
 
 /** A flag under which money or the priced input is in question: only staff decide what becomes of the checkout. */
 const HELD_FOR_STAFF: readonly string[] = ['payment_mismatch', 'payment_reversed', 'duplicate_payment', 'input_gone', 'payment_unclear']
+const isHeld = (row: { lastErrorCode: string | null }) => HELD_FOR_STAFF.includes(row.lastErrorCode ?? '')
+/** A `where` for a checkout that carries no such code. */
+const NOT_HELD = { OR: [{ lastErrorCode: null }, { lastErrorCode: { notIn: [...HELD_FOR_STAFF] } }] }
 
 const MESSAGES = {
   not_found: 'No such checkout.',
@@ -77,7 +86,7 @@ async function settled(client: Prisma.TransactionClient | typeof db, row: Row | 
     return order ? { ok: true, orderId: order.id, orderNumber: getSalesOrderReference(order), replayed: true } : refuse('failed', MESSAGES.gone)
   }
   if (row.status !== 'PAID') return refuse('not_paid')
-  return row.needsAttentionAt !== null && HELD_FOR_STAFF.includes(row.lastErrorCode ?? '') ? held() : null
+  return row.needsAttentionAt !== null && isHeld(row) ? held() : null
 }
 
 /** For staff, under the checkout's lock or by compare-and-set: the first instant is kept. */
@@ -128,15 +137,24 @@ async function withExportRates(tx: Prisma.TransactionClient, quote: CompleteQuot
   }
 }
 
-/** The receipt of captured money, which the IMS registers in the ledger itself once the invoice is posted. None for a foreign one without a rate. */
-async function writeReceipt(tx: Prisma.TransactionClient, row: Row, order: { id: string; paidAt: Date }, baseCurrency: string, now: Date) {
+/**
+ * The receipt of captured money, which the IMS registers in the ledger itself once the invoice is posted. Under the order's lock. Answers the code for
+ * staff where none is written, or where the order is not as money expects it, and null otherwise.
+ */
+async function writeReceipt(tx: Prisma.TransactionClient, row: Row, baseCurrency: string): Promise<string | null> {
+  if (row.lastErrorCode === 'payment_reversed') return null // there is no money to record
+  const order = await tx.salesOrder.findUnique({
+    where: { id: row.salesOrderId! },
+    // A receipt is a payment of the invoice: one with a refund is a credit note's.
+    select: { id: true, status: true, paidAt: true, payments: { where: { refundId: null }, select: { id: true }, take: 1 } },
+  })
+  if (!order?.paidAt) return 'paid_date_removed'
+  if (order.payments.length > 0) return 'receipt_exists' // recorded by hand: the same money is never written twice
   let rate: number
   try {
     rate = await resolveSettlementFxRateToBase(tx, { currency: row.currency, baseCurrency, asOf: order.paidAt })
   } catch {
-    // Never guessed: the order keeps `unregisteredPaidAt`, and staff record the receipt.
-    await tx.cartCheckout.update({ where: { id: row.id }, data: flagged(row, 'settlement_rate_missing', now) })
-    return
+    return 'settlement_rate_missing' // never guessed: the order keeps `unregisteredPaidAt`, and staff record the receipt
   }
   await tx.payment.create({
     data: {
@@ -144,42 +162,56 @@ async function writeReceipt(tx: Prisma.TransactionClient, row: Row, order: { id:
       paidAt: order.paidAt, paidAtExplicitInstant: order.paidAt, settlementRateToBase: Math.round(rate * 1e8) / 1e8,
     },
   })
+  return order.status === 'CANCELLED' ? 'order_cancelled' : null
 }
 
 /**
  * CAPTURES THE MONEY OF A COMPLETED CHECKOUT whose capture is pending; also for the recovery job. The receipt is written in the transaction that
- * records the capture. No answer leaves it pending, as the same capture may be asked again; a refusal is staff's.
+ * records the capture. No answer leaves it pending, as the same capture may be asked again; a refusal is staff's. Money in question and the money of
+ * a cancelled order are not taken. A code of HELD_FOR_STAFF, also one set while the provider was asked, is never replaced.
  */
-export async function captureCheckoutPayment(checkoutId: string, now: Date, options: CompleteOptions = {}): Promise<void> {
+export async function captureCheckoutPayment(checkoutId: string, now: Date, options: CompleteOptions = {}): Promise<CaptureResult> {
   const row = await db.cartCheckout.findUnique({ where: { id: checkoutId } })
-  if (!row || row.status !== 'COMPLETED' || row.captureState !== 'pending' || row.salesOrderId === null || row.paymentReference === null) return
-  const provider = options.provider === undefined ? await resolvePaymentProvider() : options.provider
-  if (!provider || provider.id !== row.paymentProvider) return
-  let captured: { ok: boolean }
+  if (!row || row.status !== 'COMPLETED' || row.captureState !== 'pending' || row.salesOrderId === null || row.paymentReference === null) {
+    return { result: 'skipped', reason: 'not_due' }
+  }
+  if (isHeld(row)) return { result: 'skipped', reason: 'held' }
+  const orderId = row.salesOrderId
+  const asked = await db.salesOrder.findUnique({ where: { id: orderId }, select: { status: true } })
+  if (asked?.status === 'CANCELLED') {
+    await db.cartCheckout.updateMany({ where: { id: row.id, captureState: 'pending', ...NOT_HELD }, data: flagged(row, 'order_cancelled', now) })
+    return { result: 'skipped', reason: 'order_cancelled' }
+  }
+  const provider = options.provider === undefined ? paymentProviderById(row.paymentProvider) : options.provider
+  if (!provider) return { result: 'pending', reason: 'no_provider' }
+  if (provider.id !== row.paymentProvider) return { result: 'pending', reason: 'other_provider' }
+  let answer: Awaited<ReturnType<PaymentProvider['capture']>>
   try {
-    captured = await atMost(provider.capture(row.paymentReference, row.amountDue.toFixed(2)), options.providerTimeoutMs ?? PROVIDER_TIMEOUT_MS)
-  } catch {
-    return
+    answer = await atMost(provider.capture(row.paymentReference, row.amountDue.toFixed(2)), options.providerTimeoutMs ?? PROVIDER_TIMEOUT_MS)
+  } catch (error) {
+    return { result: 'pending', reason: error instanceof TooSlow ? 'timeout' : 'provider_error' }
   }
   const baseCurrency = await getBaseCurrencyCode()
-  await db.$transaction(async (tx) => {
-    // Order, basket, checkout, as an erasure takes them: any other way round the two deadlock. The basket's too, because a second write of the
-    // checkout checks its reference to the basket.
-    await lockSalesOrder(tx, row.salesOrderId!)
+  return db.$transaction(async (tx): Promise<CaptureResult> => {
+    // Order, basket, checkout, as an erasure takes them: any other way round the two deadlock.
+    await lockSalesOrder(tx, orderId)
     if (row.cartId !== null) await lockCartForPayment(tx, row.cartId)
-    const { count } = await tx.cartCheckout.updateMany({
-      where: { id: row.id, captureState: 'pending' },
-      data: captured.ok ? { captureState: 'captured' } : { captureState: 'failed', ...flagged(row, 'capture_failed', now) },
-    })
-    if (count !== 1 || !captured.ok) return
-    const order = await tx.salesOrder.findUnique({ where: { id: row.salesOrderId! }, select: { id: true, paidAt: true } })
-    // An order whose paid date was taken away meanwhile is staff's: no receipt is written against it.
-    if (order?.paidAt) await writeReceipt(tx, row, { id: order.id, paidAt: order.paidAt }, baseCurrency, now)
+    await tx.$queryRaw`SELECT "id" FROM "cart_checkouts" WHERE "id" = ${row.id} FOR UPDATE`
+    // As it is now: a notification may have flagged it, or another call may have recorded the capture.
+    const current = await tx.cartCheckout.findUnique({ where: { id: row.id } })
+    if (current?.captureState !== 'pending') return { result: 'skipped', reason: 'not_due' }
+    let code: string | null
+    if (!answer.ok) code = 'capture_failed'
+    else if (!toDecimal(answer.amount).eq(current.amountDue) || answer.currency !== current.currency) code = 'payment_mismatch'
+    else code = await writeReceipt(tx, current, baseCurrency)
+    const captureState = answer.ok ? 'captured' : 'failed'
+    await tx.cartCheckout.update({ where: { id: row.id }, data: { captureState, ...(code !== null && !isHeld(current) ? flagged(current, code, now) : {}) } })
+    return { result: captureState }
   }, ORDER_TX_OPTIONS)
 }
 
 /** The one transaction. */
-async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, baseCurrency: string, now: Date) {
+async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, baseCurrency: string, now: Date, given: PaymentProvider | null | undefined) {
   return db.$transaction(async (tx) => {
     const customerId = await customerOf(tx, input)
     if (row.cartId !== null) await lockCartForPayment(tx, row.cartId)
@@ -202,9 +234,10 @@ async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, bas
       orderBy: { isDefault: 'desc' },
       select: { id: true },
     })
+    const provider = given?.id === locked.paymentProvider ? given : paymentProviderById(locked.paymentProvider)
     const order = await createSalesOrderInTx(tx, {
       ...write, customerId,
-      data: { ...write.data, paymentMethod: locked.paymentProvider, shipFromWarehouseId: warehouse?.id ?? null },
+      data: { ...write.data, paymentMethod: locked.paymentProvider, paymentMethodTitle: provider?.title ?? null, shipFromWarehouseId: warehouse?.id ?? null },
     }, { id: true, orderNumber: true, externalOrderNumber: true, totalBase: true, currency: true })
     // `unregisteredPaidAt` as on an imported paid order: the ledger has not been told of the money yet.
     await tx.salesOrder.update({ where: { id: order.id }, data: { paidAt, unregisteredPaidAt: paidAt } })
@@ -248,7 +281,7 @@ async function recordFailure(row: Row, error: unknown, now: Date) {
   console.error(`[cart] checkout ${row.id} was not completed: ${code}`)
   const wait = Math.min(2 ** (row.completeAttempts + 1), 60) * 60_000
   await db.cartCheckout.updateMany({
-    where: { id: row.id, status: 'PAID', OR: [{ needsAttentionAt: null }, { lastErrorCode: null }, { lastErrorCode: { notIn: [...HELD_FOR_STAFF] } }] },
+    where: { id: row.id, status: 'PAID', ...NOT_HELD },
     data: { completeAttempts: { increment: 1 }, lastErrorCode: code, nextAttemptAt: new Date(now.getTime() + wait) },
   })
 }
@@ -280,7 +313,7 @@ export async function completeCheckout(checkoutId: string, now: Date, options: C
     // The number is committed first, as for every sales order; a try that fails leaves a gap.
     order = await retryWhenNumberTaken(async () => {
       const orderNumber = await mintCommittedDocumentNumber((run) => db.$transaction(run), 'sales_order', { fallbackPrefix: numbering.so_prefix })
-      return writeOrder(row, input, orderNumber, baseCurrency, now)
+      return writeOrder(row, input, orderNumber, baseCurrency, now, options.provider)
     })
   } catch (error) {
     if (error instanceof Refused) return error.result

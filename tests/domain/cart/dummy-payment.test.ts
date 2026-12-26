@@ -89,8 +89,9 @@ test('capture and refund stay within what was authorised, and a repeated capture
   const { reference } = await provider.start(request())
   assert.deepEqual(await provider.refund(reference, '1.00', 'early'), { ok: false, code: 'not_captured' })
   assert.deepEqual(await provider.capture(reference, '37.70'), { ok: false, code: 'amount_too_high' })
-  assert.deepEqual(await provider.capture(reference, '37.69'), { ok: true })
-  assert.deepEqual(await provider.capture(reference, '37.690'), { ok: true })
+  // A capture answers what it took, as `start` answers what was authorised.
+  assert.deepEqual(await provider.capture(reference, '37.69'), { ok: true, amount: '37.69', currency: 'GBP' })
+  assert.deepEqual(await provider.capture(reference, '37.690'), { ok: true, amount: '37.69', currency: 'GBP' })
   assert.deepEqual(await provider.capture(reference, '10.00'), { ok: false, code: 'already_captured' })
   assert.deepEqual(await provider.refund(reference, '30.00', 'first'), { ok: true })
   assert.deepEqual(await provider.refund(reference, '7.70', 'more'), { ok: false, code: 'amount_too_high' })
@@ -172,6 +173,22 @@ test('the provider of the settings: none without the setting, the dummy by name 
     assert.equal((await resolvePaymentProvider())?.id, 'dummy')
     process.env.IMS_INSTANCE_ROLE = 'production'
     assert.equal(await resolvePaymentProvider(), null)
+  } finally {
+    if (before === undefined) delete process.env.IMS_INSTANCE_ROLE
+    else process.env.IMS_INSTANCE_ROLE = before
+  }
+})
+
+test('the provider of an id is the dummy where it may run, and its title names a test', async () => {
+  const { paymentProviderById } = await import('@/lib/domain/cart/providers/payment')
+  const before = process.env.IMS_INSTANCE_ROLE
+  try {
+    process.env.IMS_INSTANCE_ROLE = 'stage'
+    assert.deepEqual([paymentProviderById('dummy')?.id, paymentProviderById('dummy')?.title], ['dummy', 'Test payment'])
+    assert.equal(paymentProviderById('stripe'), null)
+    assert.equal(paymentProviderById(null), null)
+    process.env.IMS_INSTANCE_ROLE = 'production'
+    assert.equal(paymentProviderById('dummy'), null)
   } finally {
     if (before === undefined) delete process.env.IMS_INSTANCE_ROLE
     else process.env.IMS_INSTANCE_ROLE = before

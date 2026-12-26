@@ -54,6 +54,7 @@ export function dummyPaymentProvider(env: Record<string, string | undefined> = p
   }
   return {
     id: 'dummy',
+    title: 'Test payment',
     start: async ({ checkoutId, amount, currency, hint }) => {
       guard()
       const reference = dummyReference(checkoutId)
@@ -72,10 +73,11 @@ export function dummyPaymentProvider(env: Record<string, string | undefined> = p
       const payment = payments.get(reference)
       if (!payment) return { ok: false, code: 'unknown_reference' }
       if (payment.state !== 'authorised') return { ok: false, code: 'not_authorised' }
-      if (payment.captured !== null) return toDecimal(payment.captured).eq(toDecimal(amount)) ? { ok: true } : { ok: false, code: 'already_captured' }
+      const took = (captured: Money) => ({ ok: true as const, amount: captured, currency: payment.currency })
+      if (payment.captured !== null) return toDecimal(payment.captured).eq(toDecimal(amount)) ? took(payment.captured) : { ok: false, code: 'already_captured' }
       if (toDecimal(amount).gt(toDecimal(payment.amount))) return { ok: false, code: 'amount_too_high' }
       payment.captured = amount
-      return { ok: true }
+      return took(amount)
     },
     refund: async (reference, amount, key) => {
       guard()
