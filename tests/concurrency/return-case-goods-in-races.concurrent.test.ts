@@ -96,3 +96,18 @@ race('a booking and taking another one back', { lines: [4], layers: two }, async
   const books = await w.books()
   assertBooks(books)
 })
+
+race('a booking and a refund that waits for its payment', { lines: [4], layers: two }, async (w, round) => {
+  await sentAndBatched(w)
+  const [booked, waiting] = await Promise.all([
+    later(round % 2 ? 20 : 0, () => w.book(0, 3)),
+    later(round % 2 ? 0 : 20, () => w.waitingRefund(0, 3)),
+  ])
+  assert.equal(booked[0]!.value, '14.000000')
+  const before = await w.books()
+  await w.settleWaiting(waiting, 3)
+  const after = await w.books()
+  assert.deepEqual([after.cogs, after.inventory], [before.cogs, before.inventory])
+  assert.equal(after.cogs, 6)
+  assert.equal(await unitsBack(w), 3)
+})

@@ -2,7 +2,7 @@ import './scratch-database-setup' // FIRST: refuses to load unless the scratch D
 import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 
-import { assert, assertBooks, r2, stockActor, supportActor, withWorld, type Layer, type World } from './return-case-goods-in-fixtures'
+import { assert, assertBooks, r2, stockActor, supportActor, withWorld, type Layer } from './return-case-goods-in-fixtures'
 
 /**
  * Random histories of one order with a return case: dispatches, nightly batches, bookings (stock and scrap), bookings
@@ -169,9 +169,10 @@ async function history(seed: number) {
           await w.db.salesOrderRefund.update({ where: { id: result.createdRefund.id }, data: { accountingRetryRequired: false } })
           await releaseAll()
           // Which of the line's units it took is what its own restock says.
+          const movementIds = (await w.db.stockMovement.findMany({ where: { referenceType: 'SalesOrderRefund', referenceId: result.createdRefund.id }, select: { id: true } })).map((row) => row.id)
           for (const [i, part] of parts.entries()) {
             const restocked = await w.db.costLayer.findMany({
-              where: { productId: part.productId, returnMovementId: { in: (await w.db.stockMovement.findMany({ where: { referenceType: 'SalesOrderRefund', referenceId: result.createdRefund.id }, select: { id: true } })).map((row) => row.id) } },
+              where: { productId: part.productId, returnMovementId: { in: movementIds } },
               select: { receivedQty: true, unitCostBase: true },
             })
             assert.equal(restocked.reduce((sum, layer) => sum + Number(layer.receivedQty), 0), qty * part.factor, 'the old refund restocked what left')

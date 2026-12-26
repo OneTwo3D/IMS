@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 
-import { openShopRefundRig, shopRefundScenario, BATCH_TYPES, type ShopRefundScenario } from './shop-refund-fixtures'
+import { accountingSettings, openShopRefundRig, shopRefundScenario, BATCH_TYPES, type ShopRefundScenario } from './shop-refund-fixtures'
 
 /**
  * A shop order with several lines, cost layers of different costs in two warehouses and a return case on it, driven
@@ -69,6 +69,28 @@ export async function openGoodsInWorld(options: WorldOptions) {
   /** Approves every line of the case as a return. */
   const approve = () => service.approveReturnCase(caseId, { actorId: null, lines: caseLines.filter(Boolean).map((caseLineId) => ({ caseLineId, route: 'RETURN' as const })) }, new Date())
   if (options.caseKind !== 'none') await openCase('UNKNOWN')
+
+  /** A money refund of `units` of order line `i` that waits for its payment (no goods). */
+  const waitingRefund = async (i: number, units: number) => {
+    await post()
+    return rig.createSalesOrderRefund(db, {
+      orderId: s.orderId, lines: [{ lineId: lines[i]!, productId: s.productId, description: 'sh', qty: units, totalBase: units * 10, totalForeign: units * 10 }],
+      reason: 'Customer refund', creditNotePrefix: `GW${s.orderId.slice(-6)}-`, accountingSettings, activeAccountingConnector: 'xero', waitForPayment: true,
+    })
+  }
+  /** The waiting refund's stock entry is posted, then its payment is recorded by hand. */
+  const settleWaiting = async (result: Awaited<ReturnType<typeof waitingRefund>>, units: number) => {
+    assert.equal(result.success, true, result.success ? '' : result.error)
+    if (!result.success) return
+    await s.queueReversals(result.accountingSyncs)
+    await db.salesOrderRefund.update({ where: { id: result.createdRefund.id }, data: { accountingRetryRequired: false } })
+    await s.release()
+    await post()
+    const { settleRefund } = await import('@/lib/domain/sales/refund-settlement')
+    const settled = await settleRefund(result.createdRefund.id, 'BY_HAND', units * 10, new Date().toISOString().slice(0, 10))
+    assert.equal(settled.ok, true, settled.ok ? '' : settled.error)
+    await post()
+  }
 
   /** Books `qty` line units (or units of one component) of order line `i` in. */
   const book = async (i: number, qty: number, how: { to?: 'A' | 'B' | 'returns' | 'SCRAP' | (string & {}); part?: number; requestId?: string; unitCost?: number } = {}) => {
@@ -202,7 +224,7 @@ export async function openGoodsInWorld(options: WorldOptions) {
 
   return {
     s, db, rig, goodsIn, service, lines, caseLines, warehouses, openCase, approve, book, ship, batch, post, books, stock, finish, cogsLeft,
-    goodsJournals, receiptIds, layerValue, clean,
+    goodsJournals, receiptIds, layerValue, clean, waitingRefund, settleWaiting,
     get caseId() { return caseId },
     caseRow: () => db.returnCase.findUniqueOrThrow({ where: { id: caseId }, include: { lines: true, events: { orderBy: [{ at: 'asc' }, { id: 'asc' }] } } }),
   }

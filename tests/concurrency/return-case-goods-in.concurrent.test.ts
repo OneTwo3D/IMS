@@ -77,6 +77,19 @@ world('refunds before and after the booking change none of its figures', { lines
   assertBooks(await w.finish())
 })
 
+world('a refund waiting for its payment neither limits the booking nor changes its figures, and settling it changes none either', { lines: [4], layers: oneLayer }, async (w) => {
+  await w.batch(); await w.ship(); await w.batch()
+  const waiting = await w.waitingRefund(0, 2)
+  const [booked] = await w.book(0, 3)
+  assert.equal(booked!.value, '12.000000', 'money waiting for payment holds no units')
+  const before = await w.books()
+  await w.settleWaiting(waiting, 2)
+  const after = await w.books()
+  assert.deepEqual([after.cogs, after.inventory], [before.cogs, before.inventory])
+  assert.equal(after.cogs, 4)
+  assert.equal((await w.stock()).returns, 3)
+})
+
 world('units an old-route refund brought back are not booked in a second time', { lines: [4], layers: twoLayers }, async (w) => {
   await w.batch(); await w.ship(); await w.batch()
   await w.s.refund(3, { inIms: true })
