@@ -56,6 +56,7 @@ type NettingClient = {
   stockMovement: { findMany: (args: never) => Promise<Array<{ referenceId: string | null; productId: string; qty: unknown; idempotencyKey?: string | null }>> }
   salesOrderLine: { findMany: (args: never) => Promise<Array<{ id: string; productId: string | null; fulfillmentRequirements: unknown }>> }
   shipmentLine: { findMany: (args: never) => Promise<Array<{ lineId: string; productId: string; qty: unknown }>> }
+  returnCaseReceipt: { findMany: (args: never) => Promise<Array<{ productId: string; qty: unknown; caseLine: { salesOrderLineId: string } }>> }
 }
 
 function mayHaveReturned(refund: RefundNettingMarks | null | undefined): boolean {
@@ -80,11 +81,22 @@ export async function netRefundLinesForDemand<T extends RefundLineForNetting>(
   refundLines: T[],
   options: NettingOptions = {},
 ): Promise<T[]> {
-  const marked = refundLines.filter((line) => line.salesOrderLineId && line.productId && mayHaveReturned(line.refund))
-  if (marked.length === 0) return refundLines
+  const returning = refundLines.filter((line) => line.salesOrderLineId && line.productId && mayHaveReturned(line.refund))
+  // A refund that brought nothing back itself but is recorded as taking SENT units: they may be back on a return case.
+  const onSentUnits = refundLines.filter((line) => line.salesOrderLineId && line.productId && line.refund && !line.refund.chargeback
+    && !mayHaveReturned(line.refund) && line.bookedUnshippedQty != null && toDecimal(line.qty as never).gt(toDecimal(line.bookedUnshippedQty as never)))
+  if (returning.length === 0 && onSentUnits.length === 0) return refundLines
   const c = client as NettingClient
+  const receipts = onSentUnits.length === 0 ? [] : await c.returnCaseReceipt.findMany({
+    where: { reversedAt: null, caseLine: { salesOrderLineId: { in: [...new Set(onSentUnits.map((line) => line.salesOrderLineId as string))] } } },
+    select: { productId: true, qty: true, caseLine: { select: { salesOrderLineId: true } } },
+  } as never)
+  const backOnCases = new Set(receipts.map((receipt) => receipt.caseLine.salesOrderLineId))
+  const fromCases = new Set(onSentUnits.filter((line) => backOnCases.has(line.salesOrderLineId as string)))
+  const marked = [...returning, ...fromCases]
+  if (marked.length === 0) return refundLines
 
-  const measurableRefundIds = [...new Set(marked.filter((line) => line.refundId).map((line) => line.refundId as string))]
+  const measurableRefundIds = [...new Set(returning.filter((line) => line.refundId).map((line) => line.refundId as string))]
   const movements = measurableRefundIds.length > 0
     ? await c.stockMovement.findMany({
       where: { type: 'RETURN_INBOUND', referenceType: 'SalesOrderRefund', referenceId: { in: measurableRefundIds } },
@@ -122,6 +134,11 @@ export async function netRefundLinesForDemand<T extends RefundLineForNetting>(
       const k = budgetKey(`adopted:${line.refundId}`, adoption.inbox.productId)
       budget.set(k, (budget.get(k) ?? new Prisma.Decimal(0)).add(toDecimal(adoption.qty as never)))
     }
+  }
+  // Units booked in on a return case: one pool per order line, drawn on by every refund of sent units of that line.
+  for (const receipt of receipts) {
+    const k = budgetKey(`case:${receipt.caseLine.salesOrderLineId}`, receipt.productId)
+    budget.set(k, (budget.get(k) ?? new Prisma.Decimal(0)).add(toDecimal(receipt.qty as never)))
   }
   // In-transit refunds: the units proven physically back are this refund's budget (the unattributed per-refund pool).
   const inTransitRefundIds = [...new Set(marked.filter((line) => line.refund?.returnInTransit && line.refundId).map((line) => line.refundId as string))]
@@ -174,7 +191,8 @@ export async function netRefundLinesForDemand<T extends RefundLineForNetting>(
     let cameBackUnits = qty
     let anyRequirement = false
     let shippedUnits: Prisma.Decimal | null = null
-    const budgetScope = line.id && attributedLines.has(line.id) ? `line:${line.id}` : `refund:${line.refundId ?? ''}`
+    const fromCase = fromCases.has(line)
+    const budgetScope = fromCase ? `case:${lineId}` : line.id && attributedLines.has(line.id) ? `line:${line.id}` : `refund:${line.refundId ?? ''}`
     const isKit = perUnit.size > 1 || [...perUnit.values()].some((factor) => !factor.eq(1))
     for (const [componentId, factor] of perUnit) {
       if (!factor.gt(0)) continue
@@ -191,8 +209,8 @@ export async function netRefundLinesForDemand<T extends RefundLineForNetting>(
     // At most what actually shipped, across every refund on the line.
     const shippedRoom = (shippedUnits ?? new Prisma.Decimal(0)).sub(returnedByLine.get(lineId) ?? new Prisma.Decimal(0))
     cameBackUnits = Prisma.Decimal.min(cameBackUnits, shippedRoom)
-    // A shop refund recorded how many of these units had not shipped: at most the rest came back.
-    if (line.refund?.externalRefundId != null && line.bookedUnshippedQty != null) {
+    // A shop refund recorded how many of these units had not shipped: at most the rest came back. The same for units back on a case.
+    if ((fromCase || line.refund?.externalRefundId != null) && line.bookedUnshippedQty != null) {
       cameBackUnits = Prisma.Decimal.min(cameBackUnits, qty.sub(toDecimal(line.bookedUnshippedQty as never)))
     }
     if (cameBackUnits.lt(0)) cameBackUnits = new Prisma.Decimal(0)

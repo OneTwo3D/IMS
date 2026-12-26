@@ -1,5 +1,6 @@
 import { logActivity } from '@/lib/activity-log'
 import { readLiveCaseReceipts } from '@/lib/domain/returns/case-receipts'
+import { loadFreeCaseReturnedUnits } from '@/lib/domain/returns/case-returned-units'
 import { businessDateYmd } from '@/lib/business-date'
 import { ordersWithOrderLevelUnearnedReversal, reportAllocatedBelowZero } from '@/lib/domain/accounting/allocated-close'
 import { shareLockOrderTaxRates } from '@/lib/tax/writable-tax-rate'
@@ -2101,6 +2102,36 @@ async function lineUnitsCoveredBy(
     units = Math.max(0, units)
     for (const r of requirements) free.set(r.productId, (free.get(r.productId) ?? 0) - units * r.factor)
     covered[index] = units
+  }
+  return covered
+}
+
+/** For each line of a refund being recorded, how many of its units came back on a return case (case-returned-units.ts). */
+async function caseReturnedUnitsByRefundLine(
+  tx: Prisma.TransactionClient,
+  params: { orderId: string; refundLines: readonly RefundRequestLine[] },
+): Promise<number[]> {
+  const covered = params.refundLines.map(() => 0)
+  if (!params.refundLines.some((line) => line.qty > 0 && (line.lineKind ?? 'sale') === 'sale')) return covered
+  if ((await tx.returnCaseReceipt.count({ where: { reversedAt: null, caseLine: { returnCase: { orderId: params.orderId } } } })) === 0) return covered
+  const order = await tx.salesOrder.findUnique({
+    where: { id: params.orderId },
+    select: { lines: { select: { id: true, productId: true, description: true, qty: true, totalBase: true, fulfillmentRequirements: true } } },
+  })
+  const free = await loadFreeCaseReturnedUnits(tx, params.orderId, async (lineId) => {
+    const line = order?.lines.find((row) => row.id === lineId)
+    const requirements = line?.productId ? await readLineRequirements(tx, line) : null
+    return (requirements ?? []).map((r) => ({ productId: r.productId, factor: r.factor.toNumber() }))
+  })
+  for (const [index, refundLine] of params.refundLines.entries()) {
+    if (!(refundLine.qty > 0) || (refundLine.lineKind ?? 'sale') !== 'sale') continue
+    const lineId = refundLine.lineId
+      ?? sortLinesForRefundLine((order?.lines ?? []).filter((line) => line.productId === refundLine.productId && (free.get(line.id) ?? 0) > 0), refundLine)[0]?.id
+    const units = lineId ? Math.min(refundLine.qty, free.get(lineId) ?? 0) : 0
+    if (units > 0) {
+      covered[index] = units
+      free.set(lineId!, free.get(lineId!)! - units)
+    }
   }
   return covered
 }
@@ -6043,10 +6074,16 @@ export async function createSalesOrderRefund(
         loadFree: (productIds) => loadFreeLoggedReturnUnits(tx, { orderId: input.orderId, productIds, includeOpen: Boolean(effectiveReturnWarehouseId) }),
       })
       : null
+    // Units booked in on a return case are back too, for an operator's money refund as for a shop refund.
+    const onCases = input.chargeback || (effectiveReturnWarehouseId && !storefrontRefund)
+      ? refundLines.map(() => 0)
+      : await caseReturnedUnitsByRefundLine(tx, { orderId: input.orderId, refundLines })
     const bookedUnshipped = await splitUnshippedQtyTx(tx, {
       orderId: input.orderId,
       refundLines,
-      unshippedFirst: refundLines.map((line, index) => logged ? Math.max(0, line.qty - (logged[index] ?? 0)) : nothingCameBack ? Number.POSITIVE_INFINITY : 0),
+      unshippedFirst: refundLines.map((line, index) => logged
+        ? Math.max(0, line.qty - (logged[index] ?? 0) - (onCases[index] ?? 0))
+        : nothingCameBack ? (onCases[index] ? Math.max(0, line.qty - onCases[index]!) : Number.POSITIVE_INFINITY) : 0),
       dispatchedOnly: storefrontRefund,
     })
     let restockWarehouseId = caseGoodsAlreadyBooked.length > 0 ? undefined : effectiveReturnWarehouseId
