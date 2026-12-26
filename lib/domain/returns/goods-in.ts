@@ -207,7 +207,7 @@ async function priceUnits(
 /**
  * Books goods that arrived (or goods to be scrapped) on one line of a return case.
  *
- * Refused (`ReturnCaseError.code`): `case_rejected`, `case_undecided` (except a case of kind UNKNOWN, where goods are
+ * Refused (`ReturnCaseError.code`): `case_rejected`, `case_withdrawn`, `case_undecided` (except a case of kind UNKNOWN, where goods are
  * booked first and decided later), `line_is_cancel`, `wrong_product`, `shipped_unreadable`, `more_than_dispatched`,
  * `warehouse_unavailable`, `cost_unknown`, `cost_known`, `over_approved` (only when asked to), `idempotency_conflict`.
  */
@@ -251,6 +251,8 @@ async function bookInTx(
     select: { salesOrderLineId: true, componentProductId: true, route: true, approvedQty: true, notArrivedQty: true },
   })
   if (returnCase.rejectedAt) fail('case_rejected', 'This case was rejected. Nothing can be booked on it.')
+  // A withdrawn case holds none of the order's units, so goods that come anyway are another case's.
+  if (returnCase.withdrawnAt) fail('case_withdrawn', 'The customer withdrew this case, so nothing is booked on it. Open a new case for the order and book the goods there.')
   if (!returnCase.decidedAt && returnCase.kind !== 'UNKNOWN') fail('case_undecided', 'Decide the case first, then book the goods.')
   if (line.route === 'CANCEL') fail('line_is_cancel', 'These units were to be cancelled, not sent back. Book the goods on the return line.')
 
@@ -340,15 +342,16 @@ async function bookInTx(
       notArrived = notArrived.sub(notArrivedTaken)
     }
   }
-  const question: CaseQuestion | null = notArrivedTaken.gt(0) ? 'goods_after_not_arrived' : returnCase.closedAt ? 'goods_after_closed' : null
+  // A case already asking about late goods is not closed any more, and these are late as well.
+  const question: CaseQuestion | null = notArrivedTaken.gt(0) ? 'goods_after_not_arrived'
+    : returnCase.closedAt || returnCase.openQuestion === 'goods_after_closed' ? 'goods_after_closed' : null
   await tx.returnCaseLine.update({
     where: { id: input.caseLineId },
     data: { receivedQty: arrived.received.toFixed(4), scrappedQty: arrived.scrapped.toFixed(4), notArrivedQty: notArrived.toFixed(4) },
   })
-  const raised = question !== null && returnCase.openQuestion === null
-  if (raised) await tx.returnCase.update({ where: { id: caseId }, data: { openQuestion: question } })
+  if (question !== null && returnCase.openQuestion === null) await tx.returnCase.update({ where: { id: caseId }, data: { openQuestion: question } })
 
-  const record: ReceiptRecord = { basis, units: recorded, value: roundQuantity(value, 6).toFixed(6), notArrivedTaken: notArrivedTaken.toFixed(4), question: raised ? question : null, posting }
+  const record: ReceiptRecord = { basis, units: recorded, value: roundQuantity(value, 6).toFixed(6), notArrivedTaken: notArrivedTaken.toFixed(4), question, posting }
   await tx.returnCaseReceipt.update({ where: { id: receipt.id }, data: { movementId, unitCosts: record as unknown as Prisma.InputJsonValue } })
   const stage = await restageReturnCase(tx, caseId, {
     code: scrap ? 'goods_scrapped' : 'goods_booked_in',
@@ -435,12 +438,17 @@ export async function reverseReturnReceipt(
       where: { id: receipt.caseLineId },
       data: { receivedQty: arrived.received.toFixed(4), scrappedQty: arrived.scrapped.toFixed(4), notArrivedQty: notArrived.toFixed(4) },
     })
-    // The question this booking raised goes with it, unless another booking still stands behind it.
-    if (record.question && returnCase.openQuestion === record.question) {
-      const others = await tx.returnCaseReceipt.findMany({ where: { reversedAt: null, caseLine: { caseId } }, select: { unitCosts: true } })
-      if (!others.some((other) => receiptRecord(other.unitCosts)?.question === record.question)) {
-        await tx.returnCase.update({ where: { id: caseId }, data: { openQuestion: null } })
-      }
+    // The case asks as long as a standing booking, made since it was last settled, gives it reason to.
+    if (returnCase.openQuestion !== null && record.question) {
+      const settled = await tx.returnCaseEvent.findFirst({ where: { caseId, code: 'question_answered' }, orderBy: { at: 'desc' }, select: { at: true } })
+      const others = await tx.returnCaseReceipt.findMany({
+        where: { reversedAt: null, caseLine: { caseId }, ...(settled ? { bookedAt: { gt: settled.at } } : {}) },
+        orderBy: [{ bookedAt: 'asc' }, { id: 'asc' }],
+        select: { unitCosts: true },
+      })
+      const reasons = others.flatMap((other) => receiptRecord(other.unitCosts).question ?? [])
+      const openQuestion = reasons.includes(returnCase.openQuestion as CaseQuestion) ? returnCase.openQuestion : reasons[0] ?? null
+      await tx.returnCase.update({ where: { id: caseId }, data: { openQuestion } })
     }
     const stage = await restageReturnCase(tx, caseId, {
       code: 'goods_booking_taken_back',

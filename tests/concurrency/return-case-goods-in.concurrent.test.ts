@@ -249,6 +249,61 @@ world('never arrived posts nothing; goods that arrive after it are booked and th
   assert.equal(answered.stage, 'REFUND_DUE')
 })
 
+world('a withdrawn case takes no goods: they are booked on a new case', { lines: [4], layers: oneLayer, caseKind: 'none' }, async (w) => {
+  await w.batch(); await w.ship(); await w.batch()
+  await w.openCase('UNKNOWN', [2])
+  await w.service.withdrawReturnCase(w.caseId, { actorId: null }, new Date())
+  await assert.rejects(w.book(0, 1), (error: Error) => code('case_withdrawn')(error) && /new case/.test(error.message))
+  await w.openCase('RETURN', [2])
+  await w.approve()
+  await w.service.withdrawReturnCase(w.caseId, { actorId: null }, new Date())
+  await assert.rejects(w.book(0, 1), code('case_withdrawn'))
+  assert.equal((await w.receiptIds()).length, 0)
+  await w.openCase('UNKNOWN', [2])
+  await w.book(0, 2)
+})
+
+world('the case keeps asking while a late arrival still stands', { lines: [4], layers: oneLayer, caseKind: 'none' }, async (w) => {
+  await w.batch(); await w.ship(); await w.batch()
+  await w.openCase('RETURN', [2])
+  await w.approve()
+  await w.goodsIn.markNotArrived({ caseLineId: w.caseLines[0]!, qty: 2, reason: 'lost', requestId: 'n', actor: supportActor })
+  assert.equal((await w.caseRow()).stage, 'CLOSED')
+  const [first] = await w.book(0, 1)
+  const [second] = await w.book(0, 1)
+  await w.goodsIn.reverseReturnReceipt({ receiptId: first!.receiptId, requestId: 'u1', actor: stockActor })
+  let row = await w.caseRow()
+  assert.deepEqual([row.openQuestion, row.stage], ['goods_after_not_arrived', 'TO_DECIDE'])
+  await w.goodsIn.reverseReturnReceipt({ receiptId: second!.receiptId, requestId: 'u2', actor: stockActor })
+  row = await w.caseRow()
+  assert.deepEqual([row.openQuestion, row.stage], [null, 'CLOSED'])
+
+  // Once settled, an earlier arrival does not bring the question back by standing there.
+  await w.book(0, 1)
+  await w.goodsIn.resolveReturnCaseQuestion({ caseId: w.caseId, actor: supportActor })
+  const [late] = await w.book(0, 1)
+  await w.goodsIn.reverseReturnReceipt({ receiptId: late!.receiptId, requestId: 'u3', actor: stockActor })
+  assert.equal((await w.caseRow()).openQuestion, null)
+})
+
+world('two late arrivals on a closed case: taking the first back leaves the question', { lines: [4], layers: oneLayer, caseKind: 'none' }, async (w) => {
+  await w.batch(); await w.ship(); await w.batch()
+  await w.openCase('RETURN', [2])
+  await w.approve()
+  await w.db.returnCase.update({ where: { id: w.caseId }, data: { closedAt: new Date(), stage: 'CLOSED' } })
+  const [first] = await w.book(0, 1)
+  await w.book(0, 1)
+  await w.goodsIn.reverseReturnReceipt({ receiptId: first!.receiptId, requestId: 'u', actor: stockActor })
+  assert.equal((await w.caseRow()).openQuestion, 'goods_after_closed')
+})
+
+world('a parcel that names no order line counts once across two lines of one product', { lines: [5, 5], layers: [{ wh: 'A', qty: 5, cost: 4 }, { wh: 'A', qty: 5, cost: 6 }] }, async (w) => {
+  await w.batch(); await w.ship(); await w.batch()
+  await w.s.arrive(5)
+  await w.book(1, 5)
+  await assert.rejects(w.book(0, 1), code('more_than_dispatched'))
+})
+
 world('goods beyond what was approved are booked up to what was sent', { lines: [4], layers: oneLayer, caseKind: 'none' }, async (w) => {
   await w.batch(); await w.ship(); await w.batch()
   await w.openCase('RETURN', [1])

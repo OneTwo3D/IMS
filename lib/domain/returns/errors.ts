@@ -15,6 +15,7 @@ export type ReturnCaseErrorCode =
   | 'amounts_closed'
   // booking goods in (goods-in.ts)
   | 'case_rejected'
+  | 'case_withdrawn'
   | 'case_undecided'
   | 'line_is_cancel'
   | 'wrong_product'

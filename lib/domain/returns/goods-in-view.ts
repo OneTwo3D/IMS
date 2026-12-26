@@ -79,7 +79,7 @@ export async function readCaseGoodsIn(client: Prisma.TransactionClient, caseId: 
   const users = new Map((userIds.length === 0 ? [] : await client.user.findMany({ where: { id: { in: userIds } }, select: { id: true, name: true } })).map((user) => [user.id, user.name]))
 
   const decided = row.decidedAt !== null
-  const open = !row.rejectedAt
+  const open = !row.rejectedAt && !row.withdrawnAt
   const lines: GoodsInLine[] = row.lines.map((line) => {
     const orderLine = units.lines.get(line.salesOrderLineId)
     const takesGoods = open && !orderLine?.unreadable && line.route !== 'CANCEL' && (decided || row.kind === 'UNKNOWN')
@@ -87,7 +87,7 @@ export async function readCaseGoodsIn(client: Prisma.TransactionClient, caseId: 
       ? [{ productId: line.componentProductId, factor: toDecimal(1) }]
       : orderLine?.requirements ?? []
     const live = line.receipts.filter((receipt) => !receipt.reversedAt)
-    const awaited = decided && !row.rejectedAt && !row.withdrawnAt && line.route === 'RETURN'
+    const awaited = decided && open && line.route === 'RETURN'
       ? Math.max(0, Number(line.approvedQty ?? 0) - Number(line.receivedQty) - Number(line.scrappedQty) - Number(line.notArrivedQty))
       : 0
     return {
