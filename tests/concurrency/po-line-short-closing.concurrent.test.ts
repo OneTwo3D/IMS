@@ -201,4 +201,17 @@ test('closing missing units at the same time as other writes', SKIP, async (t) =
       await consistent(po)
     }
   })
+
+  await t.test('closing or undoing against a freight order created and billed at that moment: no deadlock', async () => {
+    for (let round = 0; round < 30; round++) {
+      const po = await seed({ billed: 10 })
+      const undoing = round % 3 === 2
+      const closed = undoing ? await f.close(po, { qty: 2 }) : null
+      const close = undoing ? () => f.undo(closed!.closingId) : await closeRun(po)
+      const late = async () => { await new Promise((r) => setTimeout(r, (round % 5) * 4)); return close() }
+      const [a, b] = await Promise.all([settle(late()), settle(f.freight(po, 20))])
+      assert.deepEqual([a.ok, b.ok], [true, true], `round ${round}: ${a.error} / ${b.error}`)
+      await consistent(po)
+    }
+  })
 })

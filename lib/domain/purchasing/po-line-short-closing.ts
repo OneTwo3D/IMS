@@ -6,10 +6,14 @@
  * IMS posted). The unbilled units go first; billed units are taken from the last bill first. VAT on written-off units stays reclaimed: a
  * write-off takes the net goods value only.
  *
+ * THE CALLER MUST CHECK THE PERMISSION: nothing here does.
+ *
  * ONE TRANSACTION, LOCKS IN THIS ORDER (the order every writer of a purchase order's receipts, bills and returns takes):
  *   1. the request id (advisory lock, `claimRequestId`)
  *   2. written off: the adjustment reason row, FOR SHARE
- *   3. `lockLandedCostRevaluationScope`: the linked freight orders and this order, then the revaluation's own scope
+ *   3. `lockLandedCostRevaluationScope`: the linked freight orders and this order, then the revaluation's own scope. A freight order
+ *      linked while this waited for the order is not held: the links are read again under the lock, and the whole transaction is run
+ *      again if there is a new one (a new link needs this order's lock, so the second reading is final)
  *   4. closing: the order's bills that carry the line, FOR UPDATE by id; undo: the linked credit notes, FOR UPDATE by id
  *   5. written off: the accounting mapping selection (inside the journal writer)
  * Every refusal is THROWN: a returned refusal would commit whatever had been written.
@@ -21,6 +25,7 @@ import { logActivity } from '@/lib/activity-log'
 import { businessDateYmd } from '@/lib/business-date'
 import { assertNoPendingDeletion, PendingDocumentDeletionError } from '@/lib/domain/accounting/document-delete-pending'
 import { loadGrirPoValuation, recordGrirShortWriteOff } from '@/lib/domain/accounting/grir-subledger-movement'
+import { readStockReceiptAccountsTx } from '@/lib/accounting'
 import { claimRequestId, RequestIdClaimedError } from '@/lib/domain/inventory/request-claim'
 import {
   derivePurchaseOrderReceiptStatus,
@@ -45,6 +50,7 @@ import { linkedFreightOrderIds, receiveCompletedFreightForGoodsOrders } from '@/
 import { assertNoLiveAsnForRetirement, PoLiveAsnRefusedError, settleCloseShortRevaluation } from '@/lib/domain/purchasing/po-close-short'
 import { postPoShortWriteOffJournalTx, postPoShortWriteOffUndoJournalTx } from '@/lib/domain/purchasing/po-short-write-off-journal'
 import { readPoShortWriteOffReason } from '@/lib/domain/purchasing/po-short-write-off-setup'
+import { isShortClosingCredit, SHORT_CLOSING_CREDIT_SELECT } from '@/lib/domain/purchasing/short-closing-credit'
 import { billCreditRate, billIsFxManaged } from '@/lib/domain/purchasing/purchase-bill-fx'
 import { supplierCreditCeilingForeign } from '@/lib/domain/purchasing/supplier-credit-cap'
 import { supplierCreditNoteAmountBase } from '@/lib/domain/purchasing/supplier-credit-note-amount'
@@ -55,6 +61,31 @@ const TX_OPTIONS = { maxWait: 5_000, timeout: 20_000 } as const
 export const POSTED_SHORT_CREDIT_REFUSAL =
   "The supplier's credit note is already posted, so these units cannot be reopened. If the goods arrive after all, order them on a new purchase order."
 export const LATER_SHORT_CLOSING_REFUSAL = 'Undo the later closing of this line first.'
+
+/** A freight order was linked to the order while its locks were being taken: run the transaction again. */
+export class LinkedFreightChangedError extends Error {
+  constructor() {
+    super('A freight order was linked to this purchase order at the same moment. Try again.')
+    this.name = 'LinkedFreightChangedError'
+  }
+}
+
+/** Step 3. See the header. */
+async function lockOrderAndLinkedFreight(tx: Prisma.TransactionClient, poId: string): Promise<void> {
+  const before = await linkedFreightOrderIds(tx, [poId])
+  await lockLandedCostRevaluationScope(tx, { primaryPoIds: [poId, ...before] })
+  if ((await linkedFreightOrderIds(tx, [poId])).some((id) => !before.includes(id))) throw new LinkedFreightChangedError()
+}
+
+async function inFreshTransaction<T>(work: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await db.$transaction(work, TX_OPTIONS)
+    } catch (error) {
+      if (!(error instanceof LinkedFreightChangedError) || attempt >= 3) throw error
+    }
+  }
+}
 
 export class PoShortClosingRefusal extends Error {
   constructor(message: string, readonly status: 404 | 409 | 422 = 422) {
@@ -308,6 +339,21 @@ async function draftShortCredits(
   return { drafts, warnings }
 }
 
+/** A supplier credit entered by hand may already pay for the missing units; nothing links it to them, so the operator is asked. */
+async function handEnteredCreditWarnings(tx: Prisma.TransactionClient, po: LockedPo): Promise<string[]> {
+  const notes = await tx.supplierCreditNote.findMany({
+    where: { poId: po.id, isReturnGenerated: false },
+    select: { reference: true, creditNoteNumber: true, amountForeign: true, currency: true, status: true, shortClosingBills: SHORT_CLOSING_CREDIT_SELECT },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+  })
+  const byHand = notes.filter((note) => !isShortClosingCredit(note))
+  if (byHand.length === 0) return []
+  const list = byHand
+    .map((note) => `${note.creditNoteNumber ?? note.reference} (${toDecimal(note.amountForeign).toFixed(2)} ${note.currency}, ${note.status.toLowerCase()})`)
+    .join(', ')
+  return [`${po.reference} already has a supplier credit note entered by hand: ${list}. Check first that it does not already pay for these units; if it does, undo this closing.`]
+}
+
 async function readSavedClosing(
   tx: Prisma.TransactionClient,
   input: ClosePoLineShortInput,
@@ -358,16 +404,18 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
 
   let writeOff: { reasonId: string; accountCode: string } | null = null
   if (input.resolution === 'WRITTEN_OFF') {
-    const first = await readPoShortWriteOffReason(tx)
+    const connector = chartOrThrow(input.chart).connector
+    const transit = connector ? (await readStockReceiptAccountsTx(tx, connector)).transitAccount : null
+    const first = await readPoShortWriteOffReason(tx, transit)
     if (!first.ok) throw new PoShortClosingRefusal(first.message)
     // Held to the end, so it cannot be changed under the journal. Read again: it may have changed before the lock.
     await tx.$queryRaw`SELECT id FROM adjustment_reasons WHERE id = ${first.reasonId} FOR SHARE`
-    const locked = await readPoShortWriteOffReason(tx)
+    const locked = await readPoShortWriteOffReason(tx, transit)
     if (!locked.ok) throw new PoShortClosingRefusal(locked.message)
     writeOff = { reasonId: locked.reasonId, accountCode: locked.accountCode }
   }
 
-  await lockLandedCostRevaluationScope(tx, { primaryPoIds: [probe.poId, ...await linkedFreightOrderIds(tx, [probe.poId])] })
+  await lockOrderAndLinkedFreight(tx, probe.poId)
   const po = await readPo(tx, probe.poId)
   const line = po.lines.find((l) => l.id === input.poLineId)
   if (!line) throw new PoShortClosingRefusal('Purchase order line not found.', 404)
@@ -440,11 +488,14 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
         closingId: closing.id, poId: po.id, connector: chartOrThrow(input.chart).connector, accountCode: writeOff.accountCode,
         transitBase, reference: `Not delivered: ${po.reference}`, narration,
       })
+      if (!posted && roundQuantity(transitBase, 2).gt(0)) {
+        warnings.push(`Accounting posting is off or no accounting system is connected, so no journal was written and ${roundQuantity(transitBase, 2).toFixed(2)} stays in Stock in Transit. To post it: turn posting on, undo this closing and close the units again.`)
+      }
       if (posted) {
-        journalledBase = roundQuantity(transitBase, 6).toNumber()
+        journalledBase = posted.amount.toNumber()
         await tx.purchaseOrderLineShortClosing.update({
           where: { id: closing.id },
-          data: { journalKey: posted.key, journalConnector: posted.connector, journalTransitAccount: posted.transitAccount, journalBase: transitBase },
+          data: { journalKey: posted.key, journalConnector: posted.connector, journalTransitAccount: posted.transitAccount, journalBase: posted.amount },
         })
       }
     }
@@ -453,6 +504,8 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
     creditNotes = drafted.drafts
     warnings.push(...drafted.warnings)
   }
+
+  if (billedQty.gt(0)) warnings.push(...await handEnteredCreditWarnings(tx, po))
 
   const after = await readPo(tx, po.id)
   const landedCostRecalc = await revalueFreight(tx, after, { userId: input.userId, chart: input.chart, reason: 'purchase_order_line_closed_short' })
@@ -504,7 +557,7 @@ export async function undoPoLineShortClosingInTx(tx: Prisma.TransactionClient, i
   const probe = await tx.purchaseOrderLineShortClosing.findUnique({ where: { id: input.closingId }, select: { poLine: { select: { poId: true } } } })
   if (!probe) throw new PoShortClosingRefusal('That closing was not found.', 404)
   const poId = probe.poLine.poId
-  await lockLandedCostRevaluationScope(tx, { primaryPoIds: [poId, ...await linkedFreightOrderIds(tx, [poId])] })
+  await lockOrderAndLinkedFreight(tx, poId)
 
   const closing = await tx.purchaseOrderLineShortClosing.findUnique({ where: { id: input.closingId }, include })
   if (!closing) throw new PoShortClosingRefusal('That closing was not found.', 404)
@@ -565,7 +618,7 @@ export async function undoPoLineShortClosingInTx(tx: Prisma.TransactionClient, i
 
 /** The closing in its own transaction, then what follows the commit: the freight journals and the activity log. */
 export async function closePoLineShort(input: ClosePoLineShortInput): Promise<ClosePoLineShortResult> {
-  const result = await db.$transaction((tx) => closePoLineShortInTx(tx, input), TX_OPTIONS)
+  const result = await inFreshTransaction((tx) => closePoLineShortInTx(tx, input))
   if (result.replayed) return result
   result.warnings.push(...await settleCloseShortRevaluation(result.landedCostRecalc, { reference: result.poReference }, result.poId))
   await logActivity({
@@ -586,9 +639,9 @@ export async function closePoLineShort(input: ClosePoLineShortInput): Promise<Cl
 }
 
 export async function undoPoLineShortClosing(input: UndoPoLineShortClosingInput): Promise<UndoPoLineShortClosingResult> {
-  const result = await db.$transaction((tx) => undoPoLineShortClosingInTx(tx, input), TX_OPTIONS)
+  const result = await inFreshTransaction((tx) => undoPoLineShortClosingInTx(tx, input))
   if (result.replayed) return result
-  const warnings = await settleCloseShortRevaluation(result.landedCostRecalc, { reference: result.poReference }, result.poId)
+  const warnings = await settleCloseShortRevaluation(result.landedCostRecalc, { reference: result.poReference, undone: true }, result.poId)
   await logActivity({
     entityType: 'PURCHASE_ORDER',
     entityId: result.poId,

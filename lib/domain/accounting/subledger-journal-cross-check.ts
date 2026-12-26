@@ -188,5 +188,10 @@ export const COGS_CROSS_CHECK_FLOWS = {
 export const TRANSIT_CROSS_CHECK_FLOWS = {
   logTypes: ['STOCK_RECEIPT', 'DAILY_BATCH_GRIR_RECLASS', 'PURCHASE_FX_VARIANCE'],
   excludeReferenceTypes: ['ReturnExpectation'],
-  ledgerSourceTypes: ['STOCK_RECEIPT', 'GRIR_RECLASS', 'PURCHASE_FX_VARIANCE'],
+  ledgerSourceTypes: ['STOCK_RECEIPT', 'GRIR_RECLASS', 'PURCHASE_FX_VARIANCE', 'PURCHASE_SHORT_WRITE_OFF'],
+  // Missing units written off, and the undo of it: always a transit line, selected by reference type as the COGS flows select theirs.
+  extraLogSelectors: [
+    { type: 'INVENTORY_ADJUSTMENT', referenceType: 'PurchaseOrderShortWriteOff' },
+    { type: 'INVENTORY_ADJUSTMENT', referenceType: 'PurchaseOrderShortWriteOffUndo' },
+  ],
 } as const

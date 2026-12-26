@@ -143,9 +143,12 @@ test('closing missing units of a purchase order line', { skip }, async (t) => {
     await f.bill(po, 10)
     assert.deepEqual([await f.sit(po), await f.grir(po)], [19.3333, -16])
     const closed = await f.close(po, { qty: 2 })
-    near(closed.journalledBase!, 16.6667, 'journal', 0.0001)
-    near(await f.sit(po), 2.6666, 'SIT', 0.0001)
+    // The journal posts 2 dp, and the sub-ledger takes what the journal posts.
+    assert.deepEqual([closed.journalledBase, (await f.journals(po))[0]!.amount], [16.67, 16.67])
+    near(await f.sit(po), 2.6633, 'SIT', 0.0001)
     assert.equal(await f.grir(po), 0)
+    await f.undo(closed.closingId)
+    near(await f.sit(po), 19.3333, 'SIT after the mirror', 0.0001)
   })
 
   await t.test('4.6 foreign, per-event rates on: written off and refunded at the bill rate, both zero', async () => {
@@ -162,7 +165,7 @@ test('closing missing units of a purchase order line', { skip }, async (t) => {
         const before = [await f.sit(po), await f.grir(po)]
         const closed = await f.close(po, { qty: 2, resolution })
         if (resolution === 'SUPPLIER_REFUND') for (const draft of await f.drafts(po)) await f.post(draft.id)
-        else near(closed.journalledBase!, 16.6667, 'journal', 0.0001)
+        else near(closed.journalledBase!, 16.67, 'journal', 0.0001)
         near(await f.grir(po), 0, `GR/IR (${resolution}, before ${before.join('/')})`, 0.001)
         near(await f.sit(po), 0, `SIT (${resolution}, before ${before.join('/')})`, 0.01)
         await nothingLeftOver(po)
@@ -220,11 +223,98 @@ test('closing missing units of a purchase order line', { skip }, async (t) => {
     try {
       const closed = await f.close(po, { qty: 2 })
       assert.deepEqual([closed.journalledBase, await f.journals(po), await f.sit(po), await f.grir(po)], [null, [], 20, 0])
+      assert.match(closed.warnings.join(' '), /no journal was written and 20\.00 stays in Stock in Transit.*turn posting on, undo/)
+      const logged = await db.activityLog.findFirstOrThrow({ where: { entityId: po.id, action: 'po_line_closed_short' } })
+      assert.deepEqual([logged.level, /20\.00 stays in Stock in Transit/.test(logged.description)], ['WARNING', true])
       await f.undo(closed.closingId)
       assert.deepEqual([await f.journals(po), await f.sit(po), await f.grir(po)], [[], 20, -20])
     } finally {
       await f.setSetting('xero_sync_inventory_adjustment', 'submitted')
     }
+
+    const unconnected = await f.mkOrder()
+    await f.receive(unconnected, 8)
+    await f.bill(unconnected, 10)
+    await f.setSetting('plugin_xero_enabled', 'false')
+    try {
+      const closed = await f.close(unconnected, { qty: 2 })
+      assert.equal(closed.journalledBase, null)
+      assert.match(closed.warnings.join(' '), /no accounting system is connected.*20\.00 stays in Stock in Transit/)
+    } finally {
+      await f.setSetting('plugin_xero_enabled', 'true')
+    }
+  })
+
+  await t.test('a write-off reason on the Stock in Transit account is refused and nothing is written', async () => {
+    const po = await f.mkOrder()
+    await f.receive(po, 8)
+    await f.bill(po, 10)
+    const onTransit = await f.mkReason({ accountCode: ACCOUNTS.transit })
+    await f.setSetting('po_short_write_off_reason_id', onTransit.id)
+    try {
+      const rows = (await f.grirRows(po)).length
+      await assert.rejects(f.close(po, { qty: 2 }), /is the Stock in Transit account/)
+      assert.deepEqual([(await f.grirRows(po)).length, (await f.lineFacts(po)).closed, await f.sit(po), await f.journals(po)], [rows, 0, 20, []])
+    } finally {
+      await f.setSetting('po_short_write_off_reason_id', f.reason.id)
+    }
+  })
+
+  await t.test('a supplier credit entered by hand is named in a warning, whichever way the units are settled', async () => {
+    for (const resolution of ['WRITTEN_OFF', 'SUPPLIER_REFUND'] as const) {
+      const po = await f.mkOrder()
+      await f.receive(po, 8)
+      const billId = await f.bill(po, 10)
+      const creditNoteNumber = `HAND-${randomUUID().slice(0, 6)}`
+      const hand = await f.orders.recordSupplierFreightCreditNote({ poId: po.id, purchaseInvoiceId: billId, amountForeign: 20, reason: 'missing', creditNoteNumber })
+      assert.equal(hand.success, true, hand.error)
+      const closed = await f.close(po, { qty: 2, resolution })
+      assert.match(closed.warnings.join(' '), new RegExp(`entered by hand: ${creditNoteNumber} \\(20\\.00 GBP, draft\\).*Check first`))
+    }
+    // The closing's own refund drafts are not hand-entered credits.
+    const po = await f.mkOrder()
+    await f.receive(po, 8)
+    await f.bill(po, 10)
+    await f.close(po, { qty: 1, resolution: 'SUPPLIER_REFUND' })
+    assert.deepEqual((await f.close(po, { qty: 1 })).warnings, [])
+  })
+
+  await t.test('the quantity of a line with billed units closed cannot be raised', async () => {
+    const po = await f.mkOrder()
+    await f.receive(po, 6)
+    await f.bill(po, 10)
+    const closed = await f.close(po, { qty: 3 })
+    const row = await db.purchaseOrder.findUniqueOrThrow({ where: { id: po.id }, include: { lines: true } })
+    const result = await f.orders.updatePurchaseOrder(po.id, {
+      supplierId: row.supplierId, currency: row.currency, fxRateToBase: Number(row.fxRateToBase), destinationWarehouseId: row.destinationWarehouseId!, additionalCosts: [],
+      lines: row.lines.map((l) => ({ id: l.id, poLineId: l.id, productId: l.productId, qty: 13, unitCostForeign: Number(l.unitCostForeign), taxRateId: l.taxRateId })),
+    } as never)
+    assert.equal(result.success, false)
+    assert.match(result.error ?? '', /quantity cannot be raised. Undo that closing first/)
+    await f.undo(closed.closingId)
+  })
+
+  await t.test('the transit cross-check reads the write-off journal and its mirror', async () => {
+    const { TRANSIT_CROSS_CHECK_FLOWS } = await import('@/lib/domain/accounting/subledger-journal-cross-check')
+    const po = await f.mkOrder()
+    await f.receive(po, 8)
+    await f.bill(po, 10)
+    const closed = await f.close(po, { qty: 2 })
+    await f.undo(closed.closingId)
+    const journals = await f.journals(po)
+    const selected = await db.accountingSyncLog.count({ where: { id: { in: journals.map((j) => j.id) }, OR: TRANSIT_CROSS_CHECK_FLOWS.extraLogSelectors.map((s) => ({ type: s.type, referenceType: s.referenceType })) } })
+    const movements = await db.transitSubledgerMovement.count({ where: { sourceRef: po.id, sourceType: 'PURCHASE_SHORT_WRITE_OFF' } })
+    assert.deepEqual([selected, movements, (TRANSIT_CROSS_CHECK_FLOWS.ledgerSourceTypes as readonly string[]).includes('PURCHASE_SHORT_WRITE_OFF')], [2, 2, true])
+  })
+
+  await t.test('the revaluation log of an undo does not call it closing short', async () => {
+    const { settleCloseShortRevaluation } = await import('@/lib/domain/purchasing/po-close-short')
+    const logged: string[] = []
+    await settleCloseShortRevaluation(
+      { warnings: [], cogsAdjustments: [{ totalDelta: 1 }] } as never, { reference: 'PO-X', undone: true }, 'po-x',
+      { logActivity: async (entry) => { logged.push(entry.description ?? '') }, queueLandedCostAdjustmentJournals: async () => undefined as never },
+    )
+    assert.deepEqual(logged, ['Retrospective COGS correction of 1.00 for PO-X after reopening closed units on it (freight reallocated)'])
   })
 
   await t.test('an owed journal that cannot be queued saves nothing at all', async () => {
