@@ -19,10 +19,9 @@ import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
 import type { ReturnCaseAction } from '@/lib/domain/returns/access'
+import { ROUTE_TEXT, approvalFormLines, approvalPayload } from '@/lib/domain/returns/approval-form'
 import type { ReturnCaseDetail } from '@/lib/domain/returns/detail'
 import { KIND_LABELS, SOURCE_LABELS, STAGE_LABELS, nextStepLine, stageLabel } from '@/lib/domain/returns/next-step'
-
-const ROUTE_TEXT = { CANCEL: 'Do not send', RETURN: 'Comes back' } as const
 
 const EVENT_TEXT: Record<string, string> = {
   opened: 'Case opened',
@@ -75,14 +74,7 @@ export function CaseClient({ view, actions }: { view: ReturnCaseDetail; actions:
 
   // What is typed for approval. A line starts at what was asked, or at the most that can be approved.
   const [approval, setApproval] = useState<Record<string, { qty?: string; route?: 'CANCEL' | 'RETURN' | '' }>>({})
-  const lines = view.items.map((item) => {
-    const option = view.approval.find((entry) => entry.caseLineId === item.caseLineId)
-    const typed = approval[item.caseLineId]
-    const max = option?.max ?? 0
-    const route = typed?.route ?? item.wanted ?? ''
-    const choice = Boolean(option && option.maxCancel > 0 && option.maxReturn > 0)
-    return { item, option, choice, route, qty: typed?.qty ?? String(Math.min(item.asked, max)) }
-  })
+  const lines = approvalFormLines(view.items, view.approval, approval)
   const setLine = (id: string, patch: { qty?: string; route?: 'CANCEL' | 'RETURN' | '' }) => {
     // A refusal is about what was entered before: it goes away once that changes.
     setFailure((previous) => (previous?.where === 'approve' ? null : previous))
@@ -90,22 +82,12 @@ export function CaseClient({ view, actions }: { view: ReturnCaseDetail; actions:
   }
 
   const approve = () => {
-    for (const line of lines) {
-      const qty = Number(line.qty)
-      if (!line.choice || !(qty > 0)) continue
-      if (!line.route) {
-        setFailure({ where: 'approve', text: `${line.item.description}: say whether the units are not to be sent or come back.` })
-        return
-      }
-      const most = line.route === 'CANCEL' ? line.option!.maxCancel : line.option!.maxReturn
-      if (qty > most) {
-        setFailure({ where: 'approve', text: `${line.item.description}: only ${most} can be "${ROUTE_TEXT[line.route].toLowerCase()}". Approve up to that number here and open a second case for the rest.` })
-        return
-      }
+    const payload = approvalPayload(lines)
+    if (!payload.ok) {
+      setFailure({ where: 'approve', text: payload.error })
+      return
     }
-    run('approve', () => approveReturnCaseAction(view.id, {
-      lines: lines.map((line) => ({ caseLineId: line.item.caseLineId, approvedQty: line.qty.trim() || '0', route: line.choice && line.route ? line.route : null })),
-    }), 'Approved.')
+    run('approve', () => approveReturnCaseAction(view.id, { lines: payload.lines }), 'Approved.')
   }
 
   const [reason, setReason] = useState('')
@@ -240,10 +222,10 @@ export function CaseClient({ view, actions }: { view: ReturnCaseDetail; actions:
         <Card>
           <CardHeader><CardTitle>Approve</CardTitle></CardHeader>
           <CardContent className="space-y-3">
-            {lines.map(({ item, option, choice, route, qty }) => (
+            {lines.map(({ item, max, maxCancel, maxReturn, choice, route, qty, note }) => (
               <div key={item.caseLineId} className="space-y-1">
                 <div className="grid items-end gap-2 sm:grid-cols-[1fr_8rem_16rem]">
-                  <p className="min-w-0 break-words text-sm">{item.description} (asked {item.asked}, at most {option?.max ?? 0})</p>
+                  <p className="min-w-0 break-words text-sm">{item.description} (asked {item.asked}, at most {max})</p>
                   <div>
                     <Label htmlFor={`qty-${item.caseLineId}`} className="text-xs">Quantity</Label>
                     <Input id={`qty-${item.caseLineId}`} aria-label={`Quantity to approve: ${item.description}`} inputMode="numeric" value={qty} onChange={(event) => setLine(item.caseLineId, { qty: event.target.value })} />
@@ -253,12 +235,13 @@ export function CaseClient({ view, actions }: { view: ReturnCaseDetail; actions:
                       <Label htmlFor={`route-${item.caseLineId}`} className="text-xs">What happens</Label>
                       <Select id={`route-${item.caseLineId}`} aria-label={`What happens: ${item.description}`} value={route} onChange={(event) => setLine(item.caseLineId, { route: event.target.value as 'CANCEL' | 'RETURN' | '' })}>
                         <option value="">Choose</option>
-                        <option value="CANCEL">Do not send ({option!.maxCancel} possible)</option>
-                        <option value="RETURN">Comes back ({option!.maxReturn} possible)</option>
+                        <option value="CANCEL">Do not send ({maxCancel} possible)</option>
+                        <option value="RETURN">Comes back ({maxReturn} possible)</option>
                       </Select>
                     </div>
-                  ) : <p className="text-sm">{option && option.maxCancel > 0 ? 'Do not send' : option && option.maxReturn > 0 ? 'Comes back' : ''}</p>}
+                  ) : <p className="text-sm">{route ? ROUTE_TEXT[route] : ''}</p>}
                 </div>
+                {note && <p className="text-sm font-medium">{note}</p>}
                 {item.unreadable && <p className="text-sm text-destructive">The stock records of this line cannot be read, so it cannot be approved here.</p>}
                 {choice && <p className="text-xs text-muted-foreground">One case cannot split a line between &quot;do not send&quot; and &quot;comes back&quot;. Put the rest in a second case.</p>}
               </div>

@@ -1,6 +1,7 @@
 /** What the "new case" form reads: the order search and one order's returnable lines. Writes nothing. */
 import type { Prisma } from '@/app/generated/prisma/client'
 import { readReturnableLines } from '@/lib/domain/returns/availability'
+import { RETURN_CASE_ORDERS, canHaveReturnCase } from '@/lib/domain/returns/order-eligibility'
 
 export type ReturnOrderHit = { id: string; number: string; customerName: string | null; currency: string; createdAt: Date }
 
@@ -19,7 +20,7 @@ export async function searchReturnOrders(client: Prisma.TransactionClient, query
   if (q.length < 2) return []
   const contains = { contains: q, mode: 'insensitive' as const }
   const orders = await client.salesOrder.findMany({
-    where: { isQuote: false, OR: [{ orderNumber: contains }, { externalOrderNumber: contains }, { customerName: contains }, { customerEmail: contains }] },
+    where: { ...RETURN_CASE_ORDERS, OR: [{ orderNumber: contains }, { externalOrderNumber: contains }, { customerName: contains }, { customerEmail: contains }] },
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     take: 20,
     select: HIT_SELECT,
@@ -33,11 +34,12 @@ export async function readNewCaseOrder(client: Prisma.TransactionClient, orderId
     select: {
       ...HIT_SELECT,
       status: true,
+      isQuote: true,
       lines: { where: { OR: [{ externalFeeItemId: { not: null } }, { wclcFeeKind: { not: null } }] }, select: { id: true, description: true } },
       returnCases: { orderBy: { createdAt: 'asc' }, select: { id: true, number: true, stage: true } },
     },
   })
-  if (!order) return null
+  if (!order || !canHaveReturnCase(order)) return null
   const [lines, reasons] = [
     await readReturnableLines(client, order.id),
     await client.returnReason.findMany({ where: { active: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }], select: { id: true, name: true } }),

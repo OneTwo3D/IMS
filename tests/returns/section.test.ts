@@ -5,6 +5,7 @@ import test from 'node:test'
 import { toDecimal } from '../../lib/domain/math/decimal.ts'
 import { availableReturnCaseActions, returnCaseActionPermission, type CaseActionFacts } from '../../lib/domain/returns/access.ts'
 import { caseAmountShown } from '../../lib/domain/returns/amounts.ts'
+import { approvalFormLines, approvalPayload } from '../../lib/domain/returns/approval-form.ts'
 import { dayStart, nextDayStart, todayStart } from '../../lib/domain/returns/dates.ts'
 import { LATE_LIMIT_SETTING_KEYS } from '../../lib/domain/returns/late-limits.ts'
 import { parseReturnCaseFilters, returnCaseListQuery } from '../../lib/domain/returns/list-query.ts'
@@ -92,6 +93,23 @@ test('what a case may show as money', () => {
   assert.deepEqual(figure(true, 18, []), ['nothing', null])
   assert.deepEqual(figure(true, 18, [10, 2.5]), ['refunded', '12.50'])
   assert.deepEqual(figure(true, 18, [10, null]), ['refunded', null], 'a sum that is not recorded is not guessed')
+})
+
+test('the approval form sends the only route that is possible, and says when it is not what was asked', () => {
+  const item = { caseLineId: 'l1', description: 'Widget', asked: 2, wanted: 'CANCEL' as const }
+  const option = (maxCancel: number, maxReturn: number) => [{ caseLineId: 'l1', requested: 2, max: Math.min(2, maxCancel + maxReturn), maxCancel, maxReturn, unreadable: false }]
+  const build = (maxCancel: number, maxReturn: number, typed = {}) => {
+    const lines = approvalFormLines([item], option(maxCancel, maxReturn), typed)
+    return { note: lines[0]!.note, payload: approvalPayload(lines) }
+  }
+  const shipped = build(0, 2)
+  assert.deepEqual(shipped.payload, { ok: true, lines: [{ caseLineId: 'l1', approvedQty: '2', route: 'RETURN' }] })
+  assert.match(shipped.note!, /Asked for: do not send/)
+  assert.deepEqual(build(2, 0), { note: null, payload: { ok: true, lines: [{ caseLineId: 'l1', approvedQty: '2', route: 'CANCEL' }] } })
+  assert.deepEqual(build(2, 1).payload, { ok: true, lines: [{ caseLineId: 'l1', approvedQty: '2', route: 'CANCEL' }] }, 'a choice starts at what was asked')
+  assert.equal(build(2, 1, { l1: { route: '' } }).payload.ok, false)
+  assert.equal(build(2, 1, { l1: { route: 'RETURN' } }).payload.ok, false, 'two cannot come back where one was sent')
+  assert.deepEqual(build(0, 0).payload, { ok: true, lines: [{ caseLineId: 'l1', approvedQty: '0', route: null }] })
 })
 
 test('the three late limits are registered settings with the defaults the reader uses', () => {

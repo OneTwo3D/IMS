@@ -40,6 +40,7 @@ The number of days can be changed with `npm run settings:set` (`return_case_late
 
 Use **New case** on the list, or **Open return or refund** on an order. Choose the order, what it is (return, withdrawal or refund only), the quantity and reason for each line, and any amount without an item (shipping, goodwill or a fee of the order, without VAT).
 
+- A case needs an order: a quote cannot have one and shows no button. Orders in any status can.
 - A line shows how many units can still be taken. Units that another open case already holds are not offered again.
 - A withdrawal is recorded as the customer made it, even above the quantity ordered. The case never claims more than the line has.
 - A line whose stock records cannot be read is shown with an explanation and cannot be chosen.
@@ -48,7 +49,7 @@ Use **New case** on the list, or **Open return or refund** on an order. Choose t
 
 The case page shows the next step, the items, the amounts, the total with VAT, the text the customer reads, the refunds and a timeline.
 
-- **Approve**: enter the quantity of each line. Where units could either be held back or come back, choose **Do not send** or **Comes back**; the number possible for each is shown. One case cannot split a line between the two: approve the one here and open a second case for the rest.
+- **Approve**: enter the quantity of each line. Where only one way is still possible and it is not what was asked (for example the units have shipped since), the form says so and approves the possible one. Where units could either be held back or come back, choose **Do not send** or **Comes back**; the number possible for each is shown. One case cannot split a line between the two: approve the one here and open a second case for the rest.
 - **Reject**: write why. The reason is for staff only and is added to the staff notes.
 - **Customer withdrew the request**: closes the case. Not offered once goods have been booked or a refund has been made.
 - **Change amounts without an item**: before approval this needs permission to process sales orders; after approval it needs permission to refund.

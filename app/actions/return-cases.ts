@@ -19,6 +19,7 @@ import { readReturnCaseDetail } from '@/lib/domain/returns/detail'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { listReturnCases, listReturnCasesOf, parseReturnCaseFilters, readReturnCaseSummary, returnCaseContext } from '@/lib/domain/returns/list'
 import { readNewCaseOrder, searchReturnOrders } from '@/lib/domain/returns/new-case'
+import { RETURN_CASE_ORDERS } from '@/lib/domain/returns/order-eligibility'
 import {
   approveReturnCase, openReturnCase, rejectReturnCase, setReturnCaseAmounts, setReturnCaseStaffNote, withdrawReturnCase,
 } from '@/lib/domain/returns/service'
@@ -54,7 +55,9 @@ export async function getReturnCasesOf(of: { orderId: string } | { customerId: s
     cases: rows,
     total,
     enabled,
-    canOpen: enabled && hasPermission(session.user.role, 'sales.process'),
+    // No button on a quote: a case cannot be opened on one.
+    canOpen: enabled && hasPermission(session.user.role, 'sales.process')
+      && (!('orderId' in of) || (await db.salesOrder.count({ where: { id: String(of.orderId), ...RETURN_CASE_ORDERS } })) > 0),
   }
 }
 

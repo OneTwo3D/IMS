@@ -12,6 +12,7 @@ import { db } from '@/lib/db'
 import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { computeAvailability, isKitLine, readCaseClaims, readOrderLineUnits, type LineAvailability, type LineUnits, type UnitClaim } from '@/lib/domain/returns/availability'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
+import { QUOTE_REFUSAL, canHaveReturnCase } from '@/lib/domain/returns/order-eligibility'
 import { restageReturnCase, type DerivedStage } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
@@ -261,7 +262,7 @@ export async function openReturnCaseInTx(tx: Tx, input: OpenReturnCaseInput, sou
   await lockSalesOrder(tx, input.orderId)
   const order = await tx.salesOrder.findUnique({
     where: { id: input.orderId },
-    select: { id: true, orderNumber: true, externalOrderNumber: true, erasedAt: true },
+    select: { id: true, orderNumber: true, externalOrderNumber: true, erasedAt: true, isQuote: true },
   })
   if (!order) throw new ReturnCaseError('order_not_found', 'order not found')
 
@@ -283,6 +284,7 @@ export async function openReturnCaseInTx(tx: Tx, input: OpenReturnCaseInput, sou
     }
   }
   if (!(await readReturnCasesEnabled(tx))) throw new ReturnCaseError('switched_off', 'return cases are switched off')
+  if (!canHaveReturnCase(order)) throw new ReturnCaseError('quote_order', QUOTE_REFUSAL)
 
   const reasonIds = [...new Set(request.lines.flatMap((line) => (line.reasonId ? [line.reasonId] : [])))]
   // Locked until commit, so a reason cannot be deleted between this check and the lines that point at it.

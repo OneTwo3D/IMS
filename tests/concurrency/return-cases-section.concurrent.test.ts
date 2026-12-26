@@ -33,6 +33,8 @@ test('the RMA section', { skip: !RUN }, async (t) => {
   const { db } = await import('@/lib/db')
   const actions = await import('@/app/actions/return-cases')
   const { createSalesOrder } = await import('@/app/actions/sales')
+  const service = await import('@/lib/domain/returns/service')
+  const { approvalFormLines, approvalPayload } = await import('@/lib/domain/returns/approval-form')
   const { listReturnCases, listReturnCasesOf, parseReturnCaseFilters, returnCaseContext, caseWorkFacts } = await import('@/lib/domain/returns/list')
   const { returnCaseLateReasons, STAGES_OF_WHO, OPEN_STAGES } = await import('@/lib/domain/returns/next-step')
   const { eraseOrdersPersonalDataInTx } = await import('@/lib/domain/erasure/erase-personal-data')
@@ -233,6 +235,55 @@ test('the RMA section', { skip: !RUN }, async (t) => {
     assert.deepEqual(card.rows.map((row) => row.id), [openNewer, openOlder, oldClosed[2]])
     assert.equal(card.total, 5)
     assert.equal((await actions.getReturnCasesOf({ orderId: order.id })).total, 5)
+  })
+
+  await t.test('a quote cannot have a case, and every real order can', async () => {
+    const order = await createOrder(`Quote Person ${tag}`)
+    const number = (await db.salesOrder.findUniqueOrThrow({ where: { id: order.id }, select: { orderNumber: true } })).orderNumber!
+    const request = () => ({ orderId: order.id, kind: 'RETURN' as const, requestKey: randomUUID(), lines: [{ salesOrderLineId: order.lineId, qty: '1' }], amounts: [] })
+    await db.salesOrder.update({ where: { id: order.id }, data: { isQuote: true, status: 'DRAFT' } })
+    const refused = await actions.openReturnCaseAction(request())
+    assert.ok(!refused.success && refused.code === 'quote_order' && /this is a quote/i.test(refused.error), JSON.stringify(refused))
+    await assert.rejects(
+      service.openReturnCase({ orderId: order.id, kind: 'WITHDRAWAL', idempotencyKey: randomUUID(), lines: [{ salesOrderLineId: order.lineId, qty: 1 }], actorId: null } as never, 'SHOP_WITHDRAWAL', new Date()),
+      (error: { code?: string }) => error.code === 'quote_order',
+    )
+    assert.equal(await db.returnCase.count({ where: { orderId: order.id } }), 0)
+    assert.equal(await actions.getNewReturnCaseOrder(order.id), null)
+    assert.deepEqual(await actions.searchOrdersForReturn(number), [])
+    assert.equal((await actions.getReturnCasesOf({ orderId: order.id })).canOpen, false)
+    for (const status of ['DRAFT', 'PENDING_PAYMENT', 'CANCELLED'] as const) {
+      await db.salesOrder.update({ where: { id: order.id }, data: { isQuote: false, status } })
+      assert.ok(await actions.getNewReturnCaseOrder(order.id), status)
+      assert.equal((await actions.searchOrdersForReturn(number)).length, 1, status)
+      assert.equal((await actions.getReturnCasesOf({ orderId: order.id })).canOpen, true, status)
+    }
+    await db.salesOrder.update({ where: { id: order.id }, data: { status: 'PENDING_PAYMENT' } })
+    const opened = await actions.openReturnCaseAction(request())
+    assert.ok(opened.success, JSON.stringify(opened))
+  })
+
+  await t.test('units asked to be stopped that have shipped since are approved as a return', async () => {
+    const order = await createOrder(`Shipped Since ${tag}`, 2)
+    const opened = await service.openReturnCase({ orderId: order.id, kind: 'RETURN', idempotencyKey: randomUUID(), lines: [{ salesOrderLineId: order.lineId, qty: 2, requestedRoute: 'CANCEL' }], actorId: null } as never, 'SUPPORT', new Date())
+    await db.shipment.create({ data: { orderId: order.id, warehouseId: warehouse.id, status: 'SHIPPED', shippedAt: new Date(), lines: { create: [{ lineId: order.lineId, productId: product.id, qty: 2 }] } } })
+    try {
+      const page = (await actions.getReturnCasePage(opened.id))!.case
+      assert.equal(page.items[0]!.wanted, 'CANCEL')
+      const lines = approvalFormLines(page.items, page.approval, {})
+      assert.match(lines[0]!.note!, /Asked for: do not send/)
+      const payload = approvalPayload(lines)
+      assert.ok(payload.ok)
+      // What the page sent before: no route, which falls back to the request and is refused.
+      const unsent = await actions.approveReturnCaseAction(opened.id, { lines: payload.lines.map((line) => ({ ...line, route: null })) })
+      assert.ok(!unsent.success, JSON.stringify(unsent))
+      const approved = await actions.approveReturnCaseAction(opened.id, { lines: payload.lines })
+      assert.ok(approved.success, JSON.stringify(approved))
+      assert.equal((await db.returnCaseLine.findFirstOrThrow({ where: { caseId: opened.id }, select: { route: true } })).route, 'RETURN')
+    } finally {
+      await db.shipmentLine.deleteMany({ where: { shipment: { orderId: order.id } } })
+      await db.shipment.deleteMany({ where: { orderId: order.id } })
+    }
   })
 
   await t.test('two people approving one case: one wins, the other is told plainly', async () => {

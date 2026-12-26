@@ -23,7 +23,7 @@ export function NewCaseClient({ order, missing }: { order: NewCaseOrder | null; 
     <div className="space-y-4">
       <p><Link href="/sales/returns" className="text-sm underline-offset-2 hover:underline">Back to Returns (RMA)</Link></p>
       <h1 className="text-2xl font-semibold">New return case</h1>
-      {missing && <p role="alert" className="text-sm text-destructive">That order was not found.</p>}
+      {missing && <p role="alert" className="text-sm text-destructive">That order was not found, or it is a quote: a return needs an order.</p>}
       {order ? <CaseForm order={order} /> : <OrderSearch />}
     </div>
   )
