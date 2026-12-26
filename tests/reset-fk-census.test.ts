@@ -39,6 +39,12 @@ test('the data reset deletes every RESTRICT-referencing child table before its p
   assert.deepEqual(gaps, [], 'reset.ts must delete these child tables before their parent')
 })
 
+test('the reset empties the repeat protection of supplier credit requests with the closings: a first load refuses a database where it is not empty', async () => {
+  const reset = await readFile(new URL('../app/actions/reset.ts', import.meta.url), 'utf8')
+  const closings = reset.indexOf('db.purchaseOrderLineShortClosing.deleteMany')
+  assert.ok(closings > 0 && reset.indexOf('db.poShortCreditRequest.deleteMany') > closings)
+})
+
 test('the adoption rows are deleted before the inbox rows, in the admin reset and the Mintsoft e2e reset', async () => {
   const reset = await readFile(new URL('../app/actions/reset.ts', import.meta.url), 'utf8')
   assert.ok(reset.indexOf('db.salesOrderRefundInboxAdoption.deleteMany') > 0 && reset.indexOf('db.salesOrderRefundInboxAdoption.deleteMany') < reset.indexOf('db.wmsReturnsInbox.deleteMany'))

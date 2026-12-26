@@ -21,7 +21,7 @@ test.describe.serial('closing missing units of a purchase order line', () => {
   test.afterAll(clearSetting)
 
   test('closes as a supplier refund and as written off, and undoes both', async ({ page }) => {
-    test.setTimeout(150_000)
+    test.setTimeout(180_000)
     const suffix = uniqueSuffix().replace(/[^A-Za-z0-9]/g, '').slice(-8).toUpperCase()
     const id = suffix.toLowerCase()
     const reason = `Never delivered ${suffix}`
@@ -202,6 +202,33 @@ test.describe.serial('closing missing units of a purchase order line', () => {
     await confirm.getByRole('button', { name: 'Undo closing' }).click()
     await expect(confirm).toBeHidden()
     expect(psql(`select count(*) from supplier_credit_notes where "poId" = 'po${id}';`)).toBe('1')
+
+    // A bill its credit notes already cover: nothing is drafted, and one of them can still be linked from the line.
+    psql(`
+      insert into supplier_credit_notes (id, "poId", "purchaseInvoiceId", "supplierId", reference, "amountForeign", "amountBase", currency, "fxRateToBase", "updatedAt")
+      select 'full${id}', "poId", "purchaseInvoiceId", "supplierId", 'FULL-${suffix}', 90, 90, currency, 1, now() from supplier_credit_notes where "poId" = 'po${id}';
+    `)
+    await page.reload()
+    dialog = await openDialog()
+    await dialog.getByRole('radio', { name: 'Supplier refund' }).check()
+    await dialog.getByLabel('Units to close').fill('1')
+    await expect(dialog.getByRole('radio', { name: 'No, draft a new credit note' })).toBeChecked()
+    await dialog.getByRole('button', { name: 'Close 1 unit' }).click()
+    await expect(dialog).toBeHidden()
+    await expect(page.getByTestId('po-line-closed-units')).toContainText('its credit notes already cover it')
+    await expect(page.getByTestId('po-line-closed-units')).not.toContainText('Waiting for a credit note')
+    await shot(page, 'page-covered-bill')
+    await page.getByRole('button', { name: 'Link or draft credit note' }).click()
+    const covered = page.getByRole('dialog')
+    await covered.getByRole('radio', { name: new RegExp(`EARLY-${suffix}`) }).check()
+    await shot(page, 'link-covered-bill')
+    await covered.getByRole('button', { name: 'Link credit note' }).click()
+    await expect(covered).toBeHidden()
+    await expect(page.getByText('1 closed: supplier refund, credit note entered, not posted yet')).toBeVisible()
+    confirm = await undo()
+    await confirm.getByRole('button', { name: 'Undo closing' }).click()
+    await expect(confirm).toBeHidden()
+    psql(`delete from supplier_credit_notes where id = 'full${id}';`)
 
     // With two bills the credit note card asks which one.
     psql(`

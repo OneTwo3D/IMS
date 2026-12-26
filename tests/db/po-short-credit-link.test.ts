@@ -334,6 +334,90 @@ test('supplier credits entered by hand for closed missing units', { skip }, asyn
     assert.equal(await db.poShortCreditRequest.count({ where: { requestId: id } }), 0, 'nothing is saved')
   })
 
+  await t.test('per-event rates, billed above the order price: a note posted before it is linked leaves the difference in transit and says so', async () => {
+    const currency = await f.mkCurrency(1.25)
+    f.fxSettings.setPurchaseEventFxStepsCompleteForTests(true)
+    await f.setSetting('purchase_event_fx_rates_enabled', 'true')
+    try {
+      for (const how of ['posted then linked', 'posted then chosen while closing', 'linked then posted'] as const) {
+        const po = await f.mkOrder({ currency, rate: 1.25 })
+        await f.receive(po, 8)
+        await f.bill(po, 10, 11)
+        const billId = (await db.purchaseInvoice.findFirstOrThrow({ where: { poId: po.id } })).id
+        const noteId = await loose(po, billId, 22)
+        const request = async () => ({ requestId: randomUUID(), poLineId: po.lineId, qty: 2, expectedMissing: 2, resolution: 'SUPPLIER_REFUND' as const, linkCreditNoteIds: [noteId], shown: await shownFor(po.lineId) })
+        const expected = /1\.60 GBP (is|will be) left wrong in Stock in Transit and has to be moved by hand: debit Stock in Transit/
+        let warnings: string[]
+        if (how === 'posted then chosen while closing') {
+          await f.post(noteId)
+          const preview = await actions.previewPoShortClosing({ poLineId: po.lineId, qty: 2, resolution: 'SUPPLIER_REFUND' }) as any
+          assert.match(preview.preview.linkable[0].notes[0].warning, expected)
+          const sent = await request()
+          const closed = await actions.closePoShortUnits(sent) as any
+          assert.equal(closed.success, true, closed.error)
+          warnings = closed.warnings
+          assert.deepEqual(((await actions.closePoShortUnits(sent)) as any).warnings, warnings, 'said again on a repeat')
+        } else {
+          await refund(po)
+          const [piece] = await piecesOf(po)
+          if (how === 'posted then linked') await f.post(noteId)
+          const requestId = randomUUID()
+          const linked = await link(po, billId, [piece!.id], noteId, requestId) as any
+          assert.equal(linked.success, true, linked.error)
+          warnings = linked.warnings
+          assert.deepEqual(((await link(po, billId, [piece!.id], noteId, requestId)) as any).warnings, warnings, 'said again on a repeat')
+          if (how === 'linked then posted') await f.post(noteId)
+        }
+        near(await f.sit(po), how === 'linked then posted' ? 0 : -1.6, `SIT, ${how}`, 0.01)
+        assert.equal(warnings.filter((w) => expected.test(w)).length, how === 'linked then posted' ? 0 : 1, `${how}: ${warnings.join(' | ')}`)
+      }
+    } finally {
+      await f.setSetting('purchase_event_fx_rates_enabled', 'false')
+    }
+  })
+
+  await t.test('the preview asks for the notes it offers to be chosen, not to avoid a refund; without the right to link it offers none', async () => {
+    const { po, billId } = await billed()
+    await loose(po, billId, 20)
+    const read = async () => (await actions.previewPoShortClosing({ poLineId: po.lineId, qty: 2, resolution: 'SUPPLIER_REFUND' }) as any).preview
+    const offered = await read()
+    assert.equal(offered.linkable.length, 1)
+    assert.match(offered.warnings.join(' '), /If it is for these units, choose it below\./)
+    assert.doesNotMatch(offered.warnings.join(' '), /do not close them as a supplier refund/)
+    const mismatch = await actions.closePoShortUnits({ requestId: randomUUID(), poLineId: po.lineId, qty: 1, expectedMissing: 2, resolution: 'SUPPLIER_REFUND', linkCreditNoteIds: [offered.linkable[0].notes[0].id], shown: (await actions.previewPoShortClosing({ poLineId: po.lineId, qty: 1, resolution: 'SUPPLIER_REFUND' }) as any).preview.shown }) as any
+    assert.match(mismatch.error, /Close only the units this credit covers, or choose "No, draft a new credit note"\./)
+    assert.doesNotMatch(mismatch.error, /Undo the closing/)
+  })
+
+  await t.test('a note entered for two closings: the question counts them together, and undoing one says it frees the other', async () => {
+    const { po, billId } = await billed({ lines: [{ qty: 10, unit: 10 }, { qty: 10, unit: 5 }] })
+    await refund(po, 2, po.lines[0]!.lineId)
+    await refund(po, 2, po.lines[1]!.lineId)
+    const pieces = await piecesOf(po)
+    assert.equal((await record(po, billId, 30, { pieceIds: pieces.map((p) => p.id) })).success, true)
+    const asked = await record(po, billId, 30)
+    assert.match(asked.error ?? '', /has a credit note of GBP 30\.00 entered for 2 closed units of \S+ and 2 closed units of \S+, still a draft\. It can be posted or discarded\. Check that draft, and if it is this credit, post that one/)
+    assert.doesNotMatch(asked.error ?? '', /undo the closing/i)
+    assert.equal((asked.error!.match(/GBP 30\.00/g) ?? []).length, 1)
+    const view = await actions.getPoShortClosingView(po.id)
+    assert.deepEqual(view.closings.map((c) => c.sharedWith.length), [1, 1])
+  })
+
+  await t.test('units with no value on their bill: drafting is refused and nothing is saved; an incomplete request too', async () => {
+    const { po, billId } = await billed({ lines: [{ qty: 10, unit: 0 }] })
+    await refund(po)
+    const [piece] = await piecesOf(po)
+    const requestId = randomUUID()
+    assert.match((await link(po, billId, [piece!.id], null, requestId) as any).error, /have no value on their bill, so there is nothing to credit/)
+    assert.equal(await db.poShortCreditRequest.count({ where: { requestId } }), 0)
+    for (const bad of [
+      () => actions.linkOrDraftPoShortCredit({ requestId: randomUUID(), poId: po.id, billId, pieceIds: 'x' as any, creditNoteId: null }),
+      () => actions.linkOrDraftPoShortCredit({ requestId: randomUUID(), poId: po.id, billId: { not: '' } as any, pieceIds: [piece!.id], creditNoteId: null }),
+      async () => actions.closePoShortUnits({ requestId: randomUUID(), poLineId: po.lineId, qty: 1, expectedMissing: 0, resolution: 'SUPPLIER_REFUND', linkCreditNoteIds: [{}] as any, shown: { billedQty: 0, bills: [], drafts: [], writeOff: null } }),
+    ]) assert.match(((await bad()) as any).error, /did not arrive complete/)
+    assert.match((await record(po, billId, 1, { pieceIds: [{ a: 1 }] })).error ?? '', /did not arrive complete/)
+  })
+
   await t.test('a role that may not see purchase money gets no figures, and may not link', async () => {
     const { po, billId } = await billed()
     await loose(po, billId, 20)
