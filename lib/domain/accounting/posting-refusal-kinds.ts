@@ -116,7 +116,7 @@ export const POSTING_REFUSAL_KINDS = {
   },
   return_case_goods_in_journal: {
     type: 'COGS_REVERSAL', referenceType: 'ReturnCaseReceipt', clearing: 'manual',
-    how: 'The journal (DR Inventory / CR Cost of goods sold) is queued with the booking of the returned goods; booking them again is not possible. For units booked before the order was invoiced, the nightly batch credits them itself once it is invoiced, so claim the entry before posting it by hand. Taking the booking back ends the debt.',
+    how: 'The journal (DR Inventory / CR Cost of goods sold) is queued with the booking of the returned goods; booking them again is not possible. For units booked before the order was invoiced, the nightly batch credits them itself once it is invoiced, so claim the entry before posting it by hand; if the batch journals the shipment while the entry is claimed, it stays yours to post. A warranty replacement goes to the warranty cost account instead of Cost of goods sold. Taking the booking back ends the debt.',
   },
   return_case_goods_in_undo_journal: {
     type: 'COGS_REVERSAL', referenceType: 'ReturnCaseReceiptReversal', clearing: 'manual',

@@ -1,4 +1,5 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified
+import './no-warehouse-connected'
 import { randomUUID } from 'node:crypto'
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
@@ -103,7 +104,7 @@ test('return cases when the order or the reason changes', { skip: !RUN }, async 
   await t.test('cancelling the order moves its case on in the same transaction', async () => {
     const order = await create([{ product: widget, qty: 1 }])
     const opened = await open(order.id, order.line(widget.id))
-    assert.equal((await service.approveReturnCase(opened.id, { actorId: null }, now)).stage, 'STOPPING')
+    assert.equal((await service.approveReturnCase(opened.id, { actorId: null }, now)).stage, 'REFUND_DUE') // (no warehouse system: nothing to stop by hand)
     const cancelled = await updateSalesOrderStatus(order.id, 'CANCELLED')
     assert.equal(cancelled.success, true, cancelled.error)
     assert.equal((await stageOf(opened.id)).stage, 'REFUND_DUE')

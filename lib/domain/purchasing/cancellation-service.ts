@@ -1,3 +1,4 @@
+import { linkedFreightOrderIds } from '@/lib/domain/purchasing/linked-freight-receipt'
 import { Prisma, type PurchaseOrderStatus } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
@@ -148,7 +149,7 @@ export async function cancelPurchaseOrderService(
         // A GOODS order takes the whole revaluation scope too (transfers, the order with its lines and cost lines, then its cost
         // layers and everything downstream): a part-received order with freight is closed short by reallocating the unreceived
         // freight share onto the received units, which revalues those layers. The scope lock also takes the order row first.
-        await (deps.lockLandedCostRevaluationScope ?? lockLandedCostRevaluationScope)(tx, { primaryPoIds: [id] })
+        await (deps.lockLandedCostRevaluationScope ?? lockLandedCostRevaluationScope)(tx, { primaryPoIds: [id, ...await linkedFreightOrderIds(tx, [id])] })
       }
       const existing = await tx.purchaseOrder.findUnique({
         where: { id },
@@ -171,8 +172,13 @@ export async function cancelPurchaseOrderService(
           reference: existing.reference,
         }
       }
+      // A freight order is marked received as soon as its goods are all in (linked-freight-receipt.ts), which can be the moment it is
+      // sent. That must not take away the way to undo a wrong one: with no bill and no posted credit note there is nothing in the
+      // ledger of its own, and the cancel below takes its cost back out of the goods.
+      const receivedFreightWithNothingPosted = existing.type === 'FREIGHT' && existing.status === 'RECEIVED'
+        && existing.invoices.length === 0 && existing.supplierCreditNotes.length === 0
       const transition = validatePurchaseOrderStatusTransition(existing.status, 'CANCELLED')
-      if (!transition.success) throw new Error(transition.error)
+      if (!transition.success && !receivedFreightWithNothingPosted) throw new Error(transition.error)
 
       // audit-g5u2.4: allow cancelling a FREIGHT PO whose bills are EACH fully offset
       // by POSTED supplier credit notes linked to that bill; otherwise the gate blocks.

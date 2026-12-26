@@ -220,7 +220,7 @@ const PEG_INCLUDE = {
   },
   purchaseOrderLine: {
     select: {
-      id: true, poId: true, productId: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true,
+      id: true, poId: true, productId: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true,
       po: { select: { id: true, reference: true, status: true, destinationWarehouseId: true } },
     },
   },
@@ -631,8 +631,8 @@ export async function reconcilePegsForPoLineRewrite(
     const want = requested.get(peg.purchaseOrderLineId)
     let survives = false
     if (want && want.productId === peg.purchaseOrderLine.productId) {
-      const { qtyReopened, qtyReplaced } = peg.purchaseOrderLine
-      const unreceived = purchaseOrderLineRemainder({ qty: want.qty, qtyReopened, qtyReplaced }, landed.get(peg.purchaseOrderLineId)?.qty ?? ZERO).total
+      const { qtyReopened, qtyReplaced, qtyClosedShort, qtyClosedBilled } = peg.purchaseOrderLine
+      const unreceived = purchaseOrderLineRemainder({ qty: want.qty, qtyReopened, qtyReplaced, qtyClosedShort, qtyClosedBilled }, landed.get(peg.purchaseOrderLineId)?.qty ?? ZERO).total
       const room = Prisma.Decimal.max(ZERO, unreceived.sub(committed.get(peg.purchaseOrderLineId) ?? ZERO))
       if (peg.qty.sub(peg.receivedQty).lte(room.add(EPSILON))) {
         survives = true
@@ -728,12 +728,14 @@ export function decidePeg(input: {
   purchaseLineQty: Decimal
   purchaseLineReopened: Decimal
   purchaseLineReplaced: Decimal
+  purchaseLineClosedShort: Decimal
+  purchaseLineClosedBilled: Decimal
   purchaseLineLanded: Decimal
   purchaseLineOtherPegRemaining: Decimal
 }): PegDecision {
   if (!input.qty.gt(ZERO)) return { ok: false, error: 'Peg quantity must be greater than zero' }
   const unreceived = purchaseOrderLineRemainder(
-    { qty: input.purchaseLineQty, qtyReopened: input.purchaseLineReopened, qtyReplaced: input.purchaseLineReplaced },
+    { qty: input.purchaseLineQty, qtyReopened: input.purchaseLineReopened, qtyReplaced: input.purchaseLineReplaced, qtyClosedShort: input.purchaseLineClosedShort, qtyClosedBilled: input.purchaseLineClosedBilled },
     input.purchaseLineLanded,
   ).total
   const pegPurchase = Prisma.Decimal.max(ZERO, unreceived.sub(input.purchaseLineOtherPegRemaining))

@@ -200,6 +200,8 @@ type LineForOutstanding = {
   qtyReceived: Prisma.Decimal
   qtyReopened: Prisma.Decimal
   qtyReplaced: Prisma.Decimal
+  qtyClosedShort: Prisma.Decimal
+  qtyClosedBilled: Prisma.Decimal
   po: { status: PurchaseOrderStatus }
 }
 
@@ -207,7 +209,7 @@ type LineForOutstanding = {
 async function outstandingFor<T extends LineForOutstanding>(lines: T[]) {
   const byLine = await loadPurchaseOrderLineOutstandingQty(
     db,
-    lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
+    lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyClosedShort: line.qtyClosedShort, qtyClosedBilled: line.qtyClosedBilled, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
   )
   const of = (lineId: string) => requirePoLineOutstandingQty(byLine, lineId)
   // `total` is what is still to arrive, replacements included; `awaiting` is the replacements in it.
@@ -238,6 +240,8 @@ export async function loadProductCards(ids: string[]): Promise<ProductCard[]> {
         qtyReceived: true,
         qtyReopened: true,
         qtyReplaced: true,
+        qtyClosedShort: true,
+        qtyClosedBilled: true,
         expectedDelivery: true,
         po: { select: { id: true, reference: true, status: true, expectedDelivery: true, supplier: { select: { name: true } } } },
       },
@@ -303,6 +307,8 @@ const PO_SELECT = {
       qtyReceived: true,
       qtyReopened: true,
       qtyReplaced: true,
+      qtyClosedShort: true,
+      qtyClosedBilled: true,
       description: true,
       product: { select: { sku: true, name: true, barcode: true } },
     },

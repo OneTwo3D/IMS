@@ -1,10 +1,8 @@
 /**
  * IS THIS REFUND PAID, AND WHAT WAS PAID: the one reader the return case code asks.
  *
- * UNTIL A REFUND CAN WAIT FOR ITS PAYMENT (there is no payment state on the refund yet), this answers for EVERY refund:
- * paid, on the day the refund was recorded (`refundedAt`). That is the rule for a refund of the old route, which is
- * treated as paid. The change that adds the payment state must rewrite this function (paid = the settled time is set,
- * an empty state = old route = paid) and nothing else in the return case code.
+ * A refund that can wait for its payment (`paymentState`) is paid once its settled time is set, on that time. A refund of
+ * the old route has no payment state: it is treated as paid, on the day it was recorded (`refundedAt`).
  *
  * The amount is what the customer got back, VAT included. A refund row stores its total WITHOUT VAT, so the gross is
  * known only where the storefront stated it, or where the order carries no VAT at all. Otherwise it is null: it is never
@@ -14,6 +12,8 @@ import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/de
 
 export type RefundForPayment = {
   refundedAt: Date
+  paymentState: string | null
+  settledAt: Date | null
   storeCreditRefund: boolean
   totalForeign: DecimalInput
   totalsBasis: string | null
@@ -34,5 +34,7 @@ export function readRefundPayment(refund: RefundForPayment, order: { taxForeign:
     : refund.totalsBasis === 'NET' && toDecimal(order.taxForeign).isZero()
       ? toDecimal(refund.totalForeign)
       : null
-  return { paid: true, paidAt: refund.refundedAt, paidGrossForeign: gross }
+  if (!refund.paymentState) return { paid: true, paidAt: refund.refundedAt, paidGrossForeign: gross }
+  const paid = refund.settledAt !== null
+  return { paid, paidAt: refund.settledAt, paidGrossForeign: paid ? gross : null }
 }

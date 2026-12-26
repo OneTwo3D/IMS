@@ -1,4 +1,5 @@
 import { Prisma } from '@/app/generated/prisma/client'
+import { purchaseOrderLineExpectedQty, type PoLineQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 
 /**
  * THE ONE LANDED-COST ALLOCATION.
@@ -207,6 +208,20 @@ export function floorUnitCostAtZero(value: Prisma.Decimal): Prisma.Decimal {
 export function unabsorbedBaseForQty(unflooredGrossUnitCostBase: Prisma.Decimal, qty: DecimalInput): Prisma.Decimal {
   const perUnit = unflooredGrossUnitCostBase.lt(0) ? unflooredGrossUnitCostBase.neg() : new Prisma.Decimal(0)
   return perUnit.mul(decimal(qty))
+}
+
+/**
+ * The quantity and value one order line brings to the allocation. Units closed as never arriving take no freight: the quantity is what the
+ * line still stands for, and its value is that share of the line's value, so their freight share goes to the units that do arrive. A line
+ * with nothing closed is passed through untouched. (The header discount factor keeps the order's raw totals: it was given on the whole order.)
+ */
+export function landedAllocationBasis<Q extends Prisma.Decimal | number | string, V extends Prisma.Decimal | number | string>(
+  line: { qty: Q; qtyClosedShort: PoLineQty; totalBase: V },
+): { qty: Q | Prisma.Decimal; totalBase: V | Prisma.Decimal } {
+  const ordered = decimal(line.qty)
+  const expected = purchaseOrderLineExpectedQty(line)
+  if (expected.equals(ordered)) return { qty: line.qty, totalBase: line.totalBase }
+  return { qty: expected, totalBase: ordered.gt(0) ? decimal(line.totalBase).mul(expected).div(ordered) : new Prisma.Decimal(0) }
 }
 
 function compareIds(a: string, b: string): number {

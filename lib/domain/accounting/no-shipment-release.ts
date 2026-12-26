@@ -13,6 +13,7 @@ import { loadRefundedUnitsByOrderLine } from '@/lib/domain/sales/refund-demand-n
 import { Prisma } from '@/app/generated/prisma/client'
 
 import { FULLY_SHIPPED_TERMINAL_STATUSES } from '@/lib/domain/accounting/revenue-recognition'
+import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 
 /**
@@ -118,6 +119,35 @@ export async function findNothingToShipOrderIds(
     }
   }
   return matches.length > limit ? matches.slice(0, limit) : matches
+}
+
+/**
+ * ORDERS WHOSE DEFERRAL WOULD NEVER BE RELEASED: every physical line was refunded in full before anything was sent, money was kept (refunded in
+ * part), and the order is not completed, so it gets no release record either. With the return cases on, the daily batch does not defer them: what
+ * was kept stays in Sales.
+ */
+export async function findNeverReleasableOrderIds(client: Prisma.TransactionClient, deferrable: Prisma.SalesOrderWhereInput): Promise<string[]> {
+  if (!(await readReturnCasesEnabled(client))) return []
+  const orders = await client.salesOrder.findMany({
+    where: {
+      AND: [deferrable, {
+        ...NOTHING_TO_SHIP_CANDIDATE_WHERE,
+        AND: [{ lines: { some: { refundLines: { some: {} } } } }],
+        refundStatus: 'PARTIAL',
+        status: { notIn: [...FULLY_SHIPPED_TERMINAL_STATUSES] },
+        shipments: { none: {} },
+      }],
+    },
+    select: { id: true, lines: { select: { id: true, orderId: true, productId: true, externalFeeItemId: true, qty: true, product: { select: { type: true } } } } },
+  })
+  if (orders.length === 0) return []
+  const refunded = await loadRefundedUnitsByOrderLine(client, orders.flatMap((order) => order.lines.filter((line) => !neverShips(line))))
+  return orders.flatMap((order) => {
+    const goods = order.lines.filter((line) => !neverShips(line))
+    // A service or gift card still owed is delivered when the order completes, and is released then.
+    const others = order.lines.filter((line) => neverShips(line) && line.productId !== null)
+    return goods.length > 0 && [...goods, ...others].every((line) => refundedInFull(line, refunded)) ? [order.id] : []
+  })
 }
 
 /** The day a release record is dated: the completion, or, where none was recorded, the payment (else the order's creation). */

@@ -1,3 +1,4 @@
+import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { isRefundAwaitingPayment } from '@/lib/domain/sales/refund-payment-hold'
 import { Prisma } from '@/app/generated/prisma/client'
 import { businessDateYmd } from '@/lib/business-date'
@@ -73,7 +74,7 @@ async function inTransaction<T>(client: RefundDeleteClient, fn: (tx: Tx) => Prom
   return isTx(client) ? fn(client) : (client as typeof db).$transaction(fn, { maxWait: 5000, timeout: 30000 })
 }
 
-const SYNC_ROW_SELECT = {
+export const SYNC_ROW_SELECT = {
   id: true,
   type: true,
   status: true,
@@ -421,7 +422,7 @@ export type RefundDeleteResult =
   | { success: true; pending?: boolean; alreadyDeleted: boolean; orderId: string | null; creditNoteNumber: string | null; productIds: string[]; voidQueued: boolean; counterJournalQueued: boolean }
   | { success: false; error: string; refusals: RefundDeleteRefusal[] }
 
-function swappedLines(payload: Record<string, unknown>): Array<Record<string, unknown>> | null {
+export function swappedLines(payload: Record<string, unknown>): Array<Record<string, unknown>> | null {
   const lines = payload.lines
   if (!Array.isArray(lines) || lines.length === 0) return null
   const swapped: Array<Record<string, unknown>> = []
@@ -675,6 +676,8 @@ export async function deleteSalesOrderRefund(
       const disposition = refundDispositionAfterDelete({ orderTotalBase: order.totalBase, orderTaxBase: order.taxBase, remaining })
       if (disposition === null) throw new RefundDeleteRefused([refundDeleteRefusals.legacyBasis()])
       await tx.salesOrder.update({ where: { id: refund.orderId }, data: { refundStatus: disposition } })
+      // Its units and money are on the order again.
+      await restageReturnCasesOfOrder(tx, refund.orderId, { code: 'order_refunded', now }, { onlyIfChanged: true })
 
       // ---- 7. THE TOMBSTONE, then the activity row (both in this commit) ----
       await tx.salesOrderRefundDeletion.create({

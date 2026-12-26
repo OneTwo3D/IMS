@@ -53,6 +53,8 @@ export type BackInStockPoLine = {
   qtyReceived: DecimalInput
   qtyReopened: PoLineQty
   qtyReplaced: PoLineQty
+  qtyClosedShort: PoLineQty
+  qtyClosedBilled: PoLineQty
   expectedDelivery: Date | null
   po: { expectedDelivery: Date | null }
 }
@@ -126,7 +128,7 @@ export async function loadBackInStockDates(productIds: string[], now: Date = new
   const lines = await db.purchaseOrderLine.findMany({
     where: { productId: { in: productIds }, po: { type: 'GOODS', status: { in: INCOMING_PO_STATUSES } } },
     select: {
-      id: true, productId: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, expectedDelivery: true,
+      id: true, productId: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true, expectedDelivery: true,
       po: { select: { expectedDelivery: true } },
     },
   })

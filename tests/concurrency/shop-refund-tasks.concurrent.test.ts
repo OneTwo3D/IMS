@@ -204,3 +204,34 @@ test('a refund that began in WooCommerce (no open task) is imported exactly as b
   const result = await w.syncWcRefund(seed.wcOrderId, wcRefund(550000 + Math.floor(Math.random() * 9000), '120.00'), deps)
   assert.equal(calls.createRefund, 1, `the import ran: ${JSON.stringify(result)}`)
 })
+
+test('CONFIRM of a refund that was waiting for its payment records the payment, on the day of the shop refund', { skip: !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1' }, async (t) => {
+  const w = await world()
+  const confirm = (await import('@/lib/domain/sales/shop-refund-confirm')).confirmParkedRefundSettlement
+  const seed = await seedOrder(w, { wc: true })
+  const user = await w.db.user.create({ data: { email: `sr-${randomUUID().slice(0, 8)}@example.test`, name: 'Confirmer', role: 'ADMIN', active: true, passwordHash: 'x' }, select: { id: true } })
+  t.after(async () => {
+    await w.db.activityLog.deleteMany({ where: { entityId: seed.orderId } }).catch(() => {})
+    await w.db.accountingSyncLog.deleteMany({ where: { referenceType: 'SalesOrderRefund', referenceId: { in: (await w.db.salesOrderRefund.findMany({ where: { orderId: seed.orderId }, select: { id: true } })).map((r) => r.id) } } }).catch(() => {})
+    await cleanup(w, seed)
+    await w.db.user.deleteMany({ where: { id: user.id } }).catch(() => {})
+    await w.db.$disconnect()
+  })
+  const made = await w.createSalesOrderRefund(w.db, {
+    orderId: seed.orderId, lines: [{ lineId: seed.widget, productId: null, description: 'Refund', qty: 0, totalForeign: 100, totalBase: 100, lineKind: 'sale' }],
+    reason: 'asked', creditNotePrefix: `CNSW${seed.suffix}-`, waitForPayment: true,
+  })
+  assert.equal(made.success, true, made.success ? '' : made.error)
+  const imsRefundId = made.success ? made.createdRefund.id : ''
+  const read = () => w.db.salesOrderRefund.findUniqueOrThrow({ where: { id: imsRefundId }, select: { paymentState: true, settledAt: true } })
+  assert.equal((await read()).paymentState, 'WAITING')
+  const { deps } = syncDeps(w)
+  const wcId = 440000 + Math.floor(Math.random() * 9000)
+  assert.equal((await w.syncWcRefund(seed.wcOrderId, wcRefund(wcId, '120.00'), deps)).outcome, 'quarantined-refusal')
+  const park = await w.db.shoppingSyncLog.findFirstOrThrow({ where: { entityId: seed.orderId, externalId: String(wcId) } })
+  const confirmed = await confirm(w.db, { parkId: park.id, imsRefundId, userId: user.id })
+  assert.equal(confirmed.success, true, confirmed.success ? '' : confirmed.error)
+  const after = await read()
+  assert.equal(after.paymentState, 'SETTLED')
+  assert.equal(after.settledAt?.toISOString().slice(0, 10), '2026-11-17')
+})

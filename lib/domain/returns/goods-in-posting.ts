@@ -14,8 +14,8 @@ import { DOCUMENT_DELETED_VOID_BASIS } from '@/lib/domain/accounting/accounting-
 import { recordCogsSubledgerMovement } from '@/lib/domain/accounting/cogs-subledger-movement'
 import { isShadowedOutcome, postingIsOwed, reportPostingNotQueued, type EnqueueOutcomeLike } from '@/lib/domain/accounting/enqueue-outcome'
 import { isShadowedObligation } from '@/lib/domain/accounting/ledger-standing'
-import { clearAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
-import { caseUncostedRefusalKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
+import { clearAccountingPostingRefusal, restateOutstandingRefusalRemedy, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
+import { CASE_TAKEN_BACK_REMEDY, caseCostSideName, caseUncostedRefusalKey, recordCaseCreditNotMirrored } from '@/lib/domain/accounting/unjournaled-return-cogs'
 import { resolveWarrantyCostAccount } from '@/lib/domain/accounting/warranty-coupons'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { classifyRefundSyncRow, retireNeverSentSyncRow } from '@/lib/domain/sales/refund-delete-service'
@@ -46,6 +46,9 @@ export type GoodsInPosting = {
 
 const fail = (code: 'journal_uncertain', message: string): never => { throw new ReturnCaseError(code, message) }
 
+/** The reminder to post by hand has its own key: the empty scope is the mirror journal's, and claiming it would cancel that journal. */
+const byHandUndoRefusalKey = (receiptId: string) => ({ type: 'COGS_REVERSAL', referenceType: RETURN_CASE_UNDO_REFERENCE, referenceId: receiptId, scope: 'by-hand' })
+
 type Booking = { receiptId: string; caseId: string; caseNumber: string; sku: string; now: Date }
 
 const nothing = (state: GoodsInPosting['state']): GoodsInPosting => ({ state, amount: '0', warrantyAmount: '0', connector: null, cogsBase: '0' })
@@ -57,7 +60,7 @@ function heldRefusal(booking: Booking, undo: boolean, connector: AccountingSetti
 }
 
 const inTransaction = (tx: Prisma.TransactionClient) => ({ client: tx as unknown as PostingRefusalClient, withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) })
-const named = (booking: Booking, amount: string) => `COGS reversal of ${amount} for ${booking.sku} booked in on return case ${booking.caseNumber}`
+const named = (booking: Booking, amount: string, warranty: boolean) => `${warranty ? 'warranty cost' : 'COGS'} reversal of ${amount} for ${booking.sku} booked in on return case ${booking.caseNumber}`
 const BOOKED = 'the returned stock and its cost layers are written in IMS'
 const TAKEN_BACK = 'the booking has been taken back out of stock in IMS'
 
@@ -80,9 +83,9 @@ export async function postGoodsInTx(
       entityId: booking.receiptId,
       action: 'return_case_goods_in_journal_not_queued',
       kind: 'return_case_goods_in_journal',
-      posting: `the ${named(booking, notCostedText)}`,
+      posting: `the ${named(booking, notCostedText, params.warranty)}`,
       committed: BOOKED,
-      remedy: 'The order was neither invoiced nor had its revenue deferred, so no daily batch has put these units in Cost of goods sold and IMS has posted nothing for them yet. Once the order is invoiced, the nightly batch credits this itself. Post DR Inventory / CR Cost of goods sold by hand only after claiming this entry, which stops the batch from posting it too.',
+      remedy: `The order was neither invoiced nor had its revenue deferred, so no daily batch has put these units in ${caseCostSideName(params.warranty)} and IMS has posted nothing for them yet. Once the order is invoiced, the nightly batch credits this itself. Post DR Inventory / CR ${caseCostSideName(params.warranty)} by hand only after claiming this entry, which stops the batch from posting it too: if the batch journals the shipment while the entry is claimed, it stays yours to post.`,
       outcome: notCosted,
       metadata: { caseId: booking.caseId, receiptId: booking.receiptId, amount: notCostedText, chartConnector: connector },
       inTransaction: inTransaction(tx),
@@ -110,9 +113,9 @@ export async function postGoodsInTx(
       entityId: booking.receiptId,
       action: 'return_case_goods_in_journal_not_queued',
       kind: 'return_case_goods_in_journal',
-      posting: `the ${named(booking, figures.amount)}`,
+      posting: `the ${named(booking, figures.amount, params.warranty)}`,
       committed: BOOKED,
-      remedy: 'The Inventory or Cost of goods sold account is not mapped. Map it, then post DR Inventory / CR Cost of goods sold by hand for this booking.',
+      remedy: `The Inventory account or ${caseCostSideName(params.warranty)} is not mapped. Map it, then post DR Inventory / CR ${caseCostSideName(params.warranty)} by hand for this booking.`,
       outcome: unmapped,
       metadata: { caseId: booking.caseId, receiptId: booking.receiptId, amount: figures.amount, chartConnector: connector },
       inTransaction: inTransaction(tx),
@@ -151,9 +154,9 @@ export async function postGoodsInTx(
       entityId: booking.receiptId,
       action: 'return_case_goods_in_journal_not_queued',
       kind: 'return_case_goods_in_journal',
-      posting: `the ${named(booking, figures.amount)}`,
+      posting: `the ${named(booking, figures.amount, params.warranty)}`,
       committed: BOOKED,
-      remedy: 'Post DR Inventory / CR Cost of goods sold by hand for this booking.',
+      remedy: `Post DR Inventory / CR ${caseCostSideName(params.warranty)} by hand for this booking.`,
       outcome: outcome,
       metadata: { caseId: booking.caseId, receiptId: booking.receiptId, amount: figures.amount, chartConnector: connector },
       inTransaction: inTransaction(tx),
@@ -166,7 +169,7 @@ const SYNC_STANDING = {
   attemptRevision: true, remoteAttemptedAt: true, attemptStampingCustodyAt: true, payload: true,
 } as const
 
-const cannotTakeBack = (why: string) => fail('journal_uncertain', `This booking cannot be taken back: ${why} Correct the stock with a stock adjustment instead, and leave this booking as it is.`)
+const cannotTakeBack = (why: string) => fail('journal_uncertain', `This booking cannot be taken back: ${why} ${why.endsWith(' or') ? 'correct' : 'Correct'} the stock with a stock adjustment instead, and leave this booking as it is.`)
 
 /**
  * What the daily batch credited for this booking, split by the fate of the batch journal that carries it. `inLedger`: the
@@ -180,6 +183,7 @@ async function answerBatchCredit(
   warranty: boolean,
 ): Promise<Decimal> {
   let inLedger = toDecimal(0)
+  const notMirrored: string[] = []
   for (const [shipmentId, amount] of Object.entries(credits)) {
     const shipment = await tx.shipment.findUnique({ where: { id: shipmentId }, select: { shipmentJournalBatchRef: true } })
     const rows = shipment?.shipmentJournalBatchRef
@@ -192,9 +196,13 @@ async function answerBatchCredit(
       inLedger = inLedger.add(amount)
       continue
     }
+    if (judged.some(({ row, kind }) => kind === 'refuse' && row.status === 'PROCESSING')) {
+      cannotTakeBack('the nightly batch journal that credited it is being sent to the accounts now. Try again in a few minutes, or')
+    }
     if (judged.some(({ row, kind }) => kind === 'refuse' && !isShadowedObligation(row))) {
       cannotTakeBack('IMS cannot tell whether the nightly batch journal that credited it reached the accounts. Check it there, settle the entry on the sync page, and try again, or')
     }
+    notMirrored.push(shipmentId)
     // The sub-ledger recorded the credit with the batch; with no journal behind it, that entry is offset on the same day.
     if (!warranty) {
       await recordCogsSubledgerMovement(tx, {
@@ -203,6 +211,7 @@ async function answerBatchCredit(
       })
     }
   }
+  await recordCaseCreditNotMirrored(tx, booking.receiptId, notMirrored)
   return inLedger
 }
 
@@ -247,7 +256,7 @@ export async function postGoodsInUndoTx(
   tx: Prisma.TransactionClient,
   booking: Booking,
   original: GoodsInPosting,
-  after: { batchCredit: Record<string, string>; warranty: boolean; settings: AccountingSettings },
+  after: { batchCredit: Record<string, string>; uncostedValue: Decimal; warranty: boolean; settings: AccountingSettings },
 ): Promise<GoodsInPosting> {
   let mine: Line[] = []
   let cogsBase = toDecimal(0)
@@ -258,28 +267,38 @@ export async function postGoodsInUndoTx(
   const connector = original.connector ?? after.settings.connector
 
   // Anything of this booking a person was asked to post by hand: the journal itself, and the part no batch had costed.
+  let byHandValue = toDecimal(0)
   let byHandAlready = false
-  for (const owedKey of [{ type: 'COGS_REVERSAL', referenceType: RETURN_CASE_GOODS_IN_REFERENCE, referenceId: booking.receiptId, scope: '' }, caseUncostedRefusalKey(booking.receiptId)]) {
+  for (const [owedKey, value] of [
+    [{ type: 'COGS_REVERSAL', referenceType: RETURN_CASE_GOODS_IN_REFERENCE, referenceId: booking.receiptId, scope: '' }, toDecimal(original.amount)],
+    [caseUncostedRefusalKey(booking.receiptId), after.uncostedValue],
+  ] as const) {
     const owed = await tx.accountingPostingRefusal.findUnique({
       where: { type_referenceType_referenceId_scope: owedKey },
       select: { resolvedAt: true, resolution: true },
     })
     if (!owed || (owed.resolvedAt && owed.resolution === 'queued')) continue
-    // Unless a person has marked it done or has taken it to post by hand, the debt simply ends.
-    if (owed.resolvedAt || (await clearAccountingPostingRefusal(tx as unknown as PostingRefusalClient, owedKey)).outcome !== 'cleared') byHandAlready = true
+    // Unless a person has marked it done or has taken it to post by hand, the debt simply ends. One they hold stays
+    // listed, and now says that nothing is owed for it.
+    if (owed.resolvedAt || (await clearAccountingPostingRefusal(tx as unknown as PostingRefusalClient, owedKey)).outcome !== 'cleared') {
+      if (!owed.resolvedAt) await restateOutstandingRefusalRemedy(tx as unknown as PostingRefusalClient, owedKey, CASE_TAKEN_BACK_REMEDY)
+      byHandAlready = true
+      byHandValue = byHandValue.add(value)
+    }
   }
   if (byHandAlready && connector) {
-    const byHand = heldRefusal(booking, true, connector)
+    const byHand = heldRefusal(booking, true, connector, byHandUndoRefusalKey(booking.receiptId).scope)
+    const amount = roundQuantity(byHandValue, 2).toFixed(2)
     await reportPostingNotQueued({
       entityType: 'STOCK_ADJUSTMENT',
       entityId: booking.receiptId,
       action: 'return_case_goods_in_undo_journal_not_queued',
       kind: 'return_case_goods_in_undo_journal',
-      posting: `the journal taking back the ${named(booking, original.amount)}`,
+      posting: `the journal taking back the ${named(booking, amount, after.warranty)}`,
       committed: TAKEN_BACK,
-      remedy: 'The journal of this booking was owed and a person has taken it to post by hand, or has marked it handled. If it was posted, post DR Cost of goods sold / CR Inventory by hand.',
+      remedy: `The journal of this booking was owed and a person has taken it to post by hand, or has marked it handled. If it was posted, post DR ${caseCostSideName(after.warranty)} / CR Inventory by hand.`,
       outcome: byHand,
-      metadata: { caseId: booking.caseId, receiptId: booking.receiptId, amount: original.amount, chartConnector: connector },
+      metadata: { caseId: booking.caseId, receiptId: booking.receiptId, amount, chartConnector: connector },
       inTransaction: inTransaction(tx),
     })
   }
@@ -337,9 +356,9 @@ export async function postGoodsInUndoTx(
       entityId: booking.receiptId,
       action: 'return_case_goods_in_undo_journal_not_queued',
       kind: 'return_case_goods_in_undo_journal',
-      posting: `the journal taking back the ${named(booking, figures.amount)}`,
+      posting: `the journal taking back the ${named(booking, figures.amount, after.warranty)}`,
       committed: TAKEN_BACK,
-      remedy: 'Post DR Cost of goods sold / CR Inventory by hand for this booking that was taken back.',
+      remedy: `Post DR ${caseCostSideName(after.warranty)} / CR Inventory by hand for this booking that was taken back.`,
       outcome: outcome,
       metadata: { caseId: booking.caseId, receiptId: booking.receiptId, amount: figures.amount, chartConnector: connector },
       inTransaction: inTransaction(tx),

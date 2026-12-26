@@ -1,8 +1,39 @@
+type ReturnCreditOutcome = {
+  creditNote: unknown
+  suppressedReturnCredit: number
+  severalBills: boolean
+  handEnteredCredit?: boolean
+  earlierUnitsUnpaid?: boolean
+  earlierCreditCounted?: boolean
+}
+
+/** What a hand-entered credit note on the order leaves for Finance to check: IMS cannot tell which units such a note is for. */
+export function handEnteredCreditNotice(credit: ReturnCreditOutcome): string | null {
+  if (!credit.handEnteredCredit) return null
+  const parts = [
+    credit.creditNote
+      ? 'This order has a hand-entered credit note, so the draft supplier credit note covers only this return. IMS cannot tell which units a hand-entered note is for: ask Finance to check the two. If the hand-entered credit note covers these units and is still a draft, discard it and post the return draft. Only if the hand-entered credit note is already posted, leave the return draft unposted.'
+      : null,
+    credit.earlierCreditCounted
+      ? `An earlier return credit on this bill does not say which units it covers, so its amount was taken into account and ${credit.creditNote ? 'the draft is for less than this return alone' : 'no draft was created for this return'}. Ask Finance to check the supplier credit notes.`
+      : null,
+    credit.earlierUnitsUnpaid
+      ? 'Units returned earlier on this order may still need a supplier credit. Ask Finance to check the supplier credit notes.'
+      : null,
+  ].filter((part) => part !== null)
+  return parts.length > 0 ? parts.join(' ') : null
+}
+
 /**
  * What the person who booked a return (or changed a replacement to a credit) is told when the draft supplier credit is
- * missing or short. It is shown to roles that see no amounts, so it names none.
+ * missing or short, or needs checking against a hand-entered note. It is shown to roles that see no amounts, so it names none.
  */
-export function returnCreditNotice(credit: { creditNote: unknown; suppressedReturnCredit: number; severalBills: boolean }): string | null {
+export function returnCreditNotice(credit: ReturnCreditOutcome): string | null {
+  const parts = [missingDraftNotice(credit), handEnteredCreditNotice(credit)].filter((part) => part !== null)
+  return parts.length > 0 ? parts.join(' ') : null
+}
+
+function missingDraftNotice(credit: ReturnCreditOutcome): string | null {
   if (credit.severalBills) {
     return 'No draft supplier credit note was created: this order is billed, over more than one bill, for units it no longer keeps. Ask Finance to check the supplier credit notes and to raise by hand only what is missing.'
   }

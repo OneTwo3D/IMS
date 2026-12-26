@@ -147,7 +147,7 @@ function fullPoFixture() {
     supplier: { id: 's1', name: 'Acme', prepaid: false }, destinationWarehouse: { id: 'w1', name: 'Main' },
     lines: [{
       id: 'l1', productId: 'p1', description: null, notes: null, qty: '10', unitCostForeign: money, unitCostBase: money, discountStr: '5%', discountAmount: money,
-      totalForeign: money, totalBase: money, purchaseUnitId: null, purchaseUnitQty: null, purchaseUnit: null, qtyReceived: '4', qtyReturned: '0', qtyReopened: '0', qtyReplaced: '0', sortOrder: 0,
+      totalForeign: money, totalBase: money, purchaseUnitId: null, purchaseUnitQty: null, purchaseUnit: null, qtyReceived: '4', qtyReturned: '0', qtyReopened: '0', qtyReplaced: '0', qtyClosedShort: '0', qtyClosedBilled: '0', sortOrder: 0,
       expectedDelivery: null, taxRateId: null, taxRate: null, landedUnitCostBase: money, product: productRef,
     }],
     _count: { invoices: 1, returns: 0 },

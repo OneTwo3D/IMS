@@ -21,7 +21,7 @@ function fakeTx(po: { status: PurchaseOrderStatus; lines: FakeLine[]; invoiceLin
       findUnique: async () => ({
         status: po.status,
         reference: 'PO-T',
-        lines: po.lines.map((l) => ({ id: l.id, qty: l.qty, qtyReceived: l.qtyReceived, qtyReopened: 0, qtyReplaced: 0, product: { sku: l.sku } })),
+        lines: po.lines.map((l) => ({ id: l.id, qty: l.qty, qtyReceived: l.qtyReceived, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0, product: { sku: l.sku } })),
         freightCostLines: po.freight ?? [],
         landedCostLinks: [],
         invoices: [{ lines: po.invoiceLines ?? [] }],
@@ -31,6 +31,7 @@ function fakeTx(po: { status: PurchaseOrderStatus; lines: FakeLine[]; invoiceLin
         po.status = data.status
       },
     },
+    landedCostLink: { findMany: async () => [] },
     wmsAsnLineMap: {
       // findLiveAsnBlocks selects `asn`; the landed-quantity loader does not. Same method, two shapes.
       findMany: async (args: { select: Record<string, unknown> }) => {
@@ -126,9 +127,9 @@ test('the supplier-bill hook runs after the facts are read and before the status
 test('computeBilledAheadOfReceipt reports only lines billed beyond what landed, valued at the billed average', () => {
   const rows = computeBilledAheadOfReceipt({
     lines: [
-      { id: 'a', sku: 'SKU-A', landedQty: 60 },
-      { id: 'b', sku: 'SKU-B', landedQty: 10 },
-      { id: 'c', sku: 'SKU-C', landedQty: 0 },
+      { id: 'a', sku: 'SKU-A', landedQty: 60, closedBilledQty: 0 },
+      { id: 'b', sku: 'SKU-B', landedQty: 10, closedBilledQty: 0 },
+      { id: 'c', sku: 'SKU-C', landedQty: 0, closedBilledQty: 0 },
     ],
     invoiceLines: [
       { poLineId: 'a', qtyBilled: 100, totalBase: 500 },

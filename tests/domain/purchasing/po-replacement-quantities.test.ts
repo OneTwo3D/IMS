@@ -36,8 +36,8 @@ import { imsSide } from '@/lib/reconciliation-pack/purchase-order-items'
  * Goods figures count the awaited units; money figures do not.
  */
 const D = (value: number | string) => new Prisma.Decimal(value)
-const ARRIVED = { qty: 10, qtyReceived: 12, qtyReturned: 2, qtyReopened: 2, qtyReplaced: 2 }
-const AWAITED = { qty: 10, qtyReceived: 10, qtyReturned: 2, qtyReopened: 2, qtyReplaced: 0 }
+const ARRIVED = { qty: 10, qtyReceived: 12, qtyReturned: 2, qtyReopened: 2, qtyReplaced: 2, qtyClosedShort: 0, qtyClosedBilled: 0 }
+const AWAITED = { qty: 10, qtyReceived: 10, qtyReturned: 2, qtyReopened: 2, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 }
 
 const landed = (qtyReceived: number) => resolvePurchaseOrderLineLandedQty({ poLineId: 'l1', qtyReceived, wmsAsnLines: [] })
 const outstanding = (line: typeof ARRIVED) => resolvePurchaseOrderLineOutstandingQty({ ...line, landed: landed(line.qtyReceived), poStatus: 'PARTIALLY_RECEIVED' })
@@ -71,7 +71,7 @@ test('money still to pay leaves the awaited units out', () => {
 test('a peg may claim an awaited unit, and not one that has already arrived again', () => {
   const peg = (line: typeof ARRIVED, qty: number) => decidePeg({
     qty: D(qty), salesLineQty: D(10), salesLineRefundedQty: D(0), salesLineAllocated: D(0), salesLineOtherPegRemaining: D(0),
-    purchaseLineQty: D(line.qty), purchaseLineReopened: D(line.qtyReopened), purchaseLineReplaced: D(line.qtyReplaced),
+    purchaseLineQty: D(line.qty), purchaseLineReopened: D(line.qtyReopened), purchaseLineReplaced: D(line.qtyReplaced), purchaseLineClosedShort: D(0), purchaseLineClosedBilled: D(0),
     purchaseLineLanded: D(line.qtyReceived), purchaseLineOtherPegRemaining: D(0),
   }).ok
   assert.equal(peg(AWAITED, 2), true)
@@ -99,12 +99,12 @@ test('billing: the cap, over-billing and the dialog use what is kept', () => {
   for (const line of [ARRIVED, AWAITED]) {
     assert.doesNotThrow(() => validate(line, 10))
     assert.throws(() => validate(line, 11))
-    assert.equal(purchaseBillDialogCap({ qty: line.qty, qtyKept: purchaseOrderLineKeptQty(line).toNumber(), qtyBilled: 0 }, false), 10)
+    assert.equal(purchaseBillDialogCap({ qty: line.qty, qtyKept: purchaseOrderLineKeptQty(line).toNumber(), qtyBilled: 0, qtyClosedShort: 0, qtyClosedBilled: 0 }, false), 10)
   }
   // The same return with no replacement asked for: only 8 may be billed.
   assert.throws(() => validate({ ...AWAITED, qtyReopened: 0 }, 9), /exceeds net received qty 8/)
-  assert.equal(purchaseBillDialogCap({ qty: 10, qtyKept: 12, qtyBilled: 3 }, false), 7, 'an over-received line offers no more than was ordered')
-  assert.equal(purchaseBillDialogCap({ qty: 10, qtyKept: 8, qtyBilled: 3 }, true), 7, 'a prepaid supplier bills up to the ordered quantity')
+  assert.equal(purchaseBillDialogCap({ qty: 10, qtyKept: 12, qtyBilled: 3, qtyClosedShort: 0, qtyClosedBilled: 0 }, false), 7, 'an over-received line offers no more than was ordered')
+  assert.equal(purchaseBillDialogCap({ qty: 10, qtyKept: 8, qtyBilled: 3, qtyClosedShort: 0, qtyClosedBilled: 0 }, true), 7, 'a prepaid supplier bills up to the ordered quantity')
 
   const over = (line: typeof ARRIVED) => computePurchaseOrderOverBilling({
     lines: [poLine(line)],
@@ -170,14 +170,14 @@ test('the reconciliation with Qoblex compares ordinary units', () => {
   const side = (line: typeof ARRIVED) => {
     const result = imsSide([{
       id: 'po', reference: 'X-PO-1', status: 'PARTIALLY_RECEIVED', currency: 'GBP', createdAt: '2026-03-01T10:00:00.000Z', discount: '0',
-      lines: [{ id: 'l1', sku: 'SKU', qty: String(line.qty), qtyReceived: String(line.qtyReceived), qtyReopened: String(line.qtyReopened), qtyReplaced: String(line.qtyReplaced), unitCostBase: '5' }],
+      lines: [{ id: 'l1', sku: 'SKU', qty: String(line.qty), qtyReceived: String(line.qtyReceived), qtyReopened: String(line.qtyReopened), qtyReplaced: String(line.qtyReplaced), qtyClosedShort: '0', qtyClosedBilled: '0', unitCostBase: '5' }],
     }], 'X-')
     assert.ok(result.ok)
     return [...result.orders.values()][0]!.lines.get('SKU')!.outstanding.toString()
   }
   assert.equal(side(ARRIVED), '0')
   assert.equal(side(AWAITED), '0')
-  assert.equal(side({ ...ARRIVED, qtyReceived: 10, qtyReplaced: 0 }), '0')
+  assert.equal(side({ ...ARRIVED, qtyReceived: 10, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 }), '0')
 })
 
 const NOW = () => new Date('2026-06-01T00:00:00.000Z')

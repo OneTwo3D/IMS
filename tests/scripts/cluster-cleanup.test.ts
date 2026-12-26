@@ -141,6 +141,10 @@ test('the watchdog removes the directory of a stopped postmaster that is left as
   assert.deepEqual(await runWatchdogOver(EXITS_SOON), { state: 'Z', removed: true })
 })
 
+test('the watchdog waits for a postmaster that ends shortly after its pid file is gone', async () => {
+  assert.deepEqual(await runWatchdogOver('sleep 3'), { state: 'S', removed: true })
+})
+
 test('the watchdog keeps the directory while the process named by the pid file is still running', async () => {
   assert.deepEqual(await runWatchdogOver('sleep 60'), { state: 'S', removed: false })
 })

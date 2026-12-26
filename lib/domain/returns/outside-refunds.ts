@@ -1,0 +1,161 @@
+/**
+ * REFUNDS MADE OUTSIDE A RETURN CASE, AND WHAT CASES STILL OWE. One unit, and one sum of money, is paid back once.
+ *
+ * An operator's refund of the order may take only what no approved case still claims (`operatorRefundBesideCases`). A
+ * refund that has already happened (a shop refund, a chargeback, an order amendment) is always recorded; where it takes
+ * what a case claims, the case gets a question, and the units it gave back are marked on the case so they are not paid
+ * again (`recordRefundBesideCases`). Both run inside the refund's transaction, under the order lock.
+ */
+import type { Prisma } from '@/app/generated/prisma/client'
+import { toDecimal } from '@/lib/domain/math/decimal'
+import { readOrderLineUnits } from '@/lib/domain/returns/availability'
+import { coverRows, type CaseCover } from '@/lib/domain/returns/case-cover'
+import { restageReturnCase } from '@/lib/domain/returns/stage'
+
+type Tx = Prisma.TransactionClient
+
+export const REFUNDED_OUTSIDE_QUESTION = 'refunded_outside'
+
+/** `bookedUnshippedQty`: how many of the row's units the refund takes from those not yet sent. */
+export type BesideRow = { lineId?: string | null; qty: number; totalForeign?: number | null; totalBase: number; lineKind?: string | null; bookedUnshippedQty: number }
+
+const number = (value: unknown): number => toDecimal((value ?? 0) as never).toNumber()
+
+async function readClaims(tx: Tx, orderId: string, exceptRefundId?: string) {
+  const cases = await tx.returnCase.findMany({
+    where: { orderId, decidedAt: { not: null }, rejectedAt: null, withdrawnAt: null, stage: { not: 'CLOSED' } },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    select: {
+      id: true, number: true, openQuestion: true,
+      lines: { select: { id: true, salesOrderLineId: true, route: true, approvedQty: true, notArrivedQty: true, agreedNet: true } },
+      amounts: { select: { kind: true, salesOrderLineId: true, agreedNet: true, refundId: true } },
+      refunds: { where: { deletedAt: null }, select: { id: true } },
+    },
+  })
+  if (cases.length === 0) return null
+  const order = await tx.salesOrder.findUniqueOrThrow({
+    where: { id: orderId },
+    select: {
+      shippingForeign: true, fxRateToBase: true,
+      lines: { select: { id: true, qty: true, totalForeign: true } },
+      refunds: {
+        where: { deletedAt: null, ...(exceptRefundId ? { id: { not: exceptRefundId } } : {}) },
+        select: { returnCaseCover: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, qty: true, paidForQty: true, totalForeign: true, bookedUnshippedQty: true } } },
+      },
+    },
+  })
+  const prior = order.refunds.flatMap((refund) => refund.lines)
+  // Units of a case that refunds have already given back: its own rows, and the parts refunds made elsewhere covered.
+  const answered = [...prior.filter((row) => row.returnCaseLineId), ...coverRows(order.refunds)]
+  const orderLines = new Map(order.lines.map((line) => [line.id, line]))
+  const open = cases.map((found) => ({
+    ...found,
+    units: found.lines.flatMap((line) => {
+      const paid = answered.filter((row) => row.returnCaseLineId === line.id).reduce((sum, row) => sum + (number(row.qty) || number(row.paidForQty)), 0)
+      const units = number(line.approvedQty) - paid - number(line.notArrivedQty)
+      const orderLine = orderLines.get(line.salesOrderLineId)
+      if (!(units > 0) || !line.route || !orderLine) return []
+      const money = line.agreedNet !== null
+        ? (number(line.agreedNet) * units) / number(line.approvedQty)
+        : (number(orderLine.totalForeign) * units) / number(orderLine.qty)
+      return [{ caseLineId: line.id, salesOrderLineId: line.salesOrderLineId, route: line.route, units, money }]
+    }),
+    owedAmounts: found.amounts.filter((amount) => !found.refunds.some((refund) => refund.id === amount.refundId)),
+  }))
+  return { cases: open, prior, order, orderLines, sent: await readOrderLineUnits(tx, orderId) }
+}
+
+type Claims = NonNullable<Awaited<ReturnType<typeof readClaims>>>
+
+/** The cases whose claims these refund rows would eat into, and whether it is the money over the whole order. */
+function overlaps(claims: Claims, rows: readonly BesideRow[], stillRefundableBase: number): Claims['cases'] {
+  const fx = number(claims.order.fxRateToBase) || 1
+  const sold = rows.filter((row) => row.lineKind !== 'discount')
+  const found = new Set<string>()
+  const foreignOf = (row: BesideRow) => row.totalForeign ?? row.totalBase * fx
+  for (const [lineId, line] of claims.orderLines) {
+    const mine = sold.filter((row) => row.lineId === lineId && row.lineKind !== 'shipping')
+    if (mine.length === 0) continue
+    const before = claims.prior.filter((row) => row.salesOrderLineId === lineId && row.lineKind !== 'shipping')
+    const claimants = claims.cases.filter((entry) => entry.units.some((unit) => unit.salesOrderLineId === lineId) || entry.owedAmounts.some((amount) => amount.salesOrderLineId === lineId))
+    const claimedUnits = claimants.flatMap((entry) => entry.units).filter((unit) => unit.salesOrderLineId === lineId).reduce((sum, unit) => sum + unit.units, 0)
+    const claimedMoney = claimants.flatMap((entry) => entry.units).filter((unit) => unit.salesOrderLineId === lineId).reduce((sum, unit) => sum + unit.money, 0)
+      + claimants.flatMap((entry) => entry.owedAmounts).filter((amount) => amount.salesOrderLineId === lineId).reduce((sum, amount) => sum + number(amount.agreedNet), 0)
+    const units = mine.reduce((sum, row) => sum + row.qty, 0)
+    const money = mine.reduce((sum, row) => sum + foreignOf(row), 0)
+    const freeUnits = number(line.qty) - before.reduce((sum, row) => sum + (number(row.qty) || number(row.paidForQty)), 0) - claimedUnits
+    const freeMoney = number(line.totalForeign) - before.reduce((sum, row) => sum + number(row.totalForeign), 0) - claimedMoney
+    // A "do not send" claims units still to send, a "comes back" sent ones: a refund takes one kind or the other.
+    const shipped = number(claims.sent.get(lineId)?.shipped)
+    const claimedOf = (route: string) => claimants.flatMap((entry) => entry.units).filter((unit) => unit.salesOrderLineId === lineId && unit.route === route).reduce((sum, unit) => sum + unit.units, 0)
+    const unsentPart = mine.reduce((sum, row) => sum + Math.min(row.qty, row.bookedUnshippedQty), 0)
+    const unsentFree = number(line.qty) - shipped - before.reduce((sum, row) => sum + number(row.bookedUnshippedQty), 0) - claimedOf('CANCEL')
+    const takesClaimed = (claimedOf('CANCEL') > 0 && unsentPart > unsentFree + 1e-9)
+      || (claimedOf('RETURN') > 0 && units - unsentPart > shipped - before.reduce((sum, row) => sum + Math.max(0, number(row.qty) - number(row.bookedUnshippedQty)), 0) - claimedOf('RETURN') + 1e-9)
+    if (takesClaimed || (units > 0 && units > freeUnits + 1e-9) || (money > 0 && money > freeMoney + 0.005)) for (const entry of claimants) found.add(entry.id)
+  }
+  const shipping = sold.filter((row) => row.lineKind === 'shipping').reduce((sum, row) => sum + foreignOf(row), 0)
+  if (shipping > 0) {
+    const claimants = claims.cases.filter((entry) => entry.owedAmounts.some((amount) => amount.kind === 'SHIPPING'))
+    const claimed = claimants.flatMap((entry) => entry.owedAmounts).filter((amount) => amount.kind === 'SHIPPING').reduce((sum, amount) => sum + number(amount.agreedNet), 0)
+    const paid = claims.prior.filter((row) => row.lineKind === 'shipping').reduce((sum, row) => sum + number(row.totalForeign), 0)
+    if (shipping > number(claims.order.shippingForeign) - paid - claimed + 0.005) for (const entry of claimants) found.add(entry.id)
+  }
+  // The order as a whole: what is left must still cover what the cases owe.
+  const claimedAll = claims.cases.reduce((sum, entry) => sum + entry.units.reduce((s, unit) => s + unit.money, 0) + entry.owedAmounts.reduce((s, amount) => s + number(amount.agreedNet), 0), 0)
+  const total = rows.reduce((sum, row) => sum + row.totalBase, 0)
+  if (claimedAll > 0 && total > stillRefundableBase - claimedAll / fx + 0.005) {
+    for (const entry of claims.cases) if (entry.units.length > 0 || entry.owedAmounts.length > 0) found.add(entry.id)
+  }
+  return claims.cases.filter((entry) => found.has(entry.id))
+}
+
+/** An operator's refund of the order: a plain sentence when it would pay what a return case already owes, else null. */
+export async function operatorRefundBesideCases(tx: Tx, orderId: string, rows: readonly BesideRow[], stillRefundableBase: number): Promise<string | null> {
+  const claims = await readClaims(tx, orderId)
+  if (!claims) return null
+  const hit = overlaps(claims, rows, stillRefundableBase)
+  if (hit.length === 0) return null
+  return `Return case ${hit.map((entry) => entry.number).join(', ')} already claims some of these units or this money. Refund them from the case, or refund less here.`
+}
+
+/** A refund that has already happened was recorded: mark what it covered on the cases, and ask where it took what they claim. */
+export async function recordRefundBesideCases(
+  tx: Tx,
+  params: { orderId: string; refundId: string; lines: ReadonlyArray<BesideRow & { id: string }>; stillRefundableBase: number },
+): Promise<void> {
+  const claims = await readClaims(tx, params.orderId, params.refundId)
+  if (!claims) return
+  const hit = overlaps(claims, params.lines, params.stillRefundableBase)
+  if (hit.length === 0) return
+  const fx = number(claims.order.fxRateToBase) || 1
+  const units = hit.flatMap((entry) => entry.units)
+  const cover: CaseCover[] = []
+  for (const row of params.lines) {
+    if (!row.lineId || !(row.qty > 0) || row.lineKind === 'shipping') continue
+    // Units never sent answer a "do not send"; sent units answer a "comes back".
+    const unsent = Math.min(Math.max(row.bookedUnshippedQty, 0), row.qty)
+    for (const [route, portion] of [['CANCEL', unsent], ['RETURN', row.qty - unsent]] as const) {
+      let left = portion
+      for (const unit of units) {
+        if (!(left > 1e-9)) break
+        if (unit.salesOrderLineId !== row.lineId || unit.route !== route || !(unit.units > 0)) continue
+        const take = Math.min(left, unit.units)
+        left -= take
+        unit.units -= take
+        // A row that one claim takes whole is marked as that case's; anything else is recorded on the refund.
+        if (take === row.qty) {
+          await tx.salesOrderRefundLine.update({ where: { id: row.id }, data: { returnCaseLineId: unit.caseLineId, ...(route === 'RETURN' ? { paidForQty: row.qty } : {}) } })
+        } else {
+          const foreign = ((row.totalForeign ?? row.totalBase * fx) * take) / row.qty
+          cover.push({ caseLineId: unit.caseLineId, salesOrderLineId: row.lineId, route, qty: String(take), foreign: foreign.toFixed(4) })
+        }
+      }
+    }
+  }
+  if (cover.length > 0) await tx.salesOrderRefund.update({ where: { id: params.refundId }, data: { returnCaseCover: cover } })
+  for (const entry of hit) {
+    if (!entry.openQuestion) await tx.returnCase.update({ where: { id: entry.id }, data: { openQuestion: REFUNDED_OUTSIDE_QUESTION } })
+    await restageReturnCase(tx, entry.id, { code: REFUNDED_OUTSIDE_QUESTION, now: new Date(), data: { refundId: params.refundId } })
+  }
+}

@@ -69,7 +69,7 @@ When the parcel arrives, open the case and use **Goods coming back**. Each line 
 **Booking goods in does not refund the customer.** The refund is a separate step.
 
 - Stock enters the warehouse at the cost at which it left, and the books get one entry, dated today: stock up, cost of goods sold down. A warranty replacement's cost goes back to the warranty account.
-- For goods on an order that has not been invoiced yet, cost of goods sold does not hold their cost, so the nightly batch makes the entry once the order is invoiced.
+- For goods on an order that has not been invoiced yet, cost of goods sold does not hold their cost, so the nightly batch makes the entry once the order is invoiced. The case says so in a grey note; nothing needs doing. If someone takes that entry to post by hand (Integrations, Exceptions) and the batch runs while they hold it, the batch leaves it for good: it has to be posted by hand, even if the claim is released, and the case shows it in red. If the booking is taken back while such an entry is held, the entry says that nothing is owed for it; mark it handled to close it.
 - **Scrap** records that the units came back. Nothing enters stock and their cost stays in cost of goods sold. The page asks you to confirm.
 - Booking more than was approved asks you to confirm, and needs permission to adjust stock. You can never book more than was sent and has not come back already.
 - If IMS has no record of what a unit cost when it left, it uses the average cost. Someone who may adjust stock can enter a unit cost instead; a cost of 0 has to be confirmed.
@@ -79,9 +79,11 @@ When the parcel arrives, open the case and use **Goods coming back**. Each line 
 
 **Never arrived** records units that will not come, with a reason. Nothing moves and nothing is posted. **Proof of sending** records the day the customer showed they had sent the goods; for a withdrawal the refund is then due no earlier than that day.
 
+Units recorded as never arriving can still be booked if they turn up: enter how many and book them in as usual. Up to the approved quantity this needs no further permission.
+
 If goods arrive after the case was closed, or after they were recorded as never arriving, the case says so and waits until someone presses **This has been dealt with**.
 
-If an accounting entry is still owed or was refused, the case shows what to do. The stock is booked all the same.
+If an accounting entry is still owed or was refused, the case shows what to do in red. The stock is booked all the same. Where taking a booking back leaves something to post by hand, the reminder names only the part that was claimed or marked as posted by hand.
 
 ### What booking in changes elsewhere
 

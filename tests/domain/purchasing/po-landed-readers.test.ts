@@ -43,7 +43,7 @@ const CASES: Array<[string, number, number, number, number, number, number]> = [
   ['over-received', 12, 0, 0, 0, 12, 0],
 ]
 const lineRows = CASES.map(([name, qtyReceived, qtyReturned], index) => ({
-  id: name, productId: `p${index}`, qty: '10', qtyReceived: String(qtyReceived), qtyReturned: String(qtyReturned), qtyReopened: '0', qtyReplaced: '0',
+  id: name, productId: `p${index}`, qty: '10', qtyReceived: String(qtyReceived), qtyReturned: String(qtyReturned), qtyReopened: '0', qtyReplaced: '0', qtyClosedShort: '0', qtyClosedBilled: '0',
   unitCostForeign: '1', unitCostBase: '1', totalForeign: '10', totalBase: '10', landedUnitCostBase: null, discountAmount: '0', sortOrder: index,
   product: { sku: name, name, type: 'SIMPLE', wmsProductLinks: [] },
 }))
@@ -77,6 +77,17 @@ test('order page: qtyArrived, qtyNotArrived and qtyToReceive follow the landed r
     )
     assert.equal(calls.filter((c) => c === 'wmsAsnLineMap.findMany').length, 1, 'one read for all lines')
   }
+})
+
+test('order page: units closed as missing are no longer still to arrive or to receive', async () => {
+  const { getPurchaseOrder } = await import('@/app/actions/purchase-orders')
+  const closed = lineRows.map((line) => (line.id === 'nothing' ? { ...line, qtyClosedShort: '3' } : line.id === 'partly sync-booked' ? { ...line, qtyClosedShort: '3' } : line))
+  fixtures = { purchaseOrder: { findUnique: () => ({ ...order('PARTIALLY_RECEIVED'), lines: closed }) }, wmsAsnLineMap: { findMany: () => asnRows } }
+  const detail = await getPurchaseOrder('po1')
+  const of = (sku: string) => { const l = detail!.lines.find((line) => line.sku === sku)!; return [l.qtyNotArrived, l.qtyToReceive, l.qtyClosedShort] }
+  assert.deepEqual(of('nothing'), [7, 7, 3])
+  assert.deepEqual(of('partly sync-booked'), [0, 0, 3])
+  assert.deepEqual(of('sync-booked'), [6, 6, 0])
 })
 
 test('Mintsoft ASN panel: a line the stock sync booked in full is neither outstanding nor unmapped', async () => {

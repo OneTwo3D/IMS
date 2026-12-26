@@ -90,6 +90,7 @@ const RECEIVED_FIELDS: FieldDef[] = [
   { key: 'supplierName', label: 'Supplier', type: 'text' }, { key: 'grnReference', label: 'GRN', type: 'text' },
   { key: 'sku', label: 'SKU', type: 'text' }, { key: 'warehouseCode', label: 'Warehouse', type: 'text' },
   { key: 'qtyReceived', label: 'Qty', type: 'number' }, { key: 'status', label: 'Status', type: 'text' },
+  { key: 'qtyReplacement', label: 'Of which replacement', type: 'number' },
   { key: 'totalBase', label: 'Amount', type: 'number' }, { key: 'landedUnitCostBase', label: 'Landed Cost', type: 'number' },
   { key: 'unitCostBase', label: 'Unit Cost', type: 'number' }, { key: 'receivedAt', label: 'Received', type: 'text' },
 ]
@@ -172,7 +173,7 @@ const SAVED_VIEW_TAB_PREFIX = 'po_'
 
 const DEFAULT_COLS: Record<Tab, string[]> = {
   products: ['sku', 'name', 'type', 'barcode', 'mpn', 'supplierName', 'qtyOrdered', 'qtyReceived', 'totalBase', 'avgUnitCostBase', 'incomingQty', 'poCount', 'createdAt'],
-  received: ['productName', 'poReference', 'supplierName', 'grnReference', 'sku', 'warehouseCode', 'qtyReceived', 'status', 'totalBase', 'landedUnitCostBase', 'unitCostBase', 'receivedAt'],
+  received: ['productName', 'poReference', 'supplierName', 'grnReference', 'sku', 'warehouseCode', 'qtyReceived', 'qtyReplacement', 'status', 'totalBase', 'landedUnitCostBase', 'unitCostBase', 'receivedAt'],
   bills: ['poReference', 'supplierName', 'invoiceNumber', 'productName', 'sku', 'qtyBilled', 'invoiceDate', 'status', 'totalForeign', 'totalBase', 'supplierInvoiceUrl'],
   aging: ['supplierName', 'grossAmount', 'discounts', 'refunds', 'netAmount', 'landedCosts', 'tax', 'totalAmount', 'billedAmount', 'billedWithPaymentMarker', 'billedWithoutPaymentMarker', 'creditedAmount', 'dueAmount', 'billedWithoutPaymentMarker0_30', 'billedWithoutPaymentMarker31_60', 'billedWithoutPaymentMarker61_90', 'billedWithoutPaymentMarker91plus'],
   details: ['productName', 'reference', 'sku', 'barcode', 'mpn', 'type', 'supplierName', 'status', 'qty', 'totalBase', 'createdAt'],
@@ -344,7 +345,9 @@ export function PurchaseStatsClient({ products, received, bills, aging, details,
       if (key === 'totalBase') return <span className="tabular-nums text-xs font-mono">{fmtBase(v)}</span>
       if (key === 'landedUnitCostBase') return <span className="tabular-nums text-xs font-mono text-muted-foreground">{v > 0 ? fmtBase(v) : '—'}</span>
       if (key === 'unitCostBase') return <span className="tabular-nums text-xs font-mono">{fmtBase(v)}</span>
-      if (key === 'qtyReceived') return <span className="tabular-nums text-xs font-medium">{v}</span>
+      // Marked here as well as in its own column, which a saved view may not show.
+      if (key === 'qtyReceived') return <span className="tabular-nums text-xs font-medium">{v}{row.qtyReplacement > 0 && <span className="ml-1 inline-flex rounded-full border px-1.5 text-[10px] font-medium bg-blue-100 text-blue-800 border-blue-200" title="Free replacement for returned goods: not counted in the amount">{row.qtyReplacement >= v ? 'Replacement' : `${row.qtyReplacement} replacement`}</span>}</span>
+      if (key === 'qtyReplacement') return <span className="tabular-nums text-xs">{v > 0 ? v : '—'}</span>
       if (key === 'receivedAt') return <span className="text-xs text-muted-foreground">{fmtDate(v)}</span>
     }
     if (tabKey === 'bills') {

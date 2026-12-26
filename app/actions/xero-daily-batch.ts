@@ -2,6 +2,7 @@
 
 import { Prisma } from '@/app/generated/prisma/client'
 import {
+  findNeverReleasableOrderIds,
   findNothingToShipOrderIds,
   NO_SHIPMENT_RELEASABLE_ORDER_WHERE,
   NO_SHIPMENT_RELEASE_ORDER_WHERE,
@@ -270,8 +271,9 @@ type PreviewBResult = { revenue: number; cogs: Decimal }
 
 async function computePreview(): Promise<DailyBatchPreview> {
   // --- A1: paid orders awaiting revenue deferral ---
+  const neverReleasable = await findNeverReleasableOrderIds(db, A1_PAID_ORDER_WHERE)
   const a1Orders = await db.salesOrder.findMany({
-    where: A1_PAID_ORDER_WHERE,
+    where: neverReleasable.length > 0 ? { ...A1_PAID_ORDER_WHERE, id: { notIn: neverReleasable } } : A1_PAID_ORDER_WHERE,
     select: {
       id: true,
       orderNumber: true,

@@ -52,6 +52,8 @@ type PoLineInput = {
   qtyReturned: DecimalInput
   qtyReopened: PoLineQty
   qtyReplaced: PoLineQty
+  qtyClosedShort: PoLineQty
+  qtyClosedBilled: PoLineQty
 }
 
 type InvoiceInput = {
@@ -102,7 +104,8 @@ export function computePrepaidReconciliation(input: {
     // user to "chase the delivery" for goods they deliberately sent back.
     // A replacement that arrives is the same unit arriving a second time, so it is not counted again.
     const everReceived = purchaseOrderLineOrdinaryLandedQty(poLine, toDecimal(poLine.qtyReceived))
-    const shortfall = subtractMoney(billed.qty, everReceived)
+    // Billed units closed as never arriving are settled by that closing: nothing is left to chase for them.
+    const shortfall = subtractMoney(subtractMoney(billed.qty, everReceived), toDecimal(poLine.qtyClosedBilled))
     // Under-billed (a balancing bill may be due) is about goods KEPT beyond what
     // was billed, so it nets returns: returned goods don't need billing. Using
     // ever-received here would wrongly flag "final bill due" for returned goods.

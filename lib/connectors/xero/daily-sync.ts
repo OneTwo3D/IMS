@@ -103,7 +103,7 @@ import { GRIR_BALANCE_SOURCE_TYPES } from '@/lib/domain/accounting/grir-subledge
 import { buildGrirReclassJournal, buildGrirReclassReferenceId, grirAccountMappingRefusal, netGrirMovements } from '@/lib/domain/accounting/grir-reclass-journal'
 import { resolveWarrantyCostAccount, warrantyCostOfShipment } from '@/lib/domain/accounting/warranty-coupons'
 import { warnUncreditedInTransitReturns } from '@/lib/domain/accounting/uncredited-in-transit-returns'
-import { loadUnjournaledReturnCredits, recordCaseBatchCredit, unjournaledCreditKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
+import { loadUnjournaledReturnCredits, readCaseCreditOrderIds, readReturnCreditsToRebuild, recordCaseBatchCredit, restateTakenBackCaseEntries, unjournaledCreditKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
 import { clampRecreateWindowToCutoff, recreateRetentionWindow } from '@/lib/domain/accounting/daily-batch-retention'
 import { dailyBatchReferenceDate } from '@/lib/domain/accounting/daily-batch-reference'
 import { isOperatorAssertedSettlement } from '@/lib/domain/accounting/sync-row-settlement'
@@ -117,7 +117,7 @@ import {
 } from '@/lib/domain/accounting/daily-batch-reference'
 import { resolveScheduledDailyBatchSweep } from '@/lib/domain/accounting/daily-batch-sweep-schedule'
 import { INVOICE_BASIS_REDEFER_WHERE, INVOICE_BASIS_UNWIND_OWED_WHERE, UNPAID_INVOICE_BASIS_A1_WHERE, deferralAnchorDay, deferralJournalsThatMayHavePosted, findProvenInvoiceBasisCandidates, findProvenRedeferrals, invoiceBasisIdsInBatchOrder, openInvoiceBasisDeferral, readInvoiceBasisDeferralSwitch, unwindRefusalAllocatedDebitNote, unwindReversesAllocatedDebit, type InvoiceBasisProof } from '@/lib/domain/accounting/invoice-basis-deferral'
-import { recordNoShipmentReleases } from '@/lib/domain/accounting/no-shipment-release'
+import { findNeverReleasableOrderIds, recordNoShipmentReleases } from '@/lib/domain/accounting/no-shipment-release'
 import { calculateCoverageByLine } from '@/lib/products/fulfillment-coverage'
 import { isFullyShippedTerminalStatus, recognizeShipmentRevenue } from '@/lib/domain/accounting/revenue-recognition'
 import {
@@ -1950,6 +1950,18 @@ export async function recreateMissingDailyBatchLogs(
       if (inventoryRestore !== 0) lines.push(inventoryRestore > 0 ? { accountCode: settings.xero_inventory_account, description: restoreDescription, debit: inventoryRestore } : { accountCode: settings.xero_inventory_account, description: restoreDescription, credit: -inventoryRestore })
     }
     await rebuildOrReport('DAILY_BATCH_GROUP_B', referenceId, date, async (tx) => {
+      // Stock that came back before the shipment was journaled (refunds, return case bookings) was credited in this journal: again here.
+      const shipmentIds = summary.shipments.map((shipment) => shipment.id)
+      await lockSalesOrders(tx, await readCaseCreditOrderIds(tx, shipmentIds))
+      const returned = await readReturnCreditsToRebuild(tx, shipmentIds)
+      const returnedTotal = round2(returned.amount.toNumber())
+      const returnedWarranty = Math.min(round2(returned.warrantyAmount.toNumber()), returnedTotal)
+      const returnedLines: JournalLinePayload[] = []
+      if (returnedTotal > 0) {
+        returnedLines.push({ accountCode: settings.xero_inventory_account, description: `Returned before journaled — ${summary.shipmentCount} shipment(s)`, debit: returnedTotal })
+        if (round2(returnedTotal - returnedWarranty) > 0) returnedLines.push({ accountCode: settings.xero_cogs_account, description: `Returned before journaled — ${summary.shipmentCount} shipment(s)`, credit: round2(returnedTotal - returnedWarranty) })
+        if (returnedWarranty > 0) returnedLines.push({ accountCode: resolveWarrantyCostAccount(settings.xero_warranty_cost_account), description: `Returned before journaled (warranty) — ${summary.shipmentCount} shipment(s)`, credit: returnedWarranty, _warranty: true } as JournalLinePayload)
+      }
       await createPendingSyncLog(tx, {
         type: 'DAILY_BATCH_GROUP_B',
         referenceId,
@@ -1958,7 +1970,7 @@ export async function recreateMissingDailyBatchLogs(
           date,
           reference: `Shipment COGS ${date}`,
           narration: `Recreated shipment batch: ${summary.shipmentCount} shipment(s), revenue £${round2(summary.revenue).toFixed(2)}, COGS £${round2(summary.cogs).toFixed(2)}`,
-          lines,
+          lines: [...lines, ...returnedLines],
           _postingMode: 'submitted',
           _recreatedFromStage: true,
         },
@@ -2549,6 +2561,8 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
     // o3d-o97 r6: a batch the sweep REFUSED to rebuild (its only log is cancelled, which does not
     // establish that the journal never reached the ledger) is reported on the run rather than
     // skipped silently — it is the one outcome where a human has to decide whether to re-post.
+    // Wording only: it must never stop the run.
+    await restateTakenBackCaseEntries(db).catch((error) => console.warn('xero: could not restate entries of taken-back return bookings', error))
     result.errors.push(...await recreateMissingDailyBatchLogs(settings, baseCurrency, negativeBasisRefusals, lockDate))
 
   /** Said once per order: the batch skips it every night and the warning stays in the activity log. */
@@ -3612,8 +3626,9 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
     // The reports count an order once it carries an invoice, paid or not, and accept a Xeroom-era
     // invoice number. This batch decides what IMS itself must post, so it needs a PAID order whose
     // invoice IMS posted (accountingInvoiceId). The two differ on purpose; do not unify them.
+    const neverReleasable = await findNeverReleasableOrderIds(db, A1_PAID_ORDER_WHERE)
     const orderWindow = takeDailyBatchWindow(await db.salesOrder.findMany({
-      where: A1_PAID_ORDER_WHERE,
+      where: neverReleasable.length > 0 ? { ...A1_PAID_ORDER_WHERE, id: { notIn: neverReleasable } } : A1_PAID_ORDER_WHERE,
       select: A1_ORDER_SELECT,
       orderBy: A1_PAID_ORDER_SELECTION_ORDER,
       take: batchLimit + 1,

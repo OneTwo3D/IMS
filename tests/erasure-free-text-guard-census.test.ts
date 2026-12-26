@@ -83,7 +83,15 @@ const WRITERS: Record<string, Record<string, number>> = {
     // in `accounting_warning` (one of the trigger's guarded columns): no customer text.
     'lib/domain/sales/refund-service.ts': 13,
     // A refund that waits for its payment: the service writes its held entries (journal lines naming the order number, order stamps); settlement corrects its amounts, and `markRefundSettledTx` stamps the payment with a fixed warning. No customer text.
-    'lib/domain/sales/refund-held-entries.ts': 1, 'lib/domain/sales/refund-settlement.ts': 1,
+    'lib/domain/sales/refund-held-entries.ts': 1,
+    // Settlement corrects a waiting refund's amounts and stores the payment reference typed by the operator, which is dropped when the order has been erased.
+    'lib/domain/sales/refund-settlement.ts': 2,
+    // Links a refund requested from a return case to that case (an id): not a free-text column; pinned all the same.
+    'lib/domain/returns/case-refund.ts': 1,
+    // Records which parts of a refund made outside a case answer its lines (ids, units, money): no customer text.
+    'lib/domain/returns/outside-refunds.ts': 1,
+    // A withdrawn request is soft-deleted with a fixed reason text and zeroed amounts: no customer text.
+    'lib/domain/returns/case-refund-withdraw.ts': 1,
     // Stamps `stockCorrectionQueuedAt`, a timestamp: not a free-text column, so the trigger is irrelevant to it; pinned all the same.
     'lib/connectors/woocommerce/sync/refund-stock-correction.ts': 1,
     // Stamps `deferralAdjustmentRef`, a daily-batch journal reference: not a free-text column, so the trigger is irrelevant to it; pinned all the same.

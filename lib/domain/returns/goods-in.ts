@@ -18,7 +18,7 @@ import { Prisma } from '@/app/generated/prisma/client'
 import { getAccountingSettings, type AccountingSettings } from '@/lib/accounting'
 import { cogsEntryDataFromConsumed, getAverageUnitCost, getHistoricalAverageUnitCost, lockStockLevelRow } from '@/lib/cost-layers'
 import { db } from '@/lib/db'
-import { readCaseBatchCredit } from '@/lib/domain/accounting/unjournaled-return-cogs'
+import { readCaseBatchCredit, readCaseUncostedValue } from '@/lib/domain/accounting/unjournaled-return-cogs'
 import { isStockTrackedProductType } from '@/lib/domain/inventory/backorder-policy'
 import { logStockSideEffectFailure } from '@/lib/domain/inventory/stock-adjustment-followups'
 import { roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
@@ -439,6 +439,7 @@ export async function reverseReturnReceipt(
     const posting = await postGoodsInUndoTx(tx, { receiptId: receipt.id, caseId, caseNumber: returnCase.number, sku: product.sku, now }, record.posting, {
       // What the daily batch has since credited for units it had not costed when they were booked.
       batchCredit: readCaseBatchCredit(receipt.unitCosts),
+      uncostedValue: readCaseUncostedValue(receipt.unitCosts),
       warranty,
       settings,
     })

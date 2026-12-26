@@ -1,3 +1,4 @@
+import { receiveCompletedFreightForGoodsOrders } from '@/lib/domain/purchasing/linked-freight-receipt'
 import { asnHasReceiptEvidence, readAlignUpReceiptEvidenceEnabled } from '@/lib/connectors/mintsoft/settings/align-up-receipt-evidence'
 import { reconcileLandedFloorCogsForWmsTx, reportLandedFloorCogsResults, type LandedFloorCogsResult } from '@/lib/domain/purchasing/landed-floor-cogs'
 import { alignmentThresholdsKey } from '@/lib/domain/wms/alignment-dry-run'
@@ -655,11 +656,11 @@ async function resolveOpenDiscrepancies(binding: SyncBinding, productId: string 
 async function outstandingPurchaseLineQty(lineId: string): Promise<number> {
   const poLine = await db.purchaseOrderLine.findUnique({
     where: { id: lineId },
-    select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, po: { select: { status: true } } },
+    select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true, po: { select: { status: true } } },
   })
   if (!poLine) return 0
   return requirePoLineOutstandingQty(
-    await loadPurchaseOrderLineOutstandingQty(db, [{ id: poLine.id, qty: poLine.qty, qtyReopened: poLine.qtyReopened, qtyReplaced: poLine.qtyReplaced, qtyReceived: poLine.qtyReceived, poStatus: poLine.po.status }]),
+    await loadPurchaseOrderLineOutstandingQty(db, [{ id: poLine.id, qty: poLine.qty, qtyReopened: poLine.qtyReopened, qtyReplaced: poLine.qtyReplaced, qtyClosedShort: poLine.qtyClosedShort, qtyClosedBilled: poLine.qtyClosedBilled, qtyReceived: poLine.qtyReceived, poStatus: poLine.po.status }]),
     poLine.id,
   ).ordinary.toNumber()
 }
@@ -1069,6 +1070,8 @@ async function getAlignmentCandidateLines(
         qtyReceived: true,
         qtyReopened: true,
         qtyReplaced: true,
+        qtyClosedShort: true,
+        qtyClosedBilled: true,
         po: {
           select: {
             reference: true,
@@ -1538,6 +1541,7 @@ async function loadAlignmentPurchaseLineCost(
               id: true,
               productId: true,
               qty: true,
+              qtyClosedShort: true,
               unitCostBase: true,
               totalBase: true,
               landedUnitCostBase: true,
@@ -1583,6 +1587,7 @@ async function loadAlignmentPurchaseLineCost(
     lines: poLine.po.lines.map((line) => ({
       id: line.id,
       qty: line.qty,
+      qtyClosedShort: line.qtyClosedShort,
       unitCostBase: line.unitCostBase,
       totalBase: line.totalBase,
       landedUnitCostBase: line.landedUnitCostBase,
@@ -1654,7 +1659,7 @@ export async function alignmentPurchaseOrderIds(
   if (withRoom.length === 0) return []
   const lines = await reader.purchaseOrderLine.findMany({
     where: { id: { in: [...new Set(withRoom.map((map) => map.sourceLineId))] } },
-    select: { poId: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, po: { select: { status: true } } },
+    select: { poId: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true, po: { select: { status: true } } },
   })
   // `qty - qtyReceived` over-states the room (the alignment lands units without writing qtyReceived), which is the safe direction for a superset.
   return lines
@@ -2437,13 +2442,15 @@ export async function applyMintsoftAlignmentForProduct(params: {
     for (const poId of alignedPurchaseOrderIds) {
       const order = await tx.purchaseOrder.findUniqueOrThrow({
         where: { id: poId },
-        select: { id: true, status: true, receivedAt: true, lines: { select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true } } },
+        select: { id: true, status: true, receivedAt: true, lines: { select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true } } },
       })
       const landedByLineId = await loadPurchaseOrderLineLandedQty(tx, order.lines)
       const receiptFacts = order.lines.map((line) => ({
         qty: line.qty,
         qtyReopened: line.qtyReopened,
         qtyReplaced: line.qtyReplaced,
+        qtyClosedShort: line.qtyClosedShort,
+        qtyClosedBilled: line.qtyClosedBilled,
         landed: requirePoLineLandedQty(landedByLineId, line.id),
       }))
       const nextStatus = derivePurchaseOrderReceiptStatus(receiptFacts)
@@ -2457,6 +2464,8 @@ export async function applyMintsoftAlignmentForProduct(params: {
         data: { status: nextStatus, ...(received ? { receivedAt: now } : {}) },
       })
     }
+
+    await receiveCompletedFreightForGoodsOrders(tx, alignedPurchaseOrderIds)
 
     // Switch landed_cost_floor_cogs_enabled: the floored supplier credit's journal follows the new layers (target-state; see landed-floor-cogs.ts),
     // reconciled ONCE per order after every allocation is laid (one journal for the alignment, not one per allocation). Never refuses an
@@ -2660,7 +2669,7 @@ export async function asnShadowNoticeForProduct(warehouseId: string, productId: 
           po: { status: { in: ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'PARTIALLY_RETURNED'] } },
         },
       },
-      select: { poLine: { select: { qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true } } },
+      select: { poLine: { select: { qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true } } },
       distinct: ['poLineId'],
     }),
   ])

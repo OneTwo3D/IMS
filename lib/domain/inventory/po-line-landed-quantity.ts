@@ -47,6 +47,15 @@
  *     kept                 = max(0, qtyReceived - qtyReturned + awaiting)   what the supplier may bill
  *     creditable returned  = qtyReturned - qtyReopened          what the supplier is to credit
  *
+ * UNITS CLOSED AS NEVER ARRIVING. A line also records `qtyClosedShort` (units of it that will never come) and `qtyClosedBilled`
+ * (of those, the units the supplier had billed: their money is settled by the closing). Database check:
+ * 0 <= qtyClosedBilled <= qtyClosedShort <= qty.
+ *
+ *     ordinary             = max(0, qty - qtyClosedShort - ordinary landed)
+ *     kept                 = max(0, qtyReceived - qtyReturned + awaiting + qtyClosedBilled)
+ *     expected             = qty - qtyClosedShort                         what the order still stands for, as goods
+ *     most billable        = qty - (qtyClosedShort - qtyClosedBilled)     closed units that were never billed cannot be billed
+ *
  * A GOODS figure (units to receive, incoming stock) takes `total`. A MONEY figure (value still to be paid) takes
  * `ordinary`: a replacement is free. There is no single "outstanding" field, so every reader has to choose.
  * Which units arrive first: the ordinary ones, then the replacements.
@@ -245,6 +254,8 @@ export type PoLineQuantityFacts = {
   qty: PoLineQty
   qtyReopened: PoLineQty
   qtyReplaced: PoLineQty
+  qtyClosedShort: PoLineQty
+  qtyClosedBilled: PoLineQty
 }
 
 /** Returned units the supplier is still to send again. */
@@ -259,18 +270,50 @@ export function purchaseOrderLineOrdinaryLandedQty(facts: Pick<PoLineQuantityFac
 
 /**
  * What the supplier keeps being paid for: received less returned, plus the returned units it is to replace (it was
- * paid, or may bill, for those and owes the goods, not the money).
+ * paid, or may bill, for those and owes the goods, not the money), plus the billed units closed as never arriving
+ * (the closing settles their money, so no return credit may pay them again).
  */
 export function purchaseOrderLineKeptQty(line: {
   qtyReceived: PoLineQty
   qtyReturned: PoLineQty
   qtyReopened: PoLineQty
   qtyReplaced: PoLineQty
+  qtyClosedBilled: PoLineQty
 }): Decimal {
   return maxZero(addMoney(
-    subtractMoney(toDecimal(line.qtyReceived), toDecimal(line.qtyReturned)),
-    purchaseOrderLineAwaitingReplacementQty(line),
+    addMoney(
+      subtractMoney(toDecimal(line.qtyReceived), toDecimal(line.qtyReturned)),
+      purchaseOrderLineAwaitingReplacementQty(line),
+    ),
+    toDecimal(line.qtyClosedBilled),
   ))
+}
+
+/** What the line still stands for as goods: the ordered quantity less the units closed as never arriving. */
+export function purchaseOrderLineExpectedQty(line: Pick<PoLineQuantityFacts, 'qty' | 'qtyClosedShort'>): Decimal {
+  return maxZero(subtractMoney(toDecimal(line.qty), toDecimal(line.qtyClosedShort)))
+}
+
+/** The most that may ever be billed: the ordered quantity less the closed units that were not billed. */
+export function purchaseOrderLineBillableOrderedQty(line: Pick<PoLineQuantityFacts, 'qty' | 'qtyClosedShort' | 'qtyClosedBilled'>): Decimal {
+  return maxZero(subtractMoney(toDecimal(line.qty), subtractMoney(toDecimal(line.qtyClosedShort), toDecimal(line.qtyClosedBilled))))
+}
+
+/**
+ * Of `closingQty` units about to be closed, how many the supplier has billed. The unbilled ones go first: only what was
+ * billed beyond what the order will still stand for has money to settle. All figures are those BEFORE the closing.
+ */
+export function resolvePoLineShortClosingBilledQty(input: {
+  billed: PoLineQty
+  qty: PoLineQty
+  qtyClosedShort: PoLineQty
+  qtyClosedBilled: PoLineQty
+  closingQty: PoLineQty
+}): Decimal {
+  const expectedAfter = subtractMoney(purchaseOrderLineExpectedQty(input), toDecimal(input.closingQty))
+  const beyond = subtractMoney(subtractMoney(toDecimal(input.billed), toDecimal(input.qtyClosedBilled)), expectedAfter)
+  const closingQty = toDecimal(input.closingQty)
+  return maxZero(beyond.gt(closingQty) ? closingQty : beyond)
 }
 
 /** Returned units the supplier is to credit: everything returned but what it was asked to send again. */
@@ -334,6 +377,8 @@ export async function loadPurchaseOrderLineOutstandingQty(
       qty: line.qty,
       qtyReopened: line.qtyReopened,
       qtyReplaced: line.qtyReplaced,
+      qtyClosedShort: line.qtyClosedShort,
+      qtyClosedBilled: line.qtyClosedBilled,
       landed: requirePoLineLandedQty(landedByLineId, line.id),
       poStatus: line.poStatus,
     }))
@@ -403,7 +448,7 @@ declare const PO_LINE_REMAINDER_BRAND: unique symbol
  */
 export type PurchaseOrderLineRemainder = {
   readonly [PO_LINE_REMAINDER_BRAND]: 'purchase-order-line-remainder'
-  /** `qty - ordinary landed`, SIGNED (negative when over-received). */
+  /** `qty - closed - ordinary landed`, SIGNED (negative when over-received). */
   readonly ordinarySigned: Decimal
   readonly awaitingReplacement: Decimal
   /** `max(0, ordinarySigned) + awaitingReplacement`. */
@@ -415,7 +460,10 @@ export type PurchaseOrderLineRemainder = {
  * included (`PurchaseOrderLineLandedQty.qty`, or for a deliberate superset `qtyReceived`).
  */
 export function purchaseOrderLineRemainder(facts: PoLineQuantityFacts, landedQty: PoLineQty): PurchaseOrderLineRemainder {
-  const ordinarySigned = subtractMoney(toDecimal(facts.qty), subtractMoney(toDecimal(landedQty), toDecimal(facts.qtyReplaced)))
+  const ordinarySigned = subtractMoney(
+    subtractMoney(toDecimal(facts.qty), toDecimal(facts.qtyClosedShort)),
+    subtractMoney(toDecimal(landedQty), toDecimal(facts.qtyReplaced)),
+  )
   const awaitingReplacement = purchaseOrderLineAwaitingReplacementQty(facts)
   return {
     ordinarySigned,
@@ -429,10 +477,10 @@ export function purchaseOrderLineRemainder(facts: PoLineQuantityFacts, landedQty
  * status after a return). Kept so their floating-point comparisons stay exactly as they were.
  */
 export function purchaseOrderLineRemainderNumber(
-  facts: { qty: number; qtyReopened: number; qtyReplaced: number },
+  facts: { qty: number; qtyReopened: number; qtyReplaced: number; qtyClosedShort: number },
   landedQty: number,
 ): { ordinarySigned: number; awaitingReplacement: number; total: number } {
-  const ordinarySigned = facts.qty - (landedQty - facts.qtyReplaced)
+  const ordinarySigned = facts.qty - facts.qtyClosedShort - (landedQty - facts.qtyReplaced)
   const awaitingReplacement = Math.max(0, facts.qtyReopened - facts.qtyReplaced)
   return { ordinarySigned, awaitingReplacement, total: Math.max(0, ordinarySigned) + awaitingReplacement }
 }

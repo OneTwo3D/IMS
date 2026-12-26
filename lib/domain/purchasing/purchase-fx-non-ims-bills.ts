@@ -3,6 +3,7 @@ import { Prisma } from '@/app/generated/prisma/client'
 import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { roundMoney, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { purchaseOrderLineKeptQty } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { parseReturnedUnits } from '@/lib/domain/purchasing/credited-units'
 import {
   nonImsApprovalStanding, nonImsBillFingerprint, purchaseFxOrdersToReconcile, reconcilePurchaseBillFx, reportPurchaseFxVarianceNotQueued, stockUnitsForeign, type PurchaseBillFxReconcileResult,
 } from '@/lib/domain/purchasing/purchase-bill-fx'
@@ -151,7 +152,8 @@ async function prepare(db: Db, options: { named: ReadonlySet<string>; readXero: 
     orderBy: { reference: 'asc' },
     select: {
       id: true, reference: true, currency: true, subtotalForeign: true,
-      lines: { select: { id: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true, unitCostForeign: true, totalForeign: true } },
+      lines: { select: { id: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true, unitCostForeign: true, totalForeign: true } },
+      supplierCreditNotes: { where: { status: 'POSTED', isReturnGenerated: true }, select: { purchaseInvoiceId: true, returnedUnits: true } },
       invoices: {
         orderBy: [{ invoiceDate: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
         select: {
@@ -174,11 +176,23 @@ async function prepare(db: Db, options: { named: ReadonlySet<string>; readXero: 
     // What each bill line still waits for: the net received quantity is taken by the order's bills in bill order.
     const receivedLeft = new Map(order.lines.map((line) => [line.id, purchaseOrderLineKeptQty({ ...line, qtyReceived: toDecimal(line.qtyReceived), qtyReturned: toDecimal(line.qtyReturned) })]))
     const unreceivedByBill = new Map<string, Map<string, Decimal>>()
+    // Units a posted return credit took back off a bill are no longer on it: they wait for nothing, though the same units billed
+    // again on a later bill do.
+    const creditedLeft = new Map<string, number>()
+    for (const note of order.supplierCreditNotes) {
+      for (const [lineId, q] of parseReturnedUnits(note.returnedUnits) ?? []) {
+        const key = `${note.purchaseInvoiceId}:${lineId}`
+        creditedLeft.set(key, (creditedLeft.get(key) ?? 0) + q)
+      }
+    }
     for (const invoice of order.invoices) {
       const perLine = new Map<string, Decimal>()
       for (const line of invoice.lines) {
         if (!line.poLineId) continue
-        const qty = toDecimal(line.qtyBilled)
+        const key = `${invoice.id}:${line.poLineId}`
+        const credited = Math.min(creditedLeft.get(key) ?? 0, Number(line.qtyBilled))
+        creditedLeft.set(key, (creditedLeft.get(key) ?? 0) - credited)
+        const qty = toDecimal(line.qtyBilled).sub(credited)
         const left = receivedLeft.get(line.poLineId) ?? zero()
         const taken = Prisma.Decimal.min(left, qty)
         receivedLeft.set(line.poLineId, left.sub(taken))

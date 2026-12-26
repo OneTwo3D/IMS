@@ -1,3 +1,4 @@
+import { receiveCompletedFreightForGoodsOrders } from '@/lib/domain/purchasing/linked-freight-receipt'
 import type { Prisma, PurchaseOrderStatus } from '@/app/generated/prisma/client'
 import { loadPurchaseOrderLineLandedQty, PO_LANDED_QTY_EPSILON, purchaseOrderLineRemainderNumber, purchaseOrderLineOrdinaryLandedQty, purchaseOrderLineAwaitingReplacementQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { findLiveAsnBlocks, type LiveAsnBlock } from '@/lib/domain/wms/po-receipt-asn-guard'
@@ -77,7 +78,8 @@ export type BilledAheadLine = {
  * Value = excess x the line's average billed base price. Pure.
  */
 export function computeBilledAheadOfReceipt(input: {
-  lines: ReadonlyArray<{ id: string; sku: string | null; landedQty: number }>
+  /** `closedBilledQty`: billed units closed as never arriving. Their money is settled by that closing, so they are not ahead of anything. */
+  lines: ReadonlyArray<{ id: string; sku: string | null; landedQty: number; closedBilledQty: number }>
   invoiceLines: ReadonlyArray<{ poLineId: string | null; qtyBilled: unknown; totalBase: unknown }>
 }): BilledAheadLine[] {
   const billed = new Map<string, { qty: number; base: number }>()
@@ -92,7 +94,7 @@ export function computeBilledAheadOfReceipt(input: {
   for (const line of input.lines) {
     const b = billed.get(line.id)
     if (!b || b.qty <= 0) continue
-    const excess = b.qty - line.landedQty
+    const excess = b.qty - line.landedQty - line.closedBilledQty
     if (excess <= PO_LANDED_QTY_EPSILON) continue
     out.push({
       poLineId: line.id,
@@ -141,7 +143,7 @@ export async function retirePurchaseOrderLocked(
     select: {
       status: true,
       reference: true,
-      lines: { select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, product: { select: { sku: true } } } },
+      lines: { select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true, product: { select: { sku: true } } } },
       freightCostLines: { select: { amountBase: true } },
       landedCostLinks: {
         where: { ...CONTRIBUTING_LANDED_COST_LINK_WHERE },
@@ -186,10 +188,12 @@ export async function retirePurchaseOrderLocked(
   const lineLanded = po.lines.map((line) => {
     const landed = landedByLine.get(line.id)?.qtyNumber ?? 0
     landedQty += landed
-    const facts = { qty: Number(line.qty), qtyReopened: Number(line.qtyReopened), qtyReplaced: Number(line.qtyReplaced) }
+    const facts = { qty: Number(line.qty), qtyReopened: Number(line.qtyReopened), qtyReplaced: Number(line.qtyReplaced), qtyClosedShort: Number(line.qtyClosedShort), qtyClosedBilled: Number(line.qtyClosedBilled) }
     // Ordered units only, on both figures: freight is spread over, and bills are compared with, each original unit once.
     droppedQty += Math.max(0, purchaseOrderLineRemainderNumber(facts, landed).ordinarySigned)
-    return { id: line.id, sku: line.product?.sku ?? null, landedQty: purchaseOrderLineOrdinaryLandedQty(facts, landed).toNumber() }
+    const ordinaryLanded = purchaseOrderLineOrdinaryLandedQty(facts, landed).toNumber()
+    // Billed units already closed as missing are settled by that closing, so they are not billed ahead of receipt.
+    return { id: line.id, sku: line.product?.sku ?? null, landedQty: ordinaryLanded, closedBilledQty: Number(line.qtyClosedBilled) }
   })
   const keptReceivedStock = landedQty > PO_LANDED_QTY_EPSILON
 
@@ -219,6 +223,8 @@ export async function retirePurchaseOrderLocked(
   }
 
   await tx.purchaseOrder.update({ where: { id }, data: { status: newStatus } })
+  // Nothing more comes for this order, so freight shared with it may have nothing left to wait for.
+  await receiveCompletedFreightForGoodsOrders(tx, [id])
 
   const billedAhead = computeBilledAheadOfReceipt({
     lines: lineLanded,

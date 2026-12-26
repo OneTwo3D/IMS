@@ -1,12 +1,15 @@
 import { effectiveLineEta } from '@/lib/domain/purchasing/line-eta'
 import {
   loadPurchaseOrderLineOutstandingQty,
+  purchaseOrderLineExpectedQty,
   requirePoLineOutstandingQty,
   type PoLineQty,
   type PurchaseOrderLandedQtyClient,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { Prisma, PurchaseOrderStatus } from '@/app/generated/prisma/client'
 import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
+import { headerDiscountFactorForPo } from '@/lib/domain/purchasing/landed-cost-allocation'
+import { loadReplacementWaitOrderIds } from '@/lib/domain/purchasing/replacement-wait-orders'
 import { DEFAULT_BASE_CURRENCY, getBaseCurrencyCode } from '@/lib/base-currency'
 import { db } from '@/lib/db'
 import { roundMoney, roundQuantity, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
@@ -41,6 +44,15 @@ const RFQ_RESPONSE_STATUSES: PurchaseOrderStatus[] = [
   PurchaseOrderStatus.PARTIALLY_RECEIVED,
   ...RECEIVED_PURCHASE_ORDER_STATUSES,
 ]
+
+/**
+ * The orders whose goods have been received: those statuses, and an order reopened only to wait for a supplier replacement,
+ * so that the wait changes no figure.
+ */
+async function receivedPurchaseOrderWhere(client: PurchasingAnalyticsClient) {
+  const waiting = await loadReplacementWaitOrderIds(client)
+  return { OR: [{ status: { in: RECEIVED_PURCHASE_ORDER_STATUSES } }, { id: { in: waiting } }] }
+}
 
 type FindManyDelegate = {
   findMany(args?: unknown): Promise<unknown[]>
@@ -169,6 +181,8 @@ type OpenPoRow = {
     qtyReceived: DecimalInput
     qtyReopened: PoLineQty
     qtyReplaced: PoLineQty
+    qtyClosedShort: PoLineQty
+    qtyClosedBilled: PoLineQty
     unitCostBase: DecimalInput
     landedUnitCostBase?: DecimalInput
     expectedDelivery?: Date | null
@@ -197,6 +211,8 @@ type ReceiptRow = {
       qtyReceived: PoLineQty
       qtyReopened: PoLineQty
       qtyReplaced: PoLineQty
+      qtyClosedShort: PoLineQty
+      qtyClosedBilled: PoLineQty
       productId: string
       product: {
         sku: string
@@ -230,7 +246,8 @@ type SupplierProductRow = {
 type PurchaseOrderLineRow = {
   id: string
   productId: string
-  qty: DecimalInput
+  qty: PoLineQty
+  qtyClosedShort: PoLineQty
   unitCostBase: DecimalInput
   landedUnitCostBase: DecimalInput
   totalBase: DecimalInput
@@ -256,8 +273,12 @@ type SpendPurchaseOrderRow = {
   supplierId: string
   receivedAt: Date | null
   totalBase: DecimalInput
+  /** Net goods after the order-level discount; with the lines' totals it gives the discount factor (headerDiscountFactorForPo). */
+  subtotalBase: DecimalInput
   supplier: { name: string }
   lines: Array<{
+    qty: PoLineQty
+    qtyClosedShort: PoLineQty
     totalBase: DecimalInput
     product: { category: { name: string } | null }
   }>
@@ -413,6 +434,8 @@ export async function getOpenPurchaseOrdersReport(
           qtyReceived: true,
           qtyReopened: true,
           qtyReplaced: true,
+          qtyClosedShort: true,
+          qtyClosedBilled: true,
           unitCostBase: true,
           landedUnitCostBase: true,
           expectedDelivery: true,
@@ -425,7 +448,7 @@ export async function getOpenPurchaseOrdersReport(
   assertSourceLimit(orders.length, SOURCE_ROW_LIMIT, 'Open purchase order source rows')
   const outstandingByLineId = await loadPurchaseOrderLineOutstandingQty(
     client,
-    orders.flatMap((order) => order.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: order.status }))),
+    orders.flatMap((order) => order.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyClosedShort: line.qtyClosedShort, qtyClosedBilled: line.qtyClosedBilled, qtyReceived: line.qtyReceived, poStatus: order.status }))),
   )
 
   const rows = orders.map<OpenPurchaseOrderReportRow>((order) => {
@@ -508,6 +531,8 @@ async function loadReceipts(client: PurchasingAnalyticsClient, window: { dateFro
               qtyReceived: true,
               qtyReopened: true,
               qtyReplaced: true,
+              qtyClosedShort: true,
+              qtyClosedBilled: true,
               productId: true,
               product: { select: { sku: true, name: true, category: { select: { name: true } } } },
             },
@@ -695,12 +720,13 @@ export async function getPurchasePriceVarianceReport(
   const window = period(filters, generatedAt)
   const lines = await client.purchaseOrderLine.findMany({
     where: {
-      po: { status: { in: RECEIVED_PURCHASE_ORDER_STATUSES }, receivedAt: { lt: window.dateToExclusive } },
+      po: { ...await receivedPurchaseOrderWhere(client), receivedAt: { lt: window.dateToExclusive } },
     },
     select: {
       id: true,
       productId: true,
       qty: true,
+      qtyClosedShort: true,
       unitCostBase: true,
       landedUnitCostBase: true,
       totalBase: true,
@@ -725,6 +751,9 @@ export async function getPurchasePriceVarianceReport(
   const priorBySupplierProduct = new Map<string, Prisma.Decimal>()
   const rows: PurchasePriceVarianceReportRow[] = []
   for (const line of lines) {
+    // Units closed as never arriving were not bought. A line with nothing left is no purchase: no row, and no reference price.
+    const quantity = purchaseOrderLineExpectedQty(line)
+    if (quantity.lte(0) && toDecimal(line.qtyClosedShort).gt(0)) continue
     const receivedAt = line.po.receivedAt ?? line.po.createdAt
     const actual = toDecimal(line.landedUnitCostBase).gt(0) ? toDecimal(line.landedUnitCostBase) : toDecimal(line.unitCostBase)
     const key = `${line.po.supplierId}:${line.productId}`
@@ -740,11 +769,11 @@ export async function getPurchasePriceVarianceReport(
         categoryName: line.product.category?.name ?? null,
         poReference: line.po.reference,
         receivedAt: line.po.receivedAt ? businessDateYmd(line.po.receivedAt) : null,
-        qty: qtyString(line.qty),
+        qty: qtyString(quantity),
         actualLandedUnitCostBase: moneyString(actual, baseCurrency),
         referenceUnitCostBase: prior ? moneyString(prior, baseCurrency) : '0',
         variancePerUnitBase: moneyString(variancePerUnit, baseCurrency),
-        varianceTotalBase: moneyString(variancePerUnit.mul(toDecimal(line.qty)), baseCurrency),
+        varianceTotalBase: moneyString(variancePerUnit.mul(quantity), baseCurrency),
         variancePct: prior ? pctString(variancePerUnit, prior) : '0',
         referencePriceSource: prior ? 'prior_po' : 'none',
       })
@@ -771,7 +800,7 @@ export async function getSpendReport(
   const window = period(filters, generatedAt)
   const orders = await client.purchaseOrder.findMany({
     where: {
-      status: { in: RECEIVED_PURCHASE_ORDER_STATUSES },
+      ...await receivedPurchaseOrderWhere(client),
       receivedAt: { gte: window.dateFrom, lt: window.dateToExclusive },
       archived: false,
     },
@@ -781,8 +810,9 @@ export async function getSpendReport(
       supplierId: true,
       receivedAt: true,
       totalBase: true,
+      subtotalBase: true,
       supplier: { select: { name: true } },
-      lines: { select: { totalBase: true, product: { select: { category: { select: { name: true } } } } } },
+      lines: { select: { qty: true, qtyClosedShort: true, totalBase: true, product: { select: { category: { select: { name: true } } } } } },
     },
     orderBy: { receivedAt: 'asc' },
     take: SOURCE_ROW_LIMIT + 1,
@@ -791,10 +821,21 @@ export async function getSpendReport(
 
   type SpendAccumulator = { poIds: Set<string>; spendBase: Prisma.Decimal }
   const byKey = new Map<string, SpendAccumulator & { period: string; supplierId: string; supplierName: string; categoryName: string }>()
+  // Units closed as never arriving were not spent, whether the supplier credits them or they are written off: their net goods
+  // value (after the order-level discount) comes off the order's total and off their own line's share.
+  let closedValueBase = new Prisma.Decimal(0)
   for (const order of orders) {
     const receivedAt = order.receivedAt ?? generatedAt
     const periodKey = monthKey(receivedAt)
     const lineTotal = order.lines.reduce((total, line) => total.add(toDecimal(line.totalBase)), new Prisma.Decimal(0))
+    const discountFactor = headerDiscountFactorForPo(order as Parameters<typeof headerDiscountFactorForPo>[0])
+    const closedValue = (line: SpendPurchaseOrderRow['lines'][number]): Prisma.Decimal => {
+      const closed = toDecimal(line.qtyClosedShort)
+      const ordered = toDecimal(line.qty)
+      if (closed.lte(0) || ordered.lte(0)) return new Prisma.Decimal(0)
+      return toDecimal(line.totalBase).mul(discountFactor).mul(closed).div(ordered)
+    }
+    closedValueBase = order.lines.reduce((total, line) => total.add(closedValue(line)), closedValueBase)
     const allocationRows = order.lines.length === 0
       ? [{ categoryName: 'Uncategorised', amount: toDecimal(order.totalBase) }]
       : order.lines.map((line) => {
@@ -803,7 +844,7 @@ export async function getSpendReport(
           : new Prisma.Decimal(1).div(order.lines.length)
         return {
           categoryName: line.product.category?.name ?? 'Uncategorised',
-          amount: toDecimal(order.totalBase).mul(share),
+          amount: toDecimal(order.totalBase).mul(share).sub(closedValue(line)),
         }
       })
     for (const allocation of allocationRows) {
@@ -826,12 +867,13 @@ export async function getSpendReport(
     spendBase: moneyString(row.spendBase, baseCurrency),
   }))
   rows.sort((a, b) => a.period.localeCompare(b.period) || a.supplierName.localeCompare(b.supplierName) || a.categoryName.localeCompare(b.categoryName))
-  const spendBase = orders.reduce((total, order) => total.add(toDecimal(order.totalBase)), new Prisma.Decimal(0))
+  const spendBase = orders.reduce((total, order) => total.add(toDecimal(order.totalBase)), new Prisma.Decimal(0)).sub(closedValueBase)
   return generatedReport(rows, filters, window, generatedAt, {
     spendBase: moneyString(spendBase, baseCurrency),
     poCount: String(orders.length),
   }, [
-    'Spend totals are reconciled to SUM(PurchaseOrder.totalBase) for POs with receivedAt in the period and a received terminal status; category rows allocate each PO total across line categories by line totalBase share.',
+    'Spend totals are reconciled to SUM(PurchaseOrder.totalBase) for POs with receivedAt in the period and a received terminal status, or received in full and now waiting only for a supplier replacement; category rows allocate each PO total across line categories by line totalBase share.',
+    ...(closedValueBase.gt(0) ? ['Less the net goods value of units closed as never arriving.'] : []),
   ], options.paginate !== false)
 }
 

@@ -72,7 +72,7 @@ export async function getProductIncomingStock(
         po: { type: 'GOODS', status: { in: [...OPEN_PO_STATUSES] } },
       },
       // `id` and the order's status so the landed quantity can be loaded for these exact lines (o3d-papk).
-      select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, po: { select: { status: true } } },
+      select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true, po: { select: { status: true } } },
     }),
     client.stockTransferLine.findMany({
       where: {
@@ -112,7 +112,7 @@ export async function getProductIncomingStock(
   // entirely that way read as fully outstanding. Outstanding is `qty − landed`.
   const outstandingByPoLineId = await loadPurchaseOrderLineOutstandingQty(
     client,
-    poLines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
+    poLines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyClosedShort: line.qtyClosedShort, qtyClosedBilled: line.qtyClosedBilled, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
   )
   const purchaseOrders = new Prisma.Decimal(sumPurchaseOrderLineOutstandingQty(
     poLines.map((line) => requirePoLineOutstandingQty(outstandingByPoLineId, line.id)),

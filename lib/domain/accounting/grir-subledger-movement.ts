@@ -389,10 +389,12 @@ export async function recordGrirReturnCreditNote(
     unitBaseByLine?: ReadonlyMap<string, Decimal>
     /** Per-event FX (o3d-ygc2x): the lines (and at most what quantity) this credit may clear (`returnCreditScope`). Absent = every line, as before. */
     scope?: ReadonlyMap<string, Decimal>
+    /** The units the credit was drafted for (`SupplierCreditNote.returnedUnits`); see `returnCreditAllocation`. */
+    units?: ReadonlyMap<string, number>
   },
 ): Promise<void> {
   const valuation = await loadGrirPoValuation(client, input.poId)
-  const allocation = await returnCreditAllocation(client, input.poId, input.netBase, input.scope)
+  const allocation = await returnCreditAllocation(client, input.poId, input.netBase, input.scope, input.units)
   let poValued = new Prisma.Decimal(0)
   for (const [lineId, qty] of allocation) {
     const value = roundQuantity(qty.mul(input.unitBaseByLine?.get(lineId) ?? unitCostFor(valuation, lineId)), 6)
@@ -437,9 +439,15 @@ export async function returnCreditAllocation(
    * credit is spent over every line of the order in id order, which lets one return's credit clear another return's line.
    */
   scope?: ReadonlyMap<string, Decimal>,
+  /**
+   * The units the credit records it was drafted for. With them a line is cleared by exactly those units (at most what is returned for
+   * credit and not yet cleared): neither what has arrived since the draft nor the credit's money can take them away. Absent (no record)
+   * = the quantity is worked out from the GR/IR history and the credit's net, as before.
+   */
+  units?: ReadonlyMap<string, number>,
 ): Promise<Map<string, Decimal>> {
   const input = { poId, netBase }
-  const allLines = await client.purchaseOrderLine.findMany({ where: { poId: input.poId }, select: { id: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true } })
+  const allLines = await client.purchaseOrderLine.findMany({ where: { poId: input.poId }, select: { id: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true } })
   const lines = scope ? allLines.filter((line) => scope.has(line.id)) : allLines
   const history = await client.grirSubledgerMovement.groupBy({
     by: ['poLineId', 'sourceType'],
@@ -453,6 +461,14 @@ export async function returnCreditAllocation(
     const qty = toDecimal(row._sum.qtyDelta)
     netQty.set(row.poLineId, (netQty.get(row.poLineId) ?? new Prisma.Decimal(0)).add(qty))
     if (row.sourceType === 'SUPPLIER_CREDIT_NOTE') creditedQty.set(row.poLineId, (creditedQty.get(row.poLineId) ?? new Prisma.Decimal(0)).add(qty))
+  }
+  if (units) {
+    return new Map(allLines.flatMap((line) => {
+      const uncredited = purchaseOrderLineCreditableReturnedQty({ qtyReturned: toDecimal(line.qtyReturned), qtyReopened: line.qtyReopened })
+        .sub(creditedQty.get(line.id) ?? 0)
+      const qty = Prisma.Decimal.min(toDecimal(units.get(line.id) ?? 0), uncredited)
+      return qty.gt(0) ? [[line.id, qty] as const] : []
+    }))
   }
   const billedUnit = await loadBilledUnitBaseByLine(client, lines.map((line) => line.id))
   return allocateReturnCredit(lines.map((line) => {

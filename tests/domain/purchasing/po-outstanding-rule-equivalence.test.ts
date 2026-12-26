@@ -22,7 +22,7 @@ import { decidePeg } from '@/lib/domain/sales/peg-service'
 const D = (value: number | string) => new Prisma.Decimal(value)
 const ZERO = D(0)
 const EPS = D('0.0001')
-const NO_REPLACEMENT = { qtyReopened: ZERO, qtyReplaced: ZERO }
+const NO_REPLACEMENT = { qtyReopened: ZERO, qtyReplaced: ZERO, qtyClosedShort: ZERO, qtyClosedBilled: ZERO }
 const max0 = (value: Prisma.Decimal) => Prisma.Decimal.max(ZERO, value)
 
 function prng(seed: number) {
@@ -99,7 +99,7 @@ test('pegging, back-in-stock, close-short, edit plan, return status and floored 
     const received = Prisma.Decimal.min(landed, line.qty)
     assert.equal(purchaseOrderLineRemainder({ qty: line.qty, ...NO_REPLACEMENT }, received).ordinarySigned.toString(), line.qty.sub(received).toString())
     // close-short dropped quantity, edit plan and return status: the plain-number form is bit-identical
-    const number = purchaseOrderLineRemainderNumber({ qty: Number(line.qty), qtyReopened: 0, qtyReplaced: 0 }, landedNumber).ordinarySigned
+    const number = purchaseOrderLineRemainderNumber({ qty: Number(line.qty), qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0 }, landedNumber).ordinarySigned
     assert.equal(Math.max(0, number), Math.max(0, Number(line.qty) - landedNumber))
     assert.equal(number > 0.0001, Number(line.qty) - landedNumber > 0.0001)
   }
@@ -114,7 +114,7 @@ test('decidePeg gives the same decision as before', () => {
     const other = D(Math.floor(rnd() * 4))
     const decision = decidePeg({
       qty, salesLineQty: D(1000), salesLineRefundedQty: ZERO, salesLineAllocated: ZERO, salesLineOtherPegRemaining: ZERO,
-      purchaseLineQty: line.qty, purchaseLineLanded: landed, purchaseLineReopened: ZERO, purchaseLineReplaced: ZERO, purchaseLineOtherPegRemaining: other,
+      purchaseLineQty: line.qty, purchaseLineLanded: landed, purchaseLineReopened: ZERO, purchaseLineReplaced: ZERO, purchaseLineClosedShort: ZERO, purchaseLineClosedBilled: ZERO, purchaseLineOtherPegRemaining: other,
     })
     const available = max0(max0(line.qty.sub(landed)).sub(other))
     assert.equal(decision.ok, qty.gt(0) && !qty.gt(available.add(EPS)))
@@ -125,6 +125,7 @@ test('decidePeg gives the same decision as before', () => {
 function reportSample(seed: number) {
   return lines(seed, 40, INCOMING).map((line, index) => ({ ...line, eta: new Date(Date.UTC(2026, 6, 1 + (index % 20))) }))
 }
+const closedOf = (line: Line & { closed?: Prisma.Decimal }) => line.closed ?? ZERO
 const before = (line: Line) => max0(line.qty.sub(line.qtyReceived).sub(line.qtyReturned))
 const after = (line: Line) => max0(line.qty.sub(landedOf(line).qty))
 const unaffected = (line: Line) => line.qtyReturned.isZero() && landedOf(line).fromUnabsorbedWmsSnapshot.isZero()
@@ -135,7 +136,7 @@ async function reorderInbound(sample: ReturnType<typeof reportSample>): Promise<
     product: empty, stockLevel: empty, stockMovement: empty,
     purchaseOrderLine: {
       findMany: async () => sample.map((line) => ({
-        id: line.id, productId: 'product-1', qty: line.qty, qtyReceived: line.qtyReceived, qtyReturned: line.qtyReturned, expectedDelivery: line.eta,
+        id: line.id, productId: 'product-1', qty: line.qty, qtyReceived: line.qtyReceived, qtyReturned: line.qtyReturned, qtyClosedShort: closedOf(line), qtyClosedBilled: ZERO, expectedDelivery: line.eta,
         po: { status: line.status, supplierId: 'supplier-1', expectedDelivery: null, destinationWarehouseId: 'wh-1', supplier: { name: 'S' } },
       })),
     },
@@ -155,7 +156,7 @@ async function openPoReport(sample: ReturnType<typeof reportSample>) {
       findMany: async () => sample.map((line, index) => ({
         id: `po-${index}`, reference: `PO-${index}`, status: line.status, poSentAt: null, expectedDelivery: null, createdAt: new Date('2026-05-01T00:00:00.000Z'),
         supplierId: 'supplier-1', supplier: { name: 'S' },
-        lines: [{ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, qtyReturned: line.qtyReturned, unitCostBase: D(2), expectedDelivery: line.eta }],
+        lines: [{ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, qtyReturned: line.qtyReturned, qtyClosedShort: closedOf(line), qtyClosedBilled: ZERO, unitCostBase: D(2), expectedDelivery: line.eta }],
       })),
     },
   }
@@ -207,4 +208,26 @@ test('an order the sync filled completely leaves both reports (10 ordered, 10 sy
   const sample = example({ asn: [{ ...synced, qtyAccountedViaSnapshot: D(10) }] })
   assert.equal(await reorderInbound(sample), '0')
   assert.equal((await openPoReport(sample)).size, 0)
+})
+
+test('units closed as missing are no longer still to come, in the two reports and in pegging', async () => {
+  const rnd = prng(23)
+  let lowered = 0
+  for (let seed = 200; seed < 220; seed++) {
+    const sample = reportSample(seed).map((line) => ({ ...line, closed: D(Math.floor(rnd() * (line.qty.floor().toNumber() + 1))) }))
+    const expected = (line: (typeof sample)[number]) => max0(line.qty.sub(line.closed).sub(landedOf(line).qty))
+    lowered += sample.filter((line) => expected(line).lt(after(line))).length
+    assert.equal(await reorderInbound(sample), sample.reduce((total, line) => total.add(expected(line)), ZERO).toString())
+    const rows = await openPoReport(sample)
+    sample.forEach((line, index) => assert.equal(D(rows.get(`po-${index}`) ?? 0).toString(), expected(line).toString(), `seed ${seed} line ${index}`))
+    for (const line of sample) {
+      const decision = decidePeg({
+        qty: D(1), salesLineQty: D(1000), salesLineRefundedQty: ZERO, salesLineAllocated: ZERO, salesLineOtherPegRemaining: ZERO,
+        purchaseLineQty: line.qty, purchaseLineLanded: landedOf(line).qty, purchaseLineReopened: ZERO, purchaseLineReplaced: ZERO,
+        purchaseLineClosedShort: line.closed, purchaseLineClosedBilled: ZERO, purchaseLineOtherPegRemaining: ZERO,
+      })
+      assert.equal(decision.ok, !D(1).gt(expected(line).add(EPS)))
+    }
+  }
+  assert.ok(lowered > 100, `the closed cases are covered (${lowered})`)
 })

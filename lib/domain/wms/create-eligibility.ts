@@ -55,6 +55,9 @@ export const WMS_CREATE_ELIGIBLE_ORDER_FENCES = {
   refundStatus: { not: 'FULL' },
   withdrawalHoldAt: null,
   withdrawalApprovedAt: null,
+  // A return case holds the order: units on it are not to be sent. Like the withdrawal hold, it counts even where the
+  // status was not moved.
+  returnHoldAt: null,
   // o3d-hqvrp.92: the order was first seen already completed / refunded, i.e. settled outside IMS. Never pushed to a warehouse, whatever
   // status it is in at the moment a sweep looks (it is PROCESSING until the despatch it reports has been booked).
   outsideImsFulfilmentAt: null,

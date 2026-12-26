@@ -7,7 +7,7 @@ test('flags a line billed beyond what is kept after a return', () => {
   const summary = computePurchaseOrderOverBilling({
     lines: [
       // billed 100, kept 70 (100 received − 30 returned) => 30 over-billed
-      { id: 'pol-1', productId: 'p1', sku: 'SKU-1', qtyReceived: 100, qtyReturned: 30, qtyReopened: 0, qtyReplaced: 0 },
+      { id: 'pol-1', productId: 'p1', sku: 'SKU-1', qtyReceived: 100, qtyReturned: 30, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 },
     ],
     invoices: [
       { id: 'inv-1', invoiceNumber: 'BILL-1', totalBase: 1000, lines: [{ poLineId: 'pol-1', qtyBilled: 100, totalBase: 1000 }] },
@@ -25,7 +25,7 @@ test('flags a line billed beyond what is kept after a return', () => {
 
 test('no over-billing when billed quantity does not exceed kept quantity', () => {
   const summary = computePurchaseOrderOverBilling({
-    lines: [{ id: 'pol-1', productId: 'p1', sku: 'SKU-1', qtyReceived: 100, qtyReturned: 30, qtyReopened: 0, qtyReplaced: 0 }],
+    lines: [{ id: 'pol-1', productId: 'p1', sku: 'SKU-1', qtyReceived: 100, qtyReturned: 30, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 }],
     invoices: [
       { id: 'inv-1', invoiceNumber: 'BILL-1', totalBase: 700, lines: [{ poLineId: 'pol-1', qtyBilled: 70, totalBase: 700 }] },
     ],
@@ -38,7 +38,7 @@ test('no over-billing when billed quantity does not exceed kept quantity', () =>
 
 test('reports no invoices when the PO is unbilled', () => {
   const summary = computePurchaseOrderOverBilling({
-    lines: [{ id: 'pol-1', productId: 'p1', sku: 'SKU-1', qtyReceived: 100, qtyReturned: 100, qtyReopened: 0, qtyReplaced: 0 }],
+    lines: [{ id: 'pol-1', productId: 'p1', sku: 'SKU-1', qtyReceived: 100, qtyReturned: 100, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 }],
     invoices: [],
   })
   assert.equal(summary.hasInvoices, false)
@@ -47,7 +47,7 @@ test('reports no invoices when the PO is unbilled', () => {
 
 test('aggregates billed quantity across multiple bills for one line', () => {
   const summary = computePurchaseOrderOverBilling({
-    lines: [{ id: 'pol-1', productId: 'p1', sku: 'SKU-1', qtyReceived: 50, qtyReturned: 50, qtyReopened: 0, qtyReplaced: 0 }],
+    lines: [{ id: 'pol-1', productId: 'p1', sku: 'SKU-1', qtyReceived: 50, qtyReturned: 50, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 }],
     invoices: [
       { id: 'inv-1', invoiceNumber: 'BILL-1', totalBase: 300, lines: [{ poLineId: 'pol-1', qtyBilled: 30, totalBase: 300 }] },
       { id: 'inv-2', invoiceNumber: 'BILL-2', totalBase: 200, lines: [{ poLineId: 'pol-1', qtyBilled: 20, totalBase: 200 }] },
@@ -64,9 +64,9 @@ test('names only the bills that billed an over-billed line', () => {
   const summary = computePurchaseOrderOverBilling({
     lines: [
       // line A: over-billed (billed 10 via inv-1, kept 0)
-      { id: 'pol-A', productId: 'pA', sku: 'A', qtyReceived: 10, qtyReturned: 10, qtyReopened: 0, qtyReplaced: 0 },
+      { id: 'pol-A', productId: 'pA', sku: 'A', qtyReceived: 10, qtyReturned: 10, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 },
       // line B: correctly billed (billed 5 via inv-2, kept 5)
-      { id: 'pol-B', productId: 'pB', sku: 'B', qtyReceived: 5, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0 },
+      { id: 'pol-B', productId: 'pB', sku: 'B', qtyReceived: 5, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 },
     ],
     invoices: [
       { id: 'inv-1', invoiceNumber: 'BILL-1', totalBase: 100, lines: [{ poLineId: 'pol-A', qtyBilled: 10, totalBase: 100 }] },
@@ -81,7 +81,7 @@ test('names only the bills that billed an over-billed line', () => {
 test('clamps a corrupt qtyReturned > qtyReceived so it does not inflate over-billing', () => {
   const summary = computePurchaseOrderOverBilling({
     // billed 10, received 5 but qtyReturned 8 (corrupt) → netReceived clamps to 0, not -3
-    lines: [{ id: 'pol-1', productId: 'p1', sku: 'SKU-1', qtyReceived: 5, qtyReturned: 8, qtyReopened: 0, qtyReplaced: 0 }],
+    lines: [{ id: 'pol-1', productId: 'p1', sku: 'SKU-1', qtyReceived: 5, qtyReturned: 8, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 }],
     invoices: [
       { id: 'inv-1', invoiceNumber: 'BILL-1', totalBase: 100, lines: [{ poLineId: 'pol-1', qtyBilled: 10, totalBase: 100 }] },
     ],
@@ -92,7 +92,7 @@ test('clamps a corrupt qtyReturned > qtyReceived so it does not inflate over-bil
 
 test('ignores freight/cost invoice lines with no poLineId', () => {
   const summary = computePurchaseOrderOverBilling({
-    lines: [{ id: 'pol-1', productId: 'p1', sku: 'SKU-1', qtyReceived: 10, qtyReturned: 10, qtyReopened: 0, qtyReplaced: 0 }],
+    lines: [{ id: 'pol-1', productId: 'p1', sku: 'SKU-1', qtyReceived: 10, qtyReturned: 10, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 }],
     invoices: [
       { id: 'inv-1', invoiceNumber: 'BILL-1', totalBase: 250, lines: [
         { poLineId: 'pol-1', qtyBilled: 10, totalBase: 100 },

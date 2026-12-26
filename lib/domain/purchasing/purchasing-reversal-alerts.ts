@@ -57,6 +57,10 @@ type PoLineInput = {
   qtyReturned: DecimalInput
   qtyReopened: PoLineQty
   qtyReplaced: PoLineQty
+  qtyClosedShort: PoLineQty
+  qtyClosedBilled: PoLineQty
+  /** Units a posted supplier credit covers (credited-units.ts). Absent = none. */
+  qtyCredited?: DecimalInput
 }
 
 type InvoiceInput = {
@@ -101,7 +105,9 @@ export function computePurchaseOrderOverBilling(input: {
     if (!billed || billed.qty.lte(0)) continue
     // Clamp to 0: a corrupt qtyReturned > qtyReceived must not inflate over-billing.
     const netReceived = purchaseOrderLineKeptQty({ ...poLine, qtyReceived: toDecimal(poLine.qtyReceived), qtyReturned: toDecimal(poLine.qtyReturned) })
-    const overBilledQty = subtractMoney(billed.qty, netReceived)
+    // Units a posted supplier credit has taken back are no longer billed.
+    const credited = toDecimal(poLine.qtyCredited ?? 0)
+    const overBilledQty = subtractMoney(subtractMoney(billed.qty, credited.gt(billed.qty) ? billed.qty : credited), netReceived)
     if (overBilledQty.lte(0)) continue
 
     // Average billed unit cost for the line; guards against a zero qty divide.

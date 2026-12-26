@@ -1794,6 +1794,9 @@ model PurchaseOrderLine {
   /// Returned units the supplier is to replace, and how many of those have arrived again. Database check: 0 <= qtyReplaced <= qtyReopened.
   qtyReopened     Decimal   @db.Decimal(12, 4) @default(0)
   qtyReplaced     Decimal   @db.Decimal(12, 4) @default(0)
+  /// Units closed as never arriving, and of those the units the supplier had billed. Database check: 0 <= qtyClosedBilled <= qtyClosedShort <= qty.
+  qtyClosedShort  Decimal   @db.Decimal(12, 4) @default(0)
+  qtyClosedBilled Decimal   @db.Decimal(12, 4) @default(0)
   sortOrder       Int       @default(0)
 
   po              PurchaseOrder   @relation(fields: [poId], references: [id])
@@ -2200,6 +2203,9 @@ model SupplierCreditNote {
   // return-credit top-up net only against prior RETURN credits (not manual
   // allowances), so a manual credit can't silently suppress return credit.
   isReturnGenerated     Boolean                  @default(false)
+  /// The units of each order line a return credit was drafted for ({poLineId: quantity}); what billing and GR/IR count a posted credit
+  /// for. NULL = not recorded (a manual credit, an older row, a draft cut short by other credits): it covers no units.
+  returnedUnits         Json?                    @map("returned_units")
   /// Per-event FX (switch `purchase_event_fx_rates_enabled`): which rule set this credit's rate. 'BILL' = the bill it reverses was valued under the
   /// switch, so the credit takes that bill's exact rate; 'FX_TABLE' = a credit with no bill, at the fx_rates rate on its own date. NULL = as before.
   fxRateSource          String?                  @map("fx_rate_source")
@@ -2406,6 +2412,8 @@ model SalesOrder {
   /// request". Releasing compares this instead, so a stale release cannot clear
   /// a hold that now represents a newer request.
   withdrawalHoldGeneration Int @default(0)
+  /// A return case holds this order back from the warehouse: units on it are not to be sent (lib/domain/returns/return-hold.ts).
+  returnHoldAt             DateTime?
   /// The withdrawal-related WooCommerce status last HANDLED for this order.
   /// Distinguishes a redelivery of the same event (same slug — do not bump the
   /// generation) from a genuinely NEW customer submission after a rejection
@@ -3106,6 +3114,10 @@ model SalesOrderRefund {
   paymentState    String?    @map("payment_state")
   /// When the money was paid back. "Paid" means this is set; written only by lib/domain/sales/refund-settlement.ts.
   settledAt       DateTime?  @map("settled_at")
+  /// The payment reference typed when the money was paid back by hand.
+  settlementReference String? @map("settlement_reference")
+  /// Parts of return cases that a refund made outside them gave back (lib/domain/returns/case-cover.ts): ids, units and money.
+  returnCaseCover Json? @map("return_case_cover")
   /// Which route paid: WOOCOMMERCE, PROVIDER, BY_HAND or STORE_CREDIT.
   settledBy       String?    @map("settled_by")
   /// The entries of a refund that waits, and the order marks as they were before it (lib/domain/sales/refund-settlement.ts). NULL: the refund never waited.
@@ -7871,7 +7883,11 @@ model ReturnCaseLine {
   notArrivedQty      Decimal          @default(0) @db.Decimal(12, 4)
   /// Why staff recorded units as never arrived. Staff text, erased with the customer.
   notArrivedReason   String?
+  /// CANCEL units confirmed stopped: they will not ship.
+  stoppedQty         Decimal          @default(0) @db.Decimal(12, 4)
   payBeforeGoods     Boolean          @default(false)
+  /// Why money went back before the goods did. Staff text, erased with the customer.
+  payBeforeGoodsReason String?
   /// Order currency, excluding VAT.
   agreedNet          Decimal?         @db.Decimal(18, 4)
 
@@ -7895,6 +7911,8 @@ model ReturnCaseAmount {
   salesOrderLineId String?
   agreedNet        Decimal              @db.Decimal(18, 4)
   note             String?
+  /// The refund that pays this amount. It counts only while that refund is not deleted.
+  refundId         String?
 
   returnCase     ReturnCase      @relation(fields: [caseId], references: [id], onDelete: Cascade)
   salesOrderLine SalesOrderLine? @relation(fields: [salesOrderLineId], references: [id], onDelete: Restrict)

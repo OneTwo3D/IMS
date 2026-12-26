@@ -492,6 +492,17 @@ test('WHILE HELD: a pending edit shows "act in Mintsoft"; a withdrawal and a can
   assert.deepEqual(g.requests, ['o1', 'o2'])
 })
 
+test('a return case hold: the order is never put on merge hold, and a held one is taken to a person', async () => {
+  const order = { status: 'ON_HOLD', refundStatus: 'NONE', withdrawalHoldAt: null, withdrawalApprovedAt: null }
+  assert.equal(mergeHoldIneligibleReason({ ...order, returnHoldAt: T0 }), 'a return case holds the order in IMS')
+  assert.equal(mergeHoldIneligibleReason({ ...order, returnHoldAt: null }), null)
+  const f = await heldPair()
+  f.observe('o2', { returnHoldAt: T0, orderStatus: 'ON_HOLD' })
+  const result = await runMergeHoldMaintenance(f.port, ENV, { hours: 4 })
+  assert.deepEqual(f.escalated, ['o2:RETURN'])
+  assert.equal(result.escalated, 1)
+})
+
 test('with no active hold the maintenance reads nothing and writes nothing', async () => {
   const f = fakePort()
   assert.deepEqual(await runMergeHoldMaintenance(f.port, ENV, { hours: 4 }), { cleared: 0, confirmedHeld: 0, settledNotHeld: 0, unsettled: 0, reminded: 0, editsBlocked: 0, escalated: 0 })
