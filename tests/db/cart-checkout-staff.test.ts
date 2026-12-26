@@ -70,6 +70,7 @@ test('checkouts that need staff', { skip }, async (t) => {
   t.beforeEach(async () => {
     orders = await world.orderIds()
     await db.cartCheckout.updateMany({ where: ours(), data: { settledByHandAt: new Date() } })
+    await db.cartCheckout.updateMany({ where: ours(), data: { businessIdCheckedAt: new Date() } })
     await db.notification.deleteMany({ where: { userId: user.id } })
     session.role = 'WAREHOUSE'
     session.fresh = true
@@ -970,5 +971,102 @@ test('checkouts that need staff', { skip }, async (t) => {
     const c = await flagged('input_gone', { frozenInput: Prisma.DbNull })
     assert.equal((await staff.markCheckoutChecked(c.id, await decide(c.id))).success, false)
     assert.ok((await row(c.id)).needsAttentionAt)
+  })
+
+  // --- An order made with no VAT for an EORI that could not be checked: a person checks the number by hand ---
+
+  /** An order made from a quote whose identifier is accepted unchecked. */
+  async function unchecked() {
+    const c = await checkout()
+    await db.cartCheckout.update({ where: { id: c.id }, data: { frozenQuote: { ...c.quote, businessIdUnverified: true } as never } })
+    const made = await completeCheckout(c.id, new Date(), { provider: fake })
+    assert.ok(made.ok)
+    return { ...c, orderId: made.orderId, orderNumber: made.orderNumber }
+  }
+  const press = (id: string) => actions.cartCheckoutBusinessIdChecked(id)
+  const nothing = { retry: false, dealtWith: false, checked: false }
+  const ALREADY = { success: true, notice: 'This EORI number was already marked as checked.' }
+
+  await t.test('an order with an unchecked EORI gets an activity entry and a row with the order, also with the engine off', async () => {
+    const before = await staff.countCheckoutsNeedingStaff()
+    const c = await unchecked()
+    const [entry, ...more] = await entries(c.orderId, 'cart_order_business_id_to_check')
+    assert.deepEqual([more, entry!.entityType, entry!.level], [[], 'SALES_ORDER', 'WARNING'])
+    assert.match(entry!.description, new RegExp(`${c.orderNumber}.*no VAT.*EORI`))
+    await db.setting.deleteMany({ where: { key: 'cart_engine_enabled' } }) // switched off
+    const found = (await listed(c.id))!
+    assert.deepEqual([found.orderId, found.orderNumber, found.eoriToCheck, found.offer], [c.orderId, c.orderNumber, true, nothing])
+    assert.match(found.sentence, /EORI/)
+    assert.doesNotMatch(JSON.stringify([found, entry]), new RegExp(`${c.address}|Lovelace|CB1 1AA`))
+    assert.equal(await staff.countCheckoutsNeedingStaff(), before + 1)
+  })
+
+  await t.test('an order whose identifier was checked gets neither, and cannot be marked', async () => {
+    const c = await checkout()
+    const made = await completeCheckout(c.id, new Date(), { provider: fake })
+    assert.ok(made.ok)
+    assert.deepEqual(await entries(made.orderId, 'cart_order_business_id_to_check'), [])
+    assert.equal(await listed(c.id), undefined)
+    assert.deepEqual(await press(c.id), { success: false, error: 'This checkout has no EORI number to check.' })
+    assert.equal((await row(c.id)).businessIdCheckedAt, null)
+  })
+
+  await t.test('marking needs sales.process and a fresh sign-in', async () => {
+    const c = await unchecked()
+    for (const role of ['FINANCE', 'READONLY', 'SUPPLIER'] as const) {
+      session.role = role
+      await assert.rejects(() => press(c.id), /missing permission sales\.process/, role)
+    }
+    session.role = 'WAREHOUSE'
+    session.fresh = false
+    assert.deepEqual(await press(c.id), { freshAuthRequired: true })
+    assert.equal((await row(c.id)).businessIdCheckedAt, null)
+  })
+
+  await t.test('two presses at once mark it once, with one entry; a later one says it was done already', async () => {
+    const c = await unchecked()
+    const results = await Promise.all([press(c.id), press(c.id)])
+    assert.deepEqual(results.map((r) => ('success' in r && r.success ? r.notice : r)).sort(), [ALREADY.notice, 'Marked as checked.'].sort())
+    const first = await row(c.id)
+    assert.ok(first.businessIdCheckedAt)
+    assert.equal(first.businessIdCheckedById, user.id)
+    const done = await entries(c.orderId, 'cart_checkout_business_id_checked')
+    assert.deepEqual(done.map((e) => e.userId), [user.id])
+    assert.equal(await listed(c.id), undefined)
+    assert.deepEqual(await press(c.id), ALREADY)
+    assert.deepEqual(await row(c.id), first)
+    assert.equal((await entries(c.orderId, 'cart_checkout_business_id_checked')).length, 1)
+  })
+
+  await t.test('a flagged order with an unchecked EORI is one row; each button takes only its own reason away', async () => {
+    for (const order of ['flag first', 'number first']) {
+      const c = await unchecked()
+      await db.cartCheckout.update({ where: { id: c.id }, data: { needsAttentionAt: new Date(), lastErrorCode: 'receipt_exists' } })
+      const found = (await listed(c.id))!
+      assert.deepEqual([found.eoriToCheck, found.offer], [true, { ...nothing, checked: true }])
+      assert.match(found.sentence, /already had a receipt.*EORI/)
+      const checked = async () => assert.equal((await actions.cartCheckoutChecked(c.id, 'Seen', found.version) as { success: boolean }).success, true)
+      const number = async () => assert.equal((await press(c.id) as { success: boolean }).success, true)
+      if (order === 'flag first') {
+        await checked()
+        const left = (await listed(c.id))!
+        assert.deepEqual([left.eoriToCheck, left.offer], [true, nothing])
+        await number()
+      } else {
+        await number()
+        const left = (await listed(c.id))!
+        assert.deepEqual([left.eoriToCheck, left.offer], [false, { ...nothing, checked: true }])
+        assert.doesNotMatch(left.sentence, /EORI/)
+        await checked()
+      }
+      assert.equal(await listed(c.id), undefined, order)
+    }
+  })
+
+  await t.test('the row goes with its order', async () => {
+    const c = await unchecked()
+    await db.cartCheckout.update({ where: { id: c.id }, data: { salesOrderId: null } })
+    assert.equal(await listed(c.id), undefined)
+    assert.equal((await press(c.id) as { success: boolean }).success, false)
   })
 })

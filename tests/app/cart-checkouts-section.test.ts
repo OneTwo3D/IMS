@@ -9,12 +9,12 @@ mock.module('next/navigation', { namedExports: { useRouter: () => ({ refresh() {
 mock.module('next/link', { defaultExport: ({ children, href }: { children?: React.ReactNode; href: string }) => React.createElement('a', { href }, children) })
 mock.module('@/components/providers/timezone-provider', { namedExports: { useFormatDateTime: () => (value: string) => `on ${value.slice(0, 10)}` } })
 mock.module('@/components/auth/use-step-up-reauth', { namedExports: { useStepUpReauth: () => ({ promptReauth: async () => false, stepUpDialog: null }), isFreshAuthFailure: () => false } })
-mock.module('@/app/actions/cart-checkouts', { namedExports: { cartCheckoutChecked: async () => {}, cartCheckoutPaymentDealtWith: async () => {}, retryCartCheckoutCompletion: async () => {} } })
+mock.module('@/app/actions/cart-checkouts', { namedExports: { cartCheckoutBusinessIdChecked: async () => {}, cartCheckoutChecked: async () => {}, cartCheckoutPaymentDealtWith: async () => {}, retryCartCheckoutCompletion: async () => {} } })
 
 const row = (over: object = {}) => ({
   id: 'co-1', status: 'PAID', amountDue: '16.74', currency: 'GBP', startedAt: '2026-12-01T09:00:00.000Z', paidAt: '2026-12-02T09:00:00.000Z', attempts: 5,
   lastErrorCode: 'completion_failed', paymentProvider: 'dummy', paymentReference: 'dummy_co-1', orderId: null, orderNumber: null,
-  sentence: 'The order could not be made.', offer: { retry: true, dealtWith: false, checked: false }, version: 'v', ...over,
+  sentence: 'The order could not be made.', offer: { retry: true, dealtWith: false, checked: false }, eoriToCheck: false, version: 'v', ...over,
 })
 
 async function render(rows: object[], total = rows.length, page = 0, initialNotice?: string) {
@@ -41,6 +41,13 @@ test('only the offered actions have a button, and an order is linked', async () 
   const html = await render([row({ orderId: 'so-9', orderNumber: 'S-9', offer: { retry: true, dealtWith: false, checked: true } })])
   assert.deepEqual(buttons(html), ['Try again', 'Checked'])
   assert.ok(html.includes('<a href="/sales/so-9">S-9</a>'))
+})
+
+test('a row with an EORI to check has its own button', async () => {
+  const offer = { retry: false, dealtWith: false, checked: false }
+  const order = { orderId: 'so-9', orderNumber: 'S-9', eoriToCheck: true }
+  assert.deepEqual(buttons(await render([row({ ...order, offer })])), ['EORI number checked'])
+  assert.deepEqual(buttons(await render([row({ ...order, offer: { ...offer, checked: true } })])), ['Checked', 'EORI number checked'])
 })
 
 test('more than one page has links', async () => {

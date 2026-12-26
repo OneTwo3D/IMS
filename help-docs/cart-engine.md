@@ -48,6 +48,10 @@ No button refunds money. Do that at the payment provider.
 
 **Payment dealt with** and **Checked** ask for a reason. It is kept in the activity log, so do not write names, addresses, e-mail addresses or other personal details in it.
 
+## EORI numbers to check
+
+An EU business that gives an EORI number pays no VAT. When the EU's EORI service cannot be reached, the webshop accepts the number without checking it. The order made from such a checkout is listed under **Webshop checkouts to check**, with its order number and the words **EORI number**, and it has an activity entry. Check the number with the EU. If it is not valid, hold or cancel the order. Then press **EORI number checked**: your name and the time are recorded, and the row goes. The button changes nothing on the order. A VAT number is never accepted without a check.
+
 ## A payment without a checkout
 
 If the payment provider reports a payment that no checkout holds, you are notified once, with the provider, its reference, the amount and the currency. IMS waits ten minutes first, because a report can arrive just before the checkout is saved. Look the payment up at the provider, and refund it there if there is no order for it.

@@ -84,6 +84,8 @@ const PAID_NO_ORDER: Partial<Record<CheckoutCode, string>> = {
 const ASKS_HOW_IT_STANDS = 'Trying again asks the payment provider how it stands.'
 const STILL_OPEN = 'The payment is still open: cancel it at the payment provider before using Payment dealt with, or the customer can still pay.'
 
+const EORI_UNCHECKED = 'The order was made with no VAT for an EORI number that could not be checked. Check the number with the EU, and hold or cancel the order if it is not valid.'
+
 const UNKNOWN: Sentence = { text: 'This checkout needs a check by staff. Compare it with the records of the payment provider.', retry: true }
 const WAITING = 'Paid more than an hour ago, and there is no order yet. Trying again makes the order.'
 const NO_REFERENCE = 'No reference of this payment is stored, so IMS cannot ask about it. Look for it at the payment provider.'
@@ -106,6 +108,7 @@ export type StaffCheckout = {
   captureState: string | null
   salesOrderId: string | null
   orderCancelled?: boolean
+  eoriToCheck?: boolean // its order was made with an EORI number that is still to be checked
 }
 
 export type StaffOffer = { retry: boolean; dealtWith: boolean; checked: boolean }
@@ -137,7 +140,7 @@ export function staffOffer(row: StaffCheckout, now: Date): StaffOffer {
 
 /** The sentence of a listed checkout. */
 export function staffSentence(row: StaffCheckout): string {
-  if (row.needsAttentionAt === null) return WAITING
+  if (row.needsAttentionAt === null) return row.eoriToCheck ? EORI_UNCHECKED : WAITING
   const paidWithoutOrder = row.status === 'PAID' && row.salesOrderId === null
   const special = paidWithoutOrder && Object.hasOwn(PAID_NO_ORDER, row.lastErrorCode ?? '') ? PAID_NO_ORDER[row.lastErrorCode as CheckoutCode] : undefined
   const parts = [special ?? sentenceOf(row.lastErrorCode).text]
@@ -148,6 +151,7 @@ export function staffSentence(row: StaffCheckout): string {
   if (noReference) parts.push(NO_REFERENCE)
   if (row.status === 'PAYMENT_PENDING') parts.push(STILL_OPEN)
   if (row.paymentProvider === 'dummy' && SILENT_PROVIDER.includes(row.lastErrorCode ?? '')) parts.push(DUMMY_FORGETS)
+  if (row.eoriToCheck) parts.push(EORI_UNCHECKED)
   return parts.join(' ')
 }
 

@@ -11,7 +11,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 import {
-  cartCheckoutChecked, cartCheckoutPaymentDealtWith, retryCartCheckoutCompletion, type CartCheckoutActionResult, type CartCheckoutPage,
+  cartCheckoutBusinessIdChecked, cartCheckoutChecked, cartCheckoutPaymentDealtWith, retryCartCheckoutCompletion, type CartCheckoutActionResult, type CartCheckoutPage,
 } from '@/app/actions/cart-checkouts'
 
 type Row = CartCheckoutPage['rows'][number]
@@ -88,7 +88,7 @@ export function CartCheckoutsSection({ data, initialNotice = '' }: { data: CartC
       <div>
         <h2 className="text-sm font-semibold">{`Webshop checkouts to check (${total})`}</h2>
         <p className="text-xs text-muted-foreground">
-          IMS could not finish these webshop checkouts by itself. “Try again” can take the customer’s payment. No button here refunds money: a refund is made at the payment provider.
+          IMS could not finish these webshop checkouts by itself, or their order has an EORI number that is still to be checked. “Try again” can take the customer’s payment. No button here refunds money: a refund is made at the payment provider.
           A notification about a payment that no checkout holds is not listed here: look that payment up at the payment provider.
         </p>
       </div>
@@ -118,6 +118,7 @@ export function CartCheckoutsSection({ data, initialNotice = '' }: { data: CartC
                 {row.offer.retry && <Button size="sm" disabled={isPending} onClick={() => run(() => retryCartCheckoutCompletion(row.id))}>Try again</Button>}
                 {row.offer.dealtWith && <Button size="sm" variant="outline" disabled={isPending} onClick={() => ask(row, 'dealtWith')}>Payment dealt with</Button>}
                 {row.offer.checked && <Button size="sm" variant="outline" disabled={isPending} onClick={() => ask(row, 'checked')}>Checked</Button>}
+                {row.eoriToCheck && <Button size="sm" variant="outline" disabled={isPending} onClick={() => run(() => cartCheckoutBusinessIdChecked(row.id))}>EORI number checked</Button>}
               </div>
             </div>
             <p className="rounded bg-muted p-2 text-sm">{row.sentence}</p>

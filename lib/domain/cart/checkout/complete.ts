@@ -359,6 +359,14 @@ async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, bas
       description: `Created sales order ${reference} from a webshop checkout`,
       metadata: { orderNumber: reference, totalBase: Number(order.totalBase), currency: order.currency, source: 'webshop', checkoutId: locked.id },
     })
+    // Only an EORI is accepted unchecked. Sync > Exceptions lists the order until a person has checked the number.
+    if (quote.businessIdUnverified) {
+      await logActivityInTransaction(tx, {
+        userId: null, entityType: 'SALES_ORDER', entityId: order.id, action: 'cart_order_business_id_to_check', tag: 'sales', level: 'WARNING',
+        description: `Sales order ${reference} was made with no VAT for an EORI number that could not be checked. The number is to be checked by hand.`,
+        metadata: { checkoutId: locked.id, orderNumber: reference, kind: 'eori' },
+      })
+    }
     // Last, and after the order's lock: a later step captures store credit between the order and its invoice.
     await lockSalesOrder(tx, order.id)
     await queueSalesInvoiceForOrder(order.id, { client: tx as unknown as typeof db, enqueueInTx: true })
