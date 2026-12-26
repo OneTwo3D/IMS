@@ -151,7 +151,8 @@ export async function retryCheckout(checkoutId: string, now: Date = new Date(), 
     else result = await askAgain(before.id, now, { ...calls, claimed })
   } catch (error) {
     console.error(`[cart] checkout ${checkoutId}: trying again failed: ${errorKind(error)}`)
-    result = refuse(`It did not work. ${staffSentence(await read(checkoutId))}`)
+    const after = await read(checkoutId)
+    result = refuse(`It did not work. ${after.status === 'COMPLETED' && after.needsAttentionAt === null ? 'Check at the payment provider whether the money was taken.' : staffSentence(after)}`)
   }
   await keepTold(before)
   return result
@@ -188,9 +189,14 @@ async function captureAgain(id: string, now: Date, calls: Calls): Promise<StaffR
     return refuse(outcome.reason === 'timeout' || outcome.reason === 'provider_error' ? NO_ANSWER : NOT_HERE)
   }
   const after = await read(id)
-  if (outcome.result === 'captured') {
+  // Skipped: another call may have recorded it, or "Checked" was pressed while this one ran.
+  if (outcome.result === 'captured' || (outcome.result === 'skipped' && after.captureState === 'captured')) {
     return done(after.needsAttentionAt ? `The money has been taken, and the checkout still needs a check. ${staffSentence(after)}` : 'The money has been taken.')
   }
+  if (outcome.result === 'skipped' && after.captureState === 'closed') {
+    return refuse('The money was not taken. The checkout was marked as checked while this ran, so IMS no longer asks for it.')
+  }
+  if (outcome.result === 'skipped' && after.needsAttentionAt === null) return refuse(`The money was not taken. ${CHANGED}`)
   return refuse(`The money was not taken. ${staffSentence(after)}`)
 }
 
@@ -206,7 +212,11 @@ async function keepTold(before: Row) {
       where: { id: after.id, status: 'PAID', needsAttentionAt: null, settledByHandAt: null },
       data: { needsAttentionAt: before.needsAttentionAt, attentionToldAt: before.attentionToldAt },
     })
-  } else if (before.attentionToldAt !== null && after.needsAttentionAt !== null && after.attentionToldAt === null && !FROM_THE_PROVIDER.includes(after.lastErrorCode ?? '')) {
+  } else if (
+    // The same flag only: one raised anew, after "Checked" took the old one off, is told.
+    before.attentionToldAt !== null && after.needsAttentionAt?.getTime() === before.needsAttentionAt.getTime() && after.attentionToldAt === null &&
+    !FROM_THE_PROVIDER.includes(after.lastErrorCode ?? '')
+  ) {
     await db.cartCheckout.updateMany({
       where: { id: after.id, lastErrorCode: after.lastErrorCode, needsAttentionAt: { not: null }, attentionToldAt: null },
       data: { attentionToldAt: before.attentionToldAt },

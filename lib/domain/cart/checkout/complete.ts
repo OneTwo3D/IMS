@@ -218,7 +218,10 @@ export async function captureCheckoutPayment(checkoutId: string, now: Date, opti
     await tx.$queryRaw`SELECT "id" FROM "cart_checkouts" WHERE "id" = ${row.id} FOR UPDATE`
     // As it is now: a notification may have flagged it, or another call may have recorded the capture.
     const current = await tx.cartCheckout.findUnique({ where: { id: row.id } })
-    if (current?.captureState !== 'pending') return { result: 'skipped', reason: 'not_due' }
+    // Money taken is recorded wherever it is not recorded yet: also where staff closed the capture, or another call was refused, while this one
+    // was waiting. An answer that it was not taken changes only a capture still open.
+    const open = current?.captureState === 'pending' || (answer.ok && (current?.captureState === 'closed' || current?.captureState === 'failed'))
+    if (!current || !open) return { result: 'skipped', reason: 'not_due' }
     let code: CheckoutCode | null
     if (!answer.ok) code = 'capture_failed'
     else if (!toDecimal(answer.amount).eq(current.amountDue) || answer.currency !== current.currency) code = 'payment_mismatch'
@@ -233,7 +236,7 @@ export async function captureCheckoutPayment(checkoutId: string, now: Date, opti
   try {
     captured = await record(await getBaseCurrencyCode())
   } catch (error) {
-    if (answer.ok) await noteNotRecorded(row)
+    if (answer.ok) await noteNotRecorded(row, now)
     throw error
   }
   if (hidden !== null) console.error(`[cart] checkout ${row.id} stays flagged ${hidden}`)
@@ -241,16 +244,22 @@ export async function captureCheckoutPayment(checkoutId: string, now: Date, opti
 }
 
 /**
- * The provider has taken the money and the IMS could not write it down: staff are told that, not that the provider did not answer. Best effort, as
- * what failed may fail here too.
+ * The provider has taken the money and the IMS could not write it down: staff are told that, not that the provider did not answer. A capture that
+ * was closed or refused meanwhile is opened again and flagged, as no job would look at it and the money can then be asked about again. Best effort,
+ * as what failed may fail here too.
  */
-async function noteNotRecorded(row: Row) {
+async function noteNotRecorded(row: Row, now: Date) {
   const code: CheckoutCode = 'capture_not_recorded'
-  if (row.lastErrorCode === code) return
   try {
+    if (row.lastErrorCode !== code) {
+      await db.cartCheckout.updateMany({
+        where: { id: row.id, captureState: 'pending', lastErrorCode: row.lastErrorCode, settledByHandAt: null },
+        data: { lastErrorCode: code, attentionToldAt: null },
+      })
+    }
     await db.cartCheckout.updateMany({
-      where: { id: row.id, captureState: 'pending', lastErrorCode: row.lastErrorCode, settledByHandAt: null },
-      data: { lastErrorCode: code, attentionToldAt: null },
+      where: { id: row.id, captureState: { in: ['closed', 'failed'] }, settledByHandAt: null, AND: [NOT_HELD] },
+      data: { captureState: 'pending', needsAttentionAt: now, lastErrorCode: code, attentionToldAt: null },
     })
   } catch (error) {
     console.error(`[cart] checkout ${row.id}: that its capture was not recorded could not be written: ${errorKind(error)}`)

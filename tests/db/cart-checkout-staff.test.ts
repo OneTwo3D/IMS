@@ -90,7 +90,7 @@ test('checkouts that need staff', { skip }, async (t) => {
     const c = await checkout()
     const made = await completeCheckout(c.id, new Date(), { provider: null })
     assert.ok(made.ok)
-    await db.cartCheckout.update({ where: { id: c.id }, data: { needsAttentionAt: new Date(), lastErrorCode: code, attentionToldAt: new Date(), completeAttempts: 5, ...over } })
+    await db.cartCheckout.update({ where: { id: c.id }, data: { needsAttentionAt: after(-1), lastErrorCode: code, attentionToldAt: after(-1), completeAttempts: 5, ...over } })
     return { ...c, orderId: made.orderId }
   }
   const decide = async (id: string, reason = 'Refunded at the provider') => ({ reason, version: (await listed(id))!.version, userId: user.id })
@@ -323,6 +323,143 @@ test('checkouts that need staff', { skip }, async (t) => {
     }
     const unordered = await flagged('completion_failed')
     assert.equal((await staff.markCheckoutChecked(unordered.id, await decide(unordered.id))).success, false)
+  })
+
+  /** A provider whose capture answers are given by hand: `call(n)` waits for the n-th request. */
+  function gated() {
+    type Answer = (value: object) => void
+    const calls: Array<{ amount: string; answer: Answer }> = []
+    const provider = {
+      ...world.provider(),
+      capture: (_reference: string, amount: string) => new Promise<object>((resolve) => calls.push({ amount, answer: resolve })),
+    }
+    const call = async (n: number) => {
+      for (let i = 0; i < 2000 && calls.length <= n; i++) await new Promise((resolve) => setTimeout(resolve, 5))
+      const found = calls[n]
+      assert.ok(found, `capture ${n} was not asked`)
+      const answer = (over: object = {}) => found.answer({ ok: true, amount: found.amount, currency: 'GBP', ...over })
+      return { ok: answer, refused: () => found.answer({ ok: false, code: 'declined' }) }
+    }
+    return { provider, call, options: { providerById: () => provider as never, providerTimeoutMs: 60_000 } }
+  }
+  const receipts = (orderId: string) => db.payment.count({ where: { orderId } })
+  const state = async (id: string) => {
+    const made = await row(id)
+    return [made.captureState, made.lastErrorCode, made.needsAttentionAt !== null, made.attentionToldAt]
+  }
+  const check = async (id: string) => assert.equal((await staff.markCheckoutChecked(id, await decide(id, 'Seen at the provider'))).success, true)
+  /** "Try again" of a capture, with "Checked" pressed while the provider is asked. */
+  async function checkedMeanwhile(captureState = 'pending') {
+    const c = await uncaptured('capture_failed', { captureState })
+    const provider = gated()
+    const trying = staff.retryCheckout(c.id, new Date(), provider.options)
+    const call = await provider.call(0)
+    await check(c.id)
+    assert.equal((await row(c.id)).captureState, 'closed')
+    return { ...c, call, trying }
+  }
+
+  await t.test('checked during try again: money taken all the same is recorded, from a capture that was pending or refused', async () => {
+    for (const from of ['pending', 'failed']) {
+      const c = await checkedMeanwhile(from)
+      c.call.ok()
+      assert.deepEqual(await c.trying, { success: true, notice: 'The money has been taken.' }, from)
+      assert.deepEqual(await state(c.id), ['captured', null, false, null], from)
+      assert.equal(await receipts(c.orderId), 1, from)
+    }
+  })
+
+  await t.test('checked during the capture of the completion itself, after money was reported taken back: an answer that it was taken is recorded', async (tt) => {
+    quiet(tt)
+    const c = await checkout()
+    const provider = gated()
+    const completing = completeCheckout(c.id, new Date(), { provider: provider.provider as never, providerTimeoutMs: 60_000 })
+    const call = await provider.call(0)
+    const { amountDue, currency, paymentReference, salesOrderId } = await row(c.id)
+    await applyPaymentNotification(fake, notice({ reference: paymentReference, state: 'failed', amount: amountDue.toFixed(2), currency }), new Date())
+    assert.equal((await row(c.id)).lastErrorCode, 'payment_reversed')
+    await check(c.id)
+    call.ok()
+    assert.equal((await completing).ok, true)
+    assert.deepEqual(await state(c.id), ['captured', null, false, null])
+    assert.equal(await receipts(salesOrderId!), 1)
+  })
+
+  await t.test('checked during try again: an answer of another amount, or a receipt that cannot be written, is flagged and staff are told', async (tt) => {
+    quiet(tt)
+    const wrong = await checkedMeanwhile()
+    wrong.call.ok({ amount: '999.00' })
+    const result = await wrong.trying
+    assert.match(result.success ? result.notice : '', /money has been taken, and the checkout still needs a check\. .*another amount/)
+    assert.deepEqual(await state(wrong.id), ['captured', 'payment_mismatch', true, null])
+    assert.equal(await receipts(wrong.orderId), 0)
+
+    const byHand = await checkedMeanwhile()
+    await db.payment.create({ data: { orderId: byHand.orderId, amount: 1, currency: 'GBP', method: 'cash', paidAt: new Date() } })
+    byHand.call.ok()
+    await byHand.trying
+    assert.deepEqual(await state(byHand.id), ['captured', 'receipt_exists', true, null])
+    assert.equal(await receipts(byHand.orderId), 1)
+  })
+
+  await t.test('checked during try again: an answer that the money was not taken leaves the capture closed', async () => {
+    const c = await checkedMeanwhile()
+    c.call.refused()
+    assert.deepEqual(await c.trying, { success: false, error: 'The money was not taken. The checkout was marked as checked while this ran, so IMS no longer asks for it.' })
+    assert.deepEqual(await state(c.id), ['closed', null, false, null])
+    assert.equal(await receipts(c.orderId), 0)
+  })
+
+  await t.test('checked during try again: money taken that cannot be written down is flagged, told, and can be asked again', async (tt) => {
+    quiet(tt)
+    const c = await checkedMeanwhile()
+    await db.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION cart_test_staff_receipt_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'cart_test_staff_receipt_fail'; END $$`)
+    await db.$executeRawUnsafe(`CREATE TRIGGER cart_test_staff_receipt_fail BEFORE INSERT ON "payments" FOR EACH ROW EXECUTE FUNCTION cart_test_staff_receipt_fail()`)
+    let result
+    try {
+      c.call.ok()
+      result = await c.trying
+    } finally {
+      await db.$executeRawUnsafe(`DROP TRIGGER cart_test_staff_receipt_fail ON "payments"`)
+      await db.$executeRawUnsafe(`DROP FUNCTION cart_test_staff_receipt_fail()`)
+    }
+    assert.match(result.success ? '' : result.error, /^It did not work\. The payment provider answered, but IMS could not record it/)
+    assert.deepEqual(await state(c.id), ['pending', 'capture_not_recorded', true, null])
+    assert.equal((await staff.retryCheckout(c.id, new Date(), options)).success, true)
+    assert.equal(await receipts(c.orderId), 1)
+  })
+
+  await t.test('two tries and one checked overlapping write one receipt, and both are told the money was taken', async () => {
+    const c = await uncaptured('capture_failed')
+    const provider = gated()
+    const first = staff.retryCheckout(c.id, new Date(), provider.options)
+    const one = await provider.call(0)
+    const second = staff.retryCheckout(c.id, new Date(), provider.options)
+    const two = await provider.call(1)
+    await check(c.id)
+    one.ok()
+    two.ok()
+    const taken = { success: true, notice: 'The money has been taken.' }
+    assert.deepEqual(await Promise.all([first, second]), [taken, taken])
+    assert.deepEqual(await state(c.id), ['captured', null, false, null])
+    assert.equal(await receipts(c.orderId), 1)
+  })
+
+  await t.test('money taken after another try recorded a refusal is recorded, checked or not', async () => {
+    for (const checked of [false, true]) {
+      const c = await uncaptured('capture_failed')
+      const provider = gated()
+      const first = staff.retryCheckout(c.id, new Date(), provider.options)
+      const one = await provider.call(0)
+      const second = staff.retryCheckout(c.id, new Date(), provider.options)
+      ;(await provider.call(1)).refused()
+      assert.equal((await second).success, false)
+      assert.equal((await row(c.id)).captureState, 'failed')
+      if (checked) await check(c.id)
+      one.ok()
+      assert.equal((await first).success, true)
+      assert.deepEqual([(await state(c.id)).slice(0, 3), await receipts(c.orderId)], [['captured', null, false], 1], `checked: ${checked}`)
+    }
   })
 
   await t.test('a paid checkout without an order cannot be checked away', async () => {
