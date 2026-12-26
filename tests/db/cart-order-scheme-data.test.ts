@@ -309,6 +309,35 @@ test('the scheme data of a webshop order', { skip }, async (t) => {
     }
   })
 
+  await t.test('a refused start is written once a day for each cause, whatever the basket comes to', async () => {
+    await db.currency.upsert({ where: { code: 'NOK' }, create: { code: 'NOK', name: 'NOK', symbol: 'NOK' }, update: {} })
+    const nok = await db.fxRate.create({ data: { fromCurrency: 'GBP', toCurrency: 'NOK', rate: 13.5, fetchedAt: new Date(), source: 'manual', manualOverride: true } })
+    const refused = async (country: string, price: string) => {
+      const { started } = await start({ country, price })
+      assert.equal(started.ok, false, JSON.stringify(started))
+    }
+    try {
+      await onScheme(de!, null)
+      await onScheme(no!, null)
+      await refused('DE', '10.00')
+      await refused('DE', '47.00')
+      const first = await startRefusals()
+      assert.equal(first.length, 1, 'two totals on one rate')
+      await refused('NO', '10.00')
+      assert.equal((await startRefusals()).length, 2, 'another rate')
+      // A day later the same cause is said again.
+      await db.activityLog.updateMany({ where: { action: START_REFUSED }, data: { createdAt: new Date(Date.now() - 25 * 3_600_000) } })
+      await refused('DE', '12.00')
+      await refused('DE', '13.00')
+      assert.equal((await startRefusals()).length, 3)
+    } finally {
+      await db.activityLog.deleteMany({ where: { action: START_REFUSED } })
+      await onScheme(de!, 'IOSS')
+      await onScheme(no!, 'VOEC')
+      await db.fxRate.delete({ where: { id: nok.id } })
+    }
+  })
+
   await t.test('a disagreement at completion stops the order: nothing is written, the checkout stays paid and staff are told once of each reason', async () => {
     const checkout = await paid({ country: 'DE' })
     const tried = async (hours: number) => {

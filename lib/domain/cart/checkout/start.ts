@@ -89,22 +89,35 @@ function standing(live: Live, cart: CartView, args: StartArgs, now: Date): Start
 
 const START_REFUSED_ACTION = 'cart_checkout_not_started_vat'
 const START_REFUSAL_SAID_AGAIN_AFTER_MS = 24 * 60 * 60_000
+/** Refusals where the same rates are right for one country and wrong for another. */
+const BY_DESTINATION: readonly string[] = ['rate_country_mismatch', 'rate_scheme_mismatch', 'domestic_rate_abroad', 'scheme_rate_outside_destination', 'tax_without_scheme_rate']
 
 /**
- * For staff: why baskets are turned away. Each reason once a day, however many baskets meet it; it names rates and accounts, never a person.
- * A failure to write it does not change the answer to the shopper.
+ * What staff have to put right, without anything of one basket's: the code, the scheme, the tax rates and, where it matters, the country. Never the
+ * reason's text, which holds the basket's tax amount.
  */
-async function recordStartRefusal(scheme: string, code: string, reason: string): Promise<void> {
+function refusalKey(code: string, quote: CompleteQuote): string {
+  const { scheme, destination } = quote.treatment!
+  const rates = [...new Set(quote.totals.taxByRate.map((entry) => entry.taxRateId ?? 'none'))].sort()
+  return ['cart-vat', code, scheme, BY_DESTINATION.includes(code) ? destination : '', rates.join(',')].join(':')
+}
+
+/**
+ * For staff: why baskets are turned away. One entry a day for each cause (`refusalKey`), however many baskets meet it; it names rates and accounts,
+ * never a person. An amount in its text is that of the basket that met it first. A failure to write it does not change the answer to the shopper.
+ */
+async function recordStartRefusal(quote: CompleteQuote, code: string, reason: string): Promise<void> {
   try {
+    const key = refusalKey(code, quote)
     const since = new Date(Date.now() - START_REFUSAL_SAID_AGAIN_AFTER_MS)
-    const told = await db.activityLog.findMany({
-      where: { entityType: 'SYSTEM', entityId: `cart-vat:${code}`, action: START_REFUSED_ACTION, createdAt: { gte: since } }, select: { metadata: true },
+    const told = await db.activityLog.findFirst({
+      where: { entityType: 'SYSTEM', entityId: key, action: START_REFUSED_ACTION, createdAt: { gte: since } }, select: { id: true },
     })
-    if (told.some((entry) => (entry.metadata as { reason?: unknown } | null)?.reason === reason)) return
+    if (told) return
     await logActivity({
-      userId: null, entityType: 'SYSTEM', entityId: `cart-vat:${code}`, action: START_REFUSED_ACTION, tag: 'sales', level: 'WARNING',
+      userId: null, entityType: 'SYSTEM', entityId: key, action: START_REFUSED_ACTION, tag: 'sales', level: 'WARNING',
       description: `The webshop does not start checkouts that the VAT rules do not agree with: ${reason}`,
-      metadata: { scheme, code, reason },
+      metadata: { scheme: quote.treatment!.scheme, code, reason },
     })
   } catch (error) {
     console.error(`[cart] a refused start could not be written to the activity log (${error instanceof Error ? error.name : typeof error})`)
@@ -119,11 +132,11 @@ async function schemeSupport(priced: CompleteQuote, input: FrozenInput): Promise
   const treatment = priced.treatment! // a complete quote has one
   const [rates, accounts] = await Promise.all([readRateMappings(db, priced), readRegimeAccounts()])
   const decision = resolveEuVatRegime(regimeInputFromQuote({ quote: priced, input, rates, accounts }))
-  const agreement = regimeAgreesWithQuote(decision, priced)
+  const agreement = regimeAgreesWithQuote(decision, priced, rates)
   if (agreement.ok) return null
-  const code = decision.kind === 'REFUSE' ? decision.code : 'other_scheme'
+  const { code } = agreement
   console.warn(`[cart] a checkout was not started: the VAT rules do not agree with its quote (${code})`)
-  await recordStartRefusal(treatment.scheme, code, agreement.reason)
+  await recordStartRefusal(priced, code, agreement.reason)
   return {
     ok: false, code: 'cross_border_not_supported',
     // A domestic basket is stopped by how its rate is set up, which the shopper is told nothing about.

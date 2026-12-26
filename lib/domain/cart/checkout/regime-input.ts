@@ -84,22 +84,40 @@ export function regimeInputFromQuote({ quote, input, rates, accounts }: {
   }
 }
 
+/** The rate of the first goods or shipping line that has an amount and carries 0%; gift cards are no goods. */
+function zeroRatedSale(quote: CompleteQuote): { taxRateId: string | null } | null {
+  const sold = [...quote.lines.filter((line) => !line.voucher), ...(quote.shipping ? [quote.shipping] : [])]
+  return sold.find((part) => !toDecimal(part.net).isZero() && part.taxRate !== null && toDecimal(part.taxRate).isZero()) ?? null
+}
+
+export type RegimeAgreement = { ok: true } | { ok: false; code: string; reason: string }
+
 /**
  * Whether the resolver's answer is the quote's scheme. A basket of gift cards only is named after its destination (`eu_ioss`, `voec`) without a
  * judged threshold: no VAT is charged on it, so it is outside the scheme. The same for a scheme quote whose tax is exactly nothing (free goods and
- * shipping): the VAT rules skip an order without tax, and the order is stamped as they say, with no scheme, as an imported one is.
+ * shipping, or an amount too small to tax): the VAT rules skip an order without tax, and the order is stamped as they say, with no scheme, as an
+ * imported one is. Not where goods or shipping with an amount carry a 0% rate: a rate set to nothing by mistake would sell without VAT.
  */
-export function regimeAgreesWithQuote(decision: EuVatRegimeDecision, quote: CompleteQuote): { ok: true } | { ok: false; reason: string } {
+export function regimeAgreesWithQuote(decision: EuVatRegimeDecision, quote: CompleteQuote, rates: ReadonlyMap<string, RateMappingFact>): RegimeAgreement {
   const treatment = quote.treatment! // a complete quote has one
+  if (decision.kind === 'REFUSE') {
+    return { ok: false, code: decision.code, reason: `the quote says ${treatment.scheme} and the VAT rules refuse (${decision.code}): ${decision.reason}` }
+  }
+  const answered = decision.kind === 'SCHEME' ? decision.regime : decision.vatExemptB2b ? 'SKIP vat_exempt_b2b' : 'SKIP'
   const vouchersOnly = treatment.thresholdCurrency === null && treatment.deliveryTerms === null
   const untaxed = vouchersOnly || quote.totals.taxTotal === '0.00'
+  const scheme = treatment.scheme === 'eu_ioss' || treatment.scheme === 'voec' || treatment.scheme === 'eu_ddp'
+  const zero = scheme && untaxed && answered === 'SKIP' ? zeroRatedSale(quote) : null
+  if (zero) {
+    const mapped = zero.taxRateId === null ? undefined : rates.get(zero.taxRateId)
+    const name = mapped?.state === 'mapped' ? mapped.name : zero.taxRateId
+    return { ok: false, code: 'scheme_sale_at_zero_rate', reason: `the quote says ${treatment.scheme} and goods or shipping with an amount carry the 0% tax rate "${name}"` }
+  }
   const expected = {
     domestic: 'SKIP', export: 'SKIP', eu_business: 'SKIP vat_exempt_b2b', eu_ddp: untaxed ? 'SKIP' : 'DDP',
     eu_ioss: untaxed ? 'SKIP' : 'IOSS', voec: untaxed ? 'SKIP' : 'VOEC',
   }[treatment.scheme]
-  if (decision.kind === 'REFUSE') return { ok: false, reason: `the quote says ${treatment.scheme} and the VAT rules refuse (${decision.code}): ${decision.reason}` }
-  const answered = decision.kind === 'SCHEME' ? decision.regime : decision.vatExemptB2b ? 'SKIP vat_exempt_b2b' : 'SKIP'
-  return answered === expected ? { ok: true } : { ok: false, reason: `the quote says ${treatment.scheme} and the VAT rules answer ${answered}` }
+  return answered === expected ? { ok: true } : { ok: false, code: 'other_scheme', reason: `the quote says ${treatment.scheme} and the VAT rules answer ${answered}` }
 }
 
 export type AcceptedId = NonNullable<FrozenInput['businessId']>

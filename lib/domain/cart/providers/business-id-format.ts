@@ -1,4 +1,4 @@
-import { tidyNumber } from '@/lib/connectors/vat-validation/ask'
+import { tidyNumber } from '@/lib/connectors/vat-validation/tidy-number'
 import { EU27 } from '@/lib/domain/accounting/eu-vat-regime'
 
 /** THE FORM OF A BUSINESS IDENTIFIER, as the live check asks about it (providers/business-ids.ts). Pure. */
