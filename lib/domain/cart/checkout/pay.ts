@@ -389,7 +389,9 @@ export async function payCheckout(args: PayArgs): Promise<PayResult> {
   const provider = args.provider === undefined ? await resolvePaymentProvider() : args.provider
   const begun = await begin(args, found.cartId, provider)
   if (!('row' in begun)) return begun
-  return askAndApply({ ...begun, returnUrl: args.returnUrl, hint: args.hint, now: args.now, timeoutMs: args.providerTimeoutMs })
+  // A hint is the dummy provider's (which outcome to play): no other provider is given what a caller typed there.
+  const hint = begun.provider.id === 'dummy' ? args.hint : undefined
+  return askAndApply({ ...begun, returnUrl: args.returnUrl, hint, now: args.now, timeoutMs: args.providerTimeoutMs })
 }
 
 /**

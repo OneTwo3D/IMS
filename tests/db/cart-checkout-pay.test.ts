@@ -138,6 +138,13 @@ test('paying a checkout', { skip }, async (t) => {
     }
   })
 
+  await t.test('a hint is the dummy provider\'s: another provider is not given it', async () => {
+    const c = await started()
+    const provider = provided()
+    assert.deepEqual(await pay(c, provider, { hint: 'fail' }), { ok: true, status: 'PAID', redirectUrl: null })
+    assert.equal(provider.starts[0]!.hint, undefined)
+  })
+
   await t.test('not the caller\'s checkout is not_found', async () => {
     const c = await started()
     const provider = provided()

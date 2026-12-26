@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. All nine steps of the calculation and the gathering of their facts are written. The callers are the staff test quote (see The staff test quote) and the comparison of the engine's quotes with shop orders (see The comparison run: an hourly job and a command); neither runs or is reachable while the engine is off. The live providers are Calcurates for shipping prices and Dutify for duty, used by the comparison run and, where staff ask for them, by the test quote. The shop API's basket routes (`shop-api.md`) price baskets with it; a checkout can be started and paid in code (see Checkout start and stock holds, and Payment), but no route does either yet, and the only payment provider takes no money. No shop calls any of this while the switch is off.
+The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. All nine steps of the calculation and the gathering of their facts are written. The callers are the staff test quote (see The staff test quote) and the comparison of the engine's quotes with shop orders (see The comparison run: an hourly job and a command); neither runs or is reachable while the engine is off. The live providers are Calcurates for shipping prices and Dutify for duty, used by the comparison run and, where staff ask for them, by the test quote. The shop API's basket routes (`shop-api.md`) price baskets with it; a checkout is started, paid and completed through them too (see Checkout start and stock holds, Payment and Completion), and the only payment provider takes no money. No shop calls any of this while the switch is off.
 
 Code is in `lib/domain/cart/`. It may import IMS domain code; no other code under `lib/` may import it (lint and a test enforce this).
 
@@ -561,7 +561,7 @@ A new basket's customer id must be one the `X-Cart-Customer` header can carry: 1
 
 ## Checkout start and stock holds
 
-`startCheckout` (`lib/domain/cart/checkout/start.ts`) turns the quote of a basket into a checkout: the quote is frozen and stock is held. No route calls it yet. The order is created after payment, from the frozen quote (see Completion).
+`startCheckout` (`lib/domain/cart/checkout/start.ts`) turns the quote of a basket into a checkout: the quote is frozen and stock is held. `POST /api/shop/v1/carts/:id/checkout` calls it. The order is created after payment, from the frozen quote (see Completion).
 
 **Tables.** `cart_checkouts` (model `CartCheckout`) has the basket and its version, the status (`STARTED`, `PAYMENT_PENDING`, `PAID`, `COMPLETED`, `FAILED`, `EXPIRED`, `CANCELLED`), the frozen quote with its hash, the amount due and currency, the end of the hold, and columns for the payment and the order. A basket has at most one checkout in `STARTED`, `PAYMENT_PENDING` or `PAID` (a partial unique index). `cart_stock_holds` (`CartStockHold`) has a product, a quantity and `expires_at`, and is deleted with its checkout. A deleted basket or order leaves the checkout, with that column empty.
 
@@ -610,7 +610,7 @@ What a basket can get of a product is `quantity - reservedQty`, never below 0 pe
 
 ## Payment
 
-`payCheckout` (`lib/domain/cart/checkout/pay.ts`) pays a started checkout, `resumePayment` finishes an interrupted payment for a job, and `applyPaymentNotification` applies what a payment provider reports. No route calls them yet; `resumePayment` is called by the recovery job (below). A paid checkout becomes an order by Completion, below. **The only provider is the dummy, which takes no money.** Never switch it on where the accounting sync posts to the real ledger (see Completion).
+`payCheckout` (`lib/domain/cart/checkout/pay.ts`) pays a started checkout, `resumePayment` finishes an interrupted payment for a job, and `applyPaymentNotification` applies what a payment provider reports. The shop API's pay route calls `payCheckout` and the test provider's notification route `applyPaymentNotification` (`shop-api.md`); `resumePayment` is called by the recovery job (below) and by no route. A `hint` is passed to the dummy provider only. A paid checkout becomes an order by Completion, below. **The only provider is the dummy, which takes no money.** Never switch it on where the accounting sync posts to the real ledger (see Completion).
 
 **Settings.** `cart_payment_provider` is empty (no provider, the default) or `dummy`, set with `npm run settings:set` and the administrator confirmation; any other value is no provider. The dummy signs its notifications with `cart_dummy_payment_secret`, stored encrypted with `npm run cart:secret:set -- --key cart_dummy_payment_secret --by <name> --reason "<text>"`, the value piped in.
 
@@ -679,7 +679,7 @@ Two cases are not covered: a checkout without an order that was deleted with its
 
 ## Completion
 
-`completeCheckout(checkoutId, now)` (`lib/domain/cart/checkout/complete.ts`) makes the sales order of a `PAID` checkout. No route calls it yet; the recovery job does (below). It answers `{ ok: true, orderId, orderNumber, replayed }`, where `replayed` says that the order was made before, or a refusal with a fixed message: `not_found`, `not_paid` or `failed`. What the order holds is described in `sales.md`, "Webshop orders".
+`completeCheckout(checkoutId, now)` (`lib/domain/cart/checkout/complete.ts`) makes the sales order of a `PAID` checkout. The shop API's complete route and the recovery job call it. The service takes no owner, so the route judges whose checkout it is (`readCheckout`, `checkout/view.ts`). It answers `{ ok: true, orderId, orderNumber, replayed }`, where `replayed` says that the order was made before, or a refusal with a fixed message: `not_found`, `not_paid` or `failed`. What the order holds is described in `sales.md`, "Webshop orders".
 
 **Not completed automatically.** A `PAID` checkout flagged `payment_mismatch`, `payment_reversed`, `duplicate_payment`, `payment_unclear` or `input_gone` is for staff: the call answers `failed` and changes nothing. A checkout with store credit is flagged `credit_not_supported` and not completed, because the credit is neither reserved nor captured yet.
 
@@ -797,20 +797,9 @@ npm run --silent shop-api:credential -- revoke --id <id> --by <who> --reason "<w
 
 **Limits.** 1200 requests a minute for each credential (429 with `Retry-After`; it only stops a runaway client, and requests go through while the limiter's store is down). A body is at most 128 KB and a JSON object in valid UTF-8, and each wait for its next piece is at most 10 seconds (else 400).
 
-**Answers** are never cached (`Cache-Control: no-store`). A refusal is `{ "error": { "code", "message", "details"? } }`; `details` holds `faults` (`{ field, why }`), `currentVersion` or `setting`, never an entered value. The text of an unexpected error is neither answered nor logged.
+**Answers** are never cached (`Cache-Control: no-store`). A refusal is `{ "error": { "code", "message", "details"? } }`; `details` holds what the code says (`shop-api.md`), for example `faults` (`{ field, why }`), never an entered value. The text of an unexpected error is neither answered nor logged.
 
-| `code` | Status |
-| --- | --- |
-| `invalid` | 400 |
-| `unauthorized` | 401 |
-| `not_found` | 404 |
-| `conflict` | 409 |
-| `checkout_in_progress` | 409 |
-| `refused` | 422 |
-| `unsupported_version` | 426 |
-| `rate_limited` | 429 |
-| `server_error` | 500 |
-| `not_configured` | 503 |
+The codes and their statuses are listed in `shop-api.md`, "Error codes". One route takes no credential: the test payment provider's notification (`shop-api.md`), which is trusted by its signature.
 
 ## The staff test quote
 

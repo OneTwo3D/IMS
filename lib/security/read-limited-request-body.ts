@@ -1,11 +1,13 @@
 export type LimitedRequestBodyResult =
-  | { ok: true; body: string; byteLength: number }
+  | { ok: true; body: string; byteLength: number; bytes?: Uint8Array }
   | { ok: false; response: Response }
 
 export type ReadLimitedRequestBodyOptions = {
   maxBytes: number
   timeoutMs?: number
   emptyBodyAllowed?: boolean
+  /** Also give the bytes as they arrived, for a signature over them: the text drops a byte order mark and replaces what is not UTF-8. */
+  keepBytes?: boolean
   /** Refuse (400) a body that is not valid UTF-8 instead of putting U+FFFD where it is not. */
   strictUtf8?: boolean
   tooLargeMessage?: string
@@ -70,7 +72,7 @@ export async function readLimitedRequestBody(
   }
 
   if (!request.body) {
-    if (options.emptyBodyAllowed) return { ok: true, body: '', byteLength: 0 }
+    if (options.emptyBodyAllowed) return { ok: true, body: '', byteLength: 0, ...(options.keepBytes ? { bytes: new Uint8Array() } : {}) }
     return {
       ok: false,
       response: Response.json(
@@ -139,15 +141,16 @@ export async function readLimitedRequestBody(
   // Without `strictUtf8`, decode with replacement semantics: malformed UTF-8 is rejected later by
   // HMAC mismatch after verifier re-encodes the substituted string.
   let body: string
+  const bytes = concatChunks(chunks, totalBytes)
   try {
-    body = new TextDecoder('utf-8', { fatal: options.strictUtf8 === true }).decode(concatChunks(chunks, totalBytes))
+    body = new TextDecoder('utf-8', { fatal: options.strictUtf8 === true }).decode(bytes)
   } catch {
     return {
       ok: false,
       response: Response.json({ error: options.invalidEncodingMessage ?? DEFAULT_INVALID_ENCODING_MESSAGE }, { status: 400 }),
     }
   }
-  return { ok: true, body, byteLength: totalBytes }
+  return { ok: true, body, byteLength: totalBytes, ...(options.keepBytes ? { bytes } : {}) }
 }
 
 async function readWithTimeout(

@@ -77,6 +77,10 @@ export const publicRouteSecurityPolicy: Partial<Record<ApiRoutePath, PublicRoute
     properties: ['signed-url-token', 'no-sensitive-output'],
     rationale: 'The scanner app download needs an HMAC-signed token with its own purpose prefix that expires after 15 minutes (deliberately not single use); it takes no file name or path, serves only the newest APK and never logs the token.',
   },
+  '/api/shop/v1/payments/dummy/notify': {
+    properties: ['hmac-signature', 'body-size-limit', 'no-sensitive-output'],
+    rationale: 'The test payment provider signs the raw body; the route exists only while the cart engine is on and on an instance declared as not production, limits each sender, reads a bounded body and answers one fixed word. A repeated notification changes nothing.',
+  },
   '/api/shopping/[connector]/invoice-pdf': {
     properties: ['hmac-signature', 'timestamp-replay-protection', 'body-size-limit', 'no-sensitive-output'],
     rationale: 'Shopping customer invoice PDFs require a short-lived connector HMAC request; the shopping platform enforces customer login and order ownership before calling IMS server-to-server.',

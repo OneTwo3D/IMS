@@ -126,7 +126,9 @@ test('every route answers 404 while cart_engine_enabled is off, with a valid cre
         for (const init of [{}, { token: UNKNOWN_TOKEN }, { token: null }, { version: '9' }, { version: null }]) {
           const res = await handlers[method]!(request({ ...init, method }), { params: Promise.resolve({ id: 'x' }) })
           assert.equal(res.status, 404, `${method} ${file} ${off}`)
-          assert.equal(await res.text(), '{"error":{"code":"not_found","message":"Not found."}}')
+          // The provider's notification answers one word, whatever happened.
+          const notification = apiRoutePathFromFile(file) === '/api/shop/v1/payments/dummy/notify'
+          assert.equal(await res.text(), notification ? 'done' : '{"error":{"code":"not_found","message":"Not found."}}')
           assert.equal(res.headers.get('cache-control'), 'no-store')
           calls += 1
         }
@@ -376,8 +378,10 @@ test('a status without a body cannot be asked for', async () => {
 test('every code of the API has one status', async () => {
   const { route } = await modules()
   assert.deepEqual(route.SHOP_ERROR_STATUS, {
-    invalid: 400, unauthorized: 401, not_found: 404, conflict: 409, checkout_in_progress: 409, refused: 422,
-    unsupported_version: 426, rate_limited: 429, server_error: 500, not_configured: 503,
+    invalid: 400, unauthorized: 401, not_found: 404, conflict: 409, checkout_in_progress: 409, basket_changed: 409, total_changed: 409, incomplete: 409,
+    out_of_stock: 409, payment_under_review: 409, stale: 409, expired: 409, already_paid: 409, not_paid: 409, cross_border_not_supported: 422,
+    store_credit_not_supported: 422, no_exchange_rate: 422, contact_missing: 422, kit_not_usable: 422, payment_not_configured: 503,
+    provider_unreachable: 503, failed: 503, unsupported_version: 426, rate_limited: 429, server_error: 500, not_configured: 503,
   })
 })
 

@@ -24,8 +24,10 @@ export type StartRefusal = {
   shortages?: { productId: string; available: string; lineIndexes: number[] }[] // of out_of_stock
 }
 
+export type StartedCheckout = { id: string; status: 'STARTED'; cartId: string; cartVersion: number; amountDue: Money; currency: string; holdExpiresAt: string }
+
 export type StartResult =
-  | { ok: true; checkout: { id: string; status: 'STARTED'; amountDue: Money; currency: string; holdExpiresAt: string }; quote: CompleteQuote; resumed: boolean }
+  | { ok: true; checkout: StartedCheckout; quote: CompleteQuote; resumed: boolean }
   | { ok: false; code: 'total_changed' | 'incomplete'; quote: Quote }
   | StartRefusal
 
@@ -69,7 +71,7 @@ function standing(live: Live, cart: CartView, args: StartArgs, now: Date): Start
     const frozen = row.frozenQuote as unknown as CompleteQuote
     return {
       ok: true, resumed: true, quote: frozen,
-      checkout: { id: row.id, status: 'STARTED', amountDue: frozen.amountDue, currency: row.currency, holdExpiresAt: row.holdExpiresAt.toISOString() },
+      checkout: { id: row.id, status: 'STARTED', cartId: cart.id, cartVersion: row.cartVersion, amountDue: frozen.amountDue, currency: row.currency, holdExpiresAt: row.holdExpiresAt.toISOString() },
     }
   }
   return null
@@ -139,7 +141,7 @@ async function attempt(args: StartArgs): Promise<StartResult | number> {
     })
     return {
       ok: true, resumed: false, quote: priced,
-      checkout: { id: row.id, status: 'STARTED', amountDue: priced.amountDue, currency: priced.currency, holdExpiresAt: holdExpiresAt.toISOString() },
+      checkout: { id: row.id, status: 'STARTED', cartId: cart.id, cartVersion: locked.version, amountDue: priced.amountDue, currency: priced.currency, holdExpiresAt: holdExpiresAt.toISOString() },
     }
   }, TX_OPTIONS)
 }

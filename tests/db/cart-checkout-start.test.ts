@@ -53,7 +53,7 @@ test('starting a checkout', { skip }, async (t) => {
     const now = new Date()
     const result = started(await start(cart, TOTAL, {}, { now }))
     assert.equal(result.resumed, false)
-    assert.deepEqual(result.checkout, { id: result.checkout.id, status: 'STARTED', amountDue: TOTAL, currency: 'GBP', holdExpiresAt: new Date(now.getTime() + 15 * MINUTE).toISOString() })
+    assert.deepEqual(result.checkout, { id: result.checkout.id, status: 'STARTED', cartId: cart.id, cartVersion: cart.view.version, amountDue: TOTAL, currency: 'GBP', holdExpiresAt: new Date(now.getTime() + 15 * MINUTE).toISOString() })
     const [row, ...others] = await checkouts(cart.id)
     assert.equal(others.length, 0)
     assert.equal(row!.id, result.checkout.id)

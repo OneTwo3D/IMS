@@ -633,6 +633,26 @@ export const apiRouteAuthPolicy = {
     access: 'authenticated',
     reason: 'Requires an authenticated admin, finance, or manager role before serving uploaded invoice PDFs.',
   },
+  '/api/shop/v1/carts/[id]/checkout': {
+    access: 'shop-service',
+    reason: 'Shop API: shop service credential (shopRoute) and the basket owner header, else 404; prices one basket, holds its stock and freezes a checkout.',
+  },
+  '/api/shop/v1/checkouts/[id]': {
+    access: 'shop-service',
+    reason: 'Shop API: shop service credential (shopRoute) and the owner header of its basket, else 404; reads the state of one checkout.',
+  },
+  '/api/shop/v1/checkouts/[id]/complete': {
+    access: 'shop-service',
+    reason: 'Shop API: shop service credential (shopRoute) and the owner header of its basket, else 404; makes the sales order of a paid checkout.',
+  },
+  '/api/shop/v1/checkouts/[id]/pay': {
+    access: 'shop-service',
+    reason: 'Shop API: shop service credential (shopRoute) and the owner header of its basket, else 404; asks the payment provider to take the amount of one checkout.',
+  },
+  '/api/shop/v1/payments/dummy/notify': {
+    access: 'public-webhook',
+    reason: 'Public: the test payment provider calls it without a credential; its HMAC signature over the raw body is verified, 404 while cart_engine_enabled is off and on a production or undeclared instance, rate limited by sender.',
+  },
   '/api/shop/v1/carts': {
     access: 'shop-service',
     reason: 'Shop API: authenticated by the shop service credential (shopRoute), 404 while cart_engine_enabled is off; creates a basket, for a guest or for the customer the webshop names.',

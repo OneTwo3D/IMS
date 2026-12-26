@@ -6,6 +6,9 @@ import {
   ADDRESS_KEYS, CART_FAULT_WHYS, CART_TEXT_LIMITS, checkChannel, checkCurrencyCode, checkLines, checkNewOwner, checkPatch, checkVersion, CONTACT_KEYS,
   LINE_KEYS, MAX_CART_CODES, MAX_CART_LINES, MAX_CHANNEL, MAX_GIVEN, MAX_LINE_QUANTITY, type CartFault,
 } from '../../../lib/domain/cart/basket/input'
+import { CartCheckoutStatus } from '../../../app/generated/prisma/enums'
+import { checkPayValues, checkStartValues, MAX_EXPECTED_TOTAL, MAX_HINT, MAX_RETURN_URL } from '../../../lib/domain/cart/checkout/input'
+import type { CheckoutServiceCode } from '../../../lib/domain/cart/http/checkout-answers'
 import { COUPON_WHY, LINE_WHY, REJECTIONS } from '../../../lib/domain/cart/comparison/trace-redaction'
 import { SHOP_BODY_KEYS } from '../../../lib/domain/cart/http/dto'
 import { SHOP_ERROR_STATUS } from '../../../lib/domain/cart/http/shop-route'
@@ -33,6 +36,26 @@ test('every error code is listed with its status', () => {
   assert.deepEqual(Object.fromEntries(table('Error codes').map(([code, status]) => [code, Number(status)])), SHOP_ERROR_STATUS)
 })
 
+/** Every code of the services. The type check fails here when one is added, and when one is dropped. */
+const CHECKOUT_SERVICE_CODES: Record<CheckoutServiceCode, true> = {
+  not_found: true, checkout_in_progress: true, basket_changed: true, total_changed: true, incomplete: true, out_of_stock: true,
+  payment_under_review: true, cross_border_not_supported: true, store_credit_not_supported: true, no_exchange_rate: true, contact_missing: true,
+  kit_not_usable: true, stale: true, expired: true, payment_not_configured: true, already_paid: true, not_paid: true, failed: true,
+  provider_unreachable: true,
+}
+
+test('every code of starting, paying and completing is listed with its status and what the caller can do', () => {
+  same('Checkout codes', Object.keys(CHECKOUT_SERVICE_CODES))
+  for (const [code, status, todo] of table('Checkout codes')) {
+    assert.equal(Number(status), SHOP_ERROR_STATUS[code as CheckoutServiceCode], code)
+    assert.ok((todo?.length ?? 0) > 20, `${code}: what the caller can do`)
+  }
+})
+
+test('every state of a checkout is listed', () => {
+  same('Checkout states', Object.values(CartCheckoutStatus))
+})
+
 test('every why code, incomplete reason and rejected-code reason is listed', () => {
   same('Fault `why` codes', CART_FAULT_WHYS)
   same('Incomplete reasons', Object.keys(REASON_ORDER))
@@ -49,6 +72,8 @@ test('the accepted keys of each body, address and contact are listed', () => {
     {
       'POST /carts': [...SHOP_BODY_KEYS.create].sort(), 'PATCH /carts/:id': [...SHOP_BODY_KEYS.patch].sort(),
       'PUT /carts/:id/lines': [...SHOP_BODY_KEYS.lines].sort(), 'POST /carts/:id/quote': [],
+      'POST /carts/:id/checkout': [...SHOP_BODY_KEYS.checkout].sort(), 'POST /checkouts/:id/pay': [...SHOP_BODY_KEYS.pay].sort(),
+      'POST /checkouts/:id/complete': [],
       'shipTo, billTo': [...ADDRESS_KEYS].sort(), contact: [...CONTACT_KEYS].sort(), 'each of lines': [...LINE_KEYS].sort(),
     },
   )
@@ -60,6 +85,7 @@ test('the limits are the code\'s', () => {
     lines: MAX_CART_LINES, quantity: MAX_LINE_QUANTITY, codes: MAX_CART_CODES, 'one code': code, customerId, productId, 'contact.name': name,
     'contact.email': email, 'contact.phone': phone, 'vatNumber, eori': businessId, 'each address part': addressPart, shippingOptionId: optionId,
     channel: MAX_CHANNEL, 'lines as sent': MAX_GIVEN.lines, 'codes as sent': MAX_GIVEN.codes,
+    expectedTotal: MAX_EXPECTED_TOTAL, returnUrl: MAX_RETURN_URL, hint: MAX_HINT,
   })
 })
 
@@ -86,6 +112,7 @@ function namedFields(): string[] {
     shipTo: wrong, billTo: wrong, codes: [7],
   }, faults)
   for (const key of ['contact', 'shipTo', 'billTo', 'codes']) checkPatch({ [key]: 7 }, faults)
+  faults.push(...checkStartValues({}), ...checkPayValues({ returnUrl: 7, hint: 7 }, false).faults)
   // The service calls the version by its argument; the API answers `version`. `body` is the route's own.
   return [...new Set(['body', ...faults.map(({ field }) => field.replace('expectedVersion', 'version').replace(/\.\d+/, '.N'))])]
 }

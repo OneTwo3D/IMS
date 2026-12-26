@@ -2,11 +2,11 @@
 
 ## Purpose
 
-The webshop's way into the IMS, under `/api/shop/v1/`: it creates and changes baskets and asks what one costs. The IMS does all the arithmetic (see `cart-engine.md`); the shop shows what it is answered and works out no price of its own. There is no checkout yet.
+The webshop's way into the IMS, under `/api/shop/v1/`: it creates and changes baskets, asks what one costs, and checks one out into a sales order. The IMS does all the arithmetic (see `cart-engine.md`); the shop shows what it is answered and works out no price of its own. The only payment provider so far is a test provider that takes no money, and only baskets sent within the home country or exported delivered duty unpaid can be checked out.
 
 ## The switch
 
-While `cart_engine_enabled` is off, which it is by default, every route answers 404 `not_found`, with or without a credential.
+While `cart_engine_enabled` is off, which it is by default, every route answers 404 `not_found`, with or without a credential (the provider's notification answers 404 with the word `done`).
 
 ## Credentials and headers
 
@@ -16,8 +16,10 @@ The shop has one service credential, made and revoked on the server (`cart-engin
 | --- | --- | --- |
 | `Authorization` | every request | `Bearer <service token>` |
 | `X-Api-Version` | every request | `1` |
-| `X-Cart-Token` | a guest's basket | the `guestToken` of the answer that created it |
-| `X-Cart-Customer` | a customer's basket | the customer id: 1 to 200 visible ASCII characters |
+| `X-Cart-Token` | a guest's basket and its checkouts | the `guestToken` of the answer that created it |
+| `X-Cart-Customer` | a customer's basket and its checkouts | the customer id: 1 to 200 visible ASCII characters |
+
+The provider's notification (`POST /payments/dummy/notify`) is the one call that takes none of these.
 
 A call on an existing basket carries **exactly one** of the two basket headers. Both, neither, an ill-formed value, the wrong owner and an id that does not exist all get the same 404. The owner comes from these headers alone: a body names a customer only when the basket is created.
 
@@ -43,8 +45,13 @@ The guest token is in the create answer and in no other. Only its hash is stored
 | `PATCH /carts/:id` | `{ version, ...changes }` | 200 `{ cart }` |
 | `PUT /carts/:id/lines` | `{ version, lines }` | 200 `{ cart }` |
 | `POST /carts/:id/quote` | `{}` or none | 200 `{ cart, quote }` |
+| `POST /carts/:id/checkout` | `{ expectedTotal, expectedCurrency }` | 201 `{ checkout, quote }` |
+| `GET /checkouts/:id` | none | 200 `{ checkout }` |
+| `POST /checkouts/:id/pay` | `{ returnUrl?, hint? }`, `{}` or none | 200 `{ status, redirectUrl }` |
+| `POST /checkouts/:id/complete` | `{}` or none | 200 `{ orderNumber, replayed }` |
+| `POST /payments/dummy/notify` | the provider's | 200, 400 or 404, the word `done` |
 
-Every call below also sends `Authorization` and `X-Api-Version: 1`.
+Every call below also sends `Authorization` and `X-Api-Version: 1`, but the provider's notification.
 
 **What to know before the first basket.**
 
@@ -167,6 +174,124 @@ Where a threshold was compared, `treatment.thresholdCurrency` names its currency
 | `DDP` | Duty is paid now. |
 | `DDU` | The recipient pays duty on arrival. |
 
+## Checkout
+
+A checkout is one attempt to buy a basket: the quote is frozen, the stock is held for `holdMinutes`, the amount is paid and the sales order is made. In this order:
+
+1. `POST /carts/:id/quote`, and show the customer the quote.
+2. `POST /carts/:id/checkout` with the quote's `amountDue` as `expectedTotal`.
+3. `POST /checkouts/:id/pay`. Where `redirectUrl` is set, send the customer there.
+4. `POST /checkouts/:id/complete`, once the status is `PAID`.
+
+A checkout is reached only with the owner header of its basket. Another owner's checkout, an id that does not exist and a checkout whose basket is gone (expired and removed, or erased) all answer the same 404.
+
+**Start.** `expectedTotal` is a decimal string, never a number. Where the price or the currency is another by now, nothing is written and the new quote is answered (`total_changed`); show it and ask again.
+
+```
+POST /api/shop/v1/carts/cm.../checkout
+X-Cart-Token: <guestToken>
+{ "expectedTotal": "22.70", "expectedCurrency": "GBP" }
+201 { "checkout": { "id": "cm...", "status": "STARTED", "cartId": "cm...", "cartVersion": 3, "amountDue": "22.70", "currency": "GBP",
+      "holdExpiresAt": "2026-12-25T09:35:39.764Z", "orderNumber": null, "resumed": false },
+      "quote": { ... } }
+```
+
+The basket needs a contact name and e-mail address. The quote is as `POST /carts/:id/quote` answers it, frozen. `resumed` says that a checkout started before, for the same basket, version, amount and currency, was answered again. A change of the basket cancels a checkout that has not reached payment.
+
+**Pay.** `returnUrl` is where the provider sends the customer back to: `https`, at most 2000 characters, with no user name or password (with the test provider also `http://localhost`). `hint` is for the test provider only (`fail` and `pending` play those outcomes) and is ignored by any other.
+
+```
+POST /api/shop/v1/checkouts/cm.../pay
+X-Cart-Token: <guestToken>
+{ "returnUrl": "https://shop.example/back" }
+200 { "status": "PAID", "redirectUrl": null }
+```
+
+`status` is `PAID`, `FAILED` or `PAYMENT_PENDING`. Pending is not failed: wait, or follow `redirectUrl` where one is given, and ask again. The IMS learns the outcome from the provider itself, also when the customer never comes back.
+
+**Read.**
+
+```
+GET /api/shop/v1/checkouts/cm...
+X-Cart-Token: <guestToken>
+200 { "checkout": { "id": "cm...", "status": "PAID", "cartId": "cm...", "cartVersion": 3, "amountDue": "22.70", "currency": "GBP",
+      "holdExpiresAt": "2026-12-25T09:35:39.764Z", "orderNumber": null } }
+```
+
+**Complete.**
+
+```
+POST /api/shop/v1/checkouts/cm.../complete
+X-Cart-Token: <guestToken>
+{}
+200 { "orderNumber": "SO-000123", "replayed": false }
+```
+
+`replayed` says that the order was made before. From then on `GET /checkouts/:id` answers `orderNumber`, and the basket is `CONVERTED`.
+
+### Checkout states
+
+| `status` | Meaning |
+| --- | --- |
+| `STARTED` | Frozen and holding stock; nothing is paid. Pay it before `holdExpiresAt`. |
+| `PAYMENT_PENDING` | A payment is under way and its outcome is not known. Never read it as failed. |
+| `PAID` | Paid, and the order is not made yet. Complete it. Nobody should pay again. |
+| `COMPLETED` | The order is made: `orderNumber`. |
+| `FAILED` | The payment failed. Start a new checkout to try again. |
+| `EXPIRED` | The hold ended with no payment. Start a new checkout. |
+| `CANCELLED` | The basket changed, or a later checkout took its place. Start a new one. |
+
+`orderNumber` is `null` in every state but `COMPLETED`. A checkout that staff have to look at, or have dealt with, is not answered with a state but with `payment_under_review`.
+
+### Repeating a call
+
+Every call can be sent again, also when its answer was lost; there are no retry keys.
+
+| Call | A repeat |
+| --- | --- |
+| Start | Answers the same checkout (`resumed: true`) and holds stock once, while its hold lasts and the basket, the amount and the currency are the same. Else it starts anew. |
+| Pay | Asks the provider about the same payment: there is one payment for a checkout, also where two calls run at once. On a paid checkout it is `already_paid`: go on to complete. |
+| Complete | Answers the same order number with `replayed: true`. |
+| Read | Changes nothing. |
+
+**What the IMS finishes by itself.** While the engine is on and the checkout recovery job is scheduled, a payment whose browser never came back is asked about, a paid checkout is completed, and one that cannot be is listed for staff. So a caller that gives up loses no order; it only does not learn the number.
+
+### Checkout codes
+
+| `code` | Status | What the caller can do |
+| --- | --- | --- |
+| `not_found` | 404 | Check the id and the owner header; the basket or checkout may be gone, or the switch off. |
+| `total_changed` | 409 | Show the quote in `details.quote`, and start again with its `amountDue` if the customer agrees. |
+| `incomplete` | 409 | Complete the basket as `details.quote` says (see Incomplete reasons), then quote and start again. |
+| `out_of_stock` | 409 | See `details.shortages`. Lower or remove lines, then quote and start again. |
+| `checkout_in_progress` | 409 | A payment of this basket is under way or made (`details.status`): finish that checkout, do not start another. |
+| `basket_changed` | 409 | The basket changed while it was priced: read it, quote it and start again. |
+| `payment_under_review` | 409 | Staff are checking the payment of `details.checkoutId`. Tell the customer to get in touch and not to pay again. |
+| `stale` | 409 | The basket has changed since the start: start a new checkout. |
+| `expired` | 409 | The hold ended before a payment was started: start a new checkout. |
+| `already_paid` | 409 | Do not pay: complete the checkout in `details.checkoutId`. |
+| `not_paid` | 409 | Pay first; where the payment is pending, ask again later. |
+| `cross_border_not_supported` | 422 | Baskets for this destination and delivery terms cannot be checked out yet (`details.scheme`). |
+| `store_credit_not_supported` | 422 | Take the store credit or gift card out of `codes`, then quote and start again. |
+| `no_exchange_rate` | 422 | Quote and check out in another currency, the base currency first in `GET /meta`. |
+| `contact_missing` | 422 | Set the parts of `contact` that `details.missing` names, then start again. |
+| `kit_not_usable` | 422 | Remove the lines in `details.lineIndexes`; a kit cannot be put together at the moment. |
+| `payment_not_configured` | 503 | No payment can be taken (`details.reason`): tell the customer to try later. |
+| `provider_unreachable` | 503 | Ask again later with the same call. Do not start a new payment or a new checkout. |
+| `failed` | 503 | The order could not be made yet. Do not pay again; complete again later, and tell staff if it stays. |
+
+`out_of_stock` answers `details.shortages`, one for each short product: `productId`, `available` and `lineIndexes` (positions in `cart.lines`, from 0). `available` is what is in stock for the product, and other lines of the basket may need it too, so lowering a named line alone may not help.
+
+The quote inside `total_changed` and `incomplete` is read like any other; a line refused with the `why` `zero_price` is explained under Why a line is refused.
+
+### The test provider's notification
+
+`POST /api/shop/v1/payments/dummy/notify` is called by the test payment provider, not by the shop. It takes no service credential and no version header: the body is signed (`x-cart-payment-signature`, `cart-engine.md`, Payment). It exists only while the switch is on and on an instance declared as not production; elsewhere it is 404. The answer is always the word `done`; the status is 200 (understood), 400 (not accepted), 404 (no such payment, or no such route: send it again later), 429 (too many from one address: 120 a minute) or 500. Where the IMS does not know the sender's address (no trusted proxy configured) it applies no limit of its own, and the web server in front has to.
+
+### Programs that buy for a customer
+
+A program that shops for a customer (an assistant or an agent) uses these calls as the shop does. It shows the customer the quote before it starts a checkout. The customer approves the payment at the payment provider, on the page of `redirectUrl`; the program never asks for, holds or sends card data, and no call here takes any. Where an answer is lost it repeats the call, and where it reads `payment_under_review`, `provider_unreachable` or `failed` it does not try to pay another way: it tells the customer.
+
 ## An incomplete quote
 
 A quote that cannot be completed is still 200. It holds exactly `status` (`incomplete`), `engineVersion`, `currency`, `pricedAt`, `fxRateToBase`, `lines`, `shippingOptions`, `treatment` (or `null`), `rejectedCodes`, `businessIdUnverified`, `reasons` and `details`. It has **no** `totals`, `credit`, `amountDue`, `fees` or `shipping`. Never add a price up from the parts, and never offer checkout for it. A line's `taxRate` and `tax` are `null` where they are not known.
@@ -253,6 +378,9 @@ A body with a key that is not listed is refused (`body`, `unknown_key`); an addr
 | `PATCH /carts/:id` | `version, currency, customerType, vatNumber, eori, contact, shipTo, billTo, codes, shippingOptionId` |
 | `PUT /carts/:id/lines` | `version, lines` |
 | `POST /carts/:id/quote` | none |
+| `POST /carts/:id/checkout` | `expectedTotal, expectedCurrency` |
+| `POST /checkouts/:id/pay` | `returnUrl, hint` |
+| `POST /checkouts/:id/complete` | none |
 | `shipTo, billTo` | `country, state, postcode, city, line1, line2, company` |
 | `contact` | `name, email, phone` |
 | `each of lines` | `productId, quantity` |
@@ -278,6 +406,9 @@ A body with a key that is not listed is refused (`body`, `unknown_key`); an addr
 | `channel` | 32 |
 | `lines as sent` | 1000 |
 | `codes as sent` | 200 |
+| `expectedTotal` | 40 |
+| `returnUrl` | 2000 |
+| `hint` | 64 |
 
 `lines`, `quantity` (from 1, whole), `codes`, `lines as sent` and `codes as sent` count items; the others count characters. `lines` is counted after equal products are merged, `codes` after repeats without regard to case are dropped. A list longer than allowed as sent is refused as a whole.
 
@@ -289,14 +420,30 @@ A body with a key that is not listed is refused (`body`, `unknown_key`); an addr
 | --- | --- | --- |
 | `invalid` | 400 | `details.faults` lists the faults as `{ field, why }`; nothing was written. A body with a key it does not take is answered with that alone (`body`, `unknown_key`), before any value is looked at; otherwise every fault is listed. |
 | `unauthorized` | 401 | The service credential is missing, unknown or revoked. |
-| `not_found` | 404 | No basket of the caller by that id, one that can no longer be changed or quoted, or the switch is off. |
+| `not_found` | 404 | No basket or checkout of the caller by that id, a basket that can no longer be changed or quoted, or the switch is off. |
 | `conflict` | 409 | The version is stale: read the basket, build the change again from what you read, and send it with that basket's `version`. |
-| `checkout_in_progress` | 409 | A change of a basket whose checkout is waiting for payment or paid; nothing was written. `details.status` is `PAYMENT_PENDING` or `PAID`. No call can start such a checkout yet. |
-| `refused` | 422 | Kept for checkout; no call answers it yet. |
+| `checkout_in_progress` | 409 | A change or a new checkout of a basket whose checkout is waiting for payment or paid; nothing was written. `details.status` is `PAYMENT_PENDING` or `PAID`. |
+| `basket_changed` | 409 | See Checkout codes. |
+| `total_changed` | 409 | See Checkout codes. |
+| `incomplete` | 409 | See Checkout codes. |
+| `out_of_stock` | 409 | See Checkout codes. |
+| `payment_under_review` | 409 | See Checkout codes. |
+| `stale` | 409 | See Checkout codes. |
+| `expired` | 409 | See Checkout codes. |
+| `already_paid` | 409 | See Checkout codes. |
+| `not_paid` | 409 | See Checkout codes. |
+| `cross_border_not_supported` | 422 | See Checkout codes. |
+| `store_credit_not_supported` | 422 | See Checkout codes. |
+| `no_exchange_rate` | 422 | See Checkout codes. |
+| `contact_missing` | 422 | See Checkout codes. |
+| `kit_not_usable` | 422 | See Checkout codes. |
+| `payment_not_configured` | 503 | See Checkout codes. |
+| `provider_unreachable` | 503 | See Checkout codes. |
+| `failed` | 503 | See Checkout codes. |
 | `unsupported_version` | 426 | Send `X-Api-Version: 1`. |
 | `rate_limited` | 429 | Wait the seconds of `Retry-After`. |
 | `server_error` | 500 | A fault in the IMS. Try later. |
-| `not_configured` | 503 | A quote cannot be made until staff store the setting `details.setting`. |
+| `not_configured` | 503 | A basket cannot be priced until staff store the setting `details.setting`. |
 
 ### Fault `field` paths
 
@@ -339,6 +486,10 @@ A body with a key that is not listed is refused (`body`, `unknown_key`); an addr
 | `lines.N` |
 | `lines.N.productId` |
 | `lines.N.quantity` |
+| `expectedTotal` |
+| `expectedCurrency` |
+| `returnUrl` |
+| `hint` |
 
 ### Fault `why` codes
 

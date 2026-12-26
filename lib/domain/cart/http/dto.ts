@@ -2,11 +2,13 @@ import { z } from 'zod'
 
 import { PATCH_KEYS } from '../basket/input'
 import type { CartView } from '../basket/service'
+import type { CheckoutView } from '../checkout/view'
+import type { StartedCheckout } from '../checkout/start'
 import type { Quote, QuoteAddress, QuoteFee, QuoteLine, QuoteTotals, ReasonDetail } from '../quote/types'
 import { refusal } from './shop-route'
 
 /**
- * WHAT CROSSES THE WIRE of the shop API's baskets (docs/shop-api.md). Inbound, only the outer shape is checked here: which keys a body may have.
+ * WHAT CROSSES THE WIRE of the shop API's baskets and checkouts (docs/shop-api.md). Inbound, only the outer shape is checked here: which keys a body may have.
  * Each value is checked by the basket service, so that a fault has one source and one `why` code. Outbound, every field is picked by name on every
  * level: a field added to a basket or to the engine's quote later does not reach the shop by itself.
  */
@@ -16,6 +18,9 @@ export const SHOP_BODY_KEYS = {
   patch: ['version', ...PATCH_KEYS],
   lines: ['version', 'lines'],
   quote: [],
+  checkout: ['expectedTotal', 'expectedCurrency'],
+  pay: ['returnUrl', 'hint'],
+  complete: [],
 } as const
 
 /** The `parse` of a route: the body, or `body unknown_key` where it has a key that is not listed. The key is not repeated. */
@@ -96,3 +101,12 @@ export function quoteDto(quote: Quote) {
     amountDue: quote.amountDue,
   }
 }
+
+/**
+ * A checkout: nothing of what was frozen, of the payment or of its handling by staff. `resumed` is said by a start only, and `orderNumber` is null
+ * until the order is made.
+ */
+export const checkoutDto = (checkout: StartedCheckout | CheckoutView, resumed?: boolean) => ({
+  id: checkout.id, status: checkout.status, cartId: checkout.cartId, cartVersion: checkout.cartVersion, amountDue: checkout.amountDue,
+  currency: checkout.currency, holdExpiresAt: checkout.holdExpiresAt, orderNumber: 'orderNumber' in checkout ? checkout.orderNumber : null, resumed,
+})

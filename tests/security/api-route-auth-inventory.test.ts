@@ -43,6 +43,7 @@ test('public-webhook policy entries are tracked for executable behavior coverage
     '/api/invoices/[id]',
     '/api/mobile/v1/pair',
     '/api/scanner-app/link',
+    '/api/shop/v1/payments/dummy/notify',
     '/api/shopping/[connector]/credit-note-pdf',
     '/api/shopping/[connector]/invoice-pdf',
     '/api/uploads/branding/[filename]',
@@ -131,6 +132,12 @@ test('shop-service routes and the routes under /api/shop/v1 are the same set, an
 
   let checked = 0
   for (const [route, policy] of Object.entries(apiRouteAuthPolicy)) {
+    // The one public route there: a payment provider has no service credential, and is trusted by its signature.
+    if (route === '/api/shop/v1/payments/dummy/notify') {
+      assert.equal(policy.access, 'public-webhook')
+      assert.match(policy.reason, /signature/i, 'the notification must spell out what it trusts')
+      continue
+    }
     assert.equal(policy.access === 'shop-service', route.startsWith('/api/shop/v1/'), `${route}: access shop-service belongs to /api/shop/v1/ and nowhere else`)
     if (policy.access !== 'shop-service') continue
     const file = fileByRoute.get(route)

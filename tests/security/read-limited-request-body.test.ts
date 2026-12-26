@@ -201,3 +201,14 @@ test('parsePositiveIntegerEnv falls back for missing or unsafe values', () => {
   assert.equal(parsePositiveIntegerEnv('abc', 42), 42)
   assert.equal(parsePositiveIntegerEnv('64', 42), 64)
 })
+
+test('readLimitedRequestBody gives the bytes as they arrived only where they are asked for', async () => {
+  const sent = new Uint8Array([0xef, 0xbb, 0xbf, 0x61, 0xff])
+  const request = () => new Request('http://localhost/x', { method: 'POST', body: sent })
+  const kept = await readLimitedRequestBody(request(), { maxBytes: 16, keepBytes: true })
+  assert.ok(kept.ok)
+  assert.deepEqual([...kept.bytes!], [...sent])
+  assert.equal(kept.body, 'a\uFFFD')
+  const plain = await readLimitedRequestBody(request(), { maxBytes: 16 })
+  assert.ok(plain.ok && !('bytes' in plain))
+})

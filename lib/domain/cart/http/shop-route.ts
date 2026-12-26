@@ -8,7 +8,8 @@ import { authenticateShopClient, type ShopClientContext } from './service-auth'
 /**
  * THE ONE DOOR OF THE SHOP API, /api/shop/v1 (docs/cart-engine.md, "Shop API: access"). In this order: the switch (404), the API version (426),
  * the service credential (401), the request limit (429), the body (400), the handler. While the switch is off the API does not exist. No answer
- * and no log line holds a token or a value of the request, and the text of an unexpected error goes nowhere.
+ * and no log line holds a token or a value of the request, and the text of an unexpected error goes nowhere. One route does not go through here: the
+ * test payment provider's notification (app/api/shop/v1/payments/dummy/notify), which has no credential and is trusted by its signature.
  *
  * Our code reads nothing of the body before the credential is checked. The framework takes it in before that (docs, "Shop API: access").
  */
@@ -27,7 +28,24 @@ export const SHOP_ERROR_STATUS = {
   not_found: 404, // also: the switch is off, and a basket that is not the caller's
   conflict: 409, // details.currentVersion
   checkout_in_progress: 409, // details.status
-  refused: 422,
+  // Checkout: the codes of starting, paying and completing one (docs/shop-api.md, "Checkout codes").
+  basket_changed: 409, // details.currentVersion
+  total_changed: 409, // details.quote
+  incomplete: 409, // details.quote
+  out_of_stock: 409, // details.shortages
+  payment_under_review: 409, // details.checkoutId
+  stale: 409,
+  expired: 409,
+  already_paid: 409,
+  not_paid: 409,
+  cross_border_not_supported: 422,
+  store_credit_not_supported: 422,
+  no_exchange_rate: 422,
+  contact_missing: 422,
+  kit_not_usable: 422,
+  payment_not_configured: 503,
+  provider_unreachable: 503, // ask again, do not start a new payment
+  failed: 503,
   unsupported_version: 426,
   rate_limited: 429, // with Retry-After
   server_error: 500,
@@ -37,7 +55,25 @@ export const SHOP_ERROR_STATUS = {
 export type ShopErrorCode = keyof typeof SHOP_ERROR_STATUS
 
 /** What a refusal may say beyond its code. Never an entered value. */
-export type ShopErrorDetails = { faults?: { field: string; why: string }[]; currentVersion?: number; setting?: string; status?: 'PAYMENT_PENDING' | 'PAID' }
+export type ShopErrorDetails = {
+  faults?: { field: string; why: string }[]
+  currentVersion?: number | null
+  setting?: string
+  status?: 'PAYMENT_PENDING' | 'PAID'
+  // Checkout.
+  quote?: object // as `quoteDto` writes it
+  shortages?: { productId: string; available: string; lineIndexes: number[] }[]
+  checkoutId?: string
+  checkoutVersion?: number
+  holdExpiresAt?: string
+  reason?: 'no_provider' | 'store_credit'
+  scheme?: string | null
+  deliveryTerms?: string | null
+  creditTotal?: string
+  currency?: string
+  missing?: string[]
+  lineIndexes?: number[]
+}
 
 export class ShopApiError extends Error {
   constructor(readonly status: number, readonly code: ShopErrorCode, message: string, readonly details?: ShopErrorDetails) {
@@ -48,6 +84,9 @@ export class ShopApiError extends Error {
 
 /** The refusal of a code, with its status. Handlers and helpers refuse through this, so no status number is written twice. */
 export const refusal = (code: ShopErrorCode, message: string, details?: ShopErrorDetails) => new ShopApiError(SHOP_ERROR_STATUS[code], code, message, details)
+
+/** The one 404 of a checkout: none by that id, not the caller's, its basket gone, or no well-formed owner header. All answer the same bytes. */
+export const noSuchCheckout = (): ShopApiError => refusal('not_found', 'No such checkout.')
 
 /** The one 404 of a basket: none by that id, not the caller's, or no well-formed owner header. All three must answer the same bytes. */
 export const noSuchBasket = (): ShopApiError => refusal('not_found', 'No such basket.')
