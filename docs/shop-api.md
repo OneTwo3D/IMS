@@ -121,6 +121,8 @@ X-Cart-Token: <guestToken>
 
 `net` amounts are without VAT. `shipping` is `null` where nothing is shipped (only virtual goods). `businessIdUnverified` says that VAT was removed for a business identifier that has still to be checked by hand. Codes are named by their position in `cart.codes`, counted from 0, as lines are in `details`.
 
+A quote of a basket with a business identifier may ask the EU's EORI and VAT number services. They are asked one after the other with up to 4 seconds each, so a quote (and a checkout start, which quotes) with both numbers can take up to 8 seconds longer when both services are down: set your own time limit above that.
+
 Each entry of `fees` is a charge beside the goods and the shipping, for example:
 
 ```

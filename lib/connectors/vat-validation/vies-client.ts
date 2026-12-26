@@ -5,7 +5,7 @@
  * Only VIES's own explicit no is a no (`valid: false`, or its `INVALID_INPUT`). Every other fault and every reply that cannot be read is
  * `unavailable`. The fault names are those of the VIES WSDL.
  */
-import { askNumberService, unavailable, type AskDeps, type NumberCheck } from './ask'
+import { askNumberService, tidyNumber, unavailable, type AskDeps, type NumberCheck } from './ask'
 
 export const VIES_CHECK_URL = 'https://ec.europa.eu/taxation_customs/vies/rest-api/check-vat-number'
 
@@ -13,9 +13,12 @@ export const VIES_CHECK_URL = 'https://ec.europa.eu/taxation_customs/vies/rest-a
 const FAULT_CODES: Readonly<Record<string, string>> = {
   MS_UNAVAILABLE: 'vies_ms_unavailable',
   MS_MAX_CONCURRENT_REQ: 'vies_ms_busy',
+  MS_MAX_CONCURRENT_REQ_TIME: 'vies_ms_busy',
   TIMEOUT: 'vies_ms_timeout',
   SERVICE_UNAVAILABLE: 'vies_service_unavailable',
   GLOBAL_MAX_CONCURRENT_REQ: 'vies_global_busy',
+  GLOBAL_MAX_CONCURRENT_REQ_TIME: 'vies_global_busy',
+  IP_BLOCKED: 'vies_ip_blocked',
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -26,8 +29,11 @@ function faultOf(body: Record<string, unknown>): string | null {
   if (isObject(wrapper) && typeof wrapper.error === 'string') return wrapper.error
   if (body.actionSucceed === false) return ''
   const { userError } = body
-  return typeof userError === 'string' && userError !== 'VALID' && userError !== 'INVALID' ? userError : null
+  return typeof userError === 'string' && userError !== '' && userError !== 'VALID' && userError !== 'INVALID' ? userError : null
 }
+
+/** Whether the reply says it is about something else than was asked. Where it names nothing, it says nothing. */
+const namesAnother = (named: unknown, asked: string) => named !== undefined && named !== null && named !== '' && tidyNumber(String(named)) !== asked
 
 export async function checkViesVatNumber(number: { countryCode: string; vatNumber: string }, deps: AskDeps = {}): Promise<NumberCheck> {
   const reply = await askNumberService(VIES_CHECK_URL, {
@@ -45,10 +51,13 @@ export async function checkViesVatNumber(number: { countryCode: string; vatNumbe
     body = null
   }
   if (!isObject(body)) return failedStatus ?? unavailable('unreadable')
+  // It removes VAT, so it has to agree with itself.
+  if (body.valid === true && ![undefined, null, '', 'VALID'].includes(body.userError as string)) return unavailable('unreadable')
   const fault = faultOf(body)
+  if (fault !== null && fault !== 'INVALID_INPUT') return unavailable(FAULT_CODES[fault] ?? 'vies_fault')
+  if (fault === null && failedStatus) return failedStatus
+  if (namesAnother(body.countryCode, number.countryCode) || namesAnother(body.vatNumber, number.vatNumber)) return unavailable('unreadable')
   if (fault === 'INVALID_INPUT') return { state: 'invalid' }
-  if (fault !== null) return unavailable(FAULT_CODES[fault] ?? 'vies_fault')
-  if (failedStatus) return failedStatus
   if (typeof body.valid !== 'boolean') return unavailable('unreadable')
   return { state: body.valid ? 'valid' : 'invalid' }
 }

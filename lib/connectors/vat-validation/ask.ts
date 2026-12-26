@@ -11,6 +11,9 @@ const MAX_ANSWER_BYTES = 64 * 1024
 /** `unavailable` is every answer that is no answer; `code` is one of a closed list and holds nothing the service said. */
 export type NumberCheck = { state: 'valid' } | { state: 'invalid' } | { state: 'unavailable'; code: string }
 
+/** A number as it is checked and sent, and as a reply's is compared: without spaces, dots and dashes, in upper case. */
+export const tidyNumber = (number: string | null) => (number ?? '').replace(/[\s.\p{Pd}]/gu, '').toUpperCase()
+
 export const unavailable = (code: string): NumberCheck => ({ state: 'unavailable', code })
 
 /** Test seams. Absent = the real transport and the real limit. */

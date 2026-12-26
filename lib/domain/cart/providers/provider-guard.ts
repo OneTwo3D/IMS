@@ -32,7 +32,7 @@ const THREW_CODE = 'provider_threw'
  */
 export type FailureKind = 'not_sent' | 'unwell' | 'request'
 
-/** Every code of the two providers and their clients, but the HTTP statuses (`http_<n>`, `dutify_http_<n>`). */
+/** Every code of the shipping and duty providers, the number checks and their clients, but the HTTP statuses (`http_<n>`, `dutify_http_<n>`). */
 export const FAILURE_CODES: Readonly<Record<string, FailureKind>> = {
   unconfigured: 'not_sent',
   budget_spent: 'not_sent',
@@ -55,6 +55,7 @@ export const FAILURE_CODES: Readonly<Record<string, FailureKind>> = {
   // VIES and EOS (their clients, lib/connectors/vat-validation). A fault of one member state is not counted against the whole service.
   vies_service_unavailable: 'unwell',
   vies_global_busy: 'unwell',
+  vies_ip_blocked: 'unwell',
   vies_ms_unavailable: 'request',
   vies_ms_busy: 'request',
   vies_ms_timeout: 'request',

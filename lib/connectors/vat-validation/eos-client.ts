@@ -5,7 +5,7 @@
  */
 import { parseXml, type XmlNode } from '@/lib/first-load/lifecycle-review/xlsx'
 
-import { askNumberService, unavailable, type AskDeps, type NumberCheck } from './ask'
+import { askNumberService, tidyNumber, unavailable, type AskDeps, type NumberCheck } from './ask'
 
 export const EOS_CHECK_URL = 'https://ec.europa.eu/taxation_customs/dds2/eos/validation/services/validation'
 
@@ -18,11 +18,13 @@ const envelope = (eori: string) =>
 
 const childrenOf = (nodes: XmlNode[], name: string) => nodes.flatMap((node) => node.children.filter((child) => child.name === name))
 
-function readAnswer(text: string): NumberCheck {
+function readAnswer(text: string, asked: string): NumberCheck {
   const body = childrenOf([parseXml(text)], 'Body')
   if (childrenOf(body, 'Fault').length > 0) return unavailable('eos_fault')
   const results = childrenOf(childrenOf(childrenOf(body, 'validateEORIResponse'), 'return'), 'result')
   const status = childrenOf(results, 'status')
+  // A reply about another number says nothing of this one.
+  if (childrenOf(results, 'eori').some((node) => node.text.trim() !== '' && tidyNumber(node.text) !== asked)) return unavailable('unreadable')
   const said = results.length === 1 && status.length === 1 ? status[0]!.text.trim() : ''
   if (said === '0') return { state: 'valid' }
   return said === '1' ? { state: 'invalid' } : unavailable('unreadable')
@@ -37,7 +39,7 @@ export async function checkEosEori(eori: string, deps: AskDeps = {}): Promise<Nu
   if (!reply.ok) return unavailable(reply.code)
   let answer: NumberCheck
   try {
-    answer = readAnswer(reply.text)
+    answer = readAnswer(reply.text, eori)
   } catch {
     answer = unavailable('unreadable')
   }

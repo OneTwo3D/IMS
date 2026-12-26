@@ -220,6 +220,7 @@ test('one service being down does not pause the other; a member state being down
   assert.equal(w.calls.length, 3)
   assert.deepEqual(await w.check(null, numbers[3]!), UNAVAILABLE)
   assert.equal(w.calls.length, 3, 'VIES is left alone after 3 failures')
+  assert.equal(logged.filter((line) => line.includes('provider_paused')).length, 0, 'a number not asked is not logged')
   assert.deepEqual(await w.check(EORI, null), byEori)
   assert.equal(w.calls.length, 4, 'EOS is still asked')
   w.clock.at += 60_000

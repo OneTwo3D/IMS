@@ -15,18 +15,26 @@ import {
 } from '@/app/actions/cart-checkouts'
 
 type Row = CartCheckoutPage['rows'][number]
-type Asked = { row: Row; action: 'dealtWith' | 'checked' }
+type Asked = { row: Row; action: 'dealtWith' | 'checked' | 'eoriChecked' }
 
-const DIALOGS = {
+export const DIALOGS = {
   dealtWith: {
     title: 'Payment dealt with',
     text: 'IMS moves no money. Refund the payment at the payment provider first, if it has to be refunded. The checkout then ends for good: no order is made of it.',
     confirm: 'Payment dealt with',
+    needsReason: true,
   },
   checked: {
     title: 'Checked',
     text: 'Do first what the text of the checkout says. This only takes it off this list: the order, its invoice and its payments stay as they are, and IMS no longer asks for money that was not taken.',
     confirm: 'Mark as checked',
+    needsReason: true,
+  },
+  eoriChecked: {
+    title: 'EORI number checked',
+    text: 'Check the number with the EU first. This ends the reminder: the order leaves this list for this reason and nothing puts it back. The order stays as it is.',
+    confirm: 'Mark as checked',
+    needsReason: false,
   },
 } as const
 
@@ -77,9 +85,10 @@ export function CartCheckoutsSection({ data, initialNotice = '' }: { data: CartC
   }
 
   function confirm({ row, action }: Asked) {
+    setAsked(null)
+    if (action === 'eoriChecked') return run(() => cartCheckoutBusinessIdChecked(row.id))
     const call = action === 'dealtWith' ? cartCheckoutPaymentDealtWith : cartCheckoutChecked
     const text = reason
-    setAsked(null)
     run(() => call(row.id, text, row.version))
   }
 
@@ -118,7 +127,7 @@ export function CartCheckoutsSection({ data, initialNotice = '' }: { data: CartC
                 {row.offer.retry && <Button size="sm" disabled={isPending} onClick={() => run(() => retryCartCheckoutCompletion(row.id))}>Try again</Button>}
                 {row.offer.dealtWith && <Button size="sm" variant="outline" disabled={isPending} onClick={() => ask(row, 'dealtWith')}>Payment dealt with</Button>}
                 {row.offer.checked && <Button size="sm" variant="outline" disabled={isPending} onClick={() => ask(row, 'checked')}>Checked</Button>}
-                {row.eoriToCheck && <Button size="sm" variant="outline" disabled={isPending} onClick={() => run(() => cartCheckoutBusinessIdChecked(row.id))}>EORI number checked</Button>}
+                {row.eoriToCheck && <Button size="sm" variant="outline" disabled={isPending} onClick={() => ask(row, 'eoriChecked')}>EORI number checked</Button>}
               </div>
             </div>
             <p className="rounded bg-muted p-2 text-sm">{row.sentence}</p>
@@ -139,17 +148,21 @@ export function CartCheckoutsSection({ data, initialNotice = '' }: { data: CartC
           <DialogContent>
             <DialogHeader>
               <DialogTitle>{DIALOGS[asked.action].title}</DialogTitle>
-              <DialogDescription>{asked.action === 'dealtWith' ? dealtWithText(asked.row.status) : DIALOGS.checked.text}</DialogDescription>
+              <DialogDescription>{asked.action === 'dealtWith' ? dealtWithText(asked.row.status) : DIALOGS[asked.action].text}</DialogDescription>
             </DialogHeader>
             <div className="space-y-1.5">
               <p className="text-sm break-all">{`${asked.row.amountDue} ${asked.row.currency}, checkout ${asked.row.id}`}</p>
-              <Label htmlFor="cart-checkout-reason">What was done? (recorded with your name)</Label>
-              <Textarea id="cart-checkout-reason" rows={3} maxLength={500} value={reason} onChange={(event) => setReason(event.target.value)} />
-              <p className="text-xs text-muted-foreground">Do not write names, addresses, e-mail addresses or other personal details.</p>
+              {DIALOGS[asked.action].needsReason && (
+                <>
+                  <Label htmlFor="cart-checkout-reason">What was done? (recorded with your name)</Label>
+                  <Textarea id="cart-checkout-reason" rows={3} maxLength={500} value={reason} onChange={(event) => setReason(event.target.value)} />
+                  <p className="text-xs text-muted-foreground">Do not write names, addresses, e-mail addresses or other personal details.</p>
+                </>
+              )}
             </div>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setAsked(null)}>Cancel</Button>
-              <Button type="button" disabled={isPending || reason.trim() === ''} onClick={() => confirm(asked)}>{DIALOGS[asked.action].confirm}</Button>
+              <Button type="button" disabled={isPending || (DIALOGS[asked.action].needsReason && reason.trim() === '')} onClick={() => confirm(asked)}>{DIALOGS[asked.action].confirm}</Button>
             </DialogFooter>
           </DialogContent>
         )}

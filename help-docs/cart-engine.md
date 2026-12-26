@@ -50,7 +50,7 @@ No button refunds money. Do that at the payment provider.
 
 ## EORI numbers to check
 
-An EU business that gives an EORI number pays no VAT. When the EU's EORI service cannot be reached, the webshop accepts the number without checking it. The order made from such a checkout is listed under **Webshop checkouts to check**, with its order number and the words **EORI number**, and it has an activity entry. Check the number with the EU. If it is not valid, hold or cancel the order. Then press **EORI number checked**: your name and the time are recorded, and the row goes. The button changes nothing on the order. A VAT number is never accepted without a check.
+An EU business that gives an EORI number pays no VAT. When the EU's EORI service cannot be reached, the webshop accepts the number without checking it. The order made from such a checkout is listed under **Webshop checkouts to check**, with its order number and the words **EORI number**, and it has an activity entry. Check the number with the EU. If it is not valid, hold or cancel the order. Then press **EORI number checked** and confirm: this ends the reminder, your name and the time are recorded, and the row goes. The button changes nothing on the order. A VAT number is never accepted without a check.
 
 ## A payment without a checkout
 

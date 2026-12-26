@@ -14,7 +14,7 @@ test.beforeEach(() => { lines.length = 0 })
 
 // Every code the providers and their clients can answer (calcurates-shipping.ts, rates-client.ts, dutify-duty.ts, landed-cost-client.ts and the
 // number checks of lib/connectors/vat-validation).
-const VAT_CHECK_UNWELL = ['vies_service_unavailable', 'vies_global_busy']
+const VAT_CHECK_UNWELL = ['vies_service_unavailable', 'vies_global_busy', 'vies_ip_blocked']
 const VAT_CHECK_REQUEST = ['vies_ms_unavailable', 'vies_ms_busy', 'vies_ms_timeout', 'vies_timeout', 'vies_fault', 'eos_fault']
 const NOT_SENT = ['unconfigured', 'budget_spent', 'calcurates_no_address', 'calcurates_bad_line', 'calcurates_weight_missing', 'product_terms_unknown', 'dutify_bad_request', 'provider_paused']
 const UNWELL = ['timeout', 'unreachable', 'dutify_network', 'dutify_rate_limited', 'dutify_auth', 'dutify_quota', 'http_401', 'http_402', 'http_403', 'dutify_http_401', 'dutify_http_402', 'dutify_http_403', 'http_429', 'http_500', 'http_502', 'http_503', 'dutify_http_500', 'dutify_http_504', ...VAT_CHECK_UNWELL]

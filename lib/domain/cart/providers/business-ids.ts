@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto'
 
-import type { AskDeps, NumberCheck } from '@/lib/connectors/vat-validation/ask'
+import { tidyNumber, type AskDeps, type NumberCheck } from '@/lib/connectors/vat-validation/ask'
 import { checkEosEori } from '@/lib/connectors/vat-validation/eos-client'
 import { checkViesVatNumber } from '@/lib/connectors/vat-validation/vies-client'
 import { EU27 } from '@/lib/domain/accounting/eu-vat-regime'
 
 import type { BusinessIdFact } from '../quote/types'
+import { PAUSED_CODE } from './provider-guard'
 import { shopState } from './shop-state'
 import type { BusinessIdValidator } from './types'
 
@@ -18,18 +19,15 @@ import type { BusinessIdValidator } from './types'
  * Answers are remembered in this process under a hash of the number (providers/shop-state.ts). Only the service and an outcome code are logged.
  */
 
-/** As it is checked and sent: without spaces, dots and dashes, in upper case. */
-const tidy = (number: string | null) => (number ?? '').replace(/[\s.\p{Pd}]/gu, '').toUpperCase()
-
 /** Greece is `GR` in an EORI, as it is as a country, and `EL` in a VAT number. A typed `EL` EORI is that `GR` number: asked, remembered and returned so. */
 function eoriToCheck(given: string | null): string | null {
-  const eori = tidy(given).replace(/^EL/, 'GR')
+  const eori = tidyNumber(given).replace(/^EL/, 'GR')
   return /^[A-Z]{2}[A-Z0-9]{1,15}$/.test(eori) && EU27.has(eori.slice(0, 2)) ? eori : null
 }
 
 /** VIES's own general pattern after the country; no rules of one country. */
 function vatToCheck(given: string | null): { countryCode: string; vatNumber: string } | null {
-  const number = tidy(given)
+  const number = tidyNumber(given)
   const countryCode = number.startsWith('GR') ? 'EL' : number.slice(0, 2)
   const vatNumber = number.slice(2)
   return (countryCode === 'EL' || EU27.has(countryCode)) && /^[0-9A-Z+*]{2,12}$/.test(vatNumber) ? { countryCode, vatNumber } : null
@@ -51,7 +49,8 @@ export function liveBusinessIdValidator({ fetchImpl, timeoutMs, now = Date.now }
         return answered.ok ? answered : { ok: false, reason: 'error', code: answered.code }
       })
       if (result.ok) return result.value
-      console.warn(`[cart] ${service} unavailable: ${result.code}`)
+      // While the service is left alone nothing was asked; the guard logs the pause once.
+      if (result.code !== PAUSED_CODE) console.warn(`[cart] ${service} unavailable: ${result.code}`)
       return { state: 'unavailable', code: result.code }
     }, now)
   }

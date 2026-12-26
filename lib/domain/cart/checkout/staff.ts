@@ -14,7 +14,7 @@ import { PAID_WITHOUT_ORDER_MINUTES, staffOffer, staffSentence, whyNoRetry, type
 import { RECOVERY_MIN_AGE_MINUTES } from './support'
 
 /**
- * WHAT STAFF DO WITH CHECKOUTS THE IMS COULD NOT FINISH (docs/cart-engine.md, "For staff"): the list on Sync > Exceptions and its three actions.
+ * WHAT STAFF DO WITH CHECKOUTS THE IMS COULD NOT FINISH (docs/cart-engine.md, "For staff"): the list on Sync > Exceptions and its four actions.
  * The callers check the permission. Each action decides what is allowed from the row it has locked, and calls a provider only after it committed.
  * Retrying is `resumePayment`, `completeCheckout` or `captureCheckoutPayment`: no state change is written a second time here. No action moves money
  * but the capture of an order's own payment.
