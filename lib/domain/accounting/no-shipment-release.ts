@@ -67,40 +67,57 @@ export const NO_SHIPMENT_RELEASE_SELECTION_ORDER: Prisma.SalesOrderOrderByWithRe
   { id: 'asc' },
 ]
 
+/** How many candidate orders are read at once: a page's ids and its refunds stay well inside the database's parameter limit. */
+export const NOTHING_TO_SHIP_PAGE = 1_000
+
+/** A line's quantity is gone when refunds have taken all of it: the quantity half of the nothing-to-ship rule. */
+export function refundedInFull(line: { id: string; qty: unknown }, refunded: ReadonlyMap<string, Prisma.Decimal>): boolean {
+  const qty = toDecimal(line.qty as never)
+  return qty.gt(0) && roundQuantity(qty.sub(refunded.get(line.id) ?? 0), 4).lte(0)
+}
+
 /**
  * Of the orders matching `where`, those with nothing left to ship, in selection order. THE rule, shared by the release,
  * its preview, the accounting checks and Mark as shipped: every line either never ships or has been refunded in full.
  * A refunded goods line counts only while nothing of the order has been sent, the order is not refunded in full (a
- * full refund reverses its own accounting) and no refund still waits for its journals. No limit is applied here: an
- * order that only looks like a candidate must not use up a slot.
+ * full refund reverses its own accounting) and no refund still waits for its journals. `limit` counts MATCHES: an order
+ * that only looks like a candidate does not use up a slot. The candidates' ids are read first, in one stable order, and
+ * judged a page at a time, so any number of them can be waiting.
  */
 export async function findNothingToShipOrderIds(
   client: Prisma.TransactionClient,
   where: Prisma.SalesOrderWhereInput,
+  limit = Number.POSITIVE_INFINITY,
 ): Promise<string[]> {
-  const orders = await client.salesOrder.findMany({
-    where,
-    orderBy: NO_SHIPMENT_RELEASE_SELECTION_ORDER,
-    select: {
-      id: true,
-      refundStatus: true,
-      lines: { select: { id: true, orderId: true, productId: true, externalFeeItemId: true, wclcFeeKind: true, qty: true, product: { select: { type: true } } } },
-      shipments: { where: { releaseOnly: false }, select: { id: true }, take: 1 },
-      refunds: { where: { deletedAt: null, accountingRetryRequired: true }, select: { id: true }, take: 1 },
-    },
-  })
-  const goods = orders.flatMap((order) => (order.lines ?? []).filter((line) => !neverShips(line)))
-  const refunded = await loadRefundedUnitsByOrderLine(client, goods)
-  return orders
-    .filter((order) => {
-      const lines = order.lines ?? []
-      if (lines.length === 0) return false
-      const open = lines.filter((line) => !neverShips(line))
-      if (open.length === 0) return true
-      if (order.refundStatus === 'FULL' || order.shipments.length > 0 || order.refunds.length > 0) return false
-      return open.every((line) => toDecimal(line.qty).gt(0) && roundQuantity(toDecimal(line.qty).sub(refunded.get(line.id) ?? 0), 4).lte(0))
-    })
+  const candidateIds = (await client.salesOrder.findMany({ where, orderBy: NO_SHIPMENT_RELEASE_SELECTION_ORDER, select: { id: true } }))
     .map((order) => order.id)
+  const matches: string[] = []
+  for (let at = 0; at < candidateIds.length && matches.length < limit; at += NOTHING_TO_SHIP_PAGE) {
+    const orders = await client.salesOrder.findMany({
+      where: { AND: [where, { id: { in: candidateIds.slice(at, at + NOTHING_TO_SHIP_PAGE) } }] },
+      orderBy: NO_SHIPMENT_RELEASE_SELECTION_ORDER,
+      select: {
+        id: true,
+        refundStatus: true,
+        lines: { select: { id: true, orderId: true, productId: true, externalFeeItemId: true, wclcFeeKind: true, qty: true, product: { select: { type: true } } } },
+        shipments: { where: { releaseOnly: false }, select: { id: true }, take: 1 },
+        refunds: { where: { deletedAt: null, accountingRetryRequired: true }, select: { id: true }, take: 1 },
+      },
+    })
+    const goods = orders.flatMap((order) => (order.lines ?? []).filter((line) => !neverShips(line)))
+    const refunded = await loadRefundedUnitsByOrderLine(client, goods)
+    for (const order of orders) {
+      const lines = order.lines ?? []
+      if (lines.length === 0) continue
+      const open = lines.filter((line) => !neverShips(line))
+      if (open.length > 0) {
+        if (order.refundStatus === 'FULL' || order.shipments.length > 0 || order.refunds.length > 0) continue
+        if (!open.every((line) => refundedInFull(line, refunded))) continue
+      }
+      matches.push(order.id)
+    }
+  }
+  return matches.length > limit ? matches.slice(0, limit) : matches
 }
 
 /** The day a release record is dated: the completion, or, where none was recorded, the payment (else the order's creation). */
@@ -116,7 +133,7 @@ export async function recordNoShipmentReleases(
   tx: Prisma.TransactionClient,
   limit: number,
 ): Promise<{ recorded: number; hasMore: boolean; withoutWarehouse: number }> {
-  const candidates = await findNothingToShipOrderIds(tx, NO_SHIPMENT_RELEASE_ORDER_WHERE)
+  const candidates = await findNothingToShipOrderIds(tx, NO_SHIPMENT_RELEASE_ORDER_WHERE, limit + 1)
   const ids = candidates.slice(0, limit).sort()
   const hasMore = candidates.length > limit
   if (ids.length === 0) return { recorded: 0, hasMore, withoutWarehouse: 0 }

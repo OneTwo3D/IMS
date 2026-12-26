@@ -30,6 +30,7 @@ import { shouldWarnPaidWithoutInvoice } from '@/lib/domain/sales/paid-without-in
 import { listOrderAttachments, canEditOrderAttachments, canViewOrderAttachments } from '@/lib/domain/order-attachments'
 import { OrderAttachmentsCard } from '@/components/orders/order-attachments-card'
 import { getSalesOrderPegs } from '@/app/actions/pegging'
+import { ReturnCasesCard } from '@/components/returns/return-cases-card'
 import { SoDetailClient } from './so-detail-client'
 import { VerifyAbsentCard } from './verify-absent-card'
 import { getVerifyAbsentCandidates } from '@/lib/domain/accounting/verify-absent-candidates'
@@ -143,6 +144,7 @@ export default async function SalesOrderDetailPage({ params }: Props) {
         invoiceDeleteState={invoiceDeleteState}
         pegs={pegs}
       />
+      <ReturnCasesCard orderId={so.id} />
       <VerifyAbsentCard candidates={verifyAbsentCandidates} />
       <CustomFieldsCard
         key={JSON.stringify(customFields.fields.map((f) => [f.id, f.value, f.label, f.options]))}

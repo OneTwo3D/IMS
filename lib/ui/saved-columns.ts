@@ -8,6 +8,7 @@ export const SAVED_COLUMNS_KEYS = {
   customers: 'customer-list-cols',
   products: 'ims-product-table-cols',
   ppReport: 'pp-report-cols',
+  returnCases: 'rma-list-cols',
 } as const
 
 export type SavedColumnsKey = (typeof SAVED_COLUMNS_KEYS)[keyof typeof SAVED_COLUMNS_KEYS]

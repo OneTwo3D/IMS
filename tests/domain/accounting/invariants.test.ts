@@ -1807,3 +1807,27 @@ test('allocation passes invariant: a possible legacy shortfall does not assert a
   assert.equal(fresh.severity, 'critical')
   assert.match(fresh.message, /something wrote the amount without going through the single A2 writer/)
 })
+
+test('a refund made before the deferral owes no reversal, unless booked goods came back with it', () => {
+  const codes = (change: (rows: ReturnType<typeof cleanRows>) => void) => {
+    const rows = cleanRows()
+    const order = rows.salesOrders[0]
+    order.revenueDeferredDate = '2026-05-10T12:00:00Z'
+    order.refunds = [{
+      id: 'refund-netted', creditNoteNumber: 'CN-NET', accountingCreditNoteId: 'x', totalBase: 25, totalsBasis: 'NET',
+      refundedAt: '2026-05-09T12:00:00Z', accountingRetryRequired: false, accountingWarning: null, accountingRetrySyncs: null,
+    }]
+    change(rows)
+    return evaluateAccountingInvariantRows(rows).map((finding) => finding.code).filter((code) => code === 'refund_missing_reversal_sync')
+  }
+  const warned = ['refund_missing_reversal_sync']
+  const costed = (rows: ReturnType<typeof cleanRows>) => { rows.salesOrders[0].shipments[0].cogsRelievedFromInventoryAt = '2026-05-08T12:00:00Z' }
+  const shipmentId = cleanRows().salesOrders[0].shipments[0].id
+  assert.deepEqual(codes(() => {}), [])
+  assert.deepEqual(codes((rows) => { rows.salesOrders[0].refunds[0].refundedAt = '2026-05-11T12:00:00Z' }), warned, 'after the deferral')
+  assert.deepEqual(codes((rows) => { rows.salesOrders[0].refunds[0].totalsBasis = null }), warned, 'gross totals')
+  assert.deepEqual(codes(costed), [], 'money only')
+  assert.deepEqual(codes((rows) => { costed(rows); Object.assign(rows.salesOrders[0].refunds[0], { returnShipmentQty: [{ shipmentId, qty: 1 }] }) }), warned, 'booked goods came back')
+  assert.deepEqual(codes((rows) => { costed(rows); Object.assign(rows.salesOrders[0].refunds[0], { returnShipmentQty: [{ shipmentId: 'another', qty: 1 }] }) }), [], 'the units that came back were not booked')
+  assert.deepEqual(codes((rows) => { costed(rows); Object.assign(rows.salesOrders[0].refunds[0], { returnWarehouseId: 'wh' }) }), warned, 'a return with no record of its source')
+})

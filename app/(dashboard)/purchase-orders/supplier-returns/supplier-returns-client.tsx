@@ -76,7 +76,7 @@ export function SupplierReturnsClient({ list }: { list: SupplierReturnList }) {
           </span>
         )}
       </div>
-      {item.outcome && <p className="text-xs">{item.outcome === 'REPLACEMENT' ? 'Replacement requested' : 'Credit requested'}</p>}
+      {item.asked && <p className="text-xs">{item.asked}</p>}
       {item.reason && <p className="text-xs"><span className="text-muted-foreground">Reason: </span>{item.reason}</p>}
       {item.notes && <p className="text-xs text-muted-foreground">{item.notes}</p>}
       <div className="overflow-x-auto">
@@ -85,7 +85,7 @@ export function SupplierReturnsClient({ list }: { list: SupplierReturnList }) {
             {item.lines.map((line) => (
               <tr key={line.id}>
                 <td className="w-40 py-0.5 pr-3 font-mono">{line.sku}</td>
-                <td className="py-0.5 pr-3">{line.name}</td>
+                <td className="py-0.5 pr-3">{line.name}{line.asked && <span className="text-muted-foreground"> ({line.asked})</span>}</td>
                 <td className="w-16 py-0.5 pr-3 text-right tabular-nums">{line.qty}</td>
                 <td className="w-48 py-0.5 text-muted-foreground">{line.warehouse ?? '—'}</td>
               </tr>

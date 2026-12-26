@@ -42,6 +42,9 @@ test('supplier replacements', { skip }, async (t) => {
   const { db, run, mkWarehouse, mkProduct, mkDevice, qtyAt } = fx
   const orders = await import('../../app/actions/purchase-orders.ts')
   const fxSettings = await import('@/lib/domain/purchasing/purchase-event-fx-settings')
+  const { returnCreditScope } = await import('@/lib/domain/accounting/grir-subledger-movement')
+  const { loadSupplierReturnList, supplierReturnWording } = await import('@/lib/domain/purchasing/supplier-return-list')
+  const { loadReturnsNote, renderReturnsNote } = await import('@/lib/purchasing/supplier-returns-note')
   const { recalculateLandedCosts, queueLandedCostAdjustmentJournals } = await import('@/lib/domain/purchasing/landed-cost-service')
 
   const previousSettings = await db.setting.findMany({ where: { key: { in: SETTINGS.map(([key]) => key) } } })
@@ -105,13 +108,14 @@ test('supplier replacements', { skip }, async (t) => {
   let serial = 0
   // A bill needs a rate with a ledger code; with a country, and deleted afterwards, so no other file sees a global active rate.
   const taxRate = await db.taxRate.create({ data: { name: `${run} zero`, rate: 0, usedFor: 'PURCHASE', accountingTaxType: 'NONE', countryCode: 'GB' } })
-  async function mkOrder(options: { qty?: number; unit?: number; currency?: string; rate?: number; lines?: number } = {}) {
+  async function mkOrder(options: { qty?: number; unit?: number; currency?: string; rate?: number; vatRate?: { id: string; rate: number } } = {}) {
     serial += 1
     const qty = options.qty ?? 10
     const unit = options.unit ?? 100
     const rate = options.rate ?? 1
     const unitBase = Number((unit / rate).toFixed(6))
-    const supplier = await db.supplier.create({ data: { name: `${run} s${serial}`, currency: options.currency ?? 'GBP', taxRateId: taxRate.id } })
+    const vat = options.vatRate?.rate ?? 0
+    const supplier = await db.supplier.create({ data: { name: `${run} s${serial}`, currency: options.currency ?? 'GBP', taxRateId: options.vatRate?.id ?? taxRate.id } })
     supplierIds.push(supplier.id)
     const product = await mkProduct(`p${serial}`)
     const total = Number((unit * qty).toFixed(4))
@@ -119,8 +123,9 @@ test('supplier replacements', { skip }, async (t) => {
     const po = await db.purchaseOrder.create({
       data: {
         reference: `${run}-PO${serial}`, supplierId: supplier.id, currency: options.currency ?? 'GBP', fxRateToBase: rate, status: 'PO_SENT',
-        subtotalForeign: total, subtotalBase: totalBase, totalForeign: total, totalBase, destinationWarehouseId: gic.id,
-        lines: { create: [{ productId: product.id, qty, sortOrder: 0, unitCostForeign: unit, unitCostBase: unitBase, totalForeign: total, totalBase }] },
+        subtotalForeign: total, subtotalBase: totalBase, totalForeign: total * (1 + vat), totalBase: totalBase * (1 + vat), destinationWarehouseId: gic.id,
+        ...(options.vatRate ? { taxRatePercent: vat, taxForeign: total * vat, taxBase: totalBase * vat } : {}),
+        lines: { create: [{ productId: product.id, qty, sortOrder: 0, unitCostForeign: unit, unitCostBase: unitBase, totalForeign: total, totalBase, ...(options.vatRate ? { taxRateId: options.vatRate.id, taxForeign: total * vat } : {}) }] },
       },
       include: { lines: true },
     })
@@ -473,6 +478,293 @@ test('supplier replacements', { skip }, async (t) => {
     assert.equal(other.success, false)
     assert.deepEqual(await line(po), [10, 2, 2, 0])
   })
+
+  // ── "Supplier will credit instead" ─────────────────────────────────────────────────────────────────────────────
+  const lastReplacementReturn = (po: Order) => db.purchaseReturn.findFirstOrThrow({ where: { poId: po.id, outcome: 'REPLACEMENT' }, orderBy: { createdAt: 'desc' } })
+  // The number the dialog shows: everything of the return that has not arrived (a repeat of a success sends the same one).
+  const convert = async (po: Order, returnId?: string, requestId = randomUUID(), units?: number) => {
+    const id = returnId ?? (await lastReplacementReturn(po)).id
+    const values = await db.purchaseReturnReplacementValue.findMany({ where: { returnLine: { returnId: id } } })
+    const shown = units ?? (values.reduce((sum, v) => sum + Number(v.qty) - Number(v.qtyReplaced), 0) || 1)
+    return orders.convertReplacementToCredit(po.id, id, requestId, shown)
+  }
+  const converted = async (po: Order, returnId?: string) => {
+    const result = await convert(po, returnId)
+    assert.equal(result.success, true, result.error)
+  }
+  const post = async (creditId: string) => {
+    const result = await orders.postSupplierCreditNote(creditId)
+    assert.equal(result.success, true, result.error)
+  }
+  const cancelled = async (po: Order) => (await rows(po)).reduce((sum, r) => sum + Number(r.qtyCancelled), 0)
+
+  for (const [name, billBefore] of [['unbilled', 0], ['part billed', 6], ['part billed beyond what is kept', 9], ['fully billed', 10]] as const) {
+    await t.test(`credit instead before any replacement arrives, ${name}: the credit posted, both sub-ledgers end at zero`, async () => {
+      const po = await mkOrder()
+      const start = await sit()
+      await receive(po, 10)
+      if (billBefore) await bill(po, billBefore)
+      await giveBack(po, 2)
+      await converted(po)
+      assert.deepEqual(await line(po), [10, 2, 0, 0])
+      assert.equal(await cancelled(po), 2)
+      assert.equal(await status(po), 'PARTIALLY_RETURNED')
+      assert.equal(await qtyAt(po.productId, gic.id), 8, 'no stock moves')
+      assert.equal(await inventory(po), 800)
+      const drafts = await credits(po)
+      const owed = Math.max(0, billBefore - 8) * 100
+      assert.deepEqual(drafts.map((c) => [c.status, Number(c.amountForeign), c.isReturnGenerated]), owed ? [['DRAFT', owed, true]] : [])
+      if (owed) {
+        assert.equal(drafts[0]!.reference, (await lastReplacementReturn(po)).reference, 'under the return\'s own reference')
+        const refused = await orders.discardSupplierCreditNote(po.id, drafts[0]!.id)
+        assert.equal(refused.success, false)
+        assert.match(refused.error!, /drafted by a supplier return/)
+        assert.equal((await credits(po)).length, 1)
+        await post(drafts[0]!.id)
+      }
+      // The supplier may bill only what is kept.
+      const tooMuch = await orders.createInvoice(po.id, {
+        invoiceDate: new Date().toISOString().slice(0, 10), invoiceNumber: `OVER-${randomUUID().slice(0, 8)}`,
+        lines: [{ kind: 'product', poLineId: po.lineId, qtyBilled: 8 - Math.min(billBefore, 8) + 1, unitCostForeign: po.unit }],
+      })
+      assert.equal(tooMuch.success, false)
+      if (billBefore < 8) await bill(po, 8 - billBefore)
+      assert.equal(round((await sit()) - start), 0, 'goods in transit')
+      assert.equal(await grir(po), 0, 'GR/IR')
+      const closed = await orders.advancePoStatus(po.id, 'CLOSED')
+      assert.equal(closed.success, true, closed.error)
+    })
+  }
+
+  await t.test('3 awaited, 1 arrived, 2 credited instead: the arrived one stays a replacement and the order can then be cancelled', async () => {
+    const po = await mkOrder()
+    const start = await sit()
+    await receive(po, 10)
+    await bill(po, 10)
+    await giveBack(po, 3)
+    await receive(po, 1)
+    await converted(po)
+    assert.deepEqual(await line(po), [11, 3, 1, 1])
+    assert.equal(await cancelled(po), 2)
+    assert.equal(await status(po), 'PARTIALLY_RETURNED')
+    const drafts = await credits(po)
+    assert.deepEqual(drafts.map((c) => Number(c.amountForeign)), [200])
+    const scope = await returnCreditScope(db, { poId: po.id, creditReference: drafts[0]!.reference, billLineIds: [po.lineId] })
+    assert.deepEqual([...scope].map(([id, qty]) => [id, Number(qty)]), [[po.lineId, 2]], 'the credit may clear the converted units only')
+    const listed = (await loadSupplierReturnList()).waiting.flatMap((g) => g.returns).find((r) => r.poId === po.id)
+    assert.equal(listed!.outcome, 'CREDIT', 'the supplier returns list asks for a credit now')
+    assert.equal(listed!.asked, 'Credit requested for 2; 1 already replaced')
+    assert.deepEqual(listed!.lines.map((l) => [l.qty, l.asked]), [[3, null]])
+    const note = await loadReturnsNote([listed!.id])
+    assert.ok(note.ok)
+    assert.equal(note.data.returns[0]!.asked, 'Credit requested for 2; 1 already replaced', 'and so does the returns note')
+    assert.ok((await renderReturnsNote(note.data)).length > 1000)
+    const shown = (await orders.getPurchaseOrder(po.id))!.returns[0]!
+    assert.deepEqual([shown.awaitingReplacement, shown.creditedInstead], [0, 2])
+    await post(drafts[0]!.id)
+    assert.equal(round((await sit()) - start), 0, 'goods in transit')
+    assert.equal(await grir(po), 0, 'GR/IR')
+    // Nothing more is expected.
+    assert.equal((await orders.receivePurchaseOrder(po.id, [{ poLineId: po.lineId, qtyReceived: 1, warehouseId: gic.id }])).success, false)
+    const gone = await orders.cancelPurchaseOrder(po.id)
+    assert.equal(gone.success, true, gone.error)
+    assert.equal(await status(po), 'CLOSED')
+  })
+
+  await t.test('credit instead while ordered units are still due: the order stays open for them', async () => {
+    const po = await mkOrder()
+    await receive(po, 4)
+    await giveBack(po, 1)
+    await converted(po)
+    assert.equal(await status(po), 'PARTIALLY_RECEIVED')
+    assert.equal((await db.purchaseOrder.findUniqueOrThrow({ where: { id: po.id } })).receivedAt, null)
+    await receive(po, 6)
+    assert.equal(await status(po), 'RECEIVED')
+    assert.deepEqual(await line(po), [10, 1, 0, 0])
+  })
+
+  await t.test('every unit of the order credited instead: the order is Returned', async () => {
+    const po = await mkOrder({ qty: 3 })
+    await receive(po, 3)
+    await giveBack(po, 3)
+    await converted(po)
+    assert.equal(await status(po), 'RETURNED')
+  })
+
+  await t.test('one of two replacement returns credited instead: the other stays awaited and only the credited units are cleared', async () => {
+    const po = await mkOrder()
+    const start = await sit()
+    await receive(po, 10)
+    await bill(po, 10)
+    await giveBack(po, 2)
+    const first = await lastReplacementReturn(po)
+    await giveBack(po, 3)
+    await converted(po, first.id)
+    assert.deepEqual(await line(po), [10, 5, 3, 0])
+    assert.equal(await status(po), 'PARTIALLY_RECEIVED')
+    const drafts = await credits(po)
+    assert.deepEqual(drafts.map((c) => Number(c.amountForeign)), [200])
+    await post(drafts[0]!.id)
+    assert.equal(await grir(po), -300, 'the three still awaited')
+    await receive(po, 3)
+    assert.equal(await grir(po), 0)
+    assert.equal(round((await sit()) - start), 0)
+    assert.equal(await status(po), 'RECEIVED')
+  })
+
+  await t.test('a repeated request changes nothing, and a return that cannot be converted is refused', async () => {
+    const po = await mkOrder()
+    await receive(po, 10)
+    await bill(po, 10)
+    await giveBack(po, 2)
+    const requestId = randomUUID()
+    const returnId = (await lastReplacementReturn(po)).id
+    assert.equal((await convert(po, returnId, requestId)).success, true)
+    const after = async () => JSON.stringify([await line(po), await status(po), await cancelled(po), (await credits(po)).map((c) => c.id),
+      await db.activityLog.count({ where: { entityId: po.id, action: 'replacement_converted_to_credit' } })])
+    const once = await after()
+    assert.equal((await convert(po, returnId, requestId)).success, true)
+    assert.equal((await convert(po, returnId)).success, true)
+    assert.equal(await after(), once)
+
+    const arrived = await mkOrder()
+    await receive(arrived, 10)
+    await giveBack(arrived, 2)
+    await receive(arrived, 2)
+    assert.match((await convert(arrived)).error!, /already arrived/)
+    assert.match((await convert(po, (await lastReplacementReturn(arrived)).id)).error!, /Return not found/)
+    const forCredit = await mkOrder()
+    await receive(forCredit, 10)
+    await giveBack(forCredit, 2, 'CREDIT')
+    const creditReturn = await db.purchaseReturn.findFirstOrThrow({ where: { poId: forCredit.id } })
+    assert.match((await convert(forCredit, creditReturn.id)).error!, /did not ask for a replacement/)
+    assert.deepEqual(await line(forCredit), [10, 2, 0, 0])
+  })
+
+  await t.test('it needs the permission a supplier return needs', async () => {
+    const po = await mkOrder()
+    await receive(po, 10)
+    await giveBack(po, 2)
+    const admin = session
+    session = { user: { ...admin.user, role: 'FINANCE' } }
+    try {
+      const refused = await convert(po)
+      assert.equal(refused.success, false)
+    } finally {
+      session = admin
+    }
+    assert.deepEqual(await line(po), [10, 2, 2, 0])
+    assert.equal(await cancelled(po), 0)
+  })
+
+  await t.test('the number confirmed must be the number still awaited', async () => {
+    const po = await mkOrder()
+    await receive(po, 10)
+    await bill(po, 10)
+    await giveBack(po, 3)
+    const returnId = (await lastReplacementReturn(po)).id
+    await receive(po, 1)
+    const before = JSON.stringify([await line(po), await status(po), await cancelled(po), (await credits(po)).length])
+    const stale = await convert(po, returnId, randomUUID(), 3)
+    assert.equal(stale.success, false)
+    assert.match(stale.error!, /^2 units of this return are awaited as a replacement now, not 3\. Nothing was changed/)
+    assert.equal(JSON.stringify([await line(po), await status(po), await cancelled(po), (await credits(po)).length]), before)
+    assert.equal((await convert(po, returnId, randomUUID(), 2)).success, true)
+    assert.equal((await convert(po, returnId, randomUUID(), 2)).success, true, 'a repeat of the success')
+    const other = await convert(po, returnId, randomUUID(), 3)
+    assert.match(other.error!, /^0 units of this return are awaited as a replacement now, not 3\./)
+  })
+
+  await t.test('other credits on the bill: the person is told the draft is smaller, or that there is none', async () => {
+    for (const [manual, drafted, told] of [[900, [100], /for less than is owed/], [1000, [], /No draft supplier credit note was created, because other credit notes/], [100, [200], null]] as const) {
+      const po = await mkOrder()
+      await receive(po, 10)
+      await bill(po, 10)
+      const recorded = await orders.recordSupplierFreightCreditNote({ poId: po.id, amountForeign: manual })
+      assert.equal(recorded.success, true, recorded.error)
+      await giveBack(po, 2)
+      const result = await convert(po)
+      assert.equal(result.success, true, result.error)
+      if (told) assert.match(result.notice!, told)
+      else assert.equal(result.notice, undefined)
+      assert.deepEqual((await credits(po)).filter((c) => c.isReturnGenerated).map((c) => Number(c.amountForeign)), drafted)
+    }
+  })
+
+  await t.test('a return for credit over two bills: the same notice', async () => {
+    const po = await mkOrder()
+    await receive(po, 10)
+    await bill(po, 5)
+    await bill(po, 5)
+    const result = await orders.returnPurchaseOrder(po.id, [{ poLineId: po.lineId, qtyReturned: 2, warehouseId: gic.id }], 'faulty', undefined, randomUUID(), 'CREDIT')
+    assert.equal(result.success, true, result.error)
+    assert.match(result.notice!, /over more than one bill/)
+  })
+
+  await t.test('a return of two lines, partly replaced and then credited: each line says which', () => {
+    const value = (qtyCancelled: number, qtyReplaced: number) => ({ replacementValues: [{ qtyCancelled, qtyReplaced }] })
+    assert.deepEqual(supplierReturnWording({ outcome: 'REPLACEMENT', lines: [value(0, 1), value(2, 0)] }),
+      { asked: 'Credit requested for 2; 1 already replaced', lines: ['1 already replaced', 'credit for 2'] })
+    assert.deepEqual(supplierReturnWording({ outcome: 'REPLACEMENT', lines: [value(0, 1)] }), { asked: 'Replacement requested', lines: [null] })
+    assert.deepEqual(supplierReturnWording({ outcome: 'REPLACEMENT', lines: [value(2, 0)] }), { asked: 'Credit requested', lines: [null] })
+  })
+
+  await t.test('billed over two bills: no draft, and the person and the order\'s log are told to raise the credit', async () => {
+    const po = await mkOrder()
+    await receive(po, 10)
+    await bill(po, 5)
+    await bill(po, 5)
+    await giveBack(po, 2)
+    const result = await convert(po)
+    assert.equal(result.success, true, result.error)
+    assert.match(result.notice!, /over more than one bill/)
+    assert.equal((await credits(po)).length, 0)
+    assert.equal(await db.activityLog.count({ where: { entityId: po.id, action: 'return_overbilled_bill', level: 'WARNING' } }), 1)
+  })
+
+  await t.test('an order with VAT: the draft is gross, and posting it clears the net', async () => {
+    const vat = await db.taxRate.create({ data: { name: `${run} vat`, rate: 0.2, usedFor: 'PURCHASE', accountingTaxType: 'INPUT2', countryCode: 'GB' } })
+    const po = await mkOrder({ vatRate: { id: vat.id, rate: 0.2 } })
+    const start = await sit()
+    await receive(po, 10)
+    await bill(po, 10)
+    await giveBack(po, 2)
+    await converted(po)
+    const drafts = await credits(po)
+    assert.deepEqual(drafts.map((c) => Number(c.amountForeign)), [240])
+    await post(drafts[0]!.id)
+    assert.equal(round((await sit()) - start), 0)
+    assert.equal(await grir(po), 0)
+  })
+
+  for (const on of [false, true]) {
+    await t.test(`foreign order, per-event rates ${on ? 'on' : 'off'}: credited instead at the bill's rate, both balances end at zero`, async () => {
+      const code = `C${on ? 'R' : 'S'}${String.fromCharCode(65 + Math.floor(Math.random() * 26))}`
+      await db.currency.create({ data: { code, name: code, symbol: code } })
+      currencies.push(code)
+      const rateAtReceipt = 100 / 85
+      await db.fxRate.create({ data: { fromCurrency: 'GBP', toCurrency: code, rate: rateAtReceipt.toFixed(8), fetchedAt: new Date(Date.now() - 86_400_000), source: 'aelia' } })
+      fxSettings.setPurchaseEventFxStepsCompleteForTests(true)
+      await db.setting.update({ where: { key: 'purchase_event_fx_rates_enabled' }, data: { value: on ? 'true' : 'false' } })
+      try {
+        const po = await mkOrder({ unit: 100, currency: code, rate: Number(rateAtReceipt.toFixed(8)) })
+        const start = await sit()
+        await receive(po, 10)
+        await db.fxRate.create({ data: { fromCurrency: 'GBP', toCurrency: code, rate: (100 / 87).toFixed(8), fetchedAt: new Date(Date.now() - 60_000), source: 'aelia' } })
+        await bill(po, 10)
+        await giveBack(po, 3)
+        await receive(po, 1)
+        await converted(po)
+        const drafts = await credits(po)
+        assert.deepEqual(drafts.map((c) => Number(c.amountForeign)), [200])
+        await post(drafts[0]!.id)
+        assert.ok(Math.abs(round((await sit()) - start)) <= 0.01, `goods in transit ${round((await sit()) - start)}`)
+        assert.ok(Math.abs(await grir(po)) <= 0.000002, `GR/IR ${await grir(po)}`)
+      } finally {
+        await db.setting.update({ where: { key: 'purchase_event_fx_rates_enabled' }, data: { value: 'false' } })
+      }
+    })
+  }
 
   await t.test('quantities finer than the line keeps are refused for a replacement', async () => {
     const po = await mkOrder()

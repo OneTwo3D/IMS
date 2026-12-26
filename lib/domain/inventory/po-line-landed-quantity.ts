@@ -221,6 +221,18 @@ export function derivePurchaseOrderReceiptStatus(
   return lines.every((line) => isPurchaseOrderLineFullyLanded(line, line.landed)) ? 'RECEIVED' : 'PARTIALLY_RECEIVED'
 }
 
+/**
+ * A REOPENED order whose ORDERED goods are all in: whatever is still awaited is replacements. The order's received date is
+ * when the ordered goods arrived, which awaited replacements do not put off (supplier lead times read it). False for an order
+ * with no replacements, whose date is set when it turns RECEIVED. Every receipt path asks this.
+ */
+export function purchaseOrderOrderedGoodsIn(
+  lines: ReadonlyArray<PoLineQuantityFacts & { landed: PurchaseOrderLineLandedQty }>,
+): boolean {
+  return lines.some((line) => toDecimal(line.qtyReopened).gt(0))
+    && lines.every((line) => purchaseOrderLineRemainder(line, line.landed.qty).ordinarySigned.lte(0))
+}
+
 // ---------------------------------------------------------------------------
 // THE REPLACEMENT FACTS OF A LINE, AND WHAT FOLLOWS FROM THEM
 // ---------------------------------------------------------------------------

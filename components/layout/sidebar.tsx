@@ -43,6 +43,8 @@ const SALES_CHILDREN = [
   { href: '/sales/contacts', label: 'Customers' },
 ]
 
+const RETURNS_CHILD = { href: '/sales/returns', label: 'Returns (RMA)' }
+
 const STORE_CREDIT_WARNINGS_CHILD = { href: '/sales/store-credit-warnings', label: 'Store-credit warnings' }
 const CART_QUOTE_CHILD = { href: '/sales/cart-quote', label: 'Cart test quote' }
 const CART_COMPARISON_CHILD = { href: '/sales/cart-comparison', label: 'Cart comparison' }
@@ -79,6 +81,7 @@ type SidebarProps = {
   wmsIntegrationEnabled: boolean
   /** The cart engine's switch: the test quote page is linked only while it is on. */
   cartEngineEnabled?: boolean
+  returnCasesEnabled?: boolean
   onNavigate?: () => void
   /** The desktop copy keeps `app-sidebar`; the phone drawer copy passes its own id so ids stay unique. */
   id?: string
@@ -92,6 +95,7 @@ export function Sidebar({
   accountingIntegrationEnabled,
   wmsIntegrationEnabled,
   cartEngineEnabled = false,
+  returnCasesEnabled = false,
   onNavigate,
   id = 'app-sidebar',
 }: SidebarProps) {
@@ -103,6 +107,7 @@ export function Sidebar({
   const showAnalyticsGroup = analyticsChildren.length > 0
   const salesChildren = [
     ...SALES_CHILDREN,
+    ...(returnCasesEnabled ? [RETURNS_CHILD] : []),
     ...(can('sales.refund') ? [STORE_CREDIT_WARNINGS_CHILD] : []),
     ...(cartEngineEnabled && can('sales.create') ? [CART_QUOTE_CHILD] : []),
     ...(cartEngineEnabled && can('sales') ? [CART_COMPARISON_CHILD] : []),

@@ -50,6 +50,8 @@ const NAME = { first: 'Zebediah', last: 'Quillfeather' }
 const FULL_NAME = `${NAME.first} ${NAME.last}`
 const EMAIL = `zebediah.quillfeather+${randomUUID().slice(0, 8)}@example.test`
 const PHONE = '+44 7700 900123'
+// Each fragment keeps a space of the phone number: a bare '7700' also turns up by chance in the random ids of these rows.
+const PHONE_FRAGMENTS = [' 7700', '7700 ']
 const COMPANY = 'Quillfeather Ironworks'
 const STREET = '77 Marmalade Lane'
 const POSTCODE = 'ZQ1 9XY'
@@ -635,7 +637,7 @@ test('[raw payloads] meta census: every allowlisted meta key has a declared valu
     for (const id of IDENTITY) {
       for (const shape of shapes(id)) {
         const out = (await db.$queryRaw<Array<{ p: unknown }>>`SELECT gdpr_project_meta_value(${key}, ${JSON.stringify(shape)}::jsonb) AS p`)[0]!.p
-        for (const frag of [NAME.first, NAME.last, 'example.test', '7700', 'Marmalade']) {
+        for (const frag of [NAME.first, NAME.last, 'example.test', ...PHONE_FRAGMENTS, 'Marmalade']) {
           assert.equal(JSON.stringify(out ?? null).includes(frag), false, `${key}: "${frag}" survived a ${typeof shape} value: ${JSON.stringify(out)}`)
         }
       }
@@ -696,7 +698,7 @@ test('[raw payloads] structured fields are rebuilt from typed fields: taxes, cos
         fee_lines: [{ id: 3, name: 'x', total: '1.00', taxes: shape, meta_data: [] }],
       })
       const p = (await db.$queryRaw<Array<{ p: Record<string, any> }>>`SELECT gdpr_project_wc_order(${JSON.stringify(order)}::jsonb) AS p`)[0]!.p // eslint-disable-line @typescript-eslint/no-explicit-any
-      for (const frag of [NAME.first, NAME.last, 'example.test', '7700', 'Marmalade']) assert.equal(JSON.stringify(p).includes(frag), false, `"${frag}" survived a ${JSON.stringify(shape).slice(0, 60)}`)
+      for (const frag of [NAME.first, NAME.last, 'example.test', ...PHONE_FRAGMENTS, 'Marmalade']) assert.equal(JSON.stringify(p).includes(frag), false, `"${frag}" survived a ${JSON.stringify(shape).slice(0, 60)}`)
       assert.equal('cost_of_goods_sold' in p, false, 'cost_of_goods_sold has no reader and is dropped')
       for (const line of [...p.line_items, ...p.shipping_lines, ...p.fee_lines]) {
         for (const tax of line.taxes ?? []) assert.deepEqual(Object.keys(tax).filter((k) => !['id', 'total', 'subtotal'].includes(k)), [], 'a tax entry holds only id, total, subtotal')
@@ -828,7 +830,7 @@ test('[raw payloads] one projection is FINAL: project(project(x)) = project(x) f
       const once = await project(order)
       const twice = await project(once)
       assert.deepEqual(twice, once, `projection is idempotent for ${JSON.stringify(shape).slice(0, 50)}`)
-      for (const frag of [NAME.first, NAME.last, 'example.test', '7700', 'Marmalade']) {
+      for (const frag of [NAME.first, NAME.last, 'example.test', ...PHONE_FRAGMENTS, 'Marmalade']) {
         // the refund reason is free text KEPT by owner ruling; every other field must be clean
         const text = stripKeptText(once)
         assert.equal(text.includes(frag), false, `"${frag}" survived ${JSON.stringify(shape).slice(0, 50)}`)
@@ -1020,7 +1022,7 @@ test('[raw payloads] EVERY family\'s envelope is rebuilt from typed fields: an e
       for (const [label, project, again] of cases) {
         const once = await project()
         assert.deepEqual(await again(once), once, `${label}: idempotent for ${JSON.stringify(shape).slice(0, 40)}`)
-        for (const frag of [NAME.first, NAME.last, 'example.test', '7700', 'Marmalade']) assert.equal(clean(once).includes(frag), false, `${label}: "${frag}" survived ${JSON.stringify(shape).slice(0, 40)}: ${clean(once).slice(0, 200)}`)
+        for (const frag of [NAME.first, NAME.last, 'example.test', ...PHONE_FRAGMENTS, 'Marmalade']) assert.equal(clean(once).includes(frag), false, `${label}: "${frag}" survived ${JSON.stringify(shape).slice(0, 40)}: ${clean(once).slice(0, 200)}`)
         assert.equal(clean(once).includes('x_unknown'), false, `${label}: an unknown top-level key is dropped`)
       }
     }

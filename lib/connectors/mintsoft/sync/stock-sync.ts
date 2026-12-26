@@ -57,6 +57,7 @@ import {
 import { validatePurchaseOrderStatusTransition } from '@/lib/domain/workflows/action-guards'
 import {
   derivePurchaseOrderReceiptStatus,
+  purchaseOrderOrderedGoodsIn,
   isPurchaseOrderUsableForWmsReceipt,
   loadPurchaseOrderLineLandedQty,
   loadPurchaseOrderLineOutstandingQty,
@@ -2436,20 +2437,24 @@ export async function applyMintsoftAlignmentForProduct(params: {
     for (const poId of alignedPurchaseOrderIds) {
       const order = await tx.purchaseOrder.findUniqueOrThrow({
         where: { id: poId },
-        select: { id: true, status: true, lines: { select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true } } },
+        select: { id: true, status: true, receivedAt: true, lines: { select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true } } },
       })
       const landedByLineId = await loadPurchaseOrderLineLandedQty(tx, order.lines)
-      const nextStatus = derivePurchaseOrderReceiptStatus(order.lines.map((line) => ({
+      const receiptFacts = order.lines.map((line) => ({
         qty: line.qty,
         qtyReopened: line.qtyReopened,
         qtyReplaced: line.qtyReplaced,
         landed: requirePoLineLandedQty(landedByLineId, line.id),
-      })))
-      if (nextStatus === order.status) continue
-      if (!validatePurchaseOrderStatusTransition(order.status, nextStatus).success) continue
+      }))
+      const nextStatus = derivePurchaseOrderReceiptStatus(receiptFacts)
+      const statusChanges = nextStatus !== order.status
+      if (statusChanges && !validatePurchaseOrderStatusTransition(order.status, nextStatus).success) continue
+      // As the manual receipt: the date the ordered goods were in (which may leave the status as it is), and the first such date stays.
+      const received = !order.receivedAt && ((statusChanges && nextStatus === 'RECEIVED') || purchaseOrderOrderedGoodsIn(receiptFacts))
+      if (!statusChanges && !received) continue
       await tx.purchaseOrder.update({
         where: { id: order.id },
-        data: { status: nextStatus, ...(nextStatus === 'RECEIVED' ? { receivedAt: now } : {}) },
+        data: { status: nextStatus, ...(received ? { receivedAt: now } : {}) },
       })
     }
 

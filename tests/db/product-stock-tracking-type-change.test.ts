@@ -56,6 +56,8 @@ test('product stock tracking type change', { skip }, async (t) => {
     await db.shoppingSyncLog.deleteMany({ where: { entityId: { in: products } } })
     await db.shipmentLine.deleteMany({ where: { shipment: { order: { orderNumber: { startsWith: RUN } } } } })
     await db.shipment.deleteMany({ where: { order: { orderNumber: { startsWith: RUN } } } })
+    await db.salesOrderRefundLine.deleteMany({ where: { refund: { order: { orderNumber: { startsWith: RUN } } } } })
+    await db.salesOrderRefund.deleteMany({ where: { order: { orderNumber: { startsWith: RUN } } } })
     await db.salesOrderLine.deleteMany({ where: { order: { orderNumber: { startsWith: RUN } } } })
     await db.salesOrder.deleteMany({ where: { orderNumber: { startsWith: RUN } } })
     await db.stockMovement.deleteMany({ where: byProduct })
@@ -438,6 +440,79 @@ test('product stock tracking type change', { skip }, async (t) => {
     const { NO_SHIPMENT_RELEASE_ORDER_WHERE } = await import('@/lib/domain/accounting/no-shipment-release')
     const released = await db.salesOrder.count({ where: { AND: [NO_SHIPMENT_RELEASE_ORDER_WHERE, { lines: { some: { productId: p.id } } }, { shipments: { some: {} } }] } })
     assert.equal(released, 0)
+  })
+
+  /** A refund of `qty` of the order's line for `product`. */
+  async function refundOf(orderNumber: string, product: P, qty: number) {
+    const line = await db.salesOrderLine.findFirstOrThrow({ where: { order: { orderNumber }, productId: product.id }, select: { id: true, orderId: true } })
+    await db.salesOrder.update({ where: { id: line.orderId }, data: { refundStatus: 'PARTIAL' } })
+    await db.salesOrderRefund.create({
+      data: {
+        orderId: line.orderId, totalForeign: qty, totalBase: qty, totalsBasis: 'NET',
+        lines: { create: { salesOrderLineId: line.id, productId: product.id, description: 'x', qty, unitPriceForeign: 1, unitPriceBase: 1, totalForeign: qty, totalBase: qty } },
+      },
+    })
+  }
+  const owedRelease = { deferred: true, allocated: true } satisfies Books
+  const ofTwo = (orderNumber: string) => db.salesOrderLine.updateMany({ where: { order: { orderNumber } }, data: { qty: 2 } })
+
+  await t.test('either direction: an order with another goods line only partly refunded owes no release and does not block', async () => {
+    for (const [from, to] of [['NON_INVENTORY', 'SIMPLE'], ['SIMPLE', 'NON_INVENTORY']] as const) {
+      const p = await mk(from)
+      const goods = await mk('SIMPLE')
+      const number = await closed([p, goods], owedRelease)
+      await ofTwo(number)
+      await refundOf(number, goods, 1)
+      await allowed(p, to)
+    }
+  })
+
+  await t.test('either direction: an order with every other goods unit refunded still blocks', async () => {
+    for (const [from, to] of [['NON_INVENTORY', 'SIMPLE'], ['SIMPLE', 'NON_INVENTORY']] as const) {
+      const p = await mk(from)
+      const goods = await mk('SIMPLE')
+      const number = await closed([p, goods], owedRelease)
+      await ofTwo(number)
+      await refundOf(number, goods, 1)
+      await refundOf(number, goods, 1)
+      await refused(p, to, unbooked(number))
+    }
+  })
+
+  await t.test('NON_INVENTORY -> SIMPLE: a partly refunded order whose shipment is not journaled yet is refused while the line is not all refunded', async () => {
+    const service = await mk('NON_INVENTORY')
+    const goods = await mk('SIMPLE')
+    const number = await closed([service, goods], { ...owedRelease, shipped: 'unjournaled' })
+    await ofTwo(number)
+    await refundOf(number, goods, 1)
+    await refused(service, 'SIMPLE', unbooked(number))
+  })
+
+  await t.test('NON_INVENTORY -> SIMPLE: such an order does not block once journaled, never posted, not refunded, or with the line refunded', async () => {
+    const service = await mk('NON_INVENTORY')
+    const goods = await mk('SIMPLE')
+    for (const books of [{ ...owedRelease, shipped: 'journaled' }, { shipped: 'unjournaled' }] satisfies Books[]) {
+      const number = await closed([service, goods], books)
+      await ofTwo(number)
+      await refundOf(number, goods, 1)
+    }
+    await closed([service, goods], { ...owedRelease, shipped: 'unjournaled' })
+    await refundOf(await closed([service, goods], { ...owedRelease, shipped: 'unjournaled' }), service, 1)
+    await allowed(service, 'SIMPLE')
+  })
+
+  await t.test('SIMPLE -> NON_INVENTORY: refused only where the product is the order\'s only goods and its shipment is not journaled', async () => {
+    const only = await mk('SIMPLE')
+    const number = await closed([only, await mk('NON_INVENTORY')], { ...owedRelease, shipped: 'unjournaled' })
+    await ofTwo(number)
+    await refundOf(number, only, 1)
+    await refused(only, 'NON_INVENTORY', unbooked(number))
+
+    const beside = await mk('SIMPLE')
+    const other = await closed([beside, await mk('SIMPLE')], { ...owedRelease, shipped: 'unjournaled' })
+    await ofTwo(other)
+    await refundOf(other, beside, 1)
+    await allowed(beside, 'NON_INVENTORY')
   })
 
   await t.test('a kit order shipped but not journaled, with no stored recipe, is refused both directions', async () => {

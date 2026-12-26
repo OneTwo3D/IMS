@@ -16,6 +16,8 @@ import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { OnboardingBanner } from '@/components/layout/onboarding-banner'
 import { NeedsAttentionCard } from '@/components/dashboard/needs-attention-card'
+import { ReturnsSummaryLine } from '@/components/returns/returns-summary-line'
+import type { ReturnCaseSummary } from '@/lib/domain/returns/list'
 import type { NeedsAttentionView } from '@/lib/domain/needs-attention/categories'
 import { formatCompactMoney, formatMoney } from '@/lib/utils'
 import { StatusBadge } from '@/components/ui/status-badge'
@@ -28,6 +30,7 @@ type Props = {
   periodLabel: string; compLabel: string; initialPeriod: Period; initialCompare: CompareMode
   showOnboardingBanner?: boolean
   needsAttention?: NeedsAttentionView | null
+  returnCases?: ReturnCaseSummary | null
   /** False hides COGS, profit, margin and inventory value (the server has already zeroed them). */
   costFiguresVisible?: boolean
 }
@@ -286,7 +289,7 @@ function DesktopChartFrame({
   )
 }
 
-export function DashboardClient({ kpi: initKpi, chartData: initChart, topProducts: initTop, recentOrders, incomingPOs, periodLabel: initPL, compLabel: initCL, initialPeriod, initialCompare, showOnboardingBanner, needsAttention, costFiguresVisible = false }: Props) {
+export function DashboardClient({ kpi: initKpi, chartData: initChart, topProducts: initTop, recentOrders, incomingPOs, periodLabel: initPL, compLabel: initCL, initialPeriod, initialCompare, showOnboardingBanner, needsAttention, returnCases, costFiguresVisible = false }: Props) {
   const formatDateTime = useFormatDateTime()
   const fmtDateShort = (iso: string) => formatDateTime(iso, { day: 'numeric', month: 'short' })
   const baseCurrency = useBaseCurrency()
@@ -396,6 +399,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
     <div className="space-y-4 md:space-y-5">
       {showOnboardingBanner && <OnboardingBanner />}
       {needsAttention && <NeedsAttentionCard view={needsAttention} />}
+      {returnCases && <ReturnsSummaryLine summary={returnCases} />}
       {/* Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-center gap-2">

@@ -51,6 +51,7 @@ test('every refusal reads as operator wording, names its remedy and never carrie
     refundDeleteRefusals.inTransitReturn(),
     refundDeleteRefusals.warehouseReleaseInFlight(),
     refundDeleteRefusals.legacyBasis(),
+    refundDeleteRefusals.orderClosedShort(),
     refundDeleteRefusals.exchangeRefund(),
   ]
   for (const refusal of all) {
@@ -161,4 +162,8 @@ test('the delete service dates every counter (COGS counter journal and its sub-l
   assert.equal((source.match(/refundDeleteCounterDate\(/g) ?? []).length, 2, 'the credit-note void and the COGS counter')
   assert.match(source, /date: counterDate/)
   assert.match(source, /journalDate: counterDate/)
+})
+
+test('the refusal for a shipped order that would owe units says which new entry to make', () => {
+  assert.match(refundDeleteRefusals.orderClosedShort().message, /raise a new sales order/)
 })

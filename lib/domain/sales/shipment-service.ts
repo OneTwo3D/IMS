@@ -251,6 +251,7 @@ type OrderLeafQuantities = {
 async function loadOrderLeafQuantities(
   client: ShipmentServiceClient,
   orderId: string,
+  withoutRefundId?: string,
 ): Promise<OrderLeafQuantities> {
   // Non-PENDING shipment lines are already committed to the order's fulfilment
   // plan, so this check intentionally includes PICKING/PACKED rows as well as
@@ -285,7 +286,7 @@ async function loadOrderLeafQuantities(
   ])
   // o3d-hqvrp.77: units a refund RETURNED from already-shipped goods are not a cancellation, so they
   // must not net out of what is still to ship.
-  const refundLines = await loadNettedRefundLines(client, { refund: { orderId } })
+  const refundLines = await loadNettedRefundLines(client, { refund: { orderId }, ...(withoutRefundId ? { refundId: { not: withoutRefundId } } : {}) })
 
   // Shipment lines are LEAF-product rows: a kit order line expands to its component products, so a kit
   // line can have several shipment lines (one per component) under the same lineId. All quantities must
@@ -490,15 +491,17 @@ export type OrderShipmentShortfallLine = {
 export async function findOrderShipmentShortfall(
   client: ShipmentServiceClient,
   orderId: string,
+  /** Answer as the order would stand with one refund gone (what deleting it would leave), with the refund status it would then have. */
+  without?: { refundId: string; refundStatus: string },
 ): Promise<OrderShipmentShortfallLine[] | null> {
-  const order = await client.salesOrder.findUnique({
+  const refundStatus = without?.refundStatus ?? (await client.salesOrder.findUnique({
     where: { id: orderId },
     select: { refundStatus: true },
-  })
-  if (order?.refundStatus === 'FULL') return null
+  }))?.refundStatus
+  if (refundStatus === 'FULL') return null
 
   const { lineLabelById, lineProductById, untrackedLineIds, orderedByLeaf, refundedByLeaf, shippedByLeaf } =
-    await loadOrderLeafQuantities(client, orderId)
+    await loadOrderLeafQuantities(client, orderId, without?.refundId)
 
   const shortfall: OrderShipmentShortfallLine[] = []
   for (const [key, orderedQty] of orderedByLeaf) {

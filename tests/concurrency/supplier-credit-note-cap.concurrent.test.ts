@@ -17,7 +17,9 @@ const RUN = process.env.RUN_DB_CONCURRENCY_TESTS === '1'
 const SKIP = { skip: !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1' } as const
 const ROUNDS = 10
 
-const session = async () => ({ user: { id: 'test-user', role: 'ADMIN' } })
+// A real user only where an action writes the actor's id inside its transaction (the activity entry has a key on it).
+let actingUserId = 'test-user'
+const session = async () => ({ user: { id: actingUserId, role: 'ADMIN' } })
 mock.module('@/lib/auth/server', {
   namedExports: { requirePermission: session, requireInternalUser: session, requireRole: session, requireFreshPermission: session },
 })
@@ -304,4 +306,34 @@ test('a manual credit still posts after waiting when the bill is unchanged, even
     assert.equal(second.success, true, String(second.error))
     assert.equal(await queuedCredits([unchanged, beside]), 2)
   }
+})
+
+test('the draft raised by "Supplier will credit instead" is refused when its bill is edited while the post waits, and posts afterwards', SKIP, async () => {
+  const { db } = await import('@/lib/db')
+  const { postSupplierCreditNote, receivePurchaseOrder, returnPurchaseOrder, convertReplacementToCredit } = await import('@/app/actions/purchase-orders')
+  const order = await billedOrder()
+  actingUserId = (await db.user.create({ data: { email: `${order.tag}@example.test`, name: 'scc', passwordHash: 'x', role: 'ADMIN' }, select: { id: true } })).id
+  await db.stockLevel.create({ data: { productId: order.productId, warehouseId: order.warehouseId, quantity: '0', reservedQty: '0' } })
+  const received = await receivePurchaseOrder(order.poId, [{ poLineId: order.poLineId, qtyReceived: 10, warehouseId: order.warehouseId }])
+  assert.equal(received.success, true, String(received.error))
+  const returned = await returnPurchaseOrder(order.poId, [{ poLineId: order.poLineId, qtyReturned: 2, warehouseId: order.warehouseId }], 'faulty', undefined, `${order.tag}-ret`, 'REPLACEMENT')
+  assert.equal(returned.success, true, String(returned.error))
+  const purchaseReturn = await db.purchaseReturn.findFirstOrThrow({ where: { poId: order.poId }, select: { id: true } })
+  const converted = await convertReplacementToCredit(order.poId, purchaseReturn.id, `${order.tag}-convert`, 2)
+  assert.equal(converted.success, true, String(converted.error))
+  const credit = await db.supplierCreditNote.findFirstOrThrow({ where: { poId: order.poId }, select: { id: true, amountForeign: true, isReturnGenerated: true } })
+  draftIds.push(credit.id)
+  assert.deepEqual([Number(credit.amountForeign), credit.isReturnGenerated], [24, true])
+
+  const result = await whileThePostWaitsForTheBill(order, () => postSupplierCreditNote(credit.id), await repriceAt20(order))
+  assert.equal(result.success, false, 'posted on the split of the bill as it was before the edit')
+  assert.match(String(result.error), /changed while it was being posted/)
+  await assertNothingPosted(credit.id)
+  const again = await postSupplierCreditNote(credit.id)
+  assert.equal(again.success, true, String(again.error))
+  // Value rows are RESTRICT keys on the order's lines: none is left for a later file's clean-up to trip over.
+  await db.purchaseReturnReplacementValue.deleteMany({ where: { poLineId: order.poLineId } })
+  await db.activityLog.deleteMany({ where: { userId: actingUserId } })
+  await db.user.delete({ where: { id: actingUserId } })
+  actingUserId = 'test-user'
 })

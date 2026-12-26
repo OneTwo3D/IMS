@@ -2110,3 +2110,23 @@ test('o3d-gj68: a credit larger than the goods cost lays a ZERO layer at the WMS
   assert.match(activity[0]!.description, /Mintsoft alignment/)
   assert.match(activity[0]!.description, /could not absorb 3\.00 of it into stock/)
 })
+
+test('a stock alignment that completes the ordered goods of an order awaiting a replacement sets the received date', SKIP, async () => {
+  loadEnv()
+  const { db } = await import('@/lib/db')
+  await enableStockReceiptPosting()
+  const seeded = await seedAlignmentTarget('RD', 10, 5)
+  const { receivePurchaseOrder, returnPurchaseOrder } = await import('@/app/actions/purchase-orders')
+  const byHand = await withLiveAsnsSetAside(seeded.poId, () => receivePurchaseOrder(seeded.poId, [
+    { poLineId: seeded.poLineId, qtyReceived: 4, warehouseId: seeded.warehouseId },
+  ]))
+  assert.equal(byHand.success, true, byHand.error)
+  const returned = await returnPurchaseOrder(seeded.poId, [{ poLineId: seeded.poLineId, qtyReturned: 1, warehouseId: seeded.warehouseId }], 'faulty', undefined, `${seeded.tag}-ret`, 'REPLACEMENT')
+  assert.equal(returned.success, true, returned.error)
+
+  const aligned = await alignUp(seeded, { delta: 6, imsQty: 3 })
+  assert.equal(aligned.applied, true, `PRECONDITION: the alignment must apply: ${aligned.reason}`)
+  const order = await db.purchaseOrder.findUniqueOrThrow({ where: { id: seeded.poId }, select: { status: true, receivedAt: true } })
+  assert.equal(order.status, 'PARTIALLY_RECEIVED')
+  assert.ok(order.receivedAt, 'the ordered goods are all in')
+})

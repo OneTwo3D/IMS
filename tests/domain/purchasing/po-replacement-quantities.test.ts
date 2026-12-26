@@ -156,11 +156,12 @@ test('GR/IR: a later credit does not clear units that are to be sent again', asy
 })
 
 test('a return to be replaced is no credit against the order value', () => {
-  const po = (outcome: string | null) => ({
+  const po = (outcome: string | null, qtyCancelled = 0) => ({
     subtotalBase: 50, lines: [{ totalBase: 50 }],
-    returns: [{ outcome, lines: [{ qtyReturned: 2, poLine: { unitCostBase: 5 } }] }],
+    returns: [{ outcome, lines: [{ qtyReturned: 2, poLine: { unitCostBase: 5 }, replacementValues: [{ qtyCancelled }] }] }],
   })
   assert.equal(headerDiscountedReturnCreditBase(po('REPLACEMENT')), 0)
+  assert.equal(headerDiscountedReturnCreditBase(po('REPLACEMENT', 1)), 5, 'the unit the supplier credits instead is one')
   assert.equal(headerDiscountedReturnCreditBase(po('CREDIT')), 10)
   assert.equal(headerDiscountedReturnCreditBase(po(null)), 10)
 })
