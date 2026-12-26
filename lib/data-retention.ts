@@ -212,7 +212,7 @@ export async function purgeExpiredData(): Promise<{
   const syncMonths = settings.retention_sync_logs_months
   if (syncMonths > 0) {
     const cutoff = monthsAgo(syncMonths)
-    // Read once, before either pass: a mark set after this read is on a refund whose rows were all settled long ago (requeueable-record-evidence.ts).
+    // Read once, before either pass: a mark set after it is harmless because no path sets one on a finished refund and then queues an already posted journal (requeueable-record-evidence.ts).
     const requeueableWhere = await requeueableRecordEvidenceWhere(db)
     const [wc, acct] = await Promise.all([
       // RAW, AND NOT A `deleteMany`, FOR ONE REASON (o3d-xnwu r15, Codex HIGH): the second exemption
