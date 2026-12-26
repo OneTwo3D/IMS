@@ -2494,7 +2494,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                 {overBilling.lines.map((line) => (
                   <li key={line.poLineId}>
                     <span className="font-mono">{line.sku ?? line.productId}</span>: billed {line.billedQty}, kept {line.netReceivedQty} →{' '}
-                    {line.overBilledQty} over-billed ({formatMoney(Number(line.overBilledValueBase), baseCurrency.symbol, baseCurrency.symbolPosition)})
+                    {line.overBilledQty} returned and still billed ({formatMoney(Number(line.overBilledValueBase), baseCurrency.symbol, baseCurrency.symbolPosition)})
                   </li>
                 ))}
               </ul>

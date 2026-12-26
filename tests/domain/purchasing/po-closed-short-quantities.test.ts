@@ -186,14 +186,14 @@ const june = { dateFrom: '2026-06-01', dateTo: '2026-06-30' }
 const supplier = { name: 'Supplier A' }
 const product = { sku: 'SKU-1', name: 'Widget', category: { name: 'Parts' } }
 
-test('spend report: the net goods value of closed units comes off, after the order discount', async () => {
+test('spend report: the goods value of closed units comes off with its VAT, after the order discount', async () => {
   const order = (qtyClosedShort: number) => ({
     id: 'po-1', reference: 'PO-1', supplierId: 's1', receivedAt: new Date('2026-06-10T00:00:00.000Z'), supplier,
     // two lines of 50 net each, 10% off the order, 20% VAT: subtotal 90, total 108
     totalBase: D(108), subtotalBase: D(90),
     lines: [
-      { qty: D(10), qtyClosedShort: D(qtyClosedShort), totalBase: D(50), product },
-      { qty: D(5), qtyClosedShort: D(0), totalBase: D(50), product: { category: { name: 'Other' } } },
+      { qty: D(10), qtyClosedShort: D(qtyClosedShort), totalBase: D(50), taxBase: D(10), product },
+      { qty: D(5), qtyClosedShort: D(0), totalBase: D(50), taxBase: D(10), product: { category: { name: 'Other' } } },
     ],
   })
   const run = async (closed: number) => {
@@ -201,8 +201,9 @@ test('spend report: the net goods value of closed units comes off, after the ord
     return { rows: report.rows.map((row) => [row.categoryName, row.spendBase]), total: report.totals.spendBase, noted: report.notices.some((n) => /closed as never arriving/.test(n)) }
   }
   assert.deepEqual(await run(0), { rows: [['Other', '54'], ['Parts', '54']], total: '108', noted: false })
-  // 2 of 10 on the 50 line: 50 x 0.9 x 2/10 = 9
-  assert.deepEqual(await run(2), { rows: [['Other', '54'], ['Parts', '45']], total: '99', noted: true })
+  // 2 of 10 on the 50 line: (50 + 10 VAT) x 0.9 x 2/10 = 10.80, so no VAT of the closed units is left
+  assert.deepEqual(await run(2), { rows: [['Other', '54'], ['Parts', '43.2']], total: '97.2', noted: true })
+  assert.deepEqual(await run(10), { rows: [['Other', '54'], ['Parts', '0']], total: '54', noted: true })
 })
 
 test('purchase price variance: quantity is what the line still stands for; a wholly closed line is no purchase and no reference', async () => {

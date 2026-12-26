@@ -484,6 +484,26 @@ test('billing later deliveries after a supplier credit', SKIP, async (t) => {
     })
   }
 
+  await t.test('an older credit without units that leaves no draft is said, with no hand-entered note, and nobody is told to raise one', async () => {
+    const prepaid = await db.supplier.create({ data: { name: `${run} prepaid older`, currency: 'GBP', prepaid: true } })
+    extraSupplierIds.push(prepaid.id)
+    const po = await multiOrder([{ qty: 10, price: 2 }], { supplierId: prepaid.id })
+    ok(await billLines(po, [10]))
+    await receiveLine(po, 0, 8)
+    await returnLine(po, 0, 1)
+    // The older draft paid for the two units still to come as well, and recorded no units.
+    const { Prisma } = await import('@/app/generated/prisma/client')
+    await db.supplierCreditNote.updateMany({ where: { poId: po.poId, isReturnGenerated: true }, data: { returnedUnits: Prisma.DbNull, amountForeign: 6, amountBase: 6 } })
+    const booked = await returnAgain(po, 0)
+    assert.equal((await creditsOf(po)).length, 1, 'no second draft')
+    assert.match(String(booked.notice), /does not say which units it covers[\s\S]*before anything is raised by hand/)
+    const logged = async (action: string) => (await db.activityLog.findMany({ where: { entityId: po.poId, action } })).map((row) => row.description)
+    assert.equal((await logged('return_credit_check_earlier')).length, 1)
+    assert.equal((await logged('return_credit_check_hand_entered')).length, 0)
+    const overBilled = await logged('return_overbilled_bill')
+    assert.match(overBilled.at(-1)!, /2 returned unit\(s\) still billed[\s\S]*Check the supplier credit notes before raising a credit by hand/)
+  })
+
   await t.test('an old credit that already pays for a returned unit leaves no draft after a re-delivery', async () => {
     const po = await multiOrder([{ qty: 5, price: 100 }, { qty: 4, price: 10 }])
     await receiveLine(po, 0, 4)

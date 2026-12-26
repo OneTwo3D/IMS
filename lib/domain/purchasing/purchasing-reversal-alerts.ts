@@ -7,7 +7,7 @@ import {
   toDecimal,
   type DecimalInput,
 } from '@/lib/domain/math/decimal'
-import { purchaseOrderLineKeptQty, type PoLineQty } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { purchaseOrderLineCreditableReturnedQty, purchaseOrderLineKeptQty, type PoLineQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 
 // ---------------------------------------------------------------------------
 // Purchase-order returns vs. supplier bills (audit-C4)
@@ -15,9 +15,11 @@ import { purchaseOrderLineKeptQty, type PoLineQty } from '@/lib/domain/inventory
 // returnPurchaseOrder reverses stock and FIFO cost layers but never touches the
 // supplier invoices already recorded against the PO. Returning goods that have
 // been billed therefore leaves the AP liability standing at the full amount with
-// no system prompt. This computes, for a PO, how much each line has been billed
-// against the quantity actually kept (received − returned) so the UI and the
-// activity log can flag the over-billed bills and amount. Phase 1 is alert-only;
+// no system prompt. This computes, for a PO, how many units of each line went
+// back for credit and are still billed (the same rule as the draft credit note,
+// return-credit-note.ts) so the UI and the activity log can flag the bills and
+// amount. Units billed and not (yet) received are not counted: they are the
+// prepaid reconciliation's concern. Phase 1 is alert-only;
 // it does not create a credit memo.
 // ---------------------------------------------------------------------------
 
@@ -41,7 +43,7 @@ export type PurchaseOrderOverBillingBill = {
 export type PurchaseOrderOverBillingSummary = {
   /** True when the PO has at least one recorded supplier invoice. */
   hasInvoices: boolean
-  /** True when at least one line is billed beyond the quantity now kept. */
+  /** True when at least one line has units that went back for credit and are still billed. */
   hasOverBilling: boolean
   totalOverBilledQty: string
   totalOverBilledValueBase: string
@@ -107,7 +109,10 @@ export function computePurchaseOrderOverBilling(input: {
     const netReceived = purchaseOrderLineKeptQty({ ...poLine, qtyReceived: toDecimal(poLine.qtyReceived), qtyReturned: toDecimal(poLine.qtyReturned) })
     // Units a posted supplier credit has taken back are no longer billed.
     const credited = toDecimal(poLine.qtyCredited ?? 0)
-    const overBilledQty = subtractMoney(subtractMoney(billed.qty, credited.gt(billed.qty) ? billed.qty : credited), netReceived)
+    // Never more than what went back for credit: the rest of an over-billing is goods still to come.
+    const creditable = purchaseOrderLineCreditableReturnedQty({ qtyReturned: toDecimal(poLine.qtyReturned), qtyReopened: poLine.qtyReopened })
+    const beyondKept = subtractMoney(billed.qty, netReceived)
+    const overBilledQty = subtractMoney(beyondKept.gt(creditable) ? creditable : beyondKept, credited.gt(billed.qty) ? billed.qty : credited)
     if (overBilledQty.lte(0)) continue
 
     // Average billed unit cost for the line; guards against a zero qty divide.

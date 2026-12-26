@@ -280,6 +280,8 @@ type SpendPurchaseOrderRow = {
     qty: PoLineQty
     qtyClosedShort: PoLineQty
     totalBase: DecimalInput
+    /** VAT of the line before the order-level discount, which takes the same share of it as of the net. */
+    taxBase: DecimalInput
     product: { category: { name: string } | null }
   }>
 }
@@ -812,7 +814,7 @@ export async function getSpendReport(
       totalBase: true,
       subtotalBase: true,
       supplier: { select: { name: true } },
-      lines: { select: { qty: true, qtyClosedShort: true, totalBase: true, product: { select: { category: { select: { name: true } } } } } },
+      lines: { select: { qty: true, qtyClosedShort: true, totalBase: true, taxBase: true, product: { select: { category: { select: { name: true } } } } } },
     },
     orderBy: { receivedAt: 'asc' },
     take: SOURCE_ROW_LIMIT + 1,
@@ -821,8 +823,8 @@ export async function getSpendReport(
 
   type SpendAccumulator = { poIds: Set<string>; spendBase: Prisma.Decimal }
   const byKey = new Map<string, SpendAccumulator & { period: string; supplierId: string; supplierName: string; categoryName: string }>()
-  // Units closed as never arriving were not spent, whether the supplier credits them or they are written off: their net goods
-  // value (after the order-level discount) comes off the order's total and off their own line's share.
+  // Units closed as never arriving were not spent, whether the supplier credits them or they are written off: their goods value
+  // with its VAT (after the order-level discount) comes off the order's total and off their own line's share. Freight stays.
   let closedValueBase = new Prisma.Decimal(0)
   for (const order of orders) {
     const receivedAt = order.receivedAt ?? generatedAt
@@ -833,7 +835,7 @@ export async function getSpendReport(
       const closed = toDecimal(line.qtyClosedShort)
       const ordered = toDecimal(line.qty)
       if (closed.lte(0) || ordered.lte(0)) return new Prisma.Decimal(0)
-      return toDecimal(line.totalBase).mul(discountFactor).mul(closed).div(ordered)
+      return toDecimal(line.totalBase).add(toDecimal(line.taxBase)).mul(discountFactor).mul(closed).div(ordered)
     }
     closedValueBase = order.lines.reduce((total, line) => total.add(closedValue(line)), closedValueBase)
     const allocationRows = order.lines.length === 0
@@ -873,7 +875,7 @@ export async function getSpendReport(
     poCount: String(orders.length),
   }, [
     'Spend totals are reconciled to SUM(PurchaseOrder.totalBase) for POs with receivedAt in the period and a received terminal status, or received in full and now waiting only for a supplier replacement; category rows allocate each PO total across line categories by line totalBase share.',
-    ...(closedValueBase.gt(0) ? ['Less the net goods value of units closed as never arriving.'] : []),
+    ...(closedValueBase.gt(0) ? ['Less the goods value, with its VAT, of units closed as never arriving.'] : []),
   ], options.paginate !== false)
 }
 

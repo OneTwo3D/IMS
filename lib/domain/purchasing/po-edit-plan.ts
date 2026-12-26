@@ -308,6 +308,10 @@ export function planLineAmend(facts: PoEditFacts, requested: readonly RequestedE
       }
     }
     const qtyChanged = Math.abs(req.qty - fact.qty) > PO_LANDED_QTY_EPSILON
+    // A closing of billed units was settled against the quantity as it stood: more units on the line would make one of them billable again.
+    if (qtyChanged && req.qty > fact.qty && fact.qtyClosedBilled > PO_LANDED_QTY_EPSILON) {
+      return { ok: false, error: `${skuOf(fact)} has billed units closed as missing, so its quantity cannot be raised. Undo that closing first, or put the extra units on a new order.` }
+    }
     if (qtyChanged && req.qty < fact.qty && fact.liveAsn.length > 0) {
       return { ok: false, error: liveAsnLineMessage(fact, 'reduced') }
     }
