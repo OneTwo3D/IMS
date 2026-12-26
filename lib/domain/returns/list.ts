@@ -8,6 +8,7 @@
  * ones, then closed ones, each oldest first.
  */
 import type { Prisma, ReturnCaseKind, ReturnCaseStage, ReturnCaseOutcome } from '@/app/generated/prisma/client'
+import { readOpenShopQuestions } from '@/lib/domain/sales/shop-refund-question'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { caseAmountShown, lineUnitsThatCount, returnCaseMoney, type CaseAmountShown } from '@/lib/domain/returns/amounts'
 import { dayStart, nextDayStart, todayStart } from '@/lib/domain/returns/dates'
@@ -92,7 +93,7 @@ const ROW_SELECT = {
   amounts: { select: { kind: true, agreedNet: true, salesOrderLine: { select: { totalForeign: true, taxForeign: true } } } },
   refunds: {
     where: { deletedAt: null },
-    select: { id: true, createdAt: true, refundedAt: true, paymentState: true, settledAt: true, storeCreditRefund: true, totalForeign: true, totalsBasis: true, statedGrossForeign: true, storefrontAmountForeign: true },
+    select: { id: true, createdAt: true, refundedAt: true, paymentState: true, settledAt: true, storeCreditRefund: true, totalForeign: true, totalsBasis: true, statedGrossForeign: true, storefrontAmountForeign: true, paidGrossForeign: true },
   },
 } satisfies Prisma.ReturnCaseSelect
 
@@ -152,6 +153,13 @@ async function toListRows(client: Prisma.TransactionClient, rows: readonly Row[]
   const partIds = [...new Set(rows.flatMap((row) => row.lines.flatMap((line) => (line.componentProductId ? [line.componentProductId] : []))))]
   const parts = new Map((partIds.length === 0 ? [] : await client.product.findMany({ where: { id: { in: partIds } }, select: { id: true, sku: true } })).map((part) => [part.id, part.sku]))
 
+  // The question shows on the cases that asked for a refund (case-shop-payment-view.ts); only those say "answer it".
+  const asked = new Set((await readOpenShopQuestions(client, rows.map((row) => row.order.id))).filter((question) => !question.storeCredit).map((question) => question.orderId))
+  const everAsked = new Set(asked.size === 0 ? [] : (await client.salesOrderRefund.findMany({
+    // soft-delete exception: a withdrawn request still keeps the question on its case.
+    where: { returnCaseId: { in: rows.filter((row) => asked.has(row.order.id)).map((row) => row.id) } }, select: { returnCaseId: true },
+  })).map((refund) => refund.returnCaseId))
+
   const grossOfRefund = await readRefundGrossFromLines(client, rows.flatMap((row) => row.refunds.map((refund) => refund.id)))
 
   return rows.map((row) => {
@@ -184,7 +192,7 @@ async function toListRows(client: Prisma.TransactionClient, rows: readonly Row[]
       customerId: row.order.customerId,
       customerName: row.order.customerName,
       items: named.length === 0 ? '' : `${named.slice(0, 2).join(', ')}${named.length > 2 ? ` +${named.length - 2} more` : ''}${back}`,
-      nextStep: returnCaseNextStep(facts),
+      nextStep: returnCaseNextStep({ ...facts, shopQuestion: everAsked.has(row.id) }),
       amount: shown.amount?.toFixed(2) ?? null,
       amountKind: shown.kind,
       currency: row.order.currency,

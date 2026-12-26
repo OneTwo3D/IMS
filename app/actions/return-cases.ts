@@ -17,6 +17,7 @@ import { runPostCommit } from '@/lib/domain/post-commit'
 import { returnCaseActionPermission } from '@/lib/domain/returns/access'
 import { previewCaseRefund, proposalVersion, requestCaseRefund, type CaseRefundProposal } from '@/lib/domain/returns/case-refund'
 import { markCaseRefundPaid } from '@/lib/domain/returns/case-refund-payment'
+import { answerCaseShopPayment } from '@/lib/domain/returns/case-shop-payment'
 import { withdrawCaseRefund } from '@/lib/domain/returns/case-refund-withdraw'
 import { confirmStopped } from '@/lib/domain/returns/return-stop'
 import { currencyMinorUnits } from '@/lib/domain/math/decimal'
@@ -467,6 +468,8 @@ const paidSchema = z.object({
   reference: z.string().trim().max(200),
   /** Including VAT; empty when it is exactly what was asked. */
   paidGross: figure,
+  /** Shop orders: from the bank, or refunded in the shop. */
+  paidIn: z.enum(['', 'BANK', 'SHOP']).default(''),
 })
 
 export async function markCaseRefundPaidAction(caseId: string, input: z.input<typeof paidSchema>): Promise<ReturnCaseActionResult> {
@@ -474,13 +477,16 @@ export async function markCaseRefundPaidAction(caseId: string, input: z.input<ty
   if (failure) return failure
   const parsed = paidSchema.safeParse(input)
   if (!parsed.success) return BAD_INPUT
-  const { refundId, day, reference, paidGross } = parsed.data
+  const { refundId, day, reference, paidGross, paidIn } = parsed.data
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return { success: false, error: 'Choose the day the money was paid.' }
   const gross = paidGross === '' ? null : readAmounts({ paidGross })?.paidGross
   if (gross === undefined) return { success: false, error: BAD_AMOUNT }
   return write(async () => {
     const found = await caseRef(caseId)
-    const result = await markCaseRefundPaid({ caseId, refundId, day, reference, paidGross: gross, actorId: session.user.id })
+    if (!paidIn && await db.shoppingOrderLink.count({ where: { orderId: found.orderId } }) > 0) {
+      throw new ReturnCaseError('payment_refused', 'Say whether it was paid by bank or refunded in the shop.')
+    }
+    const result = await markCaseRefundPaid({ caseId, refundId, day, reference, paidGross: gross, actorId: session.user.id, ...(paidIn ? { paidIn } : {}) })
     return {
       caseId,
       orderId: found.orderId,
@@ -501,5 +507,30 @@ export async function withdrawCaseRefundAction(caseId: string, input: { refundId
     const result = await withdrawCaseRefund({ caseId, refundId, actorId: session.user.id })
     // The withdrawal writes its own activity record.
     return { caseId, orderId: found.orderId, log: '', done: '', ...(result.warning ? { warning: `The request is withdrawn. ${result.warning}` } : {}) }
+  }, MAYBE_SAVED)
+}
+
+const shopPaymentSchema = z.object({
+  parkId: z.string().min(1).max(100),
+  refundId: z.string().max(100),
+  answer: z.enum(['PAID_THIS', 'REST_FOLLOWS', 'SEPARATE']),
+})
+
+export async function answerCaseShopPaymentAction(caseId: string, input: z.input<typeof shopPaymentSchema>): Promise<ReturnCaseActionResult> {
+  const { session, failure } = await freshMoneySession('mark_paid')
+  if (failure) return failure
+  const parsed = shopPaymentSchema.safeParse(input)
+  if (!parsed.success) return BAD_INPUT
+  const { parkId, refundId, answer } = parsed.data
+  return write(async () => {
+    const found = await caseRef(caseId)
+    const result = await answerCaseShopPayment(db, { caseId, parkId, refundId: refundId || null, answer, actorId: session.user.id })
+    return {
+      caseId,
+      orderId: found.orderId,
+      log: result.alreadyAnswered ? '' : 'return_case_shop_refund_answered',
+      done: `Answered a WooCommerce refund on return case ${found.number}`,
+      ...(result.warning ? { warning: `Recorded. ${sentence(result.warning)}` } : {}),
+    }
   }, MAYBE_SAVED)
 }

@@ -460,3 +460,72 @@ test('a refund is stopped for, requested, survives a lost answer, is paid, paid 
     await db.$disconnect()
   }
 })
+
+// The shop cannot be played here, so the refund it "made" is written the way the import parks it: the case page asks, and is answered.
+test('a WooCommerce refund of another amount is asked about on the case, and answered', async ({ page }) => {
+  test.setTimeout(180_000)
+  const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL! }) })
+  const stamp = `9${`${Date.now()}`.slice(-7)}` // also the WooCommerce refund id below, which is a number and so never starts with 0
+  const setSwitch = (value: string) => db.setting.upsert({ where: { key: 'return_cases_enabled' }, create: { key: 'return_cases_enabled', value }, update: { value } })
+  const rate = await db.taxRate.create({ data: { name: `E2E RMS 20 ${stamp}`, rate: 0.2, usedFor: 'SALES', accountingTaxType: `E2ERMS${stamp}` } })
+  const disconnect = await connectWarehouseSystem(db, stamp)
+  try {
+    await setSwitch('true')
+    const warehouse = await db.warehouse.findUniqueOrThrow({ where: { code: 'CBG' } })
+    const product = await db.product.create({ data: { sku: `E2E-RMS-${stamp}`, name: 'Example nozzle' } })
+    const order = await db.salesOrder.create({
+      data: {
+        orderNumber: `E2E-RMS-${stamp}`, status: 'PROCESSING', currency: 'GBP', fxRateToBase: 1, paidAt: new Date(), shipFromWarehouseId: warehouse.id,
+        customerName: 'Ada Example', subtotalForeign: 60, taxForeign: 12, totalForeign: 72, subtotalBase: 60, taxBase: 12, totalBase: 72, taxRatePercent: 0.2,
+        lines: { create: [{ productId: product.id, sku: product.sku, description: product.name, qty: 6, unitPriceForeign: 10, unitPriceBase: 10, taxForeign: 12, taxBase: 12, totalForeign: 60, totalBase: 60, taxRateId: rate.id }] },
+        shoppingLinks: { create: { connector: 'woocommerce', externalOrderId: stamp } },
+      },
+    })
+    await page.goto(`/sales/${order.id}`)
+    await page.getByRole('link', { name: 'Open return or refund' }).click()
+    await page.getByLabel(`Quantity: ${product.name}`).fill('4')
+    await page.getByRole('button', { name: 'Open case' }).click()
+    await page.getByRole('button', { name: 'Approve', exact: true }).click()
+    await page.getByLabel(`Units that will not be sent: ${product.name}`).fill('4')
+    await page.getByRole('button', { name: 'Confirm stopped' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Confirm stopped' }).click()
+    await page.getByRole('button', { name: 'Request refund' }).click()
+    await expect(page.getByTestId('refund-total')).toContainText('£40.00')
+    await page.getByRole('button', { name: 'Request this refund' }).click()
+    const toPay = page.getByRole('region', { name: 'Refund to pay' })
+    await expect(toPay).toContainText('To pay, with VAT: £48.00')
+    await expect(toPay.getByRole('radio', { name: 'Refunded in WooCommerce' })).toBeVisible()
+    await bothWidths(page, 'shop-mark-as-paid')
+
+    const at = new Date().toISOString().slice(0, 19)
+    await db.shoppingSyncLog.create({
+      data: {
+        connector: 'woocommerce', direction: 'FROM_CONNECTOR', status: 'QUARANTINED', entityType: 'SalesOrder', entityId: order.id, externalId: stamp, recordKind: 'WC_REFUND_PARK',
+        errorMessage: `WooCommerce refund ${stamp} was NOT recorded and nothing was linked. Answer it on the return case page.`,
+        payload: { id: Number(stamp), amount: '45.00', date_created: at, date_created_gmt: at, reason: '', refunded_payment: true, meta_data: [], line_items: [], shipping_lines: [], fee_lines: [] },
+      },
+    })
+    await page.reload()
+    const question = page.getByRole('region', { name: 'Shop refund to answer' })
+    await expect(question).toContainText('Paid £45.00, requested £48.00')
+    await expect(question.getByRole('button', { name: 'The rest follows (£3.00)' })).toBeVisible()
+    await expect(question.getByRole('button', { name: 'This is a separate refund' })).toBeVisible()
+    // No second way to record the money while the question is open.
+    await expect(toPay).toContainText('A WooCommerce refund waits for an answer')
+    await expect(toPay.getByRole('button', { name: 'Mark as paid' })).toHaveCount(0)
+    await expect(page.getByText('Answer the question about the WooCommerce refund')).toBeVisible()
+    await bothWidths(page, 'shop-payment-question')
+    await question.getByRole('button', { name: '£45.00 is right' }).click()
+    await expect(question).toHaveCount(0)
+    await expect(page.getByText('Refunded, with VAT')).toBeVisible()
+    await expect(page.getByText('A WooCommerce refund was matched to a refund of this case', { exact: false })).toBeVisible()
+    const [refund] = await db.salesOrderRefund.findMany({ where: { orderId: order.id, deletedAt: null } })
+    expect([refund!.paymentState, refund!.externalRefundId, Number(refund!.paidGrossForeign)]).toEqual(['SETTLED', Number(stamp), 45])
+    await bothWidths(page, 'shop-payment-answered')
+  } finally {
+    await setSwitch('false')
+    await disconnect()
+    await db.taxRate.update({ where: { id: rate.id }, data: { active: false } })
+    await db.$disconnect()
+  }
+})

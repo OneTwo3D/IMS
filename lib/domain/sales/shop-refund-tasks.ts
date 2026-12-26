@@ -106,7 +106,8 @@ export async function readRefundGrossForeign(
 /** A refund's money was corrected while it waited: its open task must ask for the corrected amount, or the shop refund can never be matched to it. */
 export async function reviseShopRefundTask(
   tx: Pick<Prisma.TransactionClient, 'wmsOperatorTask' | 'salesOrderRefund' | 'taxRate'>,
-  input: { refundId: string; postedCodes: PostedInvoiceTaxCodes | null; paidByHandOn?: string },
+  /** `paidGross`: what was paid, where that is known to differ from what the lines come to by their own rounding. */
+  input: { refundId: string; postedCodes: PostedInvoiceTaxCodes | null; paidByHandOn?: string; paidGross?: Decimal | null },
 ): Promise<void> {
   const task = await tx.wmsOperatorTask.findFirst({
     where: { connector: SHOP_REFUND_CONNECTOR, reason: 'SHOP_REFUND_DUE', externalOrderId: input.refundId, status: 'OPEN' },
@@ -115,7 +116,7 @@ export async function reviseShopRefundTask(
   const shopRefund = task ? shopRefundOf(task.payload) : null
   if (!task || !shopRefund) return
   const refund = await tx.salesOrderRefund.findUniqueOrThrow({ where: { id: input.refundId }, select: { totalForeign: true } })
-  const gross = await readRefundGrossForeign(tx, input.refundId, input.postedCodes)
+  const gross = input.paidGross ?? await readRefundGrossForeign(tx, input.refundId, input.postedCodes)
   const digits = currencyMinorUnits(shopRefund.currency)
   const revised = { ...shopRefund, grossForeign: gross === null ? null : gross.toFixed(digits), netForeign: toDecimal(refund.totalForeign).toFixed(digits) }
   const payload = task.payload as unknown as WmsOperatorTaskPayload
@@ -123,10 +124,22 @@ export async function reviseShopRefundTask(
     where: { id: task.id },
     data: {
       // A payment recorded by hand leaves the task open, so a shop refund that WAS that payment is still matched to it rather than credited again.
-      queryText: (input.paidByHandOn ? `IMS records this refund as paid by hand on ${input.paidByHandOn}. Do NOT pay it again. If that payment is a WooCommerce refund, confirm it under parked refunds; otherwise mark this task done. ` : '')
+      queryText: (input.paidByHandOn ? `IMS records this refund as paid in the shop on ${input.paidByHandOn}. Do NOT pay it again. A WooCommerce refund for the same amount is matched to it when it arrives; if there will be none, mark this task done. ` : '')
         + shopRefundQuery({ orderNumber: payload.orderNumber ?? '', ...revised }),
       payload: { ...payload, shopRefund: revised } as unknown as Prisma.InputJsonValue,
     },
+  })
+}
+
+/** The task of a refund that no WooCommerce refund will follow (paid from the bank), or whose WooCommerce refund has been linked. */
+export async function closeShopRefundTask(
+  tx: Pick<Prisma.TransactionClient, 'wmsOperatorTask'>,
+  refundId: string,
+  actorId: string | null,
+): Promise<void> {
+  await tx.wmsOperatorTask.updateMany({
+    where: { connector: SHOP_REFUND_CONNECTOR, reason: 'SHOP_REFUND_DUE', externalOrderId: refundId, status: 'OPEN' },
+    data: { status: 'DONE', doneAt: new Date(), doneBy: actorId },
   })
 }
 

@@ -3234,6 +3234,9 @@ async function queueRefundAccountingActions(input: {
       ...(couponShape.shape === 'new' ? { [COUPON_DISCOUNT_PAYLOAD_KEY]: true, discountAccountCode: couponShape.discountAccountCode } : {}),
     }
 
+    // The REFUSED (held, settle-by-hand) form of this credit note. A foreign order's carries the same booked rate as the payload above, or the enqueue would refuse the row itself and leave nothing to settle.
+    const heldCreditNoteRow = (reason: string) => refusedCreditNotePayload({ creditNoteNumber: builtCreditNotePayload.creditNoteNumber, currency: builtCreditNotePayload.currency, currencyRateToBase: builtCreditNotePayload.currency === baseCurrency ? undefined : builtCreditNotePayload.currencyRateToBase, reference: builtCreditNotePayload.reference, date: builtCreditNotePayload.date, refundId: input.refundId, orderId: input.orderId, lines: builtCreditNotePayload.lines, reason })
+
     const switchedOnAfterFenceSkipped = input.creditNoteFenceSkipped === true && ledger.willPost('CREDIT_NOTE')
 
     // IOSS credit notes (behind the Sales Invoices switch): a credit note on an order stamped as an IOSS/VOEC/DDP scheme order is rebuilt on the stamped regime. Off, nothing is read and the payload above is queued exactly as built.
@@ -3252,7 +3255,7 @@ async function queueRefundAccountingActions(input: {
       accounts: { ioss: settings.euVatIossAccount ?? null, ddp: settings.euVatDdpAccount ?? null, fee: settings.euFeeAccount ?? null, rounding: settings.roundingDifferenceAccount ?? null },
       now: new Date(),
       // The hold queues its REFUSED row through the very enqueue below (same key, same chart pin), inside the hold's own transaction, so no stamp or count exists without the row.
-      enqueueHeldRow: (reason) => enqueueCreditNoteRow(refusedCreditNotePayload({ creditNoteNumber: builtCreditNotePayload.creditNoteNumber, currency: builtCreditNotePayload.currency, reference: builtCreditNotePayload.reference, date: builtCreditNotePayload.date, refundId: input.refundId, orderId: input.orderId, lines: builtCreditNotePayload.lines, reason })),
+      enqueueHeldRow: (reason) => enqueueCreditNoteRow(heldCreditNoteRow(reason)),
     })
     // An EU scheme (IOSS/VOEC/DDP) credit note takes the coupon-discount shape like any other: the treatment retypes every goods line onto the scheme's zero-rated type and adds its VAT line (NONE), and keeps each line's
     // `couponDiscountShare`, so the connector returns the share on the discount account at that same zero-rated type with an explicit TaxAmount of 0 (lib/connectors/xero/coupon-discount-lines.ts). The tax per tax type is
@@ -3273,7 +3276,7 @@ async function queueRefundAccountingActions(input: {
       preparedCreditNote = creditNoteTreatment.kind === 'treated'
         ? creditNoteTreatment.payload
         : creditNoteTreatment.kind === 'refused'
-          ? refusedCreditNotePayload({ creditNoteNumber: builtCreditNotePayload.creditNoteNumber, currency: builtCreditNotePayload.currency, reference: builtCreditNotePayload.reference, date: builtCreditNotePayload.date, refundId: input.refundId, orderId: input.orderId, lines: builtCreditNotePayload.lines, reason: creditNoteTreatment.reason })
+          ? heldCreditNoteRow(creditNoteTreatment.reason)
           : builtCreditNotePayload
     }
   }

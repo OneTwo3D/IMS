@@ -9,6 +9,8 @@ import { caseWorkFacts, type ReturnCaseContext } from '@/lib/domain/returns/list
 import { returnCaseLateReasons, returnCaseNextStep } from '@/lib/domain/returns/next-step'
 import { readRefundGrossFromLines } from '@/lib/domain/returns/refund-gross'
 import { readRefundPayment } from '@/lib/domain/returns/refund-payment'
+import { readOwedCaseRests } from '@/lib/domain/returns/case-shop-payment-rest'
+import { readCaseShopPayments } from '@/lib/domain/returns/case-shop-payment-view'
 import { neverShippingLineIds, stageFactsOf, payableQty, unstoppedQty, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
 import { businessDateYmd } from '@/lib/business-date'
 import { currencyMinorUnits } from '@/lib/domain/math/decimal'
@@ -48,7 +50,7 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
         orderBy: { refundedAt: 'asc' },
         select: {
           id: true, createdAt: true, creditNoteNumber: true, refundedAt: true, paymentState: true, settledAt: true, storeCreditRefund: true, totalForeign: true, totalsBasis: true,
-          statedGrossForeign: true, storefrontAmountForeign: true, settlementReference: true,
+          statedGrossForeign: true, storefrontAmountForeign: true, paidGrossForeign: true, settlementReference: true,
         },
       },
     },
@@ -150,6 +152,8 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
   const stopBlocksRefund = toStop.length > 0 && !unitsPayable && !(stageFacts.amountsOutstanding && !goodsOutstanding)
 
   const digits = currencyMinorUnits(row.order.currency)
+  const shopPayments = await readCaseShopPayments(client, row.orderId, row.id)
+  const restsOwed = (await readOwedCaseRests(client as never, row.id)).map((intent) => intent.lines.reduce((sum, line) => sum.add(toDecimal(line.totalForeign)), toDecimal(0)).toFixed(digits))
   const today = businessDateYmd(context.now)
 
   return {
@@ -159,7 +163,7 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
     source: row.source,
     stage: row.stage,
     outcome: row.outcome,
-    nextStep: returnCaseNextStep(facts),
+    nextStep: returnCaseNextStep({ ...facts, shopQuestion: shopPayments.some((payment) => !payment.storeCredit) }),
     lateReasons: returnCaseLateReasons(facts, context.cutoffs, context.limits),
     receivedAt: row.receivedAt,
     decidedAt: row.decidedAt,
@@ -201,6 +205,8 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
     unstoppedUnits: toStop.reduce((sum, line) => sum + line.units, 0),
     stopBlocksRefund,
     today,
+    shopPayments,
+    restsOwed,
     refunds: payments.map(({ refund, payment }) => {
       const gross = payment.paid ? payment.paidGrossForeign : grossOfRefund.get(refund.id) ?? null
       return {
