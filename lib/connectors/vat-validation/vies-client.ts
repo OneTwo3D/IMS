@@ -1,0 +1,53 @@
+/**
+ * THE CALL TO VIES, the EU's VAT number check (`POST check-vat-number`, the EU's published swagger contract of VIES on-the-Web). It changes nothing
+ * there. Only `valid`, `userError` and the error codes are read: the name and address VIES answers with are neither read nor kept.
+ *
+ * Only VIES's own explicit no is a no (`valid: false`, or its `INVALID_INPUT`). Every other fault and every reply that cannot be read is
+ * `unavailable`. The fault names are those of the VIES WSDL.
+ */
+import { askNumberService, unavailable, type AskDeps, type NumberCheck } from './ask'
+
+export const VIES_CHECK_URL = 'https://ec.europa.eu/taxation_customs/vies/rest-api/check-vat-number'
+
+/** A fault of one member state is not one of VIES: its code is one the caller does not count against the whole service. */
+const FAULT_CODES: Readonly<Record<string, string>> = {
+  MS_UNAVAILABLE: 'vies_ms_unavailable',
+  MS_MAX_CONCURRENT_REQ: 'vies_ms_busy',
+  TIMEOUT: 'vies_ms_timeout',
+  SERVICE_UNAVAILABLE: 'vies_service_unavailable',
+  GLOBAL_MAX_CONCURRENT_REQ: 'vies_global_busy',
+}
+
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
+
+/** The fault the reply names, or null. `userError` carries `VALID` or `INVALID` where there is none. */
+function faultOf(body: Record<string, unknown>): string | null {
+  const wrapper = Array.isArray(body.errorWrappers) ? body.errorWrappers[0] : undefined
+  if (isObject(wrapper) && typeof wrapper.error === 'string') return wrapper.error
+  if (body.actionSucceed === false) return ''
+  const { userError } = body
+  return typeof userError === 'string' && userError !== 'VALID' && userError !== 'INVALID' ? userError : null
+}
+
+export async function checkViesVatNumber(number: { countryCode: string; vatNumber: string }, deps: AskDeps = {}): Promise<NumberCheck> {
+  const reply = await askNumberService(VIES_CHECK_URL, {
+    connectorName: 'VIES',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ countryCode: number.countryCode, vatNumber: number.vatNumber }),
+  }, deps)
+  if (!reply.ok) return unavailable(reply.code)
+  const failedStatus = reply.status === 200 ? null : unavailable(`http_${reply.status}`)
+  let body: unknown
+  try {
+    body = JSON.parse(reply.text)
+  } catch {
+    body = null
+  }
+  if (!isObject(body)) return failedStatus ?? unavailable('unreadable')
+  const fault = faultOf(body)
+  if (fault === 'INVALID_INPUT') return { state: 'invalid' }
+  if (fault !== null) return unavailable(FAULT_CODES[fault] ?? 'vies_fault')
+  if (failedStatus) return failedStatus
+  if (typeof body.valid !== 'boolean') return unavailable('unreadable')
+  return { state: body.valid ? 'valid' : 'invalid' }
+}

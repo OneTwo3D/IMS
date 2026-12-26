@@ -12,10 +12,13 @@ const lines: string[] = []
 mock.method(console, 'warn', (...args: unknown[]) => void lines.push(format(...args)))
 test.beforeEach(() => { lines.length = 0 })
 
-// Every code the two providers and their clients can answer (calcurates-shipping.ts, rates-client.ts, dutify-duty.ts, landed-cost-client.ts).
+// Every code the providers and their clients can answer (calcurates-shipping.ts, rates-client.ts, dutify-duty.ts, landed-cost-client.ts and the
+// number checks of lib/connectors/vat-validation).
+const VAT_CHECK_UNWELL = ['vies_service_unavailable', 'vies_global_busy']
+const VAT_CHECK_REQUEST = ['vies_ms_unavailable', 'vies_ms_busy', 'vies_ms_timeout', 'vies_fault', 'eos_fault']
 const NOT_SENT = ['unconfigured', 'budget_spent', 'calcurates_no_address', 'calcurates_bad_line', 'calcurates_weight_missing', 'product_terms_unknown', 'dutify_bad_request', 'provider_paused']
-const UNWELL = ['timeout', 'unreachable', 'dutify_network', 'dutify_rate_limited', 'dutify_auth', 'dutify_quota', 'http_401', 'http_402', 'http_403', 'dutify_http_401', 'dutify_http_402', 'dutify_http_403', 'http_429', 'http_500', 'http_502', 'http_503', 'dutify_http_500', 'dutify_http_504']
-const REQUEST = ['unreadable', 'calcurates_unreadable', 'dutify_unreadable', 'provider_threw', 'http_400', 'http_404', 'http_405', 'http_302', 'dutify_http_422', 'something_new']
+const UNWELL = ['timeout', 'unreachable', 'dutify_network', 'dutify_rate_limited', 'dutify_auth', 'dutify_quota', 'http_401', 'http_402', 'http_403', 'dutify_http_401', 'dutify_http_402', 'dutify_http_403', 'http_429', 'http_500', 'http_502', 'http_503', 'dutify_http_500', 'dutify_http_504', ...VAT_CHECK_UNWELL]
+const REQUEST = ['unreadable', 'calcurates_unreadable', 'dutify_unreadable', 'provider_threw', 'http_400', 'http_404', 'http_405', 'http_302', 'dutify_http_422', ...VAT_CHECK_REQUEST, 'something_new']
 
 test('every code of both providers and their clients has its kind; an unknown one is a failure of one request', () => {
   for (const [kind, codes] of [['not_sent', NOT_SENT], ['unwell', UNWELL], ['request', REQUEST]] as const) {
@@ -30,10 +33,11 @@ test('every failure code written in the providers and their clients has a place 
   const sources = [
     'lib/connectors/calcurates/rates-client.ts', 'lib/connectors/dutify/landed-cost-client.ts',
     'lib/domain/cart/providers/calcurates-shipping.ts', 'lib/domain/cart/providers/dutify-duty.ts',
+    'lib/connectors/vat-validation/ask.ts', 'lib/connectors/vat-validation/vies-client.ts', 'lib/connectors/vat-validation/eos-client.ts',
   ].map((file) => readFileSync(file, 'utf8').replace(/^.*_SETTING = .*$/gm, '')).join('\n')
   const found = new Set<string>()
   // `code: 'x'`, `failed('x')`, `failed(reason, 'x')`, any literal under a provider's own name, and the members of a code type.
-  for (const pattern of [/\bcode: '([a-z_]+)'/g, /\bfailed\((?:'[a-z_]+', )?'([a-z_]+)'\)/g, /'((?:dutify|calcurates)_[a-z_]+)'/g]) {
+  for (const pattern of [/\bcode: '([a-z_]+)'/g, /\bfailed\((?:'[a-z_]+', )?'([a-z_]+)'\)/g, /'((?:dutify|calcurates|vies|eos)_[a-z_]+)'/g, /\bunavailable\('([a-z_]+)'\)/g]) {
     for (const match of sources.matchAll(pattern)) found.add(match[1]!)
   }
   for (const union of sources.matchAll(/type \w*FailureCode = (.*)$/gm)) {

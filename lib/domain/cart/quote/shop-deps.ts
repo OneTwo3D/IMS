@@ -28,6 +28,7 @@ export type ShopQuoteSeams = {
   shipping?: Parameters<typeof calcuratesShippingProvider>[1]
   duty?: DutifyProviderDeps
   stored?: LiveQuoteSeams['stored']
+  businessIds?: QuoteDeps['businessIds']
   now?: () => number
 }
 
@@ -60,5 +61,6 @@ export async function shopQuoteDeps(seams: ShopQuoteSeams = {}): Promise<QuoteDe
       }).quote(req)),
     }),
     stored: seams.stored,
+    businessIds: seams.businessIds,
   })
 }

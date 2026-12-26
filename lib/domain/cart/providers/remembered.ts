@@ -8,6 +8,8 @@ import { atMost, TooSlow } from '@/lib/connectors/deadline'
  * A read that fails (it throws, its answer is not good, or it has not answered after 75 seconds) is answered again for 10 seconds instead of being
  * asked again, so that not every caller starts a new wait while its source is down. It never takes the place of a value inside its 5 minutes. An
  * answer that comes after the 75 seconds is dropped. An age below zero (a clock set back) counts as over.
+ *
+ * Where a lifetime is given (`lifetime`), each value lasts as long as that says for it, in place of the 5 minutes, and none is read ahead.
  */
 
 export const REMEMBERED_MS = 5 * 60_000
@@ -38,7 +40,11 @@ export class Remembered<T> {
   private readonly entries = new Map<string, Entry<T>>()
 
   /** `maxKeys`: past it the key read, or failed, longest ago goes. `good`: whether an answer may be remembered as a value. */
-  constructor(private readonly maxKeys = 1, private readonly good: (value: T) => boolean = () => true) {}
+  constructor(
+    private readonly maxKeys = 1,
+    private readonly good: (value: T) => boolean = () => true,
+    private readonly lifetime?: (value: T) => number,
+  ) {}
 
   get(key: string, read: () => Promise<T>, now: () => number): Promise<T> {
     let entry = this.entries.get(key)
@@ -47,9 +53,9 @@ export class Remembered<T> {
     const failed = entry.failed && young(entry.failed.at, FAILED_MS, at) ? entry.failed : undefined
     const { held } = entry
     if (held) {
-      if (young(held.readAt, REMEMBERED_MS, at)) {
+      if (young(held.readAt, this.lifetime?.(held.value) ?? REMEMBERED_MS, at)) {
         // A refresh that fails leaves the value to the end of its time.
-        if (!young(held.readAt, REFRESH_AFTER_MS, at) && !entry.pending && !failed) this.start(key, entry, read, now).catch(() => {})
+        if (!this.lifetime && !young(held.readAt, REFRESH_AFTER_MS, at) && !entry.pending && !failed) this.start(key, entry, read, now).catch(() => {})
         return Promise.resolve(held.value)
       }
       entry.held = undefined

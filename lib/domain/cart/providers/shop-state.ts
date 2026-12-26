@@ -1,3 +1,4 @@
+import type { NumberCheck } from '@/lib/connectors/vat-validation/ask'
 import type { fetchWooDiscountRuleRows } from '@/lib/connectors/woocommerce/cart-reference'
 
 import { ProviderGuard } from './provider-guard'
@@ -10,6 +11,10 @@ import type { WooCatalogue } from './woo-catalogue'
  */
 
 export const MAX_REMEMBERED_CUSTOMERS = 1000
+export const MAX_REMEMBERED_NUMBERS = 1000
+
+/** How long an answer of VIES or EOS is remembered. An unreachable one: short, but not nothing, or every quote would wait for a service that is down. */
+const NUMBER_REMEMBERED_MS = { valid: 24 * 3_600_000, invalid: 3_600_000, unavailable: 30_000 } as const
 
 const fresh = () => ({
   catalogue: new Remembered<{ ok: true; value: WooCatalogue } | { ok: false; code: string }>(1, (answer) => answer.ok),
@@ -17,6 +22,9 @@ const fresh = () => ({
   roles: new Remembered<string[]>(MAX_REMEMBERED_CUSTOMERS),
   shipping: new ProviderGuard('shipping'),
   duty: new ProviderGuard('duty'),
+  businessIds: new Remembered<NumberCheck>(MAX_REMEMBERED_NUMBERS, () => true, ({ state }) => NUMBER_REMEMBERED_MS[state]),
+  vies: new ProviderGuard('vies', 0),
+  eos: new ProviderGuard('eos', 0),
 })
 
 const globalForShop = globalThis as unknown as { cartShopState?: ReturnType<typeof fresh> }

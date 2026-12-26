@@ -3,12 +3,13 @@ import { atMost, TooSlow } from '@/lib/connectors/deadline'
 import type { ProviderResult } from '../quote/types'
 
 /**
- * THE PROTECTION OF THE SHOP'S BASKETS AGAINST A PROVIDER THAT FAILS, one for shipping and one for duty (docs/cart-engine.md, "Shared sources for
- * baskets"). It stands around the CLIENT CALL inside a provider, so that what a provider answers without a call (a stored duty answer) is still
+ * THE PROTECTION OF THE SHOP'S BASKETS AGAINST A PROVIDER THAT FAILS, one each for shipping, duty, VIES and EOS (docs/cart-engine.md, "Shared
+ * sources for baskets" and "Business identifiers"). It stands around the CLIENT CALL inside a provider, so that what a provider answers without a call (a stored duty answer) is still
  * given while the provider is left alone.
  *
  * - Equal requests made at the same moment share one call.
- * - A request that was sent and failed is not sent again for 120 seconds; the same failure is answered. At most 500, the oldest goes first.
+ * - A request that was sent and failed is not sent again for 120 seconds; the same failure is answered. At most 500, the oldest goes first. (The
+ *   number checks keep their own memory of a failure and take 0 here.)
  * - After 3 failures in a row that say the service is unwell, or refuses our key or quota, it is left alone for 60 seconds (`provider_paused`), then one request is let through.
  * - A call that has not answered after 75 seconds is given up as `timeout`, so that it holds neither its request nor the one let through.
  * - A success is not kept. An age below zero (a clock set back) counts as over.
@@ -51,6 +52,14 @@ export const FAILURE_CODES: Readonly<Record<string, FailureKind>> = {
   calcurates_unreadable: 'request',
   dutify_unreadable: 'request',
   [THREW_CODE]: 'request',
+  // VIES and EOS (their clients, lib/connectors/vat-validation). A fault of one member state is not counted against the whole service.
+  vies_service_unavailable: 'unwell',
+  vies_global_busy: 'unwell',
+  vies_ms_unavailable: 'request',
+  vies_ms_busy: 'request',
+  vies_ms_timeout: 'request',
+  vies_fault: 'request',
+  eos_fault: 'request',
 }
 
 const UNWELL_STATUSES = ['401', '402', '403', '429']
@@ -77,7 +86,7 @@ export class ProviderGuard {
   /** `probe`: the key of the one request let through after the 60 seconds, while it is under way. */
   private pause: { code: string; since: number; probe: string | null } | null = null
 
-  constructor(readonly provider: 'shipping' | 'duty') {}
+  constructor(readonly provider: 'shipping' | 'duty' | 'vies' | 'eos', private readonly repeatBlockMs = REPEAT_BLOCK_MS) {}
 
   /**
    * One provider's answer to the request `key` (a hash). `run` is the provider, given `send` for its client call. The answer judged is the
@@ -125,7 +134,7 @@ export class ProviderGuard {
   /** The code a request is answered with instead of being sent, or null: send it. */
   private refusal(key: string, at: number): string | null {
     const known = this.failed.get(key)
-    if (known && young(known.at, REPEAT_BLOCK_MS, at)) return known.code
+    if (known && young(known.at, this.repeatBlockMs, at)) return known.code
     this.failed.delete(key)
     if (!this.pause) return null
     if (young(this.pause.since, PAUSE_MS, at) || this.pause.probe !== null) return PAUSED_CODE

@@ -3,6 +3,7 @@ import { readWooCoupons } from '@/lib/connectors/woocommerce/cart-reference'
 import type { WooGetPort } from '@/lib/reconciliation-pack/woo-source'
 import { createStoredWooPort } from '@/lib/tax/vat-difference-run'
 
+import { liveBusinessIdValidator } from '../providers/business-ids'
 import { calcuratesShippingProvider } from '../providers/calcurates-shipping'
 import { dutifyDutyProvider } from '../providers/dutify-duty'
 import { wooBalanceProvider } from '../providers/woo-balances'
@@ -15,7 +16,7 @@ import type { QuoteDeps } from './gather-facts'
 import type { DutyConfigFact } from './types'
 
 /**
- * THE ENGINE'S LIVE SOURCES: the connected shop (GET only), Calcurates, Dutify (each request billed) and the stored duty and EU fee settings.
+ * THE ENGINE'S LIVE SOURCES: the connected shop (GET only), Calcurates, Dutify (each request billed), VIES and EOS, and the stored duty and EU fee settings.
  * Nothing here holds a test value or a default for a setting that is not stored: a quote without its settings is refused.
  */
 
@@ -91,6 +92,7 @@ export type LiveQuoteSeams = {
   /** The discount rule rows behind the rules, and the roles source; not used with `shop`. */
   rows?: Parameters<typeof wooRulesSource>[0]['rows']
   roles?: QuoteDeps['roles']
+  businessIds?: QuoteDeps['businessIds']
 }
 
 /** One catalogue read shared while it is good: a refused or thrown one is asked again, so that it does not fail every later quote. */
@@ -109,8 +111,8 @@ function connectedShop({ catalogue: read = wooCatalogueSource(), rows, roles }: 
 }
 
 /**
- * The sources of a comparison run, or behind those of the shop's baskets (`shopQuoteDeps`). `useDailyBudget`: true for the comparison run. Business identifiers have no live check
- * yet and answer `not_checked`.
+ * The sources of a comparison run, or behind those of the shop's baskets (`shopQuoteDeps`). `useDailyBudget`: true for the comparison run. Business identifiers are asked of VIES and
+ * EOS (providers/business-ids.ts).
  */
 export async function liveQuoteDeps(options: { useDailyBudget: boolean }, seams: LiveQuoteSeams = {}): Promise<QuoteDeps> {
   const { dutyConfig, euFeeConfig } = await readLiveFeeSettings(seams.stored)
@@ -119,7 +121,7 @@ export async function liveQuoteDeps(options: { useDailyBudget: boolean }, seams:
     ...(seams.shop ? seams.shop() : connectedShop(seams)),
     shipping: (seams.shipping ?? calcuratesShippingProvider)(options),
     duty: (seams.duty ?? dutifyDutyProvider)(options),
-    businessIds: { check: async () => ({ state: 'not_checked' }) },
+    businessIds: seams.businessIds ?? liveBusinessIdValidator(),
     dutyConfig: async () => dutyConfig,
     euFeeConfig: async () => euFeeConfig,
   }

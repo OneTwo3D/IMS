@@ -27,11 +27,14 @@ test('liveQuoteDeps hands useDailyBudget to both providers', async () => {
   }
 })
 
-test('the live sources take the stored duty and EU fee settings, and ask no business identifier service', async () => {
+test('the live sources take the stored duty and EU fee settings, and the live identifier check', async () => {
   const deps = await liveQuoteDeps({ useDailyBudget: true }, seams({ ...STORED, cart_eu_fee_settings: '{"uhfOverThreshold":"dutify","uhfEffective":"2026-11-01T00:00:00Z"}' }))
   assert.deepEqual(await deps.dutyConfig?.(), { ddpCountries: [], includeHandling: true, transportMode: 'freight', preferentialRates: false, exportCountry: 'GB' })
   assert.deepEqual(await deps.euFeeConfig?.(), { uhfOverThreshold: 'dutify', uhfEffective: new Date('2026-11-01T00:00:00Z') })
-  assert.deepEqual(await deps.businessIds?.check({ country: 'DE', vatNumber: 'DE1', eori: null }), { state: 'not_checked' })
+  // The live check: a number of a bad format is judged without a call.
+  assert.deepEqual(await deps.businessIds.check({ country: 'DE', vatNumber: 'DE1', eori: null }), { state: 'invalid' })
+  const given = { check: async () => ({ state: 'unavailable' as const }) }
+  assert.equal((await liveQuoteDeps({ useDailyBudget: true }, { ...seams(STORED), businessIds: given })).businessIds, given)
   assert.equal(deps.overrides, undefined)
   assert.equal(deps.catalogue, shop.catalogue)
 })

@@ -31,7 +31,7 @@ export default async function CartQuotePage() {
         the catalogue and store-credit balances are read from the connected shop. Shipping prices and the duty quote are test values you type, or asked from
         Calcurates and Dutify: then the delivery address is sent to Calcurates, and the goods, their value, the shipping price and the destination country and state to Dutify,
         which bills each request. The day&apos;s count of requests to each is saved, and Dutify&apos;s answers are kept for a day. The business identifier check
-        is a test value you type. Typed duty is worked out with test settings (delivered duty paid to Switzerland and the United States, by courier, handling
+        is a test value you type: no number is sent to VIES or EOS from this page. Typed duty is worked out with test settings (delivered duty paid to Switzerland and the United States, by courier, handling
         included, exported from Great Britain). With typed values, EU fees are at their defaults.{' '}
         {dutyUnreadable
           ? 'With Calcurates and Dutify, the stored duty settings cannot be read, so a quote that needs them is incomplete.'
