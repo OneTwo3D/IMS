@@ -7,6 +7,7 @@ import {
 } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { Prisma, PurchaseOrderStatus } from '@/app/generated/prisma/client'
 import { INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
+import { loadReplacementWaitOrderIds } from '@/lib/domain/purchasing/replacement-wait-orders'
 import { DEFAULT_BASE_CURRENCY, getBaseCurrencyCode } from '@/lib/base-currency'
 import { db } from '@/lib/db'
 import { roundMoney, roundQuantity, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
@@ -41,6 +42,15 @@ const RFQ_RESPONSE_STATUSES: PurchaseOrderStatus[] = [
   PurchaseOrderStatus.PARTIALLY_RECEIVED,
   ...RECEIVED_PURCHASE_ORDER_STATUSES,
 ]
+
+/**
+ * The orders whose goods have been received: those statuses, and an order reopened only to wait for a supplier replacement,
+ * so that the wait changes no figure.
+ */
+async function receivedPurchaseOrderWhere(client: PurchasingAnalyticsClient) {
+  const waiting = await loadReplacementWaitOrderIds(client)
+  return { OR: [{ status: { in: RECEIVED_PURCHASE_ORDER_STATUSES } }, { id: { in: waiting } }] }
+}
 
 type FindManyDelegate = {
   findMany(args?: unknown): Promise<unknown[]>
@@ -695,7 +705,7 @@ export async function getPurchasePriceVarianceReport(
   const window = period(filters, generatedAt)
   const lines = await client.purchaseOrderLine.findMany({
     where: {
-      po: { status: { in: RECEIVED_PURCHASE_ORDER_STATUSES }, receivedAt: { lt: window.dateToExclusive } },
+      po: { ...await receivedPurchaseOrderWhere(client), receivedAt: { lt: window.dateToExclusive } },
     },
     select: {
       id: true,
@@ -771,7 +781,7 @@ export async function getSpendReport(
   const window = period(filters, generatedAt)
   const orders = await client.purchaseOrder.findMany({
     where: {
-      status: { in: RECEIVED_PURCHASE_ORDER_STATUSES },
+      ...await receivedPurchaseOrderWhere(client),
       receivedAt: { gte: window.dateFrom, lt: window.dateToExclusive },
       archived: false,
     },
@@ -831,7 +841,7 @@ export async function getSpendReport(
     spendBase: moneyString(spendBase, baseCurrency),
     poCount: String(orders.length),
   }, [
-    'Spend totals are reconciled to SUM(PurchaseOrder.totalBase) for POs with receivedAt in the period and a received terminal status; category rows allocate each PO total across line categories by line totalBase share.',
+    'Spend totals are reconciled to SUM(PurchaseOrder.totalBase) for POs with receivedAt in the period and a received terminal status, or received in full and now waiting only for a supplier replacement; category rows allocate each PO total across line categories by line totalBase share.',
   ], options.paginate !== false)
 }
 

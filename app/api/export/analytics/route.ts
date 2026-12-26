@@ -181,8 +181,8 @@ export async function GET(req: NextRequest) {
     }
     case 'po_received': {
       const rows = await getReceivedGoods(dateFrom, dateTo)
-      const data = rows.map((r) => ({ sku: r.sku, productName: r.productName, poReference: r.poReference, supplierName: r.supplierName, grnReference: r.grnReference, warehouseCode: r.warehouseCode, qtyReceived: r.qtyReceived, unitCostBase: r.unitCostBase.toFixed(2), totalBase: r.totalBase.toFixed(2), landedUnitCostBase: r.landedUnitCostBase.toFixed(2), status: r.status, receivedAt: r.receivedAt.slice(0, 10) }))
-      return csvResponseFor(req, toCsv(data, ['sku', 'productName', 'poReference', 'supplierName', 'grnReference', 'warehouseCode', 'qtyReceived', 'unitCostBase', 'totalBase', 'landedUnitCostBase', 'status', 'receivedAt']), `received-goods-${date}.csv`)
+      const data = rows.map((r) => ({ sku: r.sku, productName: r.productName, poReference: r.poReference, supplierName: r.supplierName, grnReference: r.grnReference, warehouseCode: r.warehouseCode, qtyReceived: r.qtyReceived, qtyReplacement: r.qtyReplacement, unitCostBase: r.unitCostBase.toFixed(2), totalBase: r.totalBase.toFixed(2), landedUnitCostBase: r.landedUnitCostBase.toFixed(2), status: r.status, receivedAt: r.receivedAt.slice(0, 10) }))
+      return csvResponseFor(req, toCsv(data, ['sku', 'productName', 'poReference', 'supplierName', 'grnReference', 'warehouseCode', 'qtyReceived', 'qtyReplacement', 'unitCostBase', 'totalBase', 'landedUnitCostBase', 'status', 'receivedAt']), `received-goods-${date}.csv`)
     }
     case 'po_bills': {
       const rows = await getPurchaseBills(dateFrom, dateTo)

@@ -2,6 +2,7 @@
 
 import { loadPurchaseOrderLineOutstandingQty, requirePoLineOutstandingQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { db } from '@/lib/db'
+import { toDecimal } from '@/lib/domain/math/decimal'
 import { requirePermission } from '@/lib/auth/server'
 import { assertPurchasingAnalyticsAccess } from '@/lib/security/purchasing-analytics-access'
 import { COMMITTED_PURCHASE_ORDER_WHERE, INCOMING_PO_STATUSES } from '@/lib/domain/inventory/po-status-sets'
@@ -142,7 +143,10 @@ export type ReceivedGoodsRow = {
   receivedAt: string
   warehouseCode: string | null
   qtyReceived: number
+  /** Of `qtyReceived`, the free units a supplier sent to replace returned goods. */
+  qtyReplacement: number
   unitCostBase: number
+  /** What the ordered units are worth at the order's unit cost. A replacement adds nothing: its value was counted when it first arrived. */
   totalBase: number
   landedUnitCostBase: number
   status: string
@@ -161,7 +165,7 @@ export async function getReceivedGoods(dateFrom?: string, dateTo?: string): Prom
       po: { select: { id: true, reference: true, status: true, supplier: { select: { name: true } } } },
       lines: {
         select: {
-          id: true, qtyReceived: true, warehouseId: true,
+          id: true, qtyReceived: true, qtyReplacement: true, warehouseId: true,
           poLine: { select: { unitCostBase: true, landedUnitCostBase: true, product: { select: { id: true, sku: true, name: true } } } },
         },
       },
@@ -176,6 +180,7 @@ export async function getReceivedGoods(dateFrom?: string, dateTo?: string): Prom
   for (const r of receipts) {
     for (const l of r.lines) {
       const qty = Number(l.qtyReceived)
+      const replacement = Number(l.qtyReplacement)
       const unitCost = Number(l.poLine.unitCostBase)
       rows.push({
         receiptLineId: l.id, poReference: r.po.reference, poId: r.po.id,
@@ -183,8 +188,8 @@ export async function getReceivedGoods(dateFrom?: string, dateTo?: string): Prom
         sku: l.poLine.product.sku, productName: l.poLine.product.name, productId: l.poLine.product.id,
         receivedAt: r.receivedAt.toISOString(),
         warehouseCode: l.warehouseId ? whMap.get(l.warehouseId) ?? null : null,
-        qtyReceived: qty, unitCostBase: unitCost,
-        totalBase: Math.round(qty * unitCost * 100) / 100,
+        qtyReceived: qty, qtyReplacement: replacement, unitCostBase: unitCost,
+        totalBase: Math.round(Number(toDecimal(l.qtyReceived).sub(toDecimal(l.qtyReplacement))) * unitCost * 100) / 100,
         landedUnitCostBase: Number(l.poLine.landedUnitCostBase),
         status: r.po.status,
       })

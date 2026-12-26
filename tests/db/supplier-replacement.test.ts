@@ -766,6 +766,68 @@ test('supplier replacements', { skip }, async (t) => {
     })
   }
 
+  // ── Purchasing reports ───────────────────────────────────────────────────────────────────────────────────────
+  const analytics = await import('@/lib/domain/purchasing/purchasing-analytics')
+  const { getReceivedGoods } = await import('../../app/actions/purchase-stats.ts')
+  const { loadReplacementWaitOrderIds } = await import('@/lib/domain/purchasing/replacement-wait-orders')
+  /** What Spend and Purchase Price Variance show of one order (each order here has a supplier of its own). */
+  const reported = async (po: Order) => {
+    const spend = await analytics.getSpendReport({}, { paginate: false })
+    const ppv = await analytics.getPurchasePriceVarianceReport({}, { paginate: false })
+    const reference = (await db.purchaseOrder.findUniqueOrThrow({ where: { id: po.id } })).reference
+    return {
+      spend: spend.rows.filter((row) => row.supplierId === po.supplierId).map((row) => [row.poCount, Number(row.spendBase)]),
+      ppv: ppv.rows.filter((row) => row.poReference === reference).map((row) => [Number(row.qty), Number(row.actualLandedUnitCostBase), Number(row.varianceTotalBase), row.receivedAt]),
+    }
+  }
+  /** The Received Goods rows of one order, oldest receipt first: [quantity, of it replacement, amount]. */
+  const receivedGoods = async (po: Order) => (await getReceivedGoods())
+    .filter((row) => row.poId === po.id)
+    .reverse()
+    .map((row) => [row.qtyReceived, row.qtyReplacement, row.totalBase])
+
+  for (const [name, currency, rate, unitBase] of [['in base currency', 'GBP', 1, 100], ['in a foreign currency', 'ZRP', 1.25, 80]] as const) {
+    await t.test(`reports, ${name}: waiting for a replacement changes no Spend or price variance figure, and the replacement is no extra value`, async () => {
+      if (currency !== 'GBP') {
+        currencies.push(currency)
+        await db.currency.create({ data: { code: currency, name: currency, symbol: currency } })
+        await db.fxRate.create({ data: { fromCurrency: 'GBP', toCurrency: currency, rate, fetchedAt: new Date(Date.now() - 86_400_000), source: 'aelia' } })
+      }
+      const po = await mkOrder({ currency, rate })
+      await receive(po, 10)
+      await bill(po, 10)
+      const before = await reported(po)
+      assert.deepEqual(before.spend, [[1, 10 * unitBase]])
+      assert.equal(before.ppv.length, 1)
+      assert.deepEqual(before.ppv[0]!.slice(0, 2), [10, unitBase])
+
+      await giveBack(po, 2)
+      assert.equal(await status(po), 'PARTIALLY_RECEIVED')
+      assert.ok((await loadReplacementWaitOrderIds(db)).includes(po.id))
+      assert.deepEqual(await reported(po), before, 'while the replacement is awaited')
+      await receive(po, 2)
+      assert.equal(await status(po), 'RECEIVED')
+      assert.deepEqual(await reported(po), before, 'after it arrived')
+      assert.deepEqual(await receivedGoods(po), [[10, 0, 10 * unitBase], [2, 2, 0]])
+    })
+  }
+
+  await t.test('reports: a part-received order stays out of Spend until its ordered units are all in, replacements awaited or not', async () => {
+    const po = await mkOrder()
+    await receive(po, 8)
+    const none = { spend: [], ppv: [] }
+    assert.deepEqual(await reported(po), none, 'part received')
+    await giveBack(po, 2)
+    assert.deepEqual(await reported(po), none, 'part received, with a replacement awaited')
+    assert.ok(!(await loadReplacementWaitOrderIds(db)).includes(po.id))
+    // One receipt of both: the 2 ordered units still due, then 1 of the 2 replacements.
+    await receive(po, 3)
+    assert.equal(await status(po), 'PARTIALLY_RECEIVED')
+    assert.deepEqual((await reported(po)).spend, [[1, 1000]], 'every ordered unit is in; only a replacement is awaited')
+    assert.equal((await reported(po)).ppv.length, 1)
+    assert.deepEqual(await receivedGoods(po), [[8, 0, 800], [3, 1, 200]])
+  })
+
   await t.test('quantities finer than the line keeps are refused for a replacement', async () => {
     const po = await mkOrder()
     await receive(po, 10)
