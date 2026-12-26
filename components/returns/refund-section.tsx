@@ -12,6 +12,7 @@ import {
 import { useTimeZone } from '@/components/providers/timezone-provider'
 import { caseDay, caseMoneyText } from '@/components/returns/format'
 import type { CaseRun } from '@/components/returns/run'
+import { ShopPaymentQuestions } from '@/components/returns/shop-payment-question'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -47,6 +48,7 @@ export function RefundSection(props: Props) {
 
   return (
     <div className="space-y-3">
+      <ShopPaymentQuestions {...props} mayAnswer={actions.includes('mark_paid')} />
       {unpaid.map((refund) => <WaitingRefund key={refund.id} {...props} refund={refund} />)}
       {view.stopBlocksRefund && (
         <p className="text-sm">A refund can be requested once the units are confirmed as stopped. Confirm them under Stop before they ship.</p>
@@ -74,6 +76,7 @@ function WaitingRefund({ view, actions, pending, run, errorOf, clearProblem, ref
   const [day, setDay] = useState(view.today)
   const [reference, setReference] = useState('')
   const [paidGross, setPaidGross] = useState('')
+  const [paidIn, setPaidIn] = useState<'' | 'BANK' | 'SHOP'>('')
   const [withdrawing, setWithdrawing] = useState(false)
   const paying = `paid:${refund.id}`
   const withdrawal = `withdraw:${refund.id}`
@@ -94,7 +97,7 @@ function WaitingRefund({ view, actions, pending, run, errorOf, clearProblem, ref
       {refund.amount === null && <p className="text-sm">IMS cannot work out the figure with VAT for this refund. Check the order before you pay.</p>}
       <p className="text-sm">
         {view.order.fromShop
-          ? 'A person pays this in WooCommerce. IMS sends no money and writes nothing in the shop. Then record it here. If the shop refund also appears under Sync > Exceptions, confirm there that it settles this refund.'
+          ? 'A person pays this in WooCommerce. IMS sends no money and writes nothing in the shop. IMS records the payment by itself when the shop refund for this amount arrives; otherwise record it here.'
           : 'A person pays this the way the customer paid. IMS sends no money. Then record it here.'}
       </p>
       <p className="text-sm text-muted-foreground">
@@ -103,12 +106,15 @@ function WaitingRefund({ view, actions, pending, run, errorOf, clearProblem, ref
         {' '}The credit note is made when the payment is recorded.
       </p>
 
-      {actions.includes('mark_paid') && (
+      {actions.includes('mark_paid') && view.shopPayments.some((payment) => !payment.storeCredit) && (
+        <p className="text-sm font-medium">A WooCommerce refund waits for an answer. Answer it above first, so that no money is paid or recorded twice.</p>
+      )}
+      {actions.includes('mark_paid') && !view.shopPayments.some((payment) => !payment.storeCredit) && (
         <form
           className="space-y-2"
           onSubmit={(event) => {
             event.preventDefault()
-            run(paying, () => markCaseRefundPaidAction(view.id, { refundId: refund.id, day, reference, paidGross: paidGross.trim() }), 'Recorded as paid.', undefined,
+            run(paying, () => markCaseRefundPaidAction(view.id, { refundId: refund.id, day, reference, paidGross: paidGross.trim(), paidIn }), 'Recorded as paid.', undefined,
               { lost: 'No answer came back, so IMS cannot tell whether this was saved. Press the button again: a payment is recorded once.' })
           }}
         >
@@ -126,6 +132,17 @@ function WaitingRefund({ view, actions, pending, run, errorOf, clearProblem, ref
               <Input id={id('paid-amount')} inputMode="decimal" value={paidGross} onChange={edit(setPaidGross)} />
             </div>
           </div>
+          {view.order.fromShop && (
+            <fieldset className="space-y-1 text-sm">
+              <legend className="text-xs font-medium">How was it paid?</legend>
+              {([['SHOP', 'Refunded in WooCommerce'], ['BANK', 'By bank transfer, not in WooCommerce']] as const).map(([value, label]) => (
+                <label key={value} className="flex items-center gap-2">
+                  <input type="radio" required name={id('paid-in')} className="h-4 w-4 accent-primary" checked={paidIn === value} onChange={() => { clearProblem(paying); setPaidIn(value) }} />
+                  {label}
+                </label>
+              ))}
+            </fieldset>
+          )}
           <p className="text-xs text-muted-foreground">A different amount changes the refund and its credit note to what was paid. The units on it stay as they are.</p>
           <Problem text={errorOf(paying)} />
           <Button type="submit" disabled={pending}>Mark as paid</Button>

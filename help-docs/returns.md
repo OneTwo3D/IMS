@@ -8,7 +8,7 @@ One place for every return, withdrawal and refund-only request: what has been as
 
 These steps have no button yet. The case shows the next step in words and you do it outside the case.
 
-- Linking a refund made on the order page, or in WooCommerce, to a case by itself. A refund made with the refund dialog on the order page is **not** linked to any case.
+- Linking a refund made on the order page to a case. A refund made with the refund dialog on the order page is **not** linked to any case. A WooCommerce refund is matched only to a refund the case has requested (see below).
 - Cancelling the units and refunding in one step, recording that nothing is charged, and giving store credit from a case.
 - Reopening a closed case.
 
@@ -51,7 +51,7 @@ The case page shows the next step, the items, the units still to be stopped, the
 
 - **Approve**: enter the quantity of each line. Where only one way is still possible and it is not what was asked (for example the units have shipped since), the form says so and approves the possible one. Where units could either be held back or come back, choose **Do not send** or **Comes back**; the number possible for each is shown. One case cannot split a line between the two: approve the one here and open a second case for the rest.
 - **Reject**: write why. The reason is for staff only and is added to the staff notes.
-- **Customer withdrew the request**: closes the case. Not offered once goods have been booked or a refund has been made.
+- **Customer withdrew the request**: closes the case. Not offered once goods have been booked or a refund has been made. It is also refused when another case's refund has refunded the whole order and counted units of this case as not to be sent.
 - **Change amounts without an item**: before approval this needs permission to process sales orders; after approval it needs permission to refund.
 - **Staff notes** are never shown to the customer.
 
@@ -65,7 +65,7 @@ IMS cannot tell whether the warehouse still sends a unit, so a person has to con
 
 If what is left to stop has changed since the page was loaded, nothing is confirmed: reload the page and check. While nothing can be refunded only because units are unconfirmed, the case says so instead of offering **Request refund**.
 
-The order stays on hold until a refund takes the units off it. Where no warehouse system is connected, IMS may confirm the units itself at approval.
+The order stays on hold until a refund takes the units off it, or the case is rejected or withdrawn. An order the case had put on hold then goes back to its earlier status (a paid order that was waiting for payment goes to Processing). An order that was on hold before the case is released only when that hold was for the payment and it has been paid; otherwise it stays on hold and the activity log asks you to check it. Where no warehouse system is connected, IMS may confirm the units itself at approval.
 
 ## Refunding the customer
 
@@ -85,11 +85,37 @@ Press **Request refund**. The form shows what is payable now: each row with its 
 
 ### Pay it, then record it
 
-The case shows **To pay** with the amount, the date it was requested, and when it counts as late. A person pays the customer: in WooCommerce for a shop order, otherwise the way the customer paid. IMS sends no money and writes nothing in the shop. If the shop refund also appears under **Sync > Exceptions**, confirm there that it settles this refund.
+The case shows **To pay** with the amount, the date it was requested, and when it counts as late. A person pays the customer: in WooCommerce for a shop order, otherwise the way the customer paid. IMS sends no money and writes nothing in the shop. For a shop order, IMS usually records the payment by itself when the WooCommerce refund arrives (see below), so there is nothing to type.
 
 Requesting, marking as paid and withdrawing need a recent sign-in: IMS asks for your password if yours is older than 15 minutes, and keeps what you typed.
 
 Then enter the day it was paid (not in the future and not before the request) and the payment reference, and press **Mark as paid**. Fill in the amount with VAT only if what was paid is different: the refund and its credit note then take the paid amount, and the units stay as they are. The credit note is made at this point, and the case closes if nothing else is owed or awaited.
+
+For a shop order, also say how it was paid:
+
+- **Refunded in WooCommerce**: IMS keeps expecting that WooCommerce refund and, when it arrives with the same amount, attaches it to this refund. Nothing is booked a second time.
+- **By bank transfer, not in WooCommerce**: the "Refund in WooCommerce" task is closed. A WooCommerce refund that arrives later is a separate refund.
+
+The amount shown as paid, to staff and to the customer, is the amount with VAT that was entered or that WooCommerce sent.
+
+### When the refund is made in WooCommerce
+
+IMS records the payment by itself when all of this is true: exactly one refund of the order's return cases is waiting to be paid, no other open refund of the order is for the same amount, and the WooCommerce refund is in the order currency for exactly that amount including VAT. The day of payment is the day of the WooCommerce refund (never before the request). The activity log says that IMS linked it, and why.
+
+Otherwise nothing is booked, the case shows the question, and the refund is also listed under **Sync > Exceptions**. One answer closes both. It needs the right to refund sales orders and a recent sign-in.
+
+| Answer | What happens |
+|---|---|
+| **This paid it** (the amounts agree) | The WooCommerce refund is attached to the request and the payment is recorded. |
+| **45.00 is right** (the amounts differ) | The request is corrected to what was paid, then recorded as paid. |
+| **The rest follows** (less was paid) | The same, and a second request is made for the difference, waiting for its own payment. |
+| **This is a separate refund** | The WooCommerce refund is recorded on its own. The case's request keeps waiting. If it takes units or money the case claims, the case asks about that. |
+
+With more than one waiting request, pick the request first. More than was requested is accepted up to what the lines of the request can still refund; beyond that IMS refuses and the question stays. Store credit is not money paid back and pays no request.
+
+While the question is open, **Mark as paid** is not offered for the order's requests and **Next step** says to answer the question: the shop may already have paid that money. If the request is withdrawn first, the question stays on the case and only **This is a separate refund** is left. If an answer is refused, the question stays so that you can answer it later.
+
+A second WooCommerce refund for an amount that is already attached to a case is never booked by itself: it asks. A WooCommerce refund that arrives after the request was withdrawn is recorded on its own, and the case asks you to look at it.
 
 ### Withdraw a request
 

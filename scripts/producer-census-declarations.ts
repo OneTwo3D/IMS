@@ -81,6 +81,8 @@ export const DECLARATIONS: readonly Declaration[] = [
     'Button that moves a FAILED sync-log row back to PENDING; the writer-side cut-off covers it, not the producer hold.'),
   d('app/(dashboard)/sync/xero-client.tsx::HistoryEntryRow::retryFailedAccountingSync#1', 'xero', 'requeue-existing-row', 'operator-action', 'not-applicable',
     'Button that moves a FAILED sync-log row back to PENDING; the writer-side cut-off covers it, not the producer hold.'),
+  d('lib/connectors/woocommerce/sync/refund-sync.ts::syncWcRefund::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
+    'Asks the shopping facade to push the stock of products whose return case refund the shop refund was matched to.'),
   d('lib/connectors/woocommerce/sync/unpaid-reservation-release.ts::releaseExpiredUnpaidReservations::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
     'Asks the shopping facade to push the released products\' stock to the storefront.'),
   d('app/actions/allocation.ts::autoAllocateOrder::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',

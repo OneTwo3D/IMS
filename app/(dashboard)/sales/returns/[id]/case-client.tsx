@@ -52,6 +52,8 @@ const EVENT_TEXT: Record<string, string> = {
   refund_withdrawn: 'Refund request withdrawn',
   order_refunded: 'The order was refunded',
   nothing_left_to_refund: 'Nothing left on the order to refund',
+  shop_refund_linked: 'A WooCommerce refund was matched to a refund of this case',
+  shop_payment_rest: 'The rest of a payment is to be requested',
 }
 
 const LANGUAGES = [['en', 'EN', 'English'], ['de', 'DE', 'German'], ['fr', 'FR', 'French'], ['es', 'ES', 'Spanish']] as const

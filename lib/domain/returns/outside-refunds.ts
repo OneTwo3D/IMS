@@ -119,6 +119,19 @@ export async function operatorRefundBesideCases(tx: Tx, orderId: string, rows: r
   return `Return case ${hit.map((entry) => entry.number).join(', ')} already claims some of these units or this money. Refund them from the case, or refund less here.`
 }
 
+/**
+ * Cases that asked for this very amount and then withdrew the request: a shop refund of it is probably the payment of that request, made
+ * anyway, so the case is asked even where nothing it claims is eaten into. Nothing is linked to the withdrawn refund.
+ */
+async function casesWithSuchAWithdrawnRequest(tx: Tx, params: { orderId: string; refundId: string; lines: ReadonlyArray<BesideRow> }, fx: number): Promise<Set<string>> {
+  const made = await tx.salesOrderRefund.findUnique({ where: { id: params.refundId }, select: { externalRefundId: true } })
+  if (made?.externalRefundId == null) return new Set()
+  const net = params.lines.reduce((sum, row) => sum + (row.totalForeign ?? row.totalBase * fx), 0)
+  // soft-delete exception: only the withdrawn requests are wanted here.
+  const withdrawn = await tx.salesOrderRefund.findMany({ where: { orderId: params.orderId, returnCaseId: { not: null }, deletedAt: { not: null } }, select: { returnCaseId: true, totalForeign: true } })
+  return new Set(withdrawn.filter((row) => Math.abs(number(row.totalForeign) - net) < 0.005).map((row) => row.returnCaseId!))
+}
+
 /** A refund that has already happened was recorded: mark what it covered on the cases, and ask where it took what they claim. */
 export async function recordRefundBesideCases(
   tx: Tx,
@@ -126,9 +139,11 @@ export async function recordRefundBesideCases(
 ): Promise<void> {
   const claims = await readClaims(tx, params.orderId, params.refundId)
   if (!claims) return
-  const hit = overlaps(claims, params.lines, params.stillRefundableBase)
-  if (hit.length === 0) return
   const fx = number(claims.order.fxRateToBase) || 1
+  const overlapping = overlaps(claims, params.lines, params.stillRefundableBase)
+  const late = await casesWithSuchAWithdrawnRequest(tx, params, fx)
+  const hit = claims.cases.filter((entry) => overlapping.includes(entry) || late.has(entry.id))
+  if (hit.length === 0) return
   const units = hit.flatMap((entry) => entry.units)
   const cover: CaseCover[] = []
   for (const row of params.lines) {
