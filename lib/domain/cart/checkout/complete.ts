@@ -423,14 +423,26 @@ async function recordFailure(row: Row, error: unknown, now: Date, claimed: Date 
   })
   // What no later try can heal is for staff whether or not this try is counted.
   if (count === 0 && FLAGGED_AT_ONCE.includes(code)) await db.cartCheckout.updateMany({ where: standing, data: flagged(row, code, now) })
-  // Why the rules disagree, once: the row holds the code alone.
-  if (error instanceof RegimeDisagrees && row.lastErrorCode !== code) {
-    await logActivity({
-      userId: null, entityType: 'SYSTEM', entityId: row.id, action: 'cart_order_regime_disagrees', tag: 'sales', level: 'WARNING',
-      description: `Webshop checkout ${row.id} is paid and no order was made: ${error.reason}`,
-      metadata: { checkoutId: row.id, code: error.code, reason: error.reason },
-    })
-  }
+  if (error instanceof RegimeDisagrees) await recordDisagreement(row.id, error)
+}
+
+const DISAGREES_ACTION = 'cart_order_regime_disagrees'
+
+/**
+ * Why the rules disagree: the row holds the code alone. Written where code and reason differ from the checkout's latest such entry, so that a new
+ * reason is seen and a try that fails as before adds nothing. They name rates and accounts, never a person.
+ */
+async function recordDisagreement(checkoutId: string, { code, reason }: RegimeDisagrees) {
+  const last = await db.activityLog.findFirst({
+    where: { entityType: 'SYSTEM', entityId: checkoutId, action: DISAGREES_ACTION }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { metadata: true },
+  })
+  const told = last?.metadata as { code?: unknown; reason?: unknown } | null | undefined
+  if (told?.code === code && told.reason === reason) return
+  await logActivity({
+    userId: null, entityType: 'SYSTEM', entityId: checkoutId, action: DISAGREES_ACTION, tag: 'sales', level: 'WARNING',
+    description: `Webshop checkout ${checkoutId} is paid and no order was made: ${reason}`,
+    metadata: { checkoutId, code, reason },
+  })
 }
 
 /**

@@ -34,7 +34,7 @@ function judge({ rate = '1', ...spec }: Spec) {
   })
   const input = regimeInputFromQuote({ quote: made.quote, input: made.input, rates: mappings(spec.rates ?? RATES), accounts })
   const decision = resolveEuVatRegime(input)
-  return { ...made, resolverInput: input, decision, agreement: regimeAgreesWithQuote(decision, made.quote.treatment!) }
+  return { ...made, resolverInput: input, decision, agreement: regimeAgreesWithQuote(decision, made.quote) }
 }
 const item = (price: string, over: Partial<QuotedProduct> = {}): QuotedProduct => ({ id: 'a', price, ...over })
 const card = (price = '50.00'): QuotedProduct => ({ id: 'card', price, virtual: true, taxCategory: 'ZERO' })
@@ -111,7 +111,7 @@ test('regimeAgreesWithQuote refuses when the two disagree: an IOSS quote whose v
   const { quote, input } = judge({ country: 'DE', products: [item('100.00')] })
   const changed: CompleteQuote = { ...quote, treatment: { ...quote.treatment!, thresholdRate: '1.6' } }
   const decision = resolveEuVatRegime(regimeInputFromQuote({ quote: changed, input, rates: mappings(RATES), accounts }))
-  const agreement = regimeAgreesWithQuote(decision, changed.treatment!)
+  const agreement = regimeAgreesWithQuote(decision, changed)
   assert.equal(answer(decision), 'DDP')
   assert.ok(!agreement.ok && /eu_ioss/.test(agreement.reason) && /DDP/.test(agreement.reason), JSON.stringify(agreement))
 })
@@ -196,9 +196,34 @@ test('the one case the two judge differently is refused: a download beside goods
   assert.deepEqual(disagrees({ country: 'DE', products: [item('140.00'), { id: 'd', price: '20.00', virtual: true }] }), ['eu_ioss', 'DDP'])
 })
 
-test('an EU order with nothing left to pay tax on agrees', () => {
-  const free = { ...TEN_PERCENT_COUPON, amount: '100' }
-  assert.deepEqual(agrees({ country: 'DE', shippingNet: '0.00', coupon: true, products: [item('10.00')], facts: { coupons: [free] } }), ['eu_ioss', 'IOSS'])
+const FREE = { ...TEN_PERCENT_COUPON, amount: '100' }
+const free = (spec: Spec): Spec => ({ shippingNet: '0.00', coupon: true, ...spec, facts: { coupons: [FREE], ...spec.facts } as Partial<QuoteFacts> })
+const FEES_OFF = { euFeeConfig: { dutyEnabled: false, uhfEnabled: false } } as Partial<QuoteFacts>
+
+test('an EU order whose goods are free still pays VAT on its fees, and is IOSS in both', () => {
+  const spec = free({ country: 'DE', products: [item('10.00')] })
+  assert.deepEqual(agrees(spec), ['eu_ioss', 'IOSS'])
+  assert.notEqual(judge(spec).quote.totals.taxTotal, '0.00')
+})
+
+test('a scheme quote with no tax at all agrees with the resolver\'s skip', () => {
+  const zeroDe = rateCandidate('DE', 0, { id: 'de-zero', name: 'DE zero', taxCategory: 'ZERO', reportingCategory: 'IOSS' })
+  const cases: [string, Spec][] = [
+    ['voec', free({ country: 'NO', products: [item('100.00')] })],
+    ['voec', free({ country: 'NO', products: [item('100.00'), card()] })],
+    ['eu_ioss', free({ country: 'DE', products: [item('10.00')], facts: FEES_OFF })],
+    ['eu_ddp', { country: 'DE', shippingNet: '0.00', rates: [...RATES, zeroDe], products: [item('200.00', { taxCategory: 'ZERO' })], facts: FEES_OFF }],
+  ]
+  for (const [scheme, spec] of cases) {
+    assert.equal(judge(spec).quote.totals.taxTotal, '0.00', scheme)
+    assert.deepEqual(agrees(spec), [scheme, 'SKIP'])
+  }
+})
+
+test('a scheme quote with any tax at all and a skip still disagrees', () => {
+  const { quote, decision } = judge(free({ country: 'NO', products: [item('100.00')] }))
+  const taxed = { ...quote, totals: { ...quote.totals, taxTotal: '0.01' } }
+  assert.ok(!regimeAgreesWithQuote(decision, taxed).ok)
 })
 
 test('a rate that is no scheme rate, an unmapped rate and missing accounts are refused', () => {

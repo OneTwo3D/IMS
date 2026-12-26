@@ -24,7 +24,7 @@ export async function stampScheme(tx: Prisma.TransactionClient, orderId: string,
   const treatment = quote.treatment! // a complete quote has one
   const decided: EuVatRegimeInput = regimeInputFromQuote({ quote, input, rates: await readRateMappings(tx, quote), accounts: shop.accounts })
   const decision = resolveEuVatRegime(decided)
-  const agreement = regimeAgreesWithQuote(decision, treatment)
+  const agreement = regimeAgreesWithQuote(decision, quote)
   if (!agreement.ok) throw new RegimeDisagrees(decision.kind === 'REFUSE' ? decision.code : 'other_scheme', agreement.reason)
   const outcome = await stampEuVatRegime(tx, orderId, () => decided, now)
   if (outcome.kind !== 'stamped') throw new RegimeDisagrees(outcome.kind, `the scheme of the new order could not be stamped (${outcome.kind})`)

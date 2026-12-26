@@ -3,6 +3,7 @@ import test, { mock } from 'node:test'
 
 import type { BusinessIdFact } from '@/lib/domain/cart/quote/types'
 import type { DepsOptions } from '../helpers/cart-checkout-fixtures'
+import { couponFact } from '../helpers/cart-checkout-fixtures'
 import { completionShop } from '../helpers/cart-completion-world'
 
 /**
@@ -191,6 +192,19 @@ test('the scheme data of a webshop order', { skip }, async (t) => {
     }
   })
 
+  await t.test('a scheme order with no tax at all is completed as the resolver says: no scheme, no IOSS number, no delivery term', async () => {
+    await db.currency.upsert({ where: { code: 'NOK' }, create: { code: 'NOK', name: 'NOK', symbol: 'NOK' }, update: {} })
+    const nok = await db.fxRate.create({ data: { fromCurrency: 'GBP', toCurrency: 'NOK', rate: 13.5, fetchedAt: new Date(), source: 'manual', manualOverride: true } })
+    try {
+      const order = await ordered({ country: 'NO', patch: { codes: ['FREE'] }, deps: { shippingNet: '0.00', coupons: [couponFact(0, 'percent', '100')] } })
+      assert.deepEqual([order.taxForeign.toFixed(2), order.totalForeign.toFixed(2)], ['0.00', '0.00'])
+      assert.deepEqual(schemeData(order), [null, null, null, null, null, null, true])
+      assert.equal((await db.cartCheckout.findFirstOrThrow({ where: { salesOrderId: order.id } })).captureState, null)
+    } finally {
+      await db.fxRate.delete({ where: { id: nok.id } })
+    }
+  })
+
   await t.test('a disagreement is refused at the start, before anything is paid', async () => {
     await onScheme(de!, null)
     try {
@@ -203,24 +217,36 @@ test('the scheme data of a webshop order', { skip }, async (t) => {
     }
   })
 
-  await t.test('a disagreement at completion stops the order: nothing is written, the checkout stays paid and staff are told once', async () => {
+  await t.test('a disagreement at completion stops the order: nothing is written, the checkout stays paid and staff are told once of each reason', async () => {
     const checkout = await paid({ country: 'DE' })
+    const tried = async (hours: number) => {
+      const result = await completeCheckout(checkout.id, new Date(Date.now() + hours * 3_600_000), { provider: checkout.provider })
+      assert.deepEqual(result.ok ? result : result.code, 'failed')
+    }
+    const reasons = async () => (await db.activityLog.findMany({ where: { entityId: checkout.id, action: 'cart_order_regime_disagrees' }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] }))
+      .map((entry) => [entry.level, (entry.metadata as { code?: string }).code])
+    const account = (value: string) => db.setting.update({ where: { key: 'xero_eu_vat_ioss_account' }, data: { value } })
+    const counts = await written()
     await onScheme(de!, null)
     try {
-      const counts = await written()
-      for (const at of [new Date(), new Date(Date.now() + 3_600_000)]) {
-        const result = await completeCheckout(checkout.id, at, { provider: checkout.provider })
-        assert.deepEqual(result.ok ? result : result.code, 'failed')
-      }
+      await tried(0)
+      await tried(2)
+      assert.deepEqual(await reasons(), [['WARNING', 'eu_rated_not_on_scheme']], 'the same reason twice is written once')
+      // Staff put the rate right; now an account is missing.
+      await onScheme(de!, 'IOSS')
+      await account('')
+      await tried(4)
+      await tried(8)
+      assert.deepEqual(await reasons(), [['WARNING', 'eu_rated_not_on_scheme'], ['WARNING', 'vat_account_not_configured']])
       assert.deepEqual(await written(), counts)
       const after = await row(checkout.id)
       assert.deepEqual([after.status, after.lastErrorCode, after.salesOrderId, after.needsAttentionAt !== null, after.captureState], ['PAID', 'regime_disagrees', null, true, null])
       assert.ok(after.frozenInput !== null)
-      const activity = await db.activityLog.findMany({ where: { entityId: checkout.id, action: 'cart_order_regime_disagrees' } })
-      assert.deepEqual(activity.map((entry) => [entry.level, (entry.metadata as { code?: string }).code]), [['WARNING', 'eu_rated_not_on_scheme']])
+      const activity = await db.activityLog.findMany({ where: { entityId: checkout.id } })
       assert.ok(!JSON.stringify(activity).includes('Quillfeather'))
       await db.activityLog.deleteMany({ where: { entityId: checkout.id } })
     } finally {
+      await account('820')
       await onScheme(de!, 'IOSS')
     }
   })

@@ -86,13 +86,16 @@ export function regimeInputFromQuote({ quote, input, rates, accounts }: {
 
 /**
  * Whether the resolver's answer is the quote's scheme. A basket of gift cards only is named after its destination (`eu_ioss`, `voec`) without a
- * judged threshold: no VAT is charged on it, so it is outside the scheme.
+ * judged threshold: no VAT is charged on it, so it is outside the scheme. The same for a scheme quote whose tax is exactly nothing (free goods and
+ * shipping): the VAT rules skip an order without tax, and the order is stamped as they say, with no scheme, as an imported one is.
  */
-export function regimeAgreesWithQuote(decision: EuVatRegimeDecision, treatment: TaxTreatment): { ok: true } | { ok: false; reason: string } {
+export function regimeAgreesWithQuote(decision: EuVatRegimeDecision, quote: CompleteQuote): { ok: true } | { ok: false; reason: string } {
+  const treatment = quote.treatment! // a complete quote has one
   const vouchersOnly = treatment.thresholdCurrency === null && treatment.deliveryTerms === null
+  const untaxed = vouchersOnly || quote.totals.taxTotal === '0.00'
   const expected = {
-    domestic: 'SKIP', export: 'SKIP', eu_business: 'SKIP vat_exempt_b2b', eu_ddp: 'DDP',
-    eu_ioss: vouchersOnly ? 'SKIP' : 'IOSS', voec: vouchersOnly ? 'SKIP' : 'VOEC',
+    domestic: 'SKIP', export: 'SKIP', eu_business: 'SKIP vat_exempt_b2b', eu_ddp: untaxed ? 'SKIP' : 'DDP',
+    eu_ioss: untaxed ? 'SKIP' : 'IOSS', voec: untaxed ? 'SKIP' : 'VOEC',
   }[treatment.scheme]
   if (decision.kind === 'REFUSE') return { ok: false, reason: `the quote says ${treatment.scheme} and the VAT rules refuse (${decision.code}): ${decision.reason}` }
   const answered = decision.kind === 'SCHEME' ? decision.regime : decision.vatExemptB2b ? 'SKIP vat_exempt_b2b' : 'SKIP'
