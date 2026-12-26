@@ -108,15 +108,31 @@ export const RETURN_STATE_TEXTS: Readonly<Record<ReturnStateCode, Readonly<Recor
   },
 }
 
+/** The texts that point at a return address, worded for a case that has none to show. */
+export const RETURN_STATE_TEXTS_WITHOUT_ADDRESS: Readonly<Partial<Record<ReturnStateCode, Readonly<Record<ReturnStateLanguage, string>>>>> = {
+  send_back: {
+    en: 'Your return is approved. Please contact us for the return address and write {rma} on the parcel.',
+    de: 'Ihre Rücksendung ist genehmigt. Bitte erfragen Sie bei uns die Rücksendeadresse und schreiben Sie {rma} auf das Paket.',
+    fr: "Votre retour est accepté. Veuillez nous contacter pour obtenir l'adresse de retour et inscrire {rma} sur le colis.",
+    es: 'Su devolución está aprobada. Póngase en contacto con nosotros para obtener la dirección de devolución y escriba {rma} en el paquete.',
+  },
+}
+
 export function returnStateLanguage(language: string): ReturnStateLanguage {
   const short = language.slice(0, 2).toLowerCase()
   return (RETURN_STATE_LANGUAGES as readonly string[]).includes(short) ? (short as ReturnStateLanguage) : 'en'
 }
 
 /** The customer text of a state. Null when a placeholder it needs has no value: a half-filled sentence is never shown. */
-export function returnStateText(code: ReturnStateCode, language: ReturnStateLanguage, values: { rma?: string; amount?: string | null; date?: string | null } = {}): string | null {
+export function returnStateText(
+  code: ReturnStateCode,
+  language: ReturnStateLanguage,
+  values: { rma?: string; amount?: string | null; date?: string | null } = {},
+  options: { hasReturnAddress?: boolean } = {},
+): string | null {
   let missing = false
-  const filled = RETURN_STATE_TEXTS[code][language].replace(/\{(rma|amount|date)\}/g, (_whole, name: 'rma' | 'amount' | 'date') => {
+  const template = (options.hasReturnAddress === false ? RETURN_STATE_TEXTS_WITHOUT_ADDRESS[code]?.[language] : undefined) ?? RETURN_STATE_TEXTS[code][language]
+  const filled = template.replace(/\{(rma|amount|date)\}/g, (_whole, name: 'rma' | 'amount' | 'date') => {
     const value = values[name]
     if (!value) missing = true
     return value ?? ''

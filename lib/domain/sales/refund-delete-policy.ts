@@ -1,7 +1,7 @@
 import { businessDateYmd } from '@/lib/business-date'
 import { parseBatchDay } from '@/lib/domain/accounting/daily-batch-event-date'
-import { toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
-import { isFullRefundAmount } from '@/lib/domain/sales/refund-thresholds'
+import type { DecimalInput } from '@/lib/domain/math/decimal'
+import { refundLimits } from '@/lib/domain/sales/refund-limits'
 
 /**
  * o3d-ngmt.22: DELETING A REFUND RECORDED IN ERROR. The pure half: the switch, every reason a delete is refused (with the wording an
@@ -36,6 +36,7 @@ export const REFUND_DELETE_REFUSAL_CODES = [
   'accounting_in_flight',
   'accounting_uncertain',
   'accounting_not_queued',
+  'awaiting_payment',
   'accounting_unfinished',
   'journal_unsupported',
   'in_transit_return',
@@ -104,6 +105,10 @@ export const refundDeleteRefusals = {
         ? `Posting of the ${what} is switched off in the accounting settings, so IMS cannot queue the change and the refund is left as it is. Switch it on in the accounting settings and try again.`
         : `IMS could not queue the change to the ${what} (the accounting connector refused it), so the refund is left as it is. Check the accounting settings and the sync page, then try again.`,
   }),
+  awaitingPayment: (): RefundDeleteRefusal => ({
+    code: 'awaiting_payment',
+    message: 'This refund is waiting for its payment. Deleting cannot take back a requested refund; record the payment, or keep the request.',
+  }),
   accountingUnfinished: (): RefundDeleteRefusal => ({
     code: 'accounting_unfinished',
     message: 'This refund\'s accounting is still being queued or needs a retry. Finish or retry it first, then delete the refund.',
@@ -171,10 +176,8 @@ export function refundDispositionAfterDelete(input: {
   remaining: ReadonlyArray<{ totalBase: DecimalInput; totalsBasis: string | null }>
 }): 'NONE' | 'PARTIAL' | 'FULL' | null {
   if (input.remaining.length === 0) return 'NONE'
-  if (!input.remaining.every((refund) => refund.totalsBasis === 'NET')) return null
-  const net = toDecimal(input.orderTotalBase).sub(toDecimal(input.orderTaxBase ?? 0))
-  const orderTotal = net.lt(0) ? toDecimal(0) : net
-  const refunded = input.remaining.reduce((sum, refund) => sum.add(toDecimal(refund.totalBase)), toDecimal(0))
-  if (orderTotal.lte(0)) return refunded.gte(0) ? 'FULL' : 'PARTIAL'
-  return isFullRefundAmount(refunded, orderTotal) ? 'FULL' : 'PARTIAL'
+  const limits = refundLimits({ totalBase: input.orderTotalBase, taxBase: input.orderTaxBase }, input.remaining)
+  if (!limits.allNet) return null
+  if (limits.netOrderTotal <= 0) return limits.refunded >= 0 ? 'FULL' : 'PARTIAL'
+  return limits.wouldBeFull() ? 'FULL' : 'PARTIAL'
 }

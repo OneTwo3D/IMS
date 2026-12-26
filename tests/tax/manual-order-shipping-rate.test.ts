@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { decideManualShippingRate, editSelectedRateId, previewShippingRate, shippingRateDifferenceNote, type ShippingRateCandidate, type ShippingRateLine } from '@/lib/tax/manual-order-shipping-rate'
+import { decideManualShippingRate, editSelectedRateId, previewShippingRate, rescaleGrossAmount, shippingAmountRate, shippingRateDifferenceNote, type ShippingRateCandidate, type ShippingRateLine } from '@/lib/tax/manual-order-shipping-rate'
 
 const rate = (id: string, over: Partial<ShippingRateCandidate> = {}): ShippingRateCandidate =>
   ({ id, name: id, rate: 0.2, accountingTaxType: 'OUTPUT2', reverseCharge: false, countryCode: 'GB', usedFor: 'SALES', active: true, ...over })
@@ -75,3 +75,38 @@ test('a chosen rate on the shipping of a zero-rated export is noted', () => {
   assert.equal(shippingRateDifferenceNote(rates[0], decide({ shippingAmount: 0 }), rates), null)
 })
 
+
+const RATES = [rate('std'), rate('new20'), rate('off', { active: false })]
+const opened = (over: Partial<{ pricesIncludeVat: boolean; taxRateName: string | null; taxRatePercent: number | null }> = {}) =>
+  ({ pricesIncludeVat: true, taxRateName: 'gone', taxRatePercent: 0.2, ...over })
+const basis = (over: Partial<Parameters<typeof shippingAmountRate>[0]> = {}) => shippingAmountRate({ opened: opened(), rates: RATES, ratePicked: false, headerRate: 0.05, ...over })
+
+test('while the stored rate is gone and nothing is picked, a VAT-inclusive shipping figure is at the stored percentage, whatever the goods are', () => {
+  // headerRate is the goods' one shared rate (0.05 or 0.2), or 0 for mixed rates and no rate.
+  for (const headerRate of [0.05, 0.2, 0]) {
+    assert.equal(basis({ headerRate }), 0.2)
+    assert.equal(basis({ headerRate, opened: opened({ taxRateName: 'off' }) }), 0.2)
+    assert.equal(basis({ headerRate, opened: opened({ taxRateName: null }) }), 0.2)
+    assert.equal(basis({ headerRate, opened: opened({ taxRatePercent: 0 }) }), 0)
+  }
+})
+
+test('otherwise the figure is at the header rate: new order, net prices, rate still there, rate picked, nothing stored', () => {
+  assert.equal(basis({ opened: undefined }), 0.05)
+  assert.equal(basis({ opened: opened({ pricesIncludeVat: false }) }), 0.05)
+  assert.equal(basis({ opened: opened({ taxRateName: 'std' }) }), 0.05)
+  assert.equal(basis({ ratePicked: true }), 0.05)
+  assert.equal(basis({ opened: opened({ taxRateName: null, taxRatePercent: 0 }) }), 0.05)
+  assert.equal(basis({ opened: opened({ taxRateName: null, taxRatePercent: null }) }), 0.05)
+})
+
+test('rescaling a gross figure keeps its net, to the cent, and leaves it alone between equal rates', () => {
+  assert.equal(rescaleGrossAmount(5, 0.2, 0.2), 5)
+  assert.equal(rescaleGrossAmount(5, 0.2, 0.05), 4.38)
+  assert.equal(rescaleGrossAmount(5, 0, 0.2), 6)
+  assert.equal(rescaleGrossAmount(5, 0.2, 0), 4.17)
+  // The same arithmetic in any currency: the figure is whatever the order is in.
+  assert.equal(rescaleGrossAmount(1234.56, 0.2, 0.19), 1224.27)
+  // Pick another rate, then go back.
+  assert.equal(rescaleGrossAmount(rescaleGrossAmount(5, 0.2, 0.05), 0.05, 0.2), 5.01)
+})

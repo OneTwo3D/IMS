@@ -7,7 +7,7 @@ import { deriveReturnCaseStage, type StageFacts, type StageLineFacts } from '@/l
 const d = toDecimal
 
 function line(over: Partial<Record<keyof StageLineFacts, unknown>> = {}): StageLineFacts {
-  const base = { route: 'RETURN', approvedQty: 2, stoppedQty: 0, refundedQty: 0, receivedQty: 0, scrappedQty: 0, notArrivedQty: 0, payBeforeGoods: false, ...over }
+  const base = { route: 'RETURN', approvedQty: 2, stoppedQty: 0, refundedQty: 0, receivedQty: 0, scrappedQty: 0, notArrivedQty: 0, payBeforeGoods: false, nothingToPay: false, ...over }
   return {
     route: base.route as StageLineFacts['route'],
     approvedQty: d(base.approvedQty as number),
@@ -17,6 +17,7 @@ function line(over: Partial<Record<keyof StageLineFacts, unknown>> = {}): StageL
     scrappedQty: d(base.scrappedQty as number),
     notArrivedQty: d(base.notArrivedQty as number),
     payBeforeGoods: base.payBeforeGoods as boolean,
+    nothingToPay: base.nothingToPay as boolean,
   }
 }
 
@@ -61,6 +62,9 @@ const TABLE: ReadonlyArray<[string, StageFacts, string]> = [
   ['an amount left after the goods', facts({ lines: [line({ receivedQty: 2, refundedQty: 2 })], amountsOutstanding: true, refunds: [paid] }), 'REFUND_DUE'],
   ['replaced: nothing payable', facts({ replaced: true, lines: [line({ receivedQty: 2 })] }), 'CLOSED:REPLACED'],
   ['replaced but goods still awaited', facts({ replaced: true, lines: [line()] }), 'WAITING_GOODS'],
+  ['nothing to pay: stopped cancel', facts({ lines: [line({ route: 'CANCEL', stoppedQty: 2, nothingToPay: true })] }), 'CLOSED:NO_REFUND'],
+  ['nothing to pay: arrived return', facts({ lines: [line({ receivedQty: 2, nothingToPay: true })] }), 'CLOSED:NO_REFUND'],
+  ['nothing to pay: goods still awaited', facts({ lines: [line({ payBeforeGoods: true, nothingToPay: true })] }), 'WAITING_GOODS'],
   ['not charged', facts({ notCharged: true, lines: [line({ route: 'CANCEL', stoppedQty: 2 })] }), 'CLOSED:NOT_CHARGED'],
   ['approved with nothing on the line and no amount', facts({ lines: [line({ route: null, approvedQty: 0 })] }), 'CLOSED:NO_REFUND'],
 ]

@@ -38,9 +38,10 @@ export async function postedLedgerDocumentsInTx(
   // soft-delete exception (erasure): includes soft-deleted refunds on purpose, a posted credit note is still a ledger document.
   const refunds = await tx.salesOrderRefund.findMany({
     where: { id: { in: refundIds }, OR: [{ accountingCreditNoteId: { not: null } }, { orderId: { in: [...linked] } }] },
-    select: { refundedAt: true },
+    select: { refundedAt: true, settledAt: true },
   })
-  return { orders: posted, refunds: refunds.map((r) => ({ date: r.refundedAt })) }
+  // The credit note of a refund that waited for its payment is dated the day it was paid, which may be in a later financial year than the request.
+  return { orders: posted, refunds: refunds.map((r) => ({ date: r.settledAt ?? r.refundedAt })) }
 }
 
 /**

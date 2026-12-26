@@ -19,6 +19,7 @@
  *
  * `planUnpaidRewrite` is pure (every input is passed in); `rewriteUnpaidOrderFromWc` reads, plans and writes.
  */
+import { returnCaseOrderEditRefusal } from '@/lib/domain/returns/order-edit-guard'
 import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { db } from '@/lib/db'
 import { logActivityInTransaction } from '@/lib/activity-log'
@@ -36,6 +37,7 @@ import type { WcFullOrder } from './types'
 export const WC_ORDER_AMENDMENT_UNPAID_REWRITE_SETTING = 'wc_order_amendment_unpaid_rewrite_enabled'
 
 export type RewriteRefusalCode =
+  | 'RETURN_CASE'
   | 'EDITED_IN_IMS' | 'CURRENCY' | 'FX_RATE' | 'STORE_CREDIT' | 'COUPON' | 'DISCOUNT_MODEL' | 'FEE_LINES' | 'NO_LINES' | 'BAD_LINE' | 'UNMAPPED_LINE'
   | 'UNKNOWN_SKU' | 'TAX_RATE_UNMAPPED' | 'TAX_MISMATCH' | 'TOTAL_MISMATCH' | 'INVOICED' | 'BLOCKED' | 'ALLOCATION'
 
@@ -414,6 +416,12 @@ export async function rewriteUnpaidOrderFromWc(orderId: string, wcOrder: WcFullO
       })
       if (!plan.ok) return { kind: 'refused', code: plan.code, detail: plan.detail }
       if (plan.unchanged) return { kind: 'unchanged' }
+      // A return case points at order lines: asked before the first write, and returned as a refusal so a redelivery does not fail for ever.
+      const caseRefusal = await returnCaseOrderEditRefusal(tx, orderId, {
+        removedLineIds: plan.lines.deleteIds,
+        kept: plan.lines.update.map((line) => ({ lineId: line.lineId, productId: line.data.productId, qty: line.data.qty })),
+      })
+      if (caseRefusal) return { kind: 'refused', code: 'RETURN_CASE', detail: caseRefusal }
 
       // THE WRITE: the same release, in-place line edit and re-reserve as an IMS edit of a confirmed order, with WooCommerce's figures.
       await lockOrderNamedTaxRate(tx, plan.order.taxRateName, headerRateLockOptions([...plan.lines.update.map((l) => l.data.taxRateId), ...plan.lines.create.map((l) => l.taxRateId)], headerRateWasActive))

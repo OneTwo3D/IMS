@@ -8,6 +8,7 @@ import test, { mock } from 'node:test'
 type Reason = { id: string; name: string; sortOrder: number; active: boolean }
 let rows: Reason[] = []
 let refundsUsing: Record<string, number> = {}
+let caseLinesUsing: Record<string, number> = {}
 let nextId = 1
 let allowed = true
 const permissionsAsked: string[] = []
@@ -29,6 +30,7 @@ const dbDouble = {
     },
     delete: async (args: { where: { id: string } }) => { rows = rows.filter((r) => r.id !== args.where.id) },
   },
+  returnCaseLine: { count: async (args: { where: { reasonId: string } }) => caseLinesUsing[args.where.reasonId] ?? 0 },
   salesOrderRefund: { count: async (args: { where: { returnReasonId: string } }) => refundsUsing[args.where.returnReasonId] ?? 0 },
 }
 mock.module('@/lib/db', { namedExports: { db: dbDouble, prisma: dbDouble } })
@@ -46,7 +48,7 @@ mock.module('@/lib/activity-log', { namedExports: { logActivity: async (input: {
 mock.module('next/cache', { namedExports: { revalidatePath: () => undefined } })
 mock.module('next/navigation', { namedExports: { unstable_rethrow: () => undefined } })
 
-const reset = () => { rows = []; refundsUsing = {}; nextId = 1; allowed = true; permissionsAsked.length = 0; activity.length = 0 }
+const reset = () => { rows = []; refundsUsing = {}; caseLinesUsing = {}; nextId = 1; allowed = true; permissionsAsked.length = 0; activity.length = 0 }
 
 test('create, update, list in sort order, and the active filter', async () => {
   reset()
@@ -100,4 +102,13 @@ test('every write needs settings.company, and a denied caller writes nothing', a
   await assert.rejects(deleteReturnReason(seed.item!.id))
   assert.deepEqual(permissionsAsked, ['settings.company', 'settings.company', 'settings.company'])
   assert.deepEqual(rows.map((r) => r.name), ['Seed'])
+})
+
+test('a reason that a return case line uses cannot be deleted either', async () => {
+  reset()
+  const { createReturnReason, deleteReturnReason } = await import('../../app/actions/return-reasons.ts')
+  const onCase = await createReturnReason({ name: 'On a case', sortOrder: 0, active: true })
+  caseLinesUsing[onCase.item!.id] = 1
+  assert.match((await deleteReturnReason(onCase.item!.id)).error ?? '', /used by 1 return case line\. Set it inactive/)
+  assert.ok(rows.some((r) => r.id === onCase.item!.id))
 })

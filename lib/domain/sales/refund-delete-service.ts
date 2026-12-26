@@ -1,3 +1,4 @@
+import { isRefundAwaitingPayment } from '@/lib/domain/sales/refund-payment-hold'
 import { Prisma } from '@/app/generated/prisma/client'
 import { businessDateYmd } from '@/lib/business-date'
 import { parseBatchDay } from '@/lib/domain/accounting/daily-batch-event-date'
@@ -193,6 +194,7 @@ export async function evaluateRefundDeletion(client: RefundDeleteClient, refundI
       accountingCreditNoteId: true,
       accountingCreditNoteConnector: true,
       accountingRetryRequired: true,
+      paymentState: true,
       returnInTransit: true,
       returnCostSplit: true,
       deferralAdjustmentRef: true,
@@ -242,6 +244,8 @@ export async function evaluateRefundDeletion(client: RefundDeleteClient, refundI
   if (refund.returnExpectation !== null || refund.returnInTransit) refusals.push(refundDeleteRefusals.inTransitReturn())
   // A refund that came with an exchange has replacement lines on the order pointing at it: they hold stock and sit on the invoice, so the refund is not taken out from under them.
   if (refund.exchangeLines.length > 0) refusals.push(refundDeleteRefusals.exchangeRefund())
+  // A requested refund is withdrawn by its own step (not built yet), never by a delete: the delete would leave its unposted revenue amount counted.
+  if (isRefundAwaitingPayment(refund)) refusals.push(refundDeleteRefusals.awaitingPayment())
   if (refund.accountingRetryRequired) refusals.push(refundDeleteRefusals.accountingUnfinished())
   if (refund.deferralAdjustmentRef !== null) refusals.push(refundDeleteRefusals.journalUnsupported('revenue through a daily-batch deferral adjustment'))
   if (refund.allocatedReliefAmount !== null && toDecimal(refund.allocatedReliefAmount).gt(0)) refusals.push(refundDeleteRefusals.journalUnsupported('allocated inventory'))

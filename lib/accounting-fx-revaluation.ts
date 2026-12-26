@@ -1,3 +1,4 @@
+import { REFUND_NOT_AWAITING_PAYMENT_WHERE } from '@/lib/domain/sales/refund-payment-hold'
 import { isRegisteredAccountingConnector } from '@/lib/connectors/accounting-registry'
 import { db } from '@/lib/db'
 import { getAccountingSettings, queueAccountingSyncTxWithOutcome, type AccountingSettings, type AccountingEnqueueOutcome } from '@/lib/accounting'
@@ -421,7 +422,8 @@ export const OPEN_RECEIVABLE_ORDER_WHERE = (baseCurrency: string, handPostedInvo
  * back-reference the posting writes) or a hand-posted / operator-asserted credit note (`handPostedLedgerDocumentIds`), neither of which writes it.
  * Netting a refund whose credit note is still queued would revalue less than the ledger's own balance. Exported so the basis is testable.
  */
-export const RECEIVABLE_NETTING_REFUND_WHERE = { deletedAt: null } as const
+// A refund that waits for its payment has reduced nothing in the ledger, so it reduces no receivable (the Xeroom arm below nets every refund it is given).
+export const RECEIVABLE_NETTING_REFUND_WHERE = { deletedAt: null, ...REFUND_NOT_AWAITING_PAYMENT_WHERE }
 
 /**
  * THE DOCUMENTS (by referenceId) OF ONE TYPE THAT REACHED THE LEDGER WITHOUT AN IMS BACK-REFERENCE: a sync row an operator ASSERTED posted, or a

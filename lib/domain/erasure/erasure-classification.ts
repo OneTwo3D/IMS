@@ -94,7 +94,7 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   SalesOrderPaidEvent: { erased: [], notPersonal: ['source'], retained: {} },
   SalesOrderRefund: {
     erased: ['accountingWarning'],
-    notPersonal: ['feeRepaymentAppliedBy', 'creditNoteDuplicateHold', 'deletedById', 'id', 'orderId', 'creditNoteNumber', 'accountingCreditNoteId', 'accountingCreditNoteConnector', 'returnWarehouseId', 'returnReasonId', 'totalsBasis', 'source', 'allocationBasisUnresolved', 'accountingRetrySyncs', 'reversalStagingState', 'returnCostSplit', 'returnShipmentQty', 'deferralAdjustmentRef'],
+    notPersonal: ['feeRepaymentAppliedBy', 'creditNoteDuplicateHold', 'deletedById', 'id', 'orderId', 'creditNoteNumber', 'accountingCreditNoteId', 'accountingCreditNoteConnector', 'returnWarehouseId', 'returnReasonId', 'totalsBasis', 'source', 'allocationBasisUnresolved', 'accountingRetrySyncs', 'reversalStagingState', 'returnCostSplit', 'returnShipmentQty', 'deferralAdjustmentRef', 'paymentState', 'settledBy', 'heldEntries'],
     retained: {
       reason: 'owner decision: the refund reason text is kept',
       deleteReason: 'owner decision (as for the refund reason): the reason an operator gave for deleting a refund is part of the audit record',
@@ -165,8 +165,9 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   // Return cases: the customer's typed reason, the staff note and the refusal text for the customer are erased; ids, quantities, amounts and dates stay.
   // Events hold ids and quantities only (lib/domain/returns/stage.ts). number is `RMA` + the shop order number: it names an order, not a person.
   ReturnCase: {
-    erased: ['customerNote', 'staffNote', 'customerReason'],
-    notPersonal: ['id', 'number', 'orderId', 'decidedById', 'replacementOrderId', 'idempotencyKey', 'requestFingerprint', 'externalRequestKey'],
+    // requestFingerprint is a hash over the typed notes.
+    erased: ['customerNote', 'staffNote', 'customerReason', 'requestFingerprint'],
+    notPersonal: ['id', 'number', 'orderId', 'decidedById', 'replacementOrderId', 'idempotencyKey', 'externalRequestKey'],
     retained: {},
   },
   ReturnCaseLine: { erased: [], notPersonal: ['id', 'caseId', 'salesOrderLineId', 'componentProductId', 'reasonId'], retained: {} },

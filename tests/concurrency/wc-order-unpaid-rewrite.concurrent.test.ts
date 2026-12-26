@@ -709,3 +709,28 @@ test('[rewrite] a refund waiting for its accounting: the rewrite is skipped to b
   refundWaiting = false
   assert.equal((await f.rewriteMod.rewriteUnpaidOrderFromWc(f.orderId, f.payload({ specs: [{ id: 1, sku: a, qty: 3, unit: 10 }], at: T3 }) as never, null)).kind, 'rewritten')
 })
+
+test('[rewrite] a return case on a line WooCommerce removed: refused with the case number, nothing written, and a redelivery is refused again rather than failing', { skip }, async (t) => {
+  const f = await fixture(t)
+  const a = await f.makeProduct('A')
+  const b = await f.makeProduct('B')
+  await f.setSwitch(SW.divergence, true)
+  await f.setSwitch(SW.write, false)
+  await f.setSwitch(SW.rewrite, true)
+  await f.deliver({ specs: [{ id: 1, sku: a, qty: 2, unit: 10 }, { id: 2, sku: b, qty: 1, unit: 5 }], at: T1 })
+  const held = (await f.lines()).find((line) => line.externalLineItemId === 2)!
+  const tag = randomUUID()
+  const row = await f.db.returnCase.create({ data: { number: `RMA-ZZ-${tag}`, orderId: f.orderId, kind: 'RETURN', source: 'SUPPORT', receivedAt: new Date(), idempotencyKey: tag, requestFingerprint: tag, lines: { create: [{ salesOrderLineId: held.id, requestedQty: '1' }] } } })
+  try {
+    const removed = { specs: [{ id: 1, sku: a, qty: 2, unit: 10 }], at: T2 }
+    const out = await f.rewriteMod.rewriteUnpaidOrderFromWc(f.orderId, f.payload(removed) as never, null)
+    assert.equal(out.kind, 'refused')
+    assert.deepEqual([out.kind === 'refused' && out.code, out.kind === 'refused' && out.detail.includes(row.number)], ['RETURN_CASE', true])
+    await f.deliver(removed)
+    await f.deliver({ ...removed, at: T3 })
+    assert.equal((await f.lines()).length, 2)
+    assert.equal(await f.rewrittenCount(), 0)
+  } finally {
+    await f.db.returnCase.deleteMany({ where: { id: row.id } })
+  }
+})

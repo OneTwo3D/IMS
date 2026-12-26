@@ -6,6 +6,7 @@ import { warrantyStampAfterEdit } from '@/lib/domain/accounting/warranty-coupons
 import { findDurableShadowRecords } from '@/lib/domain/outbound-shadow/durable-evidence'
 import { HELD_SHADOW_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
 import { businessDateYmd } from '@/lib/business-date'
+import { REFUND_AWAITING_PAYMENT_MESSAGE, isRefundAwaitingPayment, refundPaymentHold, wasRefundHeldForPayment } from '@/lib/domain/sales/refund-payment-hold'
 import { creditNoteDocumentDay, originalSalesInvoiceDay, readCreditNoteDocumentDay, salesInvoiceUpdateDateDecision } from '@/lib/domain/accounting/document-date'
 import { readPostedSalesInvoiceDate } from '@/lib/domain/accounting/posted-invoice-date'
 import { assertNoPendingDeletion, pendingDeletionError, PendingDocumentDeletionError } from '@/lib/domain/accounting/document-delete-pending'
@@ -165,6 +166,7 @@ import {
 import { NO_TAX_TYPE, connectorEmitsDiscount, connectorEmitsShipping, droppedExtraMapping, findSalesDocumentTaxTypeProblems, isNoTaxType } from '@/lib/domain/accounting/sales-document-tax-types'
 import { describeAllocationAttempt } from '@/lib/domain/sales/allocation-activity'
 import { matchContinuedOrderLines } from '@/lib/domain/sales/order-edit-lines'
+import { returnCaseOrderEditRefusal } from '@/lib/domain/returns/order-edit-guard'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
 import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import {
@@ -1999,6 +2001,15 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       })
       if (moneyRefusal) return { error: moneyRefusal } as const
 
+      // A RETURN CASE points at order lines. Asked before anything is written (a refusal here commits an empty transaction): a draft replaces every line, a confirmed order keeps the ones that continue.
+      const linesBefore = await tx.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true }, orderBy: { id: 'asc' } })
+      const staying = isDraft ? input.lines.map(() => null) : matchContinuedOrderLines(linesBefore, input.lines)
+      const caseRefusal = await returnCaseOrderEditRefusal(tx, id, {
+        removedLineIds: linesBefore.filter((line) => !staying.includes(line.id)).map((line) => line.id),
+        kept: staying.flatMap((lineId, index) => (lineId === null ? [] : [{ lineId, productId: lineData[index]!.productId ?? null, qty: lineData[index]!.qty as never }])),
+      })
+      if (caseRefusal) return { error: caseRefusal } as const
+
       // Same locks as create: the rates the order rests on (lines and the header's named rate), then the customer link.
       await lockOrderNamedTaxRate(tx, prepared.taxRateName, { lineRateIds: lineData.map((l) => l.taxRateId), allowMissing: prepared.orderDefaultRate === null })
       await resolveLinesTaxRates(tx, lineData)
@@ -3531,6 +3542,8 @@ async function readRefundCreditNoteRows(refundId: string) {
  */
 async function queueMissingRefundCreditNote(refundId: string, accountingSettings: AccountingSettings, creditNotePostingEnabled: boolean): Promise<string | null> {
   if (!creditNotePostingEnabled) return null
+  // A refund that waits for its payment owes no credit note yet.
+  if (await refundPaymentHold(db, refundId)) return null
   const refund = await db.salesOrderRefund.findUnique({ where: { id: refundId }, select: { accountingCreditNoteId: true } })
   if (refund?.accountingCreditNoteId) return null
   if ((await readRefundCreditNoteRows(refundId)).length > 0) {
@@ -3627,7 +3640,13 @@ async function queueRefundAccountingActions(input: {
     referenceType: 'SalesOrderRefund',
     referenceId: input.refundId,
   }
-  const ledger = await openRefundAccountingObligationLedger([creditNote, ...input.accountingSyncs], {
+  // A REFUND THAT WAITS FOR ITS PAYMENT queues no credit note: only what is in `accountingSyncs` (its allocation journal) goes out, and the credit
+  // note is not an obligation of this hand-off. Its revenue journal is not in the list at all: it is held on the refund until settleRefund.
+  const paymentState = await db.salesOrderRefund.findUnique({ where: { id: input.refundId }, select: { paymentState: true, heldEntries: true } })
+  const awaitingPayment = paymentState != null && isRefundAwaitingPayment(paymentState)
+  // Once paid, the two entries that waited go out TOGETHER, in one transaction (only one of them would leave Sales too high or too low).
+  const together = paymentState != null && wasRefundHeldForPayment(paymentState) && !awaitingPayment
+  const ledger = await openRefundAccountingObligationLedger([...(awaitingPayment ? [] : [creditNote]), ...input.accountingSyncs], {
     // o3d-j625 — THE LEDGER'S PIN IS THE CHART'S CONNECTOR, NOT A THIRD READ OF THE SAME QUESTION.
     //
     // This used to call `getActiveAccountingConnectorInfo()`, which made the hand-off resolve the active
@@ -3644,78 +3663,14 @@ async function queueRefundAccountingActions(input: {
     isTypeEnabledFor: isAccountingSyncTypeEnabledFor,
   })
 
-  // THE COUPON DISCOUNT SHAPE of the order's invoice (queued, held or posted): a credit note takes it. With the new shape each refunded line hands back its share of the coupon discount (planRefundCouponShares),
-  // which the connector returns on the invoice's discount account at the line's own tax type, the document's total and tax unchanged. An invoice shape that cannot be established refuses the credit note (below).
-  const couponShape = await resolveOrderCouponShape(db, input.orderId)
-  // Plan and fix each line's share as one unit under a per-order lock (lib/domain/sales/refund-coupon-shares.ts): later refunds of the line, and a retry of this one, take the share from the stored amount, and the credit note
-  // is built from what is STORED afterwards, never from this attempt's in-memory share. The shares of earlier refunds this one relied on are stored in the same step.
-  const couponShares = couponShape.shape === 'new'
-    ? await planAndStoreRefundCouponShares(db as unknown as Parameters<typeof planAndStoreRefundCouponShares>[0], { orderId: input.orderId, refundId: input.refundId, lines: input.lines, inBaseCurrency: orderForCN?.currency === baseCurrency })
-    : new Map<string, import('@/lib/domain/math/decimal').Decimal>()
-
-  const builtCreditNotePayload: Record<string, unknown> = {
-    creditNoteNumber: input.creditNoteNumber ?? undefined,
-    contactName: cnContactName,
-    contactEmail: orderForCN?.customer?.email ?? undefined,
-    date: refundDocumentDay ?? creditNoteDocumentDay(new Date()),
-    currency: orderForCN?.currency ?? baseCurrency,
-    reference: input.externalOrderNumber ?? undefined,
-    // o3d-hqvrp.389, behind `xero_round_to_order_total_enabled`: a credit note that FULLY reverses the invoice (a chargeback, or the one refund of an order now fully refunded) carries
-    // the order total the invoice was POSTED with (read from the invoice's own sync row, not the setting's value now), so the connector posts the same Rounding line and the credit note matches the invoice it clears. A partial refund never does.
-    ...(await fullReversalOrderTotal(db, input.orderId, orderForCN, input.refundId)),
-    lines: input.lines.map((line) => ({
-      // Never sent: ties this posted line to its refund line so the credit-note PDF can read that line's frozen VAT rate (a description cannot: it may be blank or repeated).
-      refundLineId: line.id,
-      // Never sent: the rate of the tax code this line posts under (the ledger's own calculation), frozen here so the PDF prints exactly the VAT the posting produces. Absent when the code maps to no single rate: the PDF is then refused, not guessed.
-      ...((): { taxRatePosted?: number } => {
-        const code = creditNoteTaxTypeOf(line)
-        const priced = code ? priceSnapshottedTaxIdentity({ accountingTaxType: code, rateByTaxType: salesRateByTaxType, label: 'credit note line' }) : null
-        return priced?.ok ? { taxRatePosted: priced.rate.toNumber() } : {}
-      })(),
-      description: line.description || 'Refund line',
-      quantity: line.qty > 0 ? line.qty : 1,
-      unitAmount: creditNoteLinePricing(line, orderForCN?.currency === baseCurrency).unitAmount,
-      // Never changes what the line credits: the coupon discount this line hands back (new invoice shape only), returned by the connector on the discount account.
-      ...(couponShares.has(line.id) ? { couponDiscountShare: couponShares.get(line.id)!.toNumber() } : {}),
-      accountCode: line.lineKind === 'shipping'
-        ? (settings.shippingAccount || settings.salesAccount)
-        : line.lineKind === 'discount'
-          ? (settings.discountAccount || settings.salesAccount)
-          : settings.salesAccount,
-      // Post under the tax identity SNAPSHOTTED at refund creation (o3d-w00) — the rate the invoice
-      // actually validated — instead of re-predicting it from the order default here, which mis-taxed
-      // deactivated-rate/reverse-charge/mixed-rate refunds. Fall back to the old prediction only for
-      // legacy rows with no snapshot (created before the column existed).
-      taxType: creditNoteTaxTypeOf(line) ?? undefined,
-      // The rate this code can be traced to (never sent): the order line's own rate when the code is its code, else the order-default rate when it is that code's. Checked by the enqueue guard
-      // (lib/tax/retired-tax-code-guard.ts); absent for a swapped or snapshot-only code, which the guard refuses only if a re-key retired it.
-      ...((): Record<string, string> => {
-        const code = creditNoteTaxTypeOf(line) ?? undefined
-        const own = orderForCN?.lines.find((ol) => ol.id === line.lineId)
-        // The order line's own rate when the code is its derivation (a sales goods line), else the order-default rate when the code is that rate's own code (plain); never a rate the code cannot be traced to.
-        if (own?.taxRateId && (code === undefined || own.taxRate?.accountingTaxType == null || code === taxTypeForBasis('sales_line', { baseTaxType: own.taxRate.accountingTaxType, reverseCharge: own.taxRate.reverseCharge, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType }))) return rateBinding(own.taxRateId, 'sales_line')
-        return code === undefined || code === cnTaxRate?.accountingTaxType ? rateBinding(cnTaxRate?.id, 'plain') : {}
-      })(),
-    })),
-    // Every stored refund line is NET (o3d-w00): the WooCommerce monetary-only refund — the one caller
-    // that had a gross amount — is now netted at source, so this correctly grosses every line up.
-    lineAmountsIncludeTax: false,
-    currencyRateToBase: usableStoredFxRate(input.refundFxRate)?.toNumber(),
-    // The shape this credit note is built in, recorded on it (like the invoice's stamp) with the account the discount returns to.
-    ...(couponShape.shape === 'new' ? { [COUPON_DISCOUNT_PAYLOAD_KEY]: true, discountAccountCode: couponShape.discountAccountCode } : {}),
-  }
-
   // The one enqueue of this hand-off's credit-note row (the treated, plain or REFUSED payload alike).
   // o3d-j625: every `accountCode` below is `settings.*`, so the row is routed by the same resolution
   // those codes came from. Where the chart's connector has since been retired the enqueue refuses,
   // which the ledger records as an unmet obligation — `accountingRetryRequired` stays set and the
   // caller reports the warning — instead of committing a credit note to books it does not describe.
-  const sendCreditNoteRow = async (payload: Record<string, unknown>) => await queueAccountingSync({
-    ...creditNote,
-    idempotencyKey: `sales-order-refund:${input.refundId}:credit-note`,
-    chartConnector: settings.connector,
-    payload,
-  })
+  const sendCreditNoteRow = async (payload: Record<string, unknown>) => await queueAccountingSync({ ...creditNote, idempotencyKey: `sales-order-refund:${input.refundId}:credit-note`, chartConnector: settings.connector, payload })
+  // The same row inside a transaction: a rate-182 hold's, and a paid refund's (queued beside its held revenue entry).
+  const sendCreditNoteRowInTx = async (payload: Record<string, unknown>, tx: Prisma.TransactionClient) => await queueAccountingSyncTxWithOutcome(tx, { ...creditNote, idempotencyKey: `sales-order-refund:${input.refundId}:credit-note`, chartConnector: settings.connector, payload })
   const uncheckedVatReason = 'The credit note was not queued: credit note posting was switched on while this refund was being recorded, so its VAT was not checked against the invoice. Use Retry Accounting to check and queue it.'
   const recordUncheckedVat = async () => {
     await logActivity({ entityType: 'SALES_ORDER', entityId: input.orderId, action: 'refund_credit_note_vat_unchecked', tag: 'accounting', level: 'WARNING', description: uncheckedVatReason, metadata: { refundId: input.refundId } })
@@ -3723,150 +3678,233 @@ async function queueRefundAccountingActions(input: {
   }
   // The ONE way the credit-note row is queued here. With the posted-VAT fence skipped nothing is sent, whatever the settings say by now. They are read once more at the point a row would have been queued:
   // switched on since the ledger's own reading, the credit note is owed, so the outcome is a refusal (the obligation stays unmet and Retry Accounting picks it up), never the no-op that settles it.
-  const enqueueCreditNoteRow = async (payload: Record<string, unknown>): Promise<AccountingEnqueueOutcome> => {
-    if (!input.creditNoteFenceSkipped) return await sendCreditNoteRow(payload)
+  const enqueueCreditNoteRow = async (payload: Record<string, unknown>, tx: Prisma.TransactionClient | null = null): Promise<AccountingEnqueueOutcome> => {
+    if (!input.creditNoteFenceSkipped) return tx ? await sendCreditNoteRowInTx(payload, tx) : await sendCreditNoteRow(payload)
     if (settings.connector && await isAccountingSyncTypeEnabledFor(settings.connector, 'CREDIT_NOTE')) {
       await recordUncheckedVat()
       return { queued: false, reason: 'refused', connector: settings.connector }
     }
     return { queued: false, reason: 'not-configured', connector: settings.connector }
   }
-  const switchedOnAfterFenceSkipped = input.creditNoteFenceSkipped === true && ledger.willPost('CREDIT_NOTE')
 
-  // IOSS credit notes (behind the Sales Invoices switch): a credit note on an order stamped as an IOSS/VOEC/DDP scheme order is rebuilt on the stamped regime. Off, nothing is read and the payload above is queued exactly as built.
-  // The accounts are the ones read ONCE above for this very payload.
-  const treatedOutcome: TreatedCreditNoteOutcome = switchedOnAfterFenceSkipped
-    ? { kind: 'refused', reason: uncheckedVatReason }
-    : couponShape.shape === 'unresolved'
-    // Nothing is read or queued: the obligation stays unmet and a retry after the invoice rows are settled rebuilds the credit note.
-    ? { kind: 'refused', reason: couponShapeUnresolvedRefusal('The credit note', couponShape.reason) }
-    : await treatCreditNotePayload({
-    refundId: input.refundId,
-    orderId: input.orderId,
-    payload: builtCreditNotePayload,
-    refundLineIds: input.lines.map((line) => line.id),
-    connector: settings.connector,
-    accounts: { ioss: settings.euVatIossAccount ?? null, ddp: settings.euVatDdpAccount ?? null, fee: settings.euFeeAccount ?? null, rounding: settings.roundingDifferenceAccount ?? null },
-    now: new Date(),
-    // The hold queues its REFUSED row through the very enqueue below (same key, same chart pin), inside the hold's own transaction, so no stamp or count exists without the row.
-    enqueueHeldRow: (reason) => enqueueCreditNoteRow(refusedCreditNotePayload({ creditNoteNumber: builtCreditNotePayload.creditNoteNumber, currency: builtCreditNotePayload.currency, reference: builtCreditNotePayload.reference, date: builtCreditNotePayload.date, refundId: input.refundId, orderId: input.orderId, lines: builtCreditNotePayload.lines, reason })),
-  })
-  // An EU scheme (IOSS/VOEC/DDP) credit note takes the coupon-discount shape like any other: the treatment retypes every goods line onto the scheme's zero-rated type and adds its VAT line (NONE), and keeps each line's
-  // `couponDiscountShare`, so the connector returns the share on the discount account at that same zero-rated type with an explicit TaxAmount of 0 (lib/connectors/xero/coupon-discount-lines.ts). The tax per tax type is
-  // that of the netted scheme credit note (nothing on the scheme type, the refund's VAT on the VAT line), and the total is the refund's, checked by the treatment before the split.
-  const creditNoteTreatment: TreatedCreditNoteOutcome = treatedOutcome
-  if (creditNoteTreatment.kind === 'held' || creditNoteTreatment.kind === 'hold_conflict' || creditNoteTreatment.kind === 'hold_handled') {
-    // The refused row IS the hand-off's credit note (queued, or not: then the obligation stays unmet and a retry holds it again).
-    ledger.account(creditNote, creditNoteTreatment.outcome)
-  } else if (creditNoteTreatment.kind === 'refused' && creditNoteTreatment.code !== 'hand_post') {
-    // Nothing is queued and the obligation stays unmet: the refund stays marked for retry, and a retry after the cause is fixed rebuilds the credit note.
-    if (switchedOnAfterFenceSkipped) {
-      await recordUncheckedVat()
-    } else {
-      await recordCreditNoteTreatmentRefusal({ orderId: input.orderId, refundId: input.refundId, reason: creditNoteTreatment.reason })
+  // THE COUPON DISCOUNT SHAPE of the order's invoice (queued, held or posted): a credit note takes it. With the new shape each refunded line hands back its share of the coupon discount (planRefundCouponShares),
+  // which the connector returns on the invoice's discount account at the line's own tax type, the document's total and tax unchanged. An invoice shape that cannot be established refuses the credit note (below).
+  const handOffCreditNote = async () => {
+    const couponShape = await resolveOrderCouponShape(db, input.orderId)
+    // Plan and fix each line's share as one unit under a per-order lock (lib/domain/sales/refund-coupon-shares.ts): later refunds of the line, and a retry of this one, take the share from the stored amount, and the credit note
+    // is built from what is STORED afterwards, never from this attempt's in-memory share. The shares of earlier refunds this one relied on are stored in the same step.
+    const couponShares = couponShape.shape === 'new'
+      ? await planAndStoreRefundCouponShares(db as unknown as Parameters<typeof planAndStoreRefundCouponShares>[0], { orderId: input.orderId, refundId: input.refundId, lines: input.lines, inBaseCurrency: orderForCN?.currency === baseCurrency })
+      : new Map<string, import('@/lib/domain/math/decimal').Decimal>()
+
+    const builtCreditNotePayload: Record<string, unknown> = {
+      creditNoteNumber: input.creditNoteNumber ?? undefined,
+      contactName: cnContactName,
+      contactEmail: orderForCN?.customer?.email ?? undefined,
+      date: refundDocumentDay ?? creditNoteDocumentDay(new Date()),
+      currency: orderForCN?.currency ?? baseCurrency,
+      reference: input.externalOrderNumber ?? undefined,
+      // o3d-hqvrp.389, behind `xero_round_to_order_total_enabled`: a credit note that FULLY reverses the invoice (a chargeback, or the one refund of an order now fully refunded) carries
+      // the order total the invoice was POSTED with (read from the invoice's own sync row, not the setting's value now), so the connector posts the same Rounding line and the credit note matches the invoice it clears. A partial refund never does.
+      ...(await fullReversalOrderTotal(db, input.orderId, orderForCN, input.refundId)),
+      lines: input.lines.map((line) => ({
+        // Never sent: ties this posted line to its refund line so the credit-note PDF can read that line's frozen VAT rate (a description cannot: it may be blank or repeated).
+        refundLineId: line.id,
+        // Never sent: the rate of the tax code this line posts under (the ledger's own calculation), frozen here so the PDF prints exactly the VAT the posting produces. Absent when the code maps to no single rate: the PDF is then refused, not guessed.
+        ...((): { taxRatePosted?: number } => {
+          const code = creditNoteTaxTypeOf(line)
+          const priced = code ? priceSnapshottedTaxIdentity({ accountingTaxType: code, rateByTaxType: salesRateByTaxType, label: 'credit note line' }) : null
+          return priced?.ok ? { taxRatePosted: priced.rate.toNumber() } : {}
+        })(),
+        description: line.description || 'Refund line',
+        quantity: line.qty > 0 ? line.qty : 1,
+        unitAmount: creditNoteLinePricing(line, orderForCN?.currency === baseCurrency).unitAmount,
+        // Never changes what the line credits: the coupon discount this line hands back (new invoice shape only), returned by the connector on the discount account.
+        ...(couponShares.has(line.id) ? { couponDiscountShare: couponShares.get(line.id)!.toNumber() } : {}),
+        accountCode: line.lineKind === 'shipping'
+          ? (settings.shippingAccount || settings.salesAccount)
+          : line.lineKind === 'discount'
+            ? (settings.discountAccount || settings.salesAccount)
+            : settings.salesAccount,
+        // Post under the tax identity SNAPSHOTTED at refund creation (o3d-w00) — the rate the invoice
+        // actually validated — instead of re-predicting it from the order default here, which mis-taxed
+        // deactivated-rate/reverse-charge/mixed-rate refunds. Fall back to the old prediction only for
+        // legacy rows with no snapshot (created before the column existed).
+        taxType: creditNoteTaxTypeOf(line) ?? undefined,
+        // The rate this code can be traced to (never sent): the order line's own rate when the code is its code, else the order-default rate when it is that code's. Checked by the enqueue guard
+        // (lib/tax/retired-tax-code-guard.ts); absent for a swapped or snapshot-only code, which the guard refuses only if a re-key retired it.
+        ...((): Record<string, string> => {
+          const code = creditNoteTaxTypeOf(line) ?? undefined
+          const own = orderForCN?.lines.find((ol) => ol.id === line.lineId)
+          // The order line's own rate when the code is its derivation (a sales goods line), else the order-default rate when the code is that rate's own code (plain); never a rate the code cannot be traced to.
+          if (own?.taxRateId && (code === undefined || own.taxRate?.accountingTaxType == null || code === taxTypeForBasis('sales_line', { baseTaxType: own.taxRate.accountingTaxType, reverseCharge: own.taxRate.reverseCharge, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType }))) return rateBinding(own.taxRateId, 'sales_line')
+          return code === undefined || code === cnTaxRate?.accountingTaxType ? rateBinding(cnTaxRate?.id, 'plain') : {}
+        })(),
+      })),
+      // Every stored refund line is NET (o3d-w00): the WooCommerce monetary-only refund — the one caller
+      // that had a gross amount — is now netted at source, so this correctly grosses every line up.
+      lineAmountsIncludeTax: false,
+      currencyRateToBase: usableStoredFxRate(input.refundFxRate)?.toNumber(),
+      // The shape this credit note is built in, recorded on it (like the invoice's stamp) with the account the discount returns to.
+      ...(couponShape.shape === 'new' ? { [COUPON_DISCOUNT_PAYLOAD_KEY]: true, discountAccountCode: couponShape.discountAccountCode } : {}),
     }
-    ledger.account(creditNote, { queued: false, reason: 'refused', connector: settings.connector })
-  } else {
-    ledger.account(creditNote, await enqueueCreditNoteRow(
-      creditNoteTreatment.kind === 'treated'
+
+    const switchedOnAfterFenceSkipped = input.creditNoteFenceSkipped === true && ledger.willPost('CREDIT_NOTE')
+
+    // IOSS credit notes (behind the Sales Invoices switch): a credit note on an order stamped as an IOSS/VOEC/DDP scheme order is rebuilt on the stamped regime. Off, nothing is read and the payload above is queued exactly as built.
+    // The accounts are the ones read ONCE above for this very payload.
+    const treatedOutcome: TreatedCreditNoteOutcome = switchedOnAfterFenceSkipped
+      ? { kind: 'refused', reason: uncheckedVatReason }
+      : couponShape.shape === 'unresolved'
+      // Nothing is read or queued: the obligation stays unmet and a retry after the invoice rows are settled rebuilds the credit note.
+      ? { kind: 'refused', reason: couponShapeUnresolvedRefusal('The credit note', couponShape.reason) }
+      : await treatCreditNotePayload({
+      refundId: input.refundId,
+      orderId: input.orderId,
+      payload: builtCreditNotePayload,
+      refundLineIds: input.lines.map((line) => line.id),
+      connector: settings.connector,
+      accounts: { ioss: settings.euVatIossAccount ?? null, ddp: settings.euVatDdpAccount ?? null, fee: settings.euFeeAccount ?? null, rounding: settings.roundingDifferenceAccount ?? null },
+      now: new Date(),
+      // The hold queues its REFUSED row through the very enqueue below (same key, same chart pin), inside the hold's own transaction, so no stamp or count exists without the row.
+      enqueueHeldRow: (reason) => enqueueCreditNoteRow(refusedCreditNotePayload({ creditNoteNumber: builtCreditNotePayload.creditNoteNumber, currency: builtCreditNotePayload.currency, reference: builtCreditNotePayload.reference, date: builtCreditNotePayload.date, refundId: input.refundId, orderId: input.orderId, lines: builtCreditNotePayload.lines, reason })),
+    })
+    // An EU scheme (IOSS/VOEC/DDP) credit note takes the coupon-discount shape like any other: the treatment retypes every goods line onto the scheme's zero-rated type and adds its VAT line (NONE), and keeps each line's
+    // `couponDiscountShare`, so the connector returns the share on the discount account at that same zero-rated type with an explicit TaxAmount of 0 (lib/connectors/xero/coupon-discount-lines.ts). The tax per tax type is
+    // that of the netted scheme credit note (nothing on the scheme type, the refund's VAT on the VAT line), and the total is the refund's, checked by the treatment before the split.
+    const creditNoteTreatment: TreatedCreditNoteOutcome = treatedOutcome
+    if (creditNoteTreatment.kind === 'held' || creditNoteTreatment.kind === 'hold_conflict' || creditNoteTreatment.kind === 'hold_handled') {
+      // The refused row IS the hand-off's credit note (queued, or not: then the obligation stays unmet and a retry holds it again).
+      ledger.account(creditNote, creditNoteTreatment.outcome)
+    } else if (creditNoteTreatment.kind === 'refused' && creditNoteTreatment.code !== 'hand_post') {
+      // Nothing is queued and the obligation stays unmet: the refund stays marked for retry, and a retry after the cause is fixed rebuilds the credit note.
+      if (switchedOnAfterFenceSkipped) {
+        await recordUncheckedVat()
+      } else {
+        await recordCreditNoteTreatmentRefusal({ orderId: input.orderId, refundId: input.refundId, reason: creditNoteTreatment.reason })
+      }
+      ledger.account(creditNote, { queued: false, reason: 'refused', connector: settings.connector })
+    } else {
+      preparedCreditNote = creditNoteTreatment.kind === 'treated'
         ? creditNoteTreatment.payload
         : creditNoteTreatment.kind === 'refused'
           ? refusedCreditNotePayload({ creditNoteNumber: builtCreditNotePayload.creditNoteNumber, currency: builtCreditNotePayload.currency, reference: builtCreditNotePayload.reference, date: builtCreditNotePayload.date, refundId: input.refundId, orderId: input.orderId, lines: builtCreditNotePayload.lines, reason: creditNoteTreatment.reason })
-          : builtCreditNotePayload,
-    ))
-  }
-
-  for (const sync of input.accountingSyncs) {
-    // o3d-j625 r2 (Codex HIGH 2) — A REQUEST THAT CANNOT NAME ITS CHART IS REFUSED HERE, NOT ROUTED.
-    //
-    // Every request THIS build stages carries `chartConnector` — an id, or `null` for "nothing was
-    // switched on when the codes were read". Absent is the third state and it means only one thing: the
-    // request was persisted to `accountingRetrySyncs` before the field existed, so nothing knows which
-    // connector's account codes are in its payload. Both substitutes are wrong — resolving the active
-    // connector is the defect o3d-j625 closes, and `null` would claim the codes were the empty defaults
-    // when they were not (and `not-configured` is the one no-op the obligation ledger may settle with).
-    //
-    // So it is accounted as REFUSED without being handed to an enqueue: nothing is written, the
-    // obligation stays unmet, `ledger.settle()` throws, `accountingRetryRequired` stays set, and the
-    // record below tells an operator what has to be decided by hand.
-    if (sync.chartConnector === undefined) {
-      await logActivity({
-        entityType: 'SALES_ORDER',
-        entityId: input.orderId,
-        action: 'refund_accounting_replay_unchartered',
-        tag: 'accounting',
-        level: 'WARNING',
-        description:
-          withLedgerCheck(`NOTHING WAS QUEUED. The staged ${sync.type} for refund ${input.refundId} was persisted before `
-          + 'IMS recorded which accounting connector a staged journal’s account codes came from, so its '
-          + 'chart cannot be established and routing it by whatever connector is active now could post '
-          + 'one ledger’s codes into the other’s books. This posting is still OUTSTANDING: check '
-          + 'whether it already posted, and if not raise it by hand from the refund’s own snapshots.'),
-        metadata: { refundId: input.refundId, type: sync.type, referenceId: sync.referenceId },
-      }).catch(() => { /* the refusal below is what the ledger acts on; logging must not throw */ })
-      ledger.account(sync, { queued: false, reason: 'refused', connector: null })
-      continue
-    }
-    // Bound OUTSIDE the transaction callback below: TypeScript discards the narrowing above once the
-    // property is read inside a closure, and the point of the guard is that the three states are
-    // distinguished exactly once.
-    const chartConnector: AccountingConnectorId | null = sync.chartConnector
-    if (sync.type === 'COGS_REVERSAL') {
-      // r8: the WHOLE answer, not a bare boolean — see queueAccountingSyncTxWithOutcome. The default
-      // is a refusal because an obligation whose enqueue never answered is owed, not settled; it is
-      // unreachable while the transaction either assigns or throws.
-      let outcomeInTx: AccountingEnqueueOutcome = { queued: false, reason: 'refused', connector: null }
-      // bcz9.4: queue the COGS_REVERSAL journal and record its COGS subledger row in
-      // ONE transaction. Recording at queue time (not at refund staging) guarantees the
-      // negative ledger row exists only once the GL reversal is durably queued, so the
-      // daily-batch COGS reconciliation can't sweep a not-yet-queued reversal as rounding
-      // and then double-count it when a retry posts the real journal (Codex PR #353 F5).
-      // Idempotent on the sync key, so initial + retry record exactly once.
-      await db.$transaction(async (tx) => {
-        // o3d-3zgy: the order row lock comes FIRST, before anything else this transaction touches.
-        // queueAccountingSyncTx writes inside our transaction so it cannot take the lock itself
-        // (doing so would take it after any stock locks and invert the ordering allocation-service
-        // establishes), which left this enqueue racing a hard delete of the same order — the
-        // o3d-hrak race, still open through this path. Hoisting it here serialises the two.
-        await lockSalesOrder(tx, input.orderId)
-        // Record based on the queue's OWN decision (not a separate settings recheck) so
-        // a connector/setting flip between the two can't desync queue vs ledger (Codex).
-        // r8: the adapter, which carries out the connector the enqueue itself resolved — the one the
-        // row is written under — so the ledger can apply the same pinned-connector check it applies
-        // to every facade answer. `queued` is the identical boolean the other call sites read, so the
-        // COGS subledger row is still recorded on the queue's OWN decision.
-        // o3d-j625 r2: `chartConnector` restated rather than left inside the spread — the staged
-        // request's own value (staging's chart read, possibly days old), never this hand-off's
-        // `settings.connector`. Named as an own property so the o3d-j625 census can see this site.
-        // The connector PIN is passed too (rjh93): the adapter takes one, and omitting it left the lock-held ledger fence
-        // and the "does the pinned connector still post this type" verdict off for this one type while every other
-        // pinned caller has them. Pinned to the chart the staged codes came from (or the request's own pin, which the
-        // enqueue refuses if it disagrees with the chart); `null` = nothing was switched on at staging, so unpinned.
-        const outcome = await queueAccountingSyncTxWithOutcome(tx, {
-          ...sync,
-          chartConnector,
-          connector: sync.connector ?? chartConnector ?? undefined,
-        })
-        outcomeInTx = outcome
-        await recordRefundCogsReversalFromSync(tx, sync, outcome.queued)
-        // The same journal, when it debits Stock in Transit (a refund whose goods are not back): its transit row.
-        await recordRefundTransitFromSync(tx, sync, outcome)
-      })
-      ledger.accountInTransaction(sync, outcomeInTx)
-    } else {
-      // o3d-j625: the staged request carries the chart ITS account codes were taken from — staging's
-      // own `accountingSettings` read, which is a different read from this hand-off's and may be days
-      // older on a retry. `sync.chartConnector`, never `settings.connector`: this journal's lines were
-      // not built from the chart read at the top of this function.
-      ledger.account(sync, await queueAccountingSync({ ...sync, chartConnector }))
+          : builtCreditNotePayload
     }
   }
+  // The credit note row, built and checked above; queued below beside the journals.
+  let preparedCreditNote: Record<string, unknown> | null = null
+  if (!awaitingPayment) await handOffCreditNote()
 
-  // NOTHING BELOW THIS LINE MAY DISCHARGE THE OBLIGATION UNLESS THIS RETURNS. It throws when any
-  // recorded posting was not queued, including when one of them was never handed to an enqueue.
-  // o3d-fj4m: and it says which obligations were settled by "will never exist" rather than by a row, so the
-  // caller that discharges the flag can write down the relief staging recorded for a journal that will not exist.
-  return ledger.settle()
+  const queueAll = async (ownTx: Prisma.TransactionClient | null): Promise<RefundAccountingSettlement> => {
+    if (preparedCreditNote) {
+      if (ownTx) ledger.accountInTransaction(creditNote, await enqueueCreditNoteRow(preparedCreditNote, ownTx))
+      else ledger.account(creditNote, await enqueueCreditNoteRow(preparedCreditNote))
+    }
+
+    for (const sync of input.accountingSyncs) {
+      // o3d-j625 r2 (Codex HIGH 2) — A REQUEST THAT CANNOT NAME ITS CHART IS REFUSED HERE, NOT ROUTED.
+      //
+      // Every request THIS build stages carries `chartConnector` — an id, or `null` for "nothing was
+      // switched on when the codes were read". Absent is the third state and it means only one thing: the
+      // request was persisted to `accountingRetrySyncs` before the field existed, so nothing knows which
+      // connector's account codes are in its payload. Both substitutes are wrong — resolving the active
+      // connector is the defect o3d-j625 closes, and `null` would claim the codes were the empty defaults
+      // when they were not (and `not-configured` is the one no-op the obligation ledger may settle with).
+      //
+      // So it is accounted as REFUSED without being handed to an enqueue: nothing is written, the
+      // obligation stays unmet, `ledger.settle()` throws, `accountingRetryRequired` stays set, and the
+      // record below tells an operator what has to be decided by hand.
+      if (sync.chartConnector === undefined) {
+        await logActivity({
+          entityType: 'SALES_ORDER',
+          entityId: input.orderId,
+          action: 'refund_accounting_replay_unchartered',
+          tag: 'accounting',
+          level: 'WARNING',
+          description:
+            withLedgerCheck(`NOTHING WAS QUEUED. The staged ${sync.type} for refund ${input.refundId} was persisted before `
+            + 'IMS recorded which accounting connector a staged journal’s account codes came from, so its '
+            + 'chart cannot be established and routing it by whatever connector is active now could post '
+            + 'one ledger’s codes into the other’s books. This posting is still OUTSTANDING: check '
+            + 'whether it already posted, and if not raise it by hand from the refund’s own snapshots.'),
+          metadata: { refundId: input.refundId, type: sync.type, referenceId: sync.referenceId },
+        }).catch(() => { /* the refusal below is what the ledger acts on; logging must not throw */ })
+        ledger.account(sync, { queued: false, reason: 'refused', connector: null })
+        continue
+      }
+      // Bound OUTSIDE the transaction callback below: TypeScript discards the narrowing above once the
+      // property is read inside a closure, and the point of the guard is that the three states are
+      // distinguished exactly once.
+      const chartConnector: AccountingConnectorId | null = sync.chartConnector
+      if (sync.type === 'COGS_REVERSAL') {
+        // r8: the WHOLE answer, not a bare boolean — see queueAccountingSyncTxWithOutcome. The default
+        // is a refusal because an obligation whose enqueue never answered is owed, not settled; it is
+        // unreachable while the transaction either assigns or throws.
+        let outcomeInTx: AccountingEnqueueOutcome = { queued: false, reason: 'refused', connector: null }
+        // bcz9.4: queue the COGS_REVERSAL journal and record its COGS subledger row in
+        // ONE transaction. Recording at queue time (not at refund staging) guarantees the
+        // negative ledger row exists only once the GL reversal is durably queued, so the
+        // daily-batch COGS reconciliation can't sweep a not-yet-queued reversal as rounding
+        // and then double-count it when a retry posts the real journal (Codex PR #353 F5).
+        // Idempotent on the sync key, so initial + retry record exactly once.
+        const queueWithItsLedgerRows = async (tx: Prisma.TransactionClient) => {
+          // o3d-3zgy: the order row lock comes FIRST, before anything else this transaction touches.
+          // queueAccountingSyncTx writes inside our transaction so it cannot take the lock itself
+          // (doing so would take it after any stock locks and invert the ordering allocation-service
+          // establishes), which left this enqueue racing a hard delete of the same order — the
+          // o3d-hrak race, still open through this path. Hoisting it here serialises the two.
+          await lockSalesOrder(tx, input.orderId)
+          // Record based on the queue's OWN decision (not a separate settings recheck) so
+          // a connector/setting flip between the two can't desync queue vs ledger (Codex).
+          // r8: the adapter, which carries out the connector the enqueue itself resolved — the one the
+          // row is written under — so the ledger can apply the same pinned-connector check it applies
+          // to every facade answer. `queued` is the identical boolean the other call sites read, so the
+          // COGS subledger row is still recorded on the queue's OWN decision.
+          // o3d-j625 r2: `chartConnector` restated rather than left inside the spread — the staged
+          // request's own value (staging's chart read, possibly days old), never this hand-off's
+          // `settings.connector`. Named as an own property so the o3d-j625 census can see this site.
+          // The connector PIN is passed too (rjh93): the adapter takes one, and omitting it left the lock-held ledger fence
+          // and the "does the pinned connector still post this type" verdict off for this one type while every other
+          // pinned caller has them. Pinned to the chart the staged codes came from (or the request's own pin, which the
+          // enqueue refuses if it disagrees with the chart); `null` = nothing was switched on at staging, so unpinned.
+          const outcome = await queueAccountingSyncTxWithOutcome(tx, {
+            ...sync,
+            chartConnector,
+            connector: sync.connector ?? chartConnector ?? undefined,
+          })
+          outcomeInTx = outcome
+          await recordRefundCogsReversalFromSync(tx, sync, outcome.queued)
+          // The same journal, when it debits Stock in Transit (a refund whose goods are not back): its transit row.
+          await recordRefundTransitFromSync(tx, sync, outcome)
+        }
+        if (ownTx) await queueWithItsLedgerRows(ownTx)
+        else await db.$transaction(queueWithItsLedgerRows)
+        ledger.accountInTransaction(sync, outcomeInTx)
+      } else if (ownTx) {
+        ledger.accountInTransaction(sync, await queueAccountingSyncTxWithOutcome(ownTx, { ...sync, chartConnector, connector: sync.connector }))
+      } else {
+        // o3d-j625: the staged request carries the chart ITS account codes were taken from — staging's
+        // own `accountingSettings` read, which is a different read from this hand-off's and may be days
+        // older on a retry. `sync.chartConnector`, never `settings.connector`: this journal's lines were
+        // not built from the chart read at the top of this function.
+        ledger.account(sync, await queueAccountingSync({ ...sync, chartConnector }))
+      }
+    }
+
+    // NOTHING BELOW THIS LINE MAY DISCHARGE THE OBLIGATION UNLESS THIS RETURNS. It throws when any
+    // recorded posting was not queued, including when one of them was never handed to an enqueue.
+    // o3d-fj4m: and it says which obligations were settled by "will never exist" rather than by a row, so the
+    // caller that discharges the flag can write down the relief staging recorded for a journal that will not exist.
+    return ledger.settle()
+  }
+
+  if (!together) return await queueAll(null)
+  // The paid refund's two entries: both or neither. `settle()` throws inside the transaction, which takes back whatever the other enqueue wrote.
+  return await db.$transaction(async (tx) => {
+    await lockSalesOrder(tx, input.orderId)
+    return await queueAll(tx)
+  }, { maxWait: 30_000, timeout: 60_000 })
 }
 
 async function loadRefundAccountingQueueInput(
@@ -4254,6 +4292,8 @@ export async function createRefund(
     refundParity?: RefundParityFacts
     /** IOSS credit notes, rate 182: the tax the WooCommerce refund states across all its rate ids. Internal callers only; recorded only while the Sales Invoices switch is on and the order is on an EU scheme. */
     eas182StatedTaxForeign?: number
+    /** The money is not paid back yet (see `createSalesOrderRefund`): the credit note and revenue entry wait for `settleRefund`. Internal callers only; no route asks for it yet. */
+    waitForPayment?: boolean
     /** The structured return reason (a configured ReturnReason id), one per refund. Optional. An unknown or inactive id is refused for an operator and ignored for an internal caller (which resolves it itself). */
     returnReasonId?: string | null
     /**
@@ -4445,6 +4485,7 @@ export async function createRefund(
       // fact both Xero's. One read, one answer.
       activeAccountingConnector: accountingSettings?.connector ?? undefined,
       creditNotePostingEnabled,
+      ...(isInternal && options?.waitForPayment === true ? { waitForPayment: true } : {}),
       enforcePerTargetBalances,
       deriveSaleLineNetsFromStoredBalance,
       maxRefundedQtyByLines: isInternal ? options?.maxRefundedQtyByLines : undefined,
@@ -6180,9 +6221,11 @@ export async function addPayment(input: {
       if (refundId) {
         const refund = await tx.salesOrderRefund.findFirst({
           where: { id: refundId, orderId: input.orderId, deletedAt: null }, // a soft-deleted refund takes no payment
-          select: { totalForeign: true },
+          select: { totalForeign: true, paymentState: true },
         })
         if (!refund) return { error: 'Refund not found for this order' }
+        // A payment recorded here would post against a credit note that does not exist: a waiting refund is marked paid by settleRefund.
+        if (isRefundAwaitingPayment(refund)) return { error: REFUND_AWAITING_PAYMENT_MESSAGE }
         payableTotal = toDecimal(refund.totalForeign)
       }
 

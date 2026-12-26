@@ -6,6 +6,8 @@ import { ledgerStanding, rowsThatMayHaveReachedLedger } from '@/lib/domain/accou
 import { PRIOR_ATTEMPT_SELECT } from '@/lib/domain/accounting/prior-posting-evidence'
 import { recordRefundReliefShortfallRefusal, refundReliefShortfallToken, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { withSavepoint } from '@/lib/db/savepoint'
+import { isRefundAwaitingPayment, wasRefundHeldForPayment } from '@/lib/domain/sales/refund-payment-hold'
+import { heldUnearnedReversalKey } from '@/lib/domain/sales/refund-held-entries'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 
 /**
@@ -64,6 +66,13 @@ export async function dischargeRefundAccountingObligation(
 ): Promise<RefundDischargeResult> {
   const decidedNever = refundReversalDecidedNeverToPost(refundId, settlement)
   return client.$transaction(async (tx) => {
+    // A refund that waits for its payment has two hand-offs. While it waits, what was handed off is the ALLOCATION half, so only the relief can be
+    // written down (its unearned amount belongs to the held journal, still to come). Once settled, it is the held UNEARNED half, so only that
+    // amount can be written down (the relief was posted, or written down, by the first).
+    const state = decidedNever
+      ? await tx.salesOrderRefund.findUnique({ where: { id: refundId }, select: { paymentState: true, heldEntries: true } })
+      : null
+    const half = state && wasRefundHeldForPayment(state) ? (isRefundAwaitingPayment(state) ? 'allocation' : 'unearned') : null
     let zero = false
     if (decidedNever) {
       // The order lock first (a trim, staging and the nightly retry all take it before anything else), so a trim running at the same time
@@ -79,7 +88,11 @@ export async function dischargeRefundAccountingObligation(
       for (const connector of [...connectors].sort()) {
         await lockFollowUpScope(tx, { connector, type: 'UNEARNED_REV_REVERSAL', referenceType: 'SalesOrderRefund', referenceId: refundId })
       }
-      const rows = await tx.accountingSyncLog.findMany({ where, select: PRIOR_ATTEMPT_SELECT })
+      // After a settlement only the held journal is in question: the allocation journal sent at the request has its own row under its own key.
+      const rows = await tx.accountingSyncLog.findMany({
+        where: half === 'unearned' ? { ...where, payload: { path: ['_idempotencyKey'], equals: heldUnearnedReversalKey(refundId) } } : where,
+        select: PRIOR_ATTEMPT_SELECT,
+      })
       // The SAME predicate the amount reader uses (rowsThatMayHaveReachedLedger): attempts proven never to have
       // reached the ledger are not part of what posted, so the two cannot disagree about a mixed set.
       const counted = rowsThatMayHaveReachedLedger(rows)
@@ -104,7 +117,7 @@ export async function dischargeRefundAccountingObligation(
     // open, but an order that simply ships and completes has no such event. So whenever a non-zero relief is written down (no trim has to be
     // detected) the shortfall is filed as an outstanding Allocated reversal row on the order (site-named, no hand-post), which the nightly retry
     // reverses, on any revenue basis, once the order is completed, delivered or cancelled and nothing is left to ship (see fileRefundReliefShortfall).
-    if (zero) {
+    if (zero && half !== 'unearned') {
       const filed = await fileRefundReliefShortfall(tx, refundId, settlement)
       if (!filed.ok) return { discharged: false as const, reason: filed.reason }
     }
@@ -115,7 +128,10 @@ export async function dischargeRefundAccountingObligation(
         accountingRetryRequired: false,
         accountingWarning: null,
         accountingRetrySyncs: Prisma.DbNull,
-        ...(zero ? { allocatedReliefAmount: 0, unearnedReversedAmount: 0 } : {}),
+        ...(zero ? {
+          ...(half !== 'unearned' ? { allocatedReliefAmount: 0 } : {}),
+          ...(half !== 'allocation' ? { unearnedReversedAmount: 0 } : {}),
+        } : {}),
       },
     })
     return { discharged: true as const, reliefWrittenDown: zero }

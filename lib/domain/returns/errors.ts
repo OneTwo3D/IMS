@@ -4,7 +4,7 @@ export type ReturnCaseErrorCode =
   | 'order_not_found'
   | 'case_not_found'
   | 'invalid_input'
-  | 'not_available'
+  | 'not_available' | 'route_needed'
   | 'shipped_unreadable'
   | 'idempotency_conflict'
   | 'external_request_conflict'

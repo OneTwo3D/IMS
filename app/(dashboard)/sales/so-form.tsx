@@ -22,7 +22,7 @@ import { formatCountryDisplay, toIsoCountryCode } from '@/lib/countries'
 import { formatMoney } from '@/lib/utils'
 import { pickTaxRate } from '@/lib/tax/pick-tax-rate'
 import { salesDestinationCountryText } from '@/lib/tax/export-shipping-zero-rate'
-import { editSelectedRateId, previewShippingRate, shippingRateDifferenceNote } from '@/lib/tax/manual-order-shipping-rate'
+import { editSelectedRateId, previewShippingRate, rescaleGrossAmount, shippingAmountRate, shippingRateDifferenceNote } from '@/lib/tax/manual-order-shipping-rate'
 import { INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE, inclusivePricesWithoutOrderRate } from '@/lib/domain/sales/sales-order-vat-basis'
 import type { TaxCategory } from '@/app/generated/prisma/client'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
@@ -467,11 +467,9 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
           return { ...l, unitPrice: Math.round(l.unitPrice * factor * 100) / 100 }
         }),
       )
-      if (headerRate > 0) {
-        const factor = checked ? (1 + headerRate) : 1 / (1 + headerRate)
-        setShippingAmount((prev) => Math.round(prev * factor * 100) / 100)
-        setFees((prev) => prev.map((f) => ({ ...f, amount: Math.round(f.amount * factor * 100) / 100 })))
-      }
+      const [from, to] = checked ? [0, amountRate] : [amountRate, 0]
+      setShippingAmount((prev) => rescaleGrossAmount(prev, from, to))
+      setFees((prev) => prev.map((f) => ({ ...f, amount: rescaleGrossAmount(f.amount, from, to) })))
     }
     setPricesIncludeVat(checked)
   }
@@ -484,10 +482,9 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
     // With no rate chosen shipping is priced at the products' rate, so choosing or clearing a rate keeps its net amount.
     const unchosen = isManualOrder(order) ? shippingRateDecision(lines, taxRates, destCountry, shippingAmount + feesTotal) : null
     const newRate = taxRates.find((t) => t.id === newId)?.rate ?? (unchosen?.kind === 'goods-rate' ? unchosen.rate : 0)
-    if (pricesIncludeVat && headerRate !== newRate) {
-      const factor = (1 + newRate) / (1 + headerRate)
-      setShippingAmount((prev) => Math.round(prev * factor * 100) / 100)
-      setFees((prev) => prev.map((f) => ({ ...f, amount: Math.round(f.amount * factor * 100) / 100 })))
+    if (pricesIncludeVat) {
+      setShippingAmount((prev) => rescaleGrossAmount(prev, amountRate, newRate))
+      setFees((prev) => prev.map((f) => ({ ...f, amount: rescaleGrossAmount(f.amount, amountRate, newRate) })))
     }
     setTaxRateId(newId)
     // Defer re-resolve until state settles: use the helper directly with
@@ -547,6 +544,8 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
   const shippingRefusal = shippingDecision?.kind === 'refused' && lines.length > 0 ? shippingDecision.message : null
   // The rate the order's shipping, fees and discount are priced at: the chosen one, else the products' one.
   const headerRate = selectedTaxRate ? vatRate : (goodsRate?.rate ?? 0)
+  // The rate the typed shipping and fee figures contain when prices include VAT (not the header rate while an order's stored rate is gone and unpicked).
+  const amountRate = shippingAmountRate({ opened: order, rates: taxRates, ratePicked, headerRate })
   const exportCovered = fromProducts?.kind === 'not-needed' && fromProducts.exportCovered === true
   // The order's stored rate is no longer available and nothing has been picked yet, on an order that charges shipping.
   const goneRateName = order && isManualOrder(order) && !ratePicked && order.taxRateName && !editSelectedRateId(order.taxRateName, taxRates) && shippingAmount + feesTotal > 0 ? order.taxRateName : null
