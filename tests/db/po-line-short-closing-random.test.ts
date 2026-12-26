@@ -4,7 +4,8 @@ import test from 'node:test'
 import { shortClosingFixtures, round, type ShortOrder } from '../helpers/po-short-closing-fixtures.ts'
 
 /**
- * RANDOM HISTORIES of one order line: receive, bill, return (credit or replacement), close, undo and post credit notes, in any order,
+ * RANDOM HISTORIES of one order line: receive, bill, return (credit or replacement), close, undo, post credit notes, and enter, link,
+ * discard or draft a supplier credit for closed units, in any order,
  * with or without per-event FX rates (at one constant rate) and a prepaid supplier. After EVERY step the database is compared with a
  * model that knows only quantities and the goods unit value; the module under test is never asked. SHORT_RANDOM_RUNS sets the number
  * of histories, SHORT_RANDOM_SEED the first seed; a failure prints its seed and its steps. GATED on RUN_DB_RETENTION_TESTS.
@@ -27,7 +28,8 @@ function random(seed: number) {
 test('random histories of closing missing units', { skip }, async (t) => {
   const f = await shortClosingFixtures()
   const { db } = f
-  t.after(async () => { await f.cleanup() })
+  t.after(async () => { await db.poShortCreditRequest.deleteMany({ where: { createdById: f.userId } }); await f.cleanup() })
+  const service = await import('@/lib/domain/purchasing/po-line-short-closing')
   const currency = await f.mkCurrency(1.25)
   const tally: Record<string, number> = {}
 
@@ -54,10 +56,17 @@ test('random histories of closing missing units', { skip }, async (t) => {
       const closedBilled = closings.reduce((sum, c) => sum + Number(c.billedQty), 0)
       assert.deepEqual([line.closed, line.closedBilled], [closed, closedBilled], `line against live closings; ${context}`)
       if (closedBilled > 0) assert.equal(model.billed, 10 - (closed - closedBilled), `a closed billed unit means billed to the cap; ${context}`)
-      // Money: each unit of a note is `unit` in base (the only price in these histories).
+      // A linked note is worth exactly the units of its pieces.
+      for (const note of notes.filter((n) => n.shortClosingBills.length > 0)) {
+        assert.equal(Number(note.amountForeign), note.shortClosingBills.reduce((sum, p) => sum + Number(p.qty), 0) * 10, `linked note amount; ${context}`)
+      }
+      // Money: each unit of a note is `unit` in base (the only price in these histories). A posted note clears transit; it clears GR/IR
+      // when it says which units it is for (a return's, or linked to closed units).
       const postedUnits = notes.filter((n) => n.status === 'POSTED').reduce((sum, n) => sum + Number(n.amountForeign) / 10, 0)
+      const grirPosted = notes.filter((n) => n.status === 'POSTED' && (n.isReturnGenerated || n.shortClosingBills.length > 0)).reduce((sum, n) => sum + Number(n.amountForeign) / 10, 0)
+      assert.equal(grirPosted, postedUnits, `every posted note says what it is for; ${context}`)
       const writtenOff = closings.filter((c) => c.resolution === 'WRITTEN_OFF').reduce((sum, c) => sum + Number(c.billedQty), 0)
-      const grirUnits = model.receipts - model.returns - model.billed + postedUnits + writtenOff
+      const grirUnits = model.receipts - model.returns - model.billed + grirPosted + writtenOff
       assert.equal(await f.grir(po), round(grirUnits * unit), `GR/IR; ${context}`)
       const sitUnits = model.billed - model.receipts + model.returns - postedUnits - writtenOff
       assert.ok(Math.abs(await f.sit(po) - sitUnits * unit) < 0.001, `SIT ${await f.sit(po)} against ${sitUnits * unit}; ${context}`)
@@ -94,11 +103,64 @@ test('random histories of closing missing units', { skip }, async (t) => {
         assert.equal((value as { billedQty: number }).billedQty, expectedBilled, `unbilled units go first; seed ${seed}: ${steps.join(', ')}`)
       })
     }
+    /** A draft a person entered that nothing links any more is thrown away, so every posted note is for something in the model. */
+    const dropLoose = async () => {
+      const loose = await db.supplierCreditNote.findMany({ where: { poId: po.id, status: 'DRAFT', isReturnGenerated: false, shortClosingBills: { none: { closing: { undoneAt: null } } } }, select: { id: true } })
+      for (const note of loose) assert.equal((await f.orders.discardSupplierCreditNote(po.id, note.id)).success, true)
+    }
     const undo = async () => {
       const closings = await liveClosings()
       if (closings.length === 0) return false
       const pick = r.next() < 0.8 ? closings.at(-1)! : closings[r.int(0, closings.length - 1)]!
-      return step('undo', () => f.undo(pick.id), () => {})
+      const done = await step('undo', () => f.undo(pick.id), () => {})
+      await dropLoose()
+      return done
+    }
+    const piecesWhere = (where: object) => db.purchaseOrderLineShortClosingBill.findMany({
+      where: { closing: { poLineId: po.lineId, undoneAt: null, resolution: 'SUPPLIER_REFUND' }, ...where }, orderBy: { id: 'asc' },
+    })
+    /** Enter a credit note for one or two waiting pieces of one bill, ticking them. */
+    const enter = async () => {
+      const waiting = await piecesWhere({ OR: [{ creditNoteId: null }, { creditNoteByHand: false, creditNote: { status: 'DRAFT' } }] })
+      if (waiting.length === 0) return false
+      const first = waiting[r.int(0, waiting.length - 1)]!
+      const ticked = waiting.filter((p) => p.purchaseInvoiceId === first.purchaseInvoiceId).slice(0, r.int(1, 2))
+      const amount = ticked.reduce((sum, p) => sum + Number(p.qty), 0) * 10
+      return step('enter', () => f.orders.recordSupplierFreightCreditNote({
+        poId: po.id, purchaseInvoiceId: first.purchaseInvoiceId!, amountForeign: amount, pieceIds: ticked.map((p) => p.id), requestId: `${po.id}-enter-${steps.length}-${r.int(0, 1e9)}`,
+      }), () => {})
+    }
+    /** A note a person entered without ticking anything, sometimes posted first, then linked to a waiting piece. */
+    const linkLater = async () => {
+      const waiting = await piecesWhere({ OR: [{ creditNoteId: null }, { creditNoteByHand: false, creditNote: { status: 'DRAFT' } }] })
+      if (waiting.length === 0) return false
+      const piece = waiting[r.int(0, waiting.length - 1)]!
+      const postFirst = r.next() < 0.5
+      const done = await step(postFirst ? 'linkposted' : 'link', async () => {
+        const note = await f.orders.recordSupplierFreightCreditNote({ poId: po.id, purchaseInvoiceId: piece.purchaseInvoiceId!, amountForeign: Number(piece.qty) * 10, notForClosedUnits: true })
+        if (!note.success) return note
+        if (postFirst) {
+          const posted = await f.orders.postSupplierCreditNote(note.id!)
+          if (!posted.success) return posted
+        }
+        return service.linkOrDraftShortCredit({ requestId: `${note.id}-link`, poId: po.id, billId: piece.purchaseInvoiceId!, pieceIds: [piece.id], creditNoteId: note.id!, userId: f.userId })
+      }, () => {})
+      await dropLoose()
+      return done
+    }
+    /** Discard the entered note of a piece: its units wait again. */
+    const discard = async () => {
+      const linked = await piecesWhere({ creditNoteByHand: true, creditNote: { status: 'DRAFT' } })
+      if (linked.length === 0) return false
+      return step('discard', () => f.orders.discardSupplierCreditNote(po.id, linked[r.int(0, linked.length - 1)]!.creditNoteId!), () => {})
+    }
+    const redraft = async () => {
+      const bare = await piecesWhere({ creditNoteId: null })
+      if (bare.length === 0) return false
+      const piece = bare[r.int(0, bare.length - 1)]!
+      return step('redraft', () => service.linkOrDraftShortCredit({
+        requestId: `${po.id}-draft-${steps.length}-${r.int(0, 1e9)}`, poId: po.id, billId: piece.purchaseInvoiceId!, pieceIds: [piece.id], creditNoteId: null, userId: f.userId,
+      }), () => {})
     }
     const post = async () => {
       const drafts = await f.drafts(po)
@@ -114,14 +176,24 @@ test('random histories of closing missing units', { skip }, async (t) => {
 
     await receive(r.int(3, 8))
     await check()
+    // Half the histories start billed to the cap with a unit closed for a refund, so there is something to enter credit notes for.
+    if (r.next() < 0.5 && await bill(10)) {
+      await check()
+      await close(1, 'SUPPLIER_REFUND')
+      await check()
+    }
     const length = r.int(5, 14)
     for (let i = 0; i < length; i++) {
       const choice = r.next()
-      if (choice < 0.16) await receive(r.int(1, 3))
-      else if (choice < 0.36) await bill(r.int(1, 10 - model.billed > 0 ? 10 - model.billed : 1))
-      else if (choice < 0.60) await close(r.int(1, 3), r.next() < 0.5 ? 'SUPPLIER_REFUND' : 'WRITTEN_OFF')
-      else if (choice < 0.74) await undo()
-      else if (choice < 0.86) await post()
+      if (choice < 0.13) await receive(r.int(1, 3))
+      else if (choice < 0.30) await bill(r.int(1, 10 - model.billed > 0 ? 10 - model.billed : 1))
+      else if (choice < 0.48) await close(r.int(1, 3), r.next() < 0.7 ? 'SUPPLIER_REFUND' : 'WRITTEN_OFF')
+      else if (choice < 0.57) await undo()
+      else if (choice < 0.66) await post()
+      else if (choice < 0.74) await enter()
+      else if (choice < 0.82) await linkLater()
+      else if (choice < 0.87) await discard()
+      else if (choice < 0.91) await redraft()
       else await giveBack(r.int(1, 2), r.next() < 0.7 ? 'CREDIT' : 'REPLACEMENT')
       await check()
     }
@@ -129,18 +201,19 @@ test('random histories of closing missing units', { skip }, async (t) => {
     // To the end: receive what can be received, bill to the cap, post what was drafted.
     for (let qty = 10; qty >= 1; qty--) if (await receive(qty)) await check()
     for (let qty = 10; qty >= 1; qty--) if (await bill(qty)) await check()
+    for (let i = (await piecesWhere({ creditNoteId: null })).length; i > 0; i--) await redraft()
     for (let i = (await f.drafts(po)).length; i > 0; i--) await post()
     await check()
     const returned = steps.some((s) => s.startsWith('return') && s.endsWith('credit'))
     const line = await f.lineFacts(po)
     const settledToCap = model.billed === 10 - (line.closed - line.closedBilled) && model.receipts - (model.returns - model.awaiting) + line.closed >= 10
     // With no return for credit and everything received and billed, nothing is left on either ledger.
-    if (!returned && settledToCap && model.awaiting === 0 && (await f.drafts(po)).length === 0) {
+    if (!returned && settledToCap && model.awaiting === 0 && (await f.drafts(po)).length === 0 && (await piecesWhere({ creditNoteId: null })).length === 0) {
       tally.settled = (tally.settled ?? 0) + 1
       assert.deepEqual([await f.grir(po), round(await f.sit(po))], [0, 0], `seed ${seed} at the end: ${steps.join(', ')}`)
     }
     await f.setSetting('purchase_event_fx_rates_enabled', 'false')
   }
   t.diagnostic(`steps that took effect: ${JSON.stringify(tally)}`)
-  if (RUNS >= 20) for (const kind of ['receive', 'bill', 'close', 'undo', 'post', 'return', 'settled']) assert.ok((tally[kind] ?? 0) > 0, `the histories never did: ${kind}`)
+  if (RUNS >= 20) for (const kind of ['receive', 'bill', 'close', 'undo', 'post', 'return', 'enter', 'link', 'linkposted', 'discard', 'redraft', 'settled']) assert.ok((tally[kind] ?? 0) > 0, `the histories never did: ${kind}`)
 })
