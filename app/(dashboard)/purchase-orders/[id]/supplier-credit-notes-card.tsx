@@ -36,11 +36,13 @@ export function SupplierCreditNotesCard({
   const [creditNoteNumber, setCreditNoteNumber] = useState('')
   const [error, setError] = useState('')
   const [discarding, setDiscarding] = useState<SupplierCreditNoteRow | null>(null)
+  // The server's question when the bill waits for a refund of closed units; answered in the confirmation below.
+  const [confirmation, setConfirmation] = useState<string | null>(null)
 
   // Nothing to show and nothing to do (no bill to credit) → render nothing.
   if (creditNotes.length === 0 && !hasInvoices) return null
 
-  function submitRecord() {
+  function submitRecord(notForClosedUnits = false) {
     setError('')
     const amt = Number(amount)
     if (!Number.isFinite(amt) || amt <= 0) {
@@ -54,8 +56,14 @@ export function SupplierCreditNotesCard({
         amountForeign: amt,
         reason: reason.trim() || undefined,
         creditNoteNumber: creditNoteNumber.trim() || undefined,
+        ...(notForClosedUnits ? { notForClosedUnits: true } : {}),
       })
       setBusyId(null)
+      setConfirmation(null)
+      if (res.needsConfirmation) {
+        setConfirmation(res.error ?? 'Confirm that this credit note is not for the closed units.')
+        return
+      }
       if (!res.success) {
         setError(res.error ?? 'Failed to record the credit note.')
         return
@@ -126,6 +134,7 @@ export function SupplierCreditNotesCard({
                 </span>
                 {cn.reason && <span className="text-muted-foreground truncate">· {cn.reason}</span>}
                 {cn.isReturnGenerated && <span className="text-xs text-muted-foreground shrink-0">From a supplier return</span>}
+                {cn.isForClosedUnits && <span className="text-xs text-muted-foreground shrink-0">For closed units. To remove it, undo the closing.</span>}
               </div>
               <div className="flex items-center gap-3 shrink-0">
                 <span className="font-medium tabular-nums">{currency} {cn.amountForeign.toFixed(2)}</span>
@@ -134,7 +143,7 @@ export function SupplierCreditNotesCard({
                     {busyId === cn.id && !discarding ? 'Posting…' : 'Post'}
                   </Button>
                 )}
-                {cn.status === 'DRAFT' && !cn.isReturnGenerated && (
+                {cn.status === 'DRAFT' && !cn.isReturnGenerated && !cn.isForClosedUnits && (
                   <Button
                     size="sm"
                     variant="ghost"
@@ -170,6 +179,16 @@ export function SupplierCreditNotesCard({
         onConfirm={() => discard(discarding!.id)}
       />
 
+      <ConfirmDialog
+        open={confirmation !== null}
+        onOpenChange={(o) => { if (!o) setConfirmation(null) }}
+        title="Is this credit note for something else?"
+        description={<p>{confirmation}</p>}
+        confirmLabel="Record it anyway"
+        pending={pending}
+        onConfirm={() => submitRecord(true)}
+      />
+
       <Dialog open={open} onOpenChange={(o) => setOpen(o)}>
         <DialogContent className="max-w-md">
           <DialogHeader>
@@ -192,7 +211,7 @@ export function SupplierCreditNotesCard({
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setOpen(false)} disabled={pending}>Cancel</Button>
-            <Button onClick={submitRecord} disabled={pending}>{busyId === 'record' ? 'Recording…' : 'Record (draft)'}</Button>
+            <Button onClick={() => submitRecord()} disabled={pending}>{busyId === 'record' ? 'Recording…' : 'Record (draft)'}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

@@ -423,6 +423,8 @@ export type SupplierCreditNoteRow = {
   reason: string | null
   status: string
   isReturnGenerated: boolean
+  /** Drafted by closing missing units: it goes away by undoing that closing, not by Discard. */
+  isForClosedUnits: boolean
   accountingCreditNoteId: string | null
   recordedAt: string
   postedAt: string | null
@@ -1387,6 +1389,7 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
       reason: cn.reason,
       status: cn.status,
       isReturnGenerated: cn.isReturnGenerated,
+      isForClosedUnits: isShortClosingCredit(cn),
       accountingCreditNoteId: cn.accountingCreditNoteId ?? null,
       recordedAt: cn.recordedAt.toISOString(),
       postedAt: cn.postedAt?.toISOString() ?? null,
@@ -5924,7 +5927,9 @@ export async function recordSupplierFreightCreditNote(input: {
   creditNoteNumber?: string
   notes?: string
   purchaseInvoiceId?: string
-}): Promise<{ success: boolean; id?: string; error?: string }> {
+  /** The person has said this credit is not the refund of closed missing units that the bill is waiting for. */
+  notForClosedUnits?: boolean
+}): Promise<{ success: boolean; id?: string; error?: string; needsConfirmation?: boolean }> {
   try {
     const session = await requirePermission('purchasing.invoice')
     const po = await db.purchaseOrder.findUnique({
@@ -6010,6 +6015,21 @@ export async function recordSupplierFreightCreditNote(input: {
         if (!lockedBill) return { refusal: 'The bill this credit note is against no longer exists. Reload the page.' }
         const refusal = await recordingRefusal(tx, { ...selectedInvoice, ...lockedBill })
         if (refusal) return { refusal }
+        // A credit recorded here carries no link to closed units, so the refund they wait for could be counted twice.
+        const waiting = input.notForClosedUnits ? null : await tx.purchaseOrderLineShortClosingBill.findFirst({
+          where: {
+            purchaseInvoiceId: selectedInvoice.id,
+            closing: { undoneAt: null, resolution: 'SUPPLIER_REFUND' },
+            OR: [{ creditNoteId: null }, { creditNote: { status: 'DRAFT' } }],
+          },
+          select: { closing: { select: { poLine: { select: { product: { select: { sku: true } } } } } } },
+        })
+        if (waiting) {
+          return {
+            refusal: `This bill is waiting for the supplier's refund of closed units of ${waiting.closing.poLine.product.sku}. A credit note recorded here is not linked to them. Confirm that this one is for something else.`,
+            needsConfirmation: true,
+          }
+        }
       }
       return tx.supplierCreditNote.create({
       data: {
@@ -6031,7 +6051,7 @@ export async function recordSupplierFreightCreditNote(input: {
       select: { id: true },
       })
     })
-    if ('refusal' in creditNote) return { success: false, error: creditNote.refusal }
+    if ('refusal' in creditNote) return { success: false, error: creditNote.refusal, ...(creditNote.needsConfirmation ? { needsConfirmation: true } : {}) }
 
     revalidatePath(`/purchase-orders/${po.id}`)
     await logActivity({
