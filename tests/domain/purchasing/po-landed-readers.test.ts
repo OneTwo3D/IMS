@@ -79,6 +79,17 @@ test('order page: qtyArrived, qtyNotArrived and qtyToReceive follow the landed r
   }
 })
 
+test('order page: units closed as missing are no longer still to arrive or to receive', async () => {
+  const { getPurchaseOrder } = await import('@/app/actions/purchase-orders')
+  const closed = lineRows.map((line) => (line.id === 'nothing' ? { ...line, qtyClosedShort: '3' } : line.id === 'partly sync-booked' ? { ...line, qtyClosedShort: '3' } : line))
+  fixtures = { purchaseOrder: { findUnique: () => ({ ...order('PARTIALLY_RECEIVED'), lines: closed }) }, wmsAsnLineMap: { findMany: () => asnRows } }
+  const detail = await getPurchaseOrder('po1')
+  const of = (sku: string) => { const l = detail!.lines.find((line) => line.sku === sku)!; return [l.qtyNotArrived, l.qtyToReceive, l.qtyClosedShort] }
+  assert.deepEqual(of('nothing'), [7, 7, 3])
+  assert.deepEqual(of('partly sync-booked'), [0, 0, 3])
+  assert.deepEqual(of('sync-booked'), [6, 6, 0])
+})
+
 test('Mintsoft ASN panel: a line the stock sync booked in full is neither outstanding nor unmapped', async () => {
   mock.module('@/lib/connectors/mintsoft/producer-seam', { namedExports: {
     ...(await import('../../../lib/connectors/mintsoft/producer-seam')), mintsoftAsnCreateShadowNotice: () => null,
