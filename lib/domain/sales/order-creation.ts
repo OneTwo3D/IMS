@@ -89,7 +89,10 @@ export async function createSalesOrderInTx<S extends Prisma.SalesOrderSelect>(
 }
 
 /** The stock allocation of an order that has just been committed live. Never throws for a shortfall: what was not allocated comes back as warnings. */
-export async function allocateNewOrder(order: { id: string; reference: string }, options?: { internalBypassToken?: symbol }): Promise<{ warnings: string[] }> {
+export async function allocateNewOrder(
+  order: { id: string; reference: string },
+  options?: { internalBypassToken?: symbol; onReconciledInTx?: (tx: Prisma.TransactionClient) => Promise<void> }, // the latter runs in the allocation's transaction
+): Promise<{ warnings: string[] }> {
   const warnings: string[] = []
   // DESIGN: the order and its invoice are created atomically (above); allocation is a SEPARATE step and may legitimately leave the order unallocated or
   // short (a backorder), exactly as a WooCommerce import is invoiced before it is allocated. What must not happen is for that to be silent. The allocator never

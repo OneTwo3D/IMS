@@ -161,6 +161,8 @@ const CONTACT_COPY_CENSUS: Record<string, number> = {
   'lib/domain/cart/providers/calcurates-shipping.ts': 1,
   // Not an accounting payload and no name is copied: the line is `contactName: null`, which BLANKS the contact of an expired webshop basket.
   'lib/domain/cart/basket/expiry.ts': 1,
+  // The same: `contactName: null` BLANKS the basket that became an order.
+  'lib/domain/cart/checkout/complete.ts': 1,
   'lib/connectors/woocommerce/sync/order-import.ts': 1, // the storefront order's invoice payload (also the hold's accountingPayload)
 }
 
@@ -243,11 +245,12 @@ test('every writer of storefront customer links is in the census, and the lookup
  * must post and reconcile); only the free-text note is dropped, and the reference is kept for reconciliation.
  *
  *   gated    addPayment: notes pass through paymentNotesForOrder under the order lock (blank for an erased order)
- *   system   the storefront importer's receipts: fixed sentences with no identity, which the importer recognises by prefix
+ *   system   the receipts of the storefront importer and of a webshop checkout: fixed sentences with no identity (the importer recognises its own by prefix)
  */
 const PAYMENT_WRITERS: Record<string, number> = {
   'app/actions/sales.ts': 1,
   'lib/connectors/woocommerce/sync/order-import.ts': 2,
+  'lib/domain/cart/checkout/complete.ts': 1, // the receipt of a captured webshop payment
   'lib/domain/erasure/erase-personal-data.ts': 1, // the erasure's own erase of the free-text note
 }
 
@@ -263,6 +266,7 @@ test('every writer of payments is in the census; the manual one blanks free text
   assert.match(importer, /notes: existing\.length > 0\s*\? WC_RECEIPT_NOTE_PAID_LATER_PARTIAL\s*: WC_RECEIPT_NOTE_PAID_LATER/)
   assert.match(importer, /notes: WC_RECEIPT_NOTE_IMPORTED_PAID/)
   assert.ok(!/notes: '(Recorded|Imported) from WooCommerce/.test(importer))
+  assert.match(readFileSync(new URL('../lib/domain/cart/checkout/complete.ts', import.meta.url), 'utf8'), /notes: 'Webshop payment',/)
 })
 
 test('both manual order creators lock and re-read the customer inside the create transaction, before the create', () => {

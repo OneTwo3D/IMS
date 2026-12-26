@@ -76,5 +76,7 @@
 - Corrections from review: basket e-mails outside ASCII are matched by erasure; the daily basket job keeps half its run for deletion, says when more is waiting and logs which basket failed; a mixed gift card order abroad whose virtual flag is unknown is left unjudged by the cart comparison instead of failing on a missing VAT rate.
 - A webshop checkout can be paid in code, with a dummy payment provider that takes no money and refuses to run unless the instance is declared as not production (setting `cart_payment_provider`, none by default). Payment notifications that are repeated, late, unknown or of another amount are handled, and money that cannot become one order is flagged for staff. No route calls it and no order is made yet.
 - Payment corrections: a refund carries a key, so that asking for the same refund again makes one refund; and where a payment that was reported as authorised for an ended checkout cannot be confirmed, the checkout is flagged for staff, the basket takes no further payment and erasure waits.
+- A paid webshop checkout can be made into one sales order in code: with its paid state, queued sales invoice and allocation in the shop's warehouses, and the payment recorded once it is captured. Checkouts with store credit or with money in question are left for staff. No route or job calls it.
+- Queueing a sales invoice no longer fails for a caller without a signed-in session.
 
 Docs: none — internal refactor moving sales order creation and invoice queueing into lib/domain/sales; no behaviour changes.

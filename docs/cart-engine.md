@@ -557,7 +557,7 @@ A new basket's customer id must be one the `X-Cart-Customer` header can carry: 1
 
 ## Checkout start and stock holds
 
-`startCheckout` (`lib/domain/cart/checkout/start.ts`) turns the quote of a basket into a checkout: the quote is frozen and stock is held. No route calls it yet. The order is created after payment, from the frozen quote.
+`startCheckout` (`lib/domain/cart/checkout/start.ts`) turns the quote of a basket into a checkout: the quote is frozen and stock is held. No route calls it yet. The order is created after payment, from the frozen quote (see Completion).
 
 **Tables.** `cart_checkouts` (model `CartCheckout`) has the basket and its version, the status (`STARTED`, `PAYMENT_PENDING`, `PAID`, `COMPLETED`, `FAILED`, `EXPIRED`, `CANCELLED`), the frozen quote with its hash, the amount due and currency, the end of the hold, and columns for the payment and the order. A basket has at most one checkout in `STARTED`, `PAYMENT_PENDING` or `PAID` (a partial unique index). `cart_stock_holds` (`CartStockHold`) has a product, a quantity and `expires_at`, and is deleted with its checkout. A deleted basket or order leaves the checkout, with that column empty.
 
@@ -602,7 +602,7 @@ What a basket can get of a product is `quantity - reservedQty`, never below 0 pe
 
 ## Payment
 
-`payCheckout` (`lib/domain/cart/checkout/pay.ts`) pays a started checkout, `resumePayment` finishes an interrupted payment for a job, and `applyPaymentNotification` applies what a payment provider reports. No route or job calls any of them yet, and no order is made yet. **The only provider is the dummy, which takes no money.**
+`payCheckout` (`lib/domain/cart/checkout/pay.ts`) pays a started checkout, `resumePayment` finishes an interrupted payment for a job, and `applyPaymentNotification` applies what a payment provider reports. No route or job calls any of them yet; a paid checkout becomes an order by Completion, below. **The only provider is the dummy, which takes no money.** Never switch it on where the accounting sync posts to the real ledger (see Completion).
 
 **Settings.** `cart_payment_provider` is empty (no provider, the default) or `dummy`, set with `npm run settings:set` and the administrator confirmation; any other value is no provider. The dummy signs its notifications with `cart_dummy_payment_secret`, stored encrypted with `npm run cart:secret:set -- --key cart_dummy_payment_secret --by <name> --reason "<text>"`, the value piped in.
 
@@ -667,6 +667,22 @@ Two cases are not covered: a checkout without an order that was deleted with its
 - A code, never free text, says why a `capture` or `refund` was refused.
 
 **The dummy** (`providers/dummy-payment.ts`) runs only where `IMS_INSTANCE_ROLE` names `stage`, `development` or `e2e`; on production, on a mistyped role and on an instance that declares none, every method throws, asked on every call. Without a `hint` it authorises, `fail` fails and `pending` stays pending. Its reference is `dummy_<checkoutId>`. A notification is JSON `{reference, state, amount, currency}` with the header `x-cart-payment-signature`: the HMAC-SHA256 of the body under the secret, in hex; without a secret every notification is refused. It remembers its payments in the process only, so after a restart `status` throws for an earlier one, which leaves that checkout `PAYMENT_PENDING`.
+
+## Completion
+
+`completeCheckout(checkoutId, now)` (`lib/domain/cart/checkout/complete.ts`) makes the sales order of a `PAID` checkout. No route or job calls it yet. It answers `{ ok: true, orderId, orderNumber, replayed }`, where `replayed` says that the order was made before, or a refusal with a fixed message: `not_found`, `not_paid` or `failed`. What the order holds is described in `sales.md`, "Webshop orders".
+
+**Not completed automatically.** A `PAID` checkout flagged `payment_mismatch`, `payment_reversed`, `duplicate_payment`, `payment_unclear` or `input_gone` is for staff: the call answers `failed` and changes nothing. A checkout with store credit is flagged `credit_not_supported` and not completed, because the credit is neither reserved nor captured yet.
+
+**One transaction** takes the locks in the order above (customer, basket, checkout), judges the checkout again and writes the order (from the frozen quote and the frozen input, `checkout/order-from-quote.ts`), its paid state, its queued sales invoice, the checkout as `COMPLETED` (no `frozen_input`) and the basket as `CONVERTED`, without its contact details, addresses, VAT number, EORI and codes. So all of them exist or none does, and a second call answers the first order. A customer is found by the basket's owner; a guest's by the e-mail, or made, as for an imported shop order. The order number is committed before, so a try that fails leaves a gap in the numbers.
+
+**A failure** leaves the checkout `PAID` with `completeAttempts` counted, `lastErrorCode` (`customer_erased`, `invoice_not_queued` or `completion_failed`) and `nextAttemptAt` (after 2, 4, 8 and so on minutes, at most an hour). No error text is stored or logged.
+
+**After the commit**, in this order: the order is allocated, and the checkout's holds are deleted in the transaction that reserves the units, so that they are counted once (if no allocation commits, the holds lapse on their own); the money is captured; the activity log records the order. A step that fails does not take the order back.
+
+**Capture** (`captureCheckoutPayment`, also for a later job) is asked while `captureState` is `pending`, and waited for 20 seconds. Success is `captured`, and the receipt (a payment of the order) is written in the same transaction. That transaction locks the order, the basket and the checkout, in that order, as an erasure does. No answer, or a provider that is not the checkout's, leaves it `pending`. A refusal is `failed`, flagged `capture_failed`. Where a payment in another currency has no exchange rate, no receipt is written and the checkout is flagged `settlement_rate_missing`: record the receipt on the order by hand. Until there is a receipt the order is paid but the accounting system has not been told of the money.
+
+**Never switch the dummy provider on where the accounting sync posts to the real ledger.** A completed checkout queues a sales invoice and, once captured, a receipt that the IMS registers in the ledger itself, although no money was taken.
 
 ## Expiry and erasure
 
@@ -754,4 +770,4 @@ All are off by default, set with `npm run settings:set`, and need the administra
 |---|---|
 | `cart_engine_enabled` | Switches the cart engine on: the staff test quote and cart comparison pages and their menu links appear, the shop API answers, and the `cart-expiry` job does its work when it is scheduled |
 | `cart_comparison_enabled` | Switches on the comparison of its quotes with shop orders; needs the engine switch on |
-| `cart_payment_provider` | Who takes a checkout's money: empty for none, or `dummy` (see Payment) |
+| `cart_payment_provider` | Who takes a checkout's money: empty for none, or `dummy` (see Payment). Never `dummy` where the accounting sync posts to the real ledger |

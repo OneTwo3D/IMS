@@ -7,6 +7,7 @@ import { originalSalesInvoiceDay, salesInvoiceUpdateDateDecision } from '@/lib/d
 import { readPostedSalesInvoiceDate } from '@/lib/domain/accounting/posted-invoice-date'
 import { assertNoPendingDeletion } from '@/lib/domain/accounting/document-delete-pending'
 import { db } from '@/lib/db'
+import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { getSettingValue } from '@/lib/settings-store'
 import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { queueAccountingSync, queueAccountingSyncTxWithOutcome, getAccountingSettings, isAccountingSyncTypeEnabledFor, asRoutableAccountingConnector } from '@/lib/accounting'
@@ -124,7 +125,8 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   }
 
   const { getNumberingFormats } = await import('@/app/actions/company')
-  const numbering = await getNumberingFormats()
+  // Every caller has made its own permission check, and some have no user session (a webshop checkout); the formats are not sensitive.
+  const numbering = await getNumberingFormats({ internalBypassToken: INTERNAL_ACTION_BYPASS })
   const manualPrefix = numbering.inv_prefix
   const orderNumber = getSalesOrderReference(so)
 
