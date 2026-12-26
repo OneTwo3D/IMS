@@ -81,6 +81,7 @@ export type CaseRefundProposal = {
 const round = (value: number, places: number): number => Math.round((value + Number.EPSILON * Math.sign(value)) * 10 ** places) / 10 ** places
 const number = (value: unknown): number => toDecimal((value ?? 0) as never).toNumber()
 import { claimedByOtherCases } from '@/lib/domain/returns/outside-refunds'
+import { PAID_UNITS_SELECT, paidUnitsOf } from '@/lib/domain/returns/case-paid-units'
 
 /**
  * The share of `total` that the units after the first `before` have: rounded up to them less rounded up to the ones before, so
@@ -117,7 +118,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       status: true, returnHoldAt: true, invoiceNumber: true, paidAt: true, currency: true, fxRateToBase: true, totalBase: true, taxBase: true, shippingForeign: true, accountingInvoiceId: true,
       discountAmount: true, discountTaxSplit: true, discountRestatement: true, taxRatePercent: true, pricesIncludeVat: true,
       lines: { select: { id: true, productId: true, description: true, qty: true, taxRateId: true, totalForeign: true, totalBase: true } },
-      refunds: { where: { deletedAt: null }, select: { totalBase: true, totalsBasis: true, returnCaseCover: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, qty: true, paidForQty: true, totalForeign: true, totalBase: true } } } },
+      refunds: { where: { deletedAt: null }, select: { totalBase: true, totalsBasis: true, returnCaseCover: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, qty: true, totalForeign: true, totalBase: true, ...PAID_UNITS_SELECT } } } },
     },
   })
   if (order.status === 'CANCELLED') refuse('The order is cancelled: refund it from the order instead.')
@@ -146,7 +147,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
   for (const row of priorLines) {
     if (!row.salesOrderLineId || row.lineKind === 'shipping' || row.lineKind === 'discount') continue
     const entry = takenOf(row.salesOrderLineId)
-    entry.qty += number(row.qty) > 0 ? number(row.qty) : number(row.paidForQty)
+    entry.qty += number(row.qty) > 0 ? number(row.qty) : paidUnitsOf(row)
     entry.foreign += number(row.totalForeign)
     entry.base += number(row.totalBase)
   }
@@ -190,7 +191,9 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
     const max = leftOf(orderLine.id)
     const ordered = number(orderLine.qty)
     // Units another refund already took are not paid again; a cancelled unit still comes off the order, for 0.
-    const payable = Math.max(0, Math.min(units, ordered - prior.qty))
+    // A single part of a kit is not a unit of the order line: it has no price of its own, only the amount agreed at approval.
+    const part = line.componentProductId !== null
+    const payable = part ? units : Math.max(0, Math.min(units, ordered - prior.qty))
     let proposed: number
     let proposedBase: number
     if (line.agreedNet !== null) {
@@ -199,6 +202,9 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       const paidUnits = before.reduce((sum, row) => sum + number(line.route === 'CANCEL' ? row.qty : row.paidForQty), 0)
       proposed = Math.min(max, Math.max(0, shareOf(number(line.agreedNet), paidUnits, units, approved, minorUnits)))
       proposedBase = toBase(proposed)
+    } else if (part) {
+      proposed = 0
+      proposedBase = 0
     } else {
       proposed = Math.min(max, Math.max(0, shareOf(number(orderLine.totalForeign), prior.qty, payable, ordered, minorUnits)))
       // The rest of the line in one currency is the rest of it in the other.
@@ -211,9 +217,9 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
     rows.push({
       key, kind: cancel ? 'cancel' : 'return', caseLineId: line.id, amountId: null, salesOrderLineId: orderLine.id, productId: orderLine.productId,
       description: orderLine.description, qty: cancel ? payable : 0, paidForQty: cancel ? 0 : payable, amountForeign: foreign, amountBase: base,
-      maxForeign: max, discountable: line.agreedNet === null,
+      maxForeign: max, discountable: line.agreedNet === null && !part,
     })
-    take(orderLine.id, payable, foreign, base)
+    take(orderLine.id, part ? 0 : payable, foreign, base)
   }
 
   // Money without an item goes with the items; on its own it is payable once no goods are awaited (stage.ts).

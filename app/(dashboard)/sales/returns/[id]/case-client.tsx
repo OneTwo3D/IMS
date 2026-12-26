@@ -107,9 +107,9 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
   const problem = (where: string) => failure?.where === where && <p role="alert" className="text-sm text-destructive">{failure.text}</p>
 
   // What is typed for approval. A line starts at what was asked, or at the most that can be approved.
-  const [approval, setApproval] = useState<Record<string, { qty?: string; route?: ApprovalChoice; cancelQty?: string }>>({})
+  const [approval, setApproval] = useState<Record<string, { qty?: string; route?: ApprovalChoice; cancelQty?: string; agreed?: string }>>({})
   const lines = approvalFormLines(view.items, view.approval, approval)
-  const setLine = (id: string, patch: { qty?: string; route?: ApprovalChoice; cancelQty?: string }) => {
+  const setLine = (id: string, patch: { qty?: string; route?: ApprovalChoice; cancelQty?: string; agreed?: string }) => {
     // A refusal is about what was entered before: it goes away once that changes.
     setFailure((previous) => (previous?.where === 'approve' ? null : previous))
     setApproval((previous) => ({ ...previous, [id]: { ...previous[id], ...patch } }))
@@ -253,7 +253,7 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
         <Card>
           <CardHeader><CardTitle>Approve</CardTitle></CardHeader>
           <CardContent className="space-y-3">
-            {lines.map(({ item, max, maxCancel, maxReturn, choice, route, qty, cancelQty, note }) => (
+            {lines.map(({ item, max, maxCancel, maxReturn, choice, route, qty, cancelQty, agreed, note }) => (
               <div key={item.caseLineId} className="space-y-1">
                 <div className="grid items-end gap-2 sm:grid-cols-[1fr_8rem_16rem]">
                   <p className="min-w-0 break-words text-sm">{item.description} (asked {item.asked}, at most {max})</p>
@@ -273,6 +273,12 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
                     </div>
                   ) : <p className="text-sm">{route && route !== 'SPLIT' ? ROUTE_TEXT[route] : ''}</p>}
                 </div>
+                {item.isPart && (
+                  <div className="w-64">
+                    <Label htmlFor={`agreed-${item.caseLineId}`} className="text-xs">Amount to pay for this part, without VAT</Label>
+                    <Input id={`agreed-${item.caseLineId}`} aria-label={`Amount to pay without VAT: ${item.description}`} inputMode="decimal" value={agreed} onChange={(event) => setLine(item.caseLineId, { agreed: event.target.value })} />
+                  </div>
+                )}
                 {note && <p className="text-sm font-medium">{note}</p>}
                 {item.unreadable && <p className="text-sm text-destructive">The stock records of this line cannot be read, so it cannot be approved here.</p>}
                 {choice && route === 'SPLIT' && (
