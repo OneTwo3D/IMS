@@ -59,7 +59,7 @@ The case page shows the next step, the items, the units still to be stopped, the
 
 **Copy instructions** puts the return instructions on the clipboard in English, German, French or Spanish, when the case is waiting for goods.
 
-If the order is cancelled, closed without a refund or its lines are changed, its cases move to the stage that now applies and the timeline says why.
+If the order is cancelled or its lines are changed, its cases move to the stage that now applies and the timeline says why. An order that a case holds cannot be closed without a refund (it is on hold): the case has to end first.
 
 ## Stopping units before they ship
 

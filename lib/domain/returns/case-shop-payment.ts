@@ -12,6 +12,7 @@
 import type { db as appDb } from '@/lib/db'
 import { businessDateYmd as businessDay } from '@/lib/business-date'
 import { logActivityInTransaction } from '@/lib/activity-log'
+import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { currencyMinorUnits, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
@@ -148,7 +149,7 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
       }
       if (!waiting && !equal && !overstated) throw new SettlementRefused(`This refund is already recorded as paid with ${asked.toFixed(digits)} including VAT. Nothing was changed.`)
       correction = overstated
-        ? `The refund is recorded as paid with ${asked.toFixed(digits)} ${refund.order.currency} and only ${amount.toFixed(digits)} was paid: nothing was booked again. Correct the credit note and the payment in the accounting system by ${asked.sub(amount).toFixed(digits)} ${refund.order.currency}.`
+        ? withLedgerCheck(`The refund is recorded as paid with ${asked.toFixed(digits)} ${refund.order.currency} and only ${amount.toFixed(digits)} was paid: nothing was booked again. Correct the credit note and the payment in the accounting system by ${asked.sub(amount).toFixed(digits)} ${refund.order.currency}.`)
         : undefined
       if (input.answer === 'REST_FOLLOWS' && !(waiting && amount.lt(asked))) throw new SettlementRefused('A rest follows only when less was paid than was requested.')
 

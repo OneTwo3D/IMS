@@ -56,7 +56,7 @@ function Question({ view, mayAnswer, pending, run, errorOf, clearProblem, paymen
     <section aria-label="Shop refund to answer" className="space-y-3 rounded-lg border border-amber-500 p-3">
       <h3 className="font-medium">{title}</h3>
       <p className="text-sm">
-        {payment.retrying ? `IMS is reading WooCommerce refund ${payment.wcRefundId} again. If this stays, retry it under Sync > Exceptions.`
+        {payment.retrying ? `IMS has not finished reading WooCommerce refund ${payment.wcRefundId}. If this stays, retry it under Sync > Exceptions.`
           : payment.paid === null ? `IMS could not read the amount of WooCommerce refund ${payment.wcRefundId}. Retry it under Sync > Exceptions.`
           : payment.storeCredit
           ? 'Store credit is not money paid back, so it does not pay a refund of this case. Nothing has been booked.'
@@ -79,7 +79,7 @@ function Question({ view, mayAnswer, pending, run, errorOf, clearProblem, paymen
       {choice && !choice.waiting && !equal && <p className="text-sm">That request is already recorded as paid. If more money was paid back, it is a separate refund.</p>}
       {recordedMore?.asked && (
         <div className="space-y-2 text-sm">
-          <p className="font-medium">A request is recorded as paid with {money(recordedMore.asked)}. If the shop paid only {paidText} in all, do not record it as a separate refund: that would give the customer credit twice. Answer &quot;Only {paidText} was paid&quot; and correct the credit note.</p>
+          <p className="font-medium">A request is recorded as paid with {money(recordedMore.asked)}. If the shop paid only {paidText} in all, do not record it as a separate refund: that would give the customer credit twice. Answer &quot;Only {paidText} was paid&quot;, then check the credit note in the accounting system before changing it.</p>
           {mayAnswer && (
             <label className="flex items-center gap-2">
               <input type="checkbox" className="h-4 w-4 accent-primary" checked={extra} onChange={(event) => { clearProblem(where); setExtra(event.target.checked) }} />
@@ -101,7 +101,7 @@ function Question({ view, mayAnswer, pending, run, errorOf, clearProblem, paymen
             </Button>
           )}
           {choice?.paidLessThanRecorded && (
-            <Button type="button" size="sm" disabled={pending} onClick={() => answer('ONLY_THIS', 'Linked. Correct the credit note in the accounting system.')}>Only {paidText} was paid</Button>
+            <Button type="button" size="sm" disabled={pending} onClick={() => answer('ONLY_THIS', 'Linked. Nothing was booked.')}>Only {paidText} was paid</Button>
           )}
           <Button type="button" size="sm" variant="outline" disabled={pending || (Boolean(recordedMore) && !extra)} onClick={() => answer('SEPARATE', 'Recorded as a separate refund.')}>This is a separate refund</Button>
         </div>

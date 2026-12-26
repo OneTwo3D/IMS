@@ -513,7 +513,7 @@ const caseDetail = async (w: CaseRefundWorld, caseId: string) => {
 }
 const withdraw = async (w: CaseRefundWorld, caseId: string, refundId: string) =>
   (await import('@/lib/domain/returns/case-refund-withdraw')).withdrawCaseRefund({ caseId, refundId, actorId: null })
-const WAITS = /WooCommerce refund \d+ of 18\.00 waits for an answer on this case\. Answer that first\./
+const WAITS = /WooCommerce refund \d+ of 18\.00 waits for an answer on a return case of this order\. Answer it on that case first\./
 
 test('while a shop refund of another amount waits for an answer, "Mark as paid" is refused and changes nothing', { skip }, async () => {
   await withCaseRefunds(one, (w) => withShop(w, async (shop) => {

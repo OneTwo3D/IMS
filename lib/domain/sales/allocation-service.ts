@@ -3778,8 +3778,6 @@ export async function closeOrderWithoutRefundInTx(
 
   await cancelPendingSalesInvoiceSyncForOrder(tx, input.orderId, new Date())
   await tx.salesOrder.update({ where: { id: input.orderId }, data: { status: 'COMPLETED', noRefundClosedAt: new Date() } })
-  // The unshipped units will not ship: a case waiting for them to be stopped has nothing left to wait for.
-  await restageReturnCasesOfOrder(tx, input.orderId, { code: 'order_cancelled', now: new Date() })
   const releasedUnits = trimmed.steps.reduce((sum, step) => addMoney(sum, step.qty), toDecimal(0)).toString()
   const reference = getSalesOrderReference({ id: input.orderId, orderNumber: order.orderNumber, externalOrderNumber: order.externalOrderNumber })
   // The activity-log entry the operator reads; it commits with the status. (The repeat-close marker is the `noRefundClosedAt` column, not this row.)

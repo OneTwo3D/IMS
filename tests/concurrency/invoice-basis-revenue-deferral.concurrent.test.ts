@@ -1373,7 +1373,7 @@ test('no-refund close: partly shipped, invoice deleted: COMPLETED, reservation r
   }
 })
 
-test('no-refund close: a return case waiting for the unshipped units to be stopped closes with it', { skip }, async () => {
+test('no-refund close: a case still to be decided, approved "do not send" afterwards, holds nothing and owes nothing', { skip }, async () => {
   const rig = await openRig()
   const fixtures: Fixture[] = []
   try {
@@ -1382,13 +1382,12 @@ test('no-refund close: a return case waiting for the unshipped units to be stopp
     await rig.db.setting.upsert({ where: { key: 'return_cases_enabled' }, create: { key: 'return_cases_enabled', value: 'true' }, update: { value: 'true' } })
     const opened = await service.openReturnCase({ orderId: fx.orderId, kind: 'RETURN', idempotencyKey: `nrc-${fx.orderId}`, lines: [{ salesOrderLineId: fx.lineId, qty: 2 }] }, 'SUPPORT', new Date(), rig.appDb as never)
     const lines = await rig.db.returnCaseLine.findMany({ where: { caseId: opened.id }, select: { id: true } })
-    await service.approveReturnCase(opened.id, { actorId: null, lines: lines.map((line) => ({ caseLineId: line.id, route: 'CANCEL' as const })) }, new Date(), rig.appDb as never)
     const caseRow = () => rig.db.returnCase.findUniqueOrThrow({ where: { id: opened.id }, select: { stage: true, outcome: true } })
-    // No warehouse: stopped at approval, and the money would be due if the order stayed as it is.
-    assert.equal((await caseRow()).stage, 'REFUND_DUE')
-
     assert.equal((await closeOrder(rig, fx.orderId)).outcome, 'closed')
+    assert.equal((await caseRow()).stage, 'TO_DECIDE')
+    await service.approveReturnCase(opened.id, { actorId: null, lines: lines.map((line) => ({ caseLineId: line.id, route: 'CANCEL' as const })) }, new Date(), rig.appDb as never)
     assert.deepEqual(await caseRow(), { stage: 'CLOSED', outcome: 'NO_REFUND' })
+    assert.equal((await rig.db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })).returnHoldAt, null)
   } finally {
     await rig.db.setting.deleteMany({ where: { key: 'return_cases_enabled' } })
     await clean(rig, fixtures)
