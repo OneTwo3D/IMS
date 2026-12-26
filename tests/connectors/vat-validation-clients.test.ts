@@ -82,24 +82,32 @@ test('VIES: a timeout, a 5xx, a redirect, no connection and an unreadable reply 
   }
 })
 
-test('VIES: a reply about another number is unreadable; one that names none is judged as before', async () => {
+test('VIES: a reply about another country is unreadable; the number in it is not compared', async () => {
   const reply = (over: object) => vies(service(200, json({ valid: true, ...over })).fetchImpl)
-  for (const over of [{ countryCode: 'FR', vatNumber: '000000000' }, { countryCode: 'DE', vatNumber: '000000001' }, { vatNumber: '000000001' }, { countryCode: 'FR' }]) {
+  for (const over of [{ countryCode: 'FR', vatNumber: '000000000' }, { countryCode: 'FR' }]) {
     assert.deepEqual(await reply(over), { state: 'unavailable', code: 'unreadable' }, json(over))
     assert.deepEqual(await reply({ ...over, valid: false }), { state: 'unavailable', code: 'unreadable' }, json(over))
   }
-  for (const over of [{}, { countryCode: '', vatNumber: '' }, { countryCode: null }, { countryCode: 'de', vatNumber: '000 000.000' }]) {
+  // VIES may correct a number before it checks it (a zero added, the prefix taken or left).
+  for (const over of [{}, { countryCode: '' }, { countryCode: null }, { countryCode: 'de' }, { countryCode: 'DE', vatNumber: '0000000000' },
+    { vatNumber: 'DE000000000' }, { countryCode: 'DE', vatNumber: 0 }, { vatNumber: '999999999' }]) {
     assert.deepEqual(await reply(over), { state: 'valid' }, json(over))
   }
+  const greek = (countryCode: string) => checkViesVatNumber({ countryCode: 'EL', vatNumber: '000000000' }, { fetchImpl: service(200, json({ valid: true, countryCode })).fetchImpl })
+  for (const countryCode of ['EL', 'GR']) assert.deepEqual(await greek(countryCode), { state: 'valid' }, countryCode)
 })
 
-test('VIES: valid beside a userError that says otherwise is unreadable', async () => {
-  const reply = (userError: unknown, valid = true) => vies(service(200, json({ valid, userError })).fetchImpl)
-  for (const userError of ['INVALID', 'MS_UNAVAILABLE', 'SOMETHING_NEW', 7]) {
-    assert.deepEqual(await reply(userError), { state: 'unavailable', code: 'unreadable' }, String(userError))
+test('VIES: valid beside a userError that says otherwise is never valid', async () => {
+  const reply = (over: object, valid = true) => vies(service(200, json({ valid, ...over })).fetchImpl)
+  for (const over of [{ userError: 'INVALID' }, { userError: 'INVALID_INPUT' }, { userError: 7 }, { errorWrappers: [{ error: 'INVALID_INPUT' }] }]) {
+    assert.deepEqual(await reply(over), { state: 'unavailable', code: 'unreadable' }, json(over))
   }
-  for (const userError of ['VALID', '', undefined]) assert.deepEqual(await reply(userError), { state: 'valid' }, String(userError))
-  assert.deepEqual(await reply('', false), { state: 'invalid' })
+  // A fault of the service keeps its own code, so that it counts towards the pause.
+  for (const [userError, code] of [['SERVICE_UNAVAILABLE', 'vies_service_unavailable'], ['IP_BLOCKED', 'vies_ip_blocked'], ['MS_UNAVAILABLE', 'vies_ms_unavailable'], ['SOMETHING_NEW', 'vies_fault']]) {
+    assert.deepEqual(await reply({ userError }), { state: 'unavailable', code }, userError)
+  }
+  for (const userError of ['VALID', '', undefined]) assert.deepEqual(await reply({ userError }), { state: 'valid' }, String(userError))
+  assert.deepEqual(await reply({ userError: '' }, false), { state: 'invalid' })
 })
 
 const soap = (inner: string) => `<?xml version="1.0" encoding="UTF-8"?><S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body>${inner}</S:Body></S:Envelope>`
@@ -130,6 +138,8 @@ test('EOS: a reply about another number is unreadable; one that names none is ju
   const named = (eori: string) => service(200, eosAnswer(`<result>${eori}<status>0</status></result>`)).fetchImpl
   assert.deepEqual(await eos(named('<eori>DE000000000000001</eori>')), { state: 'unavailable', code: 'unreadable' })
   for (const eori of ['', '<eori/>', '<eori> de 000000000000000 </eori>']) assert.deepEqual(await eos(named(eori)), { state: 'valid' }, eori)
+  // Greece is GR in an EORI; a reply that says EL means the same number.
+  assert.deepEqual(await eos(named('<eori>EL000000003</eori>'), 'GR000000003'), { state: 'valid' })
 })
 
 test('EOS: a fault, a timeout, a 5xx and an unreadable reply are unavailable', async () => {

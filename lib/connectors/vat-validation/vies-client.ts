@@ -1,6 +1,7 @@
 /**
  * THE CALL TO VIES, the EU's VAT number check (`POST check-vat-number`, the EU's published swagger contract of VIES on-the-Web). It changes nothing
- * there. Only `valid`, `userError` and the error codes are read: the name and address VIES answers with are neither read nor kept.
+ * there. Read are `valid`, `userError`, the error codes and `countryCode`: the name and address VIES answers with are neither read nor kept, and
+ * neither is its `vatNumber`, which VIES may have corrected before checking it. The number stored and returned is the one asked.
  *
  * Only VIES's own explicit no is a no (`valid: false`, or its `INVALID_INPUT`). Every other fault and every reply that cannot be read is
  * `unavailable`. The fault names are those of the VIES WSDL.
@@ -32,8 +33,9 @@ function faultOf(body: Record<string, unknown>): string | null {
   return typeof userError === 'string' && userError !== '' && userError !== 'VALID' && userError !== 'INVALID' ? userError : null
 }
 
-/** Whether the reply says it is about something else than was asked. Where it names nothing, it says nothing. */
-const namesAnother = (named: unknown, asked: string) => named !== undefined && named !== null && named !== '' && tidyNumber(String(named)) !== asked
+/** Whether the reply says it is about another country than was asked; `GR` is `EL`. Where it names none, it says nothing. */
+const namesAnotherCountry = (named: unknown, asked: string) =>
+  named !== undefined && named !== null && named !== '' && tidyNumber(String(named)).replace(/^GR$/, 'EL') !== asked
 
 export async function checkViesVatNumber(number: { countryCode: string; vatNumber: string }, deps: AskDeps = {}): Promise<NumberCheck> {
   const reply = await askNumberService(VIES_CHECK_URL, {
@@ -51,12 +53,12 @@ export async function checkViesVatNumber(number: { countryCode: string; vatNumbe
     body = null
   }
   if (!isObject(body)) return failedStatus ?? unavailable('unreadable')
-  // It removes VAT, so it has to agree with itself.
-  if (body.valid === true && ![undefined, null, '', 'VALID'].includes(body.userError as string)) return unavailable('unreadable')
   const fault = faultOf(body)
   if (fault !== null && fault !== 'INVALID_INPUT') return unavailable(FAULT_CODES[fault] ?? 'vies_fault')
   if (fault === null && failedStatus) return failedStatus
-  if (namesAnother(body.countryCode, number.countryCode) || namesAnother(body.vatNumber, number.vatNumber)) return unavailable('unreadable')
+  if (namesAnotherCountry(body.countryCode, number.countryCode)) return unavailable('unreadable')
+  // A yes removes VAT, so it has to agree with itself. After the faults above, which keep their own codes.
+  if (body.valid === true && (fault === 'INVALID_INPUT' || ![undefined, null, '', 'VALID'].includes(body.userError as string))) return unavailable('unreadable')
   if (fault === 'INVALID_INPUT') return { state: 'invalid' }
   if (typeof body.valid !== 'boolean') return unavailable('unreadable')
   return { state: body.valid ? 'valid' : 'invalid' }

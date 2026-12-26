@@ -1,7 +1,7 @@
 /**
  * THE CALL TO EOS, the EU's EORI number check (SOAP `validateEORI`, as the service's published WSDL and schema describe it). It changes nothing
- * there. Only the status is read: 0 is valid, 1 is not valid. The name and address EOS can answer with are neither read nor kept. A SOAP fault,
- * another status and every reply that cannot be read are `unavailable`, never a no.
+ * there. Read are the status (0 is valid, 1 is not valid) and the `eori` the result names, to see that it is the one asked. The name and address EOS can
+ * answer with are neither read nor kept. A SOAP fault, another status and every reply that cannot be read are `unavailable`, never a no.
  */
 import { parseXml, type XmlNode } from '@/lib/first-load/lifecycle-review/xlsx'
 
@@ -24,7 +24,7 @@ function readAnswer(text: string, asked: string): NumberCheck {
   const results = childrenOf(childrenOf(childrenOf(body, 'validateEORIResponse'), 'return'), 'result')
   const status = childrenOf(results, 'status')
   // A reply about another number says nothing of this one.
-  if (childrenOf(results, 'eori').some((node) => node.text.trim() !== '' && tidyNumber(node.text) !== asked)) return unavailable('unreadable')
+  if (childrenOf(results, 'eori').some((node) => node.text.trim() !== '' && tidyNumber(node.text).replace(/^EL/, 'GR') !== asked)) return unavailable('unreadable')
   const said = results.length === 1 && status.length === 1 ? status[0]!.text.trim() : ''
   if (said === '0') return { state: 'valid' }
   return said === '1' ? { state: 'invalid' } : unavailable('unreadable')
