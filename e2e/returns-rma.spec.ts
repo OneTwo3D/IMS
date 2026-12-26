@@ -164,3 +164,75 @@ test('cases are opened, decided, noted, withdrawn and found from the list, order
     await db.$disconnect()
   }
 })
+
+test('returned goods are booked in, part to a warehouse and the rest to scrap, taken back, and recorded as never arrived', async ({ page }) => {
+  test.setTimeout(180_000)
+  const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL! }) })
+  const stamp = `${Date.now()}`.slice(-8)
+  const setSwitch = (value: string) => db.setting.upsert({ where: { key: 'return_cases_enabled' }, create: { key: 'return_cases_enabled', value }, update: { value } })
+  try {
+    await setSwitch('true')
+    const warehouse = await db.warehouse.findUniqueOrThrow({ where: { code: 'CBG' } })
+    const product = await db.product.create({ data: { sku: `E2E-RMB-${stamp}`, name: 'Example nozzle pack' } })
+    const order = await db.salesOrder.create({
+      data: {
+        orderNumber: `E2E-RMB-${stamp}`, status: 'COMPLETED', currency: 'GBP', fxRateToBase: 1, paidAt: new Date(), shipFromWarehouseId: warehouse.id,
+        customerName: 'Ada Example', subtotalForeign: 30, totalForeign: 30, subtotalBase: 30, taxBase: 0, totalBase: 30,
+        lines: { create: [{ productId: product.id, sku: product.sku, description: product.name, qty: 3, unitPriceForeign: 10, unitPriceBase: 10, taxForeign: 0, taxBase: 0, totalForeign: 30, totalBase: 30 }] },
+      },
+      include: { lines: true },
+    })
+    const layer = await db.costLayer.create({ data: { productId: product.id, warehouseId: warehouse.id, receivedQty: 3, remainingQty: 0, unitCostBase: 4 } })
+    await db.shipment.create({
+      data: {
+        orderId: order.id, warehouseId: warehouse.id, status: 'SHIPPED', shippedAt: new Date(),
+        lines: { create: [{ lineId: order.lines[0]!.id, productId: product.id, qty: 3, costLayerSnapshot: [{ costLayerId: layer.id, qty: '3', unitCostBase: '4' }] }] },
+      },
+    })
+    const onHand = async () => Number((await db.stockLevel.findUnique({ where: { productId_warehouseId: { productId: product.id, warehouseId: warehouse.id } } }))?.quantity ?? 0)
+
+    await page.goto(`/sales/${order.id}`)
+    await page.getByRole('link', { name: 'Open return or refund' }).click()
+    await page.getByLabel(`Quantity: ${product.name}`).fill('3')
+    await page.getByRole('button', { name: 'Open case' }).click()
+    await page.getByRole('button', { name: 'Approve', exact: true }).click()
+    await expect(page.getByText('Next step: Wait for the goods to arrive (warehouse)')).toBeVisible()
+
+    const goods = page.getByTestId(`goods-${product.sku}`)
+    const quantity = page.getByLabel(`Quantity arrived: ${product.name}`)
+    const where = page.getByLabel(`Where they go: ${product.name}`)
+    await expect(page.getByText('Booking goods in does not refund the customer. The refund is a separate step.')).toBeVisible()
+    await quantity.fill('1')
+    await where.selectOption(warehouse.id)
+    await goods.getByRole('button', { name: 'Book in' }).dblclick()
+    await expect(goods).toContainText('2 still expected.')
+    expect(await onHand()).toBe(1)
+
+    await quantity.fill('1')
+    await where.selectOption('SCRAP')
+    await goods.getByRole('button', { name: 'Book in' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Record as scrap' }).click()
+    await expect(goods).toContainText('1 still expected.')
+    expect(await onHand()).toBe(1)
+    await shot(page, 'case-goods')
+
+    await page.getByRole('button', { name: new RegExp(`^Undo 1 x ${product.sku} to (?!scrap)`) }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Take back' }).click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(goods).toContainText('2 still expected.')
+    await expect(page.getByText('taken back', { exact: false }).first()).toBeVisible()
+    expect(await onHand()).toBe(0)
+
+    await page.setViewportSize({ width: 390, height: 844 })
+    await noSidewaysScroll(page)
+    await shot(page, 'case-goods-phone')
+    await page.getByText('Some will never arrive').click()
+    await page.getByLabel(/^Why they will not arrive/).fill('Lost by the carrier')
+    await page.getByRole('button', { name: 'Record as never arrived' }).click()
+    await expect(page.getByText('2 recorded as never arrived: Lost by the carrier.')).toBeVisible()
+    await noSidewaysScroll(page)
+  } finally {
+    await setSwitch('false')
+    await db.$disconnect()
+  }
+})

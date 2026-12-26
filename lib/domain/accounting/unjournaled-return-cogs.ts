@@ -101,18 +101,19 @@ async function loadCaseCredits(
     })
     if (owed && (owed.resolvedAt ? owed.resolution !== 'queued' : owed.handPostClaimedAt !== null)) continue
     const line = await tx.salesOrderLine.findUnique({ where: { id: receipt.caseLine.salesOrderLineId }, select: { warrantyReplacement: true } })
-    let left = 0
+    const mine: UnjournaledReturnCredit[] = []
     for (const [shipmentId, value] of values) {
-      if (costs.batchCredit?.[shipmentId] !== undefined) continue
-      if (!batch.has(shipmentId)) { left++; continue }
+      if (costs.batchCredit?.[shipmentId] !== undefined || !batch.has(shipmentId)) continue
       const cap = remaining.get(shipmentId) ?? 0
       const amount = roundQuantity(Math.min(value.toNumber(), cap), 6)
       if (amount.lte(0.005)) continue
       remaining.set(shipmentId, cap - amount.toNumber())
-      credits.push({ orderId: receipt.caseLine.returnCase.orderId, caseReceiptId: receipt.id, shipmentId, amount, warrantyAmount: line?.warrantyReplacement ? amount : toDecimal(0) })
+      mine.push({ orderId: receipt.caseLine.returnCase.orderId, caseReceiptId: receipt.id, shipmentId, amount, warrantyAmount: line?.warrantyReplacement ? amount : toDecimal(0) })
     }
-    // The last of them: what a person was asked to post by hand is now in this journal.
-    if (owed && !owed.resolvedAt && left === 0) await clearAccountingPostingRefusal(tx as unknown as PostingRefusalClient, key)
+    if (mine.length === 0) continue
+    // The batch posts it now, so nobody is to post it by hand. Declined: a person has just taken it, and it stays theirs.
+    if (owed && !owed.resolvedAt && (await clearAccountingPostingRefusal(tx as unknown as PostingRefusalClient, key)).outcome !== 'cleared') continue
+    credits.push(...mine)
   }
   return credits
 }

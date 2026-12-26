@@ -60,6 +60,7 @@ const tx = {
   shipmentLine: { findMany: async () => [], update: async () => ({}) },
   salesOrderRefundLine: { findMany: async () => [] },
   salesOrderRefund: { findMany: async () => [] },
+  returnCaseReceipt: { findMany: async () => [] },
   salesOrder: { findMany: async () => [], update: async () => ({}) },
   costLayer: { update: async () => ({}) },
   accountingSyncLog: {

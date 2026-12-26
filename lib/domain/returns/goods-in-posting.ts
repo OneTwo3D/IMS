@@ -211,7 +211,7 @@ export async function postGoodsInUndoTx(
     mine = original.lines
     cogsBase = toDecimal(original.cogsBase)
   }
-  let connector = original.connector ?? after.settings.connector
+  const connector = original.connector ?? after.settings.connector
 
   // Anything of this booking a person was asked to post by hand (all of it, or the part no batch had costed).
   const owedKey = { type: 'COGS_REVERSAL', referenceType: RETURN_CASE_GOODS_IN_REFERENCE, referenceId: booking.receiptId, scope: '' }
