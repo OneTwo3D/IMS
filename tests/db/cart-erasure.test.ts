@@ -160,6 +160,7 @@ test('erasure covers baskets and checkouts', { skip }, async (t) => {
     ['PAID and not yet completed', 'PAID', { paidAt: new Date() }],
     ['with a payment pending', 'PAYMENT_PENDING', {}],
     ['flagged as a second payment with no order', 'FAILED', { needsAttentionAt: new Date(), lastErrorCode: 'duplicate_payment' }],
+    ['flagged for a payment that could not be confirmed', 'EXPIRED', { needsAttentionAt: new Date(), lastErrorCode: 'payment_unclear' }],
     ['flagged, paid and with no order', 'EXPIRED', { needsAttentionAt: new Date(), paidAt: new Date() }],
   ] as const) {
     await t.test(`erasure is refused while the customer has a checkout ${name}, and nothing is written`, async () => {

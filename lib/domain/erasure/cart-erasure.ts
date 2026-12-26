@@ -36,8 +36,8 @@ export type CartErasureSubject = {
   emails: (string | null | undefined)[]
 }
 
-/** A second or a wrong payment is flagged without ever being marked paid. */
-const MONEY_FLAGS = ['duplicate_payment', 'payment_mismatch']
+/** A second, a wrong or an unconfirmed payment is flagged without ever being marked paid. */
+const MONEY_FLAGS = ['duplicate_payment', 'payment_mismatch', 'payment_unclear']
 
 /** A payment that may still arrive, or money taken for which there is no order. */
 const OPEN_PAYMENT: Prisma.CartCheckoutWhereInput[] = [

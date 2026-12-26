@@ -711,7 +711,7 @@ test('paying a checkout', { skip }, async (t) => {
   })
 
   await t.test('an old authorised that meets a checkout ended meanwhile is asked again, and only that answer is applied', async () => {
-    for (const [second, status, answered] of [['authorised', 'PAID', 'PAID'], ['failed', 'FAILED', 'FAILED'], ['pending', 'FAILED', 'FAILED'], ['throws', 'FAILED', 'FAILED']] as const) {
+    for (const [second, status, answered] of [['authorised', 'PAID', 'PAID'], ['failed', 'FAILED', 'FAILED']] as const) {
       const c = await pending()
       let asked = 0
       c.provider.status = async () => {
@@ -721,12 +721,85 @@ test('paying a checkout', { skip }, async (t) => {
           await notify(c.provider, c.id, 'failed')
           return { ...said, state: 'authorised' as const }
         }
-        if (second === 'throws') throw new Error('down')
         return { ...said, state: second }
       }
       assert.deepEqual(await pay(c, c.provider), { ok: true, status: answered, redirectUrl: null }, second)
       assert.deepEqual([asked, ...(await flags(c.id))], [2, status, null, false], second)
     }
+  })
+
+  /** A checkout that ended while the call's own `authorised` was on the way, with a second question that settles nothing. */
+  async function unclear(second: 'pending' | 'throws' = 'throws', meanwhile: 'FAILED' | 'EXPIRED' | 'CANCELLED' = 'FAILED') {
+    const c = await pending()
+    let asked = 0
+    c.provider.status = async () => {
+      asked += 1
+      const said = { amount: TOTAL, currency: 'GBP', redirectUrl: null }
+      if (asked === 1) {
+        await notify(c.provider, c.id, 'failed')
+        await db.cartCheckout.update({ where: { id: c.id }, data: { status: meanwhile } })
+        return { ...said, state: 'authorised' as const }
+      }
+      if (second === 'throws') throw new Error('down')
+      return { ...said, state: second }
+    }
+    const answered = await pay(c, c.provider)
+    assert.equal(asked, 2)
+    return { ...c, answered }
+  }
+
+  await t.test('an authorised that cannot be confirmed for an ended checkout flags it payment_unclear and answers payment_under_review', async () => {
+    for (const second of ['pending', 'throws'] as const) {
+      for (const status of ['FAILED', 'EXPIRED', 'CANCELLED'] as const) {
+        const c = await unclear(second, status)
+        assert.deepEqual(c.answered, review(c.id), `${second} ${status}`)
+        assert.deepEqual(await flags(c.id), [status, 'payment_unclear', true], `${second} ${status}`)
+        assert.deepEqual(await pay(c, provided()), review(c.id))
+        // It counts like the other flags of money in question: no further payment of the basket (the basket is as it was).
+        assert.deepEqual(await startAgain(c.cart), review(c.id))
+      }
+    }
+    // A flag that is there stays.
+    const c = await pending()
+    let asked = 0
+    c.provider.status = async () => {
+      asked += 1
+      if (asked > 1) throw new Error('down')
+      await notify(c.provider, c.id, 'failed')
+      await flagAs(c.id, 'payment_mismatch')
+      return { amount: TOTAL, currency: 'GBP', redirectUrl: null, state: 'authorised' as const }
+    }
+    await pay(c, c.provider)
+    assert.deepEqual(await flags(c.id), ['FAILED', 'payment_mismatch', true])
+  })
+
+  await t.test('a later clear answer settles payment_unclear: failed clears the flag, authorised goes the way of late money', async () => {
+    const lost = await unclear()
+    assert.deepEqual(await notify(lost.provider, lost.id, 'pending'), { status: 200 })
+    assert.deepEqual(await flags(lost.id), ['FAILED', 'payment_unclear', true])
+    assert.deepEqual(await notify(lost.provider, lost.id, 'failed'), { status: 200 })
+    assert.deepEqual(await flags(lost.id), ['FAILED', null, false])
+    assert.equal((await startAgain(lost.cart)).ok, true)
+
+    const taken = await unclear()
+    assert.deepEqual(await notify(taken.provider, taken.id, 'authorised'), { status: 200 })
+    assert.deepEqual(await flags(taken.id), ['PAID', null, false])
+    assert.ok(readFrozenInput((await row(taken.id)).frozenInput))
+
+    const gone = await unclear()
+    assert.ok((await service.replaceCartLines(gone.cart.id, gone.cart.owner, gone.cart.view.version, [{ productId: item, quantity: 1 }])).ok)
+    assert.deepEqual(await notify(gone.provider, gone.id, 'authorised'), { status: 200 })
+    assert.deepEqual(await flags(gone.id), ['PAID', 'input_gone', true])
+
+    const wrong = await unclear()
+    assert.deepEqual(await notify(wrong.provider, wrong.id, 'authorised', { amount: '1.00' }), { status: 200 })
+    assert.deepEqual(await flags(wrong.id), ['FAILED', 'payment_mismatch', true])
+
+    // Another flag is not cleared by a failed report.
+    const kept = await failed()
+    await flagAs(kept.id, 'duplicate_payment')
+    await notify(kept.provider, kept.id, 'failed')
+    assert.deepEqual(await flags(kept.id), ['FAILED', 'duplicate_payment', true])
   })
 
   await t.test('neither the secret, the raw body nor a provider\'s error text is stored or logged', async (t2) => {

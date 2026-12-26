@@ -28,7 +28,7 @@ export async function lockLiveCheckouts(tx: Prisma.TransactionClient, cartId: st
 }
 
 /** The codes of a flag under which money of a checkout is in question: the customer may have paid something that is not settled. */
-export const MONEY_IN_QUESTION: readonly (string | null)[] = ['duplicate_payment', 'payment_mismatch']
+export const MONEY_IN_QUESTION: readonly (string | null)[] = ['duplicate_payment', 'payment_mismatch', 'payment_unclear']
 
 /**
  * The first checkout of the basket that is flagged for staff with money in question, or null. While there is one, no checkout of the basket is started

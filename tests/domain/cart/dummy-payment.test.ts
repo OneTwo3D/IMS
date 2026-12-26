@@ -18,7 +18,7 @@ const METHODS: [string, (provider: Provider) => Promise<unknown>][] = [
   ['start', (p) => p.start(request('refused'))],
   ['status', (p) => p.status('dummy_refused')],
   ['capture', (p) => p.capture('dummy_refused', '1.00')],
-  ['refund', (p) => p.refund('dummy_refused', '1.00')],
+  ['refund', (p) => p.refund('dummy_refused', '1.00', 'key-1')],
   ['verifyNotification', (p) => p.verifyNotification({ headers: new Headers(), rawBody: Buffer.from('{}') })],
 ]
 
@@ -87,17 +87,38 @@ test('capture and refund stay within what was authorised, and a repeated capture
   const { dummyPaymentProvider } = await load()
   const provider = dummyPaymentProvider(DEV)
   const { reference } = await provider.start(request())
-  assert.deepEqual(await provider.refund(reference, '1.00'), { ok: false, code: 'not_captured' })
+  assert.deepEqual(await provider.refund(reference, '1.00', 'early'), { ok: false, code: 'not_captured' })
   assert.deepEqual(await provider.capture(reference, '37.70'), { ok: false, code: 'amount_too_high' })
   assert.deepEqual(await provider.capture(reference, '37.69'), { ok: true })
   assert.deepEqual(await provider.capture(reference, '37.690'), { ok: true })
   assert.deepEqual(await provider.capture(reference, '10.00'), { ok: false, code: 'already_captured' })
-  assert.deepEqual(await provider.refund(reference, '30.00'), { ok: true })
-  assert.deepEqual(await provider.refund(reference, '7.70'), { ok: false, code: 'amount_too_high' })
-  assert.deepEqual(await provider.refund(reference, '7.69'), { ok: true })
+  assert.deepEqual(await provider.refund(reference, '30.00', 'first'), { ok: true })
+  assert.deepEqual(await provider.refund(reference, '7.70', 'more'), { ok: false, code: 'amount_too_high' })
+  assert.deepEqual(await provider.refund(reference, '7.69', 'rest'), { ok: true })
   assert.deepEqual(await provider.capture('dummy_never-started', '1.00'), { ok: false, code: 'unknown_reference' })
   const failed = await provider.start(request(randomUUID(), 'fail'))
   assert.deepEqual(await provider.capture(failed.reference, '37.69'), { ok: false, code: 'not_authorised' })
+})
+
+test('a refund key is one refund: repeated it gives the first answer, and it stands for one amount only', async () => {
+  const { dummyPaymentProvider } = await load()
+  const provider = dummyPaymentProvider(DEV)
+  const { reference } = await provider.start(request())
+  // A refusal is an answer too: the key keeps it, and a new attempt needs a new key.
+  assert.deepEqual(await provider.refund(reference, '10.00', 'a'), { ok: false, code: 'not_captured' })
+  await provider.capture(reference, '37.69')
+  assert.deepEqual(await provider.refund(reference, '10.00', 'a'), { ok: false, code: 'not_captured' })
+  // Twice, also through another instance and with the amount written otherwise, is one refund.
+  assert.deepEqual(await provider.refund(reference, '20.00', 'b'), { ok: true })
+  assert.deepEqual(await dummyPaymentProvider(DEV).refund(reference, '20.0', 'b'), { ok: true })
+  assert.deepEqual(await provider.refund(reference, '5.00', 'b'), { ok: false, code: 'key_reused' })
+  assert.deepEqual(await provider.refund(reference, '20.00', 'b'), { ok: true })
+  assert.deepEqual(await provider.refund(reference, '17.69', 'c'), { ok: true })
+  assert.deepEqual(await provider.refund(reference, '0.01', 'd'), { ok: false, code: 'amount_too_high' })
+  // A key counts for one payment.
+  const other = await provider.start(request())
+  await provider.capture(other.reference, '37.69')
+  assert.deepEqual(await provider.refund(other.reference, '5.00', 'b'), { ok: true })
 })
 
 test('a notification is accepted only with the HMAC-SHA256 of the raw body under the secret', async () => {

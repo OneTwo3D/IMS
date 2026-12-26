@@ -119,7 +119,7 @@ async function move(tx: Prisma.TransactionClient, id: string, from: CartCheckout
 }
 
 /** For staff: the first instant is kept, the code is the newest, but a second payment stays one. An equal report writes nothing. */
-async function flag(tx: Prisma.TransactionClient, row: Row, code: 'payment_mismatch' | 'payment_reversed' | 'duplicate_payment', now: Date) {
+async function flag(tx: Prisma.TransactionClient, row: Row, code: 'payment_mismatch' | 'payment_reversed' | 'duplicate_payment' | 'payment_unclear', now: Date) {
   if (secondPayment(row) || (underReview(row) && row.lastErrorCode === code)) return
   await tx.cartCheckout.update({ where: { id: row.id }, data: { needsAttentionAt: row.needsAttentionAt ?? now, lastErrorCode: code } })
 }
@@ -129,8 +129,13 @@ type Report = { state: PaymentState; amount: Money; currency: string }
 const isKnownState = (state: unknown) => (PAYMENT_STATES as readonly unknown[]).includes(state)
 const sameMoney = (row: Row, { amount, currency }: Report) => /^\d+(\.\d+)?$/.test(amount) && toDecimal(amount).eq(row.amountDue) && currency === row.currency
 
-/** Another code than the one the unanswered question left, so that a settled checkout does not keep it. */
-const settled = (row: Row) => (row.lastErrorCode === 'provider_unreachable' ? { lastErrorCode: null } : {})
+const unclear = (row: Row) => underReview(row) && row.lastErrorCode === 'payment_unclear'
+
+/** What a checkout does not keep once its payment is settled: the code an unanswered question left, and the flag of an unconfirmed payment. */
+function settled(row: Row) {
+  if (unclear(row)) return { needsAttentionAt: null, lastErrorCode: null }
+  return row.lastErrorCode === 'provider_unreachable' ? { lastErrorCode: null } : {}
+}
 
 /**
  * Money for a checkout that had ended without an order (FAILED, EXPIRED, CANCELLED): it becomes PAID, unless its basket has moved on, where a second
@@ -171,8 +176,11 @@ async function apply(tx: Prisma.TransactionClient, row: Row, report: Report, now
     if (row.lastErrorCode === 'provider_unreachable') await tx.cartCheckout.update({ where: { id: row.id }, data: { lastErrorCode: null } })
     return
   }
-  // STARTED has no reference and no payment under way; an ended one that failed again has nothing to change.
-  if (report.state === 'authorised' && row.status !== 'STARTED') await takeLateMoney(tx, row, now)
+  // STARTED has no reference and no payment under way.
+  if (row.status === 'STARTED') return
+  if (report.state === 'authorised') return takeLateMoney(tx, row, now)
+  // An ended one that failed: nothing to change, except that an unconfirmed payment is now known not to have been taken.
+  if (report.state === 'failed' && unclear(row)) await tx.cartCheckout.update({ where: { id: row.id }, data: settled(row) })
 }
 
 /** One transaction: the basket's row, then the checkout's, then `change`. Null: there is no such checkout. */
@@ -251,7 +259,13 @@ async function askAndApply({ provider, row, returnUrl, hint, now, timeoutMs = PR
   })
   if (applied === 'ask_again') {
     const again = await ask(() => provider.status(said.reference))
-    if (again) await onCheckout(row.id, row.cartId, (tx, current) => apply(tx, current, again, now).then(() => true))
+    await onCheckout(row.id, row.cartId, async (tx, current) => {
+      // Money that may have been taken for an ended checkout, and nothing that confirms or denies it: flagged, unless a flag is there.
+      if (said.state === 'authorised' && (!again || again.state === 'pending') && isEndedWithoutOrder(current)) {
+        if (!underReview(current)) await flag(tx, current, 'payment_unclear', now)
+      } else if (again) await apply(tx, current, again, now)
+      return true
+    })
   }
   const current = await reread()
   return current ? askedAnswer(current, 'provider', said.redirectUrl ?? null, current.cart?.version ?? null) : notFound()

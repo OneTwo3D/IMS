@@ -26,7 +26,8 @@ export function dummyPaymentAllowed(env: Record<string, string | undefined>): bo
   return declaredRole !== null && declaredRole !== 'production'
 }
 
-type Payment = { state: PaymentState; amount: Money; currency: string; captured: Money | null; refunded: string }
+type Answer = { ok: boolean; code?: string }
+type Payment = { state: PaymentState; amount: Money; currency: string; captured: Money | null; refunded: string; refunds: Map<string, { amount: Money; answer: Answer }> }
 const payments = new Map<string, Payment>()
 
 const STATES: readonly unknown[] = PAYMENT_STATES
@@ -39,6 +40,14 @@ function signatureHolds(secret: string, rawBody: Uint8Array, given: string | nul
   return signed.length === expected.length && timingSafeEqual(signed, expected)
 }
 
+function refundOnce(payment: Payment, amount: Money): Answer {
+  if (payment.captured === null) return { ok: false, code: 'not_captured' }
+  const refunded = toDecimal(payment.refunded).add(toDecimal(amount))
+  if (refunded.gt(toDecimal(payment.captured))) return { ok: false, code: 'amount_too_high' }
+  payment.refunded = refunded.toFixed()
+  return { ok: true }
+}
+
 export function dummyPaymentProvider(env: Record<string, string | undefined> = process.env): PaymentProvider {
   const guard = () => {
     if (!dummyPaymentAllowed(env)) throw new DummyPaymentRefusedError('The dummy payment provider runs only on an instance declared as not production')
@@ -49,7 +58,7 @@ export function dummyPaymentProvider(env: Record<string, string | undefined> = p
       guard()
       const reference = dummyReference(checkoutId)
       let payment = payments.get(reference)
-      if (!payment) payments.set(reference, (payment = { state: hint === 'fail' ? 'failed' : hint === 'pending' ? 'pending' : 'authorised', amount, currency, captured: null, refunded: '0' }))
+      if (!payment) payments.set(reference, (payment = { state: hint === 'fail' ? 'failed' : hint === 'pending' ? 'pending' : 'authorised', amount, currency, captured: null, refunded: '0', refunds: new Map() }))
       return { reference, state: payment.state, amount: payment.amount, currency: payment.currency, redirectUrl: null }
     },
     status: async (reference) => {
@@ -68,15 +77,15 @@ export function dummyPaymentProvider(env: Record<string, string | undefined> = p
       payment.captured = amount
       return { ok: true }
     },
-    refund: async (reference, amount) => {
+    refund: async (reference, amount, key) => {
       guard()
       const payment = payments.get(reference)
       if (!payment) return { ok: false, code: 'unknown_reference' }
-      if (payment.captured === null) return { ok: false, code: 'not_captured' }
-      const refunded = toDecimal(payment.refunded).add(toDecimal(amount))
-      if (refunded.gt(toDecimal(payment.captured))) return { ok: false, code: 'amount_too_high' }
-      payment.refunded = refunded.toFixed()
-      return { ok: true }
+      const asked = payment.refunds.get(key)
+      if (asked) return toDecimal(asked.amount).eq(toDecimal(amount)) ? asked.answer : { ok: false, code: 'key_reused' }
+      const answer = refundOnce(payment, amount)
+      payment.refunds.set(key, { amount, answer })
+      return answer
     },
     verifyNotification: async ({ headers, rawBody }) => {
       guard()

@@ -20,7 +20,11 @@ export interface PaymentProvider {
   /** `redirectUrl`: where a customer goes to finish a payment that is still pending. */
   status(reference: string): Promise<{ state: PaymentState; amount: Money; currency: string; redirectUrl?: string | null }>
   capture(reference: string, amount: Money): Promise<{ ok: boolean; code?: string }>
-  refund(reference: string, amount: Money): Promise<{ ok: boolean; code?: string }>
+  /**
+   * `key` names one refund of this payment: the same key again is that refund and gets the first answer, also a refusal; with another amount it is
+   * refused.
+   */
+  refund(reference: string, amount: Money, key: string): Promise<{ ok: boolean; code?: string }>
   /** `rawBody`: the bytes as received. Nothing in them is read before their signature holds. */
   verifyNotification(req: { headers: Headers; rawBody: Uint8Array }): Promise<{ ok: true; reference: string; state: PaymentState; amount: Money; currency: string } | { ok: false }>
 }
