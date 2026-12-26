@@ -117,7 +117,7 @@ export const RETURN_CASE_FACTS_SELECT = {
   replacementOrderId: true,
   openQuestion: true,
   closedAt: true,
-  order: { select: { taxForeign: true, status: true, ...ORDER_ROOM_SELECT } },
+  order: { select: { taxForeign: true, status: true, noRefundClosedAt: true, ...ORDER_ROOM_SELECT } },
   lines: {
     select: {
       id: true, salesOrderLineId: true, componentProductId: true, route: true, approvedQty: true, stoppedQty: true, receivedQty: true, scrappedQty: true,
@@ -156,6 +156,8 @@ export async function neverShippingLineIds(client: Prisma.TransactionClient, ord
  */
 export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<string>, options: { ignoreRoom?: boolean } = {}): StageFacts {
   const cancelledOrder = row.order.status === 'CANCELLED'
+  // Closed without a refund (unpaid, its invoice gone): what had not shipped never will, and nothing is owed for it.
+  const closedUnpaid = row.order.noRefundClosedAt !== null
   const room = options.ignoreRoom ? null : orderRoom(row.order)
   const cover = coverOf(row.order.refunds)
   return {
@@ -170,7 +172,7 @@ export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<st
       return {
         route: line.route,
         approvedQty,
-        stoppedQty: cancelledOrder || neverShips.has(line.salesOrderLineId) ? approvedQty : toDecimal(line.stoppedQty),
+        stoppedQty: cancelledOrder || neverShips.has(line.salesOrderLineId) || (closedUnpaid && line.route === 'CANCEL') ? approvedQty : toDecimal(line.stoppedQty),
         refundedQty: cover.filter((part) => part.caseLineId === line.id).reduce(
           (sum, part) => sum.add(toDecimal(part.qty)),
           line.refundLines.reduce((sum, refundLine) => sum.add(toDecimal((line.route === 'CANCEL' ? refundLine.qty : refundLine.paidForQty) ?? 0)), ZERO),
@@ -182,8 +184,8 @@ export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<st
         notArrivedQty: toDecimal(line.notArrivedQty),
         payBeforeGoods: line.payBeforeGoods,
         // Units not to be sent come off the order only by a refund of them, also one of 0.
-        nothingToPay: toDecimal(line.agreedNet ?? line.salesOrderLine.totalForeign).isZero()
-          && !(line.route === 'CANCEL' && !cancelledOrder && !neverShips.has(line.salesOrderLineId)),
+        nothingToPay: (closedUnpaid && line.route === 'CANCEL') || (toDecimal(line.agreedNet ?? line.salesOrderLine.totalForeign).isZero()
+          && !(line.route === 'CANCEL' && !cancelledOrder && !neverShips.has(line.salesOrderLineId))),
       }
     }),
     amountsOutstanding: row.amounts.some((amount) => !row.refunds.some((refund) => refund.id === amount.refundId)

@@ -135,6 +135,10 @@ test('the approval form sends the only route that is possible, and says when it 
   assert.equal(build(2, 1, { l1: { route: '' } }).payload.ok, false)
   assert.equal(build(2, 1, { l1: { route: 'RETURN' } }).payload.ok, false, 'two cannot come back where one was sent')
   assert.deepEqual(build(0, 0).payload, { ok: true, lines: [{ caseLineId: 'l1', approvedQty: '0', route: null }] })
+  // Some of each: the number not to send goes along, and no single route.
+  assert.deepEqual(build(2, 1, { l1: { route: 'SPLIT', cancelQty: '1' } }).payload, { ok: true, lines: [{ caseLineId: 'l1', approvedQty: '2', route: null, cancelQty: '1' }] })
+  assert.equal(build(2, 1, { l1: { route: 'SPLIT' } }).payload.ok, false)
+  assert.equal(build(2, 1, { l1: { route: 'SPLIT', cancelQty: '0' } }).payload.ok, false, 'two cannot come back where one was sent')
 })
 
 test('the three late limits are registered settings with the defaults the reader uses', () => {
@@ -160,4 +164,17 @@ test('shipping on a case carries the VAT of the shipping, also where an order di
   // Shipping without VAT on an order with VAT on its goods, and an order without VAT at all.
   assert.equal(shippingGross({ taxForeign: '20', discountAmount: '0' }), '10.00')
   assert.equal(shippingGross({ taxForeign: '0', discountAmount: '12' }), '10.00')
+})
+
+test('a kit of which only part was sent is not waited for whole: only the parts that left can come back', async () => {
+  const { computeAvailability } = await import('../../lib/domain/returns/availability.ts')
+  const D = (value: number) => toDecimal(value)
+  // Two kits of one A and one B: both A and one B have left, so one kit is complete and one is half sent.
+  const line = {
+    salesOrderLineId: 'l1', productId: 'kit', sku: null, description: 'kit', ordered: D(2), shipped: D(2), shippedWhole: D(1),
+    despatched: new Map([['a', D(2)], ['b', D(1)]]), unreadable: false, neverShips: false,
+    requirements: [{ productId: 'a', factor: D(1) }, { productId: 'b', factor: D(1) }], refundedOutside: D(0), cancelledOutside: D(0),
+  }
+  const free = computeAvailability(line, [])
+  assert.deepEqual([free.unshipped.toFixed(), free.shipped.toFixed(), free.component('a').toFixed(), free.component('b').toFixed()], ['0', '1', '2', '1'])
 })

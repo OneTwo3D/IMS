@@ -21,6 +21,8 @@ export type LineUnits = {
   ordered: Decimal
   /** Whole line units that have left, in part or in full. Always 0 for a line that never ships. */
   shipped: Decimal
+  /** Of `shipped`, units that left with every part: only those can come back whole. Absent: all of them. */
+  shippedWhole?: Decimal
   /** What has left of each thing the line is made of, in units of that thing. */
   despatched: ReadonlyMap<string, Decimal>
   /** A shipment of this line carries goods the line is not made of: nothing of it can be counted, and only it is blocked. */
@@ -52,6 +54,11 @@ const ZERO = toDecimal(0)
 const atLeastZero = (value: Decimal): Decimal => (value.gt(0) ? value : ZERO)
 const smaller = (a: Decimal, b: Decimal): Decimal => (a.lt(b) ? a : b)
 
+/** Said with a refusal when a kit of the line was sent only in part. */
+export function partSentHint(line: LineUnits): string {
+  return line.shippedWhole && line.shippedWhole.lt(line.shipped) ? ' A kit of which only part has been sent cannot come back whole: claim the single parts that left.' : ''
+}
+
 export function isKitLine(line: LineUnits): boolean {
   return line.requirements.length > 1 || line.requirements.some((requirement) => !requirement.factor.eq(1))
 }
@@ -80,8 +87,11 @@ export function computeAvailability(line: LineUnits, claims: readonly UnitClaim[
   }
   const free = split(brokenKits)
   const shippedBeforeParts = split(ZERO).shipped
+  // A kit only part of which was sent cannot be waited for whole: its parts that left are claimed one by one.
+  const partSent = atLeastZero(line.shipped.sub(line.shippedWhole ?? line.shipped))
   return {
-    ...free,
+    unshipped: free.unshipped,
+    shipped: atLeastZero(free.shipped.sub(partSent)),
     component: (productId) => {
       const factor = line.requirements.find((requirement) => requirement.productId === productId)?.factor ?? ZERO
       // A part comes back only as far as that part was despatched, less what whole units on their way back already take.
@@ -180,6 +190,11 @@ export async function readOrderLineUnits(client: Prisma.TransactionClient, order
       }
       shipped = smaller(shipped, ordered)
     }
+    let shippedWhole = shipped
+    for (const requirement of requirements) {
+      if (!requirement.factor.gt(0) || !despatched.size) continue
+      shippedWhole = smaller(shippedWhole, (despatched.get(requirement.productId) ?? ZERO).div(requirement.factor).floor())
+    }
     return [line.id, {
       salesOrderLineId: line.id,
       productId: line.productId,
@@ -187,6 +202,7 @@ export async function readOrderLineUnits(client: Prisma.TransactionClient, order
       description: line.description,
       ordered,
       shipped,
+      shippedWhole,
       despatched,
       unreadable,
       neverShips: neverShips.has(line.id),

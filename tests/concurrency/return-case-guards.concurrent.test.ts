@@ -6,6 +6,7 @@ import './scratch-database-setup'
 import './no-warehouse-connected'
 
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 
 import { mockRequestEnvironment, withCaseRefunds, RUN, type CaseRefundWorld } from './return-case-refund-fixtures'
@@ -17,6 +18,15 @@ const one = { lines: [5], layers: [{ wh: 'A' as const, qty: 5, cost: 4 }] }
 const n = (value: unknown) => Number(value ?? 0)
 const goodwill = (value: number, salesOrderLineId?: string) => ({ amounts: [{ kind: 'GOODWILL' as const, agreedNet: value, salesOrderLineId }] })
 
+/** A request somebody made: a RETURN case opened by support (units still to send, and amounts). */
+const request = async (w: CaseRefundWorld, qty: number, extra: { amounts?: Array<{ kind: 'GOODWILL'; agreedNet: number; salesOrderLineId?: string | null }> } = {}) => {
+  const service = await import('@/lib/domain/returns/service')
+  const opened = await service.openReturnCase(
+    { orderId: w.s.orderId, kind: 'RETURN', idempotencyKey: randomUUID(), lines: qty > 0 ? [{ salesOrderLineId: w.lines[0]!, qty }] : [], amounts: extra.amounts },
+    'SUPPORT', new Date(), w.db,
+  )
+  return opened.id
+}
 /** An ordinary refund as the order page records it (not from a case). */
 const ordinary = (w: CaseRefundWorld, qty: number) => w.s.request(qty, { inIms: true, noWarehouse: true })
 const returnable = async (w: CaseRefundWorld) => (await (await import('@/lib/domain/returns/availability')).readReturnableLines(w.db as never, w.s.orderId))
@@ -27,19 +37,29 @@ const claimedRefunds = async (w: CaseRefundWorld) => (await w.refunds()).flatMap
 test('an undecided case holds its units against an ordinary refund; switched off it does not', { skip }, async () => {
   await withCaseRefunds(one, async (w) => {
     await w.batch()
-    const caseId = await w.open('CANCEL', 4)
-    const refused = await ordinary(w, 2)
+    const caseId = await request(w, 3)
+    const refused = await ordinary(w, 3)
     assert.equal(refused.success, false)
     assert.match(refused.success ? '' : refused.error, new RegExp(`Return case ${await caseNumber(w, caseId)} already claims[\\s\\S]*Approve the case and refund from it, or reject it`))
     assert.equal((await w.refunds()).length, 0)
 
     await w.db.setting.update({ where: { key: 'return_cases_enabled' }, data: { value: 'false' } })
     try {
-      const made = await ordinary(w, 2)
+      const made = await ordinary(w, 3)
       assert.equal(made.success, true, made.success ? '' : made.error)
     } finally {
       await w.db.setting.update({ where: { key: 'return_cases_enabled' }, data: { value: 'true' } })
     }
+  })
+})
+
+test('a "not known" case nobody has decided holds nothing: it records goods that came, not a request', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await w.batch()
+    const service = await import('@/lib/domain/returns/service')
+    await service.openReturnCase({ orderId: w.s.orderId, kind: 'UNKNOWN', idempotencyKey: randomUUID(), lines: [{ salesOrderLineId: w.lines[0]!, qty: 5 }] }, 'SUPPORT', new Date(), w.db)
+    const made = await ordinary(w, 5)
+    assert.equal(made.success, true, made.success ? '' : made.error)
   })
 })
 
@@ -48,7 +68,7 @@ test('a case and an ordinary refund of the same units at the same moment: exactl
     await withCaseRefunds(one, async (w) => {
       await w.batch()
       const later = async <T>(ms: number, run: () => Promise<T>) => { await new Promise((resolve) => setTimeout(resolve, ms)); return run() }
-      const [opened, refunded] = await Promise.allSettled([later(round % 2 ? 15 : 0, () => w.open('CANCEL', 4)), later(round % 2 ? 0 : 15, () => ordinary(w, 4))])
+      const [opened, refunded] = await Promise.allSettled([later(round % 2 ? 15 : 0, () => request(w, 4)), later(round % 2 ? 0 : 15, () => ordinary(w, 4))])
       assert.equal(refunded!.status, 'fulfilled')
       const refundWon = refunded!.status === 'fulfilled' && (refunded as PromiseFulfilledResult<{ success: boolean }>).value.success
       assert.equal(Number(opened!.status === 'fulfilled') + Number(refundWon), 1, `round ${round}`)
@@ -63,14 +83,14 @@ test('one cap for the money of an order: items, goodwill and fees of all cases, 
     await w.batch()
     const line = w.lines[0]!
     // 5 units of 10: 2 units and 31 of goodwill are more than the 50 the order sold.
-    await assert.rejects(() => w.open('CANCEL', 2, goodwill(31)), /Only 50\.00 GBP without VAT is left to refund on this order/)
-    await assert.rejects(() => w.open('CANCEL', 2, goodwill(31, line)), /for one of the items or fees/)
-    const first = await w.open('CANCEL', 2, goodwill(20))
-    await assert.rejects(async () => w.open('CANCEL', 0, goodwill(11)), new RegExp(`Return case ${await caseNumber(w, first)} already claims part of it`))
-    await assert.rejects(() => w.open('CANCEL', 3, goodwill(1)), /is left to refund on this order/)
+    await assert.rejects(() => request(w, 2, goodwill(31)), /Only 50\.00 GBP without VAT is left to refund on this order/)
+    await assert.rejects(() => request(w, 2, goodwill(31, line)), /for one of the items or fees/)
+    const first = await request(w, 2, goodwill(20))
+    await assert.rejects(async () => request(w, 0, goodwill(11)), new RegExp(`Return case ${await caseNumber(w, first)} already claims part of it`))
+    await assert.rejects(() => request(w, 3, goodwill(1)), /is left to refund on this order/)
     assert.equal(await w.db.returnCase.count({ where: { orderId: w.s.orderId } }), 1)
     // Changing the amounts of a case is held to the same cap.
-    const second = await w.open('CANCEL', 0, goodwill(10))
+    const second = await request(w, 0, goodwill(10))
     const { setReturnCaseAmounts } = await import('@/lib/domain/returns/service')
     await assert.rejects(() => setReturnCaseAmounts(second, { amounts: [{ kind: 'GOODWILL', agreedNet: 11 }], actorId: null }, new Date(), w.db), /is left to refund/)
     assert.deepEqual((await w.db.returnCaseAmount.findMany({ where: { caseId: second } })).map((row) => n(row.agreedNet)), [10])
@@ -87,5 +107,40 @@ test('an order refunded in full by amount shows no units left to claim', { skip 
     await w.request(money)
     assert.deepEqual(await returnable(w), { unshipped: 0, shipped: 0 })
     await assert.rejects(() => w.open('RETURN', 1), /already been refunded in full/)
+  })
+})
+
+test('approval splits a line between "do not send" and "comes back", and can set the requested way aside', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await w.batch()
+    await w.ship([3])
+    const service = await import('@/lib/domain/returns/service')
+    const asked = async (qty: number) => {
+      const opened = await service.openReturnCase({ orderId: w.s.orderId, kind: 'RETURN', idempotencyKey: randomUUID(), lines: [{ salesOrderLineId: w.lines[0]!, qty, requestedRoute: 'RETURN' }] }, 'SUPPORT', new Date(), w.db)
+      return { id: opened.id, line: (await w.db.returnCaseLine.findFirstOrThrow({ where: { caseId: opened.id }, select: { id: true } })).id }
+    }
+    const rows = async (caseId: string) => (await w.db.returnCaseLine.findMany({ where: { caseId }, orderBy: { route: 'asc' }, select: { route: true, approvedQty: true } })).map((row) => [row.route, n(row.approvedQty)])
+    const split = await asked(3)
+    await assert.rejects(() => service.approveReturnCase(split.id, { actorId: null, lines: [{ caseLineId: split.line, cancelQty: 3 }] }, new Date(), w.db), /only 2 unit\(s\) can be "do not send"/)
+    await service.approveReturnCase(split.id, { actorId: null, lines: [{ caseLineId: split.line, approvedQty: 3, cancelQty: 1 }] }, new Date(), w.db)
+    assert.deepEqual((await rows(split.id)).sort(), [['CANCEL', 1], ['RETURN', 2]])
+    // One unit is left to come back and one to stop. Set aside, the requested way no longer decides: approval asks which.
+    const cleared = await asked(1)
+    await assert.rejects(() => service.approveReturnCase(cleared.id, { actorId: null, lines: [{ caseLineId: cleared.line, route: null }] }, new Date(), w.db), /some have shipped and some have not/)
+    await service.approveReturnCase(cleared.id, { actorId: null, lines: [{ caseLineId: cleared.line }] }, new Date(), w.db)
+    assert.deepEqual(await rows(cleared.id), [['RETURN', 1]])
+  })
+})
+
+test('goodwill on an item is allowed and carries that item\'s VAT', { skip }, async () => {
+  await withCaseRefunds({ ...one, vat: 0.2 }, async (w) => {
+    await w.batch()
+    const money = await request(w, 0, goodwill(10, w.lines[0]!))
+    const rows = await w.db.returnCaseLine.count({ where: { caseId: money } })
+    const { approveReturnCase } = await import('@/lib/domain/returns/service')
+    await approveReturnCase(money, { actorId: null }, new Date(), w.db)
+    await w.request(money)
+    const refund = await w.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: w.s.orderId }, select: { totalForeign: true, taxForeign: true } })
+    assert.deepEqual([rows, n(refund.totalForeign), n(refund.taxForeign)], [0, 12, 2])
   })
 })

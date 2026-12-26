@@ -11,7 +11,7 @@ import { Prisma, type ReturnCaseAmountKind, type ReturnCaseKind, type ReturnCase
 import { db } from '@/lib/db'
 import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { coverRows } from '@/lib/domain/returns/case-cover'
-import { computeAvailability, isKitLine, isRefundedInFull, readCaseClaims, readOrderLineUnits, type LineAvailability, type LineUnits, type UnitClaim } from '@/lib/domain/returns/availability'
+import { computeAvailability, isKitLine, isRefundedInFull, partSentHint, readCaseClaims, readOrderLineUnits, type LineAvailability, type LineUnits, type UnitClaim } from '@/lib/domain/returns/availability'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { QUOTE_REFUSAL, canHaveReturnCase } from '@/lib/domain/returns/order-eligibility'
 import { restageReturnCase, type DerivedStage } from '@/lib/domain/returns/stage'
@@ -205,7 +205,7 @@ function assertReadable(orderLine: LineUnits): void {
 function checkAvailable(orderLine: LineUnits, free: LineAvailability, line: NormalisedLine): void {
   assertReadable(orderLine)
   const refuse = (limit: Decimal, what: string) => {
-    if (line.qty.gt(limit)) throw new ReturnCaseError('not_available', `only ${limit.toFixed()} ${what} of ${lineName(orderLine)}`)
+    if (line.qty.gt(limit)) throw new ReturnCaseError('not_available', `only ${limit.toFixed()} ${what} of ${lineName(orderLine)}${line.componentProductId || line.requestedRoute === 'CANCEL' ? '' : partSentHint(orderLine)}`)
   }
   if (line.componentProductId) refuse(free.component(line.componentProductId), 'of that part can be returned')
   else if (line.requestedRoute === 'CANCEL') refuse(free.unshipped, 'units not yet shipped can be cancelled')
@@ -411,14 +411,15 @@ async function replaceAmounts(tx: Tx, found: LockedCase, amounts: NormalisedAmou
 
 export type ApproveReturnCaseInput = {
   /** Lines not named are approved as requested. */
-  lines?: ReadonlyArray<{ caseLineId: string; approvedQty?: DecimalInput; route?: ReturnCaseRoute | null; payBeforeGoods?: boolean; agreedNet?: DecimalInput | null }>
+  lines?: ReadonlyArray<{ caseLineId: string; approvedQty?: DecimalInput; route?: ReturnCaseRoute | null; cancelQty?: DecimalInput | null; payBeforeGoods?: boolean; agreedNet?: DecimalInput | null }>
   /** Given: replaces the amounts without an item. */
   amounts?: readonly ReturnCaseAmountInput[]
   actorId: string | null
 }
 
 /**
- * Approve a case. The route of an item is the one staff give, else the one the request gave, and is limited by what is free
+ * Approve a case. The route of an item is the one staff give (`route: null` sets aside what the request asked), else the one
+ * the request gave, `cancelQty` splits a line into that many "do not send" and the rest "comes back", and each is limited by what is free
  * on it NOW. Without either it is derived where there is no choice: only one route is possible, or every free unit is taken
  * (those not shipped are cancelled, the rest returned). Otherwise approval asks (`route_needed`) rather than guess. Lines
  * that never ship have only CANCEL.
@@ -467,20 +468,31 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
     const orderLine = units.get(line.salesOrderLineId)
     if (!orderLine) invalid(`order line ${line.salesOrderLineId} is no longer on this order`)
     assertReadable(orderLine!)
-    const free = computeAvailability(orderLine!, claims)
-    const wanted = booked.has(line.id) && !line.componentProductId ? 'RETURN' : parseRoute(change?.route ?? line.requestedRoute, line.componentProductId)
+    // Goods already booked in are here, whatever the despatch records show.
+    const free = computeAvailability(booked.has(line.id) ? { ...orderLine!, shippedWhole: undefined } : orderLine!, claims)
+    const split = change?.cancelQty === undefined || change.cancelQty === null || line.componentProductId ? null : parseFigure(change.cancelQty, 'the quantity not to send', { zero: true, whole: true })
+    if (split?.gt(approved)) invalid(`more is not to be sent than is approved on case line ${line.id}`)
+    // Goods already booked in came back, whatever is typed here (refused above when "do not send" was chosen).
+    if (split?.gt(0) && booked.has(line.id)) throw new ReturnCaseError('goods_booked', `goods are already booked in on case line ${line.id}: approve them as a return`)
+    const chosen = change?.route === undefined ? line.requestedRoute : change.route
+    const wanted = booked.has(line.id) && !line.componentProductId ? 'RETURN' : split ? null : parseRoute(chosen, line.componentProductId)
     const limit = (available: Decimal) => {
       if (approved.lte(available)) return
       const name = lineName(orderLine!)
       // One case line is either not sent or sent back. When both are possible for some units, say how many of each.
       const message = wanted && !line.componentProductId && free.unshipped.gt(0) && free.shipped.gt(0)
-        ? `${name}: only ${free.unshipped.toFixed()} unit(s) can be "do not send" and ${free.shipped.toFixed()} "comes back". One case cannot split a line between the two: approve up to that number here and open a second case for the rest.`
+        ? `${name}: only ${free.unshipped.toFixed()} unit(s) can be "do not send" and ${free.shipped.toFixed()} "comes back". Say how many of each, or approve fewer.`
         : `${name} no longer has that many units available${wanted ? ` to ${wanted === 'CANCEL' ? 'not send' : 'come back'}` : ''}`
-      throw new ReturnCaseError('not_available', message)
+      throw new ReturnCaseError('not_available', `${message}${wanted === 'CANCEL' ? '' : partSentHint(orderLine!)}`)
     }
     let cancel = toDecimal(0)
     if (line.componentProductId) limit(free.component(line.componentProductId))
-    else if (wanted === 'CANCEL') {
+    else if (split) {
+      if (split.gt(free.unshipped) || approved.sub(split).gt(free.shipped)) {
+        throw new ReturnCaseError('not_available', `${lineName(orderLine!)}: only ${free.unshipped.toFixed()} unit(s) can be "do not send" and ${free.shipped.toFixed()} "comes back".`)
+      }
+      cancel = split
+    } else if (wanted === 'CANCEL') {
       limit(free.unshipped)
       cancel = approved
     } else if (wanted === 'RETURN') limit(free.shipped)

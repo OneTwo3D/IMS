@@ -137,6 +137,7 @@ async function clean(rig: Rig, fixtures: Fixture[]) {
     await db.costLayerSourceLine.deleteMany({ where: { costLayer: { productId: fx.productId } } }).catch(() => {})
     await db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId: fx.orderId } } }).catch(() => {})
     await db.salesOrderRefund.deleteMany({ where: { orderId: fx.orderId } }).catch(() => {})
+    await db.returnCase.deleteMany({ where: { orderId: fx.orderId } }).catch(() => {})
     await db.shipmentLine.deleteMany({ where: { shipment: { orderId: fx.orderId } } }).catch(() => {})
     await db.shipment.deleteMany({ where: { orderId: fx.orderId } }).catch(() => {})
     await db.wmsOrderPushLink.deleteMany({ where: { orderId: fx.orderId } }).catch(() => {})
@@ -1366,6 +1367,26 @@ test('no-refund close: partly shipped, invoice deleted: COMPLETED, reservation r
     assert.equal(await rig.db.activityLog.count({ where: { entityId: fx.orderId, action: 'allocation_debit_standing_on_cancel' } }), 0)
     assert.deepEqual(allocStranded(rig, await rig.collectAccountingInvariantRows(rig.db as never), fx.orderId), [], 'the stranded-Allocated check no longer reports the order')
     assert.equal(rig.evaluateAccountingInvariantRows(await rig.collectAccountingInvariantRows(rig.db as never)).filter((f) => f.orderId === fx.orderId && f.code === 'invoice_basis_allocation_stranded').length, 0)
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('no-refund close: a return case waiting for the unshipped units to be stopped closes with it', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    const { fx } = await partlyShippedInvoiceGone(rig, fixtures, 'deleted-and-unwound')
+    const service = await import('@/lib/domain/returns/service')
+    const opened = await service.openReturnCase({ orderId: fx.orderId, kind: 'RETURN', idempotencyKey: `nrc-${fx.orderId}`, lines: [{ salesOrderLineId: fx.lineId, qty: 2 }] }, 'SUPPORT', new Date(), rig.appDb as never)
+    const lines = await rig.db.returnCaseLine.findMany({ where: { caseId: opened.id }, select: { id: true } })
+    await service.approveReturnCase(opened.id, { actorId: null, lines: lines.map((line) => ({ caseLineId: line.id, route: 'CANCEL' as const })) }, new Date(), rig.appDb as never)
+    const caseRow = () => rig.db.returnCase.findUniqueOrThrow({ where: { id: opened.id }, select: { stage: true, outcome: true } })
+    assert.equal((await caseRow()).stage, 'STOPPING')
+
+    assert.equal((await closeOrder(rig, fx.orderId)).outcome, 'closed')
+    assert.deepEqual(await caseRow(), { stage: 'CLOSED', outcome: 'NO_REFUND' })
   } finally {
     await clean(rig, fixtures)
     await close(rig)

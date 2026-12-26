@@ -49,7 +49,7 @@ Use **New case** on the list, or **Open return or refund** on an order. Choose t
 
 The case page shows the next step, the items, the units still to be stopped, the amounts, the total with VAT, the refund, the text the customer reads and a timeline.
 
-- **Approve**: enter the quantity of each line. Where only one way is still possible and it is not what was asked (for example the units have shipped since), the form says so and approves the possible one. Where units could either be held back or come back, choose **Do not send** or **Comes back**; the number possible for each is shown. One case cannot split a line between the two: approve the one here and open a second case for the rest.
+- **Approve**: enter the quantity of each line. Where only one way is still possible and it is not what was asked (for example the units have shipped since), the form says so and approves the possible one. Where units could either be held back or come back, choose **Do not send** or **Comes back**; the number possible for each is shown. When some units of a line are still to be held back and the rest come back, choose **Some of each** and say how many are not to be sent; the case then has one line of each.
 - **Reject**: write why. The reason is for staff only and is added to the staff notes.
 - **Customer withdrew the request**: closes the case. Not offered once goods have been booked or a refund has been made. It is also refused when another case's refund has refunded the whole order and counted units of this case as not to be sent.
 - **Change amounts without an item**: before approval this needs permission to process sales orders; after approval it needs permission to refund.
