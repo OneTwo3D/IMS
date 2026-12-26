@@ -6128,3 +6128,19 @@ test('a queued answer that WROTE NOTHING (handled-by-hand) does not throw: it is
   assert.equal(activityLogWrites.filter((row) => (row as { action: string }).action === 'allocation_reversal_shadowed').length, 0)
   assert.equal(reversalRefusals().length, 1)
 })
+
+test('the CLOSING sweep of a shadowed A2 debit records the amount swept, not the rounded-to-nothing amount of the units', async () => {
+  // Ten units worth £0.004 in all leave a £0.01 debit: by themselves they post nothing, so the closing sweep takes the penny still open.
+  const state = withA2Journal(shrunkState({ lineQty: 0, record: [{ costLayerId: 'layer-1', qty: '10.000000', unitCostBase: '0.000400', postedUnitCostBase: '0.000400' }] }), { status: 'CANCELLED' })
+  ;(state.accountingSyncLogs?.[0] as Record<string, unknown>).settlementBasis = 'HELD_SHADOW'
+  state.order.allocationBatchAmount = 0.01
+  resetAccountingQueue('shadowed')
+
+  await withHold(() => allocateSalesOrder(withShadowRecords(createClient(state), { a2JournalRecorded: true }), { orderId: 'order-1' }))
+
+  assert.equal(accountingSyncRows.length, 1, 'the sweep recorded a shadow')
+  const lines = (accountingSyncRows[0].payload as { lines: Array<{ debit?: number; credit?: number }> }).lines
+  assert.deepEqual(lines.map((line) => line.debit ?? line.credit), [0.01, 0.01])
+  const shadowed = activityLogWrites.filter((row) => (row as { action: string }).action === 'allocation_reversal_shadowed') as Array<{ description: string }>
+  assert.match(shadowed[0]?.description ?? '', /£0\.01 Allocated Inventory reversal was recorded as a SHADOW/)
+})

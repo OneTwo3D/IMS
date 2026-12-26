@@ -1690,7 +1690,7 @@ async function reverseOrphanedAllocationPostingInner(
     if (shadowedJournals) {
       incumbentOwnsA2 = true
       const shadowResult = await recordShadowedOrphanReversal(tx, {
-        orderId, orderRef, orphaned, snapshotAmount, wholeOpenDebit: !!wholeOpenDebit, settings: { ...settings, connector: settings.connector, inventoryAccount: settings.inventoryAccount, allocatedInventoryAccount: settings.allocatedInventoryAccount }, activeConnector: activeConnector as 'xero',
+        orderId, orderRef, orphaned, snapshotAmount: sweep ?? snapshotAmount, wholeOpenDebit: !!wholeOpenDebit, settings: { ...settings, connector: settings.connector, inventoryAccount: settings.inventoryAccount, allocatedInventoryAccount: settings.allocatedInventoryAccount }, activeConnector: activeConnector as 'xero',
         recordedDebit: recordedAmountOf(order?.allocationBatchAmount), reversalAmount: order?.allocationReversalAmount ?? 0, journalIds: shadowedJournals,
       })
       if (shadowResult) return shadowResult
