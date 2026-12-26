@@ -223,9 +223,9 @@ test('closing missing units of a purchase order line', { skip }, async (t) => {
     try {
       const closed = await f.close(po, { qty: 2 })
       assert.deepEqual([closed.journalledBase, await f.journals(po), await f.sit(po), await f.grir(po)], [null, [], 20, 0])
-      assert.match(closed.warnings.join(' '), /no journal was written and 20\.00 stays in Stock in Transit.*turn posting on, undo/)
+      assert.match(closed.warnings.join(' '), /no journal was written and 20\.00 GBP stays in Stock in Transit.*turn posting on, undo/)
       const logged = await db.activityLog.findFirstOrThrow({ where: { entityId: po.id, action: 'po_line_closed_short' } })
-      assert.deepEqual([logged.level, /20\.00 stays in Stock in Transit/.test(logged.description)], ['WARNING', true])
+      assert.deepEqual([logged.level, /20\.00 GBP stays in Stock in Transit/.test(logged.description)], ['WARNING', true])
       await f.undo(closed.closingId)
       assert.deepEqual([await f.journals(po), await f.sit(po), await f.grir(po)], [[], 20, -20])
     } finally {
@@ -239,7 +239,7 @@ test('closing missing units of a purchase order line', { skip }, async (t) => {
     try {
       const closed = await f.close(unconnected, { qty: 2 })
       assert.equal(closed.journalledBase, null)
-      assert.match(closed.warnings.join(' '), /no accounting system is connected.*20\.00 stays in Stock in Transit/)
+      assert.match(closed.warnings.join(' '), /no accounting system is connected.*20\.00 GBP stays in Stock in Transit/)
     } finally {
       await f.setSetting('plugin_xero_enabled', 'true')
     }
@@ -590,7 +590,7 @@ test('closing missing units of a purchase order line', { skip }, async (t) => {
     const closed = await f.close(po, { qty: 2 })
     const number = (await db.purchaseInvoice.findUniqueOrThrow({ where: { id: billId } })).invoiceNumber
     assert.deepEqual([closed.journalledBase, await f.journals(po), await f.grir(po)], [null, [], 0])
-    assert.deepEqual(closed.warnings, [`The bill ${number} was not posted by IMS, so IMS wrote no journal. If it is in Xero, move 20.00 from Goods in Transit by hand.`])
+    assert.deepEqual(closed.warnings, [`The bill ${number} was not posted by IMS, so IMS wrote no journal. If it is in Xero, move 20.00 GBP from Stock in Transit by hand.`])
     assert.equal(await db.activityLog.count({ where: { entityId: po.id, action: 'po_line_closed_short', level: 'WARNING' } }), 1)
   })
 

@@ -270,6 +270,8 @@ These reports, **Purchase Statistics** (page, data and the `po_*` CSV exports) a
 
 **Orders waiting for a supplier replacement.** An order that had all its ordered units and now shows **Partially Received** only because a [replacement](purchasing.md#asking-the-supplier-for-a-replacement) is awaited stays in **Spend** and **Purchase Price Variance**, with the same figures as before the return. An order with ordered units still to come is not in either report.
 
+**Closed units.** Units of a line [closed as never arriving](purchasing.md#close-missing-units-of-one-line) are not outstanding in **Open POs**, their goods value is left out of **Spend**, and **Purchase Price Variance** counts the line's ordered quantity less the closed units.
+
 **Replacements on the Received Goods tab.** **Purchase Statistics > Received Goods** lists every unit received. Free replacement units are marked **Replacement** beside the quantity and counted in the **Of which replacement** column, and they add nothing to **Amount**: the value of the goods was counted when they first arrived. The CSV export carries the same count in `qtyReplacement`, and `totalBase` leaves those units out.
 
 During the parallel phase an order with a WooCommerce (Xeroom) invoice number counts as invoiced; IMS does not check that Xeroom's post to Xero succeeded.

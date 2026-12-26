@@ -14,9 +14,10 @@ import { CategoriesTree } from '@/components/settings/categories-tree'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
 import { getGoodsInWarehouseStatus } from '@/lib/domain/inventory/goods-in-warehouse'
 import { SCANNED_RETURN_REASON_KEY } from '@/lib/domain/inventory/scanned-return-setup'
-import { canAddStock } from '@/lib/domain/inventory/adjustment-reason-direction'
+import { canAddStock, canReduceStock } from '@/lib/domain/inventory/adjustment-reason-direction'
 import { getSettingValue } from '@/lib/settings-store'
-import { GoodsInWarehouseSetting, ScannedReturnReasonSetting } from '@/components/settings/goods-in-warehouse-setting'
+import { PO_SHORT_WRITE_OFF_REASON_KEY } from '@/lib/domain/purchasing/po-short-write-off-setup'
+import { GoodsInWarehouseSetting, PoShortWriteOffReasonSetting, ScannedReturnReasonSetting } from '@/components/settings/goods-in-warehouse-setting'
 
 export const metadata: Metadata = { title: 'Inventory Settings' }
 
@@ -29,7 +30,7 @@ export default async function InventorySettingsPage() {
   if (!gate.authorized) return <AccessDenied permission={gate.permission} />
 
   const pluginState = await getIntegrationPluginState()
-  const [reasons, returnReasons, supplierReturnReasons, warehouses, accountCodes, categories, goodsInWarehouse, scannedReturnReasonId] = await Promise.all([
+  const [reasons, returnReasons, supplierReturnReasons, warehouses, accountCodes, categories, goodsInWarehouse, scannedReturnReasonId, poShortWriteOffReasonId] = await Promise.all([
     getAdjustmentReasons(),
     getReturnReasons(),
     getSupplierReturnReasons(),
@@ -38,6 +39,7 @@ export default async function InventorySettingsPage() {
     listCategoryTree(),
     getGoodsInWarehouseStatus(),
     getSettingValue(SCANNED_RETURN_REASON_KEY),
+    getSettingValue(PO_SHORT_WRITE_OFF_REASON_KEY),
   ])
 
   return (
@@ -71,6 +73,14 @@ export default async function InventorySettingsPage() {
         <ScannedReturnReasonSetting
           reasons={reasons.filter((r) => r.active && canAddStock(r.direction) && r.accountCode).map((r) => ({ id: r.id, name: r.name }))}
           currentId={scannedReturnReasonId}
+        />
+        <p className="mt-4 mb-2 text-sm text-muted-foreground">
+          Billed units of a purchase order that are closed as never arriving can be written off once a reason is chosen here. Its GL account
+          takes their goods value. The reason must be active, able to reduce stock and have an account other than Stock in Transit.
+        </p>
+        <PoShortWriteOffReasonSetting
+          reasons={reasons.filter((r) => r.active && canReduceStock(r.direction) && r.accountCode).map((r) => ({ id: r.id, name: r.name }))}
+          currentId={poShortWriteOffReasonId}
         />
       </Card>
 

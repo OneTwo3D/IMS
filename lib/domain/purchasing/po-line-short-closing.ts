@@ -20,6 +20,7 @@
  */
 import type { Prisma } from '@/app/generated/prisma/client'
 import { Prisma as PrismaRuntime } from '@/app/generated/prisma/client'
+import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { businessDateYmd } from '@/lib/business-date'
@@ -37,7 +38,7 @@ import {
   requirePoLineLandedQty,
   resolvePoLineShortClosingBilledQty,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
-import { roundMoney, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { roundMoney, roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import {
   CONTRIBUTING_LANDED_COST_LINK_WHERE,
   chartOrThrow,
@@ -96,6 +97,29 @@ export class PoShortClosingRefusal extends Error {
 
 export type PoShortResolutionValue = 'SUPPLIER_REFUND' | 'WRITTEN_OFF'
 
+/** What a person was shown the closing would do. The page sends it back; a close that would now do something else is refused. */
+export type ShortClosingShown = {
+  billedQty: number
+  /** The billed units taken from each bill. */
+  bills: Array<{ purchaseInvoiceId: string; qty: number }>
+  /** Supplier refund: the credit notes that would be drafted. */
+  drafts: Array<{ purchaseInvoiceId: string; amountForeign: number }>
+  /** Written off: the reason, its account, the value in transit and whether a journal would be queued for it. */
+  writeOff: { reasonId: string; accountCode: string; amountBase: number; posts: boolean } | null
+}
+
+export const SHORT_CLOSING_SHOWN_STALE = 'What this would do has changed since it was shown, so nothing was saved. Close this and look again.'
+
+function sameAsShown(shown: ShortClosingShown, actual: ShortClosingShown): boolean {
+  const key = (value: ShortClosingShown) => JSON.stringify([
+    toDecimal(value.billedQty).toFixed(4),
+    value.bills.map((b) => `${b.purchaseInvoiceId}:${toDecimal(b.qty).toFixed(4)}`).sort(),
+    value.drafts.map((d) => `${d.purchaseInvoiceId}:${toDecimal(d.amountForeign).toFixed(4)}`).sort(),
+    value.writeOff && [value.writeOff.reasonId, value.writeOff.accountCode, toDecimal(value.writeOff.amountBase).toFixed(2), value.writeOff.posts],
+  ])
+  return key(shown) === key(actual)
+}
+
 export type ClosePoLineShortInput = {
   requestId: string
   poLineId: string
@@ -106,6 +130,10 @@ export type ClosePoLineShortInput = {
   userId: string
   /** The chart, read BEFORE the transaction (`tryReadLandedCostChartBeforeTx`): it names the connector the write-off posts to. */
   chart: LandedCostChartRead
+  /** What the person was shown as missing when they chose the quantity; a different number now refuses. Not part of what a repeat must match. */
+  expectedMissing?: number
+  /** What the preview said; the page sends it. Not part of what a repeat must match. */
+  shown?: ShortClosingShown
 }
 
 export type ShortClosingCreditDraft = { id: string; reference: string | null; amountForeign: number; currency: string; purchaseInvoiceId: string }
@@ -228,6 +256,11 @@ async function lockLineBills(tx: Prisma.TransactionClient, poId: string, poLineI
       throw error
     }
   }
+  return readLineBills(tx, ids)
+}
+
+/** These bills, oldest first: pieces are taken from the end. */
+export function readLineBills(tx: Prisma.TransactionClient, ids: string[]): Promise<BillForClosing[]> {
   return tx.purchaseInvoice.findMany({ where: { id: { in: ids } }, include: { lines: true }, orderBy: [{ invoiceDate: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }] })
 }
 
@@ -241,7 +274,7 @@ type Piece = {
 }
 
 /** `billedQty` units of the line, taken from the last bill first, less what live closings already hold on each. */
-async function takePieces(tx: Prisma.TransactionClient, params: { po: LockedPo; poLineId: string; bills: BillForClosing[]; billedQty: Decimal }): Promise<Piece[]> {
+export async function takePieces(tx: Prisma.TransactionClient, params: { po: LockedPo; poLineId: string; bills: BillForClosing[]; billedQty: Decimal }): Promise<Piece[]> {
   const { po, poLineId, bills } = params
   if (!params.billedQty.gt(0)) return []
   const taken = await tx.purchaseOrderLineShortClosingBill.groupBy({
@@ -287,6 +320,36 @@ async function takePieces(tx: Prisma.TransactionClient, params: { po: LockedPo; 
   return pieces
 }
 
+/** What the credit note for `netForeign` of a bill's line would be: `amount` null when the bill's credit notes leave no room for it. */
+export function shortCreditAmount(
+  bill: Parameters<typeof supplierCreditCeilingForeign>[0] & { subtotalForeign: DecimalInput; supplierCreditNotes: ReadonlyArray<{ amountForeign: DecimalInput }> },
+  netForeign: Decimal,
+  currency: string,
+): { gross: Decimal; amount: Decimal | null } {
+  const subtotal = toDecimal(bill.subtotalForeign)
+  const ceiling = toDecimal(supplierCreditCeilingForeign(bill, currency))
+  // Net grossed up as the supplier's return credit is.
+  const gross = subtotal.gt(0) ? roundMoney(netForeign.mul(ceiling).div(subtotal), currency) : toDecimal(0)
+  const room = ceiling.sub(bill.supplierCreditNotes.reduce((sum, note) => sum.add(toDecimal(note.amountForeign)), toDecimal(0)))
+  if (gross.gt(room.add('0.01'))) return { gross, amount: null }
+  return { gross, amount: gross.gt(room) ? room : gross }
+}
+
+export function noRoomWarning(label: string, gross: Decimal, currency: string, before = false): string {
+  return `Bill ${label} has no room left for a supplier credit of ${gross.toFixed(2)} ${currency} (its credit notes already cover it), so no credit note ${before ? 'will be' : 'was'} drafted for it.`
+}
+
+export function unpostedBillWarning(label: string, amount: Decimal, currency: string, before = false): string {
+  return `The bill ${label} was not posted by IMS, so IMS ${before ? 'writes' : 'wrote'} no journal. If it is in Xero, move ${roundQuantity(amount, 2).toFixed(2)} ${currency} from Stock in Transit by hand.`
+}
+
+export function postingOffWarning(amount: Decimal, currency: string, before = false): string {
+  const value = `${roundQuantity(amount, 2).toFixed(2)} ${currency}`
+  return before
+    ? `Accounting posting is off or no accounting system is connected, so no journal will be written and ${value} will stay in Stock in Transit. To have it moved, turn posting on before closing.`
+    : `Accounting posting is off or no accounting system is connected, so no journal was written and ${value} stays in Stock in Transit. To move it: turn posting on, undo this closing, then close the units once more.`
+}
+
 /** One DRAFT supplier credit note per bill with a piece, linked from the piece. Returns what it could not draft as warnings. */
 async function draftShortCredits(
   tx: Prisma.TransactionClient,
@@ -303,17 +366,12 @@ async function draftShortCredits(
     // The bills are locked and were just written on the piece.
     const bill = piece.purchaseInvoice!
     const label = bill.invoiceNumber ?? bill.id
-    const subtotal = toDecimal(bill.subtotalForeign)
-    const ceiling = toDecimal(supplierCreditCeilingForeign(bill, input.po.currency))
-    // Net grossed up as the supplier's return credit is.
-    const gross = subtotal.gt(0) ? roundMoney(toDecimal(piece.netForeign).mul(ceiling).div(subtotal), input.po.currency) : toDecimal(0)
+    const { gross, amount } = shortCreditAmount(bill, toDecimal(piece.netForeign), input.po.currency)
     if (!gross.gt(0)) continue
-    const room = ceiling.sub(bill.supplierCreditNotes.reduce((sum, note) => sum.add(toDecimal(note.amountForeign)), toDecimal(0)))
-    if (gross.gt(room.add('0.01'))) {
-      warnings.push(`Bill ${label} has no room left for a supplier credit of ${gross.toFixed(2)} ${input.po.currency} (its credit notes already cover it), so no credit note was drafted for it.`)
+    if (amount === null) {
+      warnings.push(noRoomWarning(label, gross, input.po.currency))
       continue
     }
-    const amount = gross.gt(room) ? room : gross
     const rate = billCreditRate(bill)
     const reference = `SHORT-${input.po.reference}-${piece.id.slice(-6)}`
     const note = await tx.supplierCreditNote.create({
@@ -340,7 +398,7 @@ async function draftShortCredits(
 }
 
 /** A supplier credit entered by hand may already pay for the missing units; nothing links it to them, so the operator is asked. */
-async function handEnteredCreditWarnings(tx: Prisma.TransactionClient, po: LockedPo): Promise<string[]> {
+export async function handEnteredCreditWarnings(tx: Prisma.TransactionClient, po: LockedPo, before = false): Promise<string[]> {
   const notes = await tx.supplierCreditNote.findMany({
     where: { poId: po.id, isReturnGenerated: false },
     select: { reference: true, creditNoteNumber: true, amountForeign: true, currency: true, status: true, shortClosingBills: SHORT_CLOSING_CREDIT_SELECT },
@@ -351,7 +409,7 @@ async function handEnteredCreditWarnings(tx: Prisma.TransactionClient, po: Locke
   const list = byHand
     .map((note) => `${note.creditNoteNumber ?? note.reference} (${toDecimal(note.amountForeign).toFixed(2)} ${note.currency}, ${note.status.toLowerCase()})`)
     .join(', ')
-  return [`${po.reference} already has a supplier credit note: ${list}. Check first that it does not already pay for these units; if it does, undo this closing.`]
+  return [`${po.reference} already has a supplier credit note: ${list}. Check first that it does not already pay for these units; if it does, ${before ? 'do not close them as a supplier refund' : 'undo this closing'}.`]
 }
 
 async function readSavedClosing(
@@ -384,9 +442,43 @@ async function readSavedClosing(
       ? [{ id: piece.creditNote.id, reference: piece.creditNote.reference, amountForeign: Number(piece.creditNote.amountForeign), currency: piece.creditNote.currency, purchaseInvoiceId: piece.purchaseInvoiceId! }]
       : [])),
     journalledBase: saved.journalBase === null ? null : Number(saved.journalBase),
-    warnings: [],
+    warnings: saved.warnings,
     landedCostRecalc: null,
   }
+}
+
+/** The line as it may be closed now, or the refusal. Reads only: the preview asks the same question as the close. */
+export async function readClosableLine(
+  tx: Prisma.TransactionClient,
+  input: { poId: string; poLineId: string; qty: Decimal | null; expectedMissing?: number },
+) {
+  const po = await readPo(tx, input.poId)
+  const line = po.lines.find((l) => l.id === input.poLineId)
+  if (!line) throw new PoShortClosingRefusal('Purchase order line not found.', 404)
+  if (po.type !== 'GOODS') throw new PoShortClosingRefusal(`${po.reference} is not a goods order.`)
+  if (po.status !== 'PARTIALLY_RECEIVED') throw new PoShortClosingRefusal(`Missing units can only be closed while an order is part received. ${po.reference} is ${po.status}.`)
+
+  const landed = await loadPurchaseOrderLineLandedQty(tx, po.lines)
+  const lineLanded = requirePoLineLandedQty(landed, line.id)
+  // Ordered units only: a replacement the supplier owes is not one of them.
+  const offered = toDecimal(Math.max(0, num(purchaseOrderLineRemainder(line, lineLanded.qty).ordinarySigned)))
+  const qty = input.qty ?? offered
+  if (input.expectedMissing !== undefined && offered.sub(input.expectedMissing).abs().gt(PO_LANDED_QTY_EPSILON)) {
+    throw new PoShortClosingRefusal(`The number of missing units changed while this was open: ${num(offered)} ${num(offered) === 1 ? 'is' : 'are'} missing now, not ${input.expectedMissing}. Close this and start again.`, 409)
+  }
+  if (!offered.gt(0) || qty.gt(offered.add(PO_LANDED_QTY_EPSILON))) {
+    throw new PoShortClosingRefusal(`Only ${num(offered)} ${num(offered) === 1 ? 'is' : 'are'} still missing.`, 409)
+  }
+  try {
+    await assertNoLiveAsnForRetirement(tx, po.reference, 'close', po.lines.map((l) => l.id))
+  } catch (error) {
+    if (error instanceof PoLiveAsnRefusedError) throw new PoShortClosingRefusal(error.message)
+    throw error
+  }
+  if (po.lines.some((l) => requirePoLineLandedQty(landed, l.id).fromUnabsorbedWmsSnapshot.gt(PO_LANDED_QTY_EPSILON))) {
+    throw new PoShortClosingRefusal(`${po.reference} has warehouse stock that is not yet booked into this order. Reconcile it on the order first.`)
+  }
+  return { po, line, offered, qty }
 }
 
 export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: ClosePoLineShortInput): Promise<ClosePoLineShortResult> {
@@ -402,6 +494,7 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
   const probe = await tx.purchaseOrderLine.findUnique({ where: { id: input.poLineId }, select: { poId: true } })
   if (!probe) throw new PoShortClosingRefusal('Purchase order line not found.', 404)
 
+  const baseCurrency = await resolveBaseCurrencyCode(tx)
   let writeOff: { reasonId: string; accountCode: string } | null = null
   if (input.resolution === 'WRITTEN_OFF') {
     const connector = chartOrThrow(input.chart).connector
@@ -416,28 +509,7 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
   }
 
   await lockOrderAndLinkedFreight(tx, probe.poId)
-  const po = await readPo(tx, probe.poId)
-  const line = po.lines.find((l) => l.id === input.poLineId)
-  if (!line) throw new PoShortClosingRefusal('Purchase order line not found.', 404)
-  if (po.type !== 'GOODS') throw new PoShortClosingRefusal(`${po.reference} is not a goods order.`)
-  if (po.status !== 'PARTIALLY_RECEIVED') throw new PoShortClosingRefusal(`Missing units can only be closed while an order is part received. ${po.reference} is ${po.status}.`)
-
-  const landed = await loadPurchaseOrderLineLandedQty(tx, po.lines)
-  const lineLanded = requirePoLineLandedQty(landed, line.id)
-  // Ordered units only: a replacement the supplier owes is not one of them.
-  const offered = toDecimal(Math.max(0, num(purchaseOrderLineRemainder(line, lineLanded.qty).ordinarySigned)))
-  if (qty.gt(offered.add(PO_LANDED_QTY_EPSILON))) {
-    throw new PoShortClosingRefusal(`Only ${num(offered)} ${num(offered) === 1 ? 'is' : 'are'} still missing.`, 409)
-  }
-  try {
-    await assertNoLiveAsnForRetirement(tx, po.reference, 'close', po.lines.map((l) => l.id))
-  } catch (error) {
-    if (error instanceof PoLiveAsnRefusedError) throw new PoShortClosingRefusal(error.message)
-    throw error
-  }
-  if (po.lines.some((l) => requirePoLineLandedQty(landed, l.id).fromUnabsorbedWmsSnapshot.gt(PO_LANDED_QTY_EPSILON))) {
-    throw new PoShortClosingRefusal(`${po.reference} has warehouse stock that is not yet booked into this order. Reconcile it on the order first.`)
-  }
+  const { po, line } = await readClosableLine(tx, { poId: probe.poId, poLineId: input.poLineId, qty, expectedMissing: input.expectedMissing })
 
   const bills = await lockLineBills(tx, po.id, line.id)
   const billed = bills.flatMap((b) => b.lines).filter((l) => l.poLineId === line.id).reduce((sum, l) => sum.add(toDecimal(l.qtyBilled)), toDecimal(0))
@@ -473,6 +545,7 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
   const warnings: string[] = []
   let creditNotes: ShortClosingCreditDraft[] = []
   let journalledBase: number | null = null
+  let shownWriteOff: ShortClosingShown['writeOff'] = writeOff ? { ...writeOff, amountBase: 0, posts: false } : null
   if (writeOff && closing.bills.length > 0) {
     await recordGrirShortWriteOff(tx, {
       closingId: closing.id, poId: po.id, supplierId: po.supplierId, journalDate: businessDateYmd(new Date()), at: new Date(),
@@ -480,7 +553,7 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
     })
     const transitBase = closing.bills.filter((p) => p.inTransit).reduce((sum, p) => sum.add(toDecimal(p.transitBase)), toDecimal(0))
     for (const piece of pieces.filter((p) => !p.inTransit)) {
-      warnings.push(`The bill ${piece.bill.invoiceNumber ?? piece.bill.id} was not posted by IMS, so IMS wrote no journal. If it is in Xero, move ${roundQuantity(piece.transitBase, 2).toFixed(2)} from Goods in Transit by hand.`)
+      warnings.push(unpostedBillWarning(piece.bill.invoiceNumber ?? piece.bill.id, piece.transitBase, baseCurrency))
     }
     if (transitBase.gt(0)) {
       const narration = `${po.reference}: ${num(qty)} x ${sku} billed and never delivered, written off`
@@ -489,8 +562,9 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
         transitBase, reference: `Not delivered: ${po.reference}`, narration,
       })
       if (!posted && roundQuantity(transitBase, 2).gt(0)) {
-        warnings.push(`Accounting posting is off or no accounting system is connected, so no journal was written and ${roundQuantity(transitBase, 2).toFixed(2)} stays in Stock in Transit. To move it: turn posting on, undo this closing, then close the units once more.`)
+        warnings.push(postingOffWarning(transitBase, baseCurrency))
       }
+      shownWriteOff = { ...writeOff, amountBase: roundQuantity(transitBase, 2).toNumber(), posts: Boolean(posted) }
       if (posted) {
         journalledBase = posted.amount.toNumber()
         await tx.purchaseOrderLineShortClosing.update({
@@ -507,9 +581,18 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
 
   if (billedQty.gt(0)) warnings.push(...await handEnteredCreditWarnings(tx, po))
 
+  // Compared with what was done, under the locks, before anything is committed: a throw takes all of it back.
+  if (input.shown && !sameAsShown(input.shown, {
+    billedQty: num(billedQty),
+    bills: pieces.map((piece) => ({ purchaseInvoiceId: piece.bill.id, qty: num(piece.qty) })),
+    drafts: creditNotes.map((note) => ({ purchaseInvoiceId: note.purchaseInvoiceId, amountForeign: note.amountForeign })),
+    writeOff: shownWriteOff,
+  })) throw new PoShortClosingRefusal(SHORT_CLOSING_SHOWN_STALE, 409)
+
   const after = await readPo(tx, po.id)
   const landedCostRecalc = await revalueFreight(tx, after, { userId: input.userId, chart: input.chart, reason: 'purchase_order_line_closed_short' })
   const poStatus = await setStatusAfterClosing(tx, after)
+  await tx.purchaseOrderLineShortClosing.update({ where: { id: closing.id }, data: { warnings } })
 
   return {
     closingId: closing.id, poId: po.id, poReference: po.reference, sku, qty: num(qty), billedQty: num(billedQty), resolution: input.resolution,
@@ -533,6 +616,8 @@ export type UndoPoLineShortClosingResult = {
   qty: number
   replayed: boolean
   poStatus: string
+  /** What followed the commit and needs a look (the freight revaluation). */
+  warnings: string[]
   landedCostRecalc: LandedCostRecalcResult | null
 }
 
@@ -550,7 +635,7 @@ export async function undoPoLineShortClosingInTx(tx: Prisma.TransactionClient, i
     if (saved.id !== input.closingId || (saved.undoNote ?? null) !== note) throw new PoShortClosingRefusal(new RequestIdClaimedError().message, 409)
     return {
       closingId: saved.id, poId: saved.poLine.poId, poReference: saved.poLine.po.reference, sku: saved.poLine.product.sku,
-      qty: num(toDecimal(saved.qty)), replayed: true, poStatus: saved.poLine.po.status, landedCostRecalc: null,
+      qty: num(toDecimal(saved.qty)), replayed: true, poStatus: saved.poLine.po.status, warnings: [], landedCostRecalc: null,
     }
   }
 
@@ -612,7 +697,7 @@ export async function undoPoLineShortClosingInTx(tx: Prisma.TransactionClient, i
 
   return {
     closingId: closing.id, poId, poReference: po.reference, sku, qty: num(qty), replayed: false,
-    poStatus: reopened ? 'PARTIALLY_RECEIVED' : after.status, landedCostRecalc,
+    poStatus: reopened ? 'PARTIALLY_RECEIVED' : after.status, warnings: [], landedCostRecalc,
   }
 }
 
@@ -620,7 +705,13 @@ export async function undoPoLineShortClosingInTx(tx: Prisma.TransactionClient, i
 export async function closePoLineShort(input: ClosePoLineShortInput): Promise<ClosePoLineShortResult> {
   const result = await inFreshTransaction((tx) => closePoLineShortInTx(tx, input))
   if (result.replayed) return result
-  result.warnings.push(...await settleCloseShortRevaluation(result.landedCostRecalc, { reference: result.poReference }, result.poId))
+  const afterCommit = await settleCloseShortRevaluation(result.landedCostRecalc, { reference: result.poReference }, result.poId)
+  if (afterCommit.length > 0) {
+    result.warnings.push(...afterCommit)
+    // Kept with the closing for a repeat of this request; the closing itself is already committed.
+    await db.purchaseOrderLineShortClosing.update({ where: { id: result.closingId }, data: { warnings: result.warnings } })
+      .catch((error) => console.error('Failed to store the warnings of a closing:', error))
+  }
   await logActivity({
     entityType: 'PURCHASE_ORDER',
     entityId: result.poId,
@@ -628,10 +719,11 @@ export async function closePoLineShort(input: ClosePoLineShortInput): Promise<Cl
     tag: 'purchase',
     level: result.warnings.length > 0 ? 'WARNING' : 'INFO',
     description: `Closed ${result.qty} missing ${unitWord(result.qty)} of ${result.sku} on ${result.poReference} `
-      + `(${result.resolution === 'WRITTEN_OFF' ? 'written off' : 'supplier refund'}; ${result.billedQty} of them billed)`
+      + `(${result.resolution === 'SUPPLIER_REFUND' ? 'supplier refund' : result.billedQty > 0 ? 'written off' : 'nothing billed'}; ${result.billedQty} of them billed)`
       + (result.warnings.length > 0 ? `. ${result.warnings.join(' ')}` : ''),
     metadata: {
-      reference: result.poReference, closingId: result.closingId, qty: result.qty, billedQty: result.billedQty, resolution: result.resolution,
+      reference: result.poReference, closingId: result.closingId, sku: result.sku, qty: result.qty, billedQty: result.billedQty, resolution: result.resolution,
+      source: input.source, note: input.note?.trim() || null, personId: input.userId,
       creditNoteIds: result.creditNotes.map((n) => n.id), journalledBase: result.journalledBase, warnings: result.warnings,
     },
   })
@@ -642,6 +734,7 @@ export async function undoPoLineShortClosing(input: UndoPoLineShortClosingInput)
   const result = await inFreshTransaction((tx) => undoPoLineShortClosingInTx(tx, input))
   if (result.replayed) return result
   const warnings = await settleCloseShortRevaluation(result.landedCostRecalc, { reference: result.poReference, undone: true }, result.poId)
+  result.warnings.push(...warnings)
   await logActivity({
     entityType: 'PURCHASE_ORDER',
     entityId: result.poId,

@@ -1847,6 +1847,8 @@ model PurchaseOrderLineShortClosing {
   journalConnector      String?
   journalTransitAccount String?
   journalBase           Decimal?  @db.Decimal(18, 6)
+  /// What the closing told the person to check, so a repeat of the request after a lost answer says it again.
+  warnings      String[]  @default([])
   createdById   String
   createdAt     DateTime  @default(now())
   undoneAt      DateTime?
