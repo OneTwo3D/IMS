@@ -14,8 +14,8 @@ npm run db:generate
 # stamped disposable AND named in IMS_CONCURRENCY_SCRATCH_DB -- which the ordinary local
 # DATABASE_URL (onetwo3d_ims_dev) is not, and must not be.
 #
-# CI dependency: .github/workflows/schema-guardrails.yml (job `fresh-db-drift`) runs this
-# same suite against a per-run postgres service database that the job stamps and declares.
+# CI dependency: .github/workflows/schema-guardrails.yml (job `concurrency-regressions-part`, five
+# parts) runs this same suite against per-run postgres service databases that each job stamps and declares.
 # Since o3d-fuls0 that workflow is triggered by `paths-ignore: ["**/*.md"]` rather than by an
 # allowlist of subjects -- the allowlist named the tests and seven hand-picked subjects, and
 # most of what this tier pins was not on it -- so the suite is gated on every pull request

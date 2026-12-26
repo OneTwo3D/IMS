@@ -43,6 +43,11 @@ const row = (taxType: string, rate: string) => ({ taxType, name: taxType, status
 
 async function seed(d: Deps) {
   await d.db.setting.deleteMany({ where: { key: { in: [...LIST_KEYS, 'xero_sync_enabled'] } } })
+  // A save takes ownership of the mapping only while no mapping of unknown owner is stored, so remove any that an earlier file left behind.
+  const { XERO_ACCOUNT_MAPPING_KEYS, XERO_ACCOUNT_MAPPING_UNCONFIRMED_KEY, TAX_RATE_TYPE_HELD } = await import('../../lib/connectors/xero/account-mapping-rebind.ts')
+  await d.db.setting.deleteMany({ where: { key: { in: [...XERO_ACCOUNT_MAPPING_KEYS, XERO_ACCOUNT_MAPPING_UNCONFIRMED_KEY] } } })
+  await d.db.taxRate.updateMany({ where: TAX_RATE_TYPE_HELD, data: { accountingTaxType: null, schemePostingTaxType: null } })
+  await d.db.taxRateComponent.updateMany({ where: { accountingTaxType: { not: null } }, data: { accountingTaxType: null } })
   await d.db.accountingToken.deleteMany({ where: { connector: 'xero' } })
   await d.db.accountingToken.create({ data: { connector: 'xero', accessToken: 'a', expiresAt: new Date(Date.now() + 3_600_000), tenantId: TENANT, tenantName: `Org ${randomUUID().slice(0, 6)}` } })
   const now = new Date()
@@ -56,7 +61,9 @@ const stored = async (d: Deps, key: string) => (await d.db.setting.findUnique({ 
 after(async () => {
   if (!RUN) return
   const d = await loadDeps()
-  await d.db.setting.deleteMany({ where: { key: { in: LIST_KEYS } } })
+  await d.db.setting.deleteMany({ where: { key: { in: [...LIST_KEYS, d.stampKey] } } })
+  await d.db.xeroTaxRateList.deleteMany({ where: { tenantId: TENANT } })
+  await d.db.xeroTaxRate.deleteMany({ where: { tenantId: TENANT } })
   await d.db.accountingToken.deleteMany({ where: { connector: 'xero' } })
 })
 

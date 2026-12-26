@@ -174,6 +174,7 @@ async function cleanup(db: Awaited<ReturnType<typeof loadDb>>, externalId: numbe
   await db.shoppingTaxRateMapping.deleteMany({ where: { taxRateId: ctx.rate.id } })
   await db.xeroTaxRateList.deleteMany({ where: { connector: 'xero' } })
   await db.xeroTaxRate.deleteMany({ where: { connector: 'xero' } })
+  await db.setting.deleteMany({ where: { key: 'xero_tax_rate_drift_last_checked_at' } })
   await db.accountingToken.deleteMany({ where: { connector: 'xero', tenantId: 'tenant-eu-vat-test' } })
   await db.warehouse.deleteMany({ where: { id: ctx.warehouse.id } })
   await db.taxRate.deleteMany({ where: { id: ctx.rate.id } })

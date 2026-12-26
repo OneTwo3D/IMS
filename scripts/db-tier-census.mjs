@@ -11,7 +11,7 @@
 // EXECUTE at least one test, and did it report no skips? That does not care how a gate is spelled, whether
 // it is read in the file or in a helper, or whether the variable exists at all - only whether the tests ran.
 //
-// PARTS. CI runs tests/db as parallel jobs (`DB_TIER_SHARD=k/n`, one part each). The census of a part expects
+// PARTS. CI runs tests/db and tests/concurrency each as parallel jobs (`DB_TIER_SHARD=k/n`, one part each). The census of a part expects
 // exactly the files of that part, and works that list out here itself (tierFiles + shardFiles), not from a list
 // the wrapper hands it. That every part is run at all is the workflow's matrix, pinned in
 // tests/scripts/db-tier-census.test.ts.
@@ -65,6 +65,52 @@ export const SLOW_FILE_SECONDS = {
   'tests/db/invoice-document-fetch.test.ts': 15,
   'tests/db/mobile-api-returns.test.ts': 15,
   'tests/db/return-arrival-book.test.ts': 15,
+  // The concurrency tier, as measured on CI. Each tier is split on its own, so these move no tests/db file.
+  'tests/concurrency/reconciliation-pack-no-write.concurrent.test.ts': 307,
+  'tests/concurrency/tax-cleared-rate-remap.concurrent.test.ts': 193,
+  'tests/concurrency/erasure-core.concurrent.test.ts': 128,
+  'tests/concurrency/refund-waits-for-batches.concurrent.test.ts': 112,
+  'tests/concurrency/refund-allocated-bookkeeping.concurrent.test.ts': 105,
+  'tests/concurrency/supplier-credit-billing.concurrent.test.ts': 102,
+  'tests/concurrency/shop-refund-unshipped-first.concurrent.test.ts': 100,
+  'tests/concurrency/manual-order-shipping-vat-baseline.concurrent.test.ts': 92,
+  'tests/concurrency/refund-partly-shipped-line.concurrent.test.ts': 86,
+  'tests/concurrency/return-case-refund-races.concurrent.test.ts': 74,
+  'tests/concurrency/wc-unpaid-reservation-release.concurrent.test.ts': 68,
+  'tests/concurrency/allocated-close.concurrent.test.ts': 63,
+  'tests/concurrency/bom-recipe-import.concurrent.test.ts': 56,
+  'tests/concurrency/return-case-goods-in-races.concurrent.test.ts': 54,
+  'tests/concurrency/invoice-basis-revenue-deferral.concurrent.test.ts': 53,
+  'tests/concurrency/return-case-goods-in.concurrent.test.ts': 53,
+  'tests/concurrency/refund-release-waits-edits.concurrent.test.ts': 52,
+  'tests/concurrency/return-case-refund-exits.concurrent.test.ts': 46,
+  'tests/concurrency/refund-partial-arrival.concurrent.test.ts': 41,
+  'tests/concurrency/refund-amount-only-mixed.concurrent.test.ts': 37,
+  'tests/concurrency/refund-release-waits.concurrent.test.ts': 36,
+  'tests/concurrency/refund-kit-return.concurrent.test.ts': 35,
+  'tests/concurrency/service-line-release.concurrent.test.ts': 35,
+  'tests/concurrency/return-case-payment.concurrent.test.ts': 35,
+  'tests/concurrency/wc-eu-vat-invoice-treatment.concurrent.test.ts': 34,
+  'tests/concurrency/refund-waits-for-payment.concurrent.test.ts': 31,
+  'tests/concurrency/return-case-refund-histories.concurrent.test.ts': 31,
+  'tests/concurrency/mintsoft-align-down-write-off.concurrent.test.ts': 30,
+  'tests/concurrency/tax-rekey.concurrent.test.ts': 29,
+  'tests/concurrency/finish-after-withdrawal.concurrent.test.ts': 28,
+  'tests/concurrency/refund-credit-note-way-out.concurrent.test.ts': 28,
+  'tests/concurrency/sales-cn-refund-caps.concurrent.test.ts': 28,
+  'tests/concurrency/email-outbox-claim-fence.concurrent.test.ts': 28,
+  'tests/concurrency/po-line-short-closing.concurrent.test.ts': 27,
+  'tests/concurrency/return-case-goods-in-later.concurrent.test.ts': 27,
+  'tests/concurrency/mintsoft-align-up-stock-receipt-journal.concurrent.test.ts': 27,
+  'tests/concurrency/refund-delete-void-fence.concurrent.test.ts': 26,
+  'tests/concurrency/supplier-replacement.concurrent.test.ts': 24,
+  'tests/concurrency/erasure-raw-payloads.concurrent.test.ts': 24,
+  'tests/concurrency/manual-order-shipping-vat.concurrent.test.ts': 24,
+  'tests/concurrency/sales-order-edit-confirmed.concurrent.test.ts': 22,
+  'tests/concurrency/sales-order-named-rate-lock.concurrent.test.ts': 22,
+  'tests/concurrency/posting-refusal-record-race.concurrent.test.ts': 21,
+  'tests/concurrency/status-close-short.concurrent.test.ts': 21,
+  'tests/concurrency/eu-vat-seed.concurrent.test.ts': 20,
 }
 
 /** `k/n` as `{ k, n }`, 1 <= k <= n. Anything else, the empty string included, throws. */

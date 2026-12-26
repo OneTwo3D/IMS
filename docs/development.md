@@ -128,7 +128,7 @@ reached a listener on this machine's own routable address while that sentence wa
 | **a child that is a known network client** | `curl`, `wget`, `nc`, `telnet`, `ssh`, `rsync` and similar, and `git fetch`/`pull`/`push`/`clone`/`ls-remote`, are refused at the spawn boundary — nothing can be installed inside a binary that is not Node. |
 | **NOT covered: any other non-Node child** | `psql -h <remote>`, `bash -c 'exec 3<>/dev/tcp/…'`, or a binary the denylist does not name. This is the honest residual. |
 | **NOT covered: an environment rebuilt outside `node:child_process`** | a shell that unsets `NODE_OPTIONS` and then execs Node. `tests/no-outbound-network.test.ts` does exactly that as its negative control, so the "the listener saw nothing" assertions in that file are known not to be vacuous. |
-| **The ONE exemption: the DECLARED database endpoint** | The suite is *configured* with a database, and in CI that database is a service container on a Docker **bridge** address, not loopback — each `db-backed-regressions-part` job re-points `DATABASE_URL` at it and the concurrency job re-points `DATABASE_SESSION_LOCK_URL` at it. The trap parses the postgres URLs the environment declares (`DATABASE_URL`, `DIRECT_URL`, `SHADOW_DATABASE_URL`, `DEPLOY_ADMIN_DATABASE_URL`, `DATABASE_SESSION_LOCK_URL`, `UNIX_SOCKET_DATABASE_URL`) **once, at load**, and permits exactly the `(host, port)` pairs they name. Nothing else: a different port on the same declared host is refused, and an **absent** URL permits **nothing** — "no `DATABASE_URL`" can never become "allow everything". It is not a heuristic (`port === 5432`) and not a hardcoded bridge range; change the configured host and the permitted host moves with it, which `tests/no-outbound-network.test.ts` asserts by doing exactly that. Round 9 wired the trap into the two DB tiers without this and turned two CI jobs red (o3d-bhvu round 10). |
+| **The ONE exemption: the DECLARED database endpoint** | The suite is *configured* with a database, and in CI that database is a service container on a Docker **bridge** address, not loopback — each `db-backed-regressions-part` job re-points `DATABASE_URL` at it and each `concurrency-regressions-part` job re-points `DATABASE_SESSION_LOCK_URL` at it. The trap parses the postgres URLs the environment declares (`DATABASE_URL`, `DIRECT_URL`, `SHADOW_DATABASE_URL`, `DEPLOY_ADMIN_DATABASE_URL`, `DATABASE_SESSION_LOCK_URL`, `UNIX_SOCKET_DATABASE_URL`) **once, at load**, and permits exactly the `(host, port)` pairs they name. Nothing else: a different port on the same declared host is refused, and an **absent** URL permits **nothing** — "no `DATABASE_URL`" can never become "allow everything". It is not a heuristic (`port === 5432`) and not a hardcoded bridge range; change the configured host and the permitted host moves with it, which `tests/no-outbound-network.test.ts` asserts by doing exactly that. Round 9 wired the trap into the two DB tiers without this and turned two CI jobs red (o3d-bhvu round 10). |
 | **NOT covered: UDP and raw `dgram`** | DNS lookups still resolve — a lookup sends a name, not our data. |
 | **Why it is `.cjs`, and why it carries an `eslint-disable`** | `--require` is the only thing that installs anything in a worker thread, it cannot load ESM on the Node versions `package.json` allows, and a `.ts` trap would need `tsx` resolvable in every child — so the file is CommonJS and uses `require`. It is the only `.cjs` file in the repository, so rather than exempting `**/*.cjs` in `eslint.config.mjs` it carries a file-scoped `eslint-disable @typescript-eslint/no-require-imports` with the reason. Without it `npm run lint` — and therefore `npm run validate` and CI's `validate` job — is RED on five errors (o3d-bhvu round 10; it had been red since the trap was added, because rounds 2-9 ran `check:all` and `build` but never `validate`). |
 | **Known wart** | a refused IP literal is destroyed on the next tick rather than synchronously (throwing would break every caller that handles `'error'`), so `http2.connect()` emits one spurious `'connect'` on the session before the error. Nothing is sent. |
@@ -157,13 +157,14 @@ file's write, and with the reset tests' `pg_terminate_backend` signalling a conn
 Measured on a scratch cluster over the 15 settings-writing files at concurrency 15: 12 failures in 5 runs;
 serial, none. `tests/db-tier-serial.test.ts` pins the flag.
 
-**CI runs `tests/db/` in three parts.** `DB_TIER_SHARD=k/n` (1 <= k <= n) makes `scripts/run-db-tier.mjs`
-run only part `k` of `n`; unset runs the whole tier. It works for `test:concurrency` too, but CI uses it for
-`test:db` only. A malformed value, or a part with no files, exits 1 before anything runs. Within a part the
+**CI runs both tiers in parts: `tests/db/` in three, `tests/concurrency/` in five.** `DB_TIER_SHARD=k/n`
+(1 <= k <= n) makes `scripts/run-db-tier.mjs` run only part `k` of `n` of the tier it was started for; unset
+runs the whole tier. A malformed value, or a part with no files, exits 1 before anything runs. Within a part the
 files still run one at a time. To run one part locally, on a scratch database prepared as described below:
 
 ```bash
 DB_TIER_SHARD=2/3 npm run test:db
+DB_TIER_SHARD=2/5 npm run test:concurrency   # with IMS_CONCURRENCY_SCRATCH_DB, as for the whole tier
 ```
 
 The split (`shardFiles` in `scripts/db-tier-census.mjs`) puts each file in exactly one part. The slow files
@@ -176,7 +177,8 @@ number of parts moves files between parts.
 Files of one part share a database, so a test must not depend on what another file left behind. The files
 that drain the Xero queue and then look for their own job call `clearOrphanedXeroJobs`
 (`tests/helpers/xero-orphan-jobs.ts`) before their first write: it deletes the still-claimable
-`xero/accounting.post` jobs whose sync row is gone, which would otherwise fill the bounded drain.
+`xero/accounting.post` jobs whose sync row is gone, which would otherwise fill the bounded drain. The same
+rule holds for `tests/concurrency/`: each file must stand on its own, on a freshly migrated database.
 
 A third, **opt-in and explicitly invoked** file lives outside every glob: `tests/manual/`. Nothing
 collects it, so it can drive real server actions against a real database without making `test:unit`
@@ -393,7 +395,7 @@ NO catalog read runs read-write and the only read-write statements are `BEGIN`/`
 LOCAL`/`ROLLBACK`/`RELEASE` and the `COMMENT` (o3d-zzgp r10, r11).
 
 **WHAT CI EXECUTES, AND WHAT IT DOES NOT** (o3d-zzgp r11, corrected in the follow-up). CI's
-`fresh-db-drift` job connects as `postgres`, a superuser. In
+`concurrency-regressions-part` jobs connect as `postgres`, a superuser. In
 `tests/concurrency/stamp-scratch-database.test.ts`:
 
 * the two **row-level-security** cases SKIP there, and say why: a superuser (or a BYPASSRLS role) never
@@ -465,9 +467,9 @@ RESIDUALS, so nobody has to discover them:
   databases that were migrated and never seeded or bootstrapped.
 
 `npm run validate:db` runs this tier only when `IMS_CONCURRENCY_SCRATCH_DB` is set, and prints a
-SKIPPED notice otherwise; CI (`fresh-db-drift` in `.github/workflows/schema-guardrails.yml`) stamps and
-declares its own per-run `ims_ci` service database, so the tier is gated on every pull request that is
-not documentation-only (o3d-fuls0 replaced that job's `paths:` allowlist with
+SKIPPED notice otherwise; CI (`concurrency-regressions-part` in `.github/workflows/schema-guardrails.yml`)
+stamps and declares its own per-run `ims_ci` service database, so the tier is gated on every pull request that
+is not documentation-only (o3d-fuls0 replaced that workflow's `paths:` allowlist with
 `paths-ignore: ["**/*.md"]`; it used to be gated on a hand-picked list of subjects that the tier had
 outgrown).
 
@@ -551,12 +553,13 @@ and o3d-dzsd.
 
 **Read a skip honestly.** A gate that nothing sets does not fail; it reports `# SKIP` inside a run
 that still reads as green, which is precisely how the retention evidence went unexecuted. Both
-database tiers are run in CI by `.github/workflows/schema-guardrails.yml`: `tests/concurrency/**` by
-the `fresh-db-drift` job, and `npm run test:db` — which globs `tests/db/**` — by the
-`db-backed-regressions-part` matrix job, in three parts, each of which stands up its own `postgres:16`
-service, migrates it, and runs its part of the script against it. The `db-backed-regressions` job runs no
-tests: it runs always and fails unless every part succeeded, so it is the one result to require. The tier
-and `fresh-db-drift` deliberately do not share a database; the reason is written out above the part job.
+database tiers are run in CI by `.github/workflows/schema-guardrails.yml`, each as a matrix job:
+`npm run test:concurrency` (`tests/concurrency/**`) by `concurrency-regressions-part` in five parts, and
+`npm run test:db` (`tests/db/**`) by `db-backed-regressions-part` in three. Each part stands up its own
+`postgres:16` service, migrates it, and runs its part of the script against it. The jobs
+`concurrency-regressions` and `db-backed-regressions` run no tests: each runs always and fails unless every
+one of its parts succeeded, so these two are the results to require. Neither tier shares a database with
+`fresh-db-drift`, whose own database is its subject.
 
 WHAT THAT DOES AND DOES NOT BUY YOU. State it precisely, because the looser version of this sentence
 ("the job runs `tests/db/**`") was true of the glob and false of what executed:
@@ -612,7 +615,9 @@ WHAT THAT DOES AND DOES NOT BUY YOU. State it precisely, because the looser vers
   fails the run if any file executed nothing or skipped a test (the one named exception is the two
   row-level-policy legs of `stamp-scratch-database.test.ts`, which skip under a superuser role such as CI's).
   Dropping the variable, renaming it, or losing the wrapper now fails the run instead of reporting skips
-  inside a green job. `tests/scripts/db-tier-census.test.ts` asserts the script is exactly that string.
+  inside a green job. `tests/scripts/db-tier-census.test.ts` asserts the script is exactly that string, and
+  reads the workflows: the matrix is `1/5` to `5/5`, the final job accepts only `success`, and no other job
+  runs the tier.
 * **NOT ENFORCED: that a gated file's tests are non-vacuous.** Only a mutation proves the tests
   behind a gate assert anything.
 
@@ -635,7 +640,7 @@ it reported the cleanup and not the finding.
 session-lock tests in `tests/db/session-lock-affinity.test.ts` require `pgSessionLockConnectionConfig()`
 to ADMIT a direct endpoint, and they build that endpoint out of `DATABASE_URL`. Under `services:` the
 published port is behind docker-proxy, which that check refuses by design — so the job resolves the
-container's own address the way `fresh-db-drift` does and gives it to the suite step.
+container's own address the way `concurrency-regressions-part` does and gives it to the suite step.
 
 To run either tier locally, point `DATABASE_URL` at a scratch database you do not mind writing to
 and use the script rather than the glob — `npm run test:db` is what un-skips the `RUN_DB_*` files, and

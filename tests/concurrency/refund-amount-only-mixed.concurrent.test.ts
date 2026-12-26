@@ -178,6 +178,7 @@ async function cleanup(db: Db, fx: Fixture | undefined) {
   await db.taxRate.deleteMany({ where: { id: fx.rate.id } }).catch(() => {})
   await db.xeroTaxRateList.deleteMany({ where: { connector: 'xero' } }).catch(() => {})
   await db.xeroTaxRate.deleteMany({ where: { connector: 'xero' } }).catch(() => {})
+  await db.setting.deleteMany({ where: { key: 'xero_tax_rate_drift_last_checked_at' } }).catch(() => {})
   await db.accountingToken.deleteMany({ where: { connector: 'xero', tenantId: 'tenant-amount-only-test' } }).catch(() => {})
 }
 
