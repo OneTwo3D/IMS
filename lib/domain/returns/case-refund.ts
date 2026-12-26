@@ -1,0 +1,393 @@
+/**
+ * REQUESTING A REFUND FROM A RETURN CASE. The refund is an ordinary IMS refund that waits for its payment
+ * (refund-payment-hold.ts), written by `createRefund`: nothing here writes stock or accounting rows of its own.
+ *
+ * A row of the refund carries a QUANTITY only for units that are cancelled (not sent). Everything else is money with
+ * quantity 0: returned units (the case line records how many are paid for), shipping, fees and goodwill.
+ *
+ * Amounts are the refund service's own rule (what is left of the order line, the order discount taken off), never the
+ * case list's estimate; a person may lower or raise a row up to what is left of its target. The caller has checked
+ * `sales.refund`.
+ */
+import { createHash } from 'node:crypto'
+
+import type { Prisma, ReturnCaseAmountKind } from '@/app/generated/prisma/client'
+import { db } from '@/lib/db'
+import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
+import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
+import { readOrderLineUnits } from '@/lib/domain/returns/availability'
+import { ReturnCaseError } from '@/lib/domain/returns/errors'
+import { autoConfirmStoppedInTx } from '@/lib/domain/returns/return-stop'
+import { neverShippingLineIds, payableQty, restageReturnCase, stageFactsOf, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
+import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
+import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
+import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
+import { refundLimits } from '@/lib/domain/sales/refund-limits'
+import { refundableBase, refundableNet } from '@/lib/domain/sales/refund-line-net'
+import { orderDiscountReversalParts, type RefundRequestLine, type ReturnCaseRefundRequest } from '@/lib/domain/sales/refund-service'
+
+type Tx = Prisma.TransactionClient
+
+const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 } as const
+
+export type CaseRefundRow = {
+  /** `line:<case line id>` or `amount:<amount id>` (`amount:<id>:<order line id>` for goodwill spread over lines). */
+  key: string
+  kind: 'cancel' | 'return' | 'shipping' | 'fee' | 'goodwill'
+  caseLineId: string | null
+  amountId: string | null
+  salesOrderLineId: string | null
+  productId: string | null
+  description: string
+  /** Units the refund records: cancelled units only. */
+  qty: number
+  /** Returned units this money pays for. */
+  paidForQty: number
+  /** Order currency, excluding VAT. Before the order discount for an item row without an agreed amount. */
+  amountForeign: number
+  amountBase: number
+  /** The most a person may put on this row. */
+  maxForeign: number
+  discountable: boolean
+}
+
+export type CaseRefundOptions = {
+  /** Row keys to leave out of this refund. */
+  leaveOut?: readonly string[]
+  /** Amounts a person changed, by row key, order currency excluding VAT. */
+  amounts?: Readonly<Record<string, number>>
+  /** Pay for returned units before they are booked in; the reason is required. */
+  payBeforeGoods?: { reason: string } | null
+}
+
+export type CaseRefundProposal = {
+  orderId: string
+  currency: string
+  rows: CaseRefundRow[]
+  /** The order discount taken off, order currency. */
+  discountForeign: number
+  totalForeign: number
+  totalBase: number
+}
+
+const round = (value: number, places: number): number => Math.round((value + Number.EPSILON * Math.sign(value)) * 10 ** places) / 10 ** places
+const number = (value: unknown): number => toDecimal((value ?? 0) as never).toNumber()
+
+function refuse(message: string): never {
+  throw new ReturnCaseError('refund_refused', message)
+}
+
+/** The refund a case can request now. Reads only; refuses with a plain sentence. */
+export async function proposeCaseRefund(client: Tx, caseId: string, options: CaseRefundOptions = {}): Promise<CaseRefundProposal> {
+  const found = await client.returnCase.findUnique({ where: { id: caseId }, select: RETURN_CASE_FACTS_SELECT })
+  if (!found) throw new ReturnCaseError('case_not_found', 'return case not found')
+  if (!found.decidedAt || found.rejectedAt || found.withdrawnAt) refuse('Only an approved case can request a refund.')
+  if (found.replacementOrderId) refuse('This case was closed with a replacement: nothing more is payable.')
+  if (found.openQuestion) refuse('This case has a question a person must answer first.')
+  if (options.payBeforeGoods && !options.payBeforeGoods.reason?.trim()) refuse('Say why the money goes back before the goods.')
+
+  const order = await client.salesOrder.findUniqueOrThrow({
+    where: { id: found.orderId },
+    select: {
+      status: true, currency: true, fxRateToBase: true, totalBase: true, taxBase: true, shippingForeign: true, accountingInvoiceId: true,
+      discountAmount: true, discountTaxSplit: true, discountRestatement: true, taxRatePercent: true, pricesIncludeVat: true,
+      lines: { select: { id: true, productId: true, description: true, qty: true, taxRateId: true, totalForeign: true, totalBase: true } },
+      refunds: { where: { deletedAt: null }, select: { totalBase: true, totalsBasis: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, qty: true, paidForQty: true, totalForeign: true, totalBase: true } } } },
+    },
+  })
+  if (order.status === 'CANCELLED') refuse('The order is cancelled: refund it from the order instead.')
+  const fx = number(order.fxRateToBase) || 1
+  const minorUnits = currencyMinorUnits(order.currency)
+  const toBase = (foreign: number) => (fx === 1 ? foreign : round(foreign / fx, 4))
+  const orderLines = new Map(order.lines.map((line) => [line.id, line]))
+  const priorLines = order.refunds.flatMap((refund) => refund.lines)
+  const neverShips = await neverShippingLineIds(client, order.lines.map((line) => line.id))
+
+  /** What refunds have already taken of each order line: units (cancelled or paid for) and money. */
+  const taken = new Map<string, { qty: number; foreign: number; base: number }>()
+  const takenOf = (lineId: string) => {
+    let entry = taken.get(lineId)
+    if (!entry) taken.set(lineId, (entry = { qty: 0, foreign: 0, base: 0 }))
+    return entry
+  }
+  for (const row of priorLines) {
+    if (!row.salesOrderLineId || row.lineKind === 'shipping' || row.lineKind === 'discount') continue
+    const entry = takenOf(row.salesOrderLineId)
+    entry.qty += number(row.qty) > 0 ? number(row.qty) : number(row.paidForQty)
+    entry.foreign += number(row.totalForeign)
+    entry.base += number(row.totalBase)
+  }
+  const leftOf = (lineId: string) => Math.max(0, round(number(orderLines.get(lineId)!.totalForeign) - takenOf(lineId).foreign, 4))
+  const take = (lineId: string, qty: number, foreign: number, base: number) => {
+    const entry = takenOf(lineId)
+    entry.qty += qty
+    entry.foreign += foreign
+    entry.base += base
+  }
+
+  const rows: CaseRefundRow[] = []
+  const leftOut = new Set(options.leaveOut ?? [])
+  /** The amount a person put on the row, within what is left; else the proposed one. */
+  const amountFor = (key: string, proposed: number, max: number): number => {
+    const stated = options.amounts?.[key]
+    if (stated === undefined) return proposed
+    if (!Number.isFinite(stated) || stated < 0) refuse('An amount must be a number of 0 or more.')
+    if (stated > max + 0.005) refuse(`Only ${max.toFixed(2)} is left to refund on one of these rows.`)
+    return round(stated, 4)
+  }
+
+  const facts = stageFactsOf(found, neverShips)
+  let goodsOutstanding = false
+  let itemsPayable = false
+  for (const [index, line] of found.lines.entries()) {
+    const fact = facts.lines[index]!
+    if (line.route === 'RETURN' && fact.approvedQty.sub(fact.receivedQty).sub(fact.scrappedQty).sub(fact.notArrivedQty).gt(0)) goodsOutstanding = true
+    const units = number(payableQty({ ...fact, payBeforeGoods: fact.payBeforeGoods || Boolean(options.payBeforeGoods) }))
+    if (!(units > 0)) continue
+    itemsPayable = true
+    const key = `line:${line.id}`
+    if (leftOut.has(key)) continue
+    const orderLine = orderLines.get(line.salesOrderLineId)
+    if (!orderLine) refuse('A line of this case is no longer on the order.')
+    const prior = takenOf(orderLine.id)
+    const max = leftOf(orderLine.id)
+    const ordered = number(orderLine.qty)
+    // Units another refund already took are not paid again; a cancelled unit still comes off the order, for 0.
+    const payable = Math.max(0, Math.min(units, ordered - prior.qty))
+    let proposed: number
+    let proposedBase: number
+    if (line.agreedNet !== null) {
+      const approved = number(line.approvedQty)
+      const before = priorLines.filter((row) => row.returnCaseLineId === line.id)
+      const paidUnits = before.reduce((sum, row) => sum + number(line.route === 'CANCEL' ? row.qty : row.paidForQty), 0)
+      const paid = before.reduce((sum, row) => sum + number(row.totalForeign), 0)
+      const upTo = paidUnits + units >= approved ? number(line.agreedNet) : round((number(line.agreedNet) * (paidUnits + units)) / approved, minorUnits)
+      proposed = Math.min(max, Math.max(0, round(upTo - paid, 4)))
+      proposedBase = toBase(proposed)
+    } else {
+      proposed = refundableNet({ line: { qty: ordered, net: number(orderLine.totalForeign) }, prior: { qty: prior.qty, net: prior.foreign }, qty: payable, minorUnits })
+      proposedBase = refundableBase({ line: { qty: ordered, net: number(orderLine.totalBase) }, prior: { qty: prior.qty, net: prior.base }, qty: payable, foreignNet: proposed, fxRateToBase: fx, minorUnits })
+    }
+    const foreign = amountFor(key, proposed, max)
+    const base = foreign === proposed ? proposedBase : toBase(foreign)
+    const cancel = line.route === 'CANCEL'
+    rows.push({
+      key, kind: cancel ? 'cancel' : 'return', caseLineId: line.id, amountId: null, salesOrderLineId: orderLine.id, productId: orderLine.productId,
+      description: orderLine.description, qty: cancel ? payable : 0, paidForQty: cancel ? 0 : payable, amountForeign: foreign, amountBase: base,
+      maxForeign: max, discountable: line.agreedNet === null,
+    })
+    take(orderLine.id, payable, foreign, base)
+  }
+
+  // Money without an item goes with the items; on its own it is payable once no goods are awaited (stage.ts).
+  const amounts = await client.returnCaseAmount.findMany({ where: { caseId }, orderBy: { id: 'asc' } })
+  const covered = new Set(found.refunds.map((refund) => refund.id))
+  if (itemsPayable || !goodsOutstanding) {
+    for (const amount of amounts) {
+      if (amount.refundId && covered.has(amount.refundId)) continue
+      const agreed = number(amount.agreedNet)
+      const push = (key: string, kind: ReturnCaseAmountKind, lineId: string | null, want: number, max: number, description: string) => {
+        const foreign = amountFor(key, Math.min(max, want), max)
+        if (!(foreign > 0)) return
+        const base = toBase(foreign)
+        rows.push({
+          key, kind: kind.toLowerCase() as CaseRefundRow['kind'], caseLineId: null, amountId: amount.id, salesOrderLineId: lineId,
+          productId: lineId ? orderLines.get(lineId)?.productId ?? null : null, description, qty: 0, paidForQty: 0,
+          amountForeign: foreign, amountBase: base, maxForeign: max, discountable: false,
+        })
+        if (lineId) take(lineId, 0, foreign, base)
+      }
+      const key = `amount:${amount.id}`
+      if (leftOut.has(key)) continue
+      if (amount.kind === 'SHIPPING') {
+        const paid = [...priorLines, ...rows.filter((row) => row.kind === 'shipping').map((row) => ({ lineKind: 'shipping', totalForeign: row.amountForeign }))]
+          .filter((row) => row.lineKind === 'shipping').reduce((sum, row) => sum + number(row.totalForeign), 0)
+        push(key, 'SHIPPING', null, agreed, Math.max(0, round(number(order.shippingForeign) - paid, 4)), 'Shipping')
+      } else if (amount.salesOrderLineId) {
+        const orderLine = orderLines.get(amount.salesOrderLineId)
+        if (!orderLine) refuse('An amount of this case names a line that is no longer on the order.')
+        push(key, amount.kind, orderLine.id, agreed, leftOf(orderLine.id), amount.kind === 'FEE' ? orderLine.description : `Goodwill: ${orderLine.description}`)
+      } else {
+        // Goodwill for no item in particular: spread over the lines by what is left of each, the rest on the last.
+        const open = order.lines.filter((line) => leftOf(line.id) > 0).sort((a, b) => a.id.localeCompare(b.id))
+        const total = round(open.reduce((sum, line) => sum + leftOf(line.id), 0), 4)
+        let want = Math.min(agreed, total)
+        const shares = open.map((line, index) => {
+          const share = index === open.length - 1 ? want : Math.min(leftOf(line.id), round((Math.min(agreed, total) * leftOf(line.id)) / total, minorUnits))
+          want = round(want - share, 4)
+          return { line, share }
+        })
+        for (const { line, share } of shares) push(`${key}:${line.id}`, amount.kind, line.id, share, leftOf(line.id), `Goodwill: ${line.description}`)
+      }
+    }
+  }
+
+  // A row that records neither a unit nor money says nothing.
+  const kept = rows.filter((row) => row.qty > 0 || row.amountForeign > 0)
+  if (kept.length === 0) refuse(goodsOutstanding && !itemsPayable ? 'Nothing can be refunded yet: the goods are not booked in.' : 'Nothing is left to refund on this case.')
+
+  const refundedNetByLine = new Map<string, number>()
+  for (const row of kept) if (row.discountable && row.salesOrderLineId) refundedNetByLine.set(row.salesOrderLineId, (refundedNetByLine.get(row.salesOrderLineId) ?? 0) + row.amountForeign)
+  const reversal = await orderDiscountReversalParts(client, {
+    orderId: found.orderId, order, fxRate: fx, refundedNetByLine,
+    postedInvoiceCodes: await readPostedInvoiceTaxCodes(client as never, found.orderId, order.accountingInvoiceId),
+  })
+  if ('error' in reversal) refuse(reversal.error)
+  const discountForeign = round(reversal.parts.reduce((sum, part) => sum + part.foreign, 0), 4)
+  const discountBase = reversal.parts.reduce((sum, part) => sum + part.base, 0)
+  const totalForeign = round(kept.reduce((sum, row) => sum + row.amountForeign, 0) - discountForeign, 4)
+  const totalBase = round(kept.reduce((sum, row) => sum + row.amountBase, 0) - discountBase, 4)
+
+  // An order already refunded in full by amount has no money left: units still come off it, for 0.
+  const limits = refundLimits(order, order.refunds)
+  if (limits.stillRefundable < 0.005 && totalBase > 0) {
+    const free = kept.filter((row) => row.qty > 0).map((row) => ({ ...row, amountForeign: 0, amountBase: 0, maxForeign: 0 }))
+    if (free.length === 0) refuse('This order has already been refunded in full.')
+    return { orderId: found.orderId, currency: order.currency, rows: free, discountForeign: 0, totalForeign: 0, totalBase: 0 }
+  }
+  if (totalBase > limits.stillRefundable + 0.005) refuse(`Only ${limits.stillRefundable.toFixed(2)} (without VAT, in the base currency) is left to refund on this order.`)
+
+  // A refund that covers the whole order must not leave goods on it that would still be sent.
+  if (totalBase > 0 && limits.wouldBeFull(totalBase)) {
+    const units = await readOrderLineUnits(client, found.orderId)
+    const cancelling = (lineId: string) => kept.filter((row) => row.salesOrderLineId === lineId).reduce((sum, row) => sum + row.qty, 0)
+    for (const [lineId, line] of units) {
+      if (line.neverShips) continue
+      const cancelledByCases = priorLines.filter((row) => row.salesOrderLineId === lineId && row.returnCaseLineId).reduce((sum, row) => sum + Math.max(0, number(row.qty)), 0)
+      if (line.ordered.sub(line.shipped).sub(line.cancelledOutside).toNumber() - cancelledByCases - cancelling(lineId) > 1e-9) {
+        refuse('This would refund the whole order while goods are still to be sent. Mark those units as not to be sent in the case first.')
+      }
+    }
+  }
+  return { orderId: found.orderId, currency: order.currency, rows: kept, discountForeign, totalForeign, totalBase }
+}
+
+export type RequestCaseRefundInput = CaseRefundOptions & {
+  caseId: string
+  /** The same key asks the same thing once: a repeat answers with the refund already made. */
+  idempotencyKey: string
+  actorId: string | null
+}
+
+export type RequestCaseRefundResult = {
+  refundId: string
+  replayed: boolean
+  /** The refund is recorded, and something after it needs a person or a retry. */
+  warning?: string
+}
+
+const fingerprintOf = (input: RequestCaseRefundInput): string => createHash('sha256').update(JSON.stringify([
+  input.caseId,
+  [...(input.leaveOut ?? [])].sort(),
+  Object.entries(input.amounts ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+  Boolean(input.payBeforeGoods),
+])).digest('hex')
+
+async function findRequest(client: Tx, input: RequestCaseRefundInput): Promise<RequestCaseRefundResult | null> {
+  const events = await client.returnCaseEvent.findMany({ where: { caseId: input.caseId, code: 'refund_requested' }, select: { data: true } })
+  for (const event of events) {
+    const data = event.data as { key?: string; fingerprint?: string; refundId?: string } | null
+    if (data?.key !== input.idempotencyKey) continue
+    if (data.fingerprint !== fingerprintOf(input)) throw new ReturnCaseError('idempotency_conflict', 'this retry key was used for a different request')
+    return { refundId: data.refundId!, replayed: true }
+  }
+  return null
+}
+
+const REPEATED = 'This refund has already been requested.'
+const CHANGED = 'The case or the order changed while the refund was being requested. Check it and try again.'
+
+/** Request the refund the case can request now. */
+export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date = new Date()): Promise<RequestCaseRefundResult> {
+  if (!input.idempotencyKey.trim()) throw new ReturnCaseError('invalid_input', 'no retry key')
+  if (!(await readReturnCasesEnabled(db))) throw new ReturnCaseError('switched_off', 'return cases are switched off')
+
+  // Confirm first what is on record, so units the warehouse will not send can be refunded at once.
+  const located = await db.returnCase.findUnique({ where: { id: input.caseId }, select: { orderId: true } })
+  if (!located) throw new ReturnCaseError('case_not_found', 'return case not found')
+  const prepared = await db.$transaction(async (tx) => {
+    await lockSalesOrder(tx, located.orderId)
+    const repeat = await findRequest(tx, input)
+    if (repeat) return { repeat }
+    const found = await tx.returnCase.findUniqueOrThrow({ where: { id: input.caseId }, select: { number: true, decidedAt: true, rejectedAt: true, withdrawnAt: true } })
+    if (found.decidedAt && !found.rejectedAt && !found.withdrawnAt && await autoConfirmStoppedInTx(tx, located.orderId, input.caseId)) {
+      await restageReturnCase(tx, input.caseId, { code: 'stop_confirmed', now, data: { automatic: true } })
+    }
+    return { number: found.number, proposal: await proposeCaseRefund(tx, input.caseId, input) }
+  }, TX_OPTIONS)
+  if ('repeat' in prepared) return prepared.repeat!
+  const { proposal, number: caseNumber } = prepared
+
+  const lines: RefundRequestLine[] = proposal.rows.map((row) => ({
+    lineId: row.salesOrderLineId,
+    productId: row.kind === 'shipping' ? null : row.productId,
+    description: row.description,
+    qty: row.qty,
+    totalForeign: row.amountForeign,
+    totalBase: row.amountBase,
+    lineKind: row.kind === 'shipping' ? 'shipping' : 'sale',
+  }))
+  const asked = JSON.stringify(proposal)
+  let createdId: string | null = null
+  let underLock: string | null = null
+  const request: ReturnCaseRefundRequest = {
+    discountable: proposal.rows.map((row) => row.discountable),
+    check: async (tx) => {
+      underLock = null
+      try {
+        if (await findRequest(tx, input)) underLock = REPEATED
+        else if (JSON.stringify(await proposeCaseRefund(tx, input.caseId, input)) !== asked) underLock = CHANGED
+      } catch (error) {
+        if (!(error instanceof ReturnCaseError)) throw error
+        underLock = error.message
+      }
+      return underLock
+    },
+    apply: async (tx, created) => {
+      createdId = created.refundId
+      await tx.salesOrderRefund.update({ where: { id: created.refundId }, data: { returnCaseId: input.caseId } })
+      for (const [index, row] of proposal.rows.entries()) {
+        if (row.caseLineId) {
+          await tx.salesOrderRefundLine.update({ where: { id: created.lineIds[index]! }, data: { returnCaseLineId: row.caseLineId, paidForQty: row.paidForQty || null } })
+        }
+        if (row.amountId) await tx.returnCaseAmount.update({ where: { id: row.amountId }, data: { refundId: created.refundId } })
+      }
+      if (input.payBeforeGoods) {
+        const erased = (await tx.salesOrder.findUniqueOrThrow({ where: { id: proposal.orderId }, select: { erasedAt: true } })).erasedAt !== null
+        for (const row of proposal.rows) {
+          if (row.kind !== 'return') continue
+          await tx.returnCaseLine.update({ where: { id: row.caseLineId! }, data: { payBeforeGoods: true, payBeforeGoodsReason: erased ? null : input.payBeforeGoods.reason.trim() } })
+        }
+      }
+      await restageReturnCase(tx, input.caseId, {
+        code: 'refund_requested',
+        now,
+        actorId: input.actorId,
+        data: {
+          key: input.idempotencyKey, fingerprint: fingerprintOf(input), refundId: created.refundId,
+          rows: proposal.rows.map((row) => ({ key: row.key, qty: row.qty, paidForQty: row.paidForQty, amountForeign: row.amountForeign })),
+        },
+      })
+    },
+  }
+
+  const { createRefund } = await import('@/app/actions/sales')
+  const result = await createRefund(proposal.orderId, lines, `Return case ${caseNumber}`, undefined, {
+    internalBypassToken: INTERNAL_ACTION_BYPASS,
+    // Money back waits to be paid. Units cancelled for 0 have nothing to wait for.
+    waitForPayment: proposal.totalBase > 0,
+    enforcePerTargetBalances: true,
+    returnCaseRequest: request,
+  })
+  if (!result.success) {
+    const repeat = await findRequest(db, input)
+    if (repeat) return repeat
+    refuse(underLock ?? result.error ?? 'The refund was not created.')
+  }
+  if (!createdId) {
+    const repeat = await findRequest(db, input)
+    if (repeat) return repeat
+    refuse(result.error ?? 'The refund was not created.')
+  }
+  return { refundId: createdId, replayed: false, ...(result.warning ? { warning: result.warning } : {}) }
+}

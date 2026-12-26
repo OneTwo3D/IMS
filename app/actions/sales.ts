@@ -155,7 +155,7 @@ import {
   type CreatedRefundLine,
   type RefundAccountingSyncRequest,
   type RefundCreationConflict,
-  type RefundExpectedTaxIdentity,
+  type ReturnCaseRefundRequest, type RefundExpectedTaxIdentity,
   type RefundParityFacts,
   type RefundRequestLine,
   type RefundUnitSplit,
@@ -4333,6 +4333,8 @@ export async function createRefund(
     eas182StatedTaxForeign?: number
     /** The money is not paid back yet (see `createSalesOrderRefund`): the credit note and revenue entry wait for `settleRefund`. Internal callers only; no route asks for it yet. */
     waitForPayment?: boolean
+    /** A refund asked for from a return case (lib/domain/returns/case-refund.ts). Internal callers only. */
+    returnCaseRequest?: ReturnCaseRefundRequest
     /** The structured return reason (a configured ReturnReason id), one per refund. Optional. An unknown or inactive id is refused for an operator and ignored for an internal caller (which resolves it itself). */
     returnReasonId?: string | null
     /**
@@ -4525,6 +4527,7 @@ export async function createRefund(
       activeAccountingConnector: accountingSettings?.connector ?? undefined,
       creditNotePostingEnabled,
       ...(isInternal && options?.waitForPayment === true ? { waitForPayment: true } : {}),
+      ...(isInternal && options?.returnCaseRequest ? { returnCaseRequest: options.returnCaseRequest } : {}),
       enforcePerTargetBalances,
       deriveSaleLineNetsFromStoredBalance,
       maxRefundedQtyByLines: isInternal ? options?.maxRefundedQtyByLines : undefined,
