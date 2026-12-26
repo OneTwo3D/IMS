@@ -80,6 +80,7 @@ export type CaseRefundProposal = {
 
 const round = (value: number, places: number): number => Math.round((value + Number.EPSILON * Math.sign(value)) * 10 ** places) / 10 ** places
 const number = (value: unknown): number => toDecimal((value ?? 0) as never).toNumber()
+import { claimedByOtherCases } from '@/lib/domain/returns/outside-refunds'
 
 /**
  * The share of `total` that the units after the first `before` have: rounded up to them less rounded up to the ones before, so
@@ -99,7 +100,7 @@ type OrderDiscountPart = Extract<Awaited<ReturnType<typeof orderDiscountReversal
 
 const UNKNOWN_CHOICE = 'This refund form is out of date. Close it and open it again.'
 const OTHER_CASE_NOT_STOPPED = 'This would refund the whole order while units of another return case are still to be confirmed as stopped. Confirm the stop in that case, or lower the amount.'
-const WHOLE_ORDER_WITH_GOODS = 'This would refund the whole order while goods are still to be sent. Lower the amount, or mark the remaining units as not to be sent in a case.'
+const WHOLE_ORDER_WITH_GOODS = 'This would refund the whole order while goods are still to be sent. Lower the amount, mark the remaining units as not to be sent in a case, or request this refund after they have been sent.'
 
 /** The refund a case can request now. Reads only; refuses with a plain sentence. */
 export async function proposeCaseRefund(client: Tx, caseId: string, options: CaseRefundOptions = {}): Promise<CaseRefundProposal> {
@@ -258,18 +259,24 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       } else {
         // Goodwill for no item in particular: spread over the lines by what is left of each, by largest remainder, so that the
         // shares add up to what was agreed.
-        const open = order.lines.filter((line) => leftOf(line.id) > 0).sort((a, b) => a.id.localeCompare(b.id))
-        const total = round(open.reduce((sum, line) => sum + leftOf(line.id), 0), 4)
+        // Money another open case claims on a line is left to that case, so that its units are paid as approved.
+        const claimed = await claimedByOtherCases(client, found.orderId, caseId)
+        const unclaimed = (lineId: string) => Math.max(0, round(leftOf(lineId) - (claimed.get(lineId) ?? 0), 4))
+        const sumOf = (of: (lineId: string) => number) => round(order.lines.reduce((sum, line) => sum + of(line.id), 0), 4)
+        // With too little unclaimed (no case can be approved that way) it is spread over all that is left.
+        const free = sumOf(unclaimed) + 1e-9 >= Math.min(agreed, sumOf(leftOf)) ? unclaimed : leftOf
+        const open = order.lines.filter((line) => free(line.id) > 0).sort((a, b) => a.id.localeCompare(b.id))
+        const total = sumOf(free)
         const want = Math.min(agreed, total)
         const unit = 1 / 10 ** minorUnits
         const shares = open.map((line) => {
-          const exact = (want * leftOf(line.id)) / total
+          const exact = (want * free(line.id)) / total
           const share = Math.floor(exact / unit + 1e-9) / 10 ** minorUnits
           return { line, share, remainder: exact - share }
         })
         let rest = round(want - shares.reduce((sum, entry) => sum + entry.share, 0), 4)
         for (const entry of [...shares].sort((a, b) => b.remainder - a.remainder || a.line.id.localeCompare(b.line.id))) {
-          const more = round(Math.min(unit, rest, leftOf(entry.line.id) - entry.share), 4)
+          const more = round(Math.min(unit, rest, free(entry.line.id) - entry.share), 4)
           if (more <= 0) continue
           entry.share = round(entry.share + more, 4)
           rest = round(rest - more, 4)
@@ -291,7 +298,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
   const refundedNetByLine = new Map<string, number>()
   for (const row of kept) if (row.discountable && row.salesOrderLineId) refundedNetByLine.set(row.salesOrderLineId, (refundedNetByLine.get(row.salesOrderLineId) ?? 0) + row.amountForeign)
   const reversal = await orderDiscountReversalParts(client, {
-    orderId: found.orderId, order, fxRate: fx, refundedNetByLine,
+    orderId: found.orderId, order, fxRate: fx, refundedNetByLine, caseRefund: true,
     postedInvoiceCodes: await readPostedInvoiceTaxCodes(client as never, found.orderId, order.accountingInvoiceId),
   })
   if ('error' in reversal) refuse(reversal.error)

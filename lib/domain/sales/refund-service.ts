@@ -5164,6 +5164,8 @@ export async function orderDiscountReversalParts(
     fxRate: number
     refundedNetByLine: ReadonlyMap<string, number>
     postedInvoiceCodes: Parameters<typeof postedCodesAmbiguityRefusal>[0]
+    /** A refund from a return case: earlier case rows that took no discount (goodwill, an agreed amount) do not count as sale lines already refunded. */
+    caseRefund?: boolean
   },
 ): Promise<{ error: string } | { parts: Array<{ foreign: number; base: number; entry?: NonNullable<ReturnType<typeof parseDiscountTaxSplit>>[number] }> }> {
   const { order, fxRate } = params
@@ -5175,14 +5177,18 @@ export async function orderDiscountReversalParts(
   }
   const minorUnits = currencyMinorUnits(order.currency)
   const discountSplit = parseDiscountTaxSplit(order.discountTaxSplit)
+  // Counted as refunded sale lines, such a row would have the discount of its amount taken off the units claimed after it.
+  const priorRows = (await tx.salesOrderRefundLine.findMany({
+    where: { refund: { orderId: params.orderId } },
+    select: {
+      salesOrderLineId: true, lineKind: true, totalForeign: true, totalBase: true, discountTaxRateId: true,
+      ...(params.caseRefund ? { returnCaseLineId: true, returnCaseLine: { select: { agreedNet: true } }, refund: { select: { returnCaseId: true } } } : {}),
+    },
+  })).filter((row) => !(params.caseRefund && row.lineKind === 'sale' && row.refund?.returnCaseId && (!row.returnCaseLineId || row.returnCaseLine?.agreedNet != null)))
   if (discountSplit) {
     // The discount was taxed at its lines' rates and posted as one negative line per rate: it is reversed per rate too, each share under its own rate's code, so the credit note credits the right VAT per rate.
     const ambiguousSplit = postedCodesAmbiguityRefusal(params.postedInvoiceCodes, discountSplit.map((entry) => entry.taxRateId))
     if (ambiguousSplit) return { error: ambiguousSplit }
-    const priorRows = await tx.salesOrderRefundLine.findMany({
-      where: { refund: { orderId: params.orderId } },
-      select: { salesOrderLineId: true, lineKind: true, totalForeign: true, totalBase: true, discountTaxRateId: true },
-    })
     // Each group's code is the one the posted invoice carried its discount part on (postedDiscountTaxType); only a group the posted record does not state (no posted invoice yet, or an invoice with no readable
     // record) is read from its rate NOW, as the invoice build does (refreshedDiscountSplit), not from the snapshot the draft was saved with.
     const plan = planSplitDiscountReversal({
@@ -5207,14 +5213,10 @@ export async function orderDiscountReversalParts(
     })
     return { parts: plan.map((part) => ({ foreign: part.foreign, base: part.base, entry: part.entry })) }
   }
-  const priorDiscountRows = await tx.salesOrderRefundLine.findMany({
-    where: { refund: { orderId: params.orderId } },
-    select: { salesOrderLineId: true, lineKind: true, totalForeign: true, totalBase: true },
-  })
   let priorSaleNet = 0
   let priorDiscountForeign = 0
   let priorDiscountBase = 0
-  for (const row of priorDiscountRows) {
+  for (const row of priorRows) {
     if (row.lineKind === 'discount') {
       priorDiscountForeign -= refundBoundaryNumber(row.totalForeign)
       priorDiscountBase -= refundBoundaryNumber(row.totalBase)
@@ -5682,7 +5684,7 @@ export async function createSalesOrderRefund(
       const refundedNetByLine = new Map<string, number>()
       for (const l of sold) refundedNetByLine.set(l.lineId!, (refundedNetByLine.get(l.lineId!) ?? 0) + (l.totalForeign ?? 0))
       const reversal = await orderDiscountReversalParts(tx, {
-        orderId: input.orderId, order: so, fxRate, refundedNetByLine,
+        orderId: input.orderId, order: so, fxRate, refundedNetByLine, caseRefund: Boolean(input.returnCaseRequest),
         postedInvoiceCodes: postedInvoiceCodes,
       })
       if ('error' in reversal) return { error: reversal.error } as const

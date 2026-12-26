@@ -42,7 +42,7 @@ Use **New case** on the list, or **Open return or refund** on an order. Choose t
 
 - A case needs an order: a quote cannot have one and shows no button. Orders in any status can.
 - A line shows how many units can still be taken. Units that another open case already holds are not offered again, and an order refunded in full (also by amount only) has none left.
-- A unit and its money are claimed once. While a case holds units or money (also before it is approved), a refund made on the order page cannot take them: the refusal names the case. All cases of an order together cannot claim more money than the order has left. A case of the kind "not known" holds nothing until it is decided.
+- A unit and its money are claimed once. While a case holds units or money (also before it is approved), a refund made on the order page cannot take them: the refusal names the case. All cases of an order together cannot claim more money than the order has left. Goodwill, fees and units together cannot claim more than what is left of the money paid for the items (the shipping paid is not part of it), and the cases together cannot claim more shipping than is left. Goodwill that is not for a particular item is taken from money no other case claims. A case of the kind "not known" holds nothing until it is decided.
 - Of a kit of which only part has been sent, only the parts that left can come back: choose the single parts. It cannot be cancelled or come back as a whole kit. The kits of the line that left complete can still come back whole, as long as no claim on a single part has used one of their parts.
 - A withdrawal is recorded as the customer made it, even above the quantity ordered. The case never claims more than the line has.
 - A line whose stock records cannot be read is shown with an explanation and cannot be chosen.
@@ -59,7 +59,7 @@ The case page shows the next step, the items, the units still to be stopped, the
 
 **Copy instructions** puts the return instructions on the clipboard in English, German, French or Spanish, when the case is waiting for goods.
 
-If the order is cancelled or its lines are changed, its cases move to the stage that now applies and the timeline says why. An order that a case holds cannot be closed without a refund (it is on hold): the case has to be withdrawn or end first.
+If the order is cancelled or its lines are changed, its cases move to the stage that now applies and the timeline says why. An order that a case holds cannot be closed without a refund (it is on hold): the case has to be withdrawn or end first. A case that can no longer be withdrawn releases the hold once a refund has taken its units off the order.
 
 ## Stopping units before they ship
 
@@ -75,7 +75,7 @@ Like the rest of the section, this is not switched on yet.
 
 ### Request the refund
 
-Press **Request refund**. The form shows what is payable now: each row with its units or what the money is for, its amount without VAT and the most it can be. You can lower an amount or **Leave out** a row, and put it back. Goodwill that is not for a particular item is left out as a whole, and can be requested later. The order discount, the total without VAT and the figure to pay with VAT are shown in the order currency. IMS works out every figure; where a request is not possible, or needs care, the form says why.
+Press **Request refund**. The form shows what is payable now: each row with its units or what the money is for, its amount without VAT and the most it can be. You can lower an amount or **Leave out** a row, and put it back. Goodwill that is not for a particular item is left out as a whole, and can be requested later. The order discount, the total without VAT and the figure to pay with VAT are shown in the order currency. IMS works out every figure; where a request is not possible, or needs care, the form says why. A refund of everything that is left cannot be requested while goods are still to be sent: lower it, mark the units as not to be sent in a case, or request it after they have been sent.
 
 - VAT is added to the amounts where they have it. The figure with VAT comes from the rates at the time of the request and does not change if a tax rate is edited later.
 - Units coming back are payable once they are booked in. To pay before that, tick **Pay before the goods arrive** and give the reason.

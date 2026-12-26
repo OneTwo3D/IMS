@@ -200,14 +200,39 @@ export async function assertCasesWithinOrderMoney(tx: Tx, orderId: string, caseI
       + sum(amounts.filter((amount) => amount.salesOrderLineId === lineId).map((amount) => number(amount.agreedNet)))
     if (exceeds(stated, sum(onLine.filter((unit) => unit.discountable).map((unit) => unit.money)), left)) refuse(`Only ${shown(left)} is left to refund for one of the items or fees of this case.`)
   }
-  // Shipping is never paid beyond what is left of it (case-refund.ts), so no more than that is claimed by it.
+  // Shipping is never paid beyond what is left of it (case-refund.ts), so the cases together may not claim more of it.
   const shippingLeft = Math.max(0, number(claims.order.shippingForeign) - sum(claims.prior.filter((row) => row.lineKind === 'shipping').map((row) => number(row.totalForeign))))
-  const shipping = Math.min(shippingLeft, sum(amounts.filter((amount) => amount.kind === 'SHIPPING').map((amount) => number(amount.agreedNet))))
+  const shippingClaimed = sum(amounts.filter((amount) => amount.kind === 'SHIPPING').map((amount) => number(amount.agreedNet)))
+  const myShipping = sum(mine.owedAmounts.filter((amount) => amount.kind === 'SHIPPING').map((amount) => number(amount.agreedNet)))
+  if (myShipping > 0 && shippingClaimed > shippingLeft + 0.02) refuse(`Only ${shown(shippingLeft - (shippingClaimed - myShipping))} of the shipping is left to claim on this order.`)
+  const shipping = Math.min(shippingLeft, shippingClaimed)
   // Stated money is what is paid; a listed price is not.
   const share = paidShare(claims, limits.netOrderTotal)
   const stated = sum(items.filter((unit) => !unit.discountable).map((unit) => unit.money)) + shipping + sum(amounts.filter((amount) => amount.kind !== 'SHIPPING').map((amount) => number(amount.agreedNet)))
   const left = limits.stillRefundable * fx
-  if (exceeds(stated, sum(items.filter((unit) => unit.discountable).map((unit) => unit.money)) * share, left)) refuse(`Only ${shown(left)} is left to refund on this order.`)
+  const listed = sum(items.filter((unit) => unit.discountable).map((unit) => unit.money)) * share
+  if (exceeds(stated, listed, left)) refuse(`Only ${shown(left)} is left to refund on this order.`)
+  // Goodwill, fees and units are all paid out of what the ITEMS were paid; the shipping's money is not theirs.
+  if (units(mine).length > 0 || mine.owedAmounts.some((amount) => amount.kind !== 'SHIPPING')) {
+    const itemsLeft = limits.netOrderTotal * fx - number(claims.order.shippingForeign) - sum(claims.prior.filter((row) => row.lineKind !== 'shipping').map((row) => number(row.totalForeign)))
+    if (exceeds(stated - shipping, listed, itemsLeft)) refuse(`Only ${shown(itemsLeft)} is left to refund on the items of this order.`)
+  }
+}
+
+/**
+ * The money of each order line, at the lines' own figures (before any order discount), that the OTHER open cases of the order claim: their
+ * units and the amounts they put on that line. Goodwill for no item in particular is paid from what is left beside it.
+ */
+export async function claimedByOtherCases(tx: Tx, orderId: string, caseId: string): Promise<Map<string, number>> {
+  const claimed = new Map<string, number>()
+  const claims = await readClaims(tx, orderId, { undecided: true })
+  const add = (lineId: string, money: number) => claimed.set(lineId, (claimed.get(lineId) ?? 0) + money)
+  for (const entry of claims?.cases ?? []) {
+    if (entry.id === caseId) continue
+    for (const unit of entry.units) add(unit.salesOrderLineId, unit.money)
+    for (const amount of entry.owedAmounts) if (amount.salesOrderLineId) add(amount.salesOrderLineId, number(amount.agreedNet))
+  }
+  return claimed
 }
 
 /**
