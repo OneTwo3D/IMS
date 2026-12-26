@@ -190,7 +190,7 @@ for (const [name, how] of rebuilt) {
     const [booking] = await w.book(0, 2)
     await invoice(w, 'INV-1')
     await w.rig.runDailyBatchSync()
-    const cancel = () => w.db.accountingSyncLog.updateMany({ where: { type: 'DAILY_BATCH_GROUP_B' }, data: { status: 'CANCELLED', abandonedBeforeRemoteCall: true } })
+    const cancel = () => w.db.accountingSyncLog.updateMany({ where: { type: 'DAILY_BATCH_GROUP_B', id: { notIn: leftBehind } }, data: { status: 'CANCELLED', abandonedBeforeRemoteCall: true } })
     if (how.undoFirst && !how.cancelFirst) await undo(w, booking!.receiptId)
     await cancel()
     if (how.undoFirst && how.cancelFirst) await undo(w, booking!.receiptId)
@@ -285,14 +285,14 @@ for (const warranty of [false, true]) {
     assert.equal(refund.success, true, refund.success ? '' : refund.error)
     await w.rig.runDailyBatchSync()
     const journal = async () => {
-      const rows = await w.db.accountingSyncLog.findMany({ where: { type: 'DAILY_BATCH_GROUP_B', status: { not: 'CANCELLED' } } })
+      const rows = await w.db.accountingSyncLog.findMany({ where: { type: 'DAILY_BATCH_GROUP_B', status: { not: 'CANCELLED' }, id: { notIn: leftBehind } } })
       assert.equal(rows.length, 1)
       const lines = (rows[0]!.payload as { lines: Array<{ accountCode: string; description: string; debit?: number; credit?: number }> }).lines
       return lines.map((line) => `${line.accountCode} ${Math.round(((line.debit ?? 0) - (line.credit ?? 0)) * 100) / 100}`).sort()
     }
     const original = await journal()
     assert.ok(original.includes('1200 8'), `PRECONDITION: the batch credited the restocked units ${JSON.stringify(original)}`)
-    await w.db.accountingSyncLog.updateMany({ where: { type: 'DAILY_BATCH_GROUP_B' }, data: { status: 'CANCELLED', abandonedBeforeRemoteCall: true } })
+    await w.db.accountingSyncLog.updateMany({ where: { type: 'DAILY_BATCH_GROUP_B', id: { notIn: leftBehind } }, data: { status: 'CANCELLED', abandonedBeforeRemoteCall: true } })
     await w.rig.runDailyBatchSync()
     assert.deepEqual(await journal(), original)
   })
