@@ -133,6 +133,22 @@ export type PoForReceipt = ExpectedPo & {
 export const SHORT_RESOLUTIONS = ['COMING_LATER', 'SUPPLIER_REFUND', 'WRITTEN_OFF'] as const
 export type ShortResolution = (typeof SHORT_RESOLUTIONS)[number]
 
+/**
+ * The answer of POST /pos/lines/:poLineId/short. `closing` is there when the units were closed (supplier refund or written off), not for
+ * "coming later".
+ */
+export type ShortAnswer = {
+  requestId: string
+  closing?: {
+    id: string
+    resolution: Exclude<ShortResolution, 'COMING_LATER'>
+    qty: string
+    billedQty: string
+    creditNoteDrafted: boolean
+    undone: boolean
+  }
+}
+
 /** One line of a partly received order with something still outstanding. */
 export type ShortLine = {
   poId: string

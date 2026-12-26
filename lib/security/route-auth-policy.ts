@@ -97,7 +97,7 @@ export const apiRouteAuthPolicy = {
   },
   '/api/mobile/v1/pos/lines/[poLineId]/short': {
     access: 'mobile-device',
-    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); notes a short PO line as coming later, books nothing; needs purchasing.receive.',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); notes a short PO line as coming later (purchasing.receive), or closes its missing units as supplier refund or written off (also purchasing.create and a PIN sign-in).',
   },
   '/api/mobile/v1/supplier-returns': {
     access: 'mobile-device',

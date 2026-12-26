@@ -133,6 +133,8 @@ export type ClosePoLineShortInput = {
   expectedMissing?: number
   /** What the preview said; the page sends it. Not part of what a repeat must match. */
   shown?: ShortClosingShown
+  /** The caller's own refusals about the order, asked under its lock before anything is written. It throws. */
+  extraChecks?: (tx: Prisma.TransactionClient, poId: string) => Promise<void>
 }
 
 export type ShortClosingCreditDraft = { id: string; reference: string | null; amountForeign: number; currency: string; purchaseInvoiceId: string }
@@ -334,8 +336,39 @@ export function shortCreditAmount(
   return { gross, amount: gross.gt(room) ? room : gross }
 }
 
+const NO_ROOM_PHRASE = 'has no room left for a supplier credit of'
+
 export function noRoomWarning(label: string, gross: Decimal, currency: string, before = false): string {
-  return `Bill ${label} has no room left for a supplier credit of ${gross.toFixed(2)} ${currency} (its credit notes already cover it), so no credit note ${before ? 'will be' : 'was'} drafted for it.`
+  return `Bill ${label} ${NO_ROOM_PHRASE} ${gross.toFixed(2)} ${currency} (its credit notes already cover it), so no credit note ${before ? 'will be' : 'was'} drafted for it.`
+}
+
+const NO_DRAFT_WITHOUT_A_PERSON = 'so no credit note was drafted from the scanner'
+
+/**
+ * The scanner cannot ask whether a supplier credit note already on the order is the one for these units, as the page does. Such a note
+ * (entered by hand and linked to no closed units) stops a refund from drafting a second one, and stops a write-off of billed units.
+ */
+async function unlinkedCreditNoteLabels(tx: Prisma.TransactionClient, poId: string): Promise<string[]> {
+  const notes = await tx.supplierCreditNote.findMany({
+    where: { poId, isReturnGenerated: false, shortClosingBills: { none: { closing: { undoneAt: null } } } },
+    select: { id: true, reference: true, creditNoteNumber: true },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+  })
+  return notes.map((note) => note.creditNoteNumber ?? note.reference ?? note.id)
+}
+
+/**
+ * Whether closing drafted a supplier credit note. Worked out from what the closing keeps, so it says the same after an undo (which
+ * deletes the draft) and after a later draft or link on the page. Right for a closing that linked no note, as the scanner's never do.
+ */
+export function closingDraftedCredit(closing: {
+  resolution: PoShortResolutionValue
+  bills: ReadonlyArray<{ netForeign: DecimalInput }>
+  warnings: readonly string[]
+}): boolean {
+  if (closing.resolution !== 'SUPPLIER_REFUND' || closing.warnings.some((warning) => warning.includes(NO_DRAFT_WITHOUT_A_PERSON))) return false
+  const withValue = closing.bills.filter((piece) => toDecimal(piece.netForeign).gt(0)).length
+  return withValue > closing.warnings.filter((warning) => warning.includes(NO_ROOM_PHRASE)).length
 }
 
 export function unpostedBillWarning(label: string, amount: Decimal, currency: string, before = false): string {
@@ -545,6 +578,7 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
   }
 
   await lockOrderAndLinkedFreight(tx, probe.poId)
+  await input.extraChecks?.(tx, probe.poId)
   const { po, line } = await readClosableLine(tx, { poId: probe.poId, poLineId: input.poLineId, qty, expectedMissing: input.expectedMissing })
 
   const bills = await lockLineBills(tx, po.id, line.id)
@@ -553,6 +587,10 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
     billed, qty: line.qty, qtyClosedShort: line.qtyClosedShort, qtyClosedBilled: line.qtyClosedBilled, closingQty: qty,
   }), 4)
   const pieces = await takePieces(tx, { po, poLineId: line.id, bills, billedQty })
+  const unasked = input.source === 'SCANNER' && billedQty.gt(0) ? await unlinkedCreditNoteLabels(tx, po.id) : []
+  if (unasked.length > 0 && input.resolution === 'WRITTEN_OFF') {
+    throw new PoShortClosingRefusal(`${po.reference} has a supplier credit note that may already pay for these units (${unasked.join(', ')}). Close them on the purchase order page instead.`)
+  }
 
   const closing = await tx.purchaseOrderLineShortClosing.create({
     data: {
@@ -611,9 +649,13 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
     }
   } else if (input.resolution === 'SUPPLIER_REFUND') {
     warnings.push(...await linkChosenNotes(tx, { poId: po.id, closingId: closing.id, noteIds: input.linkCreditNoteIds ?? [] }))
-    const drafted = await draftShortCredits(tx, { po, closingId: closing.id, sku, userId: input.userId })
-    creditNotes = drafted.drafts
-    warnings.push(...drafted.warnings)
+    if (unasked.length > 0) {
+      warnings.push(`${po.reference} already has a supplier credit note (${unasked.join(', ')}), ${NO_DRAFT_WITHOUT_A_PERSON}. On the order page, use "Link or draft credit note" on the closed units.`)
+    } else {
+      const drafted = await draftShortCredits(tx, { po, closingId: closing.id, sku, userId: input.userId })
+      creditNotes = drafted.drafts
+      warnings.push(...drafted.warnings)
+    }
   }
 
   if (links.length > 0) {
@@ -622,7 +664,7 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
     })
   }
 
-  if (billedQty.gt(0)) warnings.push(...await handEnteredCreditWarnings(tx, po))
+  if (billedQty.gt(0) && unasked.length === 0) warnings.push(...await handEnteredCreditWarnings(tx, po))
 
   // Compared with what was done, under the locks, before anything is committed: a throw takes all of it back.
   // A bill whose units were linked to a note a person entered gets no draft, whatever the preview said it would draft.
