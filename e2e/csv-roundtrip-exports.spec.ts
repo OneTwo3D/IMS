@@ -5,8 +5,8 @@ import { createSimpleProduct } from './helpers'
 
 const CONTACT_HEADERS = ['customerId', 'firstName', 'lastName', 'email', 'phone', 'company', 'taxNumber', 'billing_line1', 'billing_line2', 'billing_city', 'billing_county', 'billing_postcode', 'billing_country', 'shipping_line1', 'shipping_line2', 'shipping_city', 'shipping_county', 'shipping_postcode', 'shipping_country', 'notes']
 const SUPPLIER_HEADERS = ['supplierId', 'name', 'contactName', 'email', 'phone', 'currency', 'vatNumber', 'accountNumber', 'paymentTermsDays', 'addressLine1', 'addressLine2', 'city', 'county', 'postcode', 'country', 'notes']
-const PRODUCT_EXPORT_HEADERS = ['productId', 'parentProductId', 'sku', 'name', 'description', 'type', 'parentSku', 'barcode', 'weight', 'widthCm', 'heightCm', 'depthCm', 'salesPriceBase', 'salePriceBase', 'salesPriceTaxInclusive', 'stockUnit', 'oversellAllowed', 'imageUrl', 'active', 'lifecycleStatus', 'components', 'totalStock', 'inventoryValue']
-const PRODUCT_IMPORT_HEADERS = PRODUCT_EXPORT_HEADERS.slice(0, -2)
+const PRODUCT_EXPORT_HEADERS = ['productId', 'parentProductId', 'sku', 'name', 'description', 'type', 'parentSku', 'barcode', 'mpn', 'countryOfOrigin', 'preferredSupplierId', 'preferredSupplierName', 'preferredSupplierLocked', 'weight', 'widthCm', 'heightCm', 'depthCm', 'salesPriceBase', 'salePriceBase', 'salesPriceTaxInclusive', 'stockUnit', 'oversellAllowed', 'webshopPreorder', 'soldFree', 'imageUrl', 'active', 'lifecycleStatus', 'components', 'totalStock', 'inventoryValue', 'category']
+const PRODUCT_IMPORT_HEADERS = PRODUCT_EXPORT_HEADERS.filter((header) => header !== 'totalStock' && header !== 'inventoryValue')
 const STOCK_LEVEL_HEADERS = ['sku', 'warehouseCode', 'qty', 'unitCostBase', 'productName', 'type', 'stockUnit', 'warehouseName', 'reserved', 'available', 'inventoryValueBase']
 
 function csvFile(contents: string) {

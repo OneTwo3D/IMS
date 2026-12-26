@@ -50,12 +50,13 @@ export function thresholdRate(fact: ThresholdFxFact | undefined, currency: Thres
  * The highest value of one unit among the lines, not rounded, and the basket position of its line (the first of equals). Null where no line has a
  * quantity.
  */
-function dearestUnit(input: QuoteInput, lines: QuoteState['lines']): { value: Decimal; index: number } | null {
-  let dearest: { value: Decimal; index: number } | null = null
+function dearestUnit(input: QuoteInput, lines: QuoteState['lines']): { value: Decimal; net: Decimal; quantity: number; index: number } | null {
+  let dearest: { value: Decimal; net: Decimal; quantity: number; index: number } | null = null
   for (const line of lines) {
     if (!(line.quantity > 0)) continue
-    const value = requireDecimal(line.net).div(line.quantity)
-    if (!dearest || value.gt(dearest.value)) dearest = { value, index: input.lines.findIndex((asked) => asked.productId === line.productId) }
+    const net = requireDecimal(line.net)
+    const value = net.div(line.quantity)
+    if (!dearest || value.gt(dearest.value)) dearest = { value, net, quantity: line.quantity, index: input.lines.findIndex((asked) => asked.productId === line.productId) }
   }
   return dearest
 }
@@ -118,7 +119,8 @@ export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
   if (rate === null) return without('no_exchange_rate', 'threshold_rate_missing', { currency: threshold.currency })
   // Norway judges the dearest unit, the EU the whole order.
   const dearest = threshold.currency === 'NOK' ? dearestUnit(input, state.lines.filter((line) => !isVirtual(line))) : null
-  const convertedValue = toMoney(requireDecimal(dearest?.value ?? customsNet).mul(rate))
+  // Multiplied before it is divided: a unit value that does not end would be cut first, and could fall short of the limit.
+  const convertedValue = toMoney(dearest ? dearest.net.mul(rate).div(dearest.quantity) : requireDecimal(customsNet).mul(rate))
   const measured = { thresholdCurrency: threshold.currency, intrinsicValue: customsNet, convertedValue }
   noteVirtual()
   if (dearest) trace.push({ step: 5, code: 'unit_value_compared', detail: { index: dearest.index, amount: toMoney(dearest.value), converted: convertedValue } })

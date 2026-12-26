@@ -453,3 +453,16 @@ test('Norway: a virtual item does not cross the border', () => {
 test('the EU judges the whole order: two items of EUR 100 are eu_ddp, and no unit is compared', () => {
   assert.deepEqual(judged([{ price: '100.00' }, { price: '100.00' }], { country: 'DE' }), { scheme: 'eu_ddp', intrinsicValue: '200.00', convertedValue: '200.00', compared: [] })
 })
+
+test('a unit value that does not divide evenly is converted before it is divided', () => {
+  // Three at 134.00 less 2.00 are 400.00, and 400.00 for three at 22.5000375 is 3000.005 a unit, which rounds above the limit. 400.00 / 3 cut
+  // first would fall just short of it.
+  const coupon = {
+    index: 0, state: 'found' as const, kind: 'fixed_cart' as const, amount: '2.00', expiresAt: null, minimumSpend: null, maximumSpend: null, productIds: [],
+    excludedProductIds: [], categoryIds: [], excludedCategoryIds: [], excludeSaleItems: false, individualUse: false, freeShipping: false,
+    origin: 'ordinary' as const, perCurrency: {}, usageLimitReached: false, emailRestricted: false, modifiedAt: null,
+  }
+  const three = (rate: string) => treatment({ country: 'NO', price: '134.00', input: { lines: [{ productId: 'A', quantity: 3 }], codes: ['TWO'] }, facts: { coupons: [coupon], thresholdFx: { ...nok, rate } } })
+  assert.deepEqual([three('22.5000375').scheme, three('22.5000375').convertedValue], ['export', '3000.01'])
+  assert.deepEqual([three('22.5').scheme, three('22.5').convertedValue], ['voec', '3000.00'])
+})
