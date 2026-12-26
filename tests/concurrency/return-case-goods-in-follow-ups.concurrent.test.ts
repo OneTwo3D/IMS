@@ -32,10 +32,14 @@ test.after(async () => {
 
 const five: WorldOptions = { lines: [5], layers: [{ wh: 'A', qty: 5, cost: 4 }] }
 const world = (name: string, options: WorldOptions, body: (w: World) => Promise<void>) =>
-  test(name, { skip: !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1', timeout: 300_000 }, () => withWorld(options, async (w) => {
-    await w.db.user.upsert({ where: { id: session.user.id }, create: { id: session.user.id, email: 'goods-follow-ups@example.invalid', name: 'goods follow ups', passwordHash: 'x' }, update: {} })
-    await body(w)
-  }))
+  test(name, { skip: !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1', timeout: 300_000 }, async () => {
+    const { db } = await import('@/lib/db')
+    leftBehind = (await db.accountingSyncLog.findMany({ select: { id: true } })).map((row) => row.id)
+    await withWorld(options, async (w) => {
+      await w.db.user.upsert({ where: { id: session.user.id }, create: { id: session.user.id, email: 'goods-follow-ups@example.invalid', name: 'goods follow ups', passwordHash: 'x' }, update: {} })
+      await body(w)
+    })
+  })
 
 const invoice = (w: World, id: string | null) => w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { accountingInvoiceId: id } })
 /** Ships before there is an invoice, so no batch has costed what is booked in next. */
@@ -60,9 +64,11 @@ const batchCredits = async (w: World) => (await w.db.returnCaseReceipt.findMany(
 /** The posting a person is asked to make by hand after a booking was taken back, as the activity log names it. */
 const handReminder = async (w: World, receiptId: string) => (await w.db.activityLog.findMany({ where: { entityId: receiptId, action: 'return_case_goods_in_undo_journal_not_queued' } }))
   .map((row) => row.description).join(' ')
-/** DR - CR per account over what has been sent. */
+/** Entries other test files left behind: CI runs them all in one database. Read before each test here builds anything. */
+let leftBehind: string[] = []
+/** DR - CR per account over what this test has sent. */
 const sent = async (w: World) => {
-  const rows = await w.db.accountingSyncLog.findMany({ where: { status: 'SYNCED' } })
+  const rows = await w.db.accountingSyncLog.findMany({ where: { status: 'SYNCED', id: { notIn: leftBehind } } })
   const lines = rows.flatMap((row) => ((row.payload as { lines?: Array<{ accountCode: string; debit?: number; credit?: number }> } | null)?.lines ?? []))
   const net = (code: string) => Math.round(lines.filter((line) => line.accountCode === code).reduce((sum, line) => sum + (line.debit ?? 0) - (line.credit ?? 0), 0) * 100) / 100
   return { inventory: net('1200'), allocated: net('1210'), cogs: net('5000') }
@@ -190,7 +196,7 @@ for (const [name, how] of rebuilt) {
     await w.rig.runDailyBatchSync()
     if (how.undo && !how.undoFirst) await undo(w, booking!.receiptId)
     await w.post()
-    const rows = await w.db.accountingSyncLog.findMany({ where: { type: 'DAILY_BATCH_GROUP_B', status: 'SYNCED' } })
+    const rows = await w.db.accountingSyncLog.findMany({ where: { type: 'DAILY_BATCH_GROUP_B', status: 'SYNCED', id: { notIn: leftBehind } } })
     assert.equal(rows.length, 1)
     // 20 shipped; the 8 that came back are credited only while the booking stands.
     const back = how.undo ? 0 : 8
