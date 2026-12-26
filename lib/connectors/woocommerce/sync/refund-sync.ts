@@ -17,6 +17,10 @@ import { REFUND_TOTAL_EPSILON } from '@/lib/domain/sales/o2c-guards'
 import { REFUND_PARK_MANUAL_RESOLUTION_HINT } from '@/lib/domain/sales/refund-manual-resolution'
 import { FULL_REFUND_RATIO } from '@/lib/domain/sales/refund-thresholds'
 import { raiseWmsOperatorTask } from '@/lib/domain/wms/operator-tasks'
+import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
+import { finishCaseShopRefund } from '@/lib/domain/returns/case-shop-payment-rest'
+import { importCaseShopRefund } from '@/lib/domain/sales/shop-refund-case-link'
+import { CASE_PARK_MARK } from '@/lib/domain/sales/shop-refund-question'
 import { findOpenShopRefunds, shopRefundParkMessage } from '@/lib/domain/sales/shop-refund-tasks'
 import { activeRefundParkWhere, WC_REFUND_PARK_RECORD_KIND } from '@/lib/domain/sales/refund-park-recovery'
 // o3d-w00 (Codex r7 #3): shared with the exception inbox's hand-recording path — see refund-line-link.
@@ -152,7 +156,7 @@ export type WcRefundSyncDependencies = {
   // states the VAT WooCommerce reported per refunded line and lets the fence there act on it.
   // `organisation` is read only when the order's stored FX rate is unusable (to tell a base-currency order, rate 1,
   // from a foreign one that must be refused): a refund on an order with a usable rate never touches it.
-  db?: Pick<typeof db, 'salesOrder' | 'salesOrderRefund' | 'warehouse' | 'shoppingSyncLog' | 'wmsOperatorTask' | '$transaction'> & Partial<Pick<typeof db, 'organisation' | 'returnReason'>>
+  db?: Pick<typeof db, 'salesOrder' | 'salesOrderRefund' | 'warehouse' | 'shoppingSyncLog' | 'wmsOperatorTask' | '$transaction'> & Partial<Pick<typeof db, 'organisation' | 'returnReason' | 'setting'>>
   createRefund?: CreateRefundAction
   logActivity?: typeof logActivity
   /** o3d-k26m.17: whether `wc_refund_credit_note_parity_enabled` is on. Default: the setting, read from `db` (a `db` double without a `setting` delegate reads OFF). */
@@ -169,6 +173,10 @@ export type WcRefundSyncDependencies = {
   salesInvoicesSwitchOn?: () => Promise<boolean>
   /** The clock (o3d-k26m.17: the store-credit wait limit). */
   now?: () => Date
+  /** A person said this shop refund is not the payment of any return case refund: import it as its own refund (lib/domain/returns/case-shop-payment.ts). */
+  separateFromCase?: boolean
+  /** Queue the entries of a return case refund this import has linked and recorded as paid; a test stops here. */
+  queueSettledRefund?: (refundId: string) => Promise<string | undefined>
 }
 
 /** o3d-k26m.17: the parts of a WooCommerce order the parity checks read. o3d-pnc8p MED-5: its fee lines' meta, for the `_wclc_fee` marker on the ORIGINAL item (absent: not read). */
@@ -638,10 +646,14 @@ async function resolveActionableParks(
 // WooCommerce refund (an amount mismatch re-imported every sweep, a still-failing retry) must keep ONE
 // current row, not append a fresh one each time — unbounded copies would grow the table and crowd real
 // QUARANTINED refunds out of the 50-row exception inbox. Updates the existing actionable park in place.
-async function upsertRefundPark(
-  client: Pick<typeof db, '$transaction'>,
-  input: { soId: string; externalId: string; status: 'PENDING' | 'FAILED' | 'QUARANTINED'; errorMessage: string; payload?: unknown },
-): Promise<void> {
+type RefundParkInput = { soId: string; externalId: string; status: 'PENDING' | 'FAILED' | 'QUARANTINED'; errorMessage: string; payload?: unknown }
+
+async function upsertRefundPark(client: Pick<typeof db, '$transaction'>, input: RefundParkInput): Promise<void> {
+  await client.$transaction((tx) => writeRefundParkTx(tx, input))
+}
+
+/** The write itself, for a caller that already is in a transaction (a return case decides and parks in one). */
+async function writeRefundParkTx(tx: Prisma.TransactionClient, input: RefundParkInput): Promise<void> {
   // Match the partial unique index shopping_sync_logs_active_refund_park_uq EXACTLY (connector, direction,
   // entityType, recordKind, actionable status, externalId, and entityId NOT NULL) so this can never pick up
   // an order-import failure log (same connector/type but no entityId) that happens to share an externalId.
@@ -674,37 +686,37 @@ async function upsertRefundPark(
   // observe no park, and the sweep then insert an actionable park after the check/delete — orphaning it.
   // Under the lock we re-verify the order still exists; if it was deleted, we do NOT write an orphaned
   // park (the refund is for a gone order — surfaced by the caller's earlier resolve failing next time).
-  await client.$transaction(async (tx) => {
-    // o3d-ee9: take the per-refund advisory lock FIRST (before the order row lock — matching
-    // createSalesOrderRefund's order so the two can't deadlock). This serializes the park write against a
-    // concurrent refund CREATE for the same refund id on ANY order, closing the window where a refund could
-    // commit on order A while a stale actionable park is written for order B.
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wc_refund:${input.externalId}`}))`
-    // Under that lock, re-read whether the refund has now LANDED (on any order). If a SalesOrderRefund exists
-    // for this external id, a park (which asserts the refund is unresolved) would be contradictory — skip it.
-    // soft-delete exception (identity check): includes a soft-deleted refund on purpose, so a redelivered external refund is recognised and never re-created (the row still holds the unique external id).
-    const landed = await tx.salesOrderRefund.findFirst({ where: { externalRefundId: Number(input.externalId) }, select: { id: true } })
-    if (landed) return
+  // o3d-ee9: take the per-refund advisory lock FIRST (before the order row lock — matching
+  // createSalesOrderRefund's order so the two can't deadlock). This serializes the park write against a
+  // concurrent refund CREATE for the same refund id on ANY order, closing the window where a refund could
+  // commit on order A while a stale actionable park is written for order B.
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wc_refund:${input.externalId}`}))`
+  // Under that lock, re-read whether the refund has now LANDED (on any order). If a SalesOrderRefund exists
+  // for this external id, a park (which asserts the refund is unresolved) would be contradictory — skip it.
+  // soft-delete exception (identity check): includes a soft-deleted refund on purpose, so a redelivered external refund is recognised and never re-created (the row still holds the unique external id).
+  const landed = await tx.salesOrderRefund.findFirst({ where: { externalRefundId: Number(input.externalId) }, select: { id: true } })
+  if (landed) return
 
-    const rows = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "sales_orders" WHERE id = ${input.soId} FOR UPDATE`
-    if (rows.length === 0) return
+  const rows = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "sales_orders" WHERE id = ${input.soId} FOR UPDATE`
+  if (rows.length === 0) return
 
-    // The order row lock SERIALIZES every park write for this refund's order, so the findFirst reliably
-    // sees an already-committed park and no two deliveries can race the create. (The partial unique index
-    // shopping_sync_logs_active_refund_park_uq stays as a DB backstop.)
-    const existing = await tx.shoppingSyncLog.findFirst({ where: parkWhere, orderBy: { createdAt: 'desc' }, select: { id: true, entityId: true } })
-    if (existing) {
-      if (existing.entityId !== input.soId) {
-        // The index is keyed by (connector, externalId), so an actionable park for this refund id on a
-        // DIFFERENT order is a genuine anomaly (a WC refund id maps to one order). Fail CLOSED — never
-        // move A's durable refund evidence onto B's row, which would let A be deleted and mis-block B.
-        throw new Error(`WooCommerce refund ${input.externalId} is already parked for a different order (${existing.entityId}); refusing to move it.`)
-      }
-      await tx.shoppingSyncLog.update({ where: { id: existing.id }, data })
-    } else {
-      await tx.shoppingSyncLog.create({ data })
+  // The order row lock SERIALIZES every park write for this refund's order, so the findFirst reliably
+  // sees an already-committed park and no two deliveries can race the create. (The partial unique index
+  // shopping_sync_logs_active_refund_park_uq stays as a DB backstop.)
+  const existing = await tx.shoppingSyncLog.findFirst({ where: parkWhere, orderBy: { createdAt: 'desc' }, select: { id: true, entityId: true, status: true, errorMessage: true } })
+  if (existing) {
+    if (existing.entityId !== input.soId) {
+      // The index is keyed by (connector, externalId), so an actionable park for this refund id on a
+      // DIFFERENT order is a genuine anomaly (a WC refund id maps to one order). Fail CLOSED — never
+      // move A's durable refund evidence onto B's row, which would let A be deleted and mis-block B.
+      throw new Error(`WooCommerce refund ${input.externalId} is already parked for a different order (${existing.entityId}); refusing to move it.`)
     }
-  })
+    // A question a return case asks stays until it is answered: a refused "separate refund" says why on the case and leaves the row as it was.
+    if (existing.status === 'QUARANTINED' && existing.errorMessage?.includes(CASE_PARK_MARK) && !input.errorMessage.includes(CASE_PARK_MARK)) return
+    await tx.shoppingSyncLog.update({ where: { id: existing.id }, data })
+  } else {
+    await tx.shoppingSyncLog.create({ data })
+  }
 }
 
 /**
@@ -1008,9 +1020,11 @@ export async function syncWcRefund(
     // ANOTHER order — o3d-7yf: verify ownership. Same order => idempotent success; different order => fail
     // closed rather than silently reporting "handled" and leaving THIS order without its refund.
     // soft-delete exception (identity check): includes a soft-deleted refund on purpose, so a redelivered external refund is recognised and never re-created (the row still holds the unique external id).
-    const existing = await client.salesOrderRefund.findFirst({ where: { externalRefundId: wcRefund.id }, select: { orderId: true } })
+    const existing = await client.salesOrderRefund.findFirst({ where: { externalRefundId: wcRefund.id }, select: { orderId: true, returnCaseId: true } })
     if (existing) {
       if (existing.orderId === so.id) {
+        // A return case refund this shop refund paid, linked by a delivery that stopped before its entries or its second request.
+        if (existing.returnCaseId) await finishCaseShopRefund(client as typeof db, wcRefund.id)
         // Already synced. A prior delivery may have committed the refund but then failed a post-commit step
         // and written a FAILED park — every later delivery lands here, so resolve that lingering park now
         // rather than leaving it actionable forever (inbox / deletion+rebind guard / retention exemption).
@@ -1083,7 +1097,7 @@ export async function syncWcRefund(
     // human can clear. (The ORDER webhook does still hold its delivery over this row — but only
     // while a completion refusal is being held on it, where the alternative is burying a dispatch
     // IMS genuinely cannot cover. That scoping is the caller's, and deliberate.)
-    if (parked && parked.status === 'QUARANTINED') {
+    if (parked && parked.status === 'QUARANTINED' && !dependencies.separateFromCase) {
       // RESOLVABLE, and that half of the name is load-bearing (r5). The park is what an operator
       // clears; the moment they do, this refund becomes demand IMS holds. A caller deciding whether
       // to wait for this order's refunds must wait for THIS one — which is the opposite of what it
@@ -1101,7 +1115,48 @@ export async function syncWcRefund(
     // The cheap unlocked read decides whether this applies at all; the decision is made again under the per-refund lock the writer and the park
     // write also take, so a delivery that lost a race to a confirmation answers "already in IMS" instead of parking a refund that was just settled.
     const wcAmount = parseDecimalAbs(wcRefund.amount)
-    if ((await findOpenShopRefunds(client, so.id)).length > 0) {
+
+    // A RETURN CASE ASKED FOR A REFUND OF THIS ORDER (switch `return_cases_enabled`): link and record it where nothing else could be meant, else ask
+    // on the case (lib/domain/sales/shop-refund-case-link.ts). Every other order falls through to what follows, unchanged.
+    // (A client without a settings table is a test double of the older import: there is no switch to be on.)
+    if (!dependencies.separateFromCase && client.setting && await readReturnCasesEnabled(client as typeof db)) {
+      const forCase = await importCaseShopRefund(client as typeof db, {
+        orderId: so.id, wcRefundId: wcRefund.id, amount: wcAmount, storeCredit: storeCreditAttemptOf(wcRefund) !== null, dateCreated: wcRefund.date_created,
+        ...(dependencies.queueSettledRefund ? { queue: dependencies.queueSettledRefund } : {}),
+        park: (tx, message) => writeRefundParkTx(tx, { soId: so.id, externalId: String(wcRefund.id), status: 'QUARANTINED', errorMessage: message, payload: wcRefund }),
+      })
+      if (forCase.kind === 'already') {
+        await finishCaseShopRefund(client as typeof db, wcRefund.id)
+        return { outcome: 'already-applied' }
+      }
+      if (forCase.kind === 'linked') {
+        // A restock ticked in WooCommerce raised the shop's figure: send ours again. The order sweep sends it anyway if this fails.
+        if (forCase.productIds.length > 0 && wcRefund.line_items.some((line) => Math.abs(line.quantity) > 0)) {
+          try {
+            const { enqueueStockSync } = await import('@/lib/shopping')
+            await enqueueStockSync(forCase.productIds, 'IMS_CHANGE')
+          } catch (error) {
+            console.error('[return-cases] the shop stock figure was not queued after linking a shop refund', error)
+          }
+        }
+        return { outcome: 'applied' }
+      }
+      if (forCase.kind === 'park') {
+        await writeActivity({
+          entityType: 'SALES_ORDER',
+          entityId: so.id,
+          action: 'refund_sync_awaits_return_case_answer',
+          tag: 'sync',
+          level: 'WARNING',
+          description: forCase.message,
+          metadata: { externalRefundId: wcRefund.id },
+          resolveUser: false,
+        })
+        return { outcome: 'quarantined-refusal', error: forCase.message }
+      }
+    }
+
+    if (!dependencies.separateFromCase && (await findOpenShopRefunds(client, so.id)).length > 0) {
       type Decision = { kind: 'landed-here' } | { kind: 'park'; message: string } | { kind: 'none' }
       const decision = await client.$transaction(async (tx): Promise<Decision> => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wc_refund:${wcRefund.id}`}))`

@@ -2,6 +2,7 @@ import { verifyCron } from '@/lib/cron-auth'
 import { enforceCronRateLimit } from '@/lib/cron-rate-limit'
 import { getMaintenanceModeResponse } from '@/lib/maintenance-mode'
 import { processRefundReservationReleaseOutbox, processRefundUnmatchedWarningOutbox } from '@/lib/domain/sales/refund-reservation-release-outbox'
+import { finishCaseShopPayments } from '@/lib/domain/returns/case-shop-payment-rest'
 import { retryWaitingRefundAccounting } from '@/lib/domain/sales/waiting-refund-retry'
 import { cronResultResponse } from '@/lib/ops/cron-response'
 import { cronOutcome } from '@/lib/ops/cron-outcomes'
@@ -26,9 +27,14 @@ export async function GET(request: Request) {
     console.error('[refund] the automatic refund accounting retry did not run', error)
     return { attempted: 0, succeeded: 0, refused: 0, error: 'the automatic refund accounting retry did not run' }
   })
+  // Return case refunds a shop refund or a person paid, stopped before their entries or their second request. A throw must not stop the drain.
+  const shopPayments = await finishCaseShopPayments().catch((error: unknown) => {
+    console.error('[return-cases] unfinished shop payments were not completed', error)
+    return { queued: 0, requested: 0, failed: 0, error: 'unfinished shop payments were not completed' }
+  })
   const release = await processRefundReservationReleaseOutbox()
   // Separate row/duty: deliver durable unmatched-refund-line WARNINGs without re-running allocation (r10).
   const unmatchedWarnings = await processRefundUnmatchedWarningOutbox()
-  const body = { accountingRetry, release, unmatchedWarnings }
+  const body = { accountingRetry, shopPayments, release, unmatchedWarnings }
   return cronResultResponse(body, { outcomeClass: cronOutcome('refund-reservation-release', body) })
 }

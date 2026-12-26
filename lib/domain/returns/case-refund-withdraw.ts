@@ -226,10 +226,14 @@ export async function completeOwedWithdrawalFollowUps(options: { olderThanMs?: n
     },
     orderBy: { deletedAt: 'asc' },
     select: { refundId: true, orderId: true, reversal: true },
-    take: 50,
   })
+  // All owed rows are read (they are rare), so that rows that keep failing cannot fill the run.
+  // The longest untried first (never tried before anything): one that always fails must not keep the newer ones waiting.
+  const triedAt = (reversal: unknown) => (reversal as { followUpsTriedAt?: string } | null)?.followUpsTriedAt ?? ''
+  owedRows.sort((a, b) => triedAt(a.reversal).localeCompare(triedAt(b.reversal)))
+  const batch = owedRows.slice(0, 50)
   const result = { completed: 0, owed: 0, newlyOwed: 0 }
-  for (const row of owedRows) {
+  for (const row of batch) {
     let failure: string | null = null
     try {
       // soft-delete exception: a withdrawn request is a deleted refund of a case.
@@ -251,6 +255,10 @@ export async function completeOwedWithdrawalFollowUps(options: { olderThanMs?: n
     }
     if (failure !== null) {
       result.owed += 1
+      await db.salesOrderRefundDeletion.update({
+        where: { refundId: row.refundId },
+        data: { reversal: { ...(row.reversal as Record<string, Prisma.InputJsonValue>), followUpsTriedAt: new Date().toISOString() } },
+      }).catch((error) => console.error('[return-cases] the time of a failed follow-up was not noted', row.refundId, error))
       // A warning that cannot be written is counted: nobody has been told.
       if (await warnFollowUpOwed(row.orderId, row.refundId, failure).catch(() => true)) result.newlyOwed += 1
     }

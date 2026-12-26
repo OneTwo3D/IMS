@@ -78,6 +78,8 @@ export type CaseWorkFacts = {
   arrivedUnits: number
   /** Goods turned up that nothing expected, and nobody has looked yet. */
   openQuestion: boolean
+  /** A shop refund of the order waits for an answer on the case: paying now could pay twice. */
+  shopQuestion?: boolean
 }
 
 export type NextStep = { who: NextStepWho | null; text: string }
@@ -95,6 +97,7 @@ export function returnCaseNextStep(facts: CaseWorkFacts): NextStep {
         text: facts.arrivedUnits > 0 ? `${facts.arrivedUnits} of ${facts.expectedUnits} arrived, wait for the rest` : 'Wait for the goods to arrive',
       }
     case 'REFUND_DUE':
+      if (facts.shopQuestion) return { who: 'accounts', text: 'Answer the question about the WooCommerce refund' }
       return { who: 'accounts', text: facts.unpaidRefundSince ? 'Pay the requested refund' : 'Refund the customer' }
     case 'CLOSED':
       return { who: null, text: 'Nothing to do' }

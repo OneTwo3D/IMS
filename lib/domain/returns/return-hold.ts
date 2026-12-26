@@ -53,8 +53,14 @@ function needsHold(row: HoldFacts, neverShips: ReadonlySet<string>): boolean {
   })
 }
 
-async function claimConfirmation(tx: Tx, orderId: string, paidAt: Date): Promise<void> {
-  const claim = await claimAndQueueConfirmationOnReleaseInTx(tx, orderId, { releasedAt: paidAt })
+async function claimConfirmation(tx: Tx, orderId: string, paidAt: Date, now: Date, nothingLeft: boolean): Promise<void> {
+  if (nothingLeft) {
+    // Nothing of the order is left to confirm. The claim is used up, so no later move of the order sends it either.
+    await tx.salesOrder.updateMany({ where: { id: orderId, confirmationOnReleasePendingAt: { not: null } }, data: { confirmationOnReleasePendingAt: null } })
+    return
+  }
+  // The payment decides whether the shop or IMS owes the e-mail; its age runs from now, because until now the case held the order.
+  const claim = await claimAndQueueConfirmationOnReleaseInTx(tx, orderId, { releasedAt: paidAt, heldUntil: now })
   if (!claim.queued) return
   // Recorded here, in the same transaction: there is no step after the commit on this path.
   await tx.activityLog.create({
@@ -144,7 +150,10 @@ export async function syncReturnHold(tx: Tx, row: HoldFacts, neverShips: Readonl
     data: { returnHoldAt: null, ...(restore ? { status: status! } : {}) },
   })
   // Released into a status it can be despatched from, and paid: the order confirmation a held import owes its customer, claimed with the move.
-  if (restore && order.paidAt && status !== 'ON_HOLD' && status !== 'PENDING_PAYMENT') await claimConfirmation(tx, row.orderId, order.paidAt)
+  if (restore && order.paidAt && status !== 'ON_HOLD' && status !== 'PENDING_PAYMENT') {
+    const room = orderRoom(row.order)
+    await claimConfirmation(tx, row.orderId, order.paidAt, now, row.order.lines.length > 0 && row.order.lines.every((line) => !room.units(line.id).gt(0)))
+  }
   await markWmsScopeDirtyInTx(tx, row.orderId)
   return true
 }

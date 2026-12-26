@@ -329,3 +329,59 @@ test('a release after payment queues the order confirmation exactly once, also w
     })
   }
 })
+
+test('the confirmation\'s age runs from the release, and nothing is confirmed when everything was refunded', { skip }, async () => {
+  for (const [label, units, queued] of [['paid days before the release', 2, 1], ['every unit cancelled', 5, 0]] as const) {
+    await withCaseRefunds(one, async (w) => {
+      await withConfirmationsOn(w, async () => {
+        const longAgo = new Date(Date.now() - 10 * 86_400_000)
+        await w.db.setting.update({ where: { key: 'storefront_customer_email_enabled_at' }, data: { value: longAgo.toISOString() } })
+        const where = { id: w.s.orderId }
+        await w.db.salesOrder.update({
+          where,
+          data: {
+            status: 'PENDING_PAYMENT', paidAt: null, invoiceNumber: null, customerEmail: 'buyer@example.test',
+            externalCreatedAt: new Date(longAgo.getTime() + 60_000), confirmationOnReleasePendingAt: new Date(), holdAwaitsPaymentSince: null,
+          },
+        })
+        await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+        await w.db.shoppingOrderLink.create({ data: { orderId: w.s.orderId, connector: 'woocommerce', externalOrderId: `mail-${randomUUID()}` } })
+        try {
+          const caseId = await w.open('CANCEL', units)
+          await w.db.salesOrder.update({ where, data: { paidAt: new Date(Date.now() - 5 * 86_400_000) } })
+          if (units === 5) await w.request(caseId)
+          else await endCase(w, caseId)
+          assert.equal((await theOrder(w)).returnHoldAt, null, label)
+          assert.equal(await w.db.emailOutbox.count({ where: { referenceType: 'SalesOrder', referenceId: w.s.orderId } }), queued, label)
+          assert.equal((await w.db.salesOrder.findUniqueOrThrow({ where })).confirmationOnReleasePendingAt, null, label)
+        } finally {
+          await w.db.emailOutbox.deleteMany({ where: { referenceType: 'SalesOrder', referenceId: w.s.orderId } })
+          await w.db.shoppingOrderLink.deleteMany({ where: { orderId: w.s.orderId } })
+        }
+      })
+    })
+  }
+})
+
+test('a release by a case does not count as a payment reported by the shop', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await withConfirmationsOn(w, async (enabledAt) => {
+      const where = { id: w.s.orderId }
+      await w.db.salesOrder.update({
+        where,
+        data: {
+          status: 'PENDING_PAYMENT', paidAt: null, invoiceNumber: null, customerEmail: 'buyer@example.test',
+          externalCreatedAt: new Date(enabledAt.getTime() - 3_600_000), confirmationOnReleasePendingAt: new Date(), holdAwaitsPaymentSince: null,
+        },
+      })
+      await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+      await w.db.shoppingOrderLink.create({ data: { orderId: w.s.orderId, connector: 'woocommerce', externalOrderId: `mail-${randomUUID()}` } })
+      const caseId = await w.open('CANCEL', 2)
+      await w.db.salesOrder.update({ where, data: { paidAt: new Date() } })
+      await endCase(w, caseId)
+      const [refused] = await w.db.activityLog.findMany({ where: { entityId: w.s.orderId, action: 'storefront_confirmation_not_sent_on_release' } })
+      await w.db.shoppingOrderLink.deleteMany({ where: { orderId: w.s.orderId } })
+      assert.deepEqual(refused?.metadata, { reason: 'before_switch_on', paidObserved: false })
+    })
+  })
+})

@@ -20,6 +20,8 @@ export type RefundForPayment = {
   totalsBasis: string | null
   statedGrossForeign: DecimalInput | null
   storefrontAmountForeign: DecimalInput | null
+  /** What was paid for a refund that waited. */
+  paidGrossForeign: DecimalInput | null
 }
 
 export type RefundPayment = {
@@ -29,7 +31,7 @@ export type RefundPayment = {
 }
 
 export function readRefundPayment(refund: RefundForPayment, order: { taxForeign: DecimalInput }, fromLines: Decimal | null = null): RefundPayment {
-  const stated = refund.storefrontAmountForeign ?? refund.statedGrossForeign
+  const stated = refund.paidGrossForeign ?? refund.storefrontAmountForeign ?? refund.statedGrossForeign
   const gross = stated != null
     ? toDecimal(stated)
     : refund.totalsBasis === 'NET' && toDecimal(order.taxForeign).isZero()

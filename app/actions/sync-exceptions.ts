@@ -51,6 +51,7 @@ import { withDispatchSweepLockOrSkip } from '@/lib/domain/wms/dispatch-sweep-loc
 import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { findOpenShopRefunds, shopRefundAmountEquals } from '@/lib/domain/sales/shop-refund-tasks'
 import { confirmParkedRefundSettlement } from '@/lib/domain/sales/shop-refund-confirm'
+import { STORE_CREDIT_PARK_MARK } from '@/lib/domain/sales/shop-refund-case-link'
 import { accountingSyncRowCanPostOrHasPosted, retiredUnprovenRows } from '@/lib/domain/accounting/postable-sync-statuses'
 import { POSTING_REFUSAL_KINDS, POSTING_REFUSAL_NOTE_MAX_LENGTH, postingRefusalClearing, type PostingRefusalKind } from '@/lib/domain/accounting/posting-refusal-kinds'
 import {
@@ -2080,7 +2081,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
       const payloadAmount = readParkedRefundGross(log.payload)
       // zvec.19: which IMS refunds still owed to WooCommerce this parked refund could be the payment of (the same amount). A read failure offers none.
       let confirmableImsRefunds: Array<{ imsRefundId: string; creditNoteNumber: string | null }> = []
-      if (log.status === 'QUARANTINED' && log.entityId && order && payloadAmount != null) {
+      if (log.status === 'QUARANTINED' && log.entityId && order && payloadAmount != null && !log.errorMessage?.includes(STORE_CREDIT_PARK_MARK)) {
         try {
           const amount = toDecimal(payloadAmount).abs()
           confirmableImsRefunds = (await findOpenShopRefunds(db, log.entityId))
