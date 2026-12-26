@@ -20,7 +20,8 @@ mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidate
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
 
 const ROUNDS = 10
-const DELAYS = [0, 0, 5, 10, 20, 30, 50, 80, 150, 600] // ms the erasure starts after the completion, one for each round
+/** When the erasure starts, one for each round: ms after the completion started, or surely `before` it or `after` it has ended. */
+const ERASURE_STARTS = ['before', 0, 5, 10, 20, 30, 50, 80, 150, 'after'] as const
 
 test('completing checkouts at once', SKIP, async (t) => {
   const world = await completionShop()
@@ -97,13 +98,22 @@ test('completing checkouts at once', SKIP, async (t) => {
       customers.push(customer.id)
       const signedIn = round % 2 === 0
       const c = await paid({ products: [p], ...(signedIn ? { input: { customer: { kind: 'customer' as const, customerId: customer.id } } } : {}) }, { address })
-      // The erasure starts before, with and, by ever more, after the completion.
+      // The erasure starts before, with and, by ever more, after the completion. The first and last rounds are in turn, so that both outcomes occur
+      // on any machine.
       const completing = () => completeCheckout(c.id, new Date(), { provider: provider() })
-      const erasing = async () => {
-        await new Promise((resolve) => setTimeout(resolve, DELAYS[round]))
-        return eraseCustomerPersonalData(customer.id, { trigger: 'ON_REQUEST', userId: null })
+      const erasing = () => eraseCustomerPersonalData(customer.id, { trigger: 'ON_REQUEST', userId: null })
+      const start = ERASURE_STARTS[round]!
+      let completed: Awaited<ReturnType<typeof completing>>
+      let erased: Awaited<ReturnType<typeof erasing>>
+      if (start === 'before') {
+        erased = await erasing()
+        completed = await completing()
+      } else if (start === 'after') {
+        completed = await completing()
+        erased = await erasing()
+      } else {
+        [completed, erased] = await Promise.all([completing(), new Promise((resolve) => setTimeout(resolve, start)).then(erasing)])
       }
-      const [completed, erased] = await Promise.all([completing(), erasing()])
       const checkout = await db.cartCheckout.findUniqueOrThrow({ where: { id: c.id } })
       // Never a deadlock or a failure: the completion always ends in an order.
       assert.ok(completed.ok, `round ${round}: ${JSON.stringify([completed, checkout.lastErrorCode, erased])}`)
@@ -114,6 +124,6 @@ test('completing checkouts at once', SKIP, async (t) => {
       assert.deepEqual([order.customerEmail === address, order.erasedAt !== null], erased.success ? [false, true] : [true, false], `round ${round}`)
       seen.add(erased.success ? 'erased' : 'refused')
     }
-    t.diagnostic(`erasure outcomes seen: ${[...seen].join(', ')}`)
+    assert.deepEqual([...seen].sort(), ['erased', 'refused'])
   })
 })
