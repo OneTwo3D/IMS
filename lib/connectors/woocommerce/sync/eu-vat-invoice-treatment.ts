@@ -21,7 +21,7 @@ import { resolveEuVatRegime, type RegimeWarning } from '@/lib/domain/accounting/
 import { readEuVatRegimeStamp, stampEuVatRegime } from '@/lib/domain/accounting/eu-vat-regime-stamp'
 import type { Prisma } from '@/app/generated/prisma/client'
 import {
-  applyEuVatTreatment, EU_VAT_TREATMENT_PAYLOAD_KEY, lineKindsOf, provisionalStampFromDecision, routeFor, type EuVatTreatmentPlan, type TreatablePayload,
+  applyEuVatTreatment, EU_VAT_TREATMENT_PAYLOAD_KEY, lineKindsOf, provisionalStampFromDecision, routeFor, type EuVatTreatmentAccounts, type EuVatTreatmentPlan, type TreatablePayload,
 } from '@/lib/domain/accounting/eu-vat-treatment'
 import { storedSchemePostingTypeProblem } from '@/lib/connectors/xero/scheme-posting-check'
 import { currentWcTaxBinding, recordWcTaxBinding, type InvoiceTaxTypesInput, type WcTaxBinding } from './wc-tax-binding'
@@ -54,7 +54,7 @@ async function readRegimeInputOnce(
   return { ok: true, input, answersUsed: answers.value, policy: regimePolicyOf({ mode, cutIn, ioss: accounts.ioss, ddp: accounts.ddp, fee: accounts.fee, rounding: accounts.rounding, baseCurrency }) }
 }
 
-export type EuVatTreatmentAccounts = { ioss: string | null; ddp: string | null; fee: string | null; rounding: string | null }
+export type { EuVatTreatmentAccounts }
 
 export type TreatedInvoiceOutcome =
   /** Nothing was read or written: the switch is off, the connector is not Xero, or the order carries store credit. */

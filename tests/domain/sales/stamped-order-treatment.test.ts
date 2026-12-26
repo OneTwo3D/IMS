@@ -1,0 +1,237 @@
+/**
+ * THE EU VAT TREATMENT OF A STAMPED ORDER THAT DID NOT COME FROM WOOCOMMERCE (lib/domain/sales/stamped-order-treatment.ts): the route is read from the
+ * order's stored stamp and basis, never decided again, and the lines are built by the same applyEuVatTreatment the WooCommerce import uses. Pure.
+ */
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { treatStampedOrderInvoice, type StampedOrderTreatmentArgs } from '@/lib/domain/sales/stamped-order-treatment'
+import { EU_VAT_TREATMENT_PAYLOAD_KEY, predictedUntaxedTotal } from '@/lib/domain/accounting/eu-vat-treatment'
+import type { StoredEuVatRegimeBasis, StampedRegime } from '@/lib/domain/accounting/eu-vat-regime-stamp'
+import { retiredTaxCodesInPayload } from '@/lib/tax/retired-tax-code-guard'
+import { taxRateBindings } from '@/lib/tax/tax-code-fields'
+
+const ACCOUNTS = { ioss: '820', ddp: '821', fee: '232', rounding: '860' }
+const POLICY = { mode: 'decide', cutIn: 'unset', ioss: '820', ddp: '821', fee: '232', rounding: '860', baseCurrency: 'GBP' }
+const AT = new Date('2026-12-01T00:00:00Z')
+
+function schemeBasis(vatTotal: string, extra: Partial<StoredEuVatRegimeBasis> = {}): StoredEuVatRegimeBasis {
+  return {
+    version: 1, outcome: 'SCHEME', warnings: [],
+    scheme: { source: 'ims', destination: 'DE', thresholdCurrency: 'EUR', threshold: '150', intrinsicValue: '25.00', convertedValue: '29.00', fx: null, pluginFx: { recorded: false, note: 'not recorded by the plugin' }, vatTotal, wooRateIds: [], imsRateIds: ['r19'], schemePostingTaxType: 'ZERORATEDOUTPUT' },
+    ...extra,
+  }
+}
+const skip = (vatExemptB2b: boolean): StoredEuVatRegimeBasis => ({ version: 1, outcome: 'SKIP', skipReason: vatExemptB2b ? 'vat_exempt_b2b' : 'no_scheme_vat', vatExemptB2b, warnings: [] })
+const stamp = (regime: StampedRegime['regime'], vatAccount: string | null): StampedRegime => ({ regime, vatAccount, stampedAt: AT, schemePostingTaxType: regime ? 'ZERORATEDOUTPUT' : null })
+
+const goodsLine = { productId: 'p1', taxRateId: 'r19', taxForeign: '3.8000', wclcFeeKind: null }
+const goods = { itemCode: 'SKU1', description: 'Widget', quantity: 2, unitAmount: 10, accountCode: '200', taxType: 'OUTPUT2', taxRateId: 'r19', taxRateBasis: 'sales_line' }
+
+/** Goods 20.00, shipping 5.00, order discount 1.00, VAT 4.56 collected: total 28.56. */
+function args(over: Partial<StampedOrderTreatmentArgs<any>> = {}): StampedOrderTreatmentArgs<any> {
+  return {
+    payload: {
+      invoiceNumber: 'INV-1', currency: 'EUR', date: '2026-12-01', lines: [{ ...goods }],
+      shippingAmount: 5, shippingAccountCode: '260', shippingTaxType: 'OUTPUT2', shippingTaxRateId: 'r19', shippingTaxRateBasis: 'plain',
+      discountAmount: 1, discountAccountCode: '210', discountTaxType: 'OUTPUT2', discountTaxRateId: 'r19', discountTaxRateBasis: 'plain',
+      lineAmountsIncludeTax: false,
+    },
+    stamp: stamp('IOSS', '820'), basis: schemeBasis('4.56'),
+    lines: [goodsLine], accounts: ACCOUNTS, orderTotal: '28.56', orderTax: '4.5600', orderRatePercent: '0.19',
+    schemePostingTypeProblem: null, regimePolicy: POLICY, ...over,
+  } as StampedOrderTreatmentArgs<any>
+}
+
+function treated(result: ReturnType<typeof treatStampedOrderInvoice>): any {
+  assert.equal(result.kind, 'treated', JSON.stringify(result))
+  return (result as { payload: unknown }).payload
+}
+function refused(result: ReturnType<typeof treatStampedOrderInvoice>): { reason: string; missing?: string } {
+  assert.equal(result.kind, 'refused', JSON.stringify(result))
+  return result as { reason: string; missing?: string }
+}
+const vatLineOf = (payload: any) => payload.lines.filter((l: any) => l.noTaxKind === 'eu-vat-recovery')
+
+test('an order with no stamp is untouched', () => {
+  const a = args({ stamp: null, basis: null })
+  const before = JSON.stringify(a.payload)
+  assert.deepEqual(treatStampedOrderInvoice(a), { kind: 'untouched' })
+  assert.equal(JSON.stringify(a.payload), before)
+})
+
+test('an order stamped as outside the scheme with no fee is untouched, whatever its payload says', () => {
+  assert.deepEqual(treatStampedOrderInvoice(args({ stamp: stamp(null, null), basis: skip(false), schemePostingTypeProblem: null })), { kind: 'untouched' })
+  assert.deepEqual(treatStampedOrderInvoice(args({ stamp: stamp(null, null), basis: skip(false), accounts: { ioss: null, ddp: null, fee: null, rounding: null } })), { kind: 'untouched' })
+})
+
+test('an IOSS order: goods, shipping and discount on the zero-rated type, one VAT line, the order total', () => {
+  const payload = treated(treatStampedOrderInvoice(args()))
+  assert.equal(payload.lines[0].taxType, 'ZERORATEDOUTPUT')
+  assert.equal(payload.lines[0].accountCode, '200')
+  assert.equal(payload.shippingTaxType, 'ZERORATEDOUTPUT')
+  assert.equal(payload.discountTaxType, 'ZERORATEDOUTPUT')
+  for (const key of ['taxRateId', 'taxRateBasis']) assert.equal(key in payload.lines[0], false)
+  for (const key of ['shippingTaxRateId', 'shippingTaxRateBasis', 'discountTaxRateId', 'discountTaxRateBasis']) assert.equal(key in payload, false)
+  assert.deepEqual(vatLineOf(payload), [{ description: 'IOSS VAT collected — DE 19%', quantity: 1, unitAmount: 4.56, accountCode: '820', taxType: 'NONE', noTaxKind: 'eu-vat-recovery' }])
+  assert.equal(predictedUntaxedTotal(payload)!.toFixed(2), '28.56')
+})
+
+test('the VAT line names no percentage when the taxed lines do not share one rate', () => {
+  const payload = treated(treatStampedOrderInvoice(args({
+    payload: { currency: 'EUR', lines: [{ ...goods, quantity: 1 }, { ...goods, description: 'Book', quantity: 1, taxRateId: 'r7' }] },
+    lines: [{ ...goodsLine, taxForeign: '1.90' }, { ...goodsLine, productId: 'p2', taxRateId: 'r7', taxForeign: '0.70' }],
+    basis: schemeBasis('2.60'), orderTax: '2.60', orderTotal: '22.60',
+  })))
+  assert.equal(vatLineOf(payload)[0].description, 'IOSS VAT collected — DE')
+})
+
+test('taxable duty_flat and uhf fee lines go to the fee account on No VAT', () => {
+  const fee = (description: string) => ({ description, quantity: 1, unitAmount: 3, accountCode: '200', taxType: 'OUTPUT2', taxRateId: 'r19', taxRateBasis: 'sales_line' })
+  const payload = treated(treatStampedOrderInvoice(args({
+    payload: { currency: 'EUR', lines: [{ ...goods }, fee('Duty'), fee('Handling')], lineAmountsIncludeTax: false },
+    stamp: stamp('DDP', '821'), basis: schemeBasis('4.94'), orderTax: '4.94', orderTotal: '30.94',
+    lines: [goodsLine, { productId: null, taxRateId: 'r19', taxForeign: '0.57', wclcFeeKind: 'duty_flat' }, { productId: null, taxRateId: 'r19', taxForeign: '0.57', wclcFeeKind: 'uhf' }],
+  })))
+  assert.deepEqual(payload.lines.slice(1, 3).map((l: any) => [l.accountCode, l.taxType, l.noTaxKind]), [['232', 'NONE', 'fee-no-tax'], ['232', 'NONE', 'fee-no-tax']])
+  assert.equal(vatLineOf(payload)[0].description, 'DDP import VAT collected — DE 19%')
+  assert.equal(vatLineOf(payload)[0].accountCode, '821')
+  assert.equal(predictedUntaxedTotal(payload)!.toFixed(2), '30.94')
+})
+
+test('parts 0.01 off the order total get one Rounding adjustment line on the rounding account', () => {
+  const payload = treated(treatStampedOrderInvoice(args({ orderTotal: '28.57' })))
+  const rounding = payload.lines.filter((l: any) => l.noTaxKind === 'rounding-difference')
+  assert.deepEqual(rounding.map((l: any) => [l.description, l.unitAmount, l.accountCode, l.taxType]), [['Rounding adjustment', 0.01, '860', 'NONE']])
+  assert.equal(payload[EU_VAT_TREATMENT_PAYLOAD_KEY].roundingAdjustment, '0.01')
+})
+
+test('a VOEC order and a DDP order take their own stamped account and label', () => {
+  const voec = treated(treatStampedOrderInvoice(args({ stamp: stamp('VOEC', '820') })))
+  assert.equal(vatLineOf(voec)[0].description, 'VOEC VAT collected — DE 19%')
+  assert.equal(vatLineOf(voec)[0].accountCode, '820')
+  const ddp = treated(treatStampedOrderInvoice(args({ stamp: stamp('DDP', '821') })))
+  assert.equal(vatLineOf(ddp)[0].description, 'DDP import VAT collected — DE 19%')
+  assert.equal(vatLineOf(ddp)[0].accountCode, '821')
+})
+
+test('an EU business order posts every line on the zero-rated business type with no VAT line', () => {
+  const payload = treated(treatStampedOrderInvoice(args({ stamp: stamp(null, null), basis: skip(true), orderTax: '0', orderTotal: '24.00', lines: [{ ...goodsLine, taxForeign: '0' }] })))
+  assert.equal(payload.lines[0].taxType, 'ZERORATEDOUTPUT')
+  assert.equal(payload.shippingTaxType, 'ZERORATEDOUTPUT')
+  assert.equal(payload.discountTaxType, 'ZERORATEDOUTPUT')
+  assert.equal(vatLineOf(payload).length, 0)
+  assert.equal(payload.lines.length, 1)
+  assert.equal(payload[EU_VAT_TREATMENT_PAYLOAD_KEY].route, 'b2b_zero_rate')
+})
+
+test('an EU business order whose tax is no longer zero was edited after the stamp and is refused', () => {
+  assert.match(refused(treatStampedOrderInvoice(args({ stamp: stamp(null, null), basis: skip(true), orderTax: '1.00' }))).reason, /changed since/)
+})
+
+test('a missing IOSS, DDP or fee account refuses, naming the setting', () => {
+  const ioss = refused(treatStampedOrderInvoice(args({ accounts: { ...ACCOUNTS, ioss: null } })))
+  assert.equal(ioss.missing, 'ioss')
+  assert.match(ioss.reason, /EU IOSS\/VOEC VAT collected/)
+  const ddp = refused(treatStampedOrderInvoice(args({ stamp: stamp('DDP', '821'), accounts: { ...ACCOUNTS, ddp: ' ' } })))
+  assert.equal(ddp.missing, 'ddp')
+  assert.match(ddp.reason, /EU DDP charges collected/)
+  const fee = refused(treatStampedOrderInvoice(args({
+    accounts: { ...ACCOUNTS, fee: null }, lines: [goodsLine, { productId: null, taxRateId: null, taxForeign: '0', wclcFeeKind: 'duty_flat' }],
+    payload: { currency: 'EUR', lines: [{ ...goods }, { description: 'Duty', quantity: 1, unitAmount: 3, accountCode: '200', taxType: 'NONE', noTaxKind: 'fee-no-tax' }] },
+  })))
+  assert.equal(fee.missing, 'fee')
+  assert.match(fee.reason, /EU landed-cost fees/)
+})
+
+test('an account setting that no longer matches the stamped account refuses', () => {
+  assert.match(refused(treatStampedOrderInvoice(args({ accounts: { ...ACCOUNTS, ioss: '999' } }))).reason, /820.*999|999.*820/)
+})
+
+test('a missing rounding account refuses only when a rounding line is needed, naming the setting', () => {
+  treated(treatStampedOrderInvoice(args({ accounts: { ...ACCOUNTS, rounding: null } })))
+  const r = refused(treatStampedOrderInvoice(args({ accounts: { ...ACCOUNTS, rounding: null }, orderTotal: '28.57' })))
+  assert.equal(r.missing, 'rounding')
+  assert.match(r.reason, /Rounding Difference/)
+})
+
+test('a treated document that does not total the order refuses', () => {
+  const r = refused(treatStampedOrderInvoice(args({ orderTotal: '40.00' })))
+  assert.match(r.reason, /more than rounding explains/)
+  assert.equal(r.missing, undefined)
+})
+
+test('the treated payload carries the treatment marker with the policy in force', () => {
+  const payload = treated(treatStampedOrderInvoice(args()))
+  assert.deepEqual(payload[EU_VAT_TREATMENT_PAYLOAD_KEY], {
+    applied: true, route: 'scheme', regime: 'IOSS', orderTotal: '28.56', schemePostingTaxType: 'ZERORATEDOUTPUT', vatAccount: '820', feesRecoded: 0, roundingAdjustment: null, regimePolicy: POLICY,
+  })
+})
+
+test('an unreadable or contradicting basis refuses', () => {
+  const bad: Array<[StampedRegime, unknown]> = [
+    [stamp('IOSS', '820'), null],
+    [stamp('IOSS', '820'), { ...schemeBasis('4.56'), version: 2 }],
+    [stamp('IOSS', '820'), { version: 1, outcome: 'SCHEME', warnings: [] }],
+    [stamp('IOSS', '820'), skip(false)],
+    [stamp(null, null), schemeBasis('4.56')],
+    [stamp(null, null), { version: 1, outcome: 'SKIP', warnings: [] }],
+    [stamp(null, null), { version: 1, outcome: 'OTHER', warnings: [] }],
+  ]
+  for (const [s, basis] of bad) assert.match(refused(treatStampedOrderInvoice(args({ stamp: s, basis: basis as StoredEuVatRegimeBasis | null }))).reason, /stamp/)
+})
+
+test('an order whose tax total no longer equals the collected VAT was edited after the stamp and is refused', () => {
+  assert.match(refused(treatStampedOrderInvoice(args({ orderTax: '4.00' }))).reason, /changed since/)
+})
+
+test('a scheme posting type the stored list cannot prove refuses, and so does a tax-inclusive document', () => {
+  assert.match(refused(treatStampedOrderInvoice(args({ schemePostingTypeProblem: 'the scheme posting type ZERORATEDOUTPUT is ARCHIVED in Xero, not ACTIVE' }))).reason, /ARCHIVED/)
+  assert.match(refused(treatStampedOrderInvoice(args({ payload: { ...args().payload, lineAmountsIncludeTax: true } }))).reason, /tax-inclusive/)
+})
+
+test('a marked fee on an order outside the scheme goes to the fee account; one that carries VAT refuses', () => {
+  const payload = { currency: 'GBP', lines: [{ ...goods, quantity: 1 }, { description: 'Handling', quantity: 1, unitAmount: 3, accountCode: '200', taxType: 'NONE', noTaxKind: 'fee-no-tax' }] }
+  const lines = [{ ...goodsLine, taxForeign: '2.00' }, { productId: null, taxRateId: null, taxForeign: '0', wclcFeeKind: 'uhf' }]
+  const base = { stamp: stamp(null, null), basis: skip(false), payload, lines, orderTotal: '15.00', orderTax: '2.00' }
+  const out = treated(treatStampedOrderInvoice(args(base)))
+  assert.deepEqual(out.lines[0], payload.lines[0])
+  assert.deepEqual([out.lines[1].accountCode, out.lines[1].taxType], ['232', 'NONE'])
+  assert.equal(out[EU_VAT_TREATMENT_PAYLOAD_KEY].route, 'none')
+  assert.equal(out[EU_VAT_TREATMENT_PAYLOAD_KEY].feesRecoded, 1)
+  assert.match(refused(treatStampedOrderInvoice(args({ ...base, lines: [lines[0]!, { ...lines[1]!, taxForeign: '0.60' }] }))).reason, /carries VAT/)
+})
+
+test('a gift card recorded in the basis stays on No VAT on a scheme and on a business sale', () => {
+  const voucher = { description: 'Gift card', quantity: 1, unitAmount: 10, accountCode: '200', taxType: 'ZERO', taxRateId: 'zero', taxRateBasis: 'sales_line' }
+  const cases: Array<[StampedRegime, StoredEuVatRegimeBasis, string, string]> = [
+    [stamp('IOSS', '820'), schemeBasis('4.56', { giftCardProductIds: ['gift'] }), '4.56', '38.56'],
+    [stamp(null, null), { ...skip(true), giftCardProductIds: ['gift'] }, '0', '34.00'],
+  ]
+  for (const [s, basis, tax, total] of cases) {
+    const payload = treated(treatStampedOrderInvoice(args({
+      stamp: s, basis, orderTax: tax, orderTotal: total, payload: { ...args().payload, lines: [{ ...goods }, voucher] },
+      lines: [{ ...goodsLine, taxForeign: tax === '0' ? '0' : '3.80' }, { productId: 'gift', taxRateId: 'zero', taxForeign: '0', wclcFeeKind: null }],
+    })))
+    assert.deepEqual([payload.lines[1].taxType, payload.lines[1].noTaxKind, 'taxRateId' in payload.lines[1]], ['NONE', 'gift-card-no-tax', false])
+  }
+})
+
+test('every kind of payload the queue builds: no re-typed part keeps a rate binding, and the retired-code guard accepts it', async () => {
+  const posted = { postedFromRateId: 'r19', postedFromRateBasis: 'sales_line' }
+  const payload = {
+    currency: 'EUR', dateUnknown: true, _couponDiscountShape: true, orderTotal: 28.56, orderTotalRequired: true,
+    lines: [{ ...goods, taxType: 'TAX001', ...posted, couponDiscountAmount: 0 }],
+    shippingAmount: 5, shippingAccountCode: '260', shippingTaxType: 'TAX001', shippingPostedFromRateId: 'r19', shippingPostedFromRateBasis: 'plain',
+    discountAmount: 1, discountAccountCode: '210', discountTaxType: 'TAX001', discountPostedFromRateId: 'r19', discountPostedFromRateBasis: 'plain',
+    discountParts: [{ amount: 0.5, taxType: 'TAX001', taxRateId: 'r19', taxRateBasis: 'sales_line' }, { amount: 0.5, taxType: 'TAX001', ...posted }],
+  }
+  const out = treated(treatStampedOrderInvoice(args({ payload })))
+  assert.doesNotMatch(JSON.stringify(out), /[Rr]ate(Id|Basis)"/)
+  assert.deepEqual(out.discountParts, [{ amount: 0.5, taxType: 'ZERORATEDOUTPUT' }, { amount: 0.5, taxType: 'ZERORATEDOUTPUT' }])
+  assert.deepEqual([out.dateUnknown, out._couponDiscountShape, out.orderTotal, out.orderTotalRequired, out.lines[0].couponDiscountAmount], [true, true, 28.56, true, 0])
+  assert.deepEqual(taxRateBindings(out), [])
+  // Every code of the document a tax re-key could retire is gone: only Xero's built-in codes are left, which the guard never reads.
+  const client = { $executeRaw: async () => 0, taxRate: { findMany: async () => [] }, setting: { findUnique: async () => ({ value: JSON.stringify({ TAX001: {} }) }) } }
+  assert.deepEqual(await retiredTaxCodesInPayload(client, { type: 'SALES_INVOICE', payload: out }), [])
+  assert.notDeepEqual(await retiredTaxCodesInPayload(client, { type: 'SALES_INVOICE', payload }), [], 'the guard does refuse the untreated document')
+})
