@@ -715,6 +715,26 @@ A flagged checkout is not tried again by the job. Each checkout is handled on it
 
 **Settled by hand.** `settled_by_hand_at` marks a checkout whose payment staff dealt with outside the IMS. No notification, `payCheckout`, `resumePayment`, completion, capture or job run changes it. `payCheckout` answers it as under review, without asking the provider and without the payment page's address. A notification that says something new, an `authorised` payment of another amount or currency, or where none had been taken, writes one `WARNING` activity entry (`cart_payment_after_dealt_with`, with provider and reference) per checkout, state and amount; amounts are compared as decimals, and a repeat of the payment that was dealt with writes nothing (`cart_payment_reported` holds what was reported before). A reference learnt only after the checkout was settled is stored, so that its later notifications are not those of an unknown payment.
 
+## For staff
+
+**Sync > Exceptions**, section "Webshop checkouts to check" (`lib/domain/cart/checkout/staff.ts`, `app/actions/cart-checkouts.ts`; what staff read about it is in `help-docs/cart-engine.md`). It lists, oldest first, 50 a page, every flagged checkout that is not settled, and every `PAID` one whose `paidAt` is 60 minutes or more past, whatever the switch says. It holds ids, amounts, status, codes, the provider and reference and the order number, and no name, e-mail or address. The list and the actions need `sales.process`, checked in the action; the actions need a fresh sign-in too. The rows are counted in the exception inbox and its banner. Unknown payments are not listed.
+
+The sentence of each code, and what is offered, are in `staff-sentences.ts`, keyed by the typed list of codes in `codes.ts`, which every writer of `last_error_code` uses, so a code without a sentence does not compile. The server decides again from the row under its locks (order, basket, checkout), and refuses with a reason. "Payment dealt with" and "Checked" are also refused where the flag (code and time) is no longer the one that was shown.
+
+| Checkout | Offered |
+|---|---|
+| No order, flagged | "Payment dealt with"; "Try again" where the code can heal and the checkout is `PAID`, or `PAYMENT_PENDING` with a reference |
+| No order, not flagged, paid an hour ago or more | "Try again" |
+| `COMPLETED`, flagged | "Checked"; "Try again" for `capture_failed`, `capture_unanswered` and `capture_not_recorded`, while the money is not recorded as taken and there is an order and a reference |
+
+**Try again** is `completeCheckout`, `resumePayment` (never starting a payment) or `captureCheckoutPayment`, at once, whatever `next_attempt_at` says, with the tries counted from the start. It works with the engine switched off. A success takes the flag off; a failure leaves it, with the reason as it now is, and sends no second notice.
+
+**Payment dealt with** takes a reason and moves no money. In one transaction, compare-and-set on the flag: the checkout becomes `CANCELLED` (one already `FAILED`, `EXPIRED` or `CANCELLED` keeps its status), `settled_by_hand_at` is set, the flag, code, `attention_told_at`, the tries and `next_attempt_at` are emptied, its holds are deleted and `frozen_input` emptied, and one activity entry (`cart_checkout_payment_dealt_with`: who, when, checkout, old code, amount, currency, reason) is written. The basket stays, is no longer blocked and can expire and be erased.
+
+**Checked** takes a reason. It clears the flag and the code, sets `captureState` `pending` to `closed` (so the job does not ask for the money), and writes one activity entry on the order (`cart_checkout_checked`). It touches neither the order, its invoice nor its payments.
+
+The reason is free text in the metadata of the activity entry. As other reasons typed by staff, it is audit text that an erasure keeps, so the field asks for no personal data; nothing checks that.
+
 **A payment nobody knows.** A notification whose signature holds, says `authorised` and names a reference no checkout of that provider has is answered 404 (the provider sends it again) and written to the activity log (`cart_payment_unknown_reference`: provider, reference, amount, currency). A notification can be ahead of its start, so staff are told only when the reference is still unknown 10 minutes later: by a repeat, or by the job, which looks at the entries of the last 7 days. Once per provider and reference: the entry `cart_payment_unknown_reference_told`, written under an advisory lock, decides it. A wrong signature writes nothing.
 
 ## Expiry and erasure

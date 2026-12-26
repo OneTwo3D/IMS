@@ -24,6 +24,20 @@ Each active administrator gets a notification, once, when a checkout needs a che
 
 Compare the checkout with the payment provider's own records before you act on it.
 
+## Checkouts to check
+
+**Sync > Exceptions** has a section **Webshop checkouts to check**. It lists the checkouts that a notification named, and every checkout that was paid an hour or more ago and still has no order. The section is there only when there is something in it. It shows no customer details: use the order number, or look the payment reference up at the payment provider. Each row says in words what happened.
+
+You need the permission to process sales, and IMS may ask you to sign in again before an action. Which buttons a row has depends on the checkout:
+
+- **Try again** makes the order, asks the payment provider how an open payment stands, or asks again for the money of an order. It never starts a new payment. If it fails, the row stays, with the reason.
+- **Payment dealt with** is for a checkout without an order whose payment you have settled yourself, for example by refunding it at the payment provider. The checkout ends and IMS will not change it again. The customer can buy the same basket again.
+- **Checked** is for a checkout that has an order, once you have looked at it and done what was needed. IMS will not ask for the money any more. The order, its invoice and its payments stay as they are.
+
+No button refunds money. Do that at the payment provider.
+
+**Payment dealt with** and **Checked** ask for a reason. It is kept in the activity log, so do not write names, addresses, e-mail addresses or other personal details in it.
+
 ## A payment without a checkout
 
 If the payment provider reports a payment that no checkout holds, you are notified once, with the provider, its reference, the amount and the currency. IMS waits ten minutes first, because a report can arrive just before the checkout is saved. Look the payment up at the provider, and refund it there if there is no order for it.
