@@ -1,0 +1,140 @@
+import { expect, test, type Page } from '@playwright/test'
+import { execFileSync } from 'node:child_process'
+import { createSimpleProduct, uniqueSuffix } from './helpers'
+
+const databaseUrl = process.env.DATABASE_URL!
+/** Set to a folder to keep screenshots of the page and the dialogs. */
+const shots = process.env.E2E_SCREENSHOT_DIR
+
+function psql(query: string) {
+  return execFileSync('psql', [databaseUrl, '-At', '-c', query], { encoding: 'utf8' }).trim()
+}
+
+async function shot(page: Page, name: string) {
+  if (shots) await page.screenshot({ path: `${shots}/${name}.png`, fullPage: true })
+}
+
+const clearSetting = () => psql(`delete from settings where key = 'po_short_write_off_reason_id';`)
+
+test.describe.serial('closing missing units of a purchase order line', () => {
+  test.beforeAll(clearSetting)
+  test.afterAll(clearSetting)
+
+  test('closes as a supplier refund and as written off, and undoes both', async ({ page }) => {
+    const suffix = uniqueSuffix().replace(/[^A-Za-z0-9]/g, '').slice(-8).toUpperCase()
+    const id = suffix.toLowerCase()
+    const reason = `Never delivered ${suffix}`
+    const product = await createSimpleProduct(page, { price: '7.50' })
+    const productId = psql(`select id from products where sku = '${product.sku}';`)
+    psql(`
+      insert into warehouses (id, code, name, type, "availableForSale", "availableForPurchaseOrders", "updatedAt")
+      values ('wh${id}', 'SHT${suffix}', 'Short closing test ${suffix}', 'STANDARD', false, true, now());
+      insert into suppliers (id, name, currency, "updatedAt") values ('su${id}', 'Short Supplier ${suffix}', 'GBP', now());
+      insert into purchase_orders (id, reference, "supplierId", status, currency, "fxRateToBase", "subtotalForeign", "subtotalBase", "totalForeign", "totalBase", "destinationWarehouseId", "updatedAt")
+      values ('po${id}', 'PO-SHT-${suffix}', 'su${id}', 'PO_SENT', 'GBP', 1, 100, 100, 100, 100, 'wh${id}', now());
+      insert into purchase_order_lines (id, "poId", "productId", qty, "unitCostForeign", "unitCostBase", "landedUnitCostBase", "totalForeign", "totalBase")
+      values ('pl${id}', 'po${id}', '${productId}', 10, 10, 10, 10, 100, 100);
+      insert into adjustment_reasons (id, name, account_code, direction, "updatedAt") values ('ar${id}', '${reason}', '6900', 'REDUCES', now());
+    `)
+    const orderPath = `/purchase-orders/po${id}`
+    const lineFacts = () => psql(`select "qtyClosedShort"::int || ' ' || "qtyClosedBilled"::int from purchase_order_lines where id = 'pl${id}';`)
+
+    await page.goto(orderPath)
+    await page.getByRole('button', { name: 'Receive Goods' }).click()
+    const receive = page.getByRole('dialog')
+    await receive.locator('input[type="number"]').first().fill('8')
+    await receive.getByRole('button', { name: /receive|confirm/i }).last().click()
+    await expect(receive).toBeHidden()
+    // All 10 billed, 8 arrived.
+    psql(`
+      insert into purchase_invoices (id, "poId", "invoiceNumber", "invoiceDate", "subtotalForeign", "subtotalBase", "taxForeign", "taxBase", "totalForeign", "totalBase", "fxRateToBase", "updatedAt")
+      values ('in${id}', 'po${id}', 'B-${suffix}', now(), 100, 100, 0, 0, 100, 100, 1, now());
+      insert into purchase_invoice_lines (id, "invoiceId", "poLineId", description, "qtyBilled", "unitCostForeign", "totalForeign", "totalBase")
+      values ('il${id}', 'in${id}', 'pl${id}', 'goods', 10, 10, 100, 100);
+    `)
+    await page.reload()
+
+    const openDialog = async () => {
+      await page.getByRole('button', { name: `Actions for ${product.sku}` }).click()
+      await page.getByRole('menuitem', { name: 'Close missing units' }).click()
+      return page.getByRole('dialog')
+    }
+
+    // No write-off reason yet: written off cannot be chosen, and the dialog says where to set it.
+    let dialog = await openDialog()
+    await expect(dialog).toContainText('2 of 10 have not arrived')
+    await expect(dialog.getByRole('radio', { name: 'Written off' })).toBeDisabled()
+    await expect(dialog).toContainText('Choose a write-off reason under Settings, Inventory.')
+    await shot(page, 'dialog-no-reason')
+
+    await dialog.getByRole('radio', { name: 'Supplier refund' }).check()
+    await dialog.getByLabel('Units to close').fill('1')
+    await expect(dialog.getByTestId('short-closing-result')).toContainText(`1 unit was billed on B-${suffix}.`)
+    await expect(dialog.getByTestId('short-closing-result')).toContainText('A draft credit note of')
+    await shot(page, 'dialog-supplier-refund')
+    await dialog.getByRole('button', { name: 'Close 1 unit' }).click()
+    await expect(dialog).toBeHidden()
+
+    await expect(page.getByText('1 closed: supplier refund, waiting for credit note')).toBeVisible()
+    await expect(page.getByText('For closed units. To remove it, undo the closing.')).toBeVisible()
+    await expect(page.getByRole('button', { name: /^Discard draft credit note/ })).toHaveCount(0)
+    expect(lineFacts()).toBe('1 1')
+
+    await page.goto('/settings/inventory')
+    await page.getByLabel('Write-off reason for missing purchase order units').selectOption({ label: reason })
+    await page.getByLabel('Write-off reason for missing purchase order units').locator('..').getByRole('button', { name: 'Save' }).click()
+    await expect(page.getByText('Saved.')).toBeVisible()
+    await page.goto(orderPath)
+
+    dialog = await openDialog()
+    await expect(dialog).toContainText('1 of 10 has not arrived')
+    await dialog.getByRole('radio', { name: 'Written off' }).check()
+    await expect(dialog.getByTestId('short-closing-result')).toContainText(`1 unit was billed on B-${suffix}.`)
+    await shot(page, 'dialog-written-off')
+    await dialog.getByRole('button', { name: 'Close 1 unit' }).click()
+    await expect(dialog).toBeHidden()
+
+    await expect(page.getByText('1 closed: written off')).toBeVisible()
+    // IMS never posted this bill, so it says what is left to check, and keeps saying it until dismissed.
+    await expect(page.getByText(/was not posted by IMS, so IMS wrote no journal/)).toBeVisible()
+    await expect(page.getByRole('button', { name: `Actions for ${product.sku}` })).toHaveCount(0)
+    await expect(page.getByTestId('po-line-closed-units').getByRole('button', { name: 'Undo' })).toHaveCount(1)
+    expect(lineFacts()).toBe('2 2')
+    expect(psql(`select status from purchase_orders where id = 'po${id}';`)).toBe('RECEIVED')
+    await shot(page, 'page-closed')
+
+    await page.setViewportSize({ width: 390, height: 844 })
+    await shot(page, 'phone-page-closed')
+
+    const undo = async () => {
+      await page.getByTestId('po-line-closed-units').getByRole('button', { name: 'Undo' }).click()
+      const confirm = page.getByRole('dialog')
+      await expect(confirm).toContainText('The order will wait for this unit again.')
+      return confirm
+    }
+    let confirm = await undo()
+    await expect(confirm).toContainText('The write-off is reversed.')
+    await shot(page, 'phone-undo-dialog')
+    await confirm.getByRole('button', { name: 'Undo closing' }).click()
+    await expect(confirm).toBeHidden()
+    await expect(page.getByText('1 closed: written off')).toHaveCount(0)
+
+    dialog = await openDialog()
+    await dialog.getByRole('radio', { name: 'Written off' }).check()
+    await expect(dialog.getByTestId('short-closing-result')).toBeVisible()
+    await shot(page, 'phone-dialog')
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await expect(dialog).toBeHidden()
+    await page.setViewportSize({ width: 1400, height: 900 })
+
+    confirm = await undo()
+    await expect(confirm).toContainText('The draft credit note is deleted.')
+    await shot(page, 'undo-dialog')
+    await confirm.getByRole('button', { name: 'Undo closing' }).click()
+    await expect(confirm).toBeHidden()
+    await expect(page.getByTestId('po-line-closed-units')).toHaveCount(0)
+    expect(lineFacts()).toBe('0 0')
+    expect(psql(`select count(*) from supplier_credit_notes where "poId" = 'po${id}';`)).toBe('0')
+    expect(psql(`select status from purchase_orders where id = 'po${id}';`)).toBe('PARTIALLY_RECEIVED')
+  })
+})

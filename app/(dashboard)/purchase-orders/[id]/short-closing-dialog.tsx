@@ -139,7 +139,7 @@ export function ShortClosingDialog({
       <span>
         <span className="font-medium">{title}</span>
         <span className="block text-xs text-muted-foreground">{help}</span>
-        {disabled && <span className="block text-xs text-amber-700 dark:text-amber-400">{disabled}</span>}
+        {disabled && <span className="block text-xs text-amber-700 dark:text-amber-400">{disabled} Choose a write-off reason under Settings, Inventory.</span>}
       </span>
     </label>
   )
