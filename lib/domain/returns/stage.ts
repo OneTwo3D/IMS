@@ -115,6 +115,8 @@ export const RETURN_CASE_FACTS_SELECT = {
       id: true, salesOrderLineId: true, route: true, approvedQty: true, stoppedQty: true, receivedQty: true, scrappedQty: true,
       notArrivedQty: true, payBeforeGoods: true, agreedNet: true,
       salesOrderLine: { select: { totalForeign: true } },
+      // Also lines of a refund made outside the case that gave back units it claims (outside-refunds.ts).
+      refundLines: { where: { refund: { deletedAt: null } }, select: { qty: true, paidForQty: true } },
     },
   },
   amounts: { select: { id: true, refundId: true } },
@@ -123,7 +125,6 @@ export const RETURN_CASE_FACTS_SELECT = {
     select: {
       id: true, refundedAt: true, paymentState: true, settledAt: true, storeCreditRefund: true, totalForeign: true, totalsBasis: true,
       statedGrossForeign: true, storefrontAmountForeign: true,
-      lines: { select: { returnCaseLineId: true, qty: true, paidForQty: true } },
     },
   },
 } satisfies Prisma.ReturnCaseSelect
@@ -147,7 +148,6 @@ export async function neverShippingLineIds(client: Prisma.TransactionClient, ord
  */
 export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<string>): StageFacts {
   const cancelledOrder = row.order.status === 'CANCELLED'
-  const refundLines = row.refunds.flatMap((refund) => refund.lines)
   return {
     decided: row.decidedAt !== null,
     rejected: row.rejectedAt !== null,
@@ -157,12 +157,11 @@ export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<st
     notCharged: false,
     lines: row.lines.map((line) => {
       const approvedQty = toDecimal(line.approvedQty ?? 0)
-      const covered = refundLines.filter((refundLine) => refundLine.returnCaseLineId === line.id)
       return {
         route: line.route,
         approvedQty,
         stoppedQty: cancelledOrder || neverShips.has(line.salesOrderLineId) ? approvedQty : toDecimal(line.stoppedQty),
-        refundedQty: covered.reduce((sum, refundLine) => sum.add(toDecimal((line.route === 'CANCEL' ? refundLine.qty : refundLine.paidForQty) ?? 0)), ZERO),
+        refundedQty: line.refundLines.reduce((sum, refundLine) => sum.add(toDecimal((line.route === 'CANCEL' ? refundLine.qty : refundLine.paidForQty) ?? 0)), ZERO),
         receivedQty: toDecimal(line.receivedQty),
         scrappedQty: toDecimal(line.scrappedQty),
         notArrivedQty: toDecimal(line.notArrivedQty),

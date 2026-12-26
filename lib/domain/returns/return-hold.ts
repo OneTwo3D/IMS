@@ -28,17 +28,15 @@ type HoldFacts = {
   rejectedAt: Date | null
   withdrawnAt: Date | null
   order: { status: SalesOrderStatus }
-  lines: ReadonlyArray<{ id: string; salesOrderLineId: string; route: string | null; approvedQty: Prisma.Decimal | null }>
-  refunds: ReadonlyArray<{ lines: ReadonlyArray<{ returnCaseLineId: string | null; qty: Prisma.Decimal | null }> }>
+  lines: ReadonlyArray<{ id: string; salesOrderLineId: string; route: string | null; approvedQty: Prisma.Decimal | null; refundLines: ReadonlyArray<{ qty: Prisma.Decimal | null }> }>
 }
 
 /** True while the case has units of goods that are not to be sent and that no refund has taken off the order. */
 function needsHold(row: HoldFacts, neverShips: ReadonlySet<string>): boolean {
   if (row.decidedAt === null || row.rejectedAt !== null || row.withdrawnAt !== null || row.order.status === 'CANCELLED') return false
-  const refundLines = row.refunds.flatMap((refund) => refund.lines)
   return row.lines.some((line) => {
     if (line.route !== 'CANCEL' || neverShips.has(line.salesOrderLineId)) return false
-    const refunded = refundLines.filter((entry) => entry.returnCaseLineId === line.id).reduce((sum, entry) => sum.add(toDecimal(entry.qty ?? 0)), toDecimal(0))
+    const refunded = line.refundLines.reduce((sum, entry) => sum.add(toDecimal(entry.qty ?? 0)), toDecimal(0))
     return toDecimal(line.approvedQty ?? 0).gt(refunded)
   })
 }
