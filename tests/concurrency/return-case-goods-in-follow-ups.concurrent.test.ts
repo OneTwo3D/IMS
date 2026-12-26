@@ -277,23 +277,35 @@ world('a rebuilt shipment journal leaves out the credit of a booking whose mirro
 for (const warranty of [false, true]) {
   world(`a rebuilt shipment journal carries the credit of a refund restocked before the batch${warranty ? ' (warranty replacement)' : ''}`, five, async (w) => {
     await w.db.salesOrderLine.updateMany({ where: { orderId: w.s.orderId }, data: { warrantyReplacement: warranty } })
-    await w.ship()
-    const refund = await w.rig.createSalesOrderRefund(w.db, {
-      orderId: w.s.orderId, lines: [{ lineId: w.lines[0]!, productId: w.s.productId, description: 'sh', qty: 2, totalBase: 20, totalForeign: 20 }],
-      reason: 'Customer return', returnWarehouseId: w.warehouses.returns, creditNotePrefix: `GF${w.s.orderId.slice(-6)}-`, accountingSettings, activeAccountingConnector: 'xero',
-    })
-    assert.equal(refund.success, true, refund.success ? '' : refund.error)
-    await w.rig.runDailyBatchSync()
-    const journal = async () => {
-      const rows = await w.db.accountingSyncLog.findMany({ where: { type: 'DAILY_BATCH_GROUP_B', status: { not: 'CANCELLED' }, id: { notIn: leftBehind } } })
-      assert.equal(rows.length, 1)
-      const lines = (rows[0]!.payload as { lines: Array<{ accountCode: string; description: string; debit?: number; credit?: number }> }).lines
-      return lines.map((line) => `${line.accountCode} ${Math.round(((line.debit ?? 0) - (line.credit ?? 0)) * 100) / 100}`).sort()
+    // Its own account: only then does the batch split the cost, and an all-warranty credit writes no sub-ledger row.
+    const key = 'xero_warranty_cost_account'
+    const before = await w.db.setting.findUnique({ where: { key } })
+    const restore = () => before
+      ? w.db.setting.upsert({ where: { key }, create: { key, value: before.value }, update: { value: before.value } })
+      : w.db.setting.deleteMany({ where: { key } })
+    if (warranty) await w.db.setting.upsert({ where: { key }, create: { key, value: '360' }, update: { value: '360' } })
+    try {
+      await w.ship()
+      const refund = await w.rig.createSalesOrderRefund(w.db, {
+        orderId: w.s.orderId, lines: [{ lineId: w.lines[0]!, productId: w.s.productId, description: 'sh', qty: 2, totalBase: 20, totalForeign: 20 }],
+        reason: 'Customer return', returnWarehouseId: w.warehouses.returns, creditNotePrefix: `GF${w.s.orderId.slice(-6)}-`, accountingSettings, activeAccountingConnector: 'xero',
+      })
+      assert.equal(refund.success, true, refund.success ? '' : refund.error)
+      await w.rig.runDailyBatchSync()
+      const journal = async () => {
+        const rows = await w.db.accountingSyncLog.findMany({ where: { type: 'DAILY_BATCH_GROUP_B', status: { not: 'CANCELLED' }, id: { notIn: leftBehind } } })
+        assert.equal(rows.length, 1)
+        const lines = (rows[0]!.payload as { lines: Array<{ accountCode: string; description: string; debit?: number; credit?: number }> }).lines
+        return lines.map((line) => `${line.accountCode} ${Math.round(((line.debit ?? 0) - (line.credit ?? 0)) * 100) / 100}`).sort()
+      }
+      const original = await journal()
+      if (warranty) assert.ok(original.includes('360 -8'), `PRECONDITION: the credit is on the warranty account ${JSON.stringify(original)}`)
+      assert.ok(original.includes('1200 8'), `PRECONDITION: the batch credited the restocked units ${JSON.stringify(original)}`)
+      await w.db.accountingSyncLog.updateMany({ where: { type: 'DAILY_BATCH_GROUP_B', id: { notIn: leftBehind } }, data: { status: 'CANCELLED', abandonedBeforeRemoteCall: true } })
+      await w.rig.runDailyBatchSync()
+      assert.deepEqual(await journal(), original)
+    } finally {
+      await restore()
     }
-    const original = await journal()
-    assert.ok(original.includes('1200 8'), `PRECONDITION: the batch credited the restocked units ${JSON.stringify(original)}`)
-    await w.db.accountingSyncLog.updateMany({ where: { type: 'DAILY_BATCH_GROUP_B', id: { notIn: leftBehind } }, data: { status: 'CANCELLED', abandonedBeforeRemoteCall: true } })
-    await w.rig.runDailyBatchSync()
-    assert.deepEqual(await journal(), original)
   })
 }

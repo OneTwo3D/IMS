@@ -150,7 +150,8 @@ export async function readCaseCreditOrderIds(tx: Prisma.TransactionClient, shipm
 
 /**
  * The journal that mirrors a booking taken back was cancelled before it was sent, and nobody has it to post by hand: the
- * credit it was to take back must not come back with a rebuilt journal.
+ * credit it was to take back must not come back with a rebuilt journal. A shadowed mirror counts as not posted: it only
+ * takes back a credit inside an IMS journal for an IMS booking, which no other writer has a record of.
  */
 async function caseMirrorCancelled(tx: Prisma.TransactionClient, receiptId: string): Promise<boolean> {
   const key = { type: 'COGS_REVERSAL' as const, referenceType: 'ReturnCaseReceiptReversal', referenceId: receiptId }
