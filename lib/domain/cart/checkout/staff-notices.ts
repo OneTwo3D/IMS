@@ -1,7 +1,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { db } from '@/lib/db'
-import { notifyPersisted } from '@/lib/notifications'
+import { notifyInTransaction } from '@/lib/notifications'
 import type { Money } from '../quote/types'
 
 /**
@@ -15,16 +15,17 @@ const TOLD = 'cart_payment_unknown_reference_told'
 export const UNKNOWN_REFERENCE_WAIT_MINUTES = 10
 const UNKNOWN_REFERENCE_KEPT_DAYS = 7
 
-/** To every active admin. False: nobody was reached. */
-async function tellAdmins(title: string, message: string): Promise<boolean> {
-  const admins = await db.user.findMany({ where: { role: 'ADMIN', active: true }, select: { id: true } })
-  const sent = await Promise.all(admins.map((admin) => notifyPersisted({ userId: admin.id, type: 'warning', title, message, actionUrl: '/sync/exceptions' })))
-  return sent.some(Boolean)
+const activeAdmins = (tx: Prisma.TransactionClient) => tx.user.findMany({ where: { role: 'ADMIN', active: true }, orderBy: { id: 'asc' }, select: { id: true } })
+
+/** One notice for each of them, in the transaction that records that they were told. */
+async function tellAdmins(tx: Prisma.TransactionClient, admins: { id: string }[], title: string, message: string): Promise<void> {
+  for (const admin of admins) await notifyInTransaction(tx, { userId: admin.id, type: 'warning', title, message, actionUrl: '/sync/exceptions' })
 }
 
 /**
- * Tells of every flag staff have not been told of, the oldest first, whoever set it. `attention_told_at` is taken by compare-and-set before the
- * notices are written, so two runs tell once, and given back where nobody was reached. Whoever changes a flag's code empties it.
+ * Tells of every flag staff have not been told of, the oldest first, whoever set it. `attention_told_at` is taken by compare-and-set and the
+ * notices are written in one transaction, so two runs tell once, and a flag is marked only when every active administrator has its notice.
+ * Without an active administrator nothing is written. Whoever changes a flag's code empties the mark.
  */
 export async function tellOfFlaggedCheckouts(now: Date, limit: number, each: <T extends { id: string }>(rows: T[], handle: (row: T) => Promise<void>) => Promise<void>): Promise<void> {
   const untold = await db.cartCheckout.findMany({
@@ -33,18 +34,20 @@ export async function tellOfFlaggedCheckouts(now: Date, limit: number, each: <T 
     take: limit,
     select: { id: true, lastErrorCode: true },
   })
-  await each(untold, async (row) => {
-    const taken = await db.cartCheckout.updateMany({
+  await each(untold, (row) => db.$transaction(async (tx) => {
+    const admins = await activeAdmins(tx)
+    if (admins.length === 0) return
+    const taken = await tx.cartCheckout.updateMany({
       where: { id: row.id, needsAttentionAt: { not: null }, attentionToldAt: null, lastErrorCode: row.lastErrorCode },
       data: { attentionToldAt: now },
     })
     if (taken.count !== 1) return
-    const told = await tellAdmins(
+    await tellAdmins(
+      tx, admins,
       'Webshop checkout needs a check',
       `Webshop checkout ${row.id} needs a check by staff. Look it up in Sync, Exceptions, and compare it with the payment provider. It is not tried again automatically.`,
     )
-    if (!told) await db.cartCheckout.updateMany({ where: { id: row.id, attentionToldAt: now }, data: { attentionToldAt: null } })
-  })
+  }))
 }
 
 export type UnknownPayment = { provider: string; reference: string; amount: Money; currency: string }
@@ -56,28 +59,32 @@ async function lockReference(tx: Prisma.TransactionClient, key: string) {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`cart_unknown_reference:${key}`}))`
 }
 
-/** The notice, once: not where staff were told, or where a checkout has the reference by now. */
+/**
+ * The notice, once: not where staff were told, or where a checkout has the reference by now. The entry that they were told and the notices are
+ * one transaction; without an active administrator neither is written.
+ */
 async function tellOfUnknownReference(key: string): Promise<void> {
-  const payment = await db.$transaction(async (tx) => {
+  await db.$transaction(async (tx) => {
     await lockReference(tx, key)
     const about = { entityType: 'SYSTEM' as const, entityId: key }
-    if ((await tx.activityLog.count({ where: { ...about, action: TOLD } })) > 0) return null
+    if ((await tx.activityLog.count({ where: { ...about, action: TOLD } })) > 0) return
     const first = await tx.activityLog.findFirst({ where: { ...about, action: UNKNOWN }, orderBy: { createdAt: 'asc' }, select: { metadata: true } })
-    if (!first) return null
+    if (!first) return
     const said = first.metadata as unknown as UnknownPayment
-    if ((await tx.cartCheckout.count({ where: { paymentReference: said.reference, paymentProvider: said.provider } })) > 0) return null
+    if ((await tx.cartCheckout.count({ where: { paymentReference: said.reference, paymentProvider: said.provider } })) > 0) return
+    const admins = await activeAdmins(tx)
+    if (admins.length === 0) return
     await logActivityInTransaction(tx, {
       userId: null, ...about, action: TOLD, tag: 'sales', level: 'WARNING',
       description: `Staff were told of a webshop payment that no checkout holds: reference ${said.reference}.`,
       metadata: { ...said },
     })
-    return said
+    await tellAdmins(
+      tx, admins,
+      'Webshop payment without a checkout',
+      `The payment provider ${said.provider} reports a payment of ${said.amount} ${said.currency} with reference ${said.reference}, which no webshop checkout holds. Look it up at the payment provider and refund it there if there is no order for it.`,
+    )
   })
-  if (!payment) return
-  await tellAdmins(
-    'Webshop payment without a checkout',
-    `The payment provider ${payment.provider} reports a payment of ${payment.amount} ${payment.currency} with reference ${payment.reference}, which no webshop checkout holds. Look it up at the payment provider and refund it there if there is no order for it.`,
-  )
 }
 
 /**
@@ -97,7 +104,13 @@ export async function noteUnknownPayment(payment: UnknownPayment, now: Date): Pr
     })
     return null
   })
-  if (since && since.getTime() <= now.getTime() - UNKNOWN_REFERENCE_WAIT_MINUTES * 60_000) await tellOfUnknownReference(key)
+  if (!since || since.getTime() > now.getTime() - UNKNOWN_REFERENCE_WAIT_MINUTES * 60_000) return
+  try {
+    await tellOfUnknownReference(key)
+  } catch (error) {
+    // The notification is answered as it is without the notice; the next one, or the job, tells.
+    console.error(`[cart] notice of an unknown payment failed: ${error instanceof Error ? error.name : 'unknown'}`)
+  }
 }
 
 /** For the job: the entries of the last seven days that are old enough, not told and still unknown, the oldest first. */

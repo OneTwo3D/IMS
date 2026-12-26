@@ -85,8 +85,16 @@ const underReview = (row: Row) => row.needsAttentionAt !== null
 const secondPayment = (row: Row) => underReview(row) && row.lastErrorCode === 'duplicate_payment'
 const moneyInQuestion = (row: Row) => underReview(row) && MONEY_IN_QUESTION.includes(row.lastErrorCode)
 
+/** A checkout that staff settled by hand is theirs: it is answered as under review, whatever its flag says. */
+function settledByStaff(row: Row): PayResult {
+  return row.status === 'PAYMENT_PENDING'
+    ? { ok: true, status: 'PAYMENT_PENDING', redirectUrl: null, pending: 'under_review' }
+    : refuse('payment_under_review', { checkoutId: row.id })
+}
+
 /** A pending payment as it is answered. A flagged one is staff's: the customer is not sent to the payment page again. */
 function stillPending(row: Row, why: Exclude<PendingReason, 'under_review'>, redirectUrl: string | null = null): PayResult {
+  if (row.settledByHandAt !== null) return settledByStaff(row)
   return underReview(row)
     ? { ok: true, status: 'PAYMENT_PENDING', redirectUrl: null, pending: 'under_review' }
     : { ok: true, status: 'PAYMENT_PENDING', redirectUrl, pending: why }
@@ -103,6 +111,7 @@ function settledAnswer(row: Row, currentVersion: number | null): PayResult {
 
 /** The answer of a call that has asked the provider: the checkout as it is now. */
 function askedAnswer(row: Row, why: 'provider' | 'provider_unreachable', redirectUrl: string | null, currentVersion: number | null): PayResult {
+  if (row.settledByHandAt !== null) return settledByStaff(row)
   if (row.status === 'PAID' || row.status === 'COMPLETED') return answer('PAID')
   if (row.status === 'PAYMENT_PENDING') return stillPending(row, why, redirectUrl)
   return settledAnswer(row, currentVersion)
@@ -311,6 +320,8 @@ async function begin(args: PayArgs, cartId: string, provider: PaymentProvider | 
     if (!cart) return notFound()
     const row = await lockCheckout(tx, args.checkoutId)
     if (!row || row.cartId !== cart.id) return notFound()
+    // Before every other answer: the provider is not asked about a checkout staff have closed, and nothing is changed.
+    if (row.settledByHandAt !== null) return settledByStaff(row)
     if (row.status === 'PAYMENT_PENDING') {
       // Asked again whatever the hold and the basket say: money may have been taken. Only the provider that was asked can say.
       return provider && provider.id === row.paymentProvider ? { provider, row } : stillPending(row, 'other_provider')

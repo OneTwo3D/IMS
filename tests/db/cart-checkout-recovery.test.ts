@@ -23,6 +23,8 @@ test('the clean-up of spent stock holds', { skip }, async (t) => {
   const { db } = shop
   const { completeCheckout } = await import('@/lib/domain/cart/checkout/complete')
   const { deleteSpentHolds } = await import('@/lib/domain/cart/checkout/holds')
+  const { allocateNewOrder } = await import('@/lib/domain/sales/order-creation')
+  const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
   t.after(world.cleanUp)
 
   const later = new Date(Date.now() + 10 * 60_000)
@@ -68,6 +70,26 @@ test('the clean-up of spent stock holds', { skip }, async (t) => {
     assert.deepEqual([await holdsOf(unreserved.id), await holdsOf(partly.id)], [0, 0])
   })
 
+  await t.test('a completed kit order that is allocated afterwards loses the holds of its components', async () => {
+    const parts = [await item('1.00', 0), await item('1.00', 0)]
+    const kit = await shop.kit('kit-spent', [[parts[0]!.id, '2'], [parts[1]!.id, '1']], { salesPriceBase: '10.00' })
+    const c = await paid({ products: [{ id: kit, price: '10.00' }] })
+    const done = await completeCheckout(c.id, new Date(), { provider: world.provider() })
+    assert.ok(done.ok)
+    // Nothing to reserve at completion. The holds are on the components, as a checkout takes them.
+    assert.equal(await db.orderAllocation.count({ where: { orderId: done.orderId } }), 0)
+    await db.cartStockHold.deleteMany({ where: { checkoutId: c.id } })
+    for (const p of parts) await hold(c.id, p.id, later)
+    await deleteSpentHolds(new Date())
+    assert.equal(await holdsOf(c.id), 2)
+
+    for (const p of parts) await shop.stock(p.id, 10)
+    await allocateNewOrder({ id: done.orderId, reference: c.id }, { internalBypassToken: INTERNAL_ACTION_BYPASS })
+    assert.deepEqual((await db.orderAllocation.findMany({ where: { orderId: done.orderId }, select: { productId: true } })).map((a) => a.productId).sort(), parts.map((p) => p.id).sort())
+    await deleteSpentHolds(new Date())
+    assert.equal(await holdsOf(c.id), 0)
+  })
+
   await t.test('one run deletes no more than its limit of either kind', async () => {
     const p = await item()
     const c = await paid({ products: [p] }, { status: 'PAYMENT_PENDING' })
@@ -86,7 +108,7 @@ test('the recovery of interrupted checkouts', { skip }, async (t) => {
   const { shop, item, paid } = world
   const { db } = shop
   const { completeCheckout } = await import('@/lib/domain/cart/checkout/complete')
-  const { applyPaymentNotification, resumePayment } = await import('@/lib/domain/cart/checkout/pay')
+  const { applyPaymentNotification, payCheckout, resumePayment } = await import('@/lib/domain/cart/checkout/pay')
   const { recoverCheckouts, RECOVERY_MAX_ATTEMPTS, PENDING_PAYMENT_ATTENTION_HOURS } = await import('@/lib/domain/cart/checkout/recovery')
   const { runCartCheckoutRecoveryJob } = await import('@/lib/domain/cart/checkout/recovery-job')
 
@@ -332,6 +354,17 @@ test('the recovery of interrupted checkouts', { skip }, async (t) => {
     assert.deepEqual([(await row(older.id)).status, (await row(newer.id)).status], ['COMPLETED', 'PAID'])
   })
 
+  await t.test('staff settle a checkout while its provider is asked: no payment page address', async () => {
+    const c = await pending()
+    fake.set(`fake_${c.id}`, 'pending')
+    const slow = { ...fake, status: async (reference: string) => {
+      await db.cartCheckout.update({ where: { id: c.id }, data: { settledByHandAt: new Date() } })
+      return { ...(await fake.status(reference)), redirectUrl: 'https://pay.example.invalid/again' }
+    } }
+    const answered = await payCheckout({ checkoutId: c.id, owner: c.cart.owner, returnUrl: null, now: new Date(), provider: slow })
+    assert.deepEqual(answered, { ok: true, status: 'PAYMENT_PENDING', redirectUrl: null, pending: 'under_review' })
+  })
+
   await t.test('a checkout that staff settled by hand is changed by nothing', async () => {
     const waiting = await pending()
     const startedAt = await pending({ reference: false })
@@ -366,6 +399,38 @@ test('the recovery of interrupted checkouts', { skip }, async (t) => {
     assert.deepEqual((await written(ended.id)).map((e) => e.level), ['WARNING'])
     assert.deepEqual(await state(), before)
     assert.equal((await notices()).length, 0)
+
+    // Nor by the shopper's own call to pay: under review, no address, nobody asked.
+    {
+      const calls = () => fake.calls()
+      for (const reference of [true, false]) {
+        for (const flagged of [false, true]) {
+          for (const other of [false, true]) {
+            const name = `reference ${reference}, flagged ${flagged}, another provider ${other}`
+            const c = await pending({ reference, ...(flagged ? { needsAttentionAt: new Date(), lastErrorCode: 'payment_overdue' } : {}) })
+            await db.cartCheckout.update({ where: { id: c.id }, data: { settledByHandAt: new Date() } })
+            const before = await row(c.id)
+            const asked = calls()
+            const chosen = other ? { ...world.provider(), id: 'another' } : fake
+            const answered = await payCheckout({ checkoutId: c.id, owner: c.cart.owner, returnUrl: 'https://shop.example.invalid/back', now: new Date(), provider: chosen })
+            assert.deepEqual(answered, { ok: true, status: 'PAYMENT_PENDING', redirectUrl: null, pending: 'under_review' }, name)
+            assert.equal(calls(), asked, name)
+            assert.equal(chosen.calls(), other ? 0 : asked, name)
+            assert.deepEqual(await row(c.id), before, name)
+          }
+        }
+      }
+      // Whatever state it was settled in.
+      for (const status of ['STARTED', 'PAID', 'FAILED', 'EXPIRED', 'CANCELLED'] as const) {
+        const c = await paid({ products: [await item()] }, { status, settledByHandAt: new Date() })
+        const before = await row(c.id)
+        const asked = calls()
+        const answered = await payCheckout({ checkoutId: c.id, owner: c.cart.owner, returnUrl: null, now: new Date(), provider: fake })
+        assert.deepEqual([answered.ok, !answered.ok && answered.code], [false, 'payment_under_review'], status)
+        assert.equal(calls(), asked, status)
+        assert.deepEqual(await row(c.id), before, status)
+      }
+    }
   })
 
   await t.test('a payment of a reference nobody holds: an entry at once, the staff told ten minutes later, once', async () => {
@@ -407,5 +472,89 @@ test('the recovery of interrupted checkouts', { skip }, async (t) => {
     await run(after(11, at))
     assert.deepEqual([(await entries(TOLD, second)).length, (await entries(TOLD, stale)).length, (await entries(TOLD, found)).length], [1, 0, 0])
     assert.equal((await notices()).length, 4)
+  })
+
+  /** Every insert of a notification for `of` fails: an administrator's, or (`containing`) one whose message names it. */
+  async function failingNotices(of: { userId: string } | { containing: string } | 'all', during: () => Promise<void>) {
+    const when = of === 'all' ? '' : 'userId' in of ? `WHEN (NEW."userId" = '${of.userId}')` : `WHEN (position('${of.containing}' in NEW."message") > 0)`
+    await db.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION cart_test_notice_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'cart_test_notice_fail'; END $$`)
+    await db.$executeRawUnsafe(`CREATE TRIGGER cart_test_notice_fail BEFORE INSERT ON "notifications" FOR EACH ROW ${when} EXECUTE FUNCTION cart_test_notice_fail()`)
+    try {
+      await during()
+    } finally {
+      await db.$executeRawUnsafe(`DROP TRIGGER cart_test_notice_fail ON "notifications"`)
+    }
+  }
+  const activeAdmins = async () => (await db.user.findMany({ where: { role: 'ADMIN', active: true }, select: { id: true } })).map((u) => u.id).sort()
+  async function withoutAdmins(during: () => Promise<void>) {
+    const ids = await activeAdmins()
+    await db.user.updateMany({ where: { id: { in: ids } }, data: { active: false } })
+    try {
+      await during()
+    } finally {
+      await db.user.updateMany({ where: { id: { in: ids } }, data: { active: true } })
+    }
+  }
+  const noticesAbout = async (subject: string) => (await db.notification.findMany({ where: { message: { contains: subject } }, select: { userId: true } })).map((n) => n.userId).sort()
+
+  /** Something staff are to be told of: its name in the notice, the mark that they were, and how the job comes to it. */
+  async function flaggedCheckout() {
+    const c = await paid({ products: [await item()] }, { needsAttentionAt: new Date(), lastErrorCode: 'completion_failed' })
+    return { subject: c.id, told: async () => (await row(c.id)).attentionToldAt !== null }
+  }
+  let unknowns = 0
+  async function unknownPayment() {
+    const reference = `ref-${RUN}-n${unknowns++}`
+    const key = `fake:${reference}`
+    const send = (now: Date) => applyPaymentNotification(fake, notice({ reference, state: 'authorised', amount: '12.00', currency: 'GBP' }), now)
+    assert.deepEqual(await send(new Date()), { status: 404 })
+    const entries = (action: string) => db.activityLog.count({ where: { entityType: 'SYSTEM', entityId: key, action } })
+    return { subject: reference, send, entries, told: async () => (await entries('cart_payment_unknown_reference_told')) > 0 }
+  }
+
+  for (const [kind, make] of [['a flagged checkout', flaggedCheckout], ['a payment of an unknown reference', unknownPayment]] as const) {
+    for (const fault of ['there is no active administrator', 'no notification can be written', 'only the first administrator can be written to'] as const) {
+      await t.test(`${kind} while ${fault}: no notice and no mark, then each administrator is told once`, async (tt) => {
+        quiet(tt)
+        const it = await make()
+        const admins = await activeAdmins()
+        const later = after(11)
+        const during = async () => {
+          await run(later)
+          assert.deepEqual([await it.told(), await noticesAbout(it.subject)], [false, []])
+        }
+        if (fault === 'there is no active administrator') await withoutAdmins(during)
+        else await failingNotices(fault === 'no notification can be written' ? 'all' : { userId: admins.at(-1)! }, during)
+        await run(later)
+        assert.deepEqual([await it.told(), await noticesAbout(it.subject)], [true, admins])
+        await run(later)
+        assert.deepEqual(await noticesAbout(it.subject), admins)
+      })
+    }
+  }
+
+  await t.test('a notice that cannot be written leaves the answer of an unknown payment and its first entry as they are', async (tt) => {
+    const logged = quiet(tt)
+    const it = await unknownPayment()
+    await failingNotices('all', async () => {
+      assert.deepEqual(await it.send(after(11)), { status: 404 })
+    })
+    assert.deepEqual([await it.entries('cart_payment_unknown_reference'), await it.told(), await noticesAbout(it.subject)], [1, false, []])
+    assert.ok(logged.mock.calls.some((call) => String(call.arguments[0]).startsWith('[cart] notice of an unknown payment failed: ')))
+    assert.deepEqual(await it.send(after(12)), { status: 404 })
+    assert.deepEqual([await it.told(), await noticesAbout(it.subject)], [true, await activeAdmins()])
+  })
+
+  await t.test('a notice that cannot be written does not stop the notices of the others', async (tt) => {
+    quiet(tt)
+    const admins = await activeAdmins()
+    for (const make of [flaggedCheckout, unknownPayment]) {
+      const [first, second] = [await make(), await make()]
+      await failingNotices({ containing: first.subject }, async () => {
+        assert.equal((await run(after(11))).failed, 1)
+      })
+      assert.deepEqual([await first.told(), await noticesAbout(first.subject)], [false, []])
+      assert.deepEqual([await second.told(), await noticesAbout(second.subject)], [true, admins])
+    }
   })
 })
