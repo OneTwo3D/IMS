@@ -16,7 +16,7 @@ import { postingIsOwed, reportPostingNotQueued } from '@/lib/domain/accounting/e
 import { recordAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { accountingPayloadKey } from '@/lib/accounting/payload-key'
 import { rateBinding, resolveSalesLineTaxType } from '@/lib/accounting/reverse-charge'
-import { COUPON_DISCOUNT_PAYLOAD_KEY, orderTakesCouponDiscountShape, readCouponDiscountShapeEffective, resolveOrderCouponShape } from '@/lib/domain/accounting/coupon-discount-shape'
+import { COUPON_DISCOUNT_PAYLOAD_KEY, orderTakesCouponDiscountShape, payloadHasCouponDiscountShape, readCouponDiscountShapeEffective, resolveOrderCouponShape } from '@/lib/domain/accounting/coupon-discount-shape'
 import { multiComponentTaxRateNames } from '@/lib/accounting/multi-component-warning'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { isStoredUntaxedFee } from '@/lib/domain/accounting/eu-vat-treatment'
@@ -264,10 +264,13 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   // The same rule as the importer's, decided when the invoice is first queued; a later build reads back what was decided.
   let couponShaped = updateCouponShape?.shape === 'new'
   if (firstWebshopInvoice) {
-    const rows = reader as unknown as Parameters<typeof resolveOrderCouponShape>[0]
-    const queued = await rows.accountingSyncLog.findFirst({ where: { type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: so.id }, select: { id: true } })
+    const queued = await reader.accountingSyncLog.findFirst({
+      where: { type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: so.id },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: { payload: true },
+    })
     couponShaped = queued
-      ? (await resolveOrderCouponShape(rows, so.id)).shape === 'new'
+      ? payloadHasCouponDiscountShape(queued.payload)
       : orderTakesCouponDiscountShape({
           effective: await readCouponDiscountShapeEffective(reader),
           discountAccount: settings.discountAccount,

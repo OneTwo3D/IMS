@@ -4,7 +4,6 @@ import test, { mock } from 'node:test'
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
 import { completionShop } from '../helpers/cart-completion-world'
 import type { QuoteSpec } from '../helpers/cart-order-fixtures'
-import { purge } from '../helpers/purge-rows'
 
 /**
  * THE ORDER AND FIRST SALES INVOICE OF A WEBSHOP CHECKOUT (lib/domain/cart/checkout/complete, lib/domain/sales/sales-invoice-queue) beside those of an
