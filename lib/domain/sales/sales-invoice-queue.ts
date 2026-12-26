@@ -23,7 +23,7 @@ import { EU_VAT_TREATMENT_PAYLOAD_KEY, isStoredUntaxedFee, type TreatablePayload
 import { currentRegimePolicy } from '@/lib/domain/accounting/eu-vat-regime-policy'
 import type { StoredEuVatRegimeBasis } from '@/lib/domain/accounting/eu-vat-regime-stamp'
 import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
-import { treatStampedOrderInvoice } from '@/lib/domain/sales/stamped-order-treatment'
+import { treatStampedOrderInvoice, treatmentSetupProblem } from '@/lib/domain/sales/stamped-order-treatment'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { usableStoredFxRate } from '@/lib/currencies/stored-document-rate'
 import { loadExportOrderZeroRate } from '@/lib/tax/export-order-zero-rate'
@@ -422,10 +422,10 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
       schemePostingTypeProblem: postingType ? await storedSchemePostingTypeProblem(postingType, new Date(), reader) : null,
       regimePolicy: await currentRegimePolicy(),
     })
-    // The treatment's lines and the poster's checks are Xero's: a document that needs them is not sent to another connector's books without them.
-    const refusal = treatment.kind !== 'untouched' && settings.connector !== 'xero'
-      ? new SalesInvoiceTreatmentRefusedError('the accounting connector in use is not Xero')
-      : treatment.kind === 'refused' ? new SalesInvoiceTreatmentRefusedError(treatment.reason, treatment.missing) : null
+    const wrongConnector = treatment.kind === 'untouched' ? null
+      : treatmentSetupProblem({ connector: settings.connector, scheme: null, markedFees: false, rounding: false, accounts: { ioss: null, ddp: null, fee: null, rounding: null }, postingTypeProblem: null })
+    const problem = wrongConnector ?? (treatment.kind === 'refused' ? treatment : null)
+    const refusal = problem ? new SalesInvoiceTreatmentRefusedError(problem.reason, problem.missing) : null
     if (refusal) {
       // Refused only where an invoice would be queued: with the type switched off nothing is queued and nothing is refused.
       if (settings.connector && await isAccountingSyncTypeEnabledFor(settings.connector, so.accountingInvoiceId ? 'SALES_INVOICE_UPDATE' : 'SALES_INVOICE')) throw refusal

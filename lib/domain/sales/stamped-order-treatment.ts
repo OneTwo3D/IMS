@@ -38,8 +38,8 @@ export type StampedOrderTreatmentArgs<P extends TreatablePayload> = {
   regimePolicy: RegimePolicy
 }
 
-/** The setting whose absence is the refusal, where that is what it is. */
-export type MissingTreatmentSetting = keyof EuVatTreatmentAccounts
+/** The setting whose absence is the refusal, where that is what it is: an account, or a posting type the stored Xero list cannot prove. */
+export type MissingTreatmentSetting = keyof EuVatTreatmentAccounts | 'posting_type'
 
 export type StampedOrderTreatment<P extends TreatablePayload> =
   | { kind: 'untouched' }
@@ -47,11 +47,11 @@ export type StampedOrderTreatment<P extends TreatablePayload> =
   | { kind: 'refused'; reason: string; missing?: MissingTreatmentSetting }
 
 /** The settings as the screen names them (Settings > Accounting). */
-export const TREATMENT_ACCOUNT_LABEL: Record<MissingTreatmentSetting, string> = {
+export const TREATMENT_ACCOUNT_LABEL: Record<keyof EuVatTreatmentAccounts, string> = {
   ioss: 'EU IOSS/VOEC VAT collected', ddp: 'EU DDP charges collected', fee: 'EU landed-cost fees', rounding: 'Rounding Difference',
 }
 
-const notSet = (setting: MissingTreatmentSetting) => ({
+const notSet = (setting: keyof EuVatTreatmentAccounts) => ({
   kind: 'refused' as const, missing: setting, reason: `the "${TREATMENT_ACCOUNT_LABEL[setting]}" account is not set in Settings > Accounting, so the invoice cannot be built`,
 })
 const refused = (reason: string) => ({ kind: 'refused' as const, reason })
@@ -61,6 +61,37 @@ const EDITED = 'the order has changed since its EU VAT treatment was recorded'
 function amount(value: unknown): Decimal | null {
   const text = String(value ?? '').trim()
   return /^-?\d+(\.\d+)?$/.test(text) ? toDecimal(text) : null
+}
+
+/** What an order's invoice needs from the settings before it can be treated. */
+export type TreatmentNeed = {
+  /** The accounting connector in use. */
+  connector: string | null
+  scheme: 'IOSS' | 'VOEC' | 'DDP' | null
+  /** The order has a landed-cost fee line. */
+  markedFees: boolean
+  /** A rounding account is asked for: known only once the document is built, so a checkout asks for it beforehand where the lines are re-typed. */
+  rounding: boolean
+  accounts: EuVatTreatmentAccounts
+  /** Why the scheme's posting type cannot be relied on (`storedSchemePostingTypeProblem`), or null. */
+  postingTypeProblem: string | null
+}
+
+/**
+ * ARE THE CONNECTOR, THE ACCOUNTS AND THE POSTING TYPE THERE? One answer for the checkout, which asks before anything is paid, and for the invoice built in the
+ * transaction that makes the order (`treatStampedOrderInvoice` and the queue).
+ */
+export function treatmentSetupProblem(need: TreatmentNeed): { reason: string; missing?: MissingTreatmentSetting } | null {
+  // The treatment's lines and the poster's checks are Xero's: a document that needs them is not sent to another connector's books without them.
+  if (need.connector !== 'xero') return { reason: 'the accounting connector in use is not Xero' }
+  if (need.scheme !== null) {
+    const setting = need.scheme === 'DDP' ? 'ddp' : 'ioss'
+    if (blank(need.accounts[setting])) return notSet(setting)
+  }
+  if (need.markedFees && blank(need.accounts.fee)) return notSet('fee')
+  if (need.rounding && blank(need.accounts.rounding)) return notSet('rounding')
+  if (need.scheme !== null && need.postingTypeProblem !== null) return { reason: need.postingTypeProblem, missing: 'posting_type' }
+  return null
 }
 
 /** The percentage of the VAT line's text: only where every taxed line of the order is on one rate and the order stores it. */
@@ -104,9 +135,11 @@ function storedRoute<P extends TreatablePayload>(args: StampedOrderTreatmentArgs
   const vat = amount(scheme?.vatTotal)
   if (basis.outcome !== 'SCHEME' || stamp.regime === null || blank(stamp.vatAccount) || vat === null || blank(scheme?.destination) || blank(scheme?.schemePostingTaxType)) return unreadable
   if (!tax.eq(vat)) return refused(`${EDITED}: the VAT collected was ${scheme!.vatTotal} and the order now carries ${args.orderTax}`)
+  // The connector is the queue's question: the treatment itself is pure and is asked about a Xero document.
+  const problem = treatmentSetupProblem({ connector: 'xero', scheme: stamp.regime, markedFees: false, rounding: false, accounts: args.accounts, postingTypeProblem: args.schemePostingTypeProblem })
+  if (problem) return { kind: 'refused', ...problem }
   const setting = stamp.regime === 'DDP' ? 'ddp' : 'ioss'
   const configured = args.accounts[setting]
-  if (blank(configured)) return notSet(setting)
   if (configured!.trim() !== stamp.vatAccount!.trim()) {
     return refused(`the order's VAT was recorded for account ${stamp.vatAccount}, and the "${TREATMENT_ACCOUNT_LABEL[setting]}" setting now names ${configured}`)
   }
@@ -128,7 +161,8 @@ export function treatStampedOrderInvoice<P extends TreatablePayload>(args: Stamp
   const markedFees = lineKinds.includes('marked-fee')
   // An order outside the scheme with no landed-cost fee is posted exactly as it was built.
   if (route.kind === 'none' && !markedFees) return { kind: 'untouched' }
-  if (markedFees && blank(args.accounts.fee)) return notSet('fee')
+  const feeProblem = treatmentSetupProblem({ connector: 'xero', scheme: null, markedFees, rounding: false, accounts: args.accounts, postingTypeProblem: null })
+  if (feeProblem) return { kind: 'refused', ...feeProblem }
   const giftCards = new Set(args.basis!.giftCardProductIds ?? [])
   const apply = (roundingAccount: string | null) => applyEuVatTreatment(args.payload, {
     route, lineKinds, feeAccount: args.accounts.fee, roundingAccount, orderTotal: args.orderTotal,

@@ -15,7 +15,7 @@ import { mintCommittedDocumentNumber, retryWhenNumberTaken } from '@/lib/domain/
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { allocateNewOrder, createSalesOrderInTx, ORDER_TX_OPTIONS } from '@/lib/domain/sales/order-creation'
 import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
-import { SalesInvoiceDoesNotReconcileError, SalesInvoiceExtraNotMappedError, SalesInvoiceNotQueuedError } from '@/lib/domain/sales/sales-invoice-reconciliation'
+import { SalesInvoiceDoesNotReconcileError, SalesInvoiceExtraNotMappedError, SalesInvoiceNotQueuedError, SalesInvoiceTreatmentRefusedError } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import { queueSalesInvoiceForOrder } from '@/lib/domain/sales/sales-invoice-queue'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
@@ -386,10 +386,17 @@ class UnreadableInput extends Error {
 }
 
 /** A code for staff, never the error's text: it may name the person. */
+/** The setting an order's invoice was refused for, as staff are told of it. */
+const SETUP_CODES: Record<NonNullable<SalesInvoiceTreatmentRefusedError['missing']>, CheckoutCode> = {
+  ioss: 'invoice_vat_account_missing', ddp: 'invoice_vat_account_missing', fee: 'invoice_fee_account_missing', rounding: 'invoice_rounding_account_missing',
+  posting_type: 'invoice_tax_type_unproven',
+}
+
 function failureCode(error: unknown): CheckoutCode {
   if (error instanceof UnreadableInput) return 'frozen_input_unreadable'
   if (error instanceof RegimeDisagrees) return 'regime_disagrees'
   if (error instanceof CustomerAnonymisedError) return 'customer_erased'
+  if (error instanceof SalesInvoiceTreatmentRefusedError && error.missing) return SETUP_CODES[error.missing]
   if (error instanceof SalesInvoiceDoesNotReconcileError || error instanceof SalesInvoiceExtraNotMappedError || error instanceof SalesInvoiceNotQueuedError) return 'invoice_not_queued'
   return 'completion_failed'
 }
@@ -403,7 +410,11 @@ export function errorKind(error: unknown): string {
 }
 
 /** Failures that no later try can heal without a person: for staff from the first one. */
-const FLAGGED_AT_ONCE: readonly string[] = ['frozen_input_unreadable', 'customer_erased', 'regime_disagrees'] satisfies CheckoutCode[]
+const FLAGGED_AT_ONCE: readonly string[] = [
+  'frozen_input_unreadable', 'customer_erased', 'regime_disagrees',
+  // No try heals a setting that is not there; a stale Xero tax-rate list can heal, so that one is left to the recovery job.
+  'invoice_vat_account_missing', 'invoice_fee_account_missing', 'invoice_rounding_account_missing',
+] satisfies CheckoutCode[]
 
 /**
  * Counted on the checkout, which stays PAID, to be tried again after the next step of RECOVERY_BACKOFF_MINUTES. At most one failure is counted in

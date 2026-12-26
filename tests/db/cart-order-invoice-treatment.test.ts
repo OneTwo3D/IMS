@@ -50,8 +50,8 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
   const options = (over: Partial<DepsOptions> = {}): DepsOptions => ({ overrides: { dutyConfig: DUTY_CONFIG, euFeeConfig: {}, duty: DUTY }, ...over })
 
   type Spec = { country: string; items?: Array<{ price?: string; product?: object; virtual?: boolean; quantity?: number }>; patch?: object; deps?: Partial<DepsOptions> }
-  /** A basket to the country, priced, its checkout started and paid. */
-  async function paid({ country, items = [{}], patch = {}, deps: over = {} }: Spec) {
+  /** A basket to the country, priced, and its checkout asked for. */
+  async function start({ country, items = [{}], patch = {}, deps: over = {} }: Spec) {
     const bought = []
     for (const spec of items) bought.push({ ...(await item(spec.price ?? '10.00', spec.virtual ? 0 : 1000, spec.product ?? {})), virtual: spec.virtual, quantity: spec.quantity ?? 1 })
     const cart = await basket(bought.map((p) => ({ productId: p.id, quantity: p.quantity })), { shipTo: address(country), contact: { name: 'Zebediah Quillfeather', email: world.email(), phone: null }, ...patch })
@@ -62,6 +62,11 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     const priced = await quote(cartToQuoteInput(cart.view, now), using)
     assert.equal(priced.status, 'complete', JSON.stringify(priced))
     const started = await startCheckout({ cartId: cart.id, owner: cart.owner, expectedTotal: (priced as { amountDue: string }).amountDue, expectedCurrency: 'GBP', deps: using, now })
+    return { cart, bought, started }
+  }
+  /** As above, started and paid. */
+  async function paid(spec: Spec) {
+    const { cart, bought, started } = await start(spec)
     assert.ok(started.ok, JSON.stringify(started))
     const provider = world.provider() as unknown as import('@/lib/domain/cart/providers/payment').PaymentProvider
     const result = await payCheckout({ checkoutId: started.checkout.id, owner: cart.owner, returnUrl: null, now: new Date(), provider })
@@ -187,11 +192,89 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     }
   }
 
-  await t.test('an invoice that cannot be treated rolls the order back: the checkout stays paid', async () => {
-    const out = await completedWithout({ country: 'DE', items: [{ price: '200.00' }] }, 'xero_eu_fee_account', null)
-    assert.equal(out.result.ok, false, JSON.stringify(out.result))
-    assert.deepEqual(out.after, out.before)
-    assert.deepEqual([out.checkout.status, out.checkout.salesOrderId], ['PAID', null])
+  await t.test('a setting that went after payment: the order is rolled back, the checkout stays paid under a code that names it, and the next try heals it', async () => {
+    const cases: Array<[Spec, string, string, boolean]> = [
+      [{ country: 'DE', items: [{ price: '200.00' }] }, 'xero_eu_fee_account', 'invoice_fee_account_missing', true],
+      [{ country: 'DE' }, 'xero_eu_vat_ioss_account', 'regime_disagrees', true],
+    ]
+    for (const [spec, key, code, flagged] of cases) {
+      const out = await completedWithout(spec, key, null)
+      assert.equal(out.result.ok, false, JSON.stringify(out.result))
+      assert.deepEqual(out.after, out.before)
+      assert.deepEqual([out.checkout.status, out.checkout.salesOrderId, out.checkout.lastErrorCode, out.checkout.needsAttentionAt !== null], ['PAID', null, code, flagged])
+      // The setting is back: trying again makes the order and its one invoice.
+      const again = await completeCheckout(out.checkout.id, new Date(Date.now() + 100 * 3_600_000))
+      assert.ok(again.ok, JSON.stringify([again, (await row(out.checkout.id)).lastErrorCode]))
+      assert.equal((await invoices(again.orderId)).length, 1)
+    }
+  })
+
+  await t.test('a Xero tax-rate list that can prove nothing: the order waits, unflagged, for the next try', async () => {
+    const checkout = await paid({ country: 'DE' })
+    const type = await db.xeroTaxRate.findFirstOrThrow({ where: { taxType: 'ZERORATEDOUTPUT' } })
+    await db.xeroTaxRate.update({ where: { id: type.id }, data: { status: 'ARCHIVED' } })
+    try {
+      const result = await completeCheckout(checkout.id, new Date(), { provider: checkout.provider })
+      assert.equal(result.ok, false)
+      const after = await row(checkout.id)
+      assert.deepEqual([after.status, after.lastErrorCode, after.needsAttentionAt], ['PAID', 'invoice_tax_type_unproven', null])
+    } finally {
+      await db.xeroTaxRate.update({ where: { id: type.id }, data: { status: 'ACTIVE' } })
+    }
+    const again = await completeCheckout(checkout.id, new Date(Date.now() + 100 * 3_600_000), { provider: checkout.provider })
+    assert.ok(again.ok, JSON.stringify(again))
+  })
+
+  /** A start asked with a setting taken away: what it answers and what it wrote. */
+  async function startedWithout(spec: Spec, change: () => Promise<() => Promise<unknown>>) {
+    const restore = await change()
+    try {
+      const before = await db.cartCheckout.count()
+      const { started } = await start(spec)
+      return { started, wrote: (await db.cartCheckout.count()) - before }
+    } finally {
+      await restore()
+    }
+  }
+  const without = (key: string) => async () => {
+    const was = await db.setting.findUniqueOrThrow({ where: { key } })
+    await db.setting.update({ where: { key }, data: { value: '' } })
+    return () => db.setting.update({ where: { key }, data: { value: was.value } })
+  }
+  const archivedType = async () => {
+    const type = await db.xeroTaxRate.findFirstOrThrow({ where: { taxType: 'ZERORATEDOUTPUT' } })
+    await db.xeroTaxRate.update({ where: { id: type.id }, data: { status: 'ARCHIVED' } })
+    return () => db.xeroTaxRate.update({ where: { id: type.id }, data: { status: 'ACTIVE' } })
+  }
+
+  await t.test('the start refuses what the invoice would refuse, before anything is paid', async () => {
+    const cases: Array<[string, Spec, () => Promise<() => Promise<unknown>>, string]> = [
+      ['DDP without the fee account', { country: 'DE', items: [{ price: '200.00' }] }, without('xero_eu_fee_account'), 'invoice_setup_fee'],
+      ['IOSS without the rounding account', { country: 'DE' }, without('xero_rounding_difference_account'), 'invoice_setup_rounding'],
+      ['a business sale without the rounding account', { country: 'DE', ...business('DE123456789') }, without('xero_rounding_difference_account'), 'invoice_setup_rounding'],
+      ['IOSS on a type Xero has archived', { country: 'DE' }, archivedType, 'invoice_setup_posting_type'],
+    ]
+    for (const [name, spec, change, code] of cases) {
+      await db.activityLog.deleteMany({ where: { action: 'cart_checkout_not_started_vat' } })
+      const out = await startedWithout(spec, change)
+      assert.deepEqual([out.started.ok, out.started.ok ? null : out.started.code, out.wrote], [false, 'cross_border_not_supported', 0], name)
+      const told = await db.activityLog.findMany({ where: { action: 'cart_checkout_not_started_vat' } })
+      assert.deepEqual(told.map((entry) => (entry.metadata as { code?: string }).code), [code], name)
+    }
+    await db.activityLog.deleteMany({ where: { action: 'cart_checkout_not_started_vat' } })
+  })
+
+  await t.test('a domestic basket, and any basket while no sales invoice is queued, starts without them', async () => {
+    for (const [spec, key] of [[{ country: 'GB' }, 'xero_eu_fee_account'], [{ country: 'GB' }, 'xero_rounding_difference_account']] as const) {
+      const out = await startedWithout(spec, without(key))
+      assert.ok(out.started.ok, JSON.stringify(out.started))
+    }
+    const off = await startedWithout({ country: 'DE' }, async () => {
+      const restoreRounding = await without('xero_rounding_difference_account')()
+      await db.setting.update({ where: { key: 'xero_sync_sales_invoice' }, data: { value: 'off' } })
+      return async () => { await db.setting.update({ where: { key: 'xero_sync_sales_invoice' }, data: { value: 'submitted' } }); await restoreRounding() }
+    })
+    assert.ok(off.started.ok, JSON.stringify(off.started))
   })
 
   await t.test('with the sales invoice switched off nothing is queued and nothing is refused', async () => {

@@ -1,7 +1,10 @@
 import type { Prisma } from '@/app/generated/prisma/client'
+import { getAccountingSettings, isAccountingSyncTypeEnabledFor } from '@/lib/accounting'
+import { storedSchemePostingTypeProblem } from '@/lib/connectors/xero/scheme-posting-check'
 import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
-import { resolveEuVatRegime } from '@/lib/domain/accounting/eu-vat-regime'
+import { resolveEuVatRegime, type EuVatRegimeDecision } from '@/lib/domain/accounting/eu-vat-regime'
+import { treatmentSetupProblem } from '@/lib/domain/sales/stamped-order-treatment'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { cartToQuoteInput, lockCart, readCart, type CartOwner, type CartView } from '../basket/service'
 import type { BalanceLedger } from '../providers/balance-ledger'
@@ -12,7 +15,7 @@ import type { CompleteQuote, Money, Quote, QuoteFacts } from '../quote/types'
 import { STOCK_HOLD_MINUTES } from '../settings'
 import { availableForBaskets, checkoutInQuestion, endCheckout, heldProducts, LIVE_CHECKOUT_STATUSES, lockHeldProducts, lockLiveCheckouts } from './holds'
 import { acceptedBusinessId } from '../quote/displayed-subtotal'
-import { readRateMappings, readRegimeAccounts } from './regime-facts'
+import { readRateMappings, regimeAccountsOf } from './regime-facts'
 import { regimeAgreesWithQuote, regimeInputFromQuote } from './regime-input'
 import { checkoutSupport, frozenInputOf, type CheckoutRefusal, type CheckoutRefusalDetails, type FrozenInput } from './support'
 
@@ -116,7 +119,7 @@ async function recordStartRefusal(quote: CompleteQuote, code: string, reason: st
     if (told) return
     await logActivity({
       userId: null, entityType: 'SYSTEM', entityId: key, action: START_REFUSED_ACTION, tag: 'sales', level: 'WARNING',
-      description: `The webshop does not start checkouts that the VAT rules do not agree with: ${reason}`,
+      description: `The webshop does not start checkouts that the VAT rules or the invoice settings do not allow: ${reason}`,
       metadata: { scheme: quote.treatment!.scheme, code, reason },
     })
   } catch (error) {
@@ -125,18 +128,37 @@ async function recordStartRefusal(quote: CompleteQuote, code: string, reason: st
 }
 
 /**
+ * What the order's invoice will need to be treated, asked before anything is paid: the accounts and, for a scheme, the posting type, by the same check the
+ * invoice itself is held to. Nothing is read for a basket whose invoice is not treated, and nothing is asked where no sales invoice would be queued.
+ */
+async function invoiceSetup(priced: CompleteQuote, decision: Extract<EuVatRegimeDecision, { kind: 'SCHEME' | 'SKIP' }>, settings: Awaited<ReturnType<typeof getAccountingSettings>>) {
+  const scheme = decision.kind === 'SCHEME' ? decision.regime : null
+  const retyped = scheme !== null || (decision.kind === 'SKIP' && decision.vatExemptB2b)
+  const markedFees = priced.fees.length > 0
+  if (!retyped && !markedFees) return null
+  if (!settings.syncEnabled || !settings.connector || !(await isAccountingSyncTypeEnabledFor(settings.connector, 'SALES_INVOICE'))) return null
+  return treatmentSetupProblem({
+    connector: settings.connector, scheme, markedFees, rounding: retyped,
+    accounts: { ioss: settings.euVatIossAccount || null, ddp: settings.euVatDdpAccount || null, fee: settings.euFeeAccount || null, rounding: settings.roundingDifferenceAccount || null },
+    postingTypeProblem: decision.kind === 'SCHEME' ? await storedSchemePostingTypeProblem(decision.schemePostingTaxType, new Date()) : null,
+  })
+}
+
+/**
  * The order's VAT decision, asked now of what would be frozen: a scheme the VAT rules would not answer at completion is refused before anything is
  * paid. No checkout is written; staff find the reason in the activity log.
  */
 async function schemeSupport(priced: CompleteQuote, input: FrozenInput): Promise<StartRefusal | null> {
   const treatment = priced.treatment! // a complete quote has one
-  const [rates, accounts] = await Promise.all([readRateMappings(db, priced), readRegimeAccounts()])
-  const decision = resolveEuVatRegime(regimeInputFromQuote({ quote: priced, input, rates, accounts }))
+  const [rates, settings] = await Promise.all([readRateMappings(db, priced), getAccountingSettings()])
+  const decision = resolveEuVatRegime(regimeInputFromQuote({ quote: priced, input, rates, accounts: regimeAccountsOf(settings) }))
   const agreement = regimeAgreesWithQuote(decision, priced, rates)
-  if (agreement.ok) return null
-  const { code } = agreement
-  console.warn(`[cart] a checkout was not started: the VAT rules do not agree with its quote (${code})`)
-  await recordStartRefusal(priced, code, agreement.reason)
+  // The agreement check answers a refusal of the VAT rules, so an agreed one is a scheme or a skip.
+  const problem = agreement.ok ? await invoiceSetup(priced, decision as Extract<EuVatRegimeDecision, { kind: 'SCHEME' | 'SKIP' }>, settings) : null
+  if (agreement.ok && !problem) return null
+  const { code, reason } = agreement.ok ? { code: `invoice_setup_${problem!.missing ?? 'connector'}`, reason: problem!.reason } : agreement
+  console.warn(`[cart] a checkout was not started: ${agreement.ok ? 'its invoice could not be built' : 'the VAT rules do not agree with its quote'} (${code})`)
+  await recordStartRefusal(priced, code, reason)
   return {
     ok: false, code: 'cross_border_not_supported',
     // A domestic basket is stopped by how its rate is set up, which the shopper is told nothing about.

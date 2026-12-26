@@ -175,7 +175,7 @@ export class SalesInvoiceNotQueuedError extends Error {
  * never queued without it. A subclass of the not-queued refusal, so every caller that refuses a declined invoice refuses this. `missing` names the setting where one is the cause.
  */
 export class SalesInvoiceTreatmentRefusedError extends SalesInvoiceNotQueuedError {
-  constructor(reason: string, public readonly missing?: 'ioss' | 'ddp' | 'fee' | 'rounding') {
+  constructor(reason: string, public readonly missing?: 'ioss' | 'ddp' | 'fee' | 'rounding' | 'posting_type') {
     super(reason)
     this.message = `The sales invoice of this order needs its EU VAT treatment and cannot be built with it: ${reason}. Nothing was saved.`
     this.name = 'SalesInvoiceTreatmentRefusedError'

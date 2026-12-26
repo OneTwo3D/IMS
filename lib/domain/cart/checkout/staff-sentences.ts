@@ -64,6 +64,22 @@ export const STAFF_SENTENCES: Record<CheckoutCode, Sentence> = {
     text: 'The order could not be made, because its invoice did not add up or an accounting setting is missing. Trying again can help once that is put right.',
     retry: true,
   },
+  invoice_vat_account_missing: {
+    text: 'The order could not be made: the account for the VAT collected on EU sales is not set (EU IOSS/VOEC VAT collected, or EU DDP charges collected, under Sync, Xero, Accounts). Set it, then try again.',
+    retry: true,
+  },
+  invoice_fee_account_missing: {
+    text: 'The order could not be made: the account for duty and handling fees is not set (EU landed-cost fees, under Sync, Xero, Accounts). Set it, then try again.',
+    retry: true,
+  },
+  invoice_rounding_account_missing: {
+    text: 'The order could not be made: the account for rounding pennies is not set (Rounding Difference, under Sync, Xero, Accounts). Set it, then try again.',
+    retry: true,
+  },
+  invoice_tax_type_unproven: {
+    text: 'The order could not be made: IMS cannot show that the tax type for EU sales is active in Xero and adds no tax. IMS tries again by itself. If it goes on, check the tax type in Xero and that IMS has read the Xero tax rates today.',
+    retry: true,
+  },
   completion_failed: { text: 'The order could not be made. Trying again can help.', retry: true },
   regime_disagrees: {
     text: 'The order could not be made: its VAT scheme does not come out as it was priced, which can be a changed tax rate or a missing VAT account. Trying again can help once that is put right.',
