@@ -76,7 +76,7 @@ const ROW_SELECT = {
   order: {
     select: {
       id: true, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true,
-      totalForeign: true, taxForeign: true, shippingForeign: true, taxRatePercent: true,
+      totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true, taxRatePercent: true,
     },
   },
   lines: {

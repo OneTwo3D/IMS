@@ -27,6 +27,8 @@ export type MoneyOrder = {
   taxRatePercent: DecimalInput | null
   /** The VAT on all the order's lines, to find the VAT charged on shipping. */
   linesTaxForeign: DecimalInput
+  /** The order-level discount. Its VAT is inside `taxForeign`, so with one the rest after the lines is not shipping VAT. */
+  discountAmount: DecimalInput
 }
 
 export type CaseMoney = { lines: Decimal[]; amounts: Decimal[]; total: Decimal }
@@ -55,9 +57,10 @@ export function returnCaseMoney(lines: readonly MoneyLine[], amounts: readonly M
   })
   const shipping = toDecimal(order.shippingForeign)
   const shippingTax = toDecimal(order.taxForeign).sub(toDecimal(order.linesTaxForeign))
-  const shippingRate = shipping.gt(0) && shippingTax.gte(0) && shippingTax.lte(shipping)
-    ? shippingTax.div(shipping)
-    : toDecimal(order.taxRatePercent ?? 0)
+  const readable = toDecimal(order.discountAmount).isZero() && shipping.gt(0) && shippingTax.gte(0) && shippingTax.lte(shipping)
+  // Otherwise the order's own rate, which is what shipping is charged at; an order without VAT has none on shipping either.
+  const shippingRate = readable ? shippingTax.div(shipping)
+    : toDecimal(order.taxForeign).isZero() ? ZERO : toDecimal(order.taxRatePercent ?? 0)
   const amountGross = amounts.map((amount) => {
     const rate = amount.kind === 'SHIPPING' ? shippingRate
       : amount.kind === 'FEE' && amount.feeLine ? rateOf(amount.feeLine.taxForeign, amount.feeLine.totalForeign)

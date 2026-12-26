@@ -4,7 +4,7 @@ import test from 'node:test'
 
 import { toDecimal } from '../../lib/domain/math/decimal.ts'
 import { availableReturnCaseActions, returnCaseActionPermission, type CaseActionFacts } from '../../lib/domain/returns/access.ts'
-import { caseAmountShown } from '../../lib/domain/returns/amounts.ts'
+import { caseAmountShown, returnCaseMoney } from '../../lib/domain/returns/amounts.ts'
 import { approvalFormLines, approvalPayload } from '../../lib/domain/returns/approval-form.ts'
 import { dayStart, nextDayStart, todayStart } from '../../lib/domain/returns/dates.ts'
 import { LATE_LIMIT_SETTING_KEYS } from '../../lib/domain/returns/late-limits.ts'
@@ -120,4 +120,19 @@ test('the three late limits are registered settings with the defaults the reader
     for (const bad of ['0', '-1', '1.5', '1000', ' 3', '']) assert.equal(validateSwitchValue(definition, bad).ok, false, `${key} ${bad}`)
     assert.equal(effectiveValue(definition, 'x'), definition.defaultValue)
   }
+})
+
+test('shipping on a case carries the VAT of the shipping, also where an order discount took VAT off the total', () => {
+  const shippingGross = (order: { taxForeign: string; discountAmount: string }) => returnCaseMoney(
+    [],
+    [{ kind: 'SHIPPING', agreedNet: '10' }],
+    { totalForeign: '120', shippingForeign: '10', linesTaxForeign: '20', taxRatePercent: '0.2', ...order },
+  ).total.toFixed(2)
+  assert.equal(shippingGross({ taxForeign: '22', discountAmount: '0' }), '12.00')
+  // Lines 20 + shipping 2 - discount 2: the rest after the lines is 0, but the shipping was charged at 20%.
+  assert.equal(shippingGross({ taxForeign: '20', discountAmount: '12' }), '12.00')
+  assert.equal(shippingGross({ taxForeign: '21', discountAmount: '6' }), '12.00')
+  // Shipping without VAT on an order with VAT on its goods, and an order without VAT at all.
+  assert.equal(shippingGross({ taxForeign: '20', discountAmount: '0' }), '10.00')
+  assert.equal(shippingGross({ taxForeign: '0', discountAmount: '12' }), '10.00')
 })

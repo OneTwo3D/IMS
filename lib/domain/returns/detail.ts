@@ -24,7 +24,7 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
       order: {
         select: {
           id: true, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true, erasedAt: true,
-          totalForeign: true, taxForeign: true, shippingForeign: true, taxRatePercent: true,
+          totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true, taxRatePercent: true,
           shoppingLinks: { select: { id: true } },
           lines: { select: { id: true, sku: true, description: true, taxForeign: true, externalFeeItemId: true, wclcFeeKind: true } },
         },
