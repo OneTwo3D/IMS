@@ -172,8 +172,13 @@ export async function cancelPurchaseOrderService(
           reference: existing.reference,
         }
       }
+      // A freight order is marked received as soon as its goods are all in (linked-freight-receipt.ts), which can be the moment it is
+      // sent. That must not take away the way to undo a wrong one: with no bill and no posted credit note there is nothing in the
+      // ledger of its own, and the cancel below takes its cost back out of the goods.
+      const receivedFreightWithNothingPosted = existing.type === 'FREIGHT' && existing.status === 'RECEIVED'
+        && existing.invoices.length === 0 && existing.supplierCreditNotes.length === 0
       const transition = validatePurchaseOrderStatusTransition(existing.status, 'CANCELLED')
-      if (!transition.success) throw new Error(transition.error)
+      if (!transition.success && !receivedFreightWithNothingPosted) throw new Error(transition.error)
 
       // audit-g5u2.4: allow cancelling a FREIGHT PO whose bills are EACH fully offset
       // by POSTED supplier credit notes linked to that bill; otherwise the gate blocks.

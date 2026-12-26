@@ -51,7 +51,7 @@ import { getTrackingUrl } from '@/lib/tracking'
 import { buildRfqMailtoLink } from '@/lib/domain/purchasing/rfq-mailto'
 import type { AccountingBankAccount } from '@/lib/accounting'
 import type { RejectedAccountingDocumentUpdateWarning } from '@/lib/domain/accounting/rejected-sync-warnings'
-import { purchaseBillDialogCap, purchaseBillQtyCap } from '@/lib/domain/purchasing/bill-dialog-cap'
+import { purchaseBillDialogCap, purchaseBillEditMaxQty } from '@/lib/domain/purchasing/bill-dialog-cap'
 import type { PurchaseOrderOverBillingSummary } from '@/lib/domain/purchasing/purchasing-reversal-alerts'
 import type { PrepaidReconciliationSummary } from '@/lib/domain/purchasing/prepaid-reconciliation'
 import type { SupplierRow } from '@/app/actions/suppliers'
@@ -1369,10 +1369,7 @@ function EditBillDialog({
       .map((line) => {
         const poLine = po.lines.find((pl) => pl.id === line.poLineId)
         if (!poLine) return [line.poLineId as string, line.qtyBilled]
-        const capTotal = purchaseBillQtyCap(poLine, poLine.qtyBilled, po.supplierPrepaid)
-        const billedOnOtherInvoices = poLine.qtyBilled - line.qtyBilled
-        const policyAllowed = Math.max(0, capTotal - billedOnOtherInvoices)
-        return [line.poLineId as string, Math.min(poLine.qty - billedOnOtherInvoices, Math.max(policyAllowed, line.qtyBilled))]
+        return [line.poLineId as string, purchaseBillEditMaxQty(poLine, line.qtyBilled, po.supplierPrepaid)]
       }),
   )
 
@@ -2232,6 +2229,8 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
   const hasBillableItems = hasBillableProduct || hasBillableCost
   const canBill = ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'RECEIVED', 'PARTIALLY_RETURNED', 'CLOSED'].includes(po.status) && hasBillableItems
   const canCancel = ['DRAFT', 'RFQ_SENT', 'QUOTE_RECEIVED', 'PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'PARTIALLY_RETURNED'].includes(po.status)
+    // A freight order that shows Received only because its goods are in, with nothing billed or credited, can still be cancelled.
+    || (po.type === 'FREIGHT' && po.status === 'RECEIVED' && po.invoices.length === 0 && !po.supplierCreditNotes.some((cn) => cn.status === 'POSTED'))
   const arrivedQtyTotal = po.lines.reduce((sum, l) => sum + l.qtyArrived, 0)
   const orderedQtyTotal = po.lines.reduce((sum, l) => sum + l.qty, 0)
   const closedShort = po.status === 'CLOSED' && arrivedQtyTotal > 0 && po.lines.some((l) => l.qtyNotArrived > 0.0001)

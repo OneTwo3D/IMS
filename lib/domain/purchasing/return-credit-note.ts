@@ -122,6 +122,10 @@ export function computeReturnCreditNoteDraft(input: {
    * so what is covered cannot be told. Omitted: no units are worked out.
    */
   coveredUnits?: ReadonlyMap<string, number> | null
+  /** The units the earlier return credits that do record them cover, whether or not all of them do. */
+  knownCreditedUnits?: ReadonlyMap<string, number>
+  /** The order lines of the return being credited. */
+  currentLineIds?: ReadonlySet<string>
 }): ReturnCreditNoteComputation {
   if (input.bills.length === 0) return { draft: null, suppressedForeign: 0 }
 
@@ -144,26 +148,54 @@ export function computeReturnCreditNoteDraft(input: {
     }
   }
 
-  // Total NET foreign value over-billed across the PO, and the set of bills that
-  // contributed to an over-billed line.
-  let overBilledNetForeign = toDecimal(0)
-  const contributingBillIds = new Set<string>()
-  const newUnits: Record<string, string> = {}
-  for (const [poLineId, billed] of billedByLine) {
-    if (billed.qty.lte(0)) continue
+  // Per line: how far it is billed beyond what is kept, and how much of that is units that went back for credit.
+  const over = [...billedByLine].flatMap(([poLineId, billed]) => {
+    if (billed.qty.lte(0)) return []
     const netReceived = netReceivedByLine.get(poLineId) ?? toDecimal(0)
     const overBilledQty = subtractMoney(billed.qty, netReceived)
-    if (overBilledQty.lte(0)) continue
     const poLine = input.poLines.find((l) => l.poLineId === poLineId)
-    if (input.coveredUnits && poLine) {
-      // Only units that went back for credit: a bill ahead of receipt is over-billed by units that never left.
-      const creditable = purchaseOrderLineCreditableReturnedQty({ qtyReturned: toDecimal(poLine.qtyReturned), qtyReopened: poLine.qtyReopened })
-      const units = subtractMoney(overBilledQty.gt(creditable) ? creditable : overBilledQty, input.coveredUnits.get(poLineId) ?? 0)
-      if (units.gt(0)) newUnits[poLineId] = roundQuantity(units, 4).toString()
+    const creditable = poLine
+      ? purchaseOrderLineCreditableReturnedQty({ qtyReturned: toDecimal(poLine.qtyReturned), qtyReopened: poLine.qtyReopened })
+      : toDecimal(0)
+    return [{ poLineId, billed, overBilledQty, creditable, avgNetUnitForeign: billed.netForeign.div(billed.qty) }]
+  })
+
+  /**
+   * BY UNITS: when every earlier return credit says which units it paid for, and no line is billed ahead of what went back (a bill before
+   * receipt), this credit is for exactly the returned, over-billed units not yet paid for, line by line, at the price they were billed at.
+   * Nothing is subtracted in money, so what was credited for one line never comes off another.
+   */
+  const byUnits = !!input.coveredUnits && over.every((l) => l.overBilledQty.lte(l.creditable))
+  const newUnits: Record<string, string> = {}
+  if (input.coveredUnits) {
+    for (const l of over) {
+      const units = subtractMoney(l.overBilledQty.gt(l.creditable) ? l.creditable : l.overBilledQty, input.coveredUnits.get(l.poLineId) ?? 0)
+      if (units.gt(0)) newUnits[l.poLineId] = roundQuantity(units, 4).toString()
     }
-    const avgNetUnitForeign = billed.netForeign.div(billed.qty)
-    overBilledNetForeign = addMoney(overBilledNetForeign, multiplyMoney(overBilledQty, avgNetUnitForeign))
-    for (const billId of billed.billIds) contributingBillIds.add(billId)
+  }
+
+  let chosen = over.flatMap((l) => {
+    if (byUnits) return newUnits[l.poLineId] ? [{ ...l, qty: toDecimal(newUnits[l.poLineId]!) }] : []
+    // Otherwise: the whole over-billed value, less the earlier return credits (below). A unit already paid for by a credit still counts
+    // here after it has been billed again, or that credit's money would come off other lines.
+    const paid = toDecimal(input.knownCreditedUnits?.get(l.poLineId) ?? 0)
+    const qty = paid.gt(l.overBilledQty) ? paid : l.overBilledQty
+    return qty.gt(0) ? [{ ...l, qty }] : []
+  })
+  // By units, a line this return did not touch (still unpaid from an earlier one) joins only on the same bill, so it cannot stop
+  // this return's own credit.
+  if (byUnits && input.currentLineIds) {
+    const current = chosen.filter((l) => input.currentLineIds!.has(l.poLineId))
+    const bills = new Set(current.flatMap((l) => [...l.billed.billIds]))
+    if (bills.size > 0) chosen = chosen.filter((l) => input.currentLineIds!.has(l.poLineId) || [...l.billed.billIds].every((id) => bills.has(id)))
+    for (const poLineId of Object.keys(newUnits)) if (!chosen.some((l) => l.poLineId === poLineId)) delete newUnits[poLineId]
+  }
+
+  let overBilledNetForeign = toDecimal(0)
+  const contributingBillIds = new Set<string>()
+  for (const l of chosen) {
+    overBilledNetForeign = addMoney(overBilledNetForeign, multiplyMoney(l.qty, l.avgNetUnitForeign))
+    for (const billId of l.billed.billIds) contributingBillIds.add(billId)
   }
   if (overBilledNetForeign.lte(EPSILON)) return { draft: null, suppressedForeign: 0 }
 
@@ -183,13 +215,18 @@ export function computeReturnCreditNoteDraft(input: {
   const grossUpRatio = subtotal.gt(0) ? grossTotal.div(subtotal) : toDecimal(1)
   const overBilledGrossForeign = multiplyMoney(overBilledNetForeign, grossUpRatio)
 
-  // The cumulative RETURN credit this bill should carry = the over-billed gross,
-  // capped at the bill's own gross total (can't credit more than the bill). The
-  // amount to record NOW tops that up over prior RETURN credits only — manual
-  // allowances must NOT reduce what the return warrants, otherwise a manual
-  // credit silently suppresses the return credit (the bug this fixes).
+  // By units, the gross above is for units not yet paid for: it IS the amount to record now. Otherwise it is the cumulative RETURN
+  // credit this bill should carry, and the amount to record now tops that up over prior RETURN credits only. Manual allowances
+  // never reduce what the return warrants. Either way it is capped at the bill's own total.
   const targetCumulative = overBilledGrossForeign.gt(grossTotal) ? grossTotal : overBilledGrossForeign
-  const incremental = subtractMoney(targetCumulative, targetBill.alreadyReturnCreditedForeign)
+  let incremental = byUnits ? targetCumulative : subtractMoney(targetCumulative, targetBill.alreadyReturnCreditedForeign)
+  // The credit that pays for the last units of a bill takes exactly what is left of it, so rounded parts add up to the whole.
+  const paysOffBill = byUnits && targetBill.lines.every((line) => {
+    const billed = line.poLineId ? billedByLine.get(line.poLineId) : undefined
+    return !!billed && billed.billIds.size === 1
+      && addMoney(input.coveredUnits!.get(line.poLineId!) ?? 0, newUnits[line.poLineId!] ?? 0).gte(billed.qty)
+  })
+  if (paysOffBill) incremental = subtractMoney(grossTotal, targetBill.alreadyReturnCreditedForeign)
   if (incremental.lte(EPSILON)) return { draft: null, suppressedForeign: 0 }
 
   const roundedIncremental = roundQuantity(incremental, 4)
@@ -215,7 +252,8 @@ export function computeReturnCreditNoteDraft(input: {
   return {
     draft: {
       invoiceId: targetBill.invoiceId, amountForeign, amountBase, fxRateToBase,
-      ...(input.coveredUnits && suppressedForeign === 0 ? { returnedUnits: newUnits } : {}),
+      // Only a credit whose money is exactly its units may record them.
+      ...(byUnits && suppressedForeign === 0 ? { returnedUnits: newUnits } : {}),
     },
     suppressedForeign,
   }

@@ -26,6 +26,8 @@ test('billing later deliveries after a supplier credit', SKIP, async (t) => {
   const { runAsMobilePrincipal } = await import('@/lib/mobile/principal')
 
   const poIds: string[] = []
+  const extraTaxRateIds: string[] = []
+  const extraSupplierIds: string[] = []
   const supplier = await db.supplier.create({ data: { name: `${run} supplier`, currency: 'GBP' } })
   t.after(async () => {
     const products = (await db.product.findMany({ where: { sku: { startsWith: run } }, select: { id: true } })).map((p) => p.id)
@@ -60,7 +62,8 @@ test('billing later deliveries after a supplier credit', SKIP, async (t) => {
     await db.productSyncMark.deleteMany({ where: byProduct })
     await db.product.deleteMany({ where: { id: { in: products } } })
     await db.warehouse.deleteMany({ where: { code: { startsWith: run } } })
-    await db.taxRate.deleteMany({ where: { id: taxRate.id } })
+    await db.taxRate.deleteMany({ where: { id: { in: [taxRate.id, ...extraTaxRateIds] } } })
+    await db.supplier.deleteMany({ where: { id: { in: extraSupplierIds } } })
     await fx.restore()
   })
 
@@ -182,7 +185,7 @@ test('billing later deliveries after a supplier credit', SKIP, async (t) => {
     await receive(po, 6)
     const refused = await bill(po, 6)
     assert.equal(refused.success, false)
-    assert.match(String(refused.error), /does not say how many units[\s\S]*ask Finance/)
+    assert.match(String(refused.error), /does not say how many units[\s\S]*ask Finance to check/)
     ok(await bill(po, 5))
   })
 
@@ -243,99 +246,279 @@ test('billing later deliveries after a supplier credit', SKIP, async (t) => {
     assert.deepEqual(await grir(po), [0, 0])
   })
 
-  await t.test('random histories end with GR/IR at zero and agree with the model at every bill', async () => {
-    let histories = 0
-    let posted = 0
-    let billsAfterCredit = 0
-    for (let seed = 1; seed <= 25; seed++) {
+  // ── Several lines at different prices: what one line was credited must never come off another ──────────────────────────
+  type Line = { qty: number; price: number }
+  type Multi = { poId: string; lines: Array<{ id: string; productId: string; price: number }>; currency: string; vat: number }
+  async function multiOrder(defs: Line[], options: { currency?: string; rate?: number; vatRateId?: string; vat?: number; supplierId?: string } = {}): Promise<Multi> {
+    serial += 1
+    const rate = options.rate ?? 1
+    const vat = options.vat ?? 0
+    const currency = options.currency ?? 'GBP'
+    const rows = []
+    for (const [i, def] of defs.entries()) {
+      const product = await mkProduct(`m${serial}x${i}`)
+      const total = def.qty * def.price
+      rows.push({ productId: product.id, qty: def.qty, sortOrder: i, taxRateId: options.vatRateId ?? taxRate.id, unitCostForeign: def.price, unitCostBase: def.price / rate, landedUnitCostBase: def.price / rate, totalForeign: total, totalBase: total / rate, taxForeign: total * vat, taxBase: (total * vat) / rate })
+    }
+    const net = defs.reduce((sum, d) => sum + d.qty * d.price, 0)
+    const po = await db.purchaseOrder.create({
+      data: {
+        reference: `${run}-PO${serial}`, supplierId: options.supplierId ?? supplier.id, currency, fxRateToBase: rate, status: 'PO_SENT',
+        subtotalForeign: net, subtotalBase: net / rate, taxForeign: net * vat, taxBase: (net * vat) / rate, totalForeign: net * (1 + vat), totalBase: (net * (1 + vat)) / rate,
+        destinationWarehouseId: gic.id, lines: { create: rows },
+      },
+      include: { lines: { orderBy: { sortOrder: 'asc' } } },
+    })
+    poIds.push(po.id)
+    return { poId: po.id, currency, vat, lines: po.lines.map((l, i) => ({ id: l.id, productId: l.productId, price: defs[i]!.price })) }
+  }
+  const receiveLine = async (po: Multi, i: number, qty: number) => ok(await asIms(() => actions.receivePurchaseOrder(po.poId, [{ poLineId: po.lines[i]!.id, qtyReceived: qty, warehouseId: gic.id }])))
+  const returnLine = async (po: Multi, i: number, qty: number, outcome: 'CREDIT' | 'REPLACEMENT' = 'CREDIT') => ok(await asIms(() => actions.returnPurchaseOrder(
+    po.poId, [{ poLineId: po.lines[i]!.id, qtyReturned: qty, warehouseId: gic.id }], 'faulty', undefined, randomUUID(), outcome,
+  )))
+  const billLines = (po: Multi, quantities: number[]) => asIms(() => actions.createInvoice(po.poId, {
+    invoiceNumber: `${run}-${randomUUID().slice(0, 8)}`, invoiceDate: new Date().toISOString().slice(0, 10),
+    lines: quantities.flatMap((qty, i) => (qty > 0 ? [{ kind: 'product' as const, poLineId: po.lines[i]!.id, qtyBilled: qty, unitCostForeign: po.lines[i]!.price }] : [])),
+  }))
+  const postAllMulti = async (po: Multi) => {
+    for (const note of await db.supplierCreditNote.findMany({ where: { poId: po.poId, status: 'DRAFT' }, orderBy: { createdAt: 'asc' } })) ok(await asIms(() => actions.postSupplierCreditNote(note.id)))
+  }
+  const creditsOf = async (po: Multi) => (await db.supplierCreditNote.findMany({ where: { poId: po.poId }, orderBy: { createdAt: 'asc' } }))
+    .map((n) => ({ amount: Number(n.amountForeign), units: n.returnedUnits ? po.lines.map((l) => Number((n.returnedUnits as Record<string, string>)[l.id] ?? 0)) : null, posted: n.status === 'POSTED' }))
+  const round = (value: number) => Math.round(value * 100) / 100 + 0
+  /** Billed less posted credits, tax included, against the value of what is kept: 0 when the supplier is paid exactly. */
+  async function overpaid(po: Multi) {
+    const bills = await db.purchaseInvoice.findMany({ where: { poId: po.poId } })
+    const posted = await db.supplierCreditNote.findMany({ where: { poId: po.poId, status: 'POSTED' } })
+    const lines = await db.purchaseOrderLine.findMany({ where: { poId: po.poId }, orderBy: { sortOrder: 'asc' } })
+    const kept = lines.reduce((sum, l, i) => sum + (Number(l.qtyReceived) - Number(l.qtyReturned)) * po.lines[i]!.price, 0)
+    return round(bills.reduce((sum, b) => sum + Number(b.totalForeign), 0) - posted.reduce((sum, n) => sum + Number(n.amountForeign), 0) - kept * (1 + po.vat))
+  }
+  const grirOf = async (po: Multi) => (await grir({ poId: po.poId, productId: '', lineId: '' })).map((value) => value + 0)
+
+  /** 10 X and 4 Y; 4 of each received and billed; 1 X returned and credited. */
+  async function twoLines(x: number, y: number, options: Parameters<typeof multiOrder>[1] = {}) {
+    const po = await multiOrder([{ qty: 10, price: x }, { qty: 4, price: y }], options)
+    await receiveLine(po, 0, 4)
+    await receiveLine(po, 1, 4)
+    ok(await billLines(po, [4, 4]))
+    await returnLine(po, 0, 1)
+    await postAllMulti(po)
+    await receiveLine(po, 0, 6)
+    return po
+  }
+
+  const vatRate = await db.taxRate.create({ data: { name: `${run} standard`, rate: 0.2, accountingTaxType: 'INPUT2' } })
+  extraTaxRateIds.push(vatRate.id)
+  for (const [name, x, y, options] of [
+    ['10 and 100', 10, 100, {}],
+    ['100 and 10', 100, 10, {}],
+    ['10 and 100 with 20% VAT', 10, 100, { vatRateId: vatRate.id, vat: 0.2 }],
+    ['10 and 100 in euros', 10, 100, { currency: 'EUR', rate: 1.17 }],
+  ] as const) {
+    for (const rebillFirst of [false, true]) {
+      await t.test(`a return on a second line is credited at its own price (${name}, ${rebillFirst ? 'billed again before' : 'billed again after'} the return)`, async () => {
+        const po = await twoLines(x, y, options)
+        const gross = 1 + po.vat
+        if (rebillFirst) ok(await billLines(po, [6, 0]))
+        await returnLine(po, 1, 1)
+        assert.deepEqual((await creditsOf(po)).map((n) => [round(n.amount), n.units]), [[round(x * gross), [1, 0]], [round(y * gross), [0, 1]]])
+        await postAllMulti(po)
+        if (!rebillFirst) ok(await billLines(po, [6, 0]))
+        assert.equal((await billLines(po, [1, 0])).success, false)
+        assert.equal(await overpaid(po), 0)
+        assert.deepEqual(await grirOf(po), [0, 0])
+        if (po.currency !== 'GBP') {
+          // The list of foreign bills Xero received outside IMS must not show the credited unit as still on its way.
+          for (const bill of await db.purchaseInvoice.findMany({ where: { poId: po.poId } })) {
+            await db.purchaseInvoice.update({ where: { id: bill.id }, data: { accountingInvoiceId: `xero-${randomUUID()}` } })
+          }
+          const { listNonImsBills } = await import('@/lib/domain/purchasing/purchase-fx-non-ims-bills')
+          const listed = (await listNonImsBills()).candidates.filter((c) => c.poId === po.poId)
+          assert.deepEqual(listed.map((c) => c.notReceived.qty), [])
+          await db.purchaseInvoice.updateMany({ where: { poId: po.poId }, data: { accountingInvoiceId: null } })
+        }
+      })
+    }
+  }
+
+  await t.test('the credit follows the price on the bill, not the price on the order', async () => {
+    const po = await multiOrder([{ qty: 10, price: 10 }, { qty: 4, price: 100 }])
+    await receiveLine(po, 0, 4)
+    await receiveLine(po, 1, 4)
+    ok(await billLines({ ...po, lines: po.lines.map((l, i) => ({ ...l, price: i === 0 ? 12 : 90 })) }, [4, 4]))
+    await returnLine(po, 0, 1)
+    await returnLine(po, 1, 2)
+    assert.deepEqual((await creditsOf(po)).map((n) => [n.amount, n.units]), [[12, [1, 0]], [180, [0, 2]]])
+  })
+
+  await t.test('units returned one at a time are credited for exactly what was billed, rounding included', async () => {
+    const po = await multiOrder([{ qty: 3, price: 1.11 }], { vatRateId: vatRate.id, vat: 0.2 })
+    await receiveLine(po, 0, 3)
+    ok(await billLines(po, [3]))
+    for (let i = 0; i < 3; i++) await returnLine(po, 0, 1)
+    const amounts = (await creditsOf(po)).map((n) => n.amount)
+    const billedGross = Number((await db.purchaseInvoice.findFirstOrThrow({ where: { poId: po.poId } })).totalForeign)
+    assert.equal(amounts.length, 3)
+    assert.equal(Math.round(amounts.reduce((sum, a) => sum + a, 0) * 10_000), Math.round(billedGross * 10_000))
+  })
+
+  await t.test('a unit returned before it was billed is topped up by a later draft on the same bill, and posting it clears both lines', async () => {
+    const prepaid = await db.supplier.create({ data: { name: `${run} prepaid`, currency: 'GBP', prepaid: true } })
+    extraSupplierIds.push(prepaid.id)
+    const po = await multiOrder([{ qty: 10, price: 10 }, { qty: 4, price: 100 }], { supplierId: prepaid.id })
+    await receiveLine(po, 0, 4)
+    await returnLine(po, 0, 1)
+    ok(await billLines(po, [10, 4]))
+    await receiveLine(po, 0, 6)
+    await receiveLine(po, 1, 4)
+    await returnLine(po, 1, 1)
+    assert.deepEqual((await creditsOf(po)).map((n) => [n.amount, n.units]), [[110, [1, 1]]])
+    await postAllMulti(po)
+    assert.equal(await overpaid(po), 0)
+    assert.deepEqual(await grirOf(po), [0, 0])
+    const refused = await billLines(po, [1, 0])
+    assert.equal(refused.success, false)
+    assert.doesNotMatch(String(refused.error), /credit/i, 'a credit frees nothing for a prepaid supplier, so none is mentioned')
+  })
+
+  await t.test('a prepaid bill ahead of receipt: the credit is for all of its money and records no units', async () => {
+    const prepaid = await db.supplier.create({ data: { name: `${run} prepaid ahead`, currency: 'GBP', prepaid: true } })
+    extraSupplierIds.push(prepaid.id)
+    const po = await multiOrder([{ qty: 10, price: 2 }], { supplierId: prepaid.id })
+    ok(await billLines(po, [10]))
+    await receiveLine(po, 0, 4)
+    await returnLine(po, 0, 1)
+    assert.deepEqual((await creditsOf(po)).map((n) => [n.amount, n.units]), [[14, null]])
+  })
+
+  await t.test('random histories over two and three lines match a model that knows nothing of the code', async () => {
+    let histories = 0, posted = 0, billsAfterCredit = 0, byHand = 0
+    for (let seed = 1; seed <= 30; seed++) {
       let state = seed * 2654435761 % 2147483647
       const rnd = (n: number) => { state = (state * 48271) % 2147483647; return state % n }
-      const po = await order()
-      // The model: ordered units received, units awaited as replacements, units returned for credit, units billed, and credit notes.
-      const m = { ordinary: 0, awaited: 0, credit: 0, billed: 0, bills: 0, notes: [] as Array<{ units: number; posted: boolean }> }
-      const kept = () => m.ordinary - m.credit
-      const covered = () => m.notes.reduce((sum, n) => sum + n.units, 0)
-      const room = () => Math.max(0, kept() - (m.billed - m.notes.filter((n) => n.posted).reduce((sum, n) => sum + n.units, 0)))
+      const prices = [10, 100, 3.5].slice(0, 2 + rnd(2))
+      if (rnd(2)) prices.reverse()
+      const po = await multiOrder(prices.map((price) => ({ qty: 10, price })))
+      // Per line: ordered units received, units awaited as replacements, returned for credit, billed, the bills it is on, units a
+      // credit note pays for (drafted / posted), and whether a return of it ever got no draft.
+      const m = prices.map(() => ({ ordinary: 0, awaited: 0, credit: 0, billed: 0, bills: 0, drafted: 0, posted: 0, byHand: false }))
+      type M = (typeof m)[number]
+      const kept = (l: M) => l.ordinary - l.credit
+      const room = (l: M) => Math.max(0, kept(l) - (l.billed - l.posted))
       const log: string[] = []
-      const draftCredit = () => {
-        const units = Math.min(Math.max(0, m.billed - kept()), m.credit) - covered()
-        if (units > 0) m.notes.push({ units, posted: false })
+      let pending: number[][] = []
+      let notesSeen = 0
+      /** After a return (or a conversion) of line i: the draft, if one is owed, pays each of its units at that line's price. */
+      const checkDraft = async (i: number) => {
+        const owed = (l: M) => Math.max(0, Math.min(l.billed - kept(l), l.credit) - l.drafted)
+        const notes = await creditsOf(po)
+        const fresh = notes.slice(notesSeen)
+        notesSeen = notes.length
+        const where = `seed ${seed}: ${log.join(', ')}`
+        assert.ok(fresh.length <= 1, where)
+        const note = fresh[0]
+        if (!note) {
+          if (owed(m[i]!) > 0) {
+            assert.ok(m[i]!.bills >= 2, `no draft although line ${i} is owed ${owed(m[i]!)} and is on one bill: ${where}`)
+            m[i]!.byHand = true
+            byHand += 1
+          }
+          return
+        }
+        assert.ok(note.units, where)
+        assert.equal(note.units[i], owed(m[i]!), `units of line ${i}: ${where}`)
+        note.units.forEach((units, line) => assert.ok(units <= owed(m[line]!), `line ${line} paid for more than it is owed: ${where}`))
+        assert.equal(round(note.amount), round(note.units.reduce((sum, units, line) => sum + units * prices[line]!, 0)), `money: ${where}`)
+        note.units.forEach((units, line) => { m[line]!.drafted += units })
+        pending.push(note.units)
       }
       const post = async () => {
-        await postAll(po)
-        for (const note of m.notes) if (!note.posted) { note.posted = true; posted += 1 }
+        await postAllMulti(po)
+        for (const units of pending) { units.forEach((u, line) => { m[line]!.posted += u }); posted += 1 }
+        pending = []
         log.push('post')
       }
-      const tryBill = async (qty: number) => {
-        const expected = qty <= room()
-        const result = await bill(po, qty)
-        assert.equal(result.success, expected, `seed ${seed}: bill ${qty} with room ${room()} after ${log.join(', ')}: ${result.error}`)
+      const tryBill = async (quantities: number[]) => {
+        const expected = quantities.every((qty, i) => qty <= room(m[i]!))
+        const result = await billLines(po, quantities)
+        assert.equal(result.success, expected, `seed ${seed}: bill ${quantities} after ${log.join(', ')}: ${result.error}`)
         if (!result.success) return
-        if (m.notes.some((n) => n.posted)) billsAfterCredit += 1
-        m.billed += qty
-        m.bills += 1
-        log.push(`bill ${qty}`)
+        if (m.some((l) => l.posted > 0)) billsAfterCredit += 1
+        quantities.forEach((qty, i) => { if (qty > 0) { m[i]!.billed += qty; m[i]!.bills += 1 } })
+        log.push(`bill ${quantities}`)
       }
-      // Start from the state credits come out of: some received and billed, some of it sent back.
-      const first = 2 + rnd(5)
-      await receive(po, first)
-      m.ordinary = first
-      log.push(`receive ${first}`)
-      await tryBill(1 + rnd(first))
-      for (let step = 0; step < 12; step++) {
-        const op = [0, 1, 2, 2, 3, 4, 5, 5][rnd(8)]!
-        const onHand = kept() - m.awaited
-        if (op === 0 && 10 - m.ordinary + m.awaited > 0) {
-          const qty = 1 + rnd(10 - m.ordinary + m.awaited)
-          await receive(po, qty)
-          const ordinary = Math.min(qty, 10 - m.ordinary)
-          m.ordinary += ordinary
-          m.awaited -= qty - ordinary
-          log.push(`receive ${qty}`)
-        } else if (op === 1 && room() > 0) {
-          await tryBill(1 + rnd(room() + 1))
+      // One bill for part of every line, then anything.
+      for (let i = 0; i < m.length; i++) {
+        const first = 2 + rnd(5)
+        await receiveLine(po, i, first)
+        m[i]!.ordinary = first
+        log.push(`receive ${i}:${first}`)
+      }
+      await tryBill(m.map((l) => 1 + rnd(l.ordinary)))
+      for (let step = 0; step < 14; step++) {
+        const op = [0, 1, 2, 2, 2, 3, 4, 5, 5][rnd(9)]!
+        const i = rnd(m.length)
+        const l = m[i]!
+        const onHand = kept(l) - l.awaited
+        if (op === 0 && 10 - l.ordinary + l.awaited > 0) {
+          const qty = 1 + rnd(10 - l.ordinary + l.awaited)
+          await receiveLine(po, i, qty)
+          const ordinary = Math.min(qty, 10 - l.ordinary)
+          l.ordinary += ordinary
+          l.awaited -= qty - ordinary
+          log.push(`receive ${i}:${qty}`)
+        } else if (op === 1 && room(l) > 0) {
+          await tryBill(m.map((line, n) => (n === i ? 1 + rnd(room(line)) : 0)))
         } else if (op === 2 && onHand > 0) {
           const qty = 1 + rnd(onHand)
-          // A credit over more than one bill is raised by hand (no draft, so no units): such a return is left out of these histories.
-          if (m.bills >= 2 && m.billed > kept() - qty) continue
-          await giveBack(po, qty)
-          m.credit += qty
-          log.push(`return ${qty} for credit`)
-          draftCredit()
+          await returnLine(po, i, qty)
+          l.credit += qty
+          log.push(`return ${i}:${qty}`)
+          await checkDraft(i)
         } else if (op === 3 && onHand > 0) {
           const qty = 1 + rnd(onHand)
-          await giveBack(po, qty, 'REPLACEMENT')
-          m.awaited += qty
-          log.push(`return ${qty} for replacement`)
-        } else if (op === 4 && m.awaited > 0 && !(m.bills >= 2 && m.billed > kept() - m.awaited)) {
-          const open = await db.purchaseReturn.findMany({ where: { poId: po.poId, outcome: 'REPLACEMENT' }, include: { lines: { include: { replacementValues: true } } } })
-          const target = open.map((r) => ({ id: r.id, units: r.lines.flatMap((l) => l.replacementValues).reduce((sum, v) => sum + Number(v.qty) - Number(v.qtyReplaced) - Number(v.qtyCancelled), 0) })).find((r) => r.units > 0)
+          await returnLine(po, i, qty, 'REPLACEMENT')
+          l.awaited += qty
+          log.push(`replace ${i}:${qty}`)
+        } else if (op === 4 && l.awaited > 0) {
+          const open = await db.purchaseReturn.findMany({ where: { poId: po.poId, outcome: 'REPLACEMENT', lines: { some: { poLineId: po.lines[i]!.id } } }, include: { lines: { include: { replacementValues: true } } } })
+          const target = open.map((r) => ({ id: r.id, units: r.lines.flatMap((line) => line.replacementValues).reduce((sum, v) => sum + Number(v.qty) - Number(v.qtyReplaced) - Number(v.qtyCancelled), 0) })).find((r) => r.units > 0)
           if (!target) continue
           ok(await asIms(() => actions.convertReplacementToCredit(po.poId, target.id, randomUUID(), target.units)))
-          m.awaited -= target.units
-          m.credit += target.units
-          log.push(`convert ${target.units}`)
-          draftCredit()
-        } else if (op === 5 && m.notes.some((n) => !n.posted)) {
+          l.awaited -= target.units
+          l.credit += target.units
+          log.push(`convert ${i}:${target.units}`)
+          await checkDraft(i)
+        } else if (op === 5 && pending.length > 0) {
           await post()
         }
       }
       await post()
       // Everything still to come arrives, then the rest is billed.
-      const rest = 10 - m.ordinary + m.awaited
-      if (rest > 0) {
-        await receive(po, rest)
-        m.ordinary = 10
-        m.awaited = 0
+      for (let i = 0; i < m.length; i++) {
+        const l = m[i]!
+        const rest = 10 - l.ordinary + l.awaited
+        if (rest > 0) {
+          await receiveLine(po, i, rest)
+          l.ordinary = 10
+          l.awaited = 0
+        }
       }
-      if (room() > 0) await tryBill(room())
-      await tryBill(1)
-      const [value, units] = await grir(po)
-      assert.deepEqual([value, units], [0, 0], `seed ${seed}: ${log.join(', ')}`)
-      assert.deepEqual((await db.supplierCreditNote.findMany({ where: { poId: po.poId }, orderBy: { createdAt: 'asc' } })).map((n) => Number((n.returnedUnits as Record<string, string> | null)?.[po.lineId] ?? -1)), m.notes.map((n) => n.units), `seed ${seed}: ${log.join(', ')}`)
+      if (m.some((l) => room(l) > 0)) await tryBill(m.map(room))
+      await tryBill(m.map((_, i) => (i === 0 ? 1 : 0)))
+      // Money: what is billed less what is credited is what is kept, but for units whose credit had to be raised by hand.
+      const where = `seed ${seed}: ${log.join(', ')}`
+      const handOwed = m.reduce((sum, l, i) => {
+        const unpaid = Math.max(0, l.billed - l.posted - kept(l))
+        assert.ok(unpaid === 0 || l.byHand, `line ${i} is over-billed by ${unpaid} with a draft never refused: ${where}`)
+        return sum + unpaid * prices[i]!
+      }, 0)
+      assert.equal(await overpaid(po), round(handOwed), where)
+      if (handOwed === 0) assert.deepEqual(await grirOf(po), [0, 0], where)
       histories += 1
     }
-    t.diagnostic(`${histories} histories, ${posted} credits posted, ${billsAfterCredit} bills after a posted credit`)
-    assert.ok(posted >= 8 && billsAfterCredit >= 8, `the histories must exercise credits (${posted} posted, ${billsAfterCredit} bills after one)`)
+    t.diagnostic(`${histories} histories, ${posted} credits posted, ${billsAfterCredit} bills after a posted credit, ${byHand} returns left to hand`)
+    assert.ok(posted >= 30 && billsAfterCredit >= 20, `the histories must exercise credits (${posted} posted, ${billsAfterCredit} bills after one)`)
   })
 })

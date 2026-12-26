@@ -26,6 +26,20 @@ export function purchaseBillDialogCap(
   return Math.max(0, round4(purchaseBillQtyCap(line, line.qtyBilled, supplierPrepaid) - line.qtyBilled))
 }
 
+/**
+ * The most the edit-bill dialog allows on one row of an existing bill: the rule over the line's TOTAL billed (every bill, this one
+ * included), less what the other rows take. The quantity already on the row stays editable, and never above ordered.
+ */
+export function purchaseBillEditMaxQty(
+  line: { qty: number; qtyKept: number; qtyBilled: number; qtyCredited?: number },
+  rowQty: number,
+  supplierPrepaid: boolean,
+): number {
+  const billedElsewhere = line.qtyBilled - rowQty
+  const allowed = Math.max(0, round4(purchaseBillQtyCap(line, line.qtyBilled, supplierPrepaid) - billedElsewhere))
+  return Math.min(round4(line.qty - billedElsewhere), Math.max(allowed, rowQty))
+}
+
 /** Quantities are kept at 4 decimal places. */
 function round4(value: number): number {
   return Math.round(value * 10_000) / 10_000

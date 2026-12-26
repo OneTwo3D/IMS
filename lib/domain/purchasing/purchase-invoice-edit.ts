@@ -653,13 +653,14 @@ export function validatePurchaseInvoiceLineLimits(params: {
       // above the ordered quantity.
       const effectiveCap = Math.min(orderedQty, Math.max(policyCap, alreadyBilled + grandfathered))
       if (already + line.qtyBilled > effectiveCap + 1e-6) {
-        const creditedNote = credited > 0 ? `, ${credited} of them credited by the supplier` : ''
+        // A prepaid supplier is capped at what was ordered, and a credit frees nothing there: say nothing about one.
+        const creditedNote = credited > 0 && !params.allowBillBeforeReceipt ? `, ${credited} of them credited by the supplier` : ''
         const billedSoFar = already > 0 ? ` (${already} already billed${creditedNote})` : ''
         // With credited units the gross cap can reach the ordered quantity while what is kept is still below it: say "net received" then too.
         const reason = (!params.allowBillBeforeReceipt && receivedKnown && (effectiveCap < orderedQty || (credited > 0 && netReceived < orderedQty)))
           ? `exceeds net received qty ${netReceived}${billedSoFar} — only received, un-returned goods can be billed`
           : `exceeds remaining qty${billedSoFar}`
-        throw new Error(`Line ${poLine.product.sku} ${reason}${poLine.creditHint ? `. ${poLine.creditHint}` : ''}`)
+        throw new Error(`Line ${poLine.product.sku} ${reason}${poLine.creditHint && !params.allowBillBeforeReceipt ? `. ${poLine.creditHint}` : ''}`)
       }
     }
     if (line.costLineId) {
@@ -691,8 +692,8 @@ export function withSupplierCreditUnits<L extends PurchaseInvoiceBillablePoLine 
     if (uncredited > 0 && units.draft.has(line.id)) {
       creditHint = 'A draft supplier credit note for returned goods is not posted yet: the units it covers can be billed once it is posted'
     } else if (uncredited > 0 && units.postedWithoutUnits) {
-      creditHint = withLedgerCheck('A posted supplier credit note on this order does not say how many units it covers, so it frees none to be billed again. '
-        + 'Bill what is offered here and ask Finance to enter the rest of the supplier\'s bill in the accounting system')
+      creditHint = 'A posted supplier credit note on this order does not say how many units it covers, so it frees none to be billed again. '
+        + 'Bill what is offered here. Then ask Finance to check whether the accounting system already has the rest of the supplier\'s bill, and to add it there only if it does not'
     }
     return [line.id, { ...line, qtyCredited, ...(creditHint ? { creditHint } : {}) }]
   }))

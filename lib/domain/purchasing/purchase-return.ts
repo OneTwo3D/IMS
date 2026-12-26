@@ -206,14 +206,18 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
       where: { poId: id, isReturnGenerated: true },
       select: { returnedUnits: true },
     })
-    let coveredUnits: Map<string, number> | null = new Map()
+    const knownCreditedUnits = new Map<string, number>()
+    let allRecorded = true
     for (const earlier of earlierReturnCredits) {
       const units = parseReturnedUnits(earlier.returnedUnits)
-      if (!units || !coveredUnits) { coveredUnits = null; continue }
-      for (const [poLineId, qty] of units) coveredUnits.set(poLineId, (coveredUnits.get(poLineId) ?? 0) + qty)
+      if (!units) { allRecorded = false; continue }
+      for (const [poLineId, qty] of units) knownCreditedUnits.set(poLineId, (knownCreditedUnits.get(poLineId) ?? 0) + qty)
     }
+    const currentReturn = await tx.purchaseReturn.findFirst({ where: { poId: id, reference: returnRef }, select: { lines: { select: { poLineId: true } } } })
     const { draft, suppressedForeign, severalBills: overSeveralBills = false } = computeReturnCreditNoteDraft({
-      coveredUnits,
+      coveredUnits: allRecorded ? knownCreditedUnits : null,
+      knownCreditedUnits,
+      ...(currentReturn ? { currentLineIds: new Set(currentReturn.lines.map((l) => l.poLineId)) } : {}),
       poLines: billingLines.map((l) => ({ poLineId: l.id, qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced })),
       bills: billingInvoices.map((inv) => ({
         invoiceId: inv.id,

@@ -175,6 +175,71 @@ test('linked freight orders become received', SKIP, async (t) => {
     assert.equal(await statusOf(freight), 'PO_SENT')
   })
 
+  // ── A freight order that shows Received can still be undone while nothing of its own has been billed ──────────────────
+  const costOf = async (po: SeededPo) => (await db.costLayer.findMany({ where: { productId: po.lines[0]!.productId }, orderBy: { id: 'asc' } }))
+    .map((layer) => Number(layer.unitCostBase))
+
+  await t.test('sent after its goods are in, a wrong freight order can be cancelled and its cost comes back out', async () => {
+    const a = await goods()
+    await take(a, 10)
+    const without = await costOf(a)
+    const freight = await freightFor([a])
+    assert.equal(await statusOf(freight), 'RECEIVED')
+    assert.notDeepEqual(await costOf(a), without, 'PRECONDITION: the freight is in the cost of the goods')
+    ok(await actions.cancelPurchaseOrder(freight))
+    assert.equal(await statusOf(freight), 'CANCELLED')
+    assert.deepEqual(await costOf(a), without)
+  })
+
+  await t.test('received because another order was cancelled, it can be cancelled too', async () => {
+    const [a, b] = [await goods(), await goods()]
+    const freight = await freightFor([a, b])
+    await take(a, 10)
+    ok(await actions.cancelPurchaseOrder(b.poId))
+    assert.equal(await statusOf(freight), 'RECEIVED')
+    ok(await actions.cancelPurchaseOrder(freight))
+    assert.equal(await statusOf(freight), 'CANCELLED')
+  })
+
+  await t.test('once a linked goods order is closed its costs are locked, so the cancel is refused and nothing changes', async () => {
+    const [a, b] = [await goods(), await goods()]
+    const freight = await freightFor([a, b])
+    await take(a, 10)
+    await take(b, 4)
+    ok(await actions.advancePoStatus(b.poId, 'CLOSED'))
+    assert.equal(await statusOf(freight), 'RECEIVED')
+    const before = [await costOf(a), await costOf(b)]
+    const refused = await actions.cancelPurchaseOrder(freight)
+    assert.equal(refused.success, false)
+    assert.match(String(refused.error), /locked status/)
+    assert.equal(await statusOf(freight), 'RECEIVED')
+    assert.deepEqual([await costOf(a), await costOf(b)], before)
+  })
+
+  await t.test('a received freight order with a bill cannot be cancelled', async () => {
+    const a = await goods()
+    await take(a, 10)
+    const freight = await freightFor([a])
+    await db.purchaseInvoice.create({ data: { poId: freight, invoiceDate: new Date(), totalForeign: 30, totalBase: 30, fxRateToBase: 1 } })
+    const refused = await actions.cancelPurchaseOrder(freight)
+    assert.equal(refused.success, false)
+    assert.equal(await statusOf(freight), 'RECEIVED')
+  })
+
+  await t.test('a goods order cannot be amended down to what has arrived (that is what Close is for), so no amend completes freight', async () => {
+    const a = await goods()
+    const freight = await freightFor([a])
+    await take(a, 4)
+    assert.equal(await statusOf(freight), 'PO_SENT')
+    const line = a.lines[0]!
+    const refused = await actions.updatePurchaseOrder(a.poId, {
+      currency: 'GBP', pricesIncludeVat: false, taxRateValue: 0,
+      lines: [{ poLineId: line.poLineId, productId: line.productId, sku: line.sku, productName: 'amended', qty: 4, unitCostForeign: fixtures.UNIT_COST }],
+    })
+    assert.match(String(refused.error), /nothing outstanding[\s\S]*use Close/)
+    assert.equal(await statusOf(freight), 'PO_SENT')
+  })
+
   await t.test('marking it received writes its status and date and nothing else', async () => {
     const [a, b] = [await goods(), await goods()]
     const freight = await freightFor([a, b])
