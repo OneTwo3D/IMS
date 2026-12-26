@@ -12,6 +12,16 @@ registerCronJobs([
     defaultEnabled: false,
   },
   {
+    slug: 'cart-checkout-recovery',
+    settingKey: 'cart_checkout_recovery',
+    module: 'cart',
+    moduleLabel: 'Cart engine',
+    label: 'Checkout recovery',
+    description: 'Finishes webshop payments, orders and captures that were interrupted, ends checkouts whose time has passed, and tells the administrators about those that need a check. Needs the cart engine switched on.',
+    defaultSchedule: '*/5 * * * *',
+    defaultEnabled: false,
+  },
+  {
     slug: 'cart-expiry',
     settingKey: 'cart_expiry',
     module: 'cart',

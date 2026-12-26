@@ -7715,6 +7715,8 @@ model CartCheckout {
   nextAttemptAt    DateTime?          @map("next_attempt_at")
   lastErrorCode    String?            @map("last_error_code")
   needsAttentionAt DateTime?          @map("needs_attention_at")
+  attentionToldAt  DateTime?          @map("attention_told_at") // staff were notified of the current flag; emptied when its code changes
+  settledByHandAt  DateTime?          @map("settled_by_hand_at") // staff dealt with the payment outside the IMS: nothing changes the checkout
   paidAt           DateTime?          @map("paid_at")
   completedAt      DateTime?          @map("completed_at")
   createdAt        DateTime           @default(now()) @map("created_at")

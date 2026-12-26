@@ -604,7 +604,7 @@ What a basket can get of a product is `quantity - reservedQty`, never below 0 pe
 
 ## Payment
 
-`payCheckout` (`lib/domain/cart/checkout/pay.ts`) pays a started checkout, `resumePayment` finishes an interrupted payment for a job, and `applyPaymentNotification` applies what a payment provider reports. No route or job calls any of them yet; a paid checkout becomes an order by Completion, below. **The only provider is the dummy, which takes no money.** Never switch it on where the accounting sync posts to the real ledger (see Completion).
+`payCheckout` (`lib/domain/cart/checkout/pay.ts`) pays a started checkout, `resumePayment` finishes an interrupted payment for a job, and `applyPaymentNotification` applies what a payment provider reports. No route calls them yet; `resumePayment` is called by the recovery job (below). A paid checkout becomes an order by Completion, below. **The only provider is the dummy, which takes no money.** Never switch it on where the accounting sync posts to the real ledger (see Completion).
 
 **Settings.** `cart_payment_provider` is empty (no provider, the default) or `dummy`, set with `npm run settings:set` and the administrator confirmation; any other value is no provider. The dummy signs its notifications with `cart_dummy_payment_secret`, stored encrypted with `npm run cart:secret:set -- --key cart_dummy_payment_secret --by <name> --reason "<text>"`, the value piped in.
 
@@ -673,7 +673,7 @@ Two cases are not covered: a checkout without an order that was deleted with its
 
 ## Completion
 
-`completeCheckout(checkoutId, now)` (`lib/domain/cart/checkout/complete.ts`) makes the sales order of a `PAID` checkout. No route or job calls it yet. It answers `{ ok: true, orderId, orderNumber, replayed }`, where `replayed` says that the order was made before, or a refusal with a fixed message: `not_found`, `not_paid` or `failed`. What the order holds is described in `sales.md`, "Webshop orders".
+`completeCheckout(checkoutId, now)` (`lib/domain/cart/checkout/complete.ts`) makes the sales order of a `PAID` checkout. No route calls it yet; the recovery job does (below). It answers `{ ok: true, orderId, orderNumber, replayed }`, where `replayed` says that the order was made before, or a refusal with a fixed message: `not_found`, `not_paid` or `failed`. What the order holds is described in `sales.md`, "Webshop orders".
 
 **Not completed automatically.** A `PAID` checkout flagged `payment_mismatch`, `payment_reversed`, `duplicate_payment`, `payment_unclear` or `input_gone` is for staff: the call answers `failed` and changes nothing. A checkout with store credit is flagged `credit_not_supported` and not completed, because the credit is neither reserved nor captured yet.
 
@@ -687,13 +687,33 @@ Two cases are not covered: a checkout without an order that was deleted with its
 
 **After the commit** the order is allocated, and the checkout's holds are deleted in the transaction that reserves the units, so that they are counted once (if no allocation commits, the holds lapse on their own); then the money is captured. A step that fails does not take the order back, nor does it stop the other.
 
-**Capture** (`captureCheckoutPayment`, also for a later job) is asked while `captureState` is `pending`, of the provider the checkout stores, and waited for 20 seconds. Money that is in question (a code of "Not completed automatically") is not captured. Neither is the money of a cancelled order: the checkout is flagged `order_cancelled` and stays `pending`. Success is `captured`, and the receipt (a payment of the order) is written in the same transaction. That transaction locks the order, the basket and the checkout, in that order, as an erasure does, and judges the checkout again: a code set while the provider was asked is kept, and reversed money (`payment_reversed`) gets no receipt. Where such a kept code hides a further reason, that reason's code is logged. A capture with nothing to report takes an older flag and code (for example `order_cancelled` of an order that was opened again) off the checkout. A refusal is `failed`, flagged `capture_failed`.
+**Capture** (`captureCheckoutPayment`, also called by the recovery job) is asked while `captureState` is `pending`, of the provider the checkout stores, and waited for 20 seconds. Money that is in question (a code of "Not completed automatically") is not captured. Neither is the money of a cancelled order: the checkout is flagged `order_cancelled` and stays `pending`. Success is `captured`, and the receipt (a payment of the order) is written in the same transaction. That transaction locks the order, the basket and the checkout, in that order, as an erasure does, and judges the checkout again: a code set while the provider was asked is kept, and reversed money (`payment_reversed`) gets no receipt. Where such a kept code hides a further reason, that reason's code is logged. A capture with nothing to report takes an older flag and code (for example `order_cancelled` of an order that was opened again) off the checkout. A refusal is `failed`, flagged `capture_failed`.
 
 The call answers what it did: `captured`, `failed`, `pending` (`no_provider`, `other_provider`, `timeout`, `provider_error`) or `skipped` (`not_due`, `held`, `order_cancelled`).
 
 Captured money is never left without either a receipt or a flag. No receipt is written, and the checkout is flagged, where the answer is of another amount or currency (`payment_mismatch`), the order's paid date was taken away (`paid_date_removed`), the order already has a receipt, for example one recorded by hand (`receipt_exists`; credit-note payments do not count), or a payment in another currency has no exchange rate (`settlement_rate_missing`: record the receipt on the order by hand). An order cancelled while the provider was asked gets the receipt and the flag `order_cancelled`: refund it at the provider. Until there is a receipt the order is paid but the accounting system has not been told of the money.
 
 **Never switch the dummy provider on where the accounting sync posts to the real ledger.** A completed checkout queues a sales invoice and, once captured, a receipt that the IMS registers in the ledger itself, although no money was taken.
+
+## Recovery
+
+`recoverCheckouts(now, limit)` (`lib/domain/cart/checkout/recovery.ts`) finishes what a lost browser, a lost notification or a crash left half done. The cron job `cart-checkout-recovery` (`/api/cron/cart-checkout-recovery`, every 5 minutes, off by default) runs it and does nothing while `cart_engine_enabled` is off. It changes no state itself but the counts and the flags: it calls the functions above, each of which judges the checkout again under its locks, so it may run beside itself and beside a shopper's own call.
+
+One run, in this order, at most `limit` (50) checkouts of each kind, those never tried first and then those tried longest ago:
+
+1. **Spent holds** are deleted (`deleteSpentHolds`).
+2. **`STARTED` checkouts whose hold has passed** end as `EXPIRED`.
+3. **`PAYMENT_PENDING` checkouts** unchanged for 2 minutes are asked again with `resumePayment`, of the provider the checkout stores, never the configured one. One that becomes `PAID` is completed in the same run. One still pending 24 hours after it was started, whether the provider says so, does not answer or is not there, is flagged `payment_overdue`. A later answer of the provider takes that flag off again.
+4. **`PAID` checkouts** paid 2 minutes ago or more are completed with `completeCheckout`, which counts its own failures; after the fifth (`RECOVERY_MAX_ATTEMPTS`) the checkout is flagged, with the code of the last failure.
+5. **Captures** still `pending` 2 minutes after completion are asked again with `captureCheckoutPayment`. An answer that does not come (`no_provider`, `other_provider`, `timeout`, `provider_error`) is logged, counted in `completeAttempts` (which completion sets back to 0) and tried again after `RECOVERY_BACKOFF_MINUTES`; after the fifth the checkout is flagged `capture_unanswered` and `captureState` stays `pending`.
+6. **Notices.** Every flagged checkout staff have not been told of, whoever flagged it, gets one notification to each active administrator; `attention_told_at` records it. Whoever changes the code of a flag, or clears it, empties that column, so a new reason is told again and the same report is not.
+7. **Unknown payments** (below).
+
+A flagged checkout is not tried again by the job. Each checkout is handled on its own: what throws is logged with the error's name and database code, and counted. The answer of the job holds counts: `completed` (orders made and captures), `retried` (completions and captures to be tried again), `flagged`, `expired`, `pendingResolved` and `failed` (steps that threw, which makes the run a failed one).
+
+**Settled by hand.** `settled_by_hand_at` marks a checkout whose payment staff dealt with outside the IMS. No notification, `resumePayment`, completion, capture or job run changes it. A notification that says something new, an `authorised` payment of another amount or currency, or where none had been taken, writes one `WARNING` activity entry (`cart_payment_after_dealt_with`) per checkout, amount and currency.
+
+**A payment nobody knows.** A notification whose signature holds, says `authorised` and names a reference no checkout of that provider has is answered 404 (the provider sends it again) and written to the activity log (`cart_payment_unknown_reference`: provider, reference, amount, currency). A notification can be ahead of its start, so staff are told only when the reference is still unknown 10 minutes later: by a repeat, or by the job, which looks at the entries of the last 7 days. Once per provider and reference: the entry `cart_payment_unknown_reference_told`, written under an advisory lock, decides it. A wrong signature writes nothing.
 
 ## Expiry and erasure
 
@@ -779,6 +799,6 @@ All are off by default, set with `npm run settings:set`, and need the administra
 
 | Setting | Effect |
 |---|---|
-| `cart_engine_enabled` | Switches the cart engine on: the staff test quote and cart comparison pages and their menu links appear, the shop API answers, and the `cart-expiry` job does its work when it is scheduled |
+| `cart_engine_enabled` | Switches the cart engine on: the staff test quote and cart comparison pages and their menu links appear, the shop API answers, and the `cart-expiry` and `cart-checkout-recovery` jobs do their work when they are scheduled |
 | `cart_comparison_enabled` | Switches on the comparison of its quotes with shop orders; needs the engine switch on |
 | `cart_payment_provider` | Who takes a checkout's money: empty for none, or `dummy` (see Payment). Never `dummy` where the accounting sync posts to the real ledger |

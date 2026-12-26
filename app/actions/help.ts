@@ -24,6 +24,7 @@ const HELP_DOCS = [
   { slug: 'sales', title: 'Sales Orders' },
   { slug: 'cart-test-quote', title: 'Cart test quote' },
   { slug: 'cart-comparison', title: 'Cart comparison' },
+  { slug: 'cart-engine', title: 'Cart engine: webshop checkouts' },
   { slug: 'returns', title: 'Returns (RMA)' },
   { slug: 'customers', title: 'Customers' },
   { slug: 'manufacturing', title: 'Manufacturing' },

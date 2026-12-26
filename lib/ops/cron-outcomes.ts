@@ -170,6 +170,9 @@ type CartComparisonCronResult = CartComparisonCronSummary | { skipped: 'switch_o
 // Written out here for the same reason. The route holds it to the job's own result.
 export type CartExpiryCronSummary = { expired: number; deleted: number; failed: number; more: boolean }
 type CartExpiryCronResult = CartExpiryCronSummary | { skipped: 'switch_off' } | { aborted: 'run_failed' }
+// Written out here for the same reason. The route holds it to the job's own result.
+export type CartCheckoutRecoveryCronSummary = { completed: number; retried: number; flagged: number; expired: number; pendingResolved: number; failed: number }
+type CartCheckoutRecoveryCronResult = CartCheckoutRecoveryCronSummary | { skipped: 'switch_off' } | { aborted: 'run_failed' }
 type InvoiceDocumentsCronResult = Ret<typeof runInvoiceDocumentSweep> & { health: Ret<typeof getInvoiceDocumentHealth> }
 type XeroChartSyncCronResult = Ret<typeof syncChartOfAccounts> | Skip
 type WritersCheckCronResult = Ret<typeof runWritersCheckRecord>
@@ -182,6 +185,8 @@ export const cronOutcomes = {
   },
   // a skip by design; aborted: the run threw; failed: baskets that could not be expired or deleted
   'cart-expiry': (r: CartExpiryCronResult) => from(r, 'aborted' in r || ((r as Partial<CartExpiryCronSummary>).failed ?? 0) > 0 ? 'failed' : null),
+  // a skip by design; aborted: the run threw; failed: steps or checkouts that threw. `flagged` and `retried` are checkouts, which staff are told of
+  'cart-checkout-recovery': (r: CartCheckoutRecoveryCronResult) => from(r, 'aborted' in r || ((r as Partial<CartCheckoutRecoveryCronSummary>).failed ?? 0) > 0 ? 'failed' : null),
   // errors: string[] (a vendor read that failed)
   'account-balance-snapshot': (r: Ret<typeof syncAccountingAccountBalanceSnapshots>) => from(r, structural(r)),
   // errors: string[]

@@ -87,15 +87,18 @@ async function settled(client: Prisma.TransactionClient | typeof db, row: Row | 
     return order ? { ok: true, orderId: order.id, orderNumber: getSalesOrderReference(order), replayed: true } : refuse('failed', MESSAGES.gone)
   }
   if (row.status !== 'PAID') return refuse('not_paid')
+  if (row.settledByHandAt !== null) return held()
   return row.needsAttentionAt !== null && isHeld(row) ? held() : null
 }
 
-/** For staff, under the checkout's lock or by compare-and-set: the first instant is kept. */
-const flagged = (row: { needsAttentionAt: Date | null }, code: string, now: Date) => ({ needsAttentionAt: row.needsAttentionAt ?? now, lastErrorCode: code })
+/** For staff, under the checkout's lock or by compare-and-set: the first instant is kept. Staff are told again when the code is another. */
+const flagged = (row: { needsAttentionAt: Date | null; lastErrorCode: string | null }, code: string, now: Date) => ({
+  needsAttentionAt: row.needsAttentionAt ?? now, lastErrorCode: code, ...(row.needsAttentionAt !== null && row.lastErrorCode === code ? {} : { attentionToldAt: null }),
+})
 
 /** Store credit is neither reserved nor captured yet, so no order is made for it. Flagged once, then it is answered like any other. */
 async function refuseCredit(checkoutId: string, now: Date): Promise<CompleteResult> {
-  await db.cartCheckout.updateMany({ where: { id: checkoutId, status: 'PAID', needsAttentionAt: null }, data: { needsAttentionAt: now, lastErrorCode: 'credit_not_supported' } })
+  await db.cartCheckout.updateMany({ where: { id: checkoutId, status: 'PAID', needsAttentionAt: null, settledByHandAt: null }, data: { needsAttentionAt: now, lastErrorCode: 'credit_not_supported', attentionToldAt: null } })
   return held()
 }
 
@@ -177,7 +180,7 @@ export async function captureCheckoutPayment(checkoutId: string, now: Date, opti
   if (!row || row.status !== 'COMPLETED' || row.captureState !== 'pending' || row.salesOrderId === null || row.paymentReference === null) {
     return { result: 'skipped', reason: 'not_due' }
   }
-  if (isHeld(row)) return { result: 'skipped', reason: 'held' }
+  if (isHeld(row) || row.settledByHandAt !== null) return { result: 'skipped', reason: 'held' }
   const orderId = row.salesOrderId
   const asked = await db.salesOrder.findUnique({ where: { id: orderId }, select: { status: true } })
   if (asked?.status === 'CANCELLED') {
@@ -208,7 +211,7 @@ export async function captureCheckoutPayment(checkoutId: string, now: Date, opti
     else if (!toDecimal(answer.amount).eq(current.amountDue) || answer.currency !== current.currency) code = 'payment_mismatch'
     else code = await writeReceipt(tx, current, baseCurrency)
     const captureState = answer.ok ? 'captured' : 'failed'
-    const attention = code === null ? { needsAttentionAt: null, lastErrorCode: null } : flagged(current, code, now)
+    const attention = code === null ? { needsAttentionAt: null, lastErrorCode: null, attentionToldAt: null } : flagged(current, code, now)
     if (isHeld(current) && code !== null && code !== current.lastErrorCode) hidden = `${current.lastErrorCode}; also: ${code}`
     await tx.cartCheckout.update({ where: { id: row.id }, data: { captureState, ...(isHeld(current) ? {} : attention) } })
     return { result: captureState }
@@ -258,7 +261,7 @@ async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, bas
       where: { id: locked.id },
       data: {
         status: 'COMPLETED', salesOrderId: order.id, completedAt: now, frozenInput: Prisma.DbNull, captureState: toCapture ? 'pending' : null,
-        needsAttentionAt: null, lastErrorCode: null, nextAttemptAt: null,
+        needsAttentionAt: null, lastErrorCode: null, attentionToldAt: null, nextAttemptAt: null, completeAttempts: 0, // the capture counts its own
       },
     })
     // The basket keeps none of the person's data: the order holds it, but for the EORI, which it has no column for (CROSS_BORDER_INVOICING_READY).
@@ -298,7 +301,7 @@ function failureCode(error: unknown): string {
 }
 
 /** For the log: the error's name and the database's code, which name no person. Not the class's name: a server build may shorten it. */
-function errorKind(error: unknown): string {
+export function errorKind(error: unknown): string {
   if (!(error instanceof Error)) return typeof error
   const { code, meta } = error as { code?: unknown; meta?: { code?: unknown } }
   const codes = [code, meta?.code].filter((part): part is string => typeof part === 'string' && /^[A-Za-z0-9_]{1,20}$/.test(part))
@@ -314,10 +317,10 @@ async function recordFailure(row: Row, error: unknown, now: Date) {
   console.error(`[cart] checkout ${row.id} was not completed: ${code} (${errorKind(error)})`)
   const wait = RECOVERY_BACKOFF_MINUTES[Math.min(row.completeAttempts, RECOVERY_BACKOFF_MINUTES.length - 1)]! * 60_000
   await db.cartCheckout.updateMany({
-    where: { id: row.id, status: 'PAID', ...NOT_HELD },
+    where: { id: row.id, status: 'PAID', settledByHandAt: null, ...NOT_HELD },
     data: {
       completeAttempts: { increment: 1 }, nextAttemptAt: new Date(now.getTime() + wait),
-      ...(FLAGGED_AT_ONCE.includes(code) ? flagged(row, code, now) : { lastErrorCode: code }),
+      ...(FLAGGED_AT_ONCE.includes(code) ? flagged(row, code, now) : { lastErrorCode: code, ...(code === row.lastErrorCode ? {} : { attentionToldAt: null }) }),
     },
   })
 }

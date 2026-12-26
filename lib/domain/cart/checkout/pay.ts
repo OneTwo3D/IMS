@@ -9,6 +9,7 @@ import { resolvePaymentProvider, type PaymentProvider } from '../providers/payme
 import { PAYMENT_STATES, type PaymentState } from '../providers/payment-states'
 import type { CompleteQuote, Money } from '../quote/types'
 import { checkoutInQuestion, endCheckout, lockLiveCheckouts, MONEY_IN_QUESTION } from './holds'
+import { noteUnknownPayment } from './staff-notices'
 import { frozenInputOf } from './support'
 
 /**
@@ -121,7 +122,7 @@ async function move(tx: Prisma.TransactionClient, id: string, from: CartCheckout
 /** For staff: the first instant is kept, the code is the newest, but a second payment stays one. An equal report writes nothing. */
 async function flag(tx: Prisma.TransactionClient, row: Row, code: 'payment_mismatch' | 'payment_reversed' | 'duplicate_payment' | 'payment_unclear', now: Date) {
   if (secondPayment(row) || (underReview(row) && row.lastErrorCode === code)) return
-  await tx.cartCheckout.update({ where: { id: row.id }, data: { needsAttentionAt: row.needsAttentionAt ?? now, lastErrorCode: code } })
+  await tx.cartCheckout.update({ where: { id: row.id }, data: { needsAttentionAt: row.needsAttentionAt ?? now, lastErrorCode: code, attentionToldAt: null } })
 }
 
 type Report = { state: PaymentState; amount: Money; currency: string }
@@ -130,11 +131,35 @@ const isKnownState = (state: unknown) => (PAYMENT_STATES as readonly unknown[]).
 const sameMoney = (row: Row, { amount, currency }: Report) => /^\d+(\.\d+)?$/.test(amount) && toDecimal(amount).eq(row.amountDue) && currency === row.currency
 
 const unclear = (row: Row) => underReview(row) && row.lastErrorCode === 'payment_unclear'
+/** The flag of the recovery job on a payment nothing was heard of for a day: an answer ends the reason for it. */
+const overdue = (row: Row) => underReview(row) && row.lastErrorCode === 'payment_overdue'
 
-/** What a checkout does not keep once its payment is settled: the code an unanswered question left, and the flag of an unconfirmed payment. */
+/**
+ * What a checkout does not keep once its payment is settled: the code an unanswered question left, and the flag of an unconfirmed or an overdue
+ * payment.
+ */
 function settled(row: Row) {
-  if (unclear(row)) return { needsAttentionAt: null, lastErrorCode: null }
+  if (unclear(row) || overdue(row)) return { needsAttentionAt: null, lastErrorCode: null, attentionToldAt: null }
   return row.lastErrorCode === 'provider_unreachable' ? { lastErrorCode: null } : {}
+}
+
+/**
+ * Staff dealt with the payment of this checkout outside the IMS (`settled_by_hand_at`): nothing of it is changed any more, and the same payment said
+ * again is no news. Money that was not said before (another amount or currency, or money where none had been taken) is written to the activity log,
+ * once for each amount. The checkout's row is locked.
+ */
+async function noteAfterSettled(tx: Prisma.TransactionClient, row: Row, report: Report) {
+  if (report.state !== 'authorised' || (row.paidAt !== null && sameMoney(row, report))) return
+  const about = { entityType: 'SYSTEM' as const, entityId: row.id, action: 'cart_payment_after_dealt_with' }
+  const written = await tx.activityLog.count({
+    where: { ...about, AND: [{ metadata: { path: ['amount'], equals: report.amount } }, { metadata: { path: ['currency'], equals: report.currency } }] },
+  })
+  if (written > 0) return
+  await logActivityInTransaction(tx, {
+    userId: null, ...about, tag: 'sales', level: 'WARNING',
+    description: `Webshop checkout ${row.id}: after staff dealt with its payment, the payment provider reports an authorised payment of ${report.amount} ${report.currency}. Nothing was changed. Check it at the payment provider.`,
+    metadata: { checkoutId: row.id, state: report.state, amount: report.amount, currency: report.currency },
+  })
 }
 
 /**
@@ -155,12 +180,13 @@ async function takeLateMoney(tx: Prisma.TransactionClient, row: Row, now: Date) 
     : null
   await move(tx, row.id, row.status, {
     status: 'PAID', paidAt: now, ...settled(row),
-    ...(rebuilt ? { frozenInput: rebuilt } : { needsAttentionAt: row.needsAttentionAt ?? now, lastErrorCode: 'input_gone' }),
+    ...(rebuilt ? { frozenInput: rebuilt } : { needsAttentionAt: row.needsAttentionAt ?? now, lastErrorCode: 'input_gone', attentionToldAt: null }),
   })
 }
 
 /** What the provider says of a payment, applied to the checkout as it is now. The basket's row and the checkout's row are locked. */
 async function apply(tx: Prisma.TransactionClient, row: Row, report: Report, now: Date): Promise<void> {
+  if (row.settledByHandAt !== null) return noteAfterSettled(tx, row, report)
   // A state nobody knows never comes here. Money is judged where it is said to be taken: a failed or unfinished payment may answer 0.
   if (report.state === 'authorised' && !sameMoney(row, report)) return flag(tx, row, 'payment_mismatch', now)
   const paid = row.status === 'PAID' || row.status === 'COMPLETED' // by the status, never by the order: an order can be deleted
@@ -173,7 +199,8 @@ async function apply(tx: Prisma.TransactionClient, row: Row, report: Report, now
     if (report.state === 'authorised') return move(tx, row.id, 'PAYMENT_PENDING', { status: 'PAID', paidAt: now, ...settled(row) })
     if (report.state !== 'failed') return
     await end(tx, row.id, 'PAYMENT_PENDING', 'FAILED')
-    if (row.lastErrorCode === 'provider_unreachable') await tx.cartCheckout.update({ where: { id: row.id }, data: { lastErrorCode: null } })
+    const left = settled(row)
+    if (Object.keys(left).length > 0) await tx.cartCheckout.update({ where: { id: row.id }, data: left })
     return
   }
   // STARTED has no reference and no payment under way.
@@ -240,15 +267,20 @@ async function askAndApply({ provider, row, returnUrl, hint, now, timeoutMs = PR
     ? await ask(() => provider.start({ checkoutId: row.id, amount: (row.frozenQuote as unknown as CompleteQuote).amountDue, currency: row.currency, returnUrl, hint }))
     : await ask(async () => ({ ...(await provider.status(row.paymentReference!)), reference: row.paymentReference! }))
   if (!said) {
-    await db.cartCheckout.updateMany({ where: { id: row.id, status: 'PAYMENT_PENDING', needsAttentionAt: null }, data: { lastErrorCode: 'provider_unreachable' } })
+    await db.cartCheckout.updateMany({ where: { id: row.id, status: 'PAYMENT_PENDING', needsAttentionAt: null, settledByHandAt: null }, data: { lastErrorCode: 'provider_unreachable' } })
     const current = await reread()
     return current ? askedAnswer(current, 'provider_unreachable', null, current.cart?.version ?? null) : notFound()
   }
 
   const applied = await onCheckout(row.id, row.cartId, async (tx, current) => {
     if (await foreignReference(tx, current, said.reference)) {
-      await flag(tx, current, 'duplicate_payment', now)
+      if (current.settledByHandAt === null) await flag(tx, current, 'duplicate_payment', now)
       await recordForeignReference(tx, current, provider.id, said)
+      return 'done' as const
+    }
+    // Staff may have settled it while the provider was asked.
+    if (current.settledByHandAt !== null) {
+      await noteAfterSettled(tx, current, said)
       return 'done' as const
     }
     if (current.paymentReference === null) await tx.cartCheckout.update({ where: { id: current.id }, data: { paymentReference: said.reference } })
@@ -261,7 +293,7 @@ async function askAndApply({ provider, row, returnUrl, hint, now, timeoutMs = PR
     const again = await ask(() => provider.status(said.reference))
     await onCheckout(row.id, row.cartId, async (tx, current) => {
       // Money that may have been taken for an ended checkout, and nothing that confirms or denies it: flagged, unless a flag is there.
-      if (said.state === 'authorised' && (!again || again.state === 'pending') && isEndedWithoutOrder(current)) {
+      if (said.state === 'authorised' && (!again || again.state === 'pending') && isEndedWithoutOrder(current) && current.settledByHandAt === null) {
         if (!underReview(current)) await flag(tx, current, 'payment_unclear', now)
       } else if (again) await apply(tx, current, again, now)
       return true
@@ -323,6 +355,7 @@ export async function resumePayment(args: { checkoutId: string; provider: Paymen
   if (!row) return notFound()
   if (row.status === 'STARTED') return { ok: true, status: 'STARTED', redirectUrl: null }
   if (row.status !== 'PAYMENT_PENDING') return settledAnswer(row, row.cart?.version ?? null)
+  if (row.settledByHandAt !== null) return stillPending(row, 'provider')
   if (row.paymentProvider !== args.provider.id) return stillPending(row, 'other_provider')
   return askAndApply({ provider: args.provider, row, returnUrl: null, now: args.now, timeoutMs: args.providerTimeoutMs })
 }
@@ -337,7 +370,13 @@ export async function applyPaymentNotification(provider: PaymentProvider, req: {
   if (!notification.ok || !isKnownState(notification.state)) return { status: 400 }
   if (!isStorableText(notification.reference)) return { status: 404 }
   const found = await db.cartCheckout.findFirst({ where: { paymentReference: notification.reference, paymentProvider: provider.id }, select: { id: true, cartId: true } })
-  if (!found) return { status: 404 }
+  if (!found) {
+    // Money that may have been taken for nothing anybody knows of: staff are told, unless it is only a notification ahead of its start.
+    if (notification.state === 'authorised') {
+      await noteUnknownPayment({ provider: provider.id, reference: notification.reference, amount: notification.amount, currency: notification.currency }, now)
+    }
+    return { status: 404 }
+  }
   const applied = await onCheckout(found.id, found.cartId, async (tx, row) => {
     await apply(tx, row, { state: notification.state, amount: notification.amount, currency: notification.currency }, now)
     return true

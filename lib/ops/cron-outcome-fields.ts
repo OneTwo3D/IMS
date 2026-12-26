@@ -41,6 +41,7 @@ export const cronFailureFields: Record<CronOutcomeSlug, CronFieldDeclaration> = 
     skipState: { skipped: 'switch_off' },
   },
   'cart-expiry': { consumed: ['failed', 'aborted'], skipState: { skipped: 'switch_off' } },
+  'cart-checkout-recovery': { consumed: ['failed', 'aborted'], skipState: { skipped: 'switch_off' } },
   'accounting-daily-batch': { consumed: ['errors'], skipState: { skipped: true, reason: 'x' } },
   'accounting-fx-revaluation': {
     skipState: { success: true, skipped: true, reason: 'x' },

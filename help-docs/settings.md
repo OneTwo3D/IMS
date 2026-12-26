@@ -524,7 +524,7 @@ If you need to change the organisation base currency after setup, use a database
 
 ### Cart engine (built, switched off)
 
-IMS has two switches for its own cart engine, which will price a basket in IMS. Both are **off**. While they are off the pages **Cart test quote** and **Cart comparison** do not exist and the jobs `cart-comparison` and `cart-expiry` do nothing. To put the comparison to work, an administrator follows `docs/ops/cart-comparison-rollout.md`.
+IMS has two switches for its own cart engine, which will price a basket in IMS. Both are **off**. While they are off the pages **Cart test quote** and **Cart comparison** do not exist and the jobs `cart-comparison`, `cart-expiry` and `cart-checkout-recovery` do nothing. To put the comparison to work, an administrator follows `docs/ops/cart-comparison-rollout.md`.
 
 - `cart_engine_enabled` (off by default): the cart engine itself.
 - `cart_comparison_enabled` (off by default): the comparison of the engine's quotes with shop orders. It can only be turned on while `cart_engine_enabled` is on, and `cart_engine_enabled` cannot be turned off while it is on.
@@ -585,6 +585,7 @@ Defaults are what the Scheduler shows until you change them. "On" means switched
 | `/api/cron/wms-order-reconcile` | Daily order-level check of IMS against the WMS (orders never pushed, deleted in the WMS, cancelled but still active there) | Daily at 05:30 | Off |
 | `/api/cron/wms-watchdog` | Hourly checks for purchase-order receipts overdue with no warehouse booking, and warehouse bindings whose stock sync went quiet; alerts administrators once per breach | Hourly (at :15) | On |
 | `/api/cron/cart-comparison` | Price new store orders with the cart engine and record how the amounts differ. For testing the engine; does nothing unless the cart engine and its comparison are both switched on | Hourly (at :17) | Off |
+| `/api/cron/cart-checkout-recovery` | Finish webshop payments, orders and captures that were interrupted, end checkouts whose time has passed, and notify the administrators of those that need a check. Does nothing unless the cart engine is switched on | Every 5 minutes | Off |
 | `/api/cron/cart-expiry` | Expire old webshop baskets, remove their contact details and addresses, and delete them 30 days later. Does nothing unless the cart engine is switched on | Daily at 03:23 | Off |
 | `/api/cron/email-outbox` | Send queued emails | Hourly | Not in the Scheduler list; schedule it from the server's own cron |
 | `/api/cron/hs-classify` | Background HS-code classification sweep | Every 15-30 min | Not in the Scheduler list; schedule it from the server's own cron |
