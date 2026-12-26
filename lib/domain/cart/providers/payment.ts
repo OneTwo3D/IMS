@@ -2,15 +2,14 @@ import { getSettingValue } from '@/lib/settings-store'
 import { CART_PAYMENT_PROVIDER_KEY } from '../settings'
 import type { Money } from '../quote/types'
 import { dummyPaymentAllowed, dummyPaymentProvider } from './dummy-payment'
+import type { PaymentState } from './payment-states'
+
+export type { PaymentState }
 
 /**
  * WHAT A PAYMENT PROVIDER IS TO THE WEBSHOP (docs/cart-engine.md, "Payment", which holds the contract every real one must meet). The only one is the
  * dummy, which takes no money.
  */
-/** `amount` and `currency` are judged only where the state is `authorised`: elsewhere a provider may answer 0. */
-export const PAYMENT_STATES = ['authorised', 'failed', 'pending'] as const
-export type PaymentState = (typeof PAYMENT_STATES)[number]
-
 export interface PaymentProvider {
   readonly id: string
   /**

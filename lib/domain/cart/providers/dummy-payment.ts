@@ -4,7 +4,8 @@ import { toDecimal } from '@/lib/domain/math/decimal'
 import { readInstanceIdentity } from '@/lib/ops/instance-identity'
 import { getSettingValue } from '@/lib/settings-store'
 import type { Money } from '../quote/types'
-import type { PaymentProvider, PaymentState } from './payment'
+import type { PaymentProvider } from './payment'
+import { PAYMENT_STATES, type PaymentState } from './payment-states'
 
 /**
  * A PAYMENT PROVIDER THAT TAKES NO MONEY, for trying the checkout. It says "authorised" for nothing, so it runs only on an instance declared as
@@ -28,7 +29,7 @@ export function dummyPaymentAllowed(env: Record<string, string | undefined>): bo
 type Payment = { state: PaymentState; amount: Money; currency: string; captured: Money | null; refunded: string }
 const payments = new Map<string, Payment>()
 
-const STATES: readonly unknown[] = ['authorised', 'failed', 'pending'] satisfies PaymentState[] // not PAYMENT_STATES: payment.ts imports this module
+const STATES: readonly unknown[] = PAYMENT_STATES
 const isAmount = (value: unknown): value is Money => typeof value === 'string' && /^\d{1,14}(\.\d{1,4})?$/.test(value)
 
 function signatureHolds(secret: string, rawBody: Uint8Array, given: string | null): boolean {

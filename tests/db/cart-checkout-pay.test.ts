@@ -32,6 +32,7 @@ test('paying a checkout', { skip }, async (t) => {
     await db.cartCheckout.updateMany({ where: { salesOrderId: { in: orders } }, data: { salesOrderId: null } })
     await db.salesOrder.deleteMany({ where: { id: { in: orders } } })
     await db.setting.deleteMany({ where: { key: 'cart_dummy_payment_secret' } })
+    await db.activityLog.deleteMany({ where: { action: 'cart_payment_foreign_reference' } })
     await shop.cleanUp()
   })
 
@@ -399,6 +400,11 @@ test('paying a checkout', { skip }, async (t) => {
     assert.deepEqual([(await row(c.id)).status, (await row(c.id)).paymentProvider, (await row(c.id)).paymentReference], ['PAID', 'dummy', dummyReference(c.id)])
   })
 
+  const rejected = async (checkoutId: string) => {
+    const entries = await db.activityLog.findMany({ where: { action: 'cart_payment_foreign_reference', entityId: checkoutId }, orderBy: { createdAt: 'asc' } })
+    for (const entry of entries) assert.deepEqual([entry.entityType, entry.tag, entry.level, entry.userId], ['SYSTEM', 'sales', 'WARNING', null])
+    return entries.map((entry) => entry.metadata as Record<string, string>)
+  }
   const unchanged = async (id: string, before: Awaited<ReturnType<typeof row>>) => assert.deepEqual(await row(id), before)
   /** While `run` runs, an update of this checkout to `status` is dropped by the database (`skip`), or fails. */
   async function blocked(id: string, status: string, how: 'skip' | 'raise', run: () => Promise<void>) {
@@ -470,6 +476,7 @@ test('paying a checkout', { skip }, async (t) => {
     assert.deepEqual(await pay(c, provider), waits('under_review'))
     assert.deepEqual(await flags(c.id), ['PAYMENT_PENDING', 'duplicate_payment', true])
     assert.equal((await row(c.id)).paymentReference, `first_${c.id}`)
+    assert.deepEqual(await rejected(c.id), [{ checkoutId: c.id, provider: 'fake', reference: `fake_${c.id}`, amount: TOTAL, currency: 'GBP' }])
   })
 
   await t.test('a reference another checkout holds is flagged the same way, and does not throw on every try', async () => {
@@ -481,6 +488,29 @@ test('paying a checkout', { skip }, async (t) => {
     for (let i = 0; i < 2; i += 1) assert.deepEqual(await pay(c, provider), waits('under_review'))
     assert.deepEqual(await flags(c.id), ['PAYMENT_PENDING', 'duplicate_payment', true])
     assert.equal((await row(c.id)).paymentReference, null)
+    // Told once, however often it is said; another reference is another entry.
+    assert.deepEqual((await rejected(c.id)).map((entry) => entry.reference), [`fake_${holder.id}`])
+    provider.start = async (request) => ({ ...(await inner(request)), reference: `fake_${(await pending()).id}` })
+    await pay(c, provider)
+    assert.equal((await rejected(c.id)).length, 2)
+  })
+
+  await t.test('the entry of a rejected reference and the flag are written together or not at all', async () => {
+    const holder = await pending()
+    const c = await started()
+    const provider = provided()
+    const inner = provider.start
+    provider.start = async (request) => ({ ...(await inner(request)), reference: `fake_${holder.id}` })
+    const name = `t9_log_${randomUUID().replaceAll('-', '')}`
+    await db.$executeRawUnsafe(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW."entityId" = '${c.id}' THEN RAISE EXCEPTION 'blocked by the test'; END IF; RETURN NEW; END $$`)
+    await db.$executeRawUnsafe(`CREATE TRIGGER ${name} BEFORE INSERT ON "activity_logs" FOR EACH ROW EXECUTE FUNCTION ${name}()`)
+    try {
+      await assert.rejects(pay(c, provider))
+    } finally {
+      await db.$executeRawUnsafe(`DROP TRIGGER ${name} ON "activity_logs"`)
+      await db.$executeRawUnsafe(`DROP FUNCTION ${name}()`)
+    }
+    assert.deepEqual(await flags(c.id), ['PAYMENT_PENDING', null, false])
   })
 
   await t.test('duplicate_payment is never written over by another code', async () => {
@@ -616,6 +646,87 @@ test('paying a checkout', { skip }, async (t) => {
     assert.deepEqual([between.status, between.paymentReference, between.paidAt, between.holds.length], ['PAYMENT_PENDING', null, null, 1])
     assert.deepEqual(await pay(c, provider), { ok: true, status: 'PAID', redirectUrl: null })
     assert.deepEqual([provider.starts.length, provider.payments()], [2, 1])
+  })
+
+  const review = (checkoutId: string) => ({ ok: false, code: 'payment_under_review', message: 'Your payment is being checked.', details: { checkoutId } })
+  const startAgain = (cart: Started['cart'], maker: () => Promise<ReturnType<typeof deps>> = async () => deps()) =>
+    startCheckout({ cartId: cart.id, owner: cart.owner, expectedTotal: TOTAL, expectedCurrency: 'GBP', deps: maker, now: new Date() })
+  const flagAs = (id: string, lastErrorCode: string) => db.cartCheckout.update({ where: { id }, data: { needsAttentionAt: new Date(), lastErrorCode } })
+  const clearFlag = (id: string) => db.cartCheckout.update({ where: { id }, data: { needsAttentionAt: null, lastErrorCode: null } })
+
+  await t.test('an ended checkout for which money of another amount was authorised answers payment_under_review', async () => {
+    const c = await failed()
+    await notify(c.provider, c.id, 'authorised', { amount: '1.00' })
+    for (const status of ['FAILED', 'EXPIRED', 'CANCELLED'] as const) {
+      await db.cartCheckout.update({ where: { id: c.id }, data: { status } })
+      assert.deepEqual(await pay(c, provided()), review(c.id), status)
+      assert.deepEqual(await resume(c.id, provided()), review(c.id), status)
+    }
+  })
+
+  await t.test('while a checkout of the basket has money in question, none is started and no started one is paid; cleared, both go on', async () => {
+    for (const code of ['duplicate_payment', 'payment_mismatch']) {
+      const c = await failed()
+      await flagAs(c.id, code)
+      assert.deepEqual(await startAgain(c.cart), review(c.id), code)
+      assert.equal((await checkouts(c.cart.id)).length, 1)
+      await clearFlag(c.id)
+      const next = await startAgain(c.cart)
+      assert.ok(next.ok, JSON.stringify(next))
+      // Flagged after the new one was started: it is not paid, and not answered again.
+      await flagAs(c.id, code)
+      const provider = provided()
+      assert.deepEqual(await pay(c, provider, { checkoutId: next.checkout.id }), review(c.id), code)
+      assert.equal(provider.calls(), 0)
+      assert.equal((await row(next.checkout.id)).status, 'STARTED')
+      assert.deepEqual(await startAgain(c.cart), review(c.id), code)
+      await clearFlag(c.id)
+      assert.deepEqual(await pay(c, provider, { checkoutId: next.checkout.id }), { ok: true, status: 'PAID', redirectUrl: null })
+    }
+    // Another code is no reason to stop.
+    const other = await failed()
+    await flagAs(other.id, 'payment_reversed')
+    assert.equal((await startAgain(other.cart)).ok, true)
+  })
+
+  await t.test('a flag set while the basket is priced is seen under the locks', async () => {
+    const c = await failed()
+    const result = await startAgain(c.cart, async () => {
+      await flagAs(c.id, 'duplicate_payment')
+      return deps()
+    })
+    assert.deepEqual(result, review(c.id))
+    assert.equal((await checkouts(c.cart.id)).length, 1)
+  })
+
+  await t.test('a pending payment of the basket is finished also while another of its checkouts is in question', async () => {
+    const c = await failed()
+    const next = await startAgain(c.cart)
+    assert.ok(next.ok, JSON.stringify(next))
+    const provider = provided('pending')
+    await pay(c, provider, { checkoutId: next.checkout.id })
+    await flagAs(c.id, 'duplicate_payment')
+    provider.set(`fake_${next.checkout.id}`, 'authorised')
+    assert.deepEqual(await resume(next.checkout.id, provider), { ok: true, status: 'PAID', redirectUrl: null })
+  })
+
+  await t.test('an old authorised that meets a checkout ended meanwhile is asked again, and only that answer is applied', async () => {
+    for (const [second, status, answered] of [['authorised', 'PAID', 'PAID'], ['failed', 'FAILED', 'FAILED'], ['pending', 'FAILED', 'FAILED'], ['throws', 'FAILED', 'FAILED']] as const) {
+      const c = await pending()
+      let asked = 0
+      c.provider.status = async () => {
+        asked += 1
+        const said = { amount: TOTAL, currency: 'GBP', redirectUrl: null }
+        if (asked === 1) {
+          await notify(c.provider, c.id, 'failed')
+          return { ...said, state: 'authorised' as const }
+        }
+        if (second === 'throws') throw new Error('down')
+        return { ...said, state: second }
+      }
+      assert.deepEqual(await pay(c, c.provider), { ok: true, status: answered, redirectUrl: null }, second)
+      assert.deepEqual([asked, ...(await flags(c.id))], [2, status, null, false], second)
+    }
   })
 
   await t.test('neither the secret, the raw body nor a provider\'s error text is stored or logged', async (t2) => {

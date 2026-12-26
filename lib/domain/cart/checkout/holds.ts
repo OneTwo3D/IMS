@@ -27,6 +27,22 @@ export async function lockLiveCheckouts(tx: Prisma.TransactionClient, cartId: st
   return tx.cartCheckout.findMany({ where: { cartId, status: { in: [...LIVE_CHECKOUT_STATUSES] } } })
 }
 
+/** The codes of a flag under which money of a checkout is in question: the customer may have paid something that is not settled. */
+export const MONEY_IN_QUESTION: readonly (string | null)[] = ['duplicate_payment', 'payment_mismatch']
+
+/**
+ * The first checkout of the basket that is flagged for staff with money in question, or null. While there is one, no checkout of the basket is started
+ * and no STARTED one is paid. Flags are set under the basket's row lock, so under that lock the answer holds.
+ */
+export async function checkoutInQuestion(client: Prisma.TransactionClient, cartId: string): Promise<string | null> {
+  const row = await client.cartCheckout.findFirst({
+    where: { cartId, needsAttentionAt: { not: null }, lastErrorCode: { in: MONEY_IN_QUESTION as string[] } },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    select: { id: true },
+  })
+  return row?.id ?? null
+}
+
 /**
  * THE ONE WAY a checkout ends without an order: its status, no frozen input (it holds the person's data) and no holds. Compare-and-set on the status:
  * false, and nothing is done, where it is in none of `from`.

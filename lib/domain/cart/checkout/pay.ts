@@ -1,12 +1,14 @@
 import type { Prisma, CartCheckoutStatus } from '@/app/generated/prisma/client'
+import { logActivityInTransaction } from '@/lib/activity-log'
 import { db } from '@/lib/db'
 import { atMost } from '@/lib/connectors/deadline'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { isStorableText } from '../basket/input'
 import { lockCart, lockCartForPayment, type CartOwner } from '../basket/service'
-import { PAYMENT_STATES, resolvePaymentProvider, type PaymentProvider, type PaymentState } from '../providers/payment'
+import { resolvePaymentProvider, type PaymentProvider } from '../providers/payment'
+import { PAYMENT_STATES, type PaymentState } from '../providers/payment-states'
 import type { CompleteQuote, Money } from '../quote/types'
-import { endCheckout, lockLiveCheckouts } from './holds'
+import { checkoutInQuestion, endCheckout, lockLiveCheckouts, MONEY_IN_QUESTION } from './holds'
 import { frozenInputOf } from './support'
 
 /**
@@ -30,7 +32,7 @@ type Refusal =
   | { code: 'expired'; details: { holdExpiresAt: string } }
   | { code: 'payment_not_configured'; details: { reason: 'no_provider' | 'store_credit' } }
   | { code: 'already_paid'; details: { checkoutId: string } }
-  | { code: 'payment_under_review'; details: { checkoutId: string } } // ended, with money for staff to look at: not to be paid again
+  | { code: 'payment_under_review'; details: { checkoutId: string } } // the checkout with money for staff to look at: not to be paid again
 type PayRefusal = { ok: false; message: string } & Refusal
 
 // Plan of the engine: a later step adds { ok: false; code: 'total_changed' } where reserving credit or a coupon fails. A caller treats a code it does
@@ -80,6 +82,7 @@ async function lockCheckout(tx: Prisma.TransactionClient, id: string): Promise<R
 
 const underReview = (row: Row) => row.needsAttentionAt !== null
 const secondPayment = (row: Row) => underReview(row) && row.lastErrorCode === 'duplicate_payment'
+const moneyInQuestion = (row: Row) => underReview(row) && MONEY_IN_QUESTION.includes(row.lastErrorCode)
 
 /** A pending payment as it is answered. A flagged one is staff's: the customer is not sent to the payment page again. */
 function stillPending(row: Row, why: Exclude<PendingReason, 'under_review'>, redirectUrl: string | null = null): PayResult {
@@ -91,7 +94,7 @@ function stillPending(row: Row, why: Exclude<PendingReason, 'under_review'>, red
 /** The answer of a checkout that no call pays any more, when it is found so. `currentVersion`: the basket's. */
 function settledAnswer(row: Row, currentVersion: number | null): PayResult {
   if (row.status === 'PAID' || row.status === 'COMPLETED') return refuse('already_paid', { checkoutId: row.id })
-  if (secondPayment(row)) return refuse('payment_under_review', { checkoutId: row.id })
+  if (moneyInQuestion(row)) return refuse('payment_under_review', { checkoutId: row.id })
   if (row.status === 'CANCELLED') return refuse('stale', { checkoutVersion: row.cartVersion, currentVersion })
   if (row.status === 'EXPIRED') return refuse('expired', { holdExpiresAt: row.holdExpiresAt.toISOString() })
   return answer('FAILED')
@@ -190,6 +193,24 @@ async function foreignReference(tx: Prisma.TransactionClient, row: Row, referenc
   return (await tx.cartCheckout.count({ where: { paymentReference: reference, id: { not: row.id } } })) > 0
 }
 
+const isPaid = (row: Row) => row.status === 'PAID' || row.status === 'COMPLETED'
+const isEndedWithoutOrder = (row: Row) => row.status === 'FAILED' || row.status === 'EXPIRED' || row.status === 'CANCELLED'
+
+/**
+ * A reference that is not applied is money nobody would find again: the activity log keeps it, with the flag or not at all, once per reference. The
+ * checkout's row is locked, so two calls do not both write it.
+ */
+async function recordForeignReference(tx: Prisma.TransactionClient, row: Row, provider: string, said: Report & { reference: string }) {
+  const action = 'cart_payment_foreign_reference'
+  const written = await tx.activityLog.count({ where: { action, entityType: 'SYSTEM', entityId: row.id, metadata: { path: ['reference'], equals: said.reference } } })
+  if (written > 0) return
+  await logActivityInTransaction(tx, {
+    userId: null, entityType: 'SYSTEM', entityId: row.id, action, tag: 'sales', level: 'WARNING',
+    description: `Webshop checkout ${row.id}: the payment provider answered a second reference, which was not applied. Look for it at the provider.`,
+    metadata: { checkoutId: row.id, provider, reference: said.reference, amount: said.amount, currency: said.currency },
+  })
+}
+
 /**
  * Asks the provider of a PAYMENT_PENDING checkout and applies what it says; `payCheckout` and `resumePayment` both end here. `start` is asked while no
  * reference is stored (idempotent per checkout, so a call that died before it stored one asks the same again), `status` once one is. No answer in
@@ -217,10 +238,14 @@ async function askAndApply({ provider, row, returnUrl, hint, now, timeoutMs = PR
   }
 
   const applied = await onCheckout(row.id, row.cartId, async (tx, current) => {
-    if (await foreignReference(tx, current, said.reference)) return flag(tx, current, 'duplicate_payment', now).then(() => 'done' as const)
+    if (await foreignReference(tx, current, said.reference)) {
+      await flag(tx, current, 'duplicate_payment', now)
+      await recordForeignReference(tx, current, provider.id, said)
+      return 'done' as const
+    }
     if (current.paymentReference === null) await tx.cartCheckout.update({ where: { id: current.id }, data: { paymentReference: said.reference } })
-    // Paid since the question was asked: this `failed` may be older than the money.
-    if (said.state === 'failed' && (current.status === 'PAID' || current.status === 'COMPLETED')) return 'ask_again' as const
+    // Settled since the question was asked: a `failed` of a paid checkout, or an `authorised` of an ended one, may be the older word.
+    if ((said.state === 'failed' && isPaid(current)) || (said.state === 'authorised' && isEndedWithoutOrder(current))) return 'ask_again' as const
     await apply(tx, current, said, now)
     return 'done' as const
   })
@@ -246,6 +271,8 @@ async function begin(args: PayArgs, cartId: string, provider: PaymentProvider | 
     }
     if (row.status !== 'STARTED') return settledAnswer(row, cart.version)
     if (cart.status !== 'ACTIVE') return notFound()
+    const questioned = await checkoutInQuestion(tx, cart.id)
+    if (questioned !== null) return refuse('payment_under_review', { checkoutId: questioned })
     if (row.cartVersion !== cart.version) return refuse('stale', { checkoutVersion: row.cartVersion, currentVersion: cart.version })
     if (row.holdExpiresAt <= clock()) return refuse('expired', { holdExpiresAt: row.holdExpiresAt.toISOString() })
     // Nothing reserves or captures credit yet, so a checkout with credit applied is not paid, however much is left to pay.

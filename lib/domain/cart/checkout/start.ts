@@ -7,7 +7,7 @@ import { quote, type QuoteDeps } from '../quote/gather-facts'
 import { quoteHash } from '../quote/quote-hash'
 import type { CompleteQuote, Money, Quote } from '../quote/types'
 import { STOCK_HOLD_MINUTES } from '../settings'
-import { availableForBaskets, endCheckout, heldProducts, LIVE_CHECKOUT_STATUSES, lockHeldProducts, lockLiveCheckouts } from './holds'
+import { availableForBaskets, checkoutInQuestion, endCheckout, heldProducts, LIVE_CHECKOUT_STATUSES, lockHeldProducts, lockLiveCheckouts } from './holds'
 import { checkoutSupport, frozenInputOf, type CheckoutRefusal, type CheckoutRefusalDetails } from './support'
 
 /**
@@ -18,9 +18,9 @@ import { checkoutSupport, frozenInputOf, type CheckoutRefusal, type CheckoutRefu
 
 export type StartRefusal = {
   ok: false
-  code: CheckoutRefusal | 'not_found' | 'checkout_in_progress' | 'basket_changed'
+  code: CheckoutRefusal | 'not_found' | 'checkout_in_progress' | 'basket_changed' | 'payment_under_review'
   message: string
-  details?: CheckoutRefusalDetails | { status: 'PAYMENT_PENDING' | 'PAID' } | { currentVersion: number }
+  details?: CheckoutRefusalDetails | { status: 'PAYMENT_PENDING' | 'PAID' } | { currentVersion: number } | { checkoutId: string } // the flagged one
   shortages?: { productId: string; available: string; lineIndexes: number[] }[] // of out_of_stock
 }
 
@@ -46,6 +46,12 @@ const notFound = (): StartRefusal => ({ ok: false, code: 'not_found', message: '
 
 /** Money against money: '7.69' is '7.690'. Text that is no plain amount equals nothing. */
 const isAmount = (expected: unknown, actual: Prisma.Decimal | Money) => typeof expected === 'string' && /^\d+(\.\d+)?$/.test(expected) && toDecimal(expected).eq(toDecimal(actual))
+
+/** A checkout of the basket with money in question stops every start: the customer must not pay again. */
+async function underReview(client: Prisma.TransactionClient, cartId: string): Promise<StartRefusal | null> {
+  const checkoutId = await checkoutInQuestion(client, cartId)
+  return checkoutId === null ? null : { ok: false, code: 'payment_under_review', message: 'Your payment is being checked.', details: { checkoutId } }
+}
 
 type Live = Awaited<ReturnType<typeof lockLiveCheckouts>>
 
@@ -78,7 +84,7 @@ async function attempt(args: StartArgs): Promise<StartResult | number> {
   if (!read.ok || read.value.status !== 'ACTIVE') return notFound()
   const cart = read.value
   const clock = args.clock ?? (() => new Date())
-  const before = standing(await liveOf(cart.id), cart, args, args.now)
+  const before = (await underReview(db, cart.id)) ?? standing(await liveOf(cart.id), cart, args, args.now)
   if (before) return before
 
   const priced = await quote(cartToQuoteInput(cart, args.now), typeof args.deps === 'function' ? await args.deps() : args.deps)
@@ -86,7 +92,7 @@ async function attempt(args: StartArgs): Promise<StartResult | number> {
   // The basket is read again: while it was priced it may have become someone else's, or have gone.
   const unlessStarted = async (refusal: StartResult) => {
     const again = await readCart(cart.id, args.owner, args.now)
-    return again.ok ? standing(await liveOf(cart.id), again.value, args, clock()) ?? refusal : notFound()
+    return again.ok ? (await underReview(db, cart.id)) ?? standing(await liveOf(cart.id), again.value, args, clock()) ?? refusal : notFound()
   }
   if (priced.status !== 'complete') return unlessStarted({ ok: false, code: 'incomplete', quote: priced })
   if (priced.currency !== args.expectedCurrency || !isAmount(args.expectedTotal, priced.amountDue)) return unlessStarted({ ok: false, code: 'total_changed', quote: priced })
@@ -99,7 +105,7 @@ async function attempt(args: StartArgs): Promise<StartResult | number> {
     if (!locked || locked.status !== 'ACTIVE') return notFound()
     if (locked.version !== cart.version) return locked.version
     const live = await lockLiveCheckouts(tx, cart.id)
-    const already = standing(live, locked, args, clock()) // of two starts at once, the second finds the first's
+    const already = (await underReview(tx, cart.id)) ?? standing(live, locked, args, clock()) // of two starts at once, the second finds the first's
     if (already) return already
     // Again, on the row as it is now: an erasure changes a basket without a new version.
     const still = checkoutSupport(priced, locked, args.ledger)
