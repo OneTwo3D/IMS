@@ -571,7 +571,7 @@ test('completing a checkout', { skip }, async (t) => {
       assert.equal(await code(c.id), 'not_paid', status)
     }
     await db.cartCheckout.update({ where: { id: c.id }, data: { status: 'COMPLETED' } })
-    assert.equal(await code(c.id), 'failed')
+    assert.equal(await code(c.id), 'order_gone')
     assert.deepEqual(await written(), rows)
     assert.equal((await row(c.id)).completeAttempts, 0)
   })

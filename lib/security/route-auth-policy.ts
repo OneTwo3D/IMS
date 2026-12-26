@@ -651,7 +651,7 @@ export const apiRouteAuthPolicy = {
   },
   '/api/shop/v1/payments/dummy/notify': {
     access: 'public-webhook',
-    reason: 'Public: the test payment provider calls it without a credential; its HMAC signature over the raw body is verified, 404 while cart_engine_enabled is off and on a production or undeclared instance, rate limited by sender.',
+    reason: 'Public: the test payment provider calls it without a credential; its HMAC signature over the raw body is verified, 404 while cart_engine_enabled is off and on a production or undeclared instance, rate limited by sender only where a trusted proxy gives the address (without one there is no limit in the IMS).',
   },
   '/api/shop/v1/carts': {
     access: 'shop-service',

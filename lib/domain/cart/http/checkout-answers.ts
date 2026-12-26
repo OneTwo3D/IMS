@@ -54,22 +54,34 @@ export function startRefusal(result: Refused<StartResult>): ShopApiError {
 }
 
 /**
- * The answer of a payment, or its refusal thrown. A checkout that staff hold or have settled answers `payment_under_review` wherever the service did
- * not say that it went through.
+ * The answer of a payment, or its refusal thrown. A checkout that staff hold or have settled answers `payment_under_review` whatever the payment
+ * came to, so that paying and reading it never say different things.
  */
 export async function payAnswer(result: PayResult, checkoutId: string, owner: CartOwner) {
-  if (result.ok && result.status !== 'PAYMENT_PENDING') return { status: result.status, redirectUrl: result.redirectUrl }
   if (!result.ok && result.code === 'not_found') throw noSuchCheckout()
-  if ((result.ok && result.pending === 'under_review') || (await ownedCheckout(checkoutId, owner)).underReview) throw underReview(checkoutId)
-  if (result.ok) {
-    if (result.pending === 'provider_unreachable') {
-      throw refusal('provider_unreachable', 'The payment provider did not answer. Ask again; do not start a new payment.')
-    }
-    return { status: result.status, redirectUrl: result.redirectUrl }
+  const flagged = result.ok && result.status === 'PAYMENT_PENDING' && result.pending === 'under_review'
+  if (flagged || (await ownedCheckout(checkoutId, owner)).underReview) throw underReview(checkoutId)
+  if (!result.ok) {
+    const given: Partial<{ checkoutVersion: number; currentVersion: number | null; holdExpiresAt: string; reason: 'no_provider' | 'store_credit'; checkoutId: string }> = result.details
+    const { checkoutVersion, currentVersion, holdExpiresAt, reason, checkoutId: named } = given
+    throw refusal(result.code, result.message, { checkoutVersion, currentVersion, holdExpiresAt, reason, checkoutId: named })
   }
-  const given: Partial<{ checkoutVersion: number; currentVersion: number | null; holdExpiresAt: string; reason: 'no_provider' | 'store_credit'; checkoutId: string }> = result.details
-  const { checkoutVersion, currentVersion, holdExpiresAt, reason, checkoutId: named } = given
-  throw refusal(result.code, result.message, { checkoutVersion, currentVersion, holdExpiresAt, reason, checkoutId: named })
+  if (result.status === 'PAYMENT_PENDING') {
+    switch (result.pending) {
+      case 'provider_unreachable':
+        throw refusal('provider_unreachable', 'The payment provider did not answer. Ask again; do not start a new payment.')
+      case 'under_review': // thrown above
+        throw underReview(checkoutId)
+      case 'provider':
+      case 'other_provider':
+        break
+      default: {
+        const unknown: never = result.pending // a new reason does not compile until it is answered here
+        throw new Error(`cart_pending_reason ${String(unknown)}`)
+      }
+    }
+  }
+  return { status: result.status, redirectUrl: result.redirectUrl }
 }
 
 /** The answer of a completion, or its refusal thrown. */

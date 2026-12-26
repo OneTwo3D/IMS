@@ -43,7 +43,7 @@ import { readFrozenInput, RECOVERY_BACKOFF_MINUTES, type FrozenInput } from './s
 
 export type CompleteResult =
   | { ok: true; orderId: string; orderNumber: string; replayed: boolean }
-  | { ok: false; code: 'not_found' | 'not_paid' | 'failed'; message: string }
+  | { ok: false; code: 'not_found' | 'not_paid' | 'failed' | 'order_gone'; message: string } // order_gone: completed, and its order was removed since
 
 export type CompleteOptions = {
   provider?: PaymentProvider | null // not given: the one the checkout stores
@@ -75,9 +75,9 @@ const MESSAGES = {
   not_paid: 'This checkout is not paid.',
   held: 'This checkout is held for a check by staff.',
   failed: 'The order could not be completed yet.',
-  gone: 'The order of this checkout no longer exists.',
+  order_gone: 'The order of this checkout no longer exists.',
 } as const
-const refuse = (code: 'not_found' | 'not_paid' | 'failed', message: string = MESSAGES[code]): CompleteResult => ({ ok: false, code, message })
+const refuse = (code: 'not_found' | 'not_paid' | 'failed' | 'order_gone', message: string = MESSAGES[code]): CompleteResult => ({ ok: false, code, message })
 const held = () => refuse('failed', MESSAGES.held)
 
 type Row = Prisma.CartCheckoutGetPayload<object>
@@ -96,7 +96,7 @@ async function settled(client: Prisma.TransactionClient | typeof db, row: Row | 
   if (!row) return refuse('not_found')
   if (row.status === 'COMPLETED') {
     const order = row.salesOrderId === null ? null : await client.salesOrder.findUnique({ where: { id: row.salesOrderId }, select: { id: true, orderNumber: true, externalOrderNumber: true } })
-    return order ? { ok: true, orderId: order.id, orderNumber: getSalesOrderReference(order), replayed: true } : refuse('failed', MESSAGES.gone)
+    return order ? { ok: true, orderId: order.id, orderNumber: getSalesOrderReference(order), replayed: true } : refuse('order_gone')
   }
   if (row.status !== 'PAID') return refuse('not_paid')
   if (row.settledByHandAt !== null) return held()

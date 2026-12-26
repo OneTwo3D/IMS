@@ -31,6 +31,8 @@ export function dummyPaymentAllowed(env: Record<string, string | undefined>): bo
 type Answer = { ok: boolean; code?: string }
 type Payment = { state: PaymentState; amount: Money; currency: string; captured: Money | null; refunded: string; refunds: Map<string, { amount: Money; answer: Answer }> }
 const payments = new Map<string, Payment>()
+/** How many payments this process's dummy holds: for a test that two calls made one. */
+export const dummyPaymentCount = () => payments.size
 
 const STATES: readonly unknown[] = PAYMENT_STATES
 const isAmount = (value: unknown): value is Money => typeof value === 'string' && /^\d{1,14}(\.\d{1,4})?$/.test(value)

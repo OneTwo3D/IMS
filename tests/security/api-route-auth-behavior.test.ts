@@ -482,6 +482,9 @@ test('public dummy payment notification: no route while off or not allowed, limi
   assert.equal(await sent({ checkRateLimit: async () => ({ allowed: false, retryAfterSec: 30, remaining: 0 }) }, 429), false)
   assert.equal(await sent({}, 400), true)
   assert.deepEqual([limited, verified], [['shop-notify:192.0.2.1'], 1])
+  // Where no trusted proxy gives a sender's address there is no limit here: a shared key would let one sender shut the provider out.
+  assert.equal(await sent({ clientIp: () => null }, 400), true)
+  assert.deepEqual([limited, verified], [['shop-notify:192.0.2.1'], 2])
 })
 
 test('public WooCommerce webhook rejects unsigned delivery before inbox persistence', async () => {

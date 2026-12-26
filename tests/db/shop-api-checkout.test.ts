@@ -3,7 +3,7 @@ import { createHmac, randomUUID } from 'node:crypto'
 import test, { mock } from 'node:test'
 import { format } from 'node:util'
 
-import type { DepsOptions } from '../helpers/cart-checkout-fixtures'
+import { couponFact, type DepsOptions } from '../helpers/cart-checkout-fixtures'
 import { completionShop } from '../helpers/cart-completion-world'
 
 /**
@@ -41,6 +41,7 @@ test('the shop API checkout endpoints', { skip }, async (t) => {
   // The dummy provider as it is, but that each `start` is recorded and, where a test asks, held until as many have been asked.
   const started: { checkoutId: string; reference: string; hint?: string; returnUrl: string | null }[] = []
   let together = 1
+  let settled: (() => Promise<void>) | null = null // runs once the provider has answered, before it is applied
   const waiting: (() => void)[] = []
   const dummy = await import('@/lib/domain/cart/providers/dummy-payment')
   const real = { ...dummy }
@@ -59,6 +60,7 @@ test('the shop API checkout endpoints', { skip }, async (t) => {
               })
             }
             const said = await provider.start(request)
+            await settled?.()
             started.push({ checkoutId: request.checkoutId, reference: said.reference, hint: request.hint, returnUrl: request.returnUrl })
             return said
           },
@@ -78,6 +80,8 @@ test('the shop API checkout endpoints', { skip }, async (t) => {
   const { hashShopToken, newShopToken } = await import('@/lib/domain/cart/http/service-auth')
   const { LiveSettingMissing } = await import('@/lib/domain/cart/quote/live-deps')
   const { serializeSettingValue } = await import('@/lib/settings-store')
+  const { startRefusal } = await import('@/lib/domain/cart/http/checkout-answers')
+  const { eraseCustomerPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
   const carts = await import('@/app/api/shop/v1/carts/route')
   const one = await import('@/app/api/shop/v1/carts/[id]/route')
   const lines = await import('@/app/api/shop/v1/carts/[id]/lines/route')
@@ -219,6 +223,13 @@ test('the shop API checkout endpoints', { skip }, async (t) => {
     assert.deepEqual(order.lines.map((l) => [l.productId, Number(l.qty), l.totalForeign.toFixed(2)]), [[product.id, 2, '27.46']])
     assert.deepEqual(order.allocations.map((a) => [a.productId, Number(a.qty)]), [[product.id, 2]])
     assert.equal((await db.cart.findUniqueOrThrow({ where: { id: b.id } })).status, 'CONVERTED')
+    assert.equal(await db.cartStockHold.count({ where: { checkoutId: id } }), 0, 'the hold is gone')
+    assert.equal((await db.stockLevel.findFirstOrThrow({ where: { productId: product.id } })).reservedQty.toFixed(0), '2')
+    const billing = order.billingAddress as Record<string, string>
+    assert.deepEqual([billing.line1, billing.city, billing.postcode, billing.country], ['1 Test Lane', 'Cambridge', 'CB1 1AA', 'GB'])
+    const customer = await db.customer.findUniqueOrThrow({ where: { id: order.customerId! } })
+    assert.match(customer.email!, new RegExp(`${shop.RUN.toLowerCase()}@example\\.test$`))
+    assert.deepEqual([order.customerName, order.customerEmail], ['Ada King Lovelace', customer.email])
     // A paid checkout is not paid again.
     assert.deepEqual(errorOf(await pay(id, b.headers)), [409, 'already_paid', { checkoutId: id }])
   })
@@ -261,7 +272,8 @@ test('the shop API checkout endpoints', { skip }, async (t) => {
 
     const b = await checkout()
     await db.cartCheckout.update({ where: { id: b.checkoutId }, data: { status: 'PAYMENT_PENDING' } })
-    assert.deepEqual(errorOf(await start(b)), [409, 'checkout_in_progress', { status: 'PAYMENT_PENDING' }])
+    assert.deepEqual(errorOf(await start(b)), [409, 'checkout_in_progress', { status: 'PAYMENT_PENDING', checkoutId: b.checkoutId }])
+    assert.deepEqual(errorOf(await call(lines.PUT, 'PUT', b.id, { version: 3, lines: [] }, b.headers)), [409, 'checkout_in_progress', { status: 'PAYMENT_PENDING', checkoutId: b.checkoutId }])
     await db.cartCheckout.update({ where: { id: b.checkoutId }, data: { needsAttentionAt: new Date(), lastErrorCode: 'payment_mismatch' } })
     const reviewed = await start(b)
     assert.deepEqual(errorOf(reviewed), [409, 'payment_under_review', { checkoutId: b.checkoutId }])
@@ -315,6 +327,8 @@ test('the shop API checkout endpoints', { skip }, async (t) => {
     await setting(PROVIDER, null)
     assert.deepEqual(errorOf(await pay(c.checkoutId, c.headers, { returnUrl: 'http://localhost:3000/back' })), faults([['returnUrl', 'format']]))
     assert.deepEqual(errorOf(await pay(c.checkoutId, c.headers)), [503, 'payment_not_configured', { reason: 'no_provider' }])
+    // The hint is the dummy provider's: with another, or none, it is not judged.
+    for (const hint of [7, 'x'.repeat(65)]) assert.deepEqual(errorOf(await pay(c.checkoutId, c.headers, { hint })), [503, 'payment_not_configured', { reason: 'no_provider' }])
     await setting(PROVIDER, 'dummy')
   })
 
@@ -409,6 +423,114 @@ test('the shop API checkout endpoints', { skip }, async (t) => {
     assert.equal((await complete(b.checkoutId, b.headers)).status, 200)
   })
 
+  await t.test('M1: a completed checkout whose order is gone is order_gone, for reading and for completing', async () => {
+    const b = await checkout()
+    assert.equal((await pay(b.checkoutId, b.headers)).status, 200)
+    assert.equal((await complete(b.checkoutId, b.headers)).status, 200)
+    await db.cartCheckout.update({ where: { id: b.checkoutId }, data: { salesOrderId: null } })
+    for (const reply of [await read(b.checkoutId, b.headers), await complete(b.checkoutId, b.headers)]) assert.deepEqual(errorOf(reply), [409, 'order_gone', undefined], reply.text)
+  })
+
+  await t.test('M3: a payment that ends PAID on a flagged checkout answers as GET does', async () => {
+    // The flag is set while the provider is asked, so the payment ends PAID and flagged: the priced input is gone.
+    const c = await checkout()
+    settled = async () => { await db.cartCheckout.update({ where: { id: c.checkoutId }, data: { needsAttentionAt: new Date(), lastErrorCode: 'input_gone' } }) }
+    const paid = await pay(c.checkoutId, c.headers)
+    settled = null
+    assert.equal((await row(c.checkoutId)).status, 'PAID')
+    assert.deepEqual(errorOf(paid), [409, 'payment_under_review', { checkoutId: c.checkoutId }], paid.text)
+    assert.equal(paid.text, (await read(c.checkoutId, c.headers)).text)
+  })
+
+  await t.test('M4: a live checkout with any flag stops a start as under review', async () => {
+    for (const [status, code] of [['PAYMENT_PENDING', 'payment_overdue'], ['PAID', 'completion_failed'], ['PAID', 'input_gone']] as const) {
+      const b = await checkout()
+      await db.cartCheckout.update({ where: { id: b.checkoutId }, data: { status, needsAttentionAt: new Date(), lastErrorCode: code } })
+      const reply = await start(b)
+      assert.deepEqual(errorOf(reply), [409, 'payment_under_review', { checkoutId: b.checkoutId }], `${status} ${code} ${reply.text}`)
+      // What blocks the basket's own writes is unchanged.
+      assert.deepEqual(codeOf(await call(lines.PUT, 'PUT', b.id, { version: 3, lines: [] }, b.headers)), [409, 'checkout_in_progress'])
+    }
+  })
+
+  await t.test('M10: a payment of another provider than the configured one is a pending answer with no address', async () => {
+    const b = await checkout()
+    assert.equal((await pay(b.checkoutId, b.headers, { hint: 'pending' })).status, 200)
+    await setting(PROVIDER, null)
+    const reply = await pay(b.checkoutId, b.headers)
+    await setting(PROVIDER, 'dummy')
+    assert.deepEqual([reply.status, reply.body], [200, { status: 'PAYMENT_PENDING', redirectUrl: null }])
+  })
+
+  await t.test('M15: an export basket to order', async () => {
+    const product = await item('20.00')
+    options = { overrides: { dutyConfig: { ddpCountries: [], includeHandling: true, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' } } }
+    const b = await basket(product.id, { shipTo: { country: 'US', state: 'NY', postcode: '10001', line1: '2 Far Road', city: 'New York' } })
+    const quoted = await call(quoting.POST, 'POST', b.id, {}, b.headers)
+    const { amountDue, treatment, status } = quoted.body.quote
+    assert.deepEqual([status, treatment?.scheme, amountDue], ['complete', 'export', '43.95'], quoted.text)
+    const begun = await start(b, { expectedTotal: amountDue, expectedCurrency: 'GBP' })
+    assert.equal(begun.status, 201, begun.text)
+    options = {}
+    const id = begun.body.checkout.id as string
+    made.checkouts.push(id)
+    assert.deepEqual((await pay(id, b.headers)).body, { status: 'PAID', redirectUrl: null })
+    const done = await complete(id, b.headers)
+    assert.equal(done.status, 200, done.text)
+    const [order] = await ordersOf(product.id)
+    assert.deepEqual([order!.orderNumber, order!.totalForeign.toFixed(2), order!.taxForeign.toFixed(2), (order!.shippingAddress as Record<string, string>).country], [done.body.orderNumber, '43.95', '0.00', 'US'])
+  })
+
+  await t.test('M16: store credit, a kit that cannot be put together and a missing exchange rate', async () => {
+    const product = await item('13.73')
+    const credit = await basket(product.id, { codes: ['GIFT'] })
+    options = { coupons: [couponFact(0, 'store_credit', '30.00')], balances: [{ index: 0, balance: '30.00', currency: 'GBP' }] }
+    const quoted = await call(quoting.POST, 'POST', credit.id, {}, credit.headers)
+    const refused = await start(credit, { expectedTotal: quoted.body.quote.amountDue, expectedCurrency: 'GBP' })
+    options = {}
+    assert.deepEqual(errorOf(refused), [422, 'store_credit_not_supported', { creditTotal: '30.00' }], refused.text)
+
+    const paying = await checkout()
+    const { frozenQuote } = await row(paying.checkoutId)
+    await db.cartCheckout.update({ where: { id: paying.checkoutId }, data: { frozenQuote: { ...(frozenQuote as { credit: object }), credit: { ...(frozenQuote as { credit: object }).credit, total: '1.00' } } } })
+    assert.deepEqual(errorOf(await pay(paying.checkoutId, paying.headers)), [503, 'payment_not_configured', { reason: 'store_credit' }])
+
+    const outer = await item('13.73', 0, { type: 'KIT' })
+    const inner = await item('13.73', 0, { type: 'KIT' })
+    await db.productComponent.createMany({ data: [{ productId: inner.id, componentId: outer.id, qty: '1' }, { productId: outer.id, componentId: inner.id, qty: '1' }] })
+    const kit = await basket(outer.id)
+    const price = (await call(quoting.POST, 'POST', kit.id, {}, kit.headers)).body.quote.amountDue
+    assert.deepEqual(errorOf(await start(kit, { expectedTotal: price, expectedCurrency: 'GBP' })), [422, 'kit_not_usable', { lineIndexes: [0] }])
+    await db.productComponent.deleteMany({ where: { productId: { in: [outer.id, inner.id] } } })
+
+    // No route reaches this one: without a rate no line is priced, and the start answers `incomplete`. So the translation alone.
+    const said = startRefusal({ ok: false, code: 'no_exchange_rate', message: 'm', details: { currency: 'EUR' } })
+    assert.deepEqual([said.status, said.code, JSON.parse(JSON.stringify(said.details))], [422, 'no_exchange_rate', { currency: 'EUR' }])
+  })
+
+  await t.test('M12: an erased customer\'s completed checkout answers the 404', async () => {
+    const customer = await db.customer.create({ data: { email: email(), firstName: 'Ada', lastName: 'Lovelace' }, select: { id: true } })
+    world.customers.push(customer.id)
+    const product = await item('13.73')
+    const created = await call(carts.POST, 'POST', null, { currency: 'GBP', customerId: customer.id })
+    assert.equal(created.status, 201, created.text)
+    const id = created.body.cart.id as string
+    made.carts.push(id)
+    const headers = { 'x-cart-customer': customer.id }
+    assert.equal((await call(lines.PUT, 'PUT', id, { version: 1, lines: [{ productId: product.id, quantity: 2 }] }, headers)).status, 200)
+    assert.equal((await call(one.PATCH, 'PATCH', id, { version: 2, shipTo: { country: 'GB', postcode: 'CB1 1AA', line1: '1 Test Lane', city: 'Cambridge' }, shippingOptionId: 'A', contact: { name: 'Ada Lovelace', email: email() } }, headers)).status, 200)
+    const begun = await start({ id, headers: headers as unknown as Basket['headers'], version: 3 })
+    assert.equal(begun.status, 201, begun.text)
+    const checkoutId = begun.body.checkout.id as string
+    made.checkouts.push(checkoutId)
+    assert.equal((await pay(checkoutId, headers)).status, 200)
+    assert.equal((await complete(checkoutId, headers)).status, 200)
+    const erased = await eraseCustomerPersonalData(customer.id, { trigger: 'ON_REQUEST', userId: null })
+    assert.equal((await db.customer.findUniqueOrThrow({ where: { id: customer.id } })).gdprAnonymisedAt !== null, true, JSON.stringify(erased))
+    const missing = await read('no-such-checkout', headers)
+    for (const reply of [await read(checkoutId, headers), await pay(checkoutId, headers), await complete(checkoutId, headers)]) assert.equal(reply.text, missing.text)
+  })
+
   await t.test('another owner, an unknown id and a basket that is gone answer one 404 on every checkout route', async () => {
     const mine = await checkout()
     const other = await checkout()
@@ -435,6 +557,7 @@ test('the shop API checkout endpoints', { skip }, async (t) => {
   await t.test('the pay route called twice at once takes one payment', async () => {
     const b = await checkout()
     const before = started.length
+    const payments = real.dummyPaymentCount()
     together = 2
     const replies = await Promise.all([pay(b.checkoutId, b.headers), pay(b.checkoutId, b.headers)])
     together = 1
@@ -442,10 +565,12 @@ test('the shop API checkout endpoints', { skip }, async (t) => {
     const asked = started.slice(before)
     assert.equal(asked.length, 2, 'both were at the provider together')
     assert.deepEqual([...new Set(asked.map((ask) => ask.reference))], [`dummy_${b.checkoutId}`])
+    assert.equal(real.dummyPaymentCount(), payments + 1, 'the provider holds one payment more')
     assert.equal((await row(b.checkoutId)).status, 'PAID')
     const results = await Promise.all([complete(b.checkoutId, b.headers), complete(b.checkoutId, b.headers)])
     assert.deepEqual(results.map((reply) => reply.status), [200, 200], results.map((reply) => reply.text).join())
-    assert.equal((await ordersOf(b.productId)).length, 1)
+    const orders = await ordersOf(b.productId)
+    assert.deepEqual([orders.length, orders[0]!.payments.length], [1, 1])
   })
 
   await t.test('the notification: unknown reference, unreadable bodies, and a limit for each sender', async () => {

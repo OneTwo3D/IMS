@@ -27,7 +27,7 @@ export const SHOP_ERROR_STATUS = {
   unauthorized: 401,
   not_found: 404, // also: the switch is off, and a basket that is not the caller's
   conflict: 409, // details.currentVersion
-  checkout_in_progress: 409, // details.status
+  checkout_in_progress: 409, // details.status, details.checkoutId
   // Checkout: the codes of starting, paying and completing one (docs/shop-api.md, "Checkout codes").
   basket_changed: 409, // details.currentVersion
   total_changed: 409, // details.quote
@@ -38,6 +38,7 @@ export const SHOP_ERROR_STATUS = {
   expired: 409,
   already_paid: 409,
   not_paid: 409,
+  order_gone: 409,
   cross_border_not_supported: 422,
   store_credit_not_supported: 422,
   no_exchange_rate: 422,

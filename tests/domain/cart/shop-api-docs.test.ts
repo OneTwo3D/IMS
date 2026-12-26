@@ -38,7 +38,7 @@ test('every error code is listed with its status', () => {
 
 /** Every code of the services. The type check fails here when one is added, and when one is dropped. */
 const CHECKOUT_SERVICE_CODES: Record<CheckoutServiceCode, true> = {
-  not_found: true, checkout_in_progress: true, basket_changed: true, total_changed: true, incomplete: true, out_of_stock: true,
+  not_found: true, order_gone: true, checkout_in_progress: true, basket_changed: true, total_changed: true, incomplete: true, out_of_stock: true,
   payment_under_review: true, cross_border_not_supported: true, store_credit_not_supported: true, no_exchange_rate: true, contact_missing: true,
   kit_not_usable: true, stale: true, expired: true, payment_not_configured: true, already_paid: true, not_paid: true, failed: true,
   provider_unreachable: true,
@@ -112,7 +112,7 @@ function namedFields(): string[] {
     shipTo: wrong, billTo: wrong, codes: [7],
   }, faults)
   for (const key of ['contact', 'shipTo', 'billTo', 'codes']) checkPatch({ [key]: 7 }, faults)
-  faults.push(...checkStartValues({}), ...checkPayValues({ returnUrl: 7, hint: 7 }, false).faults)
+  faults.push(...checkStartValues({}), ...checkPayValues({ returnUrl: 7, hint: 7 }, true).faults)
   // The service calls the version by its argument; the API answers `version`. `body` is the route's own.
   return [...new Set(['body', ...faults.map(({ field }) => field.replace('expectedVersion', 'version').replace(/\.\d+/, '.N'))])]
 }

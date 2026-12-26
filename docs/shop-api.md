@@ -198,7 +198,7 @@ X-Cart-Token: <guestToken>
 
 The basket needs a contact name and e-mail address. The quote is as `POST /carts/:id/quote` answers it, frozen. `resumed` says that a checkout started before, for the same basket, version, amount and currency, was answered again. A change of the basket cancels a checkout that has not reached payment.
 
-**Pay.** `returnUrl` is where the provider sends the customer back to: `https`, at most 2000 characters, with no user name or password (with the test provider also `http://localhost`). `hint` is for the test provider only (`fail` and `pending` play those outcomes) and is ignored by any other.
+**Pay.** `returnUrl` is where the provider sends the customer back to: `https`, at most 2000 characters, with no user name or password (with the test provider also `http://localhost`). `hint` is for the test provider only (`fail` and `pending` play those outcomes) and is ignored by any other, whatever it holds.
 
 ```
 POST /api/shop/v1/checkouts/cm.../pay
@@ -207,7 +207,7 @@ X-Cart-Token: <guestToken>
 200 { "status": "PAID", "redirectUrl": null }
 ```
 
-`status` is `PAID`, `FAILED` or `PAYMENT_PENDING`. Pending is not failed: wait, or follow `redirectUrl` where one is given, and ask again. The IMS learns the outcome from the provider itself, also when the customer never comes back.
+`status` is `PAID`, `FAILED` or `PAYMENT_PENDING`. Pending is not failed: wait, or follow `redirectUrl` where one is given, and ask again. The IMS learns the outcome from the provider itself, also when the customer never comes back. A pending payment that was started with another provider than the one now configured is answered `PAYMENT_PENDING` with no `redirectUrl` each time: only that provider's notification settles it, or staff.
 
 **Read.**
 
@@ -236,12 +236,12 @@ X-Cart-Token: <guestToken>
 | `STARTED` | Frozen and holding stock; nothing is paid. Pay it before `holdExpiresAt`. |
 | `PAYMENT_PENDING` | A payment is under way and its outcome is not known. Never read it as failed. |
 | `PAID` | Paid, and the order is not made yet. Complete it. Nobody should pay again. |
-| `COMPLETED` | The order is made: `orderNumber`. |
+| `COMPLETED` | The order is made: `orderNumber`. Where that order was removed since, the answer is `order_gone` and not a state. |
 | `FAILED` | The payment failed. Start a new checkout to try again. |
 | `EXPIRED` | The hold ended with no payment. Start a new checkout. |
 | `CANCELLED` | The basket changed, or a later checkout took its place. Start a new one. |
 
-`orderNumber` is `null` in every state but `COMPLETED`. A checkout that staff have to look at, or have dealt with, is not answered with a state but with `payment_under_review`.
+`orderNumber` is `null` in every state but `COMPLETED`. A checkout that staff have to look at, or have dealt with, is not answered with a state but with `payment_under_review`, unless it has its order: then it is `COMPLETED` with its number.
 
 ### Repeating a call
 
@@ -249,7 +249,7 @@ Every call can be sent again, also when its answer was lost; there are no retry 
 
 | Call | A repeat |
 | --- | --- |
-| Start | Answers the same checkout (`resumed: true`) and holds stock once, while its hold lasts and the basket, the amount and the currency are the same. Else it starts anew. |
+| Start | Answers the same checkout (`resumed: true`) and holds stock once, while its hold lasts and the basket, the amount and the currency are the same. Else it starts anew, but: `checkout_in_progress` while a payment is pending or made, `payment_under_review` while staff have to look, and 404 once the basket is `CONVERTED`. |
 | Pay | Asks the provider about the same payment: there is one payment for a checkout, also where two calls run at once. On a paid checkout it is `already_paid`: go on to complete. |
 | Complete | Answers the same order number with `replayed: true`. |
 | Read | Changes nothing. |
@@ -264,19 +264,20 @@ Every call can be sent again, also when its answer was lost; there are no retry 
 | `total_changed` | 409 | Show the quote in `details.quote`, and start again with its `amountDue` if the customer agrees. |
 | `incomplete` | 409 | Complete the basket as `details.quote` says (see Incomplete reasons), then quote and start again. |
 | `out_of_stock` | 409 | See `details.shortages`. Lower or remove lines, then quote and start again. |
-| `checkout_in_progress` | 409 | A payment of this basket is under way or made (`details.status`): finish that checkout, do not start another. |
-| `basket_changed` | 409 | The basket changed while it was priced: read it, quote it and start again. |
+| `checkout_in_progress` | 409 | A payment of this basket is under way or made (`details.status`): finish the checkout in `details.checkoutId`, do not start another. |
+| `basket_changed` | 409 | The basket changed while it was priced (`details.currentVersion`): read it, quote it and start again. |
 | `payment_under_review` | 409 | Staff are checking the payment of `details.checkoutId`. Tell the customer to get in touch and not to pay again. |
-| `stale` | 409 | The basket has changed since the start: start a new checkout. |
-| `expired` | 409 | The hold ended before a payment was started: start a new checkout. |
+| `stale` | 409 | The basket has changed since the start: start a new checkout. `details.checkoutVersion` and `details.currentVersion` (`null` where the basket is gone). |
+| `expired` | 409 | The hold ended (`details.holdExpiresAt`) before a payment was started: start a new checkout. |
 | `already_paid` | 409 | Do not pay: complete the checkout in `details.checkoutId`. |
-| `not_paid` | 409 | Pay first; where the payment is pending, ask again later. |
-| `cross_border_not_supported` | 422 | Baskets for this destination and delivery terms cannot be checked out yet (`details.scheme`). |
-| `store_credit_not_supported` | 422 | Take the store credit or gift card out of `codes`, then quote and start again. |
-| `no_exchange_rate` | 422 | Quote and check out in another currency, the base currency first in `GET /meta`. |
+| `not_paid` | 409 | `STARTED`: pay first. `PAYMENT_PENDING`: ask again later. `FAILED`, `EXPIRED` or `CANCELLED`: start a new checkout. Read the checkout to know which. |
+| `order_gone` | 409 | The order of this completed checkout was removed. Repeating will not bring it back: tell the customer to get in touch, and not to pay again. |
+| `cross_border_not_supported` | 422 | Baskets for this destination and delivery terms cannot be checked out yet (`details.scheme`, `details.deliveryTerms`). |
+| `store_credit_not_supported` | 422 | Take the store credit or gift card (`details.creditTotal` of it applies) out of `codes`, then quote and start again. |
+| `no_exchange_rate` | 422 | There is no rate for `details.currency`. Quote and check out in another currency, the base currency first in `GET /meta`. |
 | `contact_missing` | 422 | Set the parts of `contact` that `details.missing` names, then start again. |
 | `kit_not_usable` | 422 | Remove the lines in `details.lineIndexes`; a kit cannot be put together at the moment. |
-| `payment_not_configured` | 503 | No payment can be taken (`details.reason`): tell the customer to try later. |
+| `payment_not_configured` | 503 | `details.reason` is `no_provider` (no payment can be taken at present: tell the customer to try later) or `store_credit` (the checkout has store credit applied, which cannot be paid yet: take it out of `codes` and start again; trying later does not help). |
 | `provider_unreachable` | 503 | Ask again later with the same call. Do not start a new payment or a new checkout. |
 | `failed` | 503 | The order could not be made yet. Do not pay again; complete again later, and tell staff if it stays. |
 
@@ -422,7 +423,7 @@ A body with a key that is not listed is refused (`body`, `unknown_key`); an addr
 | `unauthorized` | 401 | The service credential is missing, unknown or revoked. |
 | `not_found` | 404 | No basket or checkout of the caller by that id, a basket that can no longer be changed or quoted, or the switch is off. |
 | `conflict` | 409 | The version is stale: read the basket, build the change again from what you read, and send it with that basket's `version`. |
-| `checkout_in_progress` | 409 | A change or a new checkout of a basket whose checkout is waiting for payment or paid; nothing was written. `details.status` is `PAYMENT_PENDING` or `PAID`. |
+| `checkout_in_progress` | 409 | A change or a new checkout of a basket whose checkout is waiting for payment or paid; nothing was written. `details.status` is `PAYMENT_PENDING` or `PAID`, and `details.checkoutId` that checkout. |
 | `basket_changed` | 409 | See Checkout codes. |
 | `total_changed` | 409 | See Checkout codes. |
 | `incomplete` | 409 | See Checkout codes. |
@@ -432,6 +433,7 @@ A body with a key that is not listed is refused (`body`, `unknown_key`); an addr
 | `expired` | 409 | See Checkout codes. |
 | `already_paid` | 409 | See Checkout codes. |
 | `not_paid` | 409 | See Checkout codes. |
+| `order_gone` | 409 | See Checkout codes. |
 | `cross_border_not_supported` | 422 | See Checkout codes. |
 | `store_credit_not_supported` | 422 | See Checkout codes. |
 | `no_exchange_rate` | 422 | See Checkout codes. |

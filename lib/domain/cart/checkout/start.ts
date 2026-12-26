@@ -20,7 +20,7 @@ export type StartRefusal = {
   ok: false
   code: CheckoutRefusal | 'not_found' | 'checkout_in_progress' | 'basket_changed' | 'payment_under_review'
   message: string
-  details?: CheckoutRefusalDetails | { status: 'PAYMENT_PENDING' | 'PAID' } | { currentVersion: number } | { checkoutId: string } // the flagged one
+  details?: CheckoutRefusalDetails | { status: 'PAYMENT_PENDING' | 'PAID'; checkoutId: string } | { currentVersion: number } | { checkoutId: string } // the flagged one
   shortages?: { productId: string; available: string; lineIndexes: number[] }[] // of out_of_stock
 }
 
@@ -49,10 +49,12 @@ const notFound = (): StartRefusal => ({ ok: false, code: 'not_found', message: '
 /** Money against money: '7.69' is '7.690'. Text that is no plain amount equals nothing. */
 const isAmount = (expected: unknown, actual: Prisma.Decimal | Money) => typeof expected === 'string' && /^\d+(\.\d+)?$/.test(expected) && toDecimal(expected).eq(toDecimal(actual))
 
+const reviewRefusal = (checkoutId: string): StartRefusal => ({ ok: false, code: 'payment_under_review', message: 'Your payment is being checked.', details: { checkoutId } })
+
 /** A checkout of the basket with money in question stops every start: the customer must not pay again. */
 async function underReview(client: Prisma.TransactionClient, cartId: string): Promise<StartRefusal | null> {
   const checkoutId = await checkoutInQuestion(client, cartId)
-  return checkoutId === null ? null : { ok: false, code: 'payment_under_review', message: 'Your payment is being checked.', details: { checkoutId } }
+  return checkoutId === null ? null : reviewRefusal(checkoutId)
 }
 
 type Live = Awaited<ReturnType<typeof lockLiveCheckouts>>
@@ -60,10 +62,12 @@ type Live = Awaited<ReturnType<typeof lockLiveCheckouts>>
 /** The answer the basket's live checkouts give before anything is priced or written; null where the start goes on. */
 function standing(live: Live, cart: CartView, args: StartArgs, now: Date): StartResult | null {
   for (const row of live) {
+    // Flagged for staff, whatever the flag says: that checkout answers `payment_under_review` to its owner, so a start must not send him to it.
+    if (row.needsAttentionAt !== null) return reviewRefusal(row.id)
     if (row.status !== 'STARTED') {
       return {
         ok: false, code: 'checkout_in_progress', message: 'A payment for this basket is under way or made.',
-        details: { status: row.status === 'PAID' ? 'PAID' : 'PAYMENT_PENDING' },
+        details: { status: row.status === 'PAID' ? 'PAID' : 'PAYMENT_PENDING', checkoutId: row.id },
       }
     }
     // Not by the hash of the quote: that holds the instant of the pricing.

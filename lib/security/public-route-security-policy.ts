@@ -79,7 +79,7 @@ export const publicRouteSecurityPolicy: Partial<Record<ApiRoutePath, PublicRoute
   },
   '/api/shop/v1/payments/dummy/notify': {
     properties: ['hmac-signature', 'body-size-limit', 'no-sensitive-output'],
-    rationale: 'The test payment provider signs the raw body; the route exists only while the cart engine is on and on an instance declared as not production, limits each sender, reads a bounded body and answers one fixed word. A repeated notification changes nothing.',
+    rationale: 'The test payment provider signs the raw body; the route exists only while the cart engine is on and on an instance declared as not production, limits each sender where a trusted proxy gives its address (without one the IMS applies no limit), reads a bounded body and answers one fixed word. A repeated notification changes nothing.',
   },
   '/api/shopping/[connector]/invoice-pdf': {
     properties: ['hmac-signature', 'timestamp-replay-protection', 'body-size-limit', 'no-sensitive-output'],

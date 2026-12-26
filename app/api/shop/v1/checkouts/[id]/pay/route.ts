@@ -14,6 +14,6 @@ export const POST = shopRoute<{ id: string }, Record<string, unknown>>(
     const provider = await resolvePaymentProvider()
     const { faults, returnUrl, hint } = checkPayValues(body, provider?.id === 'dummy')
     if (faults.length > 0) throw refusal('invalid', 'The request is not accepted.', { faults })
-    return payAnswer(await payCheckout({ checkoutId: id, owner, returnUrl, hint, now: new Date() }), id, owner)
+    return payAnswer(await payCheckout({ checkoutId: id, owner, returnUrl, hint, now: new Date(), provider }), id, owner)
   },
 )

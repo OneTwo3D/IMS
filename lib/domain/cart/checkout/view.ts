@@ -23,9 +23,9 @@ export type CheckoutView = {
 
 /**
  * `underReview`: staff have settled it by hand, or it is flagged for them and has no completed order. Its status says nothing to its owner then,
- * who must not pay again.
+ * who must not pay again. `orderGone`: it is completed, and its order was removed since.
  */
-export type CheckoutReading = { ok: true; checkout: CheckoutView; underReview: boolean } | { ok: false; code: 'not_found' }
+export type CheckoutReading = { ok: true; checkout: CheckoutView; underReview: boolean; orderGone: boolean } | { ok: false; code: 'not_found' }
 
 export async function readCheckout(checkoutId: string, owner: CartOwner, now: Date): Promise<CheckoutReading> {
   const notFound = { ok: false, code: 'not_found' } as const
@@ -37,6 +37,7 @@ export async function readCheckout(checkoutId: string, owner: CartOwner, now: Da
     : null
   return {
     ok: true,
+    orderGone: row.status === 'COMPLETED' && !order,
     underReview: row.settledByHandAt !== null || (row.needsAttentionAt !== null && row.status !== 'COMPLETED'),
     checkout: {
       id: row.id, status: row.status, cartId: row.cartId, cartVersion: row.cartVersion,

@@ -486,10 +486,10 @@ test('starting a checkout', { skip }, async (t) => {
         await service.replaceCartLines(cart.id, cart.owner, cart.view.version, [{ productId, quantity: 3 }]),
         await service.updateCart(cart.id, cart.owner, cart.view.version, { eori: 'GB1' }),
       ]) {
-        assert.deepEqual(result, { ok: false, code: 'checkout_in_progress', message: 'A payment for this basket is under way or made, so the basket cannot be changed.', details: { status } })
+        assert.deepEqual(result, { ok: false, code: 'checkout_in_progress', message: 'A payment for this basket is under way or made, so the basket cannot be changed.', details: { status, checkoutId: first.checkout.id } })
       }
-      assert.deepEqual(refused(await start(cart), 'checkout_in_progress').details, { status })
-      assert.deepEqual(refused(await start(cart, '1.00'), 'checkout_in_progress').details, { status })
+      assert.deepEqual(refused(await start(cart), 'checkout_in_progress').details, { status, checkoutId: first.checkout.id })
+      assert.deepEqual(refused(await start(cart, '1.00'), 'checkout_in_progress').details, { status, checkoutId: first.checkout.id })
       assert.deepEqual(await snapshot(), before)
     })
   }
@@ -584,7 +584,7 @@ test('starting a checkout', { skip }, async (t) => {
     const result = refused(await start(cart, '52.74', {
       whilePricing: async () => { await db.cartCheckout.update({ where: { id: first.checkout.id }, data: { status: 'PAYMENT_PENDING' } }) },
     }), 'checkout_in_progress')
-    assert.deepEqual(result.details, { status: 'PAYMENT_PENDING' })
+    assert.deepEqual(result.details, { status: 'PAYMENT_PENDING', checkoutId: first.checkout.id })
     assert.deepEqual((await checkouts(cart.id)).map((row) => [row.id, row.status, row.holds.length]), [[first.checkout.id, 'PAYMENT_PENDING', 1]])
   })
 

@@ -38,12 +38,12 @@ function returnAddress(value: unknown, localAllowed: boolean): { url: string | n
   return url.href.length > MAX_RETURN_URL ? { why: 'too_long' } : { url: url.href }
 }
 
-/** `returnUrl` and `hint` of a payment. */
-export function checkPayValues(values: { returnUrl?: unknown; hint?: unknown }, localAllowed: boolean): { faults: CartFault[]; returnUrl: string | null; hint: string | undefined } {
+/** `returnUrl` and `hint` of a payment. `dummy`: the dummy provider takes it. Only it may be returned to `localhost`, and only it is given a hint. */
+export function checkPayValues(values: { returnUrl?: unknown; hint?: unknown }, dummy: boolean): { faults: CartFault[]; returnUrl: string | null; hint: string | undefined } {
   const faults: CartFault[] = []
-  const back = returnAddress(values.returnUrl, localAllowed)
+  const back = returnAddress(values.returnUrl, dummy)
   if ('why' in back) faults.push({ field: 'returnUrl', why: back.why })
-  const hint = values.hint ?? undefined
+  const hint = dummy ? (values.hint ?? undefined) : undefined
   if (hint !== undefined && typeof hint !== 'string') faults.push({ field: 'hint', why: 'format' })
   else if (hint !== undefined && hint.length > MAX_HINT) faults.push({ field: 'hint', why: 'too_long' })
   return { faults, returnUrl: 'url' in back ? back.url : null, hint: typeof hint === 'string' ? hint : undefined }

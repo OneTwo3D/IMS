@@ -542,7 +542,7 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 | `not_found` | No basket of the caller by that id, or one that can no longer be written or quoted. |
 | `conflict` | The version is stale; `currentVersion` is the stored one. |
 | `invalid` | `details` lists every fault of the call as `{ field, why }`; nothing was written. |
-| `checkout_in_progress` | A write while the basket's checkout is waiting for payment or paid; nothing was written. |
+| `checkout_in_progress` | A write while the basket's checkout is waiting for payment or paid; nothing was written. `details`: `status`, `checkoutId`. |
 
 `field` is a path (`lines.2.quantity`, `codes.0`, `shipTo.postcode`, `currency`, `owner`, `customerId`, `channel`, `expectedVersion`, `patch`); a position in `lines` or `codes` is the one in the call, and a merged quantity is named by the product's first line with a valid quantity.
 
@@ -573,7 +573,7 @@ A new basket's customer id must be one the `X-Cart-Customer` header can carry: 1
 
 1. The basket must be the owner's, `ACTIVE` and not past its date.
 2. A `STARTED` checkout of the same basket version, with a live hold and the caller's amount and currency, is answered again (`resumed: true`) without pricing, and its hold is not extended. So a repeated call holds stock once.
-3. A checkout that is `PAYMENT_PENDING` or `PAID` stops the call. Before that and point 2: while any checkout of the basket is flagged for staff with money in question (`duplicate_payment` or `payment_mismatch`), the call is `payment_under_review`; with the flag cleared it is open again.
+3. A checkout that is `PAYMENT_PENDING` or `PAID` stops the call. Before that and point 2: while any checkout of the basket is flagged for staff with money in question (`duplicate_payment` or `payment_mismatch`), the call is `payment_under_review`; with the flag cleared it is open again. A live checkout (`STARTED`, `PAYMENT_PENDING`, `PAID`) with any flag answers the same, as that checkout does to its owner; what stops the basket's own writes and the payment of a `STARTED` checkout is unchanged.
 4. The basket is priced, outside any transaction. Before an `incomplete` or `total_changed` answer the basket's checkouts are looked at once more: of two calls at once, the other may have committed meanwhile (the price provider failed for this one, or answered another price), and its checkout is then answered as in points 2 and 3.
 5. One transaction locks the basket's row and its checkouts, checks the version, the flag of point 3 and points 2 and 3 again, takes the product locks, reads the time again (it decides which holds still count and when the new hold ends; the pricing keeps its own instant), looks at the stock, ends an older `STARTED` checkout (`EXPIRED` if its hold had passed, else `CANCELLED`) and writes the new checkout with its holds. If the basket changed while it was priced, everything is done once more.
 
@@ -591,8 +591,8 @@ Every answer but a checkout writes nothing; an older checkout stays as it was.
 | `no_exchange_rate` | A quote without an exchange rate. `details.currency`. |
 | `contact_missing` | `details.missing` names `contact.name`, `contact.email` or both. |
 | `out_of_stock` | `shortages`: for each short product its `productId`, what the basket can get (`available`) and the basket lines that need it without the pre-order mark (`lineIndexes`). `available` is what is in stock for the product, and other lines of the basket may need it too (also marked ones), so lowering the named lines alone may not help. |
-| `checkout_in_progress` | `details.status`. |
-| `payment_under_review` | Money of a checkout of the basket is being checked: the customer must not pay again. `details.checkoutId`, the flagged one. |
+| `checkout_in_progress` | `details.status`, `details.checkoutId`. |
+| `payment_under_review` | Money of a checkout of the basket is being checked, or its live checkout is flagged for staff: the customer must not pay again. `details.checkoutId`, the flagged one. |
 | `kit_not_usable` | A kit of the basket cannot be expanded: it holds itself, nests too deep or its recipe keeps changing. `details.lineIndexes`. |
 | `basket_changed` | The basket changed twice while it was priced. `details.currentVersion`. |
 
@@ -679,7 +679,7 @@ Two cases are not covered: a checkout without an order that was deleted with its
 
 ## Completion
 
-`completeCheckout(checkoutId, now)` (`lib/domain/cart/checkout/complete.ts`) makes the sales order of a `PAID` checkout. The shop API's complete route and the recovery job call it. The service takes no owner, so the route judges whose checkout it is (`readCheckout`, `checkout/view.ts`). It answers `{ ok: true, orderId, orderNumber, replayed }`, where `replayed` says that the order was made before, or a refusal with a fixed message: `not_found`, `not_paid` or `failed`. What the order holds is described in `sales.md`, "Webshop orders".
+`completeCheckout(checkoutId, now)` (`lib/domain/cart/checkout/complete.ts`) makes the sales order of a `PAID` checkout. The shop API's complete route and the recovery job call it. The service takes no owner, so the route judges whose checkout it is (`readCheckout`, `checkout/view.ts`). It answers `{ ok: true, orderId, orderNumber, replayed }`, where `replayed` says that the order was made before, or a refusal with a fixed message: `not_found`, `not_paid`, `failed` or `order_gone` (completed, and the order was removed since). What the order holds is described in `sales.md`, "Webshop orders".
 
 **Not completed automatically.** A `PAID` checkout flagged `payment_mismatch`, `payment_reversed`, `duplicate_payment`, `payment_unclear` or `input_gone` is for staff: the call answers `failed` and changes nothing. A checkout with store credit is flagged `credit_not_supported` and not completed, because the credit is neither reserved nor captured yet.
 

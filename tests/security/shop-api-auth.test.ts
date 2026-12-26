@@ -379,7 +379,7 @@ test('every code of the API has one status', async () => {
   const { route } = await modules()
   assert.deepEqual(route.SHOP_ERROR_STATUS, {
     invalid: 400, unauthorized: 401, not_found: 404, conflict: 409, checkout_in_progress: 409, basket_changed: 409, total_changed: 409, incomplete: 409,
-    out_of_stock: 409, payment_under_review: 409, stale: 409, expired: 409, already_paid: 409, not_paid: 409, cross_border_not_supported: 422,
+    out_of_stock: 409, payment_under_review: 409, stale: 409, expired: 409, already_paid: 409, not_paid: 409, order_gone: 409, cross_border_not_supported: 422,
     store_credit_not_supported: 422, no_exchange_rate: 422, contact_missing: 422, kit_not_usable: 422, payment_not_configured: 503,
     provider_unreachable: 503, failed: 503, unsupported_version: 426, rate_limited: 429, server_error: 500, not_configured: 503,
   })
