@@ -37,7 +37,7 @@ function useRequestIds() {
 type Draft = { qty?: string; destination?: string; unitCost?: string }
 type Pending = { line: GoodsInLine; product: GoodsInLineProduct; qty: string; destination: string; unitCost: string; questions: string[]; overApproved: boolean; zeroCost: boolean }
 
-export function GoodsCards({ caseId, goods, actions, mayAdjustStock, pending, run, problem, errorOf }: {
+export function GoodsCards({ caseId, goods, actions, mayAdjustStock, pending, run, problem, errorOf, clearProblem }: {
   caseId: string
   goods: CaseGoodsIn
   actions: ReturnCaseAction[]
@@ -46,6 +46,8 @@ export function GoodsCards({ caseId, goods, actions, mayAdjustStock, pending, ru
   run: Run
   problem: (where: string) => React.ReactNode
   errorOf: (where: string) => string | null
+  /** Forgets a refusal shown for `where`: it was about an earlier attempt. */
+  clearProblem: (where: string) => void
 }) {
   const timeZone = useTimeZone()
   const requestIds = useRequestIds()
@@ -86,15 +88,16 @@ export function GoodsCards({ caseId, goods, actions, mayAdjustStock, pending, ru
     if (!(units > 0)) return refuse('Enter how many arrived.')
     if (units > product.bookable) return refuse(`Only ${product.bookable} of these were sent and have not come back already.`)
     if (!draft.destination) return refuse('Choose where they go.')
-    const overApproved = product.expected !== null && units > product.expected
+    const overApproved = product.withinApproval !== null && units > product.withinApproval
     if (overApproved && !mayAdjustStock) return refuse('This is more than was approved. Booking it needs the permission to adjust stock.')
     setInvalid(null)
     const unitCost = draft.unitCost?.trim() ?? ''
     const zeroCost = draft.destination !== 'SCRAP' && unitCost !== '' && Number(unitCost) === 0
     const request: Pending = { line, product, qty, destination: draft.destination, unitCost, questions: [], overApproved, zeroCost }
+    clearProblem(`book:${key}`)
     if (zeroCost) request.questions.push('A unit cost of 0 puts these goods into stock as worth nothing. Is that right?')
-    if (overApproved) request.questions.push(`${units} is more than the ${product.expected} still expected. The extra units are booked in; what is to be refunded does not grow with them.`)
-    if (draft.destination === 'SCRAP') request.questions.push(`Scrapped units do not enter stock, and their cost stays in cost of goods sold.`)
+    if (overApproved) request.questions.push(`${units} is more than the ${product.withinApproval} still expected. The extra units are booked in; what is to be refunded does not grow with them.`)
+    if (draft.destination === 'SCRAP') request.questions.push(`Scrapped units do not enter stock, and their cost stays in ${line.warranty ? 'the warranty cost account' : 'cost of goods sold'}.`)
     if (request.questions.length > 0) return setAsking(request)
     book(request)
   }
@@ -124,6 +127,12 @@ export function GoodsCards({ caseId, goods, actions, mayAdjustStock, pending, ru
         </div>
       )}
 
+      {goods.scheduled.length > 0 && (
+        <div className="space-y-1 rounded-lg border p-3 text-sm text-muted-foreground" data-testid="goods-scheduled">
+          {goods.scheduled.map((entry, index) => <p key={index}>{entry.text}</p>)}
+        </div>
+      )}
+
       <Card>
         <CardHeader><CardTitle>Goods coming back</CardTitle></CardHeader>
         <CardContent className="space-y-4">
@@ -137,6 +146,7 @@ export function GoodsCards({ caseId, goods, actions, mayAdjustStock, pending, ru
                 const set = (patch: Draft) => { setInvalid(null); setDrafts((previous) => ({ ...previous, [key]: { ...previous[key], ...patch } })) }
                 const qty = draft.qty ?? (product.expected ? String(Math.min(product.expected, product.bookable)) : '')
                 const booked = product.booked.map((entry) => `${entry.qty} to ${entry.to}`).join(', ')
+                const asksCost = mayAdjustStock && product.costUnknown && draft.destination !== 'SCRAP'
                 return (
                   <div key={key} className="space-y-2" data-testid={`goods-${product.sku}`}>
                     <p className="break-words text-sm">
@@ -145,7 +155,7 @@ export function GoodsCards({ caseId, goods, actions, mayAdjustStock, pending, ru
                       {booked ? `Booked: ${booked}.` : 'Nothing booked yet.'}
                     </p>
                     {can('book_in') && line.takesGoods && product.bookable > 0 && (
-                      <div className="grid items-end gap-2 sm:grid-cols-[7rem_minmax(12rem,18rem)_9rem_auto] sm:justify-start">
+                      <div className={`grid items-end gap-2 sm:justify-start ${asksCost ? 'sm:grid-cols-[7rem_minmax(12rem,18rem)_9rem_auto]' : 'sm:grid-cols-[7rem_minmax(12rem,18rem)_auto]'}`}>
                         <div>
                           <Label htmlFor={`book-qty-${key}`} className="text-xs">Quantity arrived</Label>
                           <Input id={`book-qty-${key}`} aria-label={`Quantity arrived: ${product.name}`} inputMode="numeric" value={qty} onChange={(event) => set({ qty: event.target.value })} />
@@ -158,12 +168,12 @@ export function GoodsCards({ caseId, goods, actions, mayAdjustStock, pending, ru
                             <option value="SCRAP">Scrap (not back into stock)</option>
                           </Select>
                         </div>
-                        {mayAdjustStock && product.costUnknown && draft.destination !== 'SCRAP' ? (
+                        {asksCost && (
                           <div>
                             <Label htmlFor={`book-cost-${key}`} className="text-xs">Unit cost, GBP (optional)</Label>
                             <Input id={`book-cost-${key}`} inputMode="decimal" value={draft.unitCost ?? ''} onChange={(event) => set({ unitCost: event.target.value })} />
                           </div>
-                        ) : <span className="hidden sm:block" />}
+                        )}
                         <Button type="button" disabled={pending} onClick={() => press(line, product, draft, qty)}>Book in</Button>
                       </div>
                     )}
@@ -176,7 +186,7 @@ export function GoodsCards({ caseId, goods, actions, mayAdjustStock, pending, ru
                 )
               })}
               {line.notArrived > 0 && (
-                <p className="text-sm">{line.notArrived} recorded as never arrived{line.notArrivedReason ? `: ${line.notArrivedReason}` : ''}.</p>
+                <p className="text-sm">{line.notArrived} recorded as never arrived{line.notArrivedReason ? `: ${line.notArrivedReason}` : ''}.{can('book_in') && line.takesGoods ? ' If they turn up after all, book them in here.' : ''}</p>
               )}
               {can('never_arrived') && line.awaited > 0 && (
                 <details className="text-sm">
@@ -222,7 +232,7 @@ export function GoodsCards({ caseId, goods, actions, mayAdjustStock, pending, ru
                       {booking.takenBack && ` - taken back ${caseTime(booking.takenBack.at, timeZone)}${booking.takenBack.by ? ` by ${booking.takenBack.by}` : ''}`}
                     </span>
                     {can('undo_booking') && !booking.takenBack && (
-                      <Button type="button" size="sm" variant="outline" aria-label={`Undo ${booking.qty} x ${booking.sku} to ${booking.to}`} disabled={pending} onClick={() => setTaking(booking)}>Undo</Button>
+                      <Button type="button" size="sm" variant="outline" aria-label={`Undo ${booking.qty} x ${booking.sku} to ${booking.to}`} disabled={pending} onClick={() => { clearProblem('undo'); setTaking(booking) }}>Undo</Button>
                     )}
                   </li>
                 ))}
@@ -262,7 +272,7 @@ export function GoodsCards({ caseId, goods, actions, mayAdjustStock, pending, ru
       />
       <ConfirmDialog
         open={taking !== null}
-        onOpenChange={(next) => { if (!next) setTaking(null) }}
+        onOpenChange={(next) => { if (!next) { clearProblem('undo'); setTaking(null) } }}
         title="Take this booking back?"
         description={taking ? `${taking.qty} x ${taking.sku} leave ${taking.to} again and the booking is reversed. It is only possible while they are still there and unused.` : ''}
         confirmLabel="Take back"

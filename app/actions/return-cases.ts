@@ -278,8 +278,8 @@ export async function markNotArrivedAction(caseId: string, input: { caseLineId: 
   return write(async () => {
     const line = await lineOfCase(caseId, String(input?.caseLineId ?? ''))
     if (!line) throw new ReturnCaseError('case_not_found', 'This case has changed. Reload the page.')
-    await markNotArrived({ caseLineId: input.caseLineId, qty: String(input?.qty ?? ''), reason, requestId: String(input?.requestId ?? ''), actor: { userId: session.user.id, checkedPermission: 'sales.process' } })
-    return { caseId, orderId: line.returnCase.orderId, log: 'return_case_never_arrived', done: `Recorded units as never arrived on return case ${line.returnCase.number}` }
+    const result = await markNotArrived({ caseLineId: input.caseLineId, qty: String(input?.qty ?? ''), reason, requestId: String(input?.requestId ?? ''), actor: { userId: session.user.id, checkedPermission: 'sales.process' } })
+    return { caseId, orderId: line.returnCase.orderId, log: result.replayed ? '' : 'return_case_never_arrived', done: `Recorded units as never arrived on return case ${line.returnCase.number}` }
   })
 }
 

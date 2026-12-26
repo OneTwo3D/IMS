@@ -4,6 +4,7 @@
  */
 import type { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal } from '@/lib/domain/math/decimal'
+import { caseBatchPassed, caseBatchPassedRemedy, caseUncostedRefusalKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
 import { RETURN_CASE_GOODS_IN_REFERENCE, RETURN_CASE_UNDO_REFERENCE } from '@/lib/domain/returns/goods-in-posting'
 import { pickReturnUnits, readOrderUnits } from '@/lib/domain/returns/goods-in-units'
 
@@ -15,6 +16,8 @@ export type GoodsInLineProduct = {
   name: string
   /** Units approved to come back, neither booked nor given up. Null while nothing is approved. */
   expected: number | null
+  /** How many more may be booked without going beyond the approval (units given up as never arriving still count). Null while nothing is approved. */
+  withinApproval: number | null
   /** How many more may be booked: what was sent and has not come back. */
   bookable: number
   /** The dispatch cost of some of those units is not on record. */
@@ -31,6 +34,8 @@ export type GoodsInLine = {
   awaited: number
   notArrived: number
   notArrivedReason: string | null
+  /** A warranty replacement: its cost is in the warranty account. */
+  warranty: boolean
   products: GoodsInLineProduct[]
 }
 
@@ -97,6 +102,7 @@ export async function readCaseGoodsIn(client: Prisma.TransactionClient, caseId: 
       awaited,
       notArrived: Number(line.notArrivedQty),
       notArrivedReason: line.notArrivedReason,
+      warranty: orderLine?.warrantyReplacement === true,
       products: parts.map(({ productId, factor }) => {
         const mine = live.filter((receipt) => receipt.productId === productId)
         const bookedQty = mine.reduce((sum, receipt) => sum + Number(receipt.qty), 0)
@@ -109,11 +115,13 @@ export async function readCaseGoodsIn(client: Prisma.TransactionClient, caseId: 
         const expected = line.approvedQty === null || line.route !== 'RETURN'
           ? null
           : Math.max(0, (Number(line.approvedQty) - Number(line.notArrivedQty)) * factor.toNumber() - bookedQty)
+        const withinApproval = line.approvedQty === null ? null : Math.max(0, Number(line.approvedQty) * factor.toNumber() - bookedQty)
         return {
           productId,
           sku: products.get(productId)?.sku ?? '',
           name: products.get(productId)?.name ?? '',
           expected,
+          withinApproval,
           bookable,
           costUnknown: choice !== null && 'picked' in choice && choice.picked.some((entry) => entry.unitCostBase === null),
           booked: [...booked].map(([to, qty]) => ({ to, qty })),
@@ -138,7 +146,7 @@ export async function readCaseGoodsIn(client: Prisma.TransactionClient, caseId: 
     lines,
     bookings,
     destinations: warehouses.filter((warehouse) => warehouse.active).map((warehouse) => ({ id: warehouse.id, label: `${warehouse.code} - ${warehouse.name}${warehouse.type === 'QUARANTINE' ? ' (quarantine)' : ''}` })),
-    problems: await readPostingProblems(client, bookings),
+    ...await readPostingProblems(client, bookings, receipts, row.lines),
     openQuestion: row.openQuestion,
     proofOfSendingAt: row.proofOfSendingAt,
   }
@@ -146,26 +154,51 @@ export async function readCaseGoodsIn(client: Prisma.TransactionClient, caseId: 
 
 export type CaseGoodsIn = NonNullable<Awaited<ReturnType<typeof readCaseGoodsIn>>>
 
-/** Journals of this case's bookings that are owed or that the accounting system refused. */
-async function readPostingProblems(client: Prisma.TransactionClient, bookings: readonly GoodsInBooking[]): Promise<GoodsInProblem[]> {
-  if (bookings.length === 0) return []
+/**
+ * Journals of this case's bookings that are owed or that the accounting system refused (`problems`), and those the
+ * nightly batch is still to make (`scheduled`): units booked before the order was invoiced, which nobody has claimed.
+ */
+async function readPostingProblems(
+  client: Prisma.TransactionClient,
+  bookings: readonly GoodsInBooking[],
+  receipts: ReadonlyArray<{ id: string; caseLineId: string; unitCosts: Prisma.JsonValue }>,
+  lines: ReadonlyArray<{ id: string; salesOrderLineId: string }>,
+): Promise<{ problems: GoodsInProblem[]; scheduled: GoodsInProblem[] }> {
+  if (bookings.length === 0) return { problems: [], scheduled: [] }
   const where = { referenceType: { in: [RETURN_CASE_GOODS_IN_REFERENCE, RETURN_CASE_UNDO_REFERENCE] }, referenceId: { in: bookings.map((booking) => booking.receiptId) } }
   const [owed, failed] = await Promise.all([
-    client.accountingPostingRefusal.findMany({ where: { ...where, resolvedAt: null }, select: { referenceType: true, referenceId: true, remedy: true } }),
+    client.accountingPostingRefusal.findMany({ where: { ...where, resolvedAt: null }, select: { referenceType: true, referenceId: true, scope: true, remedy: true, handPostClaimedAt: true } }),
     client.accountingSyncLog.findMany({ where: { ...where, status: 'FAILED' }, select: { referenceType: true, referenceId: true } }),
   ])
-  const named = (referenceType: string, receiptId: string) => {
-    const booking = bookings.find((entry) => entry.receiptId === receiptId)!
-    return `The accounting journal for ${referenceType === RETURN_CASE_UNDO_REFERENCE ? 'taking back ' : ''}${booking.qty} x ${booking.sku} (${booking.to})`
-  }
-  return [
-    ...owed.map((entry) => ({
+  const bookingOf = (receiptId: string) => bookings.find((entry) => entry.receiptId === receiptId)!
+  const units = (receiptId: string) => `${bookingOf(receiptId).qty} x ${bookingOf(receiptId).sku} (${bookingOf(receiptId).to})`
+  const named = (referenceType: string, receiptId: string) => `The accounting journal for ${referenceType === RETURN_CASE_UNDO_REFERENCE ? 'taking back ' : ''}${units(receiptId)}`
+  const problems: GoodsInProblem[] = []
+  const scheduled: GoodsInProblem[] = []
+  for (const entry of owed) {
+    let remedy = entry.remedy
+    const uncosted = caseUncostedRefusalKey(entry.referenceId)
+    if (entry.referenceType === uncosted.referenceType && entry.scope === uncosted.scope) {
+      const receipt = receipts.find((row) => row.id === entry.referenceId)!
+      if (await caseBatchPassed(client, receipt.unitCosts)) {
+        const salesOrderLineId = lines.find((line) => line.id === receipt.caseLineId)!.salesOrderLineId
+        const orderLine = await client.salesOrderLine.findUnique({ where: { id: salesOrderLineId }, select: { warrantyReplacement: true } })
+        remedy = caseBatchPassedRemedy(orderLine?.warrantyReplacement === true)
+      } else if (entry.handPostClaimedAt === null) {
+        scheduled.push({ receiptId: entry.referenceId, text: `The accounting journal for ${units(entry.referenceId)} will be made by the nightly batch once the order is invoiced. Nothing needs doing.` })
+        continue
+      }
+    }
+    problems.push({
       receiptId: entry.referenceId,
-      text: `${named(entry.referenceType, entry.referenceId)} is owed: IMS did not send it. ${entry.remedy} Accounts finds it under Integrations, Exceptions, and marks it handled there.`,
-    })),
-    ...failed.map((entry) => ({
+      text: `${named(entry.referenceType, entry.referenceId)} is owed: IMS did not send it. ${remedy} Accounts finds it under Integrations, Exceptions, and marks it handled there.`,
+    })
+  }
+  for (const entry of failed) {
+    problems.push({
       receiptId: entry.referenceId,
       text: `${named(entry.referenceType, entry.referenceId)} was refused by the accounting system. Accounts can read the error and retry it under Integrations.`,
-    })),
-  ]
+    })
+  }
+  return { problems, scheduled }
 }

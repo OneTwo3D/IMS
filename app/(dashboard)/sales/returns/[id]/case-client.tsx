@@ -56,7 +56,7 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
   const timeZone = useTimeZone()
   const [pending, startTransition] = useTransition()
   const [failure, setFailure] = useState<{ where: string; text: string } | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
+  const [notice, setNotice] = useState<{ text: string; warning: boolean } | null>(null)
   const can = (action: ReturnCaseAction) => actions.includes(action)
   const money = (amount: string | null) => caseMoneyText(amount, view.order.currency)
 
@@ -68,13 +68,15 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
         const result = await call()
         if (!result.success) {
           setFailure({ where, text: result.error })
+          // It was refused for how things are now, which the figures on screen may not show.
+          router.refresh()
           return
         }
-        setNotice(result.warning ?? done)
+        setNotice({ text: result.warning ?? done, warning: Boolean(result.warning) })
         after?.()
         router.refresh()
       } catch {
-        setFailure({ where, text: 'The change could not be saved. Reload the page and try again.' })
+        setFailure({ where, text: 'No answer came back, so IMS cannot tell whether the change was saved. Reload the page and look before doing it again.' })
       }
     })
   }
@@ -140,7 +142,7 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
         <p className="rounded-lg border bg-muted/40 p-3 font-medium">Next step: {nextStepLine(view.nextStep)}</p>
         {view.lateReasons.map((text) => <p key={text} className="text-sm text-destructive">{text}</p>)}
         {view.refundDueAt && <p className="text-sm">Refund due by <strong>{caseDay(view.refundDueAt, timeZone)}</strong></p>}
-        {notice && <p role="status" className="text-sm text-green-700 dark:text-green-400">{notice}</p>}
+        {notice && <p role="status" className={notice.warning ? 'text-sm font-medium text-amber-700 dark:text-amber-400' : 'text-sm text-green-700 dark:text-green-400'}>{notice.text}</p>}
       </div>
 
       {view.items.length > 0 && (
@@ -175,7 +177,7 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
         </Card>
       )}
 
-      <GoodsCards caseId={view.id} goods={goods} actions={actions} mayAdjustStock={mayAdjustStock} pending={pending} run={run} problem={problem} errorOf={(where) => (failure?.where === where ? failure.text : null)} />
+      <GoodsCards caseId={view.id} goods={goods} actions={actions} mayAdjustStock={mayAdjustStock} pending={pending} run={run} problem={problem} errorOf={(where) => (failure?.where === where ? failure.text : null)} clearProblem={(where) => setFailure((previous) => (previous?.where === where ? null : previous))} />
 
       <Card>
         <CardHeader><CardTitle>Refund</CardTitle></CardHeader>

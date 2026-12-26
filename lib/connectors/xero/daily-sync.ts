@@ -103,7 +103,7 @@ import { GRIR_BALANCE_SOURCE_TYPES } from '@/lib/domain/accounting/grir-subledge
 import { buildGrirReclassJournal, buildGrirReclassReferenceId, grirAccountMappingRefusal, netGrirMovements } from '@/lib/domain/accounting/grir-reclass-journal'
 import { resolveWarrantyCostAccount, warrantyCostOfShipment } from '@/lib/domain/accounting/warranty-coupons'
 import { warnUncreditedInTransitReturns } from '@/lib/domain/accounting/uncredited-in-transit-returns'
-import { loadUnjournaledReturnCredits, recordCaseBatchCredit, unjournaledCreditKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
+import { loadUnjournaledReturnCredits, readCaseCreditOrderIds, readCaseCreditsToRebuild, recordCaseBatchCredit, unjournaledCreditKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
 import { clampRecreateWindowToCutoff, recreateRetentionWindow } from '@/lib/domain/accounting/daily-batch-retention'
 import { dailyBatchReferenceDate } from '@/lib/domain/accounting/daily-batch-reference'
 import { isOperatorAssertedSettlement } from '@/lib/domain/accounting/sync-row-settlement'
@@ -1950,6 +1950,18 @@ export async function recreateMissingDailyBatchLogs(
       if (inventoryRestore !== 0) lines.push(inventoryRestore > 0 ? { accountCode: settings.xero_inventory_account, description: restoreDescription, debit: inventoryRestore } : { accountCode: settings.xero_inventory_account, description: restoreDescription, credit: -inventoryRestore })
     }
     await rebuildOrReport('DAILY_BATCH_GROUP_B', referenceId, date, async (tx) => {
+      // Goods booked in on a return case before the shipment was journaled were credited in this journal: again here.
+      const shipmentIds = summary.shipments.map((shipment) => shipment.id)
+      await lockSalesOrders(tx, await readCaseCreditOrderIds(tx, shipmentIds))
+      const returned = await readCaseCreditsToRebuild(tx, shipmentIds)
+      const returnedTotal = round2(returned.amount.toNumber())
+      const returnedWarranty = Math.min(round2(returned.warrantyAmount.toNumber()), returnedTotal)
+      const returnedLines: JournalLinePayload[] = []
+      if (returnedTotal > 0) {
+        returnedLines.push({ accountCode: settings.xero_inventory_account, description: `Returned before journaled — ${summary.shipmentCount} shipment(s)`, debit: returnedTotal })
+        if (round2(returnedTotal - returnedWarranty) > 0) returnedLines.push({ accountCode: settings.xero_cogs_account, description: `Returned before journaled — ${summary.shipmentCount} shipment(s)`, credit: round2(returnedTotal - returnedWarranty) })
+        if (returnedWarranty > 0) returnedLines.push({ accountCode: resolveWarrantyCostAccount(settings.xero_warranty_cost_account), description: `Returned before journaled (warranty) — ${summary.shipmentCount} shipment(s)`, credit: returnedWarranty, _warranty: true } as JournalLinePayload)
+      }
       await createPendingSyncLog(tx, {
         type: 'DAILY_BATCH_GROUP_B',
         referenceId,
@@ -1958,7 +1970,7 @@ export async function recreateMissingDailyBatchLogs(
           date,
           reference: `Shipment COGS ${date}`,
           narration: `Recreated shipment batch: ${summary.shipmentCount} shipment(s), revenue £${round2(summary.revenue).toFixed(2)}, COGS £${round2(summary.cogs).toFixed(2)}`,
-          lines,
+          lines: [...lines, ...returnedLines],
           _postingMode: 'submitted',
           _recreatedFromStage: true,
         },
