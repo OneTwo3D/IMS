@@ -110,12 +110,13 @@ const sameAmount = (gross: Decimal | null, amount: Decimal, currency: string): b
   gross !== null && gross.toDecimalPlaces(currencyMinorUnits(currency)).equals(amount.toDecimalPlaces(currencyMinorUnits(currency)))
 
 /** What becomes of a shop refund of `amount`. Pure: the same answer before and under the locks. */
-export function decideCaseShopRefund(state: CaseShopState | null, shopRefund: { wcRefundId: number; amount: Decimal; storeCredit: boolean }): CaseShopDecision {
+export function decideCaseShopRefund(state: CaseShopState | null, shopRefund: { wcRefundId: number; amount: Decimal; storeCredit: boolean; amountMissing?: boolean }): CaseShopDecision {
   if (!state) return { kind: 'not-case' }
   const { wcRefundId, amount, storeCredit } = shopRefund
   const { currency, waiting, paidInShop, paidFromBank, other } = state
-  // A shop refund of nothing moves no money: there is nothing to ask a person about.
-  if (amount.isZero()) return { kind: 'not-case' }
+  // A shop refund the shop STATES to be nothing moves no money: there is nothing to ask a person about. One whose amount is
+  // missing or unreadable is not that (the import reads it as 0): it is asked about like any other that does not fit.
+  if (amount.isZero() && !shopRefund.amountMissing) return { kind: 'not-case' }
   const expected = [...waiting, ...paidInShop]
   const money = (value: Decimal | null) => (value === null ? 'an amount IMS cannot work out' : `${value.toFixed(currencyMinorUnits(currency))} ${currency}`)
   const head = `WooCommerce refund ${wcRefundId} (${money(amount)}) on order ${state.orderNumber} was NOT recorded and nothing was linked.`
@@ -124,6 +125,11 @@ export function decideCaseShopRefund(state: CaseShopState | null, shopRefund: { 
   if (storeCredit) {
     if (expected.length === 0) return { kind: 'not-case' }
     return { kind: 'park', message: `${head} It ${STORE_CREDIT_PARK_MARK}, so it does not pay the money refund return case ${cases(expected)} asked for. Look at it in WooCommerce. ${CASE_PARK_MARK}` }
+  }
+  if (shopRefund.amountMissing) {
+    const concerned = [...expected, ...paidFromBank, ...state.linked]
+    if (concerned.length === 0) return { kind: 'not-case' }
+    return { kind: 'park', message: `WooCommerce refund ${wcRefundId} on order ${state.orderNumber} was NOT recorded and nothing was linked: its amount could not be read, and return case ${cases(concerned)} has a refund on this order. ${CASE_PARK_MARK}` }
   }
   if (expected.length === 0) {
     // A second shop refund of an amount already matched to a case: money may have been paid twice, so a person looks.
@@ -194,6 +200,8 @@ export type CaseShopRefundImport = {
   /** Order currency, VAT included. */
   amount: Decimal
   storeCredit: boolean
+  /** The shop's message carries no amount that can be read; `amount` is then 0 and means nothing. */
+  amountMissing?: boolean
   dateCreated: unknown
   /** Queue the entries of a settled refund; a test stops here. */
   queue?: (refundId: string) => Promise<string | undefined>

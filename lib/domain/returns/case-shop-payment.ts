@@ -27,7 +27,7 @@ import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
 import {
   finishSettledRefund, prepareRefundSettlement, queueSettledRefundAccounting, recordRefundSettlementTx, SettlementRefused, SETTLEMENT_TX_OPTIONS,
 } from '@/lib/domain/sales/refund-settlement'
-import { CASE_PARK_MARK, SHOP_REFUND_LINKED_EVENT, SHOP_REFUND_REST_EVENT, STORE_CREDIT_PARK_MARK, shopRefundDay } from '@/lib/domain/sales/shop-refund-case-link'
+import { CASE_PARK_MARK, SHOP_REFUND_LINKED_EVENT, SHOP_REFUND_REST_EVENT, STORE_CREDIT_PARK_MARK, readCaseShopState, shopRefundDay } from '@/lib/domain/sales/shop-refund-case-link'
 import { closeShopRefundTask, readRefundGrossForeign } from '@/lib/domain/sales/shop-refund-tasks'
 
 export type ShopPaymentAnswer = 'PAID_THIS' | 'REST_FOLLOWS' | 'ONLY_THIS' | 'SEPARATE'
@@ -141,7 +141,11 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
       const amount = paid.amount.toDecimalPlaces(digits)
       const equal = amount.equals(asked)
       const overstated = input.answer === 'ONLY_THIS'
-      if (overstated && !(!waiting && amount.lt(asked))) throw new SettlementRefused('This answer is for a refund recorded as paid with more than the shop paid.')
+      // Only a refund recorded as paid IN THE SHOP (still expecting its shop refund, as the page reads it): one paid from the bank
+      // was paid whatever the shop says it paid. Read under the order lock.
+      if (overstated && !(!waiting && amount.lt(asked) && (await readCaseShopState(tx, orderId))?.paidInShop.some((entry) => entry.refundId === refundId))) {
+        throw new SettlementRefused('This answer is for a refund recorded as paid in the shop with more than the shop paid.')
+      }
       if (!waiting && !equal && !overstated) throw new SettlementRefused(`This refund is already recorded as paid with ${asked.toFixed(digits)} including VAT. Nothing was changed.`)
       correction = overstated
         ? `The refund is recorded as paid with ${asked.toFixed(digits)} ${refund.order.currency} and only ${amount.toFixed(digits)} was paid: nothing was booked again. Correct the credit note and the payment in the accounting system by ${asked.sub(amount).toFixed(digits)} ${refund.order.currency}.`

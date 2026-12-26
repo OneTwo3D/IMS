@@ -178,3 +178,9 @@ test('a kit of which only part was sent is not waited for whole: only the parts 
   const free = computeAvailability(line, [])
   assert.deepEqual([free.unshipped.toFixed(), free.shipped.toFixed(), free.component('a').toFixed(), free.component('b').toFixed()], ['0', '1', '2', '1'])
 })
+
+test('units confirmed stopped take their part of what is left of a line, and the rest waits only while there is room', async () => {
+  const { unstoppedQty } = await import('../../lib/domain/returns/stage.ts')
+  const waiting = (stopped: number, unitsLeft: number) => unstoppedQty({ route: 'CANCEL', approvedQty: toDecimal(3), stoppedQty: toDecimal(stopped), refundedQty: toDecimal(0), unitsLeft: toDecimal(unitsLeft) } as never).toFixed()
+  assert.deepEqual([waiting(0, 1), waiting(1, 1), waiting(1, 5), waiting(3, 5)], ['1', '0', '2', '0'])
+})

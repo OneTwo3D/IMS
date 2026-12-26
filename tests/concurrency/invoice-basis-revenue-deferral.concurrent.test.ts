@@ -1384,7 +1384,8 @@ test('no-refund close: a return case waiting for the unshipped units to be stopp
     const lines = await rig.db.returnCaseLine.findMany({ where: { caseId: opened.id }, select: { id: true } })
     await service.approveReturnCase(opened.id, { actorId: null, lines: lines.map((line) => ({ caseLineId: line.id, route: 'CANCEL' as const })) }, new Date(), rig.appDb as never)
     const caseRow = () => rig.db.returnCase.findUniqueOrThrow({ where: { id: opened.id }, select: { stage: true, outcome: true } })
-    assert.equal((await caseRow()).stage, 'STOPPING')
+    // No warehouse: stopped at approval, and the money would be due if the order stayed as it is.
+    assert.equal((await caseRow()).stage, 'REFUND_DUE')
 
     assert.equal((await closeOrder(rig, fx.orderId)).outcome, 'closed')
     assert.deepEqual(await caseRow(), { stage: 'CLOSED', outcome: 'NO_REFUND' })

@@ -56,10 +56,14 @@ const atLeastZero = (value: Decimal): Decimal => (value.gt(0) ? value : ZERO)
 const within = (line: StageLineFacts, value: Decimal): Decimal => (line.unitsLeft && line.unitsLeft.lt(value) ? line.unitsLeft : value)
 
 /** CANCEL units that may still ship: approved, not confirmed stopped, and not refunded (a refund of them proves they did not ship). */
-export function unstoppedQty(line: StageLineFacts): Decimal {
+export function unstoppedQty(line: Pick<StageLineFacts, 'route' | 'approvedQty' | 'stoppedQty' | 'refundedQty' | 'unitsLeft'>): Decimal {
   if (line.route !== 'CANCEL') return ZERO
   const settled = line.stoppedQty.gt(line.refundedQty) ? line.stoppedQty : line.refundedQty
-  return within(line, atLeastZero(line.approvedQty.sub(settled)))
+  const rest = atLeastZero(line.approvedQty.sub(settled))
+  if (!line.unitsLeft) return rest
+  // Units confirmed stopped and not refunded are still on the order: they take their part of what is left of the line.
+  const room = atLeastZero(line.unitsLeft.sub(atLeastZero(line.stoppedQty.sub(line.refundedQty))))
+  return room.lt(rest) ? room : rest
 }
 
 /** RETURN units neither arrived (booked in or scrapped) nor written off as never arrived. */

@@ -751,3 +751,28 @@ test('a parked shop refund that is being read again is still shown, with nothing
     assert.deepEqual([payment!.retrying, payment!.choices], [true, []])
   }))
 })
+
+test('"only this was paid" is refused for a refund paid from the bank', { skip }, async () => {
+  await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
+    await w.batch()
+    const { caseId, refundId } = await requested(w)
+    await markPaid(w, caseId, refundId, { paidIn: 'BANK' })
+    await shop.deliver(shopRefund(wcId(), 20))
+    const [park] = await parks(w)
+    await w.db.shoppingSyncLog.update({ where: { id: park!.id }, data: { payload: { ...(park!.payload as object), amount: '15.00' } } })
+    await assert.rejects(() => answer(w, { caseId, parkId: park!.id, refundId, answer: 'ONLY_THIS' }), /recorded as paid in the shop/)
+    assert.equal((await refundRow(w, refundId)).externalRefundId, null)
+  }))
+})
+
+test('a shop refund without a readable amount is parked for the case and shown, not taken for one of nothing', { skip }, async () => {
+  await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
+    await w.batch()
+    const { caseId } = await requested(w)
+    const result = await shop.deliver(shopRefund(wcId(), 0, { amount: '' }))
+    assert.equal(result.outcome, 'quarantined-refusal')
+    const [payment] = await readPayments(w, caseId)
+    assert.deepEqual([payment!.paid, payment!.choices], [null, []])
+    assert.equal((await liveRefunds(w)).length, 1)
+  }))
+})

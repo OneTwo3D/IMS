@@ -168,3 +168,36 @@ test('a short payment after the last goods left, before the nightly batch, relea
     await w.db.customer.delete({ where: { id: customer.id } })
   })
 })
+
+test('a stop stores only the units confirmed: with less room on the line the case goes on, and room that comes back asks again', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await w.batch()
+    // A warehouse system: nothing confirms itself.
+    const connection = await w.db.wmsConnection.create({ data: { connector: 'mintsoft', label: `stop-${randomUUID()}`, active: true } })
+    try {
+      const caseId = await w.open('CANCEL', 3)
+      const line = await w.db.returnCaseLine.findFirstOrThrow({ where: { caseId }, select: { id: true, salesOrderLineId: true } })
+      // A refund that happened elsewhere takes 4 of the 5 units.
+      const outside = await w.db.salesOrderRefund.create({
+        data: { orderId: w.s.orderId, totalForeign: '40', totalBase: '40', totalsBasis: 'NET', lines: { create: [{ salesOrderLineId: line.salesOrderLineId, description: 'w', qty: '4', unitPriceBase: '10', totalBase: '40' }] } },
+      })
+      const { confirmStopped } = await import('@/lib/domain/returns/return-stop')
+      const { restageReturnCase } = await import('@/lib/domain/returns/stage')
+      const state = async () => ({
+        stopped: n((await w.db.returnCaseLine.findUniqueOrThrow({ where: { id: line.id } })).stoppedQty),
+        stage: (await w.db.returnCase.findUniqueOrThrow({ where: { id: caseId } })).stage,
+      })
+      await confirmStopped({ caseId, lines: [{ caseLineId: line.id, shown: 1, units: 1 }], actorId: null }, new Date(), w.db)
+      const confirmed = await state()
+      assert.equal(confirmed.stopped, 1)
+      assert.notEqual(confirmed.stage, 'STOPPING')
+      await w.db.salesOrderRefund.update({ where: { id: outside.id }, data: { deletedAt: new Date() } })
+      await w.db.$transaction((tx) => restageReturnCase(tx, caseId, { code: 'refund_deleted', now: new Date() }))
+      assert.deepEqual(await state(), { stopped: 1, stage: 'STOPPING' })
+      await confirmStopped({ caseId, lines: [{ caseLineId: line.id, shown: 2, units: 2 }], actorId: null }, new Date(), w.db)
+      assert.equal((await state()).stopped, 3)
+    } finally {
+      await w.db.wmsConnection.delete({ where: { id: connection.id } })
+    }
+  })
+})
