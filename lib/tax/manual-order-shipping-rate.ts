@@ -102,6 +102,30 @@ export function editSelectedRateId(storedName: string | null, rates: ReadonlyArr
 }
 
 /**
+ * The rate the form's Shipping (and fee) figures contain when prices include VAT: what they are rescaled FROM when the VAT Rate or "Incl. VAT" changes, which keeps their net.
+ * Normally the form's header rate. An order saved with prices including VAT, whose stored rate cannot be selected any more, opens with figures grossed up by the STORED percentage, and they stay at it until a rate is picked;
+ * the header rate is then the products' rate (or 0), which the figures do not contain.
+ */
+export function shippingAmountRate(args: {
+  /** The order being edited, as it was opened; undefined for a new order. */
+  opened: { pricesIncludeVat: boolean; taxRateName: string | null; taxRatePercent: number | null } | undefined
+  rates: ReadonlyArray<{ id: string; name: string; active: boolean }>
+  ratePicked: boolean
+  headerRate: number
+}): number {
+  const { opened } = args
+  if (!opened?.pricesIncludeVat || args.ratePicked || editSelectedRateId(opened.taxRateName, args.rates)) return args.headerRate
+  const stored = opened.taxRatePercent ?? 0
+  return opened.taxRateName || stored > 0 ? stored : args.headerRate
+}
+
+/** A gross figure moved from one VAT rate to another, keeping its net; to the cent, as the form holds it. */
+export function rescaleGrossAmount(amount: number, fromRate: number, toRate: number): number {
+  if (fromRate === toRate) return amount
+  return Math.round(amount * ((1 + toRate) / (1 + fromRate)) * 100) / 100
+}
+
+/**
  * The form's preview of the decision for lines as it holds them, read from the rates the page holds (the active ones). A line on a rate the page does not hold (retired since the order was saved) cannot be judged here,
  * and the server may well accept it, so the form says nothing and leaves it to the server.
  */
