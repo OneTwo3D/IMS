@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import { treatStampedOrderInvoice, type StampedOrderTreatmentArgs } from '@/lib/domain/sales/stamped-order-treatment'
 import { EU_VAT_TREATMENT_PAYLOAD_KEY, predictedUntaxedTotal } from '@/lib/domain/accounting/eu-vat-treatment'
 import type { StoredEuVatRegimeBasis, StampedRegime } from '@/lib/domain/accounting/eu-vat-regime-stamp'
+import type { TreatablePayload } from '@/lib/domain/accounting/eu-vat-treatment'
 import { retiredTaxCodesInPayload } from '@/lib/tax/retired-tax-code-guard'
 import { taxRateBindings } from '@/lib/tax/tax-code-fields'
 import { buildSalesInvoicePayload } from '@/lib/connectors/xero/invoices'
@@ -29,10 +30,13 @@ const goodsLine = { productId: 'p1', taxRateId: 'r19', taxForeign: '3.8000', wcl
 const goods = { itemCode: 'SKU1', description: 'Widget', quantity: 2, unitAmount: 10, accountCode: '200', taxType: 'OUTPUT2', taxRateId: 'r19', taxRateBasis: 'sales_line' }
 
 /** Goods 20.00, shipping 5.00, order discount 1.00, VAT 4.56 collected: total 28.56. */
-function args(over: Partial<StampedOrderTreatmentArgs<any>> = {}): StampedOrderTreatmentArgs<any> {
+type TestLine = { description: string; quantity: number; unitAmount: number; accountCode: string; taxType: string; taxRateId?: string; noTaxKind?: string }
+type TestPayload = TreatablePayload & Record<string, unknown> & Partial<Record<typeof EU_VAT_TREATMENT_PAYLOAD_KEY, Record<string, unknown>>> & { lines: TestLine[] }
+
+function args(over: Partial<StampedOrderTreatmentArgs<TestPayload>> = {}): StampedOrderTreatmentArgs<TestPayload> {
   return {
     payload: {
-      invoiceNumber: 'INV-1', currency: 'EUR', date: '2026-12-01', lines: [{ ...goods }],
+      invoiceNumber: 'INV-1', contactName: 'A', currency: 'EUR', date: '2026-12-01', lines: [{ ...goods }],
       shippingAmount: 5, shippingAccountCode: '260', shippingTaxType: 'OUTPUT2', shippingTaxRateId: 'r19', shippingTaxRateBasis: 'plain',
       discountAmount: 1, discountAccountCode: '210', discountTaxType: 'OUTPUT2', discountTaxRateId: 'r19', discountTaxRateBasis: 'plain',
       lineAmountsIncludeTax: false,
@@ -40,18 +44,18 @@ function args(over: Partial<StampedOrderTreatmentArgs<any>> = {}): StampedOrderT
     stamp: stamp('IOSS', '820'), basis: schemeBasis('4.56'),
     lines: [goodsLine], accounts: ACCOUNTS, orderTotal: '28.56', orderTax: '4.5600', orderRatePercent: '0.19',
     schemePostingTypeProblem: null, regimePolicy: POLICY, ...over,
-  } as StampedOrderTreatmentArgs<any>
+  } as StampedOrderTreatmentArgs<TestPayload>
 }
 
-function treated(result: ReturnType<typeof treatStampedOrderInvoice>): any {
+function treated(result: ReturnType<typeof treatStampedOrderInvoice>): TestPayload {
   assert.equal(result.kind, 'treated', JSON.stringify(result))
-  return (result as { payload: unknown }).payload
+  return (result as unknown as { payload: TestPayload }).payload
 }
 function refused(result: ReturnType<typeof treatStampedOrderInvoice>): { reason: string; missing?: string } {
   assert.equal(result.kind, 'refused', JSON.stringify(result))
   return result as { reason: string; missing?: string }
 }
-const vatLineOf = (payload: any) => payload.lines.filter((l: any) => l.noTaxKind === 'eu-vat-recovery')
+const vatLineOf = (payload: TestPayload) => payload.lines.filter((l) => l.noTaxKind === 'eu-vat-recovery')
 
 test('an order with no stamp is untouched', () => {
   const a = args({ stamp: null, basis: null })
@@ -93,7 +97,7 @@ test('taxable duty_flat and uhf fee lines go to the fee account on No VAT', () =
     stamp: stamp('DDP', '821'), basis: schemeBasis('4.94'), orderTax: '4.94', orderTotal: '30.94',
     lines: [goodsLine, { productId: null, taxRateId: 'r19', taxForeign: '0.57', wclcFeeKind: 'duty_flat' }, { productId: null, taxRateId: 'r19', taxForeign: '0.57', wclcFeeKind: 'uhf' }],
   })))
-  assert.deepEqual(payload.lines.slice(1, 3).map((l: any) => [l.accountCode, l.taxType, l.noTaxKind]), [['232', 'NONE', 'fee-no-tax'], ['232', 'NONE', 'fee-no-tax']])
+  assert.deepEqual(payload.lines.slice(1, 3).map((l) => [l.accountCode, l.taxType, l.noTaxKind]), [['232', 'NONE', 'fee-no-tax'], ['232', 'NONE', 'fee-no-tax']])
   assert.equal(vatLineOf(payload)[0].description, 'DDP import VAT collected — DE 19%')
   assert.equal(vatLineOf(payload)[0].accountCode, '821')
   assert.equal(predictedUntaxedTotal(payload)!.toFixed(2), '30.94')
@@ -101,9 +105,9 @@ test('taxable duty_flat and uhf fee lines go to the fee account on No VAT', () =
 
 test('parts 0.01 off the order total get one Rounding adjustment line on the rounding account', () => {
   const payload = treated(treatStampedOrderInvoice(args({ orderTotal: '28.57' })))
-  const rounding = payload.lines.filter((l: any) => l.noTaxKind === 'rounding-difference')
-  assert.deepEqual(rounding.map((l: any) => [l.description, l.unitAmount, l.accountCode, l.taxType]), [['Rounding adjustment', 0.01, '860', 'NONE']])
-  assert.equal(payload[EU_VAT_TREATMENT_PAYLOAD_KEY].roundingAdjustment, '0.01')
+  const rounding = payload.lines.filter((l) => l.noTaxKind === 'rounding-difference')
+  assert.deepEqual(rounding.map((l) => [l.description, l.unitAmount, l.accountCode, l.taxType]), [['Rounding adjustment', 0.01, '860', 'NONE']])
+  assert.equal(payload[EU_VAT_TREATMENT_PAYLOAD_KEY]!.roundingAdjustment, '0.01')
 })
 
 test('a VOEC order and a DDP order take their own stamped account and label', () => {
@@ -122,7 +126,7 @@ test('an EU business order posts every line on the zero-rated business type with
   assert.equal(payload.discountTaxType, 'ZERORATEDOUTPUT')
   assert.equal(vatLineOf(payload).length, 0)
   assert.equal(payload.lines.length, 1)
-  assert.equal(payload[EU_VAT_TREATMENT_PAYLOAD_KEY].route, 'b2b_zero_rate')
+  assert.equal(payload[EU_VAT_TREATMENT_PAYLOAD_KEY]!.route, 'b2b_zero_rate')
 })
 
 test('an EU business order whose tax is no longer zero was edited after the stamp and is refused', () => {
@@ -197,8 +201,8 @@ test('a marked fee on an order outside the scheme goes to the fee account; one t
   const out = treated(treatStampedOrderInvoice(args(base)))
   assert.deepEqual(out.lines[0], payload.lines[0])
   assert.deepEqual([out.lines[1].accountCode, out.lines[1].taxType], ['232', 'NONE'])
-  assert.equal(out[EU_VAT_TREATMENT_PAYLOAD_KEY].route, 'none')
-  assert.equal(out[EU_VAT_TREATMENT_PAYLOAD_KEY].feesRecoded, 1)
+  assert.equal(out[EU_VAT_TREATMENT_PAYLOAD_KEY]!.route, 'none')
+  assert.equal(out[EU_VAT_TREATMENT_PAYLOAD_KEY]!.feesRecoded, 1)
   assert.match(refused(treatStampedOrderInvoice(args({ ...base, lines: [lines[0]!, { ...lines[1]!, taxForeign: '0.60' }] }))).reason, /carries VAT/)
 })
 
@@ -245,16 +249,16 @@ test('one rounding line: a unit price of six places is carried at the four Xero 
     lines: [{ ...goodsLine, taxForeign: '0' }],
   })))
   assert.equal(payload.lines[0].unitAmount, 0.3333)
-  const sent = buildSalesInvoicePayload(payload, 'AUTHORISED', 'contact', new Set(), 'GBP', '860', () => 0) as { LineItems: Array<{ Description: string; UnitAmount: number }> }
+  const sent = buildSalesInvoicePayload(payload as unknown as Parameters<typeof buildSalesInvoicePayload>[0], 'AUTHORISED', 'contact', new Set(), 'GBP', '860', () => 0) as { LineItems: Array<{ Description: string; UnitAmount: number }> }
   assert.deepEqual(sent.LineItems.filter((l) => l.Description === 'Rounding adjustment').map((l) => l.UnitAmount), [0.02])
   assert.equal(sent.LineItems.length, 2)
-  assert.equal(payload[EU_VAT_TREATMENT_PAYLOAD_KEY].roundingAdjustment, '0.02')
+  assert.equal(payload[EU_VAT_TREATMENT_PAYLOAD_KEY]!.roundingAdjustment, '0.02')
   // A large quantity loses more at four places than the treatment's own allowance for a difference: it is the price places, not a wrong document.
   const large = treated(treatStampedOrderInvoice(args({
     stamp: stamp(null, null), basis: skip(true), orderTax: '0', orderTotal: '333.33',
     payload: { currency: 'GBP', lines: [{ ...goods, quantity: 1000, unitAmount: 0.333333 }] }, lines: [{ ...goodsLine, taxForeign: '0' }],
   })))
-  assert.deepEqual(large.lines.map((l: any) => l.unitAmount), [0.3333, 0.03])
+  assert.deepEqual(large.lines.map((l) => l.unitAmount), [0.3333, 0.03])
 })
 
 test('the coupon-discount shape of a treated document is sent on the zero-rated type and needs no second rounding line', () => {
@@ -262,6 +266,6 @@ test('the coupon-discount shape of a treated document is sent on the zero-rated 
     payload: { invoiceNumber: 'INV-3', contactName: 'A', date: '2026-12-01', currency: 'GBP', couponDiscountToAccount: true, discountAccountCode: '210', orderTotal: 24, lines: [{ ...goods, quantity: 2, unitAmount: 10, discountAmount: 2, couponDiscountAmount: 2 }] },
     basis: schemeBasis('6.00'), orderTax: '6.00', orderTotal: '24.00', lines: [{ ...goodsLine, taxForeign: '6.00' }],
   })))
-  const sent = buildSalesInvoicePayload(payload, 'AUTHORISED', 'contact', new Set(), 'GBP', '860', () => 0) as { LineItems: Array<{ Description: string; TaxType: string; AccountCode: string; UnitAmount: number }> }
+  const sent = buildSalesInvoicePayload(payload as unknown as Parameters<typeof buildSalesInvoicePayload>[0], 'AUTHORISED', 'contact', new Set(), 'GBP', '860', () => 0) as { LineItems: Array<{ Description: string; TaxType: string; AccountCode: string; UnitAmount: number }> }
   assert.deepEqual(sent.LineItems.map((l) => [l.AccountCode, l.TaxType]), [['200', 'ZERORATEDOUTPUT'], ['820', 'NONE'], ['210', 'ZERORATEDOUTPUT']])
 })
