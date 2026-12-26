@@ -94,6 +94,7 @@ mock.module('@/lib/domain/accounting/sync-log-row', {
 const committed = { posted: 0, syncRows: [] as Array<{ connector: string; type: string }> }
 
 const CREDIT_NOTE = {
+  shortClosingBills: [],
   id: 'cn-1', poId: 'po-1', supplierId: 'sup-1', currency: 'GBP', fxRateToBase: new Prisma.Decimal('1'),
   amountForeign: new Prisma.Decimal('20'), creditNoteNumber: 'CN-1', reference: null, reason: null, status: 'DRAFT',
   purchaseInvoice: null,

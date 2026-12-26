@@ -7,6 +7,7 @@ import { effectiveTaxRateFromComponents } from '@/lib/tax/tax-rate-components'
 import { purchaseOrderLineBillableOrderedQty, purchaseOrderLineKeptQty, type PoLineQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { purchaseBillQtyCap } from '@/lib/domain/purchasing/bill-dialog-cap'
 import { creditedUnitsOfLine, orderCreditUnits, type CreditNoteUnitsRow } from '@/lib/domain/purchasing/credited-units'
+import { isShortClosingCredit } from '@/lib/domain/purchasing/short-closing-credit'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { resolveOrderRateTaxCode, type OrderRateCandidate } from '@/lib/domain/purchasing/order-rate-tax-code'
 
@@ -693,7 +694,7 @@ export function withSupplierCreditUnits<L extends PurchaseInvoiceBillablePoLine 
   creditNotes: ReadonlyArray<CreditNoteUnitsRow>,
 ): Map<string, L> {
   const units = orderCreditUnits(creditNotes)
-  const handPosted = creditNotes.some((note) => !note.isReturnGenerated && note.status === 'POSTED')
+  const handPosted = creditNotes.some((note) => !note.isReturnGenerated && !isShortClosingCredit(note) && note.status === 'POSTED')
   return new Map(lines.map((line) => {
     const qtyCredited = creditedUnitsOfLine(units.posted.get(line.id), line)
     const uncredited = creditedUnitsOfLine(Number.MAX_SAFE_INTEGER, line) - qtyCredited

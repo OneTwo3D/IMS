@@ -21,6 +21,7 @@ import { buildReplacementValueRows, type ReplacementReturnLine } from '@/lib/dom
 import { buildStockMovementValueFieldsFromConsumed } from '@/lib/domain/inventory/stock-movement-value'
 import { addMoney, multiplyMoney, roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import { creditedUnitsOfLine, orderCreditUnits, parseReturnedUnits } from '@/lib/domain/purchasing/credited-units'
+import { isShortClosingCredit, SHORT_CLOSING_CREDIT_SELECT } from '@/lib/domain/purchasing/short-closing-credit'
 import { returnCreditCheckNotice } from '@/lib/domain/purchasing/return-credit-notice'
 import { supplierCreditCeilingForeign } from '@/lib/domain/purchasing/supplier-credit-cap'
 import {
@@ -182,7 +183,7 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
       lines: { select: { poLineId: true, qtyBilled: true, totalBase: true, totalForeign: true, taxRateValue: true, taxReverseCharge: true } },
     },
   })
-  const postedCredits = await tx.supplierCreditNote.findMany({ where: { poId: id }, select: { status: true, isReturnGenerated: true, returnedUnits: true } })
+  const postedCredits = await tx.supplierCreditNote.findMany({ where: { poId: id }, select: { status: true, isReturnGenerated: true, returnedUnits: true, shortClosingBills: SHORT_CLOSING_CREDIT_SELECT } })
   const creditUnits = orderCreditUnits(postedCredits)
   const overBillingComputed = computePurchaseOrderOverBilling({
     lines: billingLines.map((l) => ({ id: l.id, productId: l.productId, sku: l.product?.sku ?? null, qtyCredited: creditedUnitsOfLine(creditUnits.posted.get(l.id), l), qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced, qtyClosedShort: l.qtyClosedShort, qtyClosedBilled: l.qtyClosedBilled })),
@@ -198,7 +199,7 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
   let severalBills = false
   let earlierUnitsUnpaid = false
   let earlierCreditCounted = false
-  const handEnteredCredit = postedCredits.some((credit) => !credit.isReturnGenerated)
+  const handEnteredCredit = postedCredits.some((credit) => !credit.isReturnGenerated && !isShortClosingCredit(credit))
   if (billingInvoices.length > 0) {
     const invoiceIds = billingInvoices.map((inv) => inv.id)
     // Split existing credits: ALL credits cap the bill's total credit, but

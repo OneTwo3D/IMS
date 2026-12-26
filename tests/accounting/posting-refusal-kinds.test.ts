@@ -328,6 +328,8 @@ const MANUAL_PRODUCERS: Record<string, Record<string, number>> = {
   // raises INVENTORY_ADJUSTMENT/PurchaseOrder any more. The kind stays declared so a row already in the inbox is still markable.
   purchase_order_cancellation_reversal: {},
   supplier_return_reversal: { 'lib/domain/purchasing/purchase-return.ts': 1 },
+  po_short_write_off_journal: { 'lib/domain/purchasing/po-short-write-off-journal.ts': 1 },
+  po_short_write_off_undo_journal: { 'lib/domain/purchasing/po-short-write-off-journal.ts': 1 },
   /**
    * o3d-j625 r32 (merge with o3d-8f0p6 #713) — A SECOND SITE RAISES THIS POSTING, AND THE KIND STAYS `manual`.
    *

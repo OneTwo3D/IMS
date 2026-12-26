@@ -31,6 +31,10 @@ import { roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib
  *                            valued under the switch clears at THAT bill's stock value per unit (`unitBaseByLine`), at the bill's own rate.
  *   OPENING_BALANCE       +/- the received-not-billed (or billed-not-received) quantity of a line that had no sub-ledger history, at the PO goods unit cost.
  *                         Written ONLY by the stage opening-balance script (scripts/grir-opening-balance.ts); production is reinstalled and has none.
+ *   SHORT_WRITE_OFF       +  billed units closed as never arriving and written off: valued like the bill accrued them (the PO goods unit cost,
+ *                            or a per-event FX bill's stock value). An undone closing writes the same row negated.
+ *   SHORT_REFUND_CREDIT   +  the same units, settled by the supplier's credit note when that note is POSTED (not SUPPLIER_CREDIT_NOTE:
+ *                            that type counts returned units as credited).
  *   BILL_PRICE_VARIANCE   billed value - PO value of the billed goods (positive = the bill is dearer than the order). THE PRICE DIFFERENCE. No
  *                         variance or landed-cost path exists for a bill whose price differs from the order, so it is kept as its own movement,
  *                         OUTSIDE the GR/IR balance and outside the Xero reclass: the difference stays on Stock in Transit as it always has (the bill
@@ -44,7 +48,9 @@ import { roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib
  * replayed source event records exactly once. Every writer calls this INSIDE the transaction of its source event, and records whether or not the
  * Xero posting is switched on: the sub-ledger always accrues.
  */
-export const GRIR_BALANCE_SOURCE_TYPES = ['RECEIPT', 'BILL', 'BILL_UPDATE', 'SUPPLIER_RETURN', 'SUPPLIER_CREDIT_NOTE', 'OPENING_BALANCE'] as const
+export const GRIR_BALANCE_SOURCE_TYPES = ['RECEIPT', 'BILL', 'BILL_UPDATE', 'SUPPLIER_RETURN', 'SUPPLIER_CREDIT_NOTE', 'OPENING_BALANCE', 'SHORT_WRITE_OFF', 'SHORT_REFUND_CREDIT'] as const
+/** The types that settle billed units closed as never arriving (their `qtyDelta` adds up to the units settled, less those undone). */
+export const GRIR_SHORT_SOURCE_TYPES = ['SHORT_WRITE_OFF', 'SHORT_REFUND_CREDIT'] as const
 export const GRIR_PRICE_VARIANCE_SOURCE_TYPE = 'BILL_PRICE_VARIANCE' as const
 export const GRIR_FX_VARIANCE_SOURCE_TYPE = 'BILL_FX_VARIANCE' as const
 /** The movements kept OUTSIDE the balance and the reclass: the price difference and the FX difference. */
@@ -424,6 +430,64 @@ export async function recordGrirReturnCreditNote(
     journalDate: input.journalDate,
     occurredAt: input.at,
   })
+}
+
+/** One billed piece of a closing, as its GR/IR rows are written. */
+export type GrirShortPiece = {
+  pieceId: string
+  poLineId: string
+  qty: DecimalInput
+  /** What the bill accrued these units at (the closing stored it). */
+  grirBase: DecimalInput
+}
+
+async function writeShortPiece(
+  client: GrirClient,
+  input: {
+    sourceType: (typeof GRIR_SHORT_SOURCE_TYPES)[number]; keyBase: string; sourceRef: string; poId: string; supplierId: string
+    piece: GrirShortPiece; sign: 1 | -1; varianceBase: DecimalInput; journalDate: Date | string; at: Date
+  },
+): Promise<void> {
+  const { piece, sign } = input
+  const common = { sourceRef: input.sourceRef, poId: input.poId, supplierId: input.supplierId, journalDate: input.journalDate, occurredAt: input.at }
+  await writeGrirMovement(client, {
+    ...common, sourceType: input.sourceType, poLineId: piece.poLineId, idempotencyKey: `${input.keyBase}:${piece.pieceId}`,
+    qtyDelta: toDecimal(piece.qty).mul(sign), baseDelta: toDecimal(piece.grirBase).mul(sign),
+  })
+  await writeGrirMovement(client, {
+    ...common, sourceType: GRIR_PRICE_VARIANCE_SOURCE_TYPE, poLineId: null, idempotencyKey: `${input.keyBase}-ppv:${piece.pieceId}`,
+    qtyDelta: null, baseDelta: toDecimal(input.varianceBase).mul(sign),
+  })
+}
+
+/**
+ * Billed units written off, or (`undo`) taken back. The difference between what the bill accrued and the transit value written off
+ * (`transitBase`: the bill's price) is a price variance. Written whether or not the Xero posting is on.
+ */
+export async function recordGrirShortWriteOff(
+  client: GrirClient,
+  input: { closingId: string; poId: string; supplierId: string; pieces: ReadonlyArray<GrirShortPiece & { transitBase: DecimalInput }>; undo?: boolean; journalDate: Date | string; at: Date },
+): Promise<void> {
+  for (const piece of input.pieces) {
+    await writeShortPiece(client, {
+      sourceType: 'SHORT_WRITE_OFF', keyBase: input.undo ? 'grir:short-write-off-undo' : 'grir:short-write-off', sourceRef: input.closingId,
+      poId: input.poId, supplierId: input.supplierId, piece, sign: input.undo ? -1 : 1,
+      varianceBase: toDecimal(piece.grirBase).sub(toDecimal(piece.transitBase)), journalDate: input.journalDate, at: input.at,
+    })
+  }
+}
+
+/** The supplier's credit for closed units is posted. `netBase` is the credit's net attributed to each piece; the rest is a price variance. */
+export async function recordGrirShortRefundCredit(
+  client: GrirClient,
+  input: { creditNoteId: string; poId: string; supplierId: string; pieces: ReadonlyArray<GrirShortPiece & { netBase: DecimalInput }>; journalDate: Date | string; at: Date },
+): Promise<void> {
+  for (const piece of input.pieces) {
+    await writeShortPiece(client, {
+      sourceType: 'SHORT_REFUND_CREDIT', keyBase: 'grir:short-refund', sourceRef: input.creditNoteId, poId: input.poId, supplierId: input.supplierId,
+      piece, sign: 1, varianceBase: toDecimal(piece.grirBase).sub(toDecimal(piece.netBase)), journalDate: input.journalDate, at: input.at,
+    })
+  }
 }
 
 /**

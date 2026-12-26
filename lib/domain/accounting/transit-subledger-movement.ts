@@ -44,6 +44,8 @@ import { roundQuantity, type DecimalInput } from '@/lib/domain/math/decimal'
  *                                  realised FX or purchase price variance account that clears the difference a bill leaves in transit when it
  *                                  is valued at another rate than the goods; signed. The sourceRef is the purchase order id; written by
  *                                  lib/domain/purchasing/purchase-bill-fx.ts with the PURCHASE_FX_VARIANCE journal (keyed the same).
+ *   - PURCHASE_SHORT_WRITE_OFF  - billed units closed as never arriving and written off: CR transit (−), and the mirror journal (+) when the
+ *                                  closing is undone, under its own key. The sourceRef is the purchase order id.
  *
  * `baseDelta` is the signed base-currency transit movement at the highest precision
  * the source carries. Idempotent on `idempotencyKey` (the transit-affecting
@@ -64,6 +66,7 @@ export const TRANSIT_SUBLEDGER_SOURCE_TYPES = [
   'CUSTOMER_RETURN_IN_TRANSIT',
   'GRIR_RECLASS',
   'PURCHASE_FX_VARIANCE',
+  'PURCHASE_SHORT_WRITE_OFF',
 ] as const
 export type TransitSubledgerMovementSource = (typeof TRANSIT_SUBLEDGER_SOURCE_TYPES)[number]
 

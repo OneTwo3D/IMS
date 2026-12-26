@@ -28,6 +28,7 @@ export type DocumentDeleteRefusalCode =
   | 'DELETE_IN_PROGRESS'
   | 'HAS_PAYMENTS'
   | 'HAS_CREDIT_NOTES'
+  | 'HAS_SHORT_CLOSINGS'
   | 'PERIOD_LOCKED'
   | 'POSTING_IN_FLIGHT'
   | 'LEDGER_OWNERSHIP'
@@ -50,6 +51,8 @@ export type DocumentDeleteFacts = {
   paymentCount: number
   /** IMS-side credit: refunds / credit notes against an invoice, supplier credit notes against a bill. */
   creditNoteCount: number
+  /** A bill only: the message when billed units on it are closed as missing (`shortClosingBillRefusal`), else null. */
+  shortClosingRefusal: string | null
   /** The document's own date as `YYYY-MM-DD`; null when IMS cannot say. */
   documentDate: string | null
   /** The imported Xero books lock date `YYYY-MM-DD`; null/'' = none read or none set. */
@@ -103,6 +106,7 @@ export function decideDocumentDelete(facts: DocumentDeleteFacts): DocumentDelete
       `${capitalise(facts.label)} has ${facts.creditNoteCount === 1 ? 'a credit note or refund' : `${facts.creditNoteCount} credit notes or refunds`} against it. Xero will not void or delete a document that has credit applied. ${REMOVE_FIRST}`,
     )
   }
+  if (facts.shortClosingRefusal) return refuse('HAS_SHORT_CLOSINGS', facts.shortClosingRefusal)
   const lock = (facts.lockDate ?? '').trim()
   if (lock !== '' && facts.documentDate !== null && facts.documentDate <= lock) {
     return refuse(

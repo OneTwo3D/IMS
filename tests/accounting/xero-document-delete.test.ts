@@ -66,7 +66,7 @@ const connector = () => import('@/lib/connectors/xero/document-delete')
 
 const eligibleFacts = (over: Partial<DocumentDeleteFacts> = {}): DocumentDeleteFacts => ({
   kind: 'SALES_INVOICE', featureEnabled: true, label: 'invoice INV-1001', externalDocumentId: ID, documentConnector: 'xero', createdByIms: true,
-  deleteInProgress: false, paymentCount: 0, creditNoteCount: 0, documentDate: '2026-11-10', lockDate: '2026-10-31', openPostingTypes: [], ...over,
+  deleteInProgress: false, paymentCount: 0, creditNoteCount: 0, shortClosingRefusal: null, documentDate: '2026-11-10', lockDate: '2026-10-31', openPostingTypes: [], ...over,
 })
 
 test('an IMS-created, unpaid, unlocked, synced document is eligible', () => {

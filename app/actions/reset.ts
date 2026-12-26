@@ -168,6 +168,9 @@ async function clearTransactionScope(guards: ResetGuards) {
   await db.purchaseReturnReplacementValue.deleteMany({})
   await db.purchaseReturnLine.deleteMany({})
   await db.purchaseReturn.deleteMany({})
+  // Before the bills, the credit notes and the order lines they reference.
+  await db.purchaseOrderLineShortClosingBill.deleteMany({})
+  await db.purchaseOrderLineShortClosing.deleteMany({})
   await db.purchaseInvoiceLine.deleteMany({})
   await db.purchaseInvoice.deleteMany({})
   await db.purchaseReceiptLine.deleteMany({})
