@@ -10,6 +10,638 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 10.13.0 - 2026-12-26
+
+### Operator actions
+
+- Run the migrations: nineteen, all expand-only.
+- Leave `return_cases_enabled` off. Return cases are not ready for use.
+- Update the onetwoInventory Helper plugin on the shop to 1.5.4, then purge the page cache of the shop. Until then the shop can still answer a helper read from its cache.
+- Deploy the storefront tax plugin that marks its Norwegian decisions per item only after this release is live.
+- Before the first nightly accounting batch on this release: look for full refunds made after dispatch whose shipment was never journaled and whose cost was already corrected in the ledger. The batch now books that cost.
+- Check that every active tax rate has the right country. A rate without a country can now be chosen for any destination that has no rate of its own.
+
+### Qoblex corrections with the reason "Stock Correction" are copied (Qoblex)
+
+- The daily Qoblex copy now books an authorised adjustment with the reason "Stock Correction" as "Stock count correction". Before, it was only listed in the report, so the stock in IMS stayed at the old figure.
+
+### Re-running the installer on an existing administrator ends their old access (installer)
+
+- When `provision-instance` replaces the password of an account that already exists, it now does what an administrator's password reset does, in one transaction: ends that account's sessions, removes its passkeys and unused reset links, clears its scanner PIN and signs it out of scanners. Scanners which that account paired must be paired again.
+
+### Shop stock follows kit recipe and warehouse changes (WooCommerce)
+
+- Saving a kit's components with a changed recipe now queues a WooCommerce stock push for the kit and the kits that contain it, instead of waiting for the daily reconcile.
+- Saving or deactivating a warehouse so that its stock enters or leaves the storefront quantity now asks the reconcile for a full stock pass at its next run.
+
+### Country lists no longer trigger a page error (Company settings)
+
+- The Company settings page no longer logs a hydration error (React #418). A few country names differed between the server and the browser; all country names are now the same everywhere, and are the names already used on documents.
+
+Docs: none — no screen, setting or operator step changes; a page error stops appearing.
+
+### Fixed
+
+- Refunding part of a partly shipped order line now returns whole units (refund 1 of a line with 3 of 5 shipped: 1 unit, not 0.6), and a partly shipped kit returns its full recipe for each refunded kit.
+
+### A failed sales invoice entry keeps its invoice number (Xero)
+
+- When an order made in IMS has no invoice number yet and its accounting invoice entry has failed, generating the number now records the number that entry carries instead of a new one. A retry sends the entry as it was queued, so the invoice PDF no longer shows a different number from Xero.
+- A new number is still minted when the failed entry can never be retried, was replaced by a later entry, or had its document deleted. If the failed entry's number is already on another order, no number is generated and the reason is shown.
+
+### More country names are recognised (suppliers, products)
+
+- "Macao", "Macau", "Palestine" and "Türkiye" are now recognised as countries, for example in a supplier CSV. Before, the text was kept as typed and the edit form showed "Select country".
+
+Docs: none — no screen, setting or operator step changes; more spellings of a country are accepted.
+
+### Interrupted warehouse ASN creations no longer stay recorded as running for ever
+
+- If the server stopped while a Mintsoft ASN was being created, the internal run record (no screen lists it) stayed "running" and was never cleaned up. The daily clean-up now marks such a run failed after 24 hours, with a reason, so it expires like any other run. Only that record changes; the ASN and its purchase order or transfer are not touched.
+
+### Fixed
+
+- A refund with no return on a partly shipped order line now books the units that have not shipped first, so their Unearned Revenue and Allocated Inventory no longer stay standing after the rest of the order ships. Refunds with a return, shop refunds and chargebacks are unchanged, and earlier refunds are not restated.
+- Units a refund took from a returns-inbox arrival are no longer returned a second time by a later refund of the same line.
+- A damaged kit recipe on one order line no longer stops a refund of another line.
+- A refund made after dispatch and before the daily batch has journaled the shipment no longer releases Allocated Inventory for the units that left (it was released a second time by the batch).
+- A partly shipped kit keeps the allocated cost of only what is still to ship when a kit is refunded.
+
+### Returning a refunded kit puts every component back into stock
+
+- A refund of a shipped kit that returned it to stock put only the first component back. The other components got no stock and no cost layer, although the refund reported them as returned and the whole cost was credited back to Inventory. Every component now comes back, with its quantity and cost.
+- Refunds made before this fix are not repaired by it: retrying one does not book anything a second time, and does not add the missing components.
+
+### Changed
+
+- Refund dialog: on a partly shipped order no return warehouse is chosen for you. Answer "Did the goods come back?" (Yes with a warehouse, or No) before the refund can be submitted. The server refuses a refund of such an order without an answer.
+- Chargeback on a partly shipped order: the unsent units are no longer expected from a warehouse dispatch, and a chargeback whose unsent units are backordered now books instead of failing its accounting.
+- A full refund of an order with backordered units now books its accounting, with or without a return (retrying a stuck one also works).
+- A warehouse despatch after units were cancelled unsent writes a warning to check whether they left.
+
+### A failed restock on a refund is no longer lost
+
+- If booking the returned stock of a refund failed (for example a deadlock or a timeout), a later accounting retry reported success and posted the cost back to Inventory although no stock had been booked. The stock is now booked together with the refund's accounting reversals: if it fails, nothing is queued and **Retry Accounting** books both. A refund with no reversals to stage is not recorded at all when its stock cannot be booked.
+- Retry Accounting also books the missing stock of a refund left in that state by an earlier build and still waiting. If the warehouse has restocked the returned goods in the meantime, they are not booked twice.
+- A refund that was already released without its stock is not repaired automatically. The accounting invariant report now lists it as `refund_return_stock_not_booked`.
+- Booking a refund's returned stock no longer deadlocks against a dispatch or transfer from the same warehouse.
+- Goods the warehouse restocks between the refund being saved and its stock being booked are not booked twice. If only part of them has arrived, the stock and reversals are held (the credit note can still be queued) until the rest arrives and Retry Accounting succeeds. Goods restocked before the refund are treated as before, including the known double count when returns in transit is off.
+- A Retry Accounting run while a refund is still being recorded no longer books its stock a second time.
+- A WooCommerce refund sync and a hand-recorded parked refund now say when the returned goods are not in stock yet, instead of reporting them as restocked.
+
+### The shop can no longer answer a helper plugin read from its page cache (WooCommerce, FX rates)
+
+- A page cache on the shop can no longer make the onetwoInventory Helper plugin's signed reads answer with an old stored response. Plugin 1.5.4 marks as never cacheable every answer the helper's routes give, including refusals and unknown helper addresses, and the invoice PDF, and IMS adds a new random query parameter to each read. **The helper plugin has to be updated on the shop for the shop part to work** (purge the shop's cache once afterwards); the IMS part works with the plugin the shop runs now.
+- With the exchange-rate source set to Aelia, IMS now warns (activity log and administrator notification) when Aelia's own update time is more than 48 hours old at read time. IMS keeps using the latest rates it has stored; rates older than those are refused. The warning comes from the scheduled refresh and **Update now**, not from switching the source or clearing a manual rate.
+
+### Fixed
+
+- A full refund with no return, made after dispatch and before the daily batch has journaled the shipment, now books the cost of the dispatched units as Cost of Goods Sold. It used to give their value back to Inventory and never book the cost. The daily batch preview shows the same figures. For a full refund made before this change whose shipment was never journaled, the next daily batch books the cost, so check for a manual journal first. A fully refunded, never deferred order whose goods came back and whose refund does not record what came back is left uncosted and logged as a warning.
+- With returns held in transit, a return of a dispatched unit the daily batch has not journaled yet now moves its cost from Cost of Goods Sold to Stock in Transit when the refund is made, and the return document covers it. Cost of Goods Sold reads low until the next batch. Refunds made before this change are not restated.
+- The daily batch rebuilds a lost inventory allocation journal for a fully refunded order whose dispatched goods it still accounts for.
+- The daily batch and its preview no longer recognise revenue that a refund still waiting to queue its journals is going to reverse.
+- With returns held in transit, an order invoiced only after a partial return is now named in a warning when the daily batch books it, with the journal that takes the returned cost back out of Cost of Goods Sold.
+- A full refund of dispatched units that the batch has not journaled no longer also credits Allocated Inventory for units the batch will credit itself, when it costs them from the allocation (no cost snapshot, or a late landed cost): allocation units are now valued at the price recorded on each unit.
+- A refund that returned nothing, or only units already journaled, no longer stops the daily batch booking the cost of a fully refunded order's dispatched goods.
+- With returns held in transit, a returned unit dispatched before the batch ran is now credited against its own order line, so a warranty line and an ordinary line of the same product no longer credit each other's account.
+- The daily batch no longer reports a fully refunded order as not costed while the refund's accounting is still waiting to be retried, and it now names a fully refunded order that neither of its passes can cost.
+
+### Backorder figures no longer count refunded units (Analytics)
+
+- The Backorders report and its CSV no longer show refunded units as backordered. The per-order backorder check used to spot orders that can be merged in the warehouse no longer counts them either, and owes nothing on a fully refunded order.
+- A refund of units that had shipped and came back still leaves the unshipped units owed.
+
+### Create Shipments no longer takes a refund off twice (sales)
+
+- After a partial refund of units not yet shipped, the reservation release reduces the order's allocation. Create Shipments then subtracted the refunded quantity from that reduced allocation again: an order of 5 with 1 refunded drafted 3, not 4, and then reported everything as covered. It now removes only what the allocation holds above what the order is still owed.
+- An order left short by this needs no data repair: press Create Shipments again to draft the units still owed (a pending draft is rebuilt; if the short shipment has already been dispatched, the remainder is drafted on its own).
+
+### Two scanners packing one parcel no longer lose a unit (scanner)
+
+- A parcel line save is now remembered by its `requestId`. A second scanner that sends the same new total from an outdated figure is told the parcel has changed (`409 changed`) instead of success, so the parcel on the screen matches what is in the box.
+- A repeat of a saved request writes nothing: success while the parcel still holds that figure, and after a later save or an edit in the IMS `409 changed` with `saved: true` ("Your change was saved, but the parcel has changed since"). It can no longer be added again to a new parcel after the first one was sent.
+- After a lost answer the app must repeat the same `requestId` with the same content; a new save gets `409 changed` although the first may have gone through, and scanning again would count one unit too many. The app does this from 0.5.5; with an older app, reload and count the box.
+- A line save for an unknown product is `404` also when both figures are 0.
+- Documentation: a tap on the pairing expiry notification opens the app's Settings (app 0.5.2 and later), not the IMS.
+
+### Allocated Inventory stays right after a refund
+
+- Releasing stock after a refund could reverse the refunded units' Allocated Inventory a second time, leaving the account short once the rest of the order shipped.
+- A refund of an order line that had grown, moved warehouse or been released before could relieve the wrong amount.
+- A full refund could fail to record its accounting when the line had shrunk and grown again, or when a cost had been revalued since the units were reclassified.
+- A refund of units that have not shipped now takes their cost from the newest stock set aside for the line, not the oldest.
+- A new daily accounting check reports a finished, refunded order that still holds an Allocated Inventory amount.
+- Orders already affected are not repaired.
+
+### Which VAT rate a sales line gets no longer depends on the order the rates were read (sales, tax)
+
+- Two rates for one country (for example Portugal's mainland and Azores rates): the highest effective rate is now used.
+- Several general rates (no country): the **lowest** effective rate is now used, so an export is not charged a general EU rate. Among 0% rates, `ZERORATEDOUTPUT` first. An EU country with no rate of its own also gets the lowest general rate, with a warning.
+- Between equal rates: not reverse charge, then with an accounting tax type, then by name.
+- A rate's country is now matched whatever its letter case. This affects **manual sales orders and WooCommerce imports**, not only margins and reorder planning: a rate stored with an upper-case country (as the seeded UK rates are) was not found before, and now is. So a WooCommerce order to such a country that charged **no VAT** and names no mapped tax rate now resolves the country's rate, and its invoice is held for review because it would not total the order. A company stored as "GB" with rates stored as "gb" also no longer reads VAT-inclusive list prices at the general rate.
+- New warnings, which never block or hold an order: several rates matched, or a UK or EU destination had no rate of its own. They show on the sales order form line and as a `tax_rate_choice_warning` entry on the Activity page. Destinations outside the UK and the EU that take a general rate write none.
+- Stored rates on existing orders are not changed, with two exceptions to watch, both only for lines IMS priced itself (no mapped WooCommerce rate): a **held sales invoice** whose line now resolves to another rate is reported as a changed order when it is released, and an **unpaid order** that IMS rewrites after a WooCommerce edit gives its lines the rate chosen now (only with that rewrite switched on).
+
+### Partial refunds are respected by pegs and two figures
+
+- A peg to a purchase order no longer holds received stock for refunded units or for a fully refunded order, and ends once nothing more is owed on the order line. It does not end while refunded shipped goods are still on their way back.
+- Creating a peg counts refunded units the same way as the rest of IMS: units that shipped and came back no longer reduce what can be pegged.
+- Inventory Stats, Stock Allocations: **Pending Orders** no longer counts an order whose line for the product is fully refunded, or a fully refunded order.
+
+### The scanner app can update itself (scanner)
+
+- The scanner API now says which app version this server has, and lets a paired scanner download it. From app version 0.6.0 the app offers the update itself; Android asks for confirmation.
+- The first version that can do this still has to be installed with the QR code (Settings > Scanners).
+- The download needs no PIN sign-in, and also works for an app that has become too old for the server.
+
+### Allocated Inventory stays right when allocations are changed by hand
+
+- Reducing, moving or removing an allocation after the daily batch had reclassified it left the removed units' cost in Allocated Inventory. It is now reversed.
+- The automatic release of allocations after a stock decrease had the same fault and is fixed too.
+- Units added by hand, or allocated again after an order was deallocated or emptied, are now reclassified by the next daily batch.
+- Balances already left behind are not repaired.
+
+### Fixed
+
+- A sales order to a country outside the UK and the EU (Jersey and Guernsey included) whose only matching rate was a 0% "No VAT" rate produced an invoice the accounting system refused. Goods lines now take the 0% zero-rated output (`ZERORATEDOUTPUT`) rate, and on an order created in IMS with no order VAT, whose goods are all on that rate, the shipping and discount are invoiced on it too. A country with a sales rate above 0% of its own is not affected. Existing manual export orders that already store the "No VAT" rate on a line keep it: pick the VAT rate again on the order.
+- Edit addresses & notes now refuses to move a manual draft that has not been invoiced to another destination country, because it does not choose the VAT rates again: use Edit order, or where that is not available, remove the payment or clone the order, as the message says. On a confirmed order it saves and shows a warning when goods would stay zero-rated for a destination that does not take that rate.
+- A destination country IMS does not recognise is now warned about. A blank shipping country falls through to the billing country in the form preview as it does on save, and editing a line with no stored VAT rate shows the rate that saving will apply.
+- Margin figures find the home VAT rate when the company country is stored as a name ("United Kingdom").
+
+### A WooCommerce refund cancels unshipped units first (sales)
+
+- A refund made in WooCommerce with quantities now cancels units that have not shipped before it treats any unit as returned. Before, on a partly shipped order it booked shipped units first, which restocked goods that never came back and left revenue deferred.
+- Units covered by a logged return (Returns inbox or scanner) still count as returned. **Log a returned parcel BEFORE refunding in WooCommerce if the customer still wants the rest of the order.**
+- A WooCommerce refund adopts an already restocked arrival, with returns in transit on or off.
+- The order activity says how many units were cancelled and what happened to the returned ones. The "no default return warehouse" task is raised only when a returned or unmatched unit is left to deal with.
+- A refund that adopted a returned parcel no longer counts as cancelling units still owed, in shipment building, pegs and warehouse despatch checks.
+- A full WooCommerce refund with cancelled units now warns when the warehouse reports the whole order sent.
+- A picked or packed parcel that holds cancelled units can now be reopened for repack when another shipment of the order has been dispatched.
+- A unit an earlier refund returned is now counted against the parcel that refund used, so a parcel restocked later stays available to the next refund.
+- After a refund withdraws a draft or parcel, a warehouse despatch warns about the cancelled units, also for a partial refund.
+- The "no default return warehouse" task says which returned units are already in stock.
+- Which units a refund cancels is unchanged for refunds made in IMS and for chargebacks. The parcel fixes above also apply to them: IMS refunds adopt restocked parcels too.
+
+### Scanner API: receive a transfer (mobile)
+
+- Scanner API: receive an in-transit transfer into a warehouse the IMS runs itself (`GET /transfers/expected`, `GET /transfers/:id`, `POST /transfers/:id/receive`), and `transfers` in `GET /meta`. A quantity above what is outstanding books nothing; the transfers page's partial receipt is unchanged.
+
+### Scanner API: incomplete purchase orders and "coming later" (mobile)
+
+- Scanner API: `GET /pos/incomplete` lists what is still outstanding on partly received orders into a warehouse the IMS runs itself, `POST /pos/lines/:poLineId/short` notes a short line as coming later (books nothing), and `shortResolutions` is in `GET /meta`. The purchase order page shows the note on its line.
+- Receiving a transfer: a negative cost in the dispatch snapshot is now refused with its own message instead of a server error.
+
+### An order that still owes units can no longer be set to Shipped (sales)
+
+#### Fixed
+
+- An order that still owes units can no longer be set to Shipped. Doing so left its allocated stock value and deferred revenue open in the accounts.
+
+#### Added
+
+- Refund on a partly shipped order, and Mark as shipped once nothing is left to send.
+
+### Fixed
+
+- Phone and scanner screens: fixed headers no longer cover most of the page. The product and profile page headers scroll away (only the Cancel/Save row stays while editing), and the top bar takes one or two rows, with search behind a button and status pills showing icon and count. Desktop screens are unchanged.
+
+### A waiting refund keeps its reservations, and its accounting is retried by itself (sales)
+
+### Fixed
+
+- A refund whose accounting did not finish now keeps the refunded units reserved until it has. Releasing them first left the retry with nothing to reverse, so their value could stay in Allocated Inventory. Actions that would rebuild or release the order's reservations meanwhile say that the refund is waiting.
+- IMS now retries such a refund's accounting by itself, every 15 minutes (not while accounting sync is off), and releases the units when it succeeds. **Retry Accounting** does the same at once.
+
+### Scanner API: return to supplier for credit (mobile)
+
+- Scanner API: `GET /supplier-returns/sources` and `POST /supplier-returns` return goods from goods-in or quarantine to the supplier for credit, and `supplierReturnOutcomes` and `supplierReturnReasons` are in `GET /meta`. It books the purchase order page's return, limited to stock that is free and still attributable to the order line. A scanner return cannot be undone.
+- Settings > Inventory has a list of supplier return reasons (Damaged, Wrong item, Poor quality, Other to start with).
+- Purchase order return: a repeated submission with the same key and different content is now refused instead of answering success, and the return button is no longer offered on a shipped order.
+- A "coming later" note is hidden once as much has arrived as was short when it was written, also if the line is raised afterwards. `comingLater` has `qty`, and the purchase order page shows it.
+
+### A waiting refund can be finished when only part of the return has arrived (sales)
+
+### Fixed
+
+- A refund whose returned stock was not yet booked could not be finished when the warehouse had restocked only some of the returned units: every retry refused until the rest arrived. The retry now takes over the units that have arrived and books the rest into stock straight away, as the refund said. The arrived units are not booked a second time, and the margin reclass for them is raised as an owed posting.
+- A unit taken over from the returns inbox by one refund is now counted against one order line only.
+
+### Security
+
+- Next.js updated from 16.4.6 to 16.5.3, which includes the security fixes published with 16.5.2. `es-toolkit` and `minimatch` updated for their own advisories.
+
+### Fix stock adjustment editing, adjustment history access and production order status changes (stock control, manufacturing)
+
+- The adjustment history no longer lets a movement that belongs to another document (a supplier return, a stock-count variance, a warehouse sync align-down) be edited. The pencil is greyed out on those rows with the place to correct them, and the server refuses the edit whatever the settings. Plain adjustments are edited as before.
+- The Stock Adjustments page and its history read now need the stock control permission, as the sidebar already did. Finance and Read-only logins can no longer open the page by its address.
+- A production order can only be started, completed or cancelled. A request for any other status is refused, so a completed order can no longer be put back to Draft and completed again. A cancellation that arrives after the order was completed or cancelled by another request is now refused instead of reporting success.
+
+### A refund waits for every journal of its order that can still post (sales, accounting)
+
+### Fixed
+
+- A refund recorded or retried while a journal of its order had not posted yet (a nightly accounting batch, an allocation reversal or an earlier refund's reversal) could finish without reversing part of Allocated Inventory, leaving that value in the account. Such a refund now waits, from the moment it is recorded, and IMS finishes it after the journals have posted. A journal that can never post is not waited for.
+- A refund that is waiting is shown as a warning, not an error. A chargeback that waits, and the accounting checks, treat it as handled only where its credit note has been queued; a retry that has to wait queues a credit note that was missing.
+- Repeating **Retry Accounting** with the same outcome no longer adds another activity entry each time.
+
+### Fixed
+
+- The product page can now change a product between Simple and Non-Inventory, so a stock product loaded as non-inventory can be corrected without editing the database. The change is refused while stock history, open documents, an open kit order or a closed order not yet fully booked in the accounts stand in the way, is confirmed before saving, keeps the shop link and is recorded in the activity log. The CSV import and the WooCommerce sync still refuse it.
+- After a refused save on the product form, the dropdowns keep what you chose. Before, a second save without touching a field could change the status, type, supplier or country to the first entry of its list.
+
+### Recreated stock layers keep the receipt's goods cost and rate (per-event exchange rates)
+
+- Cost layers recreated by a stock transfer or a customer-return restock now keep the receipt's own goods cost and exchange rate, so a later supplier return takes out of GR/IR exactly what the receipt put in, and a freight recalculation no longer revalues restocked goods to the order's rate.
+- Nothing changes while per-event exchange rates are switched off (they are off today).
+
+Docs: none — a correction inside a feature that is still switched off; no operator step or screen text changes.
+
+### Supplier Returns list and returns note (purchasing)
+
+- New page Purchases > Supplier Returns lists the returns to suppliers that still have to be posted, grouped by supplier, and those shipped in the last 90 days. Returns booked from now on (page or scanner) start as waiting; earlier ones are not listed.
+- Returns of one supplier can be marked as shipped, with an optional carrier and tracking number, corrected or put back. This records only: no stock moves and nothing is posted.
+- A returns note PDF (no prices or costs) for the parcel, one per supplier.
+- The purchase order page shows the state and tracking of each return.
+
+### Fixed
+
+- A partly shipped order that is Processing or On Hold can be finished: once everything still owed has been refunded, **Mark as shipped** takes it through Allocated to Shipped, with the same checks as before. On an On Hold order this releases the hold.
+- **Refund** is offered on a partly shipped order that is Processing or On Hold, and only to users who may refund.
+- **Allocate** on such a Processing order now says that there was nothing to allocate.
+- **Mark as shipped** copies the parcels' tracking numbers to the order and dates the despatch with the latest parcel's.
+- The message about units still owed no longer gives a part count for a kit.
+
+### Fixed
+
+- The **Open POs** report and **Reorder Planning** (with the Backorders and Component Shortages reports, which use the same inbound figure) no longer subtract units returned to the supplier from what is still to come. Example: 10 ordered, 4 received, 1 returned showed 5 outstanding and now shows 6, the figure the order itself expects.
+- The same reports no longer count units the warehouse stock sync has already booked in as still to come. Example: 10 ordered and 4 booked in by the sync showed 10 outstanding and now shows 6. An order line the sync has filled completely drops out. Inbound quantities, outstanding values, overdue flags and suggested reorder quantities can change for such orders.
+- The purchase order page no longer offers or counts as still due units the warehouse stock sync has already booked in. Example: 10 ordered, 4 booked in by the sync: **Receive Goods** now offers 6 (it offered 10, which the receipt then refused) and shows 4 received, the close dialog says 4 received and 6 dropped, and the **Closed short** badge counts them as received.
+- **Purchase Statistics** "Incoming" and the dashboard **Open POs** value leave out those units as well. In the same example Incoming drops from 10 to 6 and the outstanding value from all of the order's net value to six tenths of it.
+- The Mintsoft ASN panel on a purchase order no longer counts a line the stock sync has filled as outstanding or as needing a product link, so **Create ASN** is no longer blocked by such a line and reports that nothing is left when every line is filled.
+
+### Changed
+
+- What is still to come on a purchase-order line is now worked out in one place for pegging, back-in-stock dates, close-short, the order edit check, the status after a supplier return, the two reports and the figures above. No figure changes apart from those above.
+
+### Fixed
+
+- A partly shipped order whose EU withdrawal request was approved can now be finished with **Mark as shipped**, once nothing is owed, no refund is waiting and no parcel is open. Before, the button was offered and always refused. IMS does not ask WooCommerce to complete such a shop order or to take it off hold.
+- While a withdrawal request is undecided, the order page now says why **Mark as shipped** is not offered.
+- Marking an order as shipped drops an order confirmation that was still waiting for the order to be released, so it cannot be sent after despatch.
+- When finishing releases a hold, the shop is asked to take the order off hold before it is asked to complete it.
+
+### Replacing the authenticator needs the current code; backup secrets are fully masked (security)
+
+- Replacing an active two-factor authenticator now needs a valid code from the current one, with the same replay protection and attempt limit as turning 2FA off. A recent sign-in alone is no longer enough. First-time setup is unchanged.
+- The profile page has a new **Replace authenticator** button.
+- Stored S3 and SFTP secrets are no longer partly sent to the browser: the Storage tab shows a fixed `****`, and saving it unchanged keeps the stored secret.
+- A secret field that is only focused and left empty keeps its mask, so tabbing through the form no longer clears the stored secret.
+
+### Linked products are not deleted, and variant generation is capped (inventory)
+
+- Bulk **Delete** and **Delete Variant** no longer delete a product that is linked to WooCommerce. Bulk delete skips it, deletes the rest, and lists the skipped SKUs by reason; set a linked product to End of life instead.
+- **Generate Variants** now refuses more than 500 combinations, both on the server and in the on-screen preview, before building any of them. It also refuses an attribute that has no values.
+
+### Dashboard custom range is limited, and managers see no part of the WooCommerce keys (Dashboard, Integrations)
+
+- The dashboard's **Custom Range** now refuses a date that is not valid (or before 1900), a start date after the end date, and a range longer than 5 years, with a message saying which. The server applies the same rules before it reads anything.
+- The dashboard now reads only the orders inside the periods it shows, so a short range from long ago no longer loads everything since. The figures are unchanged.
+- A slower, earlier selection no longer overwrites a newer one, and if a period cannot be loaded the comparison selector goes back to the one the figures use.
+- WooCommerce consumer keys and secrets that a store quotes back in an error are removed before the connection test message or the sync error is kept.
+- Only an administrator now receives any part of the stored WooCommerce consumer key and secret. A Manager sees **Configured** or **Not set** for each, still sees the store URL, and keeps the same sync pages and actions.
+
+### Security
+
+- `nodemailer`, the library IMS sends email with, updated from 10.6.0 to 10.6.11, which includes the security fixes published since 10.6.0.
+
+### A refund credit note IMS refused to send again can now be settled (refunds)
+
+- A refund whose credit note had failed, been cancelled without proof or been recorded as not posted stayed marked for retry for ever, and every further refund on the order was refused. It now has one row under Sync > Exceptions, and Retry Accounting says what to do, so the refund can be finished without ever sending a second credit note.
+- A refund still waiting for a journal shows the credit note problem after its waiting text. Deleting a refund closes the row.
+
+### Supplier quotes must price every item (purchasing, supplier portal)
+
+- A supplier quote is refused unless it names every line of the request exactly once. Missing, repeated and unknown lines were previously accepted or silently skipped.
+- A unit price must be above 0 unless the supplier ticks "Free of charge" for that line, so a forgotten price can no longer overwrite the buyer's cost with 0.00. Price boxes on the portal now start empty.
+
+### A supplier bill can no longer be over-credited (purchasing)
+
+- Recording a supplier credit note re-checks the room left on the bill under the purchase order lock, so two people recording at once cannot exceed it.
+- Posting a draft now checks the bill too, against the credit already posted. A refused draft stays a draft and nothing is queued to accounting.
+- Editing a bill below the credit already posted against it is refused.
+
+### Groundwork for supplier replacements (purchasing)
+
+Purchase order lines now record the returned units a supplier is to send again, and how many of them have arrived. Both are zero everywhere for now, and every figure that asks what is still to come, what may be billed or what is owed goes through one shared rule that reads them.
+
+One thing changes today: on a line that received more than was ordered, the new-bill dialog of a supplier paid on receipt now offers at most the ordered quantity, which is the most the server accepts.
+
+Docs: none — no screen or workflow changes; the dialog now offers only what saving already allowed
+
+### Allocated Inventory is closed when an order finishes (accounting)
+
+- A partly refunded order could keep a small balance on Allocated Inventory for good after everything left to send had shipped, when its units had been bought at different costs.
+- The daily batch now takes the whole open amount off Allocated Inventory on an order's last shipment, and posts the difference from the cost of the goods shipped to Inventory. A refund that finishes an order takes what is left back to Inventory.
+- Nothing is closed where the open amount cannot be proved from stored records. A balance already below zero is left alone and reported in the activity log, to be corrected by hand.
+- Orders that finished before this change are not repaired.
+
+### The refused refund credit note row can be read and closed (refunds)
+
+- The row under Sync > Exceptions now shows the credit note number and the order number, with a link to the order, and its confirmation dialogs repeat them.
+- With credit note posting switched off, or once the refund's accounting is finished, the row no longer points to a button that is not there. Where the credit note is recorded as posted and the refund is finished, "Close this row" closes it. Nothing is queued or posted.
+- A refund whose credit note was marked as handled is no longer reported as still pending retry, or as a hidden accounting retry, while it waits for a journal.
+
+### Draft supplier credit notes can be discarded (purchasing)
+
+- A draft credit note can be discarded from the purchase order, with a confirmation and an activity log entry. A draft that no longer fitted its bill could not be posted or removed, and blocked its own replacement.
+- Posted or queued notes cannot be discarded, and neither can a draft raised by a supplier return, because IMS does not draft that credit again for the same return.
+- When posting a draft is refused for exceeding the bill, the message now says what can be done about it.
+
+### Generate Variants adds only missing combinations, and a product delete is all or nothing (inventory)
+
+- **Generate Variants** no longer creates the same combinations again under new SKUs. It reads each existing child's combination from its name, whatever its status, creates only the missing ones, names any it left out because an existing child looks like it or would have the same name, and lists the children whose names it could not match. A run that stops part way reports and records what it created, and saving attributes is now all or nothing. A product can have at most 6 attributes.
+- Bulk **Delete** and **Delete Variant** now delete each product in one transaction. A product that other records still use (a kit component, a bill of materials, a production order and so on) is skipped as **in use** with its stock and supplier rows intact, the other products are still deleted, and each deletion is written to the activity log.
+
+### Allocated Inventory closing: backorders shipped the same day, and clearer warnings (accounting)
+
+- An order whose backordered goods arrived and shipped on the same day could keep a balance on Allocated Inventory for good, because that night's allocation journal was still waiting in the sync queue. The last shipment now closes it. This applies to every order, refunded or not.
+- A second allocation of the same order (goods for a backorder, an added line) now values the new units from stock the order does not already hold, instead of at the first units' cost. Where the first units had already shipped before that second allocation, the new units can still be valued at the first shipment's cost; closing the account corrects the difference.
+- The warning for a balance already below zero states the amount after the day's journal, is not repeated for the same amount, and says to ignore it if the correction has been made.
+- Where an order finishes but the allocation journal is not proved to have posted, the activity log says what is left and what to post by hand, after checking that no refund has cleared it since.
+- A refund that finishes an order with an old order-level unearned revenue reversal no longer closes the balance, matching the daily batch.
+
+### Fixed
+
+- A sales order created in IMS with a shipping charge and no VAT Rate chosen charged no VAT on the shipping, and its invoice was refused. Shipping now takes the VAT rate of the products when they all share one: the form says which rate and where it comes from, the total includes it, and it is stored as the order's VAT rate (so an order discount is taxed at it too).
+- Staff will now be refused at save, with the reason, where the invoice would have been refused later: shipping on an order whose products are on different VAT rates (for example mixed lines to the US) or include a line with no VAT rate (for example a reduced-rate product to Norway with no reduced rate set up), and no VAT Rate chosen. Choose the order's VAT Rate, or remove the shipping charge. Shipping is also not taken from reverse-charged products: choose the rate, or charge shipping as a product line.
+- An order that stores a VAT rate keeps it when edited, as before: the form opens with it selected and notes when the products are on a different rate or are zero-rated for export. Choose "From the products" to take it from the products again. An older order with shipping and no stored rate gains the VAT on its next edit and its total changes; the form shows both totals before saving. Orders you do not edit are not changed, nor are shop orders.
+- The sales order CSV import follows the same rule, and its dry run now reports an order that would be refused.
+- An edit of an order with a posted invoice that would send shipping or a discount with no accounting tax type is now refused with the reason, instead of saving and being refused when the invoice update is posted.
+- If the stored rate has been renamed or switched off, the percentage on shipping no longer changes unseen: a posted order is refused until a rate is chosen, any other order is saved with a warning.
+
+### Allocated Inventory after reservation edits
+
+- Removing units that cost less than half a penny each, one at a time, no longer leaves their pennies on Allocated Inventory or stops later units of the order being reclassified.
+- When a re-allocation drops one product or line and reserves another in the same step (for example a line refunded before shipping while a waiting line takes its stock), the newly reserved units are now reclassified by the next daily batch. Previously they were not, and Allocated Inventory went below what was still reserved.
+- Balances already left behind are not repaired.
+
+### Fixed
+
+- While an EU withdrawal request is not approved, a staff status change to **Shipped** is now refused from every status. Before, moving an On Hold order to Allocated and then to Shipped got round the hold. Recording an already shipped parcel as shipped again, and a retried warehouse despatch, no longer ship such an order either; after an approval they do, without asking WooCommerce to complete the shop order.
+- The refusal now names the remedy after a rejected request: **Release withdrawal hold**.
+- Finishing a shop order after an approved withdrawal writes a warning on the order to check its status in WooCommerce, and a second one if its tracking numbers could not be sent.
+- A finished order whose withdrawal was approved no longer shows the **Withdrawal hold** badge or its release button.
+
+### Supplier replacements (purchasing, scanner)
+
+If the supplier does not send a replacement, use **Supplier will credit instead** (below in this release).
+
+- **Return Items** asks whether the supplier is to credit the goods or replace them, on the purchase order page and on the scanner.
+- A replacement reopens the order line. It is received on the same purchase order and comes back into stock at exactly the value it left at, with no new bill and no credit note. Later landed costs do not change it.
+- Close and Cancel are refused while a replacement is awaited.
+- The Supplier Returns list and returns note say what was asked of the supplier.
+- Scanner API: `supplierReturnOutcomes` includes `REPLACEMENT`; purchase order lines and incomplete lines carry `qtyAwaitingReplacement`.
+- A receipt keeps the order's first received date, and no longer re-stamps a linked freight order that is already received, invoiced or closed.
+- Replacements are not counted in supplier performance, lead time or on-time figures, or in the observed lead time used for reorder points.
+
+### Supplier credit note refused when its bill changes during posting (purchasing)
+
+- Posting a supplier credit note now compares the bill and the credit with what the posting was prepared from, under the database locks, for every credit note that has a bill. Before, only a return credit against a bill with an exact exchange rate was compared, so a manual credit (or another return credit) could be posted with the VAT code and net/VAT split of the bill as it was before a concurrent edit, or without the allocation to a bill that had just reached the accounting system. The post is now refused and the note stays a draft; post it again.
+
+### A temporary mail-server refusal is retried and no longer suppresses the address (email)
+
+- A 4xx SMTP reply (greylisting, a busy mailbox, a server closing the connection, a temporary refusal of the sender) was treated as a permanently invalid recipient: the queued email failed for good and the customer's address was added to the suppression list. It is now retried with the usual backoff, up to the usual attempt limit, and the address is not suppressed.
+- Permanent (5xx) refusals and a lost final reply behave as before.
+- Addresses already suppressed this way are not removed automatically.
+
+### Fixed
+
+- Data retention no longer hides an accounting attempt that was never proven to have failed to reach Xero. An emptied sync row keeps what identifies the posting (no personal data), so **Retry Accounting** does not queue a second credit note; a row emptied by an earlier version asks for a check in Xero instead.
+
+### Development dependency updates (security)
+
+- Updated the development tools behind most of the open GitHub security alerts, mainly `shadcn` and the packages it pulls in, `cross-spawn`, `fast-uri` and `browserslist`. None of the flagged packages runs in the IMS server.
+- `js-yaml`, which two tests load, is now declared as a development dependency. Before, it was only present because `shadcn` brought it along.
+
+### Unearned Revenue is released on orders with a service line or a delivery charge (accounting)
+
+- A partly refunded order with a service (Non-Inventory) line kept part of its deferred revenue for good, because the last shipment waited for the service line to ship. Only goods are waited for now, in the daily batch and in its preview.
+- An order whose goods were all refunded before anything was sent, with a service line or delivery charge left, can now be marked as shipped, and the next daily batch releases what is still deferred. It is still refused while a unit is owed or a refund is waiting for its accounting.
+- Orders already waiting in the second state can be marked as shipped too. A partly refunded order whose last shipment has already been journaled is not repaired.
+- The warning about Allocated Inventory that could not be closed no longer repeats advice meant for reversing a debit, words the next step by the state of the allocation journal, and says to check for a later refund before posting by hand.
+
+### Return cases: data model and service, switched off (sales)
+
+- New tables for return cases (case, lines, amounts without an item, goods bookings, timeline) and nullable links from a refund and its lines to them. One expand-only migration.
+- New administrator switch `return_cases_enabled`, off by default. **It is not ready for use:** there is no page or other way to open a case, and nothing differs while it is off.
+- Internal service to open, approve, reject and withdraw a case, one function that works out the stage, and the state texts in English, German, French and Spanish. It writes no stock, refund, order status or accounting row.
+- Erasing a customer removes the typed reason, staff note and refusal text of their return cases.
+- An order that has a return case cannot be deleted.
+
+### Allocated Inventory rounding records, and closing an order with a withdrawal request (accounting, sales)
+
+- The record of a reservation removal worth less than half a penny is now kept permanently. It was cleared after the INFO retention period (30 days by default), after which emptying the order's reservation no longer closed the remaining pennies or pounds on Allocated Inventory, and replacement units were not reclassified.
+- The text of that record no longer says the amount will be included when the balance is closed: it may stay.
+- **Close without refund** is no longer offered, and is refused, while an EU withdrawal request on the order is not approved. After a rejected request, use **Release withdrawal hold** first.
+
+### Return cases: corrections to the core, still switched off (sales)
+
+- A request can say whether units are to be cancelled or returned, and approval can set it. On a part-shipped line with no route given, approval asks instead of guessing. One migration adds `requestedRoute`.
+- A line with nothing to pay (agreed at 0, or a free line) no longer waits for a refund or tells the customer one is being prepared.
+- A part of a kit can come back only as far as that part was despatched. A shipment that cannot be read blocks only its own line. A customer withdrawal is always recorded and is checked at approval.
+- A line without a product on a finished order counts as sent; on a cancelled order nothing is left to stop.
+- An order edit (in IMS or a WooCommerce rewrite of an unpaid order) that would remove, change or shrink a line with a return case is refused with the case number.
+- A return reason used by a case cannot be deleted; quantities are whole units; erasure empties the request's check value.
+- The "please send the items" text no longer points at an address that is not shown.
+
+### Fixed
+- Editing a sales order with prices including VAT whose stored VAT rate was renamed or switched off: choosing a rate now keeps the shipping amount before VAT, as changing between two rates does. It used to change the shipping charge without saying so.
+
+### A refund can wait for its payment (sales, accounting; groundwork, nothing creates one yet)
+
+- A refund can now be recorded as waiting for its payment: the stock entry for the cancelled units is sent at once, while the credit note and the entry out of Unearned Revenue are held and sent together, with the credit note number, once the payment is recorded. No screen, sync or automatic route creates such a refund yet, so refunds behave as before.
+- While a refund waits, no retry, scheduled job, credit note PDF or document fetch sends or shows its credit note, and it cannot be deleted. The control reports do not treat waiting as a fault.
+- One small change for every refund: the order's ceiling for refunds is now worked out in exact decimals, so an amount exactly on the 1.1p rounding allowance is no longer decided by floating point.
+
+### Two tests no longer fail by chance (tests)
+
+- The erasure test looked for the bare digits `7700` of a phone number, and the shop recording test for the coupon id `4711`. Both also turn up now and then in random ids, which failed a CI run although nothing was wrong. The phone fragments now keep a space of the number, and the coupon id has ten digits.
+
+### Supplier will credit instead (purchasing)
+
+- A replacement return that still awaits units has a **Supplier will credit instead** button on the purchase order page. The units stop being expected and are treated as returned for credit: billed ones get a draft supplier credit note under the return's reference, and the order can then be closed or cancelled.
+- When that leaves no draft credit, or a smaller one (billed over more than one bill, or other credit notes already use the bill), the page says so where the button was pressed, and **Return Items** with a credit says it at the top of the order. The **Supplier Returns** list and the returns note of a partly replaced return ask for credit for the rest only.
+- A warehouse (3PL) book-in or stock alignment of an order awaiting a replacement now sets the order's received date when the last ordered goods arrive, as a receipt on the page does.
+
+### A refused payment on a waiting refund changes nothing (sales; groundwork, nothing creates such a refund yet)
+
+- When a different amount than asked was paid on a refund that waits for its payment, and IMS could not work out how much deferred revenue that amount takes, the payment was refused but the refund's amounts were already changed. A second try could then have been recorded with the revenue entry of the old amount. A refusal now leaves the refund exactly as it was.
+
+Docs: none — nothing creates a refund that waits for its payment yet, and no page describes one.
+
+### Follow-ups to releasing Unearned Revenue on orders with nothing left to ship (accounting)
+
+- The warning about Allocated Inventory that could not be closed now gives the right entry for each case: the allocation journal posted, not posted, or posted in part. It also says to post only the difference when an earlier figure was already corrected.
+- A refund can no longer be deleted when that would leave an order marked as shipped still owing units that were never sent.
+- The nightly batch no longer fails when a very large number of orders are partly refunded and waiting.
+- Changing a product between Simple and Non-Inventory is no longer refused because of an order that has another line only partly refunded. It is now refused, in either direction, where a partly refunded order with a shipment still to be journaled would have its revenue held back: making the product stock-tracked while a line for it is not refunded in full, and making it Non-Inventory while it is the order's only goods.
+- The accounting check no longer reports a missing reversal for a refund made before the order's first nightly batch, unless booked goods came back.
+
+### Returns (RMA) section, switched off (sales)
+
+- A new **Sales > Returns (RMA)** section: a list of return cases with stage counts, late cases, search, filters and columns; a case page to approve, reject, withdraw, change amounts and keep staff notes; a form to open a case; the cases on the order and customer pages; and one dashboard line. It shows nothing while `return_cases_enabled` is off. Goods in, stopping a shipment, requesting the refund and reopening are not built yet.
+- Three new settings for when a case counts as late: `return_case_late_unanswered_days` (3), `return_case_late_unpaid_days` (3) and `return_case_late_goods_days` (30).
+- Cancelling or changing an order now moves its return cases to the stage that applies. Draft orders whose cases are all rejected or withdrawn can be edited again. A return reason cannot be removed from a case that is being opened. A repeated request after erasure is no longer taken for the same one, a withdrawal above the ordered quantity claims no more than the line, and two cases made at the same moment can no longer block each other's approval.
+- CI: the validate and build jobs now run with an 8 GB heap; type-checking the project had outgrown 5.5 GB and stopped the build.
+
+### Refunds: a credit note is never sent a second time (accounting)
+
+- "Retry Accounting" on a refund that already has its credit note recorded no longer queues it again after data retention has removed the old sync entry. The same applies when WooCommerce sends the same refund again. The other entries the refund still owes are queued as before, and an open row for that credit note under Sync > Exceptions closes.
+
+### Orders: tracking after an approved withdrawal; the amount of a shadowed closing reversal
+
+- An order with an approved EU withdrawal that becomes Shipped because a parcel is recorded again, or a warehouse despatch is retried, now sends its tracking numbers to WooCommerce, and says so on the order if that fails. The shop order's status is not changed.
+- Parallel run: when the last units of an order were worth less than half a penny and a penny was still open, the recorded (shadow) Allocated Inventory reversal showed £0.00. It now shows the amount closed. Nothing was or is sent for it.
+
+### Refunds: the journals of an unfinished refund are not posted twice after data retention (accounting)
+
+- A refund still marked for retry keeps its posted accounting entries past the retention period, with their content cleared, until it is finished. Before, data retention removed them and "Retry Accounting" sent the COGS, unearned revenue and allocation reversals to the ledger a second time.
+- A refund that already has its credit note: its row under Sync > Exceptions says so and no longer asks for a posting by hand, also when somebody had taken it. If that row cannot be closed, the retry reports the failure and can be used again. The activity log no longer counts a credit note that the retry did not queue.
+
+### Return cases: booking returned goods in, switched off (sales, warehouse, accounting)
+
+- The case page books returned goods in: the units go into a chosen warehouse, or are recorded as scrapped, at the cost at which they left. A booking into stock posts DR Inventory / CR Cost of Goods Sold, dated the day of booking.
+- A booking can be taken back while its units are untouched. The page also records units that will never arrive and proof of sending. All of it is off while `return_cases_enabled` is off.
+- A unit comes back once. Goods an older return route already brought back cannot be booked on a case. Once goods are booked on a case, a refund made in IMS cannot return the stock of those order lines, a shop refund is recorded without restocking them, and a returns-inbox restock of a product no return document expects is refused with the case number.
+- One expand-only migration.
+- The list of held accounting postings in the Xero help gains the two goods-in journals.
+
+### Purchasing: a later delivery can be billed after a supplier credit
+
+- After a unit was billed, returned and credited, the units still to arrive can now be billed: the units a posted return credit note covers no longer count as billed. New bills, bill edits and the over-billing notice use the same rule, and the goods-in-transit (GR/IR) sub-ledger clears those units even when more arrives before the credit is posted.
+- A return credit note now records which units it is for. Draft, hand-entered and unrecorded credit notes free no units.
+- A draft return credit is now worked out line by line: the returned units not yet paid for, at the price each line was billed at. A return on a second line is no longer reduced by what was credited for the first. Once the order has a hand-entered credit note, a draft covers only the new return, and Finance is asked to check the note against it and any earlier returned units. An earlier return credit that records no units is still counted, so it is never credited twice.
+- The list of foreign-currency bills not created by IMS no longer treats a credited unit as still on its way.
+
+### Purchasing: linked freight orders no longer stay "PO Sent"
+
+- A linked freight order is marked Received once no goods order it is linked to has anything outstanding, including after a warehouse book-in, a stock alignment, a replacement turned into a credit, a goods order closed or cancelled, another order partly returned, or a freight order raised after the goods arrived. Status and date only; costs and journals are unchanged.
+- A freight order that shows Received can still be cancelled while it has no bill and no posted credit note (not once a linked goods order is closed, whose costs are locked).
+
+### Purchasing: the order page counts units booked in by the stock sync
+
+- The Received column, and the Received figures in the return and bill dialogs, now include units booked in by the warehouse stock sync. The dialogs say that those units cannot yet be returned (or, for a supplier paid on receipt, billed) there. A prepaid supplier's bill is now prefilled from what has arrived.
+
+### Purchasing reports and supplier replacements
+
+- Spend and Purchase Price Variance keep an order that was received in full and is now waiting for a supplier replacement. Before, it dropped out of both until the replacement arrived. The supplier lead time used by reorder forecasting keeps such an order too.
+- Purchase Statistics > Received Goods (page and CSV) marks supplier replacement units and no longer counts them in the amount. The CSV has a new `qtyReplacement` column.
+
+### Test databases of a killed test run are always removed (tests)
+
+The cleanup script of the throwaway test databases could look at the database process in the moment between "pid file removed" and "process ended", and then left the directory behind. It now waits up to ten seconds for the process to end. Nothing in the app changes.
+
+The allocated-stock test that once gave a different amount in CI now prints the order, shipments, refund and journals when it fails.
+
+Docs: none — only the test tooling changes, no app behaviour
+
+### Return cases: corrections to booking goods in, still switched off (sales, warehouse, accounting)
+
+- Taking back a booking whose entry was being posted by hand now names the amount that was to be posted, not the whole or zero, and claiming that reminder no longer cancels the mirrored journal.
+- If the nightly batch journals a shipment while a booking's entry is claimed, the entry now says that the batch will not credit it and has to be posted by hand.
+- A booking that only waits for the invoice is shown as work of the nightly batch, not as an accounting fault.
+- Goods that arrive after being recorded as never arriving can be booked, up to the approved quantity, without the permission to adjust stock.
+- A shipment journal that is built again carries the credit for goods booked in before it, unless the booking was taken back before that credit reached the accounts.
+- Smaller corrections to the case page and its messages; a repeated "never arrived" request is logged once.
+
+### Return cases: stop the shipment, request and pay a refund (service, switched off) (sales)
+
+- Internal service steps for a return case: hold the order while units are not to be sent, confirm the stop, request a refund that waits for its payment, record the payment by hand, and withdraw a request. There are no buttons for them yet, and `return_cases_enabled` stays off.
+- Units booked in on a case count as come back when money is refunded, on the order page too, and units paid for on a case are not refunded again by quantity.
+- A refund requested and not paid makes its case late.
+- A case always has a way to end: a refund made outside it can cover part of what it claims, and once the units or the money left on the order do not cover it, it closes and releases its hold, saying so in its history.
+- An order that was on hold waiting for its payment when a case held it goes on to processing if the payment arrived meanwhile.
+- A proposed refund is the units' own share of the line: money held back on one unit is not added to the next.
+- A return-case hold keeps an order off merge hold, and a held order gets the warehouse task.
+- With return cases switched on, money kept on an order with nothing left to ship and nothing sent is no longer deferred as revenue. With the switch off the nightly batch is as before.
+- One expand-only migration.
+- Docs: the merge hold section of the warehouse help. The return case help page is written with the screens.
+
+### A return credit no longer asks for units that were billed but not received (purchasing)
+
+- On a purchase order line billed ahead of receipt (a prepaid bill), the draft supplier credit note after a return was for everything billed beyond what was kept, including units that were simply still to come. It is now for the returned units only. Example: 10 billed, 8 received, 1 returned at 12.00 a unit used to draft 36.00 and now drafts 12.00. Drafts already made are not changed.
+- Groundwork for closing missing units of a purchase order line: two new quantity columns, read wherever ordered, billable and expected quantities are worked out. Nothing sets them yet.
+
+### The sync after an Edit by CSV keeps to its batch size (products)
+
+- The scheduled job that sends edited products to the shop and the warehouse could, depending on how the database chose to run its query, take more products in one run than its limit of 25. It now always takes no more than the limit.
+
+Docs: none — the documented limit of 25 products per run is unchanged; the job now keeps to it.
+
+### Return cases and shipment journals: bookings taken back, rebuilt journals (sales, warehouse, accounting)
+
+- An entry somebody holds for a booking that is then taken back now says that nothing is owed for it, on the case page and in the exceptions inbox; the page no longer lists it as work for the nightly batch.
+- A shipment journal that is built again now carries the cost credit of refunds that restocked before it was first journaled. It was missing, leaving cost of goods sold too high.
+- It leaves out the credit of a return case booking whose mirroring journal was cancelled together with it.
+- The new return case page no longer says a case was not saved when no answer came back.
+
+### The over-billed notice counts only units that went back (purchasing)
+
+- The banner on a purchase order and the warning after a return counted every unit billed beyond what was kept, including units still to be received on a prepaid bill: 10 billed, 8 received and 1 returned said 3 units. It now says 1, the same rule as the draft supplier credit note. A prepaid bill with nothing returned no longer shows this banner; the prepaid reconciliation banner covers it once the order is received (it is not shown while the order is partly received).
+- When an earlier return credit that does not record its units leaves the next draft smaller than the return, or no draft at all, the return now says so even with no hand-entered credit note, and the warning asks for the credit notes to be checked before anything is raised by hand.
+- Groundwork for closing missing units of a purchase order line, which nothing does yet: the order edit and form, the purchase statistics and the spend report take closed units into account.
+
+### Norway's NOK 3,000 VOEC limit is judged per item (tax, accounting)
+
+- A Norwegian order is now over the limit when its dearest item (unit price after discounts, excluding VAT) is over NOK 3,000, as the store checkout charges it, not when the whole order is. Example: 2 x NOK 2,000 is VOEC. The EUR 150 limit of the EU is unchanged and still applies to the whole consignment.
+- When IMS adopts the storefront plugin's decision it reads both older records (the order's goods sum) and per-item records (marked `_o3d_ioss_threshold_basis` = `item`). An unknown marker is refused. This version must be live before the plugin that writes the marker is deployed.
+- A Norwegian order with a priced line that has no positive quantity is refused for a person to check, where the per-item price is needed.
+
+### Sending a supplier return again finishes its stock sync (purchasing)
+
+- If the system stopped just after booking a supplier return from the purchase order page, sending the same return again answered "done" but did not send the new stock figure to the shop. The repeat now does. It still books nothing twice.
+- The same applies to "Supplier will credit instead": a repeat now sends the stock figure to the shop.
+
+Docs: none — no screen, step or wording changes; a repeated request now completes work it used to skip.
+
+### Refunds: one fixed order for the cost of units not shipped yet
+
+- A refund of units that have not shipped yet now always takes their cost from the same warehouse's reservation when an order is reserved in two warehouses at different costs. Before, the database's reading order could decide which of the two costs was used.
+
+Docs: none — no screen or setting changes.
+
+### Added
+
+- Groundwork for closing missing units of a single purchase order line (no page or button yet): the closing and its undo as a service, with a
+  write-off journal or a draft supplier credit note per bill for units already billed. While billed units of a bill are closed, that bill
+  cannot be edited or deleted. A database migration adds the two tables.
+
+### Return cases: follow-ups to the refund from a case (switched off) (sales)
+
+- Withdrawing a refund request, or paying less than was asked, opens another case of the order again when money is owed on it once more.
+- An order that was already on hold before a return case goes on to processing only when the storefront import recorded that the hold waits for a bank transfer or cheque, and nothing has changed its status since. Otherwise (including orders imported before this change) it stays on hold, with a warning that names the order.
+- A refund proposal that would refund the whole order with goods still to send now shows its rows with a warning; it still cannot be requested as it stands. Units of another case count as not to be sent once they are confirmed as stopped.
+- A case cannot be withdrawn once another case's refund has given the whole order's money back with its units counted as not sent.
+- A step left over after withdrawing a request is recorded as a warning and finished by the reallocation sweep.
+- "Can be returned" no longer counts again the units a refund took for a case that was withdrawn since.
+- Money without an item cannot be refunded ahead of the goods by leaving out every item row.
+- An order released by a return case after its payment gets the storefront order confirmation it was owed, when those e-mails are switched on.
+- One expand-only migration: a column and the trigger that clears it on any status change.
+
+Docs: none — service steps of a switched-off feature with no screens; the help page comes with the screens.
+
+### Supplier return warnings are not lost, and ask for a check before a second credit (purchasing)
+
+- What a supplier return still has to report (billed returned units, credit note checks, an exchange-rate or return journal that was not queued) is now kept with the return until it is written. If the program stopped just after booking a return, or after changing a replacement to a credit, sending the same request again writes the warnings once and shows the notice. A return journal the accounting queue refuses is listed in the exception inbox as soon as the return is booked.
+- The warning after a return no longer says to raise a supplier credit when the order already has a supplier credit note or has more than one bill: it says to check the supplier credit notes first.
+- Units billed but never received are now shown on the order once it is received, also when the supplier is no longer marked prepaid.
+- Spend report: an order is shared between categories by each line's value including VAT, so a category with closed units cannot show a negative figure.
+- The over-billed amount on a purchase order says it excludes VAT.
+
+### Supplier portal: order and product ids are checked (security)
+
+- The supplier portal now accepts only a plain id when a supplier opens a request for quotation, submits a quote or proposes a product change. Before, a signed-in supplier could send a search filter instead when submitting a quote, and the refusal named products on other suppliers' orders.
+
 ## 10.12.0 - 2026-12-23
 
 ### Operator actions

@@ -14,6 +14,43 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.13.0',
+    date: '2026-12-26',
+    title: 'Refund bookkeeping, supplier replacements and returns, and VAT corrections',
+    summary: 'Minor release with nineteen expand-only migrations. Refunds of partly shipped orders keep the accounts right, goods returned to a supplier can be replaced or credited and are listed until they are posted, and manual orders get the right VAT on shipping and exports. Return cases (RMA) are included but switched off. The storefront helper plugin has an update.',
+    userMessage: 'IMS 10.13.0 corrects the bookkeeping of refunds on partly shipped orders, adds supplier replacements and a Supplier Returns list, and fixes VAT on manual orders. Refunding a partly shipped order now asks whether the goods came back.',
+    userHighlights: [
+      'Refunds: on a partly shipped order the refund dialog asks "Did the goods come back?" and does not go ahead without an answer. A refund made in WooCommerce cancels unshipped units first, so log a returned parcel in IMS before refunding it in the shop if the customer still wants the rest.',
+      'Partly shipped orders: Refund, and Mark as shipped once nothing is left to send. An order that still owes units can no longer be set to Shipped.',
+      'Supplier returns: choose credit or replacement. A replacement is received on the same purchase order at its original cost, and "Supplier will credit instead" ends the wait. Purchases > Supplier Returns lists what still has to be posted, with a returns note to print.',
+      'Purchase orders: units still to come can be billed after a supplier credit, draft supplier credit notes can be discarded, linked freight orders no longer stay on PO Sent, and units booked in by the stock sync show as received.',
+      'Manual sales orders: shipping takes the VAT rate of the products, exports use the zero-rated export rate, and an order whose invoice would be refused is stopped when it is saved, with the reason.',
+      'Norway: the NOK 3,000 VOEC limit is judged per item, as at the store checkout.',
+      'Products: change between Simple and Non-Inventory on the product page, dropdowns keep their choice after a refused save, and products linked to WooCommerce are no longer deleted.',
+      'Suppliers must price every item of a quote, or tick "Free of charge" for it.',
+      'Replacing an authenticator needs a code from the current one.',
+      'Phones: page headers no longer cover most of the screen.',
+    ],
+    technicalHighlights: [
+      'Migrations: nineteen, all expand-only. They add tables, columns, triggers and the default supplier return reasons. No backfill of orders or refunds; earlier wrong postings are not repaired.',
+      'Return cases: tables, services, the Returns (RMA) pages and goods-in bookings, all behind return_cases_enabled, which is off by default and not ready for use.',
+      'Accounting: refunds wait for unposted journals of their order and are retried every 15 minutes, a credit note or journal is not queued twice after data retention, and an order that finishes closes its Allocated Inventory and Unearned Revenue.',
+      'VAT: which rate a line gets no longer depends on read order, and country codes match in either letter case.',
+      'Scanner API: transfers, incomplete purchase orders, supplier returns and replacements, a parcel save remembered by its request id, and in-app updates from app version 0.6.0.',
+      'Security: Next.js 16.5.3 and nodemailer 10.6.11, storage secrets fully masked, only administrators receive any part of the WooCommerce keys, and the supplier portal refuses anything but a plain order or product id.',
+      'Email: a temporary refusal by a mail server is retried and no longer suppresses the address.',
+      'Reports: Open POs, Reorder Planning, Backorders and Purchase Statistics no longer count refunded, returned or already booked-in units wrongly.',
+    ],
+    operatorActions: [
+      'Run the migrations: nineteen, all expand-only.',
+      'Leave return_cases_enabled off. Return cases are not ready for use.',
+      'Update the onetwoInventory Helper plugin on the shop to 1.5.4, then purge the page cache of the shop. Until then the shop can still answer a helper read from its cache.',
+      'Deploy the storefront tax plugin that marks its Norwegian decisions per item only after this release is live.',
+      'Before the first nightly accounting batch on this release: look for full refunds made after dispatch whose shipment was never journaled and whose cost was already corrected in the ledger. The batch now books that cost.',
+      'Check that every active tax rate has the right country. A rate without a country can now be chosen for any destination that has no rate of its own.',
+    ],
+  },
+  {
     version: '10.12.0',
     date: '2026-12-23',
     title: 'Scanner returns, quarantine and 3PL parcels; tighter security',

@@ -105,6 +105,34 @@ Signed in as the administrator who will use the scanner, open Settings > Scanner
 - Check: the scanner is listed as Active with a "Last seen" time, and PIN sign-in on it works.
 - Undo: Revoke the scanner. A PIN has no remove button: replace it (a password reset by an administrator or by e-mailed link also clears it).
 
+### 6. Prepare returns and supplier returns
+
+1. Settings > Inventory, return reasons: at least one active reason. The scanner cannot book a customer return without one.
+2. Settings > Inventory, **Adjustment reason for scanned returns and booked arrivals**: choose one. The scanner does not offer
+   returns until it is set.
+3. Settings > Inventory, supplier return reasons: Damaged, Wrong item, Poor quality and Other are there to start with. Adjust the list
+   if needed.
+
+- Check: the `meta` answer of the paired scanner offers returns and lists the reasons.
+- Undo: clear the adjustment reason for scanned returns.
+
+### 7. Notifications (optional)
+
+Settings > Scanners > Send notifications needs the sending key in the server environment (see
+[Push notifications](../mobile-api.md#push-notifications)). Set a
+title prefix on a test installation, so that its messages cannot be mistaken for real ones. Turning it on sends nothing that already
+existed.
+
+## Before production
+
+- Check the warehouse link of the 3PL again (Sync > Mintsoft): the 3PL warehouse and its "Returns go to"
+  warehouse are still the intended ones. A scanner parcel to the 3PL and a returned parcel both depend on it.
+- Leave `refund_returns_in_transit_enabled` off until the owner decides otherwise, and `return_cases_enabled` off: return cases are
+  not ready for use.
+- Publish scanner app 0.5.5 or later. Older versions can count a unit twice after a lost answer.
+- **No real bookings before the switchover.** While the previous stock system is still the master, a receipt, move, count or return
+  booked with a scanner exists in IMS only and makes the two disagree. Use test items, and take them out again.
+
 ## Publishing the scanner app
 
 Settings > Scanners offers the newest scanner app found on the server for download. There is no upload screen: put the APK in the
