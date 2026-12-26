@@ -8,8 +8,8 @@ One place for every return, withdrawal and refund-only request: what has been as
 
 These steps have no button yet. The case shows the next step in words and you do it outside the case.
 
-- Stopping a shipment.
-- Asking for, or making, the refund from a case. A refund made on the order page with the existing refund dialog is **not** linked to any case.
+- Linking a refund made on the order page, or in WooCommerce, to a case by itself. A refund made with the refund dialog on the order page is **not** linked to any case.
+- Cancelling the units and refunding in one step, recording that nothing is charged, and giving store credit from a case.
 - Reopening a closed case.
 
 ## The list
@@ -31,9 +31,10 @@ The buttons above the list count the open cases of each stage and filter by it:
 
 - The refund due date has passed (the day itself is not late), unless only goods are awaited and nothing is left to pay.
 - A request has had no answer for more than 3 days.
+- A requested refund has not been recorded as paid for more than 3 days.
 - Goods have been awaited for more than 30 days since the approval.
 
-The number of days can be changed with `npm run settings:set` (`return_case_late_unanswered_days`, `return_case_late_goods_days`, and `return_case_late_unpaid_days`, which is kept for requested refunds that are not paid).
+The number of days can be changed with `npm run settings:set` (`return_case_late_unanswered_days`, `return_case_late_goods_days` and `return_case_late_unpaid_days`).
 
 ## Opening a case
 
@@ -46,7 +47,7 @@ Use **New case** on the list, or **Open return or refund** on an order. Choose t
 
 ## Deciding a case
 
-The case page shows the next step, the items, the amounts, the total with VAT, the text the customer reads, the refunds and a timeline.
+The case page shows the next step, the items, the units still to be stopped, the amounts, the total with VAT, the refund, the text the customer reads and a timeline.
 
 - **Approve**: enter the quantity of each line. Where only one way is still possible and it is not what was asked (for example the units have shipped since), the form says so and approves the possible one. Where units could either be held back or come back, choose **Do not send** or **Comes back**; the number possible for each is shown. One case cannot split a line between the two: approve the one here and open a second case for the rest.
 - **Reject**: write why. The reason is for staff only and is added to the staff notes.
@@ -58,6 +59,38 @@ The case page shows the next step, the items, the amounts, the total with VAT, t
 
 If the order is cancelled or its lines are changed, its cases move to the stage that now applies and the timeline says why.
 
+## Stopping units before they ship
+
+IMS cannot tell whether the warehouse still sends a unit, so a person has to confirm it. After an approval with **Do not send**, the case shows **Stop before they ship** with the units of each line. Ask the warehouse, or check that the parcel has not left, then enter how many will not be sent and press **Confirm stopped**. You can confirm some now and the rest later.
+
+The order stays on hold until a refund takes the units off it. Where no warehouse system is connected, IMS may confirm the units itself at approval.
+
+## Refunding the customer
+
+Like the rest of the section, this is not switched on yet.
+
+### Request the refund
+
+Press **Request refund**. The form shows what is payable now: each row with its units or what the money is for, its amount without VAT and the most it can be. You can lower an amount or **Leave out** a row, and put it back. The order discount and the total are shown in the order currency. IMS works out every figure; where a request is not possible, or needs care, the form says why.
+
+- VAT is added to these amounts where the order has it. The figure to pay, with VAT, is shown once the refund is requested.
+- Units coming back are payable once they are booked in. To pay before that, tick **Pay before the goods arrive** and give the reason.
+- Units still to be stopped are payable once they are confirmed.
+- If the case or the order changed while the form was open, nothing is requested: check the new figures and press the button again.
+- If no answer comes back, press the button again. One refund is made, not two.
+
+**A request moves no money** and makes no credit note yet.
+
+### Pay it, then record it
+
+The case shows **To pay** with the amount, the date it was requested, and when it counts as late. A person pays the customer: in WooCommerce for a shop order, otherwise the way the customer paid. IMS sends no money and writes nothing in the shop. If the shop refund also appears under **Sync > Exceptions**, confirm there that it settles this refund.
+
+Then enter the day it was paid (not in the future and not before the request) and the payment reference, and press **Mark as paid**. Fill in the amount with VAT only if what was paid is different: the refund and its credit note then take the paid amount, and the units stay as they are. The credit note is made at this point, and the case closes if nothing else is owed or awaited.
+
+### Withdraw a request
+
+Use **Withdraw the request** only if no money has been paid back. No credit note is made, and units that were taken off the order are owed to the customer again. IMS refuses when it can no longer take the request back, and says why.
+
 ## Booking goods in
 
 When the parcel arrives, open the case and use **Goods coming back**. Each line shows how many are still expected and how many are already booked, and where to.
@@ -66,7 +99,7 @@ When the parcel arrives, open the case and use **Goods coming back**. Each line 
 2. Choose where they go: one of your own active warehouses, or **Scrap**.
 3. Press **Book in**. To split a delivery, book one part, then the rest.
 
-**Booking goods in does not refund the customer.** The refund is a separate step.
+**Booking goods in does not refund the customer.** The refund is a separate step (see above).
 
 - Stock enters the warehouse at the cost at which it left, and the books get one entry, dated today: stock up, cost of goods sold down. A warranty replacement's cost goes back to the warranty account.
 - For goods on an order that has not been invoiced yet, cost of goods sold does not hold their cost, so the nightly batch makes the entry once the order is invoiced. The case says so in a grey note; nothing needs doing. If someone takes that entry to post by hand (Integrations, Exceptions) and the batch runs while they hold it, the batch leaves it for good: it has to be posted by hand, even if the claim is released, and the case shows it in red. If the booking is taken back while such an entry is held, the entry says that nothing is owed for it; mark it handled to close it.
@@ -96,8 +129,9 @@ If an accounting entry is still owed or was refused, the case shows what to do i
 | Action | Permission |
 |---|---|
 | See the list and cases | Sales |
-| Open, approve, reject, withdraw, staff notes | Process sales orders |
+| Open, approve, reject, withdraw, confirm stopped, staff notes | Process sales orders |
 | Never arrived, proof of sending, answering a question on the case | Process sales orders |
 | Book goods in | Receive purchase orders or adjust stock |
 | Undo a booking, enter a unit cost, book more than approved | Adjust stock |
 | Change amounts after approval | Refund sales orders |
+| Request a refund, mark it as paid, withdraw the request | Refund sales orders |

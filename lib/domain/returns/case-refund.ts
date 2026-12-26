@@ -333,7 +333,48 @@ async function unbookedSaleRefusal(
   return 'This order has not been paid or invoiced, so no money can go back. If a payment has arrived, record it on the order first. To cancel the units without money, set every amount to 0.'
 }
 
+/** What a person was shown, to be compared with what is requested. */
+export const proposalVersion = (proposal: CaseRefundProposal): string => createHash('sha256').update(approvedPart(proposal)).digest('hex')
+
+class Preview {
+  constructor(readonly proposal: CaseRefundProposal) {}
+}
+
+/**
+ * The proposal as `requestCaseRefund` will make it: what is on record as not to be sent is confirmed first, so a screen shows the
+ * same rows as the request. Nothing is kept: the transaction is always rolled back.
+ */
+export async function previewCaseRefund(caseId: string, options: CaseRefundOptions = {}): Promise<CaseRefundProposal> {
+  const located = await db.returnCase.findUnique({ where: { id: caseId }, select: { orderId: true } })
+  if (!located) throw new ReturnCaseError('case_not_found', 'return case not found')
+  try {
+    return await db.$transaction(async (tx): Promise<never> => {
+      await lockSalesOrder(tx, located.orderId)
+      await confirmOnRecord(tx, located.orderId, caseId)
+      throw new Preview(await proposeCaseRefund(tx, caseId, options))
+    }, TX_OPTIONS)
+  } catch (error) {
+    if (error instanceof Preview) return error.proposal
+    throw error
+  }
+}
+
+/** Confirm the units that are on record as not to be sent, on the case and on the order's other cases. Returns the cases changed. */
+async function confirmOnRecord(tx: Tx, orderId: string, caseId: string): Promise<string[]> {
+  const found = await tx.returnCase.findUniqueOrThrow({ where: { id: caseId }, select: { decidedAt: true, rejectedAt: true, withdrawnAt: true } })
+  if (!found.decidedAt || found.rejectedAt || found.withdrawnAt) return []
+  // The order's other cases too: their units count as not to be sent only once confirmed.
+  const siblings = await tx.returnCase.findMany({
+    where: { orderId, decidedAt: { not: null }, rejectedAt: null, withdrawnAt: null }, select: { id: true }, orderBy: { id: 'asc' },
+  })
+  const changed: string[] = []
+  for (const { id } of siblings) if (await autoConfirmStoppedInTx(tx, orderId, id)) changed.push(id)
+  return changed
+}
+
 export type RequestCaseRefundInput = CaseRefundOptions & {
+  /** `proposalVersion` of what was shown: a request for something else is refused. */
+  expected?: string
   caseId: string
   /** The same key asks the same thing once: a repeat answers with the refund already made. */
   idempotencyKey: string
@@ -373,6 +414,7 @@ async function findRequest(client: Tx, input: RequestCaseRefundInput): Promise<R
   return null
 }
 
+export const CHANGED_SINCE_SHOWN = 'The case or the order changed since this was shown. Check the figures and request it again.'
 const REPEATED = 'This refund has already been requested.'
 const CHANGED = 'The case or the order changed while the refund was being requested. Check it and try again.'
 
@@ -388,18 +430,11 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
     await lockSalesOrder(tx, located.orderId)
     const repeat = await findRequest(tx, input)
     if (repeat) return { repeat }
-    const found = await tx.returnCase.findUniqueOrThrow({ where: { id: input.caseId }, select: { number: true, decidedAt: true, rejectedAt: true, withdrawnAt: true } })
-    if (found.decidedAt && !found.rejectedAt && !found.withdrawnAt) {
-      // The order's other cases too: their units count as not to be sent only once confirmed.
-      const siblings = await tx.returnCase.findMany({
-        where: { orderId: located.orderId, decidedAt: { not: null }, rejectedAt: null, withdrawnAt: null }, select: { id: true }, orderBy: { id: 'asc' },
-      })
-      for (const { id } of siblings) {
-        if (await autoConfirmStoppedInTx(tx, located.orderId, id)) await restageReturnCase(tx, id, { code: 'stop_confirmed', now, data: { automatic: true } })
-      }
-    }
+    const found = await tx.returnCase.findUniqueOrThrow({ where: { id: input.caseId }, select: { number: true } })
+    for (const id of await confirmOnRecord(tx, located.orderId, input.caseId)) await restageReturnCase(tx, id, { code: 'stop_confirmed', now, data: { automatic: true } })
     const proposal = await proposeCaseRefund(tx, input.caseId, input)
     if (proposal.warning) refuse(proposal.warning)
+    if (input.expected !== undefined && input.expected !== proposalVersion(proposal)) refuse(CHANGED_SINCE_SHOWN)
     return { number: found.number, proposal }
   }, TX_OPTIONS)
   if ('repeat' in prepared) return prepared.repeat!

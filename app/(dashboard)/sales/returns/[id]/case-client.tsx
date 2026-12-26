@@ -5,12 +5,15 @@ import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import {
   approveReturnCaseAction, rejectReturnCaseAction, saveReturnCaseStaffNoteAction, setReturnCaseAmountsAction,
-  withdrawReturnCaseAction, type ReturnCaseActionResult,
+  withdrawReturnCaseAction,
 } from '@/app/actions/return-cases'
 import { useTimeZone } from '@/components/providers/timezone-provider'
 import { AMOUNT_KIND_LABELS, AmountsEditor, amountsToSend, type AmountDraft } from '@/components/returns/amounts-editor'
 import { caseDay, caseMoneyText, caseTime } from '@/components/returns/format'
 import { GoodsCards } from '@/components/returns/goods-cards'
+import { RefundSection } from '@/components/returns/refund-section'
+import type { CaseRun } from '@/components/returns/run'
+import { StopCard } from '@/components/returns/stop-card'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -40,6 +43,14 @@ const EVENT_TEXT: Record<string, string> = {
   never_arrived: 'Units recorded as never arrived',
   proof_of_sending: 'Proof of sending recorded',
   question_answered: 'Question settled',
+  stop_confirmed: 'Confirmed as not to be sent',
+  dispatched_while_stopping: 'Some units left before they were stopped: they now come back',
+  shipped_after_refund: 'Units left although they were refunded',
+  refund_requested: 'Refund requested',
+  refund_paid: 'Refund recorded as paid',
+  refund_withdrawn: 'Refund request withdrawn',
+  order_refunded: 'The order was refunded',
+  nothing_left_to_refund: 'Nothing left on the order to refund',
 }
 
 const LANGUAGES = [['en', 'EN', 'English'], ['de', 'DE', 'German'], ['fr', 'FR', 'French'], ['es', 'ES', 'Spanish']] as const
@@ -60,7 +71,7 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
   const can = (action: ReturnCaseAction) => actions.includes(action)
   const money = (amount: string | null) => caseMoneyText(amount, view.order.currency)
 
-  const run = (where: string, call: () => Promise<ReturnCaseActionResult>, done: string, after?: () => void) => {
+  const run: CaseRun = (where, call, done, after, options) => {
     setFailure(null)
     setNotice(null)
     startTransition(async () => {
@@ -70,16 +81,19 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
           setFailure({ where, text: result.error })
           // It was refused for how things are now, which the figures on screen may not show.
           router.refresh()
+          options?.refused?.()
           return
         }
         setNotice({ text: result.warning ?? done, warning: Boolean(result.warning) })
         after?.()
         router.refresh()
       } catch {
-        setFailure({ where, text: 'No answer came back, so IMS cannot tell whether the change was saved. Reload the page and look before doing it again.' })
+        setFailure({ where, text: options?.lost ?? 'No answer came back, so IMS cannot tell whether the change was saved. Reload the page and look before doing it again.' })
       }
     })
   }
+  const errorOf = (where: string) => (failure?.where === where ? failure.text : null)
+  const clearProblem = (where: string) => setFailure((previous) => (previous?.where === where ? null : previous))
   const problem = (where: string) => failure?.where === where && <p role="alert" className="text-sm text-destructive">{failure.text}</p>
 
   // What is typed for approval. A line starts at what was asked, or at the most that can be approved.
@@ -177,7 +191,9 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
         </Card>
       )}
 
-      <GoodsCards caseId={view.id} goods={goods} actions={actions} mayAdjustStock={mayAdjustStock} pending={pending} run={run} problem={problem} errorOf={(where) => (failure?.where === where ? failure.text : null)} clearProblem={(where) => setFailure((previous) => (previous?.where === where ? null : previous))} />
+      <StopCard caseId={view.id} lines={view.toStop} canConfirm={can('confirm_stopped')} pending={pending} run={run} errorOf={errorOf} clearProblem={clearProblem} />
+
+      <GoodsCards caseId={view.id} goods={goods} actions={actions} mayAdjustStock={mayAdjustStock} pending={pending} run={run} problem={problem} errorOf={errorOf} clearProblem={clearProblem} />
 
       <Card>
         <CardHeader><CardTitle>Refund</CardTitle></CardHeader>
@@ -218,15 +234,7 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
               </div>
             </div>
           ))}
-          <div className="space-y-1 text-sm">
-            <p className="font-medium">Refunds made for this case</p>
-            {view.refunds.length === 0 ? <p className="text-muted-foreground">None.</p> : view.refunds.map((refund) => (
-              <p key={refund.id}>
-                {refund.creditNoteNumber ?? 'Refund'}: {money(refund.amount)}{refund.storeCredit ? ' as store credit' : ''}
-                {' - '}{refund.paid ? `paid${refund.paidAt ? ` ${caseDay(refund.paidAt, timeZone)}` : ''}` : 'not paid yet'}
-              </p>
-            ))}
-          </div>
+          <RefundSection view={view} actions={actions} pending={pending} run={run} errorOf={errorOf} clearProblem={clearProblem} />
         </CardContent>
       </Card>
 
