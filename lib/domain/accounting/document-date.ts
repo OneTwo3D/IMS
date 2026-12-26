@@ -13,7 +13,7 @@ import { salesInvoiceUpdateSeamVerdict } from '@/lib/domain/accounting/xero-prod
  *    `date` with `salesInvoiceDocumentDay` (lib/connectors/woocommerce/sync/order-import.ts, both the live and the held-order builder).
  *  - PURCHASE BILL: the `invoiceDate` the operator typed, sent verbatim as the bill `date` (app/actions/purchase-orders.ts) and stored as that day's UTC midnight in
  *    `PurchaseInvoice.invoiceDate`, which is inside the same London day in both GMT and BST. The report already windows on it.
- *  - SALES CREDIT NOTE: the London day of `SalesOrderRefund.createdAt`, on the first hand-off AND on every retry (queueRefundAccountingActions in app/actions/sales.ts reads the refund's own creation).
+ *  - SALES CREDIT NOTE: the London day of `SalesOrderRefund.createdAt`, or of its payment (`settledAt`) for a refund that waited for it, on the first hand-off AND on every retry (queueRefundAccountingActions in app/actions/sales.ts reads the refund's own creation).
  *  - SUPPLIER CREDIT NOTE: the London day of `SupplierCreditNote.postedAt`: one clock read gives both the date sent and `postedAt` (app/actions/purchase-orders.ts).
  *  - AN UPDATE of a posted sales invoice (order edit, return-exchange) keeps the ORIGINAL document date (`originalSalesInvoiceDay`: the posted row's payload date first), so an edit never re-dates the invoice, and is REFUSED when no date is readable.
  *
@@ -36,8 +36,9 @@ export function creditNoteDocumentDay(refundCreatedAt: Date): string {
  * must not re-date it to the retry day). Null when the refund row cannot be read; the caller then has only the clock.
  */
 export async function readCreditNoteDocumentDay(client: Pick<typeof db, 'salesOrderRefund'>, refundId: string): Promise<string | null> {
-  const refund = await client.salesOrderRefund.findUnique({ where: { id: refundId }, select: { createdAt: true } })
-  return refund ? creditNoteDocumentDay(refund.createdAt) : null
+  const refund = await client.salesOrderRefund.findUnique({ where: { id: refundId }, select: { createdAt: true, settledAt: true } })
+  // A refund that waited for its payment has its document day on the day it was paid (settledAt); every other refund has no settledAt, or one made with it.
+  return refund ? creditNoteDocumentDay(refund.settledAt ?? refund.createdAt) : null
 }
 
 /** The date (YYYY-MM-DD) a supplier credit note is sent with: the London day it was posted. */

@@ -108,6 +108,9 @@ export async function eraseOrdersPersonalDataInTx(
     // personal data (the field definitions are not personal and stay). An erased order refuses new values (values-service.ts, under the order lock).
     await tx.customFieldValue.deleteMany({ where: { salesOrderId: { in: ids } } })
     counts.shipments += (await tx.shipment.updateMany({ where: { orderId: { in: ids }, trackingNumber: { not: null } }, data: { trackingNumber: null } })).count
+    // RETURN CASES keep their numbers, quantities, amounts and dates; what the customer typed and what staff wrote about or to them goes.
+    await tx.returnCase.updateMany({ where: { orderId: { in: ids } }, data: { customerNote: null, staffNote: null, customerReason: null, requestFingerprint: '' } })
+    await tx.returnCaseAmount.updateMany({ where: { returnCase: { orderId: { in: ids } } }, data: { note: null } })
     counts.shoppingOrderLinks += (await tx.shoppingOrderLink.updateMany({ where: { orderId: { in: ids } }, data: { metadata: Prisma.JsonNull } })).count
     counts.wmsStatusSnapshots += (await tx.wmsOrderStatusSnapshot.updateMany({
       where: { orderId: { in: ids } },

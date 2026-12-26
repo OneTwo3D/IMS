@@ -325,6 +325,11 @@ async function runTransaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
     salesOrderInvoiceDocument: inertModel,
     salesOrderRefundLine: inertModel,
     salesOrderRefund: inertModel,
+    returnCaseEvent: inertModel,
+    returnCaseReceipt: inertModel,
+    returnCaseAmount: inertModel,
+    returnCaseLine: inertModel,
+    returnCase: inertModel,
     salesOrderLine: inertModel,
     salesOrder: inertModel,
     // Order attachments: the reset queues their files for deletion in the same transactions that delete the orders (nothing is attached in this file).

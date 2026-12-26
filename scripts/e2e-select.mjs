@@ -9,6 +9,7 @@ const WORKFLOW_OPTIONS = [
     baseSpecs: [
       'e2e/sales-management.spec.ts',
       'e2e/sales-fulfillment.spec.ts',
+      'e2e/sales-shipping-vat.spec.ts',
       'e2e/navigation-detail.spec.ts',
       'e2e/regressions.spec.ts',
       'e2e/accessibility.spec.ts',

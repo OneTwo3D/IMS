@@ -150,10 +150,10 @@ test('the refund transaction checks the exchange under the order lock before any
   const lockAt = source.indexOf('await lockSalesOrder(tx, input.orderId)')
   const firstWrite = source.indexOf('await tx.salesOrderRefund.create(')
   const apply = source.indexOf('input.exchange.apply(tx')
-  const classify = source.indexOf('const newStatus: \'REFUNDED\' | \'PARTIALLY_REFUNDED\' = isFullRefundAmount(')
+  const classify = source.indexOf('const newStatus: \'REFUNDED\' | \'PARTIALLY_REFUNDED\' = limits.wouldBeFull(')
   assert.ok(lockAt > 0 && check > lockAt && check < firstWrite, 'checked under the lock, before the refund row is written')
   assert.ok(apply > firstWrite && apply < classify, 'applied once the refund exists and before it is classified full or partial')
-  assert.match(source, /netOrderTotal \+ \(exchangeApplied\?\.addedNetBase \?\? 0\)/, 'the classification is made against the order WITH the replacement lines')
+  assert.match(source, /limits\.wouldBeFull\(totalBase, exchangeApplied\?\.addedNetBase \?\? 0\)/, 'the classification is made against the order WITH the replacement lines')
 })
 
 test('the dialog sends no exchange unless the person switched it on, and the order page only offers it when the page said so', async () => {

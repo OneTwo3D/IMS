@@ -1,3 +1,4 @@
+import { refundPaymentHold } from '@/lib/domain/sales/refund-payment-hold'
 import { NextResponse } from 'next/server'
 import { Prisma } from '@/app/generated/prisma/client'
 import { requireApiAuth } from '@/lib/auth/server'
@@ -52,6 +53,9 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     },
   })
   if (!refund) return NextResponse.json({ error: 'Not found' }, { status: 404 })
+  // Not paid yet: there is no credit note to print, not even a draft (a document in the customer's hands reads as money credited).
+  const hold = await refundPaymentHold(db, refund.id)
+  if (hold) return NextResponse.json({ error: hold.message }, { status: 409 })
   const so = refund.order
 
   const [baseCurrencyCode, accountingSettings, salesTaxRates, orderDefaultRate, branding, tpl, tz, currencyRow] = await Promise.all([
@@ -134,7 +138,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     title: posted ? 'Credit Note' : 'Draft Credit Note',
     reference,
     secondaryReference: { label: so.invoiceNumber ? 'Credits invoice' : 'Credits order', value: against },
-    date: formatDateTime(refund.refundedAt, { day: 'numeric', month: 'long', year: 'numeric' }, tz),
+    date: formatDateTime(refund.settledAt ?? refund.refundedAt, { day: 'numeric', month: 'long', year: 'numeric' }, tz),
     recipient: { name: so.customerName ?? 'Customer', address: recipientAddr, email: so.customerEmail },
   })
   drawTemplateNotes(doc, tpl, 'header')

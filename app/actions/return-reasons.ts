@@ -112,6 +112,10 @@ export async function deleteReturnReason(id: string): Promise<{ error?: string; 
     if (inUse > 0) {
       return { error: `This reason is used by ${inUse} refund${inUse === 1 ? '' : 's'}. Set it inactive instead, so the returns report keeps its history.` }
     }
+    const onCases = await db.returnCaseLine.count({ where: { reasonId: id } })
+    if (onCases > 0) {
+      return { error: `This reason is used by ${onCases} return case line${onCases === 1 ? '' : 's'}. Set it inactive instead, so the return cases keep their reason.` }
+    }
     await db.returnReason.delete({ where: { id } })
     const postCommit = await runPostCommit(async () => {
       await logActivity({ entityType: 'SETTING', entityId: id, tag: 'settings', action: 'deleted', description: 'Deleted return reason' })

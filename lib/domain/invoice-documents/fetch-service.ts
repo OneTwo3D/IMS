@@ -29,6 +29,7 @@
  *    a person acts.
  */
 
+import { refundPaymentHold } from '@/lib/domain/sales/refund-payment-hold'
 import { createHash, randomUUID } from 'node:crypto'
 
 import { INVOICE_DOCUMENT_PROMOTION_LOCK_NAMESPACE } from '@/lib/db/advisory-locks'
@@ -258,6 +259,7 @@ async function ensureUnderLease(
       select: { orderId: true, creditNoteNumber: true, createdAt: true },
     })
     if (!refund || refund.orderId !== input.orderId) return { status: 'not-applicable', reason: 'the refund is not on this order' }
+    if (await refundPaymentHold(db, input.refundId!)) return { status: 'not-applicable', reason: 'the refund is waiting for its payment' }
     number = refund.creditNoteNumber?.trim() || null
     snapshotCreditNote = refund.creditNoteNumber ?? ''
     if (number) {

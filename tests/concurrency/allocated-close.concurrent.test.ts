@@ -2,6 +2,7 @@ import './scratch-database-setup' // FIRST: refuses to load unless the scratch D
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import test, { mock } from 'node:test'
+import { parseCostLayerSnapshot, type CostLayerSnapshotEntry } from '@/lib/cost-layer-snapshots'
 import { BATCH_TYPES, openShopRefundRig, shopRefundScenario } from './shop-refund-fixtures'
 
 /**
@@ -641,7 +642,38 @@ test('a balance that cannot be closed because the allocation journal failed is r
     const warnings = await w.s.activity('allocated_inventory_close_unproven')
     assert.equal(warnings.length, 1)
     assert.equal(warnings[0]!.level, 'WARNING')
-    assert.match(warnings[0]!.description, /FAILED/)
+    assert.match(warnings[0]!.description, /the allocation journal is FAILED\./)
+    assert.match(warnings[0]!.description, /Retry the failed journal on the Sync page first/)
+    assert.match(warnings[0]!.description, /check whether the order has been refunded since: a later refund clears the balance itself/)
+    // The proof's own reason talks about reversing the debit by hand, which is not what is being asked here.
+    assert.doesNotMatch(warnings[0]!.description, /revers|nothing to undo/i)
+  })
+})
+
+test('a cancelled allocation journal is not described as one that can be retried', { skip }, async () => {
+  await withSecondPassQueued(async (w, journalId, ask) => {
+    await w.db.accountingSyncLog.update({ where: { id: journalId }, data: { status: 'CANCELLED' } })
+    assert.equal(await ask(), null)
+    const [warning] = await w.s.activity('allocated_inventory_close_unproven')
+    assert.match(warning!.description, /the allocation journal is CANCELLED\./)
+    assert.match(warning!.description, /A cancelled journal cannot be retried/)
+    assert.doesNotMatch(warning!.description, /Retry the failed journal/)
+  })
+})
+
+test('the amount warned about is what would be left after the closing shipment\'s own credit', { skip }, async () => {
+  await withSecondPassQueued(async (w, journalId) => {
+    await w.db.accountingSyncLog.update({ where: { id: journalId }, data: { status: 'FAILED' } })
+    const order = await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { allocationBatchAmount: true, shipments: { select: { allocatedReliefAmount: true } } } })
+    const relieved = order.shipments.reduce((sum, shipment) => sum + Number(shipment.allocatedReliefAmount ?? 0), 0)
+    const { openAllocatedBalanceForClosing } = await import('@/lib/domain/accounting/allocated-close')
+    const last = await w.db.shipment.findMany({ where: { orderId: w.s.orderId, shipmentJournalDate: null }, select: { id: true } })
+    await w.db.$transaction((tx) => openAllocatedBalanceForClosing(tx, { orderId: w.s.orderId, batchShipmentIds: new Set(last.map((row) => row.id)), otherBatchRelief: w.D(0), closingRelief: w.D(7), activeConnector: 'xero', allocatedInventoryAccount: '1210' }))
+    const [warning] = await w.s.activity('allocated_inventory_close_unproven')
+    const expected = r2(Number(order.allocationBatchAmount) - relieved - 7)
+    assert.ok(Math.abs(expected) > 0.005)
+    assert.equal((warning!.metadata as { balance: number }).balance, expected)
+    assert.match(warning!.description, new RegExp(`£${Math.abs(expected).toFixed(2).replace('.', '\\.')} would be left`))
   })
 })
 
@@ -795,5 +827,106 @@ test('removing the last cheap units does not sweep up what a refused reversal le
     await reduceReservation(w, 0)
     assert.equal(await w.net('1210'), 4.01, 'still standing for the hand posting the operator was told about')
     await assertNoEmptyReversal(w)
+  })
+})
+
+// The record of a removal too small to post is read by the sweep however much later: the activity-log purge must not take it.
+test('10 units at 0.0049 taken off over more than the INFO retention: the records survive the purge and the balance is still closed', { skip }, async () => {
+  await withWorld({ lines: [10], layers: [{ wh: 'A', qty: 10, cost: 4 }, { wh: 'B', qty: 10, cost: 4 }] }, async (w) => {
+    const { purgeExpiredActivityLogs } = await import('@/lib/activity-log-cleanup')
+    await cheapWarehouseA(w, 0.0049)
+    await w.batch()
+    for (let left = 9; left >= 1; left -= 1) await reduceReservation(w, left)
+    await w.post()
+    const records = async () => (await w.s.activity('allocation_reversal_rounded_away')).length
+    assert.equal(await records(), 9)
+    const old = new Date(Date.now() - 40 * 86_400_000)
+    await w.db.activityLog.updateMany({ where: { entityType: 'SALES_ORDER', entityId: w.s.orderId, action: 'allocation_reversal_rounded_away' }, data: { createdAt: old } })
+    const control = await w.db.activityLog.create({ data: { entityType: 'SALES_ORDER', entityId: w.s.orderId, action: 'allocated_close_purge_control', level: 'INFO', tag: 'accounting', description: 'ordinary INFO row', createdAt: old } })
+    await purgeExpiredActivityLogs()
+    assert.equal(await w.db.activityLog.count({ where: { id: control.id } }), 0, 'the purge did delete an ordinary row of the same age')
+    assert.equal(await records(), 9)
+    await reduceReservation(w, 0)
+    await w.post()
+    const emptied = await w.net('1210')
+    await addFromWarehouseB(w, 10)
+    const handedBack = (await stampOf(w)) === null
+    await w.batch()
+    assert.deepEqual({ emptied, handedBack, debitedAgain: await w.net('1210') }, { emptied: 0, handedBack: true, debitedAgain: 40 })
+  })
+})
+
+/**
+ * The guards of the sweep, each against a debited order whose rows are gone, with the removal handed to the reversal directly. Each test also
+ * shows the same call closing the balance once the thing it guards against is taken away, so a refusal is not the call being inert.
+ */
+async function emptiedCheapOrder(units: number, body: (w: World, cheap: CostLayerSnapshotEntry, remove: (entries: CostLayerSnapshotEntry[]) => Promise<string>) => Promise<void>) {
+  await withWorld({ lines: [units], layers: [{ wh: 'A', qty: units, cost: 4 }] }, async (w) => {
+    await cheapWarehouseA(w, 0.0049)
+    await w.batch()
+    const row = await w.db.orderAllocation.findFirstOrThrow({ where: { orderId: w.s.orderId }, select: { costLayerSnapshot: true } })
+    const cheap = { ...parseCostLayerSnapshot(row.costLayerSnapshot)[0]!, qty: '1' }
+    assert.equal(cheap.postedUnitCostBase != null, true, 'the batch recorded what it posted')
+    await w.db.orderAllocation.deleteMany({ where: { orderId: w.s.orderId } })
+    const { reverseOrphanedAllocationPosting, lockSalesOrder } = await import('@/lib/domain/sales/allocation-service')
+    await body(w, cheap, (entries) => w.db.$transaction(async (tx) => {
+      await lockSalesOrder(tx as never, w.s.orderId)
+      return reverseOrphanedAllocationPosting(tx as never, w.s.orderId, entries)
+    }))
+  })
+}
+const roundedAway = async (w: World) => (await w.s.activity('allocation_reversal_rounded_away')).length
+const unevidencedOf = (entry: CostLayerSnapshotEntry): CostLayerSnapshotEntry => ({ ...entry, postedUnitCostBase: undefined })
+
+test('rounding records of another order do not count towards this one', { skip }, async () => {
+  await emptiedCheapOrder(10, async (w, cheap, remove) => {
+    const record = await w.db.activityLog.create({ data: { entityType: 'SALES_ORDER', entityId: randomUUID(), action: 'allocation_reversal_rounded_away', level: 'INFO', tag: 'accounting', description: 'another order', metadata: { postedAmount: '100' } } })
+    try {
+      assert.equal(await remove([cheap]), 'nothing_open')
+      assert.equal(await w.net('1210'), 0.05)
+      await w.db.activityLog.update({ where: { id: record.id }, data: { entityId: w.s.orderId } })
+      assert.equal(await remove([cheap]), 'reversed', 'the same record counts once it is this order\'s')
+      await w.post()
+      assert.equal(await w.net('1210'), 0)
+    } finally {
+      await w.db.activityLog.deleteMany({ where: { id: record.id } })
+    }
+  })
+})
+
+test('the sweep closes nothing while a relief cannot be read', { skip }, async () => {
+  await emptiedCheapOrder(2, async (w, cheap, remove) => {
+    const shipment = await w.db.shipment.create({ data: { orderId: w.s.orderId, warehouseId: w.whId.A, status: 'SHIPPED' }, select: { id: true } })
+    assert.equal(await remove([cheap]), 'nothing_open')
+    assert.equal(await w.net('1210'), 0.01)
+    await w.db.shipment.delete({ where: { id: shipment.id } })
+    assert.equal(await remove([cheap]), 'reversed')
+    await w.post()
+    assert.equal(await w.net('1210'), 0)
+  })
+})
+
+test('the sweep does not run for a removal that includes units with no record of what was posted', { skip }, async () => {
+  await emptiedCheapOrder(2, async (w, cheap, remove) => {
+    assert.equal(await remove([cheap, unevidencedOf(cheap)]), 'nothing_open')
+    assert.equal(await w.net('1210'), 0.01)
+    assert.equal(await remove([cheap]), 'reversed')
+  })
+})
+
+test('a balance with nothing open is not swept, and nothing is reported about it', { skip }, async () => {
+  await emptiedCheapOrder(2, async (w, cheap, remove) => {
+    const order = await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { allocationBatchAmount: true } })
+    await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { allocationReversalAmount: order.allocationBatchAmount! } })
+    assert.equal(await remove([cheap]), 'nothing_open')
+    assert.equal((await w.s.activity('allocation_reversal_unproved')).length, 0)
+  })
+})
+
+test('a removal with nothing posted for it leaves no rounding record', { skip }, async () => {
+  await emptiedCheapOrder(2, async (w, cheap, remove) => {
+    await remove([unevidencedOf(cheap)])
+    await remove([{ ...cheap, postedUnitCostBase: '0' }])
+    assert.equal(await roundedAway(w), 0)
   })
 })

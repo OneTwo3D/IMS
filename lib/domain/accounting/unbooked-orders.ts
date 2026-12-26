@@ -26,7 +26,7 @@ export function unbookedNoShipmentOrderWhere(productId: string): Prisma.SalesOrd
   return {
     AND: [
       { lines: { some: { productId } } },
-      { ...NO_SHIPMENT_RELEASABLE_ORDER_WHERE, lines: { some: {}, every: { OR: [{ productId }, ...NEVER_SHIPS_LINE.OR] } } },
+      { ...NO_SHIPMENT_RELEASABLE_ORDER_WHERE, lines: { some: {}, every: { OR: [{ productId }, ...NEVER_SHIPS_LINE.OR, { refundLines: { some: {} } }] } } },
       {
         OR: [
           // Deferred and not yet released (before or after Group A2).

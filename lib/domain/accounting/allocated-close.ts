@@ -128,7 +128,8 @@ export async function openAllocatedBalancesForClosing(
       if (basis.kind !== 'none') {
         const left = toDecimal(order.allocationBatchAmount ?? 0).sub(relieved).sub(input.closingRelief).toDecimalPlaces(2)
         if (left.abs().gt(PENNY) && !(await shadowedA2JournalIds(tx, order, target.activeConnector))) {
-          await reportAllocatedNotClosed(tx, input.orderId, left.toNumber(), basis.reason)
+          const statuses = (parseAllocationDebitPasses(order.allocationBatchPasses) ?? []).map((pass) => (pass.syncLogId ? journalById.get(pass.syncLogId)?.status : undefined))
+          await reportAllocatedNotClosed(tx, input.orderId, left.toNumber(), statuses)
         }
       }
       continue
@@ -179,10 +180,27 @@ export async function reportAllocatedBelowZero(tx: Prisma.TransactionClient, ord
   })
 }
 
-/** A finished order whose Allocated Inventory was left open because the allocation journal is not proved to have posted. */
-async function reportAllocatedNotClosed(tx: Prisma.TransactionClient, orderId: string, balance: number, reason: string): Promise<void> {
+/**
+ * A finished order whose Allocated Inventory was left open because the allocation journal is not proved to have posted.
+ * The text does not repeat the proof's own reason: that is written for reversing a debit, not for closing one.
+ */
+async function reportAllocatedNotClosed(tx: Prisma.TransactionClient, orderId: string, balance: number, journalStatuses: ReadonlyArray<string | undefined>): Promise<void> {
   if (await alreadyReported(tx, orderId, ALLOCATED_NOT_CLOSED_ACTION, balance)) return
   const entry = balance > 0 ? 'DR Inventory / CR Allocated Inventory' : 'DR Allocated Inventory / CR Inventory'
+  const failed = journalStatuses.includes('FAILED')
+  const cancelled = journalStatuses.includes('CANCELLED')
+  const cause = failed || cancelled
+    ? `the allocation journal is ${[failed ? 'FAILED' : null, cancelled ? 'CANCELLED' : null].filter(Boolean).join(' and ')}`
+    : 'IMS cannot show that the allocation journal reached the ledger'
+  const first = [
+    failed ? 'Retry the failed journal on the Sync page first.' : null,
+    cancelled ? 'A cancelled journal cannot be retried: check in the ledger whether those pounds were posted another way.' : null,
+    !failed && !cancelled ? 'Check in the ledger whether it posted.' : null,
+  ].filter(Boolean).join(' ')
+  // A refund that finishes an order books the whole open balance itself, so a hand entry made before it is doubled.
+  const refunds = balance > 0
+    ? ' Before posting anything by hand, check whether the order has been refunded since: a later refund clears the balance itself, so post nothing if there is one or one is expected.'
+    : ''
   await tx.activityLog.create({
     data: {
       entityType: 'SALES_ORDER',
@@ -190,7 +208,7 @@ async function reportAllocatedNotClosed(tx: Prisma.TransactionClient, orderId: s
       action: ALLOCATED_NOT_CLOSED_ACTION,
       tag: 'accounting',
       level: 'WARNING',
-      description: withLedgerCheck(`Nothing is left to ship on this order, but IMS did not close its Allocated Inventory: ${reason}. By IMS's records £${Math.abs(balance).toFixed(2)} would be left ${balance > 0 ? 'in' : 'overdrawn on'} the account even once the allocation journal has posted. IMS does not come back to this by itself. Get the allocation journal posted first (retry it on the Sync page), then check the order's journals and post ${entry} by hand if the difference is real. Ignore this if you have already posted it.`),
+      description: withLedgerCheck(`Nothing is left to ship on this order, but IMS did not close its Allocated Inventory: ${cause}. Counting that journal as posted, by IMS's records £${Math.abs(balance).toFixed(2)} would be left ${balance > 0 ? 'in' : 'overdrawn on'} the account. The daily batch does not come back to this. ${first}${refunds} Then check the order's journals and post ${entry} by hand if the difference is real. Ignore this if you have already posted it.`),
       metadata: { orderId, balance },
     },
   })
