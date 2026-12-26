@@ -10,7 +10,7 @@ import { completionShop } from '../helpers/cart-completion-world'
  *  1. a run and two completions of one paid checkout make one order, one receipt and one queued invoice;
  *  2. two runs at once complete each checkout once, and tell staff of each flag once;
  *  3. a run and a payment of a pending checkout make one order;
- *  4. a run that expires a checkout and a payment of it never leave it both asked of the provider and expired.
+ *  4. a run that expires a checkout and a payment of it, in each of their two orders: expired and not paid, or paid and not expired.
  */
 
 const SKIP = { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' && 'set RUN_DB_CONCURRENCY_TESTS=1' } as const
@@ -112,25 +112,51 @@ test('recovering checkouts at once', SKIP, async (t) => {
     }
   })
 
-  await t.test('a run that expires a checkout beside a payment of it', async () => {
-    const seen = new Set<string>()
-    for (let round = 0; round < ROUNDS; round++) {
-      const holdExpiresAt = later(1)
-      const c = await paid({ products: [p] }, { status: 'STARTED', paidAt: null, paymentReference: null, paymentProvider: null, holdExpiresAt })
-      const starts = () => db.cartCheckout.findUniqueOrThrow({ where: { id: c.id } })
-      // The run is past the hold, the shopper's call is just before it.
-      const [result, answer] = await Promise.all([run(later(2)), payCheckout({ checkoutId: c.id, owner: c.cart.owner, returnUrl: null, now: new Date(), provider: fake })])
-      assert.equal(result.failed, 0)
-      const made = await starts()
-      if (made.status === 'EXPIRED') {
-        assert.ok(!answer.ok && answer.code === 'expired', JSON.stringify(answer))
-        assert.equal(made.paymentReference, null)
-        assert.equal(await db.cartStockHold.count({ where: { checkoutId: c.id } }), 0)
-      } else {
-        assert.ok(answer.ok && answer.status === 'PAID', JSON.stringify([made.status, answer]))
-      }
-      seen.add(made.status)
+  /** Resolves once `count` sessions of this database wait for a lock. */
+  async function waiting(count: number) {
+    for (let tries = 0; ; tries++) {
+      const [row] = await db.$queryRaw<{ waiting: number }[]>`SELECT count(*)::int AS "waiting" FROM pg_stat_activity WHERE "datname" = current_database() AND "wait_event_type" = 'Lock'`
+      if (row!.waiting >= count) return
+      assert.ok(tries < 400, `never ${count} sessions waiting`)
+      await new Promise((resolve) => setTimeout(resolve, 25))
     }
-    assert.ok(seen.size > 0)
+  }
+
+  /** A run past the hold and a payment just before it, made to queue for the basket's row in the order given. */
+  async function inOrder(first: 'run' | 'payment') {
+    const c = await paid({ products: [p] }, { status: 'STARTED', paidAt: null, paymentReference: null, paymentProvider: null, holdExpiresAt: later(1) })
+    const calls = {
+      run: () => run(later(2)),
+      payment: () => payCheckout({ checkoutId: c.id, owner: c.cart.owner, returnUrl: null, now: new Date(), provider: fake }),
+    }
+    const made: { run?: ReturnType<typeof calls.run>; payment?: ReturnType<typeof calls.payment> } = {}
+    await db.$transaction(async (holder) => {
+      await holder.$queryRaw`SELECT "id" FROM "carts" WHERE "id" = ${c.cart.id} FOR UPDATE`
+      for (const [index, who] of (first === 'run' ? ['run', 'payment'] as const : ['payment', 'run'] as const).entries()) {
+        if (who === 'run') made.run = calls.run()
+        else made.payment = calls.payment()
+        await waiting(index + 1)
+      }
+    }, { timeout: 30_000 })
+    const [result, answer] = await Promise.all([made.run!, made.payment!])
+    assert.equal(result.failed, 0)
+    return { result, answer, checkout: await row(c.id), holds: await db.cartStockHold.count({ where: { checkoutId: c.id } }) }
+  }
+
+  await t.test('a run that reaches a passed checkout first expires it, and the payment behind it is refused', async () => {
+    for (let round = 0; round < 3; round++) {
+      const { result, answer, checkout, holds } = await inOrder('run')
+      assert.deepEqual([result.expired, checkout.status, checkout.paymentReference, holds], [1, 'EXPIRED', null, 0], `round ${round}`)
+      assert.ok(!answer.ok && answer.code === 'expired', JSON.stringify(answer))
+    }
+  })
+
+  await t.test('a payment that reaches the basket first is made, and the run behind it does not expire the checkout', async () => {
+    for (let round = 0; round < 3; round++) {
+      const { result, answer, checkout } = await inOrder('payment')
+      assert.deepEqual([result.expired, checkout.status === 'EXPIRED'], [0, false], `round ${round}`)
+      assert.ok(answer.ok && answer.status === 'PAID', JSON.stringify(answer))
+      assert.ok(checkout.paymentReference !== null)
+    }
   })
 })

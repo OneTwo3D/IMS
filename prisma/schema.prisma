@@ -7703,6 +7703,7 @@ model CartCheckout {
   status           CartCheckoutStatus
   frozenInput      Json?              @map("frozen_input") // what was priced, and the contact; null once the checkout ends without an order
   frozenQuote      Json               @map("frozen_quote") // holds nothing personal, and is kept
+  couponCodes      String[]           @default([]) @map("coupon_codes") // of the order, written at completion; kept as the order's discountStr is
   quoteHash        String             @map("quote_hash")
   amountDue        Decimal            @map("amount_due") @db.Decimal(18, 4)
   currency         String

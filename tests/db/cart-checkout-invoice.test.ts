@@ -180,6 +180,31 @@ test('the order and invoice of a webshop checkout with a coupon are those of an 
     assert.deepEqual(made[0], made[1])
   })
 
+  /** The first invoice made again, after `discountStr` was rewritten: as where staff edit the order before its invoice is queued. */
+  async function invoiceAfterRewrite(orderId: string, discountStr: string | null) {
+    await db.accountingSyncLog.deleteMany({ where: { referenceId: orderId, type: 'SALES_INVOICE' } })
+    await db.salesOrder.update({ where: { id: orderId }, data: { discountStr } })
+    await queueSalesInvoiceForOrder(orderId)
+    return (await invoiceColumns(orderId))[1]
+  }
+  const storedCodes = async (orderId: string) => (await db.cartCheckout.findUniqueOrThrow({ where: { salesOrderId: orderId } })).couponCodes
+
+  await t.test('the first invoice takes the codes the checkout stored, not the order field staff can edit: a discount code', async () => {
+    await settings(true)
+    const { webshop } = await both('10')
+    assert.deepEqual(await storedCodes(webshop), ['x'])
+    assert.equal(await invoiceAfterRewrite(webshop, null), true)
+    assert.equal(await invoiceAfterRewrite(webshop, 'free_parts'), true)
+  })
+
+  await t.test('the first invoice takes the codes the checkout stored: a warranty code stays one', async () => {
+    // Not free, so no line carries the warranty stamp: only the code says it.
+    await settings(true, 'x')
+    const { webshop } = await both('10')
+    assert.equal((await invoiceColumns(webshop))[1], false)
+    assert.equal(await invoiceAfterRewrite(webshop, 'summer10'), false)
+  })
+
   await t.test('a warranty coupon marks the line it makes free and keeps the invoice netted', async () => {
     await settings(true, 'x')
     for (const percent of ['100', '10'] as const) {

@@ -25,7 +25,7 @@ import { paymentProviderById, type PaymentProvider } from '../providers/payment'
 import { requireDecimal } from '../quote/money'
 import type { CompleteQuote } from '../quote/types'
 import { lockHeldProducts } from './holds'
-import { checkoutParties, headerTaxRate, orderWriteFromQuote } from './order-from-quote'
+import { checkoutParties, couponCodes, headerTaxRate, orderWriteFromQuote } from './order-from-quote'
 import { PROVIDER_TIMEOUT_MS } from './pay'
 import { readFrozenInput, RECOVERY_BACKOFF_MINUTES, type FrozenInput } from './support'
 
@@ -261,6 +261,7 @@ async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, bas
       where: { id: locked.id },
       data: {
         status: 'COMPLETED', salesOrderId: order.id, completedAt: now, frozenInput: Prisma.DbNull, captureState: toCapture ? 'pending' : null,
+        couponCodes: couponCodes(quote, frozen), // before the invoice below is queued, which reads them
         needsAttentionAt: null, lastErrorCode: null, attentionToldAt: null, nextAttemptAt: null, completeAttempts: 0, // the capture counts its own
       },
     })

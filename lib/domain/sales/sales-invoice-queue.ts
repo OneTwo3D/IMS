@@ -75,9 +75,8 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
       storeCreditForeign: true,
       accountingInvoiceId: true,
       // A webshop order: its first invoice takes the date of the payment and the coupon-discount shape an imported order's would.
-      cartCheckout: { select: { id: true } },
+      cartCheckout: { select: { id: true, couponCodes: true } },
       paidAt: true,
-      discountStr: true,
       // The invoice's document date is the storefront creation day (else the stamp written when the first post went out): an UPDATE keeps it.
       externalCreatedAt: true,
       invoicedAt: true,
@@ -278,8 +277,9 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
           effective: await readCouponDiscountShapeEffective(reader),
           discountAccount: settings.discountAccount,
           hasStoreCredit: Number(so.storeCreditForeign ?? 0) > 0,
-          // The codes of a webshop order are coupons: an order with store credit is not completed, and the quote refuses an unknown kind.
-          coupons: (so.discountStr ?? '').split(',').map((code) => code.trim()).filter(Boolean).map((code) => ({ code, kind: 'DISCOUNT' })),
+          // As priced, from the checkout: `discountStr` can be edited. They are coupons, as an order with store credit is not completed and the
+          // quote refuses an unknown kind; a warranty code is told by the configured list, as the importer tells it.
+          coupons: (so.cartCheckout?.couponCodes ?? []).map((code) => ({ code, kind: 'DISCOUNT' })),
           warrantyCodes: (await readWarrantySettings(reader)).codes,
           lines: so.lines.map((l) => ({
             quantity: Number(l.qty), unitAmount: Number(l.unitPriceForeign), discountAmount: Number(l.discountAmount ?? 0),

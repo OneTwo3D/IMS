@@ -87,7 +87,7 @@ export function checkoutParties(input: FrozenInput): { customerName: string; bil
 }
 
 /** The coupon codes the order was priced with, lower case as the shop writes them: each entered code but the refused ones and the store credit. */
-function couponCodes(quote: CompleteQuote, input: FrozenInput): string[] {
+export function couponCodes(quote: CompleteQuote, input: FrozenInput): string[] {
   const others = new Set([...quote.rejectedCodes, ...quote.credit.applied].map((code) => code.index))
   return input.codes.flatMap((code, index) => (others.has(index) ? [] : [code.trim().toLowerCase()]))
 }
