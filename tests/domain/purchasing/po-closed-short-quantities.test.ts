@@ -218,3 +218,17 @@ test('purchase price variance: quantity is what the line still stands for; a who
   // 8 expected x (10 - 8); against the wholly closed line it would have been (10 - 99)
   assert.deepEqual(report.rows.map((row) => [row.referenceUnitCostBase, row.varianceTotalBase]), [['8', '16']])
 })
+
+test('spend report: a fully closed line with VAT leaves its category at zero, not below it', async () => {
+  const report = await getSpendReport(june, reportDeps({ purchaseOrder: { findMany: async () => [{
+    id: 'po-1', reference: 'PO-1', supplierId: 's1', receivedAt: new Date('2026-06-10T00:00:00.000Z'), supplier,
+    // A 50 + 10 VAT, all closed; B 50 at 0%
+    totalBase: D(110), subtotalBase: D(100),
+    lines: [
+      { qty: D(10), qtyClosedShort: D(10), totalBase: D(50), taxBase: D(10), product },
+      { qty: D(10), qtyClosedShort: D(0), totalBase: D(50), taxBase: D(0), product: { category: { name: 'Other' } } },
+    ],
+  }] } }))
+  assert.deepEqual(report.rows.map((row) => [row.categoryName, row.spendBase]), [['Other', '50'], ['Parts', '0']])
+  assert.equal(report.totals.spendBase, '50')
+})

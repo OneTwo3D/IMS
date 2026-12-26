@@ -2159,6 +2159,8 @@ model PurchaseReturn {
   trackingNumber String?
   /// Who marked the return as shipped (user id).
   shippedById    String?
+  /// What the return still has to report (lib/domain/purchasing/return-reports.ts). Null once written.
+  pendingReports Json?
   createdAt   DateTime  @default(now())
 
   po          PurchaseOrder      @relation(fields: [poId], references: [id])

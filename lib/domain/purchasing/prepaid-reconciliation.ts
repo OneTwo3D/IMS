@@ -9,15 +9,17 @@ import {
 import { purchaseOrderLineKeptQty, purchaseOrderLineOrdinaryLandedQty, type PoLineQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 
 // ---------------------------------------------------------------------------
-// Prepaid PO billed-vs-received reconciliation (audit-C1b)
+// PO billed-vs-received reconciliation (audit-C1b)
 //
 // The three-way-match block (C1) lets a PREPAID supplier be billed up to the
 // ORDERED quantity (the deposit was deliberate) — so prepaid POs lose the
 // billed<=received protection. Prepay/bill 100, receive 90 → 10 units paid for
 // but never arrived, with no signal. This computes, read-time, the per-line
 // billed-vs-received delta for a prepaid PO so the detail page can show a soft
-// reconciliation banner (not a block). Pay-on-receipt POs (which can't over-bill)
-// never surface it.
+// reconciliation banner (not a block). The shortfall is worked out for every
+// supplier: one marked prepaid when it was billed may not be any more, and what
+// it billed and never sent is still owed. A balancing bill is only looked for on
+// a prepaid order. The caller decides from which order status to ask.
 // ---------------------------------------------------------------------------
 
 export type PrepaidReconciliationLine = {
@@ -33,11 +35,11 @@ export type PrepaidReconciliationLine = {
 }
 
 export type PrepaidReconciliationSummary = {
-  /** True only for prepaid suppliers (the banner is suppressed otherwise). */
+  /** Whether the supplier is marked prepaid now. */
   isPrepaidSupplier: boolean
   /** A line is billed for more than received — prepaid but not arrived. */
   hasShortfall: boolean
-  /** A line received more than billed — a balancing bill is still due. */
+  /** Prepaid only: a line received more than billed — a balancing bill is still due. */
   hasUnderBilled: boolean
   totalShortfallQty: string
   totalShortfallValueBase: string
@@ -67,16 +69,6 @@ export function computePrepaidReconciliation(input: {
   lines: PoLineInput[]
   invoices: InvoiceInput[]
 }): PrepaidReconciliationSummary {
-  const empty: PrepaidReconciliationSummary = {
-    isPrepaidSupplier: input.isPrepaidSupplier,
-    hasShortfall: false,
-    hasUnderBilled: false,
-    totalShortfallQty: '0',
-    totalShortfallValueBase: '0',
-    lines: [],
-  }
-  if (!input.isPrepaidSupplier) return empty
-
   // Sum billed quantity + value per PO line across all invoices.
   const billedByLine = new Map<string, { qty: ReturnType<typeof toDecimal>; valueBase: ReturnType<typeof toDecimal> }>()
   for (const invoice of input.invoices) {
@@ -110,7 +102,7 @@ export function computePrepaidReconciliation(input: {
     // was billed, so it nets returns: returned goods don't need billing. Using
     // ever-received here would wrongly flag "final bill due" for returned goods.
     const netKept = purchaseOrderLineKeptQty({ ...poLine, qtyReceived: toDecimal(poLine.qtyReceived), qtyReturned: toDecimal(poLine.qtyReturned) })
-    if (subtractMoney(netKept, billed.qty).gt(QTY_EPSILON)) hasUnderBilled = true
+    if (input.isPrepaidSupplier && subtractMoney(netKept, billed.qty).gt(QTY_EPSILON)) hasUnderBilled = true
     if (shortfall.lte(QTY_EPSILON)) continue
 
     // billed.qty > 0 is guaranteed by the early-continue above.
@@ -130,7 +122,7 @@ export function computePrepaidReconciliation(input: {
   }
 
   return {
-    isPrepaidSupplier: true,
+    isPrepaidSupplier: input.isPrepaidSupplier,
     hasShortfall: lines.length > 0,
     hasUnderBilled,
     totalShortfallQty: roundQuantity(totalShortfallQty, 4).toString(),

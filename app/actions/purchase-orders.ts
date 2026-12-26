@@ -54,6 +54,7 @@ import { accountingPayloadKey } from '@/lib/accounting/payload-key'
 import { multiComponentTaxRateNames } from '@/lib/accounting/multi-component-warning'
 import { enqueueStockSync } from '@/lib/shopping'
 import { returnCreditNotice } from '@/lib/domain/purchasing/return-credit-notice'
+import { repeatedReturnAnswer, writePendingReturnReports } from '@/lib/domain/purchasing/return-reports'
 import { allocateBackordersForProducts } from '@/lib/fulfillment/backorder-allocator'
 import { reconcilePegsForPoLineRewrite, recordPegsRemovedWithLines } from '@/lib/domain/sales/peg-service'
 import { createCostLayer } from '@/lib/cost-layers'
@@ -221,7 +222,6 @@ import { sumReceiptQtyByPoLine } from '@/lib/domain/purchasing/receipt-quantitie
 import { billNetPayableBase, billNetPayableForeign } from '@/lib/domain/purchasing/bill-net-payable'
 import {
   finishPurchaseReturn,
-  logReturnCreditWarnings,
   matchPurchaseReturnSubmit,
   PURCHASE_RETURN_KEY_REUSED_MESSAGE,
   PURCHASE_RETURN_TX_OPTIONS,
@@ -3989,7 +3989,8 @@ export async function returnPurchaseOrder(
       const earlier = await matchPurchaseReturnSubmit(db, idempotencyKey, content)
       if (earlier === 'same') {
         await repeatPurchaseReturnStockFollowUps(db, idempotencyKey)
-        return { success: true }
+        // What the first attempt did not get to say, if it stopped after its commit.
+        return repeatedReturnAnswer(await writePendingReturnReports({ idempotencyKey }))
       }
       if (earlier === 'other') return { success: false, error: PURCHASE_RETURN_KEY_REUSED_MESSAGE }
     }
@@ -4044,7 +4045,7 @@ export async function returnPurchaseOrder(
 
     revalidatePath('/purchase-orders')
     revalidatePath(`/purchase-orders/${id}`)
-    await finishPurchaseReturn({ po, lines: linesWithQty, reason, booked, chartConnector: accountingSettings.connector, outcome: storedOutcome })
+    await finishPurchaseReturn({ po, lines: linesWithQty, reason, booked, outcome: storedOutcome })
 
     return { success: true, notice: returnCreditNotice(booked) ?? undefined }
   } catch (e) {
@@ -4059,7 +4060,7 @@ export async function returnPurchaseOrder(
       const earlier = await matchPurchaseReturnSubmit(db, idempotencyKey, { poId: id, lines: returnLines.filter((rl) => rl.qtyReturned > 0), reason, notes, outcome: storedOutcome })
       if (earlier === 'same') {
         await repeatPurchaseReturnStockFollowUps(db, idempotencyKey)
-        return { success: true }
+        return repeatedReturnAnswer(await writePendingReturnReports({ idempotencyKey }))
       }
       if (earlier === 'other') return { success: false, error: PURCHASE_RETURN_KEY_REUSED_MESSAGE }
     }
@@ -4093,10 +4094,8 @@ export async function convertReplacementToCredit(poId: string, returnId: string,
     )
     revalidatePath('/purchase-orders')
     revalidatePath(`/purchase-orders/${input.poId}`)
-    if (done.converted) {
-      await reportPurchaseFxVarianceNotQueued(input.poId, done.po.reference, done.billFx)
-      await logReturnCreditWarnings(done.po, done.credit)
-    }
+    // What this conversion has to report; on a repeat, what the first attempt did not get to.
+    const reported = await writePendingReturnReports({ id: input.returnId })
     // What is still coming changed, which the shop's stock figures follow. A repeat asks again: the first request may have
     // stopped before it did.
     try {
@@ -4104,7 +4103,7 @@ export async function convertReplacementToCredit(poId: string, returnId: string,
     } catch (syncError) {
       console.error(syncError)
     }
-    if (!done.converted) return { success: true }
+    if (!done.converted) return repeatedReturnAnswer(reported)
     return { success: true, notice: returnCreditNotice(done.credit) ?? undefined }
   } catch (e) {
     if (e instanceof ReplacementConversionRefusal || e instanceof PendingDocumentDeletionError) return { success: false, error: e.message }

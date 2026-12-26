@@ -265,7 +265,7 @@ These reports, **Purchase Statistics** (page, data and the `po_*` CSV exports) a
 | **Open POs** | Purchase orders not fully received, including expected dates, overdue flag, outstanding quantity/value, supplier, and days since sent. Outstanding is ordered less arrived (received, or booked in by the warehouse stock sync); a supplier return does not change it. |
 | **Supplier Performance** | On-time delivery, received-versus-ordered quantity variance, actual lead time, and supplier-level performance. |
 | **Purchase Price Variance** | Actual received cost compared with the prior received PO line for the same supplier/SKU. |
-| **Spend** | Received purchase-order spend by supplier, category, and month. |
+| **Spend** | Received purchase-order spend by supplier, category, and month. Each order's total is shared between categories by each line's value including VAT. |
 | **Lead Times** | Actual receipt lead-time distribution and P50/P95 metrics that feed reorder planning when supplier lead time is missing. |
 
 **Orders waiting for a supplier replacement.** An order that had all its ordered units and now shows **Partially Received** only because a [replacement](purchasing.md#asking-the-supplier-for-a-replacement) is awaited stays in **Spend** and **Purchase Price Variance**, with the same figures as before the return. An order with ordered units still to come is not in either report.

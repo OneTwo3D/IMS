@@ -829,20 +829,22 @@ export async function getSpendReport(
   for (const order of orders) {
     const receivedAt = order.receivedAt ?? generatedAt
     const periodKey = monthKey(receivedAt)
-    const lineTotal = order.lines.reduce((total, line) => total.add(toDecimal(line.totalBase)), new Prisma.Decimal(0))
+    // Each line's value with its VAT: the closed value below is taken off the same figure, so no category can go below zero.
+    const gross = (line: SpendPurchaseOrderRow['lines'][number]): Prisma.Decimal => toDecimal(line.totalBase).add(toDecimal(line.taxBase ?? 0))
+    const grossTotal = order.lines.reduce((total, line) => total.add(gross(line)), new Prisma.Decimal(0))
     const discountFactor = headerDiscountFactorForPo(order as Parameters<typeof headerDiscountFactorForPo>[0])
     const closedValue = (line: SpendPurchaseOrderRow['lines'][number]): Prisma.Decimal => {
       const closed = toDecimal(line.qtyClosedShort)
       const ordered = toDecimal(line.qty)
       if (closed.lte(0) || ordered.lte(0)) return new Prisma.Decimal(0)
-      return toDecimal(line.totalBase).add(toDecimal(line.taxBase)).mul(discountFactor).mul(closed).div(ordered)
+      return gross(line).mul(discountFactor).mul(closed).div(ordered)
     }
     closedValueBase = order.lines.reduce((total, line) => total.add(closedValue(line)), closedValueBase)
     const allocationRows = order.lines.length === 0
       ? [{ categoryName: 'Uncategorised', amount: toDecimal(order.totalBase) }]
       : order.lines.map((line) => {
-        const share = lineTotal.gt(0)
-          ? toDecimal(line.totalBase).div(lineTotal)
+        const share = grossTotal.gt(0)
+          ? gross(line).div(grossTotal)
           : new Prisma.Decimal(1).div(order.lines.length)
         return {
           categoryName: line.product.category?.name ?? 'Uncategorised',
@@ -874,7 +876,7 @@ export async function getSpendReport(
     spendBase: moneyString(spendBase, baseCurrency),
     poCount: String(orders.length),
   }, [
-    'Spend totals are reconciled to SUM(PurchaseOrder.totalBase) for POs with receivedAt in the period and a received terminal status, or received in full and now waiting only for a supplier replacement; category rows allocate each PO total across line categories by line totalBase share.',
+    'Spend totals are reconciled to SUM(PurchaseOrder.totalBase) for POs with receivedAt in the period and a received terminal status, or received in full and now waiting only for a supplier replacement; category rows allocate each PO total across line categories by each line\'s share of the value including VAT.',
     ...(closedValueBase.gt(0) ? ['Less the goods value, with its VAT, of units closed as never arriving.'] : []),
   ], options.paginate !== false)
 }

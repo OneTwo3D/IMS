@@ -16,6 +16,7 @@ import {
   runPurchaseReturnStockFollowUps,
   type BookedPurchaseReturn,
 } from '@/lib/domain/purchasing/purchase-return'
+import { writePendingReturnReports } from '@/lib/domain/purchasing/return-reports'
 import { loadReturnableQty } from '@/lib/domain/purchasing/supplier-return-limits'
 import { assertRequestIdUnusedElsewhere, requestIdConflict } from '@/lib/mobile/committed'
 import type { SupplierReturnOutcomeName, SupplierReturnSource } from '@/lib/mobile/dto'
@@ -112,7 +113,10 @@ async function matchSupplierReturn(
 
 async function answerCommitted(input: SupplierReturnInput, done: CommittedReturn, writesAllowed: boolean): Promise<SupplierReturnAnswer> {
   // The first attempt may have stopped between its commit and here.
-  if (writesAllowed) await runPurchaseReturnStockFollowUps(done)
+  if (writesAllowed) {
+    await runPurchaseReturnStockFollowUps(done)
+    await writePendingReturnReports({ id: done.returnId })
+  }
   return { requestId: input.requestId, reference: done.reference }
 }
 
@@ -225,7 +229,7 @@ export async function returnToSupplierFromScanner(input: SupplierReturnInput, us
   const { booked, reason } = outcome
   // The return is committed: a report or warning that fails must not tell the scanner it was not booked.
   try {
-    await finishPurchaseReturn({ po, lines, reason, booked, chartConnector: accountingSettings.connector, bookingLogged: true, outcome: input.outcome })
+    await finishPurchaseReturn({ po, lines, reason, booked, bookingLogged: true, outcome: input.outcome })
   } catch (error) {
     console.error('[mobile-api] supplier return follow-up failed', error instanceof Error ? error.name : typeof error)
   }

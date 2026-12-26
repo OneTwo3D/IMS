@@ -317,6 +317,24 @@ test('a supplier DOES read its own RFQ — the ownership check is not a blanket 
   assert.equal(detail.po.reference, 'PO-0001')
 })
 
+// A server action's argument types are not enforced: a browser can send an object, which Prisma takes as a filter.
+// `{ not: 'x' }` as the order id matched the supplier's own RFQ and then the lines of EVERY order, and the refusal
+// message named the other suppliers' products.
+for (const id of [{ not: 'x' }, { startsWith: '' }, { in: ['po-1', 'po-2'] }, ['po-1'], '', null, undefined]) {
+  test(`the supplier portal refuses ${JSON.stringify(id)} as an id, reading nothing`, async () => {
+    resetSession()
+    const portal = await import('@/app/actions/supplier-portal')
+    const quote = {
+      lines: [{ lineId: 'line-1', unitPrice: 1, qty: 1 }], supplierRef: 'Q-1', expectedDelivery: '', shippingCost: 0, shippingMethod: '',
+    }
+    recorder.reset()
+    assert.equal(await portal.getSupplierRfqDetail(id as never), null)
+    assert.deepEqual(await portal.submitSupplierQuote(id as never, quote), { success: false, error: 'RFQ not found or not accessible' })
+    assert.deepEqual(await portal.submitProductEdit(id as never, { name: 'New name' }), { success: false, error: 'Product not accessible' })
+    recorder.assertNoReads('a supplier sending something other than an id')
+  })
+}
+
 test('a session claiming SUPPLIER with no supplierId bound reads nothing', async () => {
   // Fail closed on a half-provisioned supplier account rather than falling back
   // to an unfiltered query.
