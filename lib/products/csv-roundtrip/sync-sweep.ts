@@ -52,9 +52,10 @@ async function inBatches<T>(items: readonly T[], limit: number, worker: (item: T
 export async function runProductSyncSweep(options: { limit?: number } = {}): Promise<ProductSyncSweepResult> {
   const limit = Math.max(1, Math.min(options.limit ?? PRODUCT_SYNC_SWEEP_BATCH, PRODUCT_SYNC_SWEEP_BATCH))
 
+  // MATERIALIZED: the marks are picked once. Written as `IN (SELECT ... LIMIT)`, a nested-loop plan may run the subquery
+  // again for every row, each run skipping what this statement has already updated, and so claim more than the limit.
   const claimed = await db.$queryRaw<ClaimedMark[]>(Prisma.sql`
-    UPDATE "product_sync_marks" SET "claimedAt" = now(), "attempts" = "attempts" + 1
-    WHERE "productId" IN (
+    WITH due AS MATERIALIZED (
       SELECT "productId" FROM "product_sync_marks"
       WHERE "attempts" < ${PRODUCT_SYNC_MAX_ATTEMPTS}
         AND ("claimedAt" IS NULL OR "claimedAt" < now() - make_interval(mins => ${PRODUCT_SYNC_CLAIM_LEASE_MINUTES}))
@@ -62,6 +63,8 @@ export async function runProductSyncSweep(options: { limit?: number } = {}): Pro
       LIMIT ${limit}
       FOR UPDATE SKIP LOCKED
     )
+    UPDATE "product_sync_marks" SET "claimedAt" = now(), "attempts" = "attempts" + 1
+    WHERE "productId" IN (SELECT "productId" FROM due)
     RETURNING "productId", "storefrontPending", "warehousePending", "updatedAt"
   `)
 
