@@ -27,7 +27,7 @@ async function tellAdmins(tx: Prisma.TransactionClient, admins: { id: string }[]
  * notices are written in one transaction, so two runs tell once, and a flag is marked only when every active administrator has its notice.
  * Without an active administrator nothing is written. Whoever changes a flag's code empties the mark.
  */
-export async function tellOfFlaggedCheckouts(now: Date, limit: number, each: <T extends { id: string }>(rows: T[], handle: (row: T) => Promise<void>) => Promise<void>): Promise<void> {
+export async function tellOfFlaggedCheckouts(now: Date, limit: number, each: <T extends { id: string }>(rows: T[], handle: (row: T) => Promise<void>) => Promise<void>, noAdmin: () => void = () => {}): Promise<void> {
   const untold = await db.cartCheckout.findMany({
     where: { needsAttentionAt: { not: null }, attentionToldAt: null, settledByHandAt: null },
     orderBy: [{ needsAttentionAt: 'asc' }, { id: 'asc' }],
@@ -36,9 +36,9 @@ export async function tellOfFlaggedCheckouts(now: Date, limit: number, each: <T 
   })
   await each(untold, (row) => db.$transaction(async (tx) => {
     const admins = await activeAdmins(tx)
-    if (admins.length === 0) return
+    if (admins.length === 0) return noAdmin()
     const taken = await tx.cartCheckout.updateMany({
-      where: { id: row.id, needsAttentionAt: { not: null }, attentionToldAt: null, lastErrorCode: row.lastErrorCode },
+      where: { id: row.id, needsAttentionAt: { not: null }, attentionToldAt: null, settledByHandAt: null, lastErrorCode: row.lastErrorCode },
       data: { attentionToldAt: now },
     })
     if (taken.count !== 1) return
@@ -63,7 +63,7 @@ async function lockReference(tx: Prisma.TransactionClient, key: string) {
  * The notice, once: not where staff were told, or where a checkout has the reference by now. The entry that they were told and the notices are
  * one transaction; without an active administrator neither is written.
  */
-async function tellOfUnknownReference(key: string): Promise<void> {
+async function tellOfUnknownReference(key: string, noAdmin: () => void = () => {}): Promise<void> {
   await db.$transaction(async (tx) => {
     await lockReference(tx, key)
     const about = { entityType: 'SYSTEM' as const, entityId: key }
@@ -73,7 +73,7 @@ async function tellOfUnknownReference(key: string): Promise<void> {
     const said = first.metadata as unknown as UnknownPayment
     if ((await tx.cartCheckout.count({ where: { paymentReference: said.reference, paymentProvider: said.provider } })) > 0) return
     const admins = await activeAdmins(tx)
-    if (admins.length === 0) return
+    if (admins.length === 0) return noAdmin()
     await logActivityInTransaction(tx, {
       userId: null, ...about, action: TOLD, tag: 'sales', level: 'WARNING',
       description: `Staff were told of a webshop payment that no checkout holds: reference ${said.reference}.`,
@@ -114,7 +114,7 @@ export async function noteUnknownPayment(payment: UnknownPayment, now: Date): Pr
 }
 
 /** For the job: the entries of the last seven days that are old enough, not told and still unknown, the oldest first. */
-export async function tellOfUnknownReferences(now: Date, limit: number, each: <T extends { id: string }>(rows: T[], handle: (row: T) => Promise<void>) => Promise<void>): Promise<void> {
+export async function tellOfUnknownReferences(now: Date, limit: number, each: <T extends { id: string }>(rows: T[], handle: (row: T) => Promise<void>) => Promise<void>, noAdmin: () => void = () => {}): Promise<void> {
   const oldest = new Date(now.getTime() - UNKNOWN_REFERENCE_KEPT_DAYS * 24 * 60 * 60_000)
   const newest = new Date(now.getTime() - UNKNOWN_REFERENCE_WAIT_MINUTES * 60_000)
   const due = await db.$queryRaw<{ id: string }[]>`
@@ -124,5 +124,5 @@ export async function tellOfUnknownReferences(now: Date, limit: number, each: <T
       AND NOT EXISTS (SELECT 1 FROM "activity_logs" t WHERE t."entityType" = 'SYSTEM' AND t."entityId" = a."entityId" AND t."action" = ${TOLD})
       AND NOT EXISTS (SELECT 1 FROM "cart_checkouts" c WHERE c."payment_reference" = a."metadata" ->> 'reference' AND c."payment_provider" = a."metadata" ->> 'provider')
     ORDER BY a."createdAt" LIMIT ${limit}`
-  await each(due, (row) => tellOfUnknownReference(row.id))
+  await each(due, (row) => tellOfUnknownReference(row.id, noAdmin))
 }

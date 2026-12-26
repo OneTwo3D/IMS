@@ -228,7 +228,9 @@ test('completing a checkout', { skip }, async (t) => {
     assert.deepEqual([asked, ...await flagOf(cancelled.id), await receipts(cancelled.order.id)], [0, 'pending', 'order_cancelled', now.getTime(), 0])
   })
 
-  await t.test('a flag set while the provider was asked is kept, and reversed money gets no receipt', async () => {
+  await t.test('a flag set while the provider was asked is kept, and reversed money gets no receipt', async (tt) => {
+    const logged = tt.mock.method(console, 'error', () => {})
+    const hidden: string[] = []
     const at = new Date('2026-12-01T00:00:00Z')
     for (const [code, answer, state, written] of [
       ['payment_reversed', AS_ASKED, 'captured', 0],
@@ -241,7 +243,67 @@ test('completing a checkout', { skip }, async (t) => {
       const flag = () => db.cartCheckout.update({ where: { id: c.id }, data: { needsAttentionAt: at, lastErrorCode: code } })
       await capture(c.id, answering(answer, flag))
       assert.deepEqual([...await flagOf(c.id), await receipts(c.order.id)], [state, code, at.getTime(), written], `${code} ${state}`)
+      const also = state === 'failed' ? 'capture_failed' : code === 'payment_reversed' && 'amount' in answer && answer.amount === '1.00' ? 'payment_mismatch' : null
+      if (also) hidden.push(`[cart] checkout ${c.id} stays flagged ${code}; also: ${also}`)
     }
+    assert.equal(hidden.length, 2)
+    assert.deepEqual(logged.mock.calls.map((call) => call.arguments.join(' ')), hidden)
+  })
+
+  /** Holds the checkout's row with `data` written, starts `behind`, and commits once it waits for the row. */
+  async function behindRow<T>(id: string, data: object, behind: () => Promise<T>): Promise<T> {
+    let started!: Promise<T>
+    await db.$transaction(async (tx) => {
+      await tx.cartCheckout.update({ where: { id }, data })
+      started = behind()
+      for (let i = 0; ; i++) {
+        const [found] = await db.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS "n" FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`
+        if (found!.n > 0) break
+        assert.ok(i < 200, 'nothing waited for the row')
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+    }, { maxWait: 10_000, timeout: 20_000 })
+    return started
+  }
+
+  await t.test('the flag of a cancelled order is set only on the flag as it was read, and what a held one hides is logged', async (tt) => {
+    const logged = tt.mock.method(console, 'error', () => {})
+    const at = new Date('2026-12-01T00:00:00Z')
+    for (const code of ['duplicate_payment', 'order_cancelled'] as const) {
+      const c = await uncaptured()
+      await db.salesOrder.update({ where: { id: c.order.id }, data: { status: 'CANCELLED' } })
+      // Another call flags between this one's reading and its writing.
+      const result = await behindRow(c.id, { needsAttentionAt: at, lastErrorCode: code, attentionToldAt: at }, () => capture(c.id))
+      assert.deepEqual(result, { result: 'skipped', reason: 'order_cancelled' })
+      assert.deepEqual([...await flagOf(c.id), (await row(c.id)).attentionToldAt?.getTime()], ['pending', code, at.getTime(), at.getTime()], code)
+      const lines = logged.mock.calls.map((call) => call.arguments.join(' '))
+      assert.deepEqual(lines, [`[cart] checkout ${(logged.mock.calls[0]!.arguments[0] as string).split(' ')[2]} stays flagged duplicate_payment; also: order_cancelled`], code)
+    }
+  })
+
+  await t.test('at most one failure is counted in each backoff period: calls inside it try, and do not use up the tries', async (tt) => {
+    tt.mock.method(console, 'error', () => {})
+    const c = await paid({ products: [await item()] })
+    const total = c.quote.amountDue
+    await db.cartCheckout.update({ where: { id: c.id }, data: { frozenQuote: { ...c.quote, amountDue: '999.00' } as never } })
+    const now = new Date()
+    const at = (minutes: number) => new Date(now.getTime() + minutes * 60_000)
+    const attempts = async () => [(await row(c.id)).completeAttempts, ((await row(c.id)).nextAttemptAt!.getTime() - now.getTime()) / 60_000]
+    for (const minutes of [0, 0, 1, 4]) assert.equal((await completeCheckout(c.id, at(minutes), { provider: null })).ok, false)
+    assert.deepEqual(await attempts(), [1, 5])
+    // Calls at once are one failure too.
+    await Promise.all([1, 2, 3].map(() => completeCheckout(c.id, at(5), { provider: null })))
+    assert.deepEqual(await attempts(), [2, 15])
+    // The job's claim sets a time to come before it calls: its own failure counts, another caller's does not.
+    const claimed = at(17)
+    await db.cartCheckout.update({ where: { id: c.id }, data: { nextAttemptAt: claimed } })
+    await completeCheckout(c.id, at(15), { provider: null })
+    assert.deepEqual(await attempts(), [2, 17])
+    await completeCheckout(c.id, at(15), { provider: null, claimed })
+    assert.deepEqual(await attempts(), [3, 35])
+    // Inside the period a call still does its work.
+    await db.cartCheckout.update({ where: { id: c.id }, data: { frozenQuote: { ...c.quote, amountDue: total } as never } })
+    assert.equal((await completeCheckout(c.id, at(16), { provider: null })).ok, true)
   })
 
   await t.test('captured money that gets no receipt is flagged: the paid date gone, a receipt there, another amount or currency', async () => {
@@ -350,8 +412,8 @@ test('completing a checkout', { skip }, async (t) => {
     // A total the lines cannot add up to: the invoice refuses, and the order goes with it.
     await db.cartCheckout.update({ where: { id: c.id }, data: { frozenQuote: { ...c.quote, amountDue: '999.00' } as never } })
     const rows = await written()
+    let now = new Date()
     for (const [attempt, minutes] of [[1, 5], [2, 10]] as const) {
-      const now = new Date()
       const fake = provider()
       const logged = tt.mock.method(console, 'error', () => {})
       const result = await completeCheckout(c.id, now, { provider: fake })
@@ -364,6 +426,7 @@ test('completing a checkout', { skip }, async (t) => {
       assert.equal(after.nextAttemptAt!.getTime() - now.getTime(), minutes * 60_000)
       assert.equal(fake.calls(), 0)
       assert.deepEqual(await written(), rows)
+      now = after.nextAttemptAt!
     }
     assert.equal((await db.cart.findUniqueOrThrow({ where: { id: c.cart.id } })).status, 'ACTIVE')
   })
@@ -435,7 +498,7 @@ test('completing a checkout', { skip }, async (t) => {
     const rows = await written()
     for (const [c, code] of [[erased, 'customer_erased'], [unreadable, 'frozen_input_unreadable']] as const) {
       const first = new Date()
-      for (const [attempt, now] of [[1, first], [2, new Date(first.getTime() + 60_000)]] as const) {
+      for (const [attempt, now] of [[1, first], [2, new Date(first.getTime() + 5 * 60_000)]] as const) {
         assert.equal((await completeCheckout(c.id, now, { provider: null })).ok, false)
         const after = await row(c.id)
         assert.deepEqual([after.status, after.lastErrorCode, after.needsAttentionAt?.getTime(), after.completeAttempts], ['PAID', code, first.getTime(), attempt], code)

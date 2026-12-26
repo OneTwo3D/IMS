@@ -8,9 +8,10 @@ import { lockCart, lockCartForPayment, type CartOwner } from '../basket/service'
 import { resolvePaymentProvider, type PaymentProvider } from '../providers/payment'
 import { PAYMENT_STATES, type PaymentState } from '../providers/payment-states'
 import type { CompleteQuote, Money } from '../quote/types'
+import type { CheckoutCode } from './codes'
 import { checkoutInQuestion, endCheckout, lockLiveCheckouts, MONEY_IN_QUESTION } from './holds'
 import { noteUnknownPayment } from './staff-notices'
-import { frozenInputOf } from './support'
+import { frozenInputOf, RECOVERY_MIN_AGE_MINUTES } from './support'
 
 /**
  * PAYING A CHECKOUT (docs/cart-engine.md, "Payment"). The status is moved to PAYMENT_PENDING and committed, the provider is asked outside any
@@ -129,7 +130,7 @@ async function move(tx: Prisma.TransactionClient, id: string, from: CartCheckout
 }
 
 /** For staff: the first instant is kept, the code is the newest, but a second payment stays one. An equal report writes nothing. */
-async function flag(tx: Prisma.TransactionClient, row: Row, code: 'payment_mismatch' | 'payment_reversed' | 'duplicate_payment' | 'payment_unclear', now: Date) {
+async function flag(tx: Prisma.TransactionClient, row: Row, code: Extract<CheckoutCode, 'payment_mismatch' | 'payment_reversed' | 'duplicate_payment' | 'payment_unclear'>, now: Date) {
   if (secondPayment(row) || (underReview(row) && row.lastErrorCode === code)) return
   await tx.cartCheckout.update({ where: { id: row.id }, data: { needsAttentionAt: row.needsAttentionAt ?? now, lastErrorCode: code, attentionToldAt: null } })
 }
@@ -152,6 +153,32 @@ function settled(row: Row) {
   return row.lastErrorCode === 'provider_unreachable' ? { lastErrorCode: null } : {}
 }
 
+/** An amount and currency the provider has said of a checkout that was flagged for it: what staff dealt with is known from these. */
+const REPORTED = 'cart_payment_reported'
+const AFTER_DEALT_WITH = 'cart_payment_after_dealt_with'
+
+const sameAmount = (a: unknown, b: Money) =>
+  typeof a === 'string' && /^\d+(\.\d+)?$/.test(a) && /^\d+(\.\d+)?$/.test(b) ? toDecimal(a).eq(toDecimal(b)) : a === b
+
+/** Whether an entry of one of the actions holds this amount and currency, as decimals: '12.0' is '12.00'. */
+async function saidBefore(tx: Prisma.TransactionClient, checkoutId: string, actions: string[], report: Report): Promise<boolean> {
+  const entries = await tx.activityLog.findMany({ where: { entityType: 'SYSTEM', entityId: checkoutId, action: { in: actions } }, select: { metadata: true } })
+  return entries.some(({ metadata }) => {
+    const said = (metadata ?? {}) as { amount?: unknown; currency?: unknown }
+    return said.currency === report.currency && sameAmount(said.amount, report.amount)
+  })
+}
+
+/** Kept with a money flag, once for each amount: the flag and its code are emptied when staff deal with it, and a repeat must still be known. */
+async function noteReported(tx: Prisma.TransactionClient, row: Row, report: Report) {
+  if (await saidBefore(tx, row.id, [REPORTED], report)) return
+  await logActivityInTransaction(tx, {
+    userId: null, entityType: 'SYSTEM', entityId: row.id, action: REPORTED, tag: 'sales', level: 'INFO',
+    description: `Webshop checkout ${row.id}: the payment provider reported an authorised payment of ${report.amount} ${report.currency}, which is for staff to check.`,
+    metadata: { checkoutId: row.id, provider: row.paymentProvider, reference: row.paymentReference, amount: report.amount, currency: report.currency },
+  })
+}
+
 /**
  * Staff dealt with the payment of this checkout outside the IMS (`settled_by_hand_at`): nothing of it is changed any more, and the same payment said
  * again is no news. Money that was not said before (another amount or currency, or money where none had been taken) is written to the activity log,
@@ -159,15 +186,12 @@ function settled(row: Row) {
  */
 async function noteAfterSettled(tx: Prisma.TransactionClient, row: Row, report: Report) {
   if (report.state !== 'authorised' || (row.paidAt !== null && sameMoney(row, report))) return
-  const about = { entityType: 'SYSTEM' as const, entityId: row.id, action: 'cart_payment_after_dealt_with' }
-  const written = await tx.activityLog.count({
-    where: { ...about, AND: [{ metadata: { path: ['amount'], equals: report.amount } }, { metadata: { path: ['currency'], equals: report.currency } }] },
-  })
-  if (written > 0) return
+  if (await saidBefore(tx, row.id, [REPORTED, AFTER_DEALT_WITH], report)) return
+  const at = `${row.paymentProvider ?? 'unknown'}, reference ${row.paymentReference ?? 'unknown'}`
   await logActivityInTransaction(tx, {
-    userId: null, ...about, tag: 'sales', level: 'WARNING',
-    description: `Webshop checkout ${row.id}: after staff dealt with its payment, the payment provider reports an authorised payment of ${report.amount} ${report.currency}. Nothing was changed. Check it at the payment provider.`,
-    metadata: { checkoutId: row.id, state: report.state, amount: report.amount, currency: report.currency },
+    userId: null, entityType: 'SYSTEM', entityId: row.id, action: AFTER_DEALT_WITH, tag: 'sales', level: 'WARNING',
+    description: `Webshop checkout ${row.id}: after staff dealt with its payment, the payment provider (${at}) reports an authorised payment of ${report.amount} ${report.currency}. Nothing was changed. Check it at the payment provider.`,
+    metadata: { checkoutId: row.id, provider: row.paymentProvider, reference: row.paymentReference, state: report.state, amount: report.amount, currency: report.currency },
   })
 }
 
@@ -175,21 +199,24 @@ async function noteAfterSettled(tx: Prisma.TransactionClient, row: Row, report: 
  * Money for a checkout that had ended without an order (FAILED, EXPIRED, CANCELLED): it becomes PAID, unless its basket has moved on, where a second
  * order would follow. A STARTED checkout of the basket makes way. What was priced is rebuilt from the basket at the same version only.
  */
-async function takeLateMoney(tx: Prisma.TransactionClient, row: Row, now: Date) {
+async function takeLateMoney(tx: Prisma.TransactionClient, row: Row, report: Report, now: Date) {
   // Once a second payment, it is staff's to refund: a repeated report must not turn it into an order behind their back.
   if (secondPayment(row)) return
   const cart = row.cartId === null ? null : await lockCartForPayment(tx, row.cartId)
   if (cart) {
     const others = (await lockLiveCheckouts(tx, cart.id)).filter((other) => other.id !== row.id)
-    if (cart.status === 'CONVERTED' || others.some((other) => other.status !== 'STARTED')) return flag(tx, row, 'duplicate_payment', now)
+    if (cart.status === 'CONVERTED' || others.some((other) => other.status !== 'STARTED')) {
+      await noteReported(tx, row, report)
+      return flag(tx, row, 'duplicate_payment', now)
+    }
     for (const other of others) await end(tx, other.id, 'STARTED', 'CANCELLED')
   }
   const rebuilt = cart && cart.status === 'ACTIVE' && cart.version === row.cartVersion
     ? frozenInputOf(cart, new Date((row.frozenQuote as unknown as CompleteQuote).pricedAt))
     : null
   await move(tx, row.id, row.status, {
-    status: 'PAID', paidAt: now, ...settled(row),
-    ...(rebuilt ? { frozenInput: rebuilt } : { needsAttentionAt: row.needsAttentionAt ?? now, lastErrorCode: 'input_gone', attentionToldAt: null }),
+    status: 'PAID', paidAt: now, nextAttemptAt: null, ...settled(row),
+    ...(rebuilt ? { frozenInput: rebuilt } : { needsAttentionAt: row.needsAttentionAt ?? now, lastErrorCode: 'input_gone' satisfies CheckoutCode, attentionToldAt: null }),
   })
 }
 
@@ -197,7 +224,10 @@ async function takeLateMoney(tx: Prisma.TransactionClient, row: Row, now: Date) 
 async function apply(tx: Prisma.TransactionClient, row: Row, report: Report, now: Date): Promise<void> {
   if (row.settledByHandAt !== null) return noteAfterSettled(tx, row, report)
   // A state nobody knows never comes here. Money is judged where it is said to be taken: a failed or unfinished payment may answer 0.
-  if (report.state === 'authorised' && !sameMoney(row, report)) return flag(tx, row, 'payment_mismatch', now)
+  if (report.state === 'authorised' && !sameMoney(row, report)) {
+    await noteReported(tx, row, report)
+    return flag(tx, row, 'payment_mismatch', now)
+  }
   const paid = row.status === 'PAID' || row.status === 'COMPLETED' // by the status, never by the order: an order can be deleted
   if (paid) {
     if (report.state === 'failed') await flag(tx, row, 'payment_reversed', now)
@@ -205,7 +235,7 @@ async function apply(tx: Prisma.TransactionClient, row: Row, report: Report, now
   }
   if (report.state === 'pending') return
   if (row.status === 'PAYMENT_PENDING') {
-    if (report.state === 'authorised') return move(tx, row.id, 'PAYMENT_PENDING', { status: 'PAID', paidAt: now, ...settled(row) })
+    if (report.state === 'authorised') return move(tx, row.id, 'PAYMENT_PENDING', { status: 'PAID', paidAt: now, nextAttemptAt: null, ...settled(row) })
     if (report.state !== 'failed') return
     await end(tx, row.id, 'PAYMENT_PENDING', 'FAILED')
     const left = settled(row)
@@ -214,7 +244,7 @@ async function apply(tx: Prisma.TransactionClient, row: Row, report: Report, now
   }
   // STARTED has no reference and no payment under way.
   if (row.status === 'STARTED') return
-  if (report.state === 'authorised') return takeLateMoney(tx, row, now)
+  if (report.state === 'authorised') return takeLateMoney(tx, row, report, now)
   // An ended one that failed: nothing to change, except that an unconfirmed payment is now known not to have been taken.
   if (report.state === 'failed' && unclear(row)) await tx.cartCheckout.update({ where: { id: row.id }, data: settled(row) })
 }
@@ -276,7 +306,7 @@ async function askAndApply({ provider, row, returnUrl, hint, now, timeoutMs = PR
     ? await ask(() => provider.start({ checkoutId: row.id, amount: (row.frozenQuote as unknown as CompleteQuote).amountDue, currency: row.currency, returnUrl, hint }))
     : await ask(async () => ({ ...(await provider.status(row.paymentReference!)), reference: row.paymentReference! }))
   if (!said) {
-    await db.cartCheckout.updateMany({ where: { id: row.id, status: 'PAYMENT_PENDING', needsAttentionAt: null, settledByHandAt: null }, data: { lastErrorCode: 'provider_unreachable' } })
+    await db.cartCheckout.updateMany({ where: { id: row.id, status: 'PAYMENT_PENDING', needsAttentionAt: null, settledByHandAt: null }, data: { lastErrorCode: 'provider_unreachable' satisfies CheckoutCode } })
     const current = await reread()
     return current ? askedAnswer(current, 'provider_unreachable', null, current.cart?.version ?? null) : notFound()
   }
@@ -289,7 +319,9 @@ async function askAndApply({ provider, row, returnUrl, hint, now, timeoutMs = PR
     }
     // Staff may have settled it while the provider was asked.
     if (current.settledByHandAt !== null) {
-      await noteAfterSettled(tx, current, said)
+      // A reference learnt only now is kept all the same: its later notification is not a payment nobody knows of.
+      if (current.paymentReference === null) await tx.cartCheckout.update({ where: { id: current.id }, data: { paymentReference: said.reference } })
+      await noteAfterSettled(tx, { ...current, paymentReference: said.reference }, said)
       return 'done' as const
     }
     if (current.paymentReference === null) await tx.cartCheckout.update({ where: { id: current.id }, data: { paymentReference: said.reference } })
@@ -303,7 +335,10 @@ async function askAndApply({ provider, row, returnUrl, hint, now, timeoutMs = PR
     await onCheckout(row.id, row.cartId, async (tx, current) => {
       // Money that may have been taken for an ended checkout, and nothing that confirms or denies it: flagged, unless a flag is there.
       if (said.state === 'authorised' && (!again || again.state === 'pending') && isEndedWithoutOrder(current) && current.settledByHandAt === null) {
-        if (!underReview(current)) await flag(tx, current, 'payment_unclear', now)
+        if (!underReview(current)) {
+          await noteReported(tx, current, said)
+          await flag(tx, current, 'payment_unclear', now)
+        }
       } else if (again) await apply(tx, current, again, now)
       return true
     })
@@ -340,7 +375,9 @@ async function begin(args: PayArgs, cartId: string, provider: PaymentProvider | 
       return answer('PAID')
     }
     if (!provider) return refuse('payment_not_configured', { reason: 'no_provider' })
-    await move(tx, row.id, 'STARTED', { status: 'PAYMENT_PENDING', paymentProvider: provider.id })
+    // The recovery job leaves a payment this young to the call that is at work on it.
+    const askedFrom = new Date(args.now.getTime() + RECOVERY_MIN_AGE_MINUTES * 60_000)
+    await move(tx, row.id, 'STARTED', { status: 'PAYMENT_PENDING', paymentProvider: provider.id, nextAttemptAt: askedFrom })
     return { provider, row }
   }, TX_OPTIONS)
 }

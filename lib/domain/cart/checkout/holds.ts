@@ -10,6 +10,7 @@ import {
   FulfillmentGraphSnapshotError,
   loadFulfillmentProductGraph,
 } from '@/lib/products/kit-fulfillment'
+import type { CheckoutCode } from './codes'
 
 /**
  * THE STOCK A CHECKOUT HOLDS (docs/cart-engine.md, "Checkout start and stock holds"). A hold is a row of `cart_stock_holds` that ends by itself. Only
@@ -29,7 +30,7 @@ export async function lockLiveCheckouts(tx: Prisma.TransactionClient, cartId: st
 }
 
 /** The codes of a flag under which money of a checkout is in question: the customer may have paid something that is not settled. */
-export const MONEY_IN_QUESTION: readonly (string | null)[] = ['duplicate_payment', 'payment_mismatch', 'payment_unclear']
+export const MONEY_IN_QUESTION: readonly (string | null)[] = ['duplicate_payment', 'payment_mismatch', 'payment_unclear'] satisfies CheckoutCode[]
 
 /**
  * The first checkout of the basket that is flagged for staff with money in question, or null. While there is one, no checkout of the basket is started
@@ -53,8 +54,9 @@ export async function endCheckout(
   checkoutId: string,
   from: readonly CartCheckoutStatus[],
   to: 'CANCELLED' | 'EXPIRED' | 'FAILED',
+  also: Prisma.CartCheckoutWhereInput = {}, // further conditions of the same update
 ): Promise<boolean> {
-  const { count } = await tx.cartCheckout.updateMany({ where: { id: checkoutId, status: { in: [...from] } }, data: { status: to, frozenInput: Prisma.DbNull } })
+  const { count } = await tx.cartCheckout.updateMany({ where: { AND: [{ id: checkoutId, status: { in: [...from] } }, also] }, data: { status: to, frozenInput: Prisma.DbNull } })
   if (count === 0) return false
   await tx.cartStockHold.deleteMany({ where: { checkoutId } })
   return true
@@ -185,24 +187,37 @@ export async function availableForBaskets(
 
 /**
  * CLEANS UP HOLDS NOTHING NEEDS ANY MORE, at most `limit` of each kind: those whose time has passed, whatever their checkout is, and those of a
- * completed checkout whose order has a reservation of the product, which counts the units itself (the release after the completion did not happen, and
- * the order was reserved later). While the order has no reservation of it, the hold is all that keeps its units from other baskets, so it stays until
- * it lapses. The second kind is deleted under the products' locks, as the release after a completion is.
+ * completed checkout whose order has reserved all the units held of the product, which counts them itself (the release after the completion did not
+ * happen, and the order was reserved later). While the order has reserved less, the hold is what keeps the units from other baskets, so it stays
+ * until it lapses. The second kind is judged and deleted under the products' locks, as the release after a completion is.
  */
 export async function deleteSpentHolds(now: Date, limit = 500): Promise<number> {
+  // MATERIALIZED: as a plain subquery the DELETE may run it again for every row it joins, and each run locks and returns `limit` further rows.
   const lapsed = await db.$executeRaw`
     WITH "due" AS MATERIALIZED (
       SELECT "id" FROM "cart_stock_holds" WHERE "expires_at" <= (${now}::timestamptz AT TIME ZONE 'UTC')
       ORDER BY "expires_at" LIMIT ${limit} FOR UPDATE SKIP LOCKED)
     DELETE FROM "cart_stock_holds" WHERE "id" IN (SELECT "id" FROM "due")`
-  const reserved = await db.$queryRaw<{ id: string; productId: string }[]>`
-    SELECT h."id", h."product_id" AS "productId" FROM "cart_stock_holds" h JOIN "cart_checkouts" c ON c."id" = h."checkout_id"
-    WHERE c."status" = 'COMPLETED' AND EXISTS (SELECT 1 FROM "order_allocations" a WHERE a."orderId" = c."sales_order_id" AND a."productId" = h."product_id")
-    ORDER BY h."expires_at" LIMIT ${limit}`
+  const reserved = await coveredHolds(db, limit)
   if (reserved.length === 0) return lapsed
-  const { count } = await db.$transaction(async (tx) => {
+  const count = await db.$transaction(async (tx) => {
     await lockHeldProducts(tx, reserved.map((hold) => hold.productId))
-    return tx.cartStockHold.deleteMany({ where: { id: { in: reserved.map((hold) => hold.id) } } })
+    // Again under the locks: a reservation can be given back while they are waited for.
+    const still = await coveredHolds(tx, limit, reserved.map((hold) => hold.id))
+    return (await tx.cartStockHold.deleteMany({ where: { id: { in: still.map((hold) => hold.id) } } })).count
   })
   return lapsed + count
+}
+
+/**
+ * The holds of completed checkouts whose order has reserved at least what the checkout holds of the product, to the 4 decimals a reservation has.
+ * `among`: only of these.
+ */
+function coveredHolds(client: Prisma.TransactionClient | typeof db, limit: number, among?: string[]) {
+  return client.$queryRaw<{ id: string; productId: string }[]>`
+    SELECT h."id", h."product_id" AS "productId" FROM "cart_stock_holds" h JOIN "cart_checkouts" c ON c."id" = h."checkout_id"
+    WHERE c."status" = 'COMPLETED' ${among ? Prisma.sql`AND h."id" = ANY(${among}::text[])` : Prisma.empty}
+      AND (SELECT SUM(a."qty") FROM "order_allocations" a WHERE a."orderId" = c."sales_order_id" AND a."productId" = h."product_id")
+        >= (SELECT ROUND(SUM(o."quantity"), 4) FROM "cart_stock_holds" o WHERE o."checkout_id" = h."checkout_id" AND o."product_id" = h."product_id")
+    ORDER BY h."expires_at" LIMIT ${limit}`
 }

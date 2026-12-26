@@ -24,6 +24,7 @@ import { lockCartForPayment } from '../basket/service'
 import { paymentProviderById, type PaymentProvider } from '../providers/payment'
 import { requireDecimal } from '../quote/money'
 import type { CompleteQuote } from '../quote/types'
+import type { CheckoutCode } from './codes'
 import { lockHeldProducts } from './holds'
 import { checkoutParties, couponCodes, headerTaxRate, orderWriteFromQuote } from './order-from-quote'
 import { PROVIDER_TIMEOUT_MS } from './pay'
@@ -44,7 +45,12 @@ export type CompleteResult =
   | { ok: true; orderId: string; orderNumber: string; replayed: boolean }
   | { ok: false; code: 'not_found' | 'not_paid' | 'failed'; message: string }
 
-export type CompleteOptions = { provider?: PaymentProvider | null; providerTimeoutMs?: number } // no provider given: the one the checkout stores
+export type CompleteOptions = {
+  provider?: PaymentProvider | null // not given: the one the checkout stores
+  providerTimeoutMs?: number
+  /** The `next_attempt_at` the caller's claim has set: its failure is counted although that time has not come. */
+  claimed?: Date
+}
 
 /** What a call of `captureCheckoutPayment` did. `pending`: the capture is to be asked again. `skipped`: none was asked for. */
 export type CaptureResult =
@@ -53,7 +59,7 @@ export type CaptureResult =
   | { result: 'skipped'; reason: 'not_due' | 'held' | 'order_cancelled' }
 
 /** A flag under which money or the priced input is in question: only staff decide what becomes of the checkout. */
-const HELD_FOR_STAFF: readonly string[] = ['payment_mismatch', 'payment_reversed', 'duplicate_payment', 'input_gone', 'payment_unclear']
+const HELD_FOR_STAFF: readonly string[] = ['payment_mismatch', 'payment_reversed', 'duplicate_payment', 'input_gone', 'payment_unclear'] satisfies CheckoutCode[]
 const isHeld = (row: { lastErrorCode: string | null }) => HELD_FOR_STAFF.includes(row.lastErrorCode ?? '')
 /** A `where` for a checkout that carries no such code. */
 const NOT_HELD = { OR: [{ lastErrorCode: null }, { lastErrorCode: { notIn: [...HELD_FOR_STAFF] } }] }
@@ -92,13 +98,13 @@ async function settled(client: Prisma.TransactionClient | typeof db, row: Row | 
 }
 
 /** For staff, under the checkout's lock or by compare-and-set: the first instant is kept. Staff are told again when the code is another. */
-const flagged = (row: { needsAttentionAt: Date | null; lastErrorCode: string | null }, code: string, now: Date) => ({
+const flagged = (row: { needsAttentionAt: Date | null; lastErrorCode: string | null }, code: CheckoutCode, now: Date) => ({
   needsAttentionAt: row.needsAttentionAt ?? now, lastErrorCode: code, ...(row.needsAttentionAt !== null && row.lastErrorCode === code ? {} : { attentionToldAt: null }),
 })
 
 /** Store credit is neither reserved nor captured yet, so no order is made for it. Flagged once, then it is answered like any other. */
 async function refuseCredit(checkoutId: string, now: Date): Promise<CompleteResult> {
-  await db.cartCheckout.updateMany({ where: { id: checkoutId, status: 'PAID', needsAttentionAt: null, settledByHandAt: null }, data: { needsAttentionAt: now, lastErrorCode: 'credit_not_supported', attentionToldAt: null } })
+  await db.cartCheckout.updateMany({ where: { id: checkoutId, status: 'PAID', needsAttentionAt: null, settledByHandAt: null }, data: { needsAttentionAt: now, lastErrorCode: 'credit_not_supported' satisfies CheckoutCode, attentionToldAt: null } })
   return held()
 }
 
@@ -145,7 +151,7 @@ async function withExportRates(tx: Prisma.TransactionClient, quote: CompleteQuot
  * The receipt of captured money, which the IMS registers in the ledger itself once the invoice is posted. Under the order's lock. Answers the code for
  * staff where none is written, or where the order is not as money expects it, and null otherwise.
  */
-async function writeReceipt(tx: Prisma.TransactionClient, row: Row, baseCurrency: string): Promise<string | null> {
+async function writeReceipt(tx: Prisma.TransactionClient, row: Row, baseCurrency: string): Promise<CheckoutCode | null> {
   if (row.lastErrorCode === 'payment_reversed') return null // there is no money to record
   const order = await tx.salesOrder.findUnique({
     where: { id: row.salesOrderId! },
@@ -184,7 +190,15 @@ export async function captureCheckoutPayment(checkoutId: string, now: Date, opti
   const orderId = row.salesOrderId
   const asked = await db.salesOrder.findUnique({ where: { id: orderId }, select: { status: true } })
   if (asked?.status === 'CANCELLED') {
-    await db.cartCheckout.updateMany({ where: { id: row.id, captureState: 'pending', ...NOT_HELD }, data: flagged(row, 'order_cancelled', now) })
+    // Only on the flag as it was read: two calls must not move its instant or have staff told a second time.
+    const { count } = await db.cartCheckout.updateMany({
+      where: { id: row.id, captureState: 'pending', needsAttentionAt: row.needsAttentionAt, lastErrorCode: row.lastErrorCode, settledByHandAt: null },
+      data: flagged(row, 'order_cancelled', now),
+    })
+    if (count === 0) {
+      const current = await db.cartCheckout.findUnique({ where: { id: row.id }, select: { lastErrorCode: true } })
+      if (current && isHeld(current)) console.error(`[cart] checkout ${row.id} stays flagged ${current.lastErrorCode}; also: order_cancelled`)
+    }
     return { result: 'skipped', reason: 'order_cancelled' }
   }
   const provider = options.provider === undefined ? paymentProviderById(row.paymentProvider) : options.provider
@@ -196,9 +210,8 @@ export async function captureCheckoutPayment(checkoutId: string, now: Date, opti
   } catch (error) {
     return { result: 'pending', reason: error instanceof TooSlow ? 'timeout' : 'provider_error' }
   }
-  const baseCurrency = await getBaseCurrencyCode()
   let hidden: string | null = null
-  const captured = await db.$transaction(async (tx): Promise<CaptureResult> => {
+  const record = async (baseCurrency: string) => db.$transaction(async (tx): Promise<CaptureResult> => {
     // Order, basket, checkout, as an erasure takes them: any other way round the two deadlock.
     await lockSalesOrder(tx, orderId)
     if (row.cartId !== null) await lockCartForPayment(tx, row.cartId)
@@ -206,7 +219,7 @@ export async function captureCheckoutPayment(checkoutId: string, now: Date, opti
     // As it is now: a notification may have flagged it, or another call may have recorded the capture.
     const current = await tx.cartCheckout.findUnique({ where: { id: row.id } })
     if (current?.captureState !== 'pending') return { result: 'skipped', reason: 'not_due' }
-    let code: string | null
+    let code: CheckoutCode | null
     if (!answer.ok) code = 'capture_failed'
     else if (!toDecimal(answer.amount).eq(current.amountDue) || answer.currency !== current.currency) code = 'payment_mismatch'
     else code = await writeReceipt(tx, current, baseCurrency)
@@ -216,8 +229,32 @@ export async function captureCheckoutPayment(checkoutId: string, now: Date, opti
     await tx.cartCheckout.update({ where: { id: row.id }, data: { captureState, ...(isHeld(current) ? {} : attention) } })
     return { result: captureState }
   }, ORDER_TX_OPTIONS)
+  let captured: CaptureResult
+  try {
+    captured = await record(await getBaseCurrencyCode())
+  } catch (error) {
+    if (answer.ok) await noteNotRecorded(row)
+    throw error
+  }
   if (hidden !== null) console.error(`[cart] checkout ${row.id} stays flagged ${hidden}`)
   return captured
+}
+
+/**
+ * The provider has taken the money and the IMS could not write it down: staff are told that, not that the provider did not answer. Best effort, as
+ * what failed may fail here too.
+ */
+async function noteNotRecorded(row: Row) {
+  const code: CheckoutCode = 'capture_not_recorded'
+  if (row.lastErrorCode === code) return
+  try {
+    await db.cartCheckout.updateMany({
+      where: { id: row.id, captureState: 'pending', lastErrorCode: row.lastErrorCode, settledByHandAt: null },
+      data: { lastErrorCode: code, attentionToldAt: null },
+    })
+  } catch (error) {
+    console.error(`[cart] checkout ${row.id}: that its capture was not recorded could not be written: ${errorKind(error)}`)
+  }
 }
 
 /** The one transaction. */
@@ -294,7 +331,7 @@ class UnreadableInput extends Error {
 }
 
 /** A code for staff, never the error's text: it may name the person. */
-function failureCode(error: unknown): string {
+function failureCode(error: unknown): CheckoutCode {
   if (error instanceof UnreadableInput) return 'frozen_input_unreadable'
   if (error instanceof CustomerAnonymisedError) return 'customer_erased'
   if (error instanceof SalesInvoiceDoesNotReconcileError || error instanceof SalesInvoiceExtraNotMappedError || error instanceof SalesInvoiceNotQueuedError) return 'invoice_not_queued'
@@ -310,20 +347,27 @@ export function errorKind(error: unknown): string {
 }
 
 /** Failures that no later try can heal: for staff from the first one. */
-const FLAGGED_AT_ONCE: readonly string[] = ['frozen_input_unreadable', 'customer_erased']
+const FLAGGED_AT_ONCE: readonly string[] = ['frozen_input_unreadable', 'customer_erased'] satisfies CheckoutCode[]
 
-/** Counted on the checkout, which stays PAID, to be tried again after the next step of RECOVERY_BACKOFF_MINUTES. */
-async function recordFailure(row: Row, error: unknown, now: Date) {
+/**
+ * Counted on the checkout, which stays PAID, to be tried again after the next step of RECOVERY_BACKOFF_MINUTES. At most one failure is counted in
+ * each such period: a shopper's repeated calls may try, and do not use up the tries of the job.
+ */
+async function recordFailure(row: Row, error: unknown, now: Date, claimed: Date | undefined) {
   const code = failureCode(error)
   console.error(`[cart] checkout ${row.id} was not completed: ${code} (${errorKind(error)})`)
   const wait = RECOVERY_BACKOFF_MINUTES[Math.min(row.completeAttempts, RECOVERY_BACKOFF_MINUTES.length - 1)]! * 60_000
-  await db.cartCheckout.updateMany({
-    where: { id: row.id, status: 'PAID', settledByHandAt: null, ...NOT_HELD },
+  const standing = { id: row.id, status: 'PAID' as const, settledByHandAt: null, ...NOT_HELD }
+  const due = { OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }, ...(claimed ? [{ nextAttemptAt: claimed }] : [])] }
+  const { count } = await db.cartCheckout.updateMany({
+    where: { AND: [standing, due] },
     data: {
       completeAttempts: { increment: 1 }, nextAttemptAt: new Date(now.getTime() + wait),
       ...(FLAGGED_AT_ONCE.includes(code) ? flagged(row, code, now) : { lastErrorCode: code, ...(code === row.lastErrorCode ? {} : { attentionToldAt: null }) }),
     },
   })
+  // What no later try can heal is for staff whether or not this try is counted.
+  if (count === 0 && FLAGGED_AT_ONCE.includes(code)) await db.cartCheckout.updateMany({ where: standing, data: flagged(row, code, now) })
 }
 
 /**
@@ -357,7 +401,7 @@ export async function completeCheckout(checkoutId: string, now: Date, options: C
     })
   } catch (error) {
     if (error instanceof Refused) return error.result
-    await recordFailure(row, error, now)
+    await recordFailure(row, error, now, options.claimed)
     return refuse('failed')
   }
 

@@ -17,6 +17,9 @@ export const CROSS_BORDER_INVOICING_READY: boolean = false
 /** The minutes until a checkout that could not be completed is tried again, one for each failure; the last one holds from then on. */
 export const RECOVERY_BACKOFF_MINUTES = [5, 10, 20, 40, 80] as const
 
+/** A checkout younger than this in its state is left to the call that is at work on it. */
+export const RECOVERY_MIN_AGE_MINUTES = 2
+
 export type FrozenInput = QuoteInput & { contact: { name: string | null; email: string | null; phone: string | null } }
 
 export const frozenInputOf = (cart: CartView, pricedAt: Date): FrozenInput => ({ ...cartToQuoteInput(cart, pricedAt), contact: { ...cart.contact } })
