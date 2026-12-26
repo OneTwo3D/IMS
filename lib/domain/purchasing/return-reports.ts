@@ -140,12 +140,19 @@ async function writeReturnCreditWarnings(tx: Prisma.TransactionClient, report: P
     const draftStands = creditNote !== null && draft?.status === 'DRAFT' && otherCredits === 0
     const bills = await tx.purchaseInvoice.count({ where: { poId: po.id } })
     const figures = `${overBilling.totalOverBilledValueBase} over-billed (base currency, excluding VAT) across ${overBilling.bills.length} bill(s)`
+    // A draft with a check beside it (an older hand-entered note, or an earlier return credit with no units) is not yet to be posted.
+    const draftToCheck = draftStands && returnCreditCheckNotice(credit) !== null
+    const draftText = draftStands
+      ? `Return on PO ${po.reference} leaves ${overBilling.totalOverBilledQty} returned unit(s) still billed — a DRAFT supplier credit note of ${po.currency} ${creditNote.amountForeign.toFixed(2)} was created for review.`
+      : ''
     await logActivityInTransaction(tx, {
       ...entry,
       action: 'return_overbilled_bill',
-      level: draftStands ? 'INFO' : 'WARNING',
-      description: draftStands
-        ? withLedgerCheck(`Return on PO ${po.reference} leaves ${overBilling.totalOverBilledQty} returned unit(s) still billed — a DRAFT supplier credit note of ${po.currency} ${creditNote.amountForeign.toFixed(2)} was created for review. Post it to credit the supplier bill.`)
+      level: draftStands && !draftToCheck ? 'INFO' : 'WARNING',
+      description: draftToCheck
+        ? withLedgerCheck(`${draftText} Check it against the other supplier credit notes on the order before you post it.`)
+        : draftStands
+          ? withLedgerCheck(`${draftText} Post it to credit the supplier bill.`)
         : credit.earlierCreditCounted
           ? withLedgerCheck(`Return on PO ${po.reference} leaves ${overBilling.totalOverBilledQty} returned unit(s) still billed. Check the supplier credit notes before raising a credit by hand: an earlier return credit does not say which units it covers and may already pay for these.`)
           : creditNote !== null || otherCredits > 0 || bills > 1

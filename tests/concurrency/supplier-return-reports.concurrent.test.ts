@@ -13,15 +13,14 @@ const SKIP = { skip: !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1' } as const
 
 mock.module('@/lib/auth', { namedExports: { auth: async () => null } })
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
-mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => { stockSyncs += 1 } } })
-let stockSyncs = 0
+mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
 
 test('what a supplier return has to report', SKIP, async (t) => {
   const { loadEnv } = await import('./po-landed-fixtures')
   loadEnv()
   const { mobileFixtures } = await import('../helpers/mobile-api-fixtures')
   const fx = await mobileFixtures()
-  const { db, run, call, mkDevice, mkWarehouse, mkProduct, qtyAt } = fx
+  const { db, run, call, mkDevice, mkWarehouse, mkProduct } = fx
   const returns = await import('../../app/api/mobile/v1/supplier-returns/route')
   const actions = await import('../../app/actions/purchase-orders')
   const { runAsMobilePrincipal } = await import('@/lib/mobile/principal')
@@ -247,6 +246,29 @@ test('what a supplier return has to report', SKIP, async (t) => {
     await bill(po, 4)
     await giveBack(po, po.lineId, 1)
     await assertCheck(po)
+  })
+
+  for (const status of ['POSTED', 'DRAFT'] as const) {
+    await t.test(`beside an older hand-entered ${status} credit note the warning asks for a check of the draft, not for it to be posted`, async () => {
+      const po = await billed(false)
+      const invoice = await db.purchaseInvoice.findFirstOrThrow({ where: { poId: po.poId }, select: { id: true } })
+      await db.supplierCreditNote.create({ data: { poId: po.poId, purchaseInvoiceId: invoice.id, supplierId: supplier.id, amountForeign: 0.5, amountBase: 0.5, currency: 'GBP', fxRateToBase: 1, status } })
+      await giveBack(po, po.lineId, 3)
+      const entry = await overBilled(po)
+      assert.equal(entry.level, 'WARNING')
+      assert.match(entry.description, /DRAFT supplier credit note of GBP 6\.00 was created for review\. Check it against the other supplier credit notes on the order before you post it/)
+      assert.doesNotMatch(entry.description, /Post it to credit/)
+      assert.deepEqual(await actionsLogged(po), BOTH)
+    })
+  }
+  await t.test('beside an older return credit whose units are known the warning still says to post the draft', async () => {
+    const po = await billed(false)
+    await giveBack(po, po.lineId, 1)
+    await giveBack(po, po.lineId, 1)
+    const entry = await overBilled(po)
+    assert.equal(entry.level, 'INFO')
+    assert.match(entry.description, /a DRAFT supplier credit note of GBP 2\.00 was created for review\. Post it to credit the supplier bill\./)
+    assert.equal((await actionsLogged(po)).some((a) => a.startsWith('return_credit_check')), false)
   })
 
   await t.test('a refused return journal is in the exception inbox from the booking, reported once, and left alone once handled', async () => {
