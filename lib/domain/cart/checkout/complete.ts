@@ -270,7 +270,7 @@ async function noteUnanswered(checkoutId: string, now: Date) {
       } else if (!MONEY_MAY_BE_TAKEN.includes(row.lastErrorCode ?? '')) {
         await tx.cartCheckout.update({ where: { id: row.id }, data: { lastErrorCode: 'capture_unanswered' satisfies CheckoutCode } })
       }
-    })
+    }, ORDER_TX_OPTIONS)
   } catch (error) {
     console.error(`[cart] checkout ${checkoutId}: that its capture was not answered could not be written: ${errorKind(error)}`)
   }
@@ -284,12 +284,11 @@ async function noteUnanswered(checkoutId: string, now: Date) {
 async function noteNotRecorded(row: Row, now: Date) {
   const code: CheckoutCode = 'capture_not_recorded'
   try {
-    if (row.lastErrorCode !== code) {
-      await db.cartCheckout.updateMany({
-        where: { id: row.id, captureState: 'pending', lastErrorCode: row.lastErrorCode, settledByHandAt: null },
-        data: { lastErrorCode: code, attentionToldAt: null },
-      })
-    }
+    // Whatever stands there now but a reason held for staff: an overlapping call may have written that it got no answer. Not where it says so already.
+    await db.cartCheckout.updateMany({
+      where: { id: row.id, captureState: 'pending', settledByHandAt: null, AND: [NOT_HELD, { OR: [{ lastErrorCode: null }, { lastErrorCode: { not: code } }] }] },
+      data: { lastErrorCode: code, attentionToldAt: null },
+    })
     await db.cartCheckout.updateMany({
       where: { id: row.id, captureState: { in: ['closed', 'failed'] }, settledByHandAt: null, AND: [NOT_HELD] },
       data: { captureState: 'pending', needsAttentionAt: now, lastErrorCode: code, attentionToldAt: null },

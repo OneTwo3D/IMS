@@ -674,6 +674,53 @@ test('checkouts that need staff', { skip }, async (t) => {
     assert.deepEqual(await state(c.id), UNKNOWN_AFTER_CHECK)
   })
 
+  await t.test('the note of no answer waits for the row as long as the other transactions on it may run', async (tt) => {
+    quiet(tt)
+    const c = await uncaptured('capture_failed')
+    const provider = gated()
+    const trying = staff.retryCheckout(c.id, new Date(), provider.options)
+    const call = await provider.call(0)
+    let release = () => {}
+    const released = new Promise<void>((resolve) => (release = resolve))
+    let locked = () => {}
+    const holding = new Promise<void>((resolve) => (locked = resolve))
+    const slow = db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "cart_checkouts" WHERE "id" = ${c.id} FOR UPDATE`
+      locked()
+      await released
+    }, { timeout: 20_000 })
+    await holding
+    call.lost()
+    // Longer than the five seconds a transaction without options may take.
+    await new Promise((resolve) => setTimeout(resolve, 6_500))
+    release()
+    await slow
+    await trying
+    assert.equal((await row(c.id)).lastErrorCode, 'capture_unanswered')
+  })
+
+  await t.test('money taken that cannot be written down keeps saying so where an overlapping call got no answer meanwhile', async (tt) => {
+    quiet(tt)
+    const c = await uncaptured('capture_failed')
+    const provider = gated()
+    const first = staff.retryCheckout(c.id, new Date(), provider.options)
+    const one = await provider.call(0)
+    const second = staff.retryCheckout(c.id, new Date(), provider.options)
+    ;(await provider.call(1)).lost()
+    await second
+    assert.equal((await row(c.id)).lastErrorCode, 'capture_unanswered')
+    await db.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION cart_test_staff_receipt_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'cart_test_staff_receipt_fail'; END $$`)
+    await db.$executeRawUnsafe(`CREATE TRIGGER cart_test_staff_receipt_fail BEFORE INSERT ON "payments" FOR EACH ROW EXECUTE FUNCTION cart_test_staff_receipt_fail()`)
+    try {
+      one.ok()
+      await first
+    } finally {
+      await db.$executeRawUnsafe(`DROP TRIGGER cart_test_staff_receipt_fail ON "payments"`)
+      await db.$executeRawUnsafe(`DROP FUNCTION cart_test_staff_receipt_fail()`)
+    }
+    assert.deepEqual((await state(c.id)).slice(0, 2), ['pending', 'capture_not_recorded'])
+  })
+
   await t.test('no answer to one try while another recorded the money: the answer goes by the row', async (tt) => {
     quiet(tt)
     const c = await uncaptured('capture_failed')

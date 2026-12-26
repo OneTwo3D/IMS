@@ -40,7 +40,8 @@ export const STAFF_SENTENCES: Record<CheckoutCode, Sentence> = {
     retry: true,
   },
   capture_unanswered: {
-    text: 'A request to take the money was not answered, so it is not known whether it was taken. Check at the provider before anything else.',
+    // Also the code of tries that found no provider to ask, so the sentence says both.
+    text: 'IMS has no answer about taking the money: the payment provider did not answer, or was not available to be asked. So it is not known whether it was taken. Check at the provider before anything else.',
     retry: true,
   },
   capture_not_recorded: {

@@ -113,7 +113,7 @@ export async function runCartCompareCli(options: CartCompareCliOptions = {}): Pr
         ...ports,
         save: async (row) => {
           await ports.save(row)
-          stdout.log([row.salesOrderId, row.status, row.cause ?? row.skipReason, row.marks.length > 0 ? `marks: ${row.marks.join(',')}` : null].filter(Boolean).join(' '))
+          stdout.log([row.salesOrderId, row.status, row.skipReason, row.cause, row.marks.length > 0 ? `marks: ${row.marks.join(',')}` : null].filter(Boolean).join(' '))
         },
       }
       const maxOrders = args.max ?? (await (options.maxOrders ?? storedMaxOrders)())

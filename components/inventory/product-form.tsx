@@ -530,32 +530,34 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
             />
           </div>
         </div>
-        <div className="space-y-1.5">
-          <div className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              id="soldFree"
-              checked={fields.soldFree}
-              disabled={!canEditPrices}
-              onChange={(ev) => set('soldFree', ev.target.checked)}
-              aria-describedby="soldFree-help"
-              className="h-4 w-4"
-            />
-            <Label htmlFor="soldFree" className="cursor-pointer">
-              Sold free of charge
-            </Label>
-          </div>
-          {/* Posted as a word, so that a form without the box (no price permission, a variable parent) leaves the stored value. */}
-          {canEditPrices && <input type="hidden" name="soldFree" value={fields.soldFree ? 'true' : 'false'} />}
-          <p id="soldFree-help" className="text-xs text-muted-foreground">
-            The webshop refuses a product with a price of 0 unless this is ticked.
-          </p>
-          {unmarkedZero && (
-            <p role="status" className="text-sm text-destructive">
-              This product has a price of 0 and is not marked, so the webshop refuses it.
+        {/* Not without the price permission: the action sends no value then, as it sends no prices. */}
+        {canEditPrices && (
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                id="soldFree"
+                checked={fields.soldFree}
+                onChange={(ev) => set('soldFree', ev.target.checked)}
+                aria-describedby="soldFree-help"
+                className="h-4 w-4"
+              />
+              <Label htmlFor="soldFree" className="cursor-pointer">
+                Sold free of charge
+              </Label>
+            </div>
+            {/* Posted as a word, so that a form without the box (no price permission, a variable parent) leaves the stored value. */}
+            <input type="hidden" name="soldFree" value={fields.soldFree ? 'true' : 'false'} />
+            <p id="soldFree-help" className="text-xs text-muted-foreground">
+              The webshop refuses a product with a price of 0 unless this is ticked.
             </p>
-          )}
-        </div>
+            {unmarkedZero && (
+              <p role="status" className="text-sm text-destructive">
+                This product has a price of 0 and is not marked, so the webshop refuses it.
+              </p>
+            )}
+          </div>
+        )}
         <div className="flex items-center gap-2">
           <input
             type="checkbox"

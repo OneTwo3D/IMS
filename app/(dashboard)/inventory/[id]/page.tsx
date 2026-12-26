@@ -241,7 +241,7 @@ export default async function ProductDetailPage({
                 taxCategory: product.taxCategory,
                 stockUnit: product.stockUnit,
                 oversellAllowed: product.oversellAllowed,
-                soldFree: product.soldFree,
+                soldFree: product.soldFree ?? undefined,
                 active: product.active,
                 lifecycleStatus: product.lifecycleStatus,
                 leadTimeDays: product.leadTimeDays,

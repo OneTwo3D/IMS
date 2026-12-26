@@ -37,7 +37,7 @@ test('the mark "sold free of charge"', { skip }, async (t) => {
   config({ path: '.env.local', quiet: true })
   config({ quiet: true })
   const { db } = await import('@/lib/db')
-  const { createProduct, updateProduct, getProduct } = await import('@/app/actions/products')
+  const { createProduct, updateProduct, getProduct, listProducts } = await import('@/app/actions/products')
   const { importProductsCsv } = await import('@/app/actions/import')
   const { syncWcProductToIms } = await import('@/lib/connectors/woocommerce/sync/product-sync')
 
@@ -110,6 +110,20 @@ test('the mark "sold free of charge"', { skip }, async (t) => {
     assert.equal(await stored(product.id), false)
     await as('WAREHOUSE', () => edit('true'))
     assert.equal(await stored(product.id), false)
+  })
+
+  await t.test('the mark is withheld from people without inventory.prices, as the prices are', async () => {
+    const parent = await mk({ type: 'VARIABLE' })
+    const variant = await mk({ type: 'VARIANT', parentId: parent.id, soldFree: true, salesPriceBase: '0' })
+    const simple = await mk({ soldFree: true, salesPriceBase: '0' })
+    for (const [role, expected] of [['ADMIN', true], ['WAREHOUSE', null]] as const) {
+      await as(role, async () => {
+        assert.equal((await getProduct(variant.id))!.soldFree, expected, role)
+        assert.equal((await getProduct(parent.id))!.variants[0]!.soldFree, expected, `${role} variant of a parent`)
+        const listed = (await listProducts({ search: simple.sku })).products.find((p) => p.id === simple.id)
+        assert.equal(listed!.soldFree, expected, `${role} list`)
+      })
+    }
   })
 
   const csv = async (text: string, mode = 'execute') => {

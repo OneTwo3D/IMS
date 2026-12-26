@@ -38,6 +38,12 @@ test('a LIVE run prints the Dutify calls left first, each saved case with its ma
   assert.equal(calls.saved, 1)
 })
 
+test('an order that is left out says why, and also the cause that was kept', async () => {
+  const row = { ...ROW, status: 'SKIPPED', cause: 'price_changed', skipReason: 'unmarked_free_product', marks: [] }
+  const { out } = await cli(['--live'], { run: (async (ports: { save: (row: unknown) => Promise<void> }) => { await ports.save(row); return SUMMARY }) as never })
+  assert.equal(out.split('\n')[1], 'so-1 SKIPPED unmarked_free_product price_changed')
+})
+
 test('a REPLAY takes whole days and regions, and says when orders are left', async () => {
   const { code, out, calls } = await cli(['--replay', '--from', '2026-11-01', '--to', '2026-11-30', '--regions', 'US,EU_PRIVATE'], {}, { ...SUMMARY, more: true })
   assert.equal(code, 0)

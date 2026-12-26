@@ -38,10 +38,12 @@ test('a price of 0 with the box empty is said, also for a sale price of 0 and an
   }
 })
 
-test('without the price permission the box cannot be changed and nothing is posted', async () => {
+test('without the price permission there is no box, as the prices are withheld, and nothing is posted', async () => {
   const html = await render({ soldFree: true }, false)
-  assert.match(box(html), /disabled/)
+  assert.equal(box(html), '')
   assert.equal(posted(html), '')
+  assert.doesNotMatch(html, /Sold free of charge/)
+  assert.doesNotMatch(html, WARNING)
 })
 
 test('a variable product has no box: its variants have their own', async () => {

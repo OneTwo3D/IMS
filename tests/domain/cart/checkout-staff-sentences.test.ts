@@ -143,3 +143,11 @@ test('an overdue payment without a reference does not say that trying again asks
   assert.match(sentence, /open for more than a day.*IMS cannot ask about it/)
   assert.match(staffSentence(flagged('payment_overdue', { status: 'PAYMENT_PENDING' })), /Trying again asks the payment provider/)
 })
+
+// The job writes this code also after tries that asked nobody, because the provider of the checkout was not there.
+test('the sentence of an unanswered capture is true also where there was no provider to ask', () => {
+  const text = STAFF_SENTENCES.capture_unanswered.text
+  assert.doesNotMatch(text, /^A request to take the money was not answered/)
+  assert.match(text, /did not answer, or was not available to be asked/)
+  assert.match(text, /not known whether it was taken/)
+})

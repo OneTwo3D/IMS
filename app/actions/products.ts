@@ -112,7 +112,7 @@ export type ProductRow = {
   taxCategory: TaxCategory
   stockUnit: string
   oversellAllowed: boolean
-  soldFree: boolean
+  soldFree: boolean | null // withheld (null) without inventory.prices, as the prices are
   active: boolean
   lifecycleStatus: ProductLifecycleStatus
   variantCount: number
@@ -339,7 +339,7 @@ export async function listProducts(params: {
     taxCategory: p.taxCategory,
     stockUnit: p.stockUnit,
     oversellAllowed: p.oversellAllowed,
-    soldFree: p.soldFree,
+    soldFree: canSeePrices ? p.soldFree : null,
     active: p.active,
     lifecycleStatus: p.lifecycleStatus,
     variantCount: p.variants.length,
@@ -578,7 +578,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
     taxCategory: p.taxCategory,
     stockUnit: p.stockUnit,
     oversellAllowed: p.oversellAllowed,
-    soldFree: p.soldFree,
+    soldFree: canSeePrices ? p.soldFree : null,
     active: p.active,
     lifecycleStatus: p.lifecycleStatus,
     variantCount: p.variants.length,
@@ -614,7 +614,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
       taxCategory: v.taxCategory,
       stockUnit: v.stockUnit,
       oversellAllowed: v.oversellAllowed,
-      soldFree: v.soldFree,
+      soldFree: canSeePrices ? v.soldFree : null,
       active: v.active,
       lifecycleStatus: v.lifecycleStatus,
       variantCount: 0,

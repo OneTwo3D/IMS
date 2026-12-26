@@ -22,7 +22,7 @@ The job does nothing while the cart engine is switched off.
 Each active administrator gets a notification, once, when a checkout needs a check by a person. It names the checkout and nothing about the customer. The job stops trying that checkout. This happens, for example, when:
 
 - an order could not be made after five tries;
-- the payment provider did not answer a request to take the money, after five tries;
+- IMS tried five times to take the money and has no answer, because the payment provider did not answer or was not available to be asked;
 - a payment is still open a day after the checkout was started;
 - the provider reports something that does not fit the checkout, such as another amount or reversed money.
 
