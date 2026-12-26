@@ -166,3 +166,55 @@ test('clamps a corrupt qtyReturned > qtyReceived to zero net (no negative credit
   // netReceived clamps to 0 → over-billed = 15 units → full bill gross £180.
   assert.equal(draft?.amountForeign, 180)
 })
+
+// A bill ahead of receipt: 10 billed at £10 net (£12 gross), 8 received. Only units that went back are owed, never the 2 that never came.
+const aheadLine = (poLineId: string, qtyReceived: number, qtyReturned: number) =>
+  ({ poLineId, qtyReceived, qtyReturned, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 })
+const aheadBill = (over: Parameters<typeof bill>[0] = {}) => bill({ subtotalForeign: 100, totalForeign: 120, lines: [{ poLineId: 'L1', qtyBilled: 10, totalForeign: 100 }], ...over })
+const units = (entries: Record<string, number>) => new Map(Object.entries(entries))
+
+test('billed ahead: two returns one after the other are credited £12 each, with their units', () => {
+  const first = computeReturnCreditNoteDraft({
+    poLines: [aheadLine('L1', 8, 1)], bills: [aheadBill()], coveredUnits: units({}), currentReturnUnits: units({ L1: 1 }),
+  })
+  assert.equal(first.draft?.amountForeign, 12)
+  assert.deepEqual(first.draft?.returnedUnits, { L1: '1' })
+  const second = computeReturnCreditNoteDraft({
+    poLines: [aheadLine('L1', 8, 2)], bills: [aheadBill({ alreadyCreditedForeign: 12, alreadyReturnCreditedForeign: 12 })],
+    coveredUnits: units({ L1: 1 }), knownCreditedUnits: units({ L1: 1 }), currentReturnUnits: units({ L1: 1 }),
+  })
+  assert.equal(second.draft?.amountForeign, 12)
+  assert.deepEqual(second.draft?.returnedUnits, { L1: '1' })
+})
+
+test('billed ahead with no units asked for, and with an earlier credit that records none: still only the returned units', () => {
+  assert.equal(computeReturnCreditNoteDraft({ poLines: [aheadLine('L1', 8, 1)], bills: [aheadBill()] }).draft?.amountForeign, 12)
+  const after = computeReturnCreditNoteDraft({
+    poLines: [aheadLine('L1', 8, 2)], bills: [aheadBill({ alreadyCreditedForeign: 12, alreadyReturnCreditedForeign: 12 })],
+    coveredUnits: null, currentReturnUnits: units({ L1: 1 }),
+  })
+  assert.equal(after.draft?.amountForeign, 12)
+  assert.equal(after.draft?.returnedUnits, undefined)
+})
+
+test('billed ahead on one of two lines of a bill: neither line takes the other line’s credit, by units or in money', () => {
+  const lines = [aheadLine('L1', 8, 1), aheadLine('L2', 5, 2)]
+  const bills = [aheadBill({
+    subtotalForeign: 150, totalForeign: 180, alreadyCreditedForeign: 24, alreadyReturnCreditedForeign: 24,
+    lines: [{ poLineId: 'L1', qtyBilled: 10, totalForeign: 100 }, { poLineId: 'L2', qtyBilled: 5, totalForeign: 50 }],
+  })]
+  const byUnits = computeReturnCreditNoteDraft({
+    poLines: lines, bills, coveredUnits: units({ L2: 2 }), knownCreditedUnits: units({ L2: 2 }), currentReturnUnits: units({ L1: 1 }),
+  })
+  assert.equal(byUnits.draft?.amountForeign, 12)
+  assert.deepEqual(byUnits.draft?.returnedUnits, { L1: '1' })
+  assert.equal(computeReturnCreditNoteDraft({ poLines: lines, bills, coveredUnits: null, currentReturnUnits: units({ L1: 1 }) }).draft?.amountForeign, 12)
+})
+
+test('billed ahead with a hand-entered credit note and an unrecorded return credit: the unit is not credited twice', () => {
+  const input = { poLines: [aheadLine('L1', 8, 1)], coveredUnits: null, currentReturnUnits: units({ L1: 1 }), hasHandEnteredCredit: true }
+  assert.equal(computeReturnCreditNoteDraft({ ...input, bills: [aheadBill()] }).draft?.amountForeign, 12)
+  const again = computeReturnCreditNoteDraft({ ...input, bills: [aheadBill({ alreadyCreditedForeign: 12, alreadyReturnCreditedForeign: 12 })] })
+  assert.equal(again.draft, null)
+  assert.equal(again.earlierCreditCounted, true)
+})
