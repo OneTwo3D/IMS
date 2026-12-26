@@ -107,16 +107,23 @@ export async function updateReturnReason(id: string, data: ReturnReasonInput): P
 export async function deleteReturnReason(id: string): Promise<{ error?: string; warning?: string }> {
   await requirePermission('settings.company')
   try {
-    // soft-delete exception: a soft-deleted refund still references its reason, so it still counts as in use.
-    const inUse = await db.salesOrderRefund.count({ where: { returnReasonId: id } })
-    if (inUse > 0) {
-      return { error: `This reason is used by ${inUse} refund${inUse === 1 ? '' : 's'}. Set it inactive instead, so the returns report keeps its history.` }
-    }
-    const onCases = await db.returnCaseLine.count({ where: { reasonId: id } })
-    if (onCases > 0) {
-      return { error: `This reason is used by ${onCases} return case line${onCases === 1 ? '' : 's'}. Set it inactive instead, so the return cases keep their reason.` }
-    }
-    await db.returnReason.delete({ where: { id } })
+    // The row lock comes first: a return case being opened with this reason holds it until it commits (and is then counted),
+    // and one that comes after finds the reason gone. Without it the case would silently lose its reason.
+    const refusal = await db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM return_reasons WHERE id = ${id} FOR UPDATE`
+      // soft-delete exception: a soft-deleted refund still references its reason, so it still counts as in use.
+      const inUse = await tx.salesOrderRefund.count({ where: { returnReasonId: id } })
+      if (inUse > 0) {
+        return `This reason is used by ${inUse} refund${inUse === 1 ? '' : 's'}. Set it inactive instead, so the returns report keeps its history.`
+      }
+      const onCases = await tx.returnCaseLine.count({ where: { reasonId: id } })
+      if (onCases > 0) {
+        return `This reason is used by ${onCases} return case line${onCases === 1 ? '' : 's'}. Set it inactive instead, so the return cases keep their reason.`
+      }
+      await tx.returnReason.delete({ where: { id } })
+      return null
+    })
+    if (refusal) return { error: refusal }
     const postCommit = await runPostCommit(async () => {
       await logActivity({ entityType: 'SETTING', entityId: id, tag: 'settings', action: 'deleted', description: 'Deleted return reason' })
       revalidatePath('/settings', 'layout')

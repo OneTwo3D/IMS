@@ -28,7 +28,10 @@ import { WMS_MERGE_CANDIDATE_MODES, WMS_MERGE_CANDIDATE_MODE_SETTING } from '@/l
  * of the e-mails is anchored to it.
  */
 
-export type SwitchKind = 'boolean' | 'enum'
+/** `days` is a whole number of days from 1 to 999; its `allowed` list is empty. */
+export type SwitchKind = 'boolean' | 'enum' | 'days'
+
+const DAYS_VALUE = /^[1-9]\d{0,2}$/
 
 export type SwitchDefinition = {
   readonly key: string
@@ -160,7 +163,13 @@ export const WMS_ALIGN_UP_EVIDENCE_SWITCH_KEY = 'mintsoft_align_up_requires_rece
 // equal to RETURN_CASES_SWITCH_KEY. ADMIN: it will change how refunds are made on the LIVE system. NOT READY FOR USE: nothing opens a case yet. Off, nothing differs.
 export const RETURN_CASES_SWITCH = 'return_cases_enabled'
 
+// When a return case counts as late (lib/domain/returns/late-limits.ts; tests/returns/switch.test.ts holds the keys and defaults equal to it).
+const daysSetting = (key: string, defaultValue: string): SwitchDefinition => ({ key, kind: 'days', allowed: [], defaultValue })
+
 export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
+  daysSetting('return_case_late_unanswered_days', '3'),
+  daysSetting('return_case_late_unpaid_days', '3'),
+  daysSetting('return_case_late_goods_days', '30'),
   booleanSwitch(RETURN_CASES_SWITCH, undefined, true),
   // Master switch of the scanner API (/api/mobile/v1/*): off answers 404 on every route. ADMIN: it opens an authenticated surface on the public internet.
   booleanSwitch('mobile_api_enabled', undefined, true),
@@ -346,6 +355,10 @@ export function validateSwitchValue(def: SwitchDefinition, raw: string): { ok: t
     if (!def.allowed.includes(value)) return { ok: false, error: `${def.key} must be one of: ${def.allowed.join(', ')}.` }
     return { ok: true, value }
   }
+  if (def.kind === 'days') {
+    if (!DAYS_VALUE.test(raw)) return { ok: false, error: `${def.key} must be a whole number of days from 1 to 999.` }
+    return { ok: true, value: raw }
+  }
   // Boolean switches: the reader is `=== 'true'`, so anything else would be stored and read as off. Exact match, no trimming or case folding.
   if (!def.allowed.includes(raw)) return { ok: false, error: `${def.key} must be exactly 'true' or 'false' (anything else reads as off).` }
   return { ok: true, value: raw }
@@ -355,6 +368,7 @@ export function validateSwitchValue(def: SwitchDefinition, raw: string): { ok: t
 export function effectiveValue(def: SwitchDefinition, stored: string | null | undefined): string {
   if (stored === null || stored === undefined) return def.defaultValue
   if (def.kind === 'enum') return stored.trim().toLowerCase() === 'flag' ? 'flag' : 'off'
+  if (def.kind === 'days') return DAYS_VALUE.test(stored) ? stored : def.defaultValue
   return stored === 'true' ? 'true' : 'false'
 }
 

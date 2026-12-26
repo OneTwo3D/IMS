@@ -5,6 +5,7 @@ import { auth } from '@/lib/auth'
 import { SUPPLIER_HOME_PATH } from '@/lib/auth/role-home'
 import { shouldShowOnboardingBanner } from '@/app/actions/onboarding'
 import { getNeedsAttentionView } from '@/app/actions/needs-attention'
+import { getReturnCaseSummary } from '@/app/actions/return-cases'
 import { DashboardClient } from './dashboard-client'
 
 export const metadata: Metadata = { title: 'Dashboard' }
@@ -34,6 +35,11 @@ export default async function Page() {
     return null
   })
 
+  const returnCases = await getReturnCaseSummary().catch((error) => {
+    console.error('[dashboard] return case counts unavailable:', error)
+    return null
+  })
+
   return (
     <DashboardClient
       kpi={kpi}
@@ -48,6 +54,7 @@ export default async function Page() {
       initialCompare={initialCompare}
       showOnboardingBanner={showOnboardingBanner}
       needsAttention={needsAttention}
+      returnCases={returnCases}
     />
   )
 }

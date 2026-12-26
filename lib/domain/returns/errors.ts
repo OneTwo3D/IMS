@@ -2,6 +2,7 @@
 export type ReturnCaseErrorCode =
   | 'switched_off'
   | 'order_not_found'
+  | 'quote_order'
   | 'case_not_found'
   | 'invalid_input'
   | 'not_available' | 'route_needed'

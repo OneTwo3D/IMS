@@ -32,6 +32,9 @@ const dbDouble = {
   },
   returnCaseLine: { count: async (args: { where: { reasonId: string } }) => caseLinesUsing[args.where.reasonId] ?? 0 },
   salesOrderRefund: { count: async (args: { where: { returnReasonId: string } }) => refundsUsing[args.where.returnReasonId] ?? 0 },
+  // The delete runs in one transaction behind a row lock (tests/concurrency/return-cases.concurrent.test.ts has the real thing).
+  $queryRaw: async () => [],
+  $transaction: async <T>(run: (tx: unknown) => Promise<T>): Promise<T> => run(dbDouble),
 }
 mock.module('@/lib/db', { namedExports: { db: dbDouble, prisma: dbDouble } })
 mock.module('@/lib/auth/server', {

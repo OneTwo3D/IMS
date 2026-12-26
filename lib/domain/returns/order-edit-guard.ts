@@ -6,11 +6,32 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { readCaseClaims, readOrderLineUnits } from '@/lib/domain/returns/availability'
+import { matchContinuedOrderLines } from '@/lib/domain/sales/order-edit-lines'
 
 export type OrderLineEdit = {
   removedLineIds: readonly string[]
   /** Lines that stay, with the product and quantity they would get. */
   kept: ReadonlyArray<{ lineId: string; productId: string | null; qty: DecimalInput }>
+}
+
+/**
+ * A DRAFT is saved by replacing every line. A line that a return case points at cannot be replaced, so when every case on
+ * the order was rejected or withdrawn, such a line is continued instead (same product), and the case keeps its line.
+ * With a case still standing nothing is continued, and the refusal below answers as before.
+ */
+export async function draftLinesKeptForEndedCases(
+  tx: Prisma.TransactionClient,
+  orderId: string,
+  existing: ReadonlyArray<{ id: string; productId: string | null }>,
+  edited: ReadonlyArray<{ productId: string; orderLineId?: string }>,
+): Promise<(string | null)[]> {
+  const cases = await tx.returnCase.findMany({
+    where: { orderId },
+    select: { rejectedAt: true, withdrawnAt: true, lines: { select: { salesOrderLineId: true } }, amounts: { select: { salesOrderLineId: true } } },
+  })
+  if (cases.length === 0 || cases.some((row) => !row.rejectedAt && !row.withdrawnAt)) return edited.map(() => null)
+  const named = new Set(cases.flatMap((row) => [...row.lines, ...row.amounts].map((line) => line.salesOrderLineId)))
+  return matchContinuedOrderLines(existing.filter((line) => named.has(line.id)), edited)
 }
 
 /** A sentence that names the case when the edit must be refused, else null. */
@@ -55,6 +76,9 @@ export async function returnCaseOrderEditRefusal(tx: Prisma.TransactionClient, o
       if (kits.gt(broken)) broken = kits
     }
     held = held.add(broken)
+    // Overlapping cases (a withdrawal is recorded whatever is free) can ask for more than the line has: never name more.
+    const onLine = toDecimal(stored.get(lineId)!.qty)
+    if (held.gt(onLine)) held = onLine
     if (qty.lt(held)) return refusal(items.filter((row) => row.salesOrderLineId === lineId), `reduce below the ${held.toFixed()} unit(s) it holds`)
   }
   return null

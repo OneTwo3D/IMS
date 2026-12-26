@@ -17,6 +17,7 @@ interface DashboardShellProps {
   shoppingIntegrationEnabled: boolean
   accountingIntegrationEnabled: boolean
   wmsIntegrationEnabled: boolean
+  returnCasesEnabled?: boolean
   statusSummary: ShellStatusSummary
   children: React.ReactNode
 }
@@ -51,7 +52,7 @@ function subscribePhone(cb: () => void) {
 
 export function DashboardShell({
   companyName, logoUrl, userRole, userName, userEmail, userPictureUrl,
-  shoppingIntegrationEnabled, accountingIntegrationEnabled, wmsIntegrationEnabled, statusSummary, children,
+  shoppingIntegrationEnabled, accountingIntegrationEnabled, wmsIntegrationEnabled, returnCasesEnabled, statusSummary, children,
 }: DashboardShellProps) {
   const [drawerOpen, setDrawerOpen] = useState(false)
   const collapsed = useSyncExternalStore(subscribeCollapsed, readCollapsed, () => false)
@@ -76,7 +77,7 @@ export function DashboardShell({
   const sidebarOpen = isPhone ? drawerOpen : !collapsed
 
   const sidebarProps = {
-    companyName, logoUrl, userRole, shoppingIntegrationEnabled, accountingIntegrationEnabled, wmsIntegrationEnabled,
+    companyName, logoUrl, userRole, shoppingIntegrationEnabled, accountingIntegrationEnabled, wmsIntegrationEnabled, returnCasesEnabled,
   }
 
   return (

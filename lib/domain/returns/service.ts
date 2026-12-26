@@ -12,6 +12,7 @@ import { db } from '@/lib/db'
 import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { computeAvailability, isKitLine, readCaseClaims, readOrderLineUnits, type LineAvailability, type LineUnits, type UnitClaim } from '@/lib/domain/returns/availability'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
+import { QUOTE_REFUSAL, canHaveReturnCase } from '@/lib/domain/returns/order-eligibility'
 import { restageReturnCase, type DerivedStage } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
@@ -75,6 +76,9 @@ function parseRoute(value: ReturnCaseRoute | null | undefined, componentProductI
   if (componentProductId && value === 'CANCEL') return invalid('a single part of a kit can only come back')
   return value
 }
+
+/** What a person calls an order line. */
+const lineName = (line: Pick<LineUnits, 'sku' | 'description'>): string => line.sku || line.description
 
 const invalid = (message: string): never => {
   throw new ReturnCaseError('invalid_input', message)
@@ -190,14 +194,14 @@ function claimLines(units: ReadonlyMap<string, LineUnits>, held: readonly UnitCl
 
 function assertReadable(orderLine: LineUnits): void {
   if (orderLine.unreadable) {
-    throw new ReturnCaseError('shipped_unreadable', `What has shipped of order line ${orderLine.salesOrderLineId} cannot be counted: a shipment carries goods the line is not made of.`)
+    throw new ReturnCaseError('shipped_unreadable', `What has shipped of ${lineName(orderLine)} cannot be counted: a shipment carries goods the line is not made of.`)
   }
 }
 
 function checkAvailable(orderLine: LineUnits, free: LineAvailability, line: NormalisedLine): void {
   assertReadable(orderLine)
   const refuse = (limit: Decimal, what: string) => {
-    if (line.qty.gt(limit)) throw new ReturnCaseError('not_available', `only ${limit.toFixed()} ${what} of order line ${line.salesOrderLineId}`)
+    if (line.qty.gt(limit)) throw new ReturnCaseError('not_available', `only ${limit.toFixed()} ${what} of ${lineName(orderLine)}`)
   }
   if (line.componentProductId) refuse(free.component(line.componentProductId), 'of that part can be returned')
   else if (line.requestedRoute === 'CANCEL') refuse(free.unshipped, 'units not yet shipped can be cancelled')
@@ -224,6 +228,31 @@ async function nextCaseNumber(tx: Tx, order: { id: string; orderNumber: string |
   return number
 }
 
+/** What identifies a request apart from the typed texts, in one stable order. */
+const structureOf = (lines: ReadonlyArray<{ salesOrderLineId: string; componentProductId: string | null; qty: string; reasonId: string | null; route: string | null }>, amounts: ReadonlyArray<{ kind: string; salesOrderLineId: string | null; agreedNet: string }>): string =>
+  JSON.stringify([
+    lines.map((line) => JSON.stringify([line.salesOrderLineId, line.componentProductId, line.qty, line.reasonId, line.route])).sort(),
+    amounts.map((amount) => JSON.stringify([amount.kind, amount.salesOrderLineId, amount.agreedNet])).sort(),
+  ])
+
+/**
+ * Is this the request that opened the case? Asked when the fingerprint is gone (an erased order keeps no hash of typed
+ * text): everything but the texts is compared with what the opening recorded on the timeline.
+ */
+async function matchesOpening(tx: Tx, caseId: string, orderId: string, request: NormalisedOpen): Promise<boolean> {
+  const found = await tx.returnCase.findUniqueOrThrow({
+    where: { id: caseId },
+    select: { orderId: true, kind: true, source: true, windowState: true, externalRequestKey: true, events: { where: { code: 'opened' }, select: { data: true } } },
+  })
+  const opened = found.events[0]?.data as { lines?: Parameters<typeof structureOf>[0]; amounts?: Parameters<typeof structureOf>[1] } | null | undefined
+  if (!opened) return false
+  return found.orderId === orderId && found.kind === request.input.kind && found.source === request.source
+    && found.windowState === request.windowState && found.externalRequestKey === request.externalRequestKey
+    && structureOf(opened.lines ?? [], opened.amounts ?? []) === structureOf(request.lines.map(openedLine), request.amounts.map(amountData))
+}
+
+const openedLine = (line: NormalisedLine) => ({ salesOrderLineId: line.salesOrderLineId, componentProductId: line.componentProductId, qty: line.qty.toFixed(), reasonId: line.reasonId, route: line.requestedRoute })
+
 /**
  * The same opening inside a caller's transaction (a later one-step "cancel with refund"). The caller must retry the whole
  * transaction on a unique violation; `openReturnCase` does.
@@ -233,32 +262,36 @@ export async function openReturnCaseInTx(tx: Tx, input: OpenReturnCaseInput, sou
   await lockSalesOrder(tx, input.orderId)
   const order = await tx.salesOrder.findUnique({
     where: { id: input.orderId },
-    select: { id: true, orderNumber: true, externalOrderNumber: true, erasedAt: true },
+    select: { id: true, orderNumber: true, externalOrderNumber: true, erasedAt: true, isQuote: true },
   })
   if (!order) throw new ReturnCaseError('order_not_found', 'order not found')
 
   const key = input.idempotencyKey.trim()
-  const select = { id: true, orderId: true, number: true, receivedAt: true, requestFingerprint: true } as const
+  const select = { id: true, number: true, receivedAt: true, requestFingerprint: true } as const
   const replay = (found: { id: string; number: string; receivedAt: Date }) => ({ id: found.id, number: found.number, receivedAt: found.receivedAt, replayed: true })
   const sameKey = await tx.returnCase.findUnique({ where: { idempotencyKey: key }, select })
   if (sameKey) {
-    // Erasure empties the fingerprint: the retry key alone then answers, for the order it was used on.
-    const same = sameKey.requestFingerprint === '' ? sameKey.orderId === order.id : sameKey.requestFingerprint === request.fingerprint
+    const same = sameKey.requestFingerprint === '' ? await matchesOpening(tx, sameKey.id, order.id, request) : sameKey.requestFingerprint === request.fingerprint
     if (!same) throw new ReturnCaseError('idempotency_conflict', 'this retry key was used for a different request')
     return replay(sameKey)
   }
   if (request.externalRequestKey) {
     const sameRequest = await tx.returnCase.findUnique({ where: { externalRequestKey: request.externalRequestKey }, select })
     if (sameRequest) {
-      const same = sameRequest.requestFingerprint === '' ? sameRequest.orderId === order.id : sameRequest.requestFingerprint === request.fingerprint
+      const same = sameRequest.requestFingerprint === '' ? await matchesOpening(tx, sameRequest.id, order.id, request) : sameRequest.requestFingerprint === request.fingerprint
       if (!same) throw new ReturnCaseError('external_request_conflict', 'this shop request is already a case with other content')
       return replay(sameRequest)
     }
   }
   if (!(await readReturnCasesEnabled(tx))) throw new ReturnCaseError('switched_off', 'return cases are switched off')
+  if (!canHaveReturnCase(order)) throw new ReturnCaseError('quote_order', QUOTE_REFUSAL)
 
   const reasonIds = [...new Set(request.lines.flatMap((line) => (line.reasonId ? [line.reasonId] : [])))]
-  if (reasonIds.length > 0 && (await tx.returnReason.count({ where: { id: { in: reasonIds } } })) !== reasonIds.length) invalid('unknown return reason')
+  // Locked until commit, so a reason cannot be deleted between this check and the lines that point at it.
+  if (reasonIds.length > 0) {
+    const locked = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM return_reasons WHERE id IN (${Prisma.join(reasonIds)}) FOR KEY SHARE`
+    if (locked.length !== reasonIds.length) invalid('unknown return reason')
+  }
   if (request.lines.length > 0) {
     claimLines(await readOrderLineUnits(tx, order.id), await readCaseClaims(tx, order.id), request.lines, source, input.kind)
   }
@@ -283,7 +316,8 @@ export async function openReturnCaseInTx(tx: Tx, input: OpenReturnCaseInput, sou
       // The hash covers typed notes: none is kept for an erased customer.
       requestFingerprint: order.erasedAt ? '' : request.fingerprint,
       externalRequestKey: request.externalRequestKey,
-      createdAt: now,
+      // Taken with the order lock held: cases of one order are ordered as they were written, not as the callers started.
+      createdAt: new Date(),
       lines: {
         create: request.lines.map((line) => ({
           salesOrderLineId: line.salesOrderLineId,
@@ -305,7 +339,7 @@ export async function openReturnCaseInTx(tx: Tx, input: OpenReturnCaseInput, sou
     actorId: input.actorId,
     source,
     data: {
-      lines: request.lines.map((line) => ({ salesOrderLineId: line.salesOrderLineId, componentProductId: line.componentProductId, qty: line.qty.toFixed(), route: line.requestedRoute })),
+      lines: request.lines.map(openedLine),
       amounts: request.amounts.map(amountData),
     },
   }, { opening: true })
@@ -395,7 +429,10 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
   for (const line of found.lines) {
     const change = changes.get(line.id)
     const requested = toDecimal(line.requestedQty)
-    const approved = change?.approvedQty === undefined ? requested : parseFigure(change.approvedQty, 'an approved quantity', { zero: true, whole: true })
+    // A withdrawal may ask for more than the line has: unnamed, it is approved up to the line.
+    const ordered = units.get(line.salesOrderLineId)?.ordered
+    const asked = line.componentProductId === null && ordered !== undefined && requested.gt(ordered) ? ordered : requested
+    const approved = change?.approvedQty === undefined ? asked : parseFigure(change.approvedQty, 'an approved quantity', { zero: true, whole: true })
     if (approved.gt(requested)) invalid(`more is approved than was asked for on case line ${line.id}`)
     const agreed = change?.agreedNet === undefined || change.agreedNet === null ? null : parseFigure(change.agreedNet, 'an agreed amount', { zero: true })
     const payBeforeGoods = change?.payBeforeGoods === true
@@ -411,7 +448,13 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
     const free = computeAvailability(orderLine!, claims)
     const wanted = parseRoute(change?.route ?? line.requestedRoute, line.componentProductId)
     const limit = (available: Decimal) => {
-      if (approved.gt(available)) throw new ReturnCaseError('not_available', `order line ${line.salesOrderLineId} no longer has that many units available${wanted ? ` to ${wanted === 'CANCEL' ? 'cancel' : 'return'}` : ''}`)
+      if (approved.lte(available)) return
+      const name = lineName(orderLine!)
+      // One case line is either not sent or sent back. When both are possible for some units, say how many of each.
+      const message = wanted && !line.componentProductId && free.unshipped.gt(0) && free.shipped.gt(0)
+        ? `${name}: only ${free.unshipped.toFixed()} unit(s) can be "do not send" and ${free.shipped.toFixed()} "comes back". One case cannot split a line between the two: approve up to that number here and open a second case for the rest.`
+        : `${name} no longer has that many units available${wanted ? ` to ${wanted === 'CANCEL' ? 'not send' : 'come back'}` : ''}`
+      throw new ReturnCaseError('not_available', message)
     }
     let cancel = toDecimal(0)
     if (line.componentProductId) limit(free.component(line.componentProductId))
@@ -423,7 +466,7 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
       const all = free.unshipped.add(free.shipped)
       limit(all)
       if (free.unshipped.gt(0) && free.shipped.gt(0) && approved.lt(all)) {
-        throw new ReturnCaseError('route_needed', `say whether the units of order line ${line.salesOrderLineId} are to be cancelled or returned: some have shipped and some have not`)
+        throw new ReturnCaseError('route_needed', `Say for ${lineName(orderLine!)} whether the units are not to be sent or come back: some have shipped and some have not.`)
       }
       cancel = approved.lt(free.unshipped) ? approved : free.unshipped
     }
@@ -472,14 +515,18 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
   })
 }
 
-export async function rejectReturnCase(caseId: string, input: { actorId: string | null; customerReason?: string | null }, now: Date, client: Client = db): Promise<DerivedStage> {
+/** `staffReason` is added to the staff note (never shown to the customer); `customerReason` is written FOR the customer. */
+export async function rejectReturnCase(caseId: string, input: { actorId: string | null; customerReason?: string | null; staffReason?: string | null }, now: Date, client: Client = db): Promise<DerivedStage> {
   return client.$transaction(async (tx) => {
     const found = await lockCase(tx, caseId)
     if (isDecidedOrEnded(found)) throw new ReturnCaseError('already_decided', 'this case is already decided')
     await tx.returnCaseLine.updateMany({ where: { caseId }, data: { approvedQty: 0 } })
     await tx.returnCase.update({
       where: { id: caseId },
-      data: { decidedAt: now, decidedById: input.actorId, rejectedAt: now, customerReason: found.order.erasedAt ? null : text(input.customerReason) },
+      data: {
+        decidedAt: now, decidedById: input.actorId, rejectedAt: now, customerReason: found.order.erasedAt ? null : text(input.customerReason),
+        ...(text(input.staffReason) && !found.order.erasedAt ? { staffNote: [found.staffNote, `Rejected: ${text(input.staffReason)}`].filter(Boolean).join('\n') } : {}),
+      },
     })
     return restageReturnCase(tx, caseId, { code: 'rejected', now, actorId: input.actorId })
   }, TX_OPTIONS)
@@ -499,14 +546,30 @@ export async function withdrawReturnCase(caseId: string, input: { actorId: strin
 }
 
 /** Replace the money without an item (shipping, fees, goodwill) while the case is open and has no refund. */
-export async function setReturnCaseAmounts(caseId: string, input: { amounts: readonly ReturnCaseAmountInput[]; actorId: string | null }, now: Date, client: Client = db): Promise<DerivedStage> {
+export async function setReturnCaseAmounts(
+  caseId: string,
+  /** `mayChangeApproved` false: the caller may change the amounts of a case that is not approved, and no other. */
+  input: { amounts: readonly ReturnCaseAmountInput[]; actorId: string | null; mayChangeApproved?: boolean },
+  now: Date,
+  client: Client = db,
+): Promise<DerivedStage> {
   const amounts = normaliseAmounts(input.amounts)
   return client.$transaction(async (tx) => {
     const found = await lockCase(tx, caseId)
     if (found.stage === 'CLOSED' || found.refunds.length > 0) throw new ReturnCaseError('amounts_closed', 'the amounts of this case can no longer be changed')
+    if (input.mayChangeApproved === false && found.decidedAt !== null) throw new ReturnCaseError('amounts_closed', 'this case is approved: changing its amounts needs the right to make refunds')
     const hasItems = found.lines.some((line) => !toDecimal(found.decidedAt ? line.approvedQty ?? 0 : line.requestedQty).isZero())
     if (amounts.length === 0 && !hasItems) invalid('a case needs at least one item or amount')
     await replaceAmounts(tx, found, amounts)
     return restageReturnCase(tx, caseId, { code: 'amounts_changed', now, actorId: input.actorId, data: { amounts: amounts.map(amountData) } })
+  }, TX_OPTIONS)
+}
+
+/** Replace the staff note. An erased customer's order takes no new text. */
+export async function setReturnCaseStaffNote(caseId: string, input: { note: string | null }, client: Client = db): Promise<void> {
+  await client.$transaction(async (tx) => {
+    const found = await lockCase(tx, caseId)
+    if (found.order.erasedAt) throw new ReturnCaseError('invalid_input', 'the customer of this order was erased: no new note can be written')
+    await tx.returnCase.update({ where: { id: caseId }, data: { staffNote: text(input.note) } })
   }, TX_OPTIONS)
 }
