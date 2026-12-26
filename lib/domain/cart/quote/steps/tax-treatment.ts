@@ -1,9 +1,9 @@
 import { EU27, IOSS_THRESHOLD_EUR, VOEC_THRESHOLD_NOK } from '@/lib/domain/accounting/eu-vat-regime'
-import { toDecimal } from '@/lib/domain/math/decimal'
+import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { destinationCountry, isEuDestination } from '../destination'
 import { businessVatRemoved } from '../displayed-subtotal'
 import { requireDecimal, sumMoney, toMoney } from '../money'
-import type { IncompleteReason, QuoteState, QuoteStep, QuoteTraceEntry, TaxTreatment, ThresholdFxFact } from '../types'
+import type { IncompleteReason, QuoteInput, QuoteState, QuoteStep, QuoteTraceEntry, TaxTreatment, ThresholdFxFact } from '../types'
 import { virtualLines } from '../virtual'
 
 /**
@@ -15,13 +15,18 @@ import { virtualLines } from '../virtual'
  *   format is accepted too when the EU service cannot be reached, with `business_id_unverified` for a manual check; a VAT number is not. Anything
  *   else is treated as private.
  * - EU-27 otherwise, and Monaco whoever buys: IOSS up to and including 150 EUR, else DDP, both delivered duty paid.
- * - Norway: VOEC up to and including 3000 NOK, else an export. Whatever the customer type: the business rule is for the EU only.
+ * - Norway: VOEC where no single item is above 3000 NOK, else the whole order is an export. Whatever the customer type: the business rule is for the EU
+ *   only.
  * - Everywhere else: an export, DDP where duty is quoted for the country, else DDU.
  *
- * The value compared is that of the goods that cross the border (after rules and coupons, before shipping), at the plain exchange rate, to 2
- * decimals: `goodsNet` less the virtual lines, which are never shipped (`virtual_lines_not_in_customs_value`). The shop's thresholds may count them;
- * how they do was not read. A missing rate or missing duty settings leave the treatment out, with a reason; neither is guessed. An export of virtual
- * goods only needs no duty settings. A country that is no known code is `no_address`.
+ * WHAT IS COMPARED differs. Both take the goods that cross the border (after rules and coupons, without VAT and shipping), at the plain exchange rate,
+ * to 2 decimals. The EU takes the whole order: `goodsNet` less the virtual lines, which are never shipped (`virtual_lines_not_in_customs_value`).
+ * Norway takes the dearest single item, as the live shop does (`any_item_above`): the highest of the lines' net divided by their quantity, rounded only
+ * after the conversion (`unit_value_compared`). `intrinsicValue` is the whole order's goods for both; `convertedValue` is what was compared. The shop's
+ * thresholds may count virtual lines; how they do was not read.
+ *
+ * A missing rate or missing duty settings leave the treatment out, with a reason; neither is guessed. An export of virtual goods only needs no duty
+ * settings. A country that is no known code is `no_address`.
  *
  * A basket of vouchers only (nothing is shipped and every line is ZERO) crosses no border: no threshold is judged and no threshold rate needed. The
  * scheme is the destination's below the threshold (`eu_ioss`, `voec`, else `export`), without delivery terms; an accepted EU business stays
@@ -39,6 +44,20 @@ const NOK: Threshold = { currency: 'NOK', limit: VOEC_THRESHOLD_NOK }
 export function thresholdRate(fact: ThresholdFxFact | undefined, currency: Threshold['currency']): string | null {
   if (!fact?.ok || fact.currency !== currency || !/^\d+(\.\d+)?$/.test(fact.rate) || !toDecimal(fact.rate).gt(0)) return null
   return fact.rate
+}
+
+/**
+ * The highest value of one unit among the lines, not rounded, and the basket position of its line (the first of equals). Null where no line has a
+ * quantity.
+ */
+function dearestUnit(input: QuoteInput, lines: QuoteState['lines']): { value: Decimal; index: number } | null {
+  let dearest: { value: Decimal; index: number } | null = null
+  for (const line of lines) {
+    if (!(line.quantity > 0)) continue
+    const value = requireDecimal(line.net).div(line.quantity)
+    if (!dearest || value.gt(dearest.value)) dearest = { value, index: input.lines.findIndex((asked) => asked.productId === line.productId) }
+  }
+  return dearest
 }
 
 export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
@@ -97,9 +116,12 @@ export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
 
   const rate = thresholdRate(facts.thresholdFx, threshold.currency)
   if (rate === null) return without('no_exchange_rate', 'threshold_rate_missing', { currency: threshold.currency })
-  const convertedValue = toMoney(requireDecimal(customsNet).mul(rate))
+  // Norway judges the dearest unit, the EU the whole order.
+  const dearest = threshold.currency === 'NOK' ? dearestUnit(input, state.lines.filter((line) => !isVirtual(line))) : null
+  const convertedValue = toMoney(requireDecimal(dearest?.value ?? customsNet).mul(rate))
   const measured = { thresholdCurrency: threshold.currency, intrinsicValue: customsNet, convertedValue }
   noteVirtual()
+  if (dearest) trace.push({ step: 5, code: 'unit_value_compared', detail: { index: dearest.index, amount: toMoney(dearest.value), converted: convertedValue } })
   const over = toDecimal(convertedValue).gt(threshold.limit)
   if (eu) return treated({ scheme: over ? 'eu_ddp' : 'eu_ioss', deliveryTerms: 'DDP', ...measured })
   if (!over) return treated({ scheme: 'voec', deliveryTerms: 'DDP', ...measured })

@@ -95,3 +95,4 @@
 
 Docs: none — internal refactor moving sales order creation and invoice queueing into lib/domain/sales; no behaviour changes.
 - Products have a new mark, "Webshop pre-order" (product form and page, export, CSV import and Edit by CSV). A webshop checkout of a sold-out product is refused as out of stock unless the product carries it; every product starts unmarked, and "oversell allowed" no longer decides this for the webshop. Adds one column (expand-only).
+- The cart quote judges Norway's limit of NOK 3,000 by the dearest single item, as the live shop does, not by the whole basket: several cheaper items stay under VOEC, one item above it makes the order an export. The EU's EUR 150 is still the whole order. The invoice side is unchanged. Engine version 6.

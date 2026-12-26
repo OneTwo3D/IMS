@@ -418,9 +418,10 @@ for (const [name, value] of [['null', null], ['an object', { length: 1 }], ['tex
 // --- A free-shipping minimum that cannot be judged ---
 
 const overVat: FreeShippingMethod = { ...uk, id: 'free_shipping:200', countries: ['NO'], requires: 'min_amount', minAmount: '450.00' }
+// One unit is 200.00, NOK 3,200.00 at this rate: above the limit for a single item, so an export, which needs no Norwegian VAT rate of its own.
 const norway = (basket: Basket) => quote({
   price: '200.00', quantities: [2], methods: [overVat], ...basket, input: { shipTo: { country: 'NO' }, shippingOptionId: 'A', ...basket.input },
-  facts: { thresholdFx: { ok: true, currency: 'NOK', rate: '13.5' }, dutyConfig: { ddpCountries: [], includeHandling: true, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' }, ...basket.facts },
+  facts: { thresholdFx: { ok: true, currency: 'NOK', rate: '16' }, dutyConfig: { ddpCountries: [], includeHandling: true, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' }, ...basket.facts },
 })
 const notJudged = (result: { trace: { code: string }[] }) => result.trace.filter((t) => t.code === 'free_shipping_minimum_not_judged').length
 

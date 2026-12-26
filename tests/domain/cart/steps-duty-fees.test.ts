@@ -302,6 +302,18 @@ test('a fee regime that does not fit the treatment is incomplete', () => {
   unavailable(over({}, { euFeeConfig: { thresholdEur: '1000' } }), 'duty_regime_unpriced')
 })
 
+// For Norway `convertedValue` is one unit's value, not a consignment's: only the EU rule may read it.
+test('an export with duty paid never reads the converted value', () => {
+  const nok = { thresholdFx: { ok: true as const, currency: 'NOK' as const, rate: '1000' } }
+  const basket = setup({ country: 'NO', facts: { ...nok, dutyConfig: { ddpCountries: ['NO'], includeHandling: true, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' },
+    duty: { ok: true, value: { state: 'usable', duty: '5.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: 'EUR' } } } })
+  const { state } = priced({ country: 'NO', facts: basket.facts })
+  assert.deepEqual([state.treatment!.scheme, state.treatment!.deliveryTerms], ['export', 'DDP'])
+  const without = applyDutyAndFees({ ...state, treatment: { ...state.treatment!, convertedValue: null } }, basket.input, basket.facts)
+  assert.deepEqual(without, { ...applyDutyAndFees(state, basket.input, basket.facts), treatment: without.treatment })
+  assert.deepEqual([without.fees.map((f) => f.kind), without.reasons], [["duty_fee"], []], JSON.stringify(without.trace))
+})
+
 test('unpriced is incomplete', () => {
   const { input, facts } = setup({})
   const state: QuoteState = { ...priced({}).state }

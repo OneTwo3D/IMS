@@ -124,8 +124,9 @@ export function goodsWhollyKnown(state: QuoteState, input: QuoteInput): boolean 
 }
 
 /**
- * An export decided by the value of the goods (Norway) is known only with the goods: with less of them it could be a scheme that charges VAT. The
- * VAT step and the totals step then show no VAT, rather than none charged.
+ * An export decided by the value of the goods (Norway: of the dearest unit, discounts shared over the basket) is known only with the goods: with less
+ * of them it could be a scheme that charges VAT. The VAT step and
+ * the totals step then show no VAT, rather than none charged.
  */
 export function exportNotSettled(state: QuoteState, input: QuoteInput): boolean {
   const { treatment } = state

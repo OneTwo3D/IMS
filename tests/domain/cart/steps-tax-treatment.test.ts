@@ -398,3 +398,58 @@ test('MC and DE take no rate of another country either, and XI, no known code, o
   }
   assert.equal(chosen(rows, 'XI').taxRateId, 'Taxes & Duties')
 })
+
+// --- Norway judges the dearest single item (the shop's "any item above"), the EU the whole order ---
+
+type Item = { price: string; quantity?: number; virtual?: boolean }
+const couponOff = (amount: string) => ({ index: 0, state: 'found' as const, kind: 'fixed_cart' as const, amount, expiresAt: null, minimumSpend: null, maximumSpend: null, productIds: [], excludedProductIds: [], categoryIds: [], excludedCategoryIds: [], excludeSaleItems: false, individualUse: false, freeShipping: false, origin: 'ordinary' as const, perCurrency: {}, usageLimitReached: false, emailRestricted: false, modifiedAt: null })
+
+/** A basket to `country` in the threshold's currency at a rate of 1, so that prices are the values compared. */
+function basketOf(items: Item[], { country = 'NO', rate = '1', coupon }: { country?: string; rate?: string; coupon?: string } = {}) {
+  const currency = country === 'NO' ? 'NOK' : 'EUR'
+  return quote({
+    country,
+    input: { currency, codes: coupon ? ['X'] : [], lines: items.map((item, index) => ({ productId: `P${index}`, quantity: item.quantity ?? 1 })) },
+    facts: {
+      products: items.map((item, index) => ({ ...product(item.price), productId: `P${index}`, virtual: item.virtual ?? false })),
+      coupons: coupon ? [couponOff(coupon)] : [],
+      fx: { ok: true, rate: '1', surchargePercent: '0', asOf: base.pricedAt },
+      thresholdFx: { ok: true, currency: currency === 'NOK' ? 'NOK' : 'EUR', rate },
+    },
+  })
+}
+const judged = (...args: Parameters<typeof basketOf>) => {
+  const result = basketOf(...args)
+  assert.deepEqual(result.reasons, [])
+  const t = result.treatment!
+  return { scheme: t.scheme, intrinsicValue: t.intrinsicValue, convertedValue: t.convertedValue, compared: result.trace.filter((entry) => entry.code === 'unit_value_compared').map((entry) => entry.detail) }
+}
+
+test('Norway: two items of NOK 2,000 each are voec', () => {
+  assert.deepEqual(judged([{ price: '2000.00' }, { price: '2000.00' }]), { scheme: 'voec', intrinsicValue: '4000.00', convertedValue: '2000.00', compared: [{ index: 0, amount: '2000.00', converted: '2000.00' }] })
+})
+
+test('Norway: one item of 3,000.01 is export, also with a cheap one beside it, and exactly 3,000 is voec', () => {
+  assert.equal(judged([{ price: '3000.01' }]).scheme, 'export')
+  assert.deepEqual(judged([{ price: '5.00' }, { price: '3000.01' }]), { scheme: 'export', intrinsicValue: '3005.01', convertedValue: '3000.01', compared: [{ index: 1, amount: '3000.01', converted: '3000.01' }] })
+  assert.equal(judged([{ price: '3000.00' }]).scheme, 'voec')
+})
+
+test('Norway: the value of one unit is compared, not of its line', () => {
+  assert.deepEqual(judged([{ price: '1500.00', quantity: 3 }]), { scheme: 'voec', intrinsicValue: '4500.00', convertedValue: '1500.00', compared: [{ index: 0, amount: '1500.00', converted: '1500.00' }] })
+})
+
+test('Norway: the unit value is after coupons, and is rounded once, after the conversion', () => {
+  assert.deepEqual(judged([{ price: '3100.00' }], { coupon: '100.00' }), { scheme: 'voec', intrinsicValue: '3000.00', convertedValue: '3000.00', compared: [{ index: 0, amount: '3000.00', converted: '3000.00' }] })
+  // 100.00 for 3 units at 12: 400.00; a unit rounded to 33.33 first would give 399.96.
+  assert.deepEqual(judged([{ price: '40.00', quantity: 3 }], { coupon: '20.00', rate: '12' }).compared, [{ index: 0, amount: '33.33', converted: '400.00' }])
+})
+
+test('Norway: a virtual item does not cross the border', () => {
+  const result = judged([{ price: '5000.00', virtual: true }, { price: '10.00' }])
+  assert.deepEqual([result.scheme, result.intrinsicValue, result.compared], ['voec', '10.00', [{ index: 1, amount: '10.00', converted: '10.00' }]])
+})
+
+test('the EU judges the whole order: two items of EUR 100 are eu_ddp, and no unit is compared', () => {
+  assert.deepEqual(judged([{ price: '100.00' }, { price: '100.00' }], { country: 'DE' }), { scheme: 'eu_ddp', intrinsicValue: '200.00', convertedValue: '200.00', compared: [] })
+})

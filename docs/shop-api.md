@@ -97,7 +97,7 @@ POST /api/shop/v1/carts/cm.../quote
 X-Cart-Token: <guestToken>
 {}
 200 { "cart": { ... },
-      "quote": { "status": "complete", "engineVersion": 5, "currency": "GBP", "pricedAt": "2026-12-25T09:20:39.764Z", "fxRateToBase": "1",
+      "quote": { "status": "complete", "engineVersion": 6, "currency": "GBP", "pricedAt": "2026-12-25T09:20:39.764Z", "fxRateToBase": "1",
         "lines": [{ "productId": "cm...", "sku": "PART-A", "description": "Part A", "quantity": 3, "unitPrice": "4.99", "priceSource": "base",
           "onSale": false, "regularUnitPrice": "4.99", "ruleDiscount": "0.00", "couponDiscount": "0.00", "net": "14.97", "rulePriceChange": "0.00",
           "taxRate": "0.2", "tax": "2.9940", "hsCodes": ["847790"], "countryOfOrigin": "GB", "weightKg": null }],
@@ -153,8 +153,10 @@ Where a fee is not taxable, its `taxRate` is `"0"` and its `tax` is `"0.0000"`. 
 | `eu_ioss` | To the EU, VAT collected under IOSS. |
 | `eu_ddp` | To the EU, duty and VAT collected now. |
 | `eu_business` | To a business in the EU, without VAT. |
-| `voec` | To Norway, VAT collected under VOEC. |
+| `voec` | To Norway, VAT collected under VOEC: no single item is above the limit. |
 | `export` | Any other export. |
+
+Where a threshold was compared, `treatment.thresholdCurrency` names its currency, `intrinsicValue` is the value of the goods that cross the border in the quote's currency, and `convertedValue` is the value compared with the threshold, in `thresholdCurrency`. For the EU that is the whole order. For Norway it is the value of the dearest single unit, so `convertedValue` is not `intrinsicValue` converted.
 
 ### Delivery terms
 

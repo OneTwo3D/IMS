@@ -38,6 +38,7 @@ const TRACE: Record<string, string> = {
   recorded_discounts: 'Discounts taken from a past order',
   recorded_discounts_missing: 'A past order holds no discount for a line',
   threshold_rate_missing: 'No exchange rate for the currency of the EU or Norway threshold',
+  unit_value_compared: 'Norway is judged by the value of the dearest single item',
   export_duty_settings_missing: 'The duty settings for this destination are missing or cannot be read',
   shipping_not_needed: 'Nothing has to be shipped',
   shipping_provider_not_gathered: 'No shipping price was asked for',

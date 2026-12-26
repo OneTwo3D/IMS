@@ -78,7 +78,7 @@ const TRACE_CODES = Object.fromEntries([
   'credit_email_restricted', 'coupon_spend_not_judged', 'recorded_discounts_missing', 'recorded_discounts', 'coupon_applied',
   'shipping_provider_not_gathered', 'product_terms_unknown', 'provider_failed', 'shipping_provider_unreadable', 'shipping_price_no_rate',
   'shipping_not_needed', 'shipping_not_asked', 'free_shipping_unreadable', 'free_shipping_no_rate', 'free_shipping_minimum_not_judged', 'shipping_weight_missing',
-  'threshold_rate_missing', 'export_duty_settings_missing', 'business_id_unverified', 'virtual_lines_not_in_customs_value', 'business_id_not_accepted',
+  'threshold_rate_missing', 'export_duty_settings_missing', 'business_id_unverified', 'virtual_lines_not_in_customs_value', 'business_id_not_accepted', 'unit_value_compared',
   'vat_rate_missing', 'special_vat_region', 'vat_region_not_judged', 'balance_not_gathered', 'balance_answer_unreadable', 'balance_missing',
   'balance_rate_missing', 'credit_empty', 'credit_not_needed', 'credit_applied', 'fee_settings_not_gathered', 'fee_setting_unusable', 'fee_rate_missing',
   'pricing_instant_unreadable', 'duty_regime_unpriced', 'duty_not_asked', 'duty_fee_not_charged', 'duty_fee_charged', 'duty_quote_priced_nothing',
@@ -89,7 +89,7 @@ const TRACE_CODES = Object.fromEntries([
 /** Every key the engine writes into a trace `detail`, with the shape of its value. A test reads the sources to hold that none is missing. */
 const DETAIL: Record<string, Keep> = {
   index: count, count, units: count,
-  amount, vatCredit: amount, rate: amount, surchargePercent: amount,
+  amount, converted: amount, vatCredit: amount, rate: amount, surchargePercent: amount,
   provider: word, reason: oneOf({ ...FAILURES, ...REJECTIONS }), code: word, state: word, for: word, kind: word, handling: word, region: word, regime: word,
   why,
   ruleId: id, ruleIds: ids, productId: id, sku: id,

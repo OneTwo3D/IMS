@@ -203,3 +203,8 @@ test('the refusal of a price of 0 keeps its word in a stored trace', () => {
   const redacted = redactTrace({ status: 'incomplete', reasons: ['product_unavailable'], details: [], trace: [{ step: 1, code: 'line_refused', detail: { productId: 'p1', why: 'zero_price' } }], lines: [], fees: [], rejectedCodes: [] } as never)
   assert.match(JSON.stringify(redacted), /"why":"zero_price"/)
 })
+
+test('the unit value Norway compared keeps its line position and its two amounts', () => {
+  const redacted = redactTrace({ status: 'incomplete', reasons: [], details: [], trace: [{ step: 5, code: 'unit_value_compared', detail: { index: 1, amount: '2000.00', converted: '2000.00' } }], lines: [], fees: [], rejectedCodes: [] } as never) as { trace: unknown[] }
+  assert.deepEqual(redacted.trace, [{ step: 5, code: 'unit_value_compared', detail: { index: 1, amount: '2000.00', converted: '2000.00' } }])
+})

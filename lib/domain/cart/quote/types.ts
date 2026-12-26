@@ -9,7 +9,7 @@ import type { LineRefusal } from './steps/lines'
 
 /** Types of the cart quote: input, facts, working state and result. See docs/cart-engine.md. */
 
-export const ENGINE_VERSION = 5
+export const ENGINE_VERSION = 6
 
 export type Money = string // decimal string, exactly 2 decimals, quote currency
 export type ExactAmount = string // decimal string, quote currency, at least 2 decimals, never rounded: '13.47' or '13.473'
@@ -78,6 +78,10 @@ export type QuoteFee = {
   components: { duty: Money; tax: Money; handling: Money } | null
 }
 
+/**
+ * `intrinsicValue` is the value of the goods that cross the border, in the quote's currency; `convertedValue` is what was compared with the threshold,
+ * in its currency. For the EU that is the same value converted. FOR NORWAY IT IS NOT: there it is the value of the dearest single unit.
+ */
 export type TaxTreatment = {
   scheme: (typeof TAX_SCHEMES)[number]
   deliveryTerms: (typeof DELIVERY_TERMS)[number] | null
