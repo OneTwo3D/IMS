@@ -668,6 +668,24 @@ export async function runPurchaseReturnStockFollowUps(
   }
 }
 
+/** A repeat of a page return: the first attempt may have stopped between its commit and its stock work. Never throws. */
+export async function repeatPurchaseReturnStockFollowUps(client: Pick<Prisma.TransactionClient, 'purchaseReturn'>, idempotencyKey: string): Promise<void> {
+  try {
+    const stored = await client.purchaseReturn.findUnique({
+      where: { idempotencyKey },
+      select: { id: true, reference: true, lines: { select: { warehouseId: true, poLine: { select: { productId: true } } } } },
+    })
+    if (!stored) return
+    await runPurchaseReturnStockFollowUps({
+      returnId: stored.id,
+      reference: stored.reference ?? '',
+      pairs: stored.lines.flatMap((line) => (line.warehouseId ? [{ productId: line.poLine.productId, warehouseId: line.warehouseId }] : [])),
+    })
+  } catch (error) {
+    console.error(error)
+  }
+}
+
 /** What finance must be told after the commit about the bills a return (or its conversion to a credit) leaves over-billed. */
 export async function logReturnCreditWarnings(po: { id: string; reference: string; currency: string }, booked: ReturnCreditResult): Promise<void> {
   const id = po.id
