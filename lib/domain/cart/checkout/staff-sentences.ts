@@ -64,17 +64,33 @@ export const STAFF_SENTENCES: Record<CheckoutCode, Sentence> = {
     retry: true,
   },
   completion_failed: { text: 'The order could not be made. Trying again can help.', retry: true },
-  payment_overdue: { text: 'The payment has been open for more than a day. Trying again asks the payment provider how it stands.', retry: true },
+  captured_after_check: {
+    text: 'The money was taken after this checkout had been marked as checked, and the receipt is recorded on the order. Check that this is right, and refund the money at the payment provider if the order is not to be charged.',
+    retry: false,
+  },
+  capture_unknown_after_check: {
+    text: 'This checkout was marked as checked while IMS was asking the payment provider for the money, and no answer came, so it is not known whether the money was taken. Check at the provider. Trying again asks once more, and takes the money if it has not been taken.',
+    retry: true,
+  },
+  payment_overdue: { text: 'The payment has been open for more than a day.', retry: true },
 }
+
+/** In place of the sentence above where the checkout is paid and has no order: IMS will make none, so refunding one payment would not be enough. */
+const PAID_NO_ORDER: Partial<Record<CheckoutCode, string>> = {
+  duplicate_payment: 'There may be a second payment for the same basket. Check at the payment provider. IMS will not make the order of this checkout: make the order by hand and refund the payment that is not wanted, or refund both payments.',
+  payment_mismatch: 'The payment provider reports another amount or currency than that of the checkout. Check at the provider. IMS will not make the order of this checkout: make the order by hand and refund what is wrong, or refund both payments.',
+}
+const ASKS_HOW_IT_STANDS = 'Trying again asks the payment provider how it stands.'
+const STILL_OPEN = 'The payment is still open: cancel it at the payment provider before using Payment dealt with, or the customer can still pay.'
 
 const UNKNOWN: Sentence = { text: 'This checkout needs a check by staff. Compare it with the records of the payment provider.', retry: true }
 const WAITING = 'Paid more than an hour ago, and there is no order yet. Trying again makes the order.'
 const NO_REFERENCE = 'No reference of this payment is stored, so IMS cannot ask about it. Look for it at the payment provider.'
 /** The test provider only: it keeps its payments in memory. */
 const DUMMY_FORGETS = 'The test payment provider forgets its payments when the program restarts.'
-const SILENT_PROVIDER: readonly string[] = ['payment_overdue', 'capture_unanswered', 'provider_unreachable'] satisfies CheckoutCode[]
+const SILENT_PROVIDER: readonly string[] = ['payment_overdue', 'capture_unanswered', 'capture_unknown_after_check', 'provider_unreachable'] satisfies CheckoutCode[]
 /** The codes under which the request to take the money of an order can be made again. */
-const CAPTURE_AGAIN: readonly string[] = ['capture_failed', 'capture_unanswered', 'capture_not_recorded'] satisfies CheckoutCode[]
+const CAPTURE_AGAIN: readonly string[] = ['capture_failed', 'capture_unanswered', 'capture_not_recorded', 'capture_unknown_after_check'] satisfies CheckoutCode[]
 
 const sentenceOf = (code: string | null): Sentence => (code !== null && Object.hasOwn(STAFF_SENTENCES, code) ? STAFF_SENTENCES[code as CheckoutCode] : UNKNOWN)
 
@@ -106,8 +122,10 @@ export function staffOffer(row: StaffCheckout, now: Date): StaffOffer {
   const flagged = row.needsAttentionAt !== null
   if (row.status === 'COMPLETED') {
     if (!flagged) return NOTHING
-    const retry = CAPTURE_AGAIN.includes(row.lastErrorCode ?? '') && (row.captureState === 'pending' || row.captureState === 'failed') &&
-      row.salesOrderId !== null && row.paymentReference !== null
+    // A closed one only where it is unknown what the last request did: asking again takes nothing twice (the provider's contract).
+    const open = row.captureState === 'pending' || row.captureState === 'failed' ||
+      (row.captureState === 'closed' && row.lastErrorCode === ('capture_unknown_after_check' satisfies CheckoutCode))
+    const retry = CAPTURE_AGAIN.includes(row.lastErrorCode ?? '') && open && row.salesOrderId !== null && row.paymentReference !== null
     return { retry, dealtWith: false, checked: true }
   }
   if (!flagged) return { ...NOTHING, retry: paidLongAgo(row, now) }
@@ -118,8 +136,13 @@ export function staffOffer(row: StaffCheckout, now: Date): StaffOffer {
 /** The sentence of a listed checkout. */
 export function staffSentence(row: StaffCheckout): string {
   if (row.needsAttentionAt === null) return WAITING
-  const parts = [sentenceOf(row.lastErrorCode).text]
-  if (row.status === 'PAYMENT_PENDING' && row.paymentReference === null) parts.push(NO_REFERENCE)
+  const paidWithoutOrder = row.status === 'PAID' && row.salesOrderId === null
+  const special = paidWithoutOrder && Object.hasOwn(PAID_NO_ORDER, row.lastErrorCode ?? '') ? PAID_NO_ORDER[row.lastErrorCode as CheckoutCode] : undefined
+  const parts = [special ?? sentenceOf(row.lastErrorCode).text]
+  const noReference = row.status === 'PAYMENT_PENDING' && row.paymentReference === null
+  if (row.lastErrorCode === 'payment_overdue' && !noReference) parts.push(ASKS_HOW_IT_STANDS)
+  if (noReference) parts.push(NO_REFERENCE)
+  if (row.status === 'PAYMENT_PENDING') parts.push(STILL_OPEN)
   if (row.paymentProvider === 'dummy' && SILENT_PROVIDER.includes(row.lastErrorCode ?? '')) parts.push(DUMMY_FORGETS)
   return parts.join(' ')
 }
@@ -130,5 +153,5 @@ export function whyNoRetry(row: StaffCheckout, now: Date): string {
   if (row.status === 'PAID' && row.needsAttentionAt === null && !paidLongAgo(row, now)) return 'This checkout was paid less than an hour ago and may still be completed by itself.'
   if (row.needsAttentionAt === null) return 'This checkout no longer needs anything.'
   if (row.status === 'PAYMENT_PENDING' && row.paymentReference === null) return NO_REFERENCE
-  return `Trying again cannot help here. ${sentenceOf(row.lastErrorCode).text}`
+  return `Trying again cannot help here. ${staffSentence(row)}`
 }

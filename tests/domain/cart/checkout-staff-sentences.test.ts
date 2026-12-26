@@ -28,12 +28,37 @@ test('every code a checkout can carry has a sentence in plain words', () => {
   }
 })
 
-test('no writer of the column takes a code that is not in the list', () => {
-  const dir = path.join(process.cwd(), 'lib/domain/cart/checkout')
+/** Every source file of the program: what could write a column. */
+function sources(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const at = path.join(dir, entry.name)
+    if (entry.isDirectory()) return entry.name === 'node_modules' || entry.name === 'generated' || entry.name.startsWith('.') ? [] : sources(at)
+    return /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(entry.name) ? [at] : []
+  })
+}
+/** A write of a checkout: through the client, nested under its basket, or in SQL. */
+const WRITES_A_CHECKOUT = /\bcartCheckout\s*\.\s*(create|createMany|createManyAndReturn|update|updateMany|updateManyAndReturn|upsert)\b|\bcheckouts\s*:\s*\{\s*(create|createMany|update|updateMany|upsert)\b|(UPDATE|INSERT\s+INTO)\s+"?cart_checkouts\b/i
+
+test('no writer of the column, anywhere in the repository, takes a code that is not in the list', () => {
+  const root = process.cwd()
+  const files = ['app', 'lib', 'components', 'scripts', 'prisma', 'types'].flatMap((dir) => sources(path.join(root, dir)))
+  files.push(...['instrumentation.ts', 'proxy.ts'].map((name) => path.join(root, name)))
+  assert.ok(files.length > 500, String(files.length))
+  const checkoutDir = path.join(root, 'lib/domain/cart/checkout') + path.sep
+  const writers = files.filter((file) => WRITES_A_CHECKOUT.test(readFileSync(file, 'utf8')))
+  assert.ok(writers.filter((file) => file.startsWith(checkoutDir)).length >= 5, writers.join())
   const written = new Set<string>()
-  for (const file of readdirSync(dir)) {
-    for (const match of readFileSync(path.join(dir, file), 'utf8').matchAll(/(?:lastErrorCode: |flag\(tx, \w+, |flagged\(\w+, )'([a-z_]+)'/g)) written.add(match[1]!)
+  const elsewhere: string[] = []
+  for (const file of writers) {
+    const text = readFileSync(file, 'utf8')
+    if (file.startsWith(checkoutDir)) {
+      for (const match of text.matchAll(/(?:lastErrorCode: |flag\(tx, \w+, |flagged\(\w+, )'([a-z_]+)'/g)) written.add(match[1]!)
+    } else if (/last_error_code|\blastErrorCode\b(?!\s*:\s*\{\s*(in|notIn)\b)/.test(text)) {
+      // Outside the checkout's own code the column is only filtered by: a writer there takes its code from no typed list.
+      elsewhere.push(path.relative(root, file))
+    }
   }
+  assert.deepEqual(elsewhere, [])
   assert.ok(written.size > 8, [...written].join())
   assert.deepEqual([...written].filter((code) => !(CHECKOUT_CODES as readonly string[]).includes(code)), [])
 })
@@ -47,7 +72,7 @@ test('an unknown code gets the general sentence and may be tried again', () => {
 
 test('no order yet and flagged: payment dealt with for every code, try again only where it can help', () => {
   for (const code of CHECKOUT_CODES) {
-    const healable = ['provider_unreachable', 'capture_failed', 'capture_unanswered', 'capture_not_recorded', 'invoice_not_queued', 'completion_failed', 'payment_overdue'].includes(code)
+    const healable = ['provider_unreachable', 'capture_failed', 'capture_unanswered', 'capture_not_recorded', 'capture_unknown_after_check', 'invoice_not_queued', 'completion_failed', 'payment_overdue'].includes(code)
     assert.deepEqual(offered(flagged(code)), healable ? ['dealtWith', 'retry'] : ['dealtWith'], code)
     for (const status of ['STARTED', 'FAILED', 'EXPIRED', 'CANCELLED'] as const) assert.deepEqual(offered(flagged(code, { status })), ['dealtWith'], `${code} ${status}`)
   }
@@ -65,7 +90,7 @@ test('no order yet and not flagged: try again, once it was paid an hour ago', ()
 
 test('with an order: checked, and try again for a capture that can be asked again', () => {
   for (const code of CHECKOUT_CODES) {
-    const again = ['capture_failed', 'capture_unanswered', 'capture_not_recorded'].includes(code)
+    const again = ['capture_failed', 'capture_unanswered', 'capture_not_recorded', 'capture_unknown_after_check'].includes(code)
     assert.deepEqual(offered(completed(code)), again ? ['checked', 'retry'] : ['checked'], code)
   }
   assert.deepEqual(offered(completed('capture_failed', { captureState: 'failed' })), ['checked', 'retry'])
@@ -88,4 +113,33 @@ test('only the test provider is said to forget its payments', () => {
     assert.doesNotMatch(staffSentence(flagged(code, { paymentProvider: 'fake' })), /forgets/)
   }
   assert.doesNotMatch(staffSentence(flagged('completion_failed', { paymentProvider: 'dummy' })), /forgets/)
+})
+
+test('after "Checked": money taken is not asked for again, money of unknown fate may be, from the closed capture', () => {
+  assert.deepEqual(offered(completed('captured_after_check', { captureState: 'captured' })), ['checked'])
+  assert.deepEqual(offered(completed('capture_unknown_after_check', { captureState: 'closed' })), ['checked', 'retry'])
+  assert.match(staffSentence(completed('captured_after_check', { captureState: 'captured' })), /money was taken after .* marked as checked/)
+  assert.match(staffSentence(completed('capture_unknown_after_check', { captureState: 'closed' })), /not known whether the money was taken.*takes the money if it has not been taken/)
+})
+
+test('a paid checkout without an order whose money is in question: make the order by hand, or refund both payments', () => {
+  for (const code of ['duplicate_payment', 'payment_mismatch']) {
+    assert.match(staffSentence(flagged(code)), /make the order by hand.*or refund both payments/i, code)
+    assert.doesNotMatch(staffSentence(completed(code)), /by hand/, code)
+    assert.doesNotMatch(staffSentence(flagged(code, { status: 'CANCELLED' })), /by hand/, code)
+  }
+})
+
+test('a payment still open is to be cancelled at the provider before it is recorded as dealt with', () => {
+  for (const code of CHECKOUT_CODES) {
+    assert.match(staffSentence(flagged(code, { status: 'PAYMENT_PENDING', paidAt: null })), /cancel it at the payment provider before using Payment dealt with/, code)
+    assert.doesNotMatch(staffSentence(flagged(code)), /before using Payment dealt with/, code)
+  }
+})
+
+test('an overdue payment without a reference does not say that trying again asks the provider', () => {
+  const sentence = staffSentence(flagged('payment_overdue', { status: 'PAYMENT_PENDING', paymentReference: null }))
+  assert.doesNotMatch(sentence, /Trying again/)
+  assert.match(sentence, /open for more than a day.*IMS cannot ask about it/)
+  assert.match(staffSentence(flagged('payment_overdue', { status: 'PAYMENT_PENDING' })), /Trying again asks the payment provider/)
 })

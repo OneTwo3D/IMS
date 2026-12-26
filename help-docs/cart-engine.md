@@ -30,9 +30,9 @@ Compare the checkout with the payment provider's own records before you act on i
 
 You need the permission to process sales, and IMS may ask you to sign in again before an action. Which buttons a row has depends on the checkout:
 
-- **Try again** makes the order, asks the payment provider how an open payment stands, or asks again for the money of an order. It never starts a new payment. If it fails, the row stays, with the reason.
-- **Payment dealt with** is for a checkout without an order whose payment you have settled yourself, for example by refunding it at the payment provider. The checkout ends and IMS will not change it again. The customer can buy the same basket again.
-- **Checked** is for a checkout that has an order, once you have looked at it and done what was needed. IMS will not ask for the money any more. A request that was already on its way can still take it; IMS then records it, and notifies you if something about it needs a check. The order, its invoice and its payments stay as they are.
+- **Try again** makes the order, asks the payment provider how an open payment stands, or asks again for the money of an order. It never starts a new payment. Asking for the money takes the customer's payment. If it fails, the row stays, with the reason; a paid checkout that could not be made into an order can then also be recorded as **Payment dealt with**.
+- **Payment dealt with** is for a checkout without an order whose payment you have settled yourself, for example by refunding it at the payment provider. The checkout ends and IMS will not change it again. The customer can buy the same basket again. If the payment is still open, cancel it at the payment provider first: otherwise the customer can still pay.
+- **Checked** is for a checkout that has an order, once you have looked at it and done what was needed. IMS will not ask for the money any more. A request that was already on its way can still take it: IMS then records it and lists the checkout again. If that request gets no answer, the checkout is listed again too, because nobody knows whether the money was taken. The order, its invoice and its payments stay as they are.
 
 No button refunds money. Do that at the payment provider.
 

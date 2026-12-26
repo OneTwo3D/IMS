@@ -88,6 +88,7 @@
 - A new job, Checkout recovery (every 5 minutes, off until switched on; does nothing while the cart engine is off), finishes interrupted webshop payments, orders and captures, ends checkouts whose time has passed, and notifies the administrators once of each checkout that needs a check. A signed report of a payment that no checkout holds is notified too, after ten minutes.
 - The first sales invoice of a webshop order is judged by the coupon codes the checkout stored when the order was made, not by the discount field of the order, which staff can change.
 - Checkout recovery handles paid checkouts before open payments and ends a run after four minutes; repeated calls no longer use up the five tries; a capture that could not be recorded, or cannot be made, is flagged with a reason of its own; a hold is released only when its order has reserved all of it.
-- Sync > Exceptions has a section for webshop checkouts that need a person, with "Try again", "Payment dealt with" and "Checked"; the sync banner counts them. No button moves money.
+- Sync > Exceptions has a section for webshop checkouts that need a person, with "Try again", "Payment dealt with" and "Checked"; the sync banner counts them. "Try again" on a payment still to be taken takes the customer's money; no button refunds.
+- Webshop checkouts to check: the page says when the money may have been taken, when an order must be made by hand and when a payment must first be cancelled at the payment provider; money taken after a checkout was marked as checked, or a request left unanswered then, lists the checkout again.
 
 Docs: none — internal refactor moving sales order creation and invoice queueing into lib/domain/sales; no behaviour changes.

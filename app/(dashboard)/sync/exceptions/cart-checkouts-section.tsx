@@ -30,6 +30,12 @@ const DIALOGS = {
   },
 } as const
 
+/** The words of the "Payment dealt with" dialog. A payment still open can be made after the checkout has ended, so it is to be cancelled first. */
+export const dealtWithText = (status: string) =>
+  status === 'PAYMENT_PENDING'
+    ? `This payment is still open: cancel it at the payment provider first, or the customer can still pay. ${DIALOGS.dealtWith.text}`
+    : DIALOGS.dealtWith.text
+
 /**
  * Webshop checkouts IMS could not finish by itself. The server says which actions a row has; this only shows them. No name, e-mail or address.
  */
@@ -44,7 +50,8 @@ export function CartCheckoutsSection({ data }: { data: CartCheckoutPage }) {
   const [asked, setAsked] = useState<Asked | null>(null)
   const [reason, setReason] = useState('')
 
-  if (total === 0) return null
+  // It stays while the word of the last action stands, although its row has gone.
+  if (total === 0 && !notice && !error) return null
 
   function run(call: () => Promise<CartCheckoutActionResult>) {
     setError('')
@@ -81,7 +88,7 @@ export function CartCheckoutsSection({ data }: { data: CartCheckoutPage }) {
       <div>
         <h2 className="text-sm font-semibold">{`Webshop checkouts to check (${total})`}</h2>
         <p className="text-xs text-muted-foreground">
-          IMS could not finish these webshop checkouts by itself. No button here refunds money: a refund is made at the payment provider.
+          IMS could not finish these webshop checkouts by itself. “Try again” can take the customer’s payment. No button here refunds money: a refund is made at the payment provider.
           A notification about a payment that no checkout holds is not listed here: look that payment up at the payment provider.
         </p>
       </div>
@@ -131,7 +138,7 @@ export function CartCheckoutsSection({ data }: { data: CartCheckoutPage }) {
           <DialogContent>
             <DialogHeader>
               <DialogTitle>{DIALOGS[asked.action].title}</DialogTitle>
-              <DialogDescription>{DIALOGS[asked.action].text}</DialogDescription>
+              <DialogDescription>{asked.action === 'dealtWith' ? dealtWithText(asked.row.status) : DIALOGS.checked.text}</DialogDescription>
             </DialogHeader>
             <div className="space-y-1.5">
               <p className="text-sm break-all">{`${asked.row.amountDue} ${asked.row.currency}, checkout ${asked.row.id}`}</p>

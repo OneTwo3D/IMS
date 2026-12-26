@@ -6,7 +6,7 @@ import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { isStorableText } from '../basket/input'
 import { lockCartForPayment } from '../basket/service'
 import { paymentProviderById, type PaymentProvider } from '../providers/payment'
-import type { CheckoutCode } from './codes'
+import { MONEY_MAY_BE_TAKEN, type CheckoutCode } from './codes'
 import { captureCheckoutPayment, completeCheckout, errorKind } from './complete'
 import { endCheckout } from './holds'
 import { resumePayment } from './pay'
@@ -53,24 +53,22 @@ export type StaffPage = { rows: StaffRow[]; total: number; page: number; pageSiz
 /** The flag as staff saw it. */
 const versionOf = (row: { needsAttentionAt: Date | null; lastErrorCode: string | null }) => `${row.lastErrorCode ?? ''}@${row.needsAttentionAt?.toISOString() ?? ''}`
 
-/** The oldest first. No name, e-mail or address is read. */
+/** The oldest first. A page past the end is the last one, as rows leave the list by a button. No name, e-mail or address is read. */
 export async function listCheckoutsNeedingStaff(pageInput: number, now: Date = new Date()): Promise<StaffPage> {
-  const page = Number.isInteger(pageInput) && pageInput > 0 ? pageInput : 0
   const where = needingStaff(now)
-  const [total, found] = await Promise.all([
-    db.cartCheckout.count({ where }),
-    db.cartCheckout.findMany({
-      where,
-      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      skip: page * STAFF_PAGE_SIZE,
-      take: STAFF_PAGE_SIZE,
-      select: {
-        id: true, status: true, amountDue: true, currency: true, createdAt: true, paidAt: true, completeAttempts: true, lastErrorCode: true,
-        needsAttentionAt: true, settledByHandAt: true, paymentProvider: true, paymentReference: true, captureState: true, salesOrderId: true,
-        salesOrder: { select: { orderNumber: true, externalOrderNumber: true } },
-      },
-    }),
-  ])
+  const total = await db.cartCheckout.count({ where })
+  const page = Number.isInteger(pageInput) && pageInput > 0 ? Math.min(pageInput, Math.max(0, Math.ceil(total / STAFF_PAGE_SIZE) - 1)) : 0
+  const found = await db.cartCheckout.findMany({
+    where,
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    skip: page * STAFF_PAGE_SIZE,
+    take: STAFF_PAGE_SIZE,
+    select: {
+      id: true, status: true, amountDue: true, currency: true, createdAt: true, paidAt: true, completeAttempts: true, lastErrorCode: true,
+      needsAttentionAt: true, settledByHandAt: true, paymentProvider: true, paymentReference: true, captureState: true, salesOrderId: true,
+      salesOrder: { select: { orderNumber: true, externalOrderNumber: true } },
+    },
+  })
   const rows = found.map((row): StaffRow => ({
     id: row.id,
     status: row.status,
@@ -125,13 +123,16 @@ const FROM_THE_PROVIDER: readonly string[] = ['payment_mismatch', 'payment_rever
 /**
  * "TRY AGAIN": at once, whatever `next_attempt_at` says, and with the tries counted from the start. It works with the engine switched off, as staff
  * ask for it, and never starts a payment. A success takes the flag off; a failure leaves the checkout flagged with the reason as it now is, and
- * sends no second notice.
+ * sends no second notice. A paid checkout that was not flagged and cannot be completed is flagged then, so that its payment can be dealt with.
  */
 export async function retryCheckout(checkoutId: string, now: Date = new Date(), options: RetryOptions = {}): Promise<StaffResult> {
   const providerById = options.providerById ?? paymentProviderById
   const claimed = new Date(now.getTime() + RECOVERY_MIN_AGE_MINUTES * 60_000)
   const prepared = await underLock(checkoutId, async (tx, row) => {
     if (!staffOffer(row, now).retry) return { refusal: whyNoRetry(row, now) }
+    const provider = providerById(row.paymentProvider)
+    // Refused before the row is changed where the provider is to be asked and is not here. An order is made without it.
+    if (row.status !== 'PAID' && provider?.id !== row.paymentProvider) return { refusal: NOT_HERE }
     await tx.cartCheckout.update({
       where: { id: row.id },
       data: row.status === 'COMPLETED' ? { captureState: 'pending', completeAttempts: 0, nextAttemptAt: null } : { completeAttempts: 0, nextAttemptAt: claimed },
@@ -147,10 +148,11 @@ export async function retryCheckout(checkoutId: string, now: Date = new Date(), 
   let result: StaffResult
   try {
     if (before.status === 'COMPLETED') result = await captureAgain(before.id, now, calls)
-    else if (before.status === 'PAID') result = await completeAgain(before.id, now, { ...calls, claimed })
-    else result = await askAgain(before.id, now, { ...calls, claimed })
+    else if (before.status === 'PAID') result = await completeAgain(before, now, { ...calls, claimed })
+    else result = await askAgain(before, now, { ...calls, claimed })
   } catch (error) {
     console.error(`[cart] checkout ${checkoutId}: trying again failed: ${errorKind(error)}`)
+    await flagWhatFailed(before, now)
     const after = await read(checkoutId)
     result = refuse(`It did not work. ${after.status === 'COMPLETED' && after.needsAttentionAt === null ? 'Check at the payment provider whether the money was taken.' : staffSentence(after)}`)
   }
@@ -160,21 +162,36 @@ export async function retryCheckout(checkoutId: string, now: Date = new Date(), 
 
 type Calls = { provider: PaymentProvider | null; providerTimeoutMs?: number; claimed?: Date }
 
-async function completeAgain(id: string, now: Date, calls: Calls): Promise<StaffResult> {
+/** A paid checkout that was not flagged and that "Try again" could not complete is flagged: the job may never run for it, and staff must be able to end it. */
+async function flagWhatFailed(before: Row, now: Date) {
+  if (before.status !== 'PAID' || before.needsAttentionAt !== null) return
+  const after = await read(before.id)
+  await db.cartCheckout.updateMany({
+    where: { id: after.id, status: 'PAID', needsAttentionAt: null, settledByHandAt: null, lastErrorCode: after.lastErrorCode },
+    data: { needsAttentionAt: now, lastErrorCode: after.lastErrorCode ?? ('completion_failed' satisfies CheckoutCode), attentionToldAt: null },
+  })
+}
+
+async function completeAgain(before: Row, now: Date, calls: Calls): Promise<StaffResult> {
+  const { id } = before
   const made = await completeCheckout(id, now, calls)
+  if (!made.ok) await flagWhatFailed(before, now)
   const after = await read(id)
   if (!made.ok) return refuse(`The order could not be made. ${staffSentence(after)}`)
   return done(after.needsAttentionAt ? `The order has been made, and the checkout still needs a check. ${staffSentence(after)}` : 'The order has been made.')
 }
 
 /** For a payment still open: the stored provider is asked how it stands, and a payment made is completed. */
-async function askAgain(id: string, now: Date, calls: Calls): Promise<StaffResult> {
+async function askAgain(before: Row, now: Date, calls: Calls): Promise<StaffResult> {
+  const { id } = before
   if (!calls.provider) return refuse(NOT_HERE)
   const answer = await resumePayment({ checkoutId: id, provider: calls.provider, now, providerTimeoutMs: calls.providerTimeoutMs })
   const after = await read(id)
-  if (after.status === 'PAID' || after.status === 'COMPLETED') return completeAgain(id, now, calls)
+  if (after.status === 'PAID' || after.status === 'COMPLETED') return completeAgain(before, now, calls)
   if (after.status === 'FAILED') return done('The payment provider reports that the payment failed. The checkout has ended.')
   if (after.status !== 'PAYMENT_PENDING') return refuse(CHANGED)
+  // The provider's answer may have given the checkout another reason than the one it had.
+  if (after.needsAttentionAt !== null && after.lastErrorCode !== ('payment_overdue' satisfies CheckoutCode)) return refuse(staffSentence(after))
   return refuse(answer.ok && answer.status === 'PAYMENT_PENDING' && answer.pending === 'provider_unreachable' ? NO_ANSWER : 'The payment provider still reports the payment as open.')
 }
 
@@ -186,12 +203,21 @@ async function captureAgain(id: string, now: Date, calls: Calls): Promise<StaffR
       where: { id, needsAttentionAt: { not: null }, captureState: 'pending', OR: [{ lastErrorCode: null }, { lastErrorCode: 'capture_failed' }] },
       data: { lastErrorCode: 'capture_unanswered' satisfies CheckoutCode },
     })
-    return refuse(outcome.reason === 'timeout' || outcome.reason === 'provider_error' ? NO_ANSWER : NOT_HERE)
+    const why = outcome.reason === 'timeout' || outcome.reason === 'provider_error' ? NO_ANSWER : NOT_HERE
+    const now = await read(id)
+    return refuse(now.lastErrorCode === ('capture_unknown_after_check' satisfies CheckoutCode) ? `${why} ${staffSentence(now)}` : why)
   }
   const after = await read(id)
   // Skipped: another call may have recorded it, or "Checked" was pressed while this one ran.
   if (outcome.result === 'captured' || (outcome.result === 'skipped' && after.captureState === 'captured')) {
     return done(after.needsAttentionAt ? `The money has been taken, and the checkout still needs a check. ${staffSentence(after)}` : 'The money has been taken.')
+  }
+  // The row may say that the money may be taken, which no answer of this call takes back: nothing is said to the contrary.
+  if (MONEY_MAY_BE_TAKEN.includes(after.lastErrorCode ?? '')) {
+    const what = outcome.result === 'failed' ? 'The payment provider refused this request.'
+      : outcome.result === 'skipped' && outcome.reason === 'order_cancelled' ? 'The order of this checkout is cancelled, so the money was not asked for now.'
+      : 'It did not work.'
+    return refuse(`${what} ${staffSentence(after)}`)
   }
   if (outcome.result === 'skipped' && after.captureState === 'closed') {
     return refuse('The money was not taken. The checkout was marked as checked while this ran, so IMS no longer asks for it.')
@@ -201,8 +227,8 @@ async function captureAgain(id: string, now: Date, calls: Calls): Promise<StaffR
 }
 
 /**
- * After a retry of a flagged checkout. Its failure sends no notice, as whoever pressed the button has read it. A payment confirmed by the retry
- * whose order then could not be made stays flagged.
+ * After a retry of a flagged checkout. What it came to sends no notice, as whoever pressed the button has read it: its failure, and what is flagged
+ * on an order it has just made. A payment confirmed by the retry whose order then could not be made stays flagged.
  */
 async function keepTold(before: Row) {
   if (before.needsAttentionAt === null) return
@@ -213,8 +239,9 @@ async function keepTold(before: Row) {
       data: { needsAttentionAt: before.needsAttentionAt, attentionToldAt: before.attentionToldAt },
     })
   } else if (
-    // The same flag only: one raised anew, after "Checked" took the old one off, is told.
-    before.attentionToldAt !== null && after.needsAttentionAt?.getTime() === before.needsAttentionAt.getTime() && after.attentionToldAt === null &&
+    // The same flag, or one of the order this retry made. One raised anew after "Checked" took the old one off is told.
+    before.attentionToldAt !== null && after.needsAttentionAt !== null && after.attentionToldAt === null &&
+    (after.needsAttentionAt.getTime() === before.needsAttentionAt.getTime() || (before.status !== 'COMPLETED' && after.status === 'COMPLETED')) &&
     !FROM_THE_PROVIDER.includes(after.lastErrorCode ?? '')
   ) {
     await db.cartCheckout.updateMany({
@@ -273,7 +300,8 @@ export async function dealWithCheckoutPayment(checkoutId: string, decision: Staf
 
 /**
  * "CHECKED": a flagged checkout that has (or had) an order. It takes the flag off and nothing else: the order, its invoice and its payments stay. A
- * capture still to be asked is closed (`capture_state` 'closed'), so that the job does not ask for it.
+ * capture still to be asked, or refused, is closed (`capture_state` 'closed'): the job does not ask for it, and money a request already on its way
+ * takes is flagged again.
  */
 export async function markCheckoutChecked(checkoutId: string, decision: StaffDecision, now: Date = new Date()): Promise<StaffResult> {
   const reason = reasonOf(decision.reason)
@@ -286,7 +314,7 @@ export async function markCheckoutChecked(checkoutId: string, decision: StaffDec
       where: { id: row.id, needsAttentionAt: row.needsAttentionAt, lastErrorCode: row.lastErrorCode },
       data: {
         needsAttentionAt: null, lastErrorCode: null, attentionToldAt: null, completeAttempts: 0, nextAttemptAt: null,
-        ...(row.captureState === 'pending' ? { captureState: 'closed' } : {}),
+        ...(row.captureState === 'pending' || row.captureState === 'failed' ? { captureState: 'closed' } : {}),
       },
     })
     if (count !== 1) return refuse(CHANGED)

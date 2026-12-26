@@ -24,7 +24,7 @@ import { lockCartForPayment } from '../basket/service'
 import { paymentProviderById, type PaymentProvider } from '../providers/payment'
 import { requireDecimal } from '../quote/money'
 import type { CompleteQuote } from '../quote/types'
-import type { CheckoutCode } from './codes'
+import { MONEY_MAY_BE_TAKEN, type CheckoutCode } from './codes'
 import { lockHeldProducts } from './holds'
 import { checkoutParties, couponCodes, headerTaxRate, orderWriteFromQuote } from './order-from-quote'
 import { PROVIDER_TIMEOUT_MS } from './pay'
@@ -63,6 +63,9 @@ const HELD_FOR_STAFF: readonly string[] = ['payment_mismatch', 'payment_reversed
 const isHeld = (row: { lastErrorCode: string | null }) => HELD_FOR_STAFF.includes(row.lastErrorCode ?? '')
 /** A `where` for a checkout that carries no such code. */
 const NOT_HELD = { OR: [{ lastErrorCode: null }, { lastErrorCode: { notIn: [...HELD_FOR_STAFF] } }] }
+/** `code` says the money was not taken. Where the row says that it may be, the row's code stays. */
+const notTaken = (row: { lastErrorCode: string | null }, code: CheckoutCode): CheckoutCode =>
+  MONEY_MAY_BE_TAKEN.includes(row.lastErrorCode ?? '') ? (row.lastErrorCode as CheckoutCode) : code
 
 const MESSAGES = {
   not_found: 'No such checkout.',
@@ -179,7 +182,8 @@ async function writeReceipt(tx: Prisma.TransactionClient, row: Row, baseCurrency
  * CAPTURES THE MONEY OF A COMPLETED CHECKOUT whose capture is pending; also for the recovery job. The receipt is written in the transaction that
  * records the capture. No answer leaves it pending, as the same capture may be asked again; a refusal is staff's. Money in question and the money of
  * a cancelled order are not taken. A capture with nothing to report takes an older flag off the checkout. A code of HELD_FOR_STAFF, also one set
- * while the provider was asked, is never replaced: what it hides is logged, the code alone.
+ * while the provider was asked, is never replaced: what it hides is logged, the code alone. Where staff marked the checkout as checked while the
+ * provider was asked, money taken is flagged `captured_after_check` and no answer `capture_unknown_after_check`.
  */
 export async function captureCheckoutPayment(checkoutId: string, now: Date, options: CompleteOptions = {}): Promise<CaptureResult> {
   const row = await db.cartCheckout.findUnique({ where: { id: checkoutId } })
@@ -193,7 +197,7 @@ export async function captureCheckoutPayment(checkoutId: string, now: Date, opti
     // Only on the flag as it was read: two calls must not move its instant or have staff told a second time.
     const { count } = await db.cartCheckout.updateMany({
       where: { id: row.id, captureState: 'pending', needsAttentionAt: row.needsAttentionAt, lastErrorCode: row.lastErrorCode, settledByHandAt: null },
-      data: flagged(row, 'order_cancelled', now),
+      data: flagged(row, notTaken(row, 'order_cancelled'), now),
     })
     if (count === 0) {
       const current = await db.cartCheckout.findUnique({ where: { id: row.id }, select: { lastErrorCode: true } })
@@ -208,6 +212,7 @@ export async function captureCheckoutPayment(checkoutId: string, now: Date, opti
   try {
     answer = await atMost(provider.capture(row.paymentReference, row.amountDue.toFixed(2)), options.providerTimeoutMs ?? PROVIDER_TIMEOUT_MS)
   } catch (error) {
+    await noteUnanswered(row.id, now)
     return { result: 'pending', reason: error instanceof TooSlow ? 'timeout' : 'provider_error' }
   }
   let hidden: string | null = null
@@ -223,9 +228,11 @@ export async function captureCheckoutPayment(checkoutId: string, now: Date, opti
     const open = current?.captureState === 'pending' || (answer.ok && (current?.captureState === 'closed' || current?.captureState === 'failed'))
     if (!current || !open) return { result: 'skipped', reason: 'not_due' }
     let code: CheckoutCode | null
-    if (!answer.ok) code = 'capture_failed'
+    if (!answer.ok) code = notTaken(current, 'capture_failed')
     else if (!toDecimal(answer.amount).eq(current.amountDue) || answer.currency !== current.currency) code = 'payment_mismatch'
     else code = await writeReceipt(tx, current, baseCurrency)
+    // Staff had marked it as checked, which closes the capture: money taken all the same is theirs to look at once more.
+    if (answer.ok && code === null && current.captureState === 'closed' && !isHeld(current)) code = 'captured_after_check'
     const captureState = answer.ok ? 'captured' : 'failed'
     const attention = code === null ? { needsAttentionAt: null, lastErrorCode: null, attentionToldAt: null } : flagged(current, code, now)
     if (isHeld(current) && code !== null && code !== current.lastErrorCode) hidden = `${current.lastErrorCode}; also: ${code}`
@@ -241,6 +248,26 @@ export async function captureCheckoutPayment(checkoutId: string, now: Date, opti
   }
   if (hidden !== null) console.error(`[cart] checkout ${row.id} stays flagged ${hidden}`)
   return captured
+}
+
+/**
+ * No answer came for a capture that staff closed ("Checked") while it was asked for: nobody knows whether the money was taken, and nothing would
+ * say so. Flagged for them. Any other capture without an answer stays as it is, and is counted by whoever asked. Best effort.
+ */
+async function noteUnanswered(checkoutId: string, now: Date) {
+  const code: CheckoutCode = 'capture_unknown_after_check'
+  const closed = { id: checkoutId, captureState: 'closed', settledByHandAt: null }
+  try {
+    const { count } = await db.cartCheckout.updateMany({ where: { ...closed, needsAttentionAt: null }, data: { needsAttentionAt: now, lastErrorCode: code, attentionToldAt: null } })
+    if (count === 0) {
+      await db.cartCheckout.updateMany({
+        where: { ...closed, needsAttentionAt: { not: null }, AND: [NOT_HELD, { OR: [{ lastErrorCode: null }, { lastErrorCode: { not: code } }] }] },
+        data: { lastErrorCode: code, attentionToldAt: null },
+      })
+    }
+  } catch (error) {
+    console.error(`[cart] checkout ${checkoutId}: that its capture was not answered could not be written: ${errorKind(error)}`)
+  }
 }
 
 /**

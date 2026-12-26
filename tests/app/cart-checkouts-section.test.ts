@@ -5,6 +5,17 @@ import { renderToStaticMarkup } from 'react-dom/server'
 
 // The section "Webshop checkouts to check" on Sync > Exceptions: what is shown, and only the buttons the server offers.
 
+// What the component holds after an action cannot be reached by a static render: a test seeds the notice it starts with.
+let seededNotice = ''
+let texts = 0
+const { useState, useTransition } = React
+mock.module('react', {
+  defaultExport: React,
+  namedExports: {
+    useState: (initial: unknown) => useState(initial === '' && texts++ % 3 === 1 ? seededNotice : initial),
+    useTransition,
+  },
+})
 mock.module('next/navigation', { namedExports: { useRouter: () => ({ refresh() {} }) } })
 mock.module('next/link', { defaultExport: ({ children, href }: { children?: React.ReactNode; href: string }) => React.createElement('a', { href }, children) })
 mock.module('@/components/providers/timezone-provider', { namedExports: { useFormatDateTime: () => (value: string) => `on ${value.slice(0, 10)}` } })
@@ -29,7 +40,7 @@ test('the section is not there when nothing is to be checked', async () => {
 
 test('a row shows the amount, checkout, time, provider, reference and sentence', async () => {
   const html = await render([row()])
-  for (const text of ['Webshop checkouts to check (1)', '16.74 GBP', 'Checkout co-1', 'Paid on 2026-12-02', 'Payment provider dummy, reference dummy_co-1.', 'The order could not be made.', 'No button here refunds money', 'look that payment up at the payment provider']) {
+  for (const text of ['Webshop checkouts to check (1)', '16.74 GBP', 'Checkout co-1', 'Paid on 2026-12-02', 'Payment provider dummy, reference dummy_co-1.', 'The order could not be made.', 'No button here refunds money', '“Try again” can take the customer’s payment', 'look that payment up at the payment provider']) {
     assert.ok(html.includes(text), text)
   }
   assert.ok((await render([row({ paidAt: null, paymentProvider: null })])).includes('Started on 2026-12-01. No payment provider.'))
@@ -46,4 +57,18 @@ test('only the offered actions have a button, and an order is linked', async () 
 test('more than one page has links', async () => {
   const html = await render([row()], 120, 1)
   assert.ok(html.includes('Checkouts 51 to 100 of 120') && html.includes('href="?ccPage=0"') && html.includes('href="?ccPage=2"'))
+})
+
+test('the payment still open is named in the dialog of "Payment dealt with"', async () => {
+  const { dealtWithText } = await import('@/app/(dashboard)/sync/exceptions/cart-checkouts-section')
+  assert.match(dealtWithText('PAYMENT_PENDING'), /cancel it at the payment provider first/)
+  assert.doesNotMatch(dealtWithText('PAID'), /still open/)
+})
+
+test('the section stays while the notice of the last row stands', async (t) => {
+  t.after(() => { seededNotice = '' })
+  seededNotice = 'Recorded. The checkout has ended.'
+  texts = 0
+  const html = await render([], 0)
+  assert.ok(html.includes('Recorded. The checkout has ended.') && html.includes('Webshop checkouts to check (0)'), html)
 })

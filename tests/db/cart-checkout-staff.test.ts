@@ -26,12 +26,24 @@ test('checkouts that need staff', { skip }, async (t) => {
 
   const { hasPermission } = await import('@/lib/permissions')
   const { PermissionDeniedError } = await import('@/lib/auth/session-gates')
-  const session = { role: 'WAREHOUSE' as import('@/lib/permissions').Role, id: '' }
+  const session = { role: 'WAREHOUSE' as import('@/lib/permissions').Role, id: '', fresh: true }
   const allow = async (permission: import('@/lib/permissions').Permission) => {
     if (!hasPermission(session.role, permission)) throw new PermissionDeniedError(`Forbidden: missing permission ${permission}`, permission)
     return { user: { id: session.id, role: session.role } }
   }
-  mock.module('@/lib/auth/server', { namedExports: { requirePermission: allow, requireFreshPermission: allow, freshAuthFailureResult: () => null } })
+  // Two functions, as in the program: the fresh one also refuses a sign-in that is not fresh.
+  class NotFresh extends Error {}
+  const allowFresh = async (permission: import('@/lib/permissions').Permission) => {
+    const allowed = await allow(permission)
+    if (!session.fresh) throw new NotFresh()
+    return allowed
+  }
+  mock.module('@/lib/auth/server', {
+    namedExports: {
+      requirePermission: allow, requireFreshPermission: allowFresh,
+      freshAuthFailureResult: (error: unknown) => (error instanceof NotFresh ? { freshAuthRequired: true } : null),
+    },
+  })
 
   const { completeCheckout } = await import('@/lib/domain/cart/checkout/complete')
   const { startCheckout } = await import('@/lib/domain/cart/checkout/start')
@@ -60,6 +72,7 @@ test('checkouts that need staff', { skip }, async (t) => {
     await db.cartCheckout.updateMany({ where: ours(), data: { settledByHandAt: new Date() } })
     await db.notification.deleteMany({ where: { userId: user.id } })
     session.role = 'WAREHOUSE'
+    session.fresh = true
   })
 
   const row = (id: string) => db.cartCheckout.findUniqueOrThrow({ where: { id }, include: { holds: true } })
@@ -116,6 +129,20 @@ test('checkouts that need staff', { skip }, async (t) => {
     assert.equal((await entries(c.id, 'cart_checkout_payment_dealt_with'))[0]!.userId, user.id)
   })
 
+  await t.test('the three actions need a fresh sign-in, the list does not', async () => {
+    const c = await flagged('completion_failed')
+    const before = await row(c.id)
+    session.fresh = false
+    const { rows } = await actions.listCartCheckoutsNeedingAttention()
+    assert.deepEqual(rows.map((r) => r.id), [c.id])
+    for (const call of [
+      () => actions.retryCartCheckoutCompletion(c.id),
+      () => actions.cartCheckoutPaymentDealtWith(c.id, 'Refunded at the provider', rows[0]!.version),
+      () => actions.cartCheckoutChecked(c.id, 'Seen', rows[0]!.version),
+    ]) assert.deepEqual(await call(), { freshAuthRequired: true })
+    assert.deepEqual(await row(c.id), before)
+  })
+
   await t.test('the list holds the flagged ones and every paid one older than an hour, and no name, e-mail or address', async () => {
     const stuck = await checkout({ paidAt: after(-61) })
     const young = await checkout({ paidAt: after(-59) })
@@ -142,8 +169,9 @@ test('checkouts that need staff', { skip }, async (t) => {
   await t.test('the list is paged on the server', async () => {
     const made = []
     for (let i = 0; i < 3; i++) made.push(await flagged('completion_failed'))
-    const { rows, total, pageSize } = await staff.listCheckoutsNeedingStaff(1)
-    assert.deepEqual([rows.length, total, pageSize], [0, 3, 50])
+    // A page past the end is the last one: rows leave the list by a button, and the reader is not left on an empty page.
+    const { rows, total, page, pageSize } = await staff.listCheckoutsNeedingStaff(7)
+    assert.deepEqual([rows.length, total, page, pageSize], [3, 3, 0, 50])
     assert.deepEqual((await staff.listCheckoutsNeedingStaff(-1)).rows.map((r) => r.id), made.map((c) => c.id))
   })
 
@@ -301,7 +329,7 @@ test('checkouts that need staff', { skip }, async (t) => {
   })
 
   await t.test('checked: takes the flag off a checkout with an order and nothing else, and closes a capture still to be asked', async () => {
-    for (const [code, captureState, closed] of [['capture_unanswered', 'pending', 'closed'], ['capture_failed', 'failed', 'failed'], ['receipt_exists', 'captured', 'captured']] as const) {
+    for (const [code, captureState, closed] of [['capture_unanswered', 'pending', 'closed'], ['capture_failed', 'failed', 'closed'], ['receipt_exists', 'captured', 'captured']] as const) {
       const c = await uncaptured(code, { captureState })
       const order = () => db.salesOrder.findUniqueOrThrow({ where: { id: c.orderId }, include: { payments: true, lines: true } })
       const invoices = () => db.accountingSyncLog.findMany({ where: { referenceId: c.orderId } })
@@ -328,17 +356,17 @@ test('checkouts that need staff', { skip }, async (t) => {
   /** A provider whose capture answers are given by hand: `call(n)` waits for the n-th request. */
   function gated() {
     type Answer = (value: object) => void
-    const calls: Array<{ amount: string; answer: Answer }> = []
+    const calls: Array<{ amount: string; answer: Answer; fail: (error: Error) => void }> = []
     const provider = {
       ...world.provider(),
-      capture: (_reference: string, amount: string) => new Promise<object>((resolve) => calls.push({ amount, answer: resolve })),
+      capture: (_reference: string, amount: string) => new Promise<object>((resolve, reject) => calls.push({ amount, answer: resolve, fail: reject })),
     }
     const call = async (n: number) => {
       for (let i = 0; i < 2000 && calls.length <= n; i++) await new Promise((resolve) => setTimeout(resolve, 5))
       const found = calls[n]
       assert.ok(found, `capture ${n} was not asked`)
       const answer = (over: object = {}) => found.answer({ ok: true, amount: found.amount, currency: 'GBP', ...over })
-      return { ok: answer, refused: () => found.answer({ ok: false, code: 'declined' }) }
+      return { ok: answer, refused: () => found.answer({ ok: false, code: 'declined' }), lost: () => found.fail(new Error('down')) }
     }
     return { provider, call, options: { providerById: () => provider as never, providerTimeoutMs: 60_000 } }
   }
@@ -359,17 +387,24 @@ test('checkouts that need staff', { skip }, async (t) => {
     return { ...c, call, trying }
   }
 
-  await t.test('checked during try again: money taken all the same is recorded, from a capture that was pending or refused', async () => {
+  const AFTER_CHECK = ['captured', 'captured_after_check', true, null]
+  const takenAfterCheck = /^The money has been taken, and the checkout still needs a check\. The money was taken after this checkout had been marked as checked/
+
+  await t.test('checked during try again: money taken all the same is recorded and flagged, from a capture that was pending or refused', async () => {
     for (const from of ['pending', 'failed']) {
       const c = await checkedMeanwhile(from)
       c.call.ok()
-      assert.deepEqual(await c.trying, { success: true, notice: 'The money has been taken.' }, from)
-      assert.deepEqual(await state(c.id), ['captured', null, false, null], from)
+      const result = await c.trying
+      assert.match(result.success ? result.notice : result.error, takenAfterCheck, from)
+      assert.deepEqual(await state(c.id), AFTER_CHECK, from)
       assert.equal(await receipts(c.orderId), 1, from)
+      assert.deepEqual((await listed(c.id))!.offer, { retry: false, dealtWith: false, checked: true }, from)
+      await check(c.id)
+      assert.deepEqual(await state(c.id), ['captured', null, false, null], from)
     }
   })
 
-  await t.test('checked during the capture of the completion itself, after money was reported taken back: an answer that it was taken is recorded', async (tt) => {
+  await t.test('checked during the capture of the completion itself, after money was reported taken back: an answer that it was taken is recorded and flagged', async (tt) => {
     quiet(tt)
     const c = await checkout()
     const provider = gated()
@@ -381,7 +416,7 @@ test('checkouts that need staff', { skip }, async (t) => {
     await check(c.id)
     call.ok()
     assert.equal((await completing).ok, true)
-    assert.deepEqual(await state(c.id), ['captured', null, false, null])
+    assert.deepEqual(await state(c.id), AFTER_CHECK)
     assert.equal(await receipts(salesOrderId!), 1)
   })
 
@@ -439,9 +474,8 @@ test('checkouts that need staff', { skip }, async (t) => {
     await check(c.id)
     one.ok()
     two.ok()
-    const taken = { success: true, notice: 'The money has been taken.' }
-    assert.deepEqual(await Promise.all([first, second]), [taken, taken])
-    assert.deepEqual(await state(c.id), ['captured', null, false, null])
+    for (const result of await Promise.all([first, second])) assert.match(result.success ? result.notice : result.error, takenAfterCheck)
+    assert.deepEqual(await state(c.id), AFTER_CHECK)
     assert.equal(await receipts(c.orderId), 1)
   })
 
@@ -458,8 +492,283 @@ test('checkouts that need staff', { skip }, async (t) => {
       if (checked) await check(c.id)
       one.ok()
       assert.equal((await first).success, true)
-      assert.deepEqual([(await state(c.id)).slice(0, 3), await receipts(c.orderId)], [['captured', null, false], 1], `checked: ${checked}`)
+      assert.deepEqual([(await state(c.id)).slice(0, 3), await receipts(c.orderId)], [checked ? AFTER_CHECK.slice(0, 3) : ['captured', null, false], 1], `checked: ${checked}`)
     }
+  })
+
+  const UNKNOWN_AFTER_CHECK = ['closed', 'capture_unknown_after_check', true, null]
+
+  await t.test('checked during try again and no answer: flagged as unknown, and another try records the money', async (tt) => {
+    quiet(tt)
+    const c = await checkedMeanwhile()
+    c.call.lost()
+    const result = await c.trying
+    assert.match(result.success ? '' : result.error, /^The payment provider did not answer\. .*not known whether the money was taken/)
+    assert.deepEqual(await state(c.id), UNKNOWN_AFTER_CHECK)
+    assert.equal(await receipts(c.orderId), 0)
+    assert.deepEqual((await listed(c.id))!.offer, { retry: true, dealtWith: false, checked: true })
+    assert.deepEqual(await staff.retryCheckout(c.id, new Date(), options), { success: true, notice: 'The money has been taken.' })
+    assert.deepEqual(await state(c.id), ['captured', null, false, null])
+    assert.equal(await receipts(c.orderId), 1)
+  })
+
+  await t.test('checked during the capture of the completion itself and no answer: flagged as unknown, and staff are told', async (tt) => {
+    quiet(tt)
+    const c = await checkout()
+    const provider = gated()
+    const completing = completeCheckout(c.id, new Date(), { provider: provider.provider as never, providerTimeoutMs: 60_000 })
+    const call = await provider.call(0)
+    await db.cartCheckout.update({ where: { id: c.id }, data: { needsAttentionAt: after(-1), lastErrorCode: 'capture_failed' } })
+    await check(c.id)
+    call.lost()
+    assert.equal((await completing).ok, true)
+    assert.deepEqual(await state(c.id), UNKNOWN_AFTER_CHECK)
+    await recoverCheckouts(after(200), 50, options)
+    assert.equal(await db.notification.count({ where: { userId: user.id } }), 1)
+    assert.deepEqual(await state(c.id).then((made) => made.slice(0, 3)), UNKNOWN_AFTER_CHECK.slice(0, 3))
+  })
+
+  await t.test('a capture that was checked and whose fate is unknown keeps saying so where another try is refused or the order is cancelled', async (tt) => {
+    quiet(tt)
+    for (const cancelled of [false, true]) {
+      const c = await checkedMeanwhile()
+      c.call.lost()
+      await c.trying
+      if (cancelled) await db.salesOrder.update({ where: { id: c.orderId }, data: { status: 'CANCELLED' } })
+      const refusing = { providerById: () => ({ ...world.provider(), capture: async () => ({ ok: false, code: 'declined' }) }) as never }
+      const result = await staff.retryCheckout(c.id, new Date(), refusing)
+      assert.doesNotMatch(result.success ? '' : result.error, /money was not taken/i, String(cancelled))
+      assert.match(result.success ? '' : result.error, /not known whether the money was taken/, String(cancelled))
+      assert.equal((await row(c.id)).lastErrorCode, 'capture_unknown_after_check', String(cancelled))
+    }
+  })
+
+  await t.test('try again from "could not be recorded" that is refused, or meets a cancelled order, keeps that reason and says nothing else', async (tt) => {
+    quiet(tt)
+    const refusing = { providerById: () => ({ ...world.provider(), capture: async () => ({ ok: false, code: 'declined' }) }) as never }
+    for (const cancelled of [false, true]) {
+      const c = await uncaptured('capture_not_recorded')
+      if (cancelled) await db.salesOrder.update({ where: { id: c.orderId }, data: { status: 'CANCELLED' } })
+      const result = await staff.retryCheckout(c.id, new Date(), refusing)
+      const error = result.success ? '' : result.error
+      assert.doesNotMatch(error, /money was not taken/i, String(cancelled))
+      assert.match(error, cancelled ? /order of this checkout is cancelled.*may be taken/ : /refused this request.*may be taken/, String(cancelled))
+      const made = await row(c.id)
+      assert.deepEqual([made.lastErrorCode, made.needsAttentionAt !== null, made.attentionToldAt !== null], ['capture_not_recorded', true, true], String(cancelled))
+    }
+  })
+
+  await t.test('try again where the payment provider is not available is refused before anything is changed', async () => {
+    for (const c of [await uncaptured('capture_failed', { captureState: 'failed' }), await uncaptured('capture_unanswered'), await overdue('authorised')]) {
+      const before = await row(c.id)
+      const result = await staff.retryCheckout(c.id, new Date(), { providerById: () => null })
+      assert.deepEqual(result, { success: false, error: 'The payment provider of this checkout is not available here. Look the payment up at the provider.' })
+      assert.deepEqual(await row(c.id), before)
+      // Another provider than the one the checkout stores is none.
+      assert.equal((await staff.retryCheckout(c.id, new Date(), { providerById: () => ({ ...world.provider(), id: 'other' }) as never })).success, false)
+      assert.deepEqual(await row(c.id), before)
+    }
+  })
+
+  await t.test('try again of an open payment whose provider now reports another amount answers with that reason', async () => {
+    const c = await overdue('authorised')
+    fake.set(`fake_${c.id}`, 'authorised', { amount: '999.00' })
+    const result = await staff.retryCheckout(c.id, new Date(), options)
+    assert.match(result.success ? '' : result.error, /another amount or currency/)
+    assert.deepEqual([(await row(c.id)).status, (await row(c.id)).lastErrorCode], ['PAYMENT_PENDING', 'payment_mismatch'])
+  })
+
+  await t.test('a paid checkout that was not flagged and that try again cannot complete is flagged then, and can be dealt with', async (tt) => {
+    quiet(tt)
+    const c = await checkout({ paidAt: after(-90) })
+    await db.cartCheckout.update({ where: { id: c.id }, data: { frozenQuote: { ...c.quote, amountDue: '999.00' } as never } })
+    await db.setting.deleteMany({ where: { key: 'cart_engine_enabled' } })
+    const result = await staff.retryCheckout(c.id, new Date(), options)
+    assert.match(result.success ? '' : result.error, /^The order could not be made\. The order could not be made, because its invoice/)
+    const made = await row(c.id)
+    assert.deepEqual([made.status, made.lastErrorCode, made.needsAttentionAt !== null, made.attentionToldAt], ['PAID', 'invoice_not_queued', true, null])
+    assert.deepEqual((await listed(c.id))!.offer, { retry: true, dealtWith: true, checked: false })
+    assert.equal((await staff.dealWithCheckoutPayment(c.id, await decide(c.id))).success, true)
+  })
+
+  await t.test('no second notice of what was just read where try again made the order and its money was refused', async (tt) => {
+    quiet(tt)
+    const at = after(-30)
+    const c = await flagged('completion_failed', { needsAttentionAt: at, attentionToldAt: at })
+    const refusing = { providerById: () => ({ ...world.provider(), capture: async () => ({ ok: false, code: 'declined' }) }) as never }
+    const result = await staff.retryCheckout(c.id, new Date(), refusing)
+    assert.match(result.success ? result.notice : '', /order has been made, and the checkout still needs a check\. .*refused to take the money/)
+    const made = await row(c.id)
+    assert.deepEqual([made.status, made.lastErrorCode, made.attentionToldAt !== null], ['COMPLETED', 'capture_failed', true])
+    await recoverCheckouts(after(100), 50, options)
+    assert.equal(await db.notification.count({ where: { userId: user.id } }), 0)
+  })
+
+  /**
+   * HOLDS A WRITE: an insert into `table` of a row matching `when` waits for a lock this test holds, inside the transaction that writes it, with
+   * everything that transaction has locked. `reached` answers once one waits; `waiting` once `n` further sessions wait for that one.
+   */
+  async function holdInsert(tt: TestContext, table: 'customers' | 'sales_orders', when: string) {
+    const key = 911_000 + Math.floor(Math.random() * 1000)
+    const fn = `cart_test_staff_hold_${key}`
+    await db.$executeRawUnsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(${key}); RETURN NEW; END $$`)
+    await db.$executeRawUnsafe(`CREATE TRIGGER ${fn} BEFORE INSERT ON "${table}" FOR EACH ROW WHEN (${when}) EXECUTE FUNCTION ${fn}()`)
+    let open!: () => void
+    const released = new Promise<void>((resolve) => { open = resolve })
+    let taken!: () => void
+    const locked = new Promise<void>((resolve) => { taken = resolve })
+    const holder = db.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(${key})`)
+      taken()
+      await released
+    }, { maxWait: 10_000, timeout: 60_000 })
+    await locked
+    const release = async () => { open(); await holder }
+    tt.after(async () => {
+      await release()
+      await db.$executeRawUnsafe(`DROP TRIGGER ${fn} ON "${table}"`)
+      await db.$executeRawUnsafe(`DROP FUNCTION ${fn}()`)
+    })
+    const until = async (query: () => Promise<number>, n: number, what: string) => {
+      for (let i = 0; i < 1000; i++) {
+        if ((await query()) >= n) return
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      assert.fail(what)
+    }
+    const stopped = () => db.$queryRaw<{ pid: number }[]>`SELECT "pid" FROM pg_locks WHERE "locktype" = 'advisory' AND "objid" = ${key}::int::oid AND NOT "granted"`
+    return {
+      release,
+      reached: () => until(async () => (await stopped()).length, 1, 'the write was not reached'),
+      waiting: async (n: number) => {
+        const [first] = await stopped()
+        await until(async () => Number((await db.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS "n" FROM pg_stat_activity WHERE ${first!.pid}::int = ANY(pg_blocking_pids("pid"))`)[0]!.n), n, `nothing waits for the held write`)
+      },
+    }
+  }
+  const holdOrder = (tt: TestContext, address: string) => holdInsert(tt, 'sales_orders', `NEW."customerEmail" = '${address}'`)
+  const holdCustomer = (tt: TestContext, address: string) => holdInsert(tt, 'customers', `NEW."email" = '${address}'`)
+  const ordersOf = (address: string) => db.salesOrder.count({ where: { customerEmail: address } })
+  const reversed = async (id: string) => {
+    const { amountDue, currency, paymentReference } = await row(id)
+    return applyPaymentNotification(fake, notice({ reference: paymentReference, state: 'failed', amount: amountDue.toFixed(2), currency }), new Date())
+  }
+
+  await t.test('overlap: "Payment dealt with" while try again writes the order waits for it and is refused', async (tt) => {
+    const c = await flagged('completion_failed')
+    const decision = await decide(c.id)
+    const held = await holdOrder(tt, c.address)
+    const trying = staff.retryCheckout(c.id, new Date(), options)
+    await held.reached()
+    const dealing = staff.dealWithCheckoutPayment(c.id, decision)
+    await held.waiting(1)
+    await held.release()
+    assert.equal((await trying).success, true)
+    assert.equal((await dealing).success, false)
+    const made = await row(c.id)
+    assert.deepEqual([made.status, made.settledByHandAt, await ordersOf(c.address)], ['COMPLETED', null, 1])
+  })
+
+  await t.test('overlap: "Payment dealt with" before try again writes the order wins, and no order is made', async (tt) => {
+    quiet(tt)
+    const c = await flagged('completion_failed')
+    const decision = await decide(c.id)
+    const held = await holdCustomer(tt, c.address)
+    const trying = staff.retryCheckout(c.id, new Date(), options)
+    await held.reached()
+    assert.equal((await staff.dealWithCheckoutPayment(c.id, decision)).success, true)
+    await held.release()
+    assert.equal((await trying).success, false)
+    const made = await row(c.id)
+    assert.deepEqual([made.status, made.settledByHandAt !== null, made.needsAttentionAt, made.lastErrorCode, await ordersOf(c.address)], ['CANCELLED', true, null, null, 0])
+  })
+
+  await t.test('overlap: "Payment dealt with" while try again asks about an open payment: the later answer changes nothing', async () => {
+    const c = await overdue('authorised')
+    let answer!: () => void
+    let asked!: () => void
+    const reached = new Promise<void>((resolve) => { asked = resolve })
+    const { amountDue, currency } = await row(c.id)
+    const slow = { ...world.provider(), status: () => new Promise((resolve) => { asked(); answer = () => resolve({ state: 'authorised', amount: amountDue.toFixed(2), currency }) }) }
+    const trying = staff.retryCheckout(c.id, new Date(), { providerById: () => slow as never, providerTimeoutMs: 60_000 })
+    await reached
+    assert.equal((await staff.dealWithCheckoutPayment(c.id, await decide(c.id))).success, true)
+    answer()
+    assert.equal((await trying).success, false)
+    const made = await row(c.id)
+    assert.deepEqual([made.status, made.settledByHandAt !== null, made.needsAttentionAt, await ordersOf(c.address)], ['CANCELLED', true, null, 0])
+  })
+
+  await t.test('overlap: "Checked" while try again writes the order finds nothing left to check', async (tt) => {
+    const c = await flagged('completion_failed')
+    const decision = await decide(c.id)
+    const held = await holdOrder(tt, c.address)
+    const trying = staff.retryCheckout(c.id, new Date(), options)
+    await held.reached()
+    const checking = staff.markCheckoutChecked(c.id, decision)
+    await held.waiting(1)
+    await held.release()
+    assert.equal((await trying).success, true)
+    assert.deepEqual(await checking, { success: false, error: 'This checkout no longer needs a check.' })
+    assert.deepEqual([(await row(c.id)).captureState, await ordersOf(c.address)], ['captured', 1])
+  })
+
+  await t.test('overlap: the job while try again writes the order, flagged or not, makes no second one', async (tt) => {
+    quiet(tt)
+    for (const wasFlagged of [true, false]) {
+      const c = wasFlagged ? await flagged('completion_failed', { paidAt: after(-90) }) : await checkout({ paidAt: after(-90) })
+      const held = await holdOrder(tt, c.address)
+      const trying = staff.retryCheckout(c.id, new Date(), options)
+      await held.reached()
+      // Past the two minutes the retry claims: an unflagged one is taken up by the job too, and waits for the same locks or fails on them.
+      const job = recoverCheckouts(after(10), 50, options)
+      // The job waits for the locked row: to tell of the flag, or to complete the unflagged one.
+      await held.waiting(1)
+      await held.release()
+      assert.equal((await trying).success, true, String(wasFlagged))
+      await job
+      const made = await row(c.id)
+      assert.deepEqual([made.status, made.needsAttentionAt, made.captureState, await ordersOf(c.address)], ['COMPLETED', null, 'captured', 1], String(wasFlagged))
+      assert.equal(await receipts(made.salesOrderId!), 1)
+    }
+  })
+
+  await t.test('overlap: the job while try again asks for the money leaves the capture alone', async () => {
+    const c = await uncaptured('capture_failed', { completeAttempts: 0 })
+    const provider = gated()
+    const trying = staff.retryCheckout(c.id, new Date(), provider.options)
+    const call = await provider.call(0)
+    await recoverCheckouts(after(200), 50, provider.options)
+    call.ok()
+    assert.equal((await trying).success, true)
+    await assert.rejects(provider.call(1), /was not asked/)
+    assert.deepEqual([await state(c.id), await receipts(c.orderId)], [['captured', null, false, null], 1])
+  })
+
+  await t.test('overlap: money reported taken back while try again asks for it: no receipt, the report stands and is told', async () => {
+    const c = await uncaptured('capture_failed')
+    const provider = gated()
+    const trying = staff.retryCheckout(c.id, new Date(), provider.options)
+    const call = await provider.call(0)
+    assert.equal((await reversed(c.id)).status, 200)
+    call.ok()
+    const result = await trying
+    assert.match(result.success ? result.notice : result.error, /money has been taken, and the checkout still needs a check\. .*taken back/)
+    assert.deepEqual(await state(c.id), ['captured', 'payment_reversed', true, null])
+    assert.equal(await receipts(c.orderId), 0)
+  })
+
+  await t.test('overlap: money reported taken back before try again writes the order: no order, and staff are told', async (tt) => {
+    quiet(tt)
+    const c = await flagged('completion_failed', { attentionToldAt: new Date() })
+    const held = await holdCustomer(tt, c.address)
+    const trying = staff.retryCheckout(c.id, new Date(), options)
+    await held.reached()
+    assert.equal((await reversed(c.id)).status, 200)
+    await held.release()
+    assert.equal((await trying).success, false)
+    const made = await row(c.id)
+    assert.deepEqual([made.status, made.lastErrorCode, made.attentionToldAt, await ordersOf(c.address)], ['PAID', 'payment_reversed', null, 0])
   })
 
   await t.test('a paid checkout without an order cannot be checked away', async () => {
