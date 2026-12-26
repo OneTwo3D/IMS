@@ -197,6 +197,7 @@ world('taking a booking back is its exact opposite, and the units can be booked 
   await w.batch(); await w.ship(); await w.batch()
   const before = await w.books()
   const [booked] = await w.book(0, 3)
+  await w.post()
   const undone = await w.goodsIn.reverseReturnReceipt({ receiptId: booked!.receiptId, requestId: 'u1', actor: stockActor })
   assert.equal(undone.posting, 'queued')
   assert.deepEqual(await w.books(), before)

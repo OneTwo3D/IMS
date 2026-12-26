@@ -166,7 +166,7 @@ async function readOldRouteUnits(
   const refunds = await tx.salesOrderRefund.findMany({
     where: { orderId: order.id, deletedAt: null },
     select: {
-      id: true, returnWarehouseId: true, chargeback: true, returnShipmentQty: true, accountingRetryRequired: true,
+      id: true, returnWarehouseId: true, returnInTransit: true, chargeback: true, returnShipmentQty: true, accountingRetryRequired: true,
       returnExpectation: { select: { lines: { select: { refundLineId: true, productId: true, qty: true, qtyReceived: true } } } },
       lines: { select: { id: true, salesOrderLineId: true, productId: true, qty: true, bookedUnshippedQty: true } },
     },
@@ -185,6 +185,15 @@ async function readOldRouteUnits(
 
   const moved = new Set(movements.map((movement) => movement.referenceId))
   for (const refund of refunds) {
+    // Data retention removes old stock movements; what the refund recorded it put back still counts.
+    if (Array.isArray(refund.returnShipmentQty) && refund.returnWarehouseId && !refund.returnInTransit && !refund.chargeback) {
+      const gone = new Map<string, Decimal>()
+      for (const entry of refund.returnShipmentQty as Array<{ productId?: string; qty?: number }>) {
+        if (entry?.productId && Number(entry.qty) > 0) add(gone, entry.productId, toDecimal(Number(entry.qty)))
+      }
+      for (const movement of movements) if (movement.referenceId === refund.id) add(gone, movement.productId, toDecimal(movement.qty).neg())
+      for (const [productId, qty] of gone) if (qty.gt(0)) add(oldByProduct, productId, qty)
+    }
     if (Array.isArray(refund.returnShipmentQty)) {
       for (const entry of refund.returnShipmentQty as Array<{ shipmentId?: string; productId?: string; qty?: number }>) {
         if (entry?.shipmentId && entry.productId && Number(entry.qty) > 0) add(oldByShipment, unitKey(entry.shipmentId, entry.productId), toDecimal(Number(entry.qty)))

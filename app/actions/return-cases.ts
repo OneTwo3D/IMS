@@ -216,6 +216,7 @@ const bookSchema = z.object({
   requestId: z.string().min(8).max(100),
   unitCost: figure.optional(),
   confirmOverApproved: z.boolean().optional(),
+  confirmZeroCost: z.boolean().optional(),
 })
 
 const lineOfCase = (caseId: string, caseLineId: string) =>
@@ -229,7 +230,7 @@ export async function bookReturnGoodsInAction(caseId: string, input: z.input<typ
   const session = await requirePermission(permission)
   const parsed = bookSchema.safeParse(input)
   if (!parsed.success) return BAD_INPUT
-  const { unitCost, confirmOverApproved, ...booking } = parsed.data
+  const { unitCost, confirmOverApproved, confirmZeroCost, ...booking } = parsed.data
   // A cost, and more than was approved, are stock adjustment.
   if (unitCost || confirmOverApproved) await requirePermission('stock_control.adjust')
   const actor = { userId: session.user.id, checkedPermission: permission }
@@ -239,7 +240,7 @@ export async function bookReturnGoodsInAction(caseId: string, input: z.input<typ
     const result = await bookReturnGoodsIn({
       ...booking,
       actor,
-      unitCost: unitCost ? { unitCostBase: unitCost, actor: { userId: session.user.id, checkedPermission: 'stock_control.adjust' } } : null,
+      unitCost: unitCost ? { unitCostBase: unitCost, actor: { userId: session.user.id, checkedPermission: 'stock_control.adjust' }, confirmedZero: confirmZeroCost === true } : null,
       refuseOverApproved: !confirmOverApproved,
     })
     const to = booking.destination === 'SCRAP' ? 'scrap' : (await db.warehouse.findUnique({ where: { id: booking.destination }, select: { code: true } }))?.code ?? 'a warehouse'

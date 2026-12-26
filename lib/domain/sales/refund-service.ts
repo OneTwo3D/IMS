@@ -6012,7 +6012,14 @@ export async function createSalesOrderRefund(
     if (bookedOnCases.length > 0) {
       const cases = [...new Set(bookedOnCases.map((receipt) => receipt.caseNumber))]
       if (!storefrontRefund) {
-        return { error: `Goods of this order are already booked in on return case ${cases.join(', ')}. Refund without returning stock; book any further goods in on the case.` } as const
+        // A refund that returns no stock cancels units not yet sent first, so it is not the way out while some are still to go.
+        const refunded = so.lines.filter((line) => refundLines.some((refundLine) => refundLine.qty > 0 && (refundLine.lineId === line.id || (!refundLine.lineId && refundLine.productId === line.productId))))
+        const sent = await tx.shipmentLine.findMany({ where: { lineId: { in: refunded.map((line) => line.id) }, shipment: { orderId: input.orderId, status: 'SHIPPED' } }, select: { lineId: true, productId: true, qty: true } })
+        const partUnsent = refunded.some((line) => sent.filter((row) => row.lineId === line.id && row.productId === line.productId).reduce((total, row) => total + Number(row.qty), 0) < Number(line.qty))
+        const remedy = partUnsent
+          ? 'Part of what you are refunding has not been sent yet, and a refund without returning stock cancels those units first. Make this refund after they have been sent, or only if you mean to cancel them.'
+          : 'Refund without returning stock; book any further goods in on the case.'
+        return { error: `Goods of this order are already booked in on return case ${cases.join(', ')}. ${remedy}` } as const
       }
       caseGoodsAlreadyBooked = cases
     }
@@ -6074,7 +6081,8 @@ export async function createSalesOrderRefund(
     if (storefrontRefund ? (restockableRows?.length ?? 0) > 0 : Boolean(restockWarehouseId) && await readReturnsInTransitEnabled(tx)) {
       // A storefront refund is sized from the rows it would return (the same quantity the return-expectation path creates); an operator-recorded
       // refund returns every itemised unit it names (it never skips or parks), so its own lines are that quantity.
-      inboxAdoptions = (await findRestockedInboxesToAdopt(tx, { orderId: input.orderId, lines: restockableRows ?? refundLines })) ?? []
+      // Beside goods booked in on a return case this refund books nothing, so it takes over whatever the returns inbox did restock.
+      inboxAdoptions = (await findRestockedInboxesToAdopt(tx, { orderId: input.orderId, lines: restockableRows ?? refundLines, allowPartial: caseGoodsAlreadyBooked.length > 0 })) ?? []
       if (inboxAdoptions.length > 0) restockWarehouseId = undefined
     }
     const returnInTransit = Boolean(restockWarehouseId) && await readReturnsInTransitEnabled(tx)
@@ -7066,7 +7074,11 @@ export async function createSalesOrderRefund(
       // The restock may already have booked Dr Inventory / Cr the stock-gain reason; this refund returns no stock of its own. IMS posts nothing for the margin:
       // it raises ONE owed-posting record naming the refund, rows and quantities for a person to reclass by hand.
       const adoptedRows = restockableRows ?? await buildRefundFallbackReturnRows(tx, input.orderId, createdRefundLines, createdRefund.id, { skipUnshipped: storefrontRefund })
-      await raiseAdoptionReclassTask(tx, { refundId: createdRefund.id, orderId: input.orderId, orderRef: so.orderNumber ?? input.orderId, adoptions: inboxAdoptions, rows: adoptedRows })
+      await raiseAdoptionReclassTask(tx, {
+        refundId: createdRefund.id, orderId: input.orderId, orderRef: so.orderNumber ?? input.orderId, adoptions: inboxAdoptions,
+        // Beside a return case only part of the refund's units may be the inbox's.
+        rows: caseGoodsAlreadyBooked.length > 0 ? splitRowsByAdoption(adoptedRows, await adoptedUnitsByProduct(tx, inboxAdoptions)).adopted : adoptedRows,
+      })
     }
     if (returnInTransit) {
       await createReturnExpectationTx(tx, {

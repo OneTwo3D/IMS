@@ -35,7 +35,7 @@ function useRequestIds() {
 }
 
 type Draft = { qty?: string; destination?: string; unitCost?: string }
-type Pending = { line: GoodsInLine; product: GoodsInLineProduct; qty: string; destination: string; unitCost: string; questions: string[]; overApproved: boolean }
+type Pending = { line: GoodsInLine; product: GoodsInLineProduct; qty: string; destination: string; unitCost: string; questions: string[]; overApproved: boolean; zeroCost: boolean }
 
 export function GoodsCards({ caseId, goods, actions, mayAdjustStock, pending, run, problem, errorOf }: {
   caseId: string
@@ -70,6 +70,7 @@ export function GoodsCards({ caseId, goods, actions, mayAdjustStock, pending, ru
       requestId: requestIds.of(what),
       ...(request.unitCost ? { unitCost: request.unitCost } : {}),
       ...(request.overApproved ? { confirmOverApproved: true } : {}),
+      ...(request.zeroCost ? { confirmZeroCost: true } : {}),
     }), 'Booked in.', () => {
       requestIds.done(what)
       setAsking(null)
@@ -88,7 +89,10 @@ export function GoodsCards({ caseId, goods, actions, mayAdjustStock, pending, ru
     const overApproved = product.expected !== null && units > product.expected
     if (overApproved && !mayAdjustStock) return refuse('This is more than was approved. Booking it needs the permission to adjust stock.')
     setInvalid(null)
-    const request: Pending = { line, product, qty, destination: draft.destination, unitCost: draft.unitCost?.trim() ?? '', questions: [], overApproved }
+    const unitCost = draft.unitCost?.trim() ?? ''
+    const zeroCost = draft.destination !== 'SCRAP' && unitCost !== '' && Number(unitCost) === 0
+    const request: Pending = { line, product, qty, destination: draft.destination, unitCost, questions: [], overApproved, zeroCost }
+    if (zeroCost) request.questions.push('A unit cost of 0 puts these goods into stock as worth nothing. Is that right?')
     if (overApproved) request.questions.push(`${units} is more than the ${product.expected} still expected. The extra units are booked in; what is to be refunded does not grow with them.`)
     if (draft.destination === 'SCRAP') request.questions.push(`Scrapped units do not enter stock, and their cost stays in cost of goods sold.`)
     if (request.questions.length > 0) return setAsking(request)

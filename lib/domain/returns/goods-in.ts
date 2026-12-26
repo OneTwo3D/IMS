@@ -18,6 +18,7 @@ import { Prisma } from '@/app/generated/prisma/client'
 import { getAccountingSettings, type AccountingSettings } from '@/lib/accounting'
 import { cogsEntryDataFromConsumed, getAverageUnitCost, getHistoricalAverageUnitCost, lockStockLevelRow } from '@/lib/cost-layers'
 import { db } from '@/lib/db'
+import { readCaseBatchCredit } from '@/lib/domain/accounting/unjournaled-return-cogs'
 import { isStockTrackedProductType } from '@/lib/domain/inventory/backorder-policy'
 import { logStockSideEffectFailure } from '@/lib/domain/inventory/stock-adjustment-followups'
 import { roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
@@ -58,7 +59,7 @@ export type BookReturnGoodsInInput = {
   requestId: string
   actor: BookGoodsActor
   /** Only for units whose dispatch cost is not on record: the unit cost to use instead of the average, in GBP. */
-  unitCost?: { unitCostBase: DecimalInput; actor: StockAdjustActor } | null
+  unitCost?: { unitCostBase: DecimalInput; actor: StockAdjustActor; /** A cost of 0 was meant, not left out. */ confirmedZero?: boolean } | null
   /** Refuse (`over_approved`) a booking that takes this product of the line beyond what was approved. */
   refuseOverApproved?: boolean
 }
@@ -218,6 +219,7 @@ export async function bookReturnGoodsIn(input: BookReturnGoodsInInput, client: C
   const operatorCost = input.unitCost ? toDecimal(input.unitCost.unitCostBase) : null
   if (operatorCost && (!operatorCost.isFinite() || operatorCost.lt(0) || operatorCost.decimalPlaces() > 6)) fail('invalid_input', 'The unit cost must not be negative and has at most 6 decimals.')
   if (operatorCost && input.destination === SCRAP) fail('invalid_input', 'Scrapped goods carry no cost.')
+  if (operatorCost?.isZero() && !input.unitCost?.confirmedZero) fail('zero_cost_unconfirmed', 'A unit cost of 0 puts these goods into stock as worth nothing. Confirm that this is meant.')
   const fingerprint = createHash('sha256')
     .update(JSON.stringify([input.caseLineId, input.productId, qty.toFixed(4), input.destination, operatorCost?.toFixed(6) ?? null]))
     .digest('hex')
@@ -285,7 +287,11 @@ async function bookInTx(
     const result = await priceUnits(tx, choice.picked, { productId: input.productId, warehouseId: warehouse!.id, operatorCost: params.operatorCost })
     basis = result.basis
     priced = result.units
-    recorded = priced.map((entry) => ({ shipmentLineId: entry.shipmentLineId, costLayerId: entry.costLayerId, qty: entry.qty.toFixed(), unitCostBase: entry.unitCostBase.toFixed(6) }))
+    recorded = priced.map((entry) => ({
+      shipmentLineId: entry.shipmentLineId, costLayerId: entry.costLayerId, qty: entry.qty.toFixed(), unitCostBase: entry.unitCostBase.toFixed(6),
+      // Not in COGS yet: the batch that costs the shipment credits these (lib/domain/accounting/unjournaled-return-cogs.ts).
+      ...(entry.costed ? {} : { costed: false as const }),
+    }))
   } else if (params.operatorCost) {
     fail('invalid_input', 'No stock is booked for this product, so it takes no cost.')
   }
@@ -404,6 +410,7 @@ export async function reverseReturnReceipt(
   now: Date = new Date(),
 ): Promise<ReverseReturnReceiptResult> {
   if (!input.requestId?.trim()) fail('invalid_input', 'Taking a booking back needs a request id.')
+  const settings = await getAccountingSettings()
   const outcome = await retryOnUnique(() => client.$transaction(async (tx) => {
     const found = await tx.returnCaseReceipt.findUnique({ where: { id: input.receiptId }, select: { caseLine: { select: { caseId: true } } } })
     if (!found) return fail('case_not_found', 'There is no such booking.')
@@ -422,9 +429,19 @@ export async function reverseReturnReceipt(
       return { replayed: true, caseId, caseNumber: returnCase.number, stage: returnCase.stage, posting: record.posting.state, productId: receipt.productId, warehouseId: receipt.destination, qty: toDecimal(receipt.qty), moved: receipt.movementId !== null }
     }
     await requireSwitch(tx)
+    if (await tx.returnCaseReceipt.count({ where: { reversalRequestId: input.requestId } }) > 0) {
+      fail('idempotency_conflict', 'This request id was already used for something else.')
+    }
     const product = await tx.product.findUniqueOrThrow({ where: { id: receipt.productId }, select: { sku: true } })
     if (receipt.movementId) await takeStockBackTx(tx, { receiptId: receipt.id, movementId: receipt.movementId, productId: receipt.productId, warehouseId: receipt.destination, caseNumber: returnCase.number, now })
-    const posting = await postGoodsInUndoTx(tx, { receiptId: receipt.id, caseId, caseNumber: returnCase.number, sku: product.sku, now }, record.posting)
+    const orderLine = await tx.salesOrderLine.findUnique({ where: { id: receipt.caseLine.salesOrderLineId }, select: { warrantyReplacement: true } })
+    const warranty = orderLine?.warrantyReplacement === true
+    const posting = await postGoodsInUndoTx(tx, { receiptId: receipt.id, caseId, caseNumber: returnCase.number, sku: product.sku, now }, record.posting, {
+      // What the daily batch has since credited for units it had not costed when they were booked.
+      batch: readCaseBatchCredit(receipt.unitCosts, warranty),
+      warranty,
+      settings,
+    })
     await tx.returnCaseReceipt.update({ where: { id: receipt.id }, data: { reversedAt: now, reversedById: input.actor.userId, reversalRequestId: input.requestId } })
 
     const units = await readOrderUnits(tx, returnCase.orderId)
@@ -494,13 +511,14 @@ async function takeStockBackTx(
   if (locked.some((layer) => !toDecimal(layer.remainingQty).eq(layer.receivedQty))) refuse('some of them have been used or sent out since')
   if (await tx.costLayerRevaluation.count({ where: { costLayerId: { in: ids } } }) > 0) refuse('their cost has been revalued since')
   if (await tx.cogsEntry.count({ where: { costLayerId: { in: ids } } }) > 0) refuse('a sale has drawn on them')
-  const pinned = (snapshot: unknown): boolean => { const text = JSON.stringify(snapshot ?? null); return ids.some((id) => text.includes(id)) }
+  const naming = ids.map((costLayerId) => ({ costLayerSnapshot: { array_contains: [{ costLayerId }] } }))
   const [allocations, shipmentLines, derived] = await Promise.all([
-    tx.orderAllocation.findMany({ where: { productId: params.productId }, select: { costLayerSnapshot: true } }),
-    tx.shipmentLine.findMany({ where: { productId: params.productId }, select: { costLayerSnapshot: true } }),
+    // Only the rows that name one of these layers: a product's whole history is not read under the lock.
+    tx.orderAllocation.findMany({ where: { productId: params.productId, OR: naming }, select: { costLayerSnapshot: true } }),
+    tx.shipmentLine.findMany({ where: { productId: params.productId, OR: naming }, select: { costLayerSnapshot: true } }),
     tx.costLayerSourceLine.count({ where: { sourceCostLayerId: { in: ids } } }),
   ])
-  if (derived > 0 || allocations.some((row) => pinned(row.costLayerSnapshot)) || shipmentLines.some((row) => pinned(row.costLayerSnapshot))) {
+  if (derived > 0 || (ids.length > 0 && allocations.length + shipmentLines.length > 0)) {
     refuse('an order or another cost layer is costed against them')
   }
   if (level.quantity.sub(level.reservedQty).lt(movement.qty)) refuse('they are no longer free in the warehouse (reserved for an order, or counted out)')
@@ -525,7 +543,7 @@ async function takeStockBackTx(
   // drew on). Their source links go: a later landed-cost correction must not reach these units a second time.
   const consumed = locked.map((layer) => ({ costLayerId: layer.id, qty: toDecimal(layer.receivedQty), unitCostBase: toDecimal(layer.unitCostBase) }))
   await tx.cogsEntry.createMany({ data: consumed.map((entry) => cogsEntryDataFromConsumed(out.id, entry)) })
-  await tx.costLayer.updateMany({ where: { id: { in: ids } }, data: { remainingQty: 0 } })
+  await tx.costLayer.updateMany({ where: { id: { in: ids } }, data: { remainingQty: 0, poLineId: null } })
   await tx.costLayerSourceLine.deleteMany({ where: { costLayerId: { in: ids } } })
 }
 

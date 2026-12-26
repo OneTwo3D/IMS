@@ -28,6 +28,8 @@ export type ReturnCaseErrorCode =
   | 'already_reversed'
   | 'goods_booked'
   | 'over_approved'
+  | 'journal_uncertain'
+  | 'zero_cost_unconfirmed'
 
 export class ReturnCaseError extends Error {
   readonly code: ReturnCaseErrorCode
