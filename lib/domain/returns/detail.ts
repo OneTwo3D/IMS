@@ -1,7 +1,7 @@
 /** Everything the case page shows about one return case. Writes nothing. */
 import type { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal } from '@/lib/domain/math/decimal'
-import { lineUnitsThatCount, returnCaseMoney } from '@/lib/domain/returns/amounts'
+import { caseAmountShown, lineUnitsThatCount, returnCaseMoney } from '@/lib/domain/returns/amounts'
 import { readApprovalOptions, type ApprovalOption } from '@/lib/domain/returns/approval'
 import { readOrderLineUnits } from '@/lib/domain/returns/availability'
 import { customerReturnCases } from '@/lib/domain/returns/customer-view'
@@ -62,10 +62,11 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
   const actorIds = [...new Set(row.events.flatMap((event) => (event.actorId ? [event.actorId] : [])))]
   const actors = new Map((actorIds.length === 0 ? [] : await client.user.findMany({ where: { id: { in: actorIds } }, select: { id: true, name: true } })).map((user) => [user.id, user.name]))
 
-  const counted = row.lines.map((line) => lineUnitsThatCount(line, line.salesOrderLine.qty, decided))
+  // A rejected case still shows what was asked, and what that came to.
+  const counted = row.lines.map((line) => lineUnitsThatCount(line, line.salesOrderLine.qty, decided && row.rejectedAt === null))
   const money = returnCaseMoney(
     row.lines.map((line, index) => ({ units: counted[index]!, agreedNet: line.agreedNet, orderLine: line.salesOrderLine })),
-    row.rejectedAt ? [] : row.amounts.map((amount) => ({ kind: amount.kind, agreedNet: amount.agreedNet, feeLine: amount.salesOrderLine })),
+    row.amounts.map((amount) => ({ kind: amount.kind, agreedNet: amount.agreedNet, feeLine: amount.salesOrderLine })),
     { ...row.order, linesTaxForeign: row.order.lines.reduce((sum, line) => sum.add(toDecimal(line.taxForeign)), toDecimal(0)) },
   )
 
@@ -116,6 +117,9 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
 
   const feeLines = row.order.lines.filter((line) => line.externalFeeItemId !== null || line.wclcFeeKind !== null)
 
+  const payments = row.refunds.map((refund) => ({ refund, payment: readRefundPayment(refund, row.order) }))
+  const shown = caseAmountShown(row.stage === 'CLOSED', money.total, payments.map(({ payment }) => payment.paidGrossForeign))
+
   return {
     id: row.id,
     number: row.number,
@@ -153,13 +157,13 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
       amount: money.amounts[index]?.toFixed(2) ?? '0.00',
     })),
     total: money.total.toFixed(2),
+    shown: { kind: shown.kind, amount: shown.amount?.toFixed(2) ?? null },
     feeLines: feeLines.map((line) => ({ id: line.id, description: line.description })),
     approval,
     staffNote: row.staffNote,
     customerNote: row.customerNote,
     customerText: texts,
-    refunds: row.refunds.map((refund) => {
-      const payment = readRefundPayment(refund, row.order)
+    refunds: payments.map(({ refund, payment }) => {
       return {
         id: refund.id,
         creditNoteNumber: refund.creditNoteNumber,

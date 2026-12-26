@@ -40,7 +40,10 @@ const COLUMNS = [
 
 type ColumnKey = (typeof COLUMNS)[number]['key']
 const COLUMN_KEYS = COLUMNS.map((column) => column.key)
-const DEFAULT_COLUMNS: ColumnKey[] = COLUMN_KEYS.filter((key) => key !== 'received')
+// Kind, age and received are one click away: with them the table does not fit a 1280 px window.
+const DEFAULT_COLUMNS: ColumnKey[] = COLUMN_KEYS.filter((key) => key !== 'kind' && key !== 'age' && key !== 'received')
+
+const amountText = (row: ReturnCaseListRow) => (row.amountKind === 'refunded' && row.amount === null ? 'Refunded, sum not recorded' : caseMoneyText(row.amount, row.currency))
 
 type Props = {
   list: ReturnCaseList
@@ -94,7 +97,7 @@ export function ReturnsListClient({ list, filters, reasons, canOpen, savedColumn
       case 'items': return row.items || '-'
       case 'stage': return <Badge variant="outline">{stageLabel(row.stage, row.outcome)}</Badge>
       case 'next': return nextStepLine(row.nextStep)
-      case 'amount': return caseMoneyText(row.amount, row.currency)
+      case 'amount': return amountText(row)
       case 'age': return `${row.ageDays} d`
       case 'due': return row.refundDueAt ? caseDay(row.refundDueAt, timeZone) : '-'
       case 'received': return caseDay(row.receivedAt, timeZone)
@@ -148,7 +151,7 @@ export function ReturnsListClient({ list, filters, reasons, canOpen, savedColumn
         </Link>
       </nav>
 
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-7">
         {filterSelect('rma-stage', 'Stage', filters.stage ?? '', OPEN_STAGES.map((stage) => [stage, STAGE_LABELS[stage]]), (value) => ({ tab: 'open', stage: (value || null) as ReturnCaseListFilters['stage'], late: false }))}
         {filterSelect('rma-kind', 'Kind', filters.kind ?? '', Object.entries(KIND_LABELS), (value) => ({ kind: (value || null) as ReturnCaseListFilters['kind'] }))}
         {filterSelect('rma-source', 'Source', filters.source ?? '', Object.entries(SOURCE_LABELS), (value) => ({ source: (value || null) as ReturnCaseListFilters['source'] }))}
@@ -186,7 +189,7 @@ export function ReturnsListClient({ list, filters, reasons, canOpen, savedColumn
                   <p className="text-sm font-medium">{nextStepLine(row.nextStep)}</p>
                   <div className="flex items-center justify-between gap-2 text-sm text-muted-foreground">
                     <span className="min-w-0 truncate">{row.customerName ?? '-'}</span>
-                    <span>{caseMoneyText(row.amount, row.currency)}</span>
+                    <span>{amountText(row)}</span>
                   </div>
                 </MobileRecordCard>
               ))}

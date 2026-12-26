@@ -19,7 +19,19 @@ const noSidewaysScroll = async (page: Page) => {
   })).toBeLessThanOrEqual(0)
 }
 
-test('a case is opened from the order, approved with a route question and found in the list', async ({ page }) => {
+const openFromOrder = async (page: Page, orderId: string, productName: string) => {
+  await page.goto(`/sales/${orderId}`)
+  await page.getByRole('link', { name: 'Open return or refund' }).click()
+  await page.getByLabel(`Quantity: ${productName}`).fill('1')
+  await page.getByRole('button', { name: 'Open case' }).click()
+  await expect(page.getByText('Next step: Approve or reject (support)')).toBeVisible()
+  return (await page.getByRole('heading', { level: 1, name: /^RMA/ }).textContent())!
+}
+
+test('cases are opened, decided, noted, withdrawn and found from the list, order, customer and dashboard', async ({ page, context }) => {
+  // One long walk through the section; on a cold dev server every page compiles first.
+  test.setTimeout(180_000)
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
   const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL! }) })
   const stamp = `${Date.now()}`.slice(-8)
   const setSwitch = (value: string) => db.setting.upsert({ where: { key: 'return_cases_enabled' }, create: { key: 'return_cases_enabled', value }, update: { value } })
@@ -28,8 +40,10 @@ test('a case is opened from the order, approved with a route question and found 
     await setSwitch('true')
     const warehouse = await db.warehouse.findUniqueOrThrow({ where: { code: 'CBG' } })
     const product = await db.product.create({ data: { sku: `E2E-RMA-${stamp}`, name: 'Example extruder kit' } })
+    const customer = await db.customer.create({ data: { firstName: 'Ada', lastName: 'Example', email: `ada-${stamp}@example.invalid` } })
     const order = await db.salesOrder.create({
       data: {
+        customerId: customer.id,
         orderNumber: `E2E-RMA-${stamp}`, status: 'PROCESSING', currency: 'GBP', fxRateToBase: 1, paidAt: new Date(), shipFromWarehouseId: warehouse.id,
         customerName: 'Ada Example', customerEmail: 'ada@example.invalid',
         subtotalForeign: 30, totalForeign: 30, subtotalBase: 30, taxBase: 0, totalBase: 30,
@@ -70,6 +84,8 @@ test('a case is opened from the order, approved with a route question and found 
     await expect(page.getByText('No return cases match.')).toBeVisible()
     await page.getByRole('searchbox').fill(product.sku!)
     await expect(page.getByRole('link', { name: number })).toBeVisible()
+    // The default columns fit the window: nothing is cut off behind a sideways scroll.
+    expect(await page.locator('table').evaluate((table) => table.parentElement!.scrollWidth - table.parentElement!.clientWidth)).toBeLessThanOrEqual(0)
     await shot(page, 'list')
 
     await page.setViewportSize({ width: 390, height: 844 })
@@ -84,6 +100,63 @@ test('a case is opened from the order, approved with a route question and found 
     await page.goto(`/sales/returns/new?order=${order.id}`)
     await expect(page.getByRole('button', { name: 'Open case' })).toBeVisible()
     await noSidewaysScroll(page)
+    await page.setViewportSize({ width: 1280, height: 720 })
+
+    // A second case on the unit that was sent: staff note, amounts, dashboard, then rejected.
+    const second = await openFromOrder(page, order.id, product.name)
+    await page.getByRole('textbox', { name: 'Staff notes' }).fill('Phoned on Monday')
+    await page.getByRole('button', { name: 'Save note' }).click()
+    await expect(page.getByRole('status').filter({ hasText: 'Note saved.' })).toBeVisible()
+    await page.getByRole('button', { name: 'Change amounts without an item' }).click()
+    await page.getByRole('button', { name: 'Add an amount' }).click()
+    await page.getByLabel('Amount 1: GBP without VAT').fill('3.50')
+    await page.getByRole('button', { name: 'Save amounts' }).click()
+    await expect(page.getByRole('status').filter({ hasText: 'Amounts saved.' })).toBeVisible()
+    await expect(page.getByText('£13.50')).toBeVisible()
+    await page.reload()
+    await expect(page.getByText('Shipping - £3.50 without VAT')).toBeVisible()
+    await expect(page.getByRole('textbox', { name: 'Staff notes' })).toHaveValue('Phoned on Monday')
+
+    await page.goto('/dashboard')
+    const line = page.getByRole('link', { name: /Returns: \d+ to decide, \d+ to pay, \d+ late/ })
+    await expect(line).toContainText('1 to decide')
+    await line.click()
+    await page.getByRole('link', { name: second }).click()
+    await page.getByLabel('Why it is rejected').fill('Outside the return period')
+    await page.getByRole('button', { name: 'Reject', exact: true }).click()
+    await expect(page.getByText('Closed: nothing is to be paid for this case')).toBeVisible()
+    await expect(page.getByText('Requested, with VAT')).toBeVisible()
+    await expect(page.getByRole('textbox', { name: 'Staff notes' })).toHaveValue(/Phoned on Monday[\s\S]*Rejected: Outside the return period/)
+    await expect(page.getByRole('button', { name: 'Reject', exact: true })).toHaveCount(0)
+
+    // A third: approved to come back, instructions in another language and copied, then withdrawn by the customer.
+    const third = await openFromOrder(page, order.id, product.name)
+    await page.getByRole('button', { name: 'Approve', exact: true }).click()
+    await expect(page.getByText('Next step: Wait for the goods to arrive (warehouse)')).toBeVisible()
+    const customerText = page.getByRole('button', { name: 'Copy return instructions in English' }).locator('xpath=ancestor::*[@data-slot="card-content"][1]')
+    const english = await customerText.innerText()
+    await page.getByLabel('Language').selectOption('de')
+    await expect.poll(() => customerText.innerText()).not.toBe(english)
+    await page.getByRole('button', { name: 'Copy return instructions in German' }).click()
+    await expect(page.getByText('Copied (DE).')).toBeVisible()
+    const copied = await page.evaluate(() => navigator.clipboard.readText())
+    expect(copied.length).toBeGreaterThan(10)
+    await expect(customerText).toContainText(copied)
+
+    await page.getByRole('button', { name: 'Customer withdrew the request' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Record withdrawal' }).click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(page.getByText('Closed: Withdrawn by customer').first()).toBeVisible()
+    await expect(page.getByText('Closed: nothing is to be paid for this case')).toBeVisible()
+
+    await page.goto(`/sales/contacts/${customer.id}`)
+    for (const listed of [number, second, third]) await expect(page.getByRole('link', { name: listed, exact: true })).toBeVisible()
+    await expect(page.getByRole('link', { name: 'Open return or refund' })).toHaveCount(0)
+
+    await page.goto('/sales/returns?tab=closed')
+    const closedRow = page.getByRole('row').filter({ hasText: third })
+    await expect(closedRow).toContainText('Closed: Withdrawn by customer')
+    await expect(closedRow).not.toContainText('£')
   } finally {
     // The order and its case stay in the e2e database, as other specs leave theirs.
     await setSwitch('false')

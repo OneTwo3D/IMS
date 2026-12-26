@@ -7,7 +7,7 @@ import { nextStepLine, stageLabel } from '@/lib/domain/returns/next-step'
 /** The return cases of one order or one customer. Nothing is drawn where there is nothing to show or to do. */
 export async function ReturnCasesCard(props: { orderId: string } | { customerId: string }) {
   const orderId = 'orderId' in props ? props.orderId : null
-  const { cases, enabled, canOpen } = await getReturnCasesOf(orderId === null ? { customerId: (props as { customerId: string }).customerId } : { orderId })
+  const { cases, total, enabled, canOpen } = await getReturnCasesOf(orderId === null ? { customerId: (props as { customerId: string }).customerId } : { orderId })
   const openHere = canOpen && orderId !== null
   if (cases.length === 0 && !openHere) return null
   return (
@@ -26,6 +26,7 @@ export async function ReturnCasesCard(props: { orderId: string } | { customerId:
             ))}
           </ul>
         )}
+        {total > cases.length && <p className="text-sm text-muted-foreground">Showing {cases.length} of {total} cases, open ones first. <Link href="/sales/returns" className="underline underline-offset-2">Find the others in Returns (RMA)</Link>.</p>}
         {openHere && <Link href={`/sales/returns/new?order=${orderId}`} className={buttonVariants({ variant: 'outline', size: 'sm' })}>Open return or refund</Link>}
       </CardContent>
     </Card>

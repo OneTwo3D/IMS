@@ -198,7 +198,18 @@ export function CaseClient({ view, actions }: { view: ReturnCaseDetail; actions:
               ))}
             </ul>
           )}
-          <p className="flex justify-between font-medium"><span>Total of this case, with VAT</span><span>{money(view.total)}</span></p>
+          {view.shown.kind === 'due' ? (
+            <p className="flex justify-between gap-2 font-medium"><span>Total of this case, with VAT</span><span>{money(view.total)}</span></p>
+          ) : (
+            <>
+              <p className="flex justify-between gap-2 text-sm text-muted-foreground"><span>Requested, with VAT</span><span>{money(view.total)}</span></p>
+              <p className="flex justify-between gap-2 font-medium">
+                {view.shown.kind === 'nothing'
+                  ? <span>Closed: nothing is to be paid for this case</span>
+                  : <><span>Refunded, with VAT</span><span>{view.shown.amount === null ? 'Sum not recorded' : money(view.shown.amount)}</span></>}
+              </p>
+            </>
+          )}
           {can('set_amounts') && (amounts === null ? (
             <Button type="button" variant="outline" size="sm" onClick={() => setAmounts(view.amounts.map((amount) => ({ kind: amount.kind, salesOrderLineId: amount.salesOrderLineId ?? '', agreedNet: amount.agreedNet, note: amount.note ?? '' })))}>
               Change amounts without an item

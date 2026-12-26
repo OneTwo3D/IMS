@@ -2,7 +2,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { toDecimal } from '../../lib/domain/math/decimal.ts'
 import { availableReturnCaseActions, returnCaseActionPermission, type CaseActionFacts } from '../../lib/domain/returns/access.ts'
+import { caseAmountShown } from '../../lib/domain/returns/amounts.ts'
 import { dayStart, nextDayStart, todayStart } from '../../lib/domain/returns/dates.ts'
 import { LATE_LIMIT_SETTING_KEYS } from '../../lib/domain/returns/late-limits.ts'
 import { parseReturnCaseFilters, returnCaseListQuery } from '../../lib/domain/returns/list-query.ts'
@@ -78,6 +80,18 @@ test('the address carries the filters and unreadable values are left out', () =>
   assert.deepEqual(junk, parseReturnCaseFilters({}))
   assert.equal(returnCaseListQuery(junk), '')
   assert.equal(parseReturnCaseFilters({ late: '1', stage: 'TO_DECIDE' }).stage, null, 'Late and a stage are exclusive')
+})
+
+test('what a case may show as money', () => {
+  const figure = (closed: boolean, total: number, paid: Array<number | null>) => {
+    const shown = caseAmountShown(closed, toDecimal(total), paid.map((value) => (value === null ? null : toDecimal(value))))
+    return [shown.kind, shown.amount?.toFixed(2) ?? null]
+  }
+  assert.deepEqual(figure(false, 18, []), ['due', '18.00'])
+  assert.deepEqual(figure(false, 0, []), ['due', null])
+  assert.deepEqual(figure(true, 18, []), ['nothing', null])
+  assert.deepEqual(figure(true, 18, [10, 2.5]), ['refunded', '12.50'])
+  assert.deepEqual(figure(true, 18, [10, null]), ['refunded', null], 'a sum that is not recorded is not guessed')
 })
 
 test('the three late limits are registered settings with the defaults the reader uses', () => {

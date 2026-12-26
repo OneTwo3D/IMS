@@ -15,7 +15,7 @@ These steps have no button yet. The case shows the next step in words and you do
 
 ## The list
 
-**Sales > Returns (RMA)** shows cases in the tabs **Open**, **Closed** and **All**. Late cases come first, then the oldest.
+**Sales > Returns (RMA)** shows cases in the tabs **Open**, **Closed** and **All**. Late cases come first, then the oldest. The amount of an open case is what the request comes to; a closed case shows what was refunded, or nothing. The cards on an order and a customer show open cases first, newest first.
 
 The buttons above the list count the open cases of each stage and filter by it:
 

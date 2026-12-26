@@ -33,7 +33,7 @@ test('the RMA section', { skip: !RUN }, async (t) => {
   const { db } = await import('@/lib/db')
   const actions = await import('@/app/actions/return-cases')
   const { createSalesOrder } = await import('@/app/actions/sales')
-  const { listReturnCases, parseReturnCaseFilters, returnCaseContext, caseWorkFacts } = await import('@/lib/domain/returns/list')
+  const { listReturnCases, listReturnCasesOf, parseReturnCaseFilters, returnCaseContext, caseWorkFacts } = await import('@/lib/domain/returns/list')
   const { returnCaseLateReasons, STAGES_OF_WHO, OPEN_STAGES } = await import('@/lib/domain/returns/next-step')
   const { eraseOrdersPersonalDataInTx } = await import('@/lib/domain/erasure/erase-personal-data')
   const { RETURN_CASES_SWITCH_KEY } = await import('@/lib/domain/returns/switch')
@@ -178,6 +178,61 @@ test('the RMA section', { skip: !RUN }, async (t) => {
     const many = await measure(48)
     assert.ok(many.rows > 10, `${many.rows}`)
     assert.equal(many.queries, few.queries, `${few.queries} queries for ${few.rows} rows, ${many.queries} for ${many.rows}`)
+  })
+
+  await t.test('a closed case shows nothing to pay, or what was refunded, and keeps the request', async () => {
+    const order = await createOrder(`Closed Money ${tag}`)
+    const outcomes: ReturnCaseOutcome[] = ['WITHDRAWN_BY_CUSTOMER', 'REJECTED', 'NOT_CHARGED', 'NO_REFUND', 'REPLACED', 'REFUNDED']
+    const ids = new Map<ReturnCaseOutcome, string>()
+    for (const outcome of outcomes) {
+      const rejected = outcome === 'REJECTED'
+      const made = await db.returnCase.create({
+        data: {
+          number: `RMA-${tag}-${outcome}`, orderId: order.id, stage: 'CLOSED', outcome, kind: 'RETURN', source: 'SUPPORT', receivedAt: ago(2), closedAt: ago(1),
+          decidedAt: outcome === 'WITHDRAWN_BY_CUSTOMER' ? null : ago(1), rejectedAt: rejected ? ago(1) : null, withdrawnAt: outcome === 'WITHDRAWN_BY_CUSTOMER' ? ago(1) : null,
+          idempotencyKey: randomUUID(), requestFingerprint: '',
+          lines: { create: [{ salesOrderLineId: order.lineId, requestedQty: 1, ...(outcome === 'WITHDRAWN_BY_CUSTOMER' || rejected ? {} : { approvedQty: 1, route: 'RETURN' as const }) }] },
+          amounts: { create: [{ kind: 'GOODWILL', agreedNet: 5 }] },
+        },
+        select: { id: true },
+      })
+      ids.set(outcome, made.id)
+    }
+    await db.salesOrderRefund.create({ data: { orderId: order.id, returnCaseId: ids.get('REFUNDED')!, totalForeign: 10, totalBase: 10, totalsBasis: 'NET', statedGrossForeign: 12 } })
+    try {
+      const rows = (await actions.getReturnCasesOf({ orderId: order.id })).cases
+      for (const outcome of outcomes) {
+        const id = ids.get(outcome)!
+        const row = rows.find((entry) => entry.id === id)!
+        const page = (await actions.getReturnCasePage(id))!.case
+        const expected = outcome === 'REFUNDED' ? ['refunded', '12.00'] : ['nothing', null]
+        assert.deepEqual([row.amountKind, row.amount], expected, `list: ${outcome}`)
+        assert.deepEqual([page.shown.kind, page.shown.amount], expected, `case page: ${outcome}`)
+        // The request itself stays visible: 1 unit at 10 and 5 of goodwill, both with VAT.
+        assert.equal(page.total, '18.00', `requested: ${outcome}`)
+        assert.equal(page.items[0]!.asked, 1)
+        assert.equal(page.items[0]!.amount, '12.00', outcome)
+        assert.equal(page.amounts[0]!.amount, '6.00', outcome)
+      }
+    } finally {
+      await db.salesOrderRefund.deleteMany({ where: { orderId: order.id } })
+    }
+  })
+
+  await t.test('old closed cases never push an open one off the order and customer cards', async () => {
+    const order = await createOrder(`Card Person ${tag}`)
+    const add = async (label: string, stage: ReturnCaseStage, days: number) => (await db.returnCase.create({
+      data: { number: `RMA-${tag}-card-${label}`, orderId: order.id, stage, outcome: stage === 'CLOSED' ? 'NO_REFUND' : null, kind: 'RETURN', source: 'SUPPORT', receivedAt: ago(days), idempotencyKey: randomUUID(), requestFingerprint: '' },
+      select: { id: true },
+    })).id
+    const oldClosed = [await add('c1', 'CLOSED', 90), await add('c2', 'CLOSED', 80), await add('c3', 'CLOSED', 70)]
+    const openOlder = await add('o1', 'TO_DECIDE', 5)
+    const openNewer = await add('o2', 'STOPPING', 1)
+    const context = await returnCaseContext(db, new Date(), 'Europe/London')
+    const card = await listReturnCasesOf(db, { orderId: order.id }, context, 3)
+    assert.deepEqual(card.rows.map((row) => row.id), [openNewer, openOlder, oldClosed[2]])
+    assert.equal(card.total, 5)
+    assert.equal((await actions.getReturnCasesOf({ orderId: order.id })).total, 5)
   })
 
   await t.test('two people approving one case: one wins, the other is told plainly', async () => {

@@ -49,8 +49,10 @@ export async function getReturnCasesOf(of: { orderId: string } | { customerId: s
   const session = await requirePermission('sales')
   const enabled = await readReturnCasesEnabled(db)
   const where = 'orderId' in of ? { orderId: String(of.orderId) } : { customerId: String(of.customerId) }
+  const { rows, total } = await listReturnCasesOf(db, where, await context())
   return {
-    cases: await listReturnCasesOf(db, where, await context()),
+    cases: rows,
+    total,
     enabled,
     canOpen: enabled && hasPermission(session.user.role, 'sales.process'),
   }

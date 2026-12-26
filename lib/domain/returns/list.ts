@@ -9,9 +9,10 @@
  */
 import type { Prisma, ReturnCaseKind, ReturnCaseStage, ReturnCaseOutcome } from '@/app/generated/prisma/client'
 import { toDecimal } from '@/lib/domain/math/decimal'
-import { lineUnitsThatCount, returnCaseMoney } from '@/lib/domain/returns/amounts'
+import { caseAmountShown, lineUnitsThatCount, returnCaseMoney, type CaseAmountShown } from '@/lib/domain/returns/amounts'
 import { dayStart, nextDayStart, todayStart } from '@/lib/domain/returns/dates'
 import { readReturnCaseLateLimits } from '@/lib/domain/returns/late-limits'
+import { readRefundPayment } from '@/lib/domain/returns/refund-payment'
 import {
   OPEN_STAGES, STAGES_OF_WHO, lateCutoffs, returnCaseLateReasons, returnCaseNextStep,
   type CaseWorkFacts, type LateCutoffs, type LateLimits, type NextStep,
@@ -86,7 +87,10 @@ const ROW_SELECT = {
     },
   },
   amounts: { select: { kind: true, agreedNet: true, salesOrderLine: { select: { totalForeign: true, taxForeign: true } } } },
-  refunds: { where: { deletedAt: null }, select: { id: true } },
+  refunds: {
+    where: { deletedAt: null },
+    select: { id: true, refundedAt: true, storeCreditRefund: true, totalForeign: true, totalsBasis: true, statedGrossForeign: true, storefrontAmountForeign: true },
+  },
 } satisfies Prisma.ReturnCaseSelect
 
 type Row = Prisma.ReturnCaseGetPayload<{ select: typeof ROW_SELECT }>
@@ -104,8 +108,9 @@ export type ReturnCaseListRow = {
   /** "2 x ABC-1, 1 x KIT-7 +1 more (1 back)"; empty for a case of amounts only. */
   items: string
   nextStep: NextStep
-  /** VAT included, in the order currency. Null when no money is on the case. */
+  /** VAT included, in the order currency (caseAmountShown): due while open, what was refunded once closed. */
   amount: string | null
+  amountKind: CaseAmountShown['kind']
   currency: string
   receivedAt: Date
   ageDays: number
@@ -160,6 +165,7 @@ async function toListRows(client: Prisma.TransactionClient, rows: readonly Row[]
       row.rejectedAt ? [] : row.amounts.map((amount) => ({ kind: amount.kind, agreedNet: amount.agreedNet, feeLine: amount.salesOrderLine })),
       { ...row.order, linesTaxForeign: taxOfOrder.get(row.order.id) ?? 0 },
     )
+    const shown = caseAmountShown(row.stage === 'CLOSED', money.total, row.refunds.map((refund) => readRefundPayment(refund, row.order).paidGrossForeign))
     return {
       id: row.id,
       number: row.number,
@@ -172,7 +178,8 @@ async function toListRows(client: Prisma.TransactionClient, rows: readonly Row[]
       customerName: row.order.customerName,
       items: named.length === 0 ? '' : `${named.slice(0, 2).join(', ')}${named.length > 2 ? ` +${named.length - 2} more` : ''}${back}`,
       nextStep: returnCaseNextStep(facts),
-      amount: money.total.isZero() ? null : money.total.toFixed(2),
+      amount: shown.amount?.toFixed(2) ?? null,
+      amountKind: shown.kind,
       currency: row.order.currency,
       receivedAt: row.receivedAt,
       ageDays: Math.max(0, Math.floor((context.now.getTime() - row.receivedAt.getTime()) / DAY_MS)),
@@ -242,16 +249,21 @@ export async function listReturnCases(
   return { rows: await toListRows(client, rows, context), total, page, totalPages, counts }
 }
 
-/** The cases of one order or one customer: open ones first, oldest first. */
+export const RETURN_CASE_CARD_LIMIT = 200
+
+/** The cases of one order or one customer: open ones first, newest first in each group, and how many there are in all. */
 export async function listReturnCasesOf(
   client: Prisma.TransactionClient,
   of: { orderId: string } | { customerId: string },
   context: ReturnCaseContext,
-): Promise<ReturnCaseListRow[]> {
+  limit: number = RETURN_CASE_CARD_LIMIT,
+): Promise<{ rows: ReturnCaseListRow[]; total: number }> {
   const where: Prisma.ReturnCaseWhereInput = 'orderId' in of ? { orderId: of.orderId } : { order: { customerId: of.customerId } }
-  const rows = await client.returnCase.findMany({ where, select: ROW_SELECT, orderBy: OLDEST_FIRST, take: 200 })
-  const listed = await toListRows(client, rows, context)
-  return [...listed.filter((row) => row.stage !== 'CLOSED'), ...listed.filter((row) => row.stage === 'CLOSED')]
+  const newestFirst: Prisma.ReturnCaseOrderByWithRelationInput[] = [{ receivedAt: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }]
+  // Two reads, so that no number of old closed cases can push an open one off the card.
+  const open = await client.returnCase.findMany({ where: { AND: [where, { stage: { in: [...OPEN_STAGES] } }] }, select: ROW_SELECT, orderBy: newestFirst, take: limit })
+  const closed = open.length >= limit ? [] : await client.returnCase.findMany({ where: { AND: [where, { stage: 'CLOSED' }] }, select: ROW_SELECT, orderBy: newestFirst, take: limit - open.length })
+  return { rows: await toListRows(client, [...open, ...closed], context), total: await client.returnCase.count({ where }) }
 }
 
 export type ReturnCaseSummary = { toDecide: number; toPay: number; late: number }

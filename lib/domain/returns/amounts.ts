@@ -67,3 +67,16 @@ export function returnCaseMoney(lines: readonly MoneyLine[], amounts: readonly M
   const total = [...itemGross, ...amountGross].reduce((sum, value) => sum.add(value), ZERO)
   return { lines: itemGross, amounts: amountGross, total }
 }
+
+/**
+ * The money a screen may show for a case. An open case: what the request comes to. A closed one has nothing left to pay,
+ * whatever it was closed as: it shows what its refunds paid, or nothing. `amount` is null where no figure can be shown
+ * (nothing to pay, or a refund whose sum with VAT is not recorded).
+ */
+export type CaseAmountShown = { kind: 'due' | 'refunded' | 'nothing'; amount: Decimal | null }
+
+export function caseAmountShown(closed: boolean, requestTotal: Decimal, refundsPaid: ReadonlyArray<Decimal | null>): CaseAmountShown {
+  if (!closed) return { kind: 'due', amount: requestTotal.isZero() ? null : requestTotal }
+  if (refundsPaid.length === 0) return { kind: 'nothing', amount: null }
+  return { kind: 'refunded', amount: refundsPaid.reduce<Decimal | null>((sum, paid) => (sum === null || paid === null ? null : sum.add(paid)), ZERO) }
+}
