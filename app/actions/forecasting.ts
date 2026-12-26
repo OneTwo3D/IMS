@@ -1,5 +1,6 @@
 'use server'
 
+import { loadReplacementWaitOrderIds } from '@/lib/domain/purchasing/replacement-wait-orders'
 import { claimDocumentNumber, mintCommittedDocumentNumber, retryWhenNumberTaken } from '@/lib/domain/numbering/mint'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { db } from '@/lib/db'
@@ -252,7 +253,8 @@ export async function generateForecasts(options: GenerateForecastOptions = {}): 
 
   // 3. Calculate avg lead time per supplier from PO history
   const poLeadTimes = await db.purchaseOrder.findMany({
-    where: { status: 'RECEIVED', poSentAt: { not: null }, receivedAt: { not: null } },
+    // An order reopened only to wait for a supplier replacement was received, and stays in the history.
+    where: { OR: [{ status: 'RECEIVED' }, { id: { in: await loadReplacementWaitOrderIds(db) } }], poSentAt: { not: null }, receivedAt: { not: null } },
     select: { supplierId: true, poSentAt: true, receivedAt: true },
   })
   const leadTimeBySupplier = new Map<string, number[]>()
