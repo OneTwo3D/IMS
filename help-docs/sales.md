@@ -97,6 +97,7 @@ The IMS's own webshop is not open: its cart engine is switched off (see the cart
 - **Sales invoice** queued as the order is written, where the accounting sync is on. It is dated the day of the payment (London), and its coupon discount is posted as an imported order's: on the discount account where that setting is on.
 - The order keeps the **coupon codes**, and a goods line that a warranty coupon makes free is marked as a warranty replacement, as on an imported order.
 - It has **no shop order number** and no link to WooCommerce: nothing about it is sent to the store. Its activity log says that it came from a webshop checkout.
+- **Editing it:** it is a shop order. Its VAT is left as the checkout worked it out: shipping does not take the goods' rate when no VAT rate is chosen, and moving its destination does not choose the rates again. An order you make by hand, and one you joined to a shop order by hand, behave as before.
 - **E-mails:** no order confirmation is sent yet; the webshop's own e-mails have to do that before the shop opens. The invoice e-mail goes to the customer as for any order with an e-mail address, where it is switched on.
 
 ## Quotations

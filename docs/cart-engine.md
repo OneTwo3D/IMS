@@ -598,6 +598,8 @@ What a basket can get of a product is `quantity - reservedQty`, never below 0 pe
 
 **Locks**, in this order for all code of the webshop: the customer's row, the basket's row, the checkout's row, then one advisory lock (`cart_hold:<productId>`) per product held, in the order of the lock keys (`hashtext` of that text), which is the same for every caller even where two products share a key.
 
+**Spent holds** are deleted by `deleteSpentHolds` (`checkout/holds.ts`), at most 500 of each kind a call: those whose time has passed, whatever their checkout is, and those of a `COMPLETED` checkout whose order has a reservation of the product (the release after the completion did not commit, and the order was reserved later). While the order has no reservation of the product the hold is all that keeps the units from other baskets, so it stays until it lapses.
+
 **Store credit** is to be taken from a `BalanceLedger` (`providers/balance-ledger.ts`) when a checkout is paid; starting one reserves nothing, and paying refuses a checkout with credit until that is built. The only ledger is the one in memory for tests (`testBalanceLedger`), which refuses an instance that is not declared non-production.
 
 ## Payment

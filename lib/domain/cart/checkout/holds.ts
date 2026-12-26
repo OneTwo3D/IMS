@@ -1,4 +1,5 @@
 import { Prisma, type CartCheckoutStatus } from '@/app/generated/prisma/client'
+import { db } from '@/lib/db'
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { lineFulfillmentRequirementQuantities } from '@/lib/products/fulfillment-requirement-snapshot'
@@ -180,4 +181,27 @@ export async function availableForBaskets(
   for (const hold of holds) available.set(hold.productId, available.get(hold.productId)!.sub(toDecimal(hold.quantity)))
   for (const [id, quantity] of available) if (quantity.lt(0)) available.set(id, zero)
   return available
+}
+
+/**
+ * CLEANS UP HOLDS NOTHING NEEDS ANY MORE, at most `limit` of each kind: those whose time has passed, whatever their checkout is, and those of a
+ * completed checkout whose order has a reservation of the product, which counts the units itself (the release after the completion did not happen, and
+ * the order was reserved later). While the order has no reservation of it, the hold is all that keeps its units from other baskets, so it stays until
+ * it lapses. The second kind is deleted under the products' locks, as the release after a completion is.
+ */
+export async function deleteSpentHolds(now: Date, limit = 500): Promise<number> {
+  const lapsed = await db.$executeRaw`
+    DELETE FROM "cart_stock_holds" WHERE "id" IN (
+      SELECT "id" FROM "cart_stock_holds" WHERE "expires_at" <= (${now}::timestamptz AT TIME ZONE 'UTC')
+      ORDER BY "expires_at" LIMIT ${limit} FOR UPDATE SKIP LOCKED)`
+  const reserved = await db.$queryRaw<{ id: string; productId: string }[]>`
+    SELECT h."id", h."product_id" AS "productId" FROM "cart_stock_holds" h JOIN "cart_checkouts" c ON c."id" = h."checkout_id"
+    WHERE c."status" = 'COMPLETED' AND EXISTS (SELECT 1 FROM "order_allocations" a WHERE a."orderId" = c."sales_order_id" AND a."productId" = h."product_id")
+    ORDER BY h."expires_at" LIMIT ${limit}`
+  if (reserved.length === 0) return lapsed
+  const { count } = await db.$transaction(async (tx) => {
+    await lockHeldProducts(tx, reserved.map((hold) => hold.productId))
+    return tx.cartStockHold.deleteMany({ where: { id: { in: reserved.map((hold) => hold.id) } } })
+  })
+  return lapsed + count
 }

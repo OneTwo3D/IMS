@@ -229,6 +229,7 @@ import {
 } from '@/lib/domain/lists/order-list-query'
 import { resolveFxRateToBase } from '@/lib/domain/sales/draft-fx-rate'
 import { queueSalesInvoiceForOrder } from '@/lib/domain/sales/sales-invoice-queue'
+import { isManualOrder } from '@/lib/domain/sales/manual-order'
 import { ORDER_TX_OPTIONS, allocateNewOrder, createSalesOrderInTx } from '@/lib/domain/sales/order-creation'
 import { deleteSalesOrderAttachmentsInTx, drainOrderAttachmentFileDeletions } from '@/lib/domain/order-attachments'
 import { recordPegsRemovedWithLines } from '@/lib/domain/sales/peg-service'
@@ -386,7 +387,7 @@ export type WooDutyTaxMirror = {
 }
 
 export type SoDetail = SoRow & {
-  /** True for an order that came from a storefront: it has a link that was not joined by hand. */
+  /** True for an order that came from a storefront (an imported link, or a webshop checkout): its VAT is left as it was (lib/domain/sales/manual-order.ts). */
   shopOrder: boolean
   /** Something is dispatched and units are still to send: the refund dialog asks whether the goods came back (see refund-partly-shipped.ts). */
   partlyShipped?: boolean
@@ -1088,6 +1089,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
       ...SO_SELECT,
       customerId: true,
       updatedAt: true,
+      cartCheckout: { select: { id: true } },
       discountTaxSplit: true,
       billingAddress: true,
       shippingAddress: true,
@@ -1221,7 +1223,8 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
   const refundWaitingAccounting = (await findWaitingRefund(db, id)) !== null
 
   return {
-    shopOrder: so._count.shoppingLinks > 0,
+    // `_count` holds the imported links only; `so.shoppingLinks` is the oldest link alone.
+    shopOrder: !isManualOrder({ shoppingLinks: so._count.shoppingLinks > 0 ? [{ handLinked: false }] : [], cartCheckout: so.cartCheckout }),
     partlyShipped,
     refundWaitingAccounting,
     ...(canSeeCosts ? detailRow : withholdSoRowCosts(detailRow)),
@@ -1837,7 +1840,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
     if (inputError) return { success: false, error: inputError }
 
     // The status decides which rate prices the edit: read it here only to choose (the order is re-read under its lock below, and a status that moved since makes the edit stale there).
-    const preRead = await db.salesOrder.findUnique({ where: { id }, select: { status: true, currency: true, fxRateToBase: true, customerId: true, customerEmail: true, taxRateName: true, taxRatePercent: true, shippingForeign: true, accountingInvoiceId: true, shoppingLinks: { select: { handLinked: true } } } })
+    const preRead = await db.salesOrder.findUnique({ where: { id }, select: { status: true, currency: true, fxRateToBase: true, customerId: true, customerEmail: true, taxRateName: true, taxRatePercent: true, shippingForeign: true, accountingInvoiceId: true, shoppingLinks: { select: { handLinked: true } }, cartCheckout: { select: { id: true } } } })
     if (!preRead) return { success: false, error: 'Order not found' }
     const confirmedEdit = preRead.status !== 'DRAFT'
     if (confirmedEdit) {
@@ -1845,8 +1848,8 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       await requirePermission('sales.process')
     }
 
-    // A hand-linked order was made by hand: it is a manual order. Any other storefront link makes it a shop order, whose VAT is left as it was.
-    const manualOrder = !preRead.shoppingLinks.some((link) => link.handLinked !== true)
+    // A shop order's VAT is left as it was; only a manual order's is worked out (lib/domain/sales/manual-order.ts).
+    const manualOrder = isManualOrder(preRead)
     // A posted invoice keeps the codes it was posted with, so whether the export rule already covers shipping is asked of THOSE codes, as the invoice update asks it.
     const posted = manualOrder && preRead.accountingInvoiceId
       ? await readPostedInvoiceTaxCodes(db, id, preRead.accountingInvoiceId, { reverseChargeSalesTaxType: (await getAccountingSettings()).reverseChargeSalesTaxType, allowPendingUpdate: true })
@@ -2195,7 +2198,7 @@ export async function updateSalesOrderAddressesAndNotes(
       await lockSalesOrder(tx, id)
       const current = await tx.salesOrder.findUnique({
         where: { id },
-        select: { status: true, erasedAt: true, updatedAt: true, orderNumber: true, externalOrderNumber: true, billingAddress: true, shippingAddress: true, accountingInvoiceId: true, _count: { select: { shoppingLinks: true } }, wmsOrderPush: { select: { externalOrderId: true } } },
+        select: { status: true, erasedAt: true, updatedAt: true, orderNumber: true, externalOrderNumber: true, billingAddress: true, shippingAddress: true, accountingInvoiceId: true, _count: { select: { shoppingLinks: true } }, shoppingLinks: { select: { handLinked: true } }, cartCheckout: { select: { id: true } }, wmsOrderPush: { select: { externalOrderId: true } } },
       })
       if (!current) return { error: 'Order not found' } as const
       const block = resolveSalesOrderAddressEditBlock({ status: current.status, erased: current.erasedAt !== null })
@@ -2211,7 +2214,7 @@ export async function updateSalesOrderAddressesAndNotes(
       // THE VAT RATES FOLLOW THE DESTINATION, and this edit does not choose them again. A manual draft (not yet invoiced) may therefore not move its destination country here, whether or not the full edit is open
       // to it (a draft finalises on the rates it holds). A confirmed order may, with a warning when it would leave goods zero-rated as an export. A shop order's rates come from the shop.
       let warning: string | undefined
-      if (current._count.shoppingLinks === 0) {
+      if (isManualOrder(current)) {
         const before = await salesOrderDestinationCountry(current.shippingAddress, current.billingAddress, tx)
         const after = await salesOrderDestinationCountry(input.shippingAddress, input.billingAddress, tx)
         const move = `from ${before?.toUpperCase() ?? 'no country'} to ${after?.toUpperCase() ?? 'no country'}`

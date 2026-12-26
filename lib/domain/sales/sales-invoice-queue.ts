@@ -27,6 +27,7 @@ import { NO_TAX_TYPE, connectorEmitsDiscount, connectorEmitsShipping, droppedExt
 import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
 import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
+import { isManualOrder } from '@/lib/domain/sales/manual-order'
 import { refreshedDiscountSplit } from '@/lib/domain/sales/discount-tax-split-codes'
 import { parseRetiredCodes, RETIRED_CODES_SETTING, validLiveCodes } from '@/lib/tax/retired-tax-code-guard'
 import { postedCodesAmbiguityRefusal, postedDiscountTaxType, postedHeaderDiscountTaxType, postedLineTaxType, readPostedInvoiceRecord, updateLineTaxType, postedShippingTaxType } from '@/lib/domain/sales/posted-invoice-tax-codes'
@@ -415,7 +416,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   if (options?.updateInTx) {
     // AN UPDATE OF A POSTED INVOICE whose shipping or discount carries no tax code would be refused when it is posted, after the edit had reported success (a manual order moved from an export destination to a
     // home one, say). Where the update really is queued, the edit is refused instead, with the reason; one that is not sent (switched off, shadowed) blocks nothing. Manual orders only.
-    const uncoded = hasImportedWooLink(so.shoppingLinks) ? [] : findSalesDocumentTaxTypeProblems({ ...payload, lines: [] }).filter((problem) => problem.kind !== 'inconsistent')
+    const uncoded = !isManualOrder(so) ? [] : findSalesDocumentTaxTypeProblems({ ...payload, lines: [] }).filter((problem) => problem.kind !== 'inconsistent')
     // AN EDIT OF A CONFIRMED ORDER WITH A POSTED INVOICE: the update of that document is queued INSIDE the edit's transaction (the caller holds the order row lock and has already rewritten the lines, which `reader` -- the same
     // transaction -- read above), so the edit and the update that it owes commit together or not at all. The same helper as ever does the queueing, with the facade's transactional enqueue handed in as its queue: the chart and
     // document provenance guards, the producer-side hold (a shadow is recorded and nothing is sent) and the refusal inbox all apply as they did.
