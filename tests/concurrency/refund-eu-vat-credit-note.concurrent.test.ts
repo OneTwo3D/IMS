@@ -79,7 +79,7 @@ type Fixture = Awaited<ReturnType<typeof seed>>
  * One order: goods 100.00 (tax 19.00), TWO landed-cost fees 20.00 (tax 3.80) and 4.00 (tax 0.76), shipping 10.00 (tax 1.90), all at 19%; total 158.46 + ... (net 134, tax 25.46, total 159.46 is not needed: only the refunds' own figures matter).
  * `stamp`: null (never decided), 'IOSS' (stamped on 821) or 'none' (decided, outside the scheme).
  */
-async function seed(deps: Deps, opts: { stamp: 'IOSS' | 'none' | null; schemeRate: boolean; noType?: boolean }) {
+async function seed(deps: Deps, opts: { stamp: 'IOSS' | 'none' | null; schemeRate: boolean; noType?: boolean; /** A foreign order: the figures below are in this currency, at this booked rate (1 base = rate foreign). */ foreign?: { currency: string; rate: string } }) {
   const { db } = deps
   const { Prisma } = await import('../../app/generated/prisma/client.ts')
   const suffix = randomUUID().slice(0, 8)
@@ -89,15 +89,17 @@ async function seed(deps: Deps, opts: { stamp: 'IOSS' | 'none' | null; schemeRat
       ...(opts.schemeRate ? { reportingCategory: 'IOSS', schemePostingTaxType: 'TAX131' } : {}),
     },
   })
+  const fxRate = new Prisma.Decimal(opts.foreign?.rate ?? '1')
+  const base = (value: string) => new Prisma.Decimal(value).div(fxRate)
   const line = (description: string, net: string, tax: string, fee: string | null) => ({
-    description, qty: new Prisma.Decimal('1'), unitPriceForeign: new Prisma.Decimal(net), unitPriceBase: new Prisma.Decimal(net), taxForeign: new Prisma.Decimal(tax), taxBase: new Prisma.Decimal(tax),
-    totalForeign: new Prisma.Decimal(net), totalBase: new Prisma.Decimal(net), taxRateId: rate.id, ...(fee === null ? {} : { wclcFeeKind: fee }),
+    description, qty: new Prisma.Decimal('1'), unitPriceForeign: new Prisma.Decimal(net), unitPriceBase: base(net), taxForeign: new Prisma.Decimal(tax), taxBase: base(tax),
+    totalForeign: new Prisma.Decimal(net), totalBase: base(net), taxRateId: rate.id, ...(fee === null ? {} : { wclcFeeKind: fee }),
   })
   const order = await db.salesOrder.create({
     data: {
-      orderNumber: `CN-${suffix}`, status: 'SHIPPED', currency: deps.baseCurrency, fxRateToBase: new Prisma.Decimal('1'), pricesIncludeVat: false, taxRateName: rate.name, taxRatePercent: new Prisma.Decimal('0.19'),
-      subtotalForeign: new Prisma.Decimal('134'), subtotalBase: new Prisma.Decimal('134'), taxForeign: new Prisma.Decimal('25.46'), taxBase: new Prisma.Decimal('25.46'), totalForeign: new Prisma.Decimal('159.46'), totalBase: new Prisma.Decimal('159.46'),
-      shippingForeign: new Prisma.Decimal('10'), shippingBase: new Prisma.Decimal('10'),
+      orderNumber: `CN-${suffix}`, status: 'SHIPPED', currency: opts.foreign?.currency ?? deps.baseCurrency, fxRateToBase: fxRate, pricesIncludeVat: false, taxRateName: rate.name, taxRatePercent: new Prisma.Decimal('0.19'),
+      subtotalForeign: new Prisma.Decimal('134'), subtotalBase: base('134'), taxForeign: new Prisma.Decimal('25.46'), taxBase: base('25.46'), totalForeign: new Prisma.Decimal('159.46'), totalBase: base('159.46'),
+      shippingForeign: new Prisma.Decimal('10'), shippingBase: base('10'),
       ...(opts.stamp === null ? {} : opts.stamp === 'none'
         ? { euVatRegimeStampedAt: new Date(), euVatRegimeBasis: { version: 1, outcome: 'SKIP', skipReason: 'no_scheme_vat', warnings: [] } }
         : { euVatRegime: 'IOSS' as const, euVatLineAccount: '821', euVatRegimeStampedAt: new Date(), euVatRegimeBasis: { version: 1, outcome: 'SCHEME', scheme: { imsRateIds: [rate.id], ...(opts.noType ? {} : { schemePostingTaxType: 'TAX131' }) }, warnings: [] } }),
@@ -414,8 +416,8 @@ test('[eu vat credit note] a refused hand-post row carries NO lines or tax codes
 
 test('[eu vat credit note] the refused-row payload is a dedicated record, and only a payload with the marker is ever treated as refused', async () => {
   const { refusedCreditNotePayload, refusedCreditNoteError } = await import('../../lib/domain/accounting/eu-vat-credit-note.ts')
-  const built = refusedCreditNotePayload({ creditNoteNumber: 'CN-1', currency: 'EUR', reference: 'R', date: '2026-11-13', refundId: 'rf', orderId: 'so', reason: 'why', lines: [{ quantity: 2, unitAmount: 10.5, taxType: 'X', accountCode: '200' }] })
-  assert.deepEqual(Object.keys(built).sort(), ['_euVatCreditNoteRefused', 'creditNoteNumber', 'currency', 'date', 'lines', 'reference'])
+  const built = refusedCreditNotePayload({ creditNoteNumber: 'CN-1', currency: 'EUR', currencyRateToBase: 1.25, reference: 'R', date: '2026-11-13', refundId: 'rf', orderId: 'so', reason: 'why', lines: [{ quantity: 2, unitAmount: 10.5, taxType: 'X', accountCode: '200' }] })
+  assert.deepEqual(Object.keys(built).sort(), ['_euVatCreditNoteRefused', 'creditNoteNumber', 'currency', 'currencyRateToBase', 'date', 'lines', 'reference'])
   assert.deepEqual(built.lines, [])
   assert.equal((built._euVatCreditNoteRefused as { netAmount: string }).netAmount, '21')
   assert.equal(refusedCreditNoteError(built), 'why')
@@ -941,3 +943,57 @@ test('[eu vat credit note] rate-182 refunds of ONE fee: its cumulative refunded 
   const stored = await deps.db.salesOrderRefundLine.findMany({ where: { salesOrderLineId: fx.feeA }, select: { chargedTaxForeign: true }, orderBy: { id: 'asc' } })
   assert.deepEqual(stored.map((l) => Number(l.chargedTaxForeign)).sort(), [0.8, 3])
 })
+
+// A held credit note on a FOREIGN order must still be written: the enqueue refuses any foreign credit note with no stored rate, the held row included, which left the operator nothing to settle and the refund marked for retry.
+for (const foreign of [undefined, { currency: 'EUR', rate: '1.25' }, { currency: 'NOK', rate: '12.5' }]) {
+  for (const held of ['hand-post refusal', 'rate-182 hold'] as const) {
+    test(`[eu vat credit note] ${foreign?.currency ?? 'base-currency'} order, ${held}: the held row is written with the order's rate, is never sendable, is settled by hand and the refund is not retried`, { skip }, async (t) => {
+      const deps = await loadDeps()
+      const restore = await configure(deps.db, true, held === 'rate-182 hold' ? { eu_vat_refund182_held_count: '0', eu_vat_refund182_hold_threshold: '10' } : {})
+      const fx = await seed(deps, { stamp: 'IOSS', schemeRate: true, noType: held === 'hand-post refusal', ...(foreign ? { foreign } : {}) })
+      t.after(async () => {
+        const refunds = await deps.db.salesOrderRefund.findMany({ where: { orderId: fx.orderId }, select: { id: true } })
+        await deps.db.accountingPostingRefusal.deleteMany({ where: { referenceId: { in: refunds.map((r) => r.id) } } })
+        await restore(); await cleanup(deps.db, fx)
+      })
+      await seedXeroList(deps.db, { TAX131: '0.000000' })
+      const rate = Number(foreign?.rate ?? '1')
+      const goods: RefundLine & { totalForeign: number } = { ...itemised(fx.goods, 'Widget', 100 / rate, 19), totalForeign: 100 }
+      const result = await deps.createRefund(fx.orderId, [goods], held, undefined, { internalBypassToken: deps.bypass, externalRefundId: wooRefundId(), statedGrossForeign: 119, ...(held === 'rate-182 hold' ? { eas182StatedTaxForeign: 19 } : {}) })
+      assert.equal(result.success, true, result.error)
+      assert.equal(result.warning ?? null, null, 'no "not queued" warning')
+      const row = await creditNoteRow(deps.db, fx.orderId)
+      assert.ok(row?.payload, 'the held row exists for the operator to settle')
+      const { refusedCreditNoteError } = await import('../../lib/domain/accounting/eu-vat-credit-note.ts')
+      assert.match(refusedCreditNoteError(row.payload) ?? '', held === 'rate-182 hold' ? /rate 182/ : /zero-rated Xero tax type/)
+      assert.deepEqual(row.payload.lines, [], 'no lines: nothing in it could be posted')
+      assert.equal(row.payload.currency, foreign?.currency ?? deps.baseCurrency)
+      // The stored booked rate, in the direction the ordinary credit note carries it (1 base = rate foreign). A base-currency held row is as it was.
+      assert.equal(row.payload.currencyRateToBase, foreign ? rate : undefined)
+      assert.equal('currencyRateToBase' in row.payload, foreign !== undefined)
+      const after = await deps.db.salesOrderRefund.findUniqueOrThrow({ where: { id: row.refundId }, select: { accountingRetryRequired: true, eas182HeldAt: true } })
+      assert.equal(after.accountingRetryRequired, false)
+      assert.equal(after.eas182HeldAt !== null, held === 'rate-182 hold')
+      // Retry Accounting rebuilds the same held row from the order's stored rate (this is also how a refund left marked for retry gets its row).
+      await deps.db.accountingSyncLog.deleteMany({ where: { type: 'CREDIT_NOTE', referenceId: row.refundId } })
+      await deps.db.salesOrderRefund.update({ where: { id: row.refundId }, data: { accountingRetryRequired: true } })
+      const { retryRefundAccounting } = await import('../../app/actions/sales.ts')
+      const retried = await retryRefundAccounting(row.refundId)
+      assert.equal(retried.success, true, retried.error)
+      const again = await creditNoteRow(deps.db, fx.orderId)
+      assert.ok(again?.payload, 'the retry queued the held row')
+      assert.equal(again.payload.currencyRateToBase, foreign ? rate : undefined)
+      assert.match(refusedCreditNoteError(again.payload) ?? '', /NOTHING|rate 182/)
+      assert.equal((await deps.db.salesOrderRefund.findUniqueOrThrow({ where: { id: row.refundId }, select: { accountingRetryRequired: true } })).accountingRetryRequired, false)
+      const log = await deps.db.accountingSyncLog.findFirstOrThrow({ where: { type: 'CREDIT_NOTE', referenceId: row.refundId }, select: { id: true } })
+      await deps.db.accountingSyncLog.update({ where: { id: log.id }, data: { status: 'FAILED', attemptRevision: 1, errorMessage: refusedCreditNoteError(row.payload), retryCount: 1 } })
+      await deps.db.user.upsert({ where: { id: 'ioss-cn-test' }, create: { id: 'ioss-cn-test', email: 'ioss-cn-test@example.invalid', name: 'ioss test', passwordHash: 'x' }, update: {} })
+      t.after(async () => { await deps.db.activityLog.deleteMany({ where: { userId: 'ioss-cn-test' } }); await deps.db.user.deleteMany({ where: { id: 'ioss-cn-test' } }) })
+      const { settleAccountingSyncRow } = await import('../../app/actions/accounting-settlement.ts')
+      const settled = await settleAccountingSyncRow(log.id, { observedStatus: 'FAILED', observedAttemptRevision: 1, outcome: 'POSTED', externalTransactionId: `CN-HAND-${randomUUID().slice(0, 8)}` })
+      assert.equal(settled.success, true, JSON.stringify(settled))
+      assert.equal((await deps.db.accountingSyncLog.findUnique({ where: { id: log.id }, select: { status: true } }))?.status, 'SYNCED')
+      assert.equal((await deps.db.salesOrderRefund.findUniqueOrThrow({ where: { id: row.refundId }, select: { accountingRetryRequired: true } })).accountingRetryRequired, false)
+    })
+  }
+}
