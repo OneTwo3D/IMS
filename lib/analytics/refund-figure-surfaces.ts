@@ -708,6 +708,20 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
       'The refund WRITER. It creates the rows the reports classify; it publishes no report figure. `margin` is the word in the comment where an adopting refund (returned stock the warehouse had already restocked) says IMS posts nothing for the margin and raises an owed-posting record for a person: it names a ledger reclass, not a rendered or netted margin figure.',
   },
   {
+    file: 'lib/domain/sales/refund-held-entries.ts',
+    figures: ['revenueDeferralBasis', 'revenueDeferralEventAt', 'revenueDeferredBatchRef', 'revenueDeferredDate'],
+    treatment: 'not-refund-sensitive',
+    reason:
+      'Names the order marks a waiting refund saves before a full refund clears them, so they can be put back. Dates and batch references, not a figure.',
+  },
+  {
+    file: 'lib/domain/sales/refund-settlement.ts',
+    figures: ['unearnedRevenueAccount', 'unearnedRevenueAmount'],
+    treatment: 'not-refund-sensitive',
+    reason:
+      'Sizes the one ledger journal (Unearned Revenue to Sales) of a refund paid a different amount from the one asked, capped at the deferral still open. A ledger posting, not a report figure.',
+  },
+  {
     file: 'lib/domain/sales/refund-unearned-remainder.ts',
     figures: ['lineDrivenRevenue'],
     treatment: 'not-refund-sensitive',

@@ -22,6 +22,7 @@
  * `invoice_documents_credit_notes_enabled`). With the setting off nothing is queued and the customer is answered as before.
  */
 
+import { refundPaymentHold } from '@/lib/domain/sales/refund-payment-hold'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { getSettingValue } from '@/lib/settings-store'
@@ -90,6 +91,7 @@ export async function requestInvoiceDocumentOnDemand(input: OnDemandRequestInput
   } else {
     const refund = await db.salesOrderRefund.findUnique({ where: { id: input.refundId!, deletedAt: null }, select: { orderId: true, creditNoteNumber: true } }) // a soft-deleted refund has no credit note to fetch
     if (!refund || refund.orderId !== input.orderId) return { status: 'unavailable', reason: 'the refund is not on this order' }
+    if (await refundPaymentHold(db, input.refundId!)) return { status: 'unavailable', reason: 'the refund is waiting for its payment' }
     if (!refund.creditNoteNumber?.trim()) return { status: 'unavailable', reason: 'the refund has no credit note number' }
   }
 

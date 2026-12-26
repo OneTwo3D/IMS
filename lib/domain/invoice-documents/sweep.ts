@@ -13,6 +13,7 @@
  * three lookups in a row fail. Every call also passes the connector's own minute and daily budget.
  */
 
+import { REFUND_NOT_AWAITING_PAYMENT_WHERE } from '@/lib/domain/sales/refund-payment-hold'
 import { createHash } from 'node:crypto'
 
 import { db } from '@/lib/db'
@@ -133,6 +134,7 @@ async function selectNewFetchCandidates(floor: Date, now: Date, take: number, in
         createdAt: { gte: floor },
         order: { shoppingLinks: { some: { connector: 'woocommerce', handLinked: false } } },
         invoiceDocuments: { none: { kind: 'CREDIT_NOTE', supersededAt: null } },
+        AND: [REFUND_NOT_AWAITING_PAYMENT_WHERE],
         OR: [
           { invoiceDocumentFetches: { none: { kind: 'CREDIT_NOTE' } } },
           { invoiceDocumentFetches: { some: { kind: 'CREDIT_NOTE', status: 'PENDING', OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }] } } },

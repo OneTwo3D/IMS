@@ -684,6 +684,22 @@ Units restocked **before** the refund was recorded do not count here: the refund
 
 A refund whose accounting is no longer pending but whose returned stock was never booked appears in the accounting invariant report as `refund_return_stock_not_booked`, and a rise in that count notifies administrators. It is listed only where IMS can still prove it: the units had shipped, they are stock products, and the refund is newer than the oldest stock movement the retention setting has kept. IMS does not correct it by itself: check the return movements and the warehouse count, and book any missing units with a stock adjustment.
 
+### A refund that waits for its payment (not yet reachable)
+
+IMS can record a refund whose money is paid back later. **Nothing in the app records one yet**: every refund you make today, and every refund from the shop or a chargeback, works as described above.
+
+While a refund waits:
+
+- Only the stock entry goes out, at once: the cancelled units leave Allocated Inventory (Inventory / Allocated Inventory).
+- The credit note and the entry that takes the money out of Unearned Revenue are held. The refund has no credit note number, no credit note PDF (in IMS or from the shop), and no copy of one is fetched. No payment can be typed against it, a confirmation of a journal does not release a parked revenue entry for it, and it cannot be taken as the refund of a credit note found in Xero. **Retry Accounting** sends none of the held entries.
+- It counts as refunded: the order's refund state, what can still be refunded and the cancelled units are as for any refund. A second refund of the same order is recorded as usual.
+- It cannot be deleted.
+- It is not reported as a fault by the accounting control reports. It is not netted off the customer's balance in the exchange rate revaluation. Sales reports still count it as a refund.
+
+When the payment is recorded, the refund gets its credit note number, and the credit note and the revenue entry are queued together, dated on the day of payment. If they cannot be queued, the refund shows an accounting warning and **Retry Accounting** queues them. Recording the payment twice changes nothing. A store-credit refund is paid at once.
+
+If a different amount was paid (in the order's currency, without VAT), the refund is changed to that amount before anything is posted, its lines in proportion; the cancelled units stay as they are, and a full refund paid short becomes a partial one. This is refused for a refund under the EU one-stop-shop scheme.
+
 ### Warehouse-scoped idempotency
 
 The refund return-stock movement is bound by `(refundId, refundLineId, warehouseId, productId)`, so each component of a returned kit gets its own movement. It also means split returns to different warehouses don't collide — you can return part of an order to Warehouse A and part to Warehouse B in the same refund without idempotency conflicts.

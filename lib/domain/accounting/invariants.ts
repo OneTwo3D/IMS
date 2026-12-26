@@ -1,4 +1,6 @@
 import { isOperatorClosedPreCutoffRow, OPERATOR_CLOSED_PRE_CUTOFF_WHERE } from '@/lib/domain/accounting/pre-cutoff-closed-row'
+import { isRefundAwaitingPayment, wasRefundHeldForPayment } from '@/lib/domain/sales/refund-payment-hold'
+import { heldUnearnedReversalKey, parseRefundHeldEntries } from '@/lib/domain/sales/refund-held-entries'
 import { db } from '@/lib/db'
 import { Prisma } from '@/app/generated/prisma/client'
 import { isCreditNotePostingEnabled, refundCreditNoteHandedOff } from '@/lib/domain/sales/refund-credit-note-evidence'
@@ -128,6 +130,9 @@ type SalesOrderAccountingRow = {
     totalsBasis?: string | null
     // The A1 adjustment journal that netted this refund; its log must still be live (see below).
     deferralAdjustmentRef?: string | null
+    /** A refund that waits, or waited, for its payment (lib/domain/sales/refund-payment-hold.ts). */
+    paymentState?: string | null
+    heldEntries?: unknown
   }>
 }
 
@@ -1184,7 +1189,17 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
         hasLiveSyncLog(syncLogIndex.exact, 'UNEARNED_REV_REVERSAL', refund.id, 'SalesOrderRefund') ||
         [...refundRetryTypes].some((type) => REFUND_REVERSAL_TYPES.has(type))
 
+      // WAITING FOR ITS PAYMENT IS NO FAULT: the credit note and the revenue journal are held on the refund until the money is paid back.
+      const awaitingPayment = isRefundAwaitingPayment(refund)
+      // PAID, AND THE HELD REVENUE JOURNAL IS NOT THERE: the allocation journal sent at the request must not stand in for it.
+      const held = !awaitingPayment && wasRefundHeldForPayment(refund) ? parseRefundHeldEntries(refund.heldEntries) : null
+      const heldJournalMissing = Boolean(held && held.unearned.length > 0) && !buildLiveSyncLogIndex(rows.syncLogs.filter((log) => (
+        isRecord(log.payload) && log.payload._idempotencyKey === heldUnearnedReversalKey(refund.id)
+      ))).exact.has(liveSyncLogIndexKey('UNEARNED_REV_REVERSAL', refund.id, 'SalesOrderRefund'))
+        && !refundRetryTypes.has('UNEARNED_REV_REVERSAL')
+
       if (
+        !awaitingPayment &&
         refund.accountingRetryRequired &&
         refundRetryTypes.size > 0 &&
         (
@@ -1208,7 +1223,7 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
         })
       }
 
-      if (!hasCreditNoteEvidence && !refund.accountingRetryRequired) {
+      if (!awaitingPayment && !hasCreditNoteEvidence && !refund.accountingRetryRequired) {
         findings.push({
           severity: 'warning',
           code: 'refund_missing_credit_note_sync',
@@ -1225,7 +1240,7 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
       // scjz.70: a fully-shipped chargeback stages no COGS/unearned reversal (credit
       // note only), so don't flag it; but a partial/deferred chargeback that staged
       // an UNEARNED_REV_REVERSAL is still required to have that evidence.
-      if (!hasReversalEvidence && !refund.accountingRetryRequired && !chargebackExemptReversal && decimalToNumber(refund.totalBase) > 0) {
+      if (!awaitingPayment && (!hasReversalEvidence || heldJournalMissing) && !refund.accountingRetryRequired && !chargebackExemptReversal && decimalToNumber(refund.totalBase) > 0) {
         findings.push({
           severity: 'warning',
           code: 'refund_missing_reversal_sync',
@@ -1856,6 +1871,8 @@ export async function collectAccountingInvariantRows(
             refundedAt: true,
             totalsBasis: true,
             deferralAdjustmentRef: true,
+            paymentState: true,
+            heldEntries: true,
           },
         },
       },

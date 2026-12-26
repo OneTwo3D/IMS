@@ -81,7 +81,9 @@ const WRITERS: Record<string, Record<string, number>> = {
     // Includes a partly taken-over return shrinking `returnCostSplit` (product ids, quantities and costs): not a free-text column; pinned all the same.
     // refund-service.ts: the write made when the first staging at creation has to wait for a journal stores the waiting text, a fixed constant,
     // in `accounting_warning` (one of the trigger's guarded columns): no customer text.
-    'lib/domain/sales/refund-service.ts': 12,
+    'lib/domain/sales/refund-service.ts': 13,
+    // A refund that waits for its payment: the service writes its held entries (journal lines naming the order number, order stamps); settlement corrects its amounts, and `markRefundSettledTx` stamps the payment with a fixed warning. No customer text.
+    'lib/domain/sales/refund-held-entries.ts': 1, 'lib/domain/sales/refund-settlement.ts': 1,
     // Stamps `stockCorrectionQueuedAt`, a timestamp: not a free-text column, so the trigger is irrelevant to it; pinned all the same.
     'lib/connectors/woocommerce/sync/refund-stock-correction.ts': 1,
     // Stamps `deferralAdjustmentRef`, a daily-batch journal reference: not a free-text column, so the trigger is irrelevant to it; pinned all the same.

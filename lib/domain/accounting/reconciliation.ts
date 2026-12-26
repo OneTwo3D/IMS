@@ -1,4 +1,5 @@
 import { db } from '@/lib/db'
+import { isRefundAwaitingPayment } from '@/lib/domain/sales/refund-payment-hold'
 import { isAllocatedOpeningReference } from '@/lib/domain/accounting/allocated-opening-journal'
 import { allocationDebitRecreateTargets, allocationPassRaisedNoJournalByDesign } from '@/lib/domain/accounting/allocation-debit-passes'
 import { toJsonInputValue } from '@/lib/db/json-input'
@@ -298,6 +299,8 @@ type SourceRefundRow = {
   chargeback?: boolean
   // scjz.71: durable — whether a COGS/unearned reversal was staged for this refund.
   reversalStaged?: boolean
+  /** A refund that waits for its payment (lib/domain/sales/refund-payment-hold.ts) has no credit note or revenue journal to evidence yet. */
+  paymentState?: string | null
 }
 
 type AccountingSyncLogRow = {
@@ -1367,7 +1370,7 @@ export function evaluateAccountingReconciliationRows(
 
     const orderRefunds = refundsByOrderId.get(order.id) ?? []
     const hasPostedAccountingState = Boolean(a1SourceEntityId || a2SourceEntityId || postedShipmentOrderIds.has(order.id))
-    if (order.status === 'CANCELLED' && hasPostedAccountingState) {
+    if (order.status === 'CANCELLED' && hasPostedAccountingState && !orderRefunds.some(isRefundAwaitingPayment)) {
       const reversalStanding = bestRefundEvidence(orderRefunds.map((refund) => hasRefundReversalEvidence(rows, refund)))
       if (reversalStanding === 'held') {
         findings.push({
@@ -1400,6 +1403,7 @@ export function evaluateAccountingReconciliationRows(
 
     if (order.refundStatus !== 'NONE') {
       for (const refund of orderRefunds) {
+        if (isRefundAwaitingPayment(refund)) continue
         const creditNoteStanding = hasRefundCreditNoteEvidence(rows, refund)
         const reversalStanding = hasRefundReversalEvidence(rows, refund)
         if (creditNoteStanding === 'held') {
@@ -2371,6 +2375,7 @@ export async function collectAccountingReconciliationRows(
         accountingRetrySyncs: true,
         chargeback: true,
         reversalStaged: true,
+        paymentState: true,
       },
     }),
     client.accountingSyncLog.findMany({

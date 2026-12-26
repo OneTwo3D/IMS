@@ -1,3 +1,4 @@
+import { refundPaymentHold } from '@/lib/domain/sales/refund-payment-hold'
 import { NextRequest, NextResponse } from 'next/server'
 
 import { db } from '@/lib/db'
@@ -59,14 +60,17 @@ const RATE_LIMIT_WINDOW_MS = 60_000
 const MAX_BODY_BYTES = 4096
 const READ_TIMEOUT_MS = 5000
 
-async function findRefundOfOrder(orderId: string, externalRefundId: string): Promise<CreditNoteRefund | null> {
+/** @internal Exported as a test seam. */
+export async function findRefundOfOrder(orderId: string, externalRefundId: string): Promise<CreditNoteRefund | null> {
   // The storefront's refund id is a number; anything else names no refund.
   if (!/^\d{1,12}$/.test(externalRefundId)) return null
   const refund = await db.salesOrderRefund.findFirst({
     where: { orderId, externalRefundId: Number(externalRefundId), deletedAt: null }, // a deleted (voided) credit note is not served to the storefront
     select: { id: true, creditNoteNumber: true },
   })
-  return refund ? { refundId: refund.id, creditNoteNumber: refund.creditNoteNumber } : null
+  // A refund that waits for its payment has no credit note: the storefront is told there is none.
+  if (!refund || await refundPaymentHold(db, refund.id)) return null
+  return { refundId: refund.id, creditNoteNumber: refund.creditNoteNumber }
 }
 
 async function requestCreditNoteOnDemand(orderId: string, refundId: string): Promise<OnDemandRequestOutcome> {

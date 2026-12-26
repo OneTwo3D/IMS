@@ -298,7 +298,7 @@ test('o3d-2sm1 r7: every enqueue in the refund hand-off is accounted for, and it
   const uncharteredAt = handoff.indexOf('if (sync.chartConnector === undefined) {')
   assert.ok(uncharteredAt > -1, 'the hand-off must refuse a staged request that names no chart')
   assert.ok(
-    uncharteredAt < handoff.indexOf('queueAccountingSyncTxWithOutcome('),
+    uncharteredAt < handoff.indexOf('queueAccountingSyncTxWithOutcome(', handoff.indexOf('for (const sync of input.accountingSyncs)')),
     'and it must refuse BEFORE any enqueue — after one, the row is already written',
   )
   assert.match(
@@ -325,7 +325,8 @@ test('o3d-2sm1 r7: every enqueue in the refund hand-off is accounted for, and it
   // AND IT SETTLES LAST: nothing may discharge the obligation unless every answer was met.
   const settleAt = handoff.lastIndexOf('ledger.settle()')
   assert.ok(settleAt > handoff.lastIndexOf('ledger.account'), 'settle comes after the last enqueue')
-  assert.match(handoff.slice(settleAt), /ledger\.settle\(\)\n\}/, 'and it is the last thing the hand-off does')
+  // The enqueues and the settling sit in one function (`queueAll`), run either directly or inside the transaction of a paid refund's two entries: settling is its last statement.
+  assert.match(handoff.slice(settleAt), /^ledger\.settle\(\)\n {2}\}/, 'and it is the last thing the hand-off does')
 })
 
 test('o3d-2sm1 r7: no enqueue path returns without saying what it did', () => {
