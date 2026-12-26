@@ -468,3 +468,82 @@ test('a waiting chargeback whose credit note was marked handled is neither "stil
     assert.equal(await marked(), true)
   })
 })
+
+/** The credit note posted, its id written back onto the refund, and the sync rows of the refund then removed by data retention. */
+async function postedAndRemoved(s: ShopRefundScenario, refundId: string) {
+  await s.db.accountingSyncLog.updateMany({ where: { referenceId: refundId, type: 'CREDIT_NOTE' }, data: { status: 'SYNCED', externalTransactionId: `xero-cn-${refundId}` } })
+  await s.db.salesOrderRefund.update({ where: { id: refundId }, data: { accountingCreditNoteId: `xero-cn-${refundId}`, accountingCreditNoteConnector: 'xero' } })
+  await s.db.accountingSyncLog.deleteMany({ where: { referenceId: refundId, type: 'CREDIT_NOTE' } })
+}
+
+test('the credit note is recorded on the refund and its posted row is gone: Retry Accounting sends no second one, queues what is still owed and clears the flag', { skip }, async () => {
+  await withOrder(async (s) => {
+    const refundId = await refundOfTwo(s, { journals: 'posted' })
+    // A journal of this refund that never reached the queue: recorded on the refund, as a failed hand-off leaves it.
+    const journals = await s.db.accountingSyncLog.findMany({ where: { referenceId: refundId, type: { not: 'CREDIT_NOTE' } } })
+    assert.ok(journals.length > 0, 'the refund posts a journal beside its credit note')
+    const owed = journals.map((row) => {
+      const { _idempotencyKey, ...payload } = row.payload as Record<string, unknown>
+      return { type: row.type, referenceType: row.referenceType, referenceId: row.referenceId, payload, idempotencyKey: _idempotencyKey as string, chartConnector: 'xero' }
+    })
+    await postedAndRemoved(s, refundId)
+    await s.db.accountingSyncLog.deleteMany({ where: { referenceId: refundId } })
+    await s.db.salesOrderRefund.update({ where: { id: refundId }, data: { accountingRetryRequired: true, accountingRetrySyncs: JSON.parse(JSON.stringify(owed)) } })
+
+    const done = await retry(refundId)
+    assert.equal(done.success, true, done.error)
+    assert.equal((await creditNotes(s, refundId)).length, 0, 'never a second credit note')
+    const queued = await s.db.accountingSyncLog.findMany({ where: { referenceId: refundId }, select: { type: true } })
+    assert.deepEqual(queued.map((row) => row.type).sort(), journals.map((row) => row.type).sort(), 'the journals still owed are queued')
+    assert.equal((await refundState(s, refundId)).accountingRetryRequired, false)
+    assert.equal((await refundState(s, refundId)).accountingWarning, null)
+  })
+})
+
+test('an open credit note inbox row closes when the refund already has its credit note', { skip }, async () => {
+  await withOrder(async (s) => {
+    const refundId = await refundOfTwo(s, { journals: 'posted' })
+    await kill(s, refundId, 'FAILED')
+    await assertRefused(s, refundId)
+    await postedAndRemoved(s, refundId)
+    await assertSettledWithoutCreditNote(s, refundId)
+  })
+})
+
+async function assertSettledWithoutCreditNote(s: ShopRefundScenario, refundId: string) {
+  const done = await retry(refundId)
+  assert.equal(done.success, true, done.error)
+  assert.equal((await creditNotes(s, refundId)).length, 0, 'never a second credit note')
+  assert.deepEqual((await inbox(s, refundId)).map((row) => row.resolution), ['queued'])
+}
+
+test('a redelivered storefront refund whose credit note is recorded and whose posted row is gone queues no second one', { skip }, async () => {
+  await withOrder(async (s) => {
+    await s.rig.runDailyBatchSync()
+    const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
+    const externalRefundId = 700_000_000 + Math.floor(Math.random() * 1_000_000)
+    const deliver = async () => (await actions()).createRefund(
+      s.orderId, [{ lineId: s.lineId, productId: s.productId, description: 'sh', qty: 2, totalBase: 20, totalForeign: 20 }], 'Customer refund', undefined,
+      { internalBypassToken: INTERNAL_ACTION_BYPASS, externalRefundId },
+    )
+    const first = await deliver()
+    assert.equal(first.success, true, first.error)
+    const refund = await s.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: s.orderId }, select: { id: true } })
+    assert.equal((await creditNotes(s, refund.id)).length, 1)
+    await postedAndRemoved(s, refund.id)
+
+    const again = await deliver()
+    assert.equal(again.success, true, again.error)
+    assert.equal((await creditNotes(s, refund.id)).length, 0, 'never a second credit note')
+  })
+})
+
+test('two Retry Accounting runs at once queue one credit note', { skip }, async () => {
+  await withOrder(async (s) => {
+    const refundId = await refundOfTwo(s, { journals: 'posted' })
+    await s.db.accountingSyncLog.deleteMany({ where: { referenceId: refundId, type: 'CREDIT_NOTE' } })
+    await s.db.salesOrderRefund.update({ where: { id: refundId }, data: { accountingRetryRequired: true } })
+    await Promise.all([retry(refundId), retry(refundId)])
+    assert.equal((await creditNotes(s, refundId)).length, 1)
+  })
+})
