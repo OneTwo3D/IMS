@@ -19,6 +19,7 @@ import { createPurchaseOrder, updatePurchaseOrder, getSupplierLastPrices, type P
 import { createSupplier, type SupplierRow } from '@/app/actions/suppliers'
 import { previewPoLineMargins, type PoMarginPreview } from '@/app/actions/purchase-order-margin'
 import { updateProductListPrice } from '@/app/actions/product-list-price'
+import { poFormLineFloorQty } from '@/lib/domain/purchasing/po-form-line-floor'
 import { parseDiscountInput as parseDiscount } from '@/lib/domain/purchasing/parse-discount'
 import { MARGIN_BLOCK_ERROR_PREFIX, marginBlockMessageForDisplay } from '@/lib/domain/purchasing/margin-threshold-constants'
 import type { PickerProduct } from '@/app/actions/product-picker'
@@ -321,7 +322,7 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
       const displayQty = purchaseUnitId && l.purchaseUnitQty != null ? Number(l.purchaseUnitQty) : l.qty
       const displayUnitCost = purchaseUnitId ? preUnitCost * puFactor : preUnitCost
       const product = lineProducts.find((p) => p.id === l.productId)
-      const floorQty = Math.max(l.qtyOrdinaryReceived, l.qtyBilled, l.qtyCreditableReturned, 0)
+      const floorQty = poFormLineFloorQty(l)
       return {
         key: makeKey(),
         poLineId: l.id,
@@ -1053,7 +1054,7 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
                     <TableCell>
                       <Input
                         type="number" min={line.floorQty && line.floorQty > 0 ? line.floorQty : 1} step="1" value={line.qty}
-                        title={line.floorQty && line.floorQty > 0 ? `At least ${line.floorQty}: that much has been received, billed or returned` : undefined}
+                        title={line.floorQty && line.floorQty > 0 ? `At least ${line.floorQty}: that much has been received, billed, returned or closed as missing` : undefined}
                         onChange={(e) => updateLine(line.key, 'qty', Number(e.target.value) || 0)}
                         className="h-7 text-sm text-right w-20 ml-auto"
                       />
@@ -1071,7 +1072,7 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
                       <Input
                         type="number" min="0" step="0.01" value={line.unitCostForeign}
                         disabled={line.locked}
-                        title={line.locked ? 'Locked: this line has been received, billed or returned' : undefined}
+                        title={line.locked ? 'Locked: this line has been received, billed, returned or closed as missing' : undefined}
                         onChange={(e) => updateLine(line.key, 'unitCostForeign', Number(e.target.value) || 0)}
                         className="h-7 text-sm text-right w-32 ml-auto font-mono"
                       />

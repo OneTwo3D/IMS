@@ -21,7 +21,7 @@ import { buildReplacementValueRows, type ReplacementReturnLine } from '@/lib/dom
 import { buildStockMovementValueFieldsFromConsumed } from '@/lib/domain/inventory/stock-movement-value'
 import { addMoney, multiplyMoney, roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import { creditedUnitsOfLine, orderCreditUnits, parseReturnedUnits } from '@/lib/domain/purchasing/credited-units'
-import { handEnteredCreditNotice } from '@/lib/domain/purchasing/return-credit-notice'
+import { returnCreditCheckNotice } from '@/lib/domain/purchasing/return-credit-notice'
 import { supplierCreditCeilingForeign } from '@/lib/domain/purchasing/supplier-credit-cap'
 import {
   billCreditRate,
@@ -685,8 +685,10 @@ export async function logReturnCreditWarnings(po: { id: string; reference: strin
         tag: 'purchase',
         level: creditNote ? 'INFO' : 'WARNING',
         description: creditNote
-          ? withLedgerCheck(`Return on PO ${po.reference} leaves ${overBilling.totalOverBilledQty} unit(s) billed but not kept — a DRAFT supplier credit note of ${po.currency} ${creditNote.amountForeign.toFixed(2)} was created for review. Post it to credit the supplier bill.`)
-          : `Return on PO ${po.reference} leaves ${overBilling.totalOverBilledQty} unit(s) billed but not kept — ${overBilling.totalOverBilledValueBase} over-billed (base currency) across ${overBilling.bills.length} bill(s). Raise a supplier credit.`,
+          ? withLedgerCheck(`Return on PO ${po.reference} leaves ${overBilling.totalOverBilledQty} returned unit(s) still billed — a DRAFT supplier credit note of ${po.currency} ${creditNote.amountForeign.toFixed(2)} was created for review. Post it to credit the supplier bill.`)
+          : `Return on PO ${po.reference} leaves ${overBilling.totalOverBilledQty} returned unit(s) still billed — ${overBilling.totalOverBilledValueBase} over-billed (base currency) across ${overBilling.bills.length} bill(s). ${booked.earlierCreditCounted
+              ? 'Check the supplier credit notes before raising a credit by hand: an earlier return credit does not say which units it covers and may already pay for these.'
+              : 'Raise a supplier credit.'}`,
         metadata: {
           reference: po.reference,
           totalOverBilledQty: overBilling.totalOverBilledQty,
@@ -705,15 +707,15 @@ export async function logReturnCreditWarnings(po: { id: string; reference: strin
     // it silently vanishing — treat the latest warning as the running figure,
     // not additive across repeated returns. Threshold at 1 cent so sub-cent
     // rounding noise can't warn (and the toFixed(2) figure is meaningful).
-    const handNote = handEnteredCreditNotice(booked)
-    if (handNote) {
+    const checkNote = returnCreditCheckNotice(booked)
+    if (checkNote) {
       await logActivity({
         entityType: 'PURCHASE_ORDER',
         entityId: id,
-        action: 'return_credit_check_hand_entered',
+        action: booked.handEnteredCredit ? 'return_credit_check_hand_entered' : 'return_credit_check_earlier',
         tag: 'purchase',
         level: 'WARNING',
-        description: `Return on PO ${po.reference}: ${handNote}`,
+        description: `Return on PO ${po.reference}: ${checkNote}`,
         metadata: { reference: po.reference, ...(creditNote ? { draftCreditNoteId: creditNote.id } : {}), earlierUnitsUnpaid: booked.earlierUnitsUnpaid },
       })
     }
