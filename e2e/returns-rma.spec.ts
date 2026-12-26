@@ -229,8 +229,22 @@ test('returned goods are booked in, part to a warehouse and the rest to scrap, t
     await page.getByText('Some will never arrive').click()
     await page.getByLabel(/^Why they will not arrive/).fill('Lost by the carrier')
     await page.getByRole('button', { name: 'Record as never arrived' }).click()
-    await expect(page.getByText('2 recorded as never arrived: Lost by the carrier.')).toBeVisible()
+    await expect(page.getByText('2 recorded as never arrived: Lost by the carrier. If they turn up after all, book them in here.')).toBeVisible()
     await noSidewaysScroll(page)
+
+    // They turn up after all: within the approval, so no question about booking more than was approved.
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await expect(goods).toContainText('0 still expected.')
+    await quantity.fill('1')
+    await where.selectOption(warehouse.id)
+    // No unit cost field here, so the button follows the destination list with no empty column between them.
+    const list = (await where.boundingBox())!
+    const button = (await goods.getByRole('button', { name: 'Book in' }).boundingBox())!
+    expect(button.x - (list.x + list.width)).toBeLessThan(40)
+    await goods.getByRole('button', { name: 'Book in' }).click()
+    await expect(page.getByText('Goods arrived that had been recorded as never arriving.', { exact: false })).toBeVisible()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    expect(await onHand()).toBe(1)
   } finally {
     await setSwitch('false')
     await db.$disconnect()

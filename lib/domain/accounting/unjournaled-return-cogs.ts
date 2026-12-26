@@ -1,5 +1,6 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { parseCostLayerSnapshot } from '@/lib/cost-layer-snapshots'
+import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
 import { clearAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { addMoney, multiplyMoney, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 
@@ -43,6 +44,17 @@ export const unjournaledCreditKey = (credit: UnjournaledReturnCredit): string =>
 export const caseUncostedRefusalKey = (receiptId: string) =>
   ({ type: 'COGS_REVERSAL', referenceType: 'ReturnCaseReceipt', referenceId: receiptId, scope: 'not-yet-costed' })
 
+/** The account a booking's cost side is in, as an operator reads it. */
+export const caseCostSideName = (warranty: boolean): string => (warranty ? 'the warranty cost account' : 'Cost of goods sold')
+
+/**
+ * What the owed entry says once the daily batch has journaled a shipment of the booking without crediting it (it was
+ * claimed at the time). No later run takes that shipment up again, so the whole entry stays with a person: the batch
+ * credits no other shipment of the booking either, or part of it would be posted twice.
+ */
+export const caseBatchPassedRemedy = (warranty: boolean): string =>
+  `The nightly batch has journaled a shipment of these units without crediting them, so it will not credit this booking. Post DR Inventory / CR ${caseCostSideName(warranty)} by hand for the whole amount of this entry, then mark it handled. Releasing the claim does not hand it back to the batch.`
+
 /** A unit of a case booking as its receipt records it; `costed: false` = not in COGS when it was booked. */
 type CaseUnit = { shipmentLineId: string | null; qty: string; unitCostBase: string | null; costed?: boolean }
 
@@ -60,8 +72,11 @@ async function uncostedByShipment(tx: Prisma.TransactionClient, units: ReadonlyA
   return values
 }
 
-/** What the batch has credited for a booking, per shipment; kept on the booking's receipt (6dp). */
-type CaseReceiptCosts = { units?: CaseUnit[]; batchCredit?: Record<string, string> }
+/**
+ * What the batch has credited for a booking, per shipment; kept on the booking's receipt (6dp). `batchCreditNotMirrored`:
+ * the shipments whose credit never reached the accounts when the booking was taken back, so a rebuilt journal leaves it out.
+ */
+type CaseReceiptCosts = { units?: CaseUnit[]; batchCredit?: Record<string, string>; batchCreditNotMirrored?: string[] }
 const costsOf = (value: unknown): CaseReceiptCosts => (value ?? {}) as CaseReceiptCosts
 
 /** Records on the booking that the batch has credited it, in the transaction of the batch's journal. */
@@ -79,10 +94,69 @@ export function readCaseBatchCredit(unitCosts: unknown): Record<string, string> 
   return costsOf(unitCosts).batchCredit ?? {}
 }
 
+/** The value of the units of a booking that were left to the batch. */
+export function readCaseUncostedValue(unitCosts: unknown): Decimal {
+  return (costsOf(unitCosts).units ?? [])
+    .filter((unit) => unit.costed === false && unit.unitCostBase)
+    .reduce((sum, unit) => addMoney(sum, multiplyMoney(unit.qty, unit.unitCostBase!)), toDecimal(0))
+}
+
+/** Whether a shipment of the booking's uncosted units has been journaled without its credit. `inRun`: being journaled now. */
+export async function caseBatchPassed(tx: Prisma.TransactionClient, unitCosts: unknown, inRun: ReadonlySet<string> = new Set()): Promise<boolean> {
+  const costs = costsOf(unitCosts)
+  const uncredited = [...await uncostedByShipment(tx, costs.units ?? [])]
+    .filter(([shipmentId, value]) => value.gt(0.005) && !inRun.has(shipmentId) && costs.batchCredit?.[shipmentId] === undefined)
+    .map(([shipmentId]) => shipmentId)
+  return uncredited.length > 0 && await tx.shipment.count({ where: { id: { in: uncredited }, shipmentJournalDate: { not: null } } }) > 0
+}
+
+/** Records on a booking that is being taken back which batch credits never reached the accounts. */
+export async function recordCaseCreditNotMirrored(tx: Prisma.TransactionClient, caseReceiptId: string, shipmentIds: readonly string[]): Promise<void> {
+  if (shipmentIds.length === 0) return
+  const receipt = await tx.returnCaseReceipt.findUniqueOrThrow({ where: { id: caseReceiptId }, select: { unitCosts: true } })
+  await tx.returnCaseReceipt.update({
+    where: { id: caseReceiptId },
+    data: { unitCosts: { ...costsOf(receipt.unitCosts), batchCreditNotMirrored: [...shipmentIds] } as unknown as Prisma.InputJsonValue },
+  })
+}
+
+const caseReceiptsOfShipments = (shipmentIds: readonly string[]) =>
+  ({ movementId: { not: null }, caseLine: { returnCase: { order: { shipments: { some: { id: { in: [...shipmentIds] } } } } } } })
+
+/** The orders whose shipments have goods booked in on a return case: to be locked before their credits are read. */
+export async function readCaseCreditOrderIds(tx: Prisma.TransactionClient, shipmentIds: readonly string[]): Promise<string[]> {
+  const rows = await tx.returnCaseReceipt.findMany({ where: caseReceiptsOfShipments(shipmentIds), select: { caseLine: { select: { returnCase: { select: { orderId: true } } } } } })
+  return [...new Set(rows.map((row) => row.caseLine.returnCase.orderId))].sort()
+}
+
+/**
+ * What the case bookings of these shipments were credited with, for a shipment journal that is built again: everything a
+ * batch recorded, except the credit of a booking taken back before it reached the accounts.
+ */
+export async function readCaseCreditsToRebuild(tx: Prisma.TransactionClient, shipmentIds: readonly string[]): Promise<{ amount: Decimal; warrantyAmount: Decimal }> {
+  const receipts = await tx.returnCaseReceipt.findMany({
+    where: caseReceiptsOfShipments(shipmentIds),
+    select: { unitCosts: true, caseLine: { select: { salesOrderLineId: true } } },
+  })
+  let amount = toDecimal(0)
+  let warrantyAmount = toDecimal(0)
+  for (const receipt of receipts) {
+    const costs = costsOf(receipt.unitCosts)
+    const credited = Object.entries(costs.batchCredit ?? {})
+      .filter(([shipmentId]) => shipmentIds.includes(shipmentId) && !costs.batchCreditNotMirrored?.includes(shipmentId))
+      .reduce((sum, [, value]) => addMoney(sum, toDecimal(value)), toDecimal(0))
+    if (!credited.gt(0)) continue
+    amount = addMoney(amount, credited)
+    const line = await tx.salesOrderLine.findUnique({ where: { id: receipt.caseLine.salesOrderLineId }, select: { warrantyReplacement: true } })
+    if (line?.warrantyReplacement) warrantyAmount = addMoney(warrantyAmount, credited)
+  }
+  return { amount, warrantyAmount }
+}
+
 /**
  * The same for goods booked in on a return case before their shipment was invoiced or deferred: nothing was posted for
  * them then, so the batch that costs the shipment books the reversal. A booking whose journal a person has taken to post
- * by hand, or marked handled, is left to that person.
+ * by hand, or marked handled, is left to that person; if the batch journals the shipment meanwhile, the entry says so.
  */
 async function loadCaseCredits(
   tx: Prisma.TransactionClient,
@@ -104,8 +178,15 @@ async function loadCaseCredits(
       where: { type_referenceType_referenceId_scope: key },
       select: { resolvedAt: true, resolution: true, handPostClaimedAt: true },
     })
-    if (owed && (owed.resolvedAt ? owed.resolution !== 'queued' : owed.handPostClaimedAt !== null)) continue
+    if (owed?.resolvedAt && owed.resolution !== 'queued') continue
     const line = await tx.salesOrderLine.findUnique({ where: { id: receipt.caseLine.salesOrderLineId }, select: { warrantyReplacement: true } })
+    if (owed && !owed.resolvedAt && (owed.handPostClaimedAt !== null || await caseBatchPassed(tx, receipt.unitCosts, new Set(batch.keys())))) {
+      await tx.accountingPostingRefusal.updateMany({
+        where: { ...key, resolvedAt: null },
+        data: { remedy: withHandPostSafety(caseBatchPassedRemedy(line?.warrantyReplacement === true)) },
+      })
+      continue
+    }
     const mine: UnjournaledReturnCredit[] = []
     for (const [shipmentId, value] of values) {
       if (costs.batchCredit?.[shipmentId] !== undefined || !batch.has(shipmentId)) continue
