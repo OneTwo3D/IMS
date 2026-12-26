@@ -321,6 +321,9 @@ const MANUAL_PRODUCERS: Record<string, Record<string, number>> = {
   refund_adoption_reclass_journal: {},
   returns_inbox_restock_journal: { 'lib/domain/sales/return-restock-cost.ts': 1 },
   return_writeoff_journal: { 'lib/domain/sales/return-expectation-writeoff-journal.ts': 1 },
+  // One enqueue each: a booking is journaled once under its own id, and so is taking it back.
+  return_case_goods_in_journal: { 'lib/domain/returns/goods-in-posting.ts': 1 },
+  return_case_goods_in_undo_journal: { 'lib/domain/returns/goods-in-posting.ts': 1 },
   // RETIRED: cancelling a part-received order no longer reverses stock or queues a journal (it closes short), so nothing
   // raises INVENTORY_ADJUSTMENT/PurchaseOrder any more. The kind stays declared so a row already in the inbox is still markable.
   purchase_order_cancellation_reversal: {},

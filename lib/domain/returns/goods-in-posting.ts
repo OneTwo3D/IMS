@@ -42,27 +42,16 @@ type Booking = { receiptId: string; caseId: string; caseNumber: string; sku: str
 
 const nothing = (state: GoodsInPosting['state']): GoodsInPosting => ({ state, amount: '0', warrantyAmount: '0', connector: null, cogsBase: '0' })
 
-async function report(
-  tx: Prisma.TransactionClient,
-  booking: Booking,
-  params: { referenceType: string; undo: boolean; amount: string; outcome: EnqueueOutcomeLike; remedy: string },
-): Promise<void> {
-  await reportPostingNotQueued({
-    entityType: 'STOCK_ADJUSTMENT',
-    entityId: booking.receiptId,
-    action: 'return_case_goods_in_journal_not_queued',
-    kind: params.undo ? 'return_case_goods_in_undo_journal' : 'return_case_goods_in_journal',
-    posting: `the ${params.undo ? 'journal taking back ' : ''}COGS reversal of ${params.amount} for ${booking.sku} booked in on return case ${booking.caseNumber}`,
-    committed: params.undo ? 'the booking has been taken back out of stock in IMS' : 'the returned stock and its cost layers are written in IMS',
-    remedy: params.remedy,
-    outcome: {
-      ...params.outcome,
-      posting: params.outcome.posting ?? { type: 'COGS_REVERSAL', referenceType: params.referenceType, referenceId: booking.receiptId, scope: '' },
-    },
-    metadata: { caseId: booking.caseId, receiptId: booking.receiptId, amount: params.amount },
-    inTransaction: { client: tx as unknown as PostingRefusalClient, withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) },
-  })
+/** A refusal decided here, without an enqueue (an unmapped account, units no batch costs), under the key an enqueue would use. */
+function heldRefusal(booking: Booking, undo: boolean, connector: AccountingSettings['connector']): EnqueueOutcomeLike {
+  const referenceType = undo ? 'ReturnCaseReceiptReversal' : 'ReturnCaseReceipt'
+  return { queued: false, reason: 'refused', connector, posting: { type: 'COGS_REVERSAL', referenceType, referenceId: booking.receiptId, scope: '' } }
 }
+
+const inTransaction = (tx: Prisma.TransactionClient) => ({ client: tx as unknown as PostingRefusalClient, withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) })
+const named = (booking: Booking, amount: string) => `COGS reversal of ${amount} for ${booking.sku} booked in on return case ${booking.caseNumber}`
+const BOOKED = 'the returned stock and its cost layers are written in IMS'
+const TAKEN_BACK = 'the booking has been taken back out of stock in IMS'
 
 /**
  * Posts one booking. `cost` and `warrantyCost` are exact values (not rounded) of the units whose cost is, or will be,
@@ -76,12 +65,19 @@ export async function postGoodsInTx(
   const amount = roundQuantity(params.cost, 2)
   const connector = params.settings.connector
   if (params.notCostedValue.gt(0) && connector && params.settings.syncEnabled) {
-    await report(tx, booking, {
-      referenceType: RETURN_CASE_GOODS_IN_REFERENCE,
-      undo: false,
-      amount: roundQuantity(params.notCostedValue, 2).toFixed(2),
-      outcome: { queued: false, reason: 'refused', connector },
+    const notCosted = heldRefusal(booking, false, connector)
+    const notCostedText = roundQuantity(params.notCostedValue, 2).toFixed(2)
+    await reportPostingNotQueued({
+      entityType: 'STOCK_ADJUSTMENT',
+      entityId: booking.receiptId,
+      action: 'return_case_goods_in_journal_not_queued',
+      kind: 'return_case_goods_in_journal',
+      posting: `the ${named(booking, notCostedText)}`,
+      committed: BOOKED,
       remedy: 'The order was neither invoiced nor had its revenue deferred, so no daily batch has put these units in Cost of goods sold and IMS posted nothing for them. If their cost does reach Cost of goods sold later, post DR Inventory / CR Cost of goods sold by hand.',
+      outcome: notCosted,
+      metadata: { caseId: booking.caseId, receiptId: booking.receiptId, amount: notCostedText, chartConnector: connector },
+      inTransaction: inTransaction(tx),
     })
   }
   if (!amount.gt(0)) return nothing(params.notCostedValue.gt(0) ? 'not_costed' : 'none')
@@ -100,12 +96,18 @@ export async function postGoodsInTx(
   ]
   if (!inventoryAccount || !creditAccount) {
     if (!params.settings.syncEnabled) return { ...figures, state: 'not_connected', connector }
-    await report(tx, booking, {
-      referenceType: RETURN_CASE_GOODS_IN_REFERENCE,
-      undo: false,
-      amount: figures.amount,
-      outcome: { queued: false, reason: 'refused', connector },
+    const unmapped = heldRefusal(booking, false, connector)
+    await reportPostingNotQueued({
+      entityType: 'STOCK_ADJUSTMENT',
+      entityId: booking.receiptId,
+      action: 'return_case_goods_in_journal_not_queued',
+      kind: 'return_case_goods_in_journal',
+      posting: `the ${named(booking, figures.amount)}`,
+      committed: BOOKED,
       remedy: 'The Inventory or Cost of goods sold account is not mapped. Map it, then post DR Inventory / CR Cost of goods sold by hand for this booking.',
+      outcome: unmapped,
+      metadata: { caseId: booking.caseId, receiptId: booking.receiptId, amount: figures.amount, chartConnector: connector },
+      inTransaction: inTransaction(tx),
     })
     return { ...figures, state: 'owed', connector, lines }
   }
@@ -113,7 +115,7 @@ export async function postGoodsInTx(
   const key = goodsInPostingKey(booking.receiptId)
   const outcome = await queueAccountingSyncTxWithOutcome(tx, {
     type: 'COGS_REVERSAL',
-    referenceType: RETURN_CASE_GOODS_IN_REFERENCE,
+    referenceType: 'ReturnCaseReceipt',
     referenceId: booking.receiptId,
     idempotencyKey: key,
     connector,
@@ -136,13 +138,18 @@ export async function postGoodsInTx(
   }
   if (isShadowedOutcome(outcome)) return { ...figures, state: 'shadowed', connector, lines }
   if (!postingIsOwed(outcome)) return { ...figures, state: 'not_connected', connector }
-  await report(tx, booking, {
-    referenceType: RETURN_CASE_GOODS_IN_REFERENCE,
-    undo: false,
-    amount: figures.amount,
-    outcome,
-    remedy: 'Post DR Inventory / CR Cost of goods sold by hand for this booking.',
-  })
+  await reportPostingNotQueued({
+      entityType: 'STOCK_ADJUSTMENT',
+      entityId: booking.receiptId,
+      action: 'return_case_goods_in_journal_not_queued',
+      kind: 'return_case_goods_in_journal',
+      posting: `the ${named(booking, figures.amount)}`,
+      committed: BOOKED,
+      remedy: 'Post DR Inventory / CR Cost of goods sold by hand for this booking.',
+      outcome: outcome,
+      metadata: { caseId: booking.caseId, receiptId: booking.receiptId, amount: figures.amount, chartConnector: connector },
+      inTransaction: inTransaction(tx),
+    })
   return { ...figures, state: 'owed', connector, lines }
 }
 
@@ -159,18 +166,21 @@ export async function postGoodsInUndoTx(
     select: { resolvedAt: true },
   })
   if (original.state === 'owed' || original.state === 'not_costed') {
-    // Never sent. Unless a person has marked it done (they may have posted it by hand), the debt simply ends.
-    if (owed && !owed.resolvedAt) {
-      await clearAccountingPostingRefusal(tx as unknown as PostingRefusalClient, owedKey)
-      return nothing('none')
-    }
+    // Never sent. Unless a person has marked it done or has taken it to post by hand, the debt simply ends.
     if (!owed) return nothing('none')
-    await report(tx, booking, {
-      referenceType: RETURN_CASE_UNDO_REFERENCE,
-      undo: true,
-      amount: original.amount,
-      outcome: { queued: false, reason: 'refused', connector: original.connector ?? null },
-      remedy: 'The journal of this booking was owed and has been marked handled. If it was posted by hand, post DR Cost of goods sold / CR Inventory by hand.',
+    if (!owed.resolvedAt && (await clearAccountingPostingRefusal(tx as unknown as PostingRefusalClient, owedKey)).outcome === 'cleared') return nothing('none')
+    const byHand = heldRefusal(booking, true, original.connector)
+    await reportPostingNotQueued({
+      entityType: 'STOCK_ADJUSTMENT',
+      entityId: booking.receiptId,
+      action: 'return_case_goods_in_undo_journal_not_queued',
+      kind: 'return_case_goods_in_undo_journal',
+      posting: `the journal taking back the ${named(booking, original.amount)}`,
+      committed: TAKEN_BACK,
+      remedy: 'The journal of this booking was owed and a person has taken it to post by hand, or has marked it handled. If it was posted, post DR Cost of goods sold / CR Inventory by hand.',
+      outcome: byHand,
+      metadata: { caseId: booking.caseId, receiptId: booking.receiptId, amount: original.amount, chartConnector: original.connector },
+      inTransaction: inTransaction(tx),
     })
     return { ...original, state: 'owed' }
   }
@@ -184,7 +194,7 @@ export async function postGoodsInUndoTx(
   }))
   const outcome = await queueAccountingSyncTxWithOutcome(tx, {
     type: 'COGS_REVERSAL',
-    referenceType: RETURN_CASE_UNDO_REFERENCE,
+    referenceType: 'ReturnCaseReceiptReversal',
     referenceId: booking.receiptId,
     idempotencyKey: key,
     connector: original.connector,
@@ -205,12 +215,17 @@ export async function postGoodsInUndoTx(
     return { ...figures, state: 'queued', lines }
   }
   if (isShadowedOutcome(outcome)) return { ...figures, state: 'shadowed' }
-  await report(tx, booking, {
-    referenceType: RETURN_CASE_UNDO_REFERENCE,
-    undo: true,
-    amount: original.amount,
-    outcome,
-    remedy: 'Post DR Cost of goods sold / CR Inventory by hand for this booking that was taken back.',
-  })
+  await reportPostingNotQueued({
+      entityType: 'STOCK_ADJUSTMENT',
+      entityId: booking.receiptId,
+      action: 'return_case_goods_in_undo_journal_not_queued',
+      kind: 'return_case_goods_in_undo_journal',
+      posting: `the journal taking back the ${named(booking, original.amount)}`,
+      committed: TAKEN_BACK,
+      remedy: 'Post DR Cost of goods sold / CR Inventory by hand for this booking that was taken back.',
+      outcome: outcome,
+      metadata: { caseId: booking.caseId, receiptId: booking.receiptId, amount: original.amount, chartConnector: original.connector },
+      inTransaction: inTransaction(tx),
+    })
   return { ...figures, state: 'owed' }
 }

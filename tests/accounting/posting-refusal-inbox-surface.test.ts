@@ -1373,6 +1373,8 @@ test('[o3d-j625 r28] a post-queue clear goes through the one function that also 
     'lib/domain/accounting/posting-refusal-inbox.ts',
     // the row-creating primitive: same transaction, same lock, and it returns early on a live claim anyway
     'lib/domain/accounting/sync-log-row.ts',
+    // not a post-queue clear: taking a booking of returned goods back ends the journal it still owed, and a declined clear is reported as owed
+    'lib/domain/returns/goods-in-posting.ts',
   ], 'a NEW file clearing refusals must be judged against the post-queue rule above, not added here silently')
   assert.match(inbox, /pg_advisory_xact_lock|runUnderPostingKeyLock/,
     'PRECONDITION: the clear must still take the posting key lock, which is what makes the in-transaction sites safe')

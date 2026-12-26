@@ -129,7 +129,7 @@ async function lockCaseOfOrder(tx: Tx, caseId: string) {
     where: { id: caseId },
     select: {
       id: true, number: true, orderId: true, kind: true, stage: true, decidedAt: true, rejectedAt: true, withdrawnAt: true,
-      closedAt: true, openQuestion: true, receivedAt: true, refundDueAt: true,
+      closedAt: true, openQuestion: true, receivedAt: true, refundDueAt: true, order: { select: { erasedAt: true } },
     },
   })
 }
@@ -238,7 +238,7 @@ async function bookInTx(
   const earlier = await tx.returnCaseReceipt.findUnique({ where: { requestId: input.requestId }, select: { id: true, requestFingerprint: true, unitCosts: true, destination: true, reversedAt: true, caseLine: { select: { caseId: true } } } })
   if (earlier) {
     if (earlier.requestFingerprint !== params.fingerprint) fail('idempotency_conflict', 'This request id was already used for a different booking.')
-    if (earlier.reversedAt) fail('idempotency_conflict', 'This booking was taken back. Book the goods again as a new booking.')
+    if (earlier.reversedAt) fail('idempotency_conflict', 'This booking has been taken back, so its request id cannot be used again.')
     const record = receiptRecord(earlier.unitCosts)
     return { caseNumber: returnCase.number, booking: resultOf(earlier.id, caseId, returnCase.stage, record, earlier.destination, true) }
   }
@@ -534,7 +534,7 @@ export async function markNotArrived(
     if (!returnCase.decidedAt || returnCase.rejectedAt || returnCase.withdrawnAt || line.route !== 'RETURN') fail('not_awaited', 'No goods are awaited on this line.')
     const awaited = toDecimal(line.approvedQty ?? 0).sub(line.receivedQty).sub(line.scrappedQty).sub(line.notArrivedQty)
     if (qty.gt(awaited)) fail('not_awaited', `Only ${(awaited.gt(0) ? awaited : ZERO).toString()} units are still awaited on this line.`)
-    await tx.returnCaseLine.update({ where: { id: input.caseLineId }, data: { notArrivedQty: toDecimal(line.notArrivedQty).add(qty).toFixed(4), notArrivedReason: reason } })
+    await tx.returnCaseLine.update({ where: { id: input.caseLineId }, data: { notArrivedQty: toDecimal(line.notArrivedQty).add(qty).toFixed(4), notArrivedReason: returnCase.order.erasedAt ? null : reason } })
     const stage = await restageReturnCase(tx, caseId, { code: 'never_arrived', now, actorId: input.actor.userId, data: { requestId: input.requestId, caseLineId: input.caseLineId, qty: qty.toFixed(4) } })
     return { caseId, replayed: false, stage: stage.stage }
   }, TX_OPTIONS)

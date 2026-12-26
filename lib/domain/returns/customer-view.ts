@@ -89,7 +89,7 @@ export function customerStates(input: {
   else if (input.outcome === 'NOT_CHARGED') add('not_charged', asked)
   if (states.length > 0) return states
   // A decided case with an open question is to decide for staff only: the customer goes on seeing where the goods are.
-  if (input.stage === 'TO_DECIDE' && !facts.decided) {
+  if (input.stage === 'TO_DECIDE' && !(facts.decided && facts.openQuestion)) {
     add('received', asked)
     return states
   }
