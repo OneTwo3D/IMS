@@ -11,7 +11,7 @@ import type { CaseRefundProposal } from '@/lib/domain/returns/case-refund'
 import { discountSplitEntryTaxType } from '@/lib/domain/sales/discount-tax-split'
 import { postedAwareRateIndex, postedDiscountTaxType, postedHeaderDiscountTaxType, postedShippingTaxType, postedTaxTypeByLineId, readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { creditNoteLineTaxTypeResolver } from '@/lib/domain/sales/refund-posted-tax-identity'
-import { refundGrossForeign } from '@/lib/domain/sales/shop-refund-tasks'
+import { readCaseRefundsGrossExact, refundGrossForeign } from '@/lib/domain/sales/shop-refund-tasks'
 import { loadExportOrderZeroRate } from '@/lib/tax/export-order-zero-rate'
 
 export async function readProposalGross(tx: Prisma.TransactionClient, proposal: CaseRefundProposal, reverseChargeSalesTaxType: string | null | undefined): Promise<string | null> {
@@ -58,5 +58,9 @@ export async function readProposalGross(tx: Prisma.TransactionClient, proposal: 
   ]
   const rates = postedAwareRateIndex(await tx.taxRate.findMany({ where: { usedFor: { not: 'PURCHASE' } }, select: { accountingTaxType: true, rate: true } }), posted)
   // Units cancelled for 0 carry no money and need no rate.
-  return refundGrossForeign(lines.filter((line) => Number(line.totalForeign) !== 0), rates, proposal.currency)?.toFixed(digits) ?? null
+  const own = refundGrossForeign(lines.filter((line) => Number(line.totalForeign) !== 0), rates, proposal.currency, 8)
+  if (!own) return null
+  // Rounded cumulatively with the case refunds already on the order, as the request will be (shop-refund-tasks.ts).
+  const before = await readCaseRefundsGrossExact(tx, proposal.orderId)
+  return before.plus(own).toDecimalPlaces(digits).minus(before.toDecimalPlaces(digits)).toFixed(digits)
 }

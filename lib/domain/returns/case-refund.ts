@@ -164,7 +164,13 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
     const stated = options.amounts?.[key]
     if (stated === undefined) return proposed
     if (!Number.isFinite(stated) || stated < 0) refuse('An amount must be a number of 0 or more.')
-    if (stated > max + 0.005) refuse(`Only ${max.toFixed(2)} is left to refund on one of these rows.`)
+    // The page shows whole minor units: typing what it shows means the figure behind it, also where that has more decimals.
+    const shown = (value: number) => Number(toDecimal(value).toFixed(minorUnits))
+    if (stated !== proposed && Math.abs(stated - proposed) < 1 / 10 ** minorUnits - 1e-9) return proposed
+    if (stated > max + 1e-9) {
+      if (stated !== shown(max)) refuse(`Only ${toDecimal(max).toFixed(minorUnits)} is left to refund on one of these rows.`)
+      return max
+    }
     return round(stated, 4)
   }
 
@@ -250,15 +256,24 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
         if (!orderLine) refuse('An amount of this case names a line that is no longer on the order.')
         push(key, amount.kind, orderLine.id, agreed, leftOf(orderLine.id), amount.kind === 'FEE' ? orderLine.description : `Goodwill: ${orderLine.description}`)
       } else {
-        // Goodwill for no item in particular: spread over the lines by what is left of each, the rest on the last.
+        // Goodwill for no item in particular: spread over the lines by what is left of each, by largest remainder, so that the
+        // shares add up to what was agreed.
         const open = order.lines.filter((line) => leftOf(line.id) > 0).sort((a, b) => a.id.localeCompare(b.id))
         const total = round(open.reduce((sum, line) => sum + leftOf(line.id), 0), 4)
-        let want = Math.min(agreed, total)
-        const shares = open.map((line, index) => {
-          const share = index === open.length - 1 ? want : Math.min(leftOf(line.id), round((Math.min(agreed, total) * leftOf(line.id)) / total, minorUnits))
-          want = round(want - share, 4)
-          return { line, share }
+        const want = Math.min(agreed, total)
+        const unit = 1 / 10 ** minorUnits
+        const shares = open.map((line) => {
+          const exact = (want * leftOf(line.id)) / total
+          const share = Math.floor(exact / unit + 1e-9) / 10 ** minorUnits
+          return { line, share, remainder: exact - share }
         })
+        let rest = round(want - shares.reduce((sum, entry) => sum + entry.share, 0), 4)
+        for (const entry of [...shares].sort((a, b) => b.remainder - a.remainder || a.line.id.localeCompare(b.line.id))) {
+          const more = round(Math.min(unit, rest, leftOf(entry.line.id) - entry.share), 4)
+          if (more <= 0) continue
+          entry.share = round(entry.share + more, 4)
+          rest = round(rest - more, 4)
+        }
         for (const { line, share } of shares) push(`${key}:${line.id}`, amount.kind, line.id, share, leftOf(line.id), `Goodwill: ${line.description}`)
       }
     }
@@ -354,7 +369,8 @@ async function unbookedSaleRefusal(
 }
 
 /** What a person was shown, to be compared with what is requested. */
-export const proposalVersion = (proposal: CaseRefundProposal): string => createHash('sha256').update(approvedPart(proposal)).digest('hex')
+export const proposalVersion = (proposal: CaseRefundProposal & { grossForeign?: string | null }): string => createHash('sha256')
+  .update(approvedPart(proposal)).update(JSON.stringify(proposal.grossForeign ?? null)).digest('hex')
 
 class Preview {
   constructor(readonly proposal: CaseRefundProposal & { grossForeign: string | null }) {}
@@ -449,6 +465,8 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
   // Confirm first what is on record, so units the warehouse will not send can be refunded at once.
   const located = await db.returnCase.findUnique({ where: { id: input.caseId }, select: { orderId: true } })
   if (!located) throw new ReturnCaseError('case_not_found', 'return case not found')
+  // Read before the transaction: it has its own connection.
+  const settings = await getAccountingSettings()
   const prepared = await db.$transaction(async (tx) => {
     await lockSalesOrder(tx, located.orderId)
     const repeat = await findRequest(tx, input)
@@ -457,7 +475,8 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
     for (const id of await confirmOnRecord(tx, located.orderId, input.caseId)) await restageReturnCase(tx, id, { code: 'stop_confirmed', now, data: { automatic: true } })
     const proposal = await proposeCaseRefund(tx, input.caseId, input)
     if (proposal.warning) refuse(proposal.warning)
-    if (input.expected !== undefined && input.expected !== proposalVersion(proposal)) refuse(CHANGED_SINCE_SHOWN)
+    // With the VAT on it: a rate changed since it was shown changes the figure the person agreed to.
+    if (input.expected !== undefined && input.expected !== proposalVersion({ ...proposal, grossForeign: await readProposalGross(tx, proposal, settings.reverseChargeSalesTaxType) })) refuse(CHANGED_SINCE_SHOWN)
     return { number: found.number, proposal }
   }, TX_OPTIONS)
   if ('repeat' in prepared) return prepared.repeat!

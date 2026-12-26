@@ -127,15 +127,20 @@ export async function confirmStopped(
     const lines = (named ? all.filter((line) => named.includes(line.id)) : all).map((line) => {
       const approved = toDecimal(line.approvedQty ?? 0)
       const asked = input.lines?.find((each) => each.caseLineId === line.id)
-      if (!asked) return { ...line, stopped: approved, confirmed: approved }
       const refunded = line.refundLines.reduce((sum, row) => sum.add(toDecimal(row.qty ?? 0)), coverOf(line.returnCase.order.refunds)
         .filter((part) => part.caseLineId === line.id).reduce((sum, part) => sum.add(toDecimal(part.qty)), toDecimal(0)))
       const settled = refunded.gt(line.stoppedQty) ? refunded : toDecimal(line.stoppedQty)
-      if (!approved.sub(settled).equals(asked.shown)) throw new ReturnCaseError('not_stoppable', CHANGED_SINCE_LOADED)
-      if (!Number.isInteger(asked.units) || asked.units <= 0 || toDecimal(asked.units).gt(approved.sub(settled))) {
-        throw new ReturnCaseError('not_stoppable', `enter how many will not be sent, from 1 to ${approved.sub(settled).toFixed()}`)
+      // What the page shows: never more than the order line still has (stage.ts).
+      const room = line.componentProductId === null ? orderRoom(line.returnCase.order).units(line.salesOrderLineId) : null
+      const waiting = room && room.lt(approved.sub(settled)) ? room : approved.sub(settled)
+      if (!asked) return { ...line, stopped: approved, confirmed: approved, gone: settled.add(waiting) }
+      if (!waiting.equals(asked.shown)) throw new ReturnCaseError('not_stoppable', CHANGED_SINCE_LOADED)
+      if (!Number.isInteger(asked.units) || asked.units <= 0 || toDecimal(asked.units).gt(waiting)) {
+        throw new ReturnCaseError('not_stoppable', `enter how many will not be sent, from 1 to ${waiting.toFixed()}`)
       }
-      return { ...line, stopped: settled.add(asked.units), confirmed: toDecimal(asked.units) }
+      // All that is shown is all there is: the rest of the approved units are taken already.
+      const stopped = waiting.equals(asked.units) ? approved : settled.add(asked.units)
+      return { ...line, stopped, confirmed: toDecimal(asked.units), gone: settled.add(asked.units) }
     })
     if (lines.length === 0) throw new ReturnCaseError('not_stoppable', 'this case has no units waiting to be stopped')
 
@@ -144,7 +149,7 @@ export async function confirmStopped(
     for (const line of lines) {
       const orderLine = units.get(line.salesOrderLineId)
       const left: Decimal | undefined = orderLine?.ordered.sub(orderLine.shipped).sub(orderLine.cancelledOutside)
-      if (!orderLine || (!orderLine.neverShips && left!.lt(line.stopped))) {
+      if (!orderLine || (!orderLine.neverShips && left!.lt(line.gone))) {
         throw new ReturnCaseError('not_stoppable', 'some of these units are no longer waiting to be sent: check the order before confirming')
       }
     }
