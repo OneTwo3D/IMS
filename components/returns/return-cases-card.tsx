@@ -1,5 +1,6 @@
 import Link from 'next/link'
 import { getReturnCasesOf } from '@/app/actions/return-cases'
+import { Badge } from '@/components/ui/badge'
 import { buttonVariants } from '@/components/ui/button-variants'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { nextStepLine, stageLabel } from '@/lib/domain/returns/next-step'
@@ -21,6 +22,7 @@ export async function ReturnCasesCard(props: { orderId: string } | { customerId:
               <li key={found.id} className="flex flex-wrap items-center gap-x-3">
                 <Link href={`/sales/returns/${found.id}`} className="font-mono text-primary underline underline-offset-2">{found.number}</Link>
                 <span>{stageLabel(found.stage, found.outcome)}</span>
+                {found.lateReasons.length > 0 && <Badge variant="destructive" title={found.lateReasons.join('; ')}>Late</Badge>}
                 <span className="text-muted-foreground">{nextStepLine(found.nextStep)}</span>
               </li>
             ))}

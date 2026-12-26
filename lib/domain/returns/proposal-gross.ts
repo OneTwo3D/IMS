@@ -1,0 +1,62 @@
+/**
+ * WHAT A PROPOSED CASE REFUND COMES TO WITH VAT, before it is requested. Each row and each discount part is given the tax
+ * code the refund service will give it (the posted invoice's, else the order line's own, else the order's default) and
+ * priced at that code's rate, so the figure is the one the request will store. The line nets are summed unrounded and rounded
+ * once. Null when a code cannot be priced. Writes nothing.
+ */
+import type { Prisma } from '@/app/generated/prisma/client'
+import { resolveSalesLineTaxType } from '@/lib/accounting/reverse-charge'
+import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
+import type { CaseRefundProposal } from '@/lib/domain/returns/case-refund'
+import { discountSplitEntryTaxType } from '@/lib/domain/sales/discount-tax-split'
+import { postedAwareRateIndex, postedDiscountTaxType, postedHeaderDiscountTaxType, postedShippingTaxType, postedTaxTypeByLineId, readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
+import { creditNoteLineTaxTypeResolver } from '@/lib/domain/sales/refund-posted-tax-identity'
+import { refundGrossForeign } from '@/lib/domain/sales/shop-refund-tasks'
+import { loadExportOrderZeroRate } from '@/lib/tax/export-order-zero-rate'
+
+export async function readProposalGross(tx: Prisma.TransactionClient, proposal: CaseRefundProposal, reverseChargeSalesTaxType: string | null | undefined): Promise<string | null> {
+  const order = await tx.salesOrder.findUniqueOrThrow({
+    where: { id: proposal.orderId },
+    select: {
+      accountingInvoiceId: true, taxForeign: true, taxRateName: true, taxRatePercent: true, shippingAddress: true, billingAddress: true,
+      lines: { select: { id: true, productId: true, taxRateId: true, taxForeign: true, taxRate: { select: { accountingTaxType: true, reverseCharge: true } } } },
+    },
+  })
+  const digits = currencyMinorUnits(proposal.currency)
+  // An order without VAT: the figure is the figure (refund-payment.ts reads a paid one the same way).
+  if (toDecimal(order.taxForeign).isZero()) return toDecimal(proposal.totalForeign).toFixed(digits)
+
+  const orderDefaultTaxType = order.taxRateName
+    ? (await tx.taxRate.findFirst({ where: { name: order.taxRateName, active: true }, select: { accountingTaxType: true } }))?.accountingTaxType ?? null
+    : null
+  const posted = await readPostedInvoiceTaxCodes(tx as never, proposal.orderId, order.accountingInvoiceId)
+  const extras = (order.accountingInvoiceId ? null : (await loadExportOrderZeroRate(tx, order, {
+    orderDefaultTaxType,
+    lineTaxType: (line) => resolveSalesLineTaxType({ baseTaxType: line.taxRate?.accountingTaxType ?? orderDefaultTaxType, reverseCharge: line.taxRate?.reverseCharge, reverseChargeSalesTaxType }),
+  }))?.accountingTaxType) ?? orderDefaultTaxType
+  const shippingTaxType = postedShippingTaxType(posted) ?? extras
+  const discountTaxType = postedHeaderDiscountTaxType(posted) ?? extras
+  const codeOf = creditNoteLineTaxTypeResolver({
+    orderLines: order.lines, reverseChargeSalesTaxType, orderDefaultTaxType, postedTaxTypeByLineId: postedTaxTypeByLineId(order.lines, posted),
+    shippingTaxType, headerDiscountTaxType: discountTaxType,
+  })
+  const reverseCharged = new Map(order.lines.map((line) => [line.id, line.taxRate?.reverseCharge ?? null]))
+
+  const lines = [
+    ...proposal.rows.map((row) => ({
+      totalForeign: row.amountForeign,
+      accountingTaxType: codeOf({ lineId: row.salesOrderLineId, lineKind: row.kind === 'shipping' ? 'shipping' : 'sale' }),
+      reverseCharge: row.salesOrderLineId ? reverseCharged.get(row.salesOrderLineId) ?? null : null,
+    })),
+    ...proposal.discountParts.map((part) => ({
+      totalForeign: -part.foreign,
+      accountingTaxType: part.entry
+        ? postedDiscountTaxType(posted, part.entry) ?? discountSplitEntryTaxType(part.entry, { orderDefaultTaxType, reverseChargeSalesTaxType })
+        : discountTaxType,
+      reverseCharge: part.entry?.reverseCharge ?? null,
+    })),
+  ]
+  const rates = postedAwareRateIndex(await tx.taxRate.findMany({ where: { usedFor: { not: 'PURCHASE' } }, select: { accountingTaxType: true, rate: true } }), posted)
+  // Units cancelled for 0 carry no money and need no rate.
+  return refundGrossForeign(lines.filter((line) => Number(line.totalForeign) !== 0), rates, proposal.currency)?.toFixed(digits) ?? null
+}

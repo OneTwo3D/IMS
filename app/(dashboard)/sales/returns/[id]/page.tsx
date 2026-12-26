@@ -31,6 +31,10 @@ export default async function ReturnCasePage({ params }: { params: Promise<{ id:
       awaitingUnits: goods.lines.reduce((sum, line) => sum + line.awaited, 0),
       expectsGoods: view.kind !== 'REFUND_ONLY' && goods.lines.some((line) => line.takesGoods || !view.decided),
       openQuestion: goods.openQuestion !== null,
+      unstoppedUnits: view.unstoppedUnits,
+      refundable: view.refundable,
+      stopBlocksRefund: view.stopBlocksRefund,
+      unpaidRefunds: view.refunds.some((refund) => !refund.paid),
     })
     : []
 

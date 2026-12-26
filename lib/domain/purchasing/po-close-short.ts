@@ -309,6 +309,7 @@ export function describeRetireOutcome(outcome: RetireOutcome, intent: PoRetireIn
   return `${verb} ${outcome.reference}. Nothing had been received, so stock and accounts are unchanged.`
 }
 
+/** Said after the order was closed or cancelled, so it advises nothing that only an open order can do. */
 export function describeBilledAhead(lines: readonly BilledAheadLine[]): string | null {
   if (lines.length === 0) return null
   const parts = lines.map((l) => `${l.sku ?? l.poLineId}: billed ${l.billedQty}, received ${l.landedQty} (${l.excessQty} over, about ${l.excessValueBase.toFixed(2)} base)`)

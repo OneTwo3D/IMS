@@ -12,6 +12,7 @@ import { toDecimal } from '@/lib/domain/math/decimal'
 import { caseAmountShown, lineUnitsThatCount, returnCaseMoney, type CaseAmountShown } from '@/lib/domain/returns/amounts'
 import { dayStart, nextDayStart, todayStart } from '@/lib/domain/returns/dates'
 import { readReturnCaseLateLimits } from '@/lib/domain/returns/late-limits'
+import { readRefundGrossFromLines } from '@/lib/domain/returns/refund-gross'
 import { readRefundPayment } from '@/lib/domain/returns/refund-payment'
 import {
   OPEN_STAGES, STAGES_OF_WHO, lateCutoffs, returnCaseLateReasons, returnCaseNextStep,
@@ -151,6 +152,8 @@ async function toListRows(client: Prisma.TransactionClient, rows: readonly Row[]
   const partIds = [...new Set(rows.flatMap((row) => row.lines.flatMap((line) => (line.componentProductId ? [line.componentProductId] : []))))]
   const parts = new Map((partIds.length === 0 ? [] : await client.product.findMany({ where: { id: { in: partIds } }, select: { id: true, sku: true } })).map((part) => [part.id, part.sku]))
 
+  const grossOfRefund = await readRefundGrossFromLines(client, rows.flatMap((row) => row.refunds.map((refund) => refund.id)))
+
   return rows.map((row) => {
     const facts = caseWorkFacts(row)
     const decided = row.decidedAt !== null
@@ -169,7 +172,7 @@ async function toListRows(client: Prisma.TransactionClient, rows: readonly Row[]
       row.rejectedAt ? [] : row.amounts.map((amount) => ({ kind: amount.kind, agreedNet: amount.agreedNet, feeLine: amount.salesOrderLine })),
       { ...row.order, linesTaxForeign: taxOfOrder.get(row.order.id) ?? 0 },
     )
-    const shown = caseAmountShown(row.stage === 'CLOSED', money.total, row.refunds.map((refund) => readRefundPayment(refund, row.order).paidGrossForeign))
+    const shown = caseAmountShown(row.stage === 'CLOSED', money.total, row.refunds.map((refund) => readRefundPayment(refund, row.order, grossOfRefund.get(refund.id)).paidGrossForeign))
     return {
       id: row.id,
       number: row.number,

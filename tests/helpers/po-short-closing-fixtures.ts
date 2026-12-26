@@ -226,6 +226,8 @@ export async function shortClosingFixtures() {
     const row = await db.purchaseOrderLine.findUniqueOrThrow({ where: { id: lineId } })
     return { received: Number(row.qtyReceived), returned: Number(row.qtyReturned), closed: Number(row.qtyClosedShort), closedBilled: Number(row.qtyClosedBilled) }
   }
+  /** Act as a signed-in user of this role until the next call. */
+  const actAs = (role: string) => { session = { user: { ...session.user, role } } }
   const status = async (po: Order) => (await db.purchaseOrder.findUniqueOrThrow({ where: { id: po.id } })).status
 
   /** Removes everything the run made and puts the settings back. */
@@ -289,7 +291,7 @@ export async function shortClosingFixtures() {
   return {
     db, run, orders, service, fxSettings, userId: device.user.id, warehouseId: gic.id, reason, mkReason, setSetting, mkCurrency, mkOrder,
     tryReceive, receive, tryBill, bill, giveBack, freight, closeInput, close, undo, post, drafts, sit, grir, grirRows, variance, cogs, journals,
-    layerValue, lineFacts, status, cleanup,
+    layerValue, lineFacts, status, actAs, cleanup,
   }
 }
 export type ShortClosingFixtures = Awaited<ReturnType<typeof shortClosingFixtures>>
