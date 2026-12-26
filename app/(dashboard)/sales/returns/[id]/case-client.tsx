@@ -10,6 +10,7 @@ import {
 import { useTimeZone } from '@/components/providers/timezone-provider'
 import { AMOUNT_KIND_LABELS, AmountsEditor, amountsToSend, type AmountDraft } from '@/components/returns/amounts-editor'
 import { caseDay, caseMoneyText, caseTime } from '@/components/returns/format'
+import { GoodsCards } from '@/components/returns/goods-cards'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -21,6 +22,7 @@ import { Textarea } from '@/components/ui/textarea'
 import type { ReturnCaseAction } from '@/lib/domain/returns/access'
 import { ROUTE_TEXT, approvalFormLines, approvalPayload } from '@/lib/domain/returns/approval-form'
 import type { ReturnCaseDetail } from '@/lib/domain/returns/detail'
+import type { CaseGoodsIn } from '@/lib/domain/returns/goods-in-view'
 import { KIND_LABELS, SOURCE_LABELS, STAGE_LABELS, nextStepLine, stageLabel } from '@/lib/domain/returns/next-step'
 
 const EVENT_TEXT: Record<string, string> = {
@@ -32,6 +34,12 @@ const EVENT_TEXT: Record<string, string> = {
   order_cancelled: 'The order was cancelled',
   order_reopened: 'The order was reopened',
   order_edited: 'The order was changed',
+  goods_booked_in: 'Goods booked in',
+  goods_scrapped: 'Goods recorded as scrap',
+  goods_booking_taken_back: 'A booking was taken back',
+  never_arrived: 'Units recorded as never arrived',
+  proof_of_sending: 'Proof of sending recorded',
+  question_answered: 'Question settled',
 }
 
 const LANGUAGES = [['en', 'EN', 'English'], ['de', 'DE', 'German'], ['fr', 'FR', 'French'], ['es', 'ES', 'Spanish']] as const
@@ -43,7 +51,7 @@ function whatHappens(item: Item): string {
   return item.wanted ? `Asked: ${ROUTE_TEXT[item.wanted].toLowerCase()}` : '-'
 }
 
-export function CaseClient({ view, actions }: { view: ReturnCaseDetail; actions: ReturnCaseAction[] }) {
+export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: ReturnCaseDetail; actions: ReturnCaseAction[]; goods: CaseGoodsIn; mayAdjustStock: boolean }) {
   const router = useRouter()
   const timeZone = useTimeZone()
   const [pending, startTransition] = useTransition()
@@ -166,6 +174,8 @@ export function CaseClient({ view, actions }: { view: ReturnCaseDetail; actions:
           </CardContent>
         </Card>
       )}
+
+      <GoodsCards caseId={view.id} goods={goods} actions={actions} mayAdjustStock={mayAdjustStock} pending={pending} run={run} problem={problem} errorOf={(where) => (failure?.where === where ? failure.text : null)} />
 
       <Card>
         <CardHeader><CardTitle>Refund</CardTitle></CardHeader>

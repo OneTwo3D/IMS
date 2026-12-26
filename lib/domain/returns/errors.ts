@@ -26,6 +26,7 @@ export type ReturnCaseErrorCode =
   | 'units_used'
   | 'already_reversed'
   | 'goods_booked'
+  | 'over_approved'
 
 export class ReturnCaseError extends Error {
   readonly code: ReturnCaseErrorCode

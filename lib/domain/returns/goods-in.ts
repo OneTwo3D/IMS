@@ -59,6 +59,8 @@ export type BookReturnGoodsInInput = {
   actor: BookGoodsActor
   /** Only for units whose dispatch cost is not on record: the unit cost to use instead of the average, in GBP. */
   unitCost?: { unitCostBase: DecimalInput; actor: StockAdjustActor } | null
+  /** Refuse (`over_approved`) a booking that takes this product of the line beyond what was approved. */
+  refuseOverApproved?: boolean
 }
 
 /** Where the cost of the booked units came from. */
@@ -207,7 +209,7 @@ async function priceUnits(
  *
  * Refused (`ReturnCaseError.code`): `case_rejected`, `case_undecided` (except a case of kind UNKNOWN, where goods are
  * booked first and decided later), `line_is_cancel`, `wrong_product`, `shipped_unreadable`, `more_than_dispatched`,
- * `warehouse_unavailable`, `cost_unknown`, `cost_known`, `idempotency_conflict`.
+ * `warehouse_unavailable`, `cost_unknown`, `cost_known`, `over_approved` (only when asked to), `idempotency_conflict`.
  */
 export async function bookReturnGoodsIn(input: BookReturnGoodsInInput, client: Client = db, now: Date = new Date()): Promise<BookingResult> {
   const qty = parseQty(input.qty, 'The quantity')
@@ -316,6 +318,15 @@ async function bookInTx(
       { receiptId: receipt.id, caseId, caseNumber: returnCase.number, sku: product.sku, now },
       { cost: worth(priced.filter((entry) => entry.costed)), notCostedValue: worth(priced.filter((entry) => !entry.costed)), warranty: orderLine.warrantyReplacement, settings: params.settings },
     )
+  }
+
+  if (input.refuseOverApproved && line.approvedQty !== null) {
+    // Counted per product, so one part of a kit cannot run ahead unseen.
+    const factor = line.componentProductId ? toDecimal(1) : orderLine.requirements.find((requirement) => requirement.productId === input.productId)!.factor
+    const approved = toDecimal(line.approvedQty).mul(factor)
+    const live = await tx.returnCaseReceipt.findMany({ where: { caseLineId: input.caseLineId, productId: input.productId, reversedAt: null }, select: { qty: true } })
+    const booked = live.reduce((total, row) => total.add(row.qty), ZERO)
+    if (booked.gt(approved)) fail('over_approved', `This is more than was approved on this line (${approved.toString()}). Nothing was booked.`)
   }
 
   // The case line's figures, and what the arrival says about the case.
