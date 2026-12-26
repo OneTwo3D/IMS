@@ -40,7 +40,7 @@ const start = (cart: Basket, total = ONE) => startCheckout({ cartId: cart.id, ow
 const codes = (results: Awaited<ReturnType<typeof start>>[]) => results.map((result) => (result.ok ? 'ok' : result.code)).sort()
 const holds = (productId: string) => shop.db.cartStockHold.findMany({ where: { productId } })
 const stocked = async (name: string, quantity: number) => {
-  const id = await shop.product(name, { salesPriceBase: '13.24', oversellAllowed: false })
+  const id = await shop.product(name, { salesPriceBase: '13.24' })
   await shop.stock(id, quantity)
   return id
 }

@@ -122,8 +122,8 @@ async function attempt(args: StartArgs): Promise<StartResult | number> {
     const now = clock() // after the last lock: waiting for them takes time
     const available = await availableForBaskets(tx, held.map((product) => product.productId), now, old?.id)
     const shortages = held
-      .filter((product) => !product.oversellAllowed && product.quantity.gt(available.get(product.productId)!))
-      .map((product) => ({ productId: product.productId, available: available.get(product.productId)!.toFixed(), lineIndexes: product.lineIndexes }))
+      .filter((product) => product.unmarkedLineIndexes.length > 0 && product.quantity.gt(available.get(product.productId)!))
+      .map((product) => ({ productId: product.productId, available: available.get(product.productId)!.toFixed(), lineIndexes: product.unmarkedLineIndexes }))
     if (shortages.length > 0) return { ok: false, code: 'out_of_stock', message: 'There is not enough stock for this basket.', shortages }
 
     if (old) await endCheckout(tx, old.id, ['STARTED'], old.holdExpiresAt <= now ? 'EXPIRED' : 'CANCELLED')

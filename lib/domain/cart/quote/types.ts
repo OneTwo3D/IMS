@@ -133,7 +133,7 @@ export type ProductFact = {
   salesPriceBase: string | null; salePriceBase: string | null; salesPriceTaxInclusive: boolean; taxCategory: TaxCategory
   parentProductId: string | null // the VARIABLE parent; null for a simple product
   categoryIds: string[]; categoryIdsWithAncestors: string[]; brandIds: string[] // canonical shop term ids, as on QuoteLine; a variant carries its parent's
-  hsCodes: string[]; countryOfOrigin: string | null; weightKg: string | null; oversellAllowed: boolean
+  hsCodes: string[]; countryOfOrigin: string | null; weightKg: string | null
   soldFree: boolean // the product's own mark: without it a price of 0 is refused
   lengthCm: string | null; widthCm: string | null; heightCm: string | null // lengthCm is Product.depthCm: the WooCommerce import stores the shop's length there
   shippingClass: string | null; originCodes: string[] | null; isBackorder: boolean

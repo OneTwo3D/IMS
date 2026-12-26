@@ -55,6 +55,7 @@ type Props = {
     taxCategory?: 'STANDARD' | 'REDUCED' | 'SECOND_REDUCED' | 'ZERO' | 'EXEMPT'
     stockUnit?: string
     oversellAllowed?: boolean
+    webshopPreorder?: boolean
     soldFree?: boolean
     active?: boolean
     lifecycleStatus?: 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED'
@@ -130,6 +131,7 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
     taxCategory:          defaultValues?.taxCategory          ?? 'STANDARD',
     stockUnit:            defaultValues?.stockUnit            ?? 'pcs',
     oversellAllowed:      defaultValues?.oversellAllowed      ?? true,
+    webshopPreorder:      defaultValues?.webshopPreorder      ?? false,
     soldFree:             defaultValues?.soldFree             ?? false,
     imageUrl:             defaultValues?.imageUrl             ?? '',
     widthCm:              defaultValues?.widthCm              ?? '',
@@ -614,6 +616,30 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
           <option value="false">Stop selling</option>
           <option value="true">Continue selling</option>
         </Select>
+        <p className="text-xs text-muted-foreground">For backorders of orders in IMS. The webshop goes by Webshop pre-order instead.</p>
+        {/* A variable parent is never in a basket: its variants have their own mark. */}
+        {fields.type !== 'VARIABLE' && (
+          <div className="space-y-1.5 pt-2">
+            <div className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                id="webshopPreorder"
+                checked={fields.webshopPreorder}
+                onChange={(ev) => set('webshopPreorder', ev.target.checked)}
+                aria-describedby="webshopPreorder-help"
+                className="h-4 w-4"
+              />
+              <Label htmlFor="webshopPreorder" className="cursor-pointer">
+                Webshop pre-order
+              </Label>
+            </div>
+            {/* Posted as a word, so that a form without the box leaves the stored value. */}
+            <input type="hidden" name="webshopPreorder" value={fields.webshopPreorder ? 'true' : 'false'} />
+            <p id="webshopPreorder-help" className="text-xs text-muted-foreground">
+              When sold out, the webshop still sells this product as a pre-order. Without the tick it shows as out of stock.
+            </p>
+          </div>
+        )}
       </div>
       </div>
 

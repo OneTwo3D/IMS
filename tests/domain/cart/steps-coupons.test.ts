@@ -20,7 +20,7 @@ const input: QuoteInput = {
 const product = (productId: string, price: string, over: Partial<ProductFact> = {}): ProductFact => ({
   productId, sku: `SKU-${productId}`, name: productId, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
   salesPriceBase: price, salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
-  parentProductId: null, categoryIds: [], brandIds: [], hsCodes: [], countryOfOrigin: null, weightKg: null, oversellAllowed: false, soldFree: false,
+  parentProductId: null, categoryIds: [], brandIds: [], hsCodes: [], countryOfOrigin: null, weightKg: null, soldFree: false,
   lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: false, ...over,
   categoryIdsWithAncestors: over.categoryIdsWithAncestors ?? over.categoryIds ?? [],
 })

@@ -29,16 +29,27 @@
 | --- | --- |
 | Basics | `name`, `description`, `category`, `imageUrl` |
 | Identifiers | `barcode`, `mpn`, `countryOfOrigin` |
-| Logistics | `weight`, `widthCm`, `heightCm`, `depthCm`, `stockUnit`, `oversellAllowed` |
+| Logistics | `weight`, `widthCm`, `heightCm`, `depthCm`, `stockUnit`, `oversellAllowed`, `webshopPreorder` (webshop pre-order) |
 | Prices | `salesPriceBase` (regular price), `salePriceBase` (sale price), `salesPriceTaxInclusive`, `soldFree` (sold free of charge) |
 | Supplier | `preferredSupplierName`, `preferredSupplierLocked` |
 | Status | `lifecycleStatus` (DRAFT, ACTIVE, EOL, ARCHIVED) |
 
-These are the columns the ordinary product import already updates, under the same headings, so a file edited here is also a valid import file. The blank import template does not list `soldFree`; add the column to a file to set it. Commodity code (HS code) is not editable this way.
+These are the columns the ordinary product import already updates, under the same headings, so a file edited here is also a valid import file. The blank import template does not list `webshopPreorder` or `soldFree`; add the column to a file to set it. Commodity code (HS code) is not editable this way.
 
 ## Permissions
 
 Edit by CSV needs the same permission as editing a product (inventory edit). The **Prices** columns also need the price permission (inventory prices): without it they are greyed out in the picker, and a file that contains them is refused as a whole.
+
+## Webshop pre-order
+
+When a product is sold out, the webshop still sells it, as a pre-order, only if **Webshop pre-order** is ticked on the product. Without the tick it is out of stock for the webshop.
+
+- The box is on the product form, under **When out of stock**. The product page shows the mark. Editing products (inventory edit) is enough to change it; the price permission is not needed.
+- **When out of stock** (oversell allowed) is a different setting: it is for backorders of orders in IMS, and the webshop does not read it.
+- The mark is that of the product in the basket. Variants are marked one by one. A kit has its own mark: with it, the kit can be sold while a component is sold out; a component bought by itself needs its own.
+- Every product starts unmarked, and nothing that comes from WooCommerce or another connected system sets it.
+- The product export, **Import CSV** and **Edit by CSV** carry it in the column `webshopPreorder` (TRUE or FALSE). An empty or missing column leaves it unchanged; any other word is reported and changes nothing.
+- Only the webshop uses it. Manual orders, WooCommerce orders, invoices and stock are not affected.
 
 ## Sold free of charge
 

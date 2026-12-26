@@ -44,7 +44,7 @@ const dec = (value: string) => new Prisma.Decimal(value)
 const product = {
   id: 'p1', sku: 'SKU-p1', name: 'Very Private Title', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', active: true, parentId: null,
   salesPriceBase: dec('900'), salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
-  hsCode: '847780', countryOfOrigin: 'GB', weight: dec('0.5'), oversellAllowed: true, depthCm: dec('10'), widthCm: dec('20'), heightCm: dec('30'),
+  hsCode: '847780', countryOfOrigin: 'GB', weight: dec('0.5'), depthCm: dec('10'), widthCm: dec('20'), heightCm: dec('30'),
 }
 const vat = (countryCode: string, rate: string) => ({
   id: `vat-${countryCode}`, name: `${countryCode.toUpperCase()} VAT`, rate: dec(rate), accountingTaxType: null, countryCode, taxCategory: 'STANDARD',

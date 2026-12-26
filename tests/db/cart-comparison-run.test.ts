@@ -334,6 +334,7 @@ test('cart comparison in the database', { skip }, async (t) => {
     }
     // The replay catalogue needs a product for the line.
     const catalogue = await shop.catalogue()
+    // The fact still holds `oversellAllowed`, which the engine no longer knows: facts recorded before are read all the same.
     ;(catalogue.value.products as Record<string, unknown>)[product.id] = {
       regular: '100', sale: null, saleFrom: null, saleTo: null,
       fact: { productId: product.id, sku: 'x', name: 'x', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: null, salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD', parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: [], countryOfOrigin: null, weightKg: null, oversellAllowed: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: false },

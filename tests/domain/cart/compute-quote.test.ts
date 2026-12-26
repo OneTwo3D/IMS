@@ -24,7 +24,7 @@ const input: QuoteInput = {
 const part: ProductFact = {
   productId: 'p1', sku: 'SKU-1', name: 'Part', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
   salesPriceBase: '12.49', salePriceBase: '9.99', salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
-  parentProductId: null, categoryIds: ['c1'], categoryIdsWithAncestors: ['c1'], brandIds: [], hsCodes: ['848590'], countryOfOrigin: 'GB', weightKg: '0.1', oversellAllowed: false, soldFree: false,
+  parentProductId: null, categoryIds: ['c1'], categoryIdsWithAncestors: ['c1'], brandIds: [], hsCodes: ['848590'], countryOfOrigin: 'GB', weightKg: '0.1', soldFree: false,
   lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: false,
 }
 

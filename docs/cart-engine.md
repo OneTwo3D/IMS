@@ -579,6 +579,8 @@ A new basket's customer id must be one the `X-Cart-Customer` header can carry: 1
 
 Every answer but a checkout writes nothing; an older checkout stays as it was.
 
+**Sold out and pre-order.** A basket that wants more of a product than it can get is refused `out_of_stock`, unless every basket line that needs the product carries the webshop's pre-order mark (`Product.webshopPreorder`). The mark is that of the product of the line, read in the transaction of point 5, not from what was priced: a kit and a variant have their own, a kit takes none from its components, and a variant none from its parent. So a kit with the mark may start with a short component, while the same component bought by itself without the mark in the same basket refuses. A product deleted meanwhile counts as unmarked. The mark changes only whether the checkout starts: the hold is written and the order allocated as for any other line. `Product.oversellAllowed` is not read by the webshop; it stays what staff allocation uses. Only a person sets the mark (product form, CSV import, Edit by CSV; `inventory.edit`); no connector or sync writes it.
+
 | Answer | Meaning |
 | --- | --- |
 | `not_found` | Not a basket of this owner that can be checked out. |
@@ -588,7 +590,7 @@ Every answer but a checkout writes nothing; an older checkout stays as it was.
 | `store_credit_not_supported` | Store credit is applied and there is no ledger to take it from. `details.creditTotal`. |
 | `no_exchange_rate` | A quote without an exchange rate. `details.currency`. |
 | `contact_missing` | `details.missing` names `contact.name`, `contact.email` or both. |
-| `out_of_stock` | `shortages`: for each short product its `productId`, what the basket can get (`available`) and the basket lines that need it (`lineIndexes`). |
+| `out_of_stock` | `shortages`: for each short product its `productId`, what the basket can get (`available`) and the basket lines that need it without the pre-order mark (`lineIndexes`). |
 | `checkout_in_progress` | `details.status`. |
 | `payment_under_review` | Money of a checkout of the basket is being checked: the customer must not pay again. `details.checkoutId`, the flagged one. |
 | `kit_not_usable` | A kit of the basket cannot be expanded: it holds itself, nests too deep or its recipe keeps changing. `details.lineIndexes`. |

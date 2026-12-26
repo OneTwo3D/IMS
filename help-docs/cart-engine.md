@@ -6,6 +6,10 @@ This page is about the webshop's checkouts in IMS. The webshop is **switched off
 
 The webshop refuses a product whose price is 0 unless it is marked **Sold free of charge** on the product (see [Products](products.md)). In the comparison of the cart engine with past orders, an order that would pass but for such an unmarked product is listed as not compared for that reason, not as a failure. Where something else had changed since the order, the row still says so.
 
+## Sold-out products
+
+The webshop sells a sold-out product only where **Webshop pre-order** is ticked on the product (see [Products](products.md)). Without the tick a checkout that wants more than is free is refused as out of stock. **When out of stock** (oversell) on the product does not change this.
+
 ## Interrupted checkouts
 
 A customer can close the browser after paying, or a message from the payment provider can get lost. The job **Checkout recovery** (**Settings > System > Scheduler**, group *Cart engine*, every 5 minutes, off until it is switched on) finishes such checkouts:

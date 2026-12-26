@@ -158,7 +158,7 @@ export function replayCatalogueOf(recording: WooRecording, settings: ReplaySetti
         parentProductId: entry.variationId ? maps.productIdByExternal.get(String(entry.productId)) ?? null : null,
         ...terms,
         hsCodes: entry.hsCode ? [entry.hsCode] : [], countryOfOrigin: entry.countryOfOrigin ?? null, weightKg: entry.weight ?? null,
-        oversellAllowed: false, soldFree: false, lengthCm: entry.length ?? null, widthCm: entry.width ?? null, heightCm: entry.height ?? null,
+        soldFree: false, lengthCm: entry.length ?? null, widthCm: entry.width ?? null, heightCm: entry.height ?? null,
         shippingClass: entry.shippingClass ?? null, originCodes: terms.originCodes, isBackorder: false,
         virtual: terms.virtual ?? entry.virtual ?? null,
       },

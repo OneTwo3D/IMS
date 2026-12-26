@@ -180,7 +180,7 @@ const AT = new Date('2026-12-24T10:00:00Z')
 const imsProduct = (productId: string, price: string, over: Partial<ProductFact> = {}): ProductFact => ({
   productId, sku: productId, name: productId, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: price, salePriceBase: null, salesPriceTaxInclusive: false,
   taxCategory: 'STANDARD', parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: [], countryOfOrigin: null, weightKg: null,
-  oversellAllowed: false, soldFree: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: null, ...over,
+  soldFree: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: null, ...over,
 })
 function quote(products: ProductFact[], facts: Partial<QuoteFacts>, codes: string[] = []): { state: QuoteState; input: QuoteInput; all: QuoteFacts } {
   const input: QuoteInput = {

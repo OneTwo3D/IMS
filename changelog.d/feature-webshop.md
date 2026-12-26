@@ -94,3 +94,4 @@
 - Products have a new mark, "Sold free of charge" (product form, product page, export, CSV import and Edit by CSV; price permission needed to change it). The webshop refuses a product with a price of 0 unless it is marked; every product starts unmarked. Gift cards stay refused for now. The cart comparison leaves out, under its own reason, an order that would pass but for such a missing mark. Engine version 5. Adds one column (expand-only).
 
 Docs: none — internal refactor moving sales order creation and invoice queueing into lib/domain/sales; no behaviour changes.
+- Products have a new mark, "Webshop pre-order" (product form and page, export, CSV import and Edit by CSV). A webshop checkout of a sold-out product is refused as out of stock unless the product carries it; every product starts unmarked, and "oversell allowed" no longer decides this for the webshop. Adds one column (expand-only).

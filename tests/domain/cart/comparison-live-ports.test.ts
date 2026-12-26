@@ -14,7 +14,7 @@ const dec = (value: string) => new Prisma.Decimal(value)
 const productRow = (id: string, over: Record<string, unknown> = {}) => ({
   id, sku: `SKU-${id}`, name: id, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', active: true, parentId: null,
   salesPriceBase: dec('100'), salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
-  hsCode: '847780', countryOfOrigin: 'GB', weight: dec('0.5'), oversellAllowed: true, depthCm: dec('10'), widthCm: dec('20'), heightCm: dec('30'), ...over,
+  hsCode: '847780', countryOfOrigin: 'GB', weight: dec('0.5'), depthCm: dec('10'), widthCm: dec('20'), heightCm: dec('30'), ...over,
 })
 const PRODUCTS = [productRow('p1'), productRow('p2', { type: 'VARIANT', parentId: 'p3' }), productRow('p3', { type: 'VARIABLE' })]
 const STORED = new Map(Object.entries({

@@ -39,7 +39,7 @@ before(async () => {
   pay = await import('@/lib/domain/cart/checkout/pay')
   ;({ eraseCartsInTx } = await import('@/lib/domain/erasure/cart-erasure'))
   ;({ expireCarts } = await import('@/lib/domain/cart/basket/expiry'))
-  item = await shop.product('paid', { salesPriceBase: '13.24', oversellAllowed: false })
+  item = await shop.product('paid', { salesPriceBase: '13.24' })
   await shop.stock(item, 10_000)
 })
 after(async () => {

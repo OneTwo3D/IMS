@@ -55,7 +55,7 @@ before(async () => { ({ GET } = await import('../../app/api/export/products/rout
 const BASE_HEADERS = [
   'productId', 'parentProductId', 'sku', 'name', 'description', 'type', 'parentSku', 'barcode', 'mpn', 'countryOfOrigin',
   'preferredSupplierId', 'preferredSupplierName', 'preferredSupplierLocked', 'weight', 'widthCm', 'heightCm', 'depthCm',
-  'salesPriceBase', 'salePriceBase', 'salesPriceTaxInclusive', 'stockUnit', 'oversellAllowed', 'soldFree', 'imageUrl', 'active', 'lifecycleStatus',
+  'salesPriceBase', 'salePriceBase', 'salesPriceTaxInclusive', 'stockUnit', 'oversellAllowed', 'webshopPreorder', 'soldFree', 'imageUrl', 'active', 'lifecycleStatus',
   'components', 'totalStock', 'inventoryValue', 'category',
 ]
 
@@ -153,4 +153,12 @@ test('the mark is exported as TRUE or FALSE, and blank for a role without the pr
   const { LEGACY_EXPORT_PRICE_COLUMNS, gateLegacyExportPrices } = await import('../../lib/products/legacy-export-price-gate.ts')
   assert.ok((LEGACY_EXPORT_PRICE_COLUMNS as readonly string[]).includes('soldFree'))
   assert.equal(gateLegacyExportPrices([{ soldFree: 'TRUE' }], () => false)[0]!.soldFree, '')
+})
+
+test('the pre-order mark is exported as TRUE or FALSE, also for a role without the price permission', async () => {
+  definitions = []; values = []
+  const { rows } = await exportRows()
+  assert.deepEqual(rows.map((row) => row.webshopPreorder), ['FALSE', 'FALSE'])
+  const { gateLegacyExportPrices } = await import('../../lib/products/legacy-export-price-gate.ts')
+  assert.equal(gateLegacyExportPrices([{ webshopPreorder: 'TRUE' }], () => false)[0]!.webshopPreorder, 'TRUE')
 })

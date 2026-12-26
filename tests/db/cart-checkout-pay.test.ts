@@ -36,7 +36,7 @@ test('paying a checkout', { skip }, async (t) => {
     await shop.cleanUp()
   })
 
-  const item = await product('pay', { salesPriceBase: '13.73', oversellAllowed: false })
+  const item = await product('pay', { salesPriceBase: '13.73' })
   await stock(item, 1000)
 
   /** A basket with a started checkout. */

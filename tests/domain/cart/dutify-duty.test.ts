@@ -89,7 +89,7 @@ test('every field of every line is one of the list, and nothing of the customer 
   const product = (productId: string) => ({
     productId, sku: `SKU-${productId}`, name: `Item ${productId}`, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: '10.00', salePriceBase: null,
     salesPriceTaxInclusive: false, taxCategory: 'STANDARD' as const, parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: ['8477.80'],
-    countryOfOrigin: 'CN', weightKg: '0.2', oversellAllowed: false, soldFree: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: false,
+    countryOfOrigin: 'CN', weightKg: '0.2', soldFree: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: false,
   })
   const facts: QuoteFacts = {
     baseCurrency: 'GBP', products: [product('p1'), product('p2')], rules: { ok: true, rules: [] }, coupons: [{ index: 0, state: 'not_found' }], taxRates: [],

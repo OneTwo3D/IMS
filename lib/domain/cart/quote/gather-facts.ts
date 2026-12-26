@@ -91,7 +91,7 @@ const provider = <T>(call: () => Promise<ProviderResult<T>>): Promise<ProviderRe
 const PRODUCT_FIELDS = {
   id: true, sku: true, name: true, type: true, lifecycleStatus: true, active: true, parentId: true,
   salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, taxCategory: true,
-  hsCode: true, countryOfOrigin: true, weight: true, oversellAllowed: true, soldFree: true, depthCm: true, widthCm: true, heightCm: true,
+  hsCode: true, countryOfOrigin: true, weight: true, soldFree: true, depthCm: true, widthCm: true, heightCm: true,
 } satisfies Prisma.ProductSelect
 
 type ProductRow = Prisma.ProductGetPayload<{ select: typeof PRODUCT_FIELDS }>
@@ -115,7 +115,6 @@ function productFact(row: ProductRow, parent: ProductRow | null): ProductFact {
     hsCodes: hsCode === null ? [] : [hsCode],
     countryOfOrigin: own((from) => text(from.countryOfOrigin)),
     weightKg: own((from) => plain(from.weight)),
-    oversellAllowed: row.oversellAllowed,
     soldFree: row.soldFree, // its own only: a variant does not take its parent's mark
     lengthCm: own((from) => plain(from.depthCm)), // the WooCommerce import stores the shop's length as the depth
     widthCm: own((from) => plain(from.widthCm)),

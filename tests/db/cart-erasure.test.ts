@@ -35,7 +35,7 @@ test('erasure covers baskets and checkouts', { skip }, async (t) => {
     await shop.cleanUp()
   })
 
-  const item = await product('erasure', { salesPriceBase: '13.73', oversellAllowed: false })
+  const item = await product('erasure', { salesPriceBase: '13.73' })
   await stock(item, 10)
 
   const email = () => `quillfeather.${randomUUID().slice(0, 12)}@example.test`

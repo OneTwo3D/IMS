@@ -66,7 +66,7 @@ export type HeldProduct = {
   productId: string
   quantity: Decimal // of all lines of the basket together
   lineIndexes: number[] // the lines that need it, by their position in the basket
-  oversellAllowed: boolean
+  unmarkedLineIndexes: number[] // those of them whose product has no pre-order mark: with none, the product may be short
 }
 
 /** What the component graph throws for a kit it cannot expand. Anything else is a fault, and stays one. */
@@ -110,6 +110,9 @@ async function requirementsLineByLine(tx: Prisma.TransactionClient, lines: Baske
  * What the lines need of each product that keeps stock: a kit its leaf components, times the quantity. A line of a virtual product needs nothing, and
  * a component follows the line of its kit. A product without stock keeping (NON_INVENTORY) is not held and never short. Rounded up to the 6 decimals
  * a hold has. In plain string order of the product id. Not ok: the positions of the lines whose kit cannot be expanded.
+ *
+ * The pre-order mark (`Product.webshopPreorder`) is that of the product of each LINE: a kit takes none from its components, and a component none
+ * covers it but that of every line that needs it.
  */
 export async function heldProducts(
   tx: Prisma.TransactionClient,
@@ -134,15 +137,17 @@ export async function heldProducts(
       needed.set(productId, { quantity: entry.quantity.add(quantity), lineIndexes: [...entry.lineIndexes, index] })
     }
   }
-  // Overselling is read in the transaction, not taken from the priced facts.
+  // The marks are read in the transaction, not taken from the priced facts.
+  const ids = [...new Set([...needed.keys(), ...shipped.map((line) => line.productId)])]
   const products = new Map(
-    (await tx.product.findMany({ where: { id: { in: [...needed.keys()] } }, select: { id: true, type: true, oversellAllowed: true } })).map((row) => [row.id, row]),
+    (await tx.product.findMany({ where: { id: { in: ids } }, select: { id: true, type: true, webshopPreorder: true } })).map((row) => [row.id, row]),
   )
   const held = [...needed.keys()].sort().flatMap((productId) => {
     const product = products.get(productId)
     if (product?.type === 'NON_INVENTORY') return []
     const { quantity, lineIndexes } = needed.get(productId)!
-    return [{ productId, quantity: quantity.toDecimalPlaces(6, Prisma.Decimal.ROUND_UP), lineIndexes, oversellAllowed: product?.oversellAllowed ?? false }]
+    const unmarkedLineIndexes = lineIndexes.filter((index) => !products.get(lines[index]!.productId)?.webshopPreorder)
+    return [{ productId, quantity: quantity.toDecimalPlaces(6, Prisma.Decimal.ROUND_UP), lineIndexes, unmarkedLineIndexes }]
   })
   return { ok: true, products: held }
 }

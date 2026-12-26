@@ -26,7 +26,7 @@ type Row = Record<string, unknown>
 const productRow = (id: string, over: Row = {}): Row => ({
   id, sku: `SKU-${id}`, name: id, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', active: true, parentId: null,
   salesPriceBase: dec('100'), salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
-  hsCode: '847780', countryOfOrigin: 'GB', weight: dec('0.5'), oversellAllowed: true, soldFree: false, depthCm: dec('10'), widthCm: dec('20'), heightCm: dec('30'), ...over,
+  hsCode: '847780', countryOfOrigin: 'GB', weight: dec('0.5'), soldFree: false, depthCm: dec('10'), widthCm: dec('20'), heightCm: dec('30'), ...over,
 })
 const vatRow = (countryCode: string, rate: string) => ({
   id: `vat-${countryCode}`, name: `${countryCode.toUpperCase()} VAT`, rate: dec(rate), accountingTaxType: null, countryCode, taxCategory: 'STANDARD',
@@ -76,7 +76,7 @@ const replayProduct = (id: string, regular = '100'): ReplayProduct => ({
   fact: {
     productId: id, sku: `SKU-${id}`, name: id, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: null, salePriceBase: null,
     salesPriceTaxInclusive: false, taxCategory: 'STANDARD', parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [],
-    hsCodes: ['847780'], countryOfOrigin: 'GB', weightKg: '0.5', oversellAllowed: true, soldFree: false, lengthCm: '10', widthCm: '20', heightCm: '30',
+    hsCodes: ['847780'], countryOfOrigin: 'GB', weightKg: '0.5', soldFree: false, lengthCm: '10', widthCm: '20', heightCm: '30',
     shippingClass: null, originCodes: null, isBackorder: false, virtual: false,
   },
 })

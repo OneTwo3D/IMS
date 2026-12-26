@@ -52,6 +52,7 @@ export const PRODUCT_CSV_COLUMNS: readonly ProductCsvColumn[] = [
   { key: 'depthCm', label: 'Depth (cm)', group: 'Logistics', kind: 'decimal', nullable: true, requires: null, field: 'depthCm', decimal: { precision: 10, scale: 2 } },
   { key: 'stockUnit', label: 'Stock unit', group: 'Logistics', kind: 'text', nullable: false, requires: null, field: 'stockUnit', maxLength: 32 },
   { key: 'oversellAllowed', label: 'Oversell allowed', group: 'Logistics', kind: 'boolean', nullable: false, requires: null, field: 'oversellAllowed' },
+  { key: 'webshopPreorder', label: 'Webshop pre-order', group: 'Logistics', kind: 'boolean', nullable: false, requires: null, field: 'webshopPreorder' },
   { key: 'salesPriceBase', label: 'Regular price', group: 'Prices', kind: 'decimal', nullable: true, requires: 'inventory.prices', field: 'salesPriceBase', decimal: { precision: 12, scale: 4 } },
   { key: 'salePriceBase', label: 'Sale price', group: 'Prices', kind: 'decimal', nullable: true, requires: 'inventory.prices', field: 'salePriceBase', decimal: { precision: 12, scale: 4 } },
   { key: 'salesPriceTaxInclusive', label: 'Prices include tax', group: 'Prices', kind: 'boolean', nullable: false, requires: 'inventory.prices', field: 'salesPriceTaxInclusive' },

@@ -950,7 +950,10 @@ model Product {
 
   // Stock behaviour
   stockUnit       String      @default("pcs")       // display unit for stock levels, e.g. "pcs", "m", "kg"
-  oversellAllowed Boolean     @default(true)        // continue selling when out of stock
+  oversellAllowed Boolean     @default(true)        // continue selling when out of stock: orders in IMS (backorders), not the webshop
+  // The webshop sells a sold-out product (as a pre-order) only where this is set. Set by a person only (product form, CSV import, Edit by CSV): never by
+  // a connector or a sync, and never inherited by a variant or a kit component.
+  webshopPreorder Boolean     @default(false)
   // The webshop refuses a price of 0 unless this is set. Set by a person only (product form, CSV import, Edit by CSV): never by a connector or an order
   // import, and never inherited from a parent.
   soldFree        Boolean     @default(false)

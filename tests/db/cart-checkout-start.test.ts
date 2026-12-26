@@ -38,7 +38,7 @@ test('starting a checkout', { skip }, async (t) => {
     startCheckout({ cartId: more.cartId ?? b.id, owner: more.owner ?? b.owner, expectedTotal: total, expectedCurrency: more.currency ?? 'GBP', deps: deps(options), now: more.now ?? new Date(), clock: more.clock ?? (more.now && (() => more.now!)), ledger: more.ledger })
 
   const stocked = async (name: string, quantity: number, data: object = {}) => {
-    const id = await product(name, { salesPriceBase: '13.73', oversellAllowed: false, ...data })
+    const id = await product(name, { salesPriceBase: '13.73', ...data })
     await stock(id, quantity)
     return id
   }
@@ -229,8 +229,8 @@ test('starting a checkout', { skip }, async (t) => {
     }
   })
 
-  await t.test('a product that may not oversell and is short is refused', async () => {
-    const id = await stocked('short', 1, { oversellAllowed: false })
+  await t.test('a sold-out product with oversellAllowed true and no mark is out_of_stock', async () => {
+    const id = await stocked('short', 1, { oversellAllowed: true })
     const cart = await basket([{ productId: id, quantity: 2 }])
     const before = await rowCounts()
     const result = refused(await start(cart), 'out_of_stock')
@@ -238,12 +238,26 @@ test('starting a checkout', { skip }, async (t) => {
     assert.deepEqual(await rowCounts(), before)
   })
 
-  await t.test('a product that may oversell is never refused for stock, and still gets a hold', async () => {
-    const id = await stocked('oversell', 0, { oversellAllowed: true })
+  await t.test('with the mark it starts and gets a hold row', async () => {
+    const id = await stocked('preorder', 0, { webshopPreorder: true, oversellAllowed: false })
     const cart = await basket([{ productId: id, quantity: 2 }])
     started(await start(cart))
     assert.deepEqual((await checkouts(cart.id))[0]!.holds.map((hold) => [hold.productId, hold.quantity.toFixed()]), [[id, '2']])
     assert.equal(await available(id), '0', 'never below nothing')
+  })
+
+  await t.test('a marked product with stock is unchanged', async () => {
+    const { productId, cart } = await two('preorder-stocked', 5, { webshopPreorder: true })
+    started(await start(cart))
+    assert.deepEqual((await checkouts(cart.id))[0]!.holds.map((hold) => [hold.productId, hold.quantity.toFixed()]), [[productId, '2']])
+    assert.equal(await available(productId), '3')
+  })
+
+  await t.test('the mark is read in the transaction of the start, not from what was priced', async () => {
+    const id = await stocked('unmarked-meanwhile', 0, { webshopPreorder: true })
+    const cart = await basket([{ productId: id, quantity: 2 }])
+    const whilePricing = async () => { await db.product.update({ where: { id }, data: { webshopPreorder: false } }) }
+    assert.deepEqual(refused(await start(cart, TOTAL, { whilePricing }), 'out_of_stock').shortages, [{ productId: id, available: '0', lineIndexes: [0] }])
   })
 
   await t.test('another basket\'s live hold reduces what this one sees; an expired hold does not', async () => {
@@ -305,15 +319,30 @@ test('starting a checkout', { skip }, async (t) => {
     assert.deepEqual(refused(await start(other), 'out_of_stock').shortages, [{ productId: part, available: '2', lineIndexes: [0, 1] }])
   })
 
-  await t.test('a kit is refused for the component that may not oversell, never for the one that may', async () => {
-    const plenty = await stocked('may', 0, { oversellAllowed: true })
-    const scarce = await stocked('may-not', 1)
-    const set = await kit('mixed-set', [[plenty, '1'], [scarce, '1']], { salesPriceBase: '13.73' })
+  await t.test('a marked kit with a short component starts; the same component bought by itself without the mark in the same basket refuses', async () => {
+    const part = await stocked('short-part', 1)
+    const set = await kit('preorder-set', [[part, '2']], { salesPriceBase: '13.73', webshopPreorder: true })
+    const alone = await basket([{ productId: set, quantity: 2 }])
+    started(await start(alone))
+    assert.deepEqual((await checkouts(alone.id))[0]!.holds.map((hold) => [hold.productId, hold.quantity.toFixed()]), [[part, '4']])
+    await db.cartStockHold.deleteMany({ where: { productId: part } })
+    const both = await basket([{ productId: set, quantity: 1 }, { productId: part, quantity: 1 }])
+    // Only the line without the mark is named.
+    assert.deepEqual(refused(await start(both), 'out_of_stock').shortages, [{ productId: part, available: '1', lineIndexes: [1] }])
+  })
+
+  await t.test('a kit takes no mark from its components: every line needs its own', async () => {
+    const part = await stocked('marked-part', 0, { webshopPreorder: true })
+    const set = await kit('unmarked-set', [[part, '1']], { salesPriceBase: '13.73' })
     const cart = await basket([{ productId: set, quantity: 2 }])
-    assert.deepEqual(refused(await start(cart), 'out_of_stock').shortages, [{ productId: scarce, available: '1', lineIndexes: [0] }])
-    await stock(scarce, 2)
-    started(await start(cart))
-    assert.deepEqual((await checkouts(cart.id))[0]!.holds.map((hold) => hold.productId).sort(), [plenty, scarce].sort())
+    assert.deepEqual(refused(await start(cart), 'out_of_stock').shortages, [{ productId: part, available: '0', lineIndexes: [0] }])
+  })
+
+  await t.test('a variant takes no mark from its parent', async () => {
+    const parent = await product('marked-parent', { type: 'VARIABLE', webshopPreorder: true })
+    const variant = await stocked('unmarked-variant', 0, { type: 'VARIANT', parentId: parent })
+    const cart = await basket([{ productId: variant, quantity: 2 }])
+    assert.deepEqual(refused(await start(cart), 'out_of_stock').shortages, [{ productId: variant, available: '0', lineIndexes: [0] }])
   })
 
   await t.test('a product without stock keeping gets no hold and never blocks', async () => {
@@ -479,7 +508,7 @@ test('starting a checkout', { skip }, async (t) => {
 
   await t.test('a virtual line of a mixed basket holds nothing and is never short', async () => {
     const shipped = await stocked('mixed-shipped', 5)
-    const card = await product('mixed-card', { salesPriceBase: '13.73', oversellAllowed: false }) // no stock at all
+    const card = await product('mixed-card', { salesPriceBase: '13.73' }) // no stock at all
     const cart = await basket([{ productId: card, quantity: 2 }, { productId: shipped, quantity: 2 }])
     const quoted = await totalOf(cart, { virtual: [card] })
     assert.deepEqual(quoted.lines.map((line) => [line.productId, line.virtual]), [[card, true], [shipped, false]])
