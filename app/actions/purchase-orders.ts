@@ -225,6 +225,7 @@ import {
   PURCHASE_RETURN_KEY_REUSED_MESSAGE,
   PURCHASE_RETURN_TX_OPTIONS,
   RETURNABLE_PO_STATUSES,
+  repeatPurchaseReturnStockFollowUps,
   returnPurchaseOrderInTx,
   type ReturnLineInput,
 } from '@/lib/domain/purchasing/purchase-return'
@@ -3984,7 +3985,10 @@ export async function returnPurchaseOrder(
     const content = { poId: id, lines: returnLines.filter((rl) => rl.qtyReturned > 0), reason, notes, outcome: storedOutcome }
     if (idempotencyKey) {
       const earlier = await matchPurchaseReturnSubmit(db, idempotencyKey, content)
-      if (earlier === 'same') return { success: true }
+      if (earlier === 'same') {
+        await repeatPurchaseReturnStockFollowUps(db, idempotencyKey)
+        return { success: true }
+      }
       if (earlier === 'other') return { success: false, error: PURCHASE_RETURN_KEY_REUSED_MESSAGE }
     }
     const po = await db.purchaseOrder.findUnique({
@@ -4051,7 +4055,10 @@ export async function returnPurchaseOrder(
       e.code === 'P2002'
     ) {
       const earlier = await matchPurchaseReturnSubmit(db, idempotencyKey, { poId: id, lines: returnLines.filter((rl) => rl.qtyReturned > 0), reason, notes, outcome: storedOutcome })
-      if (earlier === 'same') return { success: true }
+      if (earlier === 'same') {
+        await repeatPurchaseReturnStockFollowUps(db, idempotencyKey)
+        return { success: true }
+      }
       if (earlier === 'other') return { success: false, error: PURCHASE_RETURN_KEY_REUSED_MESSAGE }
     }
     const message = toInventoryConstraintMessage(e, 'Failed to return purchase order stock.')
@@ -4084,15 +4091,18 @@ export async function convertReplacementToCredit(poId: string, returnId: string,
     )
     revalidatePath('/purchase-orders')
     revalidatePath(`/purchase-orders/${input.poId}`)
-    if (!done.converted) return { success: true }
-    await reportPurchaseFxVarianceNotQueued(input.poId, done.po.reference, done.billFx)
-    await logReturnCreditWarnings(done.po, done.credit)
-    // What is still coming changed, which the shop's stock figures follow.
+    if (done.converted) {
+      await reportPurchaseFxVarianceNotQueued(input.poId, done.po.reference, done.billFx)
+      await logReturnCreditWarnings(done.po, done.credit)
+    }
+    // What is still coming changed, which the shop's stock figures follow. A repeat asks again: the first request may have
+    // stopped before it did.
     try {
       await enqueueStockSync(done.productIds, 'IMS_CHANGE')
     } catch (syncError) {
       console.error(syncError)
     }
+    if (!done.converted) return { success: true }
     return { success: true, notice: returnCreditNotice(done.credit) ?? undefined }
   } catch (e) {
     if (e instanceof ReplacementConversionRefusal || e instanceof PendingDocumentDeletionError) return { success: false, error: e.message }

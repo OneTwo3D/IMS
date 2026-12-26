@@ -29,7 +29,7 @@ export class ReplacementConversionRefusal extends Error {
 
 export type ReplacementConversion =
   /** An earlier request had already converted this return: nothing was written. */
-  | { converted: false }
+  | { converted: false; productIds: string[] }
   | {
       converted: true
       po: { id: string; reference: string; currency: string }
@@ -74,7 +74,13 @@ export async function convertReplacementToCreditInTx(tx: Prisma.TransactionClien
     // A repeat of a request that succeeded: what it confirmed is what the rows hold as credited.
     const credited = rows.reduce((sum, row) => sum.add(row.qtyCancelled), toDecimal(0))
     if (credited.gt(0)) {
-      if (credited.eq(confirmed)) return { converted: false }
+      if (credited.eq(confirmed)) {
+        const lines = await tx.purchaseOrderLine.findMany({
+          where: { id: { in: rows.filter((row) => row.qtyCancelled.gt(0)).map((row) => row.poLineId) } },
+          select: { productId: true },
+        })
+        return { converted: false, productIds: [...new Set(lines.map((line) => line.productId))] }
+      }
       throw notWhatWasShown()
     }
     throw new ReplacementConversionRefusal('The replacement for this return has already arrived, so there is nothing to credit.')
