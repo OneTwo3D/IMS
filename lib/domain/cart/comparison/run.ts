@@ -112,6 +112,7 @@ export type ComparisonOptions = { kind: ComparisonKind; maxOrders: number; now: 
 
 /** A database or settings fault met through a port: ours, never a failed read of the shop. */
 export class OurFault extends Error {
+  override readonly name = 'OurFault'
   constructor() {
     super('our_fault')
   }
@@ -391,6 +392,7 @@ const rulesUnread = (facts: QuoteFacts) =>
 
 /** Thrown inside an order to leave it for a later run. 'shop': a read of the shop failed; 'source': one of the database or the settings. */
 class Retried extends Error {
+  override readonly name = 'Retried'
   constructor(readonly reason: Retry | 'not_found' | 'source' | 'shop') {
     super('retried')
   }

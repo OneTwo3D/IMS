@@ -2,6 +2,7 @@
 
 /** The rejection of `atMost` at its limit, to be told apart from a failure of `work`. */
 export class TooSlow extends Error {
+  override readonly name = 'TooSlow'
   constructor() { super('slow') }
 }
 

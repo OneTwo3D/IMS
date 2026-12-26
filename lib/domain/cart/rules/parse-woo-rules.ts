@@ -49,6 +49,7 @@ const KNOWN_TYPES = [
 ] as const
 
 class Refused extends Error {
+  override readonly name = 'Refused'
   constructor(readonly why: RuleRefusal) { super(why) }
 }
 function refuse(why: RuleRefusal): never { throw new Refused(why) }

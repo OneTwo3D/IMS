@@ -79,9 +79,11 @@
 - A paid webshop checkout can be made into one sales order in code: with its paid state, queued sales invoice and allocation in the shop's warehouses, and the payment recorded once it is captured. Checkouts with store credit or with money in question are left for staff. No route or job calls it.
 - Queueing a sales invoice no longer fails for a caller without a signed-in session.
 - A fee line of a webshop order counts as never shipping, as an imported one does, so the deferred revenue of an order of virtual goods with a fee is released.
+- This also holds for some imported orders: a fee line with a fee kind but no stored shop fee item id (orders imported between the two releases that added these) now counts as never shipping, which can release the deferred revenue still held on such an order.
 - The capture of a webshop payment judges the checkout and the order again after the provider answers: money in question or of a cancelled order is not captured, a flag set meanwhile is kept, a receipt is never written twice, and captured money that gets no receipt is flagged.
 - Completing a webshop checkout: the activity entry is written with the order, a later step that fails does not stop the others, a failure is retried after 5, 10, 20, 40 and 80 minutes, and one that cannot heal is flagged for staff at once.
 - A webshop order keeps its coupon codes and the warranty stamp as an imported order does, and its first sales invoice is dated the day of the payment and posts the coupon discount as an imported order's.
+- Webshop capture and invoice corrections: a capture that goes through takes an outdated flag off the checkout; a reason hidden by another flag is logged; an abandoned queued invoice no longer decides the shape of the next one; logs name an error by its name.
 - Editing a webshop order leaves its VAT as it was, as for any shop order: it no longer counts as made by hand because it has no link to WooCommerce. Only the address-and-notes edit of a draft that was joined to a shop order by hand changes besides: like the full edit, it now treats that order as made by hand and refuses to move its destination country.
 
 Docs: none — internal refactor moving sales order creation and invoice queueing into lib/domain/sales; no behaviour changes.

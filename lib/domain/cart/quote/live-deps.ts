@@ -50,6 +50,7 @@ export function liveCouponsSource(port: WooGetPort, maps: () => Promise<CouponId
 
 /** A duty or EU fee setting that is not stored, or cannot be used. `setting` is its name; its value is never repeated. */
 export class LiveSettingMissing extends Error {
+  override readonly name = 'LiveSettingMissing'
   constructor(readonly setting: string) {
     super(`${setting} is not stored, or cannot be used`)
   }

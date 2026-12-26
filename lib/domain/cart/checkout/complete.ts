@@ -72,6 +72,7 @@ type Row = Prisma.CartCheckoutGetPayload<object>
 
 /** Ends the transaction with an answer and nothing written, not even the customer it may have made. */
 class Refused extends Error {
+  override readonly name = 'Refused'
   constructor(readonly result: CompleteResult) { super('cart_completion_refused') }
 }
 
@@ -168,7 +169,8 @@ async function writeReceipt(tx: Prisma.TransactionClient, row: Row, baseCurrency
 /**
  * CAPTURES THE MONEY OF A COMPLETED CHECKOUT whose capture is pending; also for the recovery job. The receipt is written in the transaction that
  * records the capture. No answer leaves it pending, as the same capture may be asked again; a refusal is staff's. Money in question and the money of
- * a cancelled order are not taken. A code of HELD_FOR_STAFF, also one set while the provider was asked, is never replaced.
+ * a cancelled order are not taken. A capture with nothing to report takes an older flag off the checkout. A code of HELD_FOR_STAFF, also one set
+ * while the provider was asked, is never replaced: what it hides is logged, the code alone.
  */
 export async function captureCheckoutPayment(checkoutId: string, now: Date, options: CompleteOptions = {}): Promise<CaptureResult> {
   const row = await db.cartCheckout.findUnique({ where: { id: checkoutId } })
@@ -192,7 +194,8 @@ export async function captureCheckoutPayment(checkoutId: string, now: Date, opti
     return { result: 'pending', reason: error instanceof TooSlow ? 'timeout' : 'provider_error' }
   }
   const baseCurrency = await getBaseCurrencyCode()
-  return db.$transaction(async (tx): Promise<CaptureResult> => {
+  let hidden: string | null = null
+  const captured = await db.$transaction(async (tx): Promise<CaptureResult> => {
     // Order, basket, checkout, as an erasure takes them: any other way round the two deadlock.
     await lockSalesOrder(tx, orderId)
     if (row.cartId !== null) await lockCartForPayment(tx, row.cartId)
@@ -205,9 +208,13 @@ export async function captureCheckoutPayment(checkoutId: string, now: Date, opti
     else if (!toDecimal(answer.amount).eq(current.amountDue) || answer.currency !== current.currency) code = 'payment_mismatch'
     else code = await writeReceipt(tx, current, baseCurrency)
     const captureState = answer.ok ? 'captured' : 'failed'
-    await tx.cartCheckout.update({ where: { id: row.id }, data: { captureState, ...(code !== null && !isHeld(current) ? flagged(current, code, now) : {}) } })
+    const attention = code === null ? { needsAttentionAt: null, lastErrorCode: null } : flagged(current, code, now)
+    if (isHeld(current) && code !== null && code !== current.lastErrorCode) hidden = `${current.lastErrorCode}; also: ${code}`
+    await tx.cartCheckout.update({ where: { id: row.id }, data: { captureState, ...(isHeld(current) ? {} : attention) } })
     return { result: captureState }
   }, ORDER_TX_OPTIONS)
+  if (hidden !== null) console.error(`[cart] checkout ${row.id} stays flagged ${hidden}`)
+  return captured
 }
 
 /** The one transaction. */
@@ -290,12 +297,12 @@ function failureCode(error: unknown): string {
   return 'completion_failed'
 }
 
-/** For the log: the error's class and the database's code, which name no person. */
+/** For the log: the error's name and the database's code, which name no person. Not the class's name: a server build may shorten it. */
 function errorKind(error: unknown): string {
   if (!(error instanceof Error)) return typeof error
   const { code, meta } = error as { code?: unknown; meta?: { code?: unknown } }
   const codes = [code, meta?.code].filter((part): part is string => typeof part === 'string' && /^[A-Za-z0-9_]{1,20}$/.test(part))
-  return [error.constructor.name, ...codes].join(' ')
+  return [error.name, ...codes].join(' ')
 }
 
 /** Failures that no later try can heal: for staff from the first one. */

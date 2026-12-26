@@ -12,7 +12,9 @@ import { PAYMENT_STATES, type PaymentState } from './payment-states'
  * something other than production; every method asks that again on every call. What it remembers is kept in this process only: after a restart it
  * answers `start` anew, and `status` throws for a reference it no longer knows.
  */
-export class DummyPaymentRefusedError extends Error {}
+export class DummyPaymentRefusedError extends Error {
+  override readonly name = 'DummyPaymentRefusedError'
+}
 
 export const DUMMY_SECRET_KEY = 'cart_dummy_payment_secret'
 /** HMAC-SHA256 of the raw body under that secret, as 64 hex characters. */

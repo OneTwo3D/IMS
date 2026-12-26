@@ -96,7 +96,9 @@ export function buildCalcuratesBody(req: ShippingRequest): { ok: true; body: unk
 // --- The answer ---
 
 /** The whole answer cannot be used. */
-class Unreadable extends Error {}
+class Unreadable extends Error {
+  override readonly name = 'Unreadable'
+}
 
 type Obj = Record<string, unknown>
 const object = (value: unknown): Obj => {

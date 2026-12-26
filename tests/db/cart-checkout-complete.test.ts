@@ -174,6 +174,26 @@ test('completing a checkout', { skip }, async (t) => {
     assert.deepEqual(await capture(refused.id, answering({ ok: false, code: 'declined' })), { result: 'failed' })
   })
 
+  await t.test('a clean capture takes an old code and its flag off the checkout', async () => {
+    // Flagged while the order was cancelled; the order was opened again since.
+    const c = await uncaptured()
+    await db.cartCheckout.update({ where: { id: c.id }, data: { needsAttentionAt: new Date(), lastErrorCode: 'order_cancelled' } })
+    assert.deepEqual(await capture(c.id), { result: 'captured' })
+    assert.deepEqual(await flagOf(c.id), ['captured', null, null])
+    assert.equal(await receipts(c.order.id), 1)
+  })
+
+  await t.test('a second reason that a held code hides is logged, the code alone', async (tt) => {
+    const logged = tt.mock.method(console, 'error', () => {})
+    const c = await uncaptured()
+    const at = new Date('2026-12-01T00:00:00Z')
+    const flagged = () => db.cartCheckout.update({ where: { id: c.id }, data: { needsAttentionAt: at, lastErrorCode: 'duplicate_payment' } })
+    await db.salesOrder.update({ where: { id: c.order.id }, data: { paidAt: null } })
+    assert.deepEqual(await capture(c.id, answering(AS_ASKED, flagged)), { result: 'captured' })
+    assert.deepEqual(await flagOf(c.id), ['captured', 'duplicate_payment', at.getTime()])
+    assert.deepEqual(logged.mock.calls.map((call) => call.arguments), [[`[cart] checkout ${c.id} stays flagged duplicate_payment; also: paid_date_removed`]])
+  })
+
   await t.test('the provider stored on the checkout is asked, not the one the setting names', async () => {
     const before = process.env.IMS_INSTANCE_ROLE
     process.env.IMS_INSTANCE_ROLE = 'stage'
@@ -361,8 +381,11 @@ test('completing a checkout', { skip }, async (t) => {
   }
   const entries = (orderId: string) => db.activityLog.count({ where: { entityId: orderId, action: 'created' } })
 
+  /** What was logged, one line each. */
+  const linesOf = (logged: { mock: { calls: { arguments: unknown[] }[] } }) => logged.mock.calls.map((call) => call.arguments.join(' '))
+
   await t.test('a step that fails after the commit costs neither the order, its entry, nor the other steps', async (tt) => {
-    tt.mock.method(console, 'error', () => {})
+    const logged = tt.mock.method(console, 'error', () => {})
     const uncapturable = await paid({ products: [await item()] })
     await failingInserts('payments', async () => {
       const result = await complete(uncapturable.id)
@@ -380,6 +403,11 @@ test('completing a checkout', { skip }, async (t) => {
       // The holds are left to lapse.
       assert.deepEqual([checkout.captureState, checkout.holds.length, await entries(result.orderId), (await orderOf(unallocatable.id)).allocations.length], ['captured', 1, 1, 0])
     })
+    // One line for the step that threw; an allocation that fails is recorded by the allocation itself.
+    const made = async (checkoutId: string) => (await row(checkoutId)).salesOrderId!
+    const lines = linesOf(logged).filter((line) => line.startsWith('[cart]'))
+    assert.equal(lines.length, 1, JSON.stringify(lines))
+    assert.match(lines[0]!, new RegExp(`^\\[cart\\] checkout ${uncapturable.id}: order ${await made(uncapturable.id)} was made, its capture failed: PrismaClient\\w+Error`))
   })
 
   await t.test('allocating a completed order again changes nothing', async () => {
@@ -399,7 +427,7 @@ test('completing a checkout', { skip }, async (t) => {
   })
 
   await t.test('what no retry can heal is flagged at once, and keeps its first instant', async (tt) => {
-    tt.mock.method(console, 'error', () => {})
+    const logged = tt.mock.method(console, 'error', () => {})
     const erasedCustomer = await db.customer.create({ data: { firstName: 'Gone', lastName: 'Person', email: email(), gdprAnonymisedAt: new Date() }, select: { id: true } })
     customers.push(erasedCustomer.id)
     const erased = await paid({ products: [await item()], input: { customer: { kind: 'customer', customerId: erasedCustomer.id } } })
@@ -414,20 +442,35 @@ test('completing a checkout', { skip }, async (t) => {
       }
     }
     assert.deepEqual(await written(), rows)
+    const line = (id: string, code: string, kind: string) => `[cart] checkout ${id} was not completed: ${code} (${kind})`
+    const [gone, garbled] = [line(erased.id, 'customer_erased', 'CustomerAnonymisedError'), line(unreadable.id, 'frozen_input_unreadable', 'UnreadableInput')]
+    assert.deepEqual(linesOf(logged), [gone, gone, garbled, garbled])
   })
 
   await t.test('the backoff ends at 80 minutes', async (tt) => {
-    tt.mock.method(console, 'error', () => {})
+    const logged = tt.mock.method(console, 'error', () => {})
+    const expected: string[] = []
     for (const [attempts, minutes] of [[2, 20], [3, 40], [4, 80], [9, 80]] as const) {
       const c = await paid({ products: [await item()] }, { completeAttempts: attempts, frozenInput: {} })
       const now = new Date()
       await completeCheckout(c.id, now, { provider: null })
       assert.equal((await row(c.id)).nextAttemptAt!.getTime() - now.getTime(), minutes * 60_000)
+      expected.push(`[cart] checkout ${c.id} was not completed: frozen_input_unreadable (UnreadableInput)`)
     }
+    assert.deepEqual(linesOf(logged), expected)
+  })
+
+  await t.test('the log names an error by its name, not by its class, which a build may shorten', async (tt) => {
+    const logged = tt.mock.method(console, 'error', () => {})
+    const c = await paid({ products: [await item()] })
+    const unnamed = { ...provider(), get id(): string { throw Object.assign(new Error('of Quillfeather'), { name: 'ProviderBroke' }) } } as unknown as PaymentProvider
+    assert.equal((await completeCheckout(c.id, new Date(), { provider: unnamed })).ok, false)
+    assert.deepEqual(linesOf(logged), [`[cart] checkout ${c.id} was not completed: completion_failed (ProviderBroke)`])
   })
 
   await t.test('an input that changed between the read and the locks is not made into an order', async (tt) => {
-    tt.mock.method(console, 'error', () => {})
+    const logged = tt.mock.method(console, 'error', () => {})
+    const expected: string[] = []
     const [one, other] = await Promise.all([1, 2].map(() => db.customer.create({ data: { firstName: 'Known', lastName: 'Person', email: email() }, select: { id: true } })))
     customers.push(one!.id, other!.id)
     for (const change of ['e-mail', 'customer'] as const) {
@@ -449,7 +492,9 @@ test('completing a checkout', { skip }, async (t) => {
       assert.equal((await completing!).ok, false, change)
       assert.deepEqual([(await row(c.id)).status, (await row(c.id)).lastErrorCode], ['PAID', 'completion_failed'], change)
       assert.deepEqual(await written(), rows, change)
+      expected.push(`[cart] checkout ${c.id} was not completed: completion_failed (Error)`)
     }
+    assert.deepEqual(linesOf(logged), expected)
   })
 
   await t.test('not found, not paid, and a completed checkout whose order is gone', async () => {
@@ -539,7 +584,12 @@ test('completing a checkout', { skip }, async (t) => {
     await completed(services.id)
     await completed(goods.id)
     await completed(withFee.id)
-    const ids = [(await orderOf(services.id)).id, (await orderOf(goods.id)).id, (await orderOf(withFee.id)).id]
+    const imported = await paid({ products: [virtual], input: { shippingOptionId: null } })
+    await completed(imported.id)
+    const ids = [(await orderOf(services.id)).id, (await orderOf(goods.id)).id, (await orderOf(withFee.id)).id, (await orderOf(imported.id)).id]
+    // An IMPORTED order's fee line from before the shop's fee item id was stored: a fee kind, and no fee item id.
+    await db.shoppingOrderLink.create({ data: { orderId: ids[3]!, connector: 'woocommerce', externalOrderId: ids[3]!, externalOrderNumber: ids[3]! } })
+    await db.salesOrderLine.create({ data: { orderId: ids[3]!, sku: '', description: 'EU Customs Fee', wclcFeeKind: 'uhf', qty: 1, unitPriceForeign: 1, unitPriceBase: 1, totalForeign: 1, totalBase: 1, taxForeign: 0, taxBase: 0 } })
     // The fee line as the mapping writes one: no product and no shop fee item.
     await db.salesOrderLine.create({ data: { orderId: ids[2]!, sku: '', description: 'fee', wclcFeeKind: 'duty_fee', qty: 1, unitPriceForeign: 1, unitPriceBase: 1, totalForeign: 1, totalBase: 1, taxForeign: 0, taxBase: 0 } })
     // What the nightly batch and marking the order shipped leave behind.
@@ -548,7 +598,8 @@ test('completing a checkout', { skip }, async (t) => {
       await db.$transaction((tx) => recordNoShipmentReleases(tx, 1000))
       return Promise.all(ids.map((orderId) => db.shipment.count({ where: { orderId, releaseOnly: true } })))
     }
-    assert.deepEqual(await released(), [1, 0, 1])
-    assert.deepEqual(await released(), [1, 0, 1])
+    assert.deepEqual(await released(), [1, 0, 1, 1])
+    assert.deepEqual(await released(), [1, 0, 1, 1])
+    await db.shoppingOrderLink.deleteMany({ where: { orderId: ids[3]! } })
   })
 })

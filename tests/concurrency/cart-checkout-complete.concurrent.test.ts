@@ -10,7 +10,8 @@ import { completionShop } from '../helpers/cart-completion-world'
  *  1. five completions of one checkout make one order, one receipt and one queued invoice;
  *  2. five captures of one completed checkout make one receipt;
  *  3. completion and erasure of the person at once never leave a paid checkout that has neither an order nor the person's data;
- *  4. a capture takes the order's and the basket's rows before the checkout's, as the erasure does, so the two cannot deadlock.
+ *  4. a capture takes the order's and the basket's rows before the checkout's, as the erasure does, so the two cannot deadlock;
+ *  5. a completion takes the customer's row before the basket's and the checkout's.
  */
 
 const SKIP = { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' && 'set RUN_DB_CONCURRENCY_TESTS=1' } as const
@@ -88,6 +89,28 @@ test('completing checkouts at once', SKIP, async (t) => {
       assert.equal((await db.cartCheckout.findUniqueOrThrow({ where: { id: c.id } })).captureState, 'captured')
       assert.equal(await db.payment.count({ where: { orderId: result.orderId } }), held === 'order' ? 1 : 0)
     }
+  })
+
+  await t.test('a completion waits for a holder of the customer before it takes the basket or the checkout', async () => {
+    // The holder is an erasure: customer, basket, checkout. A completion that took either row first could deadlock with it.
+    const customer = await db.customer.create({ data: { firstName: 'Zebediah', lastName: 'Quillfeather', email: email() }, select: { id: true } })
+    customers.push(customer.id)
+    const c = await paid({ products: [p], input: { customer: { kind: 'customer', customerId: customer.id } } })
+    let completing: ReturnType<typeof completeCheckout> | undefined
+    await db.$transaction(async (holder) => {
+      await holder.$queryRaw`SELECT "id" FROM "customers" WHERE "id" = ${customer.id} FOR UPDATE`
+      completing = completeCheckout(c.id, new Date(), { provider: provider() })
+      for (let tries = 0; ; tries++) {
+        const [row] = await db.$queryRaw<{ waiting: number }[]>`SELECT count(*)::int AS "waiting" FROM pg_stat_activity WHERE "datname" = current_database() AND "wait_event_type" = 'Lock'`
+        if (row!.waiting > 0) break
+        assert.ok(tries < 200, 'the completion never waited for the customer')
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      await holder.$queryRaw`SELECT "id" FROM "carts" WHERE "id" = ${c.cart.id} FOR UPDATE NOWAIT`
+      await holder.$queryRaw`SELECT "id" FROM "cart_checkouts" WHERE "id" = ${c.id} FOR UPDATE NOWAIT`
+    }, { timeout: 20_000 })
+    const completed = await completing!
+    assert.ok(completed.ok, JSON.stringify(completed))
   })
 
   await t.test('erasure and completion at once: an order, or a refused erasure with everything kept', async () => {

@@ -16,7 +16,7 @@ import { postingIsOwed, reportPostingNotQueued } from '@/lib/domain/accounting/e
 import { recordAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { accountingPayloadKey } from '@/lib/accounting/payload-key'
 import { rateBinding, resolveSalesLineTaxType } from '@/lib/accounting/reverse-charge'
-import { COUPON_DISCOUNT_PAYLOAD_KEY, orderTakesCouponDiscountShape, payloadHasCouponDiscountShape, readCouponDiscountShapeEffective, resolveOrderCouponShape } from '@/lib/domain/accounting/coupon-discount-shape'
+import { COUPON_DISCOUNT_PAYLOAD_KEY, isAbandonedInvoiceRow, orderTakesCouponDiscountShape, payloadHasCouponDiscountShape, readCouponDiscountShapeEffective, resolveOrderCouponShape } from '@/lib/domain/accounting/coupon-discount-shape'
 import { multiComponentTaxRateNames } from '@/lib/accounting/multi-component-warning'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { isStoredUntaxedFee } from '@/lib/domain/accounting/eu-vat-treatment'
@@ -26,6 +26,7 @@ import { loadExportOrderZeroRate } from '@/lib/tax/export-order-zero-rate'
 import { NO_TAX_TYPE, connectorEmitsDiscount, connectorEmitsShipping, droppedExtraMapping, findSalesDocumentTaxTypeProblems, isNoTaxType } from '@/lib/domain/accounting/sales-document-tax-types'
 import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
+import { LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
 import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
 import { isManualOrder } from '@/lib/domain/sales/manual-order'
 import { refreshedDiscountSplit } from '@/lib/domain/sales/discount-tax-split-codes'
@@ -265,11 +266,13 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   // The same rule as the importer's, decided when the invoice is first queued; a later build reads back what was decided.
   let couponShaped = updateCouponShape?.shape === 'new'
   if (firstWebshopInvoice) {
-    const queued = await reader.accountingSyncLog.findFirst({
+    // The oldest row that was not abandoned: an abandoned one says nothing of the document that will stand.
+    const rows = await reader.accountingSyncLog.findMany({
       where: { type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: so.id },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      select: { payload: true },
+      select: { ...LEDGER_STANDING_SELECT, payload: true },
     })
+    const queued = rows.find((row) => !isAbandonedInvoiceRow(row))
     couponShaped = queued
       ? payloadHasCouponDiscountShape(queued.payload)
       : orderTakesCouponDiscountShape({

@@ -160,6 +160,7 @@ const shopOnly = <T>(read: Promise<T>): Promise<T> => read.catch((error: unknown
 const ours = <T>(read: Promise<T>): Promise<T> => read.catch(() => { throw new OurFault() })
 
 class NotRead extends Error {
+  override readonly name = 'NotRead'
   constructor(readonly code: string) {
     super('not_read')
   }

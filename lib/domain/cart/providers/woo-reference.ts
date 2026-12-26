@@ -62,6 +62,7 @@ const CURRENCY_META = '_coupon_currency_data'
 const DECIMAL_RE = /^\d+(\.\d+)?$/
 
 class Unsupported extends Error {
+  override readonly name = 'Unsupported'
   constructor(readonly why: UnsupportedCouponWhy = 'other') { super(why) }
 }
 function unsupported(why?: UnsupportedCouponWhy): never { throw new Unsupported(why) }

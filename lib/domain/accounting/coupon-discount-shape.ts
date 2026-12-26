@@ -158,6 +158,15 @@ export function clampCouponDiscountAmount(stored: { toString(): string } | numbe
 
 type ShapeRowReader = Pick<typeof db, 'accountingSyncLog' | 'shoppingSyncLog'>
 
+/** Whether an invoice create row is abandoned work, which does not decide the order's shape (see "WHICH ROWS COUNT" above). */
+export function isAbandonedInvoiceRow(row: Parameters<typeof ledgerStanding>[0]): boolean {
+  const state = ledgerStanding(row)
+  // Never stood in the ledger, or an operator settled it as not posted.
+  if (state === 'PROVEN_NOT_POSTED' || state === 'SHADOW_NOT_SENT_BY_IMS' || state === 'ASSERTED_NOT_POSTED') return true
+  // Cancelled, and it names no document: superseded or abandoned.
+  return row.status === 'CANCELLED' && (row.externalTransactionId ?? '').trim() === ''
+}
+
 export type OrderCouponShape =
   /** The order's invoice (posted, queued or held) is in the new shape; `discountAccountCode` is the account it posts its coupon discount on. */
   | { shape: 'new'; discountAccountCode: string }
@@ -202,11 +211,7 @@ export async function resolveOrderCouponShape(client: ShapeRowReader, orderId: s
   const standing: Array<{ id: string; stamped: boolean; account: string | null; where: string }> = []
   for (const row of rows) {
     const asLedger = { status: row.status, externalTransactionId: row.externalTransactionId, abandonedBeforeRemoteCall: row.abandonedBeforeRemoteCall, settlementBasis: row.settlementBasis }
-    const state = ledgerStanding(asLedger)
-    // Abandoned work: never stood in the ledger, or an operator settled it as not posted.
-    if (state === 'PROVEN_NOT_POSTED' || state === 'SHADOW_NOT_SENT_BY_IMS' || state === 'ASSERTED_NOT_POSTED') continue
-    // Cancelled, and it names no document: superseded or abandoned.
-    if (asLedger.status === 'CANCELLED' && (asLedger.externalTransactionId ?? '').trim() === '') continue
+    if (isAbandonedInvoiceRow(asLedger)) continue
     const payload = isRecord(row.payload) ? row.payload : {}
     const account = typeof payload.discountAccountCode === 'string' && payload.discountAccountCode.trim() !== '' ? payload.discountAccountCode.trim() : null
     standing.push({ id: row.id, stamped: payloadHasCouponDiscountShape(payload), account, where: `sync row ${row.id} (${asLedger.status})` })

@@ -24,6 +24,7 @@ const SHAPE_SETTINGS = ['xero_coupon_discount_account_enabled', 'xero_coupon_dis
 // Paid a minute before midnight in London (summer time) at the end of a month, made into an order after it.
 const PAID_AT = new Date('2026-09-30T22:59:00.000Z')
 const COMPLETED_AT = new Date('2026-09-30T23:10:00.000Z')
+const WC_RATE = 812_000 + Math.floor(Math.random() * 1000)
 
 test('the order and invoice of a webshop checkout with a coupon are those of an imported order', { skip }, async (t) => {
   const world = await completionShop()
@@ -37,6 +38,7 @@ test('the order and invoice of a webshop checkout with a coupon are those of an 
   t.after(async () => {
     await db.shoppingSyncLog.deleteMany({ where: { entityId: { in: imported } } })
     await db.shoppingOrderLink.deleteMany({ where: { orderId: { in: imported } } })
+    await db.shoppingTaxRateMapping.deleteMany({ where: { externalTaxRateId: String(WC_RATE) } })
     await world.cleanUp()
     await db.setting.deleteMany({ where: { key: { in: SHAPE_SETTINGS } } })
     if (before.length > 0) await db.setting.createMany({ data: before.map(({ key, value }) => ({ key, value })) })
@@ -108,6 +110,75 @@ test('the order and invoice of a webshop checkout with a coupon are those of an 
       assert.equal((await invoices(webshop)).length, 1)
     })
   }
+
+  await t.test('an invoice row that was abandoned does not decide the shape', async () => {
+    await settings(true)
+    const { webshop } = await both('10')
+    assert.equal((await invoiceColumns(webshop))[1], true)
+    // Cancelled and naming no document: the invoice is made anew, under the rules as they are now.
+    await db.accountingSyncLog.updateMany({ where: { referenceId: webshop, type: 'SALES_INVOICE' }, data: { status: 'CANCELLED' } })
+    await settings(false)
+    await queueSalesInvoiceForOrder(webshop)
+    const rows = await db.accountingSyncLog.findMany({ where: { referenceId: webshop, type: 'SALES_INVOICE' }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] })
+    assert.deepEqual(rows.map((r) => (r.payload as unknown as Payload)._couponDiscountToAccount ?? false), [true, false])
+  })
+
+  /** Two lines with VAT at 20% and shipping with VAT, delivered in Britain, bought both ways. */
+  async function domestic() {
+    const [a, b] = [await item('20.00'), await item('10.00')]
+    const skus = (await db.product.findMany({ where: { id: { in: [a.id, b.id] } }, select: { id: true, sku: true } })).reduce((map, p) => map.set(p.id, p.sku), new Map<string, string>())
+    const address = email()
+    const c = await paid({ products: [{ ...a, quantity: 1 }, { ...b, quantity: 2 }], coupon: true, shippingNet: '5.00' }, { address, paidAt: PAID_AT })
+    const result = await completeCheckout(c.id, COMPLETED_AT, { provider: null })
+    assert.ok(result.ok, JSON.stringify(result))
+
+    const wcId = 700_000_000 + Math.floor(Math.random() * 90_000_000)
+    const at = PAID_AT.toISOString().slice(0, 19)
+    const address_ = { first_name: 'Ada', last_name: 'Test', email: address, country: 'GB', postcode: 'CB1 1AA' }
+    const taxed = (total: string, subtotal: string) => [{ id: WC_RATE, total, subtotal }]
+    const goods = (id: number, sku: string, quantity: number) => ({
+      id, name: 'Item', product_id: 1, variation_id: 0, quantity, subtotal: '20.00', subtotal_tax: '4.00', total: '18.00', total_tax: '3.60', sku, price: 18 / quantity, taxes: taxed('3.6', '4'), meta_data: [],
+    })
+    const answer = await importWcOrder({
+      id: wcId, number: String(wcId), status: 'processing', currency: 'GBP', total: '49.20', total_tax: '8.20', discount_total: '4.00', discount_tax: '0.80',
+      shipping_total: '5.00', shipping_tax: '1.00', cart_tax: '7.20', prices_include_tax: false, date_created_gmt: at, date_modified_gmt: at, date_paid_gmt: at, customer_id: 0,
+      billing: address_, shipping: address_, payment_method: 'x', payment_method_title: 'X',
+      meta_data: [{ key: '_wcpdf_invoice_number', value: `T-${wcId}` }], fee_lines: [], refunds: [],
+      tax_lines: [{ id: 1, rate_id: WC_RATE, rate_code: 'GB-VAT-1', label: 'VAT', compound: false, tax_total: '7.20', shipping_tax_total: '1.00', rate_percent: 20 }],
+      shipping_lines: [{ id: wcId + 3, method_title: 'Standard delivery', method_id: 'flat_rate', total: '5.00', total_tax: '1.00', taxes: taxed('1', '1') }],
+      coupon_lines: [{ id: wcId + 4, code: 'x', discount: '4.00', discount_tax: '0.80', meta_data: [{ id: 1, key: 'coupon_info', value: JSON.stringify([1, 'x', 'percent', 10]) }] }],
+      line_items: [goods(wcId + 1, skus.get(a.id)!, 1), goods(wcId + 2, skus.get(b.id)!, 2)],
+    } as unknown as WcFullOrder, { createAdmission: 'preauthorised-by-status-query' } as never)
+    assert.equal(answer.success, true, JSON.stringify(answer))
+    const link = await db.shoppingOrderLink.findFirstOrThrow({ where: { externalOrderId: String(wcId) }, select: { orderId: true } })
+    imported.push(link.orderId)
+    return { webshop: result.orderId, shopOrder: link.orderId }
+  }
+
+  const vatColumns = async (orderId: string) => {
+    const order = await db.salesOrder.findUniqueOrThrow({ where: { id: orderId }, include: { lines: { orderBy: { totalForeign: 'asc' } } } })
+    return [order.taxForeign.toFixed(2), order.shippingForeign.toFixed(2), order.totalForeign.toFixed(2), order.lines.map((l) => [l.totalForeign.toFixed(2), l.taxForeign.toFixed(2), l.discountAmount.toFixed(2), l.taxRateId])]
+  }
+
+  await t.test('a domestic order with VAT and two lines: the same amounts and the same invoice, with the split leaving the VAT as it was', async () => {
+    const rateId = shop.made.rates[0]!
+    await db.taxRate.update({ where: { id: rateId }, data: { accountingTaxType: 'OUTPUT2' } })
+    await db.shoppingTaxRateMapping.create({ data: { connector: 'woocommerce', externalTaxRateId: String(WC_RATE), externalName: 'GB VAT', externalCountry: 'GB', externalRatePct: 20, taxRateId: rateId } })
+    const made: unknown[] = []
+    for (const on of [true, false]) {
+      await settings(on)
+      const { webshop, shopOrder } = await domestic()
+      assert.deepEqual(await vatColumns(webshop), await vatColumns(shopOrder), `switch ${on}`)
+      assert.deepEqual((await vatColumns(webshop)).slice(0, 3), ['8.20', '5.00', '49.20'])
+      const [web, shopInvoice] = [await invoiceColumns(webshop), await invoiceColumns(shopOrder)]
+      assert.deepEqual(web, shopInvoice, `switch ${on}`)
+      assert.equal(web[1], on)
+      const [payload] = await invoices(webshop)
+      made.push([payload!.lines.map((l) => [l.quantity, l.unitAmount, l.discountAmount, l.taxAmount, l.taxType]), (payload as unknown as Record<string, unknown>).shippingAmount, (payload as unknown as Record<string, unknown>).shippingTaxType])
+    }
+    // With the discount on its own account the lines and the shipping are what they are netted: the same VAT codes and amounts.
+    assert.deepEqual(made[0], made[1])
+  })
 
   await t.test('a warranty coupon marks the line it makes free and keeps the invoice netted', async () => {
     await settings(true, 'x')
