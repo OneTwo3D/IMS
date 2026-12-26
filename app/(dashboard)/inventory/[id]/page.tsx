@@ -135,7 +135,7 @@ export default async function ProductDetailPage({
     ['Weight', product.weight != null ? String(product.weight) : dash],
     ['Dimensions (W x H x D cm)', dims.some((d) => d != null) ? dims.map((d) => d ?? '?').join(' x ') : dash],
     ['Oversell allowed', product.oversellAllowed ? 'Yes' : 'No'],
-    ['Sold free of charge', product.soldFree ? 'Yes' : 'No'],
+    ['Sold free of charge', canSeeStockValue ? (product.soldFree ? 'Yes' : 'No') : dash],
     ['Lead time', `${product.leadTimeDays ?? product.observedLeadTimeDays ?? 14} days`],
   ]
 

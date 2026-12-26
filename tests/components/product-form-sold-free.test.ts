@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test, { mock } from 'node:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -45,4 +46,9 @@ test('without the price permission the box cannot be changed and nothing is post
 
 test('a variable product has no box: its variants have their own', async () => {
   assert.equal(box(await render({ type: 'VARIABLE' })), '')
+})
+
+test('the product page shows the mark as it shows the prices: to people with the price permission only', () => {
+  const page = readFileSync('app/(dashboard)/inventory/[id]/page.tsx', 'utf8')
+  assert.match(page, /\['Sold free of charge', canSeeStockValue \? \(product\.soldFree \? 'Yes' : 'No'\) : dash\]/)
 })

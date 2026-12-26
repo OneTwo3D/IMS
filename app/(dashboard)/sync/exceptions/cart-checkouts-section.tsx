@@ -39,14 +39,14 @@ export const dealtWithText = (status: string) =>
 /**
  * Webshop checkouts IMS could not finish by itself. The server says which actions a row has; this only shows them. No name, e-mail or address.
  */
-export function CartCheckoutsSection({ data }: { data: CartCheckoutPage }) {
+export function CartCheckoutsSection({ data, initialNotice = '' }: { data: CartCheckoutPage; initialNotice?: string }) {
   const { rows, total, page, pageSize } = data
   const router = useRouter()
   const formatDateTime = useFormatDateTime()
   const { promptReauth, stepUpDialog } = useStepUpReauth()
   const [isPending, startTransition] = useTransition()
   const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
+  const [notice, setNotice] = useState(initialNotice)
   const [asked, setAsked] = useState<Asked | null>(null)
   const [reason, setReason] = useState('')
 

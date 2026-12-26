@@ -1502,6 +1502,13 @@ test('a price of 0 that was in force at the order is price evidence without the 
   assert.deepEqual(verdictOf(only(h.rows)), ['PASS_INPUT_CHANGED', 'price_changed', null])
 })
 
+test('a changed input of an order that is left out for the missing mark is still named', async () => {
+  const order = freeOrder({ line_items: [{ subtotal: '0.00', total: '0.00', product_id: 1, quantity: 1 }, { subtotal: '80.00', total: '80.00', product_id: 2, quantity: 1 }], total: '102.00', total_tax: '17.00' })
+  const h = harness({ orders: [order], products: [...zeroProduct(false), productRow('p2')], ports: { pricesInForce: earlier('80', {}, 'p2') } })
+  await h.run()
+  assert.deepEqual(verdictOf(only(h.rows)), ['SKIPPED', 'price_changed', 'unmarked_free_product'])
+})
+
 test('a REPLAY takes the recorded price of 0 as sold', async () => {
   const h = harness({ orders: [freeOrder()], products: zeroProduct(false) })
   await h.run({ kind: 'REPLAY', selection: { from: new Date('2026-12-01'), to: NOW, regions: [] } })

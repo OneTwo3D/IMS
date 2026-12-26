@@ -504,11 +504,11 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
     } else if (hasCsvValue(row, 'preferredSupplierId', 'preferredsupplierid', 'preferredSupplierName', 'preferredsuppliername', 'supplier')) {
       preferredSupplierId = null
     }
-    // "Sold free of charge": only a cell that reads as yes or no changes it. An unreadable one is reported and leaves the stored value.
+    // "Sold free of charge": only a cell that reads as yes or no sets it. An unreadable one is reported: a stored value stays, a new product is not marked.
     const soldFreeRaw = readCsvValue(row, 'soldFree', 'soldfree').trim()
     const soldFree = /^(?:1|true|yes|y)$/i.test(soldFreeRaw) ? true : /^(?:0|false|no|n)$/i.test(soldFreeRaw) ? false : undefined
     if (soldFreeRaw && soldFree === undefined) {
-      result.errors.push(`Row ${lineNum} (${sku}): soldFree "${soldFreeRaw}" is not TRUE or FALSE — left unchanged`)
+      result.errors.push(`Row ${lineNum} (${sku}): soldFree "${soldFreeRaw}" is not TRUE or FALSE — ${existingProduct ? 'left unchanged' : 'not marked'}`)
     }
     const preferredSupplierLocked = hasCsvValue(row, 'preferredSupplierLocked', 'preferredsupplierlocked')
       ? parseCsvBoolean(readCsvValue(row, 'preferredSupplierLocked', 'preferredsupplierlocked'))

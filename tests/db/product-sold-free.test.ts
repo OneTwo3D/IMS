@@ -135,6 +135,15 @@ test('the mark "sold free of charge"', { skip }, async (t) => {
     await csv(`sku,soldfree\n${product.sku},no`)
     assert.equal(await stored(product.id), false)
 
+    // A new row has nothing to leave unchanged: it is made unmarked, and the report says so.
+    for (const mode of ['preview', 'execute']) {
+      const unreadable = `${RUN}-C2`
+      const result = await csv(`sku,name,soldFree\n${unreadable},${unreadable},maybe`, mode)
+      assert.match((result.errors ?? []).join('\n'), /soldFree "maybe" is not TRUE or FALSE — not marked/, mode)
+      assert.doesNotMatch((result.errors ?? []).join('\n'), /left unchanged/, mode)
+    }
+    assert.equal((await db.product.findUniqueOrThrow({ where: { sku: `${RUN}-C2` } })).soldFree, false)
+
     const created = `${RUN}-C1`
     await csv(`sku,name,soldFree\n${created},${created},yes`)
     assert.equal((await db.product.findUniqueOrThrow({ where: { sku: created } })).soldFree, true)

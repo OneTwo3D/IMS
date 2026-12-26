@@ -835,5 +835,11 @@ test('the page says which EU fee settings a quote with Calcurates uses', async (
 
 test('a product refused for a price of 0 is named with what would let it be sold', async () => {
   const html = await resultView({ ...incomplete, reasons: ['product_unavailable'], trace: [{ step: 1, code: 'line_refused', detail: { productId: 'p9', why: 'zero_price' } }] }, { labels: { p9: 'SKU-9 Gadget' } })
-  assert.match(html, /Affected: SKU-9 Gadget\. A product with a price of 0 is refused unless it is marked as sold free of charge\./)
+  assert.match(html, /Affected: SKU-9 Gadget\. A product with a price of 0 is refused unless it is marked as sold free of charge: SKU-9 Gadget\./)
+})
+
+test('of several refused products, those refused for a price of 0 are named', async () => {
+  const trace = [{ step: 1, code: 'line_refused', detail: { productId: 'p8', why: 'not_sellable' } }, { step: 1, code: 'line_refused', detail: { productId: 'p9', why: 'zero_price' } }]
+  const html = await resultView({ ...incomplete, reasons: ['product_unavailable'], trace }, { labels: { p8: 'SKU-8 Widget', p9: 'SKU-9 Gadget' } })
+  assert.match(html, /Affected: SKU-8 Widget, SKU-9 Gadget\. A product with a price of 0 is refused unless it is marked as sold free of charge: SKU-9 Gadget\./)
 })

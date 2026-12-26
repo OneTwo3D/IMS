@@ -166,12 +166,11 @@ function pointedAt(reason: string, details: ReasonDetail[]): string {
 /** A reason as a sentence; an unavailable product is named from the lines the trace says were left out. */
 export function reasonSentence(reason: string, trace: QuoteTraceEntry[], labels: Record<string, string>, details: ReasonDetail[] = []): string {
   if (reason !== 'product_unavailable') return `${reasonText(reason)}${pointedAt(reason, details)}`
-  const refused = trace.filter((entry) => entry.code === 'line_refused').map((entry) => String(entry.detail.productId))
-  const names = [...new Set(refused)].map((id) => labels[id] ?? id)
-  const free = trace.some((entry) => entry.code === 'line_refused' && entry.detail.why === 'zero_price')
-    ? ' A product with a price of 0 is refused unless it is marked as sold free of charge.'
-    : ''
-  return `${reasonText(reason)}${names.length === 0 ? '' : ` Affected: ${names.join(', ')}.`}${free}`
+  const refused = trace.filter((entry) => entry.code === 'line_refused')
+  const namesOf = (entries: QuoteTraceEntry[]) => [...new Set(entries.map((entry) => String(entry.detail.productId)))].map((id) => labels[id] ?? id).join(', ')
+  const zero = namesOf(refused.filter((entry) => entry.detail.why === 'zero_price'))
+  const free = zero ? ` A product with a price of 0 is refused unless it is marked as sold free of charge: ${zero}.` : ''
+  return `${reasonText(reason)}${refused.length === 0 ? '' : ` Affected: ${namesOf(refused)}.`}${free}`
 }
 
 /** Which discounts of the lines are unknown, because what gives them was not read or could not be used: 0.00 would be a guess. */

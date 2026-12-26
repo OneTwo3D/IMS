@@ -5,17 +5,6 @@ import { renderToStaticMarkup } from 'react-dom/server'
 
 // The section "Webshop checkouts to check" on Sync > Exceptions: what is shown, and only the buttons the server offers.
 
-// What the component holds after an action cannot be reached by a static render: a test seeds the notice it starts with.
-let seededNotice = ''
-let texts = 0
-const { useState, useTransition } = React
-mock.module('react', {
-  defaultExport: React,
-  namedExports: {
-    useState: (initial: unknown) => useState(initial === '' && texts++ % 3 === 1 ? seededNotice : initial),
-    useTransition,
-  },
-})
 mock.module('next/navigation', { namedExports: { useRouter: () => ({ refresh() {} }) } })
 mock.module('next/link', { defaultExport: ({ children, href }: { children?: React.ReactNode; href: string }) => React.createElement('a', { href }, children) })
 mock.module('@/components/providers/timezone-provider', { namedExports: { useFormatDateTime: () => (value: string) => `on ${value.slice(0, 10)}` } })
@@ -28,9 +17,9 @@ const row = (over: object = {}) => ({
   sentence: 'The order could not be made.', offer: { retry: true, dealtWith: false, checked: false }, version: 'v', ...over,
 })
 
-async function render(rows: object[], total = rows.length, page = 0) {
+async function render(rows: object[], total = rows.length, page = 0, initialNotice?: string) {
   const { CartCheckoutsSection } = await import('@/app/(dashboard)/sync/exceptions/cart-checkouts-section')
-  return renderToStaticMarkup(React.createElement(CartCheckoutsSection, { data: { rows: rows as never, total, page, pageSize: 50 } }))
+  return renderToStaticMarkup(React.createElement(CartCheckoutsSection, { data: { rows: rows as never, total, page, pageSize: 50 }, initialNotice }))
 }
 const buttons = (html: string) => [...html.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map((match) => match[1])
 
@@ -65,10 +54,7 @@ test('the payment still open is named in the dialog of "Payment dealt with"', as
   assert.doesNotMatch(dealtWithText('PAID'), /still open/)
 })
 
-test('the section stays while the notice of the last row stands', async (t) => {
-  t.after(() => { seededNotice = '' })
-  seededNotice = 'Recorded. The checkout has ended.'
-  texts = 0
-  const html = await render([], 0)
+test('the section stays while the notice of the last row stands', async () => {
+  const html = await render([], 0, 0, 'Recorded. The checkout has ended.')
   assert.ok(html.includes('Recorded. The checkout has ended.') && html.includes('Webshop checkouts to check (0)'), html)
 })

@@ -594,8 +594,9 @@ async function rowOf(ports: ComparisonPorts, run: RunWide, options: ComparisonOp
   const wooScheme = skip ? null : wooTreatmentOf(order)
   const judgement = classify({ woo, live: live?.quote ?? null, replays: judged.replays, evidence: judged.evidence, wooTreatment: wooScheme, skip, currency: order.currency })
   // An order that would pass but for the missing mark is no fault of the engine: it is left out under its own name, with the quote that refused.
+  // Its cause stays, so that a changed price or rule is still said.
   const unmarkedOnly = judged.unmarkedFree !== undefined && (judgement.status === 'MATCH' || judgement.status === 'PASS_INPUT_CHANGED')
-  const verdict = unmarkedOnly ? { ...judgement, status: 'SKIPPED' as const, cause: null, skipReason: 'unmarked_free_product' satisfies ComparisonSkip } : judgement
+  const verdict = unmarkedOnly ? { ...judgement, status: 'SKIPPED' as const, skipReason: 'unmarked_free_product' satisfies ComparisonSkip } : judgement
   const fx = order.currency !== BASE_CURRENCY && live?.facts.fx?.ok ? live.facts.fx : null
   const foreign = order.currency !== BASE_CURRENCY && live !== null
   const imsFxRate = foreign ? await ports.imsFxRate(order.currency, orderCreatedAt) : null

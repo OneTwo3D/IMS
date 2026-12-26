@@ -4,7 +4,7 @@ This page is about the webshop's checkouts in IMS. The webshop is **switched off
 
 ## Products with a price of 0
 
-The webshop refuses a product whose price is 0 unless it is marked **Sold free of charge** on the product (see [Products](products.md)). In the comparison of the cart engine with past orders, an order that would match but for such an unmarked product is listed as not compared for that reason, not as a failure.
+The webshop refuses a product whose price is 0 unless it is marked **Sold free of charge** on the product (see [Products](products.md)). In the comparison of the cart engine with past orders, an order that would pass but for such an unmarked product is listed as not compared for that reason, not as a failure. Where something else had changed since the order, the row still says so.
 
 ## Interrupted checkouts
 
@@ -37,6 +37,8 @@ You need the permission to process sales, and IMS may ask you to sign in again b
 - **Try again** makes the order, asks the payment provider how an open payment stands, or asks again for the money of an order. It never starts a new payment. Asking for the money takes the customer's payment. If it fails, the row stays, with the reason; a paid checkout that could not be made into an order can then also be recorded as **Payment dealt with**. Where an earlier request for the money got no answer, or could not be recorded, the row keeps saying that the money may have been taken, even if the provider refuses the next request: check at the payment provider.
 - **Payment dealt with** is for a checkout without an order whose payment you have settled yourself, for example by refunding it at the payment provider. The checkout ends and IMS will not change it again. The customer can buy the same basket again. If the payment is still open, cancel it at the payment provider first: otherwise the customer can still pay.
 - **Checked** is for a checkout that has an order, once you have looked at it and done what was needed. IMS will not ask for the money any more. A request that was already on its way can still take it: IMS then records it and lists the checkout again. If that request gets no answer, the checkout is listed again too, because nobody knows whether the money was taken. The order, its invoice and its payments stay as they are.
+
+A paid checkout that was not yet listed is listed as soon as **Try again** fails to complete it. IMS then stops trying it by itself, also where it still had tries left: finish it here.
 
 No button refunds money. Do that at the payment provider.
 
