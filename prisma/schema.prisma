@@ -7814,7 +7814,10 @@ model CartCheckout {
   settledByHandAt  DateTime?          @map("settled_by_hand_at") // staff dealt with the payment outside the IMS: nothing changes the checkout
   paidAt           DateTime?          @map("paid_at")
   completedAt      DateTime?          @map("completed_at")
-  // A person has checked by hand the EORI number that was accepted unchecked (`frozenQuote.businessIdUnverified`)
+  // The order was made with an EORI number that was accepted unchecked (`frozenQuote.businessIdUnverified`), written at completion, so that the list
+  // for staff need not read the quote of every completed checkout; its partial index is in the migration
+  businessIdToCheck     Boolean       @default(false) @map("business_id_to_check")
+  // A person has checked by hand that number
   businessIdCheckedAt   DateTime?     @map("business_id_checked_at")
   businessIdCheckedById String?       @map("business_id_checked_by_id")
   createdAt        DateTime           @default(now()) @map("created_at")

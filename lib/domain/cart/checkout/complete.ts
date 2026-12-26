@@ -5,9 +5,7 @@ import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { atMost, TooSlow } from '@/lib/connectors/deadline'
 import { upsertCustomer } from '@/lib/connectors/woocommerce/sync/field-mapping'
 import { db } from '@/lib/db'
-import { resolveEuVatRegime, type EuVatRegimeInput } from '@/lib/domain/accounting/eu-vat-regime'
-import { stampEuVatRegime } from '@/lib/domain/accounting/eu-vat-regime-stamp'
-import { iossFieldsFromRegime, readShopIossNumber } from '@/lib/domain/accounting/shop-ioss-number'
+import { readShopIossNumber } from '@/lib/domain/accounting/shop-ioss-number'
 import { readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
 import { CustomerAnonymisedError, lockCustomerForOrderLink } from '@/lib/domain/erasure/customer-link'
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
@@ -31,8 +29,8 @@ import { MONEY_MAY_BE_TAKEN, type CheckoutCode, ORDER_GONE_MESSAGE } from './cod
 import { lockHeldProducts } from './holds'
 import { checkoutParties, couponCodes, headerTaxRate, orderWriteFromQuote } from './order-from-quote'
 import { PROVIDER_TIMEOUT_MS } from './pay'
-import { readRateMappings, readRegimeAccounts } from './regime-facts'
-import { regimeAgreesWithQuote, regimeInputFromQuote, type RegimeAccounts } from './regime-input'
+import { readRegimeAccounts } from './regime-facts'
+import { RegimeDisagrees, stampScheme, type RegimeShop } from './stamp-scheme'
 import { readFrozenInput, RECOVERY_BACKOFF_MINUTES, type FrozenInput } from './support'
 
 /**
@@ -303,33 +301,6 @@ async function noteNotRecorded(row: Row, now: Date) {
   }
 }
 
-/** The VAT rules answer another scheme than the one the shopper paid for. The code and the reason name rates and accounts, never a person. */
-class RegimeDisagrees extends Error {
-  override readonly name = 'RegimeDisagrees'
-  constructor(readonly code: string, readonly reason: string) { super('cart_order_regime_disagrees') }
-}
-
-/** What the order's VAT decision needs that is read before the transaction. */
-type RegimeShop = { accounts: RegimeAccounts; iossNumber: string | null }
-
-/**
- * THE ORDER'S SCHEME, decided and stamped once from the frozen quote (docs/cart-engine.md, "The VAT scheme of an order"), before its invoice is
- * queued; with it the IOSS number and delivery term it says. Anything but the quote's own scheme ends the transaction.
- */
-async function stampScheme(tx: Prisma.TransactionClient, orderId: string, quote: CompleteQuote, input: FrozenInput, shop: RegimeShop, now: Date) {
-  const treatment = quote.treatment! // a complete quote has one
-  const decided: EuVatRegimeInput = regimeInputFromQuote({ quote, input, rates: await readRateMappings(tx, quote), accounts: shop.accounts })
-  const decision = resolveEuVatRegime(decided)
-  const agreement = regimeAgreesWithQuote(decision, treatment)
-  if (!agreement.ok) throw new RegimeDisagrees(decision.kind === 'REFUSE' ? decision.code : 'other_scheme', agreement.reason)
-  const outcome = await stampEuVatRegime(tx, orderId, () => decided, now)
-  if (outcome.kind !== 'stamped') throw new RegimeDisagrees(outcome.kind, `the scheme of the new order could not be stamped (${outcome.kind})`)
-  const fields = iossFieldsFromRegime(outcome.stamp.regime, shop.iossNumber)
-  // An export with the duty paid is outside the EU scheme, so the stamp says no term; the sale was made delivered duty paid.
-  const deliveryTerm = fields.deliveryTerm ?? (treatment.scheme === 'export' && treatment.deliveryTerms === 'DDP' ? 'DDP' : null)
-  await tx.salesOrder.update({ where: { id: orderId }, data: { iossNumber: fields.iossNumber, deliveryTerm } })
-}
-
 /** The one transaction. */
 async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, baseCurrency: string, shop: RegimeShop, now: Date, given: PaymentProvider | null | undefined) {
   return db.$transaction(async (tx) => {
@@ -371,6 +342,7 @@ async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, bas
       where: { id: locked.id },
       data: {
         status: 'COMPLETED', salesOrderId: order.id, completedAt: now, frozenInput: Prisma.DbNull, captureState: toCapture ? 'pending' : null,
+        businessIdToCheck: quote.businessIdUnverified,
         couponCodes: couponCodes(quote, frozen), // before the invoice below is queued, which reads them
         needsAttentionAt: null, lastErrorCode: null, attentionToldAt: null, nextAttemptAt: null, completeAttempts: 0, // the capture counts its own
       },

@@ -1,0 +1,35 @@
+import type { Prisma } from '@/app/generated/prisma/client'
+import { resolveEuVatRegime, type EuVatRegimeInput } from '@/lib/domain/accounting/eu-vat-regime'
+import { stampEuVatRegime } from '@/lib/domain/accounting/eu-vat-regime-stamp'
+import { iossFieldsFromRegime } from '@/lib/domain/accounting/shop-ioss-number'
+import type { CompleteQuote } from '../quote/types'
+import { readRateMappings } from './regime-facts'
+import { regimeAgreesWithQuote, regimeInputFromQuote, type RegimeAccounts } from './regime-input'
+import type { FrozenInput } from './support'
+
+/** The VAT rules answer another scheme than the one the shopper paid for. The code and the reason name rates and accounts, never a person. */
+export class RegimeDisagrees extends Error {
+  override readonly name = 'RegimeDisagrees'
+  constructor(readonly code: string, readonly reason: string) { super('cart_order_regime_disagrees') }
+}
+
+/** What the order's VAT decision needs that is read before the transaction. */
+export type RegimeShop = { accounts: RegimeAccounts; iossNumber: string | null }
+
+/**
+ * THE ORDER'S SCHEME, decided and stamped once from the frozen quote (docs/cart-engine.md, "The VAT scheme of an order"), before its invoice is
+ * queued; with it the IOSS number and delivery term it says. Anything but the quote's own scheme ends the transaction.
+ */
+export async function stampScheme(tx: Prisma.TransactionClient, orderId: string, quote: CompleteQuote, input: FrozenInput, shop: RegimeShop, now: Date) {
+  const treatment = quote.treatment! // a complete quote has one
+  const decided: EuVatRegimeInput = regimeInputFromQuote({ quote, input, rates: await readRateMappings(tx, quote), accounts: shop.accounts })
+  const decision = resolveEuVatRegime(decided)
+  const agreement = regimeAgreesWithQuote(decision, treatment)
+  if (!agreement.ok) throw new RegimeDisagrees(decision.kind === 'REFUSE' ? decision.code : 'other_scheme', agreement.reason)
+  const outcome = await stampEuVatRegime(tx, orderId, () => decided, now)
+  if (outcome.kind !== 'stamped') throw new RegimeDisagrees(outcome.kind, `the scheme of the new order could not be stamped (${outcome.kind})`)
+  const fields = iossFieldsFromRegime(outcome.stamp.regime, shop.iossNumber)
+  // An export with the duty paid is outside the EU scheme, so the stamp says no term; the sale was made delivered duty paid.
+  const deliveryTerm = fields.deliveryTerm ?? (treatment.scheme === 'export' && treatment.deliveryTerms === 'DDP' ? 'DDP' : null)
+  await tx.salesOrder.update({ where: { id: orderId }, data: { iossNumber: fields.iossNumber, deliveryTerm } })
+}

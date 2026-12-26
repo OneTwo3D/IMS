@@ -45,7 +45,7 @@ export const dealtWithText = (status: string) =>
     : DIALOGS.dealtWith.text
 
 /**
- * Webshop checkouts IMS could not finish by itself. The server says which actions a row has; this only shows them. No name, e-mail or address.
+ * Webshop checkouts IMS could not finish by itself. The server says which actions a row has; this only shows them. No name, e-mail or address; an EORI only where it is to be checked.
  */
 export function CartCheckoutsSection({ data, initialNotice = '' }: { data: CartCheckoutPage; initialNotice?: string }) {
   const { rows, total, page, pageSize } = data
@@ -117,6 +117,7 @@ export function CartCheckoutsSection({ data, initialNotice = '' }: { data: CartC
                     </>
                   )}
                 </div>
+                {row.eori && <div className="text-xs break-all">{'EORI number '}<span className="font-mono">{row.eori}</span></div>}
                 <div className="text-xs text-muted-foreground break-all">{`Checkout ${row.id}`}</div>
                 <div className="text-xs text-muted-foreground break-all">
                   {`${row.paidAt ? `Paid ${formatDateTime(row.paidAt)}` : `Started ${formatDateTime(row.startedAt)}`}. `}

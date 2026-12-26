@@ -28,13 +28,11 @@ export const STAFF_REASON_MAX_LENGTH = 500
  * unchecked). A checkout whose order is gone or erased is not one.
  */
 const EORI_TO_CHECK = {
-  status: 'COMPLETED', salesOrder: { is: { erasedAt: null } }, businessIdCheckedAt: null, frozenQuote: { path: ['businessIdUnverified'], equals: true },
+  status: 'COMPLETED', salesOrder: { is: { erasedAt: null } }, businessIdCheckedAt: null, businessIdToCheck: true,
 } as const satisfies Prisma.CartCheckoutWhereInput
 
-const owesEoriCheck = (row: { status: string; salesOrder: { erasedAt: Date | null } | null; businessIdCheckedAt: Date | null; frozenQuote: Prisma.JsonValue }) =>
-  row.status === 'COMPLETED' && row.salesOrder !== null && row.salesOrder.erasedAt === null && row.businessIdCheckedAt === null && madeUnchecked(row.frozenQuote)
-
-const madeUnchecked = (quote: Prisma.JsonValue) => (quote as { businessIdUnverified?: unknown } | null)?.businessIdUnverified === true
+const owesEoriCheck = (row: { status: string; salesOrder: { erasedAt: Date | null } | null; businessIdCheckedAt: Date | null; businessIdToCheck: boolean }) =>
+  row.status === 'COMPLETED' && row.salesOrder !== null && row.salesOrder.erasedAt === null && row.businessIdCheckedAt === null && row.businessIdToCheck
 
 /** Flagged and not settled, paid for an hour with no order, or an order whose EORI number is still to be checked. */
 const needingStaff = (now: Date): Prisma.CartCheckoutWhereInput => ({
@@ -62,6 +60,7 @@ export type StaffRow = {
   sentence: string
   offer: StaffOffer
   eoriToCheck: boolean // the order has an EORI number that a person has to check
+  eori: string | null // that number, as the order holds it: given only where it is to be checked
   version: string // the flag as it was shown: an action is refused where it has changed since
 }
 export type StaffPage = { rows: StaffRow[]; total: number; page: number; pageSize: number }
@@ -69,7 +68,7 @@ export type StaffPage = { rows: StaffRow[]; total: number; page: number; pageSiz
 /** The flag as staff saw it. */
 const versionOf = (row: { needsAttentionAt: Date | null; lastErrorCode: string | null }) => `${row.lastErrorCode ?? ''}@${row.needsAttentionAt?.toISOString() ?? ''}`
 
-/** The oldest first. A page past the end is the last one, as rows leave the list by a button. No name, e-mail or address is read. */
+/** The oldest first. A page past the end is the last one, as rows leave the list by a button. No name, e-mail or address is read, only an EORI to check. */
 export async function listCheckoutsNeedingStaff(pageInput: number, now: Date = new Date()): Promise<StaffPage> {
   const where = needingStaff(now)
   const total = await db.cartCheckout.count({ where })
@@ -82,8 +81,8 @@ export async function listCheckoutsNeedingStaff(pageInput: number, now: Date = n
     select: {
       id: true, status: true, amountDue: true, currency: true, createdAt: true, paidAt: true, completeAttempts: true, lastErrorCode: true,
       needsAttentionAt: true, settledByHandAt: true, paymentProvider: true, paymentReference: true, captureState: true, salesOrderId: true,
-      businessIdCheckedAt: true, frozenQuote: true,
-      salesOrder: { select: { orderNumber: true, externalOrderNumber: true, status: true, erasedAt: true } },
+      businessIdCheckedAt: true, businessIdToCheck: true,
+      salesOrder: { select: { orderNumber: true, externalOrderNumber: true, status: true, erasedAt: true, customerEori: true } },
     },
   })
   const rows = found.map((row): StaffRow => ({
@@ -99,6 +98,7 @@ export async function listCheckoutsNeedingStaff(pageInput: number, now: Date = n
     paymentReference: row.paymentReference,
     orderId: row.salesOrderId,
     orderNumber: row.salesOrder ? getSalesOrderReference({ id: row.salesOrderId!, ...row.salesOrder }) : null,
+    eori: owesEoriCheck(row) ? (row.salesOrder?.customerEori ?? null) : null,
     sentence: staffSentence({ ...row, orderCancelled: row.salesOrder?.status === 'CANCELLED', eoriToCheck: owesEoriCheck(row) }),
     offer: staffOffer(row, now),
     eoriToCheck: owesEoriCheck(row),
@@ -364,7 +364,7 @@ const EORI_ALREADY_CHECKED = 'This EORI number was already marked as checked.'
 export async function markEoriChecked(checkoutId: string, userId: string, now: Date = new Date()): Promise<StaffResult> {
   const result = await underLock(checkoutId, async (tx, row): Promise<StaffResult> => {
     const order = row.salesOrderId === null ? null : await tx.salesOrder.findUnique({ where: { id: row.salesOrderId }, select: { erasedAt: true } })
-    if (row.status !== 'COMPLETED' || row.salesOrderId === null || order?.erasedAt !== null || !madeUnchecked(row.frozenQuote)) return refuse('This checkout has no EORI number to check.')
+    if (row.status !== 'COMPLETED' || row.salesOrderId === null || order?.erasedAt !== null || !row.businessIdToCheck) return refuse('This checkout has no EORI number to check.')
     // Compare-and-set: of two at once, one writes.
     const { count } = await tx.cartCheckout.updateMany({ where: { id: row.id, businessIdCheckedAt: null }, data: { businessIdCheckedAt: now, businessIdCheckedById: userId } })
     if (count !== 1) return done(EORI_ALREADY_CHECKED)

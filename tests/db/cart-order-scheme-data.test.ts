@@ -32,6 +32,7 @@ test('the scheme data of a webshop order', { skip }, async (t) => {
   const { payCheckout } = await import('@/lib/domain/cart/checkout/pay')
   const { completeCheckout } = await import('@/lib/domain/cart/checkout/complete')
   const { eraseOrderPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
+  const { listCheckoutsNeedingStaff } = await import('@/lib/domain/cart/checkout/staff')
 
   const before = await db.setting.findMany({ where: { key: { in: SETTINGS.map(([key]) => key) } } })
   for (const [key, value] of SETTINGS) await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
@@ -135,6 +136,17 @@ test('the scheme data of a webshop order', { skip }, async (t) => {
       await db.cartCheckout.update({ where: { id }, data: { frozenInput: rest as never } })
     })
     assert.deepEqual([order.customerEori, order.customerVatNumber], ['GR123456789', null])
+  })
+
+  await t.test('the list of EORI numbers to check shows the number, until the order is erased', async () => {
+    const order = await ordered({ country: 'DE', ...business({ eori: 'DE 555' }, accepted('eori', 'DE555', 'unverified')) })
+    const checkout = await db.cartCheckout.findFirstOrThrow({ where: { salesOrderId: order.id } })
+    assert.equal(checkout.businessIdToCheck, true)
+    const listed = async () => (await listCheckoutsNeedingStaff(0)).rows.filter((r) => r.id === checkout.id).map((r) => [r.eoriToCheck, r.eori])
+    assert.deepEqual(await listed(), [[true, 'DE555']])
+    await db.salesOrder.update({ where: { id: order.id }, data: { status: 'CANCELLED' } })
+    assert.ok((await eraseOrderPersonalData(order.id, { trigger: 'ON_REQUEST', userId: null })).success)
+    assert.deepEqual(await listed(), [])
   })
 
   await t.test('a refused identifier is not stored', async () => {

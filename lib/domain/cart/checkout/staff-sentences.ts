@@ -88,7 +88,7 @@ const PAID_NO_ORDER: Partial<Record<CheckoutCode, string>> = {
 const ASKS_HOW_IT_STANDS = 'Trying again asks the payment provider how it stands.'
 const STILL_OPEN = 'The payment is still open: cancel it at the payment provider before using Payment dealt with, or the customer can still pay.'
 
-const EORI_UNCHECKED = 'The order was made with no VAT for an EORI number that could not be checked. Check the number with the EU, and hold or cancel the order if it is not valid.'
+const EORI_UNCHECKED = 'The order was made with no VAT for an EORI number that could not be checked. The number is on the order. Check it with the EU, and hold or cancel the order if it is not valid.'
 
 const UNKNOWN: Sentence = { text: 'This checkout needs a check by staff. Compare it with the records of the payment provider.', retry: true }
 const WAITING = 'Paid more than an hour ago, and there is no order yet. Trying again makes the order.'
