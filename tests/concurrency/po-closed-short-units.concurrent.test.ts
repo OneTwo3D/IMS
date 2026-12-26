@@ -94,7 +94,7 @@ for (const on of ['linked', 'order'] as const) {
     const recalculated = await db.$transaction((tx) => on === 'linked'
       ? service.recalculateLandedCosts(tx, po.freightPoId!, undefined, options)
       : service.recalculateDirectLandedCosts(tx, po.poId, undefined, options), { timeout: 60_000, maxWait: 10_000 })
-    assert.equal(recalculated.totalInventoryDelta ?? 0, 0, 'a recalculation of unchanged costs moves nothing')
+    assert.deepEqual([recalculated.inventoryTransitAdjustments, recalculated.cogsAdjustments], [[], []], 'a recalculation of unchanged costs moves nothing')
     assert.equal(Number((await layer()).unitCostBase), 12, 'recalculation')
     const line = await db.purchaseOrderLine.findUniqueOrThrow({ where: { id: po.lineIds[0]! }, select: { landedUnitCostBase: true } })
     assert.equal(Number(line.landedUnitCostBase), 12)
