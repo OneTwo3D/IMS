@@ -2198,7 +2198,7 @@ export async function updateSalesOrderAddressesAndNotes(
       await lockSalesOrder(tx, id)
       const current = await tx.salesOrder.findUnique({
         where: { id },
-        select: { status: true, erasedAt: true, updatedAt: true, orderNumber: true, externalOrderNumber: true, billingAddress: true, shippingAddress: true, accountingInvoiceId: true, _count: { select: { shoppingLinks: true } }, shoppingLinks: { select: { handLinked: true } }, cartCheckout: { select: { id: true } }, wmsOrderPush: { select: { externalOrderId: true } } },
+        select: { status: true, erasedAt: true, updatedAt: true, orderNumber: true, externalOrderNumber: true, billingAddress: true, shippingAddress: true, accountingInvoiceId: true, _count: { select: { shoppingLinks: true } }, wmsOrderPush: { select: { externalOrderId: true } } },
       })
       if (!current) return { error: 'Order not found' } as const
       const block = resolveSalesOrderAddressEditBlock({ status: current.status, erased: current.erasedAt !== null })
@@ -2214,7 +2214,8 @@ export async function updateSalesOrderAddressesAndNotes(
       // THE VAT RATES FOLLOW THE DESTINATION, and this edit does not choose them again. A manual draft (not yet invoiced) may therefore not move its destination country here, whether or not the full edit is open
       // to it (a draft finalises on the rates it holds). A confirmed order may, with a warning when it would leave goods zero-rated as an export. A shop order's rates come from the shop.
       let warning: string | undefined
-      if (isManualOrder(current)) {
+      // By the storefront link alone, not `isManualOrder`: this edit works out no VAT, so a webshop order, which has no link, keeps the check.
+      if (current._count.shoppingLinks === 0) {
         const before = await salesOrderDestinationCountry(current.shippingAddress, current.billingAddress, tx)
         const after = await salesOrderDestinationCountry(input.shippingAddress, input.billingAddress, tx)
         const move = `from ${before?.toUpperCase() ?? 'no country'} to ${after?.toUpperCase() ?? 'no country'}`

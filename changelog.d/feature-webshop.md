@@ -84,7 +84,7 @@
 - Completing a webshop checkout: the activity entry is written with the order, a later step that fails does not stop the others, a failure is retried after 5, 10, 20, 40 and 80 minutes, and one that cannot heal is flagged for staff at once.
 - A webshop order keeps its coupon codes and the warranty stamp as an imported order does, and its first sales invoice is dated the day of the payment and posts the coupon discount as an imported order's.
 - Webshop capture and invoice corrections: a capture that goes through takes an outdated flag off the checkout; a reason hidden by another flag is logged; an abandoned queued invoice no longer decides the shape of the next one; logs name an error by its name.
-- Editing a webshop order leaves its VAT as it was, as for any shop order: it no longer counts as made by hand because it has no link to WooCommerce. Only the address-and-notes edit of a draft that was joined to a shop order by hand changes besides: like the full edit, it now treats that order as made by hand and refuses to move its destination country.
+- Editing a webshop order leaves its VAT as it was, as for any shop order: it no longer counts as made by hand because it has no link to WooCommerce.
 - A new job, Checkout recovery (every 5 minutes, off until switched on; does nothing while the cart engine is off), finishes interrupted webshop payments, orders and captures, ends checkouts whose time has passed, and notifies the administrators once of each checkout that needs a check. A signed report of a payment that no checkout holds is notified too, after ten minutes.
 
 Docs: none — internal refactor moving sales order creation and invoice queueing into lib/domain/sales; no behaviour changes.

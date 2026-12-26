@@ -55,6 +55,13 @@ async function save(w: World, id: string, destination = 'GB') {
   } as never, stored.updatedAt.toISOString(), { acknowledgeShopDesync: true })
 }
 
+/** Edit the addresses alone. */
+async function move(w: World, id: string, destination: string) {
+  const { updateSalesOrderAddressesAndNotes } = await import('@/app/actions/sales')
+  const { updatedAt } = await w.db.salesOrder.findUniqueOrThrow({ where: { id }, select: { updatedAt: true } })
+  return updateSalesOrderAddressesAndNotes(id, { billingAddress: addr(destination), shippingAddress: addr(destination) }, updatedAt.toISOString(), { acknowledgeShopDesync: true })
+}
+
 const vatOf = async (w: World, id: string) => {
   const o = await w.db.salesOrder.findUniqueOrThrow({ where: { id } })
   return { rate: o.taxRateName?.replace(` ${w.tag}`, '') ?? null, tax: Number(o.taxForeign), total: Number(o.totalForeign) }
@@ -104,15 +111,34 @@ test('a posted webshop order whose shipping names no rate is saved, as an import
   }
 })
 
-test('moving the destination of a draft by its addresses is refused for a hand-made and a hand-linked order, not for a shop order', SKIP, async (t) => {
+/** The addresses edit works out no VAT, so it goes by the storefront link alone: a link of either kind is a shop order's. */
+test('moving the destination of a draft by its addresses is refused for a hand-made order, not for a hand-linked or an imported one', SKIP, async (t) => {
   process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
   const w = await seedWorld()
   t.after(cleanUp(w))
-  const { updateSalesOrderAddressesAndNotes } = await import('@/app/actions/sales')
-  for (const [kind, moves] of [['hand-made', false], ['hand-linked', false], ['webshop', true], ['imported', true]] as const) {
-    const id = await order(w, kind, { draft: true })
-    const stored = await w.db.salesOrder.findUniqueOrThrow({ where: { id } })
-    const saved = await updateSalesOrderAddressesAndNotes(id, { billingAddress: addr('DE'), shippingAddress: addr('DE') }, stored.updatedAt.toISOString(), { acknowledgeShopDesync: true })
+  for (const [kind, moves] of [['hand-made', false], ['hand-linked', true], ['imported', true]] as const) {
+    const saved = await move(w, await order(w, kind, { draft: true }), 'DE')
     assert.equal(saved.success, moves, `${kind}: ${saved.error}`)
   }
+})
+
+test('a webshop order moved out of an export destination by its addresses keeps the VAT warning and its activity entry', SKIP, async (t) => {
+  process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
+  const w = await seedWorld()
+  t.after(cleanUp(w))
+  const { createSalesOrder } = await import('@/app/actions/sales')
+  const made = await createSalesOrder({
+    customerName: 'Export Customer', currency: 'GBP', shipFromWarehouseId: w.warehouseId, billingAddress: addr('US'), shippingAddress: addr('US'), pricesIncludeVat: false,
+    lines: [goods(w, 'standard')], isDraft: true,
+  } as never)
+  assert.equal(made.success, true, made.error)
+  const id = made.order!.id
+  w.orderIds.push(id)
+  // As a checkout leaves it: confirmed, with its checkout and no storefront link.
+  await w.db.salesOrder.update({ where: { id }, data: { status: 'PROCESSING' } })
+  await w.db.cartCheckout.create({ data: { cartVersion: 1, status: 'COMPLETED', frozenQuote: {}, quoteHash: 'x', amountDue: 1, currency: 'GBP', holdExpiresAt: new Date(), salesOrderId: id } })
+  const saved = await move(w, id, 'GB')
+  assert.equal(saved.success, true, saved.error)
+  assert.match(saved.warning ?? '', /its VAT rates were not chosen again/)
+  assert.equal(await w.db.activityLog.count({ where: { entityId: id, action: 'order_destination_vat_warning', level: 'WARNING' } }), 1)
 })
