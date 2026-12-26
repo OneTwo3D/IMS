@@ -15,8 +15,8 @@ import type { Prisma, ReturnCaseAmountKind } from '@/app/generated/prisma/client
 import { db } from '@/lib/db'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
-import { readOrderLineUnits } from '@/lib/domain/returns/availability'
-import { coverRows } from '@/lib/domain/returns/case-cover'
+import { deadCaseLineIds, readOrderLineUnits } from '@/lib/domain/returns/availability'
+import { coverRows, orderRoom } from '@/lib/domain/returns/case-cover'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { autoConfirmStoppedInTx } from '@/lib/domain/returns/return-stop'
 import { neverShippingLineIds, payableQty, restageReturnCase, stageFactsOf, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
@@ -69,6 +69,8 @@ export type CaseRefundProposal = {
   discountForeign: number
   totalForeign: number
   totalBase: number
+  /** Why this refund cannot be requested as it stands. The rows are there so a person can change them. */
+  warning?: string
 }
 
 const round = (value: number, places: number): number => Math.round((value + Number.EPSILON * Math.sign(value)) * 10 ** places) / 10 ** places
@@ -87,6 +89,9 @@ function shareOf(total: number, before: number, units: number, of: number, place
 function refuse(message: string): never {
   throw new ReturnCaseError('refund_refused', message)
 }
+
+const OTHER_CASE_NOT_STOPPED = 'This would refund the whole order while units of another return case are still to be confirmed as stopped. Confirm the stop in that case, or lower the amount.'
+const WHOLE_ORDER_WITH_GOODS = 'This would refund the whole order while goods are still to be sent. Lower the amount, or mark the remaining units as not to be sent in a case.'
 
 /** The refund a case can request now. Reads only; refuses with a plain sentence. */
 export async function proposeCaseRefund(client: Tx, caseId: string, options: CaseRefundOptions = {}): Promise<CaseRefundProposal> {
@@ -113,7 +118,11 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
   const orderLines = new Map(order.lines.map((line) => [line.id, line]))
   const priorLines = order.refunds.flatMap((refund) => refund.lines)
   // What each case line has had back: its own refund rows, and the parts refunds made elsewhere covered.
-  const caseRows = [...priorLines.filter((row) => row.returnCaseLineId), ...coverRows(order.refunds)]
+  const coverParts = coverRows(order.refunds)
+  // A part covering a case that has since been withdrawn or rejected is no case's: the unit counts as refunded outside a case.
+  const attributed = [...priorLines.filter((row) => row.returnCaseLineId), ...coverParts]
+  const dead = await deadCaseLineIds(client, attributed.map((row) => row.returnCaseLineId!))
+  const caseRows = attributed.filter((row) => !dead.has(row.returnCaseLineId!))
   const neverShips = await neverShippingLineIds(client, order.lines.map((line) => line.id))
 
   /** What refunds have already taken of each order line: units (cancelled or paid for) and money. */
@@ -151,13 +160,11 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
 
   const facts = stageFactsOf(found, neverShips)
   let goodsOutstanding = false
-  let itemsPayable = false
   for (const [index, line] of found.lines.entries()) {
     const fact = facts.lines[index]!
     if (line.route === 'RETURN' && fact.approvedQty.sub(fact.receivedQty).sub(fact.scrappedQty).sub(fact.notArrivedQty).gt(0)) goodsOutstanding = true
     const units = number(payableQty({ ...fact, payBeforeGoods: fact.payBeforeGoods || Boolean(options.payBeforeGoods) }))
     if (!(units > 0)) continue
-    itemsPayable = true
     const key = `line:${line.id}`
     if (leftOut.has(key)) continue
     const orderLine = orderLines.get(line.salesOrderLineId)
@@ -173,7 +180,6 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       const approved = number(line.approvedQty)
       const before = caseRows.filter((row) => row.returnCaseLineId === line.id)
       const paidUnits = before.reduce((sum, row) => sum + number(line.route === 'CANCEL' ? row.qty : row.paidForQty), 0)
-      const paid = before.reduce((sum, row) => sum + number(row.totalForeign), 0)
       proposed = Math.min(max, Math.max(0, shareOf(number(line.agreedNet), paidUnits, units, approved, minorUnits)))
       proposedBase = toBase(proposed)
     } else {
@@ -195,6 +201,8 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
 
   // Money without an item goes with the items; on its own it is payable once no goods are awaited (stage.ts).
   const amounts = await client.returnCaseAmount.findMany({ where: { caseId }, orderBy: { id: 'asc' } })
+  // Only the item rows that go into this refund: with every one left out, money without an item waits for the goods.
+  const itemsPayable = rows.some((row) => row.qty > 0 || row.amountForeign > 0)
   const covered = new Set(found.refunds.map((refund) => refund.id))
   if (itemsPayable || !goodsOutstanding) {
     for (const amount of amounts) {
@@ -238,6 +246,11 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
 
   // A row that records neither a unit nor money says nothing.
   const kept = rows.filter((row) => row.qty > 0 || row.amountForeign > 0)
+  if (kept.length === 0 && found.lines.some((line) => line.route === 'CANCEL' && !neverShips.has(line.salesOrderLineId)
+    && orderRoom(found.order).units(line.salesOrderLineId).gt(0)
+    && number(line.approvedQty) > Math.max(number(line.stoppedQty), caseRows.filter((row) => row.returnCaseLineId === line.id).reduce((sum, row) => sum + number(row.qty), 0)))) {
+    refuse('These units are still to be confirmed as stopped: confirm the stop first, then request the refund.')
+  }
   if (kept.length === 0) refuse(goodsOutstanding && !itemsPayable ? 'Nothing can be refunded yet: the goods are not booked in.' : 'Nothing is left to refund on this case.')
 
   const refundedNetByLine = new Map<string, number>()
@@ -266,19 +279,33 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
     if (refusal) refuse(refusal)
   }
 
-  // A refund that covers the whole order must not leave goods on it that would still be sent.
+  // A refund that covers the whole order must not leave goods on it that would still be sent. Units of another case of the
+  // order count as not to be sent once they are confirmed as stopped, not on its approval alone.
+  let warning: string | undefined
   if (totalBase > 0 && limits.wouldBeFull(totalBase)) {
     const units = await readOrderLineUnits(client, found.orderId)
-    const cancelling = (lineId: string) => kept.filter((row) => row.salesOrderLineId === lineId).reduce((sum, row) => sum + row.qty, 0)
+    const otherCancels = await client.returnCaseLine.findMany({
+      where: { route: 'CANCEL', componentProductId: null, returnCase: { orderId: found.orderId, id: { not: caseId }, decidedAt: { not: null }, rejectedAt: null, withdrawnAt: null } },
+      select: { id: true, salesOrderLineId: true, approvedQty: true, stoppedQty: true },
+    })
+    const sum = (list: ReadonlyArray<{ salesOrderLineId: string | null; qty: unknown }>, lineId: string) =>
+      list.filter((row) => row.salesOrderLineId === lineId).reduce((total, row) => total + Math.max(0, number(row.qty)), 0)
     for (const [lineId, line] of units) {
       if (line.neverShips) continue
-      const cancelledByCases = caseRows.filter((row) => row.salesOrderLineId === lineId).reduce((sum, row) => sum + Math.max(0, number(row.qty)), 0)
-      if (line.ordered.sub(line.shipped).sub(line.cancelledOutside).toNumber() - cancelledByCases - cancelling(lineId) > 1e-9) {
-        refuse('This would refund the whole order while goods are still to be sent. Mark those units as not to be sent in the case first.')
+      // Of the other cases' units, those no refund records yet (the recorded ones are counted in `caseRows`).
+      let stopped = 0
+      let approved = 0
+      for (const other of otherCancels.filter((entry) => entry.salesOrderLineId === lineId)) {
+        const recorded = sum(caseRows.filter((row) => row.returnCaseLineId === other.id), lineId)
+        stopped += Math.max(0, Math.min(number(other.stoppedQty), number(other.approvedQty)) - recorded)
+        approved += Math.max(0, number(other.approvedQty) - recorded)
       }
+      const toSend = line.ordered.sub(line.shipped).sub(line.cancelledOutside).toNumber() - sum(caseRows, lineId) - sum(kept, lineId)
+      if (toSend - approved > 1e-9) warning = WHOLE_ORDER_WITH_GOODS
+      else if (toSend - stopped > 1e-9) warning ??= OTHER_CASE_NOT_STOPPED
     }
   }
-  return { orderId: found.orderId, currency: order.currency, rows: kept, discountForeign, totalForeign, totalBase }
+  return { orderId: found.orderId, currency: order.currency, rows: kept, discountForeign, totalForeign, totalBase, ...(warning ? { warning } : {}) }
 }
 
 /**
@@ -362,10 +389,18 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
     const repeat = await findRequest(tx, input)
     if (repeat) return { repeat }
     const found = await tx.returnCase.findUniqueOrThrow({ where: { id: input.caseId }, select: { number: true, decidedAt: true, rejectedAt: true, withdrawnAt: true } })
-    if (found.decidedAt && !found.rejectedAt && !found.withdrawnAt && await autoConfirmStoppedInTx(tx, located.orderId, input.caseId)) {
-      await restageReturnCase(tx, input.caseId, { code: 'stop_confirmed', now, data: { automatic: true } })
+    if (found.decidedAt && !found.rejectedAt && !found.withdrawnAt) {
+      // The order's other cases too: their units count as not to be sent only once confirmed.
+      const siblings = await tx.returnCase.findMany({
+        where: { orderId: located.orderId, decidedAt: { not: null }, rejectedAt: null, withdrawnAt: null }, select: { id: true }, orderBy: { id: 'asc' },
+      })
+      for (const { id } of siblings) {
+        if (await autoConfirmStoppedInTx(tx, located.orderId, id)) await restageReturnCase(tx, id, { code: 'stop_confirmed', now, data: { automatic: true } })
+      }
     }
-    return { number: found.number, proposal: await proposeCaseRefund(tx, input.caseId, input) }
+    const proposal = await proposeCaseRefund(tx, input.caseId, input)
+    if (proposal.warning) refuse(proposal.warning)
+    return { number: found.number, proposal }
   }, TX_OPTIONS)
   if ('repeat' in prepared) return prepared.repeat!
   const { proposal, number: caseNumber } = prepared
@@ -388,7 +423,10 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
       underLock = null
       try {
         if (await findRequest(tx, input)) underLock = REPEATED
-        else if (approvedPart(await proposeCaseRefund(tx, input.caseId, input)) !== asked) underLock = CHANGED
+        else {
+          const again = await proposeCaseRefund(tx, input.caseId, input)
+          underLock = again.warning ?? (approvedPart(again) !== asked ? CHANGED : null)
+        }
       } catch (error) {
         if (!(error instanceof ReturnCaseError)) throw error
         underLock = error.message

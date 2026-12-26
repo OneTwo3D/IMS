@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto'
 import { Prisma, type ReturnCaseAmountKind, type ReturnCaseKind, type ReturnCaseRoute, type ReturnCaseSource, type ReturnCaseWindowState } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { coverRows } from '@/lib/domain/returns/case-cover'
 import { computeAvailability, isKitLine, readCaseClaims, readOrderLineUnits, type LineAvailability, type LineUnits, type UnitClaim } from '@/lib/domain/returns/availability'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { QUOTE_REFUSAL, canHaveReturnCase } from '@/lib/domain/returns/order-eligibility'
@@ -551,6 +552,20 @@ export async function rejectReturnCase(caseId: string, input: { actorId: string 
   }, TX_OPTIONS)
 }
 
+/** True when the order is refunded in full, another case's refund is part of that, and units this case does not want sent are in no refund. */
+async function countedAsNotSentElsewhere(tx: Tx, found: LockedCase): Promise<boolean> {
+  const cancels = found.lines.filter((line) => line.route === 'CANCEL' && line.componentProductId === null && toDecimal(line.approvedQty ?? 0).gt(0))
+  if (cancels.length === 0) return false
+  const order = await tx.salesOrder.findUniqueOrThrow({
+    where: { id: found.orderId },
+    select: { refundStatus: true, refunds: { where: { deletedAt: null }, select: { returnCaseId: true, returnCaseCover: true, lines: { select: { returnCaseLineId: true, qty: true } } } } },
+  })
+  if (order.refundStatus !== 'FULL' || !order.refunds.some((refund) => refund.returnCaseId !== null && refund.returnCaseId !== found.id)) return false
+  const refunded = [...order.refunds.flatMap((refund) => refund.lines), ...coverRows(order.refunds)]
+  return cancels.some((line) => toDecimal(line.approvedQty ?? 0).gt(
+    refunded.filter((row) => row.returnCaseLineId === line.id).reduce((sum, row) => sum.add(toDecimal(row.qty)), toDecimal(0))))
+}
+
 /** The customer takes the request back. Only while nothing has happened: no goods booked or written off, no refund. */
 export async function withdrawReturnCase(caseId: string, input: { actorId: string | null }, now: Date, client: Client = db): Promise<DerivedStage> {
   return client.$transaction(async (tx) => {
@@ -560,6 +575,10 @@ export async function withdrawReturnCase(caseId: string, input: { actorId: strin
     const receipts = await tx.returnCaseReceipt.count({ where: { reversedAt: null, caseLine: { caseId } } })
     if (found.rejectedAt || found.withdrawnAt || found.replacementOrderId || found.refunds.length > 0 || moved || receipts > 0) {
       throw new ReturnCaseError('not_withdrawable', 'this case can no longer be withdrawn')
+    }
+    // Another case's refund may have counted these units as not to be sent and given the whole order's money back.
+    if (await countedAsNotSentElsewhere(tx, found)) {
+      throw new ReturnCaseError('not_withdrawable', 'this order has been refunded in full, so the units of this case are not to be sent: it cannot be withdrawn')
     }
     await tx.returnCase.update({ where: { id: caseId }, data: { withdrawnAt: now } })
     return restageReturnCase(tx, caseId, { code: 'withdrawn_by_customer', now, actorId: input.actorId })

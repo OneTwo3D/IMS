@@ -91,6 +91,16 @@ export function computeAvailability(line: LineUnits, claims: readonly UnitClaim[
   }
 }
 
+/** Of these case lines, those of a case that was withdrawn or rejected. */
+export async function deadCaseLineIds(client: Prisma.TransactionClient, caseLineIds: readonly string[]): Promise<Set<string>> {
+  if (caseLineIds.length === 0) return new Set()
+  const rows = await client.returnCaseLine.findMany({
+    where: { id: { in: [...caseLineIds] }, returnCase: { OR: [{ rejectedAt: { not: null } }, { withdrawnAt: { not: null } }] } },
+    select: { id: true },
+  })
+  return new Set(rows.map((row) => row.id))
+}
+
 /** The order's lines with their ordered, shipped and outside-refunded units. Writes nothing. */
 export async function readOrderLineUnits(client: Prisma.TransactionClient, orderId: string): Promise<Map<string, LineUnits>> {
   const order = await client.salesOrder.findUniqueOrThrow({
@@ -110,7 +120,11 @@ export async function readOrderLineUnits(client: Prisma.TransactionClient, order
   const finished = (FULLY_SHIPPED_TERMINAL_STATUSES as readonly string[]).includes(order.status)
   const sentWithoutRecord = shipmentLines.length === 0 && finished
 
-  const where = { refund: { orderId, deletedAt: null }, returnCaseLineId: null, salesOrderLineId: { not: null } }
+  // Rows of no case, and rows a withdrawn or rejected case no longer claims.
+  const where = {
+    refund: { orderId, deletedAt: null }, salesOrderLineId: { not: null },
+    OR: [{ returnCaseLineId: null }, { returnCaseLine: { returnCase: { OR: [{ rejectedAt: { not: null } }, { withdrawnAt: { not: null } }] } } }],
+  }
   const gross = await client.salesOrderRefundLine.findMany({ where, select: { salesOrderLineId: true, qty: true } })
   const netted = gross.length === 0 ? [] : await loadNettedRefundLines(client, where, { awaitedAsReturned: true })
   const perLine = (rows: ReadonlyArray<{ salesOrderLineId: string | null; qty: unknown }>) => {
@@ -123,8 +137,11 @@ export async function readOrderLineUnits(client: Prisma.TransactionClient, order
   }
   const refunded = perLine(gross)
   const cancelled = perLine(netted)
-  // A part of a refund made elsewhere that answers a case is that case's claim: not counted twice.
-  for (const part of coverOf(await client.salesOrderRefund.findMany({ where: { orderId, deletedAt: null }, select: { returnCaseCover: true } }))) {
+  // A part of a refund made elsewhere that answers a case is that case's claim: not counted twice. A withdrawn or rejected
+  // case claims nothing, so what covered it counts as refunded outside a case again.
+  const cover = coverOf(await client.salesOrderRefund.findMany({ where: { orderId, deletedAt: null }, select: { returnCaseCover: true } }))
+  const dead = await deadCaseLineIds(client, cover.map((part) => part.caseLineId))
+  for (const part of cover.filter((each) => !dead.has(each.caseLineId))) {
     for (const totals of part.route === 'CANCEL' ? [refunded, cancelled] : [refunded]) {
       const left = (totals.get(part.salesOrderLineId) ?? ZERO).sub(toDecimal(part.qty))
       totals.set(part.salesOrderLineId, left.gt(0) ? left : ZERO)

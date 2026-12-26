@@ -18,7 +18,7 @@ import {
 import { parseRefundAccountingRetrySyncs, refundAccountingSyncsJson, type RefundAccountingSyncRequest } from '@/lib/domain/sales/refund-service'
 import { openUnearnedBalance } from '@/lib/domain/sales/refund-unearned-hold'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
-import { restageReturnCase } from '@/lib/domain/returns/stage'
+import { restageReturnCase, restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { reviseShopRefundTask } from '@/lib/domain/sales/shop-refund-tasks'
 
@@ -130,6 +130,8 @@ export async function settleRefund(
     if (refund.returnCaseId) {
       await restageReturnCase(tx, refund.returnCaseId, { code: 'refund_paid', now: new Date(), actorId: entered.actorId ?? null, data: { refundId, how, day, amountForeign: paid.toNumber() } })
     }
+    // A payment of less than was asked leaves money over: another case of the order that closed for want of it opens again.
+    await restageReturnCasesOfOrder(tx, refund.orderId, { code: 'order_refunded', now: new Date(), actorId: entered.actorId ?? null, data: { refundId } }, { onlyIfChanged: true })
     return { ok: true as const, alreadySettled: false }
   }, { maxWait: 30_000, timeout: 60_000 }).catch((error: unknown) => {
     if (error instanceof SettlementRefused) return { ok: false as const, error: error.message }

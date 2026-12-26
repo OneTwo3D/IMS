@@ -81,10 +81,21 @@ export async function GET(request: Request) {
     console.error('[reallocation-sweep] direct-create marker pass failed:', error)
   }
 
+  // What a withdrawn refund request of a return case still owes (reserve the stock again, queue the shop's figure).
+  let refundWithdrawals: { completed: number; owed: number; newlyOwed: number } | null = null
+  try {
+    const { completeOwedWithdrawalFollowUps } = await import('@/lib/domain/returns/case-refund-withdraw')
+    refundWithdrawals = await completeOwedWithdrawalFollowUps({ budgetMs: Math.max(0, CRON_BUDGET_MS - (Date.now() - startedAt)) })
+  } catch (error) {
+    failures.refundWithdrawalFollowUps = error instanceof Error ? error.message : String(error)
+    if (!(isOutboundWriteHeldError(error) && error.nothingSent === true)) genuineFailure = true
+    console.error('[reallocation-sweep] refund withdrawal pass failed:', error)
+  }
+
   const failed = Object.keys(failures).length > 0
   // A pass that threw only because the outbound-write hold refused a write is held, not failed.
-  // The peg pass's hand-on failures count with the allocation pass's `errors` (the one field the mapping reads).
-  const body = { ...(result ?? {}), ...(pegs && pegs.errors > 0 ? { errors: (result?.errors ?? 0) + pegs.errors } : {}), directCreateMarkers, ...(pegs && pegs.ended > 0 ? { pegsEnded: pegs.ended } : {}), ...(failed ? { ok: false, failures } : {}) }
+  // The peg pass's hand-on failures and the withdrawal follow-ups newly found owed count with the allocation pass's `errors` (the one field the mapping reads).
+  const body = { ...(result ?? {}), ...((pegs?.errors ?? 0) + (refundWithdrawals?.newlyOwed ?? 0) > 0 ? { errors: (result?.errors ?? 0) + (pegs?.errors ?? 0) + (refundWithdrawals?.newlyOwed ?? 0) } : {}), directCreateMarkers, ...(refundWithdrawals && refundWithdrawals.completed + refundWithdrawals.owed > 0 ? { refundWithdrawals } : {}), ...(pegs && pegs.ended > 0 ? { pegsEnded: pegs.ended } : {}), ...(failed ? { ok: false, failures } : {}) }
   const mapped = cronOutcome('reallocation-sweep', body)
   // Passes that failed only on a thrown hold are held; counted per-order errors in the passes that did run still make it failed.
   const withoutThrown = failed && !genuineFailure ? cronOutcome('reallocation-sweep', { ...body, ok: undefined }) : mapped

@@ -2369,6 +2369,8 @@ model SalesOrder {
   withdrawalHoldAt  DateTime?
   /// Set ONLY when the storefront import created the order held (PENDING_PAYMENT / ON_HOLD). The one-shot claim of the "order confirmation on release" customer e-mail: the first move to a despatch-pending status consumes it (set null), so an order that was ever released (or imported any other way) never gets a confirmation through the release path.
   confirmationOnReleasePendingAt DateTime?
+  /// Set ONLY by the storefront import that creates an UNPAID bank-transfer or cheque order ON_HOLD: the hold waits for the payment. A database trigger clears it on any change of `status`, so a hold placed later never carries it. A return case releases an order that was on hold before it only while this is set.
+  holdAwaitsPaymentSince DateTime?
   /// o3d-e1yb [wdraw]: set when an EU withdrawal request was APPROVED and the order
   /// cancelled. Deliberately separate from `withdrawalHoldAt`, which is cleared at that
   /// point: the hold is over, but the fact is permanent. A delayed pre-approval

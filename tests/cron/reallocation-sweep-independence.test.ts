@@ -42,6 +42,9 @@ mock.module('@/lib/fulfillment/reallocation-sweep', {
     },
   },
 })
+mock.module('@/lib/domain/returns/case-refund-withdraw', {
+  namedExports: { completeOwedWithdrawalFollowUps: async () => ({ completed: 0, owed: 0, newlyOwed: 0 }) },
+})
 mock.module('@/lib/fulfillment/peg-allocator', {
   namedExports: { sweepPegsAndRelease: () => pegSweep() },
 })
