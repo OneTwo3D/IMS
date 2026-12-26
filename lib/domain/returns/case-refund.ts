@@ -24,6 +24,7 @@ import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { refundLimits } from '@/lib/domain/sales/refund-limits'
 import { refundableBase, refundableNet } from '@/lib/domain/sales/refund-line-net'
+import { manualRefundStatusRefusal } from '@/lib/domain/sales/refund-status-rule'
 import { orderDiscountReversalParts, type RefundRequestLine, type ReturnCaseRefundRequest } from '@/lib/domain/sales/refund-service'
 
 type Tx = Prisma.TransactionClient
@@ -89,7 +90,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
   const order = await client.salesOrder.findUniqueOrThrow({
     where: { id: found.orderId },
     select: {
-      status: true, currency: true, fxRateToBase: true, totalBase: true, taxBase: true, shippingForeign: true, accountingInvoiceId: true,
+      status: true, returnHoldAt: true, invoiceNumber: true, paidAt: true, currency: true, fxRateToBase: true, totalBase: true, taxBase: true, shippingForeign: true, accountingInvoiceId: true,
       discountAmount: true, discountTaxSplit: true, discountRestatement: true, taxRatePercent: true, pricesIncludeVat: true,
       lines: { select: { id: true, productId: true, description: true, qty: true, taxRateId: true, totalForeign: true, totalBase: true } },
       refunds: { where: { deletedAt: null }, select: { totalBase: true, totalsBasis: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, qty: true, paidForQty: true, totalForeign: true, totalBase: true } } } },
@@ -247,6 +248,11 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
   }
   if (totalBase > limits.stillRefundable + 0.005) refuse(`Only ${limits.stillRefundable.toFixed(2)} (without VAT, in the base currency) is left to refund on this order.`)
 
+  if (totalBase > 0) {
+    const refusal = await unbookedSaleRefusal(client, found.orderId, order)
+    if (refusal) refuse(refusal)
+  }
+
   // A refund that covers the whole order must not leave goods on it that would still be sent.
   if (totalBase > 0 && limits.wouldBeFull(totalBase)) {
     const units = await readOrderLineUnits(client, found.orderId)
@@ -260,6 +266,26 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
     }
   }
   return { orderId: found.orderId, currency: order.currency, rows: kept, discountForeign, totalForeign, totalBase }
+}
+
+/**
+ * MONEY GOES BACK ONLY FOR A SALE THAT WAS BOOKED, by the ordinary refund's own rule (refund-status-rule.ts). A case hold hides an order that is
+ * still waiting for its payment behind ON_HOLD, so the status from before the hold is judged; an order on hold with nothing booked is one waiting
+ * for its payment too. Units are still cancelled at 0.
+ */
+async function unbookedSaleRefusal(
+  client: Tx,
+  orderId: string,
+  order: { status: string; returnHoldAt: Date | null; invoiceNumber: string | null; paidAt: Date | null },
+): Promise<string | null> {
+  const held = order.status === 'ON_HOLD' && order.returnHoldAt
+    ? await client.returnCase.findFirst({ where: { orderId, statusBeforeHold: { not: null } }, orderBy: { createdAt: 'asc' }, select: { statusBeforeHold: true } })
+    : null
+  const status = held?.statusBeforeHold ?? order.status
+  const hasPayment = await client.payment.count({ where: { orderId, refundId: null } }) > 0
+  const refusal = manualRefundStatusRefusal(status === 'ON_HOLD' ? 'PENDING_PAYMENT' : status, { hasPayment, hasInvoice: Boolean(order.invoiceNumber), paidAt: order.paidAt })
+  if (!refusal) return null
+  return 'This order has not been paid or invoiced, so no money can go back. If a payment has arrived, record it on the order first. To cancel the units without money, set every amount to 0.'
 }
 
 export type RequestCaseRefundInput = CaseRefundOptions & {
@@ -289,6 +315,8 @@ async function findRequest(client: Tx, input: RequestCaseRefundInput): Promise<R
     const data = event.data as { key?: string; fingerprint?: string; refundId?: string } | null
     if (data?.key !== input.idempotencyKey) continue
     if (data.fingerprint !== fingerprintOf(input)) throw new ReturnCaseError('idempotency_conflict', 'this retry key was used for a different request')
+    const made = await client.salesOrderRefund.findUnique({ where: { id: data.refundId! }, select: { deletedAt: true } })
+    if (made?.deletedAt) refuse('This request was withdrawn. Start a new one.')
     return { refundId: data.refundId!, replayed: true }
   }
   return null
@@ -352,11 +380,13 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
         }
         if (row.amountId) await tx.returnCaseAmount.update({ where: { id: row.amountId }, data: { refundId: created.refundId } })
       }
+      const payBeforeSet: string[] = []
       if (input.payBeforeGoods) {
         const erased = (await tx.salesOrder.findUniqueOrThrow({ where: { id: proposal.orderId }, select: { erasedAt: true } })).erasedAt !== null
         for (const row of proposal.rows) {
           if (row.kind !== 'return') continue
-          await tx.returnCaseLine.update({ where: { id: row.caseLineId! }, data: { payBeforeGoods: true, payBeforeGoodsReason: erased ? null : input.payBeforeGoods.reason.trim() } })
+          const set = await tx.returnCaseLine.updateMany({ where: { id: row.caseLineId!, payBeforeGoods: false }, data: { payBeforeGoods: true, payBeforeGoodsReason: erased ? null : input.payBeforeGoods.reason.trim() } })
+          if (set.count > 0) payBeforeSet.push(row.caseLineId!)
         }
       }
       await restageReturnCase(tx, input.caseId, {
@@ -364,7 +394,7 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
         now,
         actorId: input.actorId,
         data: {
-          key: input.idempotencyKey, fingerprint: fingerprintOf(input), refundId: created.refundId,
+          key: input.idempotencyKey, fingerprint: fingerprintOf(input), refundId: created.refundId, payBeforeSet,
           rows: proposal.rows.map((row) => ({ key: row.key, qty: row.qty, paidForQty: row.paidForQty, amountForeign: row.amountForeign })),
         },
       })

@@ -11,6 +11,7 @@ mockRequestEnvironment()
 const skip = !RUN
 const one = { lines: [5], layers: [{ wh: 'A' as const, qty: 5, cost: 4 }] }
 const n = (value: unknown) => Number(value ?? 0)
+const today = () => new Date().toISOString().slice(0, 10)
 
 test('units not to be sent: one waiting refund with their quantity, the order let go, the stock entry at once', { skip }, async () => {
   await withCaseRefunds(one, async (w) => {
@@ -127,5 +128,50 @@ test('a shop refund of the units a case claims marks them on the case and asks a
     assert.equal(found.lines[0]!.refundLines.length, 1)
     assert.ok(found.holdReleasedAt, 'the units are off the order: nothing is left to hold back')
     await assert.rejects(() => w.request(caseId), /question a person must answer/)
+  })
+})
+
+test('units a closed case paid back are not refunded a second time from the order, though their row has no quantity', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await w.batch(); await w.ship(); await w.batch()
+    await w.openCase('UNKNOWN', [2]); await w.approve(); await w.book(0, 2); await w.post()
+    // Less money than the units cost: the money left on the line would allow a refund of 4 units.
+    const [line] = await w.db.returnCaseLine.findMany({ where: { caseId: w.caseId }, select: { id: true } })
+    const made = await w.request(w.caseId, { amounts: { [`line:${line!.id}`]: 5 } })
+    await w.post()
+    const { markCaseRefundPaid } = await import('@/lib/domain/returns/case-refund-payment')
+    await markCaseRefundPaid({ caseId: w.caseId, refundId: made.refundId, day: today(), reference: 'bank 1', actorId: null })
+    assert.equal((await w.caseRow()).stage, 'CLOSED')
+    await w.post()
+
+    const four = await w.s.request(4, { inIms: true, noWarehouse: true })
+    assert.match(four.success ? '' : four.error, /exceeds (the 3 still refundable|remaining refundable qty 3\.00)/)
+    await w.s.refund(3, { inIms: true, noWarehouse: true })
+  })
+})
+
+test('no money goes back on an order that was never paid or invoiced, whatever the case hold shows; the units are still cancelled for 0', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { status: 'PENDING_PAYMENT', paidAt: null, invoiceNumber: null } })
+    await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+    const caseId = await w.open('CANCEL', 2)
+    assert.equal((await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId } })).status, 'ON_HOLD')
+    await assert.rejects(() => w.request(caseId), /has not been paid or invoiced/)
+    assert.equal((await w.refunds()).length, 0)
+
+    const line = await w.db.returnCaseLine.findFirstOrThrow({ where: { caseId } })
+    await w.request(caseId, { amounts: { [`line:${line.id}`]: 0 } })
+    const [refund] = await w.refunds()
+    assert.deepEqual([n(refund!.totalForeign), refund!.paymentState, refund!.lines.map((row) => n(row.qty))], [0, null, [2]])
+  })
+})
+
+test('an order invoiced on account and not yet paid can be refunded, as from the order page', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { status: 'PENDING_PAYMENT', paidAt: null, invoiceNumber: `ACC-${w.s.orderId.slice(-6)}` } })
+    await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+    const caseId = await w.open('CANCEL', 2)
+    await w.request(caseId)
+    assert.equal((await w.refunds())[0]!.paymentState, 'WAITING')
   })
 })

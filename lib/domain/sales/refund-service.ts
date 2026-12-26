@@ -35,6 +35,7 @@ import {
 } from '@/lib/cost-layer-snapshots'
 import { eas182RefundFigures } from '@/lib/domain/accounting/eu-vat-credit-note'
 import { unstampedOrderIsScheme } from '@/lib/domain/sales/eu-vat-scheme-evidence'
+import { readPaidUnits } from '@/lib/domain/returns/case-paid-units'
 import { CANCELLED_REFUND_REFUSAL, manualRefundStatusRefusal } from '@/lib/domain/sales/refund-status-rule'
 import { priorRefundedTax } from '@/lib/domain/sales/refund-182-prior-tax'
 import { addMoney, currencyMinorUnits, multiplyMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
@@ -5626,6 +5627,9 @@ export async function createSalesOrderRefund(
           takenForeign.set(id, (takenForeign.get(id) ?? 0) + refundBoundaryNumber(row.totalForeign))
           takenBase.set(id, (takenBase.get(id) ?? 0) + refundBoundaryNumber(row.totalBase))
         }
+        for (const paid of await readPaidUnits(tx, input.orderId)) {
+          if (paid.salesOrderLineId) takenQty.set(paid.salesOrderLineId, (takenQty.get(paid.salesOrderLineId) ?? 0) + paid.units)
+        }
         const minorUnits = currencyMinorUnits(so.currency)
         for (const [index, refundLine] of refundLines.entries()) {
           if (!refundLine.lineId || !(refundLine.qty > 0) || (refundLine.lineKind ?? 'sale') !== 'sale') continue
@@ -6375,6 +6379,10 @@ export async function createSalesOrderRefund(
         refundLine.productId,
         (refundedQtyByProduct.get(refundLine.productId) ?? 0) + Math.max(0, refundBoundaryNumber(refundLine.qty)),
       )
+    }
+    // Returned units a return case has paid back are taken too, though their rows carry no quantity (case-paid-units.ts).
+    for (const paid of refundLines.some((line) => line.qty > 0) ? await readPaidUnits(tx, input.orderId) : []) {
+      if (paid.productId) refundedQtyByProduct.set(paid.productId, (refundedQtyByProduct.get(paid.productId) ?? 0) + paid.units)
     }
     const originalQtyByProduct = new Map<string, number>()
     for (const salesLine of so.lines) {
