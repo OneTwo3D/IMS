@@ -165,5 +165,5 @@ test('the delete service dates every counter (COGS counter journal and its sub-l
 })
 
 test('the refusal for a shipped order that would owe units says which new entry to make', () => {
-  assert.match(REFUND_DELETE_REFUSALS.orderClosedShort().message, /raise a new sales order/)
+  assert.match(refundDeleteRefusals.orderClosedShort().message, /raise a new sales order/)
 })

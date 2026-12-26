@@ -223,7 +223,7 @@ async function reportAllocatedNotClosed(tx: Prisma.TransactionClient, orderId: s
   // where the journal can still be retried: after a cancelled one no refund closes the account, and neither does the
   // payment of a refund that is already waiting for it.
   const refunds = balance > 0 && failed && !cancelled
-    ? ' A refund requested after the retried journal has posted clears the balance itself, so check for one before posting anything by hand, and post nothing if there is one or one is expected. A refund requested before that, including one still waiting for its payment, does not.'
+    ? ' Before posting anything by hand, check whether a refund has been requested since the retried journal posted: such a refund clears the balance itself, so post nothing if there is one or one is expected. A refund requested before that, including one still waiting for its payment, does not.'
     : ''
   await tx.activityLog.create({
     data: {

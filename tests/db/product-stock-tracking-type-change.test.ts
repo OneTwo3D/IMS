@@ -501,6 +501,20 @@ test('product stock tracking type change', { skip }, async (t) => {
     await allowed(service, 'SIMPLE')
   })
 
+  await t.test('SIMPLE -> NON_INVENTORY: refused only where the product is the order\'s only goods and its shipment is not journaled', async () => {
+    const only = await mk('SIMPLE')
+    const number = await closed([only, await mk('NON_INVENTORY')], { ...owedRelease, shipped: 'unjournaled' })
+    await ofTwo(number)
+    await refundOf(number, only, 1)
+    await refused(only, 'NON_INVENTORY', unbooked(number))
+
+    const beside = await mk('SIMPLE')
+    const other = await closed([beside, await mk('SIMPLE')], { ...owedRelease, shipped: 'unjournaled' })
+    await ofTwo(other)
+    await refundOf(other, beside, 1)
+    await allowed(beside, 'NON_INVENTORY')
+  })
+
   await t.test('a kit order shipped but not journaled, with no stored recipe, is refused both directions', async () => {
     for (const [from, to] of [['NON_INVENTORY', 'SIMPLE'], ['SIMPLE', 'NON_INVENTORY']] as const) {
       const part = await mk(from)

@@ -644,7 +644,7 @@ test('a balance that cannot be closed because the allocation journal failed is r
     assert.equal(warnings[0]!.level, 'WARNING')
     assert.match(warnings[0]!.description, /one or more of the allocation journals is FAILED\./)
     assert.match(warnings[0]!.description, /Retry the failed journal on the Sync page first/)
-    assert.match(warnings[0]!.description, /A refund requested after the retried journal has posted clears the balance itself/)
+    assert.match(warnings[0]!.description, /check whether a refund has been requested since the retried journal posted: such a refund clears the balance itself/)
     assert.match(warnings[0]!.description, /requested before that, including one still waiting for its payment, does not/)
     // The proof's own reason talks about reversing the debit by hand, which is not what is being asked here.
     assert.doesNotMatch(warnings[0]!.description, /revers|nothing to undo/i)
