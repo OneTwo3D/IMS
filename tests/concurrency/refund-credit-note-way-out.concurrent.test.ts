@@ -270,7 +270,13 @@ test('a refund cannot be deleted while its row is open; where one can be deleted
 })
 
 const inboxData = async () => (await import('@/app/actions/sync-exceptions')).getExceptionInboxData()
-const inboxRow = async (refundId: string) => (await inboxData()).accountingPostingRefusals.find((row) => row.referenceId === refundId)!
+/** The page lists the 50 oldest open rows, and the shared test database holds other tests' rows: this one is made the oldest. */
+const inboxRow = async (refundId: string) => {
+  const { db } = await import('@/lib/db')
+  const open = await db.accountingPostingRefusal.findFirst({ where: { referenceId: refundId, resolvedAt: null }, orderBy: { firstRefusedAt: 'asc' }, select: { id: true } })
+  if (open) await db.accountingPostingRefusal.update({ where: { id: open.id }, data: { firstRefusedAt: new Date(0) } })
+  return (await inboxData()).accountingPostingRefusals.find((row) => row.referenceId === refundId)!
+}
 
 /** Credit note posting switched off for the body. */
 async function withPostingOff(s: ShopRefundScenario, body: () => Promise<void>) {

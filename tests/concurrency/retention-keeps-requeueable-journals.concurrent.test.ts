@@ -229,7 +229,9 @@ async function creditNoteExistsWithOpenRow(s: ShopRefundScenario) {
 }
 const inboxRow = (s: ShopRefundScenario, refundId: string) => s.db.accountingPostingRefusal.findFirstOrThrow({ where: { referenceId: refundId, type: 'CREDIT_NOTE' } })
 const logged = (s: ShopRefundScenario, action: string) => s.db.activityLog.findMany({ where: { entityId: s.orderId, action }, select: { description: true, metadata: true } })
-const rowView = async (rowId: string) => {
+/** The page lists the 50 oldest open rows, and the shared test database holds other tests' rows: this one is made the oldest. */
+const rowView = async (s: ShopRefundScenario, rowId: string) => {
+  await s.db.accountingPostingRefusal.update({ where: { id: rowId }, data: { firstRefusedAt: new Date(0) } })
   const data = await (await import('@/app/actions/sync-exceptions')).getExceptionInboxData()
   return data.accountingPostingRefusals.find((row) => row.id === rowId)!
 }
@@ -244,7 +246,7 @@ test('the refund already has its credit note and an operator holds its row: the 
     const [warning] = await logged(s, 'refund_credit_note_row_held_but_posted')
     assert.match(warning!.description ?? '', /This refund already has credit note .+ do not add a second credit note/)
     assert.deepEqual(await s.db.activityLog.count({ where: { action: 'accounting_posting_refusal_clear_declined_hand_post_claim', metadata: { path: ['referenceId'], equals: refundId } } }), 0, 'nothing is reported as outstanding')
-    const view = await rowView(row.id)
+    const view = await rowView(s, row.id)
     assert.match(view.remedy, /^This refund already has credit note .+\. Do not add a second one in Xero\. Use "Release", then "Close this row"\.$/)
     assert.equal(view.handPostOrder, null)
     assert.equal(view.alreadyPosted, true)
