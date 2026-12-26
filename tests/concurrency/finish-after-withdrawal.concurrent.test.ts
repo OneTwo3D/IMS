@@ -24,6 +24,8 @@ let gate: Promise<void> = Promise.resolve()
 let completionShadowed = false
 /** What the immediate tracking attempt answers. */
 let tracking: { success: boolean; skipped?: boolean; error?: string } = { success: true }
+/** The orders whose tracking numbers were sent to the shop, one entry per push. */
+const trackingPushes: string[] = []
 
 test.before(async () => {
   if (skip) return
@@ -34,7 +36,7 @@ test.before(async () => {
   }
   mock.module('@/lib/shopping', {
     namedExports: {
-      ...real, processShoppingOrderStatusPushes: record('status'), processShoppingOrderCompletions: record('completion'), pushOrderDeliveryMetadata: async () => tracking,
+      ...real, processShoppingOrderStatusPushes: record('status'), processShoppingOrderCompletions: record('completion'), pushOrderDeliveryMetadata: async (orderId: string) => { trackingPushes.push(orderId); return tracking },
       scheduleShoppingOrderCompletion: async (...args: Parameters<typeof real.scheduleShoppingOrderCompletion>) => completionShadowed ? null : real.scheduleShoppingOrderCompletion(...args),
     },
   })
@@ -84,6 +86,7 @@ async function partShipped(t: TestContext, s: ShopRefundScenario, status: Waitin
   gate = Promise.resolve()
   tracking = { success: true }
   completionShadowed = false
+  trackingPushes.length = 0
 }
 
 /** ...with the other 3 refunded. */
@@ -300,8 +303,10 @@ for (const status of ['ALLOCATED', 'PROCESSING'] as const) {
       const warnings = await checkShopWarnings(s)
       assert.deepEqual(warnings.map((row) => row.level), ['WARNING'])
       assert.match(warnings[0]!.description, /Check the status of the order in WooCommerce/)
+      assert.deepEqual(trackingPushes, [s.orderId], 'the tracking numbers are sent, once')
       await recordAgain(s)
       assert.equal((await checkShopWarnings(s)).length, 1)
+      assert.equal(trackingPushes.length, 1, 'and not again on a repeat')
     })
   })
 }
@@ -331,6 +336,7 @@ for (const decided of [false, true]) {
       assert.equal((await orderOf(s)).status, 'SHIPPED')
       assert.deepEqual(await operations(s), decided ? [] : ['order.complete'])
       assert.equal((await checkShopWarnings(s)).length, decided ? 1 : 0)
+      assert.deepEqual(trackingPushes, decided ? [s.orderId] : [], 'after an approval the tracking is sent here, once')
     })
   })
 }
@@ -397,3 +403,27 @@ for (const guard of APPROVED_GUARDS) {
     })
   })
 }
+
+test('approved withdrawal: tracking refused on a parcel recorded again is said on the order', { skip }, async (t) => {
+  await withShopOrder({}, async (s) => {
+    await partShippedRestRefunded(t, s, 'ALLOCATED')
+    await approve(s)
+    await s.db.shipment.updateMany({ where: { orderId: s.orderId }, data: { trackingNumber: 'T1' } })
+    tracking = { success: false, error: 'the shop is away' }
+    const recorded = await recordAgain(s)
+    assert.equal(recorded.success, true, recorded.error)
+    assert.equal((await trackingWarnings(s)).length, 1)
+  })
+})
+
+test('approved withdrawal: a despatch the shop itself reported sends nothing back', { skip }, async (t) => {
+  await withShopOrder({}, async (s) => {
+    await partShippedRestRefunded(t, s, 'ALLOCATED')
+    await approve(s)
+    const { applyExternalFulfillmentUpdate } = await import('@/lib/fulfillment/external-fulfillment')
+    const reported = await applyExternalFulfillmentUpdate({ source: 'woocommerce', lookup: { orderId: s.orderId }, targetShipmentStatus: 'SHIPPED', storefrontAlreadyCompleted: true })
+    assert.equal(reported.success, true, reported.success ? '' : reported.error)
+    assert.equal((await orderOf(s)).status, 'SHIPPED')
+    assert.deepEqual(trackingPushes, [])
+  })
+})
