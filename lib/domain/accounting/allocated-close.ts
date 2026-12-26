@@ -128,8 +128,12 @@ export async function openAllocatedBalancesForClosing(
       if (basis.kind !== 'none') {
         const left = toDecimal(order.allocationBatchAmount ?? 0).sub(relieved).sub(input.closingRelief).toDecimalPlaces(2)
         if (left.abs().gt(PENNY) && !(await shadowedA2JournalIds(tx, order, target.activeConnector))) {
-          const statuses = (parseAllocationDebitPasses(order.allocationBatchPasses) ?? []).map((pass) => (pass.syncLogId ? journalById.get(pass.syncLogId)?.status : undefined))
-          await reportAllocatedNotClosed(tx, input.orderId, left.toNumber(), relieved.add(input.closingRelief).toDecimalPlaces(2).toNumber(), statuses)
+          const journals = (parseAllocationDebitPasses(order.allocationBatchPasses) ?? []).map((pass) => ({
+            amount: toDecimal(pass.amount).toFixed(2),
+            batchRef: pass.batchRef,
+            status: pass.syncLogId ? journalById.get(pass.syncLogId)?.status : undefined,
+          }))
+          await reportAllocatedNotClosed(tx, input.orderId, left.toNumber(), relieved.add(input.closingRelief).toDecimalPlaces(2).toNumber(), journals)
         }
       }
       continue
@@ -158,10 +162,17 @@ export async function openAllocatedBalanceForClosing(
 export const ALLOCATED_BELOW_ZERO_ACTION = 'allocated_inventory_close_below_zero'
 export const ALLOCATED_NOT_CLOSED_ACTION = 'allocated_inventory_close_unproven'
 
-/** Has this been said about this order for this figure already? An operator told twice would correct twice. */
-async function alreadyReported(tx: Prisma.TransactionClient, orderId: string, action: string, balance: number): Promise<boolean> {
+/**
+ * Has this been said about this order for these figures already? An operator told twice would correct twice. The entry
+ * to post also rests on what has been credited, so the same balance with another credit is a new warning.
+ */
+async function alreadyReported(tx: Prisma.TransactionClient, orderId: string, action: string, balance: number, credited?: number): Promise<boolean> {
   const said = await tx.activityLog.findMany({ where: { entityType: 'SALES_ORDER', entityId: orderId, action }, select: { metadata: true } })
-  return said.some((row) => Math.abs(Number((row.metadata as { balance?: unknown } | null)?.balance) - balance) < PENNY)
+  const same = (recorded: unknown, figure: number) => Math.abs(Number(recorded) - figure) < PENNY
+  return said.some((row) => {
+    const metadata = row.metadata as { balance?: unknown; credited?: unknown } | null
+    return same(metadata?.balance, balance) && (credited === undefined || same(metadata?.credited, credited))
+  })
 }
 
 /** A finished order whose Allocated Inventory has been credited beyond its debit: IMS does not correct it itself. */
@@ -184,27 +195,35 @@ export async function reportAllocatedBelowZero(tx: Prisma.TransactionClient, ord
  * A finished order whose Allocated Inventory was left open because the allocation journal is not proved to have posted.
  * The text does not repeat the proof's own reason: that is written for reversing a debit, not for closing one.
  */
-async function reportAllocatedNotClosed(tx: Prisma.TransactionClient, orderId: string, balance: number, credited: number, journalStatuses: ReadonlyArray<string | undefined>): Promise<void> {
-  if (await alreadyReported(tx, orderId, ALLOCATED_NOT_CLOSED_ACTION, balance)) return
+async function reportAllocatedNotClosed(tx: Prisma.TransactionClient, orderId: string, balance: number, credited: number, journals: ReadonlyArray<{ amount: string; batchRef: string | null; status: string | undefined }>): Promise<void> {
+  if (await alreadyReported(tx, orderId, ALLOCATED_NOT_CLOSED_ACTION, balance, credited)) return
   const entry = balance > 0 ? 'DR Inventory / CR Allocated Inventory' : 'DR Allocated Inventory / CR Inventory'
   // What the ledger holds depends on whether the journal got there, which IMS cannot see: one entry for each case.
   const debit = (balance + credited).toFixed(2)
   const notPosted = credited > PENNY
     ? ` If none of it was posted, do not post that entry; the correction is DR Allocated Inventory / CR Inventory £${credited.toFixed(2)}, what has already been credited. If only part of it was posted, post the difference between that part and the £${credited.toFixed(2)} credited: DR Inventory / CR Allocated Inventory if the part is larger, DR Allocated Inventory / CR Inventory if it is smaller.`
-    : ' If none of it was posted, do not post any entry.'
-  const failed = journalStatuses.includes('FAILED')
-  const cancelled = journalStatuses.includes('CANCELLED')
+    : ' If none of it was posted, do not post any entry. If only part of it was posted, post DR Inventory / CR Allocated Inventory for that part.'
+  const failed = journals.some((journal) => journal.status === 'FAILED')
+  const cancelled = journals.some((journal) => journal.status === 'CANCELLED')
+  // A later allocation pass raises its own journal: each is named, and the entries are about their total.
+  const several = journals.length > 1
+  const theJournal = several ? 'the allocation journals' : 'the allocation journal'
   const cause = failed || cancelled
-    ? `the allocation journal is ${[failed ? 'FAILED' : null, cancelled ? 'CANCELLED' : null].filter(Boolean).join(' and ')}`
-    : 'IMS cannot show that the allocation journal reached the ledger'
+    ? `${several ? 'one or more of the allocation journals' : theJournal} is ${[failed ? 'FAILED' : null, cancelled ? 'CANCELLED' : null].filter(Boolean).join(' and ')}`
+    : `IMS cannot show that ${theJournal} reached the ledger`
+  const named = several
+    ? ` IMS debited £${debit} in ${journals.length} journals: ${journals.map((journal, pass) => `pass ${pass + 1}, £${journal.amount} (${journal.status ?? 'not found'}${journal.batchRef ? `, ${journal.batchRef}` : ''})`).join('; ')}. The figures below are about what reached the ledger of that total, not of one journal.`
+    : ''
   const first = [
     failed ? 'Retry the failed journal on the Sync page first.' : null,
     cancelled ? 'A cancelled journal cannot be retried: check in the ledger whether those pounds were posted another way.' : null,
     !failed && !cancelled ? 'Check in the ledger whether it posted.' : null,
   ].filter(Boolean).join(' ')
-  // A refund that finishes an order books the whole open balance itself, so a hand entry made before it is doubled.
-  const refunds = balance > 0
-    ? ' Before posting anything by hand, check whether the order has been refunded since: a later refund clears the balance itself, so post nothing if there is one or one is expected.'
+  // A refund that finishes an order books the whole open balance itself, so a hand entry made before it is doubled. Only
+  // where the journal can still be retried: after a cancelled one no refund closes the account, and neither does the
+  // payment of a refund that is already waiting for it.
+  const refunds = balance > 0 && failed && !cancelled
+    ? ' A refund requested after the retried journal has posted clears the balance itself, so check for one before posting anything by hand, and post nothing if there is one or one is expected. A refund requested before that, including one still waiting for its payment, does not.'
     : ''
   await tx.activityLog.create({
     data: {
@@ -213,7 +232,7 @@ async function reportAllocatedNotClosed(tx: Prisma.TransactionClient, orderId: s
       action: ALLOCATED_NOT_CLOSED_ACTION,
       tag: 'accounting',
       level: 'WARNING',
-      description: withLedgerCheck(`Nothing is left to ship on this order, but IMS did not close its Allocated Inventory: ${cause}. Counting that journal as posted, by IMS's records £${Math.abs(balance).toFixed(2)} would be left ${balance > 0 ? 'in' : 'overdrawn on'} the account. The daily batch does not come back to this. ${first}${refunds} Then check the order's journals in the ledger. If all £${debit} of the allocation journal was posted, by that journal or another way, post ${entry} £${Math.abs(balance).toFixed(2)} by hand if the difference is real.${notPosted} If you have already posted a correction for an earlier warning on this order, post only the difference between it and the entry that applies. Ignore this if you have already posted it.`),
+      description: withLedgerCheck(`Nothing is left to ship on this order, but IMS did not close its Allocated Inventory: ${cause}. Counting ${several ? 'those journals' : 'that journal'} as posted, by IMS's records £${Math.abs(balance).toFixed(2)} would be left ${balance > 0 ? 'in' : 'overdrawn on'} the account. The daily batch does not come back to this. ${first}${refunds}${named} Then check the order's journals in the ledger. If all £${debit} of ${theJournal} was posted, by ${several ? 'those journals' : 'that journal'} or another way, post ${entry} £${Math.abs(balance).toFixed(2)} by hand if the difference is real.${notPosted} If you have already posted a correction for an earlier warning on this order, post only the difference between it and the entry that applies. Ignore this if you have already posted it.`),
       metadata: { orderId, balance, credited },
     },
   })

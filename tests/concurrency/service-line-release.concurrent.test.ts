@@ -236,6 +236,26 @@ test('a Non-Inventory product cannot be made stock-tracked while a fully refunde
   })
 })
 
+for (const c of [
+  { name: 'the service refunded in full, beside a delivery charge', options: { service: 1, shipping: 10 }, batchFirst: true, goods: 0, ni: 1 },
+  { name: 'one goods unit refunded, its unit gone from the shipment', options: { service: 1 }, batchFirst: true, goods: 1, ni: 0 },
+  { name: 'refund and shipment before the first batch', options: { service: 1 }, batchFirst: false, goods: 1, ni: 0 },
+]) {
+  test(`the only goods of a partly refunded order cannot be made Non-Inventory while its shipment waits for the batch (${c.name})`, { skip }, async () => {
+    await withWorld(c.options, async (w) => {
+      if (c.batchFirst) await w.batch()
+      await w.refund(c.goods, c.ni)
+      await w.ship()
+      const { findUnbookedOrders } = await import('@/lib/domain/accounting/unbooked-orders')
+      const blockers = () => findUnbookedOrders(w.db, { productId: w.s.productId, change: 'stop', kitIds: [], closed: { id: w.s.orderId } })
+      assert.deepEqual((await blockers()).map((row) => row.id), [w.s.orderId])
+      await w.batch()
+      assert.equal((await w.books()).unearned, 0, 'left as it was, the batch releases it all')
+      assert.deepEqual(await blockers(), [], 'and then the change is allowed')
+    })
+  })
+}
+
 /** Delete the order's refund number `index` (oldest first) through the delete service, with the switch on. */
 async function deleteRefundOf(w: World, index = 0) {
   const { REFUND_DELETE_SETTING } = await import('@/lib/domain/sales/refund-delete-policy')

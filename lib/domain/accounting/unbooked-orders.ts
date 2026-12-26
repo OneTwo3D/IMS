@@ -8,7 +8,7 @@
  *
  * A shipped order of the product itself is not listed for its cost: its shipment is journaled from the units on the
  * shipment, whatever the product type, and the no-shipment release never takes an order that has a shipment. It is
- * listed where the change would hold back its revenue (see {@link unjournaledServiceLineOrderWhere}).
+ * listed where the change would hold back its revenue (see {@link unjournaledPartialOrderWhere}).
  */
 import { Prisma } from '@/app/generated/prisma/client'
 
@@ -52,10 +52,11 @@ export function unbookedNoShipmentOrderWhere(productId: string): Prisma.SalesOrd
 
 /**
  * Partly refunded orders with a shipment not yet journaled and a line of this product: the true-up on that shipment
- * waits for every goods unit, and passes over a Non-Inventory line. Made stock-tracked, a line not refunded in full
- * would be waited for and never sent.
+ * waits for every goods unit, passes over a Non-Inventory line, and never runs where no goods line is left. Made
+ * stock-tracked, a line not refunded in full would be waited for and never sent; made Non-Inventory, the order's only
+ * goods would leave nothing for the true-up to run on. Either way the revenue stays held back.
  */
-export function unjournaledServiceLineOrderWhere(productId: string): Prisma.SalesOrderWhereInput {
+export function unjournaledPartialOrderWhere(productId: string): Prisma.SalesOrderWhereInput {
   return {
     AND: [
       { lines: { some: { productId } } },
@@ -110,9 +111,10 @@ export async function findUnbookedOrders(
     ...await confirmed(unbookedNoShipmentOrderWhere(productId), (lines, refunded) =>
       lines.every((line) => line.productId === productId || neverShips(line) || refundedInFull(line, refunded))),
     ...(change === 'start'
-      ? await confirmed(unjournaledServiceLineOrderWhere(productId), (lines, refunded) =>
+      ? await confirmed(unjournaledPartialOrderWhere(productId), (lines, refunded) =>
           lines.some((line) => line.productId === productId && !refundedInFull(line, refunded)))
-      : []),
+      : await confirmed(unjournaledPartialOrderWhere(productId), (lines) =>
+          lines.every((line) => line.productId === productId || !line.productId || line.product?.type === 'NON_INVENTORY'))),
     ...(kitIds.length > 0
       ? await db.salesOrder.findMany({ where: { AND: [closed, unjournaledKitOrderWhere(kitIds)] }, select: { id: true, orderNumber: true, externalOrderNumber: true } })
       : []),

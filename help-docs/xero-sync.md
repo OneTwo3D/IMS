@@ -736,16 +736,21 @@ to it, even when the journal is posted later. Before you post the entry by hand:
 
 1. If the allocation journal is **FAILED**, retry it on the Sync page. A **CANCELLED** journal cannot be retried: check in
    Xero whether the amount was posted another way.
-2. Check whether the order has been **refunded since**. A later refund that finishes the order clears the balance itself,
-   so post nothing if there is one, or if one is expected: your entry would count the amount twice.
+2. If the journal was FAILED and could be retried, check whether a refund of the order has been **requested since the retried
+   journal posted**. Such a refund clears the balance itself, so post nothing if there is one, or if one is expected: your entry
+   would count the amount twice. A refund requested before that, including one still waiting for its payment, does not
+   clear it. After a **CANCELLED** journal no later refund clears it, and recording a waiting refund's payment does not
+   either.
 3. Check the order's journals in Xero, then post the entry that matches what Xero holds. The warning states what IMS's
-   records show as debited by the allocation journals and what IMS has credited:
+   records show as debited by the allocation journals and what IMS has credited. Where a later allocation pass raised a
+   second journal, it names each with its amount and status, and the cases below are about their total:
    - **The whole debit was posted** (by that journal or another way): post the warning's first entry, for the amount that
      would stay behind.
    - **None of it was posted:** do not post that entry. Post **DR Allocated Inventory / CR Inventory** for what has
      already been credited.
    - **Only part of it was posted:** post the difference between that part and the amount credited (DR Inventory / CR
-     Allocated Inventory if the part is larger, the other way round if it is smaller).
+     Allocated Inventory if the part is larger, the other way round if it is smaller). Where nothing has been credited, post DR Inventory / CR Allocated Inventory
+     for the part that was posted.
 
 If you have already posted a correction for an earlier warning on the same order, post only the difference between it and
 the entry that applies now.

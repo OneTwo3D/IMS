@@ -131,7 +131,7 @@ export const refundDeleteRefusals = {
   }),
   orderClosedShort: (): RefundDeleteRefusal => ({
     code: 'order_closed_short',
-    message: 'This order is marked as shipped, and units on this refund were never sent. Deleting it would leave a shipped order that still owes them, with their revenue released or due to be released. Correct it with a new entry instead.',
+    message: 'This order is marked as shipped, and units on this refund were never sent. Deleting it would leave a shipped order that still owes them, with their revenue released or due to be released. Keep this refund; if those units are to be sent after all, raise a new sales order for them.',
   }),
   legacyBasis: (): RefundDeleteRefusal => ({
     code: 'legacy_basis',
