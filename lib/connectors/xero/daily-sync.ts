@@ -117,7 +117,7 @@ import {
 } from '@/lib/domain/accounting/daily-batch-reference'
 import { resolveScheduledDailyBatchSweep } from '@/lib/domain/accounting/daily-batch-sweep-schedule'
 import { INVOICE_BASIS_REDEFER_WHERE, INVOICE_BASIS_UNWIND_OWED_WHERE, UNPAID_INVOICE_BASIS_A1_WHERE, deferralAnchorDay, deferralJournalsThatMayHavePosted, findProvenInvoiceBasisCandidates, findProvenRedeferrals, invoiceBasisIdsInBatchOrder, openInvoiceBasisDeferral, readInvoiceBasisDeferralSwitch, unwindRefusalAllocatedDebitNote, unwindReversesAllocatedDebit, type InvoiceBasisProof } from '@/lib/domain/accounting/invoice-basis-deferral'
-import { recordNoShipmentReleases } from '@/lib/domain/accounting/no-shipment-release'
+import { findNeverReleasableOrderIds, recordNoShipmentReleases } from '@/lib/domain/accounting/no-shipment-release'
 import { calculateCoverageByLine } from '@/lib/products/fulfillment-coverage'
 import { isFullyShippedTerminalStatus, recognizeShipmentRevenue } from '@/lib/domain/accounting/revenue-recognition'
 import {
@@ -3624,8 +3624,9 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
     // The reports count an order once it carries an invoice, paid or not, and accept a Xeroom-era
     // invoice number. This batch decides what IMS itself must post, so it needs a PAID order whose
     // invoice IMS posted (accountingInvoiceId). The two differ on purpose; do not unify them.
+    const neverReleasable = await findNeverReleasableOrderIds(db, A1_PAID_ORDER_WHERE)
     const orderWindow = takeDailyBatchWindow(await db.salesOrder.findMany({
-      where: A1_PAID_ORDER_WHERE,
+      where: neverReleasable.length > 0 ? { ...A1_PAID_ORDER_WHERE, id: { notIn: neverReleasable } } : A1_PAID_ORDER_WHERE,
       select: A1_ORDER_SELECT,
       orderBy: A1_PAID_ORDER_SELECTION_ORDER,
       take: batchLimit + 1,

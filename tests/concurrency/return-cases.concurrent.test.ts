@@ -1,4 +1,5 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified
+import './no-warehouse-connected'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import test from 'node:test'
@@ -223,7 +224,7 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
       ], { customerNote: 'wrong size', staffNote: 'call first' })
       assert.equal((await caseRow(opened.id)).stage, 'TO_DECIDE')
       const lineRow = (await caseRow(opened.id)).lines.find((line) => line.salesOrderLineId === o.lineIds[0])!
-      assert.equal((await service.approveReturnCase(opened.id, { actorId: 'staff-actor-zz', lines: [{ caseLineId: lineRow.id, agreedNet: '10' }] }, now)).stage, 'STOPPING')
+      assert.equal((await service.approveReturnCase(opened.id, { actorId: 'staff-actor-zz', lines: [{ caseLineId: lineRow.id, agreedNet: '10' }] }, now)).stage, 'REFUND_DUE') // (no warehouse system: nothing to stop by hand)
 
       const row = await caseRow(opened.id)
       const of = (lineId: string) => row.lines.filter((line) => line.salesOrderLineId === lineId).map((line) => `${line.route}:${Number(line.requestedQty)}:${Number(line.approvedQty)}`).sort()
@@ -232,21 +233,29 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
       assert.deepEqual(of(o.lineIds[2]!), ['CANCEL:1:1'])
       assert.equal(row.lines.filter((line) => line.salesOrderLineId === o.lineIds[0]).reduce((sum, line) => sum + Number(line.agreedNet), 0), 10)
       assert.ok(row.rmaIssuedAt)
-      assert.deepEqual(row.events.map((event) => `${event.code}:${event.fromStage}>${event.toStage}`), ['opened:null>TO_DECIDE', 'approved:TO_DECIDE>STOPPING'])
+      assert.deepEqual(row.events.map((event) => `${event.code}:${event.fromStage}>${event.toStage}`), ['opened:null>TO_DECIDE', 'approved:TO_DECIDE>REFUND_DUE'])
       await assert.rejects(service.approveReturnCase(opened.id, { actorId: 'staff-actor-zz' }, now), refusedWith('already_decided'))
       await assert.rejects(service.rejectReturnCase(opened.id, { actorId: 'staff-actor-zz' }, now), refusedWith('already_decided'))
 
       // Nothing is left, so only a withdrawal can still be recorded on these units.
       const rejected = await open(o.id, [{ salesOrderLineId: o.lineIds[0]!, qty: 2 }], { kind: 'WITHDRAWAL', staffNote: 'x' })
       assert.deepEqual(await service.rejectReturnCase(rejected.id, { actorId: 'staff-actor-zz', customerReason: 'used' }, now), { stage: 'CLOSED', outcome: 'REJECTED' })
-      assert.equal(await untouched(), snapshot, 'stock, reservations, refunds, accounting and orders are as they were')
+      // The one thing that does change outside the case tables: units not to be sent hold their order.
+      const held = await db.salesOrder.findUniqueOrThrow({ where: { id: o.id }, select: { status: true, returnHoldAt: true } })
+      assert.ok(held.status === 'ON_HOLD' && held.returnHoldAt)
+      const unheld = (text: string) => {
+        const state = JSON.parse(text) as { orders: Array<Record<string, unknown>> }
+        for (const row of state.orders) if (row.id === o.id) { delete row.status; delete row.returnHoldAt; delete row.updatedAt }
+        return state
+      }
+      assert.deepEqual(unheld(await untouched()), unheld(snapshot), 'stock, reservations, refunds, accounting and orders are otherwise as they were')
 
       // The rejected case holds nothing; the approved one holds all 5.
       const free = (await readReturnableLines(db, o.id)).find((line) => line.salesOrderLineId === o.lineIds[0])!
       assert.deepEqual([free.unshipped, free.shipped], ['0', '0'])
 
       const view = await customerReturnCases([o.id], 'de')
-      assert.deepEqual(view.map((entry) => entry.states.map((state) => state.code)), [['stopping', 'send_back', 'refund_preparing'], ['declined']])
+      assert.deepEqual(view.map((entry) => entry.states.map((state) => state.code)), [['refund_preparing', 'send_back'], ['declined']])
       assert.equal(view[1]!.customerReason, 'used')
       const json = JSON.stringify(view)
       for (const secret of ['call first', 'staff-actor-zz', warehouseId, 'staffNote', 'decidedById', 'destination', 'scrap']) assert.ok(!json.includes(secret), secret)
@@ -439,12 +448,12 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
       await db.salesOrder.update({ where: { id: cancelled.id }, data: { status: 'CANCELLED' } })
       assert.equal((await approve(onCancelled.id)).stage, 'REFUND_DUE')
 
-      // TODAY'S BEHAVIOUR, to be changed with shipment stopping: nothing reacts to goods that leave after an approved cancel.
+      // A shipment row written beside the dispatch path reaches no case: the dispatch path's own tests are in return-case-stop.
       const late = await order('late-ship', [{ productId: widget, qty: 1 }])
       const opened = await open(late.id, [{ salesOrderLineId: late.lineIds[0]!, qty: 1 }])
-      assert.equal((await approve(opened.id)).stage, 'STOPPING')
+      assert.equal((await approve(opened.id)).stage, 'REFUND_DUE')
       await ship(late.id, [{ lineId: late.lineIds[0]!, productId: widget, qty: 1 }])
-      assert.deepEqual([(await caseRow(opened.id)).stage, ...(await routes(opened.id))], ['STOPPING', 'CANCEL:1'])
+      assert.deepEqual([(await caseRow(opened.id)).stage, ...(await routes(opened.id))], ['REFUND_DUE', 'CANCEL:1'])
     })
 
     await t.test('quantities are whole units, and a retry is the same request whatever order or time it comes in', async () => {

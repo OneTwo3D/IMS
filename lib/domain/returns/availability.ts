@@ -4,6 +4,7 @@
  * it under the order lock (lib/domain/returns/service.ts does).
  */
 import type { Prisma, ReturnCaseRoute } from '@/app/generated/prisma/client'
+import { coverOf } from '@/lib/domain/returns/case-cover'
 import { FULLY_SHIPPED_TERMINAL_STATUSES } from '@/lib/domain/accounting/revenue-recognition'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { neverShippingLineIds } from '@/lib/domain/returns/stage'
@@ -122,6 +123,13 @@ export async function readOrderLineUnits(client: Prisma.TransactionClient, order
   }
   const refunded = perLine(gross)
   const cancelled = perLine(netted)
+  // A part of a refund made elsewhere that answers a case is that case's claim: not counted twice.
+  for (const part of coverOf(await client.salesOrderRefund.findMany({ where: { orderId, deletedAt: null }, select: { returnCaseCover: true } }))) {
+    for (const totals of part.route === 'CANCEL' ? [refunded, cancelled] : [refunded]) {
+      const left = (totals.get(part.salesOrderLineId) ?? ZERO).sub(toDecimal(part.qty))
+      totals.set(part.salesOrderLineId, left.gt(0) ? left : ZERO)
+    }
+  }
 
   return new Map(order.lines.map((line) => {
     const ordered = toDecimal(line.qty)

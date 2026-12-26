@@ -1,4 +1,6 @@
 import { db } from '@/lib/db'
+import { businessDateYmd } from '@/lib/business-date'
+import { REFUND_PAYMENT_WAITING } from '@/lib/domain/sales/refund-payment-hold'
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
@@ -47,8 +49,9 @@ export async function confirmParkedRefundSettlement(
   const orderId = park.entityId
   const externalId = park.externalId
 
+  let linked: ConfirmParkedRefundResult
   try {
-    return await client.$transaction(async (tx): Promise<ConfirmParkedRefundResult> => {
+    linked = await client.$transaction(async (tx): Promise<ConfirmParkedRefundResult> => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wc_refund:${wcRefundId}`}))`
       await lockSalesOrder(tx, orderId)
       const fresh = await tx.shoppingSyncLog.findFirst({ where: { id: input.parkId, ...parkWhere, entityId: orderId }, select: { id: true } })
@@ -73,8 +76,19 @@ export async function confirmParkedRefundSettlement(
       })
       return { success: true, orderId, notice: 'Linked. The WooCommerce refund now belongs to that IMS refund, no second credit note was raised, and the task is done.' }
     }, { maxWait: 5_000, timeout: 20_000 })
+    if (!linked.success) return linked
   } catch (error) {
     if (isExternalRefundIdUniqueConflict(error)) return { success: false, error: `WooCommerce refund ${wcRefundId} was recorded in IMS while you were confirming it. Nothing was changed.` }
     throw error
   }
+  // An IMS refund that was waiting for its payment has now been paid, by this shop refund.
+  const waiting = await client.salesOrderRefund.findFirst({ where: { id: input.imsRefundId, paymentState: REFUND_PAYMENT_WAITING, deletedAt: null }, select: { totalForeign: true } })
+  if (!waiting) return linked
+  const today = businessDateYmd(new Date())
+  const stated = (park.payload as { date_created?: unknown } | null)?.date_created
+  const day = typeof stated === 'string' && /^\d{4}-\d{2}-\d{2}/.test(stated) && stated.slice(0, 10) <= today ? stated.slice(0, 10) : today
+  const { settleRefund } = await import('@/lib/domain/sales/refund-settlement')
+  const settled = await settleRefund(input.imsRefundId, 'WOOCOMMERCE', toDecimal(waiting.totalForeign).toNumber(), day, client, { actorId: input.userId })
+  const problem = settled.ok ? settled.accountingError : settled.error
+  return problem ? { ...linked, notice: `${linked.notice} The payment's accounting is not finished: ${problem}` } : linked
 }

@@ -110,7 +110,7 @@ export async function eraseOrdersPersonalDataInTx(
     // RETURN CASES keep their numbers, quantities, amounts and dates; what the customer typed and what staff wrote about or to them goes.
     await tx.returnCase.updateMany({ where: { orderId: { in: ids } }, data: { customerNote: null, staffNote: null, customerReason: null, requestFingerprint: '' } })
     await tx.returnCaseAmount.updateMany({ where: { returnCase: { orderId: { in: ids } } }, data: { note: null } })
-    await tx.returnCaseLine.updateMany({ where: { returnCase: { orderId: { in: ids } } }, data: { notArrivedReason: null } })
+    await tx.returnCaseLine.updateMany({ where: { returnCase: { orderId: { in: ids } } }, data: { notArrivedReason: null, payBeforeGoodsReason: null } })
     counts.shoppingOrderLinks += (await tx.shoppingOrderLink.updateMany({ where: { orderId: { in: ids } }, data: { metadata: Prisma.JsonNull } })).count
     counts.wmsStatusSnapshots += (await tx.wmsOrderStatusSnapshot.updateMany({
       where: { orderId: { in: ids } },
@@ -385,6 +385,7 @@ export async function scrubLinkedFreeText(tx: Prisma.TransactionClient, orderIds
     changed += (await tx.wmsMergeHold.updateMany({ where: { orderId: { in: ids }, lastError: { not: null }, NOT: { lastError: marker } }, data: { lastError: marker } })).count
     // soft-delete exception (erasure): includes soft-deleted refunds on purpose, they still carry the customer's personal data.
     changed += (await tx.salesOrderRefund.updateMany({ where: { orderId: { in: ids }, accountingWarning: { not: null }, NOT: { accountingWarning: marker } }, data: { accountingWarning: marker } })).count
+    await tx.salesOrderRefund.updateMany({ where: { orderId: { in: ids }, settlementReference: { not: null } }, data: { settlementReference: null } })
     changed += (await tx.wmsOrderDiscrepancy.updateMany({ where: { orderId: { in: ids }, detail: { not: null }, NOT: { detail: marker } }, data: { detail: marker } })).count
     for (const field of ['reason', 'resolutionNote'] as const) {
       changed += (await tx.wmsReturnsInbox.updateMany({ where: { orderId: { in: ids }, [field]: { not: null }, NOT: { [field]: marker } }, data: { [field]: marker } })).count

@@ -24,6 +24,7 @@ import {
   validateCommittedShipmentCoverage,
   trimUnshippedAllocationsForRefundTx,
 } from '@/lib/domain/sales/allocation-service'
+import { applyDispatchToReturnCases } from '@/lib/domain/returns/return-dispatch'
 import {
   isStockMovementIdempotencyConflict,
   saleDispatchMovementKey,
@@ -1574,8 +1575,12 @@ export async function transitionShipmentStatus(
       // status) throws, which rolls the stock movement, FIFO and COGS back with it, so a committed
       // dispatch always leaves a valid order. Run after the COGS refresh so the shortfall read sees the
       // shipment as SHIPPED. Invoice trigger setting is read on the same client.
+      // Units a return case wanted stopped may be on this parcel. Where that frees the order from the case's hold, the
+      // promotion below runs as it would have: it looks at the status again itself.
+      const freedFromCaseHold = await applyDispatchToReturnCases(tx as never, lockedShipment.orderId)
+
       let reconciliation: ShipmentReconciliationResult | undefined
-      if (input.completion && !lockedNotReady) {
+      if (input.completion && (!lockedNotReady || freedFromCaseHold)) {
         const outcome = await promoteOrderIfFulfilledInTx(
           tx, lockedShipment.orderId, extra, datedByDespatch ? { ...input.completion, shippedAt: despatchInstant.instant } : input.completion,
         )
@@ -1587,7 +1592,7 @@ export async function transitionShipmentStatus(
         shipment: updatedShipment,
         stockSyncProductIds: lockedProductIds,
         reconciliation,
-        despatchedWhileNotReady: lockedNotReady && withdrawn ? String(withdrawn.status) : undefined,
+        despatchedWhileNotReady: lockedNotReady && !freedFromCaseHold && withdrawn ? String(withdrawn.status) : undefined,
         ...(datedByDespatch ? { despatchInstant } : {}),
       }
     })

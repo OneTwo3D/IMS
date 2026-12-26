@@ -12,12 +12,15 @@ import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { refundLimits } from '@/lib/domain/sales/refund-limits'
 import { REFUND_PAYMENT_SETTLED, REFUND_PAYMENT_WAITING } from '@/lib/domain/sales/refund-payment-hold'
 import {
-  REFUND_ORDER_STAMP_FIELDS, REFUND_ORDER_STAMP_SELECT, REFUND_SETTLEMENT_ROUTES, heldUnearnedReversalKey, markRefundSettledTx, parseRefundHeldEntries, refundHeldEntries,
+  REFUND_ORDER_STAMP_SELECT, REFUND_SETTLEMENT_ROUTES, heldUnearnedReversalKey, markRefundSettledTx, orderStampsToRestore, parseRefundHeldEntries, refundHeldEntries,
   type RefundSettlementRoute,
 } from '@/lib/domain/sales/refund-held-entries'
 import { parseRefundAccountingRetrySyncs, refundAccountingSyncsJson, type RefundAccountingSyncRequest } from '@/lib/domain/sales/refund-service'
 import { openUnearnedBalance } from '@/lib/domain/sales/refund-unearned-hold'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
+import { restageReturnCase } from '@/lib/domain/returns/stage'
+import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
+import { reviseShopRefundTask } from '@/lib/domain/sales/shop-refund-tasks'
 
 export type SettleRefundResult =
   | {
@@ -51,6 +54,8 @@ export async function settleRefund(
   paidNetForeign: number,
   day: string,
   client: typeof appDb | null = null,
+  /** What a person entered when paying by hand: the bank or payment reference (order data, erased with the order) and who entered it. */
+  entered: { reference?: string | null; actorId?: string | null } = {},
 ): Promise<SettleRefundResult> {
   if (!REFUND_SETTLEMENT_ROUTES.includes(how)) return { ok: false, error: 'Unknown payment route' }
   if (!Number.isFinite(paidNetForeign) || paidNetForeign <= 0) return { ok: false, error: 'The amount paid must be more than 0' }
@@ -72,12 +77,15 @@ export async function settleRefund(
       where: { id: refundId },
       select: {
         id: true, orderId: true, deletedAt: true, paymentState: true, heldEntries: true, totalForeign: true, totalBase: true,
-        accountingRetryRequired: true, schemeTreatedAt: true, unearnedReversedAmount: true, unearnedReversalParkedAmount: true,
+        accountingRetryRequired: true, accountingWarning: true, returnCaseId: true, schemeTreatedAt: true, unearnedReversedAmount: true, unearnedReversalParkedAmount: true,
         lines: { select: { id: true, qty: true, unitPriceForeign: true, unitPriceBase: true, totalForeign: true, totalBase: true, chargedTaxForeign: true } },
       },
     })
     if (!refund) return { ok: false as const, error: 'Refund not found' }
-    if (refund.paymentState === REFUND_PAYMENT_SETTLED) return { ok: true as const, alreadySettled: true }
+    if (refund.paymentState === REFUND_PAYMENT_SETTLED) {
+      // Stopped between recording the payment and queueing its entries: the repeated call finishes the job.
+      return { ok: true as const, alreadySettled: true, unfinished: refund.accountingRetryRequired && refund.accountingWarning === REFUND_SETTLED_NOT_QUEUED_WARNING }
+    }
     if (refund.deletedAt) return { ok: false as const, error: 'This refund has been deleted' }
     if (refund.paymentState !== REFUND_PAYMENT_WAITING) return { ok: false as const, error: 'This refund is not waiting for a payment' }
     // What could be sent at the request (the allocated stock) is finished first: one outstanding hand-off at a time.
@@ -112,19 +120,35 @@ export async function settleRefund(
         accountingRetryRequired: true,
         accountingRetrySyncs: refundAccountingSyncsJson(syncs),
         accountingWarning: REFUND_SETTLED_NOT_QUEUED_WARNING,
+        ...(entered.reference?.trim() ? { settlementReference: await referenceToKeep(tx, refund.orderId, entered.reference) } : {}),
       },
     })
+    if (how === 'BY_HAND') {
+      const owner = await tx.salesOrder.findUniqueOrThrow({ where: { id: refund.orderId }, select: { accountingInvoiceId: true } })
+      await reviseShopRefundTask(tx, { refundId, postedCodes: await readPostedInvoiceTaxCodes(tx as never, refund.orderId, owner.accountingInvoiceId), paidByHandOn: day })
+    }
+    if (refund.returnCaseId) {
+      await restageReturnCase(tx, refund.returnCaseId, { code: 'refund_paid', now: new Date(), actorId: entered.actorId ?? null, data: { refundId, how, day, amountForeign: paid.toNumber() } })
+    }
     return { ok: true as const, alreadySettled: false }
   }, { maxWait: 30_000, timeout: 60_000 }).catch((error: unknown) => {
     if (error instanceof SettlementRefused) return { ok: false as const, error: error.message }
     throw error
   })
 
-  if (!recorded.ok || recorded.alreadySettled) return recorded
+  if (!recorded.ok || (recorded.alreadySettled && !recorded.unfinished)) {
+    return recorded.ok ? { ok: true, alreadySettled: recorded.alreadySettled } : recorded
+  }
   // The present retry: it checks the VAT against the tax table as it is now, queues both entries in one transaction and discharges the obligation.
   const { retryRefundAccounting } = await import('@/app/actions/sales')
   const queued = await retryRefundAccounting(refundId, { internalBypassToken: INTERNAL_ACTION_BYPASS })
-  return queued.success || queued.skipped ? { ok: true, alreadySettled: false } : { ok: true, alreadySettled: false, accountingError: queued.error }
+  const done = { ok: true as const, alreadySettled: recorded.alreadySettled }
+  return queued.success || queued.skipped ? done : { ...done, accountingError: queued.error }
+}
+
+async function referenceToKeep(tx: Parameters<Parameters<typeof appDb.$transaction>[0]>[0], orderId: string, reference: string): Promise<string | null> {
+  const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { erasedAt: true } })
+  return order.erasedAt ? null : reference.trim().slice(0, 200)
 }
 
 type WaitingRefundMoney = {
@@ -149,7 +173,6 @@ async function correctWaitingRefundAmount(
 ): Promise<{ ok: true; syncs: RefundAccountingSyncRequest[]; unearnedReversedAmount: number | null } | { ok: false; error: string }> {
   const { refund, paid, settings } = input
   if (refund.schemeTreatedAt) return { ok: false, error: 'This refund is under the EU one-stop-shop scheme, whose VAT was fixed for the amount asked. A different amount cannot be recorded on it.' }
-  if (refund.unearnedReversalParkedAmount != null) return { ok: false, error: 'This refund has a revenue entry waiting for a journal to be confirmed. Confirm it first; a different amount cannot be recorded until then.' }
   const askedForeign = toDecimal(refund.totalForeign)
   if (askedForeign.lte(0) || refund.lines.length === 0) return { ok: false, error: 'This refund has no amount to correct' }
   const factor = paid.div(askedForeign)
@@ -159,6 +182,7 @@ async function correctWaitingRefundAmount(
     where: { id: refund.orderId },
     select: {
       id: true, orderNumber: true, externalOrderNumber: true, totalBase: true, taxBase: true, refundStatus: true, unearnedRevenueAmount: true,
+      accountingInvoiceId: true, shippingForeign: true, lines: { select: { id: true, totalForeign: true } },
       ...REFUND_ORDER_STAMP_SELECT,
     },
   })
@@ -170,6 +194,9 @@ async function correctWaitingRefundAmount(
   const limits = refundLimits(order, others)
   if (limits.wouldExceed(newTotalBase.toNumber())) return { ok: false, error: 'The amount paid would take the refunds past the order total' }
   const isFull = limits.wouldBeFull(newTotalBase.toNumber())
+  if (factor.gt(1) && await paysMoreThanATarget(tx, refund, order, factor)) {
+    return { ok: false, error: 'The amount paid is more than is left to refund on one of the lines or on shipping. Refund the difference separately.' }
+  }
 
   // Lines in proportion, so the VAT mix stays what it was; the rounding remainder goes on the largest line.
   const largest = [...refund.lines].sort((a, b) => toDecimal(b.totalForeign).abs().comparedTo(toDecimal(a.totalForeign).abs()))[0]!
@@ -196,7 +223,14 @@ async function correctWaitingRefundAmount(
   const current = input.held[0]
   const heldAmount = current ? unearnedDebit(current) : toDecimal(0)
   let send = toDecimal(0)
-  if (toDecimal(order.unearnedRevenueAmount ?? 0).gt(0)) {
+  if (refund.unearnedReversalParkedAmount != null) {
+    // The revenue entry is parked until another journal is confirmed, and that confirmation waits for this payment: the parked figure is re-sized
+    // here (nothing was sent), and the release caps it at what is open then.
+    const parked = !isFull && await anythingStillToShip(tx, order.id)
+      ? toDecimal(refund.unearnedReversalParkedAmount).plus(newTotalBase.minus(toDecimal(refund.totalBase)))
+      : toDecimal(order.unearnedRevenueAmount ?? 0)
+    await tx.salesOrderRefund.update({ where: { id: refund.id }, data: { unearnedReversalParkedAmount: round(parked.lt(0) ? toDecimal(0) : parked, 2) } })
+  } else if (toDecimal(order.unearnedRevenueAmount ?? 0).gt(0)) {
     const balance = await openUnearnedBalance(tx, order.id, refund.id, settings)
     if (balance.kind !== 'ok') return { ok: false, error: `How much unearned revenue the amount paid takes cannot be worked out: ${balance.reason}` }
     const open = toDecimal(balance.open)
@@ -213,13 +247,7 @@ async function correctWaitingRefundAmount(
     // defers revenue again and the rest never leaves Unearned Revenue.
     const own = await tx.salesOrderRefund.findUniqueOrThrow({ where: { id: refund.id }, select: { heldEntries: true } })
     const marks = [own, ...others].flatMap((row) => parseRefundHeldEntries(row.heldEntries)?.stampsBefore ?? [])
-    const restore: Record<string, unknown> = { refundStatus: 'PARTIAL' }
-    for (const field of REFUND_ORDER_STAMP_FIELDS) {
-      if (order[field] != null) continue
-      const value = marks.find((mark) => mark[field] != null)?.[field]
-      if (value != null) restore[field] = field.endsWith('Date') || field.endsWith('At') ? new Date(value) : value
-    }
-    await tx.salesOrder.update({ where: { id: order.id }, data: restore })
+    await tx.salesOrder.update({ where: { id: order.id }, data: { refundStatus: 'PARTIAL', ...orderStampsToRestore(order, marks) } })
   }
 
   let syncs: RefundAccountingSyncRequest[] = []
@@ -246,7 +274,32 @@ async function correctWaitingRefundAmount(
     ))
     syncs = [{ ...template, payload: { ...template.payload, lines } }]
   }
+  await reviseShopRefundTask(tx, { refundId: refund.id, postedCodes: await readPostedInvoiceTaxCodes(tx as never, order.id, order.accountingInvoiceId) })
   return { ok: true, syncs, unearnedReversedAmount: refund.unearnedReversedAmount != null || send.gt(0) ? send.toNumber() : null }
+}
+
+/** Would paying `factor` times what was asked give back more of an order line, or of the shipping, than the order sold? */
+async function paysMoreThanATarget(
+  tx: Parameters<Parameters<typeof appDb.$transaction>[0]>[0],
+  refund: WaitingRefundMoney,
+  order: { shippingForeign: Decimal | null; lines: Array<{ id: string; totalForeign: Decimal }> },
+  factor: Decimal,
+): Promise<boolean> {
+  const rows = await tx.salesOrderRefundLine.findMany({
+    where: { refund: { orderId: refund.orderId, deletedAt: null } },
+    select: { refundId: true, salesOrderLineId: true, lineKind: true, totalForeign: true },
+  })
+  const taken = new Map<string, Decimal>()
+  const mine = new Set<string>()
+  for (const row of rows) {
+    const target = row.lineKind === 'shipping' ? 'shipping' : row.lineKind === 'discount' ? null : row.salesOrderLineId
+    if (!target) continue
+    const own = row.refundId === refund.id
+    if (own) mine.add(target)
+    taken.set(target, addMoney(taken.get(target) ?? 0, own ? toDecimal(row.totalForeign).mul(factor) : row.totalForeign))
+  }
+  const sold = new Map<string, Decimal>([['shipping', toDecimal(order.shippingForeign ?? 0)], ...order.lines.map((line) => [line.id, toDecimal(line.totalForeign)] as [string, Decimal])])
+  return [...mine].some((target) => taken.get(target)!.gt((sold.get(target) ?? toDecimal(0)).plus('0.005')))
 }
 
 function unearnedDebit(sync: RefundAccountingSyncRequest): Decimal {

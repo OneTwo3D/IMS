@@ -1,0 +1,126 @@
+/**
+ * STOPPING THE SHIPMENT: confirming that units a case does not want sent will not be. A person confirms
+ * (`confirmStopped`, the caller checks `sales.process`), or IMS does where it is on record: the warehouse confirmed the
+ * cancellation of the order, or the order was never sent to a warehouse.
+ *
+ * Nothing here talks to a warehouse. The case's hold (return-hold.ts) keeps the order back, and the push sweep pulls a
+ * held order back by its own rules.
+ */
+import type { Prisma } from '@/app/generated/prisma/client'
+import { db } from '@/lib/db'
+import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { coverOf, orderRoom, ORDER_ROOM_SELECT } from '@/lib/domain/returns/case-cover'
+import { readOrderLineUnits } from '@/lib/domain/returns/availability'
+import { ReturnCaseError } from '@/lib/domain/returns/errors'
+import { restageReturnCase, type DerivedStage } from '@/lib/domain/returns/stage'
+import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
+
+type Tx = Prisma.TransactionClient
+type Client = Pick<typeof db, '$transaction'>
+
+const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 } as const
+
+/** Is it on record that the warehouse will not send this order? Asked under the order lock. */
+async function warehouseWillNotShip(tx: Tx, orderId: string): Promise<boolean> {
+  if (await tx.shipment.count({ where: { orderId, status: { not: 'SHIPPED' } } }) > 0) return false
+  const link = await tx.wmsOrderPushLink.findUnique({
+    where: { orderId },
+    select: { state: true, externalOrderId: true, attempts: true, dispatchedCallFloor: true, lastAttemptAt: true, cancelledAt: true },
+  })
+  if (link) {
+    // The warehouse's own confirmation of a hold or a cancellation.
+    if ((link.state === 'HELD' || link.state === 'CANCELLED') && link.cancelledAt !== null) return true
+    // Queued and never tried: nothing has left IMS, and the hold keeps it that way.
+    return link.state === 'PENDING_CREATE' && link.externalOrderId === null && link.attempts === 0 && link.dispatchedCallFloor === 0 && link.lastAttemptAt === null
+  }
+  // No link. With a warehouse system connected the order may have reached it by another route: a person confirms.
+  return await tx.wmsConnection.count({ where: { active: true } }) === 0
+}
+
+/** CANCEL lines of goods of a case that are not yet confirmed stopped. */
+async function linesToStop(tx: Tx, caseId: string) {
+  const lines = await tx.returnCaseLine.findMany({
+    where: { caseId, route: 'CANCEL' },
+    select: {
+      id: true, salesOrderLineId: true, componentProductId: true, approvedQty: true, stoppedQty: true,
+      refundLines: { where: { refund: { deletedAt: null } }, select: { qty: true } },
+      returnCase: { select: { order: { select: ORDER_ROOM_SELECT } } },
+    },
+  })
+  return lines.filter((line) => {
+    const { order } = line.returnCase
+    if (line.componentProductId === null && !orderRoom(order).units(line.salesOrderLineId).gt(0)) return false
+    const refunded = coverOf(order.refunds).filter((part) => part.caseLineId === line.id).reduce(
+      (sum, part) => sum.add(toDecimal(part.qty)),
+      line.refundLines.reduce((sum, row) => sum.add(toDecimal(row.qty ?? 0)), toDecimal(0)),
+    )
+    const settled = refunded.gt(line.stoppedQty) ? refunded : toDecimal(line.stoppedQty)
+    return toDecimal(line.approvedQty ?? 0).gt(settled)
+  })
+}
+
+async function markStopped(tx: Tx, lines: ReadonlyArray<{ id: string; approvedQty: Prisma.Decimal | null }>): Promise<void> {
+  for (const line of lines) await tx.returnCaseLine.update({ where: { id: line.id }, data: { stoppedQty: line.approvedQty ?? 0 } })
+}
+
+/**
+ * Confirm a case's units where nobody has to. The caller holds the order lock, has decided the case, and restages it
+ * afterwards. Returns true when something was confirmed.
+ */
+export async function autoConfirmStoppedInTx(tx: Tx, orderId: string, caseId: string): Promise<boolean> {
+  const lines = await linesToStop(tx, caseId)
+  if (lines.length === 0 || !(await warehouseWillNotShip(tx, orderId))) return false
+  await markStopped(tx, lines)
+  return true
+}
+
+/** Every case still stopping: confirm what is now on record. One order lock per case, never two at once. */
+export async function autoConfirmStoppedCases(client: typeof db = db, now: Date = new Date()): Promise<number> {
+  const waiting = await client.returnCase.findMany({ where: { stage: 'STOPPING' }, select: { id: true, orderId: true }, orderBy: { id: 'asc' } })
+  let confirmed = 0
+  for (const { id, orderId } of waiting) {
+    confirmed += await client.$transaction(async (tx) => {
+      await lockSalesOrder(tx, orderId)
+      const found = await tx.returnCase.findUnique({ where: { id }, select: { stage: true } })
+      if (found?.stage !== 'STOPPING' || !(await autoConfirmStoppedInTx(tx, orderId, id))) return 0
+      await restageReturnCase(tx, id, { code: 'stop_confirmed', now, data: { automatic: true } })
+      return 1
+    }, TX_OPTIONS)
+  }
+  return confirmed
+}
+
+/** A person says the warehouse will not send these units. `caseLineIds` absent: every line of the case still to be stopped. */
+export async function confirmStopped(
+  input: { caseId: string; caseLineIds?: readonly string[]; actorId: string | null },
+  now: Date,
+  client: Client = db,
+): Promise<DerivedStage> {
+  return client.$transaction(async (tx) => {
+    const located = await tx.returnCase.findUnique({ where: { id: input.caseId }, select: { orderId: true } })
+    if (!located) throw new ReturnCaseError('case_not_found', 'return case not found')
+    await lockSalesOrder(tx, located.orderId)
+    const found = await tx.returnCase.findUniqueOrThrow({ where: { id: input.caseId }, select: { decidedAt: true, rejectedAt: true, withdrawnAt: true } })
+    if (!found.decidedAt || found.rejectedAt || found.withdrawnAt) throw new ReturnCaseError('not_stoppable', 'this case has no units waiting to be stopped')
+    const all = await linesToStop(tx, input.caseId)
+    const lines = input.caseLineIds ? all.filter((line) => input.caseLineIds!.includes(line.id)) : all
+    if (lines.length === 0) throw new ReturnCaseError('not_stoppable', 'this case has no units waiting to be stopped')
+
+    // Units that have already left cannot be stopped: the dispatch turns them into units that come back.
+    const units = await readOrderLineUnits(tx, located.orderId)
+    for (const line of lines) {
+      const orderLine = units.get(line.salesOrderLineId)
+      const left: Decimal | undefined = orderLine?.ordered.sub(orderLine.shipped).sub(orderLine.cancelledOutside)
+      if (!orderLine || (!orderLine.neverShips && left!.lt(toDecimal(line.approvedQty ?? 0)))) {
+        throw new ReturnCaseError('not_stoppable', 'some of these units are no longer waiting to be sent: check the order before confirming')
+      }
+    }
+    await markStopped(tx, lines)
+    return restageReturnCase(tx, input.caseId, {
+      code: 'stop_confirmed',
+      now,
+      actorId: input.actorId,
+      data: { lines: lines.map((line) => ({ caseLineId: line.id, qty: String(line.approvedQty) })) },
+    })
+  }, TX_OPTIONS)
+}

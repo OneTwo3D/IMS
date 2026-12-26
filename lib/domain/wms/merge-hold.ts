@@ -187,8 +187,11 @@ export function mergeHoldOverdueQuery(wmsOrder: string, imsOrder: string, hours:
   return `${warehouseLabel} order ${wmsOrder} (IMS order ${imsOrder}) ${maybe ? 'may be on merge hold (IMS asked for one and never got an answer) and has not been settled' : 'has been on merge hold'} for more than ${hours} hour(s). Please merge it with the customer's other order(s) and confirm it in ${warehouseLabel}, or confirm it as it is if it should not be merged. IMS will not release the hold: nothing ships until a person confirms it.`
 }
 
-export function mergeHoldWithdrawalQuery(wmsOrder: string, imsOrder: string, kind: 'WITHDRAWAL' | 'CANCEL', warehouseLabel: string, maybe = false): string {
-  const what = kind === 'WITHDRAWAL' ? 'has a customer withdrawal' : 'was cancelled or fully refunded in IMS'
+/** What reached a held order: a customer withdrawal, a cancel or full refund, or a return case's hold. */
+export type MergeHoldEscalation = 'WITHDRAWAL' | 'CANCEL' | 'RETURN'
+
+export function mergeHoldWithdrawalQuery(wmsOrder: string, imsOrder: string, kind: MergeHoldEscalation, warehouseLabel: string, maybe = false): string {
+  const what = kind === 'WITHDRAWAL' ? 'has a customer withdrawal' : kind === 'RETURN' ? 'has a return case that holds it: some of its units are not to be sent' : 'was cancelled or fully refunded in IMS'
   return `IMS order ${imsOrder} ${what}, but ${warehouseLabel} order ${wmsOrder} ${maybe ? 'MAY be on merge hold (IMS asked for a hold and never got an answer)' : 'is on merge hold'}. IMS did NOT cancel or release it (it may be merged with another customer order). `
     + `Act in ${warehouseLabel}: decide whether to cancel it, take this order's lines out of the merged order, or confirm it; IMS changes nothing there.`
 }
@@ -206,12 +209,13 @@ export const mergeHoldOverdueBasis = (row: Pick<MergeHoldRow, 'orderId' | 'episo
 /** The attempt number is part of the key: an order that becomes HELD again after a person closed the task raised while it was UNKNOWN gets a fresh task. */
 export const mergeHoldWithdrawalBasis = (row: Pick<MergeHoldRow, 'orderId' | 'episode' | 'attempts'>, kind: string): string => `merge-hold-withdrawal:${row.orderId}:${row.episode}:${row.attempts}:${kind}`
 
-/** IMS state that says an order must NEVER be held: it is cancelled / finished, fully refunded, or has a withdrawal (pending or approved). Null when it may be held. */
-export function mergeHoldIneligibleReason(order: { status: string; refundStatus: string; withdrawalHoldAt: Date | null; withdrawalApprovedAt: Date | null }): string | null {
+/** IMS state that says an order must NEVER be held: it is cancelled / finished, fully refunded, or has a withdrawal (pending or approved), or is held by a return case. Null when it may be held. */
+export function mergeHoldIneligibleReason(order: { status: string; refundStatus: string; withdrawalHoldAt: Date | null; withdrawalApprovedAt: Date | null; returnHoldAt?: Date | null }): string | null {
   if (order.status === 'CANCELLED') return 'the order is cancelled in IMS'
   if (['SHIPPED', 'COMPLETED', 'DELIVERED'].includes(order.status)) return `the order is ${order.status.toLowerCase()} in IMS`
   if (order.refundStatus === 'FULL') return 'the order is fully refunded in IMS'
   if (order.withdrawalHoldAt || order.withdrawalApprovedAt) return 'the order has a customer withdrawal in IMS'
+  if (order.returnHoldAt) return 'a return case holds the order in IMS'
   return null
 }
 
@@ -233,6 +237,7 @@ export type MergeHoldObservation = {
   shippedAt: Date | null
   withdrawalHoldAt: Date | null
   withdrawalApprovedAt: Date | null
+  returnHoldAt?: Date | null
   /** The order was changed after its last warehouse push (an edit IMS has not sent and will not send while held). */
   editPending: boolean
   link: { state: string; externalOrderId: string | null } | null
@@ -297,7 +302,7 @@ export type MergeHoldPort = {
   /** Close the "act in Mintsoft" row of a hold that has cleared. */
   closeEditBlocked(orderId: string): Promise<void>
   /** A withdrawal or cancel reached a held (or maybe held) order: one task for a person (once per episode and kind). True only when this call CREATED the task. */
-  escalate(env: MergeHoldEnvironment, obs: MergeHoldObservation, kind: 'WITHDRAWAL' | 'CANCEL'): Promise<boolean>
+  escalate(env: MergeHoldEnvironment, obs: MergeHoldObservation, kind: MergeHoldEscalation): Promise<boolean>
 }
 
 export type MergeHoldPlacement = { held: number; refused: number; failed: number; shadowed: number; skipped: number }
@@ -541,6 +546,8 @@ async function maintainRow(port: MergeHoldPort, env: MergeHoldEnvironment, obs: 
       if (await port.escalate(env, live, 'WITHDRAWAL')) result.escalated += 1
     } else if (obs.orderStatus === 'CANCELLED' || obs.refundStatus === 'FULL') {
       if (await port.escalate(env, live, 'CANCEL')) result.escalated += 1
+    } else if (obs.returnHoldAt) {
+      if (await port.escalate(env, live, 'RETURN')) result.escalated += 1
     } else if (obs.editPending) {
       await port.showEditBlocked(env, live)
       result.editsBlocked += 1

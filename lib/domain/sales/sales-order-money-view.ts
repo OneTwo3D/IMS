@@ -156,7 +156,7 @@ export function lineVatRate(line: Pick<MoneyViewLine, 'totalForeign' | 'taxForei
 }
 
 /** An earlier refund line against an order line, as stored. */
-export type PriorRefundLine = { salesOrderLineId: string | null; qty: number; totalForeign: number; totalBase: number; lineKind?: string | null; discountTaxRateId?: string | null }
+export type PriorRefundLine = { salesOrderLineId: string | null; qty: number; /** Returned units paid back from a return case: they carry no quantity. */ paidUnits?: number; totalForeign: number; totalBase: number; lineKind?: string | null; discountTaxRateId?: string | null }
 
 /**
  * What refunding `qty` units of an order line credits: cut from what the line has LEFT (the same function the refund service runs under
@@ -173,7 +173,7 @@ export function refundLineAmounts(
   const prior = priorRefundLines.filter((p) => line.id != null && p.salesOrderLineId === line.id)
   const net = refundableNet({
     line: { qty: line.qty, net: line.totalForeign },
-    prior: { qty: prior.reduce((s, p) => s + p.qty, 0), net: prior.reduce((s, p) => s + p.totalForeign, 0) },
+    prior: { qty: prior.reduce((s, p) => s + p.qty + (p.paidUnits ?? 0), 0), net: prior.reduce((s, p) => s + p.totalForeign, 0) },
     qty,
     minorUnits,
   })

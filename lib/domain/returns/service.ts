@@ -14,6 +14,7 @@ import { computeAvailability, isKitLine, readCaseClaims, readOrderLineUnits, typ
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { QUOTE_REFUSAL, canHaveReturnCase } from '@/lib/domain/returns/order-eligibility'
 import { restageReturnCase, type DerivedStage } from '@/lib/domain/returns/stage'
+import { autoConfirmStoppedInTx } from '@/lib/domain/returns/return-stop'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { shopOrderNumber } from '@/lib/domain/sales/scanned-return-order'
@@ -125,7 +126,8 @@ function normaliseAmounts(amounts: readonly ReturnCaseAmountInput[]): Normalised
   return amounts.map((amount) => {
     if (!AMOUNT_KINDS.has(amount.kind)) return invalid('unknown kind of amount')
     const salesOrderLineId = amount.salesOrderLineId || null
-    if ((amount.kind === 'FEE') !== (salesOrderLineId !== null)) return invalid('a fee names its order line; shipping and goodwill name none')
+    // Goodwill may name the item it is for, or none.
+    if ((amount.kind === 'FEE' && salesOrderLineId === null) || (amount.kind === 'SHIPPING' && salesOrderLineId !== null)) return invalid('a fee names its order line; shipping names none')
     return { kind: amount.kind, salesOrderLineId, agreedNet: parseFigure(amount.agreedNet, 'an amount'), note: text(amount.note) }
   }).sort((a, b) => a.kind.localeCompare(b.kind) || (a.salesOrderLineId ?? '').localeCompare(b.salesOrderLineId ?? '') || a.agreedNet.cmp(b.agreedNet) || (a.note ?? '').localeCompare(b.note ?? ''))
 }
@@ -210,7 +212,10 @@ function checkAvailable(orderLine: LineUnits, free: LineAvailability, line: Norm
 }
 
 async function checkAmountLines(tx: Tx, orderId: string, amounts: readonly NormalisedAmount[]): Promise<void> {
-  const ids = amounts.flatMap((amount) => (amount.salesOrderLineId ? [amount.salesOrderLineId] : []))
+  const named = (kind: ReturnCaseAmountKind) => amounts.flatMap((amount) => (amount.kind === kind && amount.salesOrderLineId ? [amount.salesOrderLineId] : []))
+  const onItems = new Set(named('GOODWILL'))
+  if (onItems.size > 0 && await tx.salesOrderLine.count({ where: { id: { in: [...onItems] }, orderId } }) !== onItems.size) invalid('goodwill on an item must name a line of this order')
+  const ids = named('FEE')
   if (ids.length === 0) return
   const fees = await tx.salesOrderLine.count({ where: { id: { in: ids }, orderId, OR: [{ externalFeeItemId: { not: null } }, { wclcFeeKind: { not: null } }] } })
   if (fees !== new Set(ids).size) invalid('a fee amount must name a fee line of this order')
@@ -516,6 +521,8 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
   if (approvedUnits.isZero() && (amounts ?? found.amounts).length === 0) throw new ReturnCaseError('nothing_approved', 'nothing is approved: reject the case instead')
 
   await tx.returnCase.update({ where: { id: found.id }, data: { decidedAt: now, decidedById: input.actorId, rmaIssuedAt: anyReturn ? now : null } })
+  // Units of an order that was never sent to a warehouse need nobody's confirmation.
+  await autoConfirmStoppedInTx(tx, found.orderId, found.id)
   return restageReturnCase(tx, found.id, {
     code: 'approved',
     now,

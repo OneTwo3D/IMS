@@ -498,7 +498,6 @@ function createClient(state: State): RefundServiceClient {
     // o3d-iil0b: an in-transit refund first looks for an already-restocked returns-inbox arrival to adopt; these fixtures have none, so it adopts nothing.
     wmsReturnsInbox: { findMany: async () => [] },
     // No return case holds goods of these fixture orders.
-    returnCaseReceipt: { findMany: async () => [] },
     organisation: {
       findFirst: async () => ({ baseCurrency: state.baseCurrency ?? 'GBP' }),
     },
@@ -782,6 +781,9 @@ function createClient(state: State): RefundServiceClient {
         return refund
       },
     },
+    // No return cases on these orders.
+    returnCase: { findMany: async () => [], count: async () => 0 },
+    returnCaseReceipt: { count: async () => 0, findMany: async () => [] },
     salesOrderRefundLine: {
       findMany: async ({ where }: { where: { refund?: { orderId: string }; refundId?: string; id?: { in: string[] } } }) => {
         // return_expectation: the lines of ONE refund, by id.
@@ -9096,6 +9098,9 @@ async function unstageThroughDeclaredAllocationRewrite(state: State, declaredQty
       },
     },
     activityLog: { create: async ({ data }: { data: Record<string, unknown> }) => data },
+    // No return cases on these orders.
+    returnCase: { findMany: async () => [], count: async () => 0 },
+    returnCaseReceipt: { count: async () => 0, findMany: async () => [] },
     salesOrderRefundLine: { findMany: async () => [] },
     orderAllocation: {
       findMany: async () => state.allocations.map((row) => ({

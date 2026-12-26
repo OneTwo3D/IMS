@@ -367,7 +367,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
           {refundLines.map((l) => (<TableRow key={l.id}>
             <TableCell>{l.productId ? <ProductLink productId={l.productId} sku={l.sku} name={l.description} /> : l.description}</TableCell>
             <TableCell className="text-right tabular-nums">{l.qty}</TableCell>
-            <TableCell><Input type="number" min={0} max={l.qty} step={1} value={l.qtyRefund} onChange={(e) => { const q = Number(e.target.value) || 0; setRefundLines((p) => p.map((rl) => rl.id === l.id ? { ...rl, qtyRefund: q } : rl)) }} className="h-7 text-sm text-right w-24 ml-auto font-mono" /></TableCell>
+            <TableCell><Input type="number" min={0} max={l.qty - order.refunds.flatMap((r) => r.lines).filter((rl) => rl.salesOrderLineId === l.id).reduce((s, rl) => s + (rl.paidUnits ?? 0), 0)} step={1} value={l.qtyRefund} onChange={(e) => { const q = Number(e.target.value) || 0; setRefundLines((p) => p.map((rl) => rl.id === l.id ? { ...rl, qtyRefund: q } : rl)) }} className="h-7 text-sm text-right w-24 ml-auto font-mono" /></TableCell>
             <TableCell className="text-right font-mono text-xs">{formatMoney(request.perLine[l.id]?.net ?? 0, sym)}</TableCell>
             <TableCell className="text-right font-mono text-xs">{formatMoney(request.perLine[l.id]?.vat ?? 0, sym)}</TableCell>
             <TableCell className="text-right font-mono text-xs">{formatMoney(request.perLine[l.id]?.gross ?? 0, sym)}</TableCell>

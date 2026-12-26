@@ -155,11 +155,12 @@ import {
   type CreatedRefundLine,
   type RefundAccountingSyncRequest,
   type RefundCreationConflict,
-  type RefundExpectedTaxIdentity,
+  type ReturnCaseRefundRequest, type RefundExpectedTaxIdentity,
   type RefundParityFacts,
   type RefundRequestLine,
   type RefundUnitSplit,
 } from '@/lib/domain/sales/refund-service'
+import { PAID_UNITS_SELECT, paidUnitsOf } from '@/lib/domain/returns/case-paid-units'
 import {
   validateSalesOrderLineTaxInputs,
 } from '@/lib/domain/sales/sales-order-tax-validation'
@@ -434,6 +435,8 @@ export type SoDetail = SoRow & {
       productId: string | null
       description: string
       qty: number
+      /** Returned units a return case paid back with this row: not its quantity, but no longer refundable. */
+      paidUnits?: number
       unitPriceForeign: number
       totalForeign: number
       totalBase: number
@@ -1127,7 +1130,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
           id: true, creditNoteNumber: true, reason: true, returnReason: { select: { name: true } }, totalForeign: true, totalBase: true, refundedAt: true,
           accountingRetryRequired: true,
           lines: {
-            select: { id: true, salesOrderLineId: true, productId: true, description: true, qty: true, unitPriceForeign: true, totalForeign: true, totalBase: true, accountingTaxType: true, postedTaxRate: true, lineKind: true, discountTaxRateId: true },
+            select: { id: true, salesOrderLineId: true, productId: true, description: true, qty: true, unitPriceForeign: true, totalForeign: true, totalBase: true, accountingTaxType: true, postedTaxRate: true, lineKind: true, discountTaxRateId: true, ...PAID_UNITS_SELECT },
           },
           payments: {
             select: { id: true, amount: true, currency: true, method: true, reference: true, notes: true, paidAt: true },
@@ -1268,6 +1271,7 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
         productId: rl.productId,
         description: rl.description,
         qty: Number(rl.qty),
+        paidUnits: paidUnitsOf(rl),
         unitPriceForeign: Number(rl.unitPriceForeign),
         totalForeign: Number(rl.totalForeign),
         totalBase: Number(rl.totalBase),
@@ -4333,6 +4337,8 @@ export async function createRefund(
     eas182StatedTaxForeign?: number
     /** The money is not paid back yet (see `createSalesOrderRefund`): the credit note and revenue entry wait for `settleRefund`. Internal callers only; no route asks for it yet. */
     waitForPayment?: boolean
+    /** A refund asked for from a return case (lib/domain/returns/case-refund.ts). Internal callers only. */
+    returnCaseRequest?: ReturnCaseRefundRequest
     /** The structured return reason (a configured ReturnReason id), one per refund. Optional. An unknown or inactive id is refused for an operator and ignored for an internal caller (which resolves it itself). */
     returnReasonId?: string | null
     /**
@@ -4525,6 +4531,7 @@ export async function createRefund(
       activeAccountingConnector: accountingSettings?.connector ?? undefined,
       creditNotePostingEnabled,
       ...(isInternal && options?.waitForPayment === true ? { waitForPayment: true } : {}),
+      ...(isInternal && options?.returnCaseRequest ? { returnCaseRequest: options.returnCaseRequest } : {}),
       enforcePerTargetBalances,
       deriveSaleLineNetsFromStoredBalance,
       maxRefundedQtyByLines: isInternal ? options?.maxRefundedQtyByLines : undefined,

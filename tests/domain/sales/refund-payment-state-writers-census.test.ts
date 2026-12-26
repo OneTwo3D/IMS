@@ -52,10 +52,10 @@ test('only markRefundSettledTx writes SalesOrderRefund.settledAt', () => {
   assert.deepEqual(sql, [])
 })
 
-test('no route creates a waiting refund yet', () => {
+test('only a refund requested from a return case waits for its payment', () => {
   const asks = find((node) => (ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) && nameOf(node) === 'waitForPayment')
-  // The one place is the app action handing its internal caller's own option to the refund service.
-  assert.deepEqual(asks.map((a) => a.file), ['app/actions/sales.ts'], JSON.stringify(asks))
+  // The return case asks for it, and the app action hands its internal caller's own option to the refund service.
+  assert.deepEqual(asks.map((a) => a.file), ['app/actions/sales.ts', 'lib/domain/returns/case-refund.ts'], JSON.stringify(asks))
   assert.match(readFileSync('app/actions/sales.ts', 'utf8'), /isInternal && options\?\.waitForPayment === true \? \{ waitForPayment: true \}/)
   const sets = find((node) => ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && /\.waitForPayment$/.test(node.left.getText()))
   assert.deepEqual(sets, [])

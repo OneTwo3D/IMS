@@ -13,6 +13,11 @@ export type ReturnCaseErrorCode =
   | 'nothing_approved'
   | 'not_withdrawable'
   | 'amounts_closed'
+  // stopping the shipment, refunding and paying from a case
+  | 'not_stoppable'
+  | 'refund_refused'
+  | 'payment_refused'
+  | 'refund_not_found'
   // booking goods in (goods-in.ts)
   | 'case_rejected'
   | 'case_withdrawn'
