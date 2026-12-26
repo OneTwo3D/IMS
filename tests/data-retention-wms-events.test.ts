@@ -61,6 +61,7 @@ mock.module('@/lib/db', {
       cogsEntry: noopDelegate(),
       costLayer: noopDelegate(),
       salesOrder: noopDelegate(),
+      salesOrderRefund: noopDelegate(),
       purchaseOrder: noopDelegate(),
       customer: noopDelegate(),
       pushDelivery: noopDelegate(),

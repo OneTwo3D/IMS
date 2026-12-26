@@ -3689,13 +3689,19 @@ async function queueRefundAccountingActions(input: {
   }
   // The ONE way the credit-note row is queued here. With the posted-VAT fence skipped nothing is sent, whatever the settings say by now. They are read once more at the point a row would have been queued:
   // switched on since the ledger's own reading, the credit note is owed, so the outcome is a refusal (the obligation stays unmet and Retry Accounting picks it up), never the no-op that settles it.
-  const enqueueCreditNoteRow = async (payload: Record<string, unknown>, tx: Prisma.TransactionClient | null = null): Promise<AccountingEnqueueOutcome> => {
+  const decideCreditNoteRow = async (payload: Record<string, unknown>, tx: Prisma.TransactionClient | null): Promise<AccountingEnqueueOutcome> => {
     if (!input.creditNoteFenceSkipped) return tx ? await sendCreditNoteRowInTx(payload, tx) : await sendCreditNoteRow(payload)
     if (settings.connector && await isAccountingSyncTypeEnabledFor(settings.connector, 'CREDIT_NOTE')) {
       await recordUncheckedVat()
       return { queued: false, reason: 'refused', connector: settings.connector }
     }
     return { queued: false, reason: 'not-configured', connector: settings.connector }
+  }
+  // Whether this hand-off queued a credit-note row, for the retry's count of what it queued.
+  const enqueueCreditNoteRow = async (payload: Record<string, unknown>, tx: Prisma.TransactionClient | null = null): Promise<AccountingEnqueueOutcome> => {
+    const outcome = await decideCreditNoteRow(payload, tx)
+    creditNoteQueued = outcome.queued
+    return outcome
   }
 
   // THE COUPON DISCOUNT SHAPE of the order's invoice (queued, held or posted): a credit note takes it. With the new shape each refunded line hands back its share of the coupon discount (planRefundCouponShares),
@@ -3787,7 +3793,6 @@ async function queueRefundAccountingActions(input: {
     if (creditNoteTreatment.kind === 'held' || creditNoteTreatment.kind === 'hold_conflict' || creditNoteTreatment.kind === 'hold_handled') {
       // The refused row IS the hand-off's credit note (queued, or not: then the obligation stays unmet and a retry holds it again).
       ledger.account(creditNote, creditNoteTreatment.outcome)
-      creditNoteQueued = creditNoteTreatment.outcome.queued
     } else if (creditNoteTreatment.kind === 'refused' && creditNoteTreatment.code !== 'hand_post') {
       // Nothing is queued and the obligation stays unmet: the refund stays marked for retry, and a retry after the cause is fixed rebuilds the credit note.
       if (switchedOnAfterFenceSkipped) {
@@ -3810,10 +3815,8 @@ async function queueRefundAccountingActions(input: {
 
   const queueAll = async (ownTx: Prisma.TransactionClient | null): Promise<RefundAccountingSettlement> => {
     if (preparedCreditNote) {
-      const outcome = await enqueueCreditNoteRow(preparedCreditNote, ownTx)
-      if (ownTx) ledger.accountInTransaction(creditNote, outcome)
-      else ledger.account(creditNote, outcome)
-      creditNoteQueued = outcome.queued
+      if (ownTx) ledger.accountInTransaction(creditNote, await enqueueCreditNoteRow(preparedCreditNote, ownTx))
+      else ledger.account(creditNote, await enqueueCreditNoteRow(preparedCreditNote))
     }
 
     for (const sync of input.accountingSyncs) {
@@ -3942,7 +3945,6 @@ async function closeCreditNoteRowOfExistingNote(orderId: string, refundId: strin
     metadata: { refundId },
   }).catch(() => { /* the row itself says the same; logging must not fail the hand-off */ })
 }
-
 
 async function loadRefundAccountingQueueInput(
   refundId: string,

@@ -40,6 +40,7 @@ type SyncRow = {
   /** o3d-v7sy: which reader's evidence this row is. The delete guard and the daily-batch recreate
    * verdict both select on it, so retention's exemption is keyed on it too. */
   referenceType?: string
+  referenceId?: string
   connector?: string
   externalTransactionId?: string | null
   backReferenceCheckedAt?: Date | null
@@ -76,6 +77,7 @@ type Where = {
   status?: { notIn?: string[]; in?: string[] } | string
   type?: { in?: string[]; notIn?: string[] }
   referenceType?: { in?: string[] } | string
+  referenceId?: { in?: string[] }
   connector?: string
   externalTransactionId?: { not: string | null } | string | null
   backReferenceCheckedAt?: null
@@ -124,6 +126,8 @@ function matches(row: SyncRow, where: Where): boolean {
   // below would pass whether the reference-type restriction existed or not, which is the same
   // vacuity this file's header warns about for the clauses that came before it.
   if (typeof where.referenceType === 'object' && where.referenceType.in && !where.referenceType.in.includes(row.referenceType ?? '')) return false
+  // The posted journals of a refund still marked for retry are named by refund id (no refund here is so marked, so the list is empty and nothing matches).
+  if (typeof where.referenceId === 'object' && where.referenceId.in && !where.referenceId.in.includes(row.referenceId ?? '')) return false
   // POSTED_INVOICE_RECORD_WHERE (the posted invoice records retention keeps) names one connector and one reference type by equality; an unknown key would be ignored and the exemption would read as universal.
   if (typeof where.referenceType === 'string' && row.referenceType !== where.referenceType) return false
   if (where.connector !== undefined && (row.connector ?? 'xero') !== where.connector) return false
@@ -204,6 +208,7 @@ mock.module('@/lib/db', {
       cogsEntry: noopDelegate(),
       costLayer: noopDelegate(),
       salesOrder: noopDelegate(),
+      salesOrderRefund: noopDelegate(),
       purchaseOrder: noopDelegate(),
       customer: noopDelegate(),
       pushDelivery: noopDelegate(),

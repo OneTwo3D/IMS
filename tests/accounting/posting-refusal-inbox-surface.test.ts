@@ -1301,9 +1301,12 @@ test('[o3d-j625 r26] every writer to a refusal row accounts for the hand-post cl
   assert.match(refundDelete, /accountingPostingRefusal\.updateMany\(\{\s*\n\s*where: \{[^\n]*resolvedAt: null, handPostClaimedAt: null \}/,
     'the refund delete closes only an unresolved, UNCLAIMED row')
 
-  // "CLOSE THIS ROW" on a refund credit note: one write, only over an unresolved and UNCLAIMED row.
+  // Two writes in the refund credit-note module, both only over an unresolved and UNCLAIMED row: "CLOSE THIS ROW" on a recorded note, and the
+  // hand-off closing the row of a refund that already has its note (under the posting key lock).
   const creditNoteRow = await readFile(path.join(root, 'lib/domain/accounting/refund-credit-note-refusal.ts'), 'utf8')
-  assert.equal((creditNoteRow.match(/accountingPostingRefusal\.(update|updateMany|upsert|delete|deleteMany|create)\(/g) ?? []).length, 1)
+  assert.equal((creditNoteRow.match(/accountingPostingRefusal\.(update|updateMany|upsert|delete|deleteMany|create)\(/g) ?? []).length, 2)
+  assert.match(creditNoteRow, /where: \{ \.\.\.key, resolvedAt: null, handPostClaimedAt: null \}/,
+    'the row of an existing credit note is closed only while unresolved and unclaimed')
   assert.match(creditNoteRow, /where: \{ id: refusalId, resolvedAt: null, handPostClaimedAt: null \}/,
     'closing a recorded credit note never resolves a row from under somebody who holds it')
 
