@@ -100,3 +100,4 @@
 - The cart quote keeps the exchange rate a threshold was judged with, its date and source, and marks gift card lines. Engine version 7.
 - A webshop order records its EU VAT scheme, IOSS number, delivery term, duty parts and the accepted VAT or EORI number (new, expand-only column); the order page shows the two numbers.
 - Goods or paid shipping on a 0% tax rate stop a checkout in every EU scheme sale, also when other goods of the basket are taxed (gift cards excepted).
+- A webshop order's sales invoice and credit notes take the EU VAT treatment (IOSS, VOEC, DDP, EU business) that an imported order's do; a checkout whose invoice could not be built is refused before payment, and the missing setting is named.

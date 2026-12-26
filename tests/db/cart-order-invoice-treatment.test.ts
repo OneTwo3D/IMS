@@ -32,7 +32,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
   const { startCheckout } = await import('@/lib/domain/cart/checkout/start')
   const { payCheckout } = await import('@/lib/domain/cart/checkout/pay')
   const { completeCheckout } = await import('@/lib/domain/cart/checkout/complete')
-  const { euSchemePostingRefusal, finalSchemeAndPolicyCheck } = await import('@/lib/connectors/xero/scheme-posting-check')
+  const { euSchemePostingRefusal, euCreditNoteSchemePostingRefusal, finalSchemeAndPolicyCheck } = await import('@/lib/connectors/xero/scheme-posting-check')
   const { retiredTaxCodesInPayload } = await import('@/lib/tax/retired-tax-code-guard')
   const { buildSalesInvoicePayload } = await import('@/lib/connectors/xero/invoices')
   const { predictedUntaxedTotal } = await import('@/lib/domain/accounting/eu-vat-treatment')
@@ -297,4 +297,111 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
       await db.setting.update({ where: { key: 'xero_eu_fee_account' }, data: { value: '232' } })
     }
   })
+
+  type Ordered = Awaited<ReturnType<typeof ordered>>['order']
+  /** A refund of the goods, or of the whole order (goods, fees and the shipping's money), recorded as staff record one. */
+  async function refunded(order: Ordered, full: boolean) {
+    const { createRefund } = await import('@/app/actions/sales')
+    const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
+    const request: Parameters<typeof createRefund>[1] = order.lines.filter((l) => full || l.wclcFeeKind === null).map((l) => ({
+      lineId: l.id, productId: l.productId, description: l.description, qty: Number(l.qty), totalForeign: Number(l.totalForeign), totalBase: Number(l.totalBase), lineKind: 'sale' as const,
+    }))
+    if (full && Number(order.shippingForeign) > 0) {
+      request.push({ productId: null, description: 'Shipping', qty: 0, totalForeign: Number(order.shippingForeign), totalBase: Number(order.shippingBase), lineKind: 'shipping' as const })
+    }
+    const result = await createRefund(order.id, request, 'test', undefined, { internalBypassToken: INTERNAL_ACTION_BYPASS })
+    assert.ok(result.success, JSON.stringify(result))
+    const refund = await db.salesOrderRefund.findFirstOrThrow({ where: { orderId: order.id } })
+    const queued = await db.accountingSyncLog.findMany({ where: { referenceId: refund.id, type: 'CREDIT_NOTE' } })
+    assert.deepEqual(queued.map((r) => [r.status, r.errorMessage]), [['PENDING', null]])
+    return queued[0]!.payload as unknown as Payload & { _euVatTreatment?: { document: string; refundTotal: string } }
+  }
+
+  await t.test('a full and a partial refund of a treated order, which has no shopping link, raise a treated credit note', async (t) => {
+    const was = await db.setting.findUnique({ where: { key: 'xero_sync_credit_note' } })
+    await db.setting.upsert({ where: { key: 'xero_sync_credit_note' }, create: { key: 'xero_sync_credit_note', value: 'draft' }, update: { value: 'draft' } })
+    t.after(async () => {
+      if (was) await db.setting.update({ where: { key: was.key }, data: { value: was.value } })
+      else await db.setting.deleteMany({ where: { key: 'xero_sync_credit_note' } })
+      const refunds = await db.salesOrderRefund.findMany({ where: { orderId: { in: await world.orderIds() } }, select: { id: true } })
+      const ids = refunds.map((r) => r.id)
+      await db.accountingSyncLog.deleteMany({ where: { referenceId: { in: ids } } })
+      await db.salesOrderRefundLine.deleteMany({ where: { refundId: { in: ids } } })
+      await db.salesOrderRefund.deleteMany({ where: { id: { in: ids } } })
+    })
+    for (const full of [false, true]) {
+      const which = full ? 'full' : 'partial'
+      for (const [spec, account] of [[{ country: 'DE' }, '820'], [{ country: 'DE', items: [{ price: '200.00' }] }, '821']] as const) {
+        // A DDP duty fee bears no VAT and has no rate: its refund is refused here as on an imported order, so only the goods of a DDP order are refunded.
+        if (full && account === '821') continue
+        const { order } = await ordered(spec as Spec)
+        assert.equal(await db.shoppingOrderLink.count({ where: { orderId: order.id } }), 0)
+        const note = await refunded(order, full)
+        assert.equal(note._euVatTreatment?.document, 'credit-note', which)
+        assert.deepEqual(note.lines.filter((l) => l.noTaxKind === 'eu-vat-recovery').map((l) => [l.accountCode, l.taxType]), [[account, 'NONE']], which)
+        assert.deepEqual(note.lines.filter((l) => l.noTaxKind === undefined).map((l) => l.taxType).filter((type) => type !== 'ZERORATEDOUTPUT'), [], which)
+        assert.equal(await euCreditNoteSchemePostingRefusal(note), null, which)
+      }
+      // An EU business order: no VAT was charged, and every line of the credit note is on the business zero rate, as the invoice was.
+      const { order } = await ordered({ country: 'DE', ...business('DE123456789') })
+      const note = await refunded(order, full)
+      assert.deepEqual(note.lines.map((l) => l.taxType), note.lines.map(() => 'ZERORATEDOUTPUT'), which)
+      assert.equal(note.lines.length >= 1, true)
+      if (full) assert.equal(note.shippingTaxType ?? 'ZERORATEDOUTPUT', 'ZERORATEDOUTPUT')
+      assert.equal(await euCreditNoteSchemePostingRefusal(note), null, which)
+    }
+  })
+
+  /** The order's invoice marked posted, and its update asked for as the order edit asks: under the order's lock, in the edit's transaction. */
+  async function updated(order: { id: string }) {
+    const { queueSalesInvoiceForOrder } = await import('@/lib/domain/sales/sales-invoice-queue')
+    const { lockSalesOrder } = await import('@/lib/domain/sales/allocation-service')
+    let outcome: { queued: boolean; reason?: string } | null = null
+    await db.$transaction(async (tx) => {
+      await lockSalesOrder(tx, order.id)
+      await queueSalesInvoiceForOrder(order.id, { client: tx as unknown as typeof db, updateInTx: true, onUpdateOutcome: (o) => { outcome = o } })
+    })
+    const rows = await db.accountingSyncLog.findMany({ where: { referenceId: order.id, type: 'SALES_INVOICE_UPDATE' } })
+    return { outcome: outcome as { queued: boolean; reason?: string } | null, rows }
+  }
+  async function posted(spec: Spec) {
+    const { order, payload } = await ordered(spec)
+    const [created] = await invoices(order.id)
+    const externalTransactionId = `inv-${order.id}`
+    await db.accountingSyncLog.update({ where: { id: created!.id }, data: { status: 'SYNCED', externalTransactionId } })
+    await db.salesOrder.update({ where: { id: order.id }, data: { accountingInvoiceId: externalTransactionId, accountingInvoiceConnector: 'xero' } })
+    return { order, payload }
+  }
+
+  await t.test('an update of a treated invoice is treated again', async (t) => {
+    const was = await db.setting.findUnique({ where: { key: 'xero_sync_sales_invoice_update' } })
+    await db.setting.upsert({ where: { key: 'xero_sync_sales_invoice_update' }, create: { key: 'xero_sync_sales_invoice_update', value: 'submitted' }, update: { value: 'submitted' } })
+    t.after(async () => {
+      if (was) await db.setting.update({ where: { key: was.key }, data: { value: was.value } })
+      else await db.setting.deleteMany({ where: { key: 'xero_sync_sales_invoice_update' } })
+    })
+    for (const spec of [{ country: 'DE' }, { country: 'DE', ...business('DE123456789') }] as Spec[]) {
+      const { order, payload } = await posted(spec)
+      const { outcome, rows } = await updated(order)
+      assert.deepEqual([outcome?.queued, rows.length], [true, 1], JSON.stringify(outcome))
+      const update = rows[0]!.payload as unknown as Payload
+      assert.equal(update._euVatTreatment?.route, payload._euVatTreatment?.route)
+      treatedOn(update, order, 'ZERORATEDOUTPUT')
+      assert.equal(await euSchemePostingRefusal(update), null)
+    }
+  })
+
+  await t.test('an update that cannot be treated is refused: an untreated one never replaces a treated invoice', async (t) => {
+    const was = await db.setting.findUnique({ where: { key: 'xero_sync_sales_invoice_update' } })
+    await db.setting.upsert({ where: { key: 'xero_sync_sales_invoice_update' }, create: { key: 'xero_sync_sales_invoice_update', value: 'submitted' }, update: { value: 'submitted' } })
+    t.after(async () => {
+      if (was) await db.setting.update({ where: { key: was.key }, data: { value: was.value } })
+      else await db.setting.deleteMany({ where: { key: 'xero_sync_sales_invoice_update' } })
+    })
+    const { order } = await posted({ country: 'DE' })
+    await db.salesOrder.update({ where: { id: order.id }, data: { taxForeign: order.taxForeign.add('1.00') } })
+    await assert.rejects(updated(order), { name: 'SalesInvoiceTreatmentRefusedError' })
+    assert.equal(await db.accountingSyncLog.count({ where: { referenceId: order.id, type: 'SALES_INVOICE_UPDATE' } }), 0)
+  })
+
 })

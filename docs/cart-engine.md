@@ -605,7 +605,7 @@ Every answer but a checkout writes nothing; an older checkout stays as it was.
 | `not_found` | Not a basket of this owner that can be checked out. |
 | `incomplete` | The quote is incomplete; it is returned with its reasons. A basket that no longer qualifies for the free shipping it had chosen is `shipping_option_unknown`. |
 | `total_changed` | The amount or currency differs; the new quote is returned. |
-| `cross_border_not_supported` | Not `domestic` and not `export` delivered duty unpaid. `details`: `scheme`, `deliveryTerms`. Lifted when such sales can be invoiced (`CROSS_BORDER_INVOICING_READY`). Then also given where the VAT rules would not answer the quote's scheme ("The VAT scheme of an order"). |
+| `cross_border_not_supported` | Not `domestic` and not `export` delivered duty unpaid. `details`: `scheme`, `deliveryTerms`. Lifted when such sales can be invoiced (`CROSS_BORDER_INVOICING_READY`). Then also given where the invoice of the order could not be built ("The invoice of an order") and where the VAT rules would not answer the quote's scheme ("The VAT scheme of an order"). |
 | `store_credit_not_supported` | Store credit is applied and there is no ledger to take it from. `details.creditTotal`. |
 | `no_exchange_rate` | A quote without an exchange rate. `details.currency`. |
 | `contact_missing` | `details.missing` names `contact.name`, `contact.email` or both. |
@@ -737,6 +737,16 @@ The call answers what it did: `captured`, `failed`, `pending` (`no_provider`, `o
 Captured money is never left without either a receipt or a flag. No receipt is written, and the checkout is flagged, where the answer is of another amount or currency (`payment_mismatch`), the order's paid date was taken away (`paid_date_removed`), the order already has a receipt, for example one recorded by hand (`receipt_exists`; credit-note payments do not count), or a payment in another currency has no exchange rate (`settlement_rate_missing`: record the receipt on the order by hand). An order cancelled while the provider was asked gets the receipt and the flag `order_cancelled`: refund it at the provider. Until there is a receipt the order is paid but the accounting system has not been told of the money.
 
 **Never switch the dummy provider on where the accounting sync posts to the real ledger.** A completed checkout queues a sales invoice and, once captured, a receipt that the IMS registers in the ledger itself, although no money was taken.
+
+### The invoice of an order
+
+The queued sales invoice of an order with an EU VAT scheme record and no WooCommerce link is given the import's EU VAT treatment (`lib/domain/sales/stamped-order-treatment.ts`, called by the invoice queue), or it is not queued and the completion writes no order. A domestic order with no fee is untouched.
+
+**Before payment**, a checkout whose invoice would be treated is started only if the accounts and, for a scheme, the posting type it needs are there (`treatmentSetupProblem`, the same check the treatment uses). Otherwise the start answers `cross_border_not_supported`, and the activity log gets `invoice_setup_ioss`, `invoice_setup_ddp`, `invoice_setup_fee`, `invoice_setup_rounding`, `invoice_setup_posting_type` or `invoice_setup_connector`. A rounding account is asked for at every treated start, whether or not this basket needs a rounding line. Nothing is asked while no sales invoice would be queued, and a domestic basket with no fee reads nothing more.
+
+**After payment**, the same failure leaves the checkout `PAID` under `invoice_vat_account_missing`, `invoice_fee_account_missing`, `invoice_rounding_account_missing` (each flagged at once) or `invoice_tax_type_unproven` (tried again by recovery).
+
+**An EU business order** is written with the zero-rated sales rate of the Xero type `ZERORATEDOUTPUT` on its lines and shipping, as an export order takes its zero rate on its lines, so that a credit note has a VAT identity to post under. With no such rate set up the order is written without one, its invoice is unchanged, and a credit note for it is refused until the rate is set on the order.
 
 ## Recovery
 
