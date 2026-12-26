@@ -59,7 +59,7 @@ test('days are days of the company time zone, also over a clock change', () => {
 
 test('who may do what, and no action where the facts refuse it', () => {
   const open: CaseActionFacts = { stage: 'TO_DECIDE', decided: false, rejected: false, withdrawn: false, replaced: false, hasRefunds: false, goodsMoved: false, erased: false,
-    canBook: false, hasLiveBooking: false, awaitingUnits: 0, expectsGoods: false, openQuestion: false }
+    canBook: false, hasLiveBooking: false, awaitingUnits: 0, expectsGoods: false, openQuestion: false, unstoppedUnits: 0, refundable: false, unpaidRefunds: false, stopBlocksRefund: false }
   const approved: CaseActionFacts = { ...open, stage: 'REFUND_DUE', decided: true }
   const all = ['approve', 'reject', 'withdraw', 'set_amounts', 'staff_note']
   for (const role of ['ADMIN', 'MANAGER', 'WAREHOUSE']) assert.deepEqual(availableReturnCaseActions(role, open), all, role)
@@ -80,6 +80,19 @@ test('who may do what, and no action where the facts refuse it', () => {
   assert.deepEqual(goodsActions('ADMIN', { ...goods, stage: 'CLOSED' }), ['book_in', 'undo_booking'])
   assert.deepEqual(goodsActions('WAREHOUSE', { ...goods, stage: 'TO_DECIDE', openQuestion: true }), ['proof_of_sending', 'answer_question', 'book_in', 'undo_booking'])
   assert.deepEqual(availableReturnCaseActions('ADMIN', { ...approved, stage: 'TO_DECIDE', openQuestion: true }).filter((action) => action === 'approve' || action === 'reject'), [], 'a decided case is not decided again')
+
+  // The refund: who is offered what, and only where the facts allow it.
+  const money: CaseActionFacts = { ...approved, unstoppedUnits: 1, refundable: true, unpaidRefunds: true }
+  const moneyActions = (role: string, facts: CaseActionFacts = money) =>
+    availableReturnCaseActions(role, facts).filter((action) => ['confirm_stopped', 'request_refund', 'mark_paid', 'withdraw_refund'].includes(action))
+  assert.deepEqual(moneyActions('ADMIN', { ...money, stage: 'STOPPING' }), ['confirm_stopped', 'request_refund', 'mark_paid', 'withdraw_refund'])
+  assert.deepEqual(moneyActions('WAREHOUSE', { ...money, stage: 'STOPPING' }), ['confirm_stopped'])
+  assert.deepEqual(moneyActions('FINANCE'), ['request_refund', 'mark_paid', 'withdraw_refund'])
+  assert.deepEqual(moneyActions('FINANCE', { ...money, stage: 'CLOSED' }), ['mark_paid', 'withdraw_refund'])
+  assert.deepEqual(moneyActions('ADMIN', { ...money, stage: 'STOPPING', withdrawn: true, unpaidRefunds: false }), [])
+  assert.deepEqual(moneyActions('ADMIN', { ...money, openQuestion: true, unpaidRefunds: false }), [])
+  for (const role of ['READONLY', 'SUPPLIER']) assert.deepEqual(moneyActions(role, { ...money, stage: 'STOPPING' }), [], role)
+  assert.deepEqual(moneyActions('ADMIN', { ...money, stage: 'STOPPING', stopBlocksRefund: true }), ['confirm_stopped', 'mark_paid', 'withdraw_refund'], 'no request while only the stop is missing')
 
   assert.equal(returnCaseActionPermission('set_amounts', { approved: false }), 'sales.process')
   assert.equal(returnCaseActionPermission('set_amounts', { approved: true }), 'sales.refund')

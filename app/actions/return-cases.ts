@@ -9,12 +9,17 @@ import { unstable_rethrow } from 'next/navigation'
 import { z } from 'zod'
 
 import { logActivity } from '@/lib/activity-log'
-import { requireInternalUser, requirePermission } from '@/lib/auth/server'
+import { freshAuthFailureResult, requireFreshPermission, requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { db } from '@/lib/db'
 import { hasPermission } from '@/lib/permissions'
 import { runPostCommit } from '@/lib/domain/post-commit'
 import { returnCaseActionPermission } from '@/lib/domain/returns/access'
+import { previewCaseRefund, proposalVersion, requestCaseRefund, type CaseRefundProposal } from '@/lib/domain/returns/case-refund'
+import { markCaseRefundPaid } from '@/lib/domain/returns/case-refund-payment'
+import { withdrawCaseRefund } from '@/lib/domain/returns/case-refund-withdraw'
+import { confirmStopped } from '@/lib/domain/returns/return-stop'
+import { currencyMinorUnits } from '@/lib/domain/math/decimal'
 import { readReturnCaseDetail } from '@/lib/domain/returns/detail'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { bookReturnGoodsIn, markNotArrived, recordProofOfSending, resolveReturnCaseQuestion, reverseReturnReceipt } from '@/lib/domain/returns/goods-in'
@@ -87,6 +92,21 @@ export type ReturnCaseActionResult =
 
 const SWITCHED_OFF: ReturnCaseActionResult = { success: false, error: 'Returns (RMA) is switched off. Nothing was changed.', code: 'switched_off' }
 
+/**
+ * MONEY NEEDS A RECENT SIGN-IN, as on the order page: requesting a refund, recording its payment and withdrawing it. A
+ * session without the permission still throws; one that signed in too long ago gets the failure the page answers with the
+ * sign-in prompt.
+ */
+async function freshMoneySession(action: 'request_refund' | 'mark_paid' | 'withdraw_refund') {
+  try {
+    return { session: await requireFreshPermission(returnCaseActionPermission(action, { approved: true })) }
+  } catch (error) {
+    const failure = freshAuthFailureResult(error)
+    if (failure) return { failure: { ...failure, error: 'Sign in again to do this. Nothing was changed.' } }
+    throw error
+  }
+}
+
 /** The service's sentences start in lower case and carry no full stop. */
 const sentence = (message: string): string => `${message.charAt(0).toUpperCase()}${message.slice(1)}${/[.!?]$/.test(message) ? '' : '.'}`
 
@@ -95,7 +115,11 @@ const FRIENDLY: Partial<Record<ReturnCaseError['code'], string>> = {
   idempotency_conflict: 'This form was already saved with other content. Reload the page before saving again.',
 }
 
-async function write(action: () => Promise<{ caseId: string; orderId: string; log: string; done: string; warning?: string }>): Promise<ReturnCaseActionResult> {
+const NOT_SAVED = 'The change could not be saved. Nothing was changed. Try again.'
+/** For money: a failure after the change was made must not say that nothing happened. */
+const MAYBE_SAVED = 'IMS could not finish this. Reload the page and look whether it was saved before doing it again.'
+
+async function write(action: () => Promise<{ caseId: string; orderId: string; log: string; done: string; warning?: string }>, unexpected: string = NOT_SAVED): Promise<ReturnCaseActionResult> {
   try {
     if (!(await readReturnCasesEnabled(db))) return SWITCHED_OFF
     const result = await action()
@@ -111,7 +135,7 @@ async function write(action: () => Promise<{ caseId: string; orderId: string; lo
     unstable_rethrow(error)
     if (error instanceof ReturnCaseError) return { success: false, error: FRIENDLY[error.code] ?? sentence(error.message), code: error.code }
     console.error('Return case action failed', error)
-    return { success: false, error: 'The change could not be saved. Nothing was changed. Try again.' }
+    return { success: false, error: unexpected }
   }
 }
 
@@ -303,4 +327,179 @@ export async function resolveReturnCaseQuestionAction(caseId: string): Promise<R
     await resolveReturnCaseQuestion({ caseId, actor: { userId: session.user.id, checkedPermission: 'sales.process' } })
     return { caseId, orderId: found.orderId, log: 'return_case_question_answered', done: `Settled the question of return case ${found.number}` }
   })
+}
+
+// Stopping and money: confirming that units will not be sent, requesting a refund, recording its payment and withdrawing
+// the request. The libraries do not check permissions: each action here does.
+
+const stopSchema = z.object({
+  /** `remaining`: what the page showed as still to be stopped on the line. */
+  lines: z.array(z.object({ caseLineId: z.string().min(1), units: figure, remaining: z.number().int().positive() })).min(1).max(500),
+  requestId: z.string().min(8).max(100),
+})
+
+export async function confirmStoppedAction(caseId: string, input: z.input<typeof stopSchema>): Promise<ReturnCaseActionResult> {
+  const session = await requirePermission(returnCaseActionPermission('confirm_stopped', { approved: true }))
+  const parsed = stopSchema.safeParse(input)
+  if (!parsed.success) return BAD_INPUT
+  return write(async () => {
+    const found = await caseRef(caseId)
+    await confirmStopped({
+      caseId,
+      lines: parsed.data.lines.map((line) => ({ caseLineId: line.caseLineId, units: Number(line.units), shown: line.remaining })),
+      requestId: parsed.data.requestId,
+      actorId: session.user.id,
+    }, new Date())
+    return { caseId, orderId: found.orderId, log: 'return_case_stop_confirmed', done: `Confirmed units as not to be sent on return case ${found.number}` }
+  })
+}
+
+const choicesSchema = z.object({
+  leaveOut: z.array(z.string().max(200)).max(600),
+  /** By row key, without VAT, as typed. */
+  amounts: z.record(z.string().max(200), figure),
+  payBeforeGoods: z.object({ reason: z.string().max(1000) }).nullable(),
+})
+
+/** Typed amounts as numbers; null when one of them cannot be read. */
+function readAmounts(typed: Record<string, string>): Record<string, number> | null {
+  const amounts: Record<string, number> = {}
+  for (const [key, text] of Object.entries(typed)) {
+    if (!/^(\d+(\.\d{0,4})?|\.\d{1,4})$/.test(text)) return null
+    amounts[key] = Number(text)
+  }
+  return amounts
+}
+
+const BAD_AMOUNT = 'Enter each amount as a number of 0 or more, with a point for the pence.'
+
+export type CaseRefundView = {
+  version: string
+  currency: string
+  /** `leaveKey`: what leaving the row out leaves out. Money without an item is left out whole, over all its rows. */
+  rows: Array<{ key: string; leaveKey: string; kind: CaseRefundProposal['rows'][number]['kind']; description: string; units: number; paidForUnits: number; amount: string; max: string }>
+  discount: string | null
+  total: string
+  /** What would be paid; null when the VAT cannot be worked out. */
+  totalWithVat: string | null
+  /** A row of this request has VAT added to it. */
+  vatOnTop: boolean
+  warning: string | null
+}
+
+export type CaseRefundPreview = { success: true; proposal: CaseRefundView } | { success: false; error: string }
+
+export async function proposeCaseRefundAction(caseId: string, input: z.input<typeof choicesSchema>): Promise<CaseRefundPreview> {
+  await requirePermission(returnCaseActionPermission('request_refund', { approved: true }))
+  const parsed = choicesSchema.safeParse(input)
+  if (!parsed.success) return { success: false, error: BAD_AMOUNT }
+  const amounts = readAmounts(parsed.data.amounts)
+  if (!amounts) return { success: false, error: BAD_AMOUNT }
+  try {
+    if (!(await readReturnCasesEnabled(db))) return { success: false, error: 'Returns (RMA) is switched off.' }
+    const proposal = await previewCaseRefund(caseId, {
+      leaveOut: parsed.data.leaveOut,
+      amounts,
+      // The rows can be looked at before the reason is written; the request itself needs it.
+      payBeforeGoods: parsed.data.payBeforeGoods && { reason: parsed.data.payBeforeGoods.reason.trim() || 'not written yet' },
+    })
+    const digits = currencyMinorUnits(proposal.currency)
+    return {
+      success: true,
+      proposal: {
+        version: proposalVersion(proposal),
+        currency: proposal.currency,
+        rows: proposal.rows.map((row) => ({
+          key: row.key, leaveKey: row.amountId ? `amount:${row.amountId}` : row.key, kind: row.kind, // The page names the kind itself.
+          description: row.kind === 'goodwill' ? row.description.replace(/^Goodwill: /, '') : row.description, units: row.qty, paidForUnits: row.paidForQty,
+          amount: row.amountForeign.toFixed(digits), max: row.maxForeign.toFixed(digits),
+        })),
+        discount: proposal.discountForeign > 0 ? proposal.discountForeign.toFixed(digits) : null,
+        total: proposal.totalForeign.toFixed(digits),
+        totalWithVat: proposal.grossForeign,
+        vatOnTop: proposal.grossForeign !== null && Number(proposal.grossForeign) > proposal.totalForeign + 0.0001,
+        warning: proposal.warning ?? null,
+      },
+    }
+  } catch (error) {
+    unstable_rethrow(error)
+    if (error instanceof ReturnCaseError) return { success: false, error: sentence(error.message) }
+    console.error('Return case refund proposal failed', error)
+    return { success: false, error: 'The refund could not be worked out. Try again.' }
+  }
+}
+
+const requestSchema = choicesSchema.extend({ requestKey: z.string().min(8).max(100), version: z.string().min(1).max(100) })
+
+export async function requestCaseRefundAction(caseId: string, input: z.input<typeof requestSchema>): Promise<ReturnCaseActionResult> {
+  const { session, failure } = await freshMoneySession('request_refund')
+  if (failure) return failure
+  const parsed = requestSchema.safeParse(input)
+  if (!parsed.success) return BAD_INPUT
+  const amounts = readAmounts(parsed.data.amounts)
+  if (!amounts) return { success: false, error: BAD_AMOUNT }
+  const { payBeforeGoods } = parsed.data
+  if (payBeforeGoods && !payBeforeGoods.reason.trim()) return { success: false, error: 'Say why the money goes back before the goods.' }
+  return write(async () => {
+    const found = await caseRef(caseId)
+    const result = await requestCaseRefund({
+      caseId,
+      idempotencyKey: parsed.data.requestKey,
+      expected: parsed.data.version,
+      leaveOut: parsed.data.leaveOut,
+      amounts,
+      payBeforeGoods,
+      actorId: session.user.id,
+    })
+    return {
+      caseId,
+      orderId: found.orderId,
+      log: result.replayed ? '' : 'return_case_refund_requested',
+      done: `Requested a refund on return case ${found.number}`,
+      ...(result.warning ? { warning: result.warning } : {}),
+    }
+  }, MAYBE_SAVED)
+}
+
+const paidSchema = z.object({
+  refundId: z.string().min(1).max(100),
+  day: z.string().max(20),
+  reference: z.string().trim().max(200),
+  /** Including VAT; empty when it is exactly what was asked. */
+  paidGross: figure,
+})
+
+export async function markCaseRefundPaidAction(caseId: string, input: z.input<typeof paidSchema>): Promise<ReturnCaseActionResult> {
+  const { session, failure } = await freshMoneySession('mark_paid')
+  if (failure) return failure
+  const parsed = paidSchema.safeParse(input)
+  if (!parsed.success) return BAD_INPUT
+  const { refundId, day, reference, paidGross } = parsed.data
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return { success: false, error: 'Choose the day the money was paid.' }
+  const gross = paidGross === '' ? null : readAmounts({ paidGross })?.paidGross
+  if (gross === undefined) return { success: false, error: BAD_AMOUNT }
+  return write(async () => {
+    const found = await caseRef(caseId)
+    const result = await markCaseRefundPaid({ caseId, refundId, day, reference, paidGross: gross, actorId: session.user.id })
+    return {
+      caseId,
+      orderId: found.orderId,
+      log: result.alreadyPaid ? '' : 'return_case_refund_paid',
+      done: `Recorded the payment of a refund on return case ${found.number}`,
+      // Recorded before: nothing changed, and the person should know it.
+      ...(result.warning ? { warning: `The payment is recorded. ${sentence(result.warning)}` } : result.alreadyPaid ? { warning: 'This payment was recorded already. Nothing was changed.' } : {}),
+    }
+  }, MAYBE_SAVED)
+}
+
+export async function withdrawCaseRefundAction(caseId: string, input: { refundId: string }): Promise<ReturnCaseActionResult> {
+  const { session, failure } = await freshMoneySession('withdraw_refund')
+  if (failure) return failure
+  const refundId = String(input?.refundId ?? '')
+  return write(async () => {
+    const found = await caseRef(caseId)
+    const result = await withdrawCaseRefund({ caseId, refundId, actorId: session.user.id })
+    // The withdrawal writes its own activity record.
+    return { caseId, orderId: found.orderId, log: '', done: '', ...(result.warning ? { warning: `The request is withdrawn. ${result.warning}` } : {}) }
+  }, MAYBE_SAVED)
 }

@@ -54,6 +54,27 @@ export function refundGrossForeign(
   return gross.toDecimalPlaces(currencyMinorUnits(currency))
 }
 
+/**
+ * The same figure from the rate STORED on each line when the refund was made (`postedTaxRate`), so that a tax table edited
+ * since cannot change it. Null when a line that bears VAT has no stored rate. For the refunds of return cases.
+ */
+export function refundGrossFromStoredRates(
+  lines: ReadonlyArray<{ totalForeign: Money; postedTaxRate?: Money | null; reverseCharge?: boolean | null }>,
+  currency: string,
+): Decimal | null {
+  let gross = toDecimal(0)
+  for (const line of lines) {
+    const net = toDecimal(line.totalForeign)
+    if (line.reverseCharge === true) {
+      gross = gross.plus(net)
+      continue
+    }
+    if (line.postedTaxRate == null) return null
+    gross = gross.plus(net.times(toDecimal(1).plus(toDecimal(line.postedTaxRate))))
+  }
+  return gross.toDecimalPlaces(currencyMinorUnits(currency))
+}
+
 export function shopRefundQuery(input: { orderNumber: string; creditNoteNumber: string | null; currency: string; grossForeign: string | null; netForeign: string; reasonKind: 'GOODS_RETURNED' | 'AMOUNT_ONLY' }): string {
   const cn = input.creditNoteNumber ? ` (IMS credit note ${input.creditNoteNumber})` : ''
   const what = input.reasonKind === 'GOODS_RETURNED' ? 'goods being returned' : 'an amount only'
@@ -64,7 +85,10 @@ export function shopRefundQuery(input: { orderNumber: string; creditNoteNumber: 
     + 'The typed reason is on the IMS order. When IMS imports the refund you make in WooCommerce it does not link it on its own, because IMS cannot tell it from a separate refund. It lists it under parked refunds, where you confirm that it settles this credit note (no second credit note is raised and this task is marked done) or record it as a separate refund.'
 }
 
-/** What a recorded refund comes to including tax, in the order currency, by the lines as they stand; null when it cannot be priced. */
+/**
+ * What a recorded refund comes to including tax, in the order currency, by the lines as they stand; null when it cannot be priced.
+ * A return case's refund is priced from the rates stored on its lines; any other refund from the tax table.
+ */
 export async function readRefundGrossForeign(
   tx: Pick<Prisma.TransactionClient, 'salesOrderRefund' | 'taxRate'>,
   refundId: string,
@@ -72,8 +96,9 @@ export async function readRefundGrossForeign(
 ): Promise<Decimal | null> {
   const refund = await tx.salesOrderRefund.findUniqueOrThrow({
     where: { id: refundId },
-    select: { order: { select: { currency: true } }, lines: { select: { totalForeign: true, accountingTaxType: true, reverseCharge: true } } },
+    select: { returnCaseId: true, order: { select: { currency: true } }, lines: { select: { totalForeign: true, accountingTaxType: true, reverseCharge: true, postedTaxRate: true } } },
   })
+  if (refund.returnCaseId) return refund.lines.length === 0 ? null : refundGrossFromStoredRates(refund.lines, refund.order.currency)
   const rates = postedAwareRateIndex(await tx.taxRate.findMany({ where: { usedFor: { not: 'PURCHASE' } }, select: { accountingTaxType: true, rate: true } }), postedCodes)
   return refundGrossForeign(refund.lines, rates, refund.order.currency)
 }

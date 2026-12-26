@@ -6,6 +6,7 @@
 import type { Prisma, ReturnCaseKind, ReturnCaseOutcome, ReturnCaseStage } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { readRefundGrossFromLines } from '@/lib/domain/returns/refund-gross'
 import { readRefundPayment } from '@/lib/domain/returns/refund-payment'
 import { neverShippingLineIds, outstandingGoodsQty, payableQty, stageFactsOf, unstoppedQty, RETURN_CASE_FACTS_SELECT, type StageFacts } from '@/lib/domain/returns/stage'
 import { returnStateLanguage, returnStateText, type ReturnStateCode, type ReturnStateLanguage } from '@/lib/domain/returns/state-text'
@@ -156,6 +157,8 @@ export async function customerReturnCases(
     .map((product) => [product.id, product]))
   const neverShips = await neverShippingLineIds(client, rows.flatMap((row) => row.lines.map((line) => line.salesOrderLineId)))
 
+  const grossOfRefund = await readRefundGrossFromLines(client, rows.flatMap((row) => row.refunds.map((refund) => refund.id)))
+
   return rows.map((row) => ({
     orderId: row.orderId,
     number: row.number,
@@ -184,7 +187,7 @@ export async function customerReturnCases(
         }
       }),
       refunds: row.refunds.map((refund) => {
-        const payment = readRefundPayment(refund, row.order)
+        const payment = readRefundPayment(refund, row.order, grossOfRefund.get(refund.id))
         return { paid: payment.paid, paidAt: payment.paidAt, paidGross: payment.paidGrossForeign, storeCredit: refund.storeCreditRefund }
       }),
     }),

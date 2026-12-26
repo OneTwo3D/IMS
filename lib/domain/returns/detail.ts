@@ -7,7 +7,11 @@ import { readOrderLineUnits } from '@/lib/domain/returns/availability'
 import { customerReturnCases } from '@/lib/domain/returns/customer-view'
 import { caseWorkFacts, type ReturnCaseContext } from '@/lib/domain/returns/list'
 import { returnCaseLateReasons, returnCaseNextStep } from '@/lib/domain/returns/next-step'
+import { readRefundGrossFromLines } from '@/lib/domain/returns/refund-gross'
 import { readRefundPayment } from '@/lib/domain/returns/refund-payment'
+import { neverShippingLineIds, stageFactsOf, payableQty, unstoppedQty, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
+import { businessDateYmd } from '@/lib/business-date'
+import { currencyMinorUnits } from '@/lib/domain/math/decimal'
 import { RETURN_STATE_LANGUAGES, type ReturnStateCode, type ReturnStateLanguage } from '@/lib/domain/returns/state-text'
 
 export type ReturnCaseDetail = NonNullable<Awaited<ReturnType<typeof readReturnCaseDetail>>>
@@ -44,7 +48,7 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
         orderBy: { refundedAt: 'asc' },
         select: {
           id: true, createdAt: true, creditNoteNumber: true, refundedAt: true, paymentState: true, settledAt: true, storeCreditRefund: true, totalForeign: true, totalsBasis: true,
-          statedGrossForeign: true, storefrontAmountForeign: true,
+          statedGrossForeign: true, storefrontAmountForeign: true, settlementReference: true,
         },
       },
     },
@@ -117,8 +121,36 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
 
   const feeLines = row.order.lines.filter((line) => line.externalFeeItemId !== null || line.wclcFeeKind !== null)
 
-  const payments = row.refunds.map((refund) => ({ refund, payment: readRefundPayment(refund, row.order) }))
+  const grossOfRefund = await readRefundGrossFromLines(client, row.refunds.map((refund) => refund.id))
+  const payments = row.refunds.map((refund) => ({ refund, payment: readRefundPayment(refund, row.order, grossOfRefund.get(refund.id)) }))
   const shown = caseAmountShown(row.stage === 'CLOSED', money.total, payments.map(({ payment }) => payment.paidGrossForeign))
+
+  // What is still to be stopped and what a refund could still be asked for, from the same facts as the stage.
+  const factsRow = await client.returnCase.findUniqueOrThrow({ where: { id: row.id }, select: RETURN_CASE_FACTS_SELECT })
+  const stageFacts = stageFactsOf(factsRow, await neverShippingLineIds(client, factsRow.lines.map((line) => line.salesOrderLineId)))
+  const active = stageFacts.decided && !stageFacts.rejected && !stageFacts.withdrawn
+  const factOfLine = new Map(factsRow.lines.map((line, index) => [line.id, stageFacts.lines[index]!]))
+  const toStop = !active ? [] : items.flatMap((item) => {
+    const fact = factOfLine.get(item.caseLineId)!
+    const units = unstoppedQty(fact)
+    if (!units.gt(0)) return []
+    return [{ caseLineId: item.caseLineId, sku: item.sku, description: item.description, units: units.toNumber(), of: fact.approvedQty.toNumber() }]
+  })
+  const unpaid = [...factOfLine.values()].filter((fact) => !fact.nothingToPay
+    && fact.approvedQty.sub(fact.refundedQty).sub(fact.route === 'RETURN' ? fact.notArrivedQty : 0).gt(0)
+    && (fact.unitsLeft === undefined || fact.route !== 'RETURN' || fact.moneyLeft !== false))
+  const refundable = active && !stageFacts.replaced && (unpaid.length > 0 || stageFacts.amountsOutstanding)
+  /** Some returned units have not arrived and are not paid for: they can be paid before they do. */
+  const goodsAwaited = unpaid.some((fact) => fact.route === 'RETURN' && fact.approvedQty.sub(fact.receivedQty).sub(fact.scrappedQty).sub(fact.notArrivedQty).gt(0))
+
+  // Nothing can be requested only because a stop is unconfirmed: no unit is payable, even paid before the goods arrive, and
+  // no amount is payable on its own (case-refund.ts).
+  const unitsPayable = stageFacts.lines.some((fact) => payableQty({ ...fact, payBeforeGoods: true }).gt(0))
+  const goodsOutstanding = stageFacts.lines.some((fact) => fact.route === 'RETURN' && fact.approvedQty.sub(fact.receivedQty).sub(fact.scrappedQty).sub(fact.notArrivedQty).gt(0))
+  const stopBlocksRefund = toStop.length > 0 && !unitsPayable && !(stageFacts.amountsOutstanding && !goodsOutstanding)
+
+  const digits = currencyMinorUnits(row.order.currency)
+  const today = businessDateYmd(context.now)
 
   return {
     id: row.id,
@@ -163,14 +195,30 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
     staffNote: row.staffNote,
     customerNote: row.customerNote,
     customerText: texts,
+    toStop,
+    refundable,
+    goodsAwaited,
+    unstoppedUnits: toStop.reduce((sum, line) => sum + line.units, 0),
+    stopBlocksRefund,
+    today,
     refunds: payments.map(({ refund, payment }) => {
+      const gross = payment.paid ? payment.paidGrossForeign : grossOfRefund.get(refund.id) ?? null
       return {
         id: refund.id,
         creditNoteNumber: refund.creditNoteNumber,
         paid: payment.paid,
         paidAt: payment.paidAt,
-        amount: payment.paidGrossForeign?.toFixed(2) ?? null,
+        amount: gross?.toFixed(digits) ?? null,
+        net: toDecimal(refund.totalForeign).toFixed(digits),
         storeCredit: refund.storeCreditRefund,
+        requestedAt: refund.createdAt,
+        /** The earliest day a payment can be recorded on. */
+        requestedDay: businessDateYmd(refund.refundedAt),
+        reference: refund.settlementReference,
+        /** From when an unpaid request counts as late (next-step.ts). */
+        lateAfter: new Date(Math.min(refund.createdAt.getTime() + context.limits.unpaidDays * 86_400_000, row.refundDueAt?.getTime() ?? Infinity)),
+        /** Unpaid and past the refund due date or the limit for a request (the list's own rules). */
+        late: !payment.paid && (refund.createdAt < context.cutoffs.unpaidBefore || (row.refundDueAt !== null && row.refundDueAt < context.cutoffs.refundDueBefore)),
       }
     }),
     events: row.events.map((event) => ({

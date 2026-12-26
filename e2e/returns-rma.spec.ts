@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { expect, test, type Page } from '@playwright/test'
 import { PrismaPg } from '@prisma/adapter-pg'
 import { PrismaClient } from '../app/generated/prisma/client'
@@ -19,6 +20,13 @@ const noSidewaysScroll = async (page: Page) => {
   })).toBeLessThanOrEqual(0)
 }
 
+/** With a warehouse system connected, a person has to confirm that units will not be sent. Returns how to take it away again. */
+const connectWarehouseSystem = async (db: PrismaClient, stamp: string) => {
+  if ((await db.wmsConnection.count({ where: { active: true } })) > 0) return async () => {}
+  const connection = await db.wmsConnection.create({ data: { connector: 'mintsoft', label: `e2e-rma-${stamp}` } })
+  return async () => { await db.wmsConnection.delete({ where: { id: connection.id } }) }
+}
+
 const openFromOrder = async (page: Page, orderId: string, productName: string) => {
   await page.goto(`/sales/${orderId}`)
   await page.getByRole('link', { name: 'Open return or refund' }).click()
@@ -36,6 +44,7 @@ test('cases are opened, decided, noted, withdrawn and found from the list, order
   const stamp = `${Date.now()}`.slice(-8)
   const setSwitch = (value: string) => db.setting.upsert({ where: { key: 'return_cases_enabled' }, create: { key: 'return_cases_enabled', value }, update: { value } })
   const rate = await db.taxRate.create({ data: { name: `E2E RMA zero ${stamp}`, rate: 0, accountingTaxType: 'ZERORATEDOUTPUT' } })
+  const disconnect = await connectWarehouseSystem(db, stamp)
   try {
     await setSwitch('true')
     const warehouse = await db.warehouse.findUniqueOrThrow({ where: { code: 'CBG' } })
@@ -125,7 +134,7 @@ test('cases are opened, decided, noted, withdrawn and found from the list, order
     await page.getByLabel('Why it is rejected').fill('Outside the return period')
     await page.getByRole('button', { name: 'Reject', exact: true }).click()
     await expect(page.getByText('Closed: nothing is to be paid for this case')).toBeVisible()
-    await expect(page.getByText('Requested, with VAT')).toBeVisible()
+    await expect(page.getByText('Total of this case, with VAT')).toBeVisible()
     await expect(page.getByRole('textbox', { name: 'Staff notes' })).toHaveValue(/Phoned on Monday[\s\S]*Rejected: Outside the return period/)
     await expect(page.getByRole('button', { name: 'Reject', exact: true })).toHaveCount(0)
 
@@ -160,6 +169,7 @@ test('cases are opened, decided, noted, withdrawn and found from the list, order
   } finally {
     // The order and its case stay in the e2e database, as other specs leave theirs.
     await setSwitch('false')
+    await disconnect()
     await db.taxRate.update({ where: { id: rate.id }, data: { active: false } })
     await db.$disconnect()
   }
@@ -247,6 +257,206 @@ test('returned goods are booked in, part to a warehouse and the rest to scrap, t
     expect(await onHand()).toBe(1)
   } finally {
     await setSwitch('false')
+    await db.$disconnect()
+  }
+})
+
+/** A picture at desktop width and one at 360 px, where nothing may scroll sideways. */
+const bothWidths = async (page: Page, name: string) => {
+  await shot(page, name)
+  await page.setViewportSize({ width: 360, height: 740 })
+  await noSidewaysScroll(page)
+  await shot(page, `${name}-360`)
+  await page.setViewportSize({ width: 1280, height: 720 })
+}
+
+test('a refund is stopped for, requested, survives a lost answer, is paid, paid with another amount and withdrawn', async ({ page }) => {
+  test.setTimeout(240_000)
+  const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL! }) })
+  const stamp = `${Date.now()}`.slice(-8)
+  const setSwitch = (value: string) => db.setting.upsert({ where: { key: 'return_cases_enabled' }, create: { key: 'return_cases_enabled', value }, update: { value } })
+  const rate = await db.taxRate.create({ data: { name: `E2E RMA 20 ${stamp}`, rate: 0.2, usedFor: 'SALES', accountingTaxType: `E2ERMA${stamp}` } })
+  const disconnect = await connectWarehouseSystem(db, stamp)
+  try {
+    await setSwitch('true')
+    const warehouse = await db.warehouse.findUniqueOrThrow({ where: { code: 'CBG' } })
+    const product = await db.product.create({ data: { sku: `E2E-RMC-${stamp}`, name: 'Example hotend' } })
+    const orderOfThree = () => db.salesOrder.create({
+      data: {
+        orderNumber: `E2E-RMC-${randomUUID().slice(0, 8)}`, status: 'PROCESSING', currency: 'GBP', fxRateToBase: 1, paidAt: new Date(), shipFromWarehouseId: warehouse.id,
+        customerName: 'Ada Example', subtotalForeign: 30, taxForeign: 6, totalForeign: 36, subtotalBase: 30, taxBase: 6, totalBase: 36, taxRatePercent: 0.2,
+        lines: { create: [{ productId: product.id, sku: product.sku, description: product.name, qty: 3, unitPriceForeign: 10, unitPriceBase: 10, taxForeign: 6, taxBase: 6, totalForeign: 30, totalBase: 30, taxRateId: rate.id }] },
+      },
+      include: { lines: true },
+    })
+    const approve = async (orderId: string, units: string) => {
+      await page.goto(`/sales/${orderId}`)
+      await page.getByRole('link', { name: 'Open return or refund' }).click()
+      await page.getByLabel(`Quantity: ${product.name}`).fill(units)
+      await page.getByRole('button', { name: 'Open case' }).click()
+      await expect(page.getByText('Next step: Approve or reject (support)')).toBeVisible()
+      await page.getByRole('button', { name: 'Approve', exact: true }).click()
+    }
+    const stop = async (units: string) => {
+      await page.getByLabel(`Units that will not be sent: ${product.name}`).fill(units)
+      await page.getByRole('button', { name: 'Confirm stopped' }).click()
+      await page.getByRole('dialog').getByRole('button', { name: 'Confirm stopped' }).click()
+      await expect(page.getByRole('dialog')).toHaveCount(0)
+    }
+    const amount = page.getByLabel(`Amount without VAT: Items not sent ${product.name}`)
+    const request = page.getByRole('button', { name: 'Request this refund' })
+    const total = page.getByTestId('refund-total')
+    const toPay = page.getByRole('region', { name: 'Refund to pay' })
+    const refunds = (orderId: string) => db.salesOrderRefund.findMany({ where: { orderId, deletedAt: null } })
+
+    // Approve, confirm the stop in two parts, request with a lost answer, pay with the keyboard, closed.
+    const first = await orderOfThree()
+    await page.goto(`/sales/${first.id}`)
+    await page.getByRole('link', { name: 'Open return or refund' }).click()
+    await page.getByLabel(`Quantity: ${product.name}`).fill('1')
+    await page.getByRole('button', { name: 'Open case' }).click()
+    await expect(page.getByText('Next step: Approve or reject (support)')).toBeVisible()
+    await bothWidths(page, 'stage-to-decide')
+    await approve(first.id, '2')
+    await expect(page.getByText('Next step: Stop these items before they ship (warehouse)')).toBeVisible()
+    await bothWidths(page, 'stage-stopping')
+    await stop('1')
+    await expect(page.getByText('1 of 2 still to be stopped', { exact: false })).toBeVisible()
+    await stop('1')
+    await expect(page.getByText('Next step: Refund the customer (accounts)')).toBeVisible()
+    await bothWidths(page, 'stage-refund-to-request')
+
+    await page.getByRole('button', { name: 'Request refund' }).click()
+    await expect(total).toContainText('£20.00')
+    await amount.fill('99')
+    await expect(page.getByRole('alert').filter({ hasText: 'left to refund' })).toBeVisible()
+    await expect(request).toBeDisabled()
+    await amount.fill('15')
+    await expect(total).toContainText('£15.00')
+    await expect(total).toContainText('£18.00')
+    await expect(request).toBeEnabled()
+    await bothWidths(page, 'request-form')
+    // The server gets the request and its answer never arrives.
+    await page.route('**/sales/returns/**', async (route) => {
+      if (route.request().method() !== 'POST') return route.continue()
+      await route.fetch()
+      await route.abort()
+    })
+    await request.click()
+    await expect(page.getByRole('alert').filter({ hasText: 'IMS cannot tell whether this was saved' })).toBeVisible()
+    await expect(amount).toHaveValue('15')
+    await page.unroute('**/sales/returns/**')
+    await request.click()
+    await expect(toPay).toContainText('To pay, with VAT: £18.00')
+    expect(await refunds(first.id)).toHaveLength(1)
+    await expect(page.getByText('Next step: Pay the requested refund (accounts)')).toBeVisible()
+    await bothWidths(page, 'stage-to-pay')
+
+    await toPay.getByLabel('Payment reference').fill('BANK-1')
+    await toPay.getByLabel('Payment reference').press('Enter')
+    await expect(page.getByText('Closed: Refunded').first()).toBeVisible()
+    await expect(page.getByText('Refunded, with VAT')).toBeVisible()
+    await expect(page.getByText('reference BANK-1', { exact: false })).toBeVisible()
+    await expect(toPay).toHaveCount(0)
+    await bothWidths(page, 'stage-closed')
+    expect((await refunds(first.id))[0]!.paymentState).toBe('SETTLED')
+
+    // Request and withdraw: the units are owed again.
+    const second = await orderOfThree()
+    await approve(second.id, '1')
+    await stop('1')
+    await page.getByRole('button', { name: 'Request refund' }).click()
+    await expect(total).toContainText('£10.00')
+    await request.dblclick()
+    await expect(toPay).toContainText('To pay, with VAT: £12.00')
+    expect(await refunds(second.id)).toHaveLength(1)
+    await toPay.getByRole('button', { name: 'Withdraw the request' }).click()
+    await bothWidths(page, 'withdraw-dialog')
+    await page.getByRole('dialog').getByRole('button', { name: 'Withdraw' }).click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(toPay).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Request refund' })).toBeVisible()
+    expect(await refunds(second.id)).toHaveLength(0)
+
+    // Goodwill left out is not refunded, and a stop confirmed from a page that is out of date is refused.
+    const nozzle = await db.product.create({ data: { sku: `E2E-RMN-${stamp}`, name: 'Example nozzle' } })
+    const fourth = await orderOfThree()
+    await db.salesOrderLine.create({ data: { orderId: fourth.id, productId: nozzle.id, sku: nozzle.sku, description: nozzle.name, qty: 1, unitPriceForeign: 10, unitPriceBase: 10, taxForeign: 2, taxBase: 2, totalForeign: 10, totalBase: 10, taxRateId: rate.id } })
+    await db.salesOrder.update({ where: { id: fourth.id }, data: { subtotalForeign: 40, subtotalBase: 40, taxForeign: 8, taxBase: 8, totalForeign: 48, totalBase: 48 } })
+    await approve(fourth.id, '2')
+    await page.getByRole('button', { name: 'Change amounts without an item' }).click()
+    await page.getByRole('button', { name: 'Add an amount' }).click()
+    await page.getByLabel('Amount 1: what for').selectOption('GOODWILL')
+    await page.getByLabel('Amount 1: GBP without VAT').fill('5')
+    await page.getByRole('button', { name: 'Save amounts' }).click()
+    await expect(page.getByRole('status').filter({ hasText: 'Amounts saved.' })).toBeVisible()
+    await expect(page.getByText('A refund can be requested once the units are confirmed as stopped.', { exact: false })).toHaveCount(0)
+
+    // Someone else confirms one of the two after this page was loaded.
+    const caseId = page.url().split('/').pop()!
+    await db.returnCaseLine.updateMany({ where: { caseId }, data: { stoppedQty: 1 } })
+    await page.getByRole('button', { name: 'Confirm stopped' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Confirm stopped' }).click()
+    await expect(page.getByRole('alert').filter({ hasText: 'eload the page' })).toBeVisible()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(page.getByText('1 of 2 still to be stopped', { exact: false })).toBeVisible()
+    expect(Number((await db.returnCaseLine.findFirstOrThrow({ where: { caseId } })).stoppedQty)).toBe(1)
+    await bothWidths(page, 'stop-changed')
+    await stop('1')
+
+    await page.getByRole('button', { name: 'Request refund' }).click()
+    await expect(total).toContainText('£25.00')
+    await expect(total).toContainText('£30.00')
+    await bothWidths(page, 'request-form-goodwill')
+    // Typing on through 0 and "0." keeps the goodwill row, its focus and what was typed.
+    const goodwill = page.getByLabel(/^Amount without VAT: Goodwill/).first()
+    // Two order lines share it, so there are two rows: the first one is edited, then set back.
+    const share = await goodwill.inputValue()
+    for (const typed of ['0', '0.', '0.5', share]) {
+      const sum = `£${(25 - Number(share) + Number(typed)).toFixed(2)}`
+      await goodwill.fill(typed)
+      await expect(total).toContainText(sum)
+      await expect(goodwill).toHaveValue(typed)
+      await expect(goodwill).toBeFocused()
+    }
+    await page.getByRole('button', { name: 'Leave out all goodwill' }).click()
+    await expect(total).toContainText('£20.00')
+    await expect(total).toContainText('£24.00')
+    await expect(page.getByText('Left out: Goodwill')).toBeVisible()
+    await bothWidths(page, 'request-form-goodwill-left-out')
+    await request.click()
+    await expect(toPay).toContainText('To pay, with VAT: £24.00')
+    expect((await refunds(fourth.id)).map((refund) => Number(refund.totalForeign))).toEqual([20])
+
+    // Goods not back yet: paid before they arrive, with a reason, and with another amount than asked.
+    const third = await orderOfThree()
+    await db.shipment.create({
+      data: { orderId: third.id, warehouseId: warehouse.id, status: 'SHIPPED', shippedAt: new Date(), lines: { create: [{ lineId: third.lines[0]!.id, productId: product.id, qty: 3 }] } },
+    })
+    await db.salesOrder.update({ where: { id: third.id }, data: { status: 'COMPLETED' } })
+    await approve(third.id, '2')
+    await expect(page.getByText('Next step: Wait for the goods to arrive (warehouse)')).toBeVisible()
+    await bothWidths(page, 'stage-waiting-goods')
+    await page.getByRole('button', { name: 'Request refund' }).click()
+    await expect(page.getByRole('alert').filter({ hasText: 'not booked in' })).toBeVisible()
+    await page.getByLabel('Pay before the goods arrive').check()
+    await expect(total).toContainText('£20.00')
+    await page.getByLabel('Why the money goes back before the goods').fill('Waiting too long')
+    await request.click()
+    await expect(toPay).toContainText('To pay, with VAT: £24.00')
+    await toPay.getByLabel('Payment reference').fill('BANK-2')
+    await toPay.getByLabel('Amount paid with VAT, only if different').fill('18.00')
+    await toPay.getByRole('button', { name: 'Mark as paid' }).click()
+    await expect(page.getByText('reference BANK-2', { exact: false })).toContainText('£18.00')
+    await expect(page.getByText('Next step: Wait for the goods to arrive (warehouse)')).toBeVisible()
+    await bothWidths(page, 'stage-paid-goods-awaited')
+
+    await page.goto(`/sales/${third.id}`)
+    await expect(page.getByRole('link', { name: /^RMA/ })).toBeVisible()
+  } finally {
+    await setSwitch('false')
+    await disconnect()
+    await db.taxRate.update({ where: { id: rate.id }, data: { active: false } })
     await db.$disconnect()
   }
 })
