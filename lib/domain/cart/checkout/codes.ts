@@ -21,3 +21,6 @@ export type CheckoutCode = (typeof CHECKOUT_CODES)[number]
  * they stand for, and only a confirmation of the provider or a person settles it.
  */
 export const MONEY_MAY_BE_TAKEN: readonly string[] = ['capture_not_recorded', 'capture_unknown_after_check', 'capture_unanswered'] satisfies CheckoutCode[]
+
+/** What `order_gone` says, wherever it is answered. */
+export const ORDER_GONE_MESSAGE = 'The order of this checkout no longer exists.'

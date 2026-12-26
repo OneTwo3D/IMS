@@ -423,12 +423,12 @@ test('the shop API checkout endpoints', { skip }, async (t) => {
     assert.equal((await complete(b.checkoutId, b.headers)).status, 200)
   })
 
-  await t.test('M1: a completed checkout whose order is gone is order_gone, for reading and for completing', async () => {
+  await t.test('M1: a completed checkout whose order is gone is order_gone, for reading, completing and paying', async () => {
     const b = await checkout()
     assert.equal((await pay(b.checkoutId, b.headers)).status, 200)
     assert.equal((await complete(b.checkoutId, b.headers)).status, 200)
     await db.cartCheckout.update({ where: { id: b.checkoutId }, data: { salesOrderId: null } })
-    for (const reply of [await read(b.checkoutId, b.headers), await complete(b.checkoutId, b.headers)]) assert.deepEqual(errorOf(reply), [409, 'order_gone', undefined], reply.text)
+    for (const reply of [await read(b.checkoutId, b.headers), await complete(b.checkoutId, b.headers), await pay(b.checkoutId, b.headers)]) assert.deepEqual(errorOf(reply), [409, 'order_gone', undefined], reply.text)
   })
 
   await t.test('M3: a payment that ends PAID on a flagged checkout answers as GET does', async () => {

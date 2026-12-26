@@ -1,4 +1,5 @@
 import type { CompleteResult } from '../checkout/complete'
+import { ORDER_GONE_MESSAGE } from '../checkout/codes'
 import type { PayResult, PendingReason } from '../checkout/pay'
 import type { StartResult } from '../checkout/start'
 import { readCheckout } from '../checkout/view'
@@ -19,6 +20,8 @@ export type CheckoutServiceCode =
 
 const UNDER_REVIEW = 'Your payment is being checked.'
 export const underReview = (checkoutId: string): ShopApiError => refusal('payment_under_review', UNDER_REVIEW, { checkoutId })
+
+export const orderGone = (): ShopApiError => refusal('order_gone', ORDER_GONE_MESSAGE)
 
 /** The owner headers of a checkout route, or the one 404 of a checkout. */
 export function requireCheckoutOwner(req: Request): CartOwner {
@@ -60,7 +63,10 @@ export function startRefusal(result: Refused<StartResult>): ShopApiError {
 export async function payAnswer(result: PayResult, checkoutId: string, owner: CartOwner) {
   if (!result.ok && result.code === 'not_found') throw noSuchCheckout()
   const flagged = result.ok && result.status === 'PAYMENT_PENDING' && result.pending === 'under_review'
-  if (flagged || (await ownedCheckout(checkoutId, owner)).underReview) throw underReview(checkoutId)
+  if (flagged) throw underReview(checkoutId)
+  const found = await ownedCheckout(checkoutId, owner)
+  if (found.underReview) throw underReview(checkoutId)
+  if (found.orderGone) throw orderGone()
   if (!result.ok) {
     const given: Partial<{ checkoutVersion: number; currentVersion: number | null; holdExpiresAt: string; reason: 'no_provider' | 'store_credit'; checkoutId: string }> = result.details
     const { checkoutVersion, currentVersion, holdExpiresAt, reason, checkoutId: named } = given

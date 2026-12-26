@@ -274,7 +274,7 @@ Every call can be sent again, also when its answer was lost; there are no retry 
 | `order_gone` | 409 | The order of this completed checkout was removed. Repeating will not bring it back: tell the customer to get in touch, and not to pay again. |
 | `cross_border_not_supported` | 422 | Baskets for this destination and delivery terms cannot be checked out yet (`details.scheme`, `details.deliveryTerms`). |
 | `store_credit_not_supported` | 422 | Take the store credit or gift card (`details.creditTotal` of it applies) out of `codes`, then quote and start again. |
-| `no_exchange_rate` | 422 | There is no rate for `details.currency`. Quote and check out in another currency, the base currency first in `GET /meta`. |
+| `no_exchange_rate` | 422 | Not an answer a shop gets: a basket whose currency has no rate answers `incomplete`, with the reason `no_exchange_rate` in `details.quote` (see Incomplete reasons). |
 | `contact_missing` | 422 | Set the parts of `contact` that `details.missing` names, then start again. |
 | `kit_not_usable` | 422 | Remove the lines in `details.lineIndexes`; a kit cannot be put together at the moment. |
 | `payment_not_configured` | 503 | `details.reason` is `no_provider` (no payment can be taken at present: tell the customer to try later) or `store_credit` (the checkout has store credit applied, which cannot be paid yet: take it out of `codes` and start again; trying later does not help). |
@@ -423,7 +423,7 @@ A body with a key that is not listed is refused (`body`, `unknown_key`); an addr
 | `unauthorized` | 401 | The service credential is missing, unknown or revoked. |
 | `not_found` | 404 | No basket or checkout of the caller by that id, a basket that can no longer be changed or quoted, or the switch is off. |
 | `conflict` | 409 | The version is stale: read the basket, build the change again from what you read, and send it with that basket's `version`. |
-| `checkout_in_progress` | 409 | A change or a new checkout of a basket whose checkout is waiting for payment or paid; nothing was written. `details.status` is `PAYMENT_PENDING` or `PAID`, and `details.checkoutId` that checkout. |
+| `checkout_in_progress` | 409 | A change or a new checkout of a basket whose checkout is waiting for payment or paid; nothing was written. `details.status` is `PAYMENT_PENDING` or `PAID`, and `details.checkoutId` that checkout. The checkout named may itself answer `payment_under_review`. |
 | `basket_changed` | 409 | See Checkout codes. |
 | `total_changed` | 409 | See Checkout codes. |
 | `incomplete` | 409 | See Checkout codes. |

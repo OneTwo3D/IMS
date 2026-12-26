@@ -24,7 +24,7 @@ import { lockCartForPayment } from '../basket/service'
 import { paymentProviderById, type PaymentProvider } from '../providers/payment'
 import { requireDecimal } from '../quote/money'
 import type { CompleteQuote } from '../quote/types'
-import { MONEY_MAY_BE_TAKEN, type CheckoutCode } from './codes'
+import { MONEY_MAY_BE_TAKEN, type CheckoutCode, ORDER_GONE_MESSAGE } from './codes'
 import { lockHeldProducts } from './holds'
 import { checkoutParties, couponCodes, headerTaxRate, orderWriteFromQuote } from './order-from-quote'
 import { PROVIDER_TIMEOUT_MS } from './pay'
@@ -75,7 +75,7 @@ const MESSAGES = {
   not_paid: 'This checkout is not paid.',
   held: 'This checkout is held for a check by staff.',
   failed: 'The order could not be completed yet.',
-  order_gone: 'The order of this checkout no longer exists.',
+  order_gone: ORDER_GONE_MESSAGE,
 } as const
 const refuse = (code: 'not_found' | 'not_paid' | 'failed' | 'order_gone', message: string = MESSAGES[code]): CompleteResult => ({ ok: false, code, message })
 const held = () => refuse('failed', MESSAGES.held)
