@@ -498,7 +498,6 @@ function createClient(state: State): RefundServiceClient {
     // o3d-iil0b: an in-transit refund first looks for an already-restocked returns-inbox arrival to adopt; these fixtures have none, so it adopts nothing.
     wmsReturnsInbox: { findMany: async () => [] },
     // No return case holds goods of these fixture orders.
-    returnCaseReceipt: { findMany: async () => [] },
     organisation: {
       findFirst: async () => ({ baseCurrency: state.baseCurrency ?? 'GBP' }),
     },
