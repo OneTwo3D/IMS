@@ -8,7 +8,7 @@ The API the handheld scanner app uses. The app is built against these shapes: ch
 - Every request sends `X-Api-Version: 1` (`426 unsupported_version` otherwise; `pair` checks it only when sent, and [`GET /app`](#app-update) does not check it).
 - Every request except `pair` sends `Authorization: Bearer <device token>`. A missing, unknown, revoked or expired token is `401`; a pairing expires when unused for more than 30 days, or 365 days after pairing, and the device must pair again.
 - A paired scanner acts with the Warehouse role (read-only for a Finance or Read-only user's scanner). After a PIN sign-in it acts with the operator's own current role, which may allow more or less than that (see [PIN sign-in](#pin-sign-in)).
-- While the scanner's "Ask for a PIN" switch is on, receiving a purchase order, a write-off, a stock change, a barcode change and a return with `confirmExtra: true` need a PIN sign-in (`403 pin_required`). While it is off, nothing does, and `POST /operator` is refused.
+- While the scanner's "Ask for a PIN" switch is on, receiving a purchase order, a write-off, a stock change, a barcode change, a return with `confirmExtra: true` and closing missing units (`SUPPLIER_REFUND` or `WRITTEN_OFF` on a short line) need a PIN sign-in (`403 pin_required`). While it is off, nothing does, and `POST /operator` is refused; the scanner then acts with the Warehouse role, so it cannot close units.
 - API responses never contain costs, prices or customer data (the one exception to "no prices" is the order value in a [push notification](#push-notifications), which is not a response). Quantities are decimal strings in responses and numbers in requests (at least 0.0001). Times are ISO 8601.
 
 ## Errors
@@ -22,7 +22,7 @@ Every error has the body `{ "error": { "code": "...", "message": "..." } }`. A b
 | 403 | `pin_required`, `forbidden` | Sign in with the PIN; or the role may not do this |
 | 404 | `not_found` | No such thing, or the API is off |
 | 409 | `conflict` | The `requestId` was already used for a different request; or the barcode belongs to another product |
-| 409 | `changed` | `POST /pos/lines/:poLineId/short`: the short quantity is another one now; fetch `GET /pos/incomplete` again. Nothing was done |
+| 409 | `changed` | `POST /pos/lines/:poLineId/short`: the short quantity is another one now (for a closing: more was asked than is still missing); fetch `GET /pos/incomplete` again. Nothing was done |
 | 409 | `changed` | Parcel writes: what was shown is no longer so; fetch `GET /parcel` again. Nothing was done, unless the answer carries `saved: true`: then this `requestId`'s line save was applied earlier and the figure has changed since |
 | 409 | `pin_not_required` | PIN sign-in on a scanner that does not ask for one |
 | 422 | `already_in_stock` | `POST /returns` only: units are already booked back into stock (by a refund, or by an arrival into another warehouse). Nothing was booked |
@@ -42,7 +42,7 @@ A repeated move, write-off, receipt or stock change also finishes the follow-up 
 
 A repeated `POST /transfers/:id/receive` must name the same transfer, lines and quantities (the order of the lines is free). It answers success whatever the transfer's status, the destination or the role are by then, also for the receipt that completed the transfer; `complete` is the state of the transfer now, so it may be `true` where the first answer was `false`. It finishes the follow-up work (allocating backorders, queuing the store stock sync) except while the API is switched off.
 
-A repeated `POST /pos/lines/:poLineId/short` must name the same line, `qty`, `resolution` and `note` (an empty note and no note are the same). It answers success also after the quantity has changed or the note has been replaced, and writes nothing.
+A repeated `POST /pos/lines/:poLineId/short` must name the same line, `qty`, `resolution` and `note` (an empty note and no note are the same). It answers success also after the quantity has changed or the note has been replaced, and writes nothing. A repeated closing (`SUPPLIER_REFUND`, `WRITTEN_OFF`) gives the first answer again, with the same `closing`; only `closing.undone` is `true` once the closing has been undone on the order page. A closing made on the order page is never a repeat of a scanner request.
 
 A repeated `POST /supplier-returns` must name the same `poLineId`, `warehouseId`, `qty`, `outcome`, `reasonId` and `note` (an empty note and no note are the same); it answers the first `reference`, also when the order has ended since, and queues the store stock sync again (and releases reservations left uncovered) unless writes are refused just then. The reason may have been renamed or set inactive since.
 
@@ -84,7 +84,7 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 | `GET /transfers/:id` | | `TransferForReceipt` |
 | `POST /transfers/:id/receive` | `{ requestId, lines: [{ lineId, qty }] }` | `{ requestId, complete: boolean }` |
 | `GET /pos/incomplete` | | `{ items: ShortLine[] }`, see [Incomplete orders](#incomplete-orders) |
-| `POST /pos/lines/:poLineId/short` | `{ requestId, qty, resolution, note? }` | `{ requestId }` |
+| `POST /pos/lines/:poLineId/short` | `{ requestId, qty, resolution, note? }` | `{ requestId, closing? }`, see [Incomplete orders](#incomplete-orders) |
 | `GET /supplier-returns/sources?productId=&warehouseId=` | | `{ items: SupplierReturnSource[] }`, see [Returning to the supplier](#returning-to-the-supplier) |
 | `POST /supplier-returns` | `{ requestId, poLineId, warehouseId, qty, outcome, reasonId, note? }` | `{ requestId, reference }` |
 | `POST /adjustments` | `{ requestId, productId, warehouseId, fromQty, toQty, reasonId }` | `{ requestId, qty, replayed }`, see [Changing a product's stock](#changing-a-products-stock) |
@@ -127,7 +127,7 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 
 ## Incomplete orders
 
-`GET /meta` has `shortResolutions: ("COMING_LATER" | "SUPPLIER_REFUND" | "WRITTEN_OFF")[]`: what can be chosen for a short line. Show only what is listed. It is `["COMING_LATER"]` when the role may receive purchase orders (`purchasing.receive`, which the Warehouse role has), else `[]`. A server without this field has neither route.
+`GET /meta` has `shortResolutions: ("COMING_LATER" | "SUPPLIER_REFUND" | "WRITTEN_OFF")[]`: what can be chosen for a short line. Show only what is listed. It is `[]` unless the role may receive purchase orders (`purchasing.receive`, which the Warehouse role has); then it has `"COMING_LATER"`. It also has `"SUPPLIER_REFUND"` when the role may create purchase orders too (`purchasing.create`: Admin and Manager, after their PIN sign-in), and `"WRITTEN_OFF"` when in addition a usable write-off reason is set in the IMS (Settings > Inventory). So read `/meta` again after a PIN sign-in. A server without this field has neither route.
 
 `GET /pos/incomplete` needs the permission `purchasing`. It lists the lines with something outstanding on goods orders with status partly received (`PARTIALLY_RECEIVED`) into an active warehouse the IMS runs itself. Orders into a 3PL-run warehouse are not listed, and an order from which nothing has arrived is in `GET /pos/expected` only. Billed or not makes no difference. No cost or price.
 
@@ -138,13 +138,52 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 - `name` is the line's own description where it has one, else the product's name, as in `GET /pos/:id`.
 - `comingLater` is the newest note on the line, or `null`. `note` may be `null`. `qty` (decimal string) is the quantity that was short when the note was written; after a part receipt it can be more than `qtyShort`.
 
-`POST /pos/lines/:poLineId/short` needs `purchasing.receive` and no PIN sign-in: it closes nothing, moves no stock and posts nothing.
+### What can be done with a short line
 
-- Body: `requestId`, `qty` (at least 0.0001, at most 4 decimals), `resolution`, and an optional `note` (plain text, at most 500 characters after trimming; empty or `null` means none). Anything else is `400 invalid`.
-- `resolution` must be `COMING_LATER`. `SUPPLIER_REFUND` and `WRITTEN_OFF` are `422 refused`.
+`POST /pos/lines/:poLineId/short` takes `requestId`, `qty` (at least 0.0001, at most 4 decimals), `resolution`, and an optional `note` (plain text, at most 500 characters after trimming; empty or `null` means none). Anything else is `400 invalid`. No answer or refusal carries a cost or price.
+
+| `resolution` | What it does | Needs | Answer |
+|---|---|---|---|
+| `COMING_LATER` | A note. It closes nothing, moves no stock and posts nothing | `purchasing.receive`, no PIN | `{ requestId }` |
+| `SUPPLIER_REFUND` | Closes `qty` units: they are no longer waited for, and the supplier is to credit those it billed | PIN sign-in, `purchasing.receive` and `purchasing.create` | `{ requestId, closing }` |
+| `WRITTEN_OFF` | Closes `qty` units: they are no longer waited for, and the goods value of those billed is written off | as above, and a write-off reason | `{ requestId, closing }` |
+
+Request and answer:
+
+```json
+{ "requestId": "7b0f9a4e-5c2d-4a1b-9e57-0f4f3c2a1d10", "qty": 2, "resolution": "SUPPLIER_REFUND", "note": "Box was short" }
+```
+
+```json
+{
+  "requestId": "7b0f9a4e-5c2d-4a1b-9e57-0f4f3c2a1d10",
+  "closing": { "id": "cm5xyz", "resolution": "SUPPLIER_REFUND", "qty": "2", "billedQty": "2", "creditNoteDrafted": true, "undone": false }
+}
+```
+
+**Coming later.**
+
 - `qty` must equal the line's short quantity at that moment, else `409 changed` (also when nothing is outstanding any more).
-- `422 refused` also: an order that is not partly received, or a destination that is 3PL-run or not active. A closed or cancelled order has nothing outstanding, so it answers `409 changed`, not `422`. `404 not_found`: unknown line.
+- `422 refused`: an order that is not partly received, or a destination that is 3PL-run or not active. A closed or cancelled order has nothing outstanding, so it answers `409 changed`, not `422`.
 - A later note replaces the one shown; the earlier ones are kept. A note is hidden once as many more units have landed on the line as were short when it was written (by any route, units a warehouse connector booked in included), also if the line is raised afterwards, and while nothing is outstanding. A receipt of only some of them leaves it. The IMS shows it, with its quantity, date and author, on the order's line.
+
+**Closing units** (`SUPPLIER_REFUND`, `WRITTEN_OFF`) is the order page's **Close missing units**: see [Close missing units of one line](../help-docs/purchasing.md).
+
+- `qty` may be part of what is missing. What can be closed is `qtyShort` less `qtyAwaitingReplacement`: a replacement the supplier owes cannot be closed. More than that is `409 changed`.
+- In the answer, `qty` and `billedQty` are decimal strings. `billedQty` is how many of the closed units the supplier had billed; units it had not billed are closed first. `creditNoteDrafted` says whether a draft supplier credit note was made when the units were closed. With `SUPPLIER_REFUND`, `billedQty` above 0 and `creditNoteDrafted: false`, the order page shows the units as waiting for a credit note.
+- The scanner cannot ask, as the page does, whether a credit note already on the order is for these units. So while the order has a supplier credit note entered by hand and linked to no closed units, a refund is saved **without** a draft (`creditNoteDrafted: false`; a person links or drafts it on the order page), and a write-off of billed units is `422 refused` (close them on the page). No draft is made either when the bill's credit notes already cover it.
+- When nothing more is missing on the order it becomes Received. A line with nothing left to come is no longer in `GET /pos/incomplete`.
+- There is no undo on the scanner: it is on the order page.
+
+| Status | Code | When |
+|---|---|---|
+| 200 | | saved, or the same request repeated |
+| 401 / 403 | `unauthorized` / `pin_required`, `forbidden` | no device token; no PIN sign-in or the role may not do this |
+| 404 | `not_found` | unknown line |
+| 409 | `changed` | more than is still missing (also when someone else closed or received the units a moment before) |
+| 409 | `conflict` | the `requestId` was used for something else |
+| 422 | `refused` | the order is not a partly received goods order (also one that has become Received); no usable write-off reason; destination run by a 3PL or not active; a live ASN on the order, or warehouse stock not yet booked into it; a bill of the line is being deleted; the write-off journal cannot be queued; a supplier credit note on the order stops a write-off |
+| 500 | `server_error` | nothing, or everything, was saved: repeat with the same `requestId` |
 
 ## Returning to the supplier
 
@@ -367,6 +406,13 @@ type ShortLine = {
   poId: string; poLineId: string; reference: string; supplier: string; productId: string; sku: string; name: string
   barcode: string | null; imageUrl: string | null; qtyOrdered: string; qtyReceived: string; qtyShort: string; qtyAwaitingReplacement: string
   since: string | null; comingLater: { qty: string; note: string | null; at: string } | null
+}
+type ShortAnswer = {
+  requestId: string
+  closing?: {  // only for SUPPLIER_REFUND and WRITTEN_OFF
+    id: string; resolution: 'SUPPLIER_REFUND' | 'WRITTEN_OFF'; qty: string; billedQty: string
+    creditNoteDrafted: boolean; undone: boolean
+  }
 }
 type SupplierReturnSource = { poId: string; poLineId: string; reference: string; supplier: string; receivedAt: string | null; returnable: string }
 type ParcelItem = { productId: string; sku: string; name: string; barcode: string | null; imageUrl: string | null; qty: string }
