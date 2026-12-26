@@ -11,10 +11,11 @@ import { Prisma, type ReturnCaseAmountKind, type ReturnCaseKind, type ReturnCase
 import { db } from '@/lib/db'
 import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { coverRows } from '@/lib/domain/returns/case-cover'
-import { computeAvailability, isKitLine, readCaseClaims, readOrderLineUnits, type LineAvailability, type LineUnits, type UnitClaim } from '@/lib/domain/returns/availability'
+import { computeAvailability, isKitLine, isRefundedInFull, readCaseClaims, readOrderLineUnits, type LineAvailability, type LineUnits, type UnitClaim } from '@/lib/domain/returns/availability'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { QUOTE_REFUSAL, canHaveReturnCase } from '@/lib/domain/returns/order-eligibility'
 import { restageReturnCase, type DerivedStage } from '@/lib/domain/returns/stage'
+import { assertCasesWithinOrderMoney } from '@/lib/domain/returns/outside-refunds'
 import { autoConfirmStoppedInTx } from '@/lib/domain/returns/return-stop'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
@@ -298,6 +299,11 @@ export async function openReturnCaseInTx(tx: Tx, input: OpenReturnCaseInput, sou
     const locked = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM return_reasons WHERE id IN (${Prisma.join(reasonIds)}) FOR KEY SHARE`
     if (locked.length !== reasonIds.length) invalid('unknown return reason')
   }
+  // A customer's own request is recorded whatever is left (approval decides), as are goods and shop messages that happened.
+  const asked = input.kind !== 'WITHDRAWAL' && (source === 'SUPPORT' || source === 'WEBSHOP' || source === 'SHOP_CANCEL')
+  if (asked && await isRefundedInFull(tx, order.id)) {
+    throw new ReturnCaseError('not_available', 'This order has already been refunded in full: nothing is left to claim on it.')
+  }
   if (request.lines.length > 0) {
     claimLines(await readOrderLineUnits(tx, order.id), await readCaseClaims(tx, order.id), request.lines, source, input.kind)
   }
@@ -339,6 +345,7 @@ export async function openReturnCaseInTx(tx: Tx, input: OpenReturnCaseInput, sou
     },
     select: { id: true },
   })
+  if (asked) await assertCasesWithinOrderMoney(tx, order.id, created.id)
   await restageReturnCase(tx, created.id, {
     code: 'opened',
     now,
@@ -522,6 +529,8 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
   if (approvedUnits.isZero() && (amounts ?? found.amounts).length === 0) throw new ReturnCaseError('nothing_approved', 'nothing is approved: reject the case instead')
 
   await tx.returnCase.update({ where: { id: found.id }, data: { decidedAt: now, decidedById: input.actorId, rmaIssuedAt: anyReturn ? now : null } })
+  // Goods already booked in are approved whatever is left: they are here.
+  if (booked.size === 0) await assertCasesWithinOrderMoney(tx, found.orderId, found.id)
   // Units of an order that was never sent to a warehouse need nobody's confirmation.
   await autoConfirmStoppedInTx(tx, found.orderId, found.id)
   return restageReturnCase(tx, found.id, {
@@ -601,6 +610,7 @@ export async function setReturnCaseAmounts(
     const hasItems = found.lines.some((line) => !toDecimal(found.decidedAt ? line.approvedQty ?? 0 : line.requestedQty).isZero())
     if (amounts.length === 0 && !hasItems) invalid('a case needs at least one item or amount')
     await replaceAmounts(tx, found, amounts)
+    if (amounts.length > 0) await assertCasesWithinOrderMoney(tx, found.orderId, caseId)
     return restageReturnCase(tx, caseId, { code: 'amounts_changed', now, actorId: input.actorId, data: { amounts: amounts.map(amountData) } })
   }, TX_OPTIONS)
 }

@@ -9,6 +9,7 @@ import { FULLY_SHIPPED_TERMINAL_STATUSES } from '@/lib/domain/accounting/revenue
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { neverShippingLineIds } from '@/lib/domain/returns/stage'
 import { loadNettedRefundLines } from '@/lib/domain/sales/refund-demand-netting'
+import { refundLimits } from '@/lib/domain/sales/refund-limits'
 import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
 
@@ -232,6 +233,16 @@ export async function readCaseClaims(client: Prisma.TransactionClient, orderId: 
     })
 }
 
+/** An order that sold for money and has none of it left to give back. A free order (a warranty replacement) is not one. */
+export async function isRefundedInFull(client: Prisma.TransactionClient, orderId: string): Promise<boolean> {
+  const order = await client.salesOrder.findUniqueOrThrow({
+    where: { id: orderId },
+    select: { totalBase: true, taxBase: true, refunds: { where: { deletedAt: null }, select: { totalBase: true, totalsBasis: true } } },
+  })
+  const limits = refundLimits(order, order.refunds)
+  return limits.netOrderTotal > 0 && limits.stillRefundable < 0.005
+}
+
 export type ReturnableLine = {
   salesOrderLineId: string
   sku: string | null
@@ -249,8 +260,10 @@ export type ReturnableLine = {
 export async function readReturnableLines(client: Prisma.TransactionClient, orderId: string): Promise<ReturnableLine[]> {
   const units = await readOrderLineUnits(client, orderId)
   const claims = await readCaseClaims(client, orderId)
+  // Money refunded in full, by amount or by units: there is nothing left to claim.
+  const spent = await isRefundedInFull(client, orderId)
   return [...units.values()].map((line) => {
-    const free = computeAvailability(line, claims)
+    const free = spent ? { unshipped: ZERO, shipped: ZERO } : computeAvailability(line, claims)
     return {
       salesOrderLineId: line.salesOrderLineId,
       sku: line.sku,

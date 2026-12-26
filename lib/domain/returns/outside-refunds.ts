@@ -1,7 +1,9 @@
 /**
  * REFUNDS MADE OUTSIDE A RETURN CASE, AND WHAT CASES STILL OWE. One unit, and one sum of money, is paid back once.
  *
- * An operator's refund of the order may take only what no approved case still claims (`operatorRefundBesideCases`). A
+ * An operator's refund of the order may take only what no open case still claims (`operatorRefundBesideCases`: approved,
+ * and while the switch is on also those not yet decided). The cases of an order together never claim more money than the
+ * order has left (`assertCasesWithinOrderMoney`). A
  * refund that has already happened (a shop refund, a chargeback, an order amendment) is always recorded; where it takes
  * what a case claims, the case gets a question, and the units it gave back are marked on the case so they are not paid
  * again (`recordRefundBesideCases`). Both run inside the refund's transaction, under the order lock.
@@ -10,7 +12,10 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { readOrderLineUnits } from '@/lib/domain/returns/availability'
 import { coverRows, type CaseCover } from '@/lib/domain/returns/case-cover'
+import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { restageReturnCase } from '@/lib/domain/returns/stage'
+import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
+import { refundLimits } from '@/lib/domain/sales/refund-limits'
 
 type Tx = Prisma.TransactionClient
 
@@ -21,13 +26,20 @@ export type BesideRow = { lineId?: string | null; qty: number; totalForeign?: nu
 
 const number = (value: unknown): number => toDecimal((value ?? 0) as never).toNumber()
 
-async function readClaims(tx: Tx, orderId: string, exceptRefundId?: string) {
+/** `undecided`: also cases nobody has decided yet, by what was asked. */
+async function readClaims(tx: Tx, orderId: string, options: { exceptRefundId?: string; undecided?: boolean } = {}) {
+  const { exceptRefundId } = options
   const cases = await tx.returnCase.findMany({
-    where: { orderId, decidedAt: { not: null }, rejectedAt: null, withdrawnAt: null, stage: { not: 'CLOSED' } },
+    where: { orderId, ...(options.undecided ? {} : { decidedAt: { not: null } }), rejectedAt: null, withdrawnAt: null, stage: { not: 'CLOSED' } },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     select: {
-      id: true, number: true, openQuestion: true,
-      lines: { select: { id: true, salesOrderLineId: true, route: true, approvedQty: true, notArrivedQty: true, agreedNet: true } },
+      id: true, number: true, openQuestion: true, kind: true, createdAt: true, decidedAt: true,
+      lines: {
+        select: {
+          id: true, salesOrderLineId: true, componentProductId: true, route: true, requestedRoute: true, requestedQty: true,
+          approvedQty: true, receivedQty: true, scrappedQty: true, notArrivedQty: true, agreedNet: true,
+        },
+      },
       amounts: { select: { kind: true, salesOrderLineId: true, agreedNet: true, refundId: true } },
       refunds: { where: { deletedAt: null }, select: { id: true } },
     },
@@ -52,13 +64,21 @@ async function readClaims(tx: Tx, orderId: string, exceptRefundId?: string) {
     ...found,
     units: found.lines.flatMap((line) => {
       const paid = answered.filter((row) => row.returnCaseLineId === line.id).reduce((sum, row) => sum + (number(row.qty) || number(row.paidForQty)), 0)
-      const units = number(line.approvedQty) - paid - number(line.notArrivedQty)
       const orderLine = orderLines.get(line.salesOrderLineId)
-      if (!(units > 0) || !line.route || !orderLine) return []
+      if (!orderLine) return []
+      // Undecided: what was asked (at most the line), and goods already booked in, as readCaseClaims counts them.
+      const decided = found.decidedAt !== null
+      const asked = number(decided ? line.approvedQty : line.requestedQty)
+      const held = line.componentProductId === null ? Math.min(asked, number(orderLine.qty)) : asked
+      const arrived = number(line.receivedQty) + number(line.scrappedQty)
+      const claimed = decided ? number(line.approvedQty) : Math.max(held, arrived)
+      const route = decided ? line.route : arrived > 0 ? 'RETURN' as const : line.requestedRoute
+      const units = claimed - paid - number(line.notArrivedQty)
+      if (!(units > 0) || (decided && !route)) return []
       const money = line.agreedNet !== null
         ? (number(line.agreedNet) * units) / number(line.approvedQty)
         : (number(orderLine.totalForeign) * units) / number(orderLine.qty)
-      return [{ caseLineId: line.id, salesOrderLineId: line.salesOrderLineId, route: line.route, units, money }]
+      return [{ caseLineId: line.id, salesOrderLineId: line.salesOrderLineId, componentProductId: line.componentProductId, route, units, money, discountable: line.agreedNet === null }]
     }),
     owedAmounts: found.amounts.filter((amount) => !found.refunds.some((refund) => refund.id === amount.refundId)),
   }))
@@ -112,11 +132,67 @@ function overlaps(claims: Claims, rows: readonly BesideRow[], stillRefundableBas
 
 /** An operator's refund of the order: a plain sentence when it would pay what a return case already owes, else null. */
 export async function operatorRefundBesideCases(tx: Tx, orderId: string, rows: readonly BesideRow[], stillRefundableBase: number): Promise<string | null> {
-  const claims = await readClaims(tx, orderId)
+  // With the switch off an undecided case holds nothing back from a refund.
+  const claims = await readClaims(tx, orderId, { undecided: await readReturnCasesEnabled(tx) })
   if (!claims) return null
   const hit = overlaps(claims, rows, stillRefundableBase)
   if (hit.length === 0) return null
-  return `Return case ${hit.map((entry) => entry.number).join(', ')} already claims some of these units or this money. Refund them from the case, or refund less here.`
+  const what = hit.some((entry) => entry.decidedAt === null)
+    ? 'Approve the case and refund from it, or reject it, or refund less here.'
+    : 'Refund them from the case, or refund less here.'
+  return `Return case ${hit.map((entry) => entry.number).join(', ')} already claims some of these units or this money. ${what}`
+}
+
+/**
+ * THE CASES OF AN ORDER NEVER CLAIM MORE MONEY THAN THE ORDER HAS LEFT: item lines, fees, goodwill and shipping of all open
+ * cases, on top of every refund made. Asked after a case was written, inside the same transaction and under the order lock;
+ * a refusal takes the write back. Only what `caseId` itself claims can refuse it. A withdrawal the customer filed after
+ * it and nobody has decided does not count against it.
+ */
+export async function assertCasesWithinOrderMoney(tx: Tx, orderId: string, caseId: string): Promise<void> {
+  const claims = await readClaims(tx, orderId, { undecided: true })
+  const mine = claims?.cases.find((entry) => entry.id === caseId)
+  if (!claims || !mine) return
+  const counted = claims.cases.filter((entry) => entry.id === caseId || !(entry.decidedAt === null && entry.kind === 'WITHDRAWAL'
+    && (entry.createdAt.getTime() - mine.createdAt.getTime() || entry.id.localeCompare(mine.id)) > 0))
+  const order = await tx.salesOrder.findUniqueOrThrow({
+    where: { id: orderId },
+    select: { currency: true, totalBase: true, taxBase: true, refunds: { where: { deletedAt: null }, select: { totalBase: true, totalsBasis: true } } },
+  })
+  const limits = refundLimits(order, order.refunds)
+  const fx = number(claims.order.fxRateToBase) || 1
+  // A part of a kit has no price of its own: it is checked in units only.
+  const units = (entry: Claims['cases'][number]) => entry.units.filter((unit) => unit.componentProductId === null)
+  const amounts = counted.flatMap((entry) => entry.owedAmounts)
+  const items = counted.flatMap(units)
+  const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0)
+  const refuse = (what: string): never => {
+    const others = counted.filter((entry) => entry.id !== caseId && (entry.units.length > 0 || entry.owedAmounts.length > 0))
+    const also = others.length > 0 ? ` Return case ${others.map((entry) => entry.number).join(', ')} already claims part of it: refund from that case, or reject or withdraw it, or claim less here.` : ' Claim less.'
+    throw new ReturnCaseError('not_available', `${what}${also}`)
+  }
+  const shown = (value: number) => `${Math.max(0, value).toFixed(2)} ${order.currency} without VAT`
+  const myAmounts = mine.owedAmounts.filter((amount) => number(amount.agreedNet) > 0)
+  const touched = new Set([...units(mine).filter((unit) => unit.money > 0).map((unit) => unit.salesOrderLineId), ...myAmounts.flatMap((amount) => (amount.salesOrderLineId ? [amount.salesOrderLineId] : []))])
+  for (const lineId of touched) {
+    const line = claims.orderLines.get(lineId)
+    if (!line) continue
+    const left = number(line.totalForeign) - sum(claims.prior.filter((row) => row.salesOrderLineId === lineId && row.lineKind !== 'shipping').map((row) => number(row.totalForeign)))
+    const claimed = sum(items.filter((unit) => unit.salesOrderLineId === lineId).map((unit) => unit.money))
+      + sum(amounts.filter((amount) => amount.salesOrderLineId === lineId).map((amount) => number(amount.agreedNet)))
+    if (claimed > left + 0.01) refuse(`Only ${shown(left)} is left to refund for one of the items or fees of this case.`)
+  }
+  if (myAmounts.some((amount) => amount.kind === 'SHIPPING')) {
+    const left = number(claims.order.shippingForeign) - sum(claims.prior.filter((row) => row.lineKind === 'shipping').map((row) => number(row.totalForeign)))
+    if (sum(amounts.filter((amount) => amount.kind === 'SHIPPING').map((amount) => number(amount.agreedNet))) > left + 0.01) refuse(`Only ${shown(left)} of shipping is left to refund.`)
+  }
+  if (touched.size === 0 && myAmounts.length === 0) return
+  // Line values are before the order discount; agreed amounts and amounts without an item are what is paid.
+  const listed = sum([...claims.order.lines].map((line) => number(line.totalForeign))) + number(claims.order.shippingForeign)
+  const share = listed > 0 ? Math.min(1, (limits.netOrderTotal * fx) / listed) : 1
+  const claimed = sum(items.map((unit) => (unit.discountable ? unit.money * share : unit.money))) + sum(amounts.map((amount) => number(amount.agreedNet)))
+  const left = limits.stillRefundable * fx
+  if (claimed > left + 0.02) refuse(`Only ${shown(left)} is left to refund on this order.`)
 }
 
 /**
@@ -137,7 +213,7 @@ export async function recordRefundBesideCases(
   tx: Tx,
   params: { orderId: string; refundId: string; lines: ReadonlyArray<BesideRow & { id: string }>; stillRefundableBase: number },
 ): Promise<void> {
-  const claims = await readClaims(tx, params.orderId, params.refundId)
+  const claims = await readClaims(tx, params.orderId, { exceptRefundId: params.refundId })
   if (!claims) return
   const fx = number(claims.order.fxRateToBase) || 1
   const overlapping = overlaps(claims, params.lines, params.stillRefundableBase)
