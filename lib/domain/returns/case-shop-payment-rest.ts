@@ -111,21 +111,34 @@ export async function finishCaseShopRefund(client: Client, wcRefundId: number): 
 export async function finishCaseShopPayments(client?: Client): Promise<{ queued: number; requested: number; failed: number }> {
   const db = client ?? (await import('@/lib/db')).db
   const result = { queued: 0, requested: 0, failed: 0 }
-  // Older than a moment: the call that recorded the payment queues it itself.
+  // All of them, not a first batch: ones that keep failing would otherwise hide every newer or older one for good.
   const unqueued = await db.salesOrderRefund.findMany({
     where: { deletedAt: null, accountingRetryRequired: true, accountingWarning: REFUND_SETTLED_NOT_QUEUED_WARNING },
-    orderBy: { createdAt: 'asc' }, take: 20, select: { id: true },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true },
   })
-  for (const { id } of unqueued) {
-    if (await finishSettledRefund(db, id)) result.failed += 1
-    else result.queued += 1
+  // One that throws is counted and left for the next run; it stops no other.
+  const failed = (what: string, error: unknown) => {
+    console.error(`[case-shop-payment] ${what} could not be finished`, error)
+    result.failed += 1
   }
-  const intents = await db.returnCaseEvent.findMany({ where: { code: SHOP_REFUND_REST_EVENT }, orderBy: { at: 'desc' }, take: 200, select: { caseId: true } })
-  for (const caseId of new Set(intents.map((event) => event.caseId))) {
-    const owed = await readOwedCaseRests(db, caseId)
-    if (owed.length === 0) continue
-    if (await requestOwedCaseRest(db, caseId)) result.failed += 1
-    else result.requested += owed.length
+  for (const { id } of unqueued) {
+    try {
+      if (await finishSettledRefund(db, id)) result.failed += 1
+      else result.queued += 1
+    } catch (error) {
+      failed(`refund ${id}`, error)
+    }
+  }
+  const intents = await db.returnCaseEvent.findMany({ where: { code: SHOP_REFUND_REST_EVENT }, orderBy: { at: 'asc' }, distinct: ['caseId'], select: { caseId: true } })
+  for (const { caseId } of intents) {
+    try {
+      const owed = await readOwedCaseRests(db, caseId)
+      if (owed.length === 0) continue
+      if (await requestOwedCaseRest(db, caseId)) result.failed += 1
+      else result.requested += owed.length
+    } catch (error) {
+      failed(`the rest of return case ${caseId}`, error)
+    }
   }
   return result
 }
