@@ -1,11 +1,14 @@
 import { mapWcAddress } from '@/lib/connectors/woocommerce/sync/field-mapping'
-import type { WcAddress } from '@/lib/connectors/woocommerce/sync/types'
 import { deriveWarrantyStamp, orderHasWarrantyCoupon } from '@/lib/domain/accounting/warranty-coupons'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import type { NewOrderLine, NewOrderWrite } from '@/lib/domain/sales/order-creation'
 import { requireDecimal, sumExact, toMoney } from '../quote/money'
-import type { CompleteQuote, ExactAmount, Money, QuoteAddress, QuoteLine } from '../quote/types'
+import type { CompleteQuote, Money, QuoteLine } from '../quote/types'
+import { checkoutParties, toPennies } from './parties'
+import { acceptedIdOf, orderIdentifiers } from './regime-input'
 import type { FrozenInput } from './support'
+
+export { checkoutParties, toPennies }
 
 /**
  * THE SALES ORDER OF A PAID CHECKOUT, from its frozen quote and frozen input (docs/sales.md, "Webshop orders"). Pure: nothing is read and nothing
@@ -17,23 +20,6 @@ import type { FrozenInput } from './support'
 
 const RATE_SCALE = 6 // unit prices
 const AMOUNT_SCALE = 4 // amounts
-
-/**
- * `values` in whole pennies that add up to `total`: each rounded half up, then single pennies to (or from) the ones whose rounding lost (or gained)
- * the most, the earlier first among equals.
- */
-export function toPennies(values: ExactAmount[], total: Money): Money[] {
-  const exact = values.map((value) => requireDecimal(value))
-  const rounded = values.map((value) => requireDecimal(toMoney(value)))
-  let missing = requireDecimal(total).sub(rounded.reduce((sum, value) => sum.add(value), toDecimal(0))).mul(100).toNumber()
-  const sign = missing < 0 ? -1 : 1
-  const order = exact.map((_, i) => i).sort((a, b) => exact[b]!.sub(rounded[b]!).comparedTo(exact[a]!.sub(rounded[a]!)) * sign || a - b)
-  for (let i = 0; missing !== 0 && order.length > 0; i++, missing -= sign) {
-    const at = order[i % order.length]!
-    rounded[at] = rounded[at]!.add(toDecimal(sign).div(100))
-  }
-  return rounded.map((value) => value.toFixed(2))
-}
 
 type Taxed = { taxRateId: string | null; taxRate: string | null; tax: string | null }
 
@@ -69,21 +55,6 @@ function priceOf(line: QuoteLine, net: Decimal): { unitPrice: Decimal; discount:
 /** The rate the order's header names: the shipping's, and without shipping the first goods line's. */
 export function headerTaxRate(quote: CompleteQuote): { taxRateId: string | null; taxRate: string | null } {
   return quote.shipping ?? quote.lines[0]!
-}
-
-/** The addresses and names of a shop order's payload, so that they are read and stored as the import's are. No address is invented. */
-export function checkoutParties(input: FrozenInput): { customerName: string; billing: WcAddress; shipping: WcAddress; hasBilling: boolean; hasShipping: boolean } {
-  const name = (input.contact.name ?? '').trim()
-  const space = name.lastIndexOf(' ')
-  const [first, last] = space < 0 ? [name, ''] : [name.slice(0, space).trim(), name.slice(space + 1)]
-  const address = (from: QuoteAddress | null): WcAddress => ({
-    first_name: first, last_name: last, company: from?.company ?? '', address_1: from?.line1 ?? '', address_2: from?.line2 ?? '',
-    city: from?.city ?? '', state: from?.state ?? '', postcode: from?.postcode ?? '', country: from?.country ?? '',
-    phone: input.contact.phone ?? '', email: input.contact.email ?? '',
-  })
-  const billing = input.billTo ?? input.shipTo
-  const shipping = input.shipTo ?? input.billTo
-  return { customerName: name, billing: address(billing), shipping: address(shipping), hasBilling: billing !== null, hasShipping: shipping !== null }
 }
 
 /** The coupon codes the order was priced with, lower case as the shop writes them: each entered code but the refused ones and the store credit. */
@@ -148,6 +119,8 @@ export function orderWriteFromQuote(args: {
   const shipping = quote.shipping?.net ?? '0.00'
   const headerRate = headerTaxRate(quote).taxRate
   const parties = checkoutParties(input)
+  const identifiers = orderIdentifiers(input, quote.treatment ? acceptedIdOf(input, quote.treatment) : null, quote.businessIdUnverified)
+  const duty = quote.fees.find((fee) => fee.kind === 'duty_fee')?.components
 
   return {
     orderNumber,
@@ -163,7 +136,9 @@ export function orderWriteFromQuote(args: {
       fxRateToBase: rate.toFixed(),
       customerName: parties.customerName,
       customerEmail: input.contact.email,
-      customerVatNumber: input.vatNumber,
+      customerVatNumber: identifiers.customerVatNumber,
+      customerEori: identifiers.customerEori,
+      ...(duty ? { wclcDutyComponent: duty.duty, wclcTaxComponent: duty.tax, wclcHandlingComponent: duty.handling } : {}),
       ...(parties.hasBilling ? { billingAddress: mapWcAddress(parties.billing) } : {}),
       ...(parties.hasShipping ? { shippingAddress: mapWcAddress(parties.shipping) } : {}),
       subtotalForeign: subtotal,

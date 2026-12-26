@@ -65,6 +65,10 @@ export const STAFF_SENTENCES: Record<CheckoutCode, Sentence> = {
     retry: true,
   },
   completion_failed: { text: 'The order could not be made. Trying again can help.', retry: true },
+  regime_disagrees: {
+    text: 'The order could not be made: its VAT scheme does not come out as it was priced, which can be a changed tax rate or a missing VAT account. Trying again can help once that is put right.',
+    retry: true,
+  },
   captured_after_check: {
     text: 'The money was taken after this checkout had been marked as checked, and the receipt is recorded on the order. Check that this is right, and refund the money at the payment provider if the order is not to be charged.',
     retry: false,

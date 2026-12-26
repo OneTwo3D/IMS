@@ -9,7 +9,7 @@ export const CHECKOUT_CODES = [
   'payment_mismatch', 'payment_reversed', 'duplicate_payment', 'payment_unclear', 'input_gone', 'provider_unreachable',
   // completion and capture (complete.ts)
   'credit_not_supported', 'order_cancelled', 'capture_failed', 'capture_not_recorded', 'paid_date_removed', 'receipt_exists',
-  'settlement_rate_missing', 'customer_erased', 'frozen_input_unreadable', 'invoice_not_queued', 'completion_failed', 'captured_after_check', 'capture_unknown_after_check',
+  'settlement_rate_missing', 'customer_erased', 'frozen_input_unreadable', 'invoice_not_queued', 'completion_failed', 'regime_disagrees', 'captured_after_check', 'capture_unknown_after_check',
   // recovery (recovery.ts)
   'payment_overdue', 'capture_unanswered', 'capture_not_possible',
 ] as const

@@ -1,10 +1,13 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { resolveSettlementFxRateToBase } from '@/lib/accounting-fx'
-import { logActivityInTransaction } from '@/lib/activity-log'
+import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { atMost, TooSlow } from '@/lib/connectors/deadline'
 import { upsertCustomer } from '@/lib/connectors/woocommerce/sync/field-mapping'
 import { db } from '@/lib/db'
+import { resolveEuVatRegime, type EuVatRegimeInput } from '@/lib/domain/accounting/eu-vat-regime'
+import { stampEuVatRegime } from '@/lib/domain/accounting/eu-vat-regime-stamp'
+import { iossFieldsFromRegime, readShopIossNumber } from '@/lib/domain/accounting/shop-ioss-number'
 import { readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
 import { CustomerAnonymisedError, lockCustomerForOrderLink } from '@/lib/domain/erasure/customer-link'
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
@@ -28,6 +31,8 @@ import { MONEY_MAY_BE_TAKEN, type CheckoutCode, ORDER_GONE_MESSAGE } from './cod
 import { lockHeldProducts } from './holds'
 import { checkoutParties, couponCodes, headerTaxRate, orderWriteFromQuote } from './order-from-quote'
 import { PROVIDER_TIMEOUT_MS } from './pay'
+import { readRateMappings, readRegimeAccounts } from './regime-facts'
+import { regimeAgreesWithQuote, regimeInputFromQuote, type RegimeAccounts } from './regime-input'
 import { readFrozenInput, RECOVERY_BACKOFF_MINUTES, type FrozenInput } from './support'
 
 /**
@@ -298,8 +303,35 @@ async function noteNotRecorded(row: Row, now: Date) {
   }
 }
 
+/** The VAT rules answer another scheme than the one the shopper paid for. The code and the reason name rates and accounts, never a person. */
+class RegimeDisagrees extends Error {
+  override readonly name = 'RegimeDisagrees'
+  constructor(readonly code: string, readonly reason: string) { super('cart_order_regime_disagrees') }
+}
+
+/** What the order's VAT decision needs that is read before the transaction. */
+type RegimeShop = { accounts: RegimeAccounts; iossNumber: string | null }
+
+/**
+ * THE ORDER'S SCHEME, decided and stamped once from the frozen quote (docs/cart-engine.md, "The VAT scheme of an order"), before its invoice is
+ * queued; with it the IOSS number and delivery term it says. Anything but the quote's own scheme ends the transaction.
+ */
+async function stampScheme(tx: Prisma.TransactionClient, orderId: string, quote: CompleteQuote, input: FrozenInput, shop: RegimeShop, now: Date) {
+  const treatment = quote.treatment! // a complete quote has one
+  const decided: EuVatRegimeInput = regimeInputFromQuote({ quote, input, rates: await readRateMappings(tx, quote), accounts: shop.accounts })
+  const decision = resolveEuVatRegime(decided)
+  const agreement = regimeAgreesWithQuote(decision, treatment)
+  if (!agreement.ok) throw new RegimeDisagrees(decision.kind === 'REFUSE' ? decision.code : 'other_scheme', agreement.reason)
+  const outcome = await stampEuVatRegime(tx, orderId, () => decided, now)
+  if (outcome.kind !== 'stamped') throw new RegimeDisagrees(outcome.kind, `the scheme of the new order could not be stamped (${outcome.kind})`)
+  const fields = iossFieldsFromRegime(outcome.stamp.regime, shop.iossNumber)
+  // An export with the duty paid is outside the EU scheme, so the stamp says no term; the sale was made delivered duty paid.
+  const deliveryTerm = fields.deliveryTerm ?? (treatment.scheme === 'export' && treatment.deliveryTerms === 'DDP' ? 'DDP' : null)
+  await tx.salesOrder.update({ where: { id: orderId }, data: { iossNumber: fields.iossNumber, deliveryTerm } })
+}
+
 /** The one transaction. */
-async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, baseCurrency: string, now: Date, given: PaymentProvider | null | undefined) {
+async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, baseCurrency: string, shop: RegimeShop, now: Date, given: PaymentProvider | null | undefined) {
   return db.$transaction(async (tx) => {
     const customerId = await customerOf(tx, input)
     if (row.cartId !== null) await lockCartForPayment(tx, row.cartId)
@@ -343,7 +375,8 @@ async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, bas
         needsAttentionAt: null, lastErrorCode: null, attentionToldAt: null, nextAttemptAt: null, completeAttempts: 0, // the capture counts its own
       },
     })
-    // The basket keeps none of the person's data: the order holds it, but for the EORI, which it has no column for (CROSS_BORDER_INVOICING_READY).
+    await stampScheme(tx, order.id, quote, frozen, shop, now) // before the invoice is queued
+    // The basket keeps none of the person's data: the order holds it.
     if (locked.cartId !== null) {
       await tx.cart.update({
         where: { id: locked.cartId },
@@ -382,6 +415,7 @@ class UnreadableInput extends Error {
 /** A code for staff, never the error's text: it may name the person. */
 function failureCode(error: unknown): CheckoutCode {
   if (error instanceof UnreadableInput) return 'frozen_input_unreadable'
+  if (error instanceof RegimeDisagrees) return 'regime_disagrees'
   if (error instanceof CustomerAnonymisedError) return 'customer_erased'
   if (error instanceof SalesInvoiceDoesNotReconcileError || error instanceof SalesInvoiceExtraNotMappedError || error instanceof SalesInvoiceNotQueuedError) return 'invoice_not_queued'
   return 'completion_failed'
@@ -396,7 +430,7 @@ export function errorKind(error: unknown): string {
 }
 
 /** Failures that no later try can heal: for staff from the first one. */
-const FLAGGED_AT_ONCE: readonly string[] = ['frozen_input_unreadable', 'customer_erased'] satisfies CheckoutCode[]
+const FLAGGED_AT_ONCE: readonly string[] = ['frozen_input_unreadable', 'customer_erased', 'regime_disagrees'] satisfies CheckoutCode[]
 
 /**
  * Counted on the checkout, which stays PAID, to be tried again after the next step of RECOVERY_BACKOFF_MINUTES. At most one failure is counted in
@@ -417,6 +451,14 @@ async function recordFailure(row: Row, error: unknown, now: Date, claimed: Date 
   })
   // What no later try can heal is for staff whether or not this try is counted.
   if (count === 0 && FLAGGED_AT_ONCE.includes(code)) await db.cartCheckout.updateMany({ where: standing, data: flagged(row, code, now) })
+  // Why the rules disagree, once: the row holds the code alone.
+  if (error instanceof RegimeDisagrees && row.lastErrorCode !== code) {
+    await logActivity({
+      userId: null, entityType: 'SYSTEM', entityId: row.id, action: 'cart_order_regime_disagrees', tag: 'sales', level: 'WARNING',
+      description: `Webshop checkout ${row.id} is paid and no order was made: ${error.reason}`,
+      metadata: { checkoutId: row.id, code: error.code, reason: error.reason },
+    })
+  }
 }
 
 /**
@@ -443,10 +485,11 @@ export async function completeCheckout(checkoutId: string, now: Date, options: C
     const baseCurrency = await getBaseCurrencyCode()
     const { getNumberingFormats } = await import('@/app/actions/company')
     const numbering = await getNumberingFormats({ internalBypassToken: INTERNAL_ACTION_BYPASS })
+    const shop: RegimeShop = { accounts: await readRegimeAccounts(), iossNumber: await readShopIossNumber() }
     // The number is committed first, as for every sales order; a try that fails leaves a gap.
     order = await retryWhenNumberTaken(async () => {
       const orderNumber = await mintCommittedDocumentNumber((run) => db.$transaction(run), 'sales_order', { fallbackPrefix: numbering.so_prefix })
-      return writeOrder(row, input, orderNumber, baseCurrency, now, options.provider)
+      return writeOrder(row, input, orderNumber, baseCurrency, shop, now, options.provider)
     })
   } catch (error) {
     if (error instanceof Refused) return error.result

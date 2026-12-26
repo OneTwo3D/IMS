@@ -48,6 +48,8 @@ No button refunds money. Do that at the payment provider.
 
 **Payment dealt with** and **Checked** ask for a reason. It is kept in the activity log, so do not write names, addresses, e-mail addresses or other personal details in it.
 
+A paid checkout whose VAT scheme no longer comes out as it was priced is listed here too, with no order: a tax rate or a VAT account has changed since. The activity log says which. Put the rate or account right, then press **Try again**; otherwise refund the payment at the payment provider and use **Payment dealt with**.
+
 ## EORI numbers to check
 
 An EU business that gives an EORI number pays no VAT. When the EU's EORI service cannot be reached, the webshop accepts the number without checking it. The order made from such a checkout is listed under **Webshop checkouts to check**, with its order number and the words **EORI number**, and it has an activity entry. Check the number with the EU. If it is not valid, hold or cancel the order. Then press **EORI number checked** and confirm: this ends the reminder, your name and the time are recorded, and the row goes. The button changes nothing on the order. A VAT number is never accepted without a check.

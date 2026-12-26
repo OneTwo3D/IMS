@@ -2520,6 +2520,8 @@ model SalesOrder {
   customerName      String?
   customerEmail     String?
   customerVatNumber String?          // customer-entered VAT/IOSS number from the storefront, sent to the WMS for customs
+  /// The EORI number of a business order, as the check accepted it (webshop orders). Personal data.
+  customerEori      String?          @map("customer_eori")
   /// Mirrored from the WooCommerce order meta the wclc plugin writes on an EU order (never recomputed): the customs
   /// duty, the import VAT (import VAT only) and, only when it is above zero, the Union handling fee NET carried inside
   /// the over-EUR-150 duty line. In the ORDER currency. Null when the order carries none (or predates the plugin).

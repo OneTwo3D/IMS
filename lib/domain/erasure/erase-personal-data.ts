@@ -94,6 +94,7 @@ export async function eraseOrdersPersonalDataInTx(
         customerName: ERASURE_PLACEHOLDER_NAME,
         customerEmail: null,
         customerVatNumber: null,
+        customerEori: null,
         // The storefront customer id the order was placed under names the person's storefront account (CRM): cleared with the order's identity.
         externalCustomerId: null,
         billingAddress: Prisma.JsonNull,
@@ -460,7 +461,7 @@ async function eraseUnderLocksInTx(
   const before = eraseCustomer && customerId ? await tx.customer.findUnique({ where: { id: customerId } }) : null
   const orderRows = await tx.salesOrder.findMany({
     where: { id: { in: orderIds } },
-    select: { customerName: true, customerEmail: true, customerVatNumber: true, billingAddress: true, shippingAddress: true, notes: true, internalNotes: true, trackingNumber: true },
+    select: { customerName: true, customerEmail: true, customerVatNumber: true, customerEori: true, billingAddress: true, shippingAddress: true, notes: true, internalNotes: true, trackingNumber: true },
   })
   // The orders' storefront customer ids, read BEFORE the order erasure clears them (they feed the accounting verdict below).
   const orderStorefrontIds = (await tx.salesOrder.findMany({ where: { id: { in: orderIds } }, select: { externalCustomerId: true } })).map((o) => o.externalCustomerId)

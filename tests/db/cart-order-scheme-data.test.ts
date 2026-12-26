@@ -1,0 +1,215 @@
+import assert from 'node:assert/strict'
+import test, { mock } from 'node:test'
+
+import type { BusinessIdFact } from '@/lib/domain/cart/quote/types'
+import type { DepsOptions } from '../helpers/cart-checkout-fixtures'
+import { completionShop } from '../helpers/cart-completion-world'
+
+/**
+ * WHAT A WEBSHOP ORDER ACROSS A BORDER CARRIES (scheme, delivery term, identifiers, duty parts), from a basket through to the order, against a real
+ * database. The gate that holds such sales back is forced open. GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
+ */
+const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
+if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
+  throw new Error('REQUIRE_DB_RETENTION_TESTS=1 but RUN_DB_RETENTION_TESTS is not 1, so every test in tests/db/cart-order-scheme-data.test.ts would have been skipped')
+}
+process.env.SETTINGS_ENCRYPTION_KEY ||= 'a'.repeat(64)
+
+mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
+mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
+mock.module('@/lib/domain/cart/checkout/cross-border', { namedExports: { CROSS_BORDER_INVOICING_READY: true } })
+
+const IOSS_NUMBER = 'IM3720000224'
+const SETTINGS: [string, string][] = [['xero_eu_vat_ioss_account', '820'], ['xero_eu_vat_ddp_account', '821'], ['shop_ioss_number', IOSS_NUMBER]]
+const DUTY_CONFIG = { ddpCountries: ['US'], includeHandling: false, transportMode: 'courier' as const, preferentialRates: false, exportCountry: 'GB' }
+const DUTY = { ok: true as const, value: { state: 'usable' as const, duty: '10.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: 'GBP' } }
+
+test('the scheme data of a webshop order', { skip }, async (t) => {
+  const world = await completionShop()
+  const { shop, item } = world
+  const { db, basket, deps } = shop
+  const { startCheckout } = await import('@/lib/domain/cart/checkout/start')
+  const { payCheckout } = await import('@/lib/domain/cart/checkout/pay')
+  const { completeCheckout } = await import('@/lib/domain/cart/checkout/complete')
+  const { eraseOrderPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
+
+  const before = await db.setting.findMany({ where: { key: { in: SETTINGS.map(([key]) => key) } } })
+  for (const [key, value] of SETTINGS) await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+  t.after(async () => {
+    await world.cleanUp()
+    await db.setting.deleteMany({ where: { key: { in: SETTINGS.map(([key]) => key) } } })
+    if (before.length > 0) await db.setting.createMany({ data: before.map(({ key, value }) => ({ key, value })) })
+  })
+  // The DE and NO rates of the shop are the scheme's rates.
+  const [, de, no] = shop.made.rates
+  const onScheme = (id: string, category: 'IOSS' | 'VOEC' | null) =>
+    db.taxRate.update({ where: { id }, data: { reportingCategory: category, schemePostingTaxType: category ? 'ZERORATEDOUTPUT' : null, accountingTaxType: 'OUTPUT2' } })
+  await onScheme(de!, 'IOSS')
+  await onScheme(no!, 'VOEC')
+
+  const address = (country: string) => ({ country, postcode: '10115', city: 'Town', line1: '1 Test Street' })
+  const options = (over: Partial<DepsOptions> = {}): DepsOptions => ({ overrides: { dutyConfig: DUTY_CONFIG, euFeeConfig: {}, duty: DUTY }, ...over })
+  const accepted = (kind: 'eori' | 'vat_number', value: string, state: 'valid' | 'unverified' = 'valid') =>
+    ({ state, identifier: { kind, value } }) as BusinessIdFact
+
+  type Spec = { country: string; price?: string; product?: object; patch?: object; deps?: Partial<DepsOptions> }
+  /** A basket of one item to the country, priced, and its checkout asked for. */
+  async function start({ country, price = '10.00', product = {}, patch = {}, deps: over = {} }: Spec) {
+    const p = await item(price, 100, product)
+    const cart = await basket([{ productId: p.id, quantity: 1 }], { shipTo: address(country), contact: { name: 'Zebediah Quillfeather', email: world.email(), phone: null }, ...patch })
+    const { quote } = await import('@/lib/domain/cart/quote/gather-facts')
+    const { cartToQuoteInput } = await import('@/lib/domain/cart/basket/service')
+    const now = new Date()
+    const using = deps(options(over))
+    const priced = await quote(cartToQuoteInput(cart.view, now), using)
+    assert.equal(priced.status, 'complete', JSON.stringify(priced))
+    const started = await startCheckout({ cartId: cart.id, owner: cart.owner, expectedTotal: (priced as { amountDue: string }).amountDue, expectedCurrency: 'GBP', deps: using, now })
+    return { cart, started }
+  }
+  async function paid(spec: Spec) {
+    const { cart, started } = await start(spec)
+    assert.ok(started.ok, JSON.stringify(started))
+    const provider = world.provider()
+    const made = provider as unknown as import('@/lib/domain/cart/providers/payment').PaymentProvider
+    const result = await payCheckout({ checkoutId: started.checkout.id, owner: cart.owner, returnUrl: null, now: new Date(), provider: made })
+    assert.ok(result.ok && result.status === 'PAID', JSON.stringify(result))
+    return { id: started.checkout.id, cart, provider: made }
+  }
+  const row = (id: string) => db.cartCheckout.findUniqueOrThrow({ where: { id } })
+  async function ordered(spec: Spec, between: (id: string) => Promise<unknown> = async () => {}) {
+    const checkout = await paid(spec)
+    await between(checkout.id)
+    const result = await completeCheckout(checkout.id, new Date(), { provider: checkout.provider })
+    assert.ok(result.ok, JSON.stringify([result, (await row(checkout.id)).lastErrorCode]))
+    return db.salesOrder.findUniqueOrThrow({ where: { id: result.orderId }, include: { lines: true } })
+  }
+  type Order = Awaited<ReturnType<typeof ordered>>
+  const schemeData = (order: Order) => [order.euVatRegime, order.euVatLineAccount, order.iossNumber, order.deliveryTerm, order.customerVatNumber, order.customerEori, order.euVatRegimeStampedAt !== null]
+  const written = async () => [await db.salesOrder.count(), await db.payment.count(), await db.accountingSyncLog.count(), await db.customer.count()]
+
+  await t.test('the cart order stores the scheme data: IOSS', async () => {
+    const order = await ordered({ country: 'DE' })
+    assert.deepEqual(schemeData(order), ['IOSS', '820', IOSS_NUMBER, 'IOSS_DDP', null, null, true])
+    assert.deepEqual([order.wclcDutyComponent, order.wclcTaxComponent, order.wclcHandlingComponent], [null, null, null])
+    const basis = order.euVatRegimeBasis as { scheme?: { fx?: { source: string; asOf: string }; vatTotal?: string } }
+    assert.equal(basis.scheme?.fx?.source, 'fx_rates:manual+base')
+    assert.ok(basis.scheme?.fx?.asOf)
+    assert.equal(Number(basis.scheme?.vatTotal), Number(order.taxForeign))
+  })
+
+  await t.test('VOEC', async () => {
+    await db.currency.upsert({ where: { code: 'NOK' }, create: { code: 'NOK', name: 'NOK', symbol: 'NOK' }, update: {} })
+    const nok = await db.fxRate.create({ data: { fromCurrency: 'GBP', toCurrency: 'NOK', rate: 13.5, fetchedAt: new Date(), source: 'manual', manualOverride: true } })
+    try {
+      assert.deepEqual(schemeData(await ordered({ country: 'NO' })), ['VOEC', '820', null, null, null, null, true])
+    } finally {
+      await db.fxRate.delete({ where: { id: nok.id } })
+    }
+  })
+
+  await t.test('a DDP order stores the delivery term and the duty parts of its duty fee', async () => {
+    const order = await ordered({ country: 'DE', price: '200.00' })
+    assert.deepEqual(schemeData(order), ['DDP', '821', null, 'DDP', null, null, true])
+    assert.ok(order.lines.some((line) => line.wclcFeeKind === 'duty_fee'))
+    const parts = [order.wclcDutyComponent, order.wclcTaxComponent, order.wclcHandlingComponent].map((part) => part?.toFixed(2))
+    const frozen = (await db.cartCheckout.findFirstOrThrow({ where: { salesOrderId: order.id } })).frozenQuote as unknown as { fees: { kind: string; components: { duty: string; tax: string; handling: string } | null }[] }
+    const fee = frozen.fees.find((f) => f.kind === 'duty_fee')!.components!
+    assert.deepEqual(parts, [fee.duty, fee.tax, fee.handling])
+    assert.ok(Number(fee.duty) > 0)
+  })
+
+  const business = (over: object, fact: BusinessIdFact): Partial<Spec> => ({ patch: { customerType: 'business', ...over }, deps: { businessId: fact } })
+
+  await t.test('an EU business order stores the accepted identifier as the checker accepted it, with no delivery term and no IOSS number', async () => {
+    const vat = await ordered({ country: 'DE', ...business({ vatNumber: 'de 123 456 789' }, accepted('vat_number', 'DE123456789')) })
+    assert.deepEqual(schemeData(vat), [null, null, null, null, 'DE123456789', null, true])
+    const eori = await ordered({ country: 'DE', ...business({ eori: 'el 123456789' }, accepted('eori', 'GR123456789')) })
+    assert.deepEqual(schemeData(eori), [null, null, null, null, null, 'GR123456789', true])
+    assert.equal((eori.euVatRegimeBasis as { vatExemptB2b?: boolean }).vatExemptB2b, true)
+  })
+
+  await t.test('a late payment\'s input has no accepted identifier: the typed one is stored in the form the checker uses', async () => {
+    const order = await ordered({ country: 'DE', ...business({ eori: ' el 123 456 789 ' }, accepted('eori', 'GR123456789', 'unverified')) }, async (id) => {
+      const { businessId, ...rest } = (await row(id)).frozenInput as Record<string, unknown>
+      assert.deepEqual(businessId, { kind: 'eori', value: 'GR123456789' })
+      await db.cartCheckout.update({ where: { id }, data: { frozenInput: rest as never } })
+    })
+    assert.deepEqual([order.customerEori, order.customerVatNumber], ['GR123456789', null])
+  })
+
+  await t.test('a refused identifier is not stored', async () => {
+    const order = await ordered({ country: 'DE', ...business({ vatNumber: 'DE000' }, { state: 'invalid' }) })
+    assert.deepEqual(schemeData(order), ['IOSS', '820', IOSS_NUMBER, 'IOSS_DDP', null, null, true])
+  })
+
+  await t.test('erasing the order blanks customerEori', async () => {
+    const order = await ordered({ country: 'DE', ...business({ eori: 'DE 999' }, accepted('eori', 'DE999')) })
+    assert.equal(order.customerEori, 'DE999')
+    await db.salesOrder.update({ where: { id: order.id }, data: { status: 'CANCELLED' } })
+    const erased = await eraseOrderPersonalData(order.id, { trigger: 'ON_REQUEST', userId: null })
+    assert.ok(erased.success, JSON.stringify(erased))
+    const after = await db.salesOrder.findUniqueOrThrow({ where: { id: order.id }, select: { customerEori: true, customerVatNumber: true, erasedAt: true } })
+    assert.deepEqual([after.customerEori, after.customerVatNumber, after.erasedAt !== null], [null, null, true])
+  })
+
+  await t.test('an export with duty paid is delivered DDP, one without has no term; neither is on the scheme', async () => {
+    assert.deepEqual(schemeData(await ordered({ country: 'US' })), [null, null, null, 'DDP', null, null, true])
+    assert.deepEqual(schemeData(await ordered({ country: 'CA' })), [null, null, null, null, null, null, true])
+  })
+
+  await t.test('virtual goods abroad and a gift card to the EU can be bought once sales across a border can be invoiced', async () => {
+    const download = await item('10.00', 0)
+    const card = await item('25.00', 0, { taxCategory: 'ZERO' })
+    for (const [country, p] of [['CA', download], ['DE', card]] as const) {
+      const cart = await basket([{ productId: p.id, quantity: 1 }], { shipTo: address(country), shippingOptionId: null, contact: { name: 'Zebediah Quillfeather', email: world.email(), phone: null } })
+      const { quote } = await import('@/lib/domain/cart/quote/gather-facts')
+      const { cartToQuoteInput } = await import('@/lib/domain/cart/basket/service')
+      const now = new Date()
+      const using = deps(options({ virtual: [p.id] }))
+      const priced = await quote(cartToQuoteInput(cart.view, now), using)
+      assert.equal(priced.status, 'complete', JSON.stringify(priced))
+      const started = await startCheckout({ cartId: cart.id, owner: cart.owner, expectedTotal: (priced as { amountDue: string }).amountDue, expectedCurrency: 'GBP', deps: using, now })
+      assert.ok(started.ok, `${country}: ${JSON.stringify(started)}`)
+      const provider = world.provider() as unknown as import('@/lib/domain/cart/providers/payment').PaymentProvider
+      await payCheckout({ checkoutId: started.checkout.id, owner: cart.owner, returnUrl: null, now: new Date(), provider })
+      const result = await completeCheckout(started.checkout.id, new Date(), { provider })
+      assert.ok(result.ok, `${country}: ${JSON.stringify([result, (await row(started.checkout.id)).lastErrorCode])}`)
+      const order = await db.salesOrder.findUniqueOrThrow({ where: { id: result.orderId }, include: { lines: true } })
+      assert.deepEqual(schemeData(order), [null, null, null, null, null, null, true], country)
+    }
+  })
+
+  await t.test('a disagreement is refused at the start, before anything is paid', async () => {
+    await onScheme(de!, null)
+    try {
+      const counts = await shop.rowCounts()
+      const { started } = await start({ country: 'DE' })
+      assert.deepEqual(started.ok ? started : [started.ok, started.code, (started as { details?: unknown }).details], [false, 'cross_border_not_supported', { scheme: 'eu_ioss', deliveryTerms: 'DDP' }])
+      assert.deepEqual(await shop.rowCounts(), counts)
+    } finally {
+      await onScheme(de!, 'IOSS')
+    }
+  })
+
+  await t.test('a disagreement at completion stops the order: nothing is written, the checkout stays paid and staff are told once', async () => {
+    const checkout = await paid({ country: 'DE' })
+    await onScheme(de!, null)
+    try {
+      const counts = await written()
+      for (const at of [new Date(), new Date(Date.now() + 3_600_000)]) {
+        const result = await completeCheckout(checkout.id, at, { provider: checkout.provider })
+        assert.deepEqual(result.ok ? result : result.code, 'failed')
+      }
+      assert.deepEqual(await written(), counts)
+      const after = await row(checkout.id)
+      assert.deepEqual([after.status, after.lastErrorCode, after.salesOrderId, after.needsAttentionAt !== null, after.captureState], ['PAID', 'regime_disagrees', null, true, null])
+      assert.ok(after.frozenInput !== null)
+      const activity = await db.activityLog.findMany({ where: { entityId: checkout.id, action: 'cart_order_regime_disagrees' } })
+      assert.deepEqual(activity.map((entry) => [entry.level, (entry.metadata as { code?: string }).code]), [['WARNING', 'eu_rated_not_on_scheme']])
+      assert.ok(!JSON.stringify(activity).includes('Quillfeather'))
+      await db.activityLog.deleteMany({ where: { entityId: checkout.id } })
+    } finally {
+      await onScheme(de!, 'IOSS')
+    }
+  })
+})

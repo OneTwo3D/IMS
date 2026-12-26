@@ -4,7 +4,6 @@ import { resolveFxRatesToBase } from '@/lib/currencies/fx-lookup'
 import { R7_FX_MAX_RATE_AGE_DAYS } from '@/lib/reconciliation-pack/constants'
 import { isValidCurrencyCode } from '@/lib/currencies/fx-select'
 import type { db } from '@/lib/db'
-import { EU27 } from '@/lib/domain/accounting/eu-vat-regime'
 import { isSellableProductStatus } from '@/lib/products/lifecycle'
 import type { TaxRateCandidate } from '@/lib/tax/resolve-rate'
 import type { BalanceProvider, BusinessIdValidator, DutyProvider, ShippingProvider } from '../providers/types'
@@ -13,6 +12,7 @@ import type { RuleRefusal } from '../rules/parse-woo-rules'
 import type { DiscountRule, RulesFact } from '../rules/types'
 import { computeQuote, runSteps } from './compute-quote'
 import { destinationCountry, isEuDestination } from './destination'
+import { asksBusinessId } from './displayed-subtotal'
 import { CART_FREE_SHIPPING_METHODS_KEY, parseFreeShippingMethods } from './free-shipping'
 import { CART_CURRENCY_SURCHARGES_KEY, parseSurcharges } from './shop-rate'
 import { applyCoupons } from './steps/coupons'
@@ -205,9 +205,8 @@ async function readThresholdFx(client: QuoteDeps['db'], input: QuoteInput, at: D
 
 /** Asked for a business shipped to the EU-27 with an identifier, and nobody else. A check that fails accepts nobody. */
 async function checkBusinessId(input: QuoteInput, deps: QuoteDeps): Promise<BusinessIdFact> {
-  const country = input.shipTo ? destinationCountry(input.shipTo.country) : null
-  const identified = Boolean(input.vatNumber?.trim() || input.eori?.trim())
-  if (input.lines.length === 0 || input.customerType !== 'business' || country === null || !EU27.has(country) || !identified) return { state: 'not_checked' }
+  if (input.lines.length === 0 || !asksBusinessId(input)) return { state: 'not_checked' }
+  const country = destinationCountry(input.shipTo!.country)!
   return attempt(() => deps.businessIds.check({ vatNumber: input.vatNumber, eori: input.eori, country }), { state: 'unavailable' } as const)
 }
 

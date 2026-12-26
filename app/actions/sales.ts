@@ -388,6 +388,11 @@ export type WooDutyTaxMirror = {
 }
 
 export type SoDetail = SoRow & {
+  /** The customer's VAT number and EORI number as the order holds them (personal data: empty once erased). */
+  customerVatNumber?: string | null
+  customerEori?: string | null
+  /** True for an order of the webshop's own checkout: its duty and tax figures were not reported by WooCommerce. */
+  webshopOrder?: boolean
   /** True for an order that came from a storefront (an imported link, or a webshop checkout): its VAT is left as it was (lib/domain/sales/manual-order.ts). */
   shopOrder: boolean
   /** Something is dispatched and units are still to send: the refund dialog asks whether the goods came back (see refund-partly-shipped.ts). */
@@ -1098,6 +1103,8 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
       shippingAddress: true,
       iossNumber: true,
       deliveryTerm: true,
+      customerVatNumber: true,
+      customerEori: true,
       wclcDutyComponent: true,
       wclcTaxComponent: true,
       wclcHandlingComponent: true,
@@ -1235,6 +1242,9 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
       ? { detail: handLinkedStatusHoldRow.errorMessage ?? '', kind: String((handLinkedStatusHoldRow.payload as { kind?: string } | null)?.kind ?? 'cancelled'), inWarehouse: (handLinkedStatusHoldRow.payload as { inWarehouse?: boolean } | null)?.inWarehouse === true }
       : null,
     wooDutyTax: hasWooDutyTax ? wooDutyTax : null,
+    customerVatNumber: so.customerVatNumber,
+    customerEori: so.customerEori,
+    webshopOrder: so.cartCheckout !== null,
     settlement,
     noRefundClose,
     customerId: so.customerId,

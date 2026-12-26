@@ -33,6 +33,13 @@ function vatToCheck(given: string | null): { countryCode: string; vatNumber: str
   return (countryCode === 'EL' || EU27.has(countryCode)) && /^[0-9A-Z+*]{2,12}$/.test(vatNumber) ? { countryCode, vatNumber } : null
 }
 
+/** A typed identifier in the form the check asks about and accepts, or null where it is of no format that is ever asked. */
+export function identifierAsChecked(kind: 'eori' | 'vat_number', typed: string | null): string | null {
+  if (kind === 'eori') return eoriToCheck(typed)
+  const vat = vatToCheck(typed)
+  return vat === null ? null : vat.countryCode + vat.vatNumber
+}
+
 export type BusinessIdSeams = Pick<AskDeps, 'fetchImpl' | 'timeoutMs'> & { now?: () => number }
 
 export function liveBusinessIdValidator({ fetchImpl, timeoutMs, now = Date.now }: BusinessIdSeams = {}): BusinessIdValidator {

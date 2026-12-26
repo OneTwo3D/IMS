@@ -12,7 +12,7 @@ import { quoted, rateCandidate, TEN_PERCENT_COUPON, type QuotedProduct, type Quo
 
 const SETTINGS: [string, string][] = [
   ['plugin_xero_enabled', 'true'], ['xero_sync_enabled', 'true'], ['xero_sync_sales_invoice', 'submitted'], ['xero_sales_account', '200'],
-  ['xero_shipping_account', '260'], ['xero_discount_account', '210'],
+  ['xero_shipping_account', '260'], ['xero_discount_account', '210'], ['xero_eu_vat_ioss_account', '820'], ['xero_eu_vat_ddp_account', '821'],
 ]
 
 export async function completionShop() {
@@ -22,6 +22,8 @@ export async function completionShop() {
   const before = await db.setting.findMany({ where: { key: { in: SETTINGS.map(([key]) => key) } } })
   for (const [key, value] of SETTINGS) await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
   const gb = shop.made.rates[0]!
+  // The DE rate is the scheme's: an order to the EU is stamped from it.
+  await db.taxRate.update({ where: { id: shop.made.rates[1]! }, data: { reportingCategory: 'IOSS', schemePostingTaxType: 'ZERORATEDOUTPUT', accountingTaxType: 'OUTPUT2' } })
   shop.made.rates.push((await db.taxRate.create({ data: { name: `${shop.RUN} zero`, rate: '0', countryCode: 'gb', taxCategory: 'ZERO', accountingTaxType: 'ZERORATEDOUTPUT', usedFor: 'SALES' }, select: { id: true } })).id)
   const hadEur = await db.currency.findUnique({ where: { code: 'EUR' } })
   if (!hadEur) await db.currency.create({ data: { code: 'EUR', name: 'EUR', symbol: 'EUR' } })

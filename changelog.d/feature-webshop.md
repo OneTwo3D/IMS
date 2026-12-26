@@ -98,3 +98,4 @@
 - The webshop now checks an EU business's EORI (EU EORI check) and VAT number (VIES) live. An EORI that cannot be checked because the EU service is not reachable is accepted and must be checked by hand; a VAT number that cannot be checked is not accepted and VAT is charged.
 - Sync > Exceptions lists a webshop order whose EORI number could not be checked until somebody who processes sales marks it as checked; the order gets an activity entry. Adds two columns (expand-only).
 - The cart quote keeps the exchange rate a threshold was judged with, its date and source, and marks gift card lines. Engine version 7.
+- A webshop order records its EU VAT scheme, IOSS number, delivery term, duty parts and the accepted VAT or EORI number (new, expand-only column); the order page shows the two numbers.

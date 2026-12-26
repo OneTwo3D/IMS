@@ -17,11 +17,11 @@ export const rateCandidate = (countryCode: string, rate = 0.2, over: Partial<Tax
   usedFor: 'SALES', isCompound: false, reverseCharge: false, reportingCategory: null, components: [], ...over,
 })
 
-export type QuotedProduct = { id: string; price: string; sale?: string; quantity?: number; virtual?: boolean }
+export type QuotedProduct = { id: string; price: string; sale?: string; quantity?: number; virtual?: boolean; taxCategory?: ProductFact['taxCategory'] }
 
-const productFact = ({ id, price, sale, virtual = false }: QuotedProduct): ProductFact => ({
+const productFact = ({ id, price, sale, virtual = false, taxCategory = 'STANDARD' }: QuotedProduct): ProductFact => ({
   productId: id, sku: `SKU-${id}`, name: `Item ${id}`, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
-  salesPriceBase: price, salePriceBase: sale ?? null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
+  salesPriceBase: price, salePriceBase: sale ?? null, salesPriceTaxInclusive: false, taxCategory,
   parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: ['847780'], countryOfOrigin: 'GB', weightKg: null, soldFree: false,
   lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual,
 })
@@ -67,7 +67,7 @@ export function quoted(spec: QuoteSpec): { quote: CompleteQuote; input: FrozenIn
     baseCurrency: 'GBP', products: spec.products.map(productFact), rules: { ok: true, rules: spec.priceRule ? [TEN_PERCENT_PRICE_RULE] : [] },
     coupons: spec.coupon ? [TEN_PERCENT_COUPON] : [], taxRates: spec.rates ?? [rateCandidate('GB')], vatRounding: 'at_subtotal',
     ...(currency === 'GBP' ? {} : { fx: { ok: true as const, rate: spec.fxRate ?? '1.17', surchargePercent: '0', asOf: AT } }),
-    thresholdFx: { ok: true, currency: 'EUR', rate: '1.17' }, freeShipping: { ok: true, methods: [] },
+    thresholdFx: { ok: true, currency: 'EUR', rate: '1.17', asOf: AT, source: 'fx_rates:manual+base' }, freeShipping: { ok: true, methods: [] },
     shipping: { ok: true, value: [{ id: shippingId, label: 'Standard delivery', courierKey: null, net: spec.shippingNet ?? '3.95', dutiesIncluded: false, source: 'provider' }] },
     ...spec.facts,
   }

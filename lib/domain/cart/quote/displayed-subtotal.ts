@@ -27,6 +27,12 @@ export function acceptedBusinessId(facts: QuoteFacts): { kind: 'eori' | 'vat_num
   return fact.identifier.value.trim() ? fact.identifier : null
 }
 
+/** Whether the business identifiers of a basket are checked at all: a business that ships to the EU-27 and has typed one. */
+export function asksBusinessId(input: Pick<QuoteInput, 'customerType' | 'vatNumber' | 'eori' | 'shipTo'>): boolean {
+  const country = input.shipTo ? destinationCountry(input.shipTo.country) : null
+  return input.customerType === 'business' && country !== null && EU27.has(country) && Boolean(input.vatNumber?.trim() || input.eori?.trim())
+}
+
 /**
  * An EU-27 business with an accepted identifier pays no VAT (not one in Monaco: the owner's ruling is for the EU-27). The one statement of that
  * rule: the subtotals, the tax treatment step and the shipping request all ask here.

@@ -3,12 +3,17 @@ import { db } from '@/lib/db'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { cartToQuoteInput, lockCart, readCart, type CartOwner, type CartView } from '../basket/service'
 import type { BalanceLedger } from '../providers/balance-ledger'
-import { quote, type QuoteDeps } from '../quote/gather-facts'
+import { computeQuote } from '../quote/compute-quote'
+import { gatherQuoteFacts, type QuoteDeps } from '../quote/gather-facts'
 import { quoteHash } from '../quote/quote-hash'
-import type { CompleteQuote, Money, Quote } from '../quote/types'
+import type { CompleteQuote, Money, Quote, QuoteFacts } from '../quote/types'
 import { STOCK_HOLD_MINUTES } from '../settings'
 import { availableForBaskets, checkoutInQuestion, endCheckout, heldProducts, LIVE_CHECKOUT_STATUSES, lockHeldProducts, lockLiveCheckouts } from './holds'
-import { checkoutSupport, frozenInputOf, type CheckoutRefusal, type CheckoutRefusalDetails } from './support'
+import { resolveEuVatRegime } from '@/lib/domain/accounting/eu-vat-regime'
+import { acceptedBusinessId } from '../quote/displayed-subtotal'
+import { readRateMappings, readRegimeAccounts } from './regime-facts'
+import { regimeAgreesWithQuote, regimeInputFromQuote } from './regime-input'
+import { checkoutSupport, frozenInputOf, type CheckoutRefusal, type CheckoutRefusalDetails, type FrozenInput } from './support'
 
 /**
  * STARTING A CHECKOUT (docs/cart-engine.md, "Checkout start and stock holds"): the basket is priced outside any transaction, then one transaction
@@ -81,6 +86,28 @@ function standing(live: Live, cart: CartView, args: StartArgs, now: Date): Start
   return null
 }
 
+/**
+ * The order's VAT decision, asked now of what would be frozen: a scheme the VAT rules would not answer at completion is refused before anything is
+ * paid. Nothing is written.
+ */
+async function schemeSupport(priced: CompleteQuote, input: FrozenInput): Promise<StartRefusal | null> {
+  const treatment = priced.treatment! // a complete quote has one
+  const [rates, accounts] = await Promise.all([readRateMappings(db, priced), readRegimeAccounts()])
+  const decision = resolveEuVatRegime(regimeInputFromQuote({ quote: priced, input, rates, accounts }))
+  if (regimeAgreesWithQuote(decision, treatment).ok) return null
+  console.warn(`[cart] a checkout was not started: the VAT rules do not agree with its quote (${decision.kind === 'REFUSE' ? decision.code : decision.kind})`)
+  return {
+    ok: false, code: 'cross_border_not_supported', message: 'Baskets for this destination and delivery terms cannot be checked out yet.',
+    details: { scheme: treatment.scheme, deliveryTerms: treatment.deliveryTerms },
+  }
+}
+
+/** The identifier the check accepted, where the quote rests on one: it is kept with the frozen input. */
+function acceptedOf(facts: QuoteFacts, priced: CompleteQuote): FrozenInput['businessId'] | null {
+  const accepted = priced.treatment?.vatRemoved ? acceptedBusinessId(facts) : null
+  return accepted ? { kind: accepted.kind, value: accepted.value } : null
+}
+
 /** The basket's live checkouts as they are committed, without a lock. */
 const liveOf = (cartId: string) => db.cartCheckout.findMany({ where: { cartId, status: { in: [...LIVE_CHECKOUT_STATUSES] } } })
 
@@ -93,7 +120,9 @@ async function attempt(args: StartArgs): Promise<StartResult | number> {
   const before = (await underReview(db, cart.id)) ?? standing(await liveOf(cart.id), cart, args, args.now)
   if (before) return before
 
-  const priced = await quote(cartToQuoteInput(cart, args.now), typeof args.deps === 'function' ? await args.deps() : args.deps)
+  const asked = cartToQuoteInput(cart, args.now)
+  const facts = await gatherQuoteFacts(asked, typeof args.deps === 'function' ? await args.deps() : args.deps)
+  const priced = computeQuote(asked, facts)
   // Of two starts at once, the other may have committed while this one was priced (its provider failed here, or answered another price).
   // The basket is read again: while it was priced it may have become someone else's, or have gone.
   const unlessStarted = async (refusal: StartResult) => {
@@ -104,6 +133,9 @@ async function attempt(args: StartArgs): Promise<StartResult | number> {
   if (priced.currency !== args.expectedCurrency || !isAmount(args.expectedTotal, priced.amountDue)) return unlessStarted({ ok: false, code: 'total_changed', quote: priced })
   const supported = checkoutSupport(priced, cart, args.ledger)
   if (!supported.ok) return supported
+  const accepted = acceptedOf(facts, priced)
+  const disagreement = await schemeSupport(priced, frozenInputOf(cart, args.now, accepted))
+  if (disagreement) return unlessStarted(disagreement)
 
   // Read committed, the default: each read after a lock sees what the holder of the lock committed.
   return db.$transaction(async (tx): Promise<StartResult | number> => {
@@ -137,7 +169,7 @@ async function attempt(args: StartArgs): Promise<StartResult | number> {
     const row = await tx.cartCheckout.create({
       data: {
         cartId: cart.id, cartVersion: locked.version, status: 'STARTED',
-        frozenInput: frozenInputOf(locked, args.now), frozenQuote: priced as unknown as Prisma.InputJsonValue, quoteHash: quoteHash(priced),
+        frozenInput: frozenInputOf(locked, args.now, accepted), frozenQuote: priced as unknown as Prisma.InputJsonValue, quoteHash: quoteHash(priced),
         amountDue: priced.amountDue, currency: priced.currency, holdExpiresAt,
         holds: { create: held.map(({ productId, quantity }) => ({ productId, quantity, expiresAt: holdExpiresAt })) },
       },

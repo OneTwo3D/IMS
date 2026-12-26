@@ -72,7 +72,7 @@ test('an unknown code gets the general sentence and may be tried again', () => {
 
 test('no order yet and flagged: payment dealt with for every code, try again only where it can help', () => {
   for (const code of CHECKOUT_CODES) {
-    const healable = ['provider_unreachable', 'capture_failed', 'capture_unanswered', 'capture_not_recorded', 'capture_unknown_after_check', 'invoice_not_queued', 'completion_failed', 'payment_overdue'].includes(code)
+    const healable = ['provider_unreachable', 'capture_failed', 'capture_unanswered', 'capture_not_recorded', 'capture_unknown_after_check', 'invoice_not_queued', 'completion_failed', 'regime_disagrees', 'payment_overdue'].includes(code)
     assert.deepEqual(offered(flagged(code)), healable ? ['dealtWith', 'retry'] : ['dealtWith'], code)
     for (const status of ['STARTED', 'FAILED', 'EXPIRED', 'CANCELLED'] as const) assert.deepEqual(offered(flagged(code, { status })), ['dealtWith'], `${code} ${status}`)
   }

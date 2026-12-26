@@ -4,15 +4,9 @@ import { storedAddress } from '../basket/input'
 import { cartToQuoteInput, type CartView } from '../basket/service'
 import type { BalanceLedger } from '../providers/balance-ledger'
 import type { CompleteQuote, Money, QuoteAddress, QuoteInput } from '../quote/types'
+import { CROSS_BORDER_INVOICING_READY } from './cross-border'
 
 /** What can be checked out, and what a checkout keeps of what was priced (docs/cart-engine.md, "Checkout start and stock holds"). */
-
-/**
- * False while a sale across a border cannot be invoiced: only domestic baskets and exports delivered duty unpaid are checked out. Before it is
- * lifted the completion must put on the order what such a sale needs: the EORI (which the sales order has no column for), the IOSS number, the
- * delivery term and `businessIdUnverified`.
- */
-export const CROSS_BORDER_INVOICING_READY: boolean = false
 
 /** The minutes until a checkout that could not be completed is tried again, one for each failure; the last one holds from then on. */
 export const RECOVERY_BACKOFF_MINUTES = [5, 10, 20, 40, 80] as const
@@ -20,9 +14,14 @@ export const RECOVERY_BACKOFF_MINUTES = [5, 10, 20, 40, 80] as const
 /** A checkout younger than this in its state is left to the call that is at work on it. */
 export const RECOVERY_MIN_AGE_MINUTES = 2
 
-export type FrozenInput = QuoteInput & { contact: { name: string | null; email: string | null; phone: string | null } }
+export type FrozenInput = QuoteInput & {
+  contact: { name: string | null; email: string | null; phone: string | null }
+  businessId?: { kind: 'eori' | 'vat_number'; value: string } // the identifier the check accepted, as it accepted it: personal data
+}
 
-export const frozenInputOf = (cart: CartView, pricedAt: Date): FrozenInput => ({ ...cartToQuoteInput(cart, pricedAt), contact: { ...cart.contact } })
+export const frozenInputOf = (cart: CartView, pricedAt: Date, businessId: FrozenInput['businessId'] | null = null): FrozenInput => ({
+  ...cartToQuoteInput(cart, pricedAt), contact: { ...cart.contact }, ...(businessId && { businessId }),
+})
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 const isText = (value: unknown) => typeof value === 'string'
@@ -32,7 +31,7 @@ const isAddress = (value: unknown) => value === null || storedAddress(value as P
 /** THE ONE READER of `cart_checkouts.frozen_input`: null where the column is empty or holds something else. */
 export function readFrozenInput(value: Prisma.JsonValue): FrozenInput | null {
   if (!isRecord(value)) return null
-  const { lines, customer, customerType, vatNumber, eori, shipTo, billTo, currency, codes, shippingOptionId, pricedAt, locale, contact } = value as Record<string, unknown>
+  const { lines, customer, customerType, vatNumber, eori, shipTo, billTo, currency, codes, shippingOptionId, pricedAt, locale, contact, businessId } = value as Record<string, unknown>
   const ok =
     Array.isArray(lines) && lines.every((line) => isRecord(line) && isText(line.productId) && Number.isInteger(line.quantity)) &&
     isRecord(customer) && (customer.kind === 'guest' || (customer.kind === 'customer' && isText(customer.customerId))) &&
@@ -41,6 +40,7 @@ export function readFrozenInput(value: Prisma.JsonValue): FrozenInput | null {
     Array.isArray(codes) && codes.every(isText) && isOptionalText(shippingOptionId) &&
     typeof pricedAt === 'string' && !Number.isNaN(Date.parse(pricedAt)) &&
     (locale === undefined || (['en', 'de', 'fr', 'es'] as unknown[]).includes(locale)) &&
+    (businessId === undefined || (isRecord(businessId) && (businessId.kind === 'eori' || businessId.kind === 'vat_number') && isText(businessId.value))) &&
     isRecord(contact) && isOptionalText(contact.name) && isOptionalText(contact.email) && isOptionalText(contact.phone)
   return ok ? (value as unknown as Omit<FrozenInput, 'shipTo' | 'billTo'> & { shipTo: QuoteAddress | null; billTo: QuoteAddress | null }) : null
 }
