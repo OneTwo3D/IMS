@@ -82,7 +82,7 @@ jobs:
       # check:docs-required (also inside validate) takes the same range.
       DOCS_REQUIRED_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
       # tsc --noEmit (inside validate) outgrew Node's default ~4 GB heap on the runner; same cap as the job below.
-      NODE_OPTIONS: --max-old-space-size=5632
+      NODE_OPTIONS: --max-old-space-size=8192
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -228,11 +228,12 @@ jobs:
       - run: npm ci
       - run: npx prisma generate --schema prisma/schema.prisma
       # next build peaks just over Node's default ~4 GB heap on this runner and OOMs intermittently
-      # (2026-11-10: development a1f55b7f and four PR heads failed, re-run passed). Give it 5.5 GB,
-      # leaving headroom on the runner for the build workers and the Postgres service.
+      # (2026-11-10: development a1f55b7f and four PR heads failed, re-run passed). Give it 8 GB of the runner's 16
+      # (5.5 GB ran out in turn on 2026-12-26: type-checking alone takes over 6 GB when not held back),
+      # leaving headroom for the build workers and the Postgres service.
       - run: npm run build
         env:
-          NODE_OPTIONS: --max-old-space-size=5632
+          NODE_OPTIONS: --max-old-space-size=8192
       # THIS LEG'S PROBE HAS TO REACH THE BACKEND DIRECTLY, AND THE PUBLISHED PORT DOES NOT (o3d-2k5r).
       #
       # `services:` publishes the container's 5432 on the runner, and docker-proxy carries the
