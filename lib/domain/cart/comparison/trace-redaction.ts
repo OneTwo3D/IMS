@@ -109,7 +109,7 @@ const detail: Keep = (value) => {
 const LINE: Record<Exclude<keyof QuoteLine, 'description'>, Keep> = {
   productId: id, sku: id, quantity: count, unitPrice: amount, priceSource: word, onSale: flag, regularUnitPrice: amount,
   ruleDiscount: amount, couponDiscount: amount, net: amount, rulePriceChange: amount, taxRateId: id, taxRate: amount, tax: amount,
-  hsCodes: list(id), countryOfOrigin: country, weightKg: amount, categoryIds: list(id), categoryIdsWithAncestors: list(id), virtual: flag,
+  hsCodes: list(id), countryOfOrigin: country, weightKg: amount, categoryIds: list(id), categoryIdsWithAncestors: list(id), virtual: flag, voucher: flag,
 }
 const FEE: Record<Exclude<keyof QuoteFee, 'label'>, Keep> = {
   kind: word, net: amount, taxable: flag, taxRateId: id, taxRate: amount, tax: amount,
@@ -123,6 +123,7 @@ const OPTION: Record<Exclude<keyof ShippingOption, 'label' | 'currency'>, Keep> 
 }
 const TREATMENT: Record<keyof TaxTreatment, Keep> = {
   scheme: word, deliveryTerms: shaped(/^(DDP|DDU)$/), destination: country, vatRemoved: flag, thresholdCurrency: currency, intrinsicValue: amount, convertedValue: amount,
+  thresholdRate: amount, thresholdRateAsOf: instant, thresholdRateSource: shaped(/^[A-Za-z0-9_:+.-]+$/), acceptedIdKind: word,
 }
 const TOTALS: Record<keyof QuoteTotals | 'grandTotal', Keep> = {
   goodsSubtotal: amount, ruleDiscountTotal: amount, couponDiscountTotal: amount, goodsNet: amount, shippingNet: amount, feesNet: amount,

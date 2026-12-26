@@ -1,7 +1,7 @@
 import { EU27, IOSS_THRESHOLD_EUR, VOEC_THRESHOLD_NOK } from '@/lib/domain/accounting/eu-vat-regime'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { destinationCountry, isEuDestination } from '../destination'
-import { businessVatRemoved } from '../displayed-subtotal'
+import { acceptedBusinessId, businessVatRemoved } from '../displayed-subtotal'
 import { requireDecimal, sumMoney, toMoney } from '../money'
 import type { IncompleteReason, QuoteInput, QuoteState, QuoteStep, QuoteTraceEntry, TaxTreatment, ThresholdFxFact } from '../types'
 import { virtualLines } from '../virtual'
@@ -85,7 +85,8 @@ export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
   if (businessVatRemoved(input, facts)) {
     const unverified = facts.businessId?.state === 'unverified'
     if (unverified) trace.push({ step: 5, code: 'business_id_unverified', detail: {} })
-    return { ...treated({ scheme: 'eu_business', deliveryTerms: vouchersOnly ? null : 'DDU', vatRemoved: true }), businessIdUnverified: unverified }
+    const acceptedIdKind = acceptedBusinessId(facts)!.kind // `businessVatRemoved` has found one
+    return { ...treated({ scheme: 'eu_business', deliveryTerms: vouchersOnly ? null : 'DDU', vatRemoved: true, acceptedIdKind }), businessIdUnverified: unverified }
   }
 
   const exportTerms = (): TaxTreatment['deliveryTerms'] | undefined =>
@@ -121,7 +122,11 @@ export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
   const dearest = threshold.currency === 'NOK' ? dearestUnit(input, state.lines.filter((line) => !isVirtual(line))) : null
   // Multiplied before it is divided: a unit value that does not end would be cut first, and could fall short of the limit.
   const convertedValue = toMoney(dearest ? dearest.net.mul(rate).div(dearest.quantity) : requireDecimal(customsNet).mul(rate))
-  const measured = { thresholdCurrency: threshold.currency, intrinsicValue: customsNet, convertedValue }
+  const fx = facts.thresholdFx as Extract<ThresholdFxFact, { ok: true }> // `thresholdRate` has found its rate
+  const measured = {
+    thresholdCurrency: threshold.currency, intrinsicValue: customsNet, convertedValue, thresholdRate: rate,
+    ...(fx.asOf && { thresholdRateAsOf: fx.asOf }), ...(fx.source && { thresholdRateSource: fx.source }),
+  }
   noteVirtual()
   if (dearest) trace.push({ step: 5, code: 'unit_value_compared', detail: { index: dearest.index, amount: toMoney(dearest.value), converted: convertedValue } })
   const over = toDecimal(convertedValue).gt(threshold.limit)

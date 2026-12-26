@@ -9,7 +9,7 @@ import type { LineRefusal } from './steps/lines'
 
 /** Types of the cart quote: input, facts, working state and result. See docs/cart-engine.md. */
 
-export const ENGINE_VERSION = 6
+export const ENGINE_VERSION = 7
 
 export type Money = string // decimal string, exactly 2 decimals, quote currency
 export type ExactAmount = string // decimal string, quote currency, at least 2 decimals, never rounded: '13.47' or '13.473'
@@ -69,6 +69,7 @@ export type QuoteLine = {
   categoryIds: string[] // the product's own categories: what discount rules compare
   categoryIdsWithAncestors: string[] // those and every parent of them: what coupon restrictions compare
   virtual: boolean | null // the product's flag: never null in a complete quote. A checkout holds no stock for a virtual line
+  voucher?: true // a gift card (a virtual ZERO product): the VAT decision of an order counts it as no goods
 }
 
 export type QuoteFee = {
@@ -87,6 +88,11 @@ export type TaxTreatment = {
   deliveryTerms: (typeof DELIVERY_TERMS)[number] | null
   destination: string; vatRemoved: boolean
   thresholdCurrency: 'EUR' | 'NOK' | null; intrinsicValue: Money | null; convertedValue: string | null
+  // Where a threshold was judged, the rate it was judged with (threshold-currency units per one quote-currency unit), the date of the older of the
+  // two stored rates and where they came from: the order's VAT stamp records them. A replayed order states a rate only.
+  thresholdRate?: string; thresholdRateAsOf?: string; thresholdRateSource?: string
+  // Where an EU business pays no VAT: which identifier was accepted. Never the number, which is personal data.
+  acceptedIdKind?: 'eori' | 'vat_number'
 }
 
 export type QuoteTotals = {
@@ -165,7 +171,8 @@ export type CouponFact = { index: number } & (
   | { state: 'unsupported'; why: UnsupportedCouponWhy }
 )
 
-export type ThresholdFxFact = { ok: true; currency: 'EUR' | 'NOK'; rate: string } | { ok: false } // threshold-currency units per one quote-currency unit
+// Threshold-currency units per one quote-currency unit. `asOf` and `source` are there for every gathered rate, and not for one a replay states.
+export type ThresholdFxFact = { ok: true; currency: 'EUR' | 'NOK'; rate: string; asOf?: string; source?: string } | { ok: false }
 // Which identifier counts, where one does. 'unverified': an EORI of valid format whose EU service could not be reached, accepted and to be checked by hand
 // (owner's decision of 2026-12-08). 'unavailable': a VAT number whose service did not answer, which is not accepted.
 export type BusinessIdFact =

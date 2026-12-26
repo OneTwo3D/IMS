@@ -97,3 +97,4 @@
 - The shop API can check a basket out: start a checkout, pay it with the test payment provider (which takes no money, and runs only on an instance declared as not production), read it and complete it into a sales order. Off with the cart engine.
 - The webshop now checks an EU business's EORI (EU EORI check) and VAT number (VIES) live. An EORI that cannot be checked because the EU service is not reachable is accepted and must be checked by hand; a VAT number that cannot be checked is not accepted and VAT is charged.
 - Sync > Exceptions lists a webshop order whose EORI number could not be checked until somebody who processes sales marks it as checked; the order gets an activity entry. Adds two columns (expand-only).
+- The cart quote keeps the exchange rate a threshold was judged with, its date and source, and marks gift card lines. Engine version 7.

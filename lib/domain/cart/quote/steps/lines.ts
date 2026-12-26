@@ -96,6 +96,7 @@ export const applyLines: QuoteStep = (state, input, facts) => {
       taxRateId: null, taxRate: null, tax: null, // not known until the VAT step
       hsCodes: product.hsCodes, countryOfOrigin: product.countryOfOrigin, weightKg: product.weightKg,
       categoryIds: product.categoryIds, categoryIdsWithAncestors: product.categoryIdsWithAncestors, virtual: product.virtual,
+      ...(product.virtual === true && product.taxCategory === 'ZERO' && { voucher: true as const }),
     })
   }
 

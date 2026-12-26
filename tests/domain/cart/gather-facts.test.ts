@@ -186,10 +186,12 @@ test('an exchange rate more than 7 days older than the pricing instant is no rat
 test('the threshold rate comes from the two base rates, without the surcharge', async () => {
   const s = setup({ settings: { cart_currency_surcharges: '{"EUR":"2"}' } })
   const rate = async (country: string, currency: string) => (await gatherQuoteFacts(to(country, { currency }), s.deps)).thresholdFx
-  assert.deepEqual(await rate('NO', 'EUR'), { ok: true, currency: 'NOK', rate: new Prisma.Decimal('13.5').div('1.173').toFixed() })
-  assert.deepEqual(await rate('DE', 'GBP'), { ok: true, currency: 'EUR', rate: '1.173' })
-  assert.deepEqual(await rate('MC', 'EUR'), { ok: true, currency: 'EUR', rate: '1' })
-  assert.deepEqual(await rate('NO', 'NOK'), { ok: true, currency: 'NOK', rate: '1' })
+  // With the date of the older rate and where the rates came from: what an order's VAT stamp records.
+  const stored = '2026-11-30T00:00:00.000Z'
+  assert.deepEqual(await rate('NO', 'EUR'), { ok: true, currency: 'NOK', rate: new Prisma.Decimal('13.5').div('1.173').toFixed(), asOf: stored, source: 'fx_rates:manual+manual' })
+  assert.deepEqual(await rate('DE', 'GBP'), { ok: true, currency: 'EUR', rate: '1.173', asOf: stored, source: 'fx_rates:manual+base' })
+  assert.deepEqual(await rate('MC', 'EUR'), { ok: true, currency: 'EUR', rate: '1', asOf: input.pricedAt, source: 'same_currency' })
+  assert.deepEqual(await rate('NO', 'NOK'), { ok: true, currency: 'NOK', rate: '1', asOf: input.pricedAt, source: 'same_currency' })
   assert.deepEqual(await rate('DE', 'CHF'), { ok: false })
   assert.equal(await rate('US', 'EUR'), undefined)
 })

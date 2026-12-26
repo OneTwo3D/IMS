@@ -79,8 +79,8 @@ test('Jersey and Guernsey are outside the UK VAT area: an export, with the terms
 })
 
 test('EU private at or under 150 EUR is IOSS', () => {
-  assert.deepEqual(treatment({ country: 'DE', price: '128.20' }), { scheme: 'eu_ioss', deliveryTerms: 'DDP', destination: 'DE', vatRemoved: false, thresholdCurrency: 'EUR', intrinsicValue: '128.20', convertedValue: '149.99' })
-  assert.deepEqual(treatment({ country: 'DE', price: '128.21' }), { scheme: 'eu_ddp', deliveryTerms: 'DDP', destination: 'DE', vatRemoved: false, thresholdCurrency: 'EUR', intrinsicValue: '128.21', convertedValue: '150.01' })
+  assert.deepEqual(treatment({ country: 'DE', price: '128.20' }), { scheme: 'eu_ioss', deliveryTerms: 'DDP', destination: 'DE', vatRemoved: false, thresholdCurrency: 'EUR', intrinsicValue: '128.20', convertedValue: '149.99', thresholdRate: '1.17' })
+  assert.deepEqual(treatment({ country: 'DE', price: '128.21' }), { scheme: 'eu_ddp', deliveryTerms: 'DDP', destination: 'DE', vatRemoved: false, thresholdCurrency: 'EUR', intrinsicValue: '128.21', convertedValue: '150.01', thresholdRate: '1.17' })
 })
 
 const inEur = (price: string) => ({ price, country: 'DE', input: { currency: 'EUR' }, facts: { fx: { ok: true as const, rate: '1', surchargePercent: '0', asOf: base.pricedAt }, thresholdFx: { ...eur, rate: '1' } } })
@@ -107,13 +107,13 @@ test('the value compared is the goods after coupons, before shipping', () => {
 test('EU business with a valid identifier has no VAT and ships DDU', () => {
   const result = quote({ country: 'FR', price: '500.00', input: { customerType: 'business' }, facts: { businessId: validVat, thresholdFx: { ok: false } } })
   assert.deepEqual(result.reasons, [])
-  assert.deepEqual(result.treatment, { scheme: 'eu_business', deliveryTerms: 'DDU', destination: 'FR', vatRemoved: true, ...none })
+  assert.deepEqual(result.treatment, { scheme: 'eu_business', deliveryTerms: 'DDU', destination: 'FR', vatRemoved: true, ...none, acceptedIdKind: 'vat_number' })
   assert.deepEqual(result.trace.filter((t) => t.step === 5), [])
 })
 
 test('an EORI that could not be checked is accepted and marked for a manual check', () => {
   const result = quote({ country: 'FR', price: '500.00', input: { customerType: 'business' }, facts: { businessId: unverifiedEori } })
-  assert.deepEqual(result.treatment, { scheme: 'eu_business', deliveryTerms: 'DDU', destination: 'FR', vatRemoved: true, ...none })
+  assert.deepEqual(result.treatment, { scheme: 'eu_business', deliveryTerms: 'DDU', destination: 'FR', vatRemoved: true, ...none, acceptedIdKind: 'eori' })
   assert.deepEqual(result.trace.filter((t) => t.step === 5), [{ step: 5, code: 'business_id_unverified', detail: {} }])
   assert.doesNotMatch(JSON.stringify(result.trace), /FR999/)
   // Outside the EU-27 it changes nothing and marks nothing.
@@ -212,8 +212,8 @@ test('the VAT removal of the subtotals and of the treatment never differ', () =>
 
 test('Norway at or under 3000 NOK is VOEC', () => {
   const norway = (price: string) => treatment({ country: 'NO', price, facts: { thresholdFx: { ...nok, rate: '13.5' } } })
-  assert.deepEqual(norway('222.22'), { scheme: 'voec', deliveryTerms: 'DDP', destination: 'NO', vatRemoved: false, thresholdCurrency: 'NOK', intrinsicValue: '222.22', convertedValue: '2999.97' })
-  assert.deepEqual(norway('222.23'), { scheme: 'export', deliveryTerms: 'DDU', destination: 'NO', vatRemoved: false, thresholdCurrency: 'NOK', intrinsicValue: '222.23', convertedValue: '3000.11' })
+  assert.deepEqual(norway('222.22'), { scheme: 'voec', deliveryTerms: 'DDP', destination: 'NO', vatRemoved: false, thresholdCurrency: 'NOK', intrinsicValue: '222.22', convertedValue: '2999.97', thresholdRate: '13.5' })
+  assert.deepEqual(norway('222.23'), { scheme: 'export', deliveryTerms: 'DDU', destination: 'NO', vatRemoved: false, thresholdCurrency: 'NOK', intrinsicValue: '222.23', convertedValue: '3000.11', thresholdRate: '13.5' })
 })
 
 test('US is export, DDP only where duty is quoted', () => {
@@ -465,4 +465,24 @@ test('a unit value that does not divide evenly is converted before it is divided
   const three = (rate: string) => treatment({ country: 'NO', price: '134.00', input: { lines: [{ productId: 'A', quantity: 3 }], codes: ['TWO'] }, facts: { coupons: [coupon], thresholdFx: { ...nok, rate } } })
   assert.deepEqual([three('22.5000375').scheme, three('22.5000375').convertedValue], ['export', '3000.01'])
   assert.deepEqual([three('22.5').scheme, three('22.5').convertedValue], ['voec', '3000.00'])
+})
+
+// --- What an order's VAT stamp needs of the treatment ---
+
+test('where a threshold was judged the treatment keeps the rate, its date and its source', () => {
+  const dated = { ok: true as const, currency: 'EUR' as const, rate: '0.92', asOf: '2026-11-30T00:00:00.000Z', source: 'fx_rates:manual+manual' }
+  const kept = treatment({ country: 'DE', input: { currency: 'USD' }, facts: { fx: { ok: true, rate: '1.25', surchargePercent: '0', asOf: base.pricedAt }, thresholdFx: dated } })
+  assert.deepEqual([kept.thresholdRate, kept.thresholdRateAsOf, kept.thresholdRateSource], ['0.92', '2026-11-30T00:00:00.000Z', 'fx_rates:manual+manual'])
+  // A replayed order states a rate without a date or a source.
+  const stated = treatment({ country: 'DE' })
+  assert.deepEqual([stated.thresholdRate, stated.thresholdRateAsOf, stated.thresholdRateSource], [eur.rate, undefined, undefined])
+  assert.equal(treatment({ country: 'GB' }).thresholdRate, undefined, 'none judged')
+})
+
+test('a business without VAT keeps which identifier was accepted, never the number', () => {
+  const kept = treatment({ country: 'FR', input: { customerType: 'business' }, facts: { businessId: unverifiedEori } })
+  assert.equal(kept.acceptedIdKind, 'eori')
+  assert.equal(treatment({ country: 'FR', input: { customerType: 'business' }, facts: { businessId: validVat } }).acceptedIdKind, 'vat_number')
+  assert.equal(treatment({ country: 'FR' }).acceptedIdKind, undefined)
+  assert.ok(!JSON.stringify(kept).includes('FR999'))
 })

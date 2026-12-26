@@ -199,3 +199,8 @@ test('a priced product whose virtual flag is not known never gives a complete qu
   assert.equal(dutyRequest(unknownBasket(null)), null, 'nothing is asked of the billed provider')
   for (const flag of [true, false]) assert.deepEqual(quote(unknownBasket(flag)).reasons, [], String(flag))
 })
+
+test('a voucher line says so, and no other line does', () => {
+  const result = quote({ products: [card('V', '10.00'), product('D', '10.00', { virtual: true }), product('Z', '10.00', { taxCategory: 'ZERO' }), product('A', '10.00')], country: 'GB', currency: 'GBP' })
+  assert.deepEqual(result.lines.map((line) => [line.productId, line.voucher]), [['V', true], ['D', undefined], ['Z', undefined], ['A', undefined]])
+})

@@ -212,6 +212,7 @@ Step 5 (`quote/steps/tax-treatment.ts`) decides the scheme and the delivery term
 - A basket of vouchers only (nothing is shipped and every line is in the ZERO category) is judged against no threshold and needs no threshold rate or duty settings: `eu_ioss` for the EU and Monaco, `voec` for Norway, `export` elsewhere (an accepted EU business stays `eu_business`), with no delivery terms, no duty and no fees. Virtual goods of another category are judged as any basket.
 - A missing threshold rate is `no_exchange_rate`; missing duty settings for an export are `duty_unavailable`; a country that is no known ISO code (also `XI`: an address in Northern Ireland carries `GB`) is `no_address`. The treatment is then left out.
 - While a line is left out of the quote, the treatment is provisional: it is judged on the lines that are left.
+- **What an order needs of the treatment** (engine version 7). Where a threshold was judged, `treatment` keeps the rate it was judged with (`thresholdRate`), the date of the older of the two stored rates (`thresholdRateAsOf`) and where they came from (`thresholdRateSource`): the order's VAT scheme is decided with that rate and no later one, so a paid order cannot change scheme with the market. Where an EU business pays no VAT, `acceptedIdKind` says whether an EORI or a VAT number was accepted; the number itself is never in a quote. A gift card's line says `voucher`. The shop API returns none of these.
 
 ## Business identifiers
 

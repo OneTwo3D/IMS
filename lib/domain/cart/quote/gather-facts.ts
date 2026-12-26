@@ -192,12 +192,13 @@ async function readThresholdFx(client: QuoteDeps['db'], input: QuoteInput, at: D
   const country = input.shipTo ? destinationCountry(input.shipTo.country) : null
   const currency = country === null ? null : isEuDestination(country) ? 'EUR' : country === 'NO' ? 'NOK' : null
   if (currency === null) return undefined
-  if (currency === input.currency) return { ok: true, currency, rate: '1' }
+  if (currency === input.currency) return { ok: true, currency, rate: '1', asOf: at.toISOString(), source: 'same_currency' }
   const rate = await baseRates(client, [currency, input.currency], at, baseCurrency)
   const threshold = rate(currency)
   const quoted = rate(input.currency)
   if (!threshold || !quoted) return { ok: false }
-  return { ok: true, currency, rate: threshold.rate.div(quoted.rate).toFixed() }
+  const older = threshold.fetchedAt <= quoted.fetchedAt ? threshold.fetchedAt : quoted.fetchedAt
+  return { ok: true, currency, rate: threshold.rate.div(quoted.rate).toFixed(), asOf: older.toISOString(), source: `fx_rates:${threshold.source}+${quoted.source}` }
 }
 
 // --- The business identifier ---
