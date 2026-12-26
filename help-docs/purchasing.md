@@ -305,7 +305,25 @@ Closing or cancelling a part-received order **drops the quantity still due and k
 
 **To take received goods back out of stock, use Return Items first** (a supplier return), then close the order. Returning goods does not close or cancel the order and does not stop you receiving the rest: while quantity is still due, the order stays open after a return. A closed order cannot have goods returned against it.
 
-If the supplier was billed for more than was received (a prepaid supplier), closing still works, but a warning names the lines and the amount billed ahead of receipt. Goods-in-transit keeps a debit for those goods until the supplier issues a credit note.
+If the supplier was billed for more than was received (a prepaid supplier), closing still works, but a warning names the lines and the amount billed ahead of receipt. Goods-in-transit keeps a debit for those goods until the supplier issues a credit note. To settle them, [close the missing units per line](#close-missing-units-of-one-line) before closing the order; the close dialog says so when such units exist.
+
+## Close missing units of one line
+
+When some units of a line will never arrive but the order should stay open for the rest, close just those units. If they may still come, leave the order open. The line's **...** menu offers **Close missing units** while the order is **Partially Received** and ordered units of that line have not arrived. It needs the **Create purchase orders** permission.
+
+1. Choose how many units to close. All missing units are filled in.
+2. Choose what happens to them:
+   - **Supplier refund**: the supplier will credit these units. For units already billed, a draft supplier credit note is created for each bill, for you to check and post under **Supplier credit notes**.
+   - **Written off**: no refund is coming. For units already billed, their goods value (without VAT) goes to the account of the write-off reason set under **Settings > Inventory**. Until that reason is chosen this choice is unavailable.
+3. Add a note if you like. The dialog shows what will happen before you confirm.
+
+Units that were not billed yet post nothing: they just stop being expected, and the supplier should bill that much less. Units not yet billed are closed before billed ones, and billed units are taken from the latest bill first. Freight and other costs stay on the units that arrived. Closing the last units still expected makes the order **Received**, not Closed.
+
+Under the product the line shows the closed units, for example **2 closed: supplier refund, waiting for credit note** or **2 closed: written off**. Messages about anything you need to check stay at the top of the page until you press **Dismiss**.
+
+**Undo** reverses the latest closing of a line: the order waits for the units again, a draft credit note made for them is deleted and a write-off is reversed. It is not offered once a credit note for those units is posted (order goods that turn up on a new purchase order), or on a **Closed** or **Cancelled** order. A draft credit note made for closed units cannot be discarded on its own; undo the closing instead. While billed units of a line are closed, the bills that carry them cannot be edited or deleted and the ordered quantity cannot be raised.
+
+If you record another supplier credit note against a bill that is waiting for a refund of closed units, IMS asks you to confirm that it is for something else.
 
 ### While a replacement is awaited
 
