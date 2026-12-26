@@ -9,7 +9,7 @@ import { unstable_rethrow } from 'next/navigation'
 import { z } from 'zod'
 
 import { logActivity } from '@/lib/activity-log'
-import { requireInternalUser, requirePermission } from '@/lib/auth/server'
+import { freshAuthFailureResult, requireFreshPermission, requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { db } from '@/lib/db'
 import { hasPermission } from '@/lib/permissions'
@@ -91,6 +91,21 @@ export type ReturnCaseActionResult =
   | { success: false; error: string; code?: string }
 
 const SWITCHED_OFF: ReturnCaseActionResult = { success: false, error: 'Returns (RMA) is switched off. Nothing was changed.', code: 'switched_off' }
+
+/**
+ * MONEY NEEDS A RECENT SIGN-IN, as on the order page: requesting a refund, recording its payment and withdrawing it. A
+ * session without the permission still throws; one that signed in too long ago gets the failure the page answers with the
+ * sign-in prompt.
+ */
+async function freshMoneySession(action: 'request_refund' | 'mark_paid' | 'withdraw_refund') {
+  try {
+    return { session: await requireFreshPermission(returnCaseActionPermission(action, { approved: true })) }
+  } catch (error) {
+    const failure = freshAuthFailureResult(error)
+    if (failure) return { failure: { ...failure, error: 'Sign in again to do this. Nothing was changed.' } }
+    throw error
+  }
+}
 
 /** The service's sentences start in lower case and carry no full stop. */
 const sentence = (message: string): string => `${message.charAt(0).toUpperCase()}${message.slice(1)}${/[.!?]$/.test(message) ? '' : '.'}`
@@ -318,7 +333,8 @@ export async function resolveReturnCaseQuestionAction(caseId: string): Promise<R
 // the request. The libraries do not check permissions: each action here does.
 
 const stopSchema = z.object({
-  lines: z.array(z.object({ caseLineId: z.string().min(1), units: figure })).min(1).max(500),
+  /** `remaining`: what the page showed as still to be stopped on the line. */
+  lines: z.array(z.object({ caseLineId: z.string().min(1), units: figure, remaining: z.number().int().positive() })).min(1).max(500),
   requestId: z.string().min(8).max(100),
 })
 
@@ -330,7 +346,7 @@ export async function confirmStoppedAction(caseId: string, input: z.input<typeof
     const found = await caseRef(caseId)
     await confirmStopped({
       caseId,
-      lines: parsed.data.lines.map((line) => ({ caseLineId: line.caseLineId, units: Number(line.units) })),
+      lines: parsed.data.lines.map((line) => ({ caseLineId: line.caseLineId, units: Number(line.units), shown: line.remaining })),
       requestId: parsed.data.requestId,
       actorId: session.user.id,
     }, new Date())
@@ -360,10 +376,13 @@ const BAD_AMOUNT = 'Enter each amount as a number of 0 or more, with a point for
 export type CaseRefundView = {
   version: string
   currency: string
-  rows: Array<{ key: string; kind: CaseRefundProposal['rows'][number]['kind']; description: string; units: number; paidForUnits: number; amount: string; max: string }>
+  /** `leaveKey`: what leaving the row out leaves out. Money without an item is left out whole, over all its rows. */
+  rows: Array<{ key: string; leaveKey: string; kind: CaseRefundProposal['rows'][number]['kind']; description: string; units: number; paidForUnits: number; amount: string; max: string }>
   discount: string | null
   total: string
-  /** VAT is added to these figures when the refund is made. */
+  /** What would be paid; null when the VAT cannot be worked out. */
+  totalWithVat: string | null
+  /** A row of this request has VAT added to it. */
   vatOnTop: boolean
   warning: string | null
 }
@@ -384,7 +403,6 @@ export async function proposeCaseRefundAction(caseId: string, input: z.input<typ
       // The rows can be looked at before the reason is written; the request itself needs it.
       payBeforeGoods: parsed.data.payBeforeGoods && { reason: parsed.data.payBeforeGoods.reason.trim() || 'not written yet' },
     })
-    const order = await db.returnCase.findUniqueOrThrow({ where: { id: caseId }, select: { order: { select: { taxForeign: true } } } })
     const digits = currencyMinorUnits(proposal.currency)
     return {
       success: true,
@@ -392,12 +410,14 @@ export async function proposeCaseRefundAction(caseId: string, input: z.input<typ
         version: proposalVersion(proposal),
         currency: proposal.currency,
         rows: proposal.rows.map((row) => ({
-          key: row.key, kind: row.kind, description: row.description, units: row.qty, paidForUnits: row.paidForQty,
+          key: row.key, leaveKey: row.amountId ? `amount:${row.amountId}` : row.key, kind: row.kind, // The page names the kind itself.
+          description: row.kind === 'goodwill' ? row.description.replace(/^Goodwill: /, '') : row.description, units: row.qty, paidForUnits: row.paidForQty,
           amount: row.amountForeign.toFixed(digits), max: row.maxForeign.toFixed(digits),
         })),
         discount: proposal.discountForeign > 0 ? proposal.discountForeign.toFixed(digits) : null,
         total: proposal.totalForeign.toFixed(digits),
-        vatOnTop: Number(order.order.taxForeign) > 0,
+        totalWithVat: proposal.grossForeign,
+        vatOnTop: proposal.grossForeign !== null && Number(proposal.grossForeign) > proposal.totalForeign + 0.0001,
         warning: proposal.warning ?? null,
       },
     }
@@ -412,7 +432,8 @@ export async function proposeCaseRefundAction(caseId: string, input: z.input<typ
 const requestSchema = choicesSchema.extend({ requestKey: z.string().min(8).max(100), version: z.string().min(1).max(100) })
 
 export async function requestCaseRefundAction(caseId: string, input: z.input<typeof requestSchema>): Promise<ReturnCaseActionResult> {
-  const session = await requirePermission(returnCaseActionPermission('request_refund', { approved: true }))
+  const { session, failure } = await freshMoneySession('request_refund')
+  if (failure) return failure
   const parsed = requestSchema.safeParse(input)
   if (!parsed.success) return BAD_INPUT
   const amounts = readAmounts(parsed.data.amounts)
@@ -449,7 +470,8 @@ const paidSchema = z.object({
 })
 
 export async function markCaseRefundPaidAction(caseId: string, input: z.input<typeof paidSchema>): Promise<ReturnCaseActionResult> {
-  const session = await requirePermission(returnCaseActionPermission('mark_paid', { approved: true }))
+  const { session, failure } = await freshMoneySession('mark_paid')
+  if (failure) return failure
   const parsed = paidSchema.safeParse(input)
   if (!parsed.success) return BAD_INPUT
   const { refundId, day, reference, paidGross } = parsed.data
@@ -471,7 +493,8 @@ export async function markCaseRefundPaidAction(caseId: string, input: z.input<ty
 }
 
 export async function withdrawCaseRefundAction(caseId: string, input: { refundId: string }): Promise<ReturnCaseActionResult> {
-  const session = await requirePermission(returnCaseActionPermission('withdraw_refund', { approved: true }))
+  const { session, failure } = await freshMoneySession('withdraw_refund')
+  if (failure) return failure
   const refundId = String(input?.refundId ?? '')
   return write(async () => {
     const found = await caseRef(caseId)

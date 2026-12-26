@@ -63,6 +63,8 @@ export type CaseActionFacts = {
   unstoppedUnits: number
   /** The case has units or amounts that no refund covers yet (some may still wait for goods or a stop). */
   refundable: boolean
+  /** Nothing can be requested until units are confirmed as stopped. */
+  stopBlocksRefund: boolean
   /** A requested refund is not paid yet. */
   unpaidRefunds: boolean
 }
@@ -81,7 +83,7 @@ export function availableReturnCaseActions(role: string, facts: CaseActionFacts)
     if (action === 'proof_of_sending' && (facts.rejected || facts.withdrawn || !facts.expectsGoods)) return false
     if (action === 'answer_question' && !facts.openQuestion) return false
     if (action === 'confirm_stopped' && !(approved && !facts.withdrawn && facts.unstoppedUnits > 0)) return false
-    if (action === 'request_refund' && !(approved && !facts.withdrawn && !facts.replaced && !facts.openQuestion && facts.refundable)) return false
+    if (action === 'request_refund' && !(approved && !facts.withdrawn && !facts.replaced && !facts.openQuestion && facts.refundable && !facts.stopBlocksRefund)) return false
     if ((action === 'mark_paid' || action === 'withdraw_refund') && !facts.unpaidRefunds) return false
     return returnCaseActionPermissions(action, { approved }).some((permission) => hasPermission(role, permission))
   })

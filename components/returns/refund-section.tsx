@@ -48,6 +48,9 @@ export function RefundSection(props: Props) {
   return (
     <div className="space-y-3">
       {unpaid.map((refund) => <WaitingRefund key={refund.id} {...props} refund={refund} />)}
+      {view.stopBlocksRefund && (
+        <p className="text-sm">A refund can be requested once the units are confirmed as stopped. Confirm them under Stop before they ship.</p>
+      )}
       {actions.includes('request_refund') && (requesting
         ? <RequestForm {...props} onClose={() => setRequesting(false)} />
         : <Button type="button" disabled={pending} onClick={() => { props.clearProblem('request'); setRequesting(true) }}>Request refund</Button>)}
@@ -84,7 +87,7 @@ function WaitingRefund({ view, actions, pending, run, errorOf, clearProblem, ref
         <h3 className="font-medium">
           {refund.amount === null
             ? `To pay: ${money(refund.net)} without VAT`
-            : `To pay: ${money(refund.amount)}`}
+            : `To pay, with VAT: ${money(refund.amount)}`}
         </h3>
         {refund.late && <Badge variant="destructive">Late</Badge>}
       </div>
@@ -156,6 +159,8 @@ function RequestForm({ view, pending, run, errorOf, clearProblem, onClose }: Pro
   const [round, setRound] = useState(0)
   const [answer, setAnswer] = useState<{ asked: string; result: CaseRefundPreview } | null>(null)
   const [last, setLast] = useState<CaseRefundView | null>(null)
+  // Every row ever shown in this form, so that a row whose amount is being typed (0, "0.") stays where it is.
+  const [seen, setSeen] = useState<CaseRefundView['rows']>([])
 
   const choices = JSON.stringify({ leaveOut: leftOut.map((row) => row.key), amounts: typed, early })
   const asked = `${round}:${choices}`
@@ -171,7 +176,14 @@ function RequestForm({ view, pending, run, errorOf, clearProblem, onClose }: Pro
       }
       if (stale) return
       setAnswer({ asked: `${round}:${choices}`, result })
-      if (result.success) setLast(result.proposal)
+      if (result.success) {
+        const rows = result.proposal.rows
+        setLast(result.proposal)
+        setSeen((previous) => [
+          ...previous.map((row) => rows.find((each) => each.key === row.key) ?? row),
+          ...rows.filter((row) => !previous.some((each) => each.key === row.key)),
+        ])
+      }
     }, 300)
     return () => { stale = true; clearTimeout(timer) }
   }, [view.id, choices, round])
@@ -179,7 +191,10 @@ function RequestForm({ view, pending, run, errorOf, clearProblem, onClose }: Pro
   const current = answer?.asked === asked ? answer.result : null
   // A refusal of the figures keeps the rows on screen, so that they can be put right.
   const proposal = current?.success ? current.proposal : last
-  const rows = (proposal?.rows ?? []).filter((row) => !leftOut.some((left) => left.key === row.key))
+  const inRefund = new Set((proposal?.rows ?? []).map((row) => row.key))
+  const rows = seen.filter((row) => (inRefund.has(row.key) || typed[row.key] !== undefined) && !leftOut.some((left) => left.key === row.leaveKey))
+  // Rows that are left out together are shown together, with one button.
+  const groups = [...new Set(rows.map((row) => row.leaveKey))].map((key) => ({ key, rows: rows.filter((row) => row.leaveKey === key) }))
   const money = (amount: string) => caseMoneyText(amount, proposal?.currency ?? view.order.currency)
   const ready = current?.success === true && !current.proposal.warning
 
@@ -218,35 +233,41 @@ function RequestForm({ view, pending, run, errorOf, clearProblem, onClose }: Pro
         </div>
       )}
       {!current && <p role="status" className="text-sm text-muted-foreground">Working out the figures...</p>}
-      {rows.length > 0 && (
+      {groups.length > 0 && (
         <ul className="divide-y">
-          {rows.map((row) => (
-            <li key={row.key} className="grid items-end gap-2 py-2 sm:grid-cols-[minmax(0,1fr)_10rem_auto]">
-              <p className="min-w-0 break-words text-sm">
-                <span className="font-medium">{ROW_LABELS[row.kind]}</span>: {row.description}
-                {row.units > 0 ? ` - ${row.units} not sent` : ''}{row.paidForUnits > 0 ? ` - pays for ${row.paidForUnits} returned` : ''}
-                <span className="block text-xs text-muted-foreground">At most {money(row.max)}</span>
-              </p>
-              <div>
-                <Label htmlFor={`amount-${row.key}`} className="text-xs">Amount without VAT</Label>
-                <Input
-                  id={`amount-${row.key}`} aria-label={`Amount without VAT: ${ROW_LABELS[row.kind]} ${row.description}`} inputMode="decimal"
-                  value={typed[row.key] ?? row.amount}
-                  onChange={(event) => { clearProblem('request'); setTyped((previous) => ({ ...previous, [row.key]: event.target.value })) }}
-                />
-              </div>
-              <Button
-                type="button" variant="outline" size="sm" aria-label={`Leave out: ${ROW_LABELS[row.kind]} ${row.description}`}
-                onClick={() => {
-                  clearProblem('request')
-                  setLeftOut((previous) => [...previous, { key: row.key, label: `${ROW_LABELS[row.kind]}: ${row.description}` }])
-                  setTyped((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => key !== row.key)))
-                }}
-              >
-                Leave out
-              </Button>
-            </li>
-          ))}
+          {groups.map((group) => {
+            const whole = group.rows.length > 1
+            const name = whole ? 'Goodwill' : `${ROW_LABELS[group.rows[0]!.kind]}: ${group.rows[0]!.description}`
+            const leave = () => {
+              clearProblem('request')
+              setLeftOut((previous) => [...previous, { key: group.key, label: name }])
+              setTyped((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => !group.rows.some((row) => row.key === key))))
+            }
+            return (
+              <li key={group.key} className="space-y-2 py-2">
+                {group.rows.map((row) => (
+                  <div key={row.key} className="grid items-end gap-2 sm:grid-cols-[minmax(0,1fr)_10rem_6rem]">
+                    <p className="min-w-0 break-words text-sm">
+                      <span className="font-medium">{ROW_LABELS[row.kind]}</span>: {row.description}
+                      {row.units > 0 ? ` - ${row.units} not sent` : ''}{row.paidForUnits > 0 ? ` - pays for ${row.paidForUnits} returned` : ''}
+                      <span className="block text-xs text-muted-foreground">At most {money(row.max)} without VAT</span>
+                      {current?.success && !inRefund.has(row.key) && <span className="block text-xs text-muted-foreground">Not part of this refund as it stands.</span>}
+                    </p>
+                    <div>
+                      <Label htmlFor={`amount-${row.key}`} className="text-xs">Amount without VAT</Label>
+                      <Input
+                        id={`amount-${row.key}`} aria-label={`Amount without VAT: ${ROW_LABELS[row.kind]} ${row.description}`} inputMode="decimal"
+                        value={typed[row.key] ?? row.amount}
+                        onChange={(event) => { clearProblem('request'); setTyped((previous) => ({ ...previous, [row.key]: event.target.value })) }}
+                      />
+                    </div>
+                    {!whole && <Button type="button" variant="outline" size="sm" aria-label={`Leave out: ${name}`} onClick={leave}>Leave out</Button>}
+                  </div>
+                ))}
+                {whole && <Button type="button" variant="outline" size="sm" onClick={leave}>Leave out all goodwill</Button>}
+              </li>
+            )
+          })}
         </ul>
       )}
       {leftOut.map((row) => (
@@ -259,7 +280,10 @@ function RequestForm({ view, pending, run, errorOf, clearProblem, onClose }: Pro
         <div className="space-y-1 text-sm" data-testid="refund-total">
           {current.proposal.discount && <p className="flex justify-between gap-2"><span>Order discount taken off</span><span>-{money(current.proposal.discount)}</span></p>}
           <p className="flex justify-between gap-2 font-medium"><span>Refund, without VAT</span><span>{money(current.proposal.total)}</span></p>
-          {current.proposal.vatOnTop && <p className="text-muted-foreground">VAT is added to this. The amount to pay, with VAT, is shown once the refund is requested.</p>}
+          {current.proposal.totalWithVat === null
+            ? <p className="text-muted-foreground">IMS cannot work out the figure with VAT for this refund.</p>
+            : <p className="flex justify-between gap-2 font-medium"><span>To pay, with VAT</span><span>{money(current.proposal.totalWithVat)}</span></p>}
+          {current.proposal.vatOnTop && <p className="text-muted-foreground">VAT is added to the amounts above.</p>}
         </div>
       )}
       <Problem text={current && !current.success ? current.error : current?.success ? current.proposal.warning : null} />

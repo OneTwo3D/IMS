@@ -26,17 +26,27 @@ export function StopCard({ caseId, lines, canConfirm, pending, run, errorOf, cle
   const [asking, setAsking] = useState<{ line: Line; units: string } | null>(null)
   // One id per thing asked for, so that asking again after a lost answer confirms nothing more.
   const ids = useRef(new Map<string, string>())
-  if (lines.length === 0) return null
+  const [failed, setFailed] = useState<string | null>(null)
+  // A refusal stays readable when the line it was about is gone, with everything confirmed by someone else.
+  const gone = failed && !lines.some((line) => `stop:${line.caseLineId}` === failed) ? errorOf(failed) : null
+  if (lines.length === 0 && !gone) return null
 
   const confirm = ({ line, units }: { line: Line; units: string }) => {
     const what = `${line.caseLineId}:${units}:${line.units}`
     let requestId = ids.current.get(what)
     if (!requestId) ids.current.set(what, requestId = crypto.randomUUID())
-    run(`stop:${line.caseLineId}`, () => confirmStoppedAction(caseId, { lines: [{ caseLineId: line.caseLineId, units }], requestId }), 'Confirmed as not to be sent.', () => {
-      ids.current.delete(what)
+    const forget = () => {
       setAsking(null)
       setTyped((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => key !== line.caseLineId)))
-    }, { lost: 'No answer came back, so IMS cannot tell whether this was saved. Press the button again: the same units are not confirmed twice.' })
+    }
+    run(`stop:${line.caseLineId}`, () => confirmStoppedAction(caseId, { lines: [{ caseLineId: line.caseLineId, units, remaining: line.units }], requestId }), 'Confirmed as not to be sent.', () => {
+      ids.current.delete(what)
+      forget()
+    }, {
+      lost: 'No answer came back, so IMS cannot tell whether this was saved. Press the button again: the same units are not confirmed twice.',
+      // The figures the question was about may have changed: close it, so that it is asked again about what is on the page.
+      refused: () => { setFailed(`stop:${line.caseLineId}`); forget() },
+    })
   }
 
   return (
@@ -46,6 +56,7 @@ export function StopCard({ caseId, lines, canConfirm, pending, run, errorOf, cle
         <p className="text-sm">
           IMS cannot tell whether the warehouse still sends these units, so a person has to confirm it. Ask the warehouse, or check that the parcel has not left, before you confirm. The order stays on hold until a refund takes these units off it.
         </p>
+        {gone && <p role="alert" className="text-sm text-destructive">{gone}</p>}
         <ul className="divide-y">
           {lines.map((line) => {
             const units = typed[line.caseLineId] ?? String(line.units)

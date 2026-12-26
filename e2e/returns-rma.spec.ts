@@ -134,7 +134,7 @@ test('cases are opened, decided, noted, withdrawn and found from the list, order
     await page.getByLabel('Why it is rejected').fill('Outside the return period')
     await page.getByRole('button', { name: 'Reject', exact: true }).click()
     await expect(page.getByText('Closed: nothing is to be paid for this case')).toBeVisible()
-    await expect(page.getByText('Requested, with VAT')).toBeVisible()
+    await expect(page.getByText('Total of this case, with VAT')).toBeVisible()
     await expect(page.getByRole('textbox', { name: 'Staff notes' })).toHaveValue(/Phoned on Monday[\s\S]*Rejected: Outside the return period/)
     await expect(page.getByRole('button', { name: 'Reject', exact: true })).toHaveCount(0)
 
@@ -333,6 +333,7 @@ test('a refund is stopped for, requested, survives a lost answer, is paid, paid 
     await expect(request).toBeDisabled()
     await amount.fill('15')
     await expect(total).toContainText('£15.00')
+    await expect(total).toContainText('£18.00')
     await expect(request).toBeEnabled()
     await bothWidths(page, 'request-form')
     // The server gets the request and its answer never arrives.
@@ -346,7 +347,7 @@ test('a refund is stopped for, requested, survives a lost answer, is paid, paid 
     await expect(amount).toHaveValue('15')
     await page.unroute('**/sales/returns/**')
     await request.click()
-    await expect(toPay).toContainText('To pay: £18.00')
+    await expect(toPay).toContainText('To pay, with VAT: £18.00')
     expect(await refunds(first.id)).toHaveLength(1)
     await expect(page.getByText('Next step: Pay the requested refund (accounts)')).toBeVisible()
     await bothWidths(page, 'stage-to-pay')
@@ -367,7 +368,7 @@ test('a refund is stopped for, requested, survives a lost answer, is paid, paid 
     await page.getByRole('button', { name: 'Request refund' }).click()
     await expect(total).toContainText('£10.00')
     await request.dblclick()
-    await expect(toPay).toContainText('To pay: £12.00')
+    await expect(toPay).toContainText('To pay, with VAT: £12.00')
     expect(await refunds(second.id)).toHaveLength(1)
     await toPay.getByRole('button', { name: 'Withdraw the request' }).click()
     await bothWidths(page, 'withdraw-dialog')
@@ -376,6 +377,56 @@ test('a refund is stopped for, requested, survives a lost answer, is paid, paid 
     await expect(toPay).toHaveCount(0)
     await expect(page.getByRole('button', { name: 'Request refund' })).toBeVisible()
     expect(await refunds(second.id)).toHaveLength(0)
+
+    // Goodwill left out is not refunded, and a stop confirmed from a page that is out of date is refused.
+    const nozzle = await db.product.create({ data: { sku: `E2E-RMN-${stamp}`, name: 'Example nozzle' } })
+    const fourth = await orderOfThree()
+    await db.salesOrderLine.create({ data: { orderId: fourth.id, productId: nozzle.id, sku: nozzle.sku, description: nozzle.name, qty: 1, unitPriceForeign: 10, unitPriceBase: 10, taxForeign: 2, taxBase: 2, totalForeign: 10, totalBase: 10, taxRateId: rate.id } })
+    await db.salesOrder.update({ where: { id: fourth.id }, data: { subtotalForeign: 40, subtotalBase: 40, taxForeign: 8, taxBase: 8, totalForeign: 48, totalBase: 48 } })
+    await approve(fourth.id, '2')
+    await page.getByRole('button', { name: 'Change amounts without an item' }).click()
+    await page.getByRole('button', { name: 'Add an amount' }).click()
+    await page.getByLabel('Amount 1: what for').selectOption('GOODWILL')
+    await page.getByLabel('Amount 1: GBP without VAT').fill('5')
+    await page.getByRole('button', { name: 'Save amounts' }).click()
+    await expect(page.getByRole('status').filter({ hasText: 'Amounts saved.' })).toBeVisible()
+    await expect(page.getByText('A refund can be requested once the units are confirmed as stopped.', { exact: false })).toHaveCount(0)
+
+    // Someone else confirms one of the two after this page was loaded.
+    const caseId = page.url().split('/').pop()!
+    await db.returnCaseLine.updateMany({ where: { caseId }, data: { stoppedQty: 1 } })
+    await page.getByRole('button', { name: 'Confirm stopped' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Confirm stopped' }).click()
+    await expect(page.getByRole('alert').filter({ hasText: 'eload the page' })).toBeVisible()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(page.getByText('1 of 2 still to be stopped', { exact: false })).toBeVisible()
+    expect(Number((await db.returnCaseLine.findFirstOrThrow({ where: { caseId } })).stoppedQty)).toBe(1)
+    await bothWidths(page, 'stop-changed')
+    await stop('1')
+
+    await page.getByRole('button', { name: 'Request refund' }).click()
+    await expect(total).toContainText('£25.00')
+    await expect(total).toContainText('£30.00')
+    await bothWidths(page, 'request-form-goodwill')
+    // Typing on through 0 and "0." keeps the goodwill row, its focus and what was typed.
+    const goodwill = page.getByLabel(/^Amount without VAT: Goodwill/).first()
+    // Two order lines share it, so there are two rows: the first one is edited, then set back.
+    const share = await goodwill.inputValue()
+    for (const typed of ['0', '0.', '0.5', share]) {
+      const sum = `£${(25 - Number(share) + Number(typed)).toFixed(2)}`
+      await goodwill.fill(typed)
+      await expect(total).toContainText(sum)
+      await expect(goodwill).toHaveValue(typed)
+      await expect(goodwill).toBeFocused()
+    }
+    await page.getByRole('button', { name: 'Leave out all goodwill' }).click()
+    await expect(total).toContainText('£20.00')
+    await expect(total).toContainText('£24.00')
+    await expect(page.getByText('Left out: Goodwill')).toBeVisible()
+    await bothWidths(page, 'request-form-goodwill-left-out')
+    await request.click()
+    await expect(toPay).toContainText('To pay, with VAT: £24.00')
+    expect((await refunds(fourth.id)).map((refund) => Number(refund.totalForeign))).toEqual([20])
 
     // Goods not back yet: paid before they arrive, with a reason, and with another amount than asked.
     const third = await orderOfThree()
@@ -392,7 +443,7 @@ test('a refund is stopped for, requested, survives a lost answer, is paid, paid 
     await expect(total).toContainText('£20.00')
     await page.getByLabel('Why the money goes back before the goods').fill('Waiting too long')
     await request.click()
-    await expect(toPay).toContainText('To pay: £24.00')
+    await expect(toPay).toContainText('To pay, with VAT: £24.00')
     await toPay.getByLabel('Payment reference').fill('BANK-2')
     await toPay.getByLabel('Amount paid with VAT, only if different').fill('18.00')
     await toPay.getByRole('button', { name: 'Mark as paid' }).click()

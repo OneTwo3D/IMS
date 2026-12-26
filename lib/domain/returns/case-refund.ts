@@ -12,12 +12,14 @@
 import { createHash } from 'node:crypto'
 
 import type { Prisma, ReturnCaseAmountKind } from '@/app/generated/prisma/client'
+import { getAccountingSettings } from '@/lib/accounting'
 import { db } from '@/lib/db'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
 import { deadCaseLineIds, readOrderLineUnits } from '@/lib/domain/returns/availability'
 import { coverRows, orderRoom } from '@/lib/domain/returns/case-cover'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
+import { readProposalGross } from '@/lib/domain/returns/proposal-gross'
 import { autoConfirmStoppedInTx } from '@/lib/domain/returns/return-stop'
 import { neverShippingLineIds, payableQty, restageReturnCase, stageFactsOf, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
@@ -67,6 +69,8 @@ export type CaseRefundProposal = {
   rows: CaseRefundRow[]
   /** The order discount taken off, order currency. */
   discountForeign: number
+  /** The same per tax rate, for working out the VAT (proposal-gross.ts). Not part of what a request is checked against. */
+  discountParts: OrderDiscountPart[]
   totalForeign: number
   totalBase: number
   /** Why this refund cannot be requested as it stands. The rows are there so a person can change them. */
@@ -90,6 +94,9 @@ function refuse(message: string): never {
   throw new ReturnCaseError('refund_refused', message)
 }
 
+type OrderDiscountPart = Extract<Awaited<ReturnType<typeof orderDiscountReversalParts>>, { parts: unknown }>['parts'][number]
+
+const UNKNOWN_CHOICE = 'This refund form is out of date. Close it and open it again.'
 const OTHER_CASE_NOT_STOPPED = 'This would refund the whole order while units of another return case are still to be confirmed as stopped. Confirm the stop in that case, or lower the amount.'
 const WHOLE_ORDER_WITH_GOODS = 'This would refund the whole order while goods are still to be sent. Lower the amount, or mark the remaining units as not to be sent in a case.'
 
@@ -201,6 +208,16 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
 
   // Money without an item goes with the items; on its own it is payable once no goods are awaited (stage.ts).
   const amounts = await client.returnCaseAmount.findMany({ where: { caseId }, orderBy: { id: 'asc' } })
+  // A choice this case has no row for is refused: ignoring it would refund what the person believes they left out or changed.
+  // Money without an item is left out whole; goodwill for no particular item has one row, and one amount, per order line.
+  const spread = (amount: (typeof amounts)[number]) => amount.kind !== 'SHIPPING' && !amount.salesOrderLineId
+  const lineKeys = found.lines.map((line) => `line:${line.id}`)
+  const leaveKeys = new Set([...lineKeys, ...amounts.map((amount) => `amount:${amount.id}`)])
+  const amountKeys = new Set([
+    ...lineKeys,
+    ...amounts.flatMap((amount) => (spread(amount) ? order.lines.map((line) => `amount:${amount.id}:${line.id}`) : [`amount:${amount.id}`])),
+  ])
+  if ([...leftOut].some((key) => !leaveKeys.has(key)) || Object.keys(options.amounts ?? {}).some((key) => !amountKeys.has(key))) refuse(UNKNOWN_CHOICE)
   // Only the item rows that go into this refund: with every one left out, money without an item waits for the goods.
   const itemsPayable = rows.some((row) => row.qty > 0 || row.amountForeign > 0)
   const covered = new Set(found.refunds.map((refund) => refund.id))
@@ -270,7 +287,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
   if (limits.stillRefundable < 0.005 && totalBase > 0) {
     const free = kept.filter((row) => row.qty > 0).map((row) => ({ ...row, amountForeign: 0, amountBase: 0, maxForeign: 0 }))
     if (free.length === 0) refuse('This order has already been refunded in full.')
-    return { orderId: found.orderId, currency: order.currency, rows: free, discountForeign: 0, totalForeign: 0, totalBase: 0 }
+    return { orderId: found.orderId, currency: order.currency, rows: free, discountForeign: 0, discountParts: [], totalForeign: 0, totalBase: 0 }
   }
   if (totalBase > limits.stillRefundable + 0.005) refuse(`Only ${limits.stillRefundable.toFixed(2)} (without VAT, in the base currency) is left to refund on this order.`)
 
@@ -305,7 +322,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       else if (toSend - stopped > 1e-9) warning ??= OTHER_CASE_NOT_STOPPED
     }
   }
-  return { orderId: found.orderId, currency: order.currency, rows: kept, discountForeign, totalForeign, totalBase, ...(warning ? { warning } : {}) }
+  return { orderId: found.orderId, currency: order.currency, rows: kept, discountForeign, discountParts: reversal.parts, totalForeign, totalBase, ...(warning ? { warning } : {}) }
 }
 
 /**
@@ -337,21 +354,24 @@ async function unbookedSaleRefusal(
 export const proposalVersion = (proposal: CaseRefundProposal): string => createHash('sha256').update(approvedPart(proposal)).digest('hex')
 
 class Preview {
-  constructor(readonly proposal: CaseRefundProposal) {}
+  constructor(readonly proposal: CaseRefundProposal & { grossForeign: string | null }) {}
 }
 
 /**
  * The proposal as `requestCaseRefund` will make it: what is on record as not to be sent is confirmed first, so a screen shows the
- * same rows as the request. Nothing is kept: the transaction is always rolled back.
+ * same rows as the request. Nothing is kept: the transaction is always rolled back. It also says what the refund comes to with VAT.
  */
-export async function previewCaseRefund(caseId: string, options: CaseRefundOptions = {}): Promise<CaseRefundProposal> {
+export async function previewCaseRefund(caseId: string, options: CaseRefundOptions = {}): Promise<CaseRefundProposal & { grossForeign: string | null }> {
   const located = await db.returnCase.findUnique({ where: { id: caseId }, select: { orderId: true } })
   if (!located) throw new ReturnCaseError('case_not_found', 'return case not found')
+  // Read before the transaction: it has its own connection.
+  const settings = await getAccountingSettings()
   try {
     return await db.$transaction(async (tx): Promise<never> => {
       await lockSalesOrder(tx, located.orderId)
       await confirmOnRecord(tx, located.orderId, caseId)
-      throw new Preview(await proposeCaseRefund(tx, caseId, options))
+      const proposal = await proposeCaseRefund(tx, caseId, options)
+      throw new Preview({ ...proposal, grossForeign: await readProposalGross(tx, proposal, settings.reverseChargeSalesTaxType) })
     }, TX_OPTIONS)
   } catch (error) {
     if (error instanceof Preview) return error.proposal
@@ -398,7 +418,7 @@ const fingerprintOf = (input: RequestCaseRefundInput): string => createHash('sha
   input.caseId,
   [...(input.leaveOut ?? [])].sort(),
   Object.entries(input.amounts ?? {}).sort(([a], [b]) => a.localeCompare(b)),
-  Boolean(input.payBeforeGoods),
+  input.payBeforeGoods ? input.payBeforeGoods.reason.trim() : null,
 ])).digest('hex')
 
 async function findRequest(client: Tx, input: RequestCaseRefundInput): Promise<RequestCaseRefundResult | null> {

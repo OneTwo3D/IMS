@@ -2,6 +2,7 @@
 
 import { useState, useTransition } from 'react'
 import Link from 'next/link'
+import { isFreshAuthFailure, useStepUpReauth } from '@/components/auth/use-step-up-reauth'
 import { useRouter } from 'next/navigation'
 import {
   approveReturnCaseAction, rejectReturnCaseAction, saveReturnCaseStaffNoteAction, setReturnCaseAmountsAction,
@@ -69,6 +70,7 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
   const [failure, setFailure] = useState<{ where: string; text: string } | null>(null)
   const [notice, setNotice] = useState<{ text: string; warning: boolean } | null>(null)
   const can = (action: ReturnCaseAction) => actions.includes(action)
+  const { promptReauth, stepUpDialog } = useStepUpReauth()
   const money = (amount: string | null) => caseMoneyText(amount, view.order.currency)
 
   const run: CaseRun = (where, call, done, after, options) => {
@@ -76,7 +78,13 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
     setNotice(null)
     startTransition(async () => {
       try {
-        const result = await call()
+        let result = await call()
+        // A money step needs a recent sign-in: ask for it and send the same thing again, with the same retry key.
+        if (isFreshAuthFailure(result) && (await promptReauth())) result = await call()
+        if (isFreshAuthFailure(result)) {
+          setFailure({ where, text: 'Sign in again to do this: press the button again. Nothing was changed, and what you typed is kept.' })
+          return
+        }
         if (!result.success) {
           setFailure({ where, text: result.error })
           // It was refused for how things are now, which the figures on screen may not show.
@@ -138,6 +146,7 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
 
   return (
     <div className="space-y-4">
+      {stepUpDialog}
       <div className="space-y-2">
         <div className="flex flex-wrap items-center gap-2">
           <h1 className="font-mono text-2xl font-semibold">{view.number}</h1>
@@ -212,7 +221,7 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
             <p className="flex justify-between gap-2 font-medium"><span>Total of this case, with VAT</span><span>{money(view.total)}</span></p>
           ) : (
             <>
-              <p className="flex justify-between gap-2 text-sm text-muted-foreground"><span>Requested, with VAT</span><span>{money(view.total)}</span></p>
+              <p className="flex justify-between gap-2 text-sm text-muted-foreground"><span>Total of this case, with VAT</span><span>{money(view.total)}</span></p>
               <p className="flex justify-between gap-2 font-medium">
                 {view.shown.kind === 'nothing'
                   ? <span>Closed: nothing is to be paid for this case</span>

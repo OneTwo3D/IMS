@@ -9,10 +9,9 @@ import { caseWorkFacts, type ReturnCaseContext } from '@/lib/domain/returns/list
 import { returnCaseLateReasons, returnCaseNextStep } from '@/lib/domain/returns/next-step'
 import { readRefundGrossFromLines } from '@/lib/domain/returns/refund-gross'
 import { readRefundPayment } from '@/lib/domain/returns/refund-payment'
-import { neverShippingLineIds, stageFactsOf, unstoppedQty, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
+import { neverShippingLineIds, stageFactsOf, payableQty, unstoppedQty, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
 import { businessDateYmd } from '@/lib/business-date'
 import { currencyMinorUnits } from '@/lib/domain/math/decimal'
-import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { RETURN_STATE_LANGUAGES, type ReturnStateCode, type ReturnStateLanguage } from '@/lib/domain/returns/state-text'
 
 export type ReturnCaseDetail = NonNullable<Awaited<ReturnType<typeof readReturnCaseDetail>>>
@@ -29,7 +28,7 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
       order: {
         select: {
           id: true, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true, erasedAt: true,
-          totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true, taxRatePercent: true, accountingInvoiceId: true,
+          totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true, taxRatePercent: true,
           shoppingLinks: { select: { id: true } },
           lines: { select: { id: true, sku: true, description: true, taxForeign: true, externalFeeItemId: true, wclcFeeKind: true } },
         },
@@ -122,9 +121,7 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
 
   const feeLines = row.order.lines.filter((line) => line.externalFeeItemId !== null || line.wclcFeeKind !== null)
 
-  const grossOfRefund = row.refunds.length === 0 ? new Map() : await readRefundGrossFromLines(
-    client, row.refunds.map((refund) => refund.id), await readPostedInvoiceTaxCodes(client as never, row.orderId, row.order.accountingInvoiceId),
-  )
+  const grossOfRefund = await readRefundGrossFromLines(client, row.refunds.map((refund) => refund.id))
   const payments = row.refunds.map((refund) => ({ refund, payment: readRefundPayment(refund, row.order, grossOfRefund.get(refund.id)) }))
   const shown = caseAmountShown(row.stage === 'CLOSED', money.total, payments.map(({ payment }) => payment.paidGrossForeign))
 
@@ -145,6 +142,12 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
   const refundable = active && !stageFacts.replaced && (unpaid.length > 0 || stageFacts.amountsOutstanding)
   /** Some returned units have not arrived and are not paid for: they can be paid before they do. */
   const goodsAwaited = unpaid.some((fact) => fact.route === 'RETURN' && fact.approvedQty.sub(fact.receivedQty).sub(fact.scrappedQty).sub(fact.notArrivedQty).gt(0))
+
+  // Nothing can be requested only because a stop is unconfirmed: no unit is payable, even paid before the goods arrive, and
+  // no amount is payable on its own (case-refund.ts).
+  const unitsPayable = stageFacts.lines.some((fact) => payableQty({ ...fact, payBeforeGoods: true }).gt(0))
+  const goodsOutstanding = stageFacts.lines.some((fact) => fact.route === 'RETURN' && fact.approvedQty.sub(fact.receivedQty).sub(fact.scrappedQty).sub(fact.notArrivedQty).gt(0))
+  const stopBlocksRefund = toStop.length > 0 && !unitsPayable && !(stageFacts.amountsOutstanding && !goodsOutstanding)
 
   const digits = currencyMinorUnits(row.order.currency)
   const today = businessDateYmd(context.now)
@@ -196,6 +199,7 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
     refundable,
     goodsAwaited,
     unstoppedUnits: toStop.reduce((sum, line) => sum + line.units, 0),
+    stopBlocksRefund,
     today,
     refunds: payments.map(({ refund, payment }) => {
       const gross = payment.paid ? payment.paidGrossForeign : grossOfRefund.get(refund.id) ?? null

@@ -20,6 +20,8 @@ type Client = Pick<typeof db, '$transaction'>
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 } as const
 
+const CHANGED_SINCE_LOADED = 'these units changed since the page was loaded: reload the page and check before confirming'
+
 /** Is it on record that the warehouse will not send this order? Asked under the order lock. */
 async function warehouseWillNotShip(tx: Tx, orderId: string): Promise<boolean> {
   if (await tx.shipment.count({ where: { orderId, status: { not: 'SHIPPED' } } }) > 0) return false
@@ -93,10 +95,11 @@ export async function autoConfirmStoppedCases(client: typeof db = db, now: Date 
 /**
  * A person says the warehouse will not send these units. `caseLineIds` absent: every line of the case still to be stopped.
  * `lines` confirms some units of a line: `units` more than are confirmed or refunded now, at most what is left to stop.
- * With `requestId`, asking the same again (a lost answer, a double press) confirms nothing more.
+ * `shown` is what was left to stop when the person looked: when that has changed, nothing is confirmed.
+ * With `requestId`, asking the same again (a lost answer, a double press) confirms nothing more, and asking something else is refused.
  */
 export async function confirmStopped(
-  input: { caseId: string; caseLineIds?: readonly string[]; lines?: ReadonlyArray<{ caseLineId: string; units: number }>; requestId?: string; actorId: string | null },
+  input: { caseId: string; caseLineIds?: readonly string[]; lines?: ReadonlyArray<{ caseLineId: string; units: number; shown: number }>; requestId?: string; actorId: string | null },
   now: Date,
   client: Client = db,
 ): Promise<DerivedStage> {
@@ -106,9 +109,12 @@ export async function confirmStopped(
     await lockSalesOrder(tx, located.orderId)
     const found = await tx.returnCase.findUniqueOrThrow({ where: { id: input.caseId }, select: { decidedAt: true, rejectedAt: true, withdrawnAt: true } })
     if (!found.decidedAt || found.rejectedAt || found.withdrawnAt) throw new ReturnCaseError('not_stoppable', 'this case has no units waiting to be stopped')
+    const asked = JSON.stringify([[...(input.caseLineIds ?? [])].sort(), (input.lines ?? []).map((line) => [line.caseLineId, line.units]).sort()])
     if (input.requestId) {
-      const events = await tx.returnCaseEvent.findMany({ where: { caseId: input.caseId, code: 'stop_confirmed' }, select: { data: true, toStage: true } })
-      if (events.some((event) => (event.data as { requestId?: string } | null)?.requestId === input.requestId)) {
+      const events = await tx.returnCaseEvent.findMany({ where: { caseId: input.caseId, code: 'stop_confirmed' }, select: { data: true } })
+      const before = events.map((event) => event.data as { requestId?: string; asked?: string } | null).find((data) => data?.requestId === input.requestId)
+      if (before) {
+        if (before.asked !== asked) throw new ReturnCaseError('idempotency_conflict', 'this retry key was used for a different confirmation')
         const now = await tx.returnCase.findUniqueOrThrow({ where: { id: input.caseId }, select: { stage: true, outcome: true } })
         return { stage: now.stage, outcome: now.outcome }
       }
@@ -116,7 +122,7 @@ export async function confirmStopped(
     const all = await linesToStop(tx, input.caseId)
     const named = input.lines ? input.lines.map((line) => line.caseLineId) : input.caseLineIds
     if (input.lines && (new Set(named).size !== input.lines.length || input.lines.some((line) => !all.some((each) => each.id === line.caseLineId)))) {
-      throw new ReturnCaseError('not_stoppable', 'these units are no longer waiting to be stopped: check the case before confirming')
+      throw new ReturnCaseError('not_stoppable', CHANGED_SINCE_LOADED)
     }
     const lines = (named ? all.filter((line) => named.includes(line.id)) : all).map((line) => {
       const approved = toDecimal(line.approvedQty ?? 0)
@@ -125,6 +131,7 @@ export async function confirmStopped(
       const refunded = line.refundLines.reduce((sum, row) => sum.add(toDecimal(row.qty ?? 0)), coverOf(line.returnCase.order.refunds)
         .filter((part) => part.caseLineId === line.id).reduce((sum, part) => sum.add(toDecimal(part.qty)), toDecimal(0)))
       const settled = refunded.gt(line.stoppedQty) ? refunded : toDecimal(line.stoppedQty)
+      if (!approved.sub(settled).equals(asked.shown)) throw new ReturnCaseError('not_stoppable', CHANGED_SINCE_LOADED)
       if (!Number.isInteger(asked.units) || asked.units <= 0 || toDecimal(asked.units).gt(approved.sub(settled))) {
         throw new ReturnCaseError('not_stoppable', `enter how many will not be sent, from 1 to ${approved.sub(settled).toFixed()}`)
       }
@@ -148,7 +155,7 @@ export async function confirmStopped(
       actorId: input.actorId,
       data: {
         lines: lines.map((line) => ({ caseLineId: line.id, qty: line.confirmed.toFixed() })),
-        ...(input.requestId ? { requestId: input.requestId } : {}),
+        ...(input.requestId ? { requestId: input.requestId, asked } : {}),
       },
     })
   }, TX_OPTIONS)

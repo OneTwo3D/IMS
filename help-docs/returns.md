@@ -63,6 +63,8 @@ If the order is cancelled or its lines are changed, its cases move to the stage 
 
 IMS cannot tell whether the warehouse still sends a unit, so a person has to confirm it. After an approval with **Do not send**, the case shows **Stop before they ship** with the units of each line. Ask the warehouse, or check that the parcel has not left, then enter how many will not be sent and press **Confirm stopped**. You can confirm some now and the rest later.
 
+If what is left to stop has changed since the page was loaded, nothing is confirmed: reload the page and check. While nothing can be refunded only because units are unconfirmed, the case says so instead of offering **Request refund**.
+
 The order stays on hold until a refund takes the units off it. Where no warehouse system is connected, IMS may confirm the units itself at approval.
 
 ## Refunding the customer
@@ -71,9 +73,9 @@ Like the rest of the section, this is not switched on yet.
 
 ### Request the refund
 
-Press **Request refund**. The form shows what is payable now: each row with its units or what the money is for, its amount without VAT and the most it can be. You can lower an amount or **Leave out** a row, and put it back. The order discount and the total are shown in the order currency. IMS works out every figure; where a request is not possible, or needs care, the form says why.
+Press **Request refund**. The form shows what is payable now: each row with its units or what the money is for, its amount without VAT and the most it can be. You can lower an amount or **Leave out** a row, and put it back. Goodwill that is not for a particular item is left out as a whole, and can be requested later. The order discount, the total without VAT and the figure to pay with VAT are shown in the order currency. IMS works out every figure; where a request is not possible, or needs care, the form says why.
 
-- VAT is added to these amounts where the order has it. The figure to pay, with VAT, is shown once the refund is requested.
+- VAT is added to the amounts where they have it. The figure with VAT comes from the rates at the time of the request and does not change if a tax rate is edited later.
 - Units coming back are payable once they are booked in. To pay before that, tick **Pay before the goods arrive** and give the reason.
 - Units still to be stopped are payable once they are confirmed.
 - If the case or the order changed while the form was open, nothing is requested: check the new figures and press the button again.
@@ -84,6 +86,8 @@ Press **Request refund**. The form shows what is payable now: each row with its 
 ### Pay it, then record it
 
 The case shows **To pay** with the amount, the date it was requested, and when it counts as late. A person pays the customer: in WooCommerce for a shop order, otherwise the way the customer paid. IMS sends no money and writes nothing in the shop. If the shop refund also appears under **Sync > Exceptions**, confirm there that it settles this refund.
+
+Requesting, marking as paid and withdrawing need a recent sign-in: IMS asks for your password if yours is older than 15 minutes, and keeps what you typed.
 
 Then enter the day it was paid (not in the future and not before the request) and the payment reference, and press **Mark as paid**. Fill in the amount with VAT only if what was paid is different: the refund and its credit note then take the paid amount, and the units stay as they are. The credit note is made at this point, and the case closes if nothing else is owed or awaited.
 
