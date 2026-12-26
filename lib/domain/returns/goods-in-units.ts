@@ -56,8 +56,6 @@ export type OrderUnits = {
   oldByProduct: ReadonlyMap<string, Decimal>
   /** Which shipments the old refunds say their units came from, per (shipment, product). */
   oldByShipment: ReadonlyMap<string, Decimal>
-  /** The unit costs the old routes' restocks entered stock at: per (order line, product), or per product where no line is named. */
-  oldCosts: ReadonlyMap<string, ReadonlyArray<{ unitCostBase: Decimal; qty: Decimal }>>
 }
 
 export const unitKey = (a: string, b: string): string => `${a}|${b}`
@@ -158,7 +156,7 @@ async function readOldRouteUnits(
   tx: Prisma.TransactionClient,
   order: { id: string; status: string },
   lines: OrderUnits['lines'],
-): Promise<Pick<OrderUnits, 'oldByLine' | 'oldByProduct' | 'oldByShipment' | 'oldCosts'>> {
+): Promise<Pick<OrderUnits, 'oldByLine' | 'oldByProduct' | 'oldByShipment'>> {
   const oldByLine = new Map<string, Decimal>()
   const oldByProduct = new Map<string, Decimal>()
   const oldByShipment = new Map<string, Decimal>()
@@ -178,35 +176,12 @@ async function readOldRouteUnits(
     const orderLineId = refundLineId ? orderLineOfRefundLine.get(refundLineId) : null
     if (orderLineId) add(oldByLine, unitKey(orderLineId, productId), qty)
   }
-  const inbox = await tx.wmsReturnsInbox.findMany({ where: { orderId: order.id }, select: { id: true } })
-  const restocks = await tx.stockMovement.findMany({
-    where: {
-      type: 'RETURN_INBOUND',
-      OR: [
-        { referenceType: 'SalesOrderRefund', referenceId: { in: refunds.map((refund) => refund.id) } },
-        { referenceType: 'WmsReturnsInbox', referenceId: { in: inbox.map((row) => row.id) } },
-      ],
-    },
-    select: { id: true, productId: true, qty: true, referenceType: true, referenceId: true, idempotencyKey: true },
+  const movements = await tx.stockMovement.findMany({
+    where: { type: 'RETURN_INBOUND', referenceType: 'SalesOrderRefund', referenceId: { in: refunds.map((refund) => refund.id) } },
+    select: { productId: true, qty: true, referenceId: true, idempotencyKey: true },
   })
-  const movements = restocks.filter((movement) => movement.referenceType === 'SalesOrderRefund')
   const refundLineOf = (movement: { idempotencyKey: string | null }) => movement.idempotencyKey?.match(/:line:([^:]+):/)?.[1]
   for (const movement of movements) attribute(refundLineOf(movement), movement.productId, toDecimal(movement.qty))
-
-  const oldCosts = new Map<string, Array<{ unitCostBase: Decimal; qty: Decimal }>>()
-  const restockById = new Map(restocks.map((movement) => [movement.id, movement]))
-  const layers = await tx.costLayer.findMany({
-    where: { returnMovementId: { in: restocks.map((movement) => movement.id) } },
-    select: { returnMovementId: true, receivedQty: true, unitCostBase: true },
-    orderBy: [{ createdSeq: 'asc' }],
-  })
-  for (const layer of layers) {
-    const movement = restockById.get(layer.returnMovementId!)!
-    const refundLineId = movement.referenceType === 'SalesOrderRefund' ? refundLineOf(movement) : undefined
-    const orderLineId = refundLineId ? orderLineOfRefundLine.get(refundLineId) : null
-    const key = orderLineId ? unitKey(orderLineId, movement.productId) : movement.productId
-    oldCosts.set(key, [...(oldCosts.get(key) ?? []), { unitCostBase: toDecimal(layer.unitCostBase), qty: toDecimal(layer.receivedQty) }])
-  }
 
   const moved = new Set(movements.map((movement) => movement.referenceId))
   for (const refund of refunds) {
@@ -236,7 +211,7 @@ async function readOldRouteUnits(
       }
     }
   }
-  return { oldByLine, oldByProduct, oldByShipment, oldCosts }
+  return { oldByLine, oldByProduct, oldByShipment }
 }
 
 const total = (rows: ReadonlyArray<{ qty: Decimal | string }>): Decimal => rows.reduce((sum, row) => sum.add(toDecimal(row.qty)), ZERO)
@@ -292,26 +267,13 @@ export function pickReturnUnits(
   let skip = attributed(key).add(smaller(share, atLeastZero(lineFree.sub(qty))))
   const named = new Map(units.oldByShipment)
   const fromNamed = (entry: DispatchedUnits) => (entry.shipmentId ? named.get(unitKey(entry.shipmentId, productId)) ?? ZERO : ZERO)
-  const drop = (i: number, qtyGone: Decimal): Decimal => {
+  const drop = (i: number, qtyGone: Decimal) => {
     const take = smaller(smaller(qtyGone, left[i]), skip)
-    if (!take.gt(0)) return ZERO
+    if (!take.gt(0)) return
     left[i] = left[i].sub(take)
     skip = skip.sub(take)
     const shipmentId = sent[i]!.shipmentId
     if (shipmentId) named.set(unitKey(shipmentId, productId), atLeastZero(fromNamed(sent[i]!).sub(take)))
-    return take
-  }
-  // First the units whose cost an old restock is known to have entered stock at, so that no dispatched cost is brought
-  // back twice; then, for the rest of the count, the shipments the refunds name, and then the first sent.
-  for (const gone of [...(units.oldCosts.get(key) ?? []), ...(units.oldCosts.get(productId) ?? [])]) {
-    let remaining = gone.qty
-    for (const namedOnly of [true, false]) {
-      sent.forEach((entry, i) => {
-        if (entry.unitCostBase === null || !entry.unitCostBase.eq(gone.unitCostBase)) return
-        if (namedOnly && !fromNamed(entry).gt(0)) return
-        remaining = remaining.sub(drop(i, namedOnly ? smaller(remaining, fromNamed(entry)) : remaining))
-      })
-    }
   }
   sent.forEach((entry, i) => { drop(i, fromNamed(entry)) })
   sent.forEach((_, i) => { drop(i, left[i]!) })
