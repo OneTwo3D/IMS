@@ -736,6 +736,8 @@ test('a shop refund of nothing opens no question and blocks nothing', { skip }, 
     const { caseId, refundId } = await requested(w)
     await shop.deliver(shopRefund(wcId(), 0))
     assert.deepEqual(await readPayments(w, caseId), [])
+    // While the refund is still to be made in the shop it is held like any other shop refund, but nothing is asked on the case.
+    assert.equal((await parks(w)).length, 1)
     await markPaid(w, caseId, refundId, { paidIn: 'BANK' })
     assert.equal((await refundRow(w, refundId)).paymentState, 'SETTLED')
   }))

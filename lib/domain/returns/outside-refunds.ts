@@ -52,7 +52,7 @@ async function readClaims(tx: Tx, orderId: string, options: { exceptRefundId?: s
   const order = await tx.salesOrder.findUniqueOrThrow({
     where: { id: orderId },
     select: {
-      shippingForeign: true, fxRateToBase: true,
+      shippingForeign: true, fxRateToBase: true, totalBase: true, taxBase: true,
       lines: { select: { id: true, qty: true, totalForeign: true } },
       refunds: {
         where: { deletedAt: null, ...(exceptRefundId ? { id: { not: exceptRefundId } } : {}) },
@@ -91,6 +91,13 @@ async function readClaims(tx: Tx, orderId: string, options: { exceptRefundId?: s
 
 type Claims = NonNullable<Awaited<ReturnType<typeof readClaims>>>
 
+/** Item prices are before the order discount, which is off the items and not the shipping: the part of a price that was paid. */
+function paidShare(claims: Claims, netOrderTotal: number): number {
+  const listed = [...claims.orderLines.values()].reduce((sum, line) => sum + number(line.totalForeign), 0)
+  const paid = netOrderTotal * (number(claims.order.fxRateToBase) || 1) - number(claims.order.shippingForeign)
+  return listed > 0 ? Math.min(1, Math.max(0, paid / listed)) : 1
+}
+
 /** The cases whose claims these refund rows would eat into, and whether it is the money over the whole order. */
 function overlaps(claims: Claims, rows: readonly BesideRow[], stillRefundableBase: number): Claims['cases'] {
   const fx = number(claims.order.fxRateToBase) || 1
@@ -126,7 +133,9 @@ function overlaps(claims: Claims, rows: readonly BesideRow[], stillRefundableBas
     if (shipping > number(claims.order.shippingForeign) - paid - claimed + 0.005) for (const entry of claimants) found.add(entry.id)
   }
   // The order as a whole: what is left must still cover what the cases owe.
-  const claimedAll = claims.cases.reduce((sum, entry) => sum + entry.units.reduce((s, unit) => s + unit.money, 0) + entry.owedAmounts.reduce((s, amount) => s + number(amount.agreedNet), 0), 0)
+  // Here the refund is net of the order discount (its discount row), so the claims are too.
+  const share = paidShare(claims, refundLimits(claims.order, []).netOrderTotal)
+  const claimedAll = claims.cases.reduce((sum, entry) => sum + entry.units.reduce((s, unit) => s + unit.money * (unit.discountable ? share : 1), 0) + entry.owedAmounts.reduce((s, amount) => s + number(amount.agreedNet), 0), 0)
   const total = rows.reduce((sum, row) => sum + row.totalBase, 0)
   if (claimedAll > 0 && total > stillRefundableBase - claimedAll / fx + 0.005) {
     for (const entry of claims.cases) if (entry.units.length > 0 || entry.owedAmounts.length > 0) found.add(entry.id)
@@ -194,9 +203,8 @@ export async function assertCasesWithinOrderMoney(tx: Tx, orderId: string, caseI
   // Shipping is never paid beyond what is left of it (case-refund.ts), so no more than that is claimed by it.
   const shippingLeft = Math.max(0, number(claims.order.shippingForeign) - sum(claims.prior.filter((row) => row.lineKind === 'shipping').map((row) => number(row.totalForeign))))
   const shipping = Math.min(shippingLeft, sum(amounts.filter((amount) => amount.kind === 'SHIPPING').map((amount) => number(amount.agreedNet))))
-  // Item prices are before the order discount; stated money is what is paid.
-  const listed = sum([...claims.orderLines.values()].map((line) => number(line.totalForeign))) + number(claims.order.shippingForeign)
-  const share = listed > 0 ? Math.min(1, (limits.netOrderTotal * fx) / listed) : 1
+  // Stated money is what is paid; a listed price is not.
+  const share = paidShare(claims, limits.netOrderTotal)
   const stated = sum(items.filter((unit) => !unit.discountable).map((unit) => unit.money)) + shipping + sum(amounts.filter((amount) => amount.kind !== 'SHIPPING').map((amount) => number(amount.agreedNet)))
   const left = limits.stillRefundable * fx
   if (exceeds(stated, sum(items.filter((unit) => unit.discountable).map((unit) => unit.money)) * share, left)) refuse(`Only ${shown(left)} is left to refund on this order.`)

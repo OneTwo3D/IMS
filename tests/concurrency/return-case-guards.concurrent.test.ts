@@ -201,3 +201,102 @@ test('a stop stores only the units confirmed: with less room on the line the cas
     }
   })
 })
+
+/** A refund as the order page makes it: the server cuts the line amounts and takes the order discount off (app/actions/sales.ts). */
+const fromOrderPage = async (w: CaseRefundWorld, qty: number) => {
+  const { accountingSettings } = await import('./shop-refund-fixtures')
+  return w.rig.createSalesOrderRefund(w.db, {
+    orderId: w.s.orderId, lines: [{ lineId: w.lines[0]!, productId: w.s.productId, description: 'page', qty, totalBase: qty * 10 }], reason: 'Customer refund',
+    creditNotePrefix: `P${randomUUID().slice(0, 6)}-`, deriveSaleLineNetsFromStoredBalance: true, accountingSettings, activeAccountingConnector: 'xero',
+  })
+}
+
+test('on a discounted order a claim counts at what was paid: the rest can be refunded, more cannot', { skip }, async () => {
+  // 5 units of 10 with 25 off the order: 25 paid, 5 a unit.
+  await withCaseRefunds({ ...one, discount: 25 }, async (w) => {
+    await w.batch()
+    await request(w, 3)
+    const made = await fromOrderPage(w, 2)
+    assert.equal(made.success, true, made.success ? '' : made.error)
+    assert.equal((await w.refunds()).length, 1)
+  })
+  // Goodwill of 20 is money as paid: 5 of the 25 are left, and 2 units come to 10.
+  await withCaseRefunds({ ...one, discount: 25 }, async (w) => {
+    await w.batch()
+    await request(w, 0, goodwill(20))
+    const refused = await fromOrderPage(w, 2)
+    assert.equal(refused.success, false)
+    assert.match(refused.success ? '' : refused.error, /already claims some of these units or this money/)
+    assert.equal((await w.refunds()).length, 0)
+  })
+  // 3 units (15) and goodwill 6 claim 21 of 25: 1 unit (5) is free as a unit, not as money.
+  await withCaseRefunds({ ...one, discount: 25 }, async (w) => {
+    await w.batch()
+    await request(w, 3)
+    await request(w, 0, goodwill(6))
+    const refused = await fromOrderPage(w, 1)
+    assert.equal(refused.success, false)
+    assert.equal((await w.refunds()).length, 0)
+  })
+})
+
+test('the order discount is taken off the items only, not off the shipping', { skip }, async () => {
+  // Items 50 less 25, shipping 10: 3 units are 15 of 35, so 20 is left for goodwill.
+  await withCaseRefunds({ ...one, discount: 25, shipping: 10 }, async (w) => {
+    await w.batch()
+    await request(w, 3)
+    await assert.rejects(() => request(w, 0, goodwill(20.5)), /is left to refund on this order/)
+    await request(w, 0, goodwill(20))
+  })
+})
+
+test('a VAT rate changed between showing and requesting refuses what was shown', { skip }, async () => {
+  await withCaseRefunds({ ...one, vat: 0.2 }, async (w) => {
+    await w.batch()
+    const caseId = await request(w, 0, goodwill(10))
+    const { approveReturnCase } = await import('@/lib/domain/returns/service')
+    await approveReturnCase(caseId, { actorId: null }, new Date(), w.db)
+    const { previewCaseRefund, proposalVersion, CHANGED_SINCE_SHOWN } = await import('@/lib/domain/returns/case-refund')
+    const shown = await previewCaseRefund(caseId)
+    const { taxRateId } = await w.db.salesOrderLine.findUniqueOrThrow({ where: { id: w.lines[0]! }, select: { taxRateId: true } })
+    await w.db.taxRate.update({ where: { id: taxRateId! }, data: { rate: 0.25 } })
+    const now = await previewCaseRefund(caseId)
+    assert.deepEqual([shown.totalForeign, shown.grossForeign, now.totalForeign, now.grossForeign], [10, '12.00', 10, '12.50'])
+    assert.notEqual(proposalVersion(shown), proposalVersion(now))
+    await assert.rejects(() => w.request(caseId, { expected: proposalVersion(shown) }), new RegExp(CHANGED_SINCE_SHOWN.replace(/\./g, '\\.')))
+    assert.equal((await w.refunds()).length, 0)
+    // Back at the rate that was shown, the same request goes through.
+    await w.db.taxRate.update({ where: { id: taxRateId! }, data: { rate: 0.2 } })
+    await w.request(caseId, { expected: proposalVersion(shown) })
+    assert.equal((await w.refunds()).length, 1)
+  })
+})
+
+test('case refunds with VAT are rounded together: 8.42, 8.42, 8.42 and 24.74 ask 60.00 in all', { skip }, async () => {
+  await withCaseRefunds({ ...one, vat: 0.2 }, async (w) => {
+    await w.batch()
+    // All of it sent: the last of the four gives back the rest of the order.
+    await w.ship([5])
+    await w.batch()
+    const { approveReturnCase } = await import('@/lib/domain/returns/service')
+    const { previewCaseRefund } = await import('@/lib/domain/returns/case-refund')
+    const { readCaseRefundGross } = await import('@/lib/domain/sales/shop-refund-tasks')
+    const ids: string[] = []
+    for (const value of [8.42, 8.42, 8.42, 24.74]) {
+      const id = await request(w, 0, goodwill(value))
+      await approveReturnCase(id, { actorId: null }, new Date(), w.db)
+      ids.push(id)
+    }
+    const shown: Array<string | null> = []
+    const made: string[] = []
+    for (const id of ids) {
+      shown.push((await previewCaseRefund(id)).grossForeign)
+      made.push((await w.request(id)).refundId)
+      await w.post()
+    }
+    const asked = await readCaseRefundGross(w.db as never, made)
+    const figures = made.map((id) => asked.get(id)!.toFixed(2))
+    assert.deepEqual(figures, ['10.10', '10.11', '10.10', '29.69'])
+    assert.deepEqual(shown, figures)
+  })
+})

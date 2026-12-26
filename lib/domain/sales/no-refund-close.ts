@@ -20,6 +20,8 @@ export type NoRefundCloseFacts = {
   refundStatus: string
   /** An EU withdrawal request holds the order and is not approved. */
   withdrawalUndecided: boolean
+  /** A return case put the order on hold (lib/domain/returns/return-hold.ts). */
+  returnCaseHold: boolean
   /** `isInvoiceGoneDeferral` of the order's deferral columns. */
   invoiceGone: boolean
   /** The order's warehouse push link, if any (state and whether the warehouse holds an order for it). */
@@ -125,7 +127,9 @@ export function assessNoRefundClose(facts: NoRefundCloseFacts): NoRefundCloseAss
     return {
       eligible: false,
       reason: facts.status === 'ON_HOLD'
-        ? 'This order is on hold. Release the hold first, then close it.'
+        ? facts.returnCaseHold
+          ? 'This order is on hold for a return case. Withdraw the return case on its case page, which releases the hold, then close it.'
+          : 'This order is on hold. Release the hold first, then close it.'
         : `This order is ${facts.status}; only a partly shipped order that is still being fulfilled can be closed without a refund.`,
     }
   }

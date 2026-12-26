@@ -59,7 +59,7 @@ The case page shows the next step, the items, the units still to be stopped, the
 
 **Copy instructions** puts the return instructions on the clipboard in English, German, French or Spanish, when the case is waiting for goods.
 
-If the order is cancelled or its lines are changed, its cases move to the stage that now applies and the timeline says why. An order that a case holds cannot be closed without a refund (it is on hold): the case has to end first.
+If the order is cancelled or its lines are changed, its cases move to the stage that now applies and the timeline says why. An order that a case holds cannot be closed without a refund (it is on hold): the case has to be withdrawn or end first.
 
 ## Stopping units before they ship
 
@@ -114,7 +114,7 @@ Otherwise nothing is booked, the case shows the question, and the refund is also
 | **Only 18.00 was paid** (the request is recorded as paid with more) | The record was wrong. The WooCommerce refund is attached and nothing is booked; correct the credit note and the payment in the accounting system by the difference shown. |
 | **This is a separate refund** | The WooCommerce refund is recorded on its own. The case's request keeps waiting. If it takes units or money the case claims, the case asks about that. |
 
-If a request is recorded as paid with more than WooCommerce paid, do not record a separate refund unless the money really was paid a second time: the page asks you to tick that first. A WooCommerce refund of 0.00 never asks a question. A row that IMS is still reading, or whose amount it cannot read, is shown without answers: retry it under **Sync > Exceptions**.
+If a request is recorded as paid with more than WooCommerce paid, do not record a separate refund unless the money really was paid a second time: the page asks you to tick that first. A WooCommerce refund of 0.00 never asks a question on a case; while a refund asked for is still to be made in WooCommerce it can be held under **Sync > Exceptions**, like any other WooCommerce refund. A row that IMS is still reading, or whose amount it cannot read, is shown without answers: retry it under **Sync > Exceptions**.
 
 With more than one waiting request, pick the request first. More than was requested is accepted up to what the lines of the request can still refund; beyond that IMS refuses and the question stays. Store credit is not money paid back and pays no request.
 
