@@ -96,6 +96,8 @@ export type ReturnCreditNoteComputation = {
   suppressedForeign: number
   /** Units are over-billed on more than one bill, so no draft was worked out. */
   severalBills?: boolean
+  /** With a hand-entered credit note on the order: units returned earlier that no return credit records, so may still be owed. */
+  earlierUnitsUnpaid?: boolean
 }
 
 const EPSILON = 0.0001
@@ -113,6 +115,9 @@ const EPSILON = 0.0001
  * an over-billed line — mirroring the manual single-bill credit-note model. The
  * top-up nets against prior RETURN credits only; the bill's gross (across ALL
  * credit notes) is the hard over-credit cap.
+ *
+ * A HAND-ENTERED credit note records no units, so nobody can tell what it paid for. With one on the order, the draft is for the
+ * current return only, up to that return's quantity: earlier units are never topped up, only reported (`earlierUnitsUnpaid`).
  */
 export function computeReturnCreditNoteDraft(input: {
   poLines: ReturnCreditNotePoLine[]
@@ -124,8 +129,10 @@ export function computeReturnCreditNoteDraft(input: {
   coveredUnits?: ReadonlyMap<string, number> | null
   /** The units the earlier return credits that do record them cover, whether or not all of them do. */
   knownCreditedUnits?: ReadonlyMap<string, number>
-  /** The order lines of the return being credited. */
-  currentLineIds?: ReadonlySet<string>
+  /** The units of each order line in the return being credited. */
+  currentReturnUnits?: ReadonlyMap<string, number>
+  /** The order has a credit note that no return drafted (draft or posted). */
+  hasHandEnteredCredit?: boolean
 }): ReturnCreditNoteComputation {
   if (input.bills.length === 0) return { draft: null, suppressedForeign: 0 }
 
@@ -165,7 +172,10 @@ export function computeReturnCreditNoteDraft(input: {
    * receipt), this credit is for exactly the returned, over-billed units not yet paid for, line by line, at the price they were billed at.
    * Nothing is subtracted in money, so what was credited for one line never comes off another.
    */
-  const byUnits = !!input.coveredUnits && over.every((l) => l.overBilledQty.lte(l.creditable))
+  const thisReturnOnly = !!input.hasHandEnteredCredit && !!input.currentReturnUnits
+  const byUnits = !thisReturnOnly && !!input.coveredUnits && over.every((l) => l.overBilledQty.lte(l.creditable))
+  // In both of these the money is exactly the units chosen, and nothing is subtracted from it.
+  const moneyIsUnits = byUnits || thisReturnOnly
   const newUnits: Record<string, string> = {}
   if (input.coveredUnits) {
     for (const l of over) {
@@ -174,7 +184,16 @@ export function computeReturnCreditNoteDraft(input: {
     }
   }
 
+  let earlierUnitsUnpaid = false
   let chosen = over.flatMap((l) => {
+    if (thisReturnOnly) {
+      const owed = l.overBilledQty.gt(l.creditable) ? l.creditable : l.overBilledQty
+      const unpaid = subtractMoney(owed, input.knownCreditedUnits?.get(l.poLineId) ?? 0)
+      const returned = toDecimal(input.currentReturnUnits!.get(l.poLineId) ?? 0)
+      const qty = returned.gt(unpaid) ? unpaid : returned
+      if (subtractMoney(unpaid, qty.gt(0) ? qty : 0).gt(EPSILON)) earlierUnitsUnpaid = true
+      return qty.gt(0) ? [{ ...l, qty }] : []
+    }
     if (byUnits) return newUnits[l.poLineId] ? [{ ...l, qty: toDecimal(newUnits[l.poLineId]!) }] : []
     // Otherwise: the whole over-billed value, less the earlier return credits (below). A unit already paid for by a credit still counts
     // here after it has been billed again, or that credit's money would come off other lines.
@@ -184,12 +203,17 @@ export function computeReturnCreditNoteDraft(input: {
   })
   // By units, a line this return did not touch (still unpaid from an earlier one) joins only on the same bill, so it cannot stop
   // this return's own credit.
-  if (byUnits && input.currentLineIds) {
-    const current = chosen.filter((l) => input.currentLineIds!.has(l.poLineId))
+  if (byUnits && input.currentReturnUnits) {
+    const current = chosen.filter((l) => input.currentReturnUnits!.has(l.poLineId))
     const bills = new Set(current.flatMap((l) => [...l.billed.billIds]))
-    if (bills.size > 0) chosen = chosen.filter((l) => input.currentLineIds!.has(l.poLineId) || [...l.billed.billIds].every((id) => bills.has(id)))
+    if (bills.size > 0) chosen = chosen.filter((l) => input.currentReturnUnits!.has(l.poLineId) || [...l.billed.billIds].every((id) => bills.has(id)))
     for (const poLineId of Object.keys(newUnits)) if (!chosen.some((l) => l.poLineId === poLineId)) delete newUnits[poLineId]
   }
+  if (thisReturnOnly) {
+    for (const poLineId of Object.keys(newUnits)) delete newUnits[poLineId]
+    for (const l of chosen) newUnits[l.poLineId] = roundQuantity(l.qty, 4).toString()
+  }
+  const report = earlierUnitsUnpaid ? { earlierUnitsUnpaid } : {}
 
   let overBilledNetForeign = toDecimal(0)
   const contributingBillIds = new Set<string>()
@@ -197,15 +221,15 @@ export function computeReturnCreditNoteDraft(input: {
     overBilledNetForeign = addMoney(overBilledNetForeign, multiplyMoney(l.qty, l.avgNetUnitForeign))
     for (const billId of l.billed.billIds) contributingBillIds.add(billId)
   }
-  if (overBilledNetForeign.lte(EPSILON)) return { draft: null, suppressedForeign: 0 }
+  if (overBilledNetForeign.lte(EPSILON)) return { draft: null, suppressedForeign: 0, ...report }
 
   // Only auto-create when a SINGLE bill billed the over-billed goods. Spreading
   // a credit across multiple bills with potentially different tax rates and FX
   // rates can't be done correctly from a PO-level average, so multi-bill cases
   // fall back to manual handling (the caller logs a warning).
-  if (contributingBillIds.size !== 1) return { draft: null, suppressedForeign: 0, severalBills: contributingBillIds.size > 1 }
+  if (contributingBillIds.size !== 1) return { draft: null, suppressedForeign: 0, severalBills: contributingBillIds.size > 1, ...report }
   const targetBill = input.bills.find((b) => contributingBillIds.has(b.invoiceId))
-  if (!targetBill) return { draft: null, suppressedForeign: 0 }
+  if (!targetBill) return { draft: null, suppressedForeign: 0, ...report }
 
   // Gross up the net over-billed value by the bill's gross/net ratio so the
   // credit is tax-inclusive like the bill it offsets. A zero net subtotal (no
@@ -219,7 +243,7 @@ export function computeReturnCreditNoteDraft(input: {
   // credit this bill should carry, and the amount to record now tops that up over prior RETURN credits only. Manual allowances
   // never reduce what the return warrants. Either way it is capped at the bill's own total.
   const targetCumulative = overBilledGrossForeign.gt(grossTotal) ? grossTotal : overBilledGrossForeign
-  let incremental = byUnits ? targetCumulative : subtractMoney(targetCumulative, targetBill.alreadyReturnCreditedForeign)
+  let incremental = moneyIsUnits ? targetCumulative : subtractMoney(targetCumulative, targetBill.alreadyReturnCreditedForeign)
   // The credit that pays for the last units of a bill takes exactly what is left of it, so rounded parts add up to the whole.
   const paysOffBill = byUnits && targetBill.lines.every((line) => {
     const billed = line.poLineId ? billedByLine.get(line.poLineId) : undefined
@@ -227,7 +251,7 @@ export function computeReturnCreditNoteDraft(input: {
       && addMoney(input.coveredUnits!.get(line.poLineId!) ?? 0, newUnits[line.poLineId!] ?? 0).gte(billed.qty)
   })
   if (paysOffBill) incremental = subtractMoney(grossTotal, targetBill.alreadyReturnCreditedForeign)
-  if (incremental.lte(EPSILON)) return { draft: null, suppressedForeign: 0 }
+  if (incremental.lte(EPSILON)) return { draft: null, suppressedForeign: 0, ...report }
 
   const roundedIncremental = roundQuantity(incremental, 4)
 
@@ -237,12 +261,12 @@ export function computeReturnCreditNoteDraft(input: {
   // suppressed so finance can raise it elsewhere rather than it vanishing.
   const capacity = subtractMoney(grossTotal, targetBill.alreadyCreditedForeign)
   if (capacity.lte(EPSILON)) {
-    return { draft: null, suppressedForeign: roundedIncremental.toNumber() }
+    return { draft: null, suppressedForeign: roundedIncremental.toNumber(), ...report }
   }
   const roundedCapacity = roundQuantity(capacity, 4)
   const finalForeign = roundedIncremental.gt(roundedCapacity) ? roundedCapacity : roundedIncremental
   const suppressedForeign = roundQuantity(subtractMoney(roundedIncremental, finalForeign), 4).toNumber()
-  if (finalForeign.lte(EPSILON)) return { draft: null, suppressedForeign }
+  if (finalForeign.lte(EPSILON)) return { draft: null, suppressedForeign, ...report }
 
   const amountForeign = finalForeign.toNumber()
   const fxRateToBase = toDecimal(targetBill.fxRateToBase).toNumber()
@@ -253,8 +277,9 @@ export function computeReturnCreditNoteDraft(input: {
     draft: {
       invoiceId: targetBill.invoiceId, amountForeign, amountBase, fxRateToBase,
       // Only a credit whose money is exactly its units may record them.
-      ...(byUnits && suppressedForeign === 0 ? { returnedUnits: newUnits } : {}),
+      ...(moneyIsUnits && input.coveredUnits && suppressedForeign === 0 ? { returnedUnits: newUnits } : {}),
     },
     suppressedForeign,
+    ...report,
   }
 }

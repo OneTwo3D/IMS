@@ -99,7 +99,9 @@ export async function convertReplacementToCreditInTx(tx: Prisma.TransactionClien
   await applyStatusAfterSupplierReturn(tx, poId, po.status)
   await receiveCompletedFreightForGoodsOrders(tx, [poId])
 
-  const credit = await draftReturnCredit(tx, { po, returnRef: purchaseReturn.reference, reason: purchaseReturn.reason ?? '', userId: input.userId })
+  const credit = await draftReturnCredit(tx, { po, returnRef: purchaseReturn.reference, reason: purchaseReturn.reason ?? '', userId: input.userId,
+    returnUnits: new Map([...openByLine].map(([poLineId, qty]) => [poLineId, qty.toNumber()])),
+  })
   // As after a return: what each line holds as billed and received has changed, so an order the per-event rates manage is re-matched.
   const billFx = await purchaseFxOrderHasHistory(tx, poId)
     ? await reconcilePurchaseBillFx(tx, { poId, connector: accountingSettings.connector, syncEnabled: accountingSettings.syncEnabled, at: new Date() })

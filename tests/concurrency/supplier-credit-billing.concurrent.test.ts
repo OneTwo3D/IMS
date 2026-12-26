@@ -392,9 +392,58 @@ test('billing later deliveries after a supplier credit', SKIP, async (t) => {
     assert.deepEqual((await creditsOf(po)).map((n) => [n.amount, n.units]), [[14, null]])
   })
 
+  // ── A credit note entered by hand records no units: the draft after it must never pay again for what it may have paid ──
+  const handCredit = (po: Multi, amountForeign: number, purchaseInvoiceId: string) => asIms(() => actions.recordSupplierFreightCreditNote({ poId: po.poId, amountForeign, reason: 'by hand', purchaseInvoiceId }))
+
+  /** X 10 at 10, Y 4 at 100, Z 4 at 50: four of each on bill A, six more X on bill B; 1 X and 1 Y returned (two bills: no draft). */
+  async function handCredited() {
+    const po = await multiOrder([{ qty: 10, price: 10 }, { qty: 4, price: 100 }, { qty: 4, price: 50 }])
+    for (let i = 0; i < 3; i++) await receiveLine(po, i, 4)
+    ok(await billLines(po, [4, 4, 4]))
+    await receiveLine(po, 0, 6)
+    ok(await billLines(po, [6, 0, 0]))
+    const booked = ok(await asIms(() => actions.returnPurchaseOrder(
+      po.poId, [0, 1].map((i) => ({ poLineId: po.lines[i]!.id, qtyReturned: 1, warehouseId: gic.id })), 'faulty', undefined, randomUUID(), 'CREDIT',
+    )))
+    assert.match(String(booked.notice), /more than one bill/)
+    assert.equal((await creditsOf(po)).length, 0)
+    const billA = (await db.purchaseInvoice.findFirstOrThrow({ where: { poId: po.poId }, orderBy: { createdAt: 'asc' } })).id
+    return { po, billA }
+  }
+  const returnAgain = async (po: Multi, i: number) => ok(await asIms(() => actions.returnPurchaseOrder(
+    po.poId, [{ poLineId: po.lines[i]!.id, qtyReturned: 1, warehouseId: gic.id }], 'faulty', undefined, randomUUID(), 'CREDIT',
+  )))
+
+  for (const [name, line, amount, units, posted] of [
+    ['the same line again, hand note posted', 1, 100, [0, 1, 0], true],
+    ['another line, hand note posted', 2, 50, [0, 0, 1], true],
+    ['another line, hand note still a draft', 2, 50, [0, 0, 1], false],
+  ] as const) {
+    await t.test(`after a hand-entered credit only the new return is drafted: ${name}`, async () => {
+      const { po, billA } = await handCredited()
+      ok(await handCredit(po, 110, billA))
+      if (posted) await postAllMulti(po)
+      const booked = await returnAgain(po, line)
+      const notes = await creditsOf(po)
+      assert.deepEqual(notes.slice(1).map((n) => [n.amount, n.units]), [[amount, units]])
+      assert.match(String(booked.notice), /hand-entered credit note[\s\S]*covers only this return[\s\S]*returned earlier[\s\S]*may still need/)
+      assert.equal(await db.activityLog.count({ where: { entityId: po.poId, action: 'return_credit_check_hand_entered', level: 'WARNING' } }), 1)
+      await postAllMulti(po)
+      assert.equal(Math.round((await creditsOf(po)).reduce((sum, n) => sum + n.amount, 0)), 110 + amount)
+    })
+  }
+
+  await t.test('a hand-entered credit that uses up most of the bill leaves only what is left, and records no units', async () => {
+    const { po, billA } = await handCredited()
+    ok(await handCredit(po, 600, billA))
+    const booked = await returnAgain(po, 1)
+    assert.deepEqual((await creditsOf(po)).slice(1).map((n) => [n.amount, n.units]), [[40, null]])
+    assert.match(String(booked.notice), /less than is owed[\s\S]*hand-entered credit note/)
+  })
+
   await t.test('random histories over two and three lines match a model that knows nothing of the code', async () => {
-    let histories = 0, posted = 0, billsAfterCredit = 0, byHand = 0
-    for (let seed = 1; seed <= 30; seed++) {
+    let histories = 0, posted = 0, billsAfterCredit = 0, byHand = 0, handNotes = 0, draftsAfterHandNote = 0
+    for (let seed = 1; seed <= 80; seed++) {
       let state = seed * 2654435761 % 2147483647
       const rnd = (n: number) => { state = (state * 48271) % 2147483647; return state % n }
       const prices = [10, 100, 3.5].slice(0, 2 + rnd(2))
@@ -407,10 +456,22 @@ test('billing later deliveries after a supplier credit', SKIP, async (t) => {
       const kept = (l: M) => l.ordinary - l.credit
       const room = (l: M) => Math.max(0, kept(l) - (l.billed - l.posted))
       const log: string[] = []
+      // Every second history has Finance entering credit notes by hand, for no more than is still missing.
+      const withHand = seed % 2 === 0
+      let handed = false
+      const creditTotal = async () => (await creditsOf(po)).reduce((sum, n) => sum + n.amount, 0)
+      /** The value of the units returned for credit that the supplier was paid (billed) for. */
+      const owedValue = () => m.reduce((sum, l, i) => sum + Math.max(0, Math.min(l.billed - kept(l), l.credit)) * prices[i]!, 0)
+      /** However the notes came about, together they never credit more than the returned, billed units are worth. */
+      const neverTooMuch = async () => {
+        const value = m.reduce((sum, l, i) => sum + Math.min(l.billed, l.credit) * prices[i]!, 0)
+        const total = await creditTotal()
+        assert.ok(total <= value + 0.001, `seed ${seed}: credited ${total} for ${value} of returned billed units: ${log.join(', ')}`)
+      }
       let pending: number[][] = []
       let notesSeen = 0
       /** After a return (or a conversion) of line i: the draft, if one is owed, pays each of its units at that line's price. */
-      const checkDraft = async (i: number) => {
+      const checkDraft = async (returned: number[]) => {
         const owed = (l: M) => Math.max(0, Math.min(l.billed - kept(l), l.credit) - l.drafted)
         const notes = await creditsOf(po)
         const fresh = notes.slice(notesSeen)
@@ -418,16 +479,31 @@ test('billing later deliveries after a supplier credit', SKIP, async (t) => {
         const where = `seed ${seed}: ${log.join(', ')}`
         assert.ok(fresh.length <= 1, where)
         const note = fresh[0]
+        await neverTooMuch()
+        const lines = returned.flatMap((qty, i) => (qty > 0 ? [i] : []))
+        if (handed) {
+          // This return only, up to its own quantities; a short or missing draft is possible where the hand notes use the bill.
+          if (!note) return
+          const most = m.map((l, i) => Math.min(returned[i]!, owed(l)))
+          assert.ok(round(note.amount) <= round(most.reduce((sum, units, i) => sum + units * prices[i]!, 0)), `after a hand note: ${where}`)
+          draftsAfterHandNote += 1
+          if (!note.units) return
+          assert.deepEqual(note.units, most, `units after a hand note: ${where}`)
+          most.forEach((units, i) => { m[i]!.drafted += units })
+          pending.push(note.units)
+          return
+        }
         if (!note) {
-          if (owed(m[i]!) > 0) {
-            assert.ok(m[i]!.bills >= 2, `no draft although line ${i} is owed ${owed(m[i]!)} and is on one bill: ${where}`)
-            m[i]!.byHand = true
+          const unpaid = lines.filter((i) => owed(m[i]!) > 0)
+          if (unpaid.length > 0) {
+            assert.ok(unpaid.some((i) => m[i]!.bills >= 2), `no draft although lines ${unpaid} are owed and each is on one bill: ${where}`)
+            for (const i of unpaid) m[i]!.byHand = true
             byHand += 1
           }
           return
         }
         assert.ok(note.units, where)
-        assert.equal(note.units[i], owed(m[i]!), `units of line ${i}: ${where}`)
+        for (const i of lines) assert.equal(note.units[i], owed(m[i]!), `units of line ${i}: ${where}`)
         note.units.forEach((units, line) => assert.ok(units <= owed(m[line]!), `line ${line} paid for more than it is owed: ${where}`))
         assert.equal(round(note.amount), round(note.units.reduce((sum, units, line) => sum + units * prices[line]!, 0)), `money: ${where}`)
         note.units.forEach((units, line) => { m[line]!.drafted += units })
@@ -455,9 +531,19 @@ test('billing later deliveries after a supplier credit', SKIP, async (t) => {
         m[i]!.ordinary = first
         log.push(`receive ${i}:${first}`)
       }
-      await tryBill(m.map((l) => 1 + rnd(l.ordinary)))
+      await tryBill(m.map((l) => (withHand ? l.ordinary : 1 + rnd(l.ordinary))))
+      // Histories with hand-entered notes start with the first line on two bills, where a return gets no draft and Finance credits by hand.
+      if (withHand) {
+        for (let i = 0; i < m.length; i++) {
+          const more = 1 + rnd(10 - m[i]!.ordinary)
+          await receiveLine(po, i, more)
+          m[i]!.ordinary += more
+          log.push(`receive ${i}:${more}`)
+        }
+        await tryBill(m.map((l, i) => (i === 0 ? room(l) : 0)))
+      }
       for (let step = 0; step < 14; step++) {
-        const op = [0, 1, 2, 2, 2, 3, 4, 5, 5][rnd(9)]!
+        const op = (withHand ? [0, 1, 2, 2, 2, 3, 4, 5, 6, 6, 6] : [0, 1, 2, 2, 2, 3, 4, 5, 5])[rnd(withHand ? 11 : 9)]!
         const i = rnd(m.length)
         const l = m[i]!
         const onHand = kept(l) - l.awaited
@@ -471,27 +557,47 @@ test('billing later deliveries after a supplier credit', SKIP, async (t) => {
         } else if (op === 1 && room(l) > 0) {
           await tryBill(m.map((line, n) => (n === i ? 1 + rnd(room(line)) : 0)))
         } else if (op === 2 && onHand > 0) {
-          const qty = 1 + rnd(onHand)
-          await returnLine(po, i, qty)
-          l.credit += qty
-          log.push(`return ${i}:${qty}`)
-          await checkDraft(i)
+          // With hand notes in play, some returns take a second line along: one of them may be on two bills.
+          const returned = m.map(() => 0)
+          returned[i] = 1 + rnd(onHand)
+          const other = i === 0 ? 1 : 0
+          if (withHand && rnd(3) > 0 && kept(m[other]!) - m[other]!.awaited > 0) returned[other] = 1
+          ok(await asIms(() => actions.returnPurchaseOrder(
+            po.poId, returned.flatMap((qty, n) => (qty > 0 ? [{ poLineId: po.lines[n]!.id, qtyReturned: qty, warehouseId: gic.id }] : [])), 'faulty', undefined, randomUUID(), 'CREDIT',
+          )))
+          returned.forEach((qty, n) => { m[n]!.credit += qty })
+          log.push(`return ${returned}`)
+          await checkDraft(returned)
         } else if (op === 3 && onHand > 0) {
           const qty = 1 + rnd(onHand)
           await returnLine(po, i, qty, 'REPLACEMENT')
           l.awaited += qty
           log.push(`replace ${i}:${qty}`)
         } else if (op === 4 && l.awaited > 0) {
-          const open = await db.purchaseReturn.findMany({ where: { poId: po.poId, outcome: 'REPLACEMENT', lines: { some: { poLineId: po.lines[i]!.id } } }, include: { lines: { include: { replacementValues: true } } } })
+          const open = await db.purchaseReturn.findMany({ where: { poId: po.poId, outcome: 'REPLACEMENT', lines: { some: { poLineId: po.lines[i]!.id } } }, include: { lines: { include: { replacementValues: true } } }, orderBy: { createdAt: 'asc' } })
           const target = open.map((r) => ({ id: r.id, units: r.lines.flatMap((line) => line.replacementValues).reduce((sum, v) => sum + Number(v.qty) - Number(v.qtyReplaced) - Number(v.qtyCancelled), 0) })).find((r) => r.units > 0)
           if (!target) continue
           ok(await asIms(() => actions.convertReplacementToCredit(po.poId, target.id, randomUUID(), target.units)))
           l.awaited -= target.units
           l.credit += target.units
           log.push(`convert ${i}:${target.units}`)
-          await checkDraft(i)
+          await checkDraft(m.map((_, n) => (n === i ? target.units : 0)))
         } else if (op === 5 && pending.length > 0) {
           await post()
+        } else if (op === 6) {
+          const missing = owedValue() - await creditTotal()
+          if (missing < 1) continue
+          const bills = await db.purchaseInvoice.findMany({ where: { poId: po.poId }, include: { supplierCreditNotes: true }, orderBy: { createdAt: 'asc' } })
+          const free = bills.map((b) => ({ id: b.id, left: Number(b.totalForeign) - b.supplierCreditNotes.reduce((sum, n) => sum + Number(n.amountForeign), 0) }))
+            .find((b) => b.left >= 1)
+          if (!free) continue
+          const amount = round(Math.min(free.left, rnd(4) ? missing : missing / 2))
+          ok(await handCredit(po, amount, free.id))
+          notesSeen += 1
+          handed = true
+          handNotes += 1
+          log.push(`hand ${amount}`)
+          if (rnd(2)) await post()
         }
       }
       await post()
@@ -509,6 +615,9 @@ test('billing later deliveries after a supplier credit', SKIP, async (t) => {
       await tryBill(m.map((_, i) => (i === 0 ? 1 : 0)))
       // Money: what is billed less what is credited is what is kept, but for units whose credit had to be raised by hand.
       const where = `seed ${seed}: ${log.join(', ')}`
+      await neverTooMuch()
+      histories += 1
+      if (handed) continue
       const handOwed = m.reduce((sum, l, i) => {
         const unpaid = Math.max(0, l.billed - l.posted - kept(l))
         assert.ok(unpaid === 0 || l.byHand, `line ${i} is over-billed by ${unpaid} with a draft never refused: ${where}`)
@@ -516,9 +625,9 @@ test('billing later deliveries after a supplier credit', SKIP, async (t) => {
       }, 0)
       assert.equal(await overpaid(po), round(handOwed), where)
       if (handOwed === 0) assert.deepEqual(await grirOf(po), [0, 0], where)
-      histories += 1
     }
-    t.diagnostic(`${histories} histories, ${posted} credits posted, ${billsAfterCredit} bills after a posted credit, ${byHand} returns left to hand`)
+    t.diagnostic(`${histories} histories, ${posted} credits posted, ${billsAfterCredit} bills after a posted credit, ${byHand} returns left to hand, ${handNotes} hand-entered notes, ${draftsAfterHandNote} drafts after one`)
+    assert.ok(handNotes >= 20 && draftsAfterHandNote >= 5, `the histories must exercise hand-entered notes (${handNotes} notes, ${draftsAfterHandNote} drafts after one)`)
     assert.ok(posted >= 30 && billsAfterCredit >= 20, `the histories must exercise credits (${posted} posted, ${billsAfterCredit} bills after one)`)
   })
 })

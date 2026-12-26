@@ -21,6 +21,7 @@ import { buildReplacementValueRows, type ReplacementReturnLine } from '@/lib/dom
 import { buildStockMovementValueFieldsFromConsumed } from '@/lib/domain/inventory/stock-movement-value'
 import { addMoney, multiplyMoney, roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import { creditedUnitsOfLine, orderCreditUnits, parseReturnedUnits } from '@/lib/domain/purchasing/credited-units'
+import { handEnteredCreditNotice } from '@/lib/domain/purchasing/return-credit-notice'
 import { supplierCreditCeilingForeign } from '@/lib/domain/purchasing/supplier-credit-cap'
 import {
   billCreditRate,
@@ -82,6 +83,8 @@ export type BookedPurchaseReturn = {
   creditNote: { id: string; amountForeign: number; invoiceId: string } | null
   suppressedReturnCredit: number
   severalBills: boolean
+  handEnteredCredit: boolean
+  earlierUnitsUnpaid: boolean
   billFx: PurchaseBillFxReconcileResult
 }
 
@@ -91,6 +94,10 @@ export type ReturnCreditResult = {
   suppressedReturnCredit: number
   /** Over-billed on more than one bill: no draft was worked out. */
   severalBills: boolean
+  /** The order has a hand-entered credit note, so a draft covers only the return it answers. */
+  handEnteredCredit: boolean
+  /** Units returned earlier that no return credit records (a hand-entered note may or may not cover them). */
+  earlierUnitsUnpaid: boolean
 }
 
 const NO_RETURN_CREDIT: ReturnCreditResult = {
@@ -99,6 +106,8 @@ const NO_RETURN_CREDIT: ReturnCreditResult = {
   creditNote: null,
   suppressedReturnCredit: 0,
   severalBills: false,
+  handEnteredCredit: false,
+  earlierUnitsUnpaid: false,
 }
 
 /**
@@ -150,6 +159,8 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
   returnRef: string
   reason: string
   userId: string
+  /** The units of each order line this return (or this change to a credit) sends back for credit. */
+  returnUnits: ReadonlyMap<string, number>
 }): Promise<ReturnCreditResult> {
   const { po, returnRef, reason } = input
   const id = po.id
@@ -181,6 +192,8 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
   let createdCreditNote: { id: string; amountForeign: number; invoiceId: string } | null = null
   let suppressedReturnCreditForeign = 0
   let severalBills = false
+  let earlierUnitsUnpaid = false
+  const handEnteredCredit = postedCredits.some((credit) => !credit.isReturnGenerated)
   if (billingInvoices.length > 0) {
     const invoiceIds = billingInvoices.map((inv) => inv.id)
     // Split existing credits: ALL credits cap the bill's total credit, but
@@ -213,11 +226,11 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
       if (!units) { allRecorded = false; continue }
       for (const [poLineId, qty] of units) knownCreditedUnits.set(poLineId, (knownCreditedUnits.get(poLineId) ?? 0) + qty)
     }
-    const currentReturn = await tx.purchaseReturn.findFirst({ where: { poId: id, reference: returnRef }, select: { lines: { select: { poLineId: true } } } })
-    const { draft, suppressedForeign, severalBills: overSeveralBills = false } = computeReturnCreditNoteDraft({
+    const { draft, suppressedForeign, severalBills: overSeveralBills = false, earlierUnitsUnpaid: owedFromEarlier = false } = computeReturnCreditNoteDraft({
       coveredUnits: allRecorded ? knownCreditedUnits : null,
       knownCreditedUnits,
-      ...(currentReturn ? { currentLineIds: new Set(currentReturn.lines.map((l) => l.poLineId)) } : {}),
+      currentReturnUnits: input.returnUnits,
+      hasHandEnteredCredit: handEnteredCredit,
       poLines: billingLines.map((l) => ({ poLineId: l.id, qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced })),
       bills: billingInvoices.map((inv) => ({
         invoiceId: inv.id,
@@ -235,6 +248,7 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
     })
     suppressedReturnCreditForeign = suppressedForeign
     severalBills = overSeveralBills
+    earlierUnitsUnpaid = owedFromEarlier
     if (draft) {
       // o3d-ngmt.21: the bill the return would credit must not be on its way out of Xero. Read under the purchase order's lock (taken first,
       // above), which the bill delete's request and its completion take before the bill: a request committed first refuses the return here,
@@ -263,7 +277,7 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
       createdCreditNote = { id: cn.id, amountForeign: draft.amountForeign, invoiceId: draft.invoiceId }
     }
   }
-  return { overBilling: overBillingComputed, creditNote: createdCreditNote, suppressedReturnCredit: suppressedReturnCreditForeign, severalBills }
+  return { overBilling: overBillingComputed, creditNote: createdCreditNote, suppressedReturnCredit: suppressedReturnCreditForeign, severalBills, handEnteredCredit, earlierUnitsUnpaid }
 }
 
 export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, input: {
@@ -539,7 +553,10 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
   // A return to be replaced is owed no money back: no draft credit and no over-billing warning.
   const credit = forReplacement
     ? NO_RETURN_CREDIT
-    : await draftReturnCredit(tx, { po, returnRef, reason, userId: input.userId })
+    : await draftReturnCredit(tx, {
+      po, returnRef, reason, userId: input.userId,
+      returnUnits: linesWithQty.reduce((units, line) => units.set(line.poLineId, (units.get(line.poLineId) ?? 0) + line.qtyReturned), new Map<string, number>()),
+    })
 
   if (accountingSettings.syncEnabled && totalReturnedCostBase.gt(0.000001)) {
     const amount = roundQuantity(totalReturnedCostBase, 2).toNumber()
@@ -682,6 +699,19 @@ export async function logReturnCreditWarnings(po: { id: string; reference: strin
     // it silently vanishing — treat the latest warning as the running figure,
     // not additive across repeated returns. Threshold at 1 cent so sub-cent
     // rounding noise can't warn (and the toFixed(2) figure is meaningful).
+    const handNote = handEnteredCreditNotice(booked)
+    if (handNote) {
+      await logActivity({
+        entityType: 'PURCHASE_ORDER',
+        entityId: id,
+        action: 'return_credit_check_hand_entered',
+        tag: 'purchase',
+        level: 'WARNING',
+        description: `Return on PO ${po.reference}: ${handNote}`,
+        metadata: { reference: po.reference, ...(creditNote ? { draftCreditNoteId: creditNote.id } : {}), earlierUnitsUnpaid: booked.earlierUnitsUnpaid },
+      })
+    }
+
     if (suppressedReturnCredit >= 0.01) {
       await logActivity({
         entityType: 'PURCHASE_ORDER',
@@ -689,7 +719,7 @@ export async function logReturnCreditWarnings(po: { id: string; reference: strin
         action: 'return_credit_suppressed',
         tag: 'purchase',
         level: 'WARNING',
-        description: withLedgerCheck(`Return on PO ${po.reference}: ${po.currency} ${suppressedReturnCredit.toFixed(2)} of return credit (cumulative) could not be auto-created because existing credit notes (e.g. a manual allowance) already use the bill's creditable amount. Review and raise the outstanding supplier credit manually.`),
+        description: withLedgerCheck(`Return on PO ${po.reference}: ${po.currency} ${suppressedReturnCredit.toFixed(2)} of ${booked.handEnteredCredit ? "this return's credit" : 'return credit (cumulative)'} could not be auto-created because existing credit notes (e.g. a manual allowance) already use the bill's creditable amount. Review and raise the outstanding supplier credit manually.`),
         metadata: { reference: po.reference, suppressedReturnCreditForeign: suppressedReturnCredit, currency: po.currency },
       })
     }
