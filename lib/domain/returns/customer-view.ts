@@ -88,7 +88,8 @@ export function customerStates(input: {
   else if (input.outcome === 'REPLACED') add('replaced', asked)
   else if (input.outcome === 'NOT_CHARGED') add('not_charged', asked)
   if (states.length > 0) return states
-  if (input.stage === 'TO_DECIDE') {
+  // A decided case with an open question is to decide for staff only: the customer goes on seeing where the goods are.
+  if (input.stage === 'TO_DECIDE' && !(facts.decided && facts.openQuestion)) {
     add('received', asked)
     return states
   }
@@ -116,6 +117,7 @@ export function customerStates(input: {
     } else if (payableQty(line).gt(0)) add('arrived', [approved(index)])
   })
   if (states.length === 0 && facts.amountsOutstanding) add('refund_preparing', [])
+  if (states.length === 0 && input.stage === 'TO_DECIDE' && anyArrived) add('arrived', asked)
   return states
 }
 

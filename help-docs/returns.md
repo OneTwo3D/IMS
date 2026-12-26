@@ -8,7 +8,6 @@ One place for every return, withdrawal and refund-only request: what has been as
 
 These steps have no button yet. The case shows the next step in words and you do it outside the case.
 
-- Booking returned goods in from a case.
 - Stopping a shipment.
 - Asking for, or making, the refund from a case. A refund made on the order page with the existing refund dialog is **not** linked to any case.
 - Reopening a closed case.
@@ -59,10 +58,44 @@ The case page shows the next step, the items, the amounts, the total with VAT, t
 
 If the order is cancelled or its lines are changed, its cases move to the stage that now applies and the timeline says why.
 
+## Booking goods in
+
+When the parcel arrives, open the case and use **Goods coming back**. Each line shows how many are still expected and how many are already booked, and where to.
+
+1. Enter how many arrived.
+2. Choose where they go: one of your own active warehouses, or **Scrap**.
+3. Press **Book in**. To split a delivery, book one part, then the rest.
+
+**Booking goods in does not refund the customer.** The refund is a separate step.
+
+- Stock enters the warehouse at the cost at which it left, and the books get one entry, dated today: stock up, cost of goods sold down. A warranty replacement's cost goes back to the warranty account.
+- For goods on an order that has not been invoiced yet, cost of goods sold does not hold their cost, so the nightly batch makes the entry once the order is invoiced.
+- **Scrap** records that the units came back. Nothing enters stock and their cost stays in cost of goods sold. The page asks you to confirm.
+- Booking more than was approved asks you to confirm, and needs permission to adjust stock. You can never book more than was sent and has not come back already.
+- If IMS has no record of what a unit cost when it left, it uses the average cost. Someone who may adjust stock can enter a unit cost instead; a cost of 0 has to be confirmed.
+- On an **Unknown** case goods can be booked before the case is decided. On a withdrawn or rejected case nothing can be booked: open a new case.
+
+**Undo** takes one booking back while its units are still in that warehouse and unused. Its accounting entry is mirrored, or cancelled if it was never sent. It is refused when the units have moved on, or when IMS cannot tell whether the entry reached the accounts; correct the stock with a stock adjustment then. If the entry is being sent at that moment, try again in a few minutes.
+
+**Never arrived** records units that will not come, with a reason. Nothing moves and nothing is posted. **Proof of sending** records the day the customer showed they had sent the goods; for a withdrawal the refund is then due no earlier than that day.
+
+If goods arrive after the case was closed, or after they were recorded as never arriving, the case says so and waits until someone presses **This has been dealt with**.
+
+If an accounting entry is still owed or was refused, the case shows what to do. The stock is booked all the same.
+
+### What booking in changes elsewhere
+
+- A refund made on the order page cannot also return the stock of a line that has goods booked on a case. While part of the line has not been sent, refunding without returning stock would cancel the unsent units.
+- A shop refund is recorded without restocking.
+- A returns-inbox item for the same order and product is refused with the case number, unless a refund is already expecting it. Mark it **Refunded only** if it is the same parcel.
+
 ## Who can do what
 
 | Action | Permission |
 |---|---|
 | See the list and cases | Sales |
 | Open, approve, reject, withdraw, staff notes | Process sales orders |
+| Never arrived, proof of sending, answering a question on the case | Process sales orders |
+| Book goods in | Receive purchase orders or adjust stock |
+| Undo a booking, enter a unit cost, book more than approved | Adjust stock |
 | Change amounts after approval | Refund sales orders |

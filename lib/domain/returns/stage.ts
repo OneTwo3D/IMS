@@ -29,7 +29,7 @@ export type StageFacts = {
   decided: boolean
   rejected: boolean
   withdrawn: boolean
-  /** A question only a person can answer (goods or a refund without a case). Nothing records one yet. */
+  /** A question only a person can answer. Goods that arrive after "never arrived" or on a closed case ask one (goods-in.ts). */
   openQuestion: boolean
   /** The case is closed as "replaced": nothing more is payable. */
   replaced: boolean
@@ -106,6 +106,7 @@ export const RETURN_CASE_FACTS_SELECT = {
   rejectedAt: true,
   withdrawnAt: true,
   replacementOrderId: true,
+  openQuestion: true,
   closedAt: true,
   order: { select: { taxForeign: true, status: true } },
   lines: {
@@ -143,7 +144,7 @@ export async function neverShippingLineIds(client: Prisma.TransactionClient, ord
  *  - a CANCEL unit of goods is "stopped" only once a refund covers it (there is no stop confirmation yet); a line that
  *    never ships needs no stopping, and nothing on a CANCELLED order can still ship;
  *  - money without an item is never marked as covered by a refund (no rule yet says which refund line pays it);
- *  - there is no open question and no "never charged";
+ *  - there is no "never charged";
  *  - every linked refund counts as paid (refund-payment.ts).
  */
 export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<string>): StageFacts {
@@ -153,7 +154,7 @@ export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<st
     decided: row.decidedAt !== null,
     rejected: row.rejectedAt !== null,
     withdrawn: row.withdrawnAt !== null,
-    openQuestion: false,
+    openQuestion: row.openQuestion !== null,
     replaced: row.replacementOrderId !== null,
     notCharged: false,
     lines: row.lines.map((line) => {

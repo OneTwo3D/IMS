@@ -39,6 +39,9 @@ const RESTATING_TYPES: ReadonlySet<string> = new Set(['SALES_INVOICE_UPDATE', 'P
 const ONE_POSTING_PER_RECORD: ReadonlySet<string> = new Set([
   'CREDIT_NOTE:SalesOrderRefund',
   'COGS_REVERSAL:SalesOrderRefund',
+  // One journal per booking of returned goods on a return case, and one per booking taken back.
+  'COGS_REVERSAL:ReturnCaseReceipt',
+  'COGS_REVERSAL:ReturnCaseReceiptReversal',
   'PURCHASE_INVOICE:PurchaseInvoice',
   'PURCHASE_CREDIT_NOTE:SupplierCreditNote',
 ])

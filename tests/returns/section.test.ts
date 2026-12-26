@@ -19,7 +19,7 @@ const ago = (days: number) => new Date(NOW.getTime() - days * 86_400_000)
 const cutoffs = lateCutoffs(DEFAULT_LATE_LIMITS, NOW, todayStart(NOW, 'Europe/London'))
 const facts = (patch: Partial<CaseWorkFacts>): CaseWorkFacts => ({
   stage: 'TO_DECIDE', kind: 'RETURN', outcome: null, receivedAt: NOW, decidedAt: null, refundDueAt: null, unpaidRefundSince: null,
-  hasRefund: false, expectedUnits: 0, arrivedUnits: 0, ...patch,
+  hasRefund: false, expectedUnits: 0, arrivedUnits: 0, openQuestion: false, ...patch,
 })
 const late = (patch: Partial<CaseWorkFacts>) => returnCaseLateReasons(facts(patch), cutoffs, DEFAULT_LATE_LIMITS)
 
@@ -58,7 +58,8 @@ test('days are days of the company time zone, also over a clock change', () => {
 })
 
 test('who may do what, and no action where the facts refuse it', () => {
-  const open: CaseActionFacts = { stage: 'TO_DECIDE', decided: false, rejected: false, withdrawn: false, replaced: false, hasRefunds: false, goodsMoved: false, erased: false }
+  const open: CaseActionFacts = { stage: 'TO_DECIDE', decided: false, rejected: false, withdrawn: false, replaced: false, hasRefunds: false, goodsMoved: false, erased: false,
+    canBook: false, hasLiveBooking: false, awaitingUnits: 0, expectsGoods: false, openQuestion: false }
   const approved: CaseActionFacts = { ...open, stage: 'REFUND_DUE', decided: true }
   const all = ['approve', 'reject', 'withdraw', 'set_amounts', 'staff_note']
   for (const role of ['ADMIN', 'MANAGER', 'WAREHOUSE']) assert.deepEqual(availableReturnCaseActions(role, open), all, role)
@@ -69,6 +70,17 @@ test('who may do what, and no action where the facts refuse it', () => {
   assert.deepEqual(availableReturnCaseActions('ADMIN', { ...approved, hasRefunds: true }), ['staff_note'])
   assert.deepEqual(availableReturnCaseActions('ADMIN', { ...approved, goodsMoved: true }), ['set_amounts', 'staff_note'])
   assert.deepEqual(availableReturnCaseActions('ADMIN', { ...open, stage: 'CLOSED', rejected: true, decided: true, erased: true }), [])
+  // Goods: who is offered what, and only where the facts allow it.
+  const goods: CaseActionFacts = { ...approved, stage: 'WAITING_GOODS', canBook: true, hasLiveBooking: true, awaitingUnits: 2, expectsGoods: true }
+  const goodsActions = (role: string, facts: CaseActionFacts = goods) =>
+    availableReturnCaseActions(role, facts).filter((action) => ['book_in', 'undo_booking', 'never_arrived', 'proof_of_sending', 'answer_question'].includes(action))
+  for (const role of ['ADMIN', 'MANAGER', 'WAREHOUSE']) assert.deepEqual(goodsActions(role), ['never_arrived', 'proof_of_sending', 'book_in', 'undo_booking'], role)
+  for (const role of ['FINANCE', 'READONLY', 'SUPPLIER']) assert.deepEqual(goodsActions(role), [], role)
+  assert.deepEqual(goodsActions('ADMIN', { ...goods, canBook: false, hasLiveBooking: false, awaitingUnits: 0, expectsGoods: false }), [])
+  assert.deepEqual(goodsActions('ADMIN', { ...goods, stage: 'CLOSED' }), ['book_in', 'undo_booking'])
+  assert.deepEqual(goodsActions('WAREHOUSE', { ...goods, stage: 'TO_DECIDE', openQuestion: true }), ['proof_of_sending', 'answer_question', 'book_in', 'undo_booking'])
+  assert.deepEqual(availableReturnCaseActions('ADMIN', { ...approved, stage: 'TO_DECIDE', openQuestion: true }).filter((action) => action === 'approve' || action === 'reject'), [], 'a decided case is not decided again')
+
   assert.equal(returnCaseActionPermission('set_amounts', { approved: false }), 'sales.process')
   assert.equal(returnCaseActionPermission('set_amounts', { approved: true }), 'sales.refund')
   assert.equal(returnCaseActionPermission('open', { approved: false }), 'sales.process')

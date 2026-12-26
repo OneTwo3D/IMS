@@ -103,7 +103,7 @@ import { GRIR_BALANCE_SOURCE_TYPES } from '@/lib/domain/accounting/grir-subledge
 import { buildGrirReclassJournal, buildGrirReclassReferenceId, grirAccountMappingRefusal, netGrirMovements } from '@/lib/domain/accounting/grir-reclass-journal'
 import { resolveWarrantyCostAccount, warrantyCostOfShipment } from '@/lib/domain/accounting/warranty-coupons'
 import { warnUncreditedInTransitReturns } from '@/lib/domain/accounting/uncredited-in-transit-returns'
-import { loadUnjournaledReturnCredits, unjournaledReturnKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
+import { loadUnjournaledReturnCredits, recordCaseBatchCredit, unjournaledCreditKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
 import { clampRecreateWindowToCutoff, recreateRetentionWindow } from '@/lib/domain/accounting/daily-batch-retention'
 import { dailyBatchReferenceDate } from '@/lib/domain/accounting/daily-batch-reference'
 import { isOperatorAssertedSettlement } from '@/lib/domain/accounting/sync-row-settlement'
@@ -3516,16 +3516,17 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
       }
 
       // The reversal above is in a journal only when that journal's COGS is, and each refund is recorded once,
-      // under the same transaction as the journal, dated with it.
+      // under the same transaction as the journal, dated with it. The same for a return-case booking.
       for (const { credit, date, warrantyPart } of returnCreditsToRecord) {
         await recordCogsSubledgerMovement(tx, {
-          sourceType: 'REFUND_REVERSAL',
-          sourceRef: credit.refundId,
-          idempotencyKey: unjournaledReturnKey(credit.refundId, credit.shipmentId),
+          sourceType: credit.caseReceiptId ? 'RETURN_CASE' : 'REFUND_REVERSAL',
+          sourceRef: credit.caseReceiptId ?? credit.refundId!,
+          idempotencyKey: unjournaledCreditKey(credit),
           // The COGS sub-ledger tracks the COGS account only: the warranty share is booked elsewhere.
           baseDelta: credit.amount.sub(warrantyPart).negated(),
           journalDate: date,
         })
+        if (credit.caseReceiptId) await recordCaseBatchCredit(tx, { caseReceiptId: credit.caseReceiptId, shipmentId: credit.shipmentId, amount: credit.amount })
       }
 
       for (const [layerId, decrement] of layerDecrements) {

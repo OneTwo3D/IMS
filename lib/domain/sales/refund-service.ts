@@ -1,3 +1,5 @@
+import { logActivity } from '@/lib/activity-log'
+import { readLiveCaseReceipts } from '@/lib/domain/returns/case-receipts'
 import { businessDateYmd } from '@/lib/business-date'
 import { ordersWithOrderLevelUnearnedReversal, reportAllocatedBelowZero } from '@/lib/domain/accounting/allocated-close'
 import { shareLockOrderTaxRates } from '@/lib/tax/writable-tax-rate'
@@ -1601,7 +1603,7 @@ type ReturnCostPoolEntry = { shipmentId: string; costLayerId: string; qty: numbe
  * The issued cost of every shipped unit, per (order line, component product): the dispatch snapshot of each
  * shipment line (falling back to its dispatch CogsEntry rows), valued at the originally posted unit cost.
  */
-async function loadReturnCostPool(
+export async function loadReturnCostPool(
   client: RefundServiceClient,
   shipments: ReadonlyArray<{ id: string; lines: ReadonlyArray<{ id: string; lineId: string; productId: string; costLayerSnapshot: Prisma.JsonValue | null }> }>,
 ): Promise<Map<string, ReturnCostPoolEntry[]>> {
@@ -5245,6 +5247,8 @@ export async function createSalesOrderRefund(
   if (waits && (input.chargeback || input.externalRefundId != null || input.returnWarehouseId || input.exchange || input.paymentRemovalRecordId)) {
     return { success: false, error: 'Only a refund of money and unshipped units can wait for its payment: not one with returned stock, an exchange, a chargeback, a storefront refund or a removed payment.' }
   }
+  // Goods booked in on a return case are already back: this refund must not bring them back a second time.
+  let caseGoodsAlreadyBooked: string[] = []
 
   let totalBase = refundLines.reduce((sum, line) => sum + line.totalBase, 0)
   const txResult = await runInTransaction(client, async (tx) => {
@@ -5999,6 +6003,26 @@ export async function createSalesOrderRefund(
     ) {
       return { error: 'Cannot return refunded stock before the order has shipped' } as const
     }
+    // Under the order lock, which a booking on a return case takes too. An operator's refund that asks for the stock back
+    // is refused; a shop refund has already happened, so it is recorded without a restock.
+    const bookedOnCases = effectiveReturnWarehouseId
+      ? (await readLiveCaseReceipts(tx, input.orderId)).filter((receipt) => refundLines.some((line) => line.qty > 0
+        && (line.lineId === receipt.salesOrderLineId || (!line.lineId && line.productId === receipt.productId))))
+      : []
+    if (bookedOnCases.length > 0) {
+      const cases = [...new Set(bookedOnCases.map((receipt) => receipt.caseNumber))]
+      if (!storefrontRefund) {
+        // A refund that returns no stock cancels units not yet sent first, so it is not the way out while some are still to go.
+        const refunded = so.lines.filter((line) => refundLines.some((refundLine) => refundLine.qty > 0 && (refundLine.lineId === line.id || (!refundLine.lineId && refundLine.productId === line.productId))))
+        const sent = await tx.shipmentLine.findMany({ where: { lineId: { in: refunded.map((line) => line.id) }, shipment: { orderId: input.orderId, status: 'SHIPPED' } }, select: { lineId: true, productId: true, qty: true } })
+        const partUnsent = refunded.some((line) => sent.filter((row) => row.lineId === line.id && row.productId === line.productId).reduce((total, row) => total + Number(row.qty), 0) < Number(line.qty))
+        const remedy = partUnsent
+          ? 'Part of what you are refunding has not been sent yet, and a refund without returning stock cancels those units first. Make this refund after they have been sent, or only if you mean to cancel them.'
+          : 'Refund without returning stock; book any further goods in on the case.'
+        return { error: `Goods of this order are already booked in on return case ${cases.join(', ')}. ${remedy}` } as const
+      }
+      caseGoodsAlreadyBooked = cases
+    }
 
     // o3d-zvec.21: the restock decision for a storefront refund is taken HERE, under the order lock taken
     // above and from shipment rows read in this same transaction — a shipment of the last unit racing this
@@ -6025,7 +6049,7 @@ export async function createSalesOrderRefund(
       unshippedFirst: refundLines.map((line, index) => logged ? Math.max(0, line.qty - (logged[index] ?? 0)) : nothingCameBack ? Number.POSITIVE_INFINITY : 0),
       dispatchedOnly: storefrontRefund,
     })
-    let restockWarehouseId = effectiveReturnWarehouseId
+    let restockWarehouseId = caseGoodsAlreadyBooked.length > 0 ? undefined : effectiveReturnWarehouseId
     // o3d-hqvrp.32: shipped units whose issued cost is not on record are NOT restocked (a costless unit must
     // never enter stock) and are not silently dropped either: they are listed in a WARNING on the order below.
     const parkedForUnknownCost: Array<{ productId: string; qty: number; refundLineId: string | null }> = []
@@ -6057,7 +6081,8 @@ export async function createSalesOrderRefund(
     if (storefrontRefund ? (restockableRows?.length ?? 0) > 0 : Boolean(restockWarehouseId) && await readReturnsInTransitEnabled(tx)) {
       // A storefront refund is sized from the rows it would return (the same quantity the return-expectation path creates); an operator-recorded
       // refund returns every itemised unit it names (it never skips or parks), so its own lines are that quantity.
-      inboxAdoptions = (await findRestockedInboxesToAdopt(tx, { orderId: input.orderId, lines: restockableRows ?? refundLines })) ?? []
+      // Beside goods booked in on a return case this refund books nothing, so it takes over whatever the returns inbox did restock.
+      inboxAdoptions = (await findRestockedInboxesToAdopt(tx, { orderId: input.orderId, lines: restockableRows ?? refundLines, allowPartial: caseGoodsAlreadyBooked.length > 0 })) ?? []
       if (inboxAdoptions.length > 0) restockWarehouseId = undefined
     }
     const returnInTransit = Boolean(restockWarehouseId) && await readReturnsInTransitEnabled(tx)
@@ -7049,7 +7074,11 @@ export async function createSalesOrderRefund(
       // The restock may already have booked Dr Inventory / Cr the stock-gain reason; this refund returns no stock of its own. IMS posts nothing for the margin:
       // it raises ONE owed-posting record naming the refund, rows and quantities for a person to reclass by hand.
       const adoptedRows = restockableRows ?? await buildRefundFallbackReturnRows(tx, input.orderId, createdRefundLines, createdRefund.id, { skipUnshipped: storefrontRefund })
-      await raiseAdoptionReclassTask(tx, { refundId: createdRefund.id, orderId: input.orderId, orderRef: so.orderNumber ?? input.orderId, adoptions: inboxAdoptions, rows: adoptedRows })
+      await raiseAdoptionReclassTask(tx, {
+        refundId: createdRefund.id, orderId: input.orderId, orderRef: so.orderNumber ?? input.orderId, adoptions: inboxAdoptions,
+        // Beside a return case only part of the refund's units may be the inbox's.
+        rows: caseGoodsAlreadyBooked.length > 0 ? splitRowsByAdoption(adoptedRows, await adoptedUnitsByProduct(tx, inboxAdoptions)).adopted : adoptedRows,
+      })
     }
     if (returnInTransit) {
       await createReturnExpectationTx(tx, {
@@ -7157,6 +7186,16 @@ export async function createSalesOrderRefund(
       error: txResult.error ?? 'Refund failed',
       ...('quarantine' in txResult && txResult.quarantine ? { quarantine: true as const } : {}),
     }
+  }
+  if (caseGoodsAlreadyBooked.length > 0) {
+    await logActivity({
+      entityType: 'SALES_ORDER',
+      entityId: input.orderId,
+      action: 'refund_restock_skipped_case_receipts',
+      tag: 'sales',
+      level: 'WARNING',
+      description: `The shop refund was recorded without returning stock: goods of this order are already booked in on return case ${caseGoodsAlreadyBooked.join(', ')}. Book any other goods that came back in on the case.`,
+    }).catch(() => { /* the refund is committed; its report must not fail it */ })
   }
 
   const refundOrderRef = getSalesOrderReference(txResult.so)

@@ -9,7 +9,7 @@ import { unstable_rethrow } from 'next/navigation'
 import { z } from 'zod'
 
 import { logActivity } from '@/lib/activity-log'
-import { requirePermission } from '@/lib/auth/server'
+import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { db } from '@/lib/db'
 import { hasPermission } from '@/lib/permissions'
@@ -17,6 +17,8 @@ import { runPostCommit } from '@/lib/domain/post-commit'
 import { returnCaseActionPermission } from '@/lib/domain/returns/access'
 import { readReturnCaseDetail } from '@/lib/domain/returns/detail'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
+import { bookReturnGoodsIn, markNotArrived, recordProofOfSending, resolveReturnCaseQuestion, reverseReturnReceipt } from '@/lib/domain/returns/goods-in'
+import { readCaseGoodsIn } from '@/lib/domain/returns/goods-in-view'
 import { listReturnCases, listReturnCasesOf, parseReturnCaseFilters, readReturnCaseSummary, returnCaseContext } from '@/lib/domain/returns/list'
 import { readNewCaseOrder, searchReturnOrders } from '@/lib/domain/returns/new-case'
 import { RETURN_CASE_ORDERS } from '@/lib/domain/returns/order-eligibility'
@@ -42,7 +44,7 @@ export async function getReturnCaseList(params: Record<string, string | string[]
 export async function getReturnCasePage(caseId: string) {
   await requirePermission('sales')
   const found = await readReturnCaseDetail(db, caseId, await context())
-  return found && { enabled: await readReturnCasesEnabled(db), case: found }
+  return found && { enabled: await readReturnCasesEnabled(db), case: found, goods: (await readCaseGoodsIn(db, caseId))! }
 }
 
 /** The cases of an order or a customer. Cases are shown while switched off; the button to open one is not. */
@@ -93,16 +95,18 @@ const FRIENDLY: Partial<Record<ReturnCaseError['code'], string>> = {
   idempotency_conflict: 'This form was already saved with other content. Reload the page before saving again.',
 }
 
-async function write(action: () => Promise<{ caseId: string; orderId: string; log: string; done: string }>): Promise<ReturnCaseActionResult> {
+async function write(action: () => Promise<{ caseId: string; orderId: string; log: string; done: string; warning?: string }>): Promise<ReturnCaseActionResult> {
   try {
     if (!(await readReturnCasesEnabled(db))) return SWITCHED_OFF
     const result = await action()
     const after = await runPostCommit(async () => {
-      await logActivity({ entityType: 'SALES_ORDER', entityId: result.orderId, tag: 'sales', action: result.log, description: result.done })
+      // A repeated request changed nothing, so it is not recorded a second time.
+      if (result.log) await logActivity({ entityType: 'SALES_ORDER', entityId: result.orderId, tag: 'sales', action: result.log, description: result.done })
       revalidatePath('/sales', 'layout')
       revalidatePath('/dashboard')
     }, 'The change was saved, but recording it in the activity log failed')
-    return { success: true, caseId: result.caseId, ...(after.status === 'failed' ? { warning: after.error } : {}) }
+    const warning = after.status === 'failed' ? after.error : result.warning
+    return { success: true, caseId: result.caseId, ...(warning ? { warning } : {}) }
   } catch (error) {
     unstable_rethrow(error)
     if (error instanceof ReturnCaseError) return { success: false, error: FRIENDLY[error.code] ?? sentence(error.message), code: error.code }
@@ -198,5 +202,105 @@ export async function saveReturnCaseStaffNoteAction(caseId: string, input: { not
     const found = await caseRef(caseId)
     await setReturnCaseStaffNote(caseId, { note })
     return { caseId, orderId: found.orderId, log: 'return_case_note_saved', done: `Changed the staff note of return case ${found.number}` }
+  })
+}
+
+// Goods: booking in, taking back, never arrived, proof of sending and the case's question. The service is handed the
+// permission that was checked here. No result of these actions carries a value or a cost.
+
+const bookSchema = z.object({
+  caseLineId: z.string().min(1),
+  productId: z.string().min(1),
+  qty: figure,
+  destination: z.string().min(1).max(100),
+  requestId: z.string().min(8).max(100),
+  unitCost: figure.optional(),
+  confirmOverApproved: z.boolean().optional(),
+  confirmZeroCost: z.boolean().optional(),
+})
+
+const lineOfCase = (caseId: string, caseLineId: string) =>
+  db.returnCaseLine.findFirst({ where: { id: caseLineId, caseId }, select: { returnCase: { select: { orderId: true, number: true } }, salesOrderLine: { select: { sku: true } } } })
+
+const owedWarning = 'Saved. The accounting journal is owed: see the case.'
+
+export async function bookReturnGoodsInAction(caseId: string, input: z.input<typeof bookSchema>): Promise<ReturnCaseActionResult> {
+  const { user } = await requireInternalUser()
+  const permission = hasPermission(user.role, 'stock_control.adjust') ? 'stock_control.adjust' as const : 'purchasing.receive' as const
+  const session = await requirePermission(permission)
+  const parsed = bookSchema.safeParse(input)
+  if (!parsed.success) return BAD_INPUT
+  const { unitCost, confirmOverApproved, confirmZeroCost, ...booking } = parsed.data
+  // A cost, and more than was approved, are stock adjustment.
+  if (unitCost || confirmOverApproved) await requirePermission('stock_control.adjust')
+  const actor = { userId: session.user.id, checkedPermission: permission }
+  return write(async () => {
+    const line = await lineOfCase(caseId, booking.caseLineId)
+    if (!line) throw new ReturnCaseError('case_not_found', 'This case has changed. Reload the page.')
+    const result = await bookReturnGoodsIn({
+      ...booking,
+      actor,
+      unitCost: unitCost ? { unitCostBase: unitCost, actor: { userId: session.user.id, checkedPermission: 'stock_control.adjust' }, confirmedZero: confirmZeroCost === true } : null,
+      refuseOverApproved: !confirmOverApproved,
+    })
+    const to = booking.destination === 'SCRAP' ? 'scrap' : (await db.warehouse.findUnique({ where: { id: booking.destination }, select: { code: true } }))?.code ?? 'a warehouse'
+    return {
+      caseId,
+      orderId: line.returnCase.orderId,
+      log: result.replayed ? '' : 'return_case_goods_booked_in',
+      done: `Booked ${booking.qty} x ${line.salesOrderLine.sku ?? 'item'} to ${to} on return case ${line.returnCase.number}`,
+      ...(result.posting === 'owed' ? { warning: owedWarning } : {}),
+    }
+  })
+}
+
+export async function reverseReturnReceiptAction(caseId: string, input: { receiptId: string; requestId: string }): Promise<ReturnCaseActionResult> {
+  const session = await requirePermission('stock_control.adjust')
+  const receiptId = String(input?.receiptId ?? '')
+  return write(async () => {
+    const found = await db.returnCaseReceipt.findFirst({ where: { id: receiptId, caseLine: { caseId } }, select: { caseLine: { select: { returnCase: { select: { orderId: true, number: true } } } } } })
+    if (!found) throw new ReturnCaseError('case_not_found', 'This booking is not on this case. Reload the page.')
+    const result = await reverseReturnReceipt({ receiptId, requestId: String(input?.requestId ?? ''), actor: { userId: session.user.id, checkedPermission: 'stock_control.adjust' } })
+    return {
+      caseId,
+      orderId: found.caseLine.returnCase.orderId,
+      log: result.replayed ? '' : 'return_case_goods_taken_back',
+      done: `Took a booking of returned goods back on return case ${found.caseLine.returnCase.number}`,
+      ...(result.posting === 'owed' ? { warning: owedWarning } : {}),
+    }
+  })
+}
+
+export async function markNotArrivedAction(caseId: string, input: { caseLineId: string; qty: string; reason: string; requestId: string }): Promise<ReturnCaseActionResult> {
+  const session = await requirePermission(returnCaseActionPermission('never_arrived', { approved: true }))
+  const reason = String(input?.reason ?? '').trim().slice(0, 2000)
+  if (!reason) return { success: false, error: 'Write why these units will not arrive.' }
+  return write(async () => {
+    const line = await lineOfCase(caseId, String(input?.caseLineId ?? ''))
+    if (!line) throw new ReturnCaseError('case_not_found', 'This case has changed. Reload the page.')
+    await markNotArrived({ caseLineId: input.caseLineId, qty: String(input?.qty ?? ''), reason, requestId: String(input?.requestId ?? ''), actor: { userId: session.user.id, checkedPermission: 'sales.process' } })
+    return { caseId, orderId: line.returnCase.orderId, log: 'return_case_never_arrived', done: `Recorded units as never arrived on return case ${line.returnCase.number}` }
+  })
+}
+
+export async function recordProofOfSendingAction(caseId: string, input: { sentOn: string }): Promise<ReturnCaseActionResult> {
+  const session = await requirePermission(returnCaseActionPermission('proof_of_sending', { approved: true }))
+  const day = String(input?.sentOn ?? '')
+  // Noon of the day typed, so that no time zone moves it to the day before.
+  const sentOn = /^\d{4}-\d{2}-\d{2}$/.test(day) ? new Date(`${day}T12:00:00Z`) : null
+  if (!sentOn || Number.isNaN(sentOn.getTime())) return { success: false, error: 'Choose the day the customer sent the goods.' }
+  return write(async () => {
+    const found = await caseRef(caseId)
+    await recordProofOfSending({ caseId, sentOn, actor: { userId: session.user.id, checkedPermission: 'sales.process' } })
+    return { caseId, orderId: found.orderId, log: 'return_case_proof_of_sending', done: `Recorded proof of sending on return case ${found.number}` }
+  })
+}
+
+export async function resolveReturnCaseQuestionAction(caseId: string): Promise<ReturnCaseActionResult> {
+  const session = await requirePermission(returnCaseActionPermission('answer_question', { approved: true }))
+  return write(async () => {
+    const found = await caseRef(caseId)
+    await resolveReturnCaseQuestion({ caseId, actor: { userId: session.user.id, checkedPermission: 'sales.process' } })
+    return { caseId, orderId: found.orderId, log: 'return_case_question_answered', done: `Settled the question of return case ${found.number}` }
   })
 }

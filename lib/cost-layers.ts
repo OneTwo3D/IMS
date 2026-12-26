@@ -1330,7 +1330,16 @@ export async function getReturnedQtyForCostLayer(
     for (const layer of layers) productByLayerId.set(layer.id, layer.productId)
   }
 
-  let returnedQty = toDecimal(0)
+  // Goods booked in on a return case are back too. Scrapped goods have no stock movement and stay sold.
+  const booked = await tx.$queryRawUnsafe<Array<{ qty: string }>>(
+    `SELECT unit->>'qty' AS qty
+       FROM "return_case_receipts" r, jsonb_array_elements(r."unitCosts"->'units') AS unit
+      WHERE r."reversedAt" IS NULL AND r."movementId" IS NOT NULL
+        AND r."unitCosts" @> $1::jsonb AND unit->>'costLayerId' = $2`,
+    JSON.stringify({ units: [{ costLayerId }] }),
+    costLayerId,
+  )
+  let returnedQty = booked.reduce((total, row) => (row.qty ? addMoney(total, row.qty) : total), toDecimal(0))
   for (const row of rows) {
     if (!row.returnInTransit) {
       for (const entry of parseCostLayerSnapshot(row.costLayerSnapshot)) {

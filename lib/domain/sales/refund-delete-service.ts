@@ -712,16 +712,20 @@ export async function deleteSalesOrderRefund(
   }
 }
 
-/** Retire one never-sent accounting row: CANCELLED, with the fence advanced so a worker holding an older attempt cannot write back over it. */
-async function retireSyncRow(tx: Tx, row: SyncRow, reason: string): Promise<void> {
+/** Retire one never-sent accounting row: CANCELLED, with the fence advanced so a worker holding an older attempt cannot write back over it. False when a worker got there first. */
+export async function retireNeverSentSyncRow(tx: Tx, row: SyncRow, reason: string): Promise<boolean> {
   const fenced = row.attemptRevision !== UNCLAIMED_ATTEMPT_REVISION
   const retired = await tx.accountingSyncLog.updateMany({
     // The stamp below says "never attempted", so the update only lands on a row that proves it (the same predicate the stamp is true of).
     where: { id: row.id, externalTransactionId: null, status: { in: ['PENDING', 'FAILED'] }, attemptRevision: row.attemptRevision, ...ATTEMPT_PROVEN_NEVER_MADE_WHERE },
     data: { status: 'CANCELLED', errorMessage: reason, processingStartedAt: null, abandonedBeforeRemoteCall: true, ...(fenced ? { attemptRevision: { increment: 1 } } : {}) },
   })
+  return retired.count > 0
+}
+
+async function retireSyncRow(tx: Tx, row: SyncRow, reason: string): Promise<void> {
   // Lost the compare-and-swap: a worker claimed it between the read and here. Rolling back is the only safe answer.
-  if (retired.count === 0) throw new RefundDeleteRefused([refundDeleteRefusals.accountingInFlight('accounting entry')])
+  if (!await retireNeverSentSyncRow(tx, row, reason)) throw new RefundDeleteRefused([refundDeleteRefusals.accountingInFlight('accounting entry')])
 }
 
 /** The worker's follow-ups after a committed phase 2, reported to it (it records them), never swallowed and never undoing the delete. */

@@ -29,7 +29,7 @@ export type CogsSubledgerMovementSource =
   | 'SHIPMENT_REVALUATION'
   | 'LANDED_COST_ADJUSTMENT'
   | 'MANUFACTURING_RECLASS'
-  | 'RETURN_WRITE_OFF'
+  | 'RETURN_WRITE_OFF' | 'RETURN_CASE'
 
 type CogsSubledgerMovementClient = Pick<Prisma.TransactionClient, 'cogsSubledgerMovement'>
 
