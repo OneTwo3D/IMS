@@ -22,20 +22,21 @@ const rejectsAfter = (ms: number) => sleep(ms).then(() => { throw new Error('lat
 
 test('atMost gives up at the limit and ignores what the work does later', async () => {
   assert.deepEqual(await unhandled(async () => {
-    await assert.rejects(atMost(rejectsAfter(15), 2), /slow/)
+    // The work fails well after the limit: on a busy machine a short gap lets both timers fire in one turn, the work's first.
+    await assert.rejects(atMost(rejectsAfter(250), 10), /slow/)
     assert.equal(await atMost(Promise.resolve('in time'), 1000), 'in time')
-    await sleep(30)
+    await sleep(300)
   }), [])
 })
 
 test('within a deadline, a late rejection of the work is ignored', async () => {
   assert.deepEqual(await unhandled(async () => {
-    const deadline = startDeadline(2)
-    await assert.rejects(deadline.within(rejectsAfter(15)), /timeout/)
+    const deadline = startDeadline(10)
+    await assert.rejects(deadline.within(rejectsAfter(250)), /timeout/)
     assert.equal(deadline.late(), true)
     assert.equal(deadline.left(), 0)
     deadline.stop()
-    await sleep(30)
+    await sleep(300)
   }), [])
 })
 
