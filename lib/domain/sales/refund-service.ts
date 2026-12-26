@@ -2376,6 +2376,8 @@ async function stageRefundAccountingReversals(
         revenueDeferredDate: true,
         accountingInvoiceId: true,
         allocations: {
+          // A refund of unshipped units takes its cost from the first row that still has some, so the order is fixed.
+          orderBy: [{ lineId: 'asc' }, { warehouseId: 'asc' }, { productId: 'asc' }],
           select: {
             id: true,
             lineId: true,
