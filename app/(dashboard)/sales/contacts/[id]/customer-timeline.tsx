@@ -16,6 +16,7 @@ const KIND_LABEL: Record<TimelineKind, string> = {
   INVOICE: 'Invoice issued',
   PAYMENT: 'Payment received',
   CREDIT_NOTE: 'Credit note / refund',
+  REFUND_REQUESTED: 'Refund requested, not paid',
   REFUND_PAYMENT: 'Refund paid',
   RETURN_EXPECTED: 'Return expected',
   WAREHOUSE_RETURN: 'Warehouse return',
