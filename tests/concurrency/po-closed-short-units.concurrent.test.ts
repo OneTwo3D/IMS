@@ -101,10 +101,18 @@ for (const on of ['linked', 'order'] as const) {
   })
 }
 
-test('the floored-credit figure uses the same quantity: a credit of 24 over 8 and 8 expected units leaves 4 unabsorbed', SKIP, async () => {
+test('the floored-credit figure uses the same quantity: a credit of 24 over 8 and 8 expected units leaves 4 unabsorbed', SKIP, async (t) => {
   loadEnv()
   const { db } = await import('@/lib/db')
   await enableStockReceiptPosting()
+  // Every DB test file shares one database: the floored-credit journal is not under test here, so hold its switch off and put it back.
+  const { LANDED_FLOOR_COGS_SWITCH_KEY: key } = await import('@/lib/domain/purchasing/landed-floor-cogs')
+  const before = await db.setting.findUnique({ where: { key } })
+  await db.setting.upsert({ where: { key }, create: { key, value: 'false' }, update: { value: 'false' } })
+  t.after(async () => {
+    if (before) await db.setting.update({ where: { key }, data: { value: before.value } })
+    else await db.setting.deleteMany({ where: { key } })
+  })
   const po = await seed([{ qty: 10, unit: 1 }, { qty: 8, unit: 100 }], { amount: -24, method: 'BY_QUANTITY', on: 'linked' })
   await db.purchaseOrderLine.update({ where: { id: po.lineIds[0]! }, data: { qtyClosedShort: 2 } })
   const { receivePurchaseOrder } = await import('@/app/actions/purchase-orders')
