@@ -4,7 +4,7 @@
  */
 import type { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal } from '@/lib/domain/math/decimal'
-import { caseBatchPassed, caseBatchPassedRemedy, caseUncostedRefusalKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
+import { CASE_TAKEN_BACK_REMEDY, caseBatchPassed, caseBatchPassedRemedy, caseUncostedRefusalKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
 import { RETURN_CASE_GOODS_IN_REFERENCE, RETURN_CASE_UNDO_REFERENCE } from '@/lib/domain/returns/goods-in-posting'
 import { pickReturnUnits, readOrderUnits } from '@/lib/domain/returns/goods-in-units'
 
@@ -176,6 +176,11 @@ async function readPostingProblems(
   const problems: GoodsInProblem[] = []
   const scheduled: GoodsInProblem[] = []
   for (const entry of owed) {
+    // Nothing of a booking that was taken back is left to the batch or to be posted.
+    if (entry.referenceType === RETURN_CASE_GOODS_IN_REFERENCE && bookingOf(entry.referenceId).takenBack) {
+      problems.push({ receiptId: entry.referenceId, text: `An accounting entry for ${units(entry.referenceId)}, taken back, is still listed under Integrations, Exceptions. ${CASE_TAKEN_BACK_REMEDY}` })
+      continue
+    }
     let remedy = entry.remedy
     const uncosted = caseUncostedRefusalKey(entry.referenceId)
     if (entry.referenceType === uncosted.referenceType && entry.scope === uncosted.scope) {
@@ -195,6 +200,7 @@ async function readPostingProblems(
     })
   }
   for (const entry of failed) {
+    if (entry.referenceType === RETURN_CASE_GOODS_IN_REFERENCE && bookingOf(entry.referenceId).takenBack) continue
     problems.push({
       receiptId: entry.referenceId,
       text: `${named(entry.referenceType, entry.referenceId)} was refused by the accounting system. Accounts can read the error and retry it under Integrations.`,

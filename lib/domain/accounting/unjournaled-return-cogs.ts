@@ -55,6 +55,24 @@ export const caseCostSideName = (warranty: boolean): string => (warranty ? 'the 
 export const caseBatchPassedRemedy = (warranty: boolean): string =>
   withHandPostSafety(`The nightly batch has journaled a shipment of these units without crediting them, so it will not credit this booking. Post DR Inventory / CR ${caseCostSideName(warranty)} by hand for the whole amount of this entry, then mark it handled. Releasing the claim does not hand it back to the batch.`)
 
+/** What an entry somebody holds, or held, says once its booking has been taken back. */
+export const CASE_TAKEN_BACK_REMEDY =
+  'This booking has been taken back: nothing is owed for this entry. Anything already entered by hand for it is undone through the reminder listed for taking the booking back. Close this entry by marking it handled.'
+
+/** Restates the entries still open on bookings that were taken back, those an earlier version left behind included. */
+export async function restateTakenBackCaseEntries(client: Prisma.TransactionClient): Promise<void> {
+  const open = await client.accountingPostingRefusal.findMany({
+    where: { referenceType: 'ReturnCaseReceipt', resolvedAt: null },
+    select: { type: true, referenceType: true, referenceId: true, scope: true },
+  })
+  if (open.length === 0) return
+  const taken = await client.returnCaseReceipt.findMany({ where: { id: { in: open.map((row) => row.referenceId) }, reversedAt: { not: null } }, select: { id: true } })
+  const ids = new Set(taken.map((row) => row.id))
+  for (const key of open.filter((row) => ids.has(row.referenceId))) {
+    await restateOutstandingRefusalRemedy(client as unknown as PostingRefusalClient, key, CASE_TAKEN_BACK_REMEDY)
+  }
+}
+
 /** A unit of a case booking as its receipt records it; `costed: false` = not in COGS when it was booked. */
 type CaseUnit = { shipmentLineId: string | null; qty: string; unitCostBase: string | null; costed?: boolean }
 
@@ -130,13 +148,24 @@ export async function readCaseCreditOrderIds(tx: Prisma.TransactionClient, shipm
 }
 
 /**
- * What the case bookings of these shipments were credited with, for a shipment journal that is built again: everything a
- * batch recorded, except the credit of a booking taken back before it reached the accounts.
+ * The journal that mirrors a booking taken back was cancelled before it was sent, and nobody has it to post by hand: the
+ * credit it was to take back must not come back with a rebuilt journal.
  */
-export async function readCaseCreditsToRebuild(tx: Prisma.TransactionClient, shipmentIds: readonly string[]): Promise<{ amount: Decimal; warrantyAmount: Decimal }> {
+async function caseMirrorCancelled(tx: Prisma.TransactionClient, receiptId: string): Promise<boolean> {
+  const key = { type: 'COGS_REVERSAL' as const, referenceType: 'ReturnCaseReceiptReversal', referenceId: receiptId }
+  const rows = await tx.accountingSyncLog.findMany({ where: key, select: { status: true, externalTransactionId: true } })
+  if (rows.length === 0 || rows.some((row) => row.status !== 'CANCELLED' || row.externalTransactionId)) return false
+  const owed = await tx.accountingPostingRefusal.findUnique({
+    where: { type_referenceType_referenceId_scope: { ...key, scope: '' } },
+    select: { resolvedAt: true, resolution: true },
+  })
+  return !owed || (owed.resolvedAt !== null && owed.resolution === 'queued')
+}
+
+async function caseCreditsToRebuild(tx: Prisma.TransactionClient, shipmentIds: readonly string[]): Promise<{ amount: Decimal; warrantyAmount: Decimal }> {
   const receipts = await tx.returnCaseReceipt.findMany({
     where: caseReceiptsOfShipments(shipmentIds),
-    select: { unitCosts: true, caseLine: { select: { salesOrderLineId: true } } },
+    select: { id: true, reversedAt: true, unitCosts: true, caseLine: { select: { salesOrderLineId: true } } },
   })
   let amount = toDecimal(0)
   let warrantyAmount = toDecimal(0)
@@ -146,11 +175,84 @@ export async function readCaseCreditsToRebuild(tx: Prisma.TransactionClient, shi
       .filter(([shipmentId]) => shipmentIds.includes(shipmentId) && !costs.batchCreditNotMirrored?.includes(shipmentId))
       .reduce((sum, [, value]) => addMoney(sum, toDecimal(value)), toDecimal(0))
     if (!credited.gt(0)) continue
+    if (receipt.reversedAt && await caseMirrorCancelled(tx, receipt.id)) continue
     amount = addMoney(amount, credited)
     const line = await tx.salesOrderLine.findUnique({ where: { id: receipt.caseLine.salesOrderLineId }, select: { warrantyReplacement: true } })
     if (line?.warrantyReplacement) warrantyAmount = addMoney(warrantyAmount, credited)
   }
   return { amount, warrantyAmount }
+}
+
+/** What a staged COGS reversal of a refund already covers, per source shipment. */
+function stagedByShipmentOf(lines: ReadonlyArray<{ costLayerSnapshot: unknown }>, shipmentIdByLine: ReadonlyMap<string, string>): Map<string, Decimal> {
+  const staged = new Map<string, Decimal>()
+  for (const line of lines) {
+    for (const entry of parseCostLayerSnapshot(line.costLayerSnapshot)) {
+      const shipmentId = entry.source === 'shipment' && entry.shipmentLineId ? shipmentIdByLine.get(entry.shipmentLineId) : undefined
+      if (shipmentId) staged.set(shipmentId, addMoney(staged.get(shipmentId) ?? toDecimal(0), multiplyMoney(entry.qty, entry.unitCostBase)))
+    }
+  }
+  return staged
+}
+
+/**
+ * What refunds that restocked before the journal ran were credited with. The batch recorded each credit in the COGS
+ * sub-ledger, less its warranty share; a credit that was all warranty left no row there, and is known by the refund's
+ * restock having been made before the shipment was journaled.
+ */
+async function refundCreditsToRebuild(tx: Prisma.TransactionClient, shipmentIds: readonly string[]): Promise<{ amount: Decimal; warrantyAmount: Decimal }> {
+  let amount = toDecimal(0)
+  let warrantyAmount = toDecimal(0)
+  const shipments = await tx.shipment.findMany({
+    where: { id: { in: [...shipmentIds] } },
+    select: { id: true, orderId: true, cogsBatchAmount: true, shipmentJournalDate: true, lines: { select: { id: true } } },
+  })
+  if (shipments.length === 0) return { amount, warrantyAmount }
+  const refunds = await tx.salesOrderRefund.findMany({
+    where: { orderId: { in: [...new Set(shipments.map((shipment) => shipment.orderId))] }, returnCostSplit: { not: null as never } },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    select: { id: true, returnCostSplit: true, lines: { select: { costLayerSnapshot: true } } },
+  })
+  if (refunds.length === 0) return { amount, warrantyAmount }
+  const rows = await tx.cogsSubledgerMovement.findMany({
+    where: { idempotencyKey: { startsWith: 'refund-unjournaled-return:' }, sourceRef: { in: refunds.map((refund) => refund.id) } },
+    select: { idempotencyKey: true, baseDelta: true },
+  })
+  const recorded = new Map(rows.map((row) => [row.idempotencyKey, toDecimal(row.baseDelta).neg()]))
+  const shipmentById = new Map(shipments.map((shipment) => [shipment.id, shipment]))
+  const shipmentIdByLine = new Map(shipments.flatMap((shipment) => shipment.lines.map((line) => [line.id, shipment.id] as const)))
+  for (const refund of refunds) {
+    const staged = stagedByShipmentOf(refund.lines, shipmentIdByLine)
+    const split = Array.isArray(refund.returnCostSplit) ? refund.returnCostSplit as Array<{ shipmentId?: string; valueBase?: string; warrantyValueBase?: string }> : []
+    for (const part of split) {
+      const shipment = part.shipmentId ? shipmentById.get(part.shipmentId) : undefined
+      if (!shipment || !part.valueBase) continue
+      const value = toDecimal(part.valueBase)
+      const warranty = toDecimal(part.warrantyValueBase ?? 0)
+      const booked = recorded.get(unjournaledReturnKey(refund.id, shipment.id))
+      let credited = toDecimal(0)
+      if (booked) {
+        credited = warranty.gt(0) && value.gt(warranty) ? roundQuantity(booked.mul(value).div(value.sub(warranty)), 6) : booked
+      } else if (warranty.gt(0) && warranty.gte(value) && shipment.shipmentJournalDate && await tx.stockMovement.count({
+        where: { type: 'RETURN_INBOUND', referenceType: 'SalesOrderRefund', referenceId: refund.id, createdAt: { lt: shipment.shipmentJournalDate } },
+      }) > 0) {
+        credited = roundQuantity(Math.min(value.sub(staged.get(shipment.id) ?? 0).toNumber(), Number(shipment.cogsBatchAmount ?? 0)), 6)
+      }
+      if (credited.lte(0.005)) continue
+      amount = addMoney(amount, credited)
+      warrantyAmount = addMoney(warrantyAmount, prorateWarrantyShare(part.warrantyValueBase, part.valueBase, credited))
+    }
+  }
+  return { amount, warrantyAmount }
+}
+
+/**
+ * What a shipment journal that is built again has to credit for stock that came back before it was first journaled:
+ * refunds that restocked, and case bookings, except a booking taken back before its credit reached the accounts.
+ */
+export async function readReturnCreditsToRebuild(tx: Prisma.TransactionClient, shipmentIds: readonly string[]): Promise<{ amount: Decimal; warrantyAmount: Decimal }> {
+  const [cases, refunds] = [await caseCreditsToRebuild(tx, shipmentIds), await refundCreditsToRebuild(tx, shipmentIds)]
+  return { amount: addMoney(cases.amount, refunds.amount), warrantyAmount: addMoney(cases.warrantyAmount, refunds.warrantyAmount) }
 }
 
 /**
@@ -244,14 +346,8 @@ export async function loadUnjournaledReturnCredits(
   for (const refund of refunds) {
     // Only a return that was actually applied from the fallback rows (no staged shipment-source snapshot).
     if (!returned.has(refund.id)) continue
-    // What a staged COGS reversal already covers, per source shipment: only that part of a share is skipped.
-    const stagedByShipment = new Map<string, Decimal>()
-    for (const line of refund.lines) {
-      for (const entry of parseCostLayerSnapshot(line.costLayerSnapshot)) {
-        const shipmentId = entry.source === 'shipment' && entry.shipmentLineId ? shipmentIdByLine.get(entry.shipmentLineId) : undefined
-        if (shipmentId) stagedByShipment.set(shipmentId, addMoney(stagedByShipment.get(shipmentId) ?? toDecimal(0), multiplyMoney(entry.qty, entry.unitCostBase)))
-      }
-    }
+    // Only the part of a share that no staged COGS reversal covers is booked.
+    const stagedByShipment = stagedByShipmentOf(refund.lines, shipmentIdByLine)
     const split = Array.isArray(refund.returnCostSplit) ? refund.returnCostSplit as Array<{ shipmentId?: string; valueBase?: string; warrantyValueBase?: string }> : []
     for (const part of split) {
       const shipment = part.shipmentId ? shipmentById.get(part.shipmentId) : undefined

@@ -96,6 +96,7 @@ function matchesLog(row: SyncLogRow, where: LogWhere): boolean {
 
 const tx = {
   returnCaseReceipt: { findMany: async () => [] },
+  shipment: { findMany: async () => [] },
   accountingSyncLog: {
     create: async ({ data }: { data: CreatedLog }) => {
       created.push({

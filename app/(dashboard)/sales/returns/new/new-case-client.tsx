@@ -93,7 +93,7 @@ function CaseForm({ order }: { order: NewCaseOrder }) {
         if (result.success) router.push(`/sales/returns/${result.caseId}`)
         else setError(result.error)
       } catch {
-        setError('The case could not be saved. Reload the page and try again.')
+        setError('No answer came back, so IMS cannot tell whether the case was saved. Look for it in the list of cases before doing it again.')
       }
     })
   }
