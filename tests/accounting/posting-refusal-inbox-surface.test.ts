@@ -1301,9 +1301,12 @@ test('[o3d-j625 r26] every writer to a refusal row accounts for the hand-post cl
   assert.match(refundDelete, /accountingPostingRefusal\.updateMany\(\{\s*\n\s*where: \{[^\n]*resolvedAt: null, handPostClaimedAt: null \}/,
     'the refund delete closes only an unresolved, UNCLAIMED row')
 
-  // "CLOSE THIS ROW" on a refund credit note: one write, only over an unresolved and UNCLAIMED row.
+  // Two writes in the refund credit-note module, both only over an unresolved and UNCLAIMED row: "CLOSE THIS ROW" on a recorded note, and the
+  // hand-off closing the row of a refund that already has its note (under the posting key lock).
   const creditNoteRow = await readFile(path.join(root, 'lib/domain/accounting/refund-credit-note-refusal.ts'), 'utf8')
-  assert.equal((creditNoteRow.match(/accountingPostingRefusal\.(update|updateMany|upsert|delete|deleteMany|create)\(/g) ?? []).length, 1)
+  assert.equal((creditNoteRow.match(/accountingPostingRefusal\.(update|updateMany|upsert|delete|deleteMany|create)\(/g) ?? []).length, 2)
+  assert.match(creditNoteRow, /where: \{ \.\.\.key, resolvedAt: null, handPostClaimedAt: null \}/,
+    'the row of an existing credit note is closed only while unresolved and unclaimed')
   assert.match(creditNoteRow, /where: \{ id: refusalId, resolvedAt: null, handPostClaimedAt: null \}/,
     'closing a recorded credit note never resolves a row from under somebody who holds it')
 
@@ -1373,6 +1376,10 @@ test('[o3d-j625 r28] a post-queue clear goes through the one function that also 
     'lib/domain/accounting/posting-refusal-inbox.ts',
     // the row-creating primitive: same transaction, same lock, and it returns early on a live claim anyway
     'lib/domain/accounting/sync-log-row.ts',
+    // not a post-queue clear: the daily batch credits units booked in before their invoice, in its own transaction, and credits nothing when the clear is declined
+    'lib/domain/accounting/unjournaled-return-cogs.ts',
+    // not a post-queue clear: taking a booking of returned goods back ends the journal it still owed, and a declined clear is reported as owed
+    'lib/domain/returns/goods-in-posting.ts',
   ], 'a NEW file clearing refusals must be judged against the post-queue rule above, not added here silently')
   assert.match(inbox, /pg_advisory_xact_lock|runUnderPostingKeyLock/,
     'PRECONDITION: the clear must still take the posting key lock, which is what makes the in-transaction sites safe')

@@ -1520,7 +1520,7 @@ export function evaluateAccountingReconciliationRows(
   }
 
   for (const log of rows.syncLogs) {
-    if (log.type === 'COGS_REVERSAL' && log.referenceType === 'Shipment') {
+    if (log.type === 'COGS_REVERSAL' && (log.referenceType === 'Shipment' || log.referenceType === 'ReturnCaseReceipt' || log.referenceType === 'ReturnCaseReceiptReversal')) {
       sourceKeys.add(sourceKey(log.type, log.referenceType, log.referenceId))
     }
   }

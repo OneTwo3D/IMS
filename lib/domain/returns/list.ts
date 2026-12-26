@@ -72,7 +72,7 @@ async function baseWhere(client: Prisma.TransactionClient, filters: ReturnCaseLi
 }
 
 const ROW_SELECT = {
-  id: true, number: true, kind: true, source: true, stage: true, outcome: true, receivedAt: true, decidedAt: true, rejectedAt: true, refundDueAt: true,
+  id: true, number: true, kind: true, source: true, stage: true, outcome: true, receivedAt: true, decidedAt: true, rejectedAt: true, refundDueAt: true, openQuestion: true,
   order: {
     select: {
       id: true, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true,
@@ -119,7 +119,7 @@ export type ReturnCaseListRow = {
 }
 
 export function caseWorkFacts(row: {
-  stage: ReturnCaseStage; kind: ReturnCaseKind; outcome: ReturnCaseOutcome | null; receivedAt: Date; decidedAt: Date | null; refundDueAt: Date | null
+  stage: ReturnCaseStage; kind: ReturnCaseKind; outcome: ReturnCaseOutcome | null; receivedAt: Date; decidedAt: Date | null; refundDueAt: Date | null; openQuestion: string | null
   lines: ReadonlyArray<{ route: string | null; approvedQty: unknown; receivedQty: unknown; scrappedQty: unknown }>
   refunds: ReadonlyArray<unknown>
 }): CaseWorkFacts {
@@ -137,6 +137,7 @@ export function caseWorkFacts(row: {
     hasRefund: row.refunds.length > 0,
     expectedUnits: sum((line) => line.approvedQty),
     arrivedUnits: sum((line) => Number(line.receivedQty) + Number(line.scrappedQty)),
+    openQuestion: row.openQuestion !== null,
   }
 }
 

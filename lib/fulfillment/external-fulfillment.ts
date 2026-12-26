@@ -1542,6 +1542,7 @@ async function applyExternalFulfillment(
       // The durable storefront-completion job is enqueued WITH the flip, exactly as the first dispatch would have done.
       storefrontCompletion: !fencedRetry && isWmsConnectorId(update.source) && update.storefrontAlreadyCompleted !== true,
       ...(fencedRetry && update.shipFence ? { fence: update.shipFence } : {}),
+      skipStorefrontPush: update.storefrontAlreadyCompleted === true,
     })
     if (reconciliation.fenceRefused) {
       return refuseExternalFulfillment('shipment_status_transition_failed', reconciliation.fenceRefused)

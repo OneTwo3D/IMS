@@ -13,6 +13,23 @@ export type ReturnCaseErrorCode =
   | 'nothing_approved'
   | 'not_withdrawable'
   | 'amounts_closed'
+  // booking goods in (goods-in.ts)
+  | 'case_rejected'
+  | 'case_withdrawn'
+  | 'case_undecided'
+  | 'line_is_cancel'
+  | 'wrong_product'
+  | 'more_than_dispatched'
+  | 'warehouse_unavailable'
+  | 'cost_unknown'
+  | 'cost_known'
+  | 'not_awaited'
+  | 'units_used'
+  | 'already_reversed'
+  | 'goods_booked'
+  | 'over_approved'
+  | 'journal_uncertain'
+  | 'zero_cost_unconfirmed'
 
 export class ReturnCaseError extends Error {
   readonly code: ReturnCaseErrorCode

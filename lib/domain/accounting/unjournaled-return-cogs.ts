@@ -1,5 +1,6 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { parseCostLayerSnapshot } from '@/lib/cost-layer-snapshots'
+import { clearAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { addMoney, multiplyMoney, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 
 /**
@@ -29,7 +30,98 @@ export function unjournaledReturnKey(refundId: string, shipmentId: string): stri
 }
 
 /** `warrantyAmount`: the part of `amount` that returned warranty replacement lines (credited to the warranty account), from the refund's own per-line split. */
-export type UnjournaledReturnCredit = { orderId: string; refundId: string; shipmentId: string; amount: Decimal; warrantyAmount: Decimal }
+export type UnjournaledReturnCredit = { orderId: string; refundId?: string; caseReceiptId?: string; shipmentId: string; amount: Decimal; warrantyAmount: Decimal }
+
+export const caseUnjournaledKey = (receiptId: string, shipmentId: string): string => `return-case-unjournaled:${receiptId}:${shipmentId}`
+export const unjournaledCreditKey = (credit: UnjournaledReturnCredit): string =>
+  credit.caseReceiptId ? caseUnjournaledKey(credit.caseReceiptId, credit.shipmentId) : unjournaledReturnKey(credit.refundId!, credit.shipmentId)
+
+/**
+ * The part of a booking no batch had costed is owed under its own key: a booking can also owe the part it posted at once
+ * (refused by the queue), and the batch crediting the one must not clear the other.
+ */
+export const caseUncostedRefusalKey = (receiptId: string) =>
+  ({ type: 'COGS_REVERSAL', referenceType: 'ReturnCaseReceipt', referenceId: receiptId, scope: 'not-yet-costed' })
+
+/** A unit of a case booking as its receipt records it; `costed: false` = not in COGS when it was booked. */
+type CaseUnit = { shipmentLineId: string | null; qty: string; unitCostBase: string | null; costed?: boolean }
+
+/** The value of a booking's not-yet-costed units, per source shipment. */
+async function uncostedByShipment(tx: Prisma.TransactionClient, units: ReadonlyArray<CaseUnit>): Promise<Map<string, Decimal>> {
+  const open = units.filter((unit) => unit.costed === false && unit.shipmentLineId && unit.unitCostBase)
+  const values = new Map<string, Decimal>()
+  if (open.length === 0) return values
+  const lines = await tx.shipmentLine.findMany({ where: { id: { in: open.map((unit) => unit.shipmentLineId!) } }, select: { id: true, shipmentId: true } })
+  const shipmentOf = new Map(lines.map((line) => [line.id, line.shipmentId]))
+  for (const unit of open) {
+    const shipmentId = shipmentOf.get(unit.shipmentLineId!)
+    if (shipmentId) values.set(shipmentId, addMoney(values.get(shipmentId) ?? toDecimal(0), multiplyMoney(unit.qty, unit.unitCostBase!)))
+  }
+  return values
+}
+
+/** What the batch has credited for a booking, per shipment; kept on the booking's receipt (6dp). */
+type CaseReceiptCosts = { units?: CaseUnit[]; batchCredit?: Record<string, string> }
+const costsOf = (value: unknown): CaseReceiptCosts => (value ?? {}) as CaseReceiptCosts
+
+/** Records on the booking that the batch has credited it, in the transaction of the batch's journal. */
+export async function recordCaseBatchCredit(tx: Prisma.TransactionClient, credit: { caseReceiptId: string; shipmentId: string; amount: Decimal }): Promise<void> {
+  const receipt = await tx.returnCaseReceipt.findUniqueOrThrow({ where: { id: credit.caseReceiptId }, select: { unitCosts: true } })
+  const costs = costsOf(receipt.unitCosts)
+  await tx.returnCaseReceipt.update({
+    where: { id: credit.caseReceiptId },
+    data: { unitCosts: { ...costs, batchCredit: { ...costs.batchCredit, [credit.shipmentId]: credit.amount.toFixed(6) } } as unknown as Prisma.InputJsonValue },
+  })
+}
+
+/** What the daily batch has credited for one booking, per shipment. */
+export function readCaseBatchCredit(unitCosts: unknown): Record<string, string> {
+  return costsOf(unitCosts).batchCredit ?? {}
+}
+
+/**
+ * The same for goods booked in on a return case before their shipment was invoiced or deferred: nothing was posted for
+ * them then, so the batch that costs the shipment books the reversal. A booking whose journal a person has taken to post
+ * by hand, or marked handled, is left to that person.
+ */
+async function loadCaseCredits(
+  tx: Prisma.TransactionClient,
+  batch: ReadonlyMap<string, { shipmentId: string; orderId: string }>,
+  remaining: Map<string, number>,
+): Promise<UnjournaledReturnCredit[]> {
+  const receipts = await tx.returnCaseReceipt.findMany({
+    where: { reversedAt: null, movementId: { not: null }, caseLine: { returnCase: { orderId: { in: [...new Set([...batch.values()].map((s) => s.orderId))] } } } },
+    orderBy: [{ bookedAt: 'asc' }, { id: 'asc' }],
+    select: { id: true, unitCosts: true, caseLine: { select: { salesOrderLineId: true, returnCase: { select: { orderId: true } } } } },
+  })
+  const credits: UnjournaledReturnCredit[] = []
+  for (const receipt of receipts) {
+    const costs = costsOf(receipt.unitCosts)
+    const values = await uncostedByShipment(tx, costs.units ?? [])
+    if (![...values.keys()].some((shipmentId) => batch.has(shipmentId))) continue
+    const key = caseUncostedRefusalKey(receipt.id)
+    const owed = await tx.accountingPostingRefusal.findUnique({
+      where: { type_referenceType_referenceId_scope: key },
+      select: { resolvedAt: true, resolution: true, handPostClaimedAt: true },
+    })
+    if (owed && (owed.resolvedAt ? owed.resolution !== 'queued' : owed.handPostClaimedAt !== null)) continue
+    const line = await tx.salesOrderLine.findUnique({ where: { id: receipt.caseLine.salesOrderLineId }, select: { warrantyReplacement: true } })
+    const mine: UnjournaledReturnCredit[] = []
+    for (const [shipmentId, value] of values) {
+      if (costs.batchCredit?.[shipmentId] !== undefined || !batch.has(shipmentId)) continue
+      const cap = remaining.get(shipmentId) ?? 0
+      const amount = roundQuantity(Math.min(value.toNumber(), cap), 6)
+      if (amount.lte(0.005)) continue
+      remaining.set(shipmentId, cap - amount.toNumber())
+      mine.push({ orderId: receipt.caseLine.returnCase.orderId, caseReceiptId: receipt.id, shipmentId, amount, warrantyAmount: line?.warrantyReplacement ? amount : toDecimal(0) })
+    }
+    if (mine.length === 0) continue
+    // The batch posts it now, so nobody is to post it by hand. Declined: a person has just taken it, and it stays theirs.
+    if (owed && !owed.resolvedAt && (await clearAccountingPostingRefusal(tx as unknown as PostingRefusalClient, key)).outcome !== 'cleared') continue
+    credits.push(...mine)
+  }
+  return credits
+}
 
 /** Pure: the warranty part of a (possibly trimmed) credit: warrantyValueBase x amount / valueBase at 6dp, never above the amount. */
 export function prorateWarrantyShare(warrantyValueBase: string | undefined, valueBase: string | undefined, amount: Decimal): Decimal {
@@ -52,7 +144,8 @@ export async function loadUnjournaledReturnCredits(
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     select: { id: true, orderId: true, returnCostSplit: true, lines: { select: { costLayerSnapshot: true } } },
   })
-  if (refunds.length === 0) return []
+  const remaining = new Map(batchShipments.map((s) => [s.shipmentId, s.cogs]))
+  if (refunds.length === 0) return loadCaseCredits(tx, shipmentById, remaining)
   const refundIds = refunds.map((refund) => refund.id)
   const [movements, recorded] = await Promise.all([
     tx.stockMovement.findMany({
@@ -69,7 +162,6 @@ export async function loadUnjournaledReturnCredits(
   const done = new Set(recorded.map((row) => row.idempotencyKey))
   const returned = new Set(movements.map((movement) => movement.referenceId))
 
-  const remaining = new Map(batchShipments.map((s) => [s.shipmentId, s.cogs]))
   const credits: UnjournaledReturnCredit[] = []
   for (const refund of refunds) {
     // Only a return that was actually applied from the fallback rows (no staged shipment-source snapshot).
@@ -95,5 +187,5 @@ export async function loadUnjournaledReturnCredits(
       credits.push({ orderId: refund.orderId, refundId: refund.id, shipmentId: shipment.shipmentId, amount, warrantyAmount: prorateWarrantyShare(part.warrantyValueBase, part.valueBase, amount) })
     }
   }
-  return credits
+  return [...credits, ...await loadCaseCredits(tx, shipmentById, remaining)]
 }

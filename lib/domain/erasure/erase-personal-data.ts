@@ -111,6 +111,7 @@ export async function eraseOrdersPersonalDataInTx(
     // RETURN CASES keep their numbers, quantities, amounts and dates; what the customer typed and what staff wrote about or to them goes.
     await tx.returnCase.updateMany({ where: { orderId: { in: ids } }, data: { customerNote: null, staffNote: null, customerReason: null, requestFingerprint: '' } })
     await tx.returnCaseAmount.updateMany({ where: { returnCase: { orderId: { in: ids } } }, data: { note: null } })
+    await tx.returnCaseLine.updateMany({ where: { returnCase: { orderId: { in: ids } } }, data: { notArrivedReason: null } })
     counts.shoppingOrderLinks += (await tx.shoppingOrderLink.updateMany({ where: { orderId: { in: ids } }, data: { metadata: Prisma.JsonNull } })).count
     counts.wmsStatusSnapshots += (await tx.wmsOrderStatusSnapshot.updateMany({
       where: { orderId: { in: ids } },

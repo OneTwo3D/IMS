@@ -491,6 +491,13 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
       'Not a figure: `revenue` is the Xero flag saying a tax type may be applied to revenue, set on the tax-rate list the WooCommerce import rehearsal stores in its throwaway database. The file computes and shows no revenue.',
   },
   {
+    file: 'lib/domain/returns/goods-in-units.ts',
+    figures: ['revenueDeferredDate'],
+    treatment: 'not-refund-sensitive',
+    reason:
+      'Not a figure: `revenueDeferredDate` is a TIMESTAMP, read only to tell whether the daily batch will put a shipment in Cost of goods sold. No refund line moves it, and this file computes no revenue, profit or margin.',
+  },
+  {
     file: 'lib/cost-layers.ts',
     figures: ['revenueDeferredDate'],
     treatment: 'not-refund-sensitive',

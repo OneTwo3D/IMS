@@ -4,6 +4,7 @@ import { notFound } from 'next/navigation'
 import { AccessDenied } from '@/components/auth/access-denied'
 import { getReturnCasePage } from '@/app/actions/return-cases'
 import { authorizePage } from '@/lib/auth/server'
+import { hasPermission } from '@/lib/permissions'
 import { availableReturnCaseActions } from '@/lib/domain/returns/access'
 import { CaseClient } from './case-client'
 
@@ -14,7 +15,7 @@ export default async function ReturnCasePage({ params }: { params: Promise<{ id:
   if (!gate.authorized) return <AccessDenied permission={gate.permission} />
   const found = await getReturnCasePage((await params).id)
   if (!found) notFound()
-  const { enabled, case: view } = found
+  const { enabled, case: view, goods } = found
   const actions = enabled
     ? availableReturnCaseActions(gate.session.user.role, {
       stage: view.stage,
@@ -25,6 +26,11 @@ export default async function ReturnCasePage({ params }: { params: Promise<{ id:
       hasRefunds: view.refunds.length > 0,
       goodsMoved: view.goodsMoved,
       erased: view.order.erased,
+      canBook: goods.lines.some((line) => line.takesGoods),
+      hasLiveBooking: goods.bookings.some((booking) => !booking.takenBack),
+      awaitingUnits: goods.lines.reduce((sum, line) => sum + line.awaited, 0),
+      expectsGoods: view.kind !== 'REFUND_ONLY' && goods.lines.some((line) => line.takesGoods || !view.decided),
+      openQuestion: goods.openQuestion !== null,
     })
     : []
 
@@ -33,7 +39,7 @@ export default async function ReturnCasePage({ params }: { params: Promise<{ id:
       {enabled
         ? <p><Link href="/sales/returns" className="text-sm underline-offset-2 hover:underline">Back to Returns (RMA)</Link></p>
         : <p className="rounded-lg border p-3">The Returns (RMA) section is switched off. This case can be read but not changed.</p>}
-      <CaseClient view={view} actions={actions} />
+      <CaseClient view={view} actions={actions} goods={goods} mayAdjustStock={hasPermission(gate.session.user.role, 'stock_control.adjust')} />
     </div>
   )
 }

@@ -182,6 +182,7 @@ export async function readCaseClaims(client: Prisma.TransactionClient, orderId: 
     where: { returnCase: { orderId, rejectedAt: null, withdrawnAt: null, ...(approving ? { id: { not: approving.id } } : {}) } },
     select: {
       salesOrderLineId: true, componentProductId: true, route: true, requestedRoute: true, requestedQty: true, approvedQty: true,
+      receivedQty: true, scrappedQty: true,
       salesOrderLine: { select: { qty: true } },
       returnCase: { select: { id: true, kind: true, createdAt: true, decidedAt: true } },
     },
@@ -192,13 +193,16 @@ export async function readCaseClaims(client: Prisma.TransactionClient, orderId: 
     .filter((row) => !(row.returnCase.decidedAt === null && row.returnCase.kind === 'WITHDRAWAL' && later(row.returnCase)))
     .map((row) => {
       const decided = row.returnCase.decidedAt !== null
-      const qty = toDecimal((decided ? row.approvedQty : row.requestedQty) ?? 0)
+      // Goods booked in are held even beyond what was asked or approved: they came back.
+      const agreed = toDecimal((decided ? row.approvedQty : row.requestedQty) ?? 0)
+      // A withdrawal keeps what the customer asked for, but holds at most the line's quantity.
+      const held = row.componentProductId === null ? smaller(agreed, toDecimal(row.salesOrderLine.qty)) : agreed
+      const arrived = toDecimal(row.receivedQty).add(row.scrappedQty)
       return {
         salesOrderLineId: row.salesOrderLineId,
         componentProductId: row.componentProductId,
-        route: decided ? row.route : row.requestedRoute,
-        // A withdrawal keeps what the customer asked for, but holds at most the line's quantity.
-        qty: row.componentProductId === null ? smaller(qty, toDecimal(row.salesOrderLine.qty)) : qty,
+        route: arrived.gt(0) ? 'RETURN' : decided ? row.route : row.requestedRoute,
+        qty: arrived.gt(held) ? arrived : held,
       }
     })
 }

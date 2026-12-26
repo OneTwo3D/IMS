@@ -76,6 +76,8 @@ export type CaseWorkFacts = {
   /** Units approved to come back, and those of them that arrived. */
   expectedUnits: number
   arrivedUnits: number
+  /** Goods turned up that nothing expected, and nobody has looked yet. */
+  openQuestion: boolean
 }
 
 export type NextStep = { who: NextStepWho | null; text: string }
@@ -83,6 +85,7 @@ export type NextStep = { who: NextStepWho | null; text: string }
 export function returnCaseNextStep(facts: CaseWorkFacts): NextStep {
   switch (facts.stage) {
     case 'TO_DECIDE':
+      if (facts.openQuestion) return { who: 'support', text: 'Check the goods that arrived' }
       return { who: 'support', text: facts.kind === 'UNKNOWN' ? 'Find out what this is and decide' : 'Approve or reject' }
     case 'STOPPING':
       return { who: 'warehouse', text: 'Stop these items before they ship' }

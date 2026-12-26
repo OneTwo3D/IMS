@@ -179,12 +179,12 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   ReturnCase: {
     // requestFingerprint is a hash over the typed notes.
     erased: ['customerNote', 'staffNote', 'customerReason', 'requestFingerprint'],
-    notPersonal: ['id', 'number', 'orderId', 'decidedById', 'replacementOrderId', 'idempotencyKey', 'externalRequestKey'],
+    notPersonal: ['id', 'number', 'orderId', 'decidedById', 'replacementOrderId', 'idempotencyKey', 'externalRequestKey', 'openQuestion'],
     retained: {},
   },
-  ReturnCaseLine: { erased: [], notPersonal: ['id', 'caseId', 'salesOrderLineId', 'componentProductId', 'reasonId'], retained: {} },
+  ReturnCaseLine: { erased: ['notArrivedReason'], notPersonal: ['id', 'caseId', 'salesOrderLineId', 'componentProductId', 'reasonId'], retained: {} },
   ReturnCaseAmount: { erased: ['note'], notPersonal: ['id', 'caseId', 'salesOrderLineId'], retained: {} },
-  ReturnCaseReceipt: { erased: [], notPersonal: ['id', 'caseLineId', 'productId', 'destination', 'requestId', 'movementId', 'unitCosts', 'bookedById'], retained: {} },
+  ReturnCaseReceipt: { erased: [], notPersonal: ['id', 'caseLineId', 'productId', 'destination', 'requestId', 'movementId', 'unitCosts', 'bookedById', 'requestFingerprint', 'reversedById', 'reversalRequestId'], retained: {} },
   ReturnCaseEvent: { erased: [], notPersonal: ['id', 'caseId', 'code', 'actorId', 'data'], retained: {} },
   StockMovement: { erased: ['note'], notPersonal: ['referenceType', 'referenceId', 'idempotencyKey'], retained: {} },
   WmsOrderDiscrepancy: {

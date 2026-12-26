@@ -2054,7 +2054,7 @@ export async function updateShipmentStatus(
       const reconciliation = result.reconciliation
         ?? (result.despatchedWhileNotReady
           ? { shouldGenerateInvoice: false, orderId: result.shipment.orderId }
-          : await reconcileOrderAfterShipment(db, result.shipment, extra, completion))
+          : await reconcileOrderAfterShipment(db, result.shipment, extra, { ...completion, skipStorefrontPush: options?.skipStorefrontPush }))
       // The shipments shipped (the goods left) but the order was NOT flipped: the verification no longer holds. Everything below still
       // runs (logs, stock sync); the refusal is reported at the end so the order stays pending and is verified again, then completed,
       // on the next sweep.

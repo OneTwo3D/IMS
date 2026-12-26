@@ -179,7 +179,7 @@ export async function crossCheckSubledgerAgainstQueuedJournals(
 /** The COGS account's journal-shaped flows. Dispatch rides the Group B batch journal, refunds and revaluations COGS_REVERSAL, landed-cost COGS_JOURNAL. */
 export const COGS_CROSS_CHECK_FLOWS = {
   logTypes: ['DAILY_BATCH_GROUP_B', 'COGS_REVERSAL', 'COGS_JOURNAL', 'MANUFACTURING_RECLASS'],
-  ledgerSourceTypes: ['DISPATCH', 'REFUND_REVERSAL', 'SHIPMENT_REVALUATION', 'LANDED_COST_ADJUSTMENT', 'MANUFACTURING_RECLASS', 'RETURN_WRITE_OFF'],
+  ledgerSourceTypes: ['DISPATCH', 'REFUND_REVERSAL', 'SHIPMENT_REVALUATION', 'LANDED_COST_ADJUSTMENT', 'MANUFACTURING_RECLASS', 'RETURN_WRITE_OFF', 'RETURN_CASE'],
   // The write-off journal is an INVENTORY_ADJUSTMENT, a type most other journals share without touching COGS, so it is selected by its reference type.
   extraLogSelectors: [{ type: 'INVENTORY_ADJUSTMENT', referenceType: 'ReturnExpectationWriteOff' }],
 } as const

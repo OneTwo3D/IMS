@@ -77,7 +77,7 @@ import {
 import { UNCLAIMED_ATTEMPT_REVISION } from '@/lib/domain/accounting/sync-log-attempt'
 import { ATTEMPT_PROVEN_NEVER_MADE_WHERE } from '@/lib/domain/accounting/money-attempt-provenance'
 import { LEDGER_STANDING_SELECT, UNPROVEN_CANCELLED_WHERE, WORK_SLOT_OCCUPIED_WHERE, isShadowedObligation } from '@/lib/domain/accounting/ledger-standing'
-import { isCreditNotePostingEnabled, refundCreditNoteHandedOff } from '@/lib/domain/sales/refund-credit-note-evidence'
+import { isCreditNotePostingEnabled, refundCreditNoteExists, refundCreditNoteHandedOff } from '@/lib/domain/sales/refund-credit-note-evidence'
 import { xeroBeforeCutoffRefusal } from '@/lib/domain/accounting/xero-producer-seam'
 import {
   queueAccountingSync,
@@ -90,7 +90,7 @@ import {
   type AccountingSettings,
 } from '@/lib/accounting'
 import { postingIsOwed, reportPostingNotQueued } from '@/lib/domain/accounting/enqueue-outcome'
-import { readRefundCreditNoteBlocker, readRefundCreditNoteMarkedHandled, refundCreditNoteProblemText, reviewWaitingRefundCreditNote } from '@/lib/domain/accounting/refund-credit-note-refusal'
+import { readRefundCreditNoteBlocker, readRefundCreditNoteMarkedHandled, refundCreditNoteProblemText, reviewWaitingRefundCreditNote, closeRefundCreditNoteRowOfExistingNote } from '@/lib/domain/accounting/refund-credit-note-refusal'
 import {
   openRefundAccountingObligationLedger,
   type RefundAccountingObligation,
@@ -3006,7 +3006,7 @@ async function queueMissingRefundCreditNote(refundId: string, accountingSettings
   // A refund that waits for its payment owes no credit note yet.
   if (await refundPaymentHold(db, refundId)) return null
   const refund = await db.salesOrderRefund.findUnique({ where: { id: refundId }, select: { accountingCreditNoteId: true } })
-  if (refund?.accountingCreditNoteId) return null
+  if (refundCreditNoteExists(refund?.accountingCreditNoteId)) return null
   if ((await readRefundCreditNoteRows(refundId)).length > 0) {
     return await reviewWaitingRefundCreditNote(db as unknown as Parameters<typeof reviewWaitingRefundCreditNote>[0], refundId)
   }
@@ -3033,7 +3033,7 @@ async function queueRefundAccountingActions(input: {
    * has been switched on meanwhile the credit note stays owed (Retry Accounting runs the fence and queues it).
    */
   creditNoteFenceSkipped?: boolean
-}): Promise<RefundAccountingSettlement> {
+}): Promise<RefundAccountingSettlement & { creditNoteQueued: boolean }> {
   const [settings, orderForCN, baseCurrency, salesTaxRatesForCn, refundDocumentDay] = await Promise.all([
     input.accountingSettings ? Promise.resolve(input.accountingSettings) : getAccountingSettings(),
     db.salesOrder.findUnique({
@@ -3103,11 +3103,15 @@ async function queueRefundAccountingActions(input: {
   }
   // A REFUND THAT WAITS FOR ITS PAYMENT queues no credit note: only what is in `accountingSyncs` (its allocation journal) goes out, and the credit
   // note is not an obligation of this hand-off. Its revenue journal is not in the list at all: it is held on the refund until settleRefund.
-  const paymentState = await db.salesOrderRefund.findUnique({ where: { id: input.refundId }, select: { paymentState: true, heldEntries: true } })
+  const paymentState = await db.salesOrderRefund.findUnique({ where: { id: input.refundId }, select: { paymentState: true, heldEntries: true, accountingCreditNoteId: true } })
   const awaitingPayment = paymentState != null && isRefundAwaitingPayment(paymentState)
   // Once paid, the two entries that waited go out TOGETHER, in one transaction (only one of them would leave Sales too high or too low).
   const together = paymentState != null && wasRefundHeldForPayment(paymentState) && !awaitingPayment
-  const ledger = await openRefundAccountingObligationLedger([...(awaitingPayment ? [] : [creditNote]), ...input.accountingSyncs], {
+  // A refund that already has its credit note owes no other: only the rest of `accountingSyncs` goes out.
+  const creditNoteExists = refundCreditNoteExists(paymentState?.accountingCreditNoteId)
+  const creditNoteDue = !awaitingPayment && !creditNoteExists
+  let creditNoteQueued = false
+  const ledger = await openRefundAccountingObligationLedger([...(creditNoteDue ? [creditNote] : []), ...input.accountingSyncs], {
     // o3d-j625 — THE LEDGER'S PIN IS THE CHART'S CONNECTOR, NOT A THIRD READ OF THE SAME QUESTION.
     //
     // This used to call `getActiveAccountingConnectorInfo()`, which made the hand-off resolve the active
@@ -3139,13 +3143,19 @@ async function queueRefundAccountingActions(input: {
   }
   // The ONE way the credit-note row is queued here. With the posted-VAT fence skipped nothing is sent, whatever the settings say by now. They are read once more at the point a row would have been queued:
   // switched on since the ledger's own reading, the credit note is owed, so the outcome is a refusal (the obligation stays unmet and Retry Accounting picks it up), never the no-op that settles it.
-  const enqueueCreditNoteRow = async (payload: Record<string, unknown>, tx: Prisma.TransactionClient | null = null): Promise<AccountingEnqueueOutcome> => {
+  const decideCreditNoteRow = async (payload: Record<string, unknown>, tx: Prisma.TransactionClient | null): Promise<AccountingEnqueueOutcome> => {
     if (!input.creditNoteFenceSkipped) return tx ? await sendCreditNoteRowInTx(payload, tx) : await sendCreditNoteRow(payload)
     if (settings.connector && await isAccountingSyncTypeEnabledFor(settings.connector, 'CREDIT_NOTE')) {
       await recordUncheckedVat()
       return { queued: false, reason: 'refused', connector: settings.connector }
     }
     return { queued: false, reason: 'not-configured', connector: settings.connector }
+  }
+  // Whether this hand-off queued a credit-note row, for the retry's count of what it queued.
+  const enqueueCreditNoteRow = async (payload: Record<string, unknown>, tx: Prisma.TransactionClient | null = null): Promise<AccountingEnqueueOutcome> => {
+    const outcome = await decideCreditNoteRow(payload, tx)
+    creditNoteQueued = outcome.queued
+    return outcome
   }
 
   // THE COUPON DISCOUNT SHAPE of the order's invoice (queued, held or posted): a credit note takes it. With the new shape each refunded line hands back its share of the coupon discount (planRefundCouponShares),
@@ -3255,7 +3265,7 @@ async function queueRefundAccountingActions(input: {
   }
   // The credit note row, built and checked above; queued below beside the journals.
   let preparedCreditNote: Record<string, unknown> | null = null
-  if (!awaitingPayment) await handOffCreditNote()
+  if (creditNoteDue) await handOffCreditNote()
 
   const queueAll = async (ownTx: Prisma.TransactionClient | null): Promise<RefundAccountingSettlement> => {
     if (preparedCreditNote) {
@@ -3360,12 +3370,34 @@ async function queueRefundAccountingActions(input: {
     return ledger.settle()
   }
 
-  if (!together) return await queueAll(null)
   // The paid refund's two entries: both or neither. `settle()` throws inside the transaction, which takes back whatever the other enqueue wrote.
-  return await db.$transaction(async (tx) => {
-    await lockSalesOrder(tx, input.orderId)
-    return await queueAll(tx)
-  }, { maxWait: 30_000, timeout: 60_000 })
+  const settlement = !together
+    ? await queueAll(null)
+    : await db.$transaction(async (tx) => {
+      await lockSalesOrder(tx, input.orderId)
+      return await queueAll(tx)
+    }, { maxWait: 30_000, timeout: 60_000 })
+  // The enqueue would have closed an open exception-inbox row of this posting on finding it posted; nothing else will now. After the journals, and
+  // a failure here fails the hand-off, so the retry comes back to it.
+  if (creditNoteExists) await closeCreditNoteRowOfExistingNote(input.orderId, input.refundId)
+  return { ...settlement, creditNoteQueued }
+}
+
+/** The refund already has its credit note: close its refused-posting row, or, where a person holds that row, say that there is nothing to post. */
+async function closeCreditNoteRowOfExistingNote(orderId: string, refundId: string): Promise<void> {
+  const { heldForHandPosting } = await closeRefundCreditNoteRowOfExistingNote(db, refundId)
+  if (!heldForHandPosting) return
+  const refund = await db.salesOrderRefund.findUnique({ where: { id: refundId }, select: { creditNoteNumber: true, accountingCreditNoteId: true } })
+  const creditNote = refund?.creditNoteNumber ?? refund?.accountingCreditNoteId ?? ''
+  await logActivity({
+    entityType: 'SALES_ORDER',
+    entityId: orderId,
+    action: 'refund_credit_note_row_held_but_posted',
+    tag: 'accounting',
+    level: 'WARNING',
+    description: `This refund already has credit note ${creditNote}. Its row under Sync > Exceptions is held for posting by hand: do not add a second credit note in Xero. Release the row, then close it.`,
+    metadata: { refundId },
+  }).catch(() => { /* the row itself says the same; logging must not fail the hand-off */ })
 }
 
 async function loadRefundAccountingQueueInput(
@@ -5026,7 +5058,7 @@ export async function retryRefundAccounting(
       description: `Retried refund accounting for order ${result.refundOrderRef}`,
       metadata: {
         refundId,
-        accountingSyncCount: result.accountingSyncs.length + 1,
+        accountingSyncCount: result.accountingSyncs.length + (handOffSettlement.creditNoteQueued ? 1 : 0),
         returnedRows: result.returnedRows,
       },
     })
