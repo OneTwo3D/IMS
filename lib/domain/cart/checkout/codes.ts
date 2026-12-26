@@ -1,7 +1,8 @@
 /**
  * EVERY CODE `cart_checkouts.last_error_code` CAN HOLD. Whoever writes the column takes the code from this type, so that a new one is added here, and
  * the table of sentences for staff (staff-sentences.ts) does not compile until it has one. All are reasons of a flag but `provider_unreachable`,
- * which only says why a payment is still pending.
+ * which only says why a payment is still pending,
+ * and `capture_unanswered` on a capture the job is still asking for.
  */
 export const CHECKOUT_CODES = [
   // payment (pay.ts)
@@ -15,5 +16,8 @@ export const CHECKOUT_CODES = [
 
 export type CheckoutCode = (typeof CHECKOUT_CODES)[number]
 
-/** The codes that say the money may be taken. None of them is replaced by one that says it was not: only an answer of the provider settles it. */
-export const MONEY_MAY_BE_TAKEN: readonly string[] = ['capture_not_recorded', 'capture_unknown_after_check'] satisfies CheckoutCode[]
+/**
+ * The codes that say the money may be taken. None of them is replaced by one that says it was not: a later refusal tells nothing about the request
+ * they stand for, and only a confirmation of the provider or a person settles it.
+ */
+export const MONEY_MAY_BE_TAKEN: readonly string[] = ['capture_not_recorded', 'capture_unknown_after_check', 'capture_unanswered'] satisfies CheckoutCode[]

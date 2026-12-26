@@ -52,11 +52,14 @@ export type CompleteOptions = {
   claimed?: Date
 }
 
-/** What a call of `captureCheckoutPayment` did. `pending`: the capture is to be asked again. `skipped`: none was asked for. */
+/**
+ * What a call of `captureCheckoutPayment` did. `pending`: the capture is to be asked again. `skipped`: nothing was written for this call: the
+ * provider was not asked, or it refused (`refused`) where the capture was closed or settled meanwhile, or (`not_due`) another call had recorded it.
+ */
 export type CaptureResult =
   | { result: 'captured' | 'failed' }
   | { result: 'pending'; reason: 'no_provider' | 'other_provider' | 'timeout' | 'provider_error' }
-  | { result: 'skipped'; reason: 'not_due' | 'held' | 'order_cancelled' }
+  | { result: 'skipped'; reason: 'not_due' | 'held' | 'order_cancelled' | 'refused' }
 
 /** A flag under which money or the priced input is in question: only staff decide what becomes of the checkout. */
 const HELD_FOR_STAFF: readonly string[] = ['payment_mismatch', 'payment_reversed', 'duplicate_payment', 'input_gone', 'payment_unclear'] satisfies CheckoutCode[]
@@ -180,7 +183,8 @@ async function writeReceipt(tx: Prisma.TransactionClient, row: Row, baseCurrency
 
 /**
  * CAPTURES THE MONEY OF A COMPLETED CHECKOUT whose capture is pending; also for the recovery job. The receipt is written in the transaction that
- * records the capture. No answer leaves it pending, as the same capture may be asked again; a refusal is staff's. Money in question and the money of
+ * records the capture. No answer leaves it pending, as the same capture may be asked again, and says on the row that it is not known whether the
+ * money was taken (`noteUnanswered`); a refusal is staff's. Money in question and the money of
  * a cancelled order are not taken. A capture with nothing to report takes an older flag off the checkout. A code of HELD_FOR_STAFF, also one set
  * while the provider was asked, is never replaced: what it hides is logged, the code alone. Where staff marked the checkout as checked while the
  * provider was asked, money taken is flagged `captured_after_check` and no answer `capture_unknown_after_check`.
@@ -226,7 +230,7 @@ export async function captureCheckoutPayment(checkoutId: string, now: Date, opti
     // Money taken is recorded wherever it is not recorded yet: also where staff closed the capture, or another call was refused, while this one
     // was waiting. An answer that it was not taken changes only a capture still open.
     const open = current?.captureState === 'pending' || (answer.ok && (current?.captureState === 'closed' || current?.captureState === 'failed'))
-    if (!current || !open) return { result: 'skipped', reason: 'not_due' }
+    if (!current || !open) return { result: 'skipped', reason: answer.ok ? 'not_due' : 'refused' }
     let code: CheckoutCode | null
     if (!answer.ok) code = notTaken(current, 'capture_failed')
     else if (!toDecimal(answer.amount).eq(current.amountDue) || answer.currency !== current.currency) code = 'payment_mismatch'
@@ -251,20 +255,22 @@ export async function captureCheckoutPayment(checkoutId: string, now: Date, opti
 }
 
 /**
- * No answer came for a capture that staff closed ("Checked") while it was asked for: nobody knows whether the money was taken, and nothing would
- * say so. Flagged for them. Any other capture without an answer stays as it is, and is counted by whoever asked. Best effort.
+ * No answer came: nobody knows whether the money was taken. A capture still open, or refused by another call meanwhile, keeps the code that says
+ * so, which no later refusal replaces; it is not flagged by that, so the job goes on asking. One that staff closed ("Checked") while it was asked
+ * for would be said by nothing, and is flagged for them. Read and written in one, under the checkout's lock, as "Checked" is. Best effort.
  */
 async function noteUnanswered(checkoutId: string, now: Date) {
-  const code: CheckoutCode = 'capture_unknown_after_check'
-  const closed = { id: checkoutId, captureState: 'closed', settledByHandAt: null }
   try {
-    const { count } = await db.cartCheckout.updateMany({ where: { ...closed, needsAttentionAt: null }, data: { needsAttentionAt: now, lastErrorCode: code, attentionToldAt: null } })
-    if (count === 0) {
-      await db.cartCheckout.updateMany({
-        where: { ...closed, needsAttentionAt: { not: null }, AND: [NOT_HELD, { OR: [{ lastErrorCode: null }, { lastErrorCode: { not: code } }] }] },
-        data: { lastErrorCode: code, attentionToldAt: null },
-      })
-    }
+    await db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "cart_checkouts" WHERE "id" = ${checkoutId} FOR UPDATE`
+      const row = await tx.cartCheckout.findUnique({ where: { id: checkoutId } })
+      if (!row || row.settledByHandAt !== null || row.captureState === 'captured' || isHeld(row)) return
+      if (row.captureState === 'closed') {
+        await tx.cartCheckout.update({ where: { id: row.id }, data: flagged(row, 'capture_unknown_after_check', now) })
+      } else if (!MONEY_MAY_BE_TAKEN.includes(row.lastErrorCode ?? '')) {
+        await tx.cartCheckout.update({ where: { id: row.id }, data: { lastErrorCode: 'capture_unanswered' satisfies CheckoutCode } })
+      }
+    })
   } catch (error) {
     console.error(`[cart] checkout ${checkoutId}: that its capture was not answered could not be written: ${errorKind(error)}`)
   }

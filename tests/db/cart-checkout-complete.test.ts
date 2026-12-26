@@ -118,13 +118,13 @@ test('completing a checkout', { skip }, async (t) => {
     for (const [name, using, state, code] of [
       ['no provider', null, 'pending', null],
       ['another provider', { ...provider(), id: 'other' }, 'pending', null],
-      ['no answer', { ...provider(), capture: async () => { throw new Error('card of Quillfeather') } }, 'pending', null],
+      ['no answer', { ...provider(), capture: async () => { throw new Error('card of Quillfeather') } }, 'pending', 'capture_unanswered'],
       ['refused', { ...provider(), capture: async () => ({ ok: false, code: 'declined' }) }, 'failed', 'capture_failed'],
     ] as const) {
       const c = await paid({ products: [p] })
       await completed(c.id, using as PaymentProvider | null)
       const [checkout, order] = [await row(c.id), await orderOf(c.id)]
-      assert.deepEqual([checkout.status, checkout.captureState, checkout.lastErrorCode, checkout.needsAttentionAt !== null], ['COMPLETED', state, code, code !== null], name)
+      assert.deepEqual([checkout.status, checkout.captureState, checkout.lastErrorCode, checkout.needsAttentionAt !== null], ['COMPLETED', state, code, state === 'failed'], name)
       assert.deepEqual([order.payments.length, order.paidAt !== null, order.unregisteredPaidAt !== null], [0, true, true], name)
     }
   })
@@ -166,7 +166,7 @@ test('completing a checkout', { skip }, async (t) => {
     assert.deepEqual(await captureCheckoutPayment(c.id, new Date(), { provider: late, providerTimeoutMs: 10 }), { result: 'pending', reason: 'timeout' })
     // An answer that arrives after the limit changes nothing: the capture is asked again.
     await new Promise((resolve) => setTimeout(resolve, 200))
-    assert.deepEqual([answered, ...await flagOf(c.id), await receipts(c.order.id)], [true, 'pending', null, null, 0])
+    assert.deepEqual([answered, ...await flagOf(c.id), await receipts(c.order.id)], [true, 'pending', 'capture_unanswered', null, 0])
     assert.deepEqual(await capture(c.id), { result: 'captured' })
     assert.deepEqual(await capture(c.id), { result: 'skipped', reason: 'not_due' })
     assert.deepEqual(await capture('nothing'), { result: 'skipped', reason: 'not_due' })

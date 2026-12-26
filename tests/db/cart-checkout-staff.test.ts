@@ -250,9 +250,10 @@ test('checkouts that need staff', { skip }, async (t) => {
     let made = await row(c.id)
     assert.deepEqual([made.captureState, made.lastErrorCode, made.needsAttentionAt !== null, made.attentionToldAt !== null, made.completeAttempts], ['pending', 'capture_unanswered', true, true, 0])
     const refused = await staff.retryCheckout(c.id, new Date(), answering(async () => ({ ok: false, code: 'declined' })))
-    assert.equal(refused.success, false)
+    // The request before was not answered: a refusal now says nothing about what that one did.
+    assert.match(refused.success ? '' : refused.error, /^The payment provider refused this request\. .*not known whether it was taken/)
     made = await row(c.id)
-    assert.deepEqual([made.captureState, made.lastErrorCode, made.attentionToldAt !== null], ['failed', 'capture_failed', true])
+    assert.deepEqual([made.captureState, made.lastErrorCode, made.attentionToldAt !== null], ['failed', 'capture_unanswered', true])
     assert.deepEqual(await staff.retryCheckout(c.id, new Date(), options), { success: true, notice: 'The money has been taken.' })
     made = await row(c.id)
     assert.deepEqual([made.captureState, made.lastErrorCode, made.needsAttentionAt], ['captured', null, null])
@@ -556,6 +557,153 @@ test('checkouts that need staff', { skip }, async (t) => {
       const made = await row(c.id)
       assert.deepEqual([made.lastErrorCode, made.needsAttentionAt !== null, made.attentionToldAt !== null], ['capture_not_recorded', true, true], String(cancelled))
     }
+  })
+
+  const refusingAll = { providerById: () => ({ ...world.provider(), capture: async () => ({ ok: false, code: 'declined' }) }) as never }
+  const errorOf = (result: { success: boolean; error?: string; notice?: string }) => (result.success ? '' : result.error!)
+  const OPEN_CODES = ['capture_not_recorded', 'capture_unanswered', 'capture_unknown_after_check'] as const
+  const cancel = (orderId: string) => db.salesOrder.update({ where: { id: orderId }, data: { status: 'CANCELLED' } })
+  const SAYS_NOT_TAKEN = /money was not taken|order is not paid/i
+
+  /** Puts `method` of the checkout table in place of the real one until the answer is called: the client's methods cannot be mocked as such. */
+  function intercept(name: 'findUnique' | 'findUniqueOrThrow', method: (args: { where: { id?: string }; select?: unknown }, real: () => Promise<unknown>) => Promise<unknown>) {
+    const delegate = db.cartCheckout as unknown as Record<string, (args: never) => Promise<unknown>>
+    const real = delegate[name]!
+    delegate[name] = ((args: never) => method(args, () => real.call(delegate, args))) as never
+    return () => {
+      delegate[name] = real
+    }
+  }
+
+  await t.test('a refusal says the money was not taken only where nothing before left it open', async (tt) => {
+    quiet(tt)
+    const c = await uncaptured('capture_failed')
+    assert.match(errorOf(await staff.retryCheckout(c.id, new Date(), refusingAll)), /^The money was not taken\. The payment provider refused to take the money/)
+    for (const code of OPEN_CODES) {
+      const open = await uncaptured(code)
+      const error = errorOf(await staff.retryCheckout(open.id, new Date(), refusingAll))
+      assert.match(error, /^The payment provider refused this request\. /, code)
+      assert.doesNotMatch(error, SAYS_NOT_TAKEN, code)
+      assert.doesNotMatch((await listed(open.id))!.sentence, SAYS_NOT_TAKEN, code)
+      const made = await row(open.id)
+      assert.deepEqual([made.captureState, made.lastErrorCode, made.needsAttentionAt !== null, made.attentionToldAt !== null], ['failed', code, true, true], code)
+      assert.equal((await listed(open.id))!.offer.checked, true, code)
+      await check(open.id)
+      assert.deepEqual(await state(open.id), ['closed', null, false, null], code)
+    }
+  })
+
+  await t.test('a cancelled order: nobody is asked and the answer says so, with both facts where it was open', async (tt) => {
+    quiet(tt)
+    const failed = await uncaptured('capture_failed')
+    await cancel(failed.orderId)
+    const plain = errorOf(await staff.retryCheckout(failed.id, new Date(), refusingAll))
+    assert.match(plain, /^The payment provider was not asked\. The order of this checkout is cancelled\./)
+    assert.doesNotMatch(plain, SAYS_NOT_TAKEN)
+    for (const code of OPEN_CODES) {
+      const c = await uncaptured(code)
+      await cancel(c.orderId)
+      const error = errorOf(await staff.retryCheckout(c.id, new Date(), refusingAll))
+      assert.match(error, /^The payment provider was not asked\. The order of this checkout is cancelled\. .*(may be taken|not known whether)/, code)
+      assert.doesNotMatch(error, SAYS_NOT_TAKEN, code)
+      assert.match((await listed(c.id))!.sentence, /^The order of this checkout is cancelled\. .*(may be taken|not known whether)/, code)
+      assert.equal((await row(c.id)).lastErrorCode, code, code)
+      await check(c.id)
+      assert.deepEqual(await state(c.id), ['closed', null, false, null], code)
+    }
+  })
+
+  await t.test('"Checked" during try again from a reason that left it open: no answer of this call says that the money was not taken', async () => {
+    for (const code of OPEN_CODES) {
+      const c = await uncaptured(code)
+      const provider = gated()
+      const trying = staff.retryCheckout(c.id, new Date(), provider.options)
+      const call = await provider.call(0)
+      await check(c.id)
+      call.refused()
+      const error = errorOf(await trying)
+      assert.match(error, /^The payment provider refused this request\. .*still not known whether the money was taken/, code)
+      assert.doesNotMatch(error, SAYS_NOT_TAKEN, code)
+      assert.deepEqual(await state(c.id), ['closed', null, false, null], code)
+    }
+  })
+
+  await t.test('"Checked" before the provider is asked: the answer says that nobody was asked', async () => {
+    for (const code of [...OPEN_CODES, 'capture_failed'] as const) {
+      const c = await uncaptured(code)
+      // Pressed as the capture reads the checkout, after "Try again" has committed: the only read of the whole row by id there.
+      let pressed = false
+      const restore = intercept('findUnique', async (args, real) => {
+        if (!pressed && !args.select && args.where.id === c.id) {
+          pressed = true
+          await check(c.id)
+        }
+        return real()
+      })
+      const result = await staff.retryCheckout(c.id, new Date(), refusingAll).finally(restore)
+      const error = errorOf(result)
+      assert.equal(pressed, true, code)
+      assert.match(error, /^The payment provider was not asked\. The checkout was marked as checked while this ran/, code)
+      assert.doesNotMatch(error, SAYS_NOT_TAKEN, code)
+      if (code !== 'capture_failed') assert.match(error, /still not known whether the money was taken/, code)
+    }
+  })
+
+  await t.test('checked while try again gets no answer: the flag and the closing are judged in one, under the lock of the checkout', async (tt) => {
+    quiet(tt)
+    const c = await uncaptured('capture_failed')
+    const provider = gated()
+    const trying = staff.retryCheckout(c.id, new Date(), provider.options)
+    const call = await provider.call(0)
+    let release = () => {}
+    const released = new Promise<void>((resolve) => (release = resolve))
+    let locked = () => {}
+    const holding = new Promise<void>((resolve) => (locked = resolve))
+    // As "Checked" writes, held open while the answer fails to come.
+    const checking = db.$transaction(async (tx) => {
+      await tx.cartCheckout.update({ where: { id: c.id }, data: { captureState: 'closed', needsAttentionAt: null, lastErrorCode: null, attentionToldAt: null } })
+      locked()
+      await released
+    }, { timeout: 20_000 })
+    await holding
+    call.lost()
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    release()
+    await checking
+    assert.match(errorOf(await trying), /^The payment provider did not answer\. .*not known whether the money was taken/)
+    assert.deepEqual(await state(c.id), UNKNOWN_AFTER_CHECK)
+  })
+
+  await t.test('no answer to one try while another recorded the money: the answer goes by the row', async (tt) => {
+    quiet(tt)
+    const c = await uncaptured('capture_failed')
+    const provider = gated()
+    const first = staff.retryCheckout(c.id, new Date(), provider.options)
+    const one = await provider.call(0)
+    const second = staff.retryCheckout(c.id, new Date(), provider.options)
+    ;(await provider.call(1)).ok()
+    assert.equal((await second).success, true)
+    one.lost()
+    assert.deepEqual(await first, { success: true, notice: 'The money has been taken.' })
+    assert.deepEqual(await state(c.id), ['captured', null, false, null])
+  })
+
+  await t.test('a paid checkout whose reason changes as try again flags it is flagged all the same', async (tt) => {
+    quiet(tt)
+    const c = await checkout({ paidAt: after(-90) })
+    await db.cartCheckout.update({ where: { id: c.id }, data: { frozenQuote: { ...c.quote, amountDue: '999.00' } as never } })
+    // Another writer changes the reason right after it was read outside any lock.
+    let changed = false
+    const restore = intercept('findUniqueOrThrow', async (args, real) => {
+      const found = await real()
+      if (!changed && args.where.id === c.id) {
+        changed = true
+        await db.cartCheckout.update({ where: { id: c.id }, data: { lastErrorCode: 'completion_failed' } })
+      }
+      return found
+    })
+    assert.equal((await staff.retryCheckout(c.id, new Date(), options).finally(restore)).success, false)
+    assert.equal((await row(c.id)).needsAttentionAt !== null, true)
   })
 
   await t.test('try again where the payment provider is not available is refused before anything is changed', async () => {

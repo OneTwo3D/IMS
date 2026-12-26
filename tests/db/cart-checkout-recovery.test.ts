@@ -361,6 +361,38 @@ test('the recovery of interrupted checkouts', { skip }, async (t) => {
     assert.deepEqual(await run(after(200, now), silent), nothing)
   })
 
+  await t.test('a capture the job repeats after no answer: confirmed it ends normally, refused it keeps saying that it is not known', async (tt) => {
+    quiet(tt)
+    for (const second of ['confirmed', 'refused', 'order cancelled'] as const) {
+      const c = await paid({ products: [await item()] })
+      await completeCheckout(c.id, new Date(), { provider: null })
+      const silent = world.provider()
+      silent.capture = async () => { throw new Error('nothing to say') }
+      const before = (await notices()).length
+      assert.deepEqual(await run(after(3), silent), { ...nothing, retried: 1 }, second)
+      let made = await row(c.id)
+      assert.deepEqual([made.completeAttempts, made.lastErrorCode, made.needsAttentionAt], [1, 'capture_unanswered', null], second)
+      assert.equal((await notices()).length, before, second)
+      if (second === 'order cancelled') await db.salesOrder.update({ where: { id: made.salesOrderId! }, data: { status: 'CANCELLED' } })
+      const answering = world.provider()
+      if (second !== 'confirmed') answering.capture = (async () => ({ ok: false, code: 'declined' })) as never
+      const result = await run(made.nextAttemptAt!, answering)
+      made = await row(c.id)
+      if (second === 'confirmed') {
+        assert.deepEqual(result, { ...nothing, completed: 1 })
+        assert.deepEqual([made.captureState, made.lastErrorCode, made.needsAttentionAt], ['captured', null, null])
+        assert.equal((await notices()).length, before)
+        continue
+      }
+      assert.deepEqual(result, { ...nothing, flagged: 1 }, second)
+      assert.deepEqual([made.captureState, made.lastErrorCode, made.needsAttentionAt !== null], [second === 'refused' ? 'failed' : 'pending', 'capture_unanswered', true], second)
+      const told = (await notices()).length
+      assert.ok(told > before, second)
+      assert.deepEqual(await run(after(500), answering), nothing, second)
+      assert.equal((await notices()).length, told, second)
+    }
+  })
+
   await t.test('a capture whose provider is gone is flagged in the same way, and one that answers is made', async (tt) => {
     const logged = quiet(tt)
     const gone = await paid({ products: [await item()] })

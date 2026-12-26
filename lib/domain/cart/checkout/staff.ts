@@ -66,7 +66,7 @@ export async function listCheckoutsNeedingStaff(pageInput: number, now: Date = n
     select: {
       id: true, status: true, amountDue: true, currency: true, createdAt: true, paidAt: true, completeAttempts: true, lastErrorCode: true,
       needsAttentionAt: true, settledByHandAt: true, paymentProvider: true, paymentReference: true, captureState: true, salesOrderId: true,
-      salesOrder: { select: { orderNumber: true, externalOrderNumber: true } },
+      salesOrder: { select: { orderNumber: true, externalOrderNumber: true, status: true } },
     },
   })
   const rows = found.map((row): StaffRow => ({
@@ -82,7 +82,7 @@ export async function listCheckoutsNeedingStaff(pageInput: number, now: Date = n
     paymentReference: row.paymentReference,
     orderId: row.salesOrderId,
     orderNumber: row.salesOrder ? getSalesOrderReference({ id: row.salesOrderId!, ...row.salesOrder }) : null,
-    sentence: staffSentence(row),
+    sentence: staffSentence({ ...row, orderCancelled: row.salesOrder?.status === 'CANCELLED' }),
     offer: staffOffer(row, now),
     version: versionOf(row),
   }))
@@ -147,7 +147,7 @@ export async function retryCheckout(checkoutId: string, now: Date = new Date(), 
   const calls = { provider, providerTimeoutMs: options.providerTimeoutMs }
   let result: StaffResult
   try {
-    if (before.status === 'COMPLETED') result = await captureAgain(before.id, now, calls)
+    if (before.status === 'COMPLETED') result = await captureAgain(before, now, calls)
     else if (before.status === 'PAID') result = await completeAgain(before, now, { ...calls, claimed })
     else result = await askAgain(before, now, { ...calls, claimed })
   } catch (error) {
@@ -162,13 +162,18 @@ export async function retryCheckout(checkoutId: string, now: Date = new Date(), 
 
 type Calls = { provider: PaymentProvider | null; providerTimeoutMs?: number; claimed?: Date }
 
-/** A paid checkout that was not flagged and that "Try again" could not complete is flagged: the job may never run for it, and staff must be able to end it. */
+/**
+ * A paid checkout that was not flagged and that "Try again" could not complete is flagged: the job may never run for it, and staff must be able to
+ * end it. Judged under its lock, so that a reason another writer is changing does not leave it unflagged.
+ */
 async function flagWhatFailed(before: Row, now: Date) {
   if (before.status !== 'PAID' || before.needsAttentionAt !== null) return
-  const after = await read(before.id)
-  await db.cartCheckout.updateMany({
-    where: { id: after.id, status: 'PAID', needsAttentionAt: null, settledByHandAt: null, lastErrorCode: after.lastErrorCode },
-    data: { needsAttentionAt: now, lastErrorCode: after.lastErrorCode ?? ('completion_failed' satisfies CheckoutCode), attentionToldAt: null },
+  await underLock(before.id, async (tx, row) => {
+    if (row.status !== 'PAID' || row.needsAttentionAt !== null || row.settledByHandAt !== null) return
+    await tx.cartCheckout.update({
+      where: { id: row.id },
+      data: { needsAttentionAt: now, lastErrorCode: row.lastErrorCode ?? ('completion_failed' satisfies CheckoutCode), attentionToldAt: null },
+    })
   })
 }
 
@@ -195,35 +200,38 @@ async function askAgain(before: Row, now: Date, calls: Calls): Promise<StaffResu
   return refuse(answer.ok && answer.status === 'PAYMENT_PENDING' && answer.pending === 'provider_unreachable' ? NO_ANSWER : 'The payment provider still reports the payment as open.')
 }
 
-async function captureAgain(id: string, now: Date, calls: Calls): Promise<StaffResult> {
+const STILL_UNKNOWN = 'It is still not known whether the money was taken: check at the payment provider.'
+const CHECKED_MEANWHILE = 'The checkout was marked as checked while this ran, so IMS no longer asks for it.'
+
+/**
+ * The answer goes by the row as it is afterwards. "The money was not taken" is said only where the provider has just refused and neither the row
+ * before this call nor the row after it says that it may have been taken. Where nobody was asked, that is said.
+ */
+async function captureAgain(before: Row, now: Date, calls: Calls): Promise<StaffResult> {
+  const { id } = before
   const outcome = await captureCheckoutPayment(id, now, calls)
-  if (outcome.result === 'pending') {
-    // The reason as it is now, unless money already taken is waiting to be written down.
-    await db.cartCheckout.updateMany({
-      where: { id, needsAttentionAt: { not: null }, captureState: 'pending', OR: [{ lastErrorCode: null }, { lastErrorCode: 'capture_failed' }] },
-      data: { lastErrorCode: 'capture_unanswered' satisfies CheckoutCode },
-    })
-    const why = outcome.reason === 'timeout' || outcome.reason === 'provider_error' ? NO_ANSWER : NOT_HERE
-    const now = await read(id)
-    return refuse(now.lastErrorCode === ('capture_unknown_after_check' satisfies CheckoutCode) ? `${why} ${staffSentence(now)}` : why)
-  }
-  const after = await read(id)
-  // Skipped: another call may have recorded it, or "Checked" was pressed while this one ran.
-  if (outcome.result === 'captured' || (outcome.result === 'skipped' && after.captureState === 'captured')) {
+  const after = await db.cartCheckout.findUniqueOrThrow({ where: { id }, include: { salesOrder: { select: { status: true } } } })
+  // Another call may have recorded it while this one ran.
+  if (after.captureState === 'captured') {
     return done(after.needsAttentionAt ? `The money has been taken, and the checkout still needs a check. ${staffSentence(after)}` : 'The money has been taken.')
   }
-  // The row may say that the money may be taken, which no answer of this call takes back: nothing is said to the contrary.
-  if (MONEY_MAY_BE_TAKEN.includes(after.lastErrorCode ?? '')) {
-    const what = outcome.result === 'failed' ? 'The payment provider refused this request.'
-      : outcome.result === 'skipped' && outcome.reason === 'order_cancelled' ? 'The order of this checkout is cancelled, so the money was not asked for now.'
-      : 'It did not work.'
-    return refuse(`${what} ${staffSentence(after)}`)
+  const sentence = () => staffSentence({ ...after, orderCancelled: after.salesOrder?.status === 'CANCELLED' })
+  if (outcome.result === 'pending') {
+    if (outcome.reason === 'no_provider' || outcome.reason === 'other_provider') return refuse(`The payment provider was not asked. ${NOT_HERE}`)
+    return refuse(after.lastErrorCode === ('capture_unknown_after_check' satisfies CheckoutCode) ? `${NO_ANSWER} ${sentence()}` : NO_ANSWER)
   }
-  if (outcome.result === 'skipped' && after.captureState === 'closed') {
-    return refuse('The money was not taken. The checkout was marked as checked while this ran, so IMS no longer asks for it.')
+  const refused = outcome.result === 'failed' || (outcome.result === 'skipped' && outcome.reason === 'refused')
+  const asked = refused ? 'The payment provider refused this request.' : 'The payment provider was not asked.'
+  const open = MONEY_MAY_BE_TAKEN.includes(before.lastErrorCode ?? '') || MONEY_MAY_BE_TAKEN.includes(after.lastErrorCode ?? '')
+  if (after.needsAttentionAt === null) {
+    // "Checked" took the flag off while this ran, or nothing is left to say.
+    const closed = after.captureState === 'closed'
+    if (open) return refuse(`${asked} ${closed ? CHECKED_MEANWHILE : CHANGED} ${STILL_UNKNOWN}`)
+    if (refused) return refuse(`The money was not taken. ${closed ? CHECKED_MEANWHILE : CHANGED}`)
+    return refuse(`${asked} ${closed ? CHECKED_MEANWHILE : CHANGED}`)
   }
-  if (outcome.result === 'skipped' && after.needsAttentionAt === null) return refuse(`The money was not taken. ${CHANGED}`)
-  return refuse(`The money was not taken. ${staffSentence(after)}`)
+  const onlyRefused = refused && !open && after.lastErrorCode === ('capture_failed' satisfies CheckoutCode)
+  return refuse(`${onlyRefused ? 'The money was not taken.' : asked} ${sentence()}`)
 }
 
 /**

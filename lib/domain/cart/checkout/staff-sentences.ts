@@ -1,5 +1,5 @@
 import type { CartCheckoutStatus } from '@/app/generated/prisma/client'
-import type { CheckoutCode } from './codes'
+import { MONEY_MAY_BE_TAKEN, type CheckoutCode } from './codes'
 
 /**
  * WHAT STAFF ARE TOLD ABOUT A CHECKOUT THAT NEEDS THEM, AND WHAT THEY MAY DO WITH IT (docs/cart-engine.md, "For staff"). Pure: the list shows what
@@ -40,7 +40,7 @@ export const STAFF_SENTENCES: Record<CheckoutCode, Sentence> = {
     retry: true,
   },
   capture_unanswered: {
-    text: 'The payment provider has not answered the request to take the money. Check at the provider whether it was taken before anything else.',
+    text: 'A request to take the money was not answered, so it is not known whether it was taken. Check at the provider before anything else.',
     retry: true,
   },
   capture_not_recorded: {
@@ -104,6 +104,7 @@ export type StaffCheckout = {
   paymentReference: string | null
   captureState: string | null
   salesOrderId: string | null
+  orderCancelled?: boolean
 }
 
 export type StaffOffer = { retry: boolean; dealtWith: boolean; checked: boolean }
@@ -139,6 +140,8 @@ export function staffSentence(row: StaffCheckout): string {
   const paidWithoutOrder = row.status === 'PAID' && row.salesOrderId === null
   const special = paidWithoutOrder && Object.hasOwn(PAID_NO_ORDER, row.lastErrorCode ?? '') ? PAID_NO_ORDER[row.lastErrorCode as CheckoutCode] : undefined
   const parts = [special ?? sentenceOf(row.lastErrorCode).text]
+  // A reason that leaves the money open does not say that the order is cancelled, and staff need both.
+  if (row.orderCancelled && MONEY_MAY_BE_TAKEN.includes(row.lastErrorCode ?? '')) parts.unshift('The order of this checkout is cancelled.')
   const noReference = row.status === 'PAYMENT_PENDING' && row.paymentReference === null
   if (row.lastErrorCode === 'payment_overdue' && !noReference) parts.push(ASKS_HOW_IT_STANDS)
   if (noReference) parts.push(NO_REFERENCE)
