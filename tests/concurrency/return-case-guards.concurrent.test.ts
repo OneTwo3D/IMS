@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 
-import { mockRequestEnvironment, withCaseRefunds, RUN, type CaseRefundWorld } from './return-case-refund-fixtures'
+import { assertFinished, mockRequestEnvironment, withCaseRefunds, RUN, type CaseRefundWorld } from './return-case-refund-fixtures'
 
 mockRequestEnvironment()
 const skip = !RUN
@@ -140,7 +140,31 @@ test('goodwill on an item is allowed and carries that item\'s VAT', { skip }, as
     const { approveReturnCase } = await import('@/lib/domain/returns/service')
     await approveReturnCase(money, { actorId: null }, new Date(), w.db)
     await w.request(money)
-    const refund = await w.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: w.s.orderId }, select: { totalForeign: true, taxForeign: true } })
-    assert.deepEqual([rows, n(refund.totalForeign), n(refund.taxForeign)], [0, 12, 2])
+    const lines = await w.db.salesOrderRefundLine.findMany({ where: { refund: { orderId: w.s.orderId } }, select: { salesOrderLineId: true, totalForeign: true, postedTaxRate: true } })
+    assert.deepEqual([rows, lines.map((line) => [line.salesOrderLineId, n(line.totalForeign), n(line.postedTaxRate)])], [0, [[w.lines[0], 10, 0.2]]])
+  })
+})
+
+test('a short payment after the last goods left, before the nightly batch, releases only its own part; a waiting refund is not a credit note', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await w.batch()
+    const caseId = await w.open('CANCEL', 2)
+    const made = await w.request(caseId)
+    await w.post()
+    const customer = await w.db.customer.create({ data: { firstName: 'Time', lastName: randomUUID() }, select: { id: true } })
+    await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { customerId: customer.id } })
+    const { loadTimeline } = await import('@/lib/domain/crm/timeline')
+    const refundKinds = async () => (await loadTimeline(w.db as never, [customer.id])).events.filter((event) => event.kind === 'CREDIT_NOTE' || event.kind === 'REFUND_REQUESTED').map((event) => event.kind)
+    assert.deepEqual(await refundKinds(), ['REFUND_REQUESTED'])
+    await w.ship([3])
+    const { markCaseRefundPaid } = await import('@/lib/domain/returns/case-refund-payment')
+    await markCaseRefundPaid({ caseId, refundId: made.refundId, day: new Date().toISOString().slice(0, 10), reference: 'bank', actorId: null, paidGross: 15 })
+    await w.post()
+    assert.equal(await w.refundNet('2100'), 15)
+    await w.batch()
+    await assertFinished(w, { sent: 3, kept: 35 }, 'paid short before the batch')
+    assert.deepEqual(await refundKinds(), ['CREDIT_NOTE'])
+    await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { customerId: null } })
+    await w.db.customer.delete({ where: { id: customer.id } })
   })
 })
