@@ -1,4 +1,5 @@
 import type { Prisma } from '@/app/generated/prisma/client'
+import { isShadowedObligation, LEDGER_STANDING_SELECT, mayHaveReachedLedger } from '@/lib/domain/accounting/ledger-standing'
 import { parseCostLayerSnapshot } from '@/lib/cost-layer-snapshots'
 import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
 import { clearAccountingPostingRefusal, restateOutstandingRefusalRemedy, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
@@ -153,8 +154,8 @@ export async function readCaseCreditOrderIds(tx: Prisma.TransactionClient, shipm
  */
 async function caseMirrorCancelled(tx: Prisma.TransactionClient, receiptId: string): Promise<boolean> {
   const key = { type: 'COGS_REVERSAL' as const, referenceType: 'ReturnCaseReceiptReversal', referenceId: receiptId }
-  const rows = await tx.accountingSyncLog.findMany({ where: key, select: { status: true, externalTransactionId: true } })
-  if (rows.length === 0 || rows.some((row) => row.status !== 'CANCELLED' || row.externalTransactionId)) return false
+  const rows = await tx.accountingSyncLog.findMany({ where: key, select: LEDGER_STANDING_SELECT })
+  if (rows.length === 0 || rows.some((row) => mayHaveReachedLedger(row) && !isShadowedObligation(row))) return false
   const owed = await tx.accountingPostingRefusal.findUnique({
     where: { type_referenceType_referenceId_scope: { ...key, scope: '' } },
     select: { resolvedAt: true, resolution: true },
