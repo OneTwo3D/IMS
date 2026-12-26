@@ -138,7 +138,7 @@ export async function findNeverReleasableOrderIds(client: Prisma.TransactionClie
         shipments: { none: {} },
       }],
     },
-    select: { id: true, lines: { select: { id: true, orderId: true, productId: true, externalFeeItemId: true, qty: true, product: { select: { type: true } } } } },
+    select: { id: true, lines: { select: { id: true, orderId: true, productId: true, externalFeeItemId: true, wclcFeeKind: true, qty: true, product: { select: { type: true } } } } },
   })
   if (orders.length === 0) return []
   const refunded = await loadRefundedUnitsByOrderLine(client, orders.flatMap((order) => order.lines.filter((line) => !neverShips(line))))
