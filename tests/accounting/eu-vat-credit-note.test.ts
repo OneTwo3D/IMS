@@ -241,9 +241,11 @@ test('[credit note] the refund figures at their boundaries: negative tax, roundi
 })
 
 test('[credit note] the refused-row record carries the credit note\'s identity, and a marker with no usable reason still refuses', () => {
-  const rec = refusedCreditNotePayload({ creditNoteNumber: 'CN-9', currency: 'EUR', reference: 'REF', date: '2026-11-13', refundId: 'r1', orderId: 'o1', lines: [{ quantity: 2, unitAmount: 5 }], reason: 'why' })
-  assert.deepEqual(rec, { creditNoteNumber: 'CN-9', currency: 'EUR', reference: 'REF', date: '2026-11-13', lines: [], _euVatCreditNoteRefused: { reason: 'why', refundId: 'r1', orderId: 'o1', netAmount: '10' } })
+  const rec = refusedCreditNotePayload({ creditNoteNumber: 'CN-9', currency: 'EUR', currencyRateToBase: 1.25, reference: 'REF', date: '2026-11-13', refundId: 'r1', orderId: 'o1', lines: [{ quantity: 2, unitAmount: 5 }], reason: 'why' })
+  assert.deepEqual(rec, { creditNoteNumber: 'CN-9', currency: 'EUR', currencyRateToBase: 1.25, reference: 'REF', date: '2026-11-13', lines: [], _euVatCreditNoteRefused: { reason: 'why', refundId: 'r1', orderId: 'o1', netAmount: '10' } })
   assert.equal(refusedCreditNoteError(rec), 'why')
+  // A base-currency order passes no rate, and the record has no rate key at all.
+  assert.equal('currencyRateToBase' in refusedCreditNotePayload({ creditNoteNumber: 'CN-9', currency: 'GBP', currencyRateToBase: undefined, reference: 'REF', date: '2026-11-13', refundId: 'r1', orderId: 'o1', lines: [], reason: 'why' }), false)
   assert.match(refusedCreditNoteError({ _euVatCreditNoteRefused: { reason: '' } }) ?? '', /refused when it was built and is never sent/)
   assert.match(refusedCreditNoteError({ _euVatCreditNoteRefused: { reason: 5 } }) ?? '', /refused when it was built and is never sent/)
   assert.match(refusedCreditNoteError({ _euVatCreditNoteRefused: {} }) ?? '', /never sent/)
