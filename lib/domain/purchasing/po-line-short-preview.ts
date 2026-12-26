@@ -5,19 +5,29 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { assertNoPendingDeletion, PendingDocumentDeletionError } from '@/lib/domain/accounting/document-delete-pending'
-import { resolvePoLineShortClosingBilledQty } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { resolveBaseCurrencyCode } from '@/lib/base-currency'
+import {
+  derivePurchaseOrderReceiptStatus,
+  loadPurchaseOrderLineLandedQty,
+  requirePoLineLandedQty,
+  resolvePoLineShortClosingBilledQty,
+} from '@/lib/domain/inventory/po-line-landed-quantity'
 import { roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import { CONTRIBUTING_LANDED_COST_LINK_WHERE } from '@/lib/domain/purchasing/landed-cost-service'
 import {
   handEnteredCreditWarnings,
   noRoomWarning,
   PoShortClosingRefusal,
+  postingOffWarning,
   readClosableLine,
   readLineBills,
   shortCreditAmount,
   takePieces,
+  unpostedBillWarning,
   type PoShortResolutionValue,
+  type ShortClosingShown,
 } from '@/lib/domain/purchasing/po-line-short-closing'
+import { PO_SHORT_TRANSIT_NOT_MAPPED } from '@/lib/domain/purchasing/po-short-write-off-journal'
 import { readPoShortWriteOffReason } from '@/lib/domain/purchasing/po-short-write-off-setup'
 
 export type ShortClosingPreview = {
@@ -31,8 +41,12 @@ export type ShortClosingPreview = {
   stillToBill: number
   /** Supplier refund: the draft credit notes that would be made. */
   drafts: Array<{ billNumber: string; amountForeign: number; currency: string }>
-  /** Written off: the amount the journal would take out of Goods in Transit, and the account. */
-  writeOff: { amountBase: number; accountCode: string } | null
+  /** Written off: the value of the posted bills' units in Stock in Transit, the account, and whether a journal would move it. */
+  writeOff: { amountBase: number; accountCode: string; posts: boolean } | null
+  /** Closing these makes the order Received. */
+  receivesOrder: boolean
+  /** Sent back with the confirmation. */
+  shown: ShortClosingShown
   warnings: string[]
   trackingNumber: string | null
   /** The order carries freight or other costs, which stay on the units that arrived. */
@@ -46,6 +60,8 @@ export async function previewPoLineShortClosing(input: {
   resolution: PoShortResolutionValue
   /** The connected accounting system's Goods in Transit account, to refuse a write-off account equal to it. */
   transitAccount: string | null
+  /** Whether a stock adjustment journal would be queued for the connected accounting system now. */
+  journalPosts: boolean
 }): Promise<ShortClosingPreview> {
   const qtyWanted = input.qty === null ? null : toDecimal(input.qty)
   if (qtyWanted && (!qtyWanted.gt(0) || !qtyWanted.eq(roundQuantity(qtyWanted, 4)))) {
@@ -65,11 +81,14 @@ async function readPreview(
   const probe = await tx.purchaseOrderLine.findUnique({ where: { id: input.poLineId }, select: { poId: true } })
   if (!probe) throw new PoShortClosingRefusal('Purchase order line not found.', 404)
 
+  const baseCurrency = await resolveBaseCurrencyCode(tx)
   let accountCode: string | null = null
+  let reasonId: string | null = null
   if (input.resolution === 'WRITTEN_OFF') {
     const reason = await readPoShortWriteOffReason(tx, input.transitAccount)
     if (!reason.ok) throw new PoShortClosingRefusal(reason.message)
     accountCode = reason.accountCode
+    reasonId = reason.reasonId
   }
 
   const { po, line, offered, qty } = await readClosableLine(tx, { poId: probe.poId, poLineId: input.poLineId, qty: qtyWanted })
@@ -92,6 +111,7 @@ async function readPreview(
 
   const warnings: string[] = []
   const drafts: ShortClosingPreview['drafts'] = []
+  const shownDrafts: ShortClosingShown['drafts'] = []
   if (input.resolution === 'SUPPLIER_REFUND' && pieces.length > 0) {
     const credits = await tx.supplierCreditNote.findMany({
       where: { purchaseInvoiceId: { in: pieces.map((p) => p.bill.id) } },
@@ -103,17 +123,37 @@ async function readPreview(
         piece.netForeign, po.currency,
       )
       if (!gross.gt(0)) continue
-      if (amount === null) warnings.push(noRoomWarning(label(piece.bill), gross, po.currency))
-      else drafts.push({ billNumber: label(piece.bill), amountForeign: amount.toNumber(), currency: po.currency })
+      if (amount === null) warnings.push(noRoomWarning(label(piece.bill), gross, po.currency, true))
+      else {
+        drafts.push({ billNumber: label(piece.bill), amountForeign: amount.toNumber(), currency: po.currency })
+        shownDrafts.push({ purchaseInvoiceId: piece.bill.id, amountForeign: amount.toNumber() })
+      }
     }
   }
-  if (billedQty.gt(0)) warnings.push(...await handEnteredCreditWarnings(tx, po))
+  if (billedQty.gt(0)) warnings.push(...await handEnteredCreditWarnings(tx, po, true))
 
   const inTransit = pieces.filter((p) => p.inTransit).reduce((sum, p) => sum.add(p.transitBase), toDecimal(0))
   const notPosted = input.resolution === 'WRITTEN_OFF' ? pieces.filter((p) => !p.inTransit) : []
   for (const piece of notPosted) {
-    warnings.push(`The bill ${label(piece.bill)} was not posted by IMS, so IMS writes no journal. If it is in Xero, move ${roundQuantity(piece.transitBase, 2).toFixed(2)} from Goods in Transit by hand.`)
+    warnings.push(unpostedBillWarning(label(piece.bill), piece.transitBase, baseCurrency, true))
   }
+
+  // Said as the close will do it: it writes no journal with posting off, and refuses with no Stock in Transit account.
+  let writeOff: ShortClosingPreview['writeOff'] = null
+  if (accountCode) {
+    const amount = roundQuantity(inTransit, 2)
+    const posts = amount.gt(0) && input.journalPosts
+    if (posts && !input.transitAccount) throw new PoShortClosingRefusal(PO_SHORT_TRANSIT_NOT_MAPPED)
+    if (amount.gt(0) && !posts) warnings.push(postingOffWarning(inTransit, baseCurrency, true))
+    writeOff = { amountBase: amount.toNumber(), accountCode, posts }
+  }
+
+  const landed = await loadPurchaseOrderLineLandedQty(tx, po.lines)
+  const receivesOrder = derivePurchaseOrderReceiptStatus(po.lines.map((l) => ({
+    ...l,
+    ...(l.id === line.id ? { qtyClosedShort: toDecimal(l.qtyClosedShort).add(qty), qtyClosedBilled: toDecimal(l.qtyClosedBilled).add(billedQty) } : {}),
+    landed: requirePoLineLandedQty(landed, l.id),
+  }))) === 'RECEIVED'
 
   const order = await tx.purchaseOrder.findUniqueOrThrow({
     where: { id: po.id },
@@ -133,7 +173,14 @@ async function readPreview(
     billNumbers: pieces.map((p) => label(p.bill)).reverse(),
     stillToBill: Math.max(0, roundQuantity(toDecimal(line.qty).sub(line.qtyClosedShort).add(line.qtyClosedBilled).sub(qty).sub(billed), 4).toNumber()),
     drafts,
-    writeOff: accountCode ? { amountBase: roundQuantity(inTransit, 2).toNumber(), accountCode } : null,
+    writeOff,
+    receivesOrder,
+    shown: {
+      billedQty: billedQty.toNumber(),
+      bills: pieces.map((p) => ({ purchaseInvoiceId: p.bill.id, qty: roundQuantity(p.qty, 4).toNumber() })),
+      drafts: shownDrafts,
+      writeOff: writeOff && reasonId ? { reasonId, ...writeOff } : null,
+    },
     warnings,
     trackingNumber: order.trackingNumber,
     hasFreight,

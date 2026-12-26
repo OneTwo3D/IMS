@@ -16,6 +16,51 @@ export function isShortClosingCredit(note: { shortClosingBills: ReadonlyArray<un
 /** The relation select the readers of the above use. An undone closing's pieces no longer link anything. */
 export const SHORT_CLOSING_CREDIT_SELECT = { where: { closing: { undoneAt: null } }, select: { id: true } } as const
 
+const CREDIT_QUESTION_TOLERANCE = '0.05'
+
+/**
+ * The question asked before a supplier credit note that is linked to nothing is recorded on an order with closed billed units whose
+ * money is still open, on ANY of its bills: a refund that is waiting (no note, or a draft), or a write-off. Null when there is none.
+ * Read it under the order's row lock, which closing and undoing take.
+ */
+export async function closedUnitsCreditQuestion(
+  client: Pick<Prisma.TransactionClient, 'purchaseOrderLineShortClosingBill'>,
+  input: { poId: string; amountForeign: number; currency: string },
+): Promise<string | null> {
+  const pieces = await client.purchaseOrderLineShortClosingBill.findMany({
+    where: {
+      closing: { undoneAt: null, poLine: { poId: input.poId } },
+      OR: [
+        { closing: { resolution: 'WRITTEN_OFF' } },
+        { creditNoteId: null },
+        { creditNote: { status: 'DRAFT' } },
+      ],
+    },
+    select: {
+      qty: true,
+      purchaseInvoice: { select: { id: true, invoiceNumber: true } },
+      creditNote: { select: { amountForeign: true } },
+      closing: { select: { resolution: true, poLine: { select: { product: { select: { sku: true } } } } } },
+    },
+    orderBy: [{ closing: { seq: 'asc' } }, { id: 'asc' }],
+  })
+  if (pieces.length === 0) return null
+  const sentences = pieces.map((piece) => {
+    const bill = `Bill ${piece.purchaseInvoice?.invoiceNumber ?? piece.purchaseInvoice?.id ?? '(no number)'}`
+    const units = toDecimal(piece.qty)
+    const what = `${units.toNumber()} closed ${units.eq(1) ? 'unit' : 'units'} of ${piece.closing.poLine.product.sku}`
+    if (piece.closing.resolution === 'WRITTEN_OFF') {
+      return `${bill} has ${what} written off as never arriving. If this credit note is for them, undo the closing, then close them as supplier refund.`
+    }
+    if (!piece.creditNote) return `${bill} is waiting for the supplier's refund of ${what}. A credit note recorded here is not linked to them.`
+    const draft = toDecimal(piece.creditNote.amountForeign)
+    const same = draft.sub(input.amountForeign).abs().lte(CREDIT_QUESTION_TOLERANCE)
+    return `${bill} is waiting for the supplier's refund of ${what}: a draft credit note of ${input.currency} ${draft.toFixed(2)} already exists on it.`
+      + (same ? ' Check that draft, and if it is this credit, post that one instead of recording another.' : ' If this credit note is that refund, do not record it here: post the draft, or undo the closing first.')
+  })
+  return `${[...new Set(sentences)].join(' ')} Record this one only if it is for something else.`
+}
+
 /** The credit's net in base currency shared over its pieces by their net value on the bill; the last takes what rounding leaves. */
 export function shortCreditNetShares<P extends { netForeign: DecimalInput }>(pieces: ReadonlyArray<P>, netBase: DecimalInput): Array<P & { netBase: Decimal }> {
   const total = pieces.reduce((sum, piece) => sum.add(toDecimal(piece.netForeign)), toDecimal(0))

@@ -190,7 +190,7 @@ import {
 } from '@/lib/domain/purchasing/freight-cost-lines'
 import { linkedFreightOrderIds, receiveCompletedFreightForGoodsOrders, receiveCompletedFreightOrders } from '@/lib/domain/purchasing/linked-freight-receipt'
 import { creditedUnitsOfLine, orderCreditUnits, parseReturnedUnits } from '@/lib/domain/purchasing/credited-units'
-import { closedUnitsHint, isShortClosingCredit, shortClosingBillRefusal, shortCreditAllocation, shortCreditNetShares, shortPiecesFingerprint, SHORT_CLOSING_CREDIT_SELECT, SHORT_CREDIT_PIECES } from '@/lib/domain/purchasing/short-closing-credit'
+import { closedUnitsCreditQuestion, closedUnitsHint, isShortClosingCredit, shortClosingBillRefusal, shortCreditAllocation, shortCreditNetShares, shortPiecesFingerprint, SHORT_CLOSING_CREDIT_SELECT, SHORT_CREDIT_PIECES } from '@/lib/domain/purchasing/short-closing-credit'
 import { describeFlooredLandedCredit, type FlooredLandedCreditEntry } from '@/lib/domain/purchasing/landed-cost-floor-text'
 import { logFlooredLandedCredit } from '@/lib/domain/purchasing/landed-cost-floor-activity'
 import type { CancelPurchaseOrderResult } from '@/lib/domain/purchasing/cancellation-service'
@@ -2682,7 +2682,7 @@ export async function advancePoStatus(
           ...(result.retired ? { keptReceivedStock: result.retired.keptReceivedStock, receivedQty: result.retired.landedQty, droppedQty: result.retired.droppedQty } : {}),
         },
       }, system))
-      const billedAheadWarning = result.retired ? describeBilledAhead(result.retired.billedAhead, { wasPartReceived: result.retired.previousStatus === 'PARTIALLY_RECEIVED' }) : null
+      const billedAheadWarning = result.retired ? describeBilledAhead(result.retired.billedAhead) : null
       if (billedAheadWarning && result.retired) {
         warnings.push(billedAheadWarning)
         try {
@@ -5945,6 +5945,10 @@ export async function recordSupplierFreightCreditNote(input: {
     })
     if (!po) return { success: false, error: 'Purchase order not found' }
 
+    // With several bills the person says which one the credit is for: it is never assumed to be the last one entered.
+    const WHICH_BILL = 'This order has more than one bill. Choose which bill this credit note is for.'
+    if (!input.purchaseInvoiceId && po.invoices.length > 1) return { success: false, error: WHICH_BILL }
+
     const selectedInvoice = input.purchaseInvoiceId
       ? po.invoices.find((inv) => inv.id === input.purchaseInvoiceId) ?? null
       : po.invoices[0] ?? null
@@ -6015,22 +6019,11 @@ export async function recordSupplierFreightCreditNote(input: {
         if (!lockedBill) return { refusal: 'The bill this credit note is against no longer exists. Reload the page.' }
         const refusal = await recordingRefusal(tx, { ...selectedInvoice, ...lockedBill })
         if (refusal) return { refusal }
-        // A credit recorded here carries no link to closed units, so the refund they wait for could be counted twice.
-        const waiting = input.notForClosedUnits ? null : await tx.purchaseOrderLineShortClosingBill.findFirst({
-          where: {
-            purchaseInvoiceId: selectedInvoice.id,
-            closing: { undoneAt: null, resolution: 'SUPPLIER_REFUND' },
-            OR: [{ creditNoteId: null }, { creditNote: { status: 'DRAFT' } }],
-          },
-          select: { closing: { select: { poLine: { select: { product: { select: { sku: true } } } } } } },
-        })
-        if (waiting) {
-          return {
-            refusal: `This bill is waiting for the supplier's refund of closed units of ${waiting.closing.poLine.product.sku}. A credit note recorded here is not linked to them. Confirm that this one is for something else.`,
-            needsConfirmation: true,
-          }
-        }
       }
+      if (!input.purchaseInvoiceId && await tx.purchaseInvoice.count({ where: { poId: po.id } }) > 1) return { refusal: WHICH_BILL }
+      // A credit recorded here carries no link to closed units, so the refund they wait for could be counted twice.
+      const question = input.notForClosedUnits ? null : await closedUnitsCreditQuestion(tx, { poId: po.id, amountForeign: input.amountForeign, currency: po.currency })
+      if (question) return { refusal: question, needsConfirmation: true }
       return tx.supplierCreditNote.create({
       data: {
         poId: po.id,
@@ -6051,7 +6044,7 @@ export async function recordSupplierFreightCreditNote(input: {
       select: { id: true },
       })
     })
-    if ('refusal' in creditNote) return { success: false, error: creditNote.refusal, ...(creditNote.needsConfirmation ? { needsConfirmation: true } : {}) }
+    if ('refusal' in creditNote) return { success: false, error: creditNote.refusal, ...('needsConfirmation' in creditNote ? { needsConfirmation: true } : {}) }
 
     revalidatePath(`/purchase-orders/${po.id}`)
     await logActivity({

@@ -16,12 +16,13 @@ import { Label } from '@/components/ui/label'
 export function SupplierCreditNotesCard({
   poId,
   currency,
-  hasInvoices,
+  bills,
   creditNotes,
 }: {
   poId: string
   currency: string
-  hasInvoices: boolean
+  /** The order's supplier bills. With more than one, the person says which the credit is for. */
+  bills: Array<{ id: string; label: string }>
   creditNotes: SupplierCreditNoteRow[]
 }) {
   const router = useRouter()
@@ -32,12 +33,17 @@ export function SupplierCreditNotesCard({
   const [busyId, setBusyId] = useState<string | null>(null)
   const [open, setOpen] = useState(false)
   const [amount, setAmount] = useState('')
+  const [billId, setBillId] = useState('')
   const [reason, setReason] = useState('')
   const [creditNoteNumber, setCreditNoteNumber] = useState('')
   const [error, setError] = useState('')
   const [discarding, setDiscarding] = useState<SupplierCreditNoteRow | null>(null)
   // The server's question when the bill waits for a refund of closed units; answered in the confirmation below.
   const [confirmation, setConfirmation] = useState<string | null>(null)
+
+  const hasInvoices = bills.length > 0
+  // Nothing is chosen for them when there is a choice to make.
+  const creditedBillId = bills.length === 1 ? bills[0]!.id : bills.some((bill) => bill.id === billId) ? billId : ''
 
   // Nothing to show and nothing to do (no bill to credit) → render nothing.
   if (creditNotes.length === 0 && !hasInvoices) return null
@@ -49,10 +55,15 @@ export function SupplierCreditNotesCard({
       setError('Enter a credit amount greater than 0.')
       return
     }
+    if (!creditedBillId) {
+      setError('Choose which bill this credit note is for.')
+      return
+    }
     setBusyId('record')
     startTransition(async () => {
       const res = await recordSupplierFreightCreditNote({
         poId,
+        purchaseInvoiceId: creditedBillId,
         amountForeign: amt,
         reason: reason.trim() || undefined,
         creditNoteNumber: creditNoteNumber.trim() || undefined,
@@ -70,6 +81,7 @@ export function SupplierCreditNotesCard({
       }
       setOpen(false)
       setAmount('')
+      setBillId('')
       setReason('')
       setCreditNoteNumber('')
       router.refresh()
@@ -195,6 +207,15 @@ export function SupplierCreditNotesCard({
             <DialogTitle>Record supplier credit note</DialogTitle>
           </DialogHeader>
           <div className="space-y-3">
+            {bills.length > 1 && (
+              <div className="space-y-1">
+                <Label htmlFor="cn-bill">Against bill</Label>
+                <select id="cn-bill" className="h-9 w-full rounded-md border bg-background px-2 text-sm" value={creditedBillId} disabled={pending} onChange={(e) => { setBillId(e.target.value); setError('') }}>
+                  <option value="">Choose a bill</option>
+                  {bills.map((bill) => <option key={bill.id} value={bill.id}>{bill.label}</option>)}
+                </select>
+              </div>
+            )}
             <div className="space-y-1">
               <Label htmlFor="cn-amount">Amount ({currency})</Label>
               <Input id="cn-amount" type="number" min="0" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0.00" />

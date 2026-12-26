@@ -237,7 +237,7 @@ export async function cancelPurchaseOrderService(
     const retired = cancellation.retired
     const warnings: string[] = []
     if (retired) {
-      const billedAheadWarning = describeBilledAhead(retired.billedAhead, { wasPartReceived: retired.previousStatus === 'PARTIALLY_RECEIVED' })
+      const billedAheadWarning = describeBilledAhead(retired.billedAhead)
       if (billedAheadWarning) warnings.push(billedAheadWarning)
       warnings.push(...await settleCloseShortRevaluation(retired.landedCostRecalc, retired, id, {
         logActivity: deps.logActivity,

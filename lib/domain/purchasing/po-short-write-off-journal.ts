@@ -25,6 +25,8 @@ export class PoShortJournalRefused extends Error {
   }
 }
 
+export const PO_SHORT_TRANSIT_NOT_MAPPED = 'The Stock in Transit account is not mapped, so nothing was saved. Map it under Sync, Accounting settings.'
+
 export type PostedWriteOffJournal = { key: string; connector: string; transitAccount: string; amount: Decimal }
 
 function journalPayload(params: { date: string; reference: string; narration: string; debit: string; credit: string; amount: number }) {
@@ -81,7 +83,7 @@ export async function postPoShortWriteOffJournalTx(
     return null
   }
   // Checked after the queue's own answer, so a ledger that takes no journal never needs the mapping. The throw rolls the row back.
-  if (!transitAccount) throw new PoShortJournalRefused('The Stock in Transit account is not mapped, so nothing was saved. Map it under Sync, Accounting settings.')
+  if (!transitAccount) throw new PoShortJournalRefused(PO_SHORT_TRANSIT_NOT_MAPPED)
   await recordTransitSubledgerMovement(tx, {
     sourceType: 'PURCHASE_SHORT_WRITE_OFF', sourceRef: input.poId, idempotencyKey, baseDelta: amount.neg(), journalDate: payload.date,
   })

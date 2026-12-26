@@ -530,6 +530,7 @@ test('[o3d-1e7sl Codex r16] the sink guard is wired at BOTH sinks every refusing
  */
 type SiteVerdict = 'DESCRIPTION' | 'CHECKS_FIRST' | 'NON_ACCOUNTING' | 'MEMO'
 const UNGUARDED_SITES: Array<{ file: string; prefix: string; verdict: SiteVerdict; why: string; count?: number }> = [
+  { file: 'lib/domain/purchasing/short-closing-credit.ts', prefix: 'Check that draft, and if it is this credit, post that one instead of recording another.', verdict: 'CHECKS_FIRST', why: 'opens with the check of the draft IMS already holds, named with its bill and amount in the sentence before; posting it is the normal IMS path', count: 2 },
   { file: 'lib/domain/purchasing/return-credit-notice.ts', prefix: 'Ask Finance to check the supplier credit notes and to raise by hand only what is missing.', verdict: 'CHECKS_FIRST', why: 'opens with the check of the order\'s supplier credit notes and asks only for what is missing from them; shown to roles that cannot raise or post anything', count: 3 },
   { file: 'app/(dashboard)/purchase-orders/[id]/po-detail-client.tsx', prefix: 'A DRAFT supplier credit note is waiting: check that it covers these units before you post it', verdict: 'CHECKS_FIRST', why: 'the check of the draft comes first; posting is the normal IMS path for that draft' },
   { file: 'app/(dashboard)/purchase-orders/[id]/po-detail-client.tsx', prefix: 'Check Supplier credit notes, below: a credit for these units that is not shown there', verdict: 'CHECKS_FIRST', why: 'opens with the check of the recorded supplier credit notes' },

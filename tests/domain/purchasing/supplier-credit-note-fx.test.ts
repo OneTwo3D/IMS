@@ -23,7 +23,12 @@ const fakeDb: Record<string, unknown> = {
   $queryRaw: async () => [],
   accountingDocumentDeletion: { findFirst: async () => null },
   // The bill re-read under the lock for the credit cap: the one the order fixture holds.
-  purchaseInvoice: { findUnique: async ({ where }: { where: { id: string } }) => (poFixture.invoices as Array<{ id: string }>).find((i) => i.id === where.id) ?? null },
+  purchaseInvoice: {
+    findUnique: async ({ where }: { where: { id: string } }) => (poFixture.invoices as Array<{ id: string }>).find((i) => i.id === where.id) ?? null,
+    count: async () => (poFixture.invoices as unknown[]).length,
+  },
+  // No closed missing units on these orders.
+  purchaseOrderLineShortClosingBill: { findMany: async () => [] },
   supplierCreditNote: {
     aggregate: async () => ({ _sum: { amountForeign: null } }),
     create: async (args: { data: Record<string, unknown> }) => { captured.created.push(args.data); return { id: 'cn-1' } },

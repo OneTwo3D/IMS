@@ -34,12 +34,16 @@ test('the order page actions for closing missing units', { skip }, async (t) => 
     journals: (await f.journals(po)).length,
     activity: await db.activityLog.count({ where: { entityId: po.id } }),
   })
-  const input = (po: ShortOrder, over: Partial<Parameters<typeof actions.closePoShortUnits>[0]> = {}) =>
-    ({ requestId: randomUUID(), poLineId: po.lineId, qty: 2, expectedMissing: 2, resolution: 'WRITTEN_OFF' as const, ...over })
+  /** A confirmation as the page sends it: with what the preview showed at this moment. */
+  const input = async (po: ShortOrder, over: Partial<Parameters<typeof actions.closePoShortUnits>[0]> = {}) => {
+    const request = { requestId: randomUUID(), poLineId: po.lineId, qty: 2, expectedMissing: 2, resolution: 'WRITTEN_OFF' as const, ...over }
+    const previewed = await actions.previewPoShortClosing({ poLineId: request.poLineId, qty: request.qty, resolution: request.resolution })
+    return { ...request, shown: previewed.success ? previewed.preview.shown : { billedQty: 0, bills: [], drafts: [], writeOff: null } }
+  }
 
   await t.test('each action needs the create permission itself', async () => {
     const { po } = await billedOrder()
-    const closed = await actions.closePoShortUnits(input(po, { qty: 1 }))
+    const closed = await actions.closePoShortUnits(await input(po, { qty: 1 }))
     assert.equal(closed.success, true, JSON.stringify(closed))
     const closingId = (await db.purchaseOrderLineShortClosing.findFirstOrThrow({ where: { poLineId: po.lineId } })).id
     const before = await written(po)
@@ -47,7 +51,7 @@ test('the order page actions for closing missing units', { skip }, async (t) => 
       f.actAs(role)
       for (const result of [
         await actions.previewPoShortClosing({ poLineId: po.lineId, qty: 1, resolution: 'WRITTEN_OFF' }),
-        await actions.closePoShortUnits(input(po, { qty: 1, expectedMissing: 1 })),
+        await actions.closePoShortUnits(await input(po, { qty: 1, expectedMissing: 1 })),
         await actions.undoPoShortClosing({ requestId: randomUUID(), closingId }),
       ]) {
         assert.equal(result.success, false)
@@ -81,7 +85,7 @@ test('the order page actions for closing missing units', { skip }, async (t) => 
   await t.test('a changed remainder is refused and writes nothing', async () => {
     const po = await f.mkOrder()
     await f.receive(po, 7)
-    const shown = input(po, { qty: 3, expectedMissing: 3 })
+    const shown = await input(po, { qty: 3, expectedMissing: 3 })
     await f.receive(po, 1)
     const before = await written(po)
     const result = await actions.closePoShortUnits(shown)
@@ -91,7 +95,7 @@ test('the order page actions for closing missing units', { skip }, async (t) => 
 
   await t.test('the same request again changes nothing, for closing and for undo', async () => {
     const { po } = await billedOrder()
-    const request = input(po)
+    const request = await input(po)
     const first = await actions.closePoShortUnits(request)
     assert.equal(first.success, true, JSON.stringify(first))
     const afterFirst = await written(po)
@@ -112,7 +116,7 @@ test('the order page actions for closing missing units', { skip }, async (t) => 
   await t.test('the view offers Undo on the latest closing only, and says why nothing can be written off', async () => {
     const { po } = await billedOrder()
     for (const expectedMissing of [2, 1]) {
-      const result = await actions.closePoShortUnits(input(po, { qty: 1, expectedMissing, resolution: 'SUPPLIER_REFUND' }))
+      const result = await actions.closePoShortUnits(await input(po, { qty: 1, expectedMissing, resolution: 'SUPPLIER_REFUND' }))
       assert.equal(result.success, true, JSON.stringify(result))
     }
     const view = await actions.getPoShortClosingView(po.id)
@@ -128,7 +132,7 @@ test('the order page actions for closing missing units', { skip }, async (t) => 
 
   await t.test('another credit note on a bill waiting for a refund of closed units needs a confirmation', async () => {
     const { po, billId } = await billedOrder()
-    const closed = await actions.closePoShortUnits(input(po, { resolution: 'SUPPLIER_REFUND' }))
+    const closed = await actions.closePoShortUnits(await input(po, { resolution: 'SUPPLIER_REFUND' }))
     assert.equal(closed.success, true, JSON.stringify(closed))
     const order = await f.orders.getPurchaseOrder(po.id)
     assert.deepEqual(order?.supplierCreditNotes.map((note) => note.isForClosedUnits), [true])
@@ -136,18 +140,19 @@ test('the order page actions for closing missing units', { skip }, async (t) => 
     const record = { poId: po.id, purchaseInvoiceId: billId, amountForeign: 5, creditNoteNumber: `CN-${randomUUID().slice(0, 6)}` }
     const asked = await f.orders.recordSupplierFreightCreditNote(record)
     assert.deepEqual([asked.success, asked.needsConfirmation], [false, true])
-    assert.match(asked.error ?? '', /waiting for the supplier's refund of closed units of/)
+    assert.match(asked.error ?? '', /waiting for the supplier's refund of 2 closed units of/)
     assert.equal(await db.supplierCreditNote.count({ where: { poId: po.id } }), 1)
     const confirmed = await f.orders.recordSupplierFreightCreditNote({ ...record, notForClosedUnits: true })
     assert.equal(confirmed.success, true, confirmed.error)
     assert.equal(await db.supplierCreditNote.count({ where: { poId: po.id } }), 2)
   })
 
-  await t.test('closing the whole order with billed units missing names the per line way', async () => {
+  await t.test('the warning after a whole-order close does not advise what a closed order cannot do', async () => {
     const { po } = await billedOrder()
     const result = await f.orders.advancePoStatus(po.id, 'CLOSED')
     assert.equal(result.success, true, result.error)
-    assert.match((result.warnings ?? []).join(' '), /To settle them, close the missing units per line before closing the order\./)
+    assert.match((result.warnings ?? []).join(' '), /Billed ahead of receipt/)
+    assert.doesNotMatch((result.warnings ?? []).join(' '), /close the missing units/)
   })
 
   await t.test('the write-off reason setting takes only a usable reason', async () => {

@@ -2671,6 +2671,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
         <ShortClosingDialog
           target={closingTarget}
           writeOffProblem={shortClosing.writeOffProblem}
+          writeOffReasonMissing={shortClosing.writeOffReasonMissing}
           money={money}
           baseMoney={baseMoney}
           onCancel={(stale) => { setClosingTarget(null); if (stale) router.refresh() }}
@@ -2689,10 +2690,11 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
           row={undoTarget.row}
           sku={undoTarget.sku}
           onCancel={() => setUndoTarget(null)}
-          onDone={(message) => {
+          onDone={(message, undoWarnings) => {
             setUndoTarget(null)
             setError('')
             setNotice(message)
+            setWarnings((before) => [...new Set([...before, ...undoWarnings])])
             router.refresh()
           }}
         />
@@ -3383,7 +3385,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
       <SupplierCreditNotesCard
         poId={po.id}
         currency={po.currency}
-        hasInvoices={po.invoices.length > 0}
+        bills={po.invoices.map((inv) => ({ id: inv.id, label: `${inv.invoiceNumber ?? 'No invoice number'} (${money(inv.totalForeign)})` }))}
         creditNotes={po.supplierCreditNotes}
       />
     </div>

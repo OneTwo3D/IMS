@@ -80,6 +80,20 @@ test.describe.serial('closing missing units of a purchase order line', () => {
     await expect(page.getByRole('button', { name: /^Discard draft credit note/ })).toHaveCount(0)
     expect(lineFacts()).toBe('1 1')
 
+    // A credit note entered by hand while the refund is waiting is asked about.
+    await page.getByRole('button', { name: 'Record credit note' }).click()
+    let record = page.getByRole('dialog')
+    await record.getByLabel('Amount (GBP)').fill('10')
+    await record.getByRole('button', { name: 'Record (draft)' }).click()
+    const question = page.getByRole('dialog').filter({ hasText: 'Is this credit note for something else?' })
+    await expect(question).toContainText(`Bill B-${suffix} is waiting for the supplier's refund of 1 closed unit of ${product.sku}`)
+    await expect(question).toContainText('post that one instead of recording another.')
+    await shot(page, 'credit-question')
+    await question.getByRole('button', { name: 'Cancel' }).click()
+    await expect(question).toBeHidden()
+    await record.getByRole('button', { name: 'Cancel' }).click()
+    await expect(record).toBeHidden()
+
     await page.goto('/settings/inventory')
     await page.getByLabel('Write-off reason for missing purchase order units').selectOption({ label: reason })
     await page.getByLabel('Write-off reason for missing purchase order units').locator('..').getByRole('button', { name: 'Save' }).click()
@@ -90,6 +104,7 @@ test.describe.serial('closing missing units of a purchase order line', () => {
     await expect(dialog).toContainText('1 of 10 has not arrived')
     await dialog.getByRole('radio', { name: 'Written off' }).check()
     await expect(dialog.getByTestId('short-closing-result')).toContainText(`1 unit was billed on B-${suffix}.`)
+    await expect(dialog.getByTestId('short-closing-result')).toContainText('it becomes Received')
     await shot(page, 'dialog-written-off')
     await dialog.getByRole('button', { name: 'Close 1 unit' }).click()
     await expect(dialog).toBeHidden()
@@ -136,5 +151,24 @@ test.describe.serial('closing missing units of a purchase order line', () => {
     expect(lineFacts()).toBe('0 0')
     expect(psql(`select count(*) from supplier_credit_notes where "poId" = 'po${id}';`)).toBe('0')
     expect(psql(`select status from purchase_orders where id = 'po${id}';`)).toBe('PARTIALLY_RECEIVED')
+
+    // With two bills the credit note card asks which one.
+    psql(`
+      insert into purchase_invoices (id, "poId", "invoiceNumber", "invoiceDate", "subtotalForeign", "subtotalBase", "taxForeign", "taxBase", "totalForeign", "totalBase", "fxRateToBase", "updatedAt")
+      values ('i2${id}', 'po${id}', 'C-${suffix}', now(), 5, 5, 0, 0, 5, 5, 1, now());
+    `)
+    await page.reload()
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.getByRole('button', { name: 'Record credit note' }).click()
+    record = page.getByRole('dialog')
+    await expect(record.getByLabel('Against bill')).toHaveValue('')
+    await record.getByLabel('Amount (GBP)').fill('5')
+    await record.getByRole('button', { name: 'Record (draft)' }).click()
+    await expect(record).toContainText('Choose which bill this credit note is for.')
+    await shot(page, 'phone-credit-which-bill')
+    await record.getByLabel('Against bill').selectOption('i2' + id)
+    await record.getByRole('button', { name: 'Record (draft)' }).click()
+    await expect(record).toBeHidden()
+    expect(psql(`select "purchaseInvoiceId" from supplier_credit_notes where "poId" = 'po${id}';`)).toBe('i2' + id)
   })
 })

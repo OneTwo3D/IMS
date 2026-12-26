@@ -45,10 +45,13 @@ export function ShortClosingLineMenu({ sku, onClose }: { sku: string; onClose: (
 }
 
 function closedText(row: PoShortClosingRow): string {
+  // Units the supplier never billed are neither refunded nor written off.
+  if (row.billedQty <= 0) return `${row.qty} closed: not billed`
   if (row.resolution === 'WRITTEN_OFF') return `${row.qty} closed: written off`
-  if (row.billedQty <= 0) return `${row.qty} closed: supplier refund, not billed`
-  if (row.credit === 'posted') return `${row.qty} closed: supplier refund, credit note posted`
-  return `${row.qty} closed: supplier refund, waiting for credit note`
+  const parts = row.notDrafted.map((bill) => `no credit note drafted for bill ${bill.billNumber} (${bill.why === 'covered' ? 'its credit notes already cover it' : 'it shows no value for these units'})`)
+  if (row.credit === 'posted') parts.unshift('credit note posted')
+  if (row.credit === 'draft') parts.unshift('waiting for credit note')
+  return `${row.qty} closed: supplier refund${parts.length ? `, ${parts.join(', ')}` : ''}`
 }
 
 export function ClosedUnitsNotes({ rows, canUndo, onUndo }: { rows: PoShortClosingRow[]; canUndo: boolean; onUndo: (row: PoShortClosingRow) => void }) {
@@ -69,10 +72,11 @@ export function ClosedUnitsNotes({ rows, canUndo, onUndo }: { rows: PoShortClosi
 type PreviewState = { key: string; preview?: ShortClosingPreview; error?: string }
 
 export function ShortClosingDialog({
-  target, writeOffProblem, money, baseMoney, onCancel, onDone,
+  target, writeOffProblem, writeOffReasonMissing, money, baseMoney, onCancel, onDone,
 }: {
   target: ShortClosingTarget
   writeOffProblem: string | null
+  writeOffReasonMissing: boolean
   money: (amount: number) => string
   baseMoney: (amount: number) => string
   /** `stale`: something was refused, so the page behind may be out of date. */
@@ -111,11 +115,11 @@ export function ShortClosingDialog({
   const ready = Boolean(preview) && !changed
 
   function confirm() {
-    if (!resolution || !ready) return
+    if (!resolution || !ready || !preview) return
     setError('')
     startTransition(async () => {
       try {
-        const result = await closePoShortUnits({ requestId, poLineId: target.lineId, qty, expectedMissing: target.missing, resolution, note })
+        const result = await closePoShortUnits({ requestId, poLineId: target.lineId, qty, expectedMissing: target.missing, resolution, note, shown: preview.shown })
         if (result.success) onDone({ notice: result.notice, warnings: result.warnings })
         else setError(result.error)
       } catch {
@@ -139,7 +143,7 @@ export function ShortClosingDialog({
       <span>
         <span className="font-medium">{title}</span>
         <span className="block text-xs text-muted-foreground">{help}</span>
-        {disabled && <span className="block text-xs text-amber-700 dark:text-amber-400">{disabled} Choose a write-off reason under Settings, Inventory.</span>}
+        {disabled && <span className="block text-xs text-amber-700 dark:text-amber-400">{disabled}{writeOffReasonMissing && ' Choose a write-off reason under Settings, Inventory.'}</span>}
       </span>
     </label>
   )
@@ -174,11 +178,12 @@ export function ShortClosingDialog({
               {preview.billedQty > 0 ? (
                 <p>{units(preview.billedQty)} {preview.billedQty === 1 ? 'was' : 'were'} billed on {preview.billNumbers.join(', ')}.</p>
               ) : (
-                <p>Not billed yet: nothing to post.{preview.stillToBill > 0 ? ` The supplier should bill ${preview.stillToBill}.` : ''}</p>
+                <p>Not billed yet, so no credit note or write-off is needed.{preview.stillToBill > 0 ? ` The supplier should bill ${preview.stillToBill}.` : ''}</p>
               )}
               {preview.drafts.map((draft) => <p key={draft.billNumber}>A draft credit note of {money(draft.amountForeign)} will be created for bill {draft.billNumber}.</p>)}
-              {preview.writeOff && preview.writeOff.amountBase > 0 && <p>{baseMoney(preview.writeOff.amountBase)} will be written off to account {preview.writeOff.accountCode}.</p>}
-              {preview.hasFreight && <p>The freight and other costs of this order stay on the units that arrived.</p>}
+              {preview.writeOff?.posts && <p>{baseMoney(preview.writeOff.amountBase)} will be moved from Stock in Transit to account {preview.writeOff.accountCode}.</p>}
+              {preview.hasFreight && <p>The freight and other costs of this order stay on the units that arrived, which may post an adjustment to accounting.</p>}
+              {preview.receivesOrder && <p>These are the last units the order was waiting for, so it becomes Received.</p>}
               {preview.trackingNumber && <p>Tracking number on this order: {preview.trackingNumber}. Check that the units are not still on the way.</p>}
               {preview.warnings.map((warning) => <p key={warning} className="text-amber-700 dark:text-amber-400">{warning}</p>)}
             </div>
@@ -201,7 +206,7 @@ export function ShortClosingUndoDialog({ row, sku, onCancel, onDone }: {
   row: PoShortClosingRow
   sku: string
   onCancel: () => void
-  onDone: (notice: string) => void
+  onDone: (notice: string, warnings: string[]) => void
 }) {
   const router = useRouter()
   const [requestId] = useState(() => crypto.randomUUID())
@@ -225,14 +230,14 @@ export function ShortClosingUndoDialog({ row, sku, onCancel, onDone }: {
         <>
           <p>The order will wait for {row.qty === 1 ? 'this unit' : `these ${row.qty} units`} again.</p>
           {row.resolution === 'WRITTEN_OFF' && row.billedQty > 0 && <p>The write-off is reversed.</p>}
-          {row.resolution === 'SUPPLIER_REFUND' && row.credit === 'draft' && <p>The draft credit note is deleted.</p>}
+          {row.resolution === 'SUPPLIER_REFUND' && row.draftCredits > 0 && <p>{row.draftCredits === 1 ? 'The draft credit note is' : 'The draft credit notes are'} deleted.</p>}
         </>
       }
       onConfirm={() => startTransition(async () => {
         setError('')
         try {
           const result = await undoPoShortClosing({ requestId, closingId: row.id })
-          if (result.success) onDone(result.notice)
+          if (result.success) onDone(result.notice, result.warnings)
           else setError(result.error)
         } catch {
           setError(LOST_ANSWER)

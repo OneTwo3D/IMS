@@ -4,5 +4,10 @@
 
 ### Changed
 
-- A draft supplier credit note made for closed units has no Discard button (undo the closing instead), and recording another credit note on a bill that waits for such a refund asks for confirmation.
-- The warning about billed units that have not arrived, on closing or cancelling a part-received order, now says to close the missing units per line first.
+- A draft supplier credit note made for closed units has no Discard button (undo the closing instead), and recording a credit note by hand on an order with closed units that still wait for a refund, or were written off, names the bill and asks for confirmation.
+- **Record credit note** asks which bill the credit is for when the order has more than one.
+- The close dialog of a part-received order with billed units that have not arrived says to close the missing units per line first.
+
+### Fixed
+
+- A supplier credit note recorded on an order with more than one bill was silently put against the bill entered last. The bill must now be chosen.
