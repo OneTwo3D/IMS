@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
-  DOMESTIC_TERRITORIES, EU27, IOSS_THRESHOLD_EUR, REFUSAL_CODES, SCHEME_DESTINATIONS, VOEC_THRESHOLD_NOK, WARNING_CODES,
+  DOMESTIC_TERRITORIES, EU27, IOSS_THRESHOLD_EUR, REFUSAL_CODES, SCHEME_DESTINATIONS, assessImportThreshold, VOEC_THRESHOLD_NOK, WARNING_CODES,
   resolveEuVatRegime, type EuVatRegimeDecision, type EuVatRegimeInput, type RateFact, type RateMappingFact,
 } from '@/lib/domain/accounting/eu-vat-regime'
 
@@ -20,7 +20,7 @@ const plainRate = (country: string | null, rate = '0.2000', over: Partial<Extrac
 /** A German order in EUR: goods 100.00, VAT 19.00 on the DE scheme rate, plugin record agreeing, accounts configured. */
 function order(over: Partial<EuVatRegimeInput> = {}): EuVatRegimeInput {
   return {
-    unreadable: [], mode: 'decide', pluginFx: { state: 'absent' }, pluginFxConflict: false,
+    unreadable: [], mode: 'decide', pluginThresholdBasis: 'absent', pluginFx: { state: 'absent' }, pluginFxConflict: false,
     shippingCountry: 'DE', billingCountry: 'DE', currency: 'EUR',
     goodsLines: [{ total: '100.00', voucher: 'no' }],
     rates: [{ wooRateId: 216, tax: '19.00', mapping: schemeRate('DE') }],
@@ -35,7 +35,7 @@ const scheme = (d: EuVatRegimeDecision) => { assert.equal(d.kind, 'SCHEME', JSON
 const refused = (d: EuVatRegimeDecision) => { assert.equal(d.kind, 'REFUSE', JSON.stringify(d)); return d as Extract<EuVatRegimeDecision, { kind: 'REFUSE' }> }
 const eurOrderOf = (value: string, over: Partial<EuVatRegimeInput> = {}) => order({ goodsLines: [{ total: value, voucher: 'no' }], ...over })
 const nokOrderOf = (value: string, over: Partial<EuVatRegimeInput> = {}) => order({
-  shippingCountry: 'NO', billingCountry: 'NO', currency: 'NOK', goodsLines: [{ total: value, voucher: 'no' }],
+  shippingCountry: 'NO', billingCountry: 'NO', currency: 'NOK', goodsLines: [{ total: value, quantity: '1', voucher: 'no' }],
   rates: [{ wooRateId: 239, tax: '500.00', mapping: schemeRate('NO', { rate: '0.2500' }) }], orderTax: '500.00',
   thresholdFx: { state: 'ok', rate: '1', sameCurrency: true, asOf: '2026-11-01T00:00:00.000Z', source: 'same currency' },
   overThresholdDutyFee: false, ...over,
@@ -190,6 +190,7 @@ const refusalRows: Array<[string, EuVatRegimeInput, (typeof REFUSAL_CODES)[numbe
   ['after the gift-card cut-in a line has no flag', order({ giftCardFlag: 'required', goodsLines: [{ total: '100.00', voucher: 'no' }, { total: '5.00', voucher: 'unknown' }] }), 'gift_card_flag_missing'],
   ['the gift-card cut-in setting is unreadable', order({ giftCardFlag: 'setting_unreadable' }), 'gift_card_cut_in_unreadable'],
   ['a zero-tax EU order with the exempt flag unknown', order({ vatExempt: 'unknown', rates: [], orderTax: '0' }), 'vat_exempt_status_unknown'],
+  ['adopt: an unknown threshold basis', order({ mode: 'adopt_plugin', pluginVatAccount: '821', pluginThresholdBasis: 'unknown' }), 'plugin_threshold_basis_unknown'],
   ['no DDP account configured on a DDP order', eurOrderOf('200.00', { accounts: { ioss: '821', ddp: '' } }), 'vat_account_not_configured'],
 ]
 for (const [name, input, code] of refusalRows) {
@@ -588,4 +589,101 @@ test('gift-card cut-in: required refuses ANY unflagged line in either mode and f
   // off / absent: a small unflagged line that cannot change the regime still resolves, as before
   assert.equal(resolveEuVatRegime(order({ giftCardFlag: 'off', goodsLines: lines })).kind, 'SCHEME')
   assert.equal(resolveEuVatRegime(order({ goodsLines: lines })).kind, 'SCHEME')
+})
+
+// ---- Norway: the limit is per item, the EU's is per consignment -------------------------------------------------------------------------------------------------------------
+type Line = EuVatRegimeInput['goodsLines'][number]
+const line = (total: string, quantity: string | undefined = '1', voucher: Line['voucher'] = 'no'): Line => ({ total, voucher, ...(quantity === undefined ? {} : { quantity }) })
+const noOf = (lines: Line[], over: Partial<EuVatRegimeInput> = {}) => nokOrderOf('0', { goodsLines: lines, ...over })
+
+const norwayRows: Array<[string, Line[], 'VOEC' | 'DDP']> = [
+  ['2 x 2000 on one line', [line('4000.00', '2')], 'VOEC'],
+  ['two lines of 2000', [line('2000.00'), line('2000.00')], 'VOEC'],
+  ['1 x 3500 and 1 x 10', [line('3500.00'), line('10.00')], 'DDP'],
+  ['exactly 3000', [line('3000.00')], 'VOEC'],
+  ['3 x exactly 3000', [line('9000.00', '3')], 'VOEC'],
+  ['3000.004 is 3000.00 at the minor unit', [line('3000.004')], 'VOEC'],
+  ['3000.01', [line('3000.01')], 'DDP'],
+  ['a discount brings 3200 to 2900', [line('2900.00')], 'VOEC'],
+  ['a gift card of 5000 beside an item of 100', [line('5000.00', '1', 'yes'), line('100.00')], 'VOEC'],
+  ['free lines, whatever their quantity, and a negative line', [line('0.00', '0'), line('0.00', undefined), line('-4000.00', '1'), line('100.00')], 'VOEC'],
+  ['no goods lines at all', [], 'VOEC'],
+]
+for (const [name, lines, regime] of norwayRows) {
+  test(`Norway per item (decide): ${name}`, () => {
+    assert.equal(scheme(resolveEuVatRegime(noOf(lines))).regime, regime)
+  })
+}
+
+test('Norway per item: a priced line with no positive quantity refuses in decide mode, and the EU never needs one', () => {
+  for (const quantity of [undefined, '0', '-1', 'two']) {
+    const d = refused(resolveEuVatRegime(noOf([{ total: '10.00', voucher: 'no', quantity }])))
+    assert.equal(d.code, 'order_figure_unreadable', String(quantity))
+    assert.equal(scheme(resolveEuVatRegime(order({ goodsLines: [{ total: '10.00', voucher: 'no', quantity }] }))).regime, 'IOSS')
+  }
+})
+
+test('Norway per item: the basis, the warning band and an unflagged line are judged on the dearest unit price', () => {
+  const d = scheme(resolveEuVatRegime(noOf([line('2900.00'), line('2900.00')])))
+  assert.equal(d.basis.thresholdBasis, 'item')
+  assert.equal(d.basis.intrinsicValue, '5800')
+  assert.equal(d.basis.convertedValue, '2900.00')
+  assert.deepEqual(d.warnings.map((w) => w.code), ['threshold_band'])
+  assert.match(d.warnings[0]!.message, /dearest item value 2900\.00/)
+  assert.deepEqual(scheme(resolveEuVatRegime(noOf([line('2000.00', '1'), line('2000.00', '1')]))).warnings, [])
+  // an unflagged line that cannot be the dearest over the limit does not matter; one that decides refuses
+  assert.equal(scheme(resolveEuVatRegime(noOf([line('2000.00'), line('2000.00', '1', 'unknown')]))).regime, 'VOEC')
+  assert.equal(refused(resolveEuVatRegime(noOf([line('100.00'), line('3500.00', '1', 'unknown')]))).code, 'voucher_status_unknown')
+})
+
+const adoptNo = (lines: Line[], account: string, value: string, basis: EuVatRegimeInput['pluginThresholdBasis'], over: Partial<EuVatRegimeInput> = {}) =>
+  resolveEuVatRegime(noOf(lines, { mode: 'adopt_plugin', pluginVatAccount: account, pluginThresholdBasis: basis, pluginFx: { state: 'present', rate: '1', pair: 'NOK>NOK', thresholdValue: value }, ...over }))
+
+test('adopt, older record (no basis key): checked against the order sum as before', () => {
+  const two = [line('4000.00', '2')]
+  const d = scheme(adoptNo(two, '232', '4000.00', 'absent'))
+  assert.equal(d.regime, 'DDP')
+  assert.deepEqual(d.warnings.map((w) => w.code), ['adopted_regime_differs'])
+  assert.equal(refused(adoptNo(two, '821', '2000.00', 'absent')).code, 'plugin_evidence_contradicts')
+  assert.equal(refused(adoptNo(two, '821', '4000.00', 'absent')).code, 'plugin_evidence_contradicts')
+  // it needs no quantity
+  assert.equal(scheme(adoptNo([{ total: '4000.00', voucher: 'no' }], '232', '4000.00', 'absent')).basis.thresholdBasis, 'order')
+})
+
+test('adopt, per-item record: the recorded value is the dearest unit price and selects the account', () => {
+  const two = [line('4000.00', '2')]
+  const d = scheme(adoptNo(two, '821', '2000.00', 'item'))
+  assert.equal(d.regime, 'VOEC')
+  assert.equal(d.basis.thresholdBasis, 'item')
+  assert.deepEqual(d.warnings, [])
+  assert.equal(scheme(adoptNo([line('3500.00'), line('10.00')], '232', '3500.00', 'item')).regime, 'DDP')
+  assert.equal(scheme(adoptNo(two, '821', '2000.02', 'item')).regime, 'VOEC')
+  for (const [account, value] of [['821', '2000.03'], ['232', '4000.00'], ['232', '2000.00'], ['821', '4000.00']] as const) {
+    assert.equal(refused(adoptNo(two, account, value, 'item')).code, 'plugin_evidence_contradicts', `${value} on ${account}`)
+  }
+  assert.equal(refused(adoptNo([{ total: '10.00', voucher: 'no' }], '821', '10.00', 'item')).code, 'plugin_evidence_contradicts')
+  assert.equal(scheme(adoptNo([line('0.00', '1')], '821', '0.00', 'item')).regime, 'VOEC')
+  // a foreign currency: unit price times the plugin's rate
+  const gbp = { currency: 'GBP', thresholdFx: { state: 'unavailable' as const, reason: 'no rate' }, pluginFx: { state: 'present' as const, rate: '13.4', pair: 'GBP>NOK', thresholdValue: '1340.00' } }
+  assert.equal(scheme(adoptNo([line('300.00', '3')], '821', '1340.00', 'item', gbp)).regime, 'VOEC')
+  // an unflagged line may be a gift card the plugin left out
+  const lines = [line('100.00'), line('5000.00', '1', 'unknown'), line('200.00', '1', 'unknown')]
+  for (const ok of ['100.00', '200.00']) assert.equal(adoptNo(lines, '821', ok, 'item').kind, 'SCHEME', ok)
+  assert.equal(adoptNo(lines, '232', '5000.00', 'item').kind, 'SCHEME')
+  assert.equal(adoptNo(lines, '821', '300.00', 'item').kind, 'REFUSE')
+  assert.equal(refused(adoptNo(two, '821', '2000.00', 'item', { pluginFx: { state: 'absent' } })).code, 'plugin_fx_incomplete')
+})
+
+test('adopt: an unknown basis refuses, and so does a per-item basis on an EU order', () => {
+  assert.equal(refused(adoptNo([line('100.00')], '821', '100.00', 'unknown')).code, 'plugin_threshold_basis_unknown')
+  assert.equal(refused(resolveEuVatRegime(order({ mode: 'adopt_plugin', pluginVatAccount: '821', pluginThresholdBasis: 'item' }))).code, 'plugin_threshold_basis_unknown')
+  // decide mode does not adopt the record, so its basis does not matter
+  assert.equal(resolveEuVatRegime(noOf([line('100.00')], { pluginThresholdBasis: 'unknown' })).kind, 'SCHEME')
+})
+
+test('assessImportThreshold: the shared rule', () => {
+  const lines = [{ total: '4000.00', quantity: '2' }]
+  assert.deepEqual(assessImportThreshold('NO', lines, '1'), { ok: true, basis: 'item', thresholdCurrency: 'NOK', threshold: '3000', converted: '2000.00', over: false })
+  assert.deepEqual(assessImportThreshold('DE', [{ total: '100.00' }, { total: '50.01' }], '1'), { ok: true, basis: 'order', thresholdCurrency: 'EUR', threshold: '150', converted: '150.01', over: true })
+  assert.equal(assessImportThreshold('NO', [{ total: '1.00' }], '1').ok, false)
 })

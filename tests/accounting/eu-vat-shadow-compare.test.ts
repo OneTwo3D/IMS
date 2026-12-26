@@ -20,7 +20,7 @@ const RATES: Record<string, number> = { TAX131: 0, NONE: 0, OUTPUT_CHARGED: 19 }
 const rateOf = (taxType: string): number | null => RATES[taxType] ?? null
 
 const input: EuVatRegimeInput = {
-  unreadable: [], mode: 'decide', giftCardFlag: 'off', pluginFx: { state: 'absent' }, pluginFxConflict: false,
+  unreadable: [], mode: 'decide', giftCardFlag: 'off', pluginThresholdBasis: 'absent', pluginFx: { state: 'absent' }, pluginFxConflict: false,
   shippingCountry: 'DE', billingCountry: 'DE', currency: 'EUR',
   goodsLines: [{ total: '96.00', voucher: 'no' }],
   rates: [{ wooRateId: 215, tax: '20.24', mapping: { state: 'mapped', imsRateId: 'ims-de', name: 'DE VAT', active: true, countryCode: 'DE', rate: '0.19', reportingCategory: 'IOSS', schemePostingTaxType: 'TAX131' } }],

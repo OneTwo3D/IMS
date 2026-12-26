@@ -3,7 +3,7 @@
  *
  * Two halves.
  *  - `readWcEuVatFacts` is pure: the order's destination, goods lines (with the gift-card flag), tax per rate id, the B2B exemption flag, the EU VAT Compliance record, the EAS cross-check figure,
- *    the plugin's recorded VAT account and its conversion record (`_o3d_ioss_fx_rate`, `_o3d_ioss_fx_pair`, `_o3d_ioss_threshold_value`) and the over-threshold duty fee, all from the order payload.
+ *    the plugin's recorded VAT account and its conversion record (`_o3d_ioss_fx_rate`, `_o3d_ioss_fx_pair`, `_o3d_ioss_threshold_value`, `_o3d_ioss_threshold_basis`) and the over-threshold duty fee, all from the order payload.
  *  - `buildEuVatRegimeInput` adds what only the database knows: the IMS rate each WooCommerce rate id is mapped to (loaded by id, never by label), the order-date exchange rate for the
  *    threshold, and the configured VAT accounts.
  *
@@ -15,7 +15,7 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { getFxRatesToBase, type FxLookupClient } from '@/lib/currencies/fx-lookup'
 import type {
-  EasFact, EuVatRegimeInput, EuVatRegimeMode, GoodsLineFact, PluginFxFact, RateFact, RateMappingFact, ThresholdFxFact, VatRecordFact,
+  EasFact, EuVatRegimeInput, EuVatRegimeMode, GoodsLineFact, PluginFxFact, PluginThresholdBasisFact, RateFact, RateMappingFact, ThresholdFxFact, VatRecordFact,
 } from '@/lib/domain/accounting/eu-vat-regime'
 import { normaliseDestination } from '@/lib/domain/accounting/eu-vat-regime'
 import { EU_VAT_GIFT_CARD_CUT_IN_SETTING, EU_VAT_REGIME_MODE_SETTING, parseGiftCardCutIn, parseRegimeMode, parseStrictIsoInstant, type GiftCardCutIn } from '@/lib/domain/accounting/eu-vat-settings'
@@ -128,6 +128,13 @@ export function readPluginFx(order: Pick<WcFullOrder, 'meta_data'>, problems: st
   return { state: 'present', rate: rate!, pair: pair!, thresholdValue: thresholdValue! }
 }
 
+/** `_o3d_ioss_threshold_basis`, what the plugin's recorded value measures. No key (or an empty one) is `absent`; only the exact text `item` is known. */
+export function readPluginThresholdBasis(order: Pick<WcFullOrder, 'meta_data'>): PluginThresholdBasisFact {
+  const value = metaValue(order.meta_data, '_o3d_ioss_threshold_basis')
+  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) return 'absent'
+  return value === 'item' ? 'item' : 'unknown'
+}
+
 /** A flag value the plugin writes for "no": 'no', '0', 'false', '' (or the boolean/number forms). Anything else that is not a yes is unreadable. */
 function readFalsyFlag(value: unknown): boolean {
   if (value === false || value === 0) return true
@@ -147,8 +154,10 @@ export function readGoodsLines(order: Pick<WcFullOrder, 'line_items'>, problems:
     const agree = (readings: Array<'yes' | 'no' | 'unknown'>): 'yes' | 'no' | 'unknown' => (readings.length > 0 && readings.every((r) => r === readings[0]) ? readings[0]! : 'unknown')
     const total = decimalText(line.total)
     if (total === null) problems.push(`goods line ${index + 1} (id ${String(line.id)}) has an unreadable total`)
+    // Read only by the Norwegian per-item limit, which refuses a priced line without it; no other destination needs it, so it is not a problem of the order here.
+    const quantity = decimalText(line.quantity)
     // Only the line's own flag is read. The product-level marker (`_coupon_title`) is not on the order and IMS imports no product meta, so a line with no (or an unreadable) flag is unknown and the resolver decides what that means.
-    return { total: total ?? '0', ...(Number.isInteger(line.id) ? { lineId: line.id } : {}), voucherStrict: agree(entries.map((e) => readStrictFlag(e.value))), voucher: agree(entries.map((e) => lenient(e.value))) }
+    return { total: total ?? '0', ...(quantity === null ? {} : { quantity }), ...(Number.isInteger(line.id) ? { lineId: line.id } : {}), voucherStrict: agree(entries.map((e) => readStrictFlag(e.value))), voucher: agree(entries.map((e) => lenient(e.value))) }
   })
 }
 
@@ -204,6 +213,7 @@ export function readWcEuVatFacts(order: WcFullOrder): WcEuVatFacts {
     vatRecord: readVatRecord(order),
     eas: readEasFact(order),
     pluginFx: readPluginFx(order, unreadable),
+    pluginThresholdBasis: readPluginThresholdBasis(order),
     pluginVatAccount,
     overThresholdDutyFee,
   }
