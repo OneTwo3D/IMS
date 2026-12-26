@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import test, { mock } from 'node:test'
 
 import { stockActor, withWorld, type World, type WorldOptions } from './return-case-goods-in-fixtures'
+import { accountingSettings } from './shop-refund-fixtures'
 
 /**
  * Booking returned goods in, the corners: what a person is told to post by hand (and for how much), what the nightly
@@ -189,7 +190,7 @@ for (const [name, how] of rebuilt) {
     const [booking] = await w.book(0, 2)
     await invoice(w, 'INV-1')
     await w.rig.runDailyBatchSync()
-    const cancel = () => w.db.accountingSyncLog.updateMany({ where: { type: 'DAILY_BATCH_GROUP_B' }, data: { status: 'CANCELLED', abandonedBeforeRemoteCall: true } })
+    const cancel = () => w.db.accountingSyncLog.updateMany({ where: { type: 'DAILY_BATCH_GROUP_B', id: { notIn: leftBehind } }, data: { status: 'CANCELLED', abandonedBeforeRemoteCall: true } })
     if (how.undoFirst && !how.cancelFirst) await undo(w, booking!.receiptId)
     await cancel()
     if (how.undoFirst && how.cancelFirst) await undo(w, booking!.receiptId)
@@ -215,3 +216,96 @@ world('a replayed "never arrived" request writes the activity log once', { ...fi
   assert.equal((await actions.markNotArrivedAction(w.caseId, input)).success, true)
   assert.equal(await w.db.activityLog.count({ where: { action: 'return_case_never_arrived' } }) - before, 1)
 })
+
+const TAKEN_BACK = /has been taken back: nothing is owed for this entry/
+/** The page and the stored entry say the same, and nothing is left to the batch or to be posted. */
+const assertTakenBack = async (w: World, when: string) => {
+  const page = await view(w)
+  assert.deepEqual(page.scheduled, [], when)
+  const entry = await uncosted(w)
+  assert.match(entry.remedy!, TAKEN_BACK, when)
+  assert.doesNotMatch(entry.remedy!, /for the whole amount|batch credits this itself/, when)
+  const shown = page.problems.map((problem) => problem.text).filter((text) => text.includes(entry.remedy!))
+  assert.equal(shown.length, 1, `${when} ${JSON.stringify(page.problems)}`)
+  assert.doesNotMatch(shown[0]!, /is owed: IMS did not send it/, when)
+}
+
+world('a claimed entry of a booking that is taken back says that nothing is owed for it, before and after a release', five, async (w) => {
+  await shipUninvoiced(w)
+  const [booking] = await w.book(0, 2)
+  const id = (await uncosted(w)).id
+  await claim(w, id)
+  await undo(w, booking!.receiptId)
+  await assertTakenBack(w, 'after the undo')
+  await release(w, id)
+  await assertTakenBack(w, 'after the release')
+  await invoice(w, 'INV-1')
+  await w.rig.runDailyBatchSync()
+  await assertTakenBack(w, 'after the batch')
+})
+
+world('an entry left open on a booking taken back earlier is restated by the nightly batch, and the page agrees at once', five, async (w) => {
+  await shipUninvoiced(w)
+  const [booking] = await w.book(0, 2)
+  const id = (await uncosted(w)).id
+  const old = (await uncosted(w)).remedy!
+  await claim(w, id)
+  await undo(w, booking!.receiptId)
+  // As an earlier version left it.
+  await w.db.accountingPostingRefusal.update({ where: { id }, data: { remedy: old, handPostClaimedAt: null, handPostClaimedBy: null } })
+  const page = await view(w)
+  assert.deepEqual(page.scheduled, [])
+  assert.match(page.problems.map((problem) => problem.text).join(' '), TAKEN_BACK)
+  assert.doesNotMatch(page.problems.map((problem) => problem.text).join(' '), /batch credits this itself/)
+  await w.rig.runDailyBatchSync()
+  await assertTakenBack(w, 'after the batch')
+})
+
+world('a rebuilt shipment journal leaves out the credit of a booking whose mirror journal was cancelled with it', five, async (w) => {
+  const { cancelOrphanedPendingRows } = await import('@/lib/domain/accounting/orphan-sweep')
+  await shipUninvoiced(w)
+  const [booking] = await w.book(0, 2)
+  await invoice(w, 'INV-1')
+  await w.rig.runDailyBatchSync()
+  await undo(w, booking!.receiptId)
+  await w.db.$transaction((tx) => cancelOrphanedPendingRows(tx as never, {}, 'the connector was switched off'))
+  await w.rig.runDailyBatchSync()
+  await w.post()
+  assert.deepEqual(await sent(w), { inventory: -20, allocated: 0, cogs: 20 })
+})
+
+for (const warranty of [false, true]) {
+  world(`a rebuilt shipment journal carries the credit of a refund restocked before the batch${warranty ? ' (warranty replacement)' : ''}`, five, async (w) => {
+    await w.db.salesOrderLine.updateMany({ where: { orderId: w.s.orderId }, data: { warrantyReplacement: warranty } })
+    // Its own account: only then does the batch split the cost, and an all-warranty credit writes no sub-ledger row.
+    const key = 'xero_warranty_cost_account'
+    const before = await w.db.setting.findUnique({ where: { key } })
+    const restore = () => before
+      ? w.db.setting.upsert({ where: { key }, create: { key, value: before.value }, update: { value: before.value } })
+      : w.db.setting.deleteMany({ where: { key } })
+    if (warranty) await w.db.setting.upsert({ where: { key }, create: { key, value: '360' }, update: { value: '360' } })
+    try {
+      await w.ship()
+      const refund = await w.rig.createSalesOrderRefund(w.db, {
+        orderId: w.s.orderId, lines: [{ lineId: w.lines[0]!, productId: w.s.productId, description: 'sh', qty: 2, totalBase: 20, totalForeign: 20 }],
+        reason: 'Customer return', returnWarehouseId: w.warehouses.returns, creditNotePrefix: `GF${w.s.orderId.slice(-6)}-`, accountingSettings, activeAccountingConnector: 'xero',
+      })
+      assert.equal(refund.success, true, refund.success ? '' : refund.error)
+      await w.rig.runDailyBatchSync()
+      const journal = async () => {
+        const rows = await w.db.accountingSyncLog.findMany({ where: { type: 'DAILY_BATCH_GROUP_B', status: { not: 'CANCELLED' }, id: { notIn: leftBehind } } })
+        assert.equal(rows.length, 1)
+        const lines = (rows[0]!.payload as { lines: Array<{ accountCode: string; description: string; debit?: number; credit?: number }> }).lines
+        return lines.map((line) => `${line.accountCode} ${Math.round(((line.debit ?? 0) - (line.credit ?? 0)) * 100) / 100}`).sort()
+      }
+      const original = await journal()
+      if (warranty) assert.ok(original.includes('360 -8'), `PRECONDITION: the credit is on the warranty account ${JSON.stringify(original)}`)
+      assert.ok(original.includes('1200 8'), `PRECONDITION: the batch credited the restocked units ${JSON.stringify(original)}`)
+      await w.db.accountingSyncLog.updateMany({ where: { type: 'DAILY_BATCH_GROUP_B', id: { notIn: leftBehind } }, data: { status: 'CANCELLED', abandonedBeforeRemoteCall: true } })
+      await w.rig.runDailyBatchSync()
+      assert.deepEqual(await journal(), original)
+    } finally {
+      await restore()
+    }
+  })
+}

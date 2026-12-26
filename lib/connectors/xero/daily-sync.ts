@@ -103,7 +103,7 @@ import { GRIR_BALANCE_SOURCE_TYPES } from '@/lib/domain/accounting/grir-subledge
 import { buildGrirReclassJournal, buildGrirReclassReferenceId, grirAccountMappingRefusal, netGrirMovements } from '@/lib/domain/accounting/grir-reclass-journal'
 import { resolveWarrantyCostAccount, warrantyCostOfShipment } from '@/lib/domain/accounting/warranty-coupons'
 import { warnUncreditedInTransitReturns } from '@/lib/domain/accounting/uncredited-in-transit-returns'
-import { loadUnjournaledReturnCredits, readCaseCreditOrderIds, readCaseCreditsToRebuild, recordCaseBatchCredit, unjournaledCreditKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
+import { loadUnjournaledReturnCredits, readCaseCreditOrderIds, readReturnCreditsToRebuild, recordCaseBatchCredit, restateTakenBackCaseEntries, unjournaledCreditKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
 import { clampRecreateWindowToCutoff, recreateRetentionWindow } from '@/lib/domain/accounting/daily-batch-retention'
 import { dailyBatchReferenceDate } from '@/lib/domain/accounting/daily-batch-reference'
 import { isOperatorAssertedSettlement } from '@/lib/domain/accounting/sync-row-settlement'
@@ -1950,10 +1950,10 @@ export async function recreateMissingDailyBatchLogs(
       if (inventoryRestore !== 0) lines.push(inventoryRestore > 0 ? { accountCode: settings.xero_inventory_account, description: restoreDescription, debit: inventoryRestore } : { accountCode: settings.xero_inventory_account, description: restoreDescription, credit: -inventoryRestore })
     }
     await rebuildOrReport('DAILY_BATCH_GROUP_B', referenceId, date, async (tx) => {
-      // Goods booked in on a return case before the shipment was journaled were credited in this journal: again here.
+      // Stock that came back before the shipment was journaled (refunds, return case bookings) was credited in this journal: again here.
       const shipmentIds = summary.shipments.map((shipment) => shipment.id)
       await lockSalesOrders(tx, await readCaseCreditOrderIds(tx, shipmentIds))
-      const returned = await readCaseCreditsToRebuild(tx, shipmentIds)
+      const returned = await readReturnCreditsToRebuild(tx, shipmentIds)
       const returnedTotal = round2(returned.amount.toNumber())
       const returnedWarranty = Math.min(round2(returned.warrantyAmount.toNumber()), returnedTotal)
       const returnedLines: JournalLinePayload[] = []
@@ -2561,6 +2561,8 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
     // o3d-o97 r6: a batch the sweep REFUSED to rebuild (its only log is cancelled, which does not
     // establish that the journal never reached the ledger) is reported on the run rather than
     // skipped silently — it is the one outcome where a human has to decide whether to re-post.
+    // Wording only: it must never stop the run.
+    await restateTakenBackCaseEntries(db).catch((error) => console.warn('xero: could not restate entries of taken-back return bookings', error))
     result.errors.push(...await recreateMissingDailyBatchLogs(settings, baseCurrency, negativeBasisRefusals, lockDate))
 
   /** Said once per order: the batch skips it every night and the warning stays in the activity log. */

@@ -21,6 +21,7 @@ let syncLogs: SyncLogRow[] = []
 
 const tx = {
   returnCaseReceipt: { findMany: async () => [] },
+  shipment: { findMany: async () => [] },
   accountingSyncLog: {
     create: async ({ data }: { data: { type: string; referenceId: string; payload: Record<string, unknown> } }) => {
       created.push({ type: data.type, referenceId: data.referenceId, payload: data.payload })

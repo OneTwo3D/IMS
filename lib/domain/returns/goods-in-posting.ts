@@ -14,8 +14,8 @@ import { DOCUMENT_DELETED_VOID_BASIS } from '@/lib/domain/accounting/accounting-
 import { recordCogsSubledgerMovement } from '@/lib/domain/accounting/cogs-subledger-movement'
 import { isShadowedOutcome, postingIsOwed, reportPostingNotQueued, type EnqueueOutcomeLike } from '@/lib/domain/accounting/enqueue-outcome'
 import { isShadowedObligation } from '@/lib/domain/accounting/ledger-standing'
-import { clearAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
-import { caseCostSideName, caseUncostedRefusalKey, recordCaseCreditNotMirrored } from '@/lib/domain/accounting/unjournaled-return-cogs'
+import { clearAccountingPostingRefusal, restateOutstandingRefusalRemedy, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
+import { CASE_TAKEN_BACK_REMEDY, caseCostSideName, caseUncostedRefusalKey, recordCaseCreditNotMirrored } from '@/lib/domain/accounting/unjournaled-return-cogs'
 import { resolveWarrantyCostAccount } from '@/lib/domain/accounting/warranty-coupons'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { classifyRefundSyncRow, retireNeverSentSyncRow } from '@/lib/domain/sales/refund-delete-service'
@@ -278,8 +278,10 @@ export async function postGoodsInUndoTx(
       select: { resolvedAt: true, resolution: true },
     })
     if (!owed || (owed.resolvedAt && owed.resolution === 'queued')) continue
-    // Unless a person has marked it done or has taken it to post by hand, the debt simply ends.
+    // Unless a person has marked it done or has taken it to post by hand, the debt simply ends. One they hold stays
+    // listed, and now says that nothing is owed for it.
     if (owed.resolvedAt || (await clearAccountingPostingRefusal(tx as unknown as PostingRefusalClient, owedKey)).outcome !== 'cleared') {
+      if (!owed.resolvedAt) await restateOutstandingRefusalRemedy(tx as unknown as PostingRefusalClient, owedKey, CASE_TAKEN_BACK_REMEDY)
       byHandAlready = true
       byHandValue = byHandValue.add(value)
     }
