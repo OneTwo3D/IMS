@@ -284,7 +284,10 @@ export const WATCHDOG = [
   '# Remove the directory only after a successful stop AND once the postmaster is demonstrably gone; otherwise leave it.',
   '[ ! -f "$data/postmaster.pid" ] || exit 0',
   'state_of() { sed "s/.*) //" "/proc/$1/stat" 2>/dev/null | cut -d" " -f1; }',
-  '[ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null || [ "$(state_of "$pid")" = Z ] || exit 0',
+  'gone() { [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null || [ "$(state_of "$pid")" = Z ]; }',
+  '# A postmaster removes its pid file just before it ends, and pg_ctl returns on the file: give the process ten seconds.',
+  'left=10',
+  'until gone; do [ "$left" -gt 0 ] || exit 0; left=$((left - 1)); sleep 1; done',
   '[ "$(basename "$data")" = data ] && rm -rf "$(dirname "$data")"',
   'exit 0',
 ].join('\n')
