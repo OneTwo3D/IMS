@@ -73,6 +73,8 @@ import { MARGIN_BLOCK_ERROR_PREFIX, marginBlockMessageForDisplay } from '@/lib/d
 import { PoLineNote } from '../po-line-note'
 import { SupplierCreditNotesCard } from './supplier-credit-notes-card'
 import { ReplacementCreditButton } from './replacement-credit-button'
+import { ClosedUnitsNotes, ShortClosingDialog, ShortClosingLineMenu, ShortClosingUndoDialog, type ShortClosingTarget } from './short-closing-dialog'
+import type { PoShortClosingRow, PoShortClosingView } from '@/app/actions/po-short-closing'
 import { businessDateYmd } from '@/lib/business-date'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 import { StatusBadge } from '@/components/ui/status-badge'
@@ -110,6 +112,7 @@ type Props = {
   billUnitPrefillForeign?: Record<string, number>
   /** This browser's saved column choice, read from its cookie by the page. */
   savedColumns?: string | null
+  shortClosing: PoShortClosingView
   /** May this user write the internal per-line notes (purchasing.create). */
   canEditLineNotes?: boolean
   /** May open the Supplier Returns list (the permission that books a supplier return). */
@@ -2074,6 +2077,8 @@ function RetirePoDialog({
   const due = po.lines.reduce((sum, l) => sum + l.qtyToReceive, 0)
   const hasReceived = received > 0
   const fullyReceived = hasReceived && due <= 0.0001
+  // Billed units that have not arrived and are not already settled by a closing: only closing them per line settles them.
+  const billedAhead = po.status === 'PARTIALLY_RECEIVED' && po.lines.some((l) => l.qtyBilled - l.qtyClosedBilled - l.qtyArrived > 0.0001)
 
   // A fully received order has nothing to cancel: either button closes it, and the dialog says so.
   const closes = intent === 'close' || fullyReceived
@@ -2121,6 +2126,11 @@ function RetirePoDialog({
                 To take received goods back out of stock, use <span className="font-medium">Return Items</span> first (a return keeps the order open), then close it.
                 Received goods that are not billed yet can still be billed afterwards.
               </p>
+              {billedAhead && (
+                <p className="text-amber-700 dark:text-amber-400" data-testid="close-billed-ahead">
+                  Some units were billed and have not arrived. To settle them, close the missing units per line before closing the order.
+                </p>
+              )}
             </>
           ) : fullyReceived ? (
             <p>Close this purchase order? Everything ordered has been received. Nothing else is expected, and a closed order cannot be reopened or have goods returned against it.</p>
@@ -2153,7 +2163,7 @@ function RetirePoDialog({
 // Main detail component
 // ---------------------------------------------------------------------------
 
-export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, lineProducts, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canListSupplierReturns = false, canApprove = false, canCreate = false, canInvoice = false, isAdmin = false, currentUserId, billDeleteStates, billUnitPrefillForeign, savedColumns = null }: Props) {
+export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, lineProducts, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canListSupplierReturns = false, canApprove = false, canCreate = false, canInvoice = false, isAdmin = false, currentUserId, billDeleteStates, billUnitPrefillForeign, savedColumns = null, shortClosing }: Props) {
   // The ASN table's action column: the viewer's own actions, or a retire offer on a row of another connector (no ASN support needed).
   const showAsnActions = wmsAsnState.canManage || wmsAsnState.existingAsns.some((asn) => asn.canRetireReservation)
   const baseCurrency = useBaseCurrency()
@@ -2204,6 +2214,9 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
   const [returnNotice, setReturnNotice] = useState('')
   const [conversionNotice, setConversionNotice] = useState<{ returnId: string; text: string } | null>(null)
   const [warnings, setWarnings] = useState<string[]>([])
+  // Missing units: the line being closed, and the closing being undone.
+  const [closingTarget, setClosingTarget] = useState<ShortClosingTarget | null>(null)
+  const [undoTarget, setUndoTarget] = useState<{ row: PoShortClosingRow; sku: string } | null>(null)
   // Block-mode minimum margin (o3d-hqvrp.380): set when the server refused to confirm the order, so an override note can be entered.
   const [sendMarginBlocked, setSendMarginBlocked] = useState(false)
   const [sendOverrideNote, setSendOverrideNote] = useState('')
@@ -2543,6 +2556,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
             <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
             <div className="space-y-1">
               {warnings.map((w) => <p key={w}>{w}</p>)}
+              <Button type="button" variant="outline" size="sm" onClick={() => setWarnings([])}>Dismiss</Button>
             </div>
           </div>
         </div>
@@ -2652,6 +2666,37 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
             </div>
           )}
         </div>
+
+      {closingTarget && (
+        <ShortClosingDialog
+          target={closingTarget}
+          writeOffProblem={shortClosing.writeOffProblem}
+          money={money}
+          baseMoney={baseMoney}
+          onCancel={(stale) => { setClosingTarget(null); if (stale) router.refresh() }}
+          onDone={(result) => {
+            setClosingTarget(null)
+            setError('')
+            setNotice(result.notice)
+            // Kept beside any earlier ones until dismissed.
+            setWarnings((before) => [...new Set([...before, ...result.warnings])])
+            router.refresh()
+          }}
+        />
+      )}
+      {undoTarget && (
+        <ShortClosingUndoDialog
+          row={undoTarget.row}
+          sku={undoTarget.sku}
+          onCancel={() => setUndoTarget(null)}
+          onDone={(message) => {
+            setUndoTarget(null)
+            setError('')
+            setNotice(message)
+            router.refresh()
+          }}
+        />
+      )}
 
       {retireIntent && (
         <RetirePoDialog
@@ -2821,6 +2866,14 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                       <ProductLink productId={line.productId} sku={line.sku} name={line.productName} nameClassName="text-xs text-muted-foreground" />
                       {line.qtyAwaitingReplacement > 0 && (
                         <p className="mt-0.5 text-xs text-amber-700 dark:text-amber-400">{line.qtyAwaitingReplacement} awaiting replacement</p>
+                      )}
+                      <ClosedUnitsNotes
+                        rows={shortClosing.closings.filter((row) => row.poLineId === line.id)}
+                        canUndo={canCreate}
+                        onUndo={(row) => setUndoTarget({ row, sku: line.sku })}
+                      />
+                      {canCreate && po.type === 'GOODS' && po.status === 'PARTIALLY_RECEIVED' && line.qtyToAnnounce > 0 && (
+                        <ShortClosingLineMenu sku={line.sku} onClose={() => setClosingTarget({ lineId: line.id, sku: line.sku, missing: line.qtyToAnnounce, ordered: line.qty })} />
                       )}
                       <PoLineNote lineId={line.id} initial={line.notes} canEdit={canEditLineNotes} />
                       {line.comingLater && (

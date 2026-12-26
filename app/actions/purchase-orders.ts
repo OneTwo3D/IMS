@@ -2679,7 +2679,7 @@ export async function advancePoStatus(
           ...(result.retired ? { keptReceivedStock: result.retired.keptReceivedStock, receivedQty: result.retired.landedQty, droppedQty: result.retired.droppedQty } : {}),
         },
       }, system))
-      const billedAheadWarning = result.retired ? describeBilledAhead(result.retired.billedAhead) : null
+      const billedAheadWarning = result.retired ? describeBilledAhead(result.retired.billedAhead, { wasPartReceived: result.retired.previousStatus === 'PARTIALLY_RECEIVED' }) : null
       if (billedAheadWarning && result.retired) {
         warnings.push(billedAheadWarning)
         try {
