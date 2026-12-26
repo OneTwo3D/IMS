@@ -41,6 +41,7 @@ function makeDeps(po: Po, overrides: Partial<CancelPurchaseOrderServiceDeps> = {
   const calls = { transactions: 0, retire: 0, recalc: 0 }
   const tx = {
     $queryRaw: async () => [],
+    landedCostLink: { findMany: async () => [] },
     purchaseOrder: {
       findUnique: async () => ({
         status: po.status,

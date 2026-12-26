@@ -15,6 +15,7 @@ import {
   RETURNABLE_PO_STATUSES,
   type ReturnCreditResult,
 } from '@/lib/domain/purchasing/purchase-return'
+import { linkedFreightOrderIds, receiveCompletedFreightForGoodsOrders } from '@/lib/domain/purchasing/linked-freight-receipt'
 import { openReplacementQty } from '@/lib/domain/purchasing/replacement-value'
 import { lockPurchaseOrders } from '@/lib/domain/wms/transfer-asn-lock-order'
 
@@ -50,7 +51,7 @@ export async function convertReplacementToCreditInTx(tx: Prisma.TransactionClien
 }): Promise<ReplacementConversion> {
   const { poId, returnId, accountingSettings } = input
   // The order's row first: the receipt, the return, close and cancel all take it, so the rows read below cannot move.
-  await lockPurchaseOrders(tx, [poId])
+  await lockPurchaseOrders(tx, [poId, ...await linkedFreightOrderIds(tx, [poId])])
   const po = await tx.purchaseOrder.findUnique({ where: { id: poId }, select: { id: true, reference: true, status: true, currency: true, supplierId: true } })
   const purchaseReturn = await tx.purchaseReturn.findFirst({
     where: { id: returnId, poId },
@@ -96,6 +97,7 @@ export async function convertReplacementToCreditInTx(tx: Prisma.TransactionClien
     await tx.purchaseOrderLine.update({ where: { id: poLineId }, data: { qtyReopened: { decrement: openByLine.get(poLineId)!.toFixed(4) } } })
   }
   await applyStatusAfterSupplierReturn(tx, poId, po.status)
+  await receiveCompletedFreightForGoodsOrders(tx, [poId])
 
   const credit = await draftReturnCredit(tx, { po, returnRef: purchaseReturn.reference, reason: purchaseReturn.reason ?? '', userId: input.userId })
   // As after a return: what each line holds as billed and received has changed, so an order the per-event rates manage is re-matched.

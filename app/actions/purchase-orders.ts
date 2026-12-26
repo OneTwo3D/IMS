@@ -187,6 +187,7 @@ import {
   type CreateFreightPoInput as CreateFreightPoInputShape,
   type FreightCostLineInput as FreightCostLineInputShape,
 } from '@/lib/domain/purchasing/freight-cost-lines'
+import { linkedFreightOrderIds, receiveCompletedFreightForGoodsOrders, receiveCompletedFreightOrders } from '@/lib/domain/purchasing/linked-freight-receipt'
 import { creditedUnitsOfLine, orderCreditUnits, parseReturnedUnits } from '@/lib/domain/purchasing/credited-units'
 import { describeFlooredLandedCredit, type FlooredLandedCreditEntry } from '@/lib/domain/purchasing/landed-cost-floor-text'
 import { logFlooredLandedCredit } from '@/lib/domain/purchasing/landed-cost-floor-activity'
@@ -2588,7 +2589,8 @@ export async function advancePoStatus(
       // Closing a GOODS order may reallocate the unreceived freight share onto the received units (close-short), which revalues
       // cost layers: it takes the whole revaluation scope first, which includes the order row.
       const typeProbe = targetStatus === 'CLOSED' ? await tx.purchaseOrder.findUnique({ where: { id }, select: { type: true } }) : null
-      if (typeProbe?.type === 'GOODS') await lockLandedCostRevaluationScope(tx, { primaryPoIds: [id] })
+      // The linked freight orders are locked with it: closing may complete them (linked-freight-receipt.ts).
+      if (typeProbe?.type === 'GOODS') await lockLandedCostRevaluationScope(tx, { primaryPoIds: [id, ...await linkedFreightOrderIds(tx, [id])] })
       else await tx.$queryRaw`SELECT id FROM purchase_orders WHERE id = ${id} FOR UPDATE`
       const existing = await tx.purchaseOrder.findUnique({ where: { id }, select: { status: true, reference: true, type: true } })
       if (!existing) throw new Error('PO not found')
@@ -2630,6 +2632,8 @@ export async function advancePoStatus(
       }
 
       await tx.purchaseOrder.update({ where: { id }, data })
+      // A freight order placed after its goods are already all in has nothing left to wait for.
+      if (existing.type === 'FREIGHT' && (targetStatus === 'PO_SENT' || targetStatus === 'SHIPPED')) await receiveCompletedFreightOrders(tx, [id])
       const preferredSupplierUpdate = targetStatus === 'PO_SENT' && session
         ? await updatePreferredSuppliersForPlacedPurchaseOrder(tx, id, now)
         : { productIds: [], updatedCount: 0 }
@@ -3259,8 +3263,9 @@ export async function receivePurchaseOrder(
       // A scanner requestId may name only one kind of stock write. Before the PO row lock: the claim is the first lock.
       if (idempotencyToken && options?.bindTokenToPayload) await claimRequestId(tx, idempotencyToken, 'receipt')
 
-      // Lock the PO row to prevent concurrent receipts from over-receiving
-      await tx.$queryRaw`SELECT id FROM purchase_orders WHERE id = ${id} FOR UPDATE`
+      // Lock the PO row to prevent concurrent receipts from over-receiving, and with it the freight orders this receipt may complete
+      // (one statement, ascending id: see linked-freight-receipt.ts).
+      await lockPurchaseOrders(tx, [id, ...await linkedFreightOrderIds(tx, [id])])
 
       // opys: idempotent receipt. The receiptRef carries Date.now() (unique per
       // submit), so a network retry / double-click would otherwise double-book a
@@ -3615,7 +3620,6 @@ export async function receivePurchaseOrder(
         },
       })
 
-      const freightPoIds: string[] = []
       if (allReceived) {
         // o3d-8m8pe (adversarial review HIGH, o3d-c1qdi): the SAME defect as the cost read above, in the
         // full-receipt path. Cancelling a freight order leaves its link row, so an unfiltered read
@@ -3634,34 +3638,27 @@ export async function receivePurchaseOrder(
             data: { allocated: true },
           })
         }
+        // A manual receipt that completes every linked order still refuses freight that was never placed, as before.
         for (const fl of freightLinks) {
           const allLinks = await tx.landedCostLink.findMany({
             where: { freightPoId: fl.freightPoId },
             select: { primaryPO: { select: { status: true } } },
           })
-          if (allLinks.every((link) => link.primaryPO.status === 'RECEIVED')) {
-            const freightPo = await tx.purchaseOrder.findUnique({
-              where: { id: fl.freightPoId },
-              select: { status: true, type: true },
-            })
-            if (!freightPo) throw new Error('Linked freight PO not found')
-            // Already received, billed or closed: it completed when this order first did (a reopened order completes again), or on its own.
-            if (freightPo.status === 'RECEIVED' || freightPo.status === 'INVOICED' || freightPo.status === 'CLOSED') continue
-            if (freightPo.type === 'FREIGHT') {
-              const freightTransition = validateLinkedFreightReceiptStatus(freightPo.status)
-              if (!freightTransition.success) throw new Error(freightTransition.error)
-            } else {
-              const freightTransition = validatePurchaseOrderStatusTransition(freightPo.status, 'RECEIVED')
-              if (!freightTransition.success) throw new Error(freightTransition.error)
-            }
-            await tx.purchaseOrder.update({
-              where: { id: fl.freightPoId },
-              data: { status: 'RECEIVED', receivedAt: new Date() },
-            })
-            freightPoIds.push(fl.freightPoId)
-          }
+          if (!allLinks.every((link) => link.primaryPO.status === 'RECEIVED')) continue
+          const freightPo = await tx.purchaseOrder.findUnique({
+            where: { id: fl.freightPoId },
+            select: { status: true, type: true },
+          })
+          if (!freightPo) throw new Error('Linked freight PO not found')
+          // Already received, billed or closed: it completed when this order first did (a reopened order completes again), or on its own.
+          if (freightPo.status === 'RECEIVED' || freightPo.status === 'INVOICED' || freightPo.status === 'CLOSED') continue
+          const freightTransition = freightPo.type === 'FREIGHT'
+            ? validateLinkedFreightReceiptStatus(freightPo.status)
+            : validatePurchaseOrderStatusTransition(freightPo.status, 'RECEIVED')
+          if (!freightTransition.success) throw new Error(freightTransition.error)
         }
       }
+      const freightPoIds = await receiveCompletedFreightForGoodsOrders(tx, [id])
 
       // Gate on the ROUNDED amount: a sub-half-penny receipt value rounds to 0.00 and owes no journal. The replacement part is added after the
       // rounding: it is already the pennies its return posted.

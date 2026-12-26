@@ -1,3 +1,4 @@
+import { linkedFreightOrderIds } from '@/lib/domain/purchasing/linked-freight-receipt'
 import { Prisma, type PurchaseOrderStatus } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
@@ -148,7 +149,7 @@ export async function cancelPurchaseOrderService(
         // A GOODS order takes the whole revaluation scope too (transfers, the order with its lines and cost lines, then its cost
         // layers and everything downstream): a part-received order with freight is closed short by reallocating the unreceived
         // freight share onto the received units, which revalues those layers. The scope lock also takes the order row first.
-        await (deps.lockLandedCostRevaluationScope ?? lockLandedCostRevaluationScope)(tx, { primaryPoIds: [id] })
+        await (deps.lockLandedCostRevaluationScope ?? lockLandedCostRevaluationScope)(tx, { primaryPoIds: [id, ...await linkedFreightOrderIds(tx, [id])] })
       }
       const existing = await tx.purchaseOrder.findUnique({
         where: { id },

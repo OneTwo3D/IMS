@@ -1,3 +1,4 @@
+import { receiveCompletedFreightForGoodsOrders } from '@/lib/domain/purchasing/linked-freight-receipt'
 import { asnHasReceiptEvidence, readAlignUpReceiptEvidenceEnabled } from '@/lib/connectors/mintsoft/settings/align-up-receipt-evidence'
 import { reconcileLandedFloorCogsForWmsTx, reportLandedFloorCogsResults, type LandedFloorCogsResult } from '@/lib/domain/purchasing/landed-floor-cogs'
 import { alignmentThresholdsKey } from '@/lib/domain/wms/alignment-dry-run'
@@ -2457,6 +2458,8 @@ export async function applyMintsoftAlignmentForProduct(params: {
         data: { status: nextStatus, ...(received ? { receivedAt: now } : {}) },
       })
     }
+
+    await receiveCompletedFreightForGoodsOrders(tx, alignedPurchaseOrderIds)
 
     // Switch landed_cost_floor_cogs_enabled: the floored supplier credit's journal follows the new layers (target-state; see landed-floor-cogs.ts),
     // reconciled ONCE per order after every allocation is laid (one journal for the alignment, not one per allocation). Never refuses an

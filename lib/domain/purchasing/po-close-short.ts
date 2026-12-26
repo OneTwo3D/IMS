@@ -1,3 +1,4 @@
+import { receiveCompletedFreightForGoodsOrders } from '@/lib/domain/purchasing/linked-freight-receipt'
 import type { Prisma, PurchaseOrderStatus } from '@/app/generated/prisma/client'
 import { loadPurchaseOrderLineLandedQty, PO_LANDED_QTY_EPSILON, purchaseOrderLineRemainderNumber, purchaseOrderLineOrdinaryLandedQty, purchaseOrderLineAwaitingReplacementQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { findLiveAsnBlocks, type LiveAsnBlock } from '@/lib/domain/wms/po-receipt-asn-guard'
@@ -219,6 +220,8 @@ export async function retirePurchaseOrderLocked(
   }
 
   await tx.purchaseOrder.update({ where: { id }, data: { status: newStatus } })
+  // Nothing more comes for this order, so freight shared with it may have nothing left to wait for.
+  await receiveCompletedFreightForGoodsOrders(tx, [id])
 
   const billedAhead = computeBilledAheadOfReceipt({
     lines: lineLanded,

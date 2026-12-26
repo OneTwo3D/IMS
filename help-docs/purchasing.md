@@ -271,6 +271,14 @@ The note closes nothing, moves no stock and posts nothing. The order page shows 
 
 When a sales order line has been **pegged** to a line of this purchase order (from the sales order page, see **Pegging an order to a purchase order** in the Sales Orders guide), a **Pegged sales orders** panel on the purchase order lists each pegged order, its customer, the pegged quantity, and how much of it has been received and allocated so far. When stock is received on the line, by hand, by a warehouse ASN alignment or by a warehouse book-in, it is allocated to the pegged orders first (oldest peg first); any remainder is allocated to the oldest waiting order as usual. Receiving needs no extra step. Cancelling or closing the purchase order, or receiving the line without covering a peg, ends the peg and records why in the activity log; removing a line from an amended order records the same. Saving a purchase order that has not been received or billed keeps the pegs on the lines you keep (same product, quantity still covering the peg); a peg on a line you remove or cut below the pegged quantity ends and is recorded. Pegs are IMS-internal and send nothing anywhere.
 
+### Units booked in by the stock sync
+
+The **Received** column, and the Received figure in the return and bill dialogs, include units the warehouse stock sync booked into stock. Those units cannot yet be returned from the order or, for a supplier paid on receipt, billed: **Returnable** and **Remaining** count only units received on the order (a receipt or a warehouse book-in), and both dialogs say so when it applies.
+
+### When a linked freight order shows Received
+
+A freight order becomes **Received** on its own once none of the orders it is linked to is still waiting for goods: they are received, closed or cancelled, and at least one brought goods in. It does not matter how the last units were accounted for (a receipt, a warehouse book-in, a stock sync, choosing **Supplier will credit instead**, or closing an order). If you raise the freight order after the goods have arrived, it shows Received when you send it. This changes only the status and date, not any cost.
+
 ## Closing and Cancelling a Purchase Order
 
 **Close PO** and **Cancel PO** are available at every stage from RFQ Sent to Partially Received (a Draft can only be cancelled; a fully **Received** or **Invoiced** order can only be closed; an order in **Partially Returned** can be closed or cancelled). On a part-received order the buttons read **Close short** and **Cancel balance**. A confirmation dialog states exactly what will happen, with the quantities. Units the warehouse stock sync has booked in count as received in these quantities and in the **Closed short** badge (if the order has not recorded them yet, closing short asks you to reconcile the warehouse receipt first). Which one you use depends on what you want the order to say, not on what happens to stock:

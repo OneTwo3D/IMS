@@ -422,8 +422,14 @@ type ReturnLineState = {
   qtyReceived: number
   qtyAlreadyReturned: number
   netReturnable: number
+  qtyArrived: number
   qtyToReturn: number
   warehouseId: string
+}
+
+/** Units in stock that are on no receipt: the return and bill rules read receipts only. */
+function hasSyncBookedUnits(po: PoDetail): boolean {
+  return po.lines.some((l) => l.qtyArrived - l.qtyReceived > 0.000001)
 }
 
 function ReturnDialog({
@@ -460,6 +466,7 @@ function ReturnDialog({
         qtyReceived: l.qtyReceived,
         qtyAlreadyReturned: l.qtyReturned,
         netReturnable: l.qtyReceived - l.qtyReturned,
+        qtyArrived: l.qtyArrived,
         qtyToReturn: 0,
         warehouseId: defaultWarehouseId,
       })),
@@ -546,6 +553,9 @@ function ReturnDialog({
             )}
           </fieldset>
 
+          {hasSyncBookedUnits(po) && (
+            <p className="text-xs text-muted-foreground">Some units on this order were booked in by the stock sync. They cannot be returned here yet, so fewer may be returnable than were received.</p>
+          )}
           <div className="rounded-md border">
             <Table className="w-full table-fixed">
               <TableHeader className="bg-muted/40">
@@ -566,7 +576,7 @@ function ReturnDialog({
                         <ProductLink productId={l.productId} sku={l.sku} name={l.productName} />
                       </div>
                     </TableCell>
-                    <TableCell className="px-3 py-2 text-right tabular-nums text-muted-foreground">{l.qtyReceived}</TableCell>
+                    <TableCell className="px-3 py-2 text-right tabular-nums text-muted-foreground">{l.qtyArrived}</TableCell>
                     <TableCell className="px-3 py-2 text-right tabular-nums text-muted-foreground">{l.qtyAlreadyReturned > 0 ? l.qtyAlreadyReturned : '—'}</TableCell>
                     <TableCell className="px-3 py-2 text-right tabular-nums font-medium">{l.netReturnable}</TableCell>
                     <TableCell className="px-3 py-2">
@@ -885,7 +895,8 @@ function BillDialog({
       .filter((l) => billableCap(l) > 0)
       .map((l) => {
         const remaining = billableCap(l)
-        const preferred = l.qtyReceived > 0 ? l.qtyReceived : l.qty
+        // What has arrived, whether receipted or booked in by the stock sync; the cap still follows the server's rule.
+        const preferred = l.qtyArrived > 0 ? l.qtyArrived : l.qty
         const qtyBilled = Math.min(preferred, remaining)
         return {
           poLineId: l.id,
@@ -893,7 +904,7 @@ function BillDialog({
           sku: l.sku,
           productName: l.productName,
           qty: l.qty,
-          qtyReceived: l.qtyReceived,
+          qtyReceived: l.qtyArrived,
           alreadyBilled: l.qtyBilled,
           remaining,
           unitCostForeign: unitPrefillForeign?.[l.id] ?? l.unitCostForeign,
@@ -1048,6 +1059,9 @@ function BillDialog({
         {step === 1 && (
           <div className="space-y-4">
             <p className="text-sm text-muted-foreground">Select the line items to include in this bill:</p>
+            {!po.supplierPrepaid && hasSyncBookedUnits(po) && (
+              <p className="text-xs text-muted-foreground">Some units on this order were booked in by the stock sync. They cannot be billed here yet, so fewer may be offered than were received.</p>
+            )}
             {billLines.length > 0 && (
               <Table className="rounded-md border min-w-[500px]">
                 <TableHeader className="bg-muted/50">
@@ -2870,7 +2884,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                       </span>
                     )}
                   </TableCell>}
-                  <TableCell className="px-4 text-right tabular-nums text-green-700 dark:text-green-400">{line.qtyReceived > 0 ? line.qtyReceived : '—'}</TableCell>
+                  <TableCell className="px-4 text-right tabular-nums text-green-700 dark:text-green-400">{line.qtyArrived > 0 ? line.qtyArrived : '—'}</TableCell>
                   <TableCell className="px-4 text-right tabular-nums text-orange-600 dark:text-orange-400">{line.qtyReturned > 0 ? line.qtyReturned : '—'}</TableCell>
                   <TableCell className="px-4 text-right tabular-nums">{line.qtyRemaining > 0 ? line.qtyRemaining : '—'}</TableCell>
                 </TableRow>
