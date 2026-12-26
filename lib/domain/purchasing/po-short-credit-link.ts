@@ -7,11 +7,13 @@
  */
 import type { Prisma } from '@/app/generated/prisma/client'
 import { Prisma as PrismaRuntime } from '@/app/generated/prisma/client'
+import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { businessDateYmd } from '@/lib/business-date'
 import { recordGrirShortRefundCredit } from '@/lib/domain/accounting/grir-subledger-movement'
-import { roundMoney, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { roundMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { PoShortClosingRefusal } from '@/lib/domain/purchasing/po-short-closing-refusal'
-import { shortCreditNetShares } from '@/lib/domain/purchasing/short-closing-credit'
+import { billIsFxManaged, returnCreditPpvByLine } from '@/lib/domain/purchasing/purchase-bill-fx'
+import { shortCreditAllocation, shortCreditNetShares } from '@/lib/domain/purchasing/short-closing-credit'
 import { resolveSupplierCreditNoteTransitBase } from '@/lib/domain/purchasing/supplier-credit-note'
 import { supplierCreditNoteAmountBase } from '@/lib/domain/purchasing/supplier-credit-note-amount'
 import { supplierCreditCeilingForeign } from '@/lib/domain/purchasing/supplier-credit-cap'
@@ -77,12 +79,14 @@ export async function readLinkablePieces(client: Client, input: { poId: string; 
   return pieces
 }
 
-export function shortCreditMismatch(amount: Decimal, pieces: readonly ShortPieceRow[]): string | null {
+export function shortCreditMismatch(amount: Decimal, pieces: readonly ShortPieceRow[], whileClosing = false): string | null {
   const gross = pieces.reduce((sum, piece) => sum.add(shortPieceGross(piece)), toDecimal(0))
   if (amount.sub(gross).abs().lte(SHORT_CREDIT_TOLERANCE)) return null
   const qty = pieces.reduce((sum, piece) => sum.add(toDecimal(piece.qty)), toDecimal(0))
   return `The supplier credited ${amount.toFixed(2)}, but ${qty.eq(1) ? 'this 1 unit is' : `these ${qty.toNumber()} units are`} ${gross.toFixed(2)}. `
-    + 'Undo the closing, then close part of the units as supplier refund and part as written off, or record this credit note for something else.'
+    + (whileClosing
+      ? 'Close only the units this credit covers, or choose "No, draft a new credit note".'
+      : 'Undo the closing, then close part of the units as supplier refund and part as written off, or record this credit note for something else.')
 }
 
 /** Deletes the drafts IMS made for these pieces (the person's note takes their place). A draft already on its way to accounting refuses. */
@@ -105,13 +109,39 @@ export async function pointPiecesAtNote(tx: Client, creditNoteId: string, pieces
 }
 
 /**
+ * A note posted BEFORE it was linked took its whole net out of Stock in Transit. Posted after the link, the part of it that is the bill's
+ * price above the order's (per-event exchange rates only) would have gone to price variance instead. No posting is changed: the person is
+ * told the amount. Null when there is none.
+ */
+export function postedBeforeLinkWarning(input: {
+  label: string
+  note: { ppvBase: DecimalInput | null; fxRateToBase: DecimalInput; fxEventRateToBase: DecimalInput | null }
+  bill: { fxRateSource: string | null; fxEventRateToBase: DecimalInput | null; lines: Parameters<typeof returnCreditPpvByLine>[0]['billLines'] }
+  allocation: ReadonlyMap<string, Decimal>
+  currency: string
+  baseCurrency: string
+  /** Said while the note is only being chosen. */
+  before?: boolean
+}): string | null {
+  if (input.note.ppvBase !== null || !billIsFxManaged(input.bill)) return null
+  const foreign = [...returnCreditPpvByLine({ allocation: input.allocation, billLines: input.bill.lines, currency: input.currency }).values()]
+    .reduce((sum, value) => sum.add(value), toDecimal(0))
+  const amount = roundMoney(foreign.div(toDecimal(input.note.fxEventRateToBase ?? input.note.fxRateToBase)), input.baseCurrency)
+  if (amount.isZero()) return null
+  const value = `${amount.abs().toFixed(2)} ${input.baseCurrency}`
+  const [debit, credit] = amount.gt(0) ? ['Stock in Transit', 'the purchase price variance account'] : ['the purchase price variance account', 'Stock in Transit']
+  return `Credit note ${input.label} was posted before it was linked to these units, so the difference between the bill price and the order price was not split off. `
+    + `${value} ${input.before ? 'will be' : 'is'} left wrong in Stock in Transit and has to be moved by hand: debit ${debit}, credit ${credit}.`
+}
+
+/**
  * Links a note that is already on the order to waiting pieces of its bill, in place of any draft IMS made for them. A note that is already
  * POSTED cleared Stock in Transit when it was posted, so only its GR/IR rows are written now, dated today.
  */
 export async function linkExistingCreditNote(
   tx: Prisma.TransactionClient,
-  input: { poId: string; creditNoteId: string; pieces: readonly ShortPieceRow[] },
-): Promise<void> {
+  input: { poId: string; creditNoteId: string; pieces: readonly ShortPieceRow[]; whileClosing?: boolean },
+): Promise<string | null> {
   const { pieces } = input
   await tx.$queryRaw`SELECT id FROM supplier_credit_notes WHERE id IN (${PrismaRuntime.join([input.creditNoteId])}) FOR UPDATE`
   const note = await tx.supplierCreditNote.findFirst({
@@ -127,11 +157,11 @@ export async function linkExistingCreditNote(
   if (pieces.length === 0 || pieces.some((p) => p.purchaseInvoiceId !== note.purchaseInvoiceId)) {
     throw new PoShortClosingRefusal('That credit note is against another bill than these units.')
   }
-  const mismatch = shortCreditMismatch(toDecimal(note.amountForeign), pieces)
+  const mismatch = shortCreditMismatch(toDecimal(note.amountForeign), pieces, input.whileClosing)
   if (mismatch) throw new PoShortClosingRefusal(mismatch)
   await deleteReplacedDrafts(tx, pieces)
   await pointPiecesAtNote(tx, note.id, pieces)
-  if (note.status !== 'POSTED') return
+  if (note.status !== 'POSTED') return null
 
   // The net the posting cleared, where IMS sent it to accounting; otherwise worked out as posting does.
   const cleared = await tx.transitSubledgerMovement.findFirst({ where: { idempotencyKey: `supplier-credit-note:${note.id}` }, select: { baseDelta: true } })
@@ -147,5 +177,23 @@ export async function linkExistingCreditNote(
     pieces: shortCreditNetShares(pieces, netBase).map((piece) => ({
       pieceId: piece.id, poLineId: piece.closing.poLineId, qty: piece.qty, grirBase: piece.grirBase, netBase: piece.netBase,
     })),
+  })
+  return postedNoteTransitWarning(tx, note.id)
+}
+
+/** The above, read from what is stored: for the link and for a repeat of its request. */
+export async function postedNoteTransitWarning(tx: Prisma.TransactionClient, creditNoteId: string): Promise<string | null> {
+  const note = await tx.supplierCreditNote.findUnique({
+    where: { id: creditNoteId },
+    select: {
+      status: true, ppvBase: true, fxRateToBase: true, fxEventRateToBase: true, currency: true, creditNoteNumber: true, reference: true,
+      purchaseInvoice: { select: { fxRateSource: true, fxEventRateToBase: true, lines: { select: { poLineId: true, qtyBilled: true, totalForeign: true, stockUnitForeign: true } } } },
+      shortClosingBills: { where: { closing: { undoneAt: null } }, select: { id: true, qty: true, closing: { select: { poLineId: true } } } },
+    },
+  })
+  if (note?.status !== 'POSTED' || !note.purchaseInvoice) return null
+  return postedBeforeLinkWarning({
+    label: note.creditNoteNumber ?? note.reference ?? creditNoteId, note, bill: note.purchaseInvoice,
+    allocation: shortCreditAllocation(note.shortClosingBills), currency: note.currency, baseCurrency: await resolveBaseCurrencyCode(tx),
   })
 }

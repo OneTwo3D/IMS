@@ -5956,7 +5956,9 @@ export async function recordSupplierFreightCreditNote(input: {
     })
     if (!po) return { success: false, error: 'Purchase order not found' }
 
-    const pieceIds = [...new Set(input.pieceIds ?? [])]
+    const shape = z.object({ pieceIds: z.array(z.string().min(1).max(100)).max(500).optional(), requestId: z.string().min(1).max(100).optional() }).safeParse(input)
+    if (!shape.success) return { success: false, error: 'The request did not arrive complete, so nothing was saved. Reload the page and try again.' }
+    const pieceIds = [...new Set(shape.data.pieceIds ?? [])]
     if (pieceIds.length > 0 && !input.requestId) return { success: false, error: 'A request id is required.' }
     const fingerprint = JSON.stringify([
       'record', input.poId, input.purchaseInvoiceId ?? null, input.amountForeign, input.creditNoteNumber ?? '', input.reason ?? '',

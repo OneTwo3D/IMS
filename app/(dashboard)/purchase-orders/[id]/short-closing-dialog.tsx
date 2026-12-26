@@ -67,9 +67,10 @@ function closedText(row: PoShortClosingRow): string {
   return row.waitingForNote ? `${text}. Waiting for a credit note` : text
 }
 
-export function ClosedUnitsNotes({ rows, canUndo, onUndo, onLink }: {
+export function ClosedUnitsNotes({ rows, canUndo, canLink, onUndo, onLink }: {
   rows: PoShortClosingRow[]
   canUndo: boolean
+  canLink: boolean
   onUndo: (row: PoShortClosingRow) => void
   onLink: (row: PoShortClosingRow) => void
 }) {
@@ -78,7 +79,7 @@ export function ClosedUnitsNotes({ rows, canUndo, onUndo, onLink }: {
       {rows.map((row) => (
         <p key={row.id} className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground" data-testid="po-line-closed-units">
           <span>{closedText(row)}</span>
-          {canUndo && (row.waitingForNote || row.notDrafted.some((bill) => bill.why === 'covered')) && (
+          {canLink && (row.waitingForNote || row.notDrafted.some((bill) => bill.why === 'covered')) && (
             <button type="button" className="font-medium text-foreground underline underline-offset-2" onClick={() => onLink(row)}>Link or draft credit note</button>
           )}
           {canUndo && row.canUndo && (
@@ -109,7 +110,7 @@ export function ShortClosingDialog({
   const [resolution, setResolution] = useState<PoShortResolutionValue | null>(null)
   const [note, setNote] = useState('')
   const [state, setState] = useState<PreviewState | null>(null)
-  // Per bill number: the credit note already on the order that is for these units.
+  // Per bill id: the credit note already on the order that is for these units.
   const [linked, setLinked] = useState<Record<string, string>>({})
   const [error, setError] = useState('')
   const [isPending, startTransition] = useTransition()
@@ -136,7 +137,7 @@ export function ShortClosingDialog({
   const preview = current?.preview
   const changed = preview && Math.abs(preview.missing - target.missing) > 0.00001
   const ready = Boolean(preview) && !changed
-  const chosen = (preview?.linkable ?? []).flatMap((bill) => (bill.notes.some((n) => n.id === linked[bill.billNumber]) ? [{ bill: bill.billNumber, id: linked[bill.billNumber]! }] : []))
+  const chosen = (preview?.linkable ?? []).flatMap((bill) => (bill.notes.some((n) => n.id === linked[bill.billId]) ? [{ bill: bill.billId, id: linked[bill.billId]! }] : []))
 
   function confirm() {
     if (!resolution || !ready || !preview) return
@@ -204,7 +205,7 @@ export function ShortClosingDialog({
               ) : (
                 <p>Not billed yet, so no credit note or write-off is needed.{preview.stillToBill > 0 ? ` The supplier should bill ${preview.stillToBill}.` : ''}</p>
               )}
-              {preview.drafts.filter((draft) => !chosen.some((c) => c.bill === draft.billNumber)).map((draft) => <p key={draft.billNumber}>A draft credit note of {money(draft.amountForeign)} will be created for bill {draft.billNumber}.</p>)}
+              {preview.drafts.filter((draft) => !chosen.some((c) => c.bill === draft.billId)).map((draft) => <p key={draft.billId}>A draft credit note of {money(draft.amountForeign)} will be created for bill {draft.billNumber}.</p>)}
               {preview.writeOff?.posts && <p>{baseMoney(preview.writeOff.amountBase)} will be moved from Stock in Transit to account {preview.writeOff.accountCode}.</p>}
               {preview.hasFreight && <p>The freight and other costs of this order stay on the units that arrived, which may post an adjustment to accounting.</p>}
               {preview.receivesOrder && <p>These are the last units the order was waiting for, so it becomes Received.</p>}
@@ -213,21 +214,26 @@ export function ShortClosingDialog({
             </div>
           )}
           {!changed && preview?.linkable.map((bill) => (
-            <fieldset key={bill.billNumber} className="space-y-1">
+            <fieldset key={bill.billId} className="space-y-1">
               <legend className="mb-1 font-medium">Is one of these credit notes for the missing units?</legend>
               <p className="text-xs text-muted-foreground">On bill {bill.billNumber}. These units come to {money(bill.gross)}.</p>
-              <NoteChoice name={`short-closing-note-${bill.billNumber}`} label="No, draft a new credit note" checked={!linked[bill.billNumber]} disabled={isPending} onChoose={() => { setLinked((before) => ({ ...before, [bill.billNumber]: '' })); setError('') }} />
+              <NoteChoice name={`short-closing-note-${bill.billId}`} label="No, draft a new credit note" checked={!linked[bill.billId]} disabled={isPending} onChoose={() => { setLinked((before) => ({ ...before, [bill.billId]: '' })); setError('') }} />
               {bill.notes.map((entered) => (
                 <NoteChoice
                   key={entered.id}
-                  name={`short-closing-note-${bill.billNumber}`}
+                  name={`short-closing-note-${bill.billId}`}
                   label={`${entered.label}, ${money(entered.amount)}, ${entered.posted ? 'posted' : 'draft'}`}
-                  checked={linked[bill.billNumber] === entered.id}
+                  checked={linked[bill.billId] === entered.id}
                   disabled={isPending}
-                  onChoose={() => { setLinked((before) => ({ ...before, [bill.billNumber]: entered.id })); setError('') }}
+                  onChoose={() => { setLinked((before) => ({ ...before, [bill.billId]: entered.id })); setError('') }}
                 />
               ))}
-              {bill.notes.some((n) => n.posted && linked[bill.billNumber] === n.id) && <p className="text-xs text-amber-700 dark:text-amber-400">That credit note is posted, so this closing cannot be undone afterwards.</p>}
+              {bill.notes.filter((n) => n.posted && linked[bill.billId] === n.id).map((n) => (
+                <div key={n.id} className="text-xs text-amber-700 dark:text-amber-400">
+                  <p>That credit note is posted, so this closing cannot be undone afterwards.</p>
+                  {n.warning && <p>{n.warning}</p>}
+                </div>
+              ))}
             </fieldset>
           ))}
           {error && <p role="alert" className="text-destructive">{error}</p>}
@@ -274,6 +280,7 @@ export function ShortClosingUndoDialog({ row, sku, onCancel, onDone }: {
           {row.resolution === 'WRITTEN_OFF' && row.billedQty > 0 && <p>The write-off is reversed.</p>}
           {row.resolution === 'SUPPLIER_REFUND' && row.draftCredits > 0 && <p>{row.draftCredits === 1 ? 'The draft credit note is' : 'The draft credit notes are'} deleted.</p>}
           {row.noteByHand && <p>The credit note that was entered is kept and no longer linked to these units.</p>}
+          {row.sharedWith.length > 0 && <p>That credit note also covers closed units of {row.sharedWith.join(', ')}. It is unlinked from those too, so they wait for a credit note again.</p>}
         </>
       }
       onConfirm={() => startTransition(async () => {
@@ -326,7 +333,7 @@ export function ShortCreditLinkDialog({ poId, row, waiting, notes, money, onCanc
   money: (amount: number) => string
   /** `stale`: something was refused, so the page behind may be out of date. */
   onCancel: (stale: boolean) => void
-  onDone: (notice: string) => void
+  onDone: (notice: string, warnings: string[]) => void
 }) {
   const [requestId] = useState(() => crypto.randomUUID())
   const [error, setError] = useState('')
@@ -346,7 +353,7 @@ export function ShortCreditLinkDialog({ poId, row, waiting, notes, money, onCanc
     startTransition(async () => {
       try {
         const result = await linkOrDraftPoShortCredit({ requestId, poId, billId: first.billId, pieceIds: ticked, creditNoteId: noteId || null })
-        if (result.success) onDone(result.notice)
+        if (result.success) onDone(result.notice, result.warnings)
         else setError(result.error)
       } catch {
         setError(LOST_ANSWER)

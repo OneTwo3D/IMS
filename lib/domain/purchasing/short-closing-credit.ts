@@ -43,6 +43,8 @@ export async function closedUnitsCreditQuestion(
     },
     select: {
       qty: true,
+      creditNoteId: true,
+      creditNoteByHand: true,
       purchaseInvoice: { select: { id: true, invoiceNumber: true } },
       creditNote: { select: { amountForeign: true } },
       closing: { select: { resolution: true, poLine: { select: { product: { select: { sku: true } } } } } },
@@ -50,16 +52,28 @@ export async function closedUnitsCreditQuestion(
     orderBy: [{ closing: { seq: 'asc' } }, { id: 'asc' }],
   })
   if (pieces.length === 0) return null
-  const sentences = pieces.map((piece) => {
+  // One sentence per credit note: a note may cover units of several closings, and its amount is theirs together.
+  const groups = new Map<string, typeof pieces>()
+  for (const [index, piece] of pieces.entries()) {
+    const key = piece.creditNoteId ?? `piece:${index}`
+    groups.set(key, [...(groups.get(key) ?? []), piece])
+  }
+  const sentences = [...groups.values()].map((group) => {
+    const piece = group[0]!
     const bill = `Bill ${piece.purchaseInvoice?.invoiceNumber ?? piece.purchaseInvoice?.id ?? '(no number)'}`
-    const units = toDecimal(piece.qty)
-    const what = `${units.toNumber()} closed ${units.eq(1) ? 'unit' : 'units'} of ${piece.closing.poLine.product.sku}`
+    const bySku = new Map<string, Decimal>()
+    for (const one of group) bySku.set(one.closing.poLine.product.sku, (bySku.get(one.closing.poLine.product.sku) ?? toDecimal(0)).add(toDecimal(one.qty)))
+    const what = [...bySku].map(([sku, units]) => `${units.toNumber()} closed ${units.eq(1) ? 'unit' : 'units'} of ${sku}`).join(' and ')
     if (piece.closing.resolution === 'WRITTEN_OFF') {
       return `${bill} has ${what} written off as never arriving. If this credit note is for them, undo the closing, then close them as supplier refund.`
     }
     if (!piece.creditNote) return `${bill} is waiting for the supplier's refund of ${what}. A credit note recorded without ticking those units is not linked to them.`
     const draft = toDecimal(piece.creditNote.amountForeign)
     const same = draft.sub(input.amountForeign).abs().lte(CREDIT_QUESTION_TOLERANCE)
+    if (piece.creditNoteByHand) {
+      return `${bill} has a credit note of ${input.currency} ${draft.toFixed(2)} entered for ${what}, still a draft. It can be posted or discarded.`
+        + (same ? ' Check that draft, and if it is this credit, post that one instead of recording another.' : ' If this credit note is that refund, do not record it here: post the draft, or discard it first.')
+    }
     return `${bill} is waiting for the supplier's refund of ${what}: a draft credit note of ${input.currency} ${draft.toFixed(2)} already exists on it.`
       + (same ? ' Check that draft, and if it is this credit, post that one instead of recording another.' : ' If this credit note is that refund, do not record it here: post the draft, or undo the closing first.')
   })

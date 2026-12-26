@@ -2694,10 +2694,11 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
           notes={shortClosing.notes}
           money={money}
           onCancel={(stale) => { setLinkTarget(null); if (stale) router.refresh() }}
-          onDone={(message) => {
+          onDone={(message, linkWarnings) => {
             setLinkTarget(null)
             setError('')
             setNotice(message)
+            setWarnings((before) => [...new Set([...before, ...linkWarnings])])
             router.refresh()
           }}
         />
@@ -2889,6 +2890,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                       <ClosedUnitsNotes
                         rows={shortClosing.closings.filter((row) => row.poLineId === line.id)}
                         canUndo={canCreate}
+                        canLink={canInvoice}
                         onUndo={(row) => setUndoTarget({ row, sku: line.sku })}
                         onLink={setLinkTarget}
                       />
