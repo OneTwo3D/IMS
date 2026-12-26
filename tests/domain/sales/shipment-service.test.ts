@@ -237,6 +237,8 @@ function createClient(state: State, options: ClientOptions = {}): ShipmentServic
         throw error
       }
     },
+    // No return cases on these orders.
+    returnCase: { findMany: async () => [] },
     salesOrder: {
       findUnique: async ({ where }: { where: { id: string } }) => state.orders.find((order) => order.id === where.id) ?? null,
       update: async ({ where, data }: { where: { id: string }; data: Partial<Order> }) => {
