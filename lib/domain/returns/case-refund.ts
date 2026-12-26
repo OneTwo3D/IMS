@@ -279,7 +279,12 @@ async function unbookedSaleRefusal(
   order: { status: string; returnHoldAt: Date | null; invoiceNumber: string | null; paidAt: Date | null },
 ): Promise<string | null> {
   const held = order.status === 'ON_HOLD' && order.returnHoldAt
-    ? await client.returnCase.findFirst({ where: { orderId, statusBeforeHold: { not: null } }, orderBy: { createdAt: 'asc' }, select: { statusBeforeHold: true } })
+    // Only a hold in force: a released one keeps the status of its own time. Of two, the later move is the true one.
+    ? await client.returnCase.findFirst({
+        where: { orderId, statusBeforeHold: { not: null }, holdSetAt: { not: null }, holdReleasedAt: null },
+        orderBy: { holdSetAt: 'desc' },
+        select: { statusBeforeHold: true },
+      })
     : null
   const status = held?.statusBeforeHold ?? order.status
   const hasPayment = await client.payment.count({ where: { orderId, refundId: null } }) > 0

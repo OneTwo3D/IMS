@@ -175,3 +175,46 @@ test('an order invoiced on account and not yet paid can be refunded, as from the
     assert.equal((await w.refunds())[0]!.paymentState, 'WAITING')
   })
 })
+
+test('the status from before the hold is read from the hold in force, not from one that was released', { skip }, async () => {
+  const { withdrawReturnCase } = await import('@/lib/domain/returns/service')
+  for (const [first, then, refused] of [['PENDING_PAYMENT', 'PROCESSING', false], ['PROCESSING', 'PENDING_PAYMENT', true]] as const) {
+    await withCaseRefunds(one, async (w) => {
+      const move = (status: 'PENDING_PAYMENT' | 'PROCESSING') => w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { status, paidAt: null, invoiceNumber: null } })
+      await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+      await move(first)
+      const earlier = await w.open('CANCEL', 1)
+      await withdrawReturnCase(earlier, { actorId: null }, new Date(), w.db)
+      await move(then)
+      const caseId = await w.open('CANCEL', 2)
+      if (refused) await assert.rejects(() => w.request(caseId), /has not been paid or invoiced/)
+      else await w.request(caseId)
+    })
+  }
+})
+
+test('two holds on one order: the second records no status of its own, and the order goes back to the latest status a hold was put on', { skip }, async () => {
+  const { withdrawReturnCase } = await import('@/lib/domain/returns/service')
+  await withCaseRefunds(one, async (w) => {
+    const status = async () => (await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId } })).status
+    const recorded = async (id: string) => (await w.db.returnCase.findUniqueOrThrow({ where: { id } })).statusBeforeHold
+    const drop = (id: string) => withdrawReturnCase(id, { actorId: null }, new Date(), w.db)
+    await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { status: 'PENDING_PAYMENT', paidAt: null } })
+    const a = await w.open('CANCEL', 1)
+    const b = await w.open('CANCEL', 1)
+    assert.deepEqual([await recorded(a), await recorded(b)], ['PENDING_PAYMENT', null])
+    await drop(a)
+    assert.deepEqual([await status(), await recorded(b)], ['ON_HOLD', 'PENDING_PAYMENT'])
+    await drop(b)
+    assert.equal(await status(), 'PENDING_PAYMENT')
+
+    // A person lifts the hold by hand, the order moves on, and a second case holds it again.
+    const c = await w.open('CANCEL', 1)
+    await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { status: 'PROCESSING' } })
+    const d = await w.open('CANCEL', 1)
+    await drop(d)
+    assert.equal(await status(), 'ON_HOLD')
+    await drop(c)
+    assert.equal(await status(), 'PROCESSING')
+  })
+})

@@ -69,11 +69,12 @@ export async function syncReturnHold(tx: Tx, row: HoldFacts, neverShips: Readonl
   const other = await tx.returnCase.findFirst({
     where: { orderId: row.orderId, id: { not: row.id }, holdSetAt: { not: null }, holdReleasedAt: null },
     orderBy: { holdSetAt: 'asc' },
-    select: { id: true, statusBeforeHold: true },
+    select: { id: true, holdSetAt: true, statusBeforeHold: true },
   })
   if (other) {
-    // The order stays held for the other case, which takes over the duty of moving it back.
-    if (other.statusBeforeHold === null && mine.statusBeforeHold !== null) {
+    // The order stays held for the other case, which takes over the duty of moving it back. A status recorded later than
+    // the other's (a person had lifted the hold in between) replaces it.
+    if (mine.statusBeforeHold !== null && (other.statusBeforeHold === null || mine.holdSetAt! > other.holdSetAt!)) {
       await tx.returnCase.update({ where: { id: other.id }, data: { statusBeforeHold: mine.statusBeforeHold } })
     }
     return true
