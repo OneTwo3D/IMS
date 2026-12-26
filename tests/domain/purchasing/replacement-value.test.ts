@@ -12,7 +12,7 @@ import {
 
 const d = (value: number | string) => toDecimal(value)
 const row = (id: string, qty: string, unit: string, posted: string, grir: string, replaced = '0'): ReplacementRowState => ({
-  id, qty: d(qty), qtyReplaced: d(replaced), unitCostBase: d(unit), goodsUnitCostBase: null, fxRateToBase: null, fxRateSource: null,
+  id, qty: d(qty), qtyReplaced: d(replaced), qtyCancelled: d(0), unitCostBase: d(unit), goodsUnitCostBase: null, fxRateToBase: null, fxRateSource: null,
   postedBase: d(posted), grirBase: d(grir),
 })
 

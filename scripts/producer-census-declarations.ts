@@ -189,6 +189,8 @@ export const DECLARATIONS: readonly Declaration[] = [
     'Asks the shopping facade to push this product\'s stock to the storefront.'),
   d('app/actions/purchase-orders.ts::receivePurchaseOrder::enqueueStockSync#2', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
     'Asks the shopping facade to push this product\'s stock to the storefront.'),
+  d('app/actions/purchase-orders.ts::convertReplacementToCredit::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
+    'Asks the shopping facade to push this product\'s stock to the storefront after an awaited replacement is changed to a credit.'),
   d('lib/domain/purchasing/purchase-return.ts::returnPurchaseOrderInTx::queueAccountingSyncTx#1', 'xero', 'inventory.journals', 'queue-producer', 'required',
     'Queues INVENTORY_ADJUSTMENT for a purchase return.'),
   d('lib/domain/purchasing/purchase-return.ts::runPurchaseReturnStockFollowUps::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',

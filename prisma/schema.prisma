@@ -2118,7 +2118,8 @@ model PurchaseReturnLine {
 }
 
 /// The value that left on a return the supplier is to replace: one row per return line and consumed cost layer. The replacement comes back
-/// into stock at exactly this value, whatever freight or the exchange rate have done since. Database check: 0 <= qtyReplaced <= qty.
+/// into stock at exactly this value, whatever freight or the exchange rate have done since. Database check: qtyReplaced + qtyCancelled <= qty,
+/// neither below 0.
 model PurchaseReturnReplacementValue {
   id                String   @id @default(cuid())
   returnLineId      String
@@ -2129,6 +2130,8 @@ model PurchaseReturnReplacementValue {
   sourceCostLayerId String?
   qty               Decimal  @db.Decimal(14, 6)
   qtyReplaced       Decimal  @default(0) @db.Decimal(14, 6)
+  /// Units the supplier will credit instead of sending: no longer awaited.
+  qtyCancelled      Decimal  @default(0) @db.Decimal(14, 6)
   /// The consumed layer's full unit cost, freight included.
   unitCostBase      Decimal  @db.Decimal(18, 6)
   goodsUnitCostBase Decimal? @db.Decimal(18, 6)

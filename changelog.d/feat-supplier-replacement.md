@@ -1,6 +1,6 @@
 ### Supplier replacements (purchasing, scanner)
 
-Must not be released without the follow-up change that adds "Supplier will credit instead": without it, an order with a replacement the supplier never sends cannot be closed or cancelled.
+If the supplier does not send a replacement, use **Supplier will credit instead** (below in this release).
 
 - **Return Items** asks whether the supplier is to credit the goods or replace them, on the purchase order page and on the scanner.
 - A replacement reopens the order line. It is received on the same purchase order and comes back into stock at exactly the value it left at, with no new bill and no credit note. Later landed costs do not change it.

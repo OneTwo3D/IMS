@@ -17,7 +17,7 @@ export async function loadReplacementRows(
     where: { poLineId: { in: poLineIds } },
     orderBy: [{ returnLine: { return: { returnedAt: 'asc' } } }, { returnLine: { returnId: 'asc' } }, { returnLineId: 'asc' }, { seq: 'asc' }],
     select: {
-      id: true, poLineId: true, qty: true, qtyReplaced: true, unitCostBase: true, goodsUnitCostBase: true, fxRateToBase: true, fxRateSource: true,
+      id: true, poLineId: true, qty: true, qtyReplaced: true, qtyCancelled: true, unitCostBase: true, goodsUnitCostBase: true, fxRateToBase: true, fxRateSource: true,
       postedBase: true, grirBase: true,
     },
   })
@@ -42,7 +42,7 @@ export async function markReplacementRowReplaced(
   const changed = await tx.$executeRaw`
     UPDATE "purchase_return_replacement_values"
     SET "qtyReplaced" = "qtyReplaced" + ${amount}::decimal
-    WHERE id = ${rowId} AND "qtyReplaced" + ${amount}::decimal <= "qty"
+    WHERE id = ${rowId} AND "qtyReplaced" + "qtyCancelled" + ${amount}::decimal <= "qty"
   `
   if (changed !== 1) throw new Error('These replacement units were already received. Reload the page and try again.')
 }

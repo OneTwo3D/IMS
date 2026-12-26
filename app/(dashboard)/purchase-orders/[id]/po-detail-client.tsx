@@ -72,6 +72,7 @@ import { PoFormDialog } from '../po-form'
 import { MARGIN_BLOCK_ERROR_PREFIX, marginBlockMessageForDisplay } from '@/lib/domain/purchasing/margin-threshold-constants'
 import { PoLineNote } from '../po-line-note'
 import { SupplierCreditNotesCard } from './supplier-credit-notes-card'
+import { ReplacementCreditButton } from './replacement-credit-button'
 import { businessDateYmd } from '@/lib/business-date'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 import { StatusBadge } from '@/components/ui/status-badge'
@@ -429,10 +430,12 @@ function ReturnDialog({
   po,
   warehouses,
   onClose,
+  onNotice,
 }: {
   po: PoDetail
   warehouses: Warehouse[]
   onClose: () => void
+  onNotice: (notice: string) => void
 }) {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
@@ -493,6 +496,7 @@ function ReturnDialog({
         outcome,
       )
       if (result.success) {
+        onNotice(result.notice ?? '')
         router.refresh()
         onClose()
       } else {
@@ -2185,6 +2189,9 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
   const [editBillFor, setEditBillFor] = useState<InvoiceRow | null>(null)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  // A return's draft supplier credit was missing or short: after Return Items at the top, after a conversion by its return.
+  const [returnNotice, setReturnNotice] = useState('')
+  const [conversionNotice, setConversionNotice] = useState<{ returnId: string; text: string } | null>(null)
   const [warnings, setWarnings] = useState<string[]>([])
   // Block-mode minimum margin (o3d-hqvrp.380): set when the server refused to confirm the order, so an override note can be entered.
   const [sendMarginBlocked, setSendMarginBlocked] = useState(false)
@@ -2453,6 +2460,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
         </div>
       )}
       {notice && <p className="text-sm text-emerald-700 dark:text-emerald-300">{notice}</p>}
+      {returnNotice && <p role="alert" className="max-w-6xl rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">{returnNotice}</p>}
       {/* This banner covers RETURNED billed goods (→ auto-created credit note);
           the prepaid-reconciliation banner below covers genuine NON-delivery.
           They are distinct concerns and no longer overlap, so both can show
@@ -2465,7 +2473,9 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
               <p className="font-medium">
                 Supplier bill exceeds goods kept after return. {overBilling.totalOverBilledQty} unit(s) are billed but were returned —{' '}
                 {formatMoney(Number(overBilling.totalOverBilledValueBase), baseCurrency.symbol, baseCurrency.symbolPosition)} over-billed.
-                Returning billed goods raises a DRAFT supplier credit note automatically — review and post it (Supplier credit notes, below) to credit the bill.
+                {po.supplierCreditNotes.some((cn) => cn.status === 'DRAFT')
+                  ? ' A DRAFT supplier credit note is waiting: check that it covers these units before you post it (Supplier credit notes, below) to credit the bill.'
+                  : ' No draft supplier credit note is waiting. Check Supplier credit notes, below: a credit for these units that is not shown there has to be raised by hand.'}
               </p>
               <ul className="space-y-1 text-xs">
                 {overBilling.lines.map((line) => (
@@ -3056,6 +3066,14 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                     </p>
                   )}
                   {r.notes && <p className="text-muted-foreground text-xs">{r.notes}</p>}
+                  {r.creditedInstead > 0 && <p className="text-xs">Supplier to credit {r.creditedInstead} instead of replacing</p>}
+                  {r.awaitingReplacement > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span>{r.awaitingReplacement} awaiting replacement</span>
+                      <ReplacementCreditButton poId={po.id} returnId={r.id} reference={r.reference ?? r.id} units={r.awaitingReplacement} onNotice={(text) => setConversionNotice(text ? { returnId: r.id, text } : null)} />
+                    </div>
+                  )}
+                  {conversionNotice?.returnId === r.id && <p role="alert" className="text-xs text-amber-700 dark:text-amber-400">{conversionNotice.text}</p>}
                   {r.state && (
                     <p className="text-xs">
                       {r.state === 'AWAITING_SHIPMENT'
@@ -3111,7 +3129,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
 
       {/* Return dialog */}
       {showReturn && (
-        <ReturnDialog po={po} warehouses={warehouses} onClose={() => setShowReturn(false)} />
+        <ReturnDialog po={po} warehouses={warehouses} onClose={() => setShowReturn(false)} onNotice={setReturnNotice} />
       )}
 
       {/* Bill dialog */}

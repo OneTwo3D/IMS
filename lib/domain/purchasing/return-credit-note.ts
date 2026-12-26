@@ -89,6 +89,8 @@ export type ReturnCreditNoteComputation = {
    * finance should review and raise the remainder manually.
    */
   suppressedForeign: number
+  /** Units are over-billed on more than one bill, so no draft was worked out. */
+  severalBills?: boolean
 }
 
 const EPSILON = 0.0001
@@ -151,7 +153,7 @@ export function computeReturnCreditNoteDraft(input: {
   // a credit across multiple bills with potentially different tax rates and FX
   // rates can't be done correctly from a PO-level average, so multi-bill cases
   // fall back to manual handling (the caller logs a warning).
-  if (contributingBillIds.size !== 1) return { draft: null, suppressedForeign: 0 }
+  if (contributingBillIds.size !== 1) return { draft: null, suppressedForeign: 0, severalBills: contributingBillIds.size > 1 }
   const targetBill = input.bills.find((b) => contributingBillIds.has(b.invoiceId))
   if (!targetBill) return { draft: null, suppressedForeign: 0 }
 
