@@ -86,8 +86,8 @@ test('clamps a corrupt qtyReturned > qtyReceived so it does not inflate over-bil
       { id: 'inv-1', invoiceNumber: 'BILL-1', totalBase: 100, lines: [{ poLineId: 'pol-1', qtyBilled: 10, totalBase: 100 }] },
     ],
   })
-  // over-billed = billed 10 − netReceived 0 = 10 (NOT 13)
-  assert.equal(summary.totalOverBilledQty, '10')
+  // billed 10 − kept 0 = 10 (NOT 13), and no more than the 8 recorded as returned
+  assert.equal(summary.totalOverBilledQty, '8')
 })
 
 test('ignores freight/cost invoice lines with no poLineId', () => {

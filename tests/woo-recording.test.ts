@@ -349,7 +349,7 @@ const PLANTS: Array<[string, (v: string) => (o: Loose) => void]> = [
   ['contribution list', (v) => orderMeta('smart_coupons_contribution', [v])],
   ['coupon base amount', (v) => couponMeta('discount_amount_base_currency', v)],
   ['coupon base tax', (v) => couponMeta('discount_amount_tax_base_currency', v)],
-  ...['_o3d_ioss_vat_account', '_o3d_ioss_fx_rate', '_o3d_ioss_fx_pair', '_o3d_ioss_threshold_value', '_o3d_ioss_status', '_o3d_ioss_reason', 'vat_compliance_vat_paid', 'is_vat_exempt', 'is_gift', '_base_currency_exchange_rate', '_wclc_eas_fees_folded']
+  ...['_o3d_ioss_vat_account', '_o3d_ioss_fx_rate', '_o3d_ioss_fx_pair', '_o3d_ioss_threshold_value', '_o3d_ioss_threshold_basis', '_o3d_ioss_status', '_o3d_ioss_reason', 'vat_compliance_vat_paid', 'is_vat_exempt', 'is_gift', '_base_currency_exchange_rate', '_wclc_eas_fees_folded']
     .map((key): [string, (v: string) => (o: Loose) => void] => [key, (v) => orderMeta(key, v)]),
   ['vat record total', (v) => orderMeta('vat_compliance_vat_paid', { by_rates: { [v]: v }, total: v, currency: 'EUR', note: v })],
   ['vat record currency', (v) => orderMeta('vat_compliance_vat_paid', JSON.stringify({ by_rates: v, total: '1', currency: v }))],

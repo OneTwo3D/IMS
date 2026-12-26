@@ -45,7 +45,7 @@ function po(sku: string, status: string, poSentAt: Date | null, qtyReceived = 0)
     type: 'GOODS', status, poSentAt,
     supplier: { name: 'Acme' },
     lines: [{
-      id: `line-${sku}`, productId: `prod-${sku}`, qty: 10, qtyReceived, qtyReturned: 0,
+      id: `line-${sku}`, productId: `prod-${sku}`, qty: 10, qtyReceived, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0,
       totalBase: 100, landedUnitCostBase: 0,
       product: { sku, name: `Product ${sku}`, type: 'SIMPLE', stockUnit: 'ea', barcode: null, mpn: null },
     }],
@@ -147,4 +147,18 @@ test('COMMITTED_PURCHASE_ORDER_WHERE excludes CANCELLED and CLOSED-without-order
   assert.equal((COMMITTED_PURCHASE_ORDER_WHERE.status as { not?: string })?.not, 'CANCELLED')
   assert.ok(!ORDERED_EVIDENCE_PO_STATUSES.includes('CLOSED' as never), 'CLOSED is not order-proof on its own')
   assert.ok(ORDERED_EVIDENCE_PO_STATUSES.includes('RECEIVED' as never))
+})
+
+test('units closed as missing are left out of the ordered quantity, the goods value and the landed total', async () => {
+  const getPurchaseProductStats = await loadStats()
+  // 10 at 10, 2 closed, freight 16 on the 8 that arrive: landed 12 each.
+  const line = ALL_POS.find((p) => p.id === 'po-SENT')!.lines[0]!
+  const before = { ...line }
+  Object.assign(line, { qtyClosedShort: 2, landedUnitCostBase: 12 })
+  try {
+    const row = (await getPurchaseProductStats()).find((r) => r.sku === 'SENT')!
+    assert.deepEqual([row.qtyOrdered, row.totalBase, row.landedCostBase, row.avgUnitCostBase, row.incomingQty], [8, 80, 96, 10, 8])
+  } finally {
+    Object.assign(line, before)
+  }
 })

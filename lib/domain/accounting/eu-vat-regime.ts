@@ -19,12 +19,16 @@
  *   REFUSE  the order cannot be classified or contradicts itself. Nothing may be posted for it until a person looks. A refusal is never stamped.
  *   SCHEME  the regime, the account the single VAT line posts to, the VAT amount and the zero-rated posting type, with everything the decision rested on.
  *
- * THRESHOLDS ARE CONSTANTS, not settings (a setting is how the customs label code came to disagree with the law). DDP when the converted goods value is STRICTLY above the threshold
- * (EUR 150, or NOK 3000 for Norway); exactly at the threshold is IOSS/VOEC. The value is compared at the minor unit (rounded half up to 2 places): 150.004 is 150.00.
+ * THRESHOLDS ARE CONSTANTS, not settings (a setting is how the customs label code came to disagree with the law). DDP when the converted deciding figure is STRICTLY above the threshold;
+ * exactly at the threshold is IOSS/VOEC. The figure is compared at the minor unit (rounded half up to 2 places): 150.004 is 150.00. WHAT is compared depends on the destination (`assessImportThreshold`):
+ * EUR 150 applies to the whole consignment (the sum of the goods lines); NOK 3000 (Norway) applies to each item, so it is the dearest unit price, and one item over it puts the whole order over (as the live checkout charges it).
  *
  * UNKNOWN INPUTS DEFER, THEY ARE NOT GUESSED. A goods line with no gift-card flag counts as goods, and in `decide` mode the order REFUSES (`voucher_status_unknown`) when taking those lines out would change the regime. A missing or
  * unreadable VAT-exempt flag on an EU-27 order with no scheme VAT refuses (`vat_exempt_status_unknown`) rather than stamping "outside the scheme". Tax that moved on any rate other than the scheme rates, or a WooCommerce
  * order tax that is not the scheme total, refuses (`tax_not_explained_by_scheme_rates`).
+ *
+ * PLUGIN THRESHOLD BASIS (adopt mode). The plugin's `_o3d_ioss_threshold_basis` says what its recorded value measures: absent is an older record (the order's goods sum, checked as such), `item` (Norway only)
+ * is the dearest unit price. Anything else, or `item` on a destination that is not Norway, REFUSES.
  *
  * PLUGIN CONVERSION RECORD (adopt mode). With the account present: a conversion record that is incomplete or unreadable, or a reason text saying the plugin left differing FX meta unchanged, REFUSES; no conversion record at all
  * (an order from before the plugin wrote it) is stamped from the account and recorded as "not recorded by the plugin" (a deliberate exception so historic orders still work).
@@ -100,6 +104,8 @@ export type GoodsLineFact = {
   total: string
   /** The gift-card flag (`_o3d_is_voucher`): yes and no were read from the line; unknown means the line carried none and the product-level marker (`_coupon_title`) is not imported to settle it. */
   voucher: 'yes' | 'no' | 'unknown'
+  /** The line's quantity. Read only for the Norwegian per-item limit (the unit price is total / quantity); absent means it could not be read. */
+  quantity?: string
   /** The same flag read STRICTLY: only exactly `yes` or `no` count (an empty, blank or other value, and a missing key, are `unknown`). The cut-in rule reads this one; absent here is treated as `unknown` (fail closed). */
   voucherStrict?: 'yes' | 'no' | 'unknown'
 }
@@ -114,6 +120,9 @@ export type PluginFxFact =
   | { state: 'present'; rate: string; pair: string; thresholdValue: string }
   /** Some of the three exist, or one is unreadable. */
   | { state: 'incomplete'; detail: string }
+
+/** What the plugin's recorded threshold value measures (`_o3d_ioss_threshold_basis`): `absent` (a record from before the key, the order's goods sum), `item` (the dearest unit price), `unknown` (any other value). */
+export type PluginThresholdBasisFact = 'absent' | 'item' | 'unknown'
 
 /** `absent`: no record, or an empty one (no rates; it is sometimes empty at checkout). `unreadable`: a non-empty record whose total, currency or shape cannot be read: a scheme order refuses on it. */
 export type VatRecordFact = { state: 'absent' } | { state: 'present'; currency: string | null; total: string } | { state: 'unreadable'; detail: string }
@@ -132,6 +141,8 @@ export type EuVatRegimeInput = {
   unreadable: readonly string[]
   mode: EuVatRegimeMode
   pluginFx: PluginFxFact
+  /** REQUIRED, so every builder must decide it. */
+  pluginThresholdBasis: PluginThresholdBasisFact
   shippingCountry: string | null
   billingCountry: string | null
   currency: string
@@ -179,6 +190,7 @@ export const REFUSAL_CODES = [
   'plugin_account_unrecognised',
   'plugin_fx_incomplete',
   'plugin_fx_conflict',
+  'plugin_threshold_basis_unknown',
   'plugin_evidence_contradicts',
   'order_figure_unreadable',
   'vat_record_unreadable',
@@ -203,9 +215,11 @@ export type SchemeBasis = {
   destination: string
   thresholdCurrency: 'EUR' | 'NOK'
   threshold: string
-  /** The goods value in the order currency. */
+  /** Norway only: what `convertedValue` measures, `item` (the dearest unit price) or `order` (the goods sum of an older plugin record). Absent on an EU stamp and on a stamp written before it was kept. */
+  thresholdBasis?: 'item' | 'order'
+  /** The goods value (the sum of the goods lines) in the order currency. */
   intrinsicValue: string
-  /** The goods value in the threshold currency, rounded to the minor unit: IMS's own, else (adopt mode with no IMS rate) the plugin's; null when neither exists. */
+  /** The deciding figure (see `assessImportThreshold`) in the threshold currency, rounded to the minor unit: IMS's own, else (adopt mode with no IMS rate) the plugin's; null when neither exists. */
   convertedValue: string | null
   /** IMS's order-date rate; null when none was available (only possible in adopt mode). */
   fx: { rate: string; sameCurrency: boolean; asOf: string; source: string } | null
@@ -244,6 +258,64 @@ const category = (value: string | null): string => (value ?? '').trim().toUpperC
 const isSchemeCategory = (value: string | null): boolean => ['IOSS', 'VOEC'].includes(category(value))
 const roundMinor = (value: Decimal): Decimal => value.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP)
 
+export type ImportThresholdLine = {
+  /** The line total after discounts, excluding VAT, in the order currency. */
+  total: string
+  quantity?: string | null
+}
+
+export type ImportThresholdAssessment =
+  | {
+      ok: true
+      /** What was compared: the sum of the consignment (EU), or the dearest unit price (Norway). */
+      basis: 'order' | 'item'
+      thresholdCurrency: 'EUR' | 'NOK'
+      threshold: string
+      /** The deciding figure in the threshold currency, rounded half up to 2 places. */
+      converted: string
+      /** Strictly over the limit: not IOSS / VOEC. */
+      over: boolean
+    }
+  | { ok: false; reason: string }
+
+/**
+ * ARE THE GOODS OVER THE LIMIT FOR THIS DESTINATION? The one rule, shared by everything that asks. Pure: no database, no clock.
+ *
+ * `destination` is a scheme destination (ISO 3166 alpha-2), `lines` are the goods lines with gift cards, shipping and fees already left out, and `rate` is threshold-currency units per one order-currency unit
+ * ('1' for an order already in EUR, or NOK for Norway).
+ *   EU and Monaco: the sum of the line totals against EUR 150 (the whole consignment).
+ *   Norway: the dearest unit price (line total / quantity) against NOK 3000 (each item). A free or negative line has no price to be over with and is ignored, whatever its quantity; a line with a
+ *   positive total and a missing, unreadable, zero or negative quantity has no unit price, so the answer is `ok: false` and nothing is guessed. No goods at all is a figure of 0.
+ */
+export function assessImportThreshold(destination: string, lines: readonly ImportThresholdLine[], rate: string): ImportThresholdAssessment {
+  const isNorway = normaliseDestination(destination) === 'NO'
+  let figure = D(0)
+  for (const [index, line] of lines.entries()) {
+    const total = D(line.total)
+    if (!isNorway) {
+      figure = figure.plus(total)
+      continue
+    }
+    if (total.lte(0)) continue
+    const text = (line.quantity ?? '').trim()
+    if (!/^\d+(\.\d+)?$/.test(text) || D(text).lte(0)) {
+      return { ok: false, reason: `goods line ${index + 1} has a price but no positive quantity (${text === '' ? 'missing' : text}), so its unit price cannot be established` }
+    }
+    // Multiplied before dividing, so that a whole multiple of the limit divides back exactly.
+    figure = Prisma.Decimal.max(figure, total.times(D(rate)).div(D(text)))
+  }
+  const threshold = D(isNorway ? VOEC_THRESHOLD_NOK : IOSS_THRESHOLD_EUR)
+  const converted = roundMinor(isNorway ? figure : figure.times(D(rate)))
+  return {
+    ok: true,
+    basis: isNorway ? 'item' : 'order',
+    thresholdCurrency: isNorway ? 'NOK' : 'EUR',
+    threshold: threshold.toString(),
+    converted: converted.toFixed(2),
+    over: converted.gt(threshold),
+  }
+}
+
 /** Every distinct value of `known` plus any choice of whole `optional` lines, exact (never rounded per line); null when there are more than the cap. */
 function achievableSums(known: Decimal, optional: readonly Decimal[]): Decimal[] | null {
   const sums = new Map([[known.toString(), known]])
@@ -256,6 +328,23 @@ function achievableSums(known: Decimal, optional: readonly Decimal[]): Decimal[]
     }
   }
   return [...sums.values()]
+}
+
+/**
+ * A per-item plugin record against the order: its rate applied to the dearest unit price IMS sees must give its recorded value within PLUGIN_VALUE_TOLERANCE. A line with no gift-card flag may be a gift card
+ * the plugin left out, so the dearest price among the known goods alone, or with any one unflagged line's, is accepted. Null when the record agrees.
+ */
+function perItemEvidenceProblem(destination: string, goods: readonly GoodsLineFact[], rate: string, recorded: Decimal): string | null {
+  const known = assessImportThreshold(destination, goods.filter((line) => line.voucher === 'no'), rate)
+  if (!known.ok) return known.reason
+  const candidates = [D(known.converted)]
+  for (const line of goods.filter((l) => l.voucher === 'unknown')) {
+    const one = assessImportThreshold(destination, [line], rate)
+    if (!one.ok) return one.reason
+    candidates.push(Prisma.Decimal.max(D(known.converted), D(one.converted)))
+  }
+  if (candidates.some((value) => value.minus(recorded).abs().lte(D(PLUGIN_VALUE_TOLERANCE)))) return null
+  return `the plugin's rate ${rate} on this order's dearest item gives ${[...new Set(candidates.map((v) => v.toFixed(2)))].join(' or ')} NOK, not the ${recorded.toFixed(2)} it recorded (tolerance ${PLUGIN_VALUE_TOLERANCE})`
 }
 
 export function resolveEuVatRegime(input: EuVatRegimeInput): EuVatRegimeDecision {
@@ -368,8 +457,10 @@ export function resolveEuVatRegime(input: EuVatRegimeInput): EuVatRegimeDecision
   const goodsExVoucher = input.goodsLines.filter((line) => line.voucher !== 'yes')
   const intrinsic = goodsExVoucher.reduce((sum, line) => sum.plus(D(line.total)), D(0))
   const fx = input.thresholdFx.state === 'ok' ? input.thresholdFx : null
-  const converted = fx === null ? null : roundMinor(intrinsic.times(D(fx.rate)))
-  const byValue: EuVatRegimeName | null = converted === null ? null : converted.gt(threshold) ? 'DDP' : isNorway ? 'VOEC' : 'IOSS'
+  const assessed = fx === null ? null : assessImportThreshold(destination, goodsExVoucher, fx.rate)
+  const converted = assessed?.ok ? D(assessed.converted) : null
+  const byValue: EuVatRegimeName | null = !assessed?.ok ? null : assessed.over ? 'DDP' : isNorway ? 'VOEC' : 'IOSS'
+  const figureName = isNorway ? 'dearest item value' : 'goods value'
 
   const warnings: RegimeWarning[] = []
   let regime: EuVatRegimeName
@@ -383,6 +474,13 @@ export function resolveEuVatRegime(input: EuVatRegimeInput): EuVatRegimeDecision
     if (recorded === ioss) regime = isNorway ? 'VOEC' : 'IOSS'
     else if (recorded === ddp) regime = 'DDP'
     else return refuse('plugin_account_unrecognised', `the plugin recorded VAT account ${recorded}, which is neither the IOSS/VOEC account (${ioss}) nor the DDP account (${ddp})`)
+    const perItem = input.pluginThresholdBasis === 'item'
+    if (input.pluginThresholdBasis === 'unknown' || (perItem && !isNorway)) {
+      return refuse('plugin_threshold_basis_unknown', perItem
+        ? `the plugin recorded a per-item threshold value (_o3d_ioss_threshold_basis) on an order to ${where}, where the limit applies to the whole consignment`
+        : 'the plugin recorded a threshold basis (_o3d_ioss_threshold_basis) that IMS does not know, so what its recorded value measures cannot be established')
+    }
+    if (perItem && input.pluginFx.state === 'absent') return refuse('plugin_fx_incomplete', 'the plugin recorded a per-item threshold basis but no conversion record')
     if (input.pluginFx.state === 'incomplete') return refuse('plugin_fx_incomplete', `the plugin recorded the VAT account but its conversion record is incomplete or unreadable: ${input.pluginFx.detail}`)
     if (input.pluginFx.state === 'present' && input.pluginFx.pair !== `${input.currency}>${thresholdCurrency}`) {
       return refuse('plugin_fx_conflict', `the plugin's conversion pair is ${input.pluginFx.pair} but this order converts ${input.currency}>${thresholdCurrency}, so its record does not belong to this decision`)
@@ -396,22 +494,28 @@ export function resolveEuVatRegime(input: EuVatRegimeInput): EuVatRegimeDecision
         return refuse('plugin_evidence_contradicts', `the plugin recorded a goods value of ${recordedValue.toFixed(2)} ${thresholdCurrency} (${recordedValue.gt(threshold) ? 'over' : 'at or under'} ${threshold.toFixed(0)}) but VAT account ${recorded}, which is the ${regime === 'DDP' ? 'DDP' : 'IOSS/VOEC'} account`)
       }
       const pluginRate = D(input.pluginFx.rate)
-      const high = roundMinor(intrinsic.times(pluginRate))
-      const known = goodsExVoucher.filter((line) => line.voucher === 'no').reduce((sum, line) => sum.plus(D(line.total)), D(0))
-      const low = roundMinor(known.times(pluginRate))
-      const tol = D(PLUGIN_VALUE_TOLERANCE)
-      const outOfRange = recordedValue.lt(low.minus(tol)) || recordedValue.gt(high.plus(tol))
-      const sums = outOfRange ? null : achievableSums(known, goodsExVoucher.filter((line) => line.voucher === 'unknown').map((line) => D(line.total)))
-      if (outOfRange || (sums !== null && !sums.some((sum) => roundMinor(sum.times(pluginRate)).minus(recordedValue).abs().lte(tol)))) {
-        const between = outOfRange ? '' : ', and no choice of which unflagged lines are gift cards gives a value'
-        return refuse('plugin_evidence_contradicts', `the plugin's rate ${input.pluginFx.rate} on this order's goods (${intrinsic.toFixed(2)} ${input.currency}) gives ${high.toFixed(2)} ${thresholdCurrency}${low.eq(high) ? '' : ` (${low.toFixed(2)} without the unflagged lines)`}${between === '' ? ', not' : `${between} of`} the ${recordedValue.toFixed(2)} it recorded (tolerance ${PLUGIN_VALUE_TOLERANCE})`)
+      if (perItem) {
+        const problem = perItemEvidenceProblem(destination, goodsExVoucher, input.pluginFx.rate, recordedValue)
+        if (problem !== null) return refuse('plugin_evidence_contradicts', problem)
+      } else {
+        const high = roundMinor(intrinsic.times(pluginRate))
+        const known = goodsExVoucher.filter((line) => line.voucher === 'no').reduce((sum, line) => sum.plus(D(line.total)), D(0))
+        const low = roundMinor(known.times(pluginRate))
+        const tol = D(PLUGIN_VALUE_TOLERANCE)
+        const outOfRange = recordedValue.lt(low.minus(tol)) || recordedValue.gt(high.plus(tol))
+        const sums = outOfRange ? null : achievableSums(known, goodsExVoucher.filter((line) => line.voucher === 'unknown').map((line) => D(line.total)))
+        if (outOfRange || (sums !== null && !sums.some((sum) => roundMinor(sum.times(pluginRate)).minus(recordedValue).abs().lte(tol)))) {
+          const between = outOfRange ? '' : ', and no choice of which unflagged lines are gift cards gives a value'
+          return refuse('plugin_evidence_contradicts', `the plugin's rate ${input.pluginFx.rate} on this order's goods (${intrinsic.toFixed(2)} ${input.currency}) gives ${high.toFixed(2)} ${thresholdCurrency}${low.eq(high) ? '' : ` (${low.toFixed(2)} without the unflagged lines)`}${between === '' ? ', not' : `${between} of`} the ${recordedValue.toFixed(2)} it recorded (tolerance ${PLUGIN_VALUE_TOLERANCE})`)
+        }
       }
     }
     if (input.pluginFxConflict) return refuse('plugin_fx_conflict', 'the plugin left differing FX meta unchanged when it recorded this decision, so the conversion on the order is not the one that decided it')
     if (byValue !== null && byValue !== regime) {
-      warnings.push({ code: 'adopted_regime_differs', message: `the plugin's account says ${regime} but IMS's own order-date value test (${converted!.toFixed(2)} ${thresholdCurrency}) says ${byValue}; the plugin's decision is adopted` })
+      warnings.push({ code: 'adopted_regime_differs', message: `the plugin's account says ${regime} but IMS's own order-date value test (${isNorway ? `${figureName} ` : ''}${converted!.toFixed(2)} ${thresholdCurrency}) says ${byValue}; the plugin's decision is adopted` })
     }
   } else {
+    if (assessed !== null && !assessed.ok) return refuse('order_figure_unreadable', assessed.reason)
     if (fx === null || converted === null || byValue === null) {
       return refuse('threshold_value_unavailable', `cannot value the goods in ${thresholdCurrency} to apply the ${isNorway ? 'VOEC' : 'IOSS'} threshold: ${input.thresholdFx.state === 'unavailable' ? input.thresholdFx.reason : 'no rate'}`)
     }
@@ -419,15 +523,15 @@ export function resolveEuVatRegime(input: EuVatRegimeInput): EuVatRegimeDecision
     // A line with no gift-card flag counts as goods. If taking the unflagged lines out would change the outcome, the order's regime rests on a fact IMS does not have: refuse.
     const unknownLines = goodsExVoucher.filter((line) => line.voucher === 'unknown')
     if (unknownLines.length > 0) {
-      const withoutUnknown = roundMinor(goodsExVoucher.filter((line) => line.voucher === 'no').reduce((sum, line) => sum.plus(D(line.total)), D(0)).times(D(fx.rate)))
-      if (withoutUnknown.gt(threshold) !== converted.gt(threshold)) {
+      const withoutUnknown = assessImportThreshold(destination, goodsExVoucher.filter((line) => line.voucher === 'no'), fx.rate)
+      if (withoutUnknown.ok && withoutUnknown.over !== converted.gt(threshold)) {
         return refuse('voucher_status_unknown', `${unknownLines.length} goods line(s) carry no gift-card flag and whether they are gift cards decides between ${isNorway ? 'VOEC' : 'IOSS'} and DDP`)
       }
     }
     if (converted.minus(threshold).abs().div(threshold).lte(D(THRESHOLD_WARN_BAND))) {
       warnings.push({
         code: 'threshold_band',
-        message: `goods value ${converted.toFixed(2)} ${thresholdCurrency} is within 5% of the ${threshold.toFixed(0)} threshold: the order-date exchange rate decides whether this is ${isNorway ? 'VOEC' : 'IOSS'} or DDP, and the plugin's live rate may decide differently`,
+        message: `${figureName} ${converted.toFixed(2)} ${thresholdCurrency} is within 5% of the ${threshold.toFixed(0)} threshold: the order-date exchange rate decides whether this is ${isNorway ? 'VOEC' : 'IOSS'} or DDP, and the plugin's live rate may decide differently`,
       })
     }
   }
@@ -470,6 +574,7 @@ export function resolveEuVatRegime(input: EuVatRegimeInput): EuVatRegimeDecision
       destination,
       thresholdCurrency,
       threshold: threshold.toString(),
+      ...(isNorway ? { thresholdBasis: converted !== null || input.pluginThresholdBasis === 'item' ? ('item' as const) : ('order' as const) } : {}),
       intrinsicValue: intrinsic.toString(),
       convertedValue: converted !== null ? converted.toFixed(2) : input.pluginFx.state === 'present' ? input.pluginFx.thresholdValue : null,
       fx: fx === null ? null : { rate: fx.rate, sameCurrency: fx.sameCurrency, asOf: fx.asOf, source: fx.source },

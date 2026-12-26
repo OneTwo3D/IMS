@@ -1,6 +1,6 @@
 'use server'
 
-import { loadPurchaseOrderLineOutstandingQty, requirePoLineOutstandingQty } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { loadPurchaseOrderLineOutstandingQty, requirePoLineOutstandingQty, purchaseOrderLineExpectedQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { db } from '@/lib/db'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { requirePermission } from '@/lib/auth/server'
@@ -93,7 +93,10 @@ export async function getPurchaseProductStats(dateFrom?: string, dateTo?: string
         posByProduct.set(pid, new Set())
       }
       const row = map.get(pid)!
-      row.qtyOrdered += Number(l.qty)
+      // Units closed as never arriving were not bought: neither their quantity, their goods value nor a landed cost.
+      const expected = purchaseOrderLineExpectedQty(l).toNumber()
+      const goodsBase = Number(l.qtyClosedShort) > 0 && Number(l.qty) > 0 ? (Number(l.totalBase) * expected) / Number(l.qty) : Number(l.totalBase)
+      row.qtyOrdered += expected
       row.qtyReceived += Number(l.qtyReceived)
       row.qtyReturned += Number(l.qtyReturned)
       // o3d-27l: Incoming is only the not-yet-received balance of a PO that is still INCOMING
@@ -103,9 +106,9 @@ export async function getPurchaseProductStats(dateFrom?: string, dateTo?: string
       if (incomingStatuses.has(po.status)) {
         row.incomingQty += requirePoLineOutstandingQty(incomingOutstanding, l.id).total.toNumber()
       }
-      row.totalBase += Number(l.totalBase)
+      row.totalBase += goodsBase
       const landed = Number(l.landedUnitCostBase)
-      if (landed > 0) row.landedCostBase += landed * Number(l.qty)
+      if (landed > 0) row.landedCostBase += landed * expected
       row.supplierName = po.supplier.name
       if (!row.createdAt || po.createdAt.toISOString() > row.createdAt) row.createdAt = po.createdAt.toISOString()
       suppliersByProduct.get(pid)!.add(po.supplierId)

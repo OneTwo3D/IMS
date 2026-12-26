@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { handEnteredCreditNotice, returnCreditNotice } from '@/lib/domain/purchasing/return-credit-notice'
+import { returnCreditCheckNotice, returnCreditNotice } from '@/lib/domain/purchasing/return-credit-notice'
 
 const credit = (creditNote: unknown, suppressedReturnCredit = 0, severalBills = false) => returnCreditNotice({ creditNote, suppressedReturnCredit, severalBills })
 
@@ -24,7 +24,7 @@ test('a hand-entered credit note is said: check the draft, and earlier units onl
   assert.doesNotMatch(said({ id: 'c' }, false)!, /returned earlier/)
   assert.match(said(null, true)!, /^Units returned earlier/)
   assert.match(said({ id: 'c' }, true)!, /covers only this return[\s\S]*returned earlier/)
-  assert.equal(handEnteredCreditNotice({ creditNote: { id: 'c' }, suppressedReturnCredit: 0, severalBills: false }), null)
+  assert.equal(returnCreditCheckNotice({ creditNote: { id: 'c' }, suppressedReturnCredit: 0, severalBills: false }), null)
   assert.doesNotMatch(said({ id: 'c' }, true)!, /[0-9£$€]/)
 })
 

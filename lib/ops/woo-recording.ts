@@ -57,7 +57,7 @@ export const KEPT_ORDER_META = new Set([
   '_wclc_tax_component', '_wclc_duty_component', '_wclc_handling_component', '_wclc_eas_fees_folded',
   '_o3d_ioss_status', '_o3d_ioss_reason',
   // What the EU IOSS / VOEC / DDP treatment reads: the plugin's VAT account and conversion record, and the EU VAT record's total.
-  '_o3d_ioss_vat_account', '_o3d_ioss_fx_rate', '_o3d_ioss_fx_pair', '_o3d_ioss_threshold_value', 'vat_compliance_vat_paid',
+  '_o3d_ioss_vat_account', '_o3d_ioss_fx_rate', '_o3d_ioss_fx_pair', '_o3d_ioss_threshold_value', '_o3d_ioss_threshold_basis', 'vat_compliance_vat_paid',
   'is_vat_exempt', 'is_gift',
   // What the gateway paid out, and in which currency: the paid total of an order whose stored VAT was later re-rounded.
   '_paypal_fee', '_paypal_net', '_paypal_currency', '_stripe_fee', '_stripe_net', '_stripe_currency',
@@ -162,6 +162,7 @@ function keptMetaValue(key: string, value: unknown): Json {
       : key === '_o3d_ioss_status' ? matching(value, /^[a-z_-]{1,32}$/)
         : key === '_o3d_ioss_vat_account' ? VAT_ACCOUNT_SHAPE.test(String(value).trim()) && (typeof value === 'string' || typeof value === 'number')
           : key === '_paypal_currency' || key === '_stripe_currency' ? matching(value, CURRENCY_SHAPE)
+          : key === '_o3d_ioss_threshold_basis' ? value === 'item'
           : key === '_o3d_ioss_fx_pair' ? typeof value === 'string' && FX_PAIR_SHAPE.test(value.trim())
             : key === '_o3d_is_voucher_for' ? (typeof value === 'number' || typeof value === 'string') && /^\d{1,7}$/.test(String(value))
               : isDecimal(value)

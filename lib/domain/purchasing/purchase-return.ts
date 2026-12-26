@@ -21,7 +21,7 @@ import { buildReplacementValueRows, type ReplacementReturnLine } from '@/lib/dom
 import { buildStockMovementValueFieldsFromConsumed } from '@/lib/domain/inventory/stock-movement-value'
 import { addMoney, multiplyMoney, roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import { creditedUnitsOfLine, orderCreditUnits, parseReturnedUnits } from '@/lib/domain/purchasing/credited-units'
-import { handEnteredCreditNotice } from '@/lib/domain/purchasing/return-credit-notice'
+import { returnCreditCheckNotice } from '@/lib/domain/purchasing/return-credit-notice'
 import { supplierCreditCeilingForeign } from '@/lib/domain/purchasing/supplier-credit-cap'
 import {
   billCreditRate,
@@ -668,6 +668,24 @@ export async function runPurchaseReturnStockFollowUps(
   }
 }
 
+/** A repeat of a page return: the first attempt may have stopped between its commit and its stock work. Never throws. */
+export async function repeatPurchaseReturnStockFollowUps(client: Pick<Prisma.TransactionClient, 'purchaseReturn'>, idempotencyKey: string): Promise<void> {
+  try {
+    const stored = await client.purchaseReturn.findUnique({
+      where: { idempotencyKey },
+      select: { id: true, reference: true, lines: { select: { warehouseId: true, poLine: { select: { productId: true } } } } },
+    })
+    if (!stored) return
+    await runPurchaseReturnStockFollowUps({
+      returnId: stored.id,
+      reference: stored.reference ?? '',
+      pairs: stored.lines.flatMap((line) => (line.warehouseId ? [{ productId: line.poLine.productId, warehouseId: line.warehouseId }] : [])),
+    })
+  } catch (error) {
+    console.error(error)
+  }
+}
+
 /** What finance must be told after the commit about the bills a return (or its conversion to a credit) leaves over-billed. */
 export async function logReturnCreditWarnings(po: { id: string; reference: string; currency: string }, booked: ReturnCreditResult): Promise<void> {
   const id = po.id
@@ -685,8 +703,10 @@ export async function logReturnCreditWarnings(po: { id: string; reference: strin
         tag: 'purchase',
         level: creditNote ? 'INFO' : 'WARNING',
         description: creditNote
-          ? withLedgerCheck(`Return on PO ${po.reference} leaves ${overBilling.totalOverBilledQty} unit(s) billed but not kept — a DRAFT supplier credit note of ${po.currency} ${creditNote.amountForeign.toFixed(2)} was created for review. Post it to credit the supplier bill.`)
-          : `Return on PO ${po.reference} leaves ${overBilling.totalOverBilledQty} unit(s) billed but not kept — ${overBilling.totalOverBilledValueBase} over-billed (base currency) across ${overBilling.bills.length} bill(s). Raise a supplier credit.`,
+          ? withLedgerCheck(`Return on PO ${po.reference} leaves ${overBilling.totalOverBilledQty} returned unit(s) still billed — a DRAFT supplier credit note of ${po.currency} ${creditNote.amountForeign.toFixed(2)} was created for review. Post it to credit the supplier bill.`)
+          : booked.earlierCreditCounted
+            ? withLedgerCheck(`Return on PO ${po.reference} leaves ${overBilling.totalOverBilledQty} returned unit(s) still billed. Check the supplier credit notes before raising a credit by hand: an earlier return credit does not say which units it covers and may already pay for these.`)
+            : `Return on PO ${po.reference} leaves ${overBilling.totalOverBilledQty} returned unit(s) still billed — ${overBilling.totalOverBilledValueBase} over-billed (base currency) across ${overBilling.bills.length} bill(s). Raise a supplier credit.`,
         metadata: {
           reference: po.reference,
           totalOverBilledQty: overBilling.totalOverBilledQty,
@@ -705,15 +725,15 @@ export async function logReturnCreditWarnings(po: { id: string; reference: strin
     // it silently vanishing — treat the latest warning as the running figure,
     // not additive across repeated returns. Threshold at 1 cent so sub-cent
     // rounding noise can't warn (and the toFixed(2) figure is meaningful).
-    const handNote = handEnteredCreditNotice(booked)
-    if (handNote) {
+    const checkNote = returnCreditCheckNotice(booked)
+    if (checkNote) {
       await logActivity({
         entityType: 'PURCHASE_ORDER',
         entityId: id,
-        action: 'return_credit_check_hand_entered',
+        action: booked.handEnteredCredit ? 'return_credit_check_hand_entered' : 'return_credit_check_earlier',
         tag: 'purchase',
         level: 'WARNING',
-        description: `Return on PO ${po.reference}: ${handNote}`,
+        description: `Return on PO ${po.reference}: ${checkNote}`,
         metadata: { reference: po.reference, ...(creditNote ? { draftCreditNoteId: creditNote.id } : {}), earlierUnitsUnpaid: booked.earlierUnitsUnpaid },
       })
     }

@@ -37,7 +37,7 @@ async function seedOrder(db: Awaited<ReturnType<typeof setup>>['db']): Promise<s
 
 function input(goods: string, over: Partial<EuVatRegimeInput> = {}): EuVatRegimeInput {
   return {
-    unreadable: [], mode: 'decide', pluginFx: { state: 'absent' }, pluginFxConflict: false,
+    unreadable: [], mode: 'decide', pluginThresholdBasis: 'absent', pluginFx: { state: 'absent' }, pluginFxConflict: false,
     shippingCountry: 'DE', billingCountry: 'DE', currency: 'EUR', goodsLines: [{ total: goods, voucher: 'no' }],
     rates: [{ wooRateId: 216, tax: '19.00', mapping: { state: 'mapped', imsRateId: 'r', name: 'DE VAT', active: true, countryCode: 'DE', rate: '0.19', reportingCategory: 'IOSS', schemePostingTaxType: 'TAX131' } }],
     orderTax: '19.00', vatExempt: 'no', vatRecord: { state: 'absent' }, eas: { state: 'absent' },

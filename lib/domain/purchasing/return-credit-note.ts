@@ -100,7 +100,7 @@ export type ReturnCreditNoteComputation = {
   severalBills?: boolean
   /** With a hand-entered credit note on the order: units returned earlier that no return credit records, so may still be owed. */
   earlierUnitsUnpaid?: boolean
-  /** With a hand-entered credit note: an earlier return credit that records no units made this draft smaller, or left none. */
+  /** An earlier return credit that records no units made this draft smaller than the current return alone, or left none. */
   earlierCreditCounted?: boolean
 }
 
@@ -278,6 +278,18 @@ export function computeReturnCreditNoteDraft(input: {
       incremental = room
       report.earlierCreditCounted = true
     }
+  }
+  // The same in the calculation in money: the earlier return credits come off the whole owed value, so one that paid too much for what it
+  // was raised for (or for these very units) leaves less than this return alone.
+  if (!moneyIsUnits && input.coveredUnits === null && input.currentReturnUnits) {
+    let thisReturn = toDecimal(0)
+    for (const l of chosen) {
+      const returned = toDecimal(input.currentReturnUnits.get(l.poLineId) ?? 0)
+      const owed = owedUnits(l)
+      const units = returned.gt(owed) ? owed : returned
+      if (units.gt(0)) thisReturn = addMoney(thisReturn, multiplyMoney(multiplyMoney(units, l.avgNetUnitForeign), grossUpRatio))
+    }
+    if (subtractMoney(thisReturn, incremental).gte(0.01)) report.earlierCreditCounted = true
   }
   if (paysOffBill) incremental = subtractMoney(grossTotal, targetBill.alreadyReturnCreditedForeign)
   if (incremental.lte(EPSILON)) return { draft: null, suppressedForeign: 0, ...report }
