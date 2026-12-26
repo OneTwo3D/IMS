@@ -186,9 +186,7 @@ export type PoShortClosingRow = {
   draftCredits: number
   /** A note a person entered is linked to some of the units. */
   noteByHand: boolean
-  /** Some billed units have no credit note, so one can be linked or drafted. */
-  linkable: boolean
-  /** Of those, at least one that a credit note is still expected for. */
+  /** Some billed units have no credit note and one is still expected. */
   waitingForNote: boolean
   /** Bills whose billed units have no credit note and none can be drafted, and why. */
   notDrafted: Array<{ billNumber: string; why: 'covered' | 'no_value' }>
@@ -298,7 +296,6 @@ export async function getPoShortClosingView(poId: string): Promise<PoShortClosin
         // Drafts that undo deletes: a note a person entered is kept.
         draftCredits: closing.bills.filter((piece) => piece.creditNote?.status === 'DRAFT' && !piece.creditNoteByHand).length,
         noteByHand: closing.bills.some((piece) => piece.creditNoteByHand && piece.creditNote),
-        linkable: closing.resolution === 'SUPPLIER_REFUND' && closing.bills.some((piece) => !piece.creditNote),
         ...uncredited(closing, order?.currency ?? ''),
         canUndo: reopens && latest.get(closing.poLineId) === closing.id && !notes.includes('POSTED'),
       }

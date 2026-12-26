@@ -604,7 +604,6 @@ export async function closePoLineShortInTx(tx: Prisma.TransactionClient, input: 
   }
 
   if (links.length > 0) {
-    if (!billedQty.gt(0)) throw new PoShortClosingRefusal('None of these units were billed, so no credit note belongs to them.')
     await tx.poShortCreditRequest.create({
       data: { requestId: input.requestId, kind: 'short_closing', fingerprint: closingLinkFingerprint(links), createdById: input.userId },
     })

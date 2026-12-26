@@ -78,7 +78,7 @@ export function ClosedUnitsNotes({ rows, canUndo, onUndo, onLink }: {
       {rows.map((row) => (
         <p key={row.id} className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground" data-testid="po-line-closed-units">
           <span>{closedText(row)}</span>
-          {canUndo && row.waitingForNote && (
+          {canUndo && (row.waitingForNote || row.notDrafted.some((bill) => bill.why === 'covered')) && (
             <button type="button" className="font-medium text-foreground underline underline-offset-2" onClick={() => onLink(row)}>Link or draft credit note</button>
           )}
           {canUndo && row.canUndo && (
