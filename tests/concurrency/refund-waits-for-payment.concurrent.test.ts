@@ -376,6 +376,32 @@ test('settleRefund refuses what it cannot record and changes nothing', { skip, t
   })
 })
 
+test('a different amount that is refused leaves the refund as it was, and a second try is refused again', { skip, timeout: 300_000 }, async () => {
+  await withOrder({}, async (w) => {
+    await w.batch()
+    const id = await w.request(2)
+    // An earlier reversal journal that cannot be read: how much revenue is still open is then unknown.
+    const unreadable = await w.db.accountingSyncLog.create({
+      data: { connector: 'xero', type: 'UNEARNED_REV_REVERSAL', status: 'SYNCED', referenceType: 'SalesOrder', referenceId: w.s.orderId, payload: { narration: 'no lines' } },
+      select: { id: true },
+    })
+    const before = JSON.stringify(await w.row(id))
+    for (const attempt of [1, 2]) {
+      const result = await w.settleRefund(id, 'BY_HAND', 15, w.today())
+      assert.equal(result.ok, false, `attempt ${attempt}`)
+      assert.match(result.ok ? '' : result.error, /cannot be worked out/)
+      assert.equal(JSON.stringify(await w.row(id)), before, `attempt ${attempt} changed nothing`)
+      assert.equal(await w.creditNotes(), 0)
+      assert.equal((await w.revenueRows(id)).length, 0)
+    }
+    await w.db.accountingSyncLog.delete({ where: { id: unreadable.id } })
+    await w.settle(id, 15)
+    assert.equal(Number((await w.row(id)).totalForeign), 15)
+    assert.equal((await w.books()).unearned, -25)
+    await w.cleanRefunds()
+  })
+})
+
 test('every way out leaves a waiting refund alone, and works once it is paid', { skip, timeout: 300_000 }, async () => {
   await withOrder({}, async (w) => {
     const { db, s } = w
