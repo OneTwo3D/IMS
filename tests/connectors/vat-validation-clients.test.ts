@@ -70,7 +70,8 @@ test('VIES: a fault of the service or of a member state is unavailable, with a c
 })
 
 test('VIES: a timeout, a 5xx, a redirect, no connection and an unreadable reply are unavailable', async () => {
-  assert.deepEqual(await vies(hangs, 20), { state: 'unavailable', code: 'timeout' })
+  // A code of its own: VIES waits on the member state, so a slow one is not VIES being down.
+  assert.deepEqual(await vies(hangs, 20), { state: 'unavailable', code: 'vies_timeout' })
   assert.deepEqual(await vies(failing(new Error('VIES answered with a redirect')), 20), { state: 'unavailable', code: 'unreachable' })
   assert.deepEqual(await vies(service(503, '<html>down</html>').fetchImpl), { state: 'unavailable', code: 'http_503' })
   assert.deepEqual(await vies(service(429, '').fetchImpl), { state: 'unavailable', code: 'http_429' })
@@ -120,7 +121,7 @@ test('EOS: a fault, a timeout, a 5xx and an unreadable reply are unavailable', a
 
 test('the limit of a call covers the body too', async () => {
   const slowBody: typeof connectorFetch = async () => new Response(new ReadableStream({ pull: () => new Promise<void>(() => {}) }), { status: 200 })
-  assert.deepEqual(await vies(slowBody, 20), { state: 'unavailable', code: 'timeout' })
+  assert.deepEqual(await vies(slowBody, 20), { state: 'unavailable', code: 'vies_timeout' })
   assert.deepEqual(await eos(slowBody, 'DE000000000000000', 20), { state: 'unavailable', code: 'timeout' })
 })
 

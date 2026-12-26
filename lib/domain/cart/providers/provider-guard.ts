@@ -11,7 +11,7 @@ import type { ProviderResult } from '../quote/types'
  * - A request that was sent and failed is not sent again for 120 seconds; the same failure is answered. At most 500, the oldest goes first. (The
  *   number checks keep their own memory of a failure and take 0 here.)
  * - After 3 failures in a row that say the service is unwell, or refuses our key or quota, it is left alone for 60 seconds (`provider_paused`), then one request is let through.
- * - A call that has not answered after 75 seconds is given up as `timeout`, so that it holds neither its request nor the one let through.
+ * - A call that has not answered after 75 seconds is given up as `timeout` (`vies_timeout` for VIES), so that it holds neither its request nor the one let through.
  * - A success is not kept. An age below zero (a clock set back) counts as over.
  *
  * It holds hashes and failure codes only, and logs one line when a pause begins and one when it ends.
@@ -58,6 +58,7 @@ export const FAILURE_CODES: Readonly<Record<string, FailureKind>> = {
   vies_ms_unavailable: 'request',
   vies_ms_busy: 'request',
   vies_ms_timeout: 'request',
+  vies_timeout: 'request', // our own limit on a VIES call, mostly a slow member state
   vies_fault: 'request',
   eos_fault: 'request',
 }
@@ -107,7 +108,7 @@ export class ProviderGuard {
         asked = true
         return atMost((async () => call())(), CALL_LIMIT_MS).catch((error: unknown) => {
           if (!(error instanceof TooSlow)) throw error
-          return { ok: false as const, code: 'timeout' }
+          return { ok: false as const, code: this.provider === 'vies' ? 'vies_timeout' : 'timeout' }
         })
       })()
       this.underWay.set(key, flight)

@@ -21,12 +21,10 @@ import type { BusinessIdValidator } from './types'
 /** As it is checked and sent: without spaces, dots and dashes, in upper case. */
 const tidy = (number: string | null) => (number ?? '').replace(/[\s.\p{Pd}]/gu, '').toUpperCase()
 
-// Greece is `GR` as a country and `EL` in EU numbers.
-const isEuPrefix = (prefix: string) => prefix === 'EL' || EU27.has(prefix)
-
+/** Greece is `GR` in an EORI, as it is as a country, and `EL` in a VAT number. A typed `EL` EORI is that `GR` number: asked, remembered and returned so. */
 function eoriToCheck(given: string | null): string | null {
-  const eori = tidy(given)
-  return /^[A-Z]{2}[A-Z0-9]{1,15}$/.test(eori) && isEuPrefix(eori.slice(0, 2)) ? eori : null
+  const eori = tidy(given).replace(/^EL/, 'GR')
+  return /^[A-Z]{2}[A-Z0-9]{1,15}$/.test(eori) && EU27.has(eori.slice(0, 2)) ? eori : null
 }
 
 /** VIES's own general pattern after the country; no rules of one country. */
@@ -34,12 +32,12 @@ function vatToCheck(given: string | null): { countryCode: string; vatNumber: str
   const number = tidy(given)
   const countryCode = number.startsWith('GR') ? 'EL' : number.slice(0, 2)
   const vatNumber = number.slice(2)
-  return isEuPrefix(countryCode) && /^[0-9A-Z+*]{2,12}$/.test(vatNumber) ? { countryCode, vatNumber } : null
+  return (countryCode === 'EL' || EU27.has(countryCode)) && /^[0-9A-Z+*]{2,12}$/.test(vatNumber) ? { countryCode, vatNumber } : null
 }
 
-export type BusinessIdSeams = Pick<AskDeps, 'fetchImpl'> & { now?: () => number }
+export type BusinessIdSeams = Pick<AskDeps, 'fetchImpl' | 'timeoutMs'> & { now?: () => number }
 
-export function liveBusinessIdValidator({ fetchImpl, now = Date.now }: BusinessIdSeams = {}): BusinessIdValidator {
+export function liveBusinessIdValidator({ fetchImpl, timeoutMs, now = Date.now }: BusinessIdSeams = {}): BusinessIdValidator {
   /** One answer for a number: the remembered one, or one call that all who ask at once share, behind the guard of its service. */
   const ask = (service: 'eos' | 'vies', number: string, call: () => Promise<NumberCheck>): Promise<NumberCheck> => {
     const state = shopState()
@@ -61,12 +59,12 @@ export function liveBusinessIdValidator({ fetchImpl, now = Date.now }: BusinessI
   return {
     async check({ vatNumber, eori }): Promise<BusinessIdFact> {
       const byEori = eoriToCheck(eori)
-      const eoriCheck = byEori === null ? null : await ask('eos', byEori, () => checkEosEori(byEori, { fetchImpl }))
+      const eoriCheck = byEori === null ? null : await ask('eos', byEori, () => checkEosEori(byEori, { fetchImpl, timeoutMs }))
       if (byEori !== null && eoriCheck?.state === 'valid') return { state: 'valid', identifier: { kind: 'eori', value: byEori } }
 
       const vat = vatToCheck(vatNumber)
       const full = vat === null ? '' : vat.countryCode + vat.vatNumber
-      const vatCheck = vat === null ? null : await ask('vies', full, () => checkViesVatNumber(vat, { fetchImpl }))
+      const vatCheck = vat === null ? null : await ask('vies', full, () => checkViesVatNumber(vat, { fetchImpl, timeoutMs }))
       if (vatCheck?.state === 'valid') return { state: 'valid', identifier: { kind: 'vat_number', value: full } }
 
       if (byEori !== null && eoriCheck?.state === 'unavailable') return { state: 'unverified', identifier: { kind: 'eori', value: byEori } }

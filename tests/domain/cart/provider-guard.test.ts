@@ -15,7 +15,7 @@ test.beforeEach(() => { lines.length = 0 })
 // Every code the providers and their clients can answer (calcurates-shipping.ts, rates-client.ts, dutify-duty.ts, landed-cost-client.ts and the
 // number checks of lib/connectors/vat-validation).
 const VAT_CHECK_UNWELL = ['vies_service_unavailable', 'vies_global_busy']
-const VAT_CHECK_REQUEST = ['vies_ms_unavailable', 'vies_ms_busy', 'vies_ms_timeout', 'vies_fault', 'eos_fault']
+const VAT_CHECK_REQUEST = ['vies_ms_unavailable', 'vies_ms_busy', 'vies_ms_timeout', 'vies_timeout', 'vies_fault', 'eos_fault']
 const NOT_SENT = ['unconfigured', 'budget_spent', 'calcurates_no_address', 'calcurates_bad_line', 'calcurates_weight_missing', 'product_terms_unknown', 'dutify_bad_request', 'provider_paused']
 const UNWELL = ['timeout', 'unreachable', 'dutify_network', 'dutify_rate_limited', 'dutify_auth', 'dutify_quota', 'http_401', 'http_402', 'http_403', 'dutify_http_401', 'dutify_http_402', 'dutify_http_403', 'http_429', 'http_500', 'http_502', 'http_503', 'dutify_http_500', 'dutify_http_504', ...VAT_CHECK_UNWELL]
 const REQUEST = ['unreadable', 'calcurates_unreadable', 'dutify_unreadable', 'provider_threw', 'http_400', 'http_404', 'http_405', 'http_302', 'dutify_http_422', ...VAT_CHECK_REQUEST, 'something_new']
@@ -51,7 +51,7 @@ type Answer = ProviderResult<string>
 const good: Answer = { ok: true, value: 'v' }
 const bad = (code: string): Answer => ({ ok: false, reason: 'error', code })
 
-function setup(name: 'shipping' | 'duty' = 'duty') {
+function setup(name: 'shipping' | 'duty' | 'vies' = 'duty') {
   const guard = new ProviderGuard(name)
   const clock = { at: 0 }
   const sent: string[] = []
@@ -240,6 +240,17 @@ test('a call that never settles is given up at the limit, as a timeout of the se
   assert.deepEqual(s.sent, ['a'])
   s.clock.at = 120_000
   assert.equal(await s.code('a'), 'ok', 'the key was let go')
+})
+
+test('the limit gives a VIES call up with the code that is not counted', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const s = setup('vies')
+  const asked = ['a', 'b', 'c'].map((key) => s.ask(key, never()))
+  await tick()
+  t.mock.timers.tick(CALL_LIMIT_MS)
+  assert.deepEqual(await Promise.all(asked), Array.from({ length: 3 }, () => ({ ok: false, code: 'vies_timeout' })))
+  assert.equal(await s.code('d'), 'ok', 'not paused')
+  assert.deepEqual(lines, [])
 })
 
 test('a probe that never settles frees its slot at the limit and the 60 seconds start again', async (t) => {

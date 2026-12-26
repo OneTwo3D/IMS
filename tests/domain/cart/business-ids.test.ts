@@ -103,7 +103,7 @@ test('spaces, dots and dashes are removed and letters raised before a number is 
   assert.deepEqual(w.calls, [`eos ${EORI}`, 'vies FR 00000000002'])
 })
 
-test('Greece is sent to VIES as EL, whichever it was given as; an EORI is sent as it is', async () => {
+test('Greece is EL in a VAT number and GR in an EORI, whichever it was given as', async () => {
   for (const given of ['GR000000003', 'EL000000003']) {
     resetShopStateForTests()
     const w = world()
@@ -112,9 +112,37 @@ test('Greece is sent to VIES as EL, whichever it was given as; an EORI is sent a
   }
   for (const given of ['GR000000003', 'EL000000003']) {
     const w = world()
-    assert.deepEqual(await w.check(given, null, 'GR'), { state: 'valid', identifier: { kind: 'eori', value: given } })
-    assert.deepEqual(w.calls, [`eos ${given}`])
+    resetShopStateForTests()
+    assert.deepEqual(await w.check(given, null, 'GR'), { state: 'valid', identifier: { kind: 'eori', value: 'GR000000003' } })
+    assert.deepEqual(w.calls, ['eos GR000000003'])
   }
+  resetShopStateForTests()
+  const both = world()
+  await both.check('el 000000003', null, 'GR')
+  await both.check('GR000000003', null, 'GR')
+  assert.deepEqual(both.calls, ['eos GR000000003'], 'one number, remembered once')
+  resetShopStateForTests()
+  const down = world({ eos: 'unreachable' })
+  assert.deepEqual(await down.check('EL000000003', null, 'GR'), { state: 'unverified', identifier: { kind: 'eori', value: 'GR000000003' } })
+})
+
+test('slow numbers of one member state do not switch VIES off for a number of another', async () => {
+  const calls: string[] = []
+  const validator = liveBusinessIdValidator({
+    timeoutMs: 20,
+    fetchImpl: (_url, init) => {
+      const { countryCode, vatNumber } = JSON.parse(String(init?.body)) as { countryCode: string; vatNumber: string }
+      calls.push(countryCode + vatNumber)
+      return countryCode === 'DE' ? new Promise<Response>(() => {}) : Promise.resolve(new Response(JSON.stringify({ valid: true }), { status: 200 }))
+    },
+  })
+  const check = (vatNumber: string) => validator.check({ eori: null, vatNumber, country: 'DE' })
+  for (const n of [1, 2, 3]) assert.deepEqual(await check(`DE00000000${n}`), UNAVAILABLE)
+  assert.deepEqual(await check('NL000000000B01'), { state: 'valid', identifier: { kind: 'vat_number', value: 'NL000000000B01' } })
+  assert.equal(calls.length, 4)
+  // The slow number itself is remembered for its 30 seconds.
+  await check('DE000000001')
+  assert.equal(calls.length, 4)
 })
 
 test('a number with a bad format is invalid without a call', async () => {

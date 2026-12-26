@@ -35,7 +35,8 @@ export async function checkViesVatNumber(number: { countryCode: string; vatNumbe
     headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
     body: JSON.stringify({ countryCode: number.countryCode, vatNumber: number.vatNumber }),
   }, deps)
-  if (!reply.ok) return unavailable(reply.code)
+  // VIES waits on the member state, so our own limit is mostly one slow country: a code of its own, which is not counted against VIES.
+  if (!reply.ok) return unavailable(reply.code === 'timeout' ? 'vies_timeout' : reply.code)
   const failedStatus = reply.status === 200 ? null : unavailable(`http_${reply.status}`)
   let body: unknown
   try {
