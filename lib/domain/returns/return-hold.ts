@@ -7,7 +7,8 @@
  * left already (return-dispatch.ts). A confirmed stop does not lift it: the order still asks for those units.
  *
  * The order is moved to ON_HOLD only from a status in which it could ship, and is moved back only by the case that put it
- * there, only when no hold of any kind is left. Nothing here calls the storefront or the warehouse: the push sweep sees
+ * there, only when no hold of any kind is left. An order that was on hold already is released only
+ * when that hold is known to have been for its payment, and the payment is in. Nothing here calls the storefront or the warehouse: the push sweep sees
  * the order on hold and pulls it back by its own rules.
  *
  * Called by `restageReturnCase` (stage.ts) before the stage is derived; the caller holds the order lock.
@@ -16,6 +17,9 @@ import type { Prisma, SalesOrderStatus } from '@/app/generated/prisma/client'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { coverOf, orderRoom, type OrderRoomRow } from '@/lib/domain/returns/case-cover'
 import { markWmsScopeDirtyInTx } from '@/lib/domain/wms/scope-dirty'
+import { getSalesOrderReference } from '@/lib/sales-order-display'
+import { claimAndQueueConfirmationOnReleaseInTx } from '@/lib/storefront-customer-email'
+import { STOREFRONT_CONFIRMATION_KIND } from '@/lib/domain/storefront-customer-email/constants'
 
 type Tx = Prisma.TransactionClient
 
@@ -49,6 +53,39 @@ function needsHold(row: HoldFacts, neverShips: ReadonlySet<string>): boolean {
   })
 }
 
+async function claimConfirmation(tx: Tx, orderId: string, paidAt: Date): Promise<void> {
+  const claim = await claimAndQueueConfirmationOnReleaseInTx(tx, orderId, { releasedAt: paidAt })
+  if (!claim.queued) return
+  // Recorded here, in the same transaction: there is no step after the commit on this path.
+  await tx.activityLog.create({
+    data: {
+      entityType: 'SALES_ORDER', entityId: orderId, action: 'storefront_customer_email_queued', tag: 'sales', level: 'INFO',
+      description: 'Queued the order confirmation e-mail when the return case released its hold',
+      metadata: { kind: STOREFRONT_CONFIRMATION_KIND },
+    },
+  })
+}
+
+/**
+ * Whether an order that was on hold before a case took it over was waiting for its payment. Only on positive evidence written with the hold
+ * itself (`holdAwaitsPaymentSince`: the storefront import; any later change of status clears it). No evidence means no: it stays on hold.
+ */
+async function holdAwaitedPayment(tx: Tx, orderId: string): Promise<boolean> {
+  const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { holdAwaitsPaymentSince: true } })
+  return order.holdAwaitsPaymentSince !== null
+}
+
+async function warnLeftOnHold(tx: Tx, orderId: string, caseId: string): Promise<void> {
+  const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { id: true, orderNumber: true, externalOrderNumber: true } })
+  await tx.activityLog.create({
+    data: {
+      entityType: 'SALES_ORDER', entityId: orderId, action: 'return_hold_left_on_hold', tag: 'sales', level: 'WARNING',
+      description: `Order ${getSalesOrderReference(order)} was on hold before the return case and is now paid: check it and release it.`,
+      metadata: { returnCaseId: caseId },
+    },
+  })
+}
+
 /** Set or release the case's hold to match its facts. Returns true when it released one. */
 export async function syncReturnHold(tx: Tx, row: HoldFacts, neverShips: ReadonlySet<string>, now: Date): Promise<boolean> {
   const needed = needsHold(row, neverShips)
@@ -63,10 +100,10 @@ export async function syncReturnHold(tx: Tx, row: HoldFacts, neverShips: Readonl
   if (needed) {
     if (holding && order.returnHoldAt !== null) return false
     const move = HOLDABLE.has(order.status)
-    // ON_HOLD already, with no payment and no case holding it: it waits for its payment (a bank transfer imported as on hold). The
-    // payment cannot move it while this case holds it, so the release has to.
-    const awaitingPayment = order.status === 'ON_HOLD' && order.paidAt === null && order.returnHoldAt === null
-    await tx.returnCase.update({ where: { id: row.id }, data: { holdSetAt: now, holdReleasedAt: null, statusBeforeHold: move || awaitingPayment ? order.status : null } })
+    // ON_HOLD already, with no case holding it: remembered, so the release can judge whether that hold was for a payment that is
+    // in by then (a bank transfer imported as on hold, paid before or while the case holds it).
+    const heldAlready = order.status === 'ON_HOLD' && order.returnHoldAt === null
+    await tx.returnCase.update({ where: { id: row.id }, data: { holdSetAt: now, holdReleasedAt: null, statusBeforeHold: move || heldAlready ? order.status : null } })
     await tx.salesOrder.update({
       where: { id: row.orderId },
       data: { returnHoldAt: order.returnHoldAt ?? now, ...(move ? { status: 'ON_HOLD' as const } : {}) },
@@ -93,10 +130,21 @@ export async function syncReturnHold(tx: Tx, row: HoldFacts, neverShips: Readonl
   const before = mine.statusBeforeHold as SalesOrderStatus | null
   // A withdrawal hold placed meanwhile keeps the order where it is: a person releases that one.
   const restore = before !== null && order.status === 'ON_HOLD' && order.withdrawalHoldAt === null && order.withdrawalApprovedAt === null
+  let status = before
+  if (restore && order.paidAt) {
+    if (before === 'PENDING_PAYMENT') status = 'PROCESSING'
+    // On hold before the case, and paid since: released only when that hold was for the payment. A person's hold stays a person's.
+    else if (before === 'ON_HOLD') {
+      if (await holdAwaitedPayment(tx, row.orderId)) status = 'PROCESSING'
+      else await warnLeftOnHold(tx, row.orderId, row.id)
+    }
+  }
   await tx.salesOrder.update({
     where: { id: row.orderId },
-    data: { returnHoldAt: null, ...(restore ? { status: (before === 'PENDING_PAYMENT' || before === 'ON_HOLD') && order.paidAt ? 'PROCESSING' : before } : {}) },
+    data: { returnHoldAt: null, ...(restore ? { status: status! } : {}) },
   })
+  // Released into a status it can be despatched from, and paid: the order confirmation a held import owes its customer, claimed with the move.
+  if (restore && order.paidAt && status !== 'ON_HOLD' && status !== 'PENDING_PAYMENT') await claimConfirmation(tx, row.orderId, order.paidAt)
   await markWmsScopeDirtyInTx(tx, row.orderId)
   return true
 }

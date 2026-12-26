@@ -4249,6 +4249,8 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
           status: lifecycleStatus,
           // Imported held: the release-time confirmation e-mail is claimable once (consumed by the first move to a despatch-pending status).
           ...(lifecycleStatus === 'PENDING_PAYMENT' || lifecycleStatus === 'ON_HOLD' ? { confirmationOnReleasePendingAt: new Date() } : {}),
+          // Imported on hold, unpaid, by bank transfer or cheque: the hold is for the payment (read by the return case hold).
+          ...(lifecycleStatus === 'ON_HOLD' && !wcOrder.date_paid_gmt && ['bacs', 'cheque'].includes(wcOrder.payment_method) ? { holdAwaitsPaymentSince: new Date() } : {}),
           // The invoice this import will queue is OWED from the moment the order commits, and stays owed until the enqueue or the park records it (same predicate as the enqueue below).
           ...(imsStatus === 'PROCESSING' && !options.skipAccounting ? { salesInvoiceOwedAt: new Date() } : {}),
           refundStatus: importRefundDisposition,

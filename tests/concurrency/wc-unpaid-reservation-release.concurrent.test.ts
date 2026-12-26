@@ -564,3 +564,22 @@ test('[unpaid-release] a person allocating an unpaid, storefront-linked, never-p
   assert.equal((await deallocateOrder(f.orderId)).success, true)
   assert.equal((await f.order()).reservationKeptByOperatorAt, null, 'a person deallocating revokes it')
 })
+
+test('[hold evidence] only an unpaid bank-transfer order imported on hold is marked as held for its payment, and any change of status clears the mark', { skip }, async (t) => {
+  const f = await fixture(t)
+  f.store.order = f.wcPayload({ status: 'on-hold' })
+  const id = await f.deliver({ status: 'on-hold' })
+  const imported = await f.order()
+  assert.deepEqual([imported.status, imported.holdAwaitsPaymentSince !== null], ['ON_HOLD', true])
+  // A write that leaves the status alone keeps it; released and held again, it is gone.
+  await f.db.salesOrder.update({ where: { id }, data: { status: 'ON_HOLD', paymentMethodTitle: 'x' } })
+  assert.notEqual((await f.order()).holdAwaitsPaymentSince, null)
+  await f.db.salesOrder.update({ where: { id }, data: { status: 'PENDING_PAYMENT' } })
+  await f.db.salesOrder.update({ where: { id }, data: { status: 'ON_HOLD' } })
+  assert.equal((await f.order()).holdAwaitsPaymentSince, null)
+
+  const paid = await fixture(t)
+  paid.store.order = paid.wcPayload({ status: 'on-hold', paidAt: CREATED })
+  await paid.deliver({ status: 'on-hold', paidAt: CREATED })
+  assert.equal((await paid.order()).holdAwaitsPaymentSince, null)
+})
