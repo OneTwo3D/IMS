@@ -3088,6 +3088,8 @@ model SalesOrderRefund {
   settledAt       DateTime?  @map("settled_at")
   /// The payment reference typed when the money was paid back by hand.
   settlementReference String? @map("settlement_reference")
+  /// Parts of return cases that a refund made outside them gave back (lib/domain/returns/case-cover.ts): ids, units and money.
+  returnCaseCover Json? @map("return_case_cover")
   /// Which route paid: WOOCOMMERCE, PROVIDER, BY_HAND or STORE_CREDIT.
   settledBy       String?    @map("settled_by")
   /// The entries of a refund that waits, and the order marks as they were before it (lib/domain/sales/refund-settlement.ts). NULL: the refund never waited.

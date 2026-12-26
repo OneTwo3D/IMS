@@ -8,6 +8,7 @@
 import type { Prisma, ReturnCaseOutcome, ReturnCaseSource, ReturnCaseStage, ReturnCaseRoute } from '@/app/generated/prisma/client'
 import { NEVER_SHIPS_LINE } from '@/lib/domain/accounting/no-shipment-release'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { coverOf, orderRoom, ORDER_ROOM_SELECT } from '@/lib/domain/returns/case-cover'
 import { readRefundPayment } from '@/lib/domain/returns/refund-payment'
 import { syncReturnHold } from '@/lib/domain/returns/return-hold'
 
@@ -24,6 +25,10 @@ export type StageLineFacts = {
   payBeforeGoods: boolean
   /** Agreed at 0, or a line that cost nothing: no money is ever owed for it. */
   nothingToPay: boolean
+  /** Units of the order line that no refund has taken (case-cover.ts). Absent: not limited. */
+  unitsLeft?: Decimal
+  /** False: no money is left on the order line or the order. */
+  moneyLeft?: boolean
 }
 
 export type StageFacts = {
@@ -47,12 +52,14 @@ export type DerivedStage = { stage: ReturnCaseStage; outcome: ReturnCaseOutcome 
 
 const ZERO = toDecimal(0)
 const atLeastZero = (value: Decimal): Decimal => (value.gt(0) ? value : ZERO)
+/** Never more than the order line still has. */
+const within = (line: StageLineFacts, value: Decimal): Decimal => (line.unitsLeft && line.unitsLeft.lt(value) ? line.unitsLeft : value)
 
 /** CANCEL units that may still ship: approved, not confirmed stopped, and not refunded (a refund of them proves they did not ship). */
 export function unstoppedQty(line: StageLineFacts): Decimal {
   if (line.route !== 'CANCEL') return ZERO
   const settled = line.stoppedQty.gt(line.refundedQty) ? line.stoppedQty : line.refundedQty
-  return atLeastZero(line.approvedQty.sub(settled))
+  return within(line, atLeastZero(line.approvedQty.sub(settled)))
 }
 
 /** RETURN units neither arrived (booked in or scrapped) nor written off as never arrived. */
@@ -66,12 +73,13 @@ export function payableQty(line: StageLineFacts): Decimal {
   if (line.nothingToPay) return ZERO
   if (line.route === 'CANCEL') {
     const stopped = line.stoppedQty.lt(line.approvedQty) ? line.stoppedQty : line.approvedQty
-    return atLeastZero(stopped.sub(line.refundedQty))
+    return within(line, atLeastZero(stopped.sub(line.refundedQty)))
   }
-  if (line.route !== 'RETURN') return ZERO
+  // A returned unit is paid with money only: with none left there is nothing to pay it with.
+  if (line.route !== 'RETURN' || line.moneyLeft === false) return ZERO
   const arrived = line.receivedQty.add(line.scrappedQty)
   const earned = line.payBeforeGoods || arrived.gt(line.approvedQty) ? line.approvedQty : arrived
-  return atLeastZero(earned.sub(line.refundedQty))
+  return within(line, atLeastZero(earned.sub(line.refundedQty)))
 }
 
 export function deriveReturnCaseStage(facts: StageFacts): DerivedStage {
@@ -109,17 +117,17 @@ export const RETURN_CASE_FACTS_SELECT = {
   replacementOrderId: true,
   openQuestion: true,
   closedAt: true,
-  order: { select: { taxForeign: true, status: true } },
+  order: { select: { taxForeign: true, status: true, ...ORDER_ROOM_SELECT } },
   lines: {
     select: {
-      id: true, salesOrderLineId: true, route: true, approvedQty: true, stoppedQty: true, receivedQty: true, scrappedQty: true,
+      id: true, salesOrderLineId: true, componentProductId: true, route: true, approvedQty: true, stoppedQty: true, receivedQty: true, scrappedQty: true,
       notArrivedQty: true, payBeforeGoods: true, agreedNet: true,
       salesOrderLine: { select: { totalForeign: true } },
       // Also lines of a refund made outside the case that gave back units it claims (outside-refunds.ts).
       refundLines: { where: { refund: { deletedAt: null } }, select: { qty: true, paidForQty: true } },
     },
   },
-  amounts: { select: { id: true, refundId: true } },
+  amounts: { select: { id: true, refundId: true, kind: true, salesOrderLineId: true } },
   refunds: {
     where: { deletedAt: null },
     select: {
@@ -146,8 +154,10 @@ export async function neverShippingLineIds(client: Prisma.TransactionClient, ord
  * needs no stopping, and nothing on a CANCELLED order can still ship. An amount without an item is covered once it names a
  * refund of the case that is not deleted. UNTIL A LATER STEP RECORDS IT there is no "never charged".
  */
-export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<string>): StageFacts {
+export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<string>, options: { ignoreRoom?: boolean } = {}): StageFacts {
   const cancelledOrder = row.order.status === 'CANCELLED'
+  const room = options.ignoreRoom ? null : orderRoom(row.order)
+  const cover = coverOf(row.order.refunds)
   return {
     decided: row.decidedAt !== null,
     rejected: row.rejectedAt !== null,
@@ -161,7 +171,12 @@ export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<st
         route: line.route,
         approvedQty,
         stoppedQty: cancelledOrder || neverShips.has(line.salesOrderLineId) ? approvedQty : toDecimal(line.stoppedQty),
-        refundedQty: line.refundLines.reduce((sum, refundLine) => sum.add(toDecimal((line.route === 'CANCEL' ? refundLine.qty : refundLine.paidForQty) ?? 0)), ZERO),
+        refundedQty: cover.filter((part) => part.caseLineId === line.id).reduce(
+          (sum, part) => sum.add(toDecimal(part.qty)),
+          line.refundLines.reduce((sum, refundLine) => sum.add(toDecimal((line.route === 'CANCEL' ? refundLine.qty : refundLine.paidForQty) ?? 0)), ZERO),
+        ),
+        // A kit component is counted by its kit, not by the order line.
+        ...(room && line.componentProductId === null ? { unitsLeft: room.units(line.salesOrderLineId), moneyLeft: room.money(line.salesOrderLineId) } : {}),
         receivedQty: toDecimal(line.receivedQty),
         scrappedQty: toDecimal(line.scrappedQty),
         notArrivedQty: toDecimal(line.notArrivedQty),
@@ -171,10 +186,14 @@ export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<st
           && !(line.route === 'CANCEL' && !cancelledOrder && !neverShips.has(line.salesOrderLineId)),
       }
     }),
-    amountsOutstanding: row.amounts.some((amount) => !row.refunds.some((refund) => refund.id === amount.refundId)),
+    amountsOutstanding: row.amounts.some((amount) => !row.refunds.some((refund) => refund.id === amount.refundId)
+      && (!room || (amount.kind === 'SHIPPING' ? room.shipping() : room.money(amount.salesOrderLineId)))),
     refunds: row.refunds.map((refund) => ({ paid: readRefundPayment(refund, row.order).paid })),
   }
 }
+
+/** Timeline code: the units or the money left on the order do not cover what the case asked, so it ends without them. */
+export const NOTHING_LEFT_EVENT = 'nothing_left_to_refund'
 
 export type ReturnCaseChange = {
   /** What happened, for the timeline: `opened`, `approved`, ... */
@@ -203,6 +222,9 @@ export async function restageReturnCase(
   await syncReturnHold(tx, row, neverShips, change.now)
   const derived = deriveReturnCaseStage(stageFactsOf(row, neverShips))
   if (options.onlyIfChanged && derived.stage === row.stage && derived.outcome === row.outcome) return derived
+  // Closed although the case still asked for something: the history says why nothing more was paid.
+  const ranOut = derived.stage === 'CLOSED' && row.stage !== 'CLOSED'
+    && deriveReturnCaseStage(stageFactsOf(row, neverShips, { ignoreRoom: true })).stage !== 'CLOSED'
   await tx.returnCase.update({
     where: { id: caseId },
     data: { stage: derived.stage, outcome: derived.outcome, closedAt: derived.stage === 'CLOSED' ? row.closedAt ?? change.now : null },
@@ -219,6 +241,11 @@ export async function restageReturnCase(
       ...(change.data === undefined ? {} : { data: change.data }),
     },
   })
+  if (ranOut) {
+    await tx.returnCaseEvent.create({
+      data: { caseId, at: change.now, code: NOTHING_LEFT_EVENT, fromStage: derived.stage, toStage: derived.stage, actorId: null, source: null },
+    })
+  }
   return derived
 }
 

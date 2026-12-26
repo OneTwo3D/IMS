@@ -1,6 +1,7 @@
 import { logActivity } from '@/lib/activity-log'
 import { readLiveCaseReceipts } from '@/lib/domain/returns/case-receipts'
 import { operatorRefundBesideCases, recordRefundBesideCases } from '@/lib/domain/returns/outside-refunds'
+import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { loadFreeCaseReturnedUnits } from '@/lib/domain/returns/case-returned-units'
 import { businessDateYmd } from '@/lib/business-date'
 import { ordersWithOrderLevelUnearnedReversal, reportAllocatedBelowZero } from '@/lib/domain/accounting/allocated-close'
@@ -7014,6 +7015,8 @@ export async function createSalesOrderRefund(
       })
     }
     await input.returnCaseRequest?.apply(tx, { refundId: createdRefund.id, lineIds: createdRefundLines.map((line) => line.id) })
+    // What is left on the order changed: a case that asked for more than that must not stay waiting, nor hold the order.
+    await restageReturnCasesOfOrder(tx, input.orderId, { code: 'order_refunded', now: new Date() }, { onlyIfChanged: true })
 
     // THE REPLACEMENT LINES GO ON THE ORDER NOW, before the refund is classified: a return that is replaced is a refund of a LARGER order. They are added (and the posted invoice's update queued) in this
     // transaction, so the refund, its credit note and the exchange commit together or not at all.

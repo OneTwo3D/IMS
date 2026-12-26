@@ -14,6 +14,7 @@
  */
 import type { Prisma, SalesOrderStatus } from '@/app/generated/prisma/client'
 import { toDecimal } from '@/lib/domain/math/decimal'
+import { coverOf, orderRoom, type OrderRoomRow } from '@/lib/domain/returns/case-cover'
 import { markWmsScopeDirtyInTx } from '@/lib/domain/wms/scope-dirty'
 
 type Tx = Prisma.TransactionClient
@@ -27,16 +28,23 @@ type HoldFacts = {
   decidedAt: Date | null
   rejectedAt: Date | null
   withdrawnAt: Date | null
-  order: { status: SalesOrderStatus }
-  lines: ReadonlyArray<{ id: string; salesOrderLineId: string; route: string | null; approvedQty: Prisma.Decimal | null; refundLines: ReadonlyArray<{ qty: Prisma.Decimal | null }> }>
+  order: { status: SalesOrderStatus } & OrderRoomRow
+  lines: ReadonlyArray<{ id: string; salesOrderLineId: string; componentProductId: string | null; route: string | null; approvedQty: Prisma.Decimal | null; refundLines: ReadonlyArray<{ qty: Prisma.Decimal | null }> }>
 }
 
 /** True while the case has units of goods that are not to be sent and that no refund has taken off the order. */
 function needsHold(row: HoldFacts, neverShips: ReadonlySet<string>): boolean {
   if (row.decidedAt === null || row.rejectedAt !== null || row.withdrawnAt !== null || row.order.status === 'CANCELLED') return false
+  const room = orderRoom(row.order)
+  const cover = coverOf(row.order.refunds)
   return row.lines.some((line) => {
     if (line.route !== 'CANCEL' || neverShips.has(line.salesOrderLineId)) return false
-    const refunded = line.refundLines.reduce((sum, entry) => sum.add(toDecimal(entry.qty ?? 0)), toDecimal(0))
+    // Every unit of the line already refunded, by this case or otherwise: there is nothing left to hold back.
+    if (line.componentProductId === null && !room.units(line.salesOrderLineId).gt(0)) return false
+    const refunded = cover.filter((part) => part.caseLineId === line.id).reduce(
+      (sum, part) => sum.add(toDecimal(part.qty)),
+      line.refundLines.reduce((sum, entry) => sum.add(toDecimal(entry.qty ?? 0)), toDecimal(0)),
+    )
     return toDecimal(line.approvedQty ?? 0).gt(refunded)
   })
 }
@@ -55,7 +63,10 @@ export async function syncReturnHold(tx: Tx, row: HoldFacts, neverShips: Readonl
   if (needed) {
     if (holding && order.returnHoldAt !== null) return false
     const move = HOLDABLE.has(order.status)
-    await tx.returnCase.update({ where: { id: row.id }, data: { holdSetAt: now, holdReleasedAt: null, statusBeforeHold: move ? order.status : null } })
+    // ON_HOLD already, with no payment and no case holding it: it waits for its payment (a bank transfer imported as on hold). The
+    // payment cannot move it while this case holds it, so the release has to.
+    const awaitingPayment = order.status === 'ON_HOLD' && order.paidAt === null && order.returnHoldAt === null
+    await tx.returnCase.update({ where: { id: row.id }, data: { holdSetAt: now, holdReleasedAt: null, statusBeforeHold: move || awaitingPayment ? order.status : null } })
     await tx.salesOrder.update({
       where: { id: row.orderId },
       data: { returnHoldAt: order.returnHoldAt ?? now, ...(move ? { status: 'ON_HOLD' as const } : {}) },
@@ -84,7 +95,7 @@ export async function syncReturnHold(tx: Tx, row: HoldFacts, neverShips: Readonl
   const restore = before !== null && order.status === 'ON_HOLD' && order.withdrawalHoldAt === null && order.withdrawalApprovedAt === null
   await tx.salesOrder.update({
     where: { id: row.orderId },
-    data: { returnHoldAt: null, ...(restore ? { status: before === 'PENDING_PAYMENT' && order.paidAt ? 'PROCESSING' : before } : {}) },
+    data: { returnHoldAt: null, ...(restore ? { status: (before === 'PENDING_PAYMENT' || before === 'ON_HOLD') && order.paidAt ? 'PROCESSING' : before } : {}) },
   })
   await markWmsScopeDirtyInTx(tx, row.orderId)
   return true

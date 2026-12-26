@@ -98,7 +98,7 @@ export const prismaMergeHoldPort: MergeHoldPort = {
       const decision = decideBeginHold(existing ? toRow(existing) : null, member.externalOrderId, groupBasis)
       if (decision === 'skip') return null
       // An order IMS has cancelled / withdrawn / fully refunded is NEVER held (checked under the order lock): its cancel or withdrawal push must go out.
-      const order = await tx.salesOrder.findUnique({ where: { id: member.orderId }, select: { status: true, refundStatus: true, withdrawalHoldAt: true, withdrawalApprovedAt: true } })
+      const order = await tx.salesOrder.findUnique({ where: { id: member.orderId }, select: { status: true, refundStatus: true, withdrawalHoldAt: true, withdrawalApprovedAt: true, returnHoldAt: true } })
       const ineligible = order ? mergeHoldIneligibleReason(order) : 'the order no longer exists'
       if (ineligible) {
         if (existing && existing.state === 'NOT_HELD' && !existing.refused) {
@@ -189,7 +189,7 @@ export const prismaMergeHoldPort: MergeHoldPort = {
       where: { connector: env.connectorId, state: 'NOT_HELD', refused: false, attempts: { lt: MERGE_HOLD_MAX_ATTEMPTS } },
       select: {
         groupBasis: true, externalOrderId: true,
-        order: { select: { id: true, orderNumber: true, status: true, refundStatus: true, withdrawalHoldAt: true, withdrawalApprovedAt: true, wmsOrderPush: { select: { state: true, externalOrderId: true, externalOrderNumber: true } } } },
+        order: { select: { id: true, orderNumber: true, status: true, refundStatus: true, withdrawalHoldAt: true, withdrawalApprovedAt: true, returnHoldAt: true, wmsOrderPush: { select: { state: true, externalOrderId: true, externalOrderNumber: true } } } },
       },
     })
     if (rows.length === 0) return []
@@ -265,7 +265,7 @@ export const prismaMergeHoldPort: MergeHoldPort = {
         id: true, connector: true, orderId: true, externalOrderId: true, groupBasis: true, state: true, episode: true, attempts: true, refused: true, lastError: true, heldAt: true, remindedAt: true, clearReason: true, updatedAt: true,
         order: {
           select: {
-            orderNumber: true, status: true, refundStatus: true, shippedAt: true, withdrawalHoldAt: true, withdrawalApprovedAt: true, updatedAt: true,
+            orderNumber: true, status: true, refundStatus: true, shippedAt: true, withdrawalHoldAt: true, withdrawalApprovedAt: true, returnHoldAt: true, updatedAt: true,
             wmsOrderPush: { select: { state: true, externalOrderId: true, pushedAt: true } },
             wmsOrderStatus: { select: { status: true, externalOrderId: true, fetchedAt: true, lastError: true } },
           },
@@ -287,6 +287,7 @@ export const prismaMergeHoldPort: MergeHoldPort = {
       shippedAt: order.shippedAt,
       withdrawalHoldAt: order.withdrawalHoldAt,
       withdrawalApprovedAt: order.withdrawalApprovedAt,
+      returnHoldAt: order.returnHoldAt,
       editPending: Boolean(order.wmsOrderPush?.pushedAt && order.updatedAt > order.wmsOrderPush.pushedAt),
       link: order.wmsOrderPush ? { state: order.wmsOrderPush.state, externalOrderId: order.wmsOrderPush.externalOrderId } : null,
       snapshot: order.wmsOrderStatus,
@@ -413,7 +414,7 @@ export const prismaMergeHoldPort: MergeHoldPort = {
       if (!created) return false
       await logActivityInTransaction(tx, {
         userId: null, entityType: 'SALES_ORDER', entityId: row.orderId, action: 'wms_merge_hold_escalated', tag: 'sync', level: 'WARNING',
-        description: `${kind === 'WITHDRAWAL' ? 'A customer withdrawal' : 'A cancel or full refund'} reached order ${label}, which ${maybe ? 'may be' : 'is'} on merge hold in the warehouse. IMS did not cancel or release it; an operator task asks a person to act in the warehouse.`,
+        description: `${kind === 'WITHDRAWAL' ? 'A customer withdrawal' : kind === 'RETURN' ? 'A return case hold' : 'A cancel or full refund'} reached order ${label}, which ${maybe ? 'may be' : 'is'} on merge hold in the warehouse. IMS did not cancel or release it; an operator task asks a person to act in the warehouse.`,
         metadata: { connector: row.connector, externalOrderId: row.externalOrderId, episode: row.episode, kind },
       })
       return true

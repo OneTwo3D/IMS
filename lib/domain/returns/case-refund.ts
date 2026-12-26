@@ -16,6 +16,7 @@ import { db } from '@/lib/db'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
 import { readOrderLineUnits } from '@/lib/domain/returns/availability'
+import { coverRows } from '@/lib/domain/returns/case-cover'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { autoConfirmStoppedInTx } from '@/lib/domain/returns/return-stop'
 import { neverShippingLineIds, payableQty, restageReturnCase, stageFactsOf, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
@@ -23,7 +24,6 @@ import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { refundLimits } from '@/lib/domain/sales/refund-limits'
-import { refundableBase, refundableNet } from '@/lib/domain/sales/refund-line-net'
 import { manualRefundStatusRefusal } from '@/lib/domain/sales/refund-status-rule'
 import { orderDiscountReversalParts, type RefundRequestLine, type ReturnCaseRefundRequest } from '@/lib/domain/sales/refund-service'
 
@@ -74,6 +74,16 @@ export type CaseRefundProposal = {
 const round = (value: number, places: number): number => Math.round((value + Number.EPSILON * Math.sign(value)) * 10 ** places) / 10 ** places
 const number = (value: unknown): number => toDecimal((value ?? 0) as never).toNumber()
 
+/**
+ * The share of `total` that the units after the first `before` have: rounded up to them less rounded up to the ones before, so
+ * the units of a line add up to it whatever was deducted on an earlier payment.
+ */
+function shareOf(total: number, before: number, units: number, of: number, places: number): number {
+  if (!(units > 0) || !(of > 0)) return 0
+  const upTo = (count: number) => (count >= of ? total : round((total * count) / of, places))
+  return round(upTo(before + units) - upTo(before), 4)
+}
+
 function refuse(message: string): never {
   throw new ReturnCaseError('refund_refused', message)
 }
@@ -93,7 +103,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       status: true, returnHoldAt: true, invoiceNumber: true, paidAt: true, currency: true, fxRateToBase: true, totalBase: true, taxBase: true, shippingForeign: true, accountingInvoiceId: true,
       discountAmount: true, discountTaxSplit: true, discountRestatement: true, taxRatePercent: true, pricesIncludeVat: true,
       lines: { select: { id: true, productId: true, description: true, qty: true, taxRateId: true, totalForeign: true, totalBase: true } },
-      refunds: { where: { deletedAt: null }, select: { totalBase: true, totalsBasis: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, qty: true, paidForQty: true, totalForeign: true, totalBase: true } } } },
+      refunds: { where: { deletedAt: null }, select: { totalBase: true, totalsBasis: true, returnCaseCover: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, qty: true, paidForQty: true, totalForeign: true, totalBase: true } } } },
     },
   })
   if (order.status === 'CANCELLED') refuse('The order is cancelled: refund it from the order instead.')
@@ -102,6 +112,8 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
   const toBase = (foreign: number) => (fx === 1 ? foreign : round(foreign / fx, 4))
   const orderLines = new Map(order.lines.map((line) => [line.id, line]))
   const priorLines = order.refunds.flatMap((refund) => refund.lines)
+  // What each case line has had back: its own refund rows, and the parts refunds made elsewhere covered.
+  const caseRows = [...priorLines.filter((row) => row.returnCaseLineId), ...coverRows(order.refunds)]
   const neverShips = await neverShippingLineIds(client, order.lines.map((line) => line.id))
 
   /** What refunds have already taken of each order line: units (cancelled or paid for) and money. */
@@ -159,15 +171,16 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
     let proposedBase: number
     if (line.agreedNet !== null) {
       const approved = number(line.approvedQty)
-      const before = priorLines.filter((row) => row.returnCaseLineId === line.id)
+      const before = caseRows.filter((row) => row.returnCaseLineId === line.id)
       const paidUnits = before.reduce((sum, row) => sum + number(line.route === 'CANCEL' ? row.qty : row.paidForQty), 0)
       const paid = before.reduce((sum, row) => sum + number(row.totalForeign), 0)
-      const upTo = paidUnits + units >= approved ? number(line.agreedNet) : round((number(line.agreedNet) * (paidUnits + units)) / approved, minorUnits)
-      proposed = Math.min(max, Math.max(0, round(upTo - paid, 4)))
+      proposed = Math.min(max, Math.max(0, shareOf(number(line.agreedNet), paidUnits, units, approved, minorUnits)))
       proposedBase = toBase(proposed)
     } else {
-      proposed = refundableNet({ line: { qty: ordered, net: number(orderLine.totalForeign) }, prior: { qty: prior.qty, net: prior.foreign }, qty: payable, minorUnits })
-      proposedBase = refundableBase({ line: { qty: ordered, net: number(orderLine.totalBase) }, prior: { qty: prior.qty, net: prior.base }, qty: payable, foreignNet: proposed, fxRateToBase: fx, minorUnits })
+      proposed = Math.min(max, Math.max(0, shareOf(number(orderLine.totalForeign), prior.qty, payable, ordered, minorUnits)))
+      // The rest of the line in one currency is the rest of it in the other.
+      const baseLeft = Math.max(0, round(number(orderLine.totalBase) - prior.base, 4))
+      proposedBase = proposed === 0 ? 0 : proposed >= max ? baseLeft : fx === 1 ? proposed : Math.min(baseLeft, shareOf(number(orderLine.totalBase), prior.qty, payable, ordered, minorUnits))
     }
     const foreign = amountFor(key, proposed, max)
     const base = foreign === proposed ? proposedBase : toBase(foreign)
@@ -259,7 +272,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
     const cancelling = (lineId: string) => kept.filter((row) => row.salesOrderLineId === lineId).reduce((sum, row) => sum + row.qty, 0)
     for (const [lineId, line] of units) {
       if (line.neverShips) continue
-      const cancelledByCases = priorLines.filter((row) => row.salesOrderLineId === lineId && row.returnCaseLineId).reduce((sum, row) => sum + Math.max(0, number(row.qty)), 0)
+      const cancelledByCases = caseRows.filter((row) => row.salesOrderLineId === lineId).reduce((sum, row) => sum + Math.max(0, number(row.qty)), 0)
       if (line.ordered.sub(line.shipped).sub(line.cancelledOutside).toNumber() - cancelledByCases - cancelling(lineId) > 1e-9) {
         refuse('This would refund the whole order while goods are still to be sent. Mark those units as not to be sent in the case first.')
       }
@@ -306,6 +319,12 @@ export type RequestCaseRefundResult = {
   /** The refund is recorded, and something after it needs a person or a retry. */
   warning?: string
 }
+
+/** What the person approved: the rows with their units and money, and the totals. Not what is merely left over (`maxForeign`). */
+const approvedPart = (proposal: CaseRefundProposal): string => JSON.stringify([
+  proposal.rows.map((row) => [row.key, row.qty, row.paidForQty, row.amountForeign, row.amountBase]),
+  proposal.discountForeign, proposal.totalForeign, proposal.totalBase,
+])
 
 const fingerprintOf = (input: RequestCaseRefundInput): string => createHash('sha256').update(JSON.stringify([
   input.caseId,
@@ -360,7 +379,7 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
     totalBase: row.amountBase,
     lineKind: row.kind === 'shipping' ? 'shipping' : 'sale',
   }))
-  const asked = JSON.stringify(proposal)
+  const asked = approvedPart(proposal)
   let createdId: string | null = null
   let underLock: string | null = null
   const request: ReturnCaseRefundRequest = {
@@ -369,7 +388,7 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
       underLock = null
       try {
         if (await findRequest(tx, input)) underLock = REPEATED
-        else if (JSON.stringify(await proposeCaseRefund(tx, input.caseId, input)) !== asked) underLock = CHANGED
+        else if (approvedPart(await proposeCaseRefund(tx, input.caseId, input)) !== asked) underLock = CHANGED
       } catch (error) {
         if (!(error instanceof ReturnCaseError)) throw error
         underLock = error.message

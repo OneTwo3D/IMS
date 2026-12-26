@@ -9,6 +9,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { coverOf, orderRoom, ORDER_ROOM_SELECT } from '@/lib/domain/returns/case-cover'
 import { readOrderLineUnits } from '@/lib/domain/returns/availability'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { restageReturnCase, type DerivedStage } from '@/lib/domain/returns/stage'
@@ -40,10 +41,19 @@ async function warehouseWillNotShip(tx: Tx, orderId: string): Promise<boolean> {
 async function linesToStop(tx: Tx, caseId: string) {
   const lines = await tx.returnCaseLine.findMany({
     where: { caseId, route: 'CANCEL' },
-    select: { id: true, salesOrderLineId: true, approvedQty: true, stoppedQty: true, refundLines: { where: { refund: { deletedAt: null } }, select: { qty: true } } },
+    select: {
+      id: true, salesOrderLineId: true, componentProductId: true, approvedQty: true, stoppedQty: true,
+      refundLines: { where: { refund: { deletedAt: null } }, select: { qty: true } },
+      returnCase: { select: { order: { select: ORDER_ROOM_SELECT } } },
+    },
   })
   return lines.filter((line) => {
-    const refunded = line.refundLines.reduce((sum, row) => sum.add(toDecimal(row.qty ?? 0)), toDecimal(0))
+    const { order } = line.returnCase
+    if (line.componentProductId === null && !orderRoom(order).units(line.salesOrderLineId).gt(0)) return false
+    const refunded = coverOf(order.refunds).filter((part) => part.caseLineId === line.id).reduce(
+      (sum, part) => sum.add(toDecimal(part.qty)),
+      line.refundLines.reduce((sum, row) => sum.add(toDecimal(row.qty ?? 0)), toDecimal(0)),
+    )
     const settled = refunded.gt(line.stoppedQty) ? refunded : toDecimal(line.stoppedQty)
     return toDecimal(line.approvedQty ?? 0).gt(settled)
   })

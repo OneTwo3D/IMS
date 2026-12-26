@@ -9,6 +9,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { readOrderLineUnits } from '@/lib/domain/returns/availability'
+import { coverRows, type CaseCover } from '@/lib/domain/returns/case-cover'
 import { restageReturnCase } from '@/lib/domain/returns/stage'
 
 type Tx = Prisma.TransactionClient
@@ -39,16 +40,18 @@ async function readClaims(tx: Tx, orderId: string, exceptRefundId?: string) {
       lines: { select: { id: true, qty: true, totalForeign: true } },
       refunds: {
         where: { deletedAt: null, ...(exceptRefundId ? { id: { not: exceptRefundId } } : {}) },
-        select: { lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, qty: true, paidForQty: true, totalForeign: true, bookedUnshippedQty: true } } },
+        select: { returnCaseCover: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, qty: true, paidForQty: true, totalForeign: true, bookedUnshippedQty: true } } },
       },
     },
   })
   const prior = order.refunds.flatMap((refund) => refund.lines)
+  // Units of a case that refunds have already given back: its own rows, and the parts refunds made elsewhere covered.
+  const answered = [...prior.filter((row) => row.returnCaseLineId), ...coverRows(order.refunds)]
   const orderLines = new Map(order.lines.map((line) => [line.id, line]))
   const open = cases.map((found) => ({
     ...found,
     units: found.lines.flatMap((line) => {
-      const paid = prior.filter((row) => row.returnCaseLineId === line.id).reduce((sum, row) => sum + (number(row.qty) || number(row.paidForQty)), 0)
+      const paid = answered.filter((row) => row.returnCaseLineId === line.id).reduce((sum, row) => sum + (number(row.qty) || number(row.paidForQty)), 0)
       const units = number(line.approvedQty) - paid - number(line.notArrivedQty)
       const orderLine = orderLines.get(line.salesOrderLineId)
       if (!(units > 0) || !line.route || !orderLine) return []
@@ -125,15 +128,32 @@ export async function recordRefundBesideCases(
   if (!claims) return
   const hit = overlaps(claims, params.lines, params.stillRefundableBase)
   if (hit.length === 0) return
+  const fx = number(claims.order.fxRateToBase) || 1
+  const units = hit.flatMap((entry) => entry.units)
+  const cover: CaseCover[] = []
   for (const row of params.lines) {
-    if (!row.lineId || !(row.qty > 0)) continue
-    // Units never sent answer a "do not send"; sent units answer a "comes back". A row is marked whole or not at all.
-    const route = row.bookedUnshippedQty >= row.qty ? 'CANCEL' : row.bookedUnshippedQty <= 0 ? 'RETURN' : null
-    const unit = hit.flatMap((entry) => entry.units).find((entry) => entry.salesOrderLineId === row.lineId && entry.route === route && entry.units >= row.qty)
-    if (!unit) continue
-    unit.units -= row.qty
-    await tx.salesOrderRefundLine.update({ where: { id: row.id }, data: { returnCaseLineId: unit.caseLineId, ...(route === 'RETURN' ? { paidForQty: row.qty } : {}) } })
+    if (!row.lineId || !(row.qty > 0) || row.lineKind === 'shipping') continue
+    // Units never sent answer a "do not send"; sent units answer a "comes back".
+    const unsent = Math.min(Math.max(row.bookedUnshippedQty, 0), row.qty)
+    for (const [route, portion] of [['CANCEL', unsent], ['RETURN', row.qty - unsent]] as const) {
+      let left = portion
+      for (const unit of units) {
+        if (!(left > 1e-9)) break
+        if (unit.salesOrderLineId !== row.lineId || unit.route !== route || !(unit.units > 0)) continue
+        const take = Math.min(left, unit.units)
+        left -= take
+        unit.units -= take
+        // A row that one claim takes whole is marked as that case's; anything else is recorded on the refund.
+        if (take === row.qty) {
+          await tx.salesOrderRefundLine.update({ where: { id: row.id }, data: { returnCaseLineId: unit.caseLineId, ...(route === 'RETURN' ? { paidForQty: row.qty } : {}) } })
+        } else {
+          const foreign = ((row.totalForeign ?? row.totalBase * fx) * take) / row.qty
+          cover.push({ caseLineId: unit.caseLineId, salesOrderLineId: row.lineId, route, qty: String(take), foreign: foreign.toFixed(4) })
+        }
+      }
+    }
   }
+  if (cover.length > 0) await tx.salesOrderRefund.update({ where: { id: params.refundId }, data: { returnCaseCover: cover } })
   for (const entry of hit) {
     if (!entry.openQuestion) await tx.returnCase.update({ where: { id: entry.id }, data: { openQuestion: REFUNDED_OUTSIDE_QUESTION } })
     await restageReturnCase(tx, entry.id, { code: REFUNDED_OUTSIDE_QUESTION, now: new Date(), data: { refundId: params.refundId } })

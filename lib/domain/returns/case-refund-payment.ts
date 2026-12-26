@@ -46,10 +46,11 @@ export async function markCaseRefundPaid(input: MarkCaseRefundPaidInput): Promis
   if (!input.reference.trim()) refuse('Enter the reference of the payment.')
   if (input.day < businessDateYmd(refund.refundedAt)) refuse('The day of payment cannot be before the day the refund was requested.')
 
+  const digits = currencyMinorUnits(refund.order.currency)
+  const grossNow = async () => readRefundGrossForeign(db, input.refundId, await readPostedInvoiceTaxCodes(db as never, refund.orderId, refund.order.accountingInvoiceId))
   let paidNet = toDecimal(refund.totalForeign)
   if (input.paidGross != null) {
-    const digits = currencyMinorUnits(refund.order.currency)
-    const asked = await readRefundGrossForeign(db, input.refundId, await readPostedInvoiceTaxCodes(db as never, refund.orderId, refund.order.accountingInvoiceId))
+    const asked = await grossNow()
     if (!Number.isFinite(input.paidGross) || input.paidGross <= 0) refuse('The amount paid must be more than 0.')
     if (!asked || asked.lte(0)) refuse('The amount including VAT cannot be worked out for this refund. Leave the amount empty if exactly what was asked was paid.')
     if (!toDecimal(input.paidGross).toDecimalPlaces(digits).equals(asked)) paidNet = paidNet.mul(input.paidGross).div(asked).toDecimalPlaces(4)
@@ -57,5 +58,12 @@ export async function markCaseRefundPaid(input: MarkCaseRefundPaidInput): Promis
 
   const settled = await settleRefund(input.refundId, 'BY_HAND', paidNet.toNumber(), input.day, null, { reference: input.reference, actorId: input.actorId })
   if (!settled.ok) refuse(settled.error)
+  // Paid already. A repeat with another figure is not the same payment: say so instead of dropping it.
+  if (settled.alreadySettled && input.paidGross != null) {
+    const recorded = await grossNow()
+    if (recorded && !toDecimal(input.paidGross).toDecimalPlaces(digits).equals(recorded)) {
+      refuse(`This refund is already recorded as paid with ${recorded.toFixed(digits)} including VAT. Nothing was changed.`)
+    }
+  }
   return { alreadyPaid: settled.alreadySettled, ...(settled.accountingError ? { warning: settled.accountingError } : {}) }
 }

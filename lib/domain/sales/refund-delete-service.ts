@@ -1,3 +1,4 @@
+import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { isRefundAwaitingPayment } from '@/lib/domain/sales/refund-payment-hold'
 import { Prisma } from '@/app/generated/prisma/client'
 import { businessDateYmd } from '@/lib/business-date'
@@ -675,6 +676,8 @@ export async function deleteSalesOrderRefund(
       const disposition = refundDispositionAfterDelete({ orderTotalBase: order.totalBase, orderTaxBase: order.taxBase, remaining })
       if (disposition === null) throw new RefundDeleteRefused([refundDeleteRefusals.legacyBasis()])
       await tx.salesOrder.update({ where: { id: refund.orderId }, data: { refundStatus: disposition } })
+      // Its units and money are on the order again.
+      await restageReturnCasesOfOrder(tx, refund.orderId, { code: 'order_refunded', now }, { onlyIfChanged: true })
 
       // ---- 7. THE TOMBSTONE, then the activity row (both in this commit) ----
       await tx.salesOrderRefundDeletion.create({

@@ -66,9 +66,11 @@ race('a request and an ordinary refund of the other units: both, and nothing twi
   await w.batch()
   const caseId = await w.open('CANCEL', 2)
   const results = await both(round, () => w.request(caseId), () => ordinary(w, 3))
-  // While the other refund's stock entry is still being queued the second one is told to wait, as between any two refunds.
+  // While the other refund's stock entry is still being queued the second one is told to wait, as between any two refunds:
+  // either of the two, whichever came second.
+  assert.ok(results.some(ok), results.map(why).join(' / '))
+  if (!ok(results[0])) { assert.match(why(results[0]), /unresolved accounting/); await w.request(caseId) }
   if (!ok(results[1])) { assert.match(why(results[1]), /unresolved accounting/); await ordinary(w, 3) }
-  assert.equal(results[0].status, 'fulfilled', why(results[0]))
   assert.deepEqual([await units(w), await money(w)], [5, 50])
 })
 

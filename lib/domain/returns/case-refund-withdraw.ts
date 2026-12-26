@@ -68,7 +68,12 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
         totalBase: true, totalForeign: true, payments: { select: { id: true } }, lines: true,
       },
     })
-    if (refund.deletedAt) return null
+    // Withdrawn before. What had to follow it may still be owed (a crash, a failed write): the retry does it.
+    if (refund.deletedAt) {
+      const record = await tx.salesOrderRefundDeletion.findUnique({ where: { refundId: refund.id }, select: { followUpsDoneAt: true, reversal: true } })
+      const lines = (record?.reversal as { lines?: Array<{ productId: string | null }> } | null)?.lines ?? []
+      return { withdrawnBefore: true, owed: record !== null && record.followUpsDoneAt === null, orderId, productIds: productIdsOf(lines) }
+    }
     if (refund.paymentState !== REFUND_PAYMENT_WAITING || refund.externalRefundId !== null || refund.storeCreditRefund || refund.payments.length > 0) {
       refuse('This refund has been paid, so it cannot be withdrawn.')
     }
@@ -170,27 +175,37 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
         metadata: { refundId: refund.id, returnCaseId: input.caseId },
       },
     })
-    const productIds = [...new Set(refund.lines.map((line) => line.productId).filter((id): id is string => id !== null))]
-    return { orderId, productIds }
+    return { withdrawnBefore: false, owed: true, orderId, productIds: productIdsOf(refund.lines) }
   }, { maxWait: 30_000, timeout: 60_000 })
 
-  if (!done) return { alreadyWithdrawn: true }
-  const warning = await reserveAgain(done.orderId, done.productIds)
-  await db.salesOrderRefundDeletion.updateMany({ where: { refundId: input.refundId, followUpsDoneAt: null }, data: { followUpsDoneAt: new Date() } })
-  return { alreadyWithdrawn: false, ...(warning ? { warning } : {}) }
+  if (!done.owed) return { alreadyWithdrawn: done.withdrawnBefore }
+  const { warning, retry } = await reserveAgain(done.orderId, done.productIds)
+  // Marked done only when nothing is left that asking again could do.
+  if (!retry) await db.salesOrderRefundDeletion.updateMany({ where: { refundId: input.refundId, followUpsDoneAt: null }, data: { followUpsDoneAt: new Date() } })
+  return { alreadyWithdrawn: done.withdrawnBefore, ...(warning ? { warning } : {}) }
 }
 
-/** The units are owed again, so they are reserved again, also while the case holds the order. Stock that has gone is waited for. */
-async function reserveAgain(orderId: string, productIds: string[]): Promise<string | undefined> {
+const productIdsOf = (lines: ReadonlyArray<{ productId: string | null }>): string[] => [...new Set(lines.map((line) => line.productId).filter((id): id is string => id !== null))]
+
+/**
+ * The units are owed again, so they are reserved again, also while the case holds the order and after part of it has been
+ * sent. A step that failed is tried again when the withdrawal is asked again (`retry`). Stock that has gone is not a
+ * failure: the order waits for it like any other back order.
+ */
+async function reserveAgain(orderId: string, productIds: string[]): Promise<{ warning?: string; retry: boolean }> {
   let warning: string | undefined
+  let retry = false
+  const notReserved = 'The order\'s stock could not be reserved again. Allocate it from the order page.'
   try {
     const { autoAllocateOrder } = await import('@/app/actions/allocation')
-    const allocated = await autoAllocateOrder(orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS, refuseIfShipmentsExist: true, requireStatusUnderLock: ['PROCESSING', 'ALLOCATED', 'ON_HOLD'] })
-    if (allocated.refused) warning = 'The order already has a shipment, so its stock was not reserved again. Allocate it from the order page.'
-    else if (!allocated.success && allocated.failed) warning = 'The order\'s stock could not be reserved again. Allocate it from the order page.'
-    else if ((allocated.unallocatedQty ?? 0) > 0) warning = 'Some units could not be reserved again: the order waits for stock.'
+    const allocated = await autoAllocateOrder(orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS, requireStatusUnderLock: ['PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING', 'ON_HOLD'] })
+    if (!allocated.success && (allocated.failed || allocated.waitingForRefund)) {
+      warning = notReserved
+      retry = true
+    } else if ((allocated.unallocatedQty ?? 0) > 0) warning = 'Some units could not be reserved again: the order waits for stock.'
   } catch {
-    warning = 'The order\'s stock could not be reserved again. Allocate it from the order page.'
+    warning = notReserved
+    retry = true
   }
   if (productIds.length > 0) {
     try {
@@ -198,7 +213,8 @@ async function reserveAgain(orderId: string, productIds: string[]): Promise<stri
       await enqueueStockSync(productIds, 'IMS_CHANGE')
     } catch {
       warning = warning ?? 'The shop\'s stock figure was not queued for an update.'
+      retry = true
     }
   }
-  return warning
+  return { warning, retry }
 }

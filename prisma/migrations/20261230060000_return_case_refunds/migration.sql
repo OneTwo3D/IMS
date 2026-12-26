@@ -7,3 +7,4 @@ ALTER TABLE "return_case_lines"
   ADD COLUMN "payBeforeGoodsReason" TEXT;
 ALTER TABLE "return_case_amounts" ADD COLUMN "refundId" TEXT;
 ALTER TABLE "sales_order_refunds" ADD COLUMN "settlement_reference" TEXT;
+ALTER TABLE "sales_order_refunds" ADD COLUMN "return_case_cover" JSONB;

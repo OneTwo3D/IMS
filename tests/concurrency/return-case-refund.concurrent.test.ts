@@ -86,9 +86,12 @@ test('units whose money was already given back are cancelled for 0, with nothing
     await w.request(money)
     await w.post()
     const caseId = await w.open('CANCEL', 2)
-    await w.request(caseId, { amounts: {} })
+    // The 2 cancelled units are proposed at their own price, capped at the 10 left of the line: that would refund the whole order
+    // while 3 units are still to be sent, so a person lowers it.
+    await assert.rejects(() => w.request(caseId), /whole order while goods are still to be sent/)
+    const [row] = await w.db.returnCaseLine.findMany({ where: { caseId } })
+    await w.request(caseId, { amounts: { [`line:${row!.id}`]: 4 } })
     const [, second] = await w.refunds()
-    // 10 of the line was left for 5 units: the 2 cancelled ones carry their share of it.
     assert.deepEqual(second!.lines.map((line) => [n(line.qty), n(line.totalForeign)]), [[2, 4]])
     await w.post()
     const third = await w.open('CANCEL', 1)

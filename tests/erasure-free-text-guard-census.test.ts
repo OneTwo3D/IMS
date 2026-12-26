@@ -88,6 +88,8 @@ const WRITERS: Record<string, Record<string, number>> = {
     'lib/domain/sales/refund-settlement.ts': 2,
     // Links a refund requested from a return case to that case (an id): not a free-text column; pinned all the same.
     'lib/domain/returns/case-refund.ts': 1,
+    // Records which parts of a refund made outside a case answer its lines (ids, units, money): no customer text.
+    'lib/domain/returns/outside-refunds.ts': 1,
     // A withdrawn request is soft-deleted with a fixed reason text and zeroed amounts: no customer text.
     'lib/domain/returns/case-refund-withdraw.ts': 1,
     // Stamps `stockCorrectionQueuedAt`, a timestamp: not a free-text column, so the trigger is irrelevant to it; pinned all the same.

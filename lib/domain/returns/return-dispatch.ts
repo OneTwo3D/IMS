@@ -9,6 +9,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { readOrderLineUnits } from '@/lib/domain/returns/availability'
+import { coverRows } from '@/lib/domain/returns/case-cover'
 import { restageReturnCase } from '@/lib/domain/returns/stage'
 
 type Tx = Prisma.TransactionClient
@@ -31,10 +32,13 @@ export async function applyDispatchToReturnCases(tx: Tx, orderId: string, now: D
   if (cases.every((found) => found.lines.length === 0)) return false
   const before = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { returnHoldAt: true } })
   const units = await readOrderLineUnits(tx, orderId)
-  const refundLines = await tx.salesOrderRefundLine.findMany({
+  const marked = await tx.salesOrderRefundLine.findMany({
     where: { refund: { orderId, deletedAt: null }, returnCaseLine: { route: 'CANCEL' } },
     select: { returnCaseLineId: true, qty: true },
   })
+  // And the parts a refund made elsewhere covered; a RETURN part has quantity 0 here.
+  const refunds = await tx.salesOrderRefund.findMany({ where: { orderId, deletedAt: null }, select: { returnCaseCover: true } })
+  const refundLines = [...marked, ...coverRows(refunds)]
   const refundedOf = (caseLineId: string) => refundLines.filter((row) => row.returnCaseLineId === caseLineId).reduce((sum, row) => sum.add(toDecimal(row.qty ?? 0)), ZERO)
   const changes = new Map<string, Array<{ salesOrderLineId: string; qty: string }>>()
   const questions = new Set<string>()

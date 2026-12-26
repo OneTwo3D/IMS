@@ -113,8 +113,8 @@ async function history(seed: number) {
       let paid = 0
       let paidUnits = 0
       /**
-       * Request, perhaps withdraw and ask again, pay what was asked or a little less. A unit is proposed at its share of what is left of
-       * the line, as on the order page: money held back on one unit is spread over the units still to be paid.
+       * Request, perhaps withdraw and ask again, pay what was asked or a little less. A unit is proposed at its own price (10 of the
+       * line's 50): money held back on one unit does not raise what is proposed for another.
        */
       const refund = async (caseId: string, units: number) => {
         const batchedBefore = batches > 0
@@ -137,7 +137,7 @@ async function history(seed: number) {
         }
         await w.post()
         const less = r.chance(0.3) ? 3 : 0
-        const proposed = Math.round(((50 - paid) * units * 100) / (5 - paidUnits)) / 100
+        const proposed = Math.min(10 * (paidUnits + units) - 10 * paidUnits, Math.round((50 - paid) * 100) / 100)
         assert.equal(n((await w.refunds()).at(-1)!.totalForeign), proposed, `seed ${seed}: proposed`)
         const amount = Math.round((proposed - less) * 100) / 100
         steps.push(`pay ${amount}`)

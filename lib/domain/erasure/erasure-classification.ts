@@ -94,7 +94,7 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   SalesOrderPaidEvent: { erased: [], notPersonal: ['source'], retained: {} },
   SalesOrderRefund: {
     erased: ['accountingWarning', 'settlementReference'],
-    notPersonal: ['feeRepaymentAppliedBy', 'creditNoteDuplicateHold', 'deletedById', 'id', 'orderId', 'creditNoteNumber', 'accountingCreditNoteId', 'accountingCreditNoteConnector', 'returnWarehouseId', 'returnReasonId', 'totalsBasis', 'source', 'allocationBasisUnresolved', 'accountingRetrySyncs', 'reversalStagingState', 'returnCostSplit', 'returnShipmentQty', 'deferralAdjustmentRef', 'paymentState', 'settledBy', 'heldEntries'],
+    notPersonal: ['feeRepaymentAppliedBy', 'creditNoteDuplicateHold', 'deletedById', 'id', 'orderId', 'creditNoteNumber', 'accountingCreditNoteId', 'accountingCreditNoteConnector', 'returnWarehouseId', 'returnReasonId', 'totalsBasis', 'source', 'allocationBasisUnresolved', 'accountingRetrySyncs', 'reversalStagingState', 'returnCostSplit', 'returnShipmentQty', 'deferralAdjustmentRef', 'paymentState', 'settledBy', 'heldEntries', 'returnCaseCover'],
     retained: {
       reason: 'owner decision: the refund reason text is kept',
       deleteReason: 'owner decision (as for the refund reason): the reason an operator gave for deleting a refund is part of the audit record',
