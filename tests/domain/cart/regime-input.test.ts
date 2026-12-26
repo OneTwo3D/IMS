@@ -34,7 +34,7 @@ function judge({ rate = '1', ...spec }: Spec) {
   })
   const input = regimeInputFromQuote({ quote: made.quote, input: made.input, rates: mappings(spec.rates ?? RATES), accounts })
   const decision = resolveEuVatRegime(input)
-  return { ...made, resolverInput: input, decision, agreement: regimeAgreesWithQuote(decision, made.quote) }
+  return { ...made, resolverInput: input, decision, agreement: regimeAgreesWithQuote(decision, made.quote, mappings(spec.rates ?? RATES)) }
 }
 const item = (price: string, over: Partial<QuotedProduct> = {}): QuotedProduct => ({ id: 'a', price, ...over })
 const card = (price = '50.00'): QuotedProduct => ({ id: 'card', price, virtual: true, taxCategory: 'ZERO' })
@@ -111,7 +111,7 @@ test('regimeAgreesWithQuote refuses when the two disagree: an IOSS quote whose v
   const { quote, input } = judge({ country: 'DE', products: [item('100.00')] })
   const changed: CompleteQuote = { ...quote, treatment: { ...quote.treatment!, thresholdRate: '1.6' } }
   const decision = resolveEuVatRegime(regimeInputFromQuote({ quote: changed, input, rates: mappings(RATES), accounts }))
-  const agreement = regimeAgreesWithQuote(decision, changed)
+  const agreement = regimeAgreesWithQuote(decision, changed, mappings(RATES))
   assert.equal(answer(decision), 'DDP')
   assert.ok(!agreement.ok && /eu_ioss/.test(agreement.reason) && /DDP/.test(agreement.reason), JSON.stringify(agreement))
 })
@@ -211,13 +211,20 @@ test('an EU order whose goods are free still pays VAT on its fees, and is IOSS i
   assert.notEqual(judge(spec).quote.totals.taxTotal, '0.00')
 })
 
-test('a scheme quote with no tax at all agrees with the resolver\'s skip', () => {
-  const zeroDe = rateCandidate('DE', 0, { id: 'de-zero', name: 'DE zero', taxCategory: 'ZERO', reportingCategory: 'IOSS' })
+const zeroRate = (countryCode: string, category: 'IOSS' | 'VOEC' = 'IOSS') =>
+  rateCandidate(countryCode, 0, { id: `${countryCode}-zero`, name: `${countryCode} zero`, taxCategory: 'ZERO', reportingCategory: category })
+const WITH_ZERO = [...RATES, zeroRate('DE'), zeroRate('NO', 'VOEC')]
+const zeroRated = (price: string): QuotedProduct => item(price, { taxCategory: 'ZERO' })
+
+test('a scheme quote with no tax at all agrees with the resolver\'s skip where nothing with an amount is at 0%', () => {
   const cases: [string, Spec][] = [
     ['voec', free({ country: 'NO', products: [item('100.00')] })],
     ['voec', free({ country: 'NO', products: [item('100.00'), card()] })],
     ['eu_ioss', free({ country: 'DE', products: [item('10.00')], facts: FEES_OFF })],
-    ['eu_ddp', { country: 'DE', shippingNet: '0.00', rates: [...RATES, zeroDe], products: [item('200.00', { taxCategory: 'ZERO' })], facts: FEES_OFF }],
+    // Free goods and free shipping on a 0% rate: there is nothing to charge on.
+    ['eu_ioss', free({ country: 'DE', rates: WITH_ZERO, products: [zeroRated('10.00')], facts: FEES_OFF })],
+    // A tiny amount on a positive rate, whose tax rounds to nothing.
+    ['voec', { country: 'NO', shippingNet: '0.00', products: [item('0.01')] }],
   ]
   for (const [scheme, spec] of cases) {
     assert.equal(judge(spec).quote.totals.taxTotal, '0.00', scheme)
@@ -225,10 +232,33 @@ test('a scheme quote with no tax at all agrees with the resolver\'s skip', () =>
   }
 })
 
+test('goods or shipping with an amount on a 0% rate do not agree with a skip, and the reason names the rate', () => {
+  const cases: [string, string, Spec][] = [
+    ['eu_ioss', 'DE zero', { country: 'DE', shippingNet: '0.00', rates: WITH_ZERO, products: [zeroRated('100.00')], facts: FEES_OFF }],
+    ['eu_ddp', 'DE zero', { country: 'DE', shippingNet: '0.00', rates: WITH_ZERO, products: [zeroRated('200.00')], facts: FEES_OFF }],
+    ['voec', 'NO zero', { country: 'NO', shippingNet: '0.00', rates: WITH_ZERO, products: [zeroRated('100.00')] }],
+    // Free goods, paid shipping: the shipping follows the goods' 0%.
+    ['voec', 'NO zero', { ...free({ country: 'NO', rates: WITH_ZERO, products: [zeroRated('100.00')] }), shippingNet: '3.95' }],
+  ]
+  for (const [scheme, rate, spec] of cases) {
+    const { quote, decision, agreement } = judge(spec)
+    assert.deepEqual([quote.treatment!.scheme, quote.totals.taxTotal, answer(decision)], [scheme, '0.00', 'SKIP'])
+    assert.ok(!agreement.ok, rate)
+    assert.equal(agreement.code, 'scheme_sale_at_zero_rate')
+    assert.equal(agreement.reason, `the quote says ${scheme} and goods or shipping with an amount carry the 0% tax rate "${rate}"`)
+    assert.ok(!/Quillfeather|example\.invalid/.test(agreement.reason))
+  }
+})
+
+test('free goods with paid shipping on a positive rate are on the scheme as before', () => {
+  const spec: Spec = { ...free({ country: 'NO', products: [item('100.00')] }), shippingNet: '3.95' }
+  assert.deepEqual(agrees(spec), ['voec', 'VOEC'])
+})
+
 test('a scheme quote with any tax at all and a skip still disagrees', () => {
   const { quote, decision } = judge(free({ country: 'NO', products: [item('100.00')] }))
   const taxed = { ...quote, totals: { ...quote.totals, taxTotal: '0.01' } }
-  assert.ok(!regimeAgreesWithQuote(decision, taxed).ok)
+  assert.ok(!regimeAgreesWithQuote(decision, taxed, mappings(RATES)).ok)
 })
 
 test('a rate that is no scheme rate, an unmapped rate and missing accounts are refused', () => {

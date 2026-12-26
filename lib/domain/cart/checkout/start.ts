@@ -132,9 +132,9 @@ async function schemeSupport(priced: CompleteQuote, input: FrozenInput): Promise
   const treatment = priced.treatment! // a complete quote has one
   const [rates, accounts] = await Promise.all([readRateMappings(db, priced), readRegimeAccounts()])
   const decision = resolveEuVatRegime(regimeInputFromQuote({ quote: priced, input, rates, accounts }))
-  const agreement = regimeAgreesWithQuote(decision, priced)
+  const agreement = regimeAgreesWithQuote(decision, priced, rates)
   if (agreement.ok) return null
-  const code = decision.kind === 'REFUSE' ? decision.code : 'other_scheme'
+  const { code } = agreement
   console.warn(`[cart] a checkout was not started: the VAT rules do not agree with its quote (${code})`)
   await recordStartRefusal(priced, code, agreement.reason)
   return {
