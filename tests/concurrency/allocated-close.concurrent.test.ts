@@ -464,15 +464,28 @@ test('the gates of the finishing refund: it takes what is left only where nothin
     ['a shipment was costed straight from Inventory', (w, id) => w.db.shipment.update({ where: { id }, data: { cogsRelievedFromInventoryAt: new Date() } })],
   ]
   const taken: number[] = []
+  // The last case took 1.00 too much once in CI and never again: a failure prints the rows it was decided on.
+  const seen: unknown[] = []
   for (const gate of gates) {
     await withWorld(TWO_WAREHOUSES, async (w) => {
       const shipmentId = await oneUnitFromFinished(w, -1)
       await gate?.[1](w, shipmentId)
-      taken.push(await refundRelief(w, await w.refund([1])))
+      const refundId = await w.refund([1])
+      taken.push(await refundRelief(w, refundId))
+      seen.push({
+        gate: gate?.[0] ?? 'none',
+        flaggedShipmentId: shipmentId,
+        order: await w.db.salesOrder.findUnique({ where: { id: w.s.orderId } }),
+        shipments: await w.db.shipment.findMany({ where: { orderId: w.s.orderId }, include: { lines: true } }),
+        refund: await w.db.salesOrderRefund.findUnique({ where: { id: refundId }, include: { lines: true } }),
+        allocations: await w.db.orderAllocation.findMany({ where: { orderId: w.s.orderId } }),
+        journals: await w.journals(),
+      })
     })
   }
-  assert.equal(taken[0], r2(taken[1]! + 1), 'closes: the extra 1.00 is taken')
-  assert.equal(taken[2], taken[1], 'and by no gated case')
+  const detail = () => `\n${JSON.stringify({ taken, seen }, null, 1)}`
+  if (taken[0] !== r2(taken[1]! + 1)) assert.fail(`closes: the extra 1.00 is taken${detail()}`)
+  if (taken[2] !== taken[1]) assert.fail(`and by no gated case${detail()}`)
 })
 
 test('a balance already below zero is not written back by a refund, and is reported', { skip }, async () => {
