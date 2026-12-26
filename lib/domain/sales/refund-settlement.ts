@@ -32,6 +32,9 @@ export type SettleRefundResult =
 /** Written on the refund in the same commit that records the payment, and cleared by the hand-off that follows: what a crash in between leaves behind. */
 export const REFUND_SETTLED_NOT_QUEUED_WARNING = 'The payment of this refund is recorded, but its credit note and entries are not queued yet. Use "Retry Accounting".'
 
+/** A refusal that takes back what the transaction has written: returned instead of thrown, a half-made correction would be committed. */
+class SettlementRefused extends Error {}
+
 const round = (value: Decimal, places: number) => value.toDecimalPlaces(places, 4)
 
 /**
@@ -89,7 +92,7 @@ export async function settleRefund(
     const paid = round(toDecimal(paidNetForeign), 4)
     if (paid.minus(askedForeign).abs().gte('0.005')) {
       const corrected = await correctWaitingRefundAmount(tx, { refund, held: syncs, paid, settings, day })
-      if (!corrected.ok) return corrected
+      if (!corrected.ok) throw new SettlementRefused(corrected.error)
       syncs = corrected.syncs
       unearnedReversedAmount = corrected.unearnedReversedAmount
       asked = { totalForeign: refund.totalForeign.toString(), totalBase: refund.totalBase.toString() }
@@ -112,7 +115,10 @@ export async function settleRefund(
       },
     })
     return { ok: true as const, alreadySettled: false }
-  }, { maxWait: 30_000, timeout: 60_000 })
+  }, { maxWait: 30_000, timeout: 60_000 }).catch((error: unknown) => {
+    if (error instanceof SettlementRefused) return { ok: false as const, error: error.message }
+    throw error
+  })
 
   if (!recorded.ok || recorded.alreadySettled) return recorded
   // The present retry: it checks the VAT against the tax table as it is now, queues both entries in one transaction and discharges the obligation.
