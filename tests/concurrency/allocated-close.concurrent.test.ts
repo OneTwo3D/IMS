@@ -449,7 +449,8 @@ async function oneUnitFromFinished(w: World, extraRecordedRelief: number) {
   await w.batch()
   await w.ship([4], 'B')
   await w.batch()
-  const shipment = await w.db.shipment.findFirstOrThrow({ where: { orderId: w.s.orderId, allocatedReliefAmount: { gt: 0 } }, select: { id: true, allocatedReliefAmount: true } })
+  // Named, not "the first": marking warehouse B's shipment instead would free B's 6.00 pins for the refund.
+  const shipment = await w.db.shipment.findFirstOrThrow({ where: { orderId: w.s.orderId, warehouseId: w.whId.A, allocatedReliefAmount: { gt: 0 } }, select: { id: true, allocatedReliefAmount: true } })
   await w.db.shipment.update({ where: { id: shipment.id }, data: { allocatedReliefAmount: w.D(Number(shipment.allocatedReliefAmount) + extraRecordedRelief) } })
   return shipment.id
 }
@@ -464,7 +465,7 @@ test('the gates of the finishing refund: it takes what is left only where nothin
     ['a shipment was costed straight from Inventory', (w, id) => w.db.shipment.update({ where: { id }, data: { cogsRelievedFromInventoryAt: new Date() } })],
   ]
   const taken: number[] = []
-  // The last case took 1.00 too much once in CI and never again: a failure prints the rows it was decided on.
+  // A failure prints the rows it was decided on.
   const seen: unknown[] = []
   for (const gate of gates) {
     await withWorld(TWO_WAREHOUSES, async (w) => {
