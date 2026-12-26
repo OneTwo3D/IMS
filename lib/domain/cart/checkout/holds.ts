@@ -191,9 +191,10 @@ export async function availableForBaskets(
  */
 export async function deleteSpentHolds(now: Date, limit = 500): Promise<number> {
   const lapsed = await db.$executeRaw`
-    DELETE FROM "cart_stock_holds" WHERE "id" IN (
+    WITH "due" AS MATERIALIZED (
       SELECT "id" FROM "cart_stock_holds" WHERE "expires_at" <= (${now}::timestamptz AT TIME ZONE 'UTC')
-      ORDER BY "expires_at" LIMIT ${limit} FOR UPDATE SKIP LOCKED)`
+      ORDER BY "expires_at" LIMIT ${limit} FOR UPDATE SKIP LOCKED)
+    DELETE FROM "cart_stock_holds" WHERE "id" IN (SELECT "id" FROM "due")`
   const reserved = await db.$queryRaw<{ id: string; productId: string }[]>`
     SELECT h."id", h."product_id" AS "productId" FROM "cart_stock_holds" h JOIN "cart_checkouts" c ON c."id" = h."checkout_id"
     WHERE c."status" = 'COMPLETED' AND EXISTS (SELECT 1 FROM "order_allocations" a WHERE a."orderId" = c."sales_order_id" AND a."productId" = h."product_id")
