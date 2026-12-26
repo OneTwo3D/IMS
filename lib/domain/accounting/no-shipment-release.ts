@@ -16,19 +16,21 @@ import { FULLY_SHIPPED_TERMINAL_STATUSES } from '@/lib/domain/accounting/revenue
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 
 /**
- * A line that never ships: a NON_INVENTORY product, or a mirrored storefront fee line. A goods line with no product
- * (not matched in IMS) may be physical, so it does not count. The same rule as `hasNoPhysicalLines` in the storefront completion.
+ * A line that never ships: a NON_INVENTORY product, or a fee line with no product (a mirrored storefront one has the shop's fee item id, a webshop
+ * one its fee kind). A goods line with no product (not matched in IMS) may be physical, so it does not count. The one rule, also for the storefront
+ * completion.
  */
 export const NEVER_SHIPS_LINE = {
   OR: [
     { productId: { not: null }, product: { is: { type: 'NON_INVENTORY' } } },
     { productId: null, externalFeeItemId: { not: null } },
+    { productId: null, wclcFeeKind: { not: null } },
   ],
 } satisfies Prisma.SalesOrderLineWhereInput
 
 /** The same test as {@link NEVER_SHIPS_LINE}, on a row already read. */
-export function neverShips(line: { productId: string | null; externalFeeItemId: number | null; product?: { type: string } | null }): boolean {
-  return line.productId ? line.product?.type === 'NON_INVENTORY' : line.externalFeeItemId !== null
+export function neverShips(line: { productId: string | null; externalFeeItemId: number | null; wclcFeeKind: string | null; product?: { type: string } | null }): boolean {
+  return line.productId ? line.product?.type === 'NON_INVENTORY' : line.externalFeeItemId !== null || line.wclcFeeKind !== null
 }
 
 /**
@@ -82,7 +84,7 @@ export async function findNothingToShipOrderIds(
     select: {
       id: true,
       refundStatus: true,
-      lines: { select: { id: true, orderId: true, productId: true, externalFeeItemId: true, qty: true, product: { select: { type: true } } } },
+      lines: { select: { id: true, orderId: true, productId: true, externalFeeItemId: true, wclcFeeKind: true, qty: true, product: { select: { type: true } } } },
       shipments: { where: { releaseOnly: false }, select: { id: true }, take: 1 },
       refunds: { where: { deletedAt: null, accountingRetryRequired: true }, select: { id: true }, take: 1 },
     },

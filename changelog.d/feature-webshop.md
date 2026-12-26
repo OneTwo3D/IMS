@@ -78,5 +78,6 @@
 - Payment corrections: a refund carries a key, so that asking for the same refund again makes one refund; and where a payment that was reported as authorised for an ended checkout cannot be confirmed, the checkout is flagged for staff, the basket takes no further payment and erasure waits.
 - A paid webshop checkout can be made into one sales order in code: with its paid state, queued sales invoice and allocation in the shop's warehouses, and the payment recorded once it is captured. Checkouts with store credit or with money in question are left for staff. No route or job calls it.
 - Queueing a sales invoice no longer fails for a caller without a signed-in session.
+- A fee line of a webshop order counts as never shipping, as an imported one does, so the deferred revenue of an order of virtual goods with a fee is released.
 
 Docs: none — internal refactor moving sales order creation and invoice queueing into lib/domain/sales; no behaviour changes.

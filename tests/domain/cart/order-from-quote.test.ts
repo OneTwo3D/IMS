@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { neverShips } from '@/lib/domain/accounting/no-shipment-release'
 import { headerTaxRate, orderWriteFromQuote, toPennies } from '@/lib/domain/cart/checkout/order-from-quote'
 import type { CompleteQuote } from '@/lib/domain/cart/quote/types'
 import { quoted, rateCandidate, type QuoteSpec } from '../../helpers/cart-order-fixtures'
@@ -174,4 +175,13 @@ test('names and addresses are stored as the import stores them; none is invented
   assert.deepEqual([billing.firstName, billing.lastName, billing.address1, stored.customerVatNumber], ['Quillfeather', undefined, '2 Other Road', 'GB123'])
   const nowhere = write({ ...oneWord, input: { ...oneWord.input, shipTo: null, billTo: null } }).data
   assert.deepEqual(['shippingAddress' in nowhere, 'billingAddress' in nowhere], [false, false])
+})
+
+test('a fee line of a webshop order never ships, and the other shapes are judged as before', () => {
+  const line = (over: Partial<Parameters<typeof neverShips>[0]>) => neverShips({ productId: null, externalFeeItemId: null, wclcFeeKind: null, ...over })
+  assert.equal(line({ wclcFeeKind: 'duty_fee' }), true) // the webshop's: no product and no shop fee item
+  assert.equal(line({ externalFeeItemId: 7 }), true) // an imported one
+  assert.equal(line({}), false) // goods not matched to a product may be physical
+  assert.equal(line({ productId: 'p', product: { type: 'NON_INVENTORY' } }), true)
+  assert.equal(line({ productId: 'p', product: { type: 'SIMPLE' }, wclcFeeKind: 'duty_fee' }), false)
 })

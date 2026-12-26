@@ -285,19 +285,25 @@ test('completing a checkout', { skip }, async (t) => {
     assert.equal((await orderOf(signedIn.id)).customerId, known.id)
   })
 
-  await t.test('an order of virtual goods only is released once; one with goods to ship is not', async () => {
+  await t.test('an order of virtual goods only, with or without a fee line, is released once; one with goods to ship is not', async () => {
     const virtual = { ...(await item('10.00', 0, { type: 'NON_INVENTORY' })), virtual: true }
-    const [services, goods] = [await paid({ products: [virtual], input: { shippingOptionId: null } }), await paid({ products: [await item()] })]
+    const [services, goods, withFee] = [
+      await paid({ products: [virtual], input: { shippingOptionId: null } }), await paid({ products: [await item()] }),
+      await paid({ products: [virtual], input: { shippingOptionId: null } }),
+    ]
     await completed(services.id)
     await completed(goods.id)
-    const ids = [(await orderOf(services.id)).id, (await orderOf(goods.id)).id]
+    await completed(withFee.id)
+    const ids = [(await orderOf(services.id)).id, (await orderOf(goods.id)).id, (await orderOf(withFee.id)).id]
+    // The fee line as the mapping writes one: no product and no shop fee item.
+    await db.salesOrderLine.create({ data: { orderId: ids[2]!, sku: '', description: 'fee', wclcFeeKind: 'duty_fee', qty: 1, unitPriceForeign: 1, unitPriceBase: 1, totalForeign: 1, totalBase: 1, taxForeign: 0, taxBase: 0 } })
     // What the nightly batch and marking the order shipped leave behind.
     await db.salesOrder.updateMany({ where: { id: { in: ids } }, data: { status: 'SHIPPED', revenueDeferredDate: new Date(), inventoryAllocatedDate: new Date(), unearnedRevenueAmount: 10 } })
     const released = async () => {
       await db.$transaction((tx) => recordNoShipmentReleases(tx, 1000))
       return Promise.all(ids.map((orderId) => db.shipment.count({ where: { orderId, releaseOnly: true } })))
     }
-    assert.deepEqual(await released(), [1, 0])
-    assert.deepEqual(await released(), [1, 0])
+    assert.deepEqual(await released(), [1, 0, 1])
+    assert.deepEqual(await released(), [1, 0, 1])
   })
 })

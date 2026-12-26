@@ -1,4 +1,5 @@
 import { ORDER_STATUSES_NOT_READY_TO_DISPATCH } from '@/lib/domain/workflows/sales-order-state'
+import { neverShips } from '@/lib/domain/accounting/no-shipment-release'
 import type { ShipmentServiceClient } from '@/lib/domain/sales/shipment-service'
 import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
@@ -321,16 +322,13 @@ export async function resolveOrderForExternalFulfillment(
   return found && 'unsupportedReason' in found ? null : found
 }
 
-/**
- * Whether every line of the order is something that never ships: a NON_INVENTORY product, or a mirrored storefront fee line. A goods line with no product
- * (not matched in IMS) may be physical, so it does not count, and neither does an order with no lines.
- */
+/** Whether every line of the order is something that never ships (`neverShips`). An order with no lines does not count. */
 async function hasNoPhysicalLines(orderId: string): Promise<boolean> {
   const lines = await db.salesOrderLine.findMany({
     where: { orderId },
-    select: { productId: true, externalFeeItemId: true, product: { select: { type: true } } },
+    select: { productId: true, externalFeeItemId: true, wclcFeeKind: true, product: { select: { type: true } } },
   })
-  return lines.length > 0 && lines.every((line) => (line.productId ? line.product?.type === 'NON_INVENTORY' : line.externalFeeItemId !== null))
+  return lines.length > 0 && lines.every(neverShips)
 }
 
 function statusesToApply(
