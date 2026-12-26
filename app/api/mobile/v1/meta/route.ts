@@ -50,6 +50,7 @@ export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
     stockCounts: true,
     transfers: mayTransfer,
     shortResolutions,
+    shortClosing: ctx.requirePin,
     supplierReturnOutcomes: supplierReturnReasons.length > 0 ? ['CREDIT', 'REPLACEMENT'] : [],
     supplierReturnReasons,
     parcel: parcel ? { from: parcel.from, to: parcel.to } : null,

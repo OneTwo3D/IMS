@@ -129,6 +129,8 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 
 `GET /meta` has `shortResolutions: ("COMING_LATER" | "SUPPLIER_REFUND" | "WRITTEN_OFF")[]`: what can be chosen for a short line. Show only what is listed. It is `[]` unless the role may receive purchase orders (`purchasing.receive`, which the Warehouse role has); then it has `"COMING_LATER"`. It also has `"SUPPLIER_REFUND"` when the role may create purchase orders too (`purchasing.create`: Admin and Manager, after their PIN sign-in), and `"WRITTEN_OFF"` when in addition a usable write-off reason is set in the IMS (Settings > Inventory). So read `/meta` again after a PIN sign-in. A server without this field has neither route.
 
+`GET /meta` also has `shortClosing: boolean`: `true` when this server can close missing units and "Ask for a PIN" is on for this scanner, whoever is signed in. It says that closing can be offered; `shortResolutions` says what the person signed in now may choose. When it is `true` and nobody is signed in, ask for the PIN and read `/meta` again. `false` or absent: do not offer closing.
+
 `GET /pos/incomplete` needs the permission `purchasing`. It lists the lines with something outstanding on goods orders with status partly received (`PARTIALLY_RECEIVED`) into an active warehouse the IMS runs itself. Orders into a 3PL-run warehouse are not listed, and an order from which nothing has arrived is in `GET /pos/expected` only. Billed or not makes no difference. No cost or price.
 
 - One item per line. The order with the oldest last receipt comes first, one without a receipt last; the lines of an order are in its own line order.
@@ -380,6 +382,7 @@ type Meta = {
   stockCounts: true
   transfers: boolean
   shortResolutions: ('COMING_LATER' | 'SUPPLIER_REFUND' | 'WRITTEN_OFF')[]
+  shortClosing: boolean  // closing can be offered on this scanner, whoever is signed in
   supplierReturnOutcomes: ('CREDIT' | 'REPLACEMENT')[]
   supplierReturnReasons: { id: string; name: string }[]
   push: boolean

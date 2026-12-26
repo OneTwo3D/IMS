@@ -72,6 +72,9 @@ test('scanner API: closing missing units', { skip }, async (t) => {
     assert.deepEqual([await of(admin.token), await of(manager.token)], [all, all])
     assert.deepEqual([await of(warehouse.token), await of(unsigned.token), await of(noPin.token)], [['COMING_LATER'], ['COMING_LATER'], ['COMING_LATER']])
     assert.deepEqual(await of(finance.token), [])
+    // Whether closing can be offered at all follows the scanner's PIN setting, not who is signed in.
+    const offered = async (token: string) => (await call(meta.GET, token)).body.shortClosing
+    assert.deepEqual([await offered(admin.token), await offered(warehouse.token), await offered(unsigned.token), await offered(noPin.token)], [true, true, true, false])
     const adds = await f.mkReason({ direction: 'ADDS' })
     for (const value of ['', adds.id]) {
       await f.setSetting('po_short_write_off_reason_id', value)

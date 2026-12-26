@@ -45,6 +45,8 @@ export type Meta = {
   transfers: boolean
   /** What can be chosen for a short PO line (POST /pos/lines/:poLineId/short); [] when the role may not receive orders. */
   shortResolutions: ShortResolution[]
+  /** Missing units can be closed on this scanner once the right person signs in with a PIN, whoever is signed in now. */
+  shortClosing: boolean
   /** What can be asked of the supplier (POST /supplier-returns); [] = the scanner cannot return to a supplier. */
   supplierReturnOutcomes: SupplierReturnOutcomeName[]
   /** The active supplier return reasons, in their order. [] with no outcomes. */
