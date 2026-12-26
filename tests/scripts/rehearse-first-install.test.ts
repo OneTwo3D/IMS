@@ -1066,6 +1066,9 @@ test('SHELL STARTUP HOOKS: BASH_ENV, ENV, SHELLOPTS and PS4 exported by the call
   const marks = { bashEnv: join(parent, 'mark-bash-env'), env: join(parent, 'mark-env'), ps4: join(parent, 'mark-ps4') }
   const hookFile = (name: string, mark: string) => { const f = join(parent, name); writeFileSync(f, `echo ran >> ${mark}\n`); return f }
   const planted = {
+    // The shell level a shell-launched run has. Without it (a runner that starts the tests with no SHLVL) bash takes a `-c` whose stdin is one of
+    // Node's socket pairs for a remote shell and reads ~/.bashrc instead of BASH_ENV, so the BASH_ENV canary could not fire.
+    SHLVL: '1',
     BASH_ENV: hookFile('bash-env.sh', marks.bashEnv),
     ENV: hookFile('env.sh', marks.env),
     SHELLOPTS: 'xtrace',
