@@ -134,6 +134,14 @@ export const POSTING_REFUSAL_KINDS = {
     type: 'INVENTORY_ADJUSTMENT', referenceType: 'PurchaseReturn', clearing: 'manual',
     how: 'The reversal is queued once, with the return; raising the return again would be a second return.',
   },
+  po_short_write_off_journal: {
+    type: 'INVENTORY_ADJUSTMENT', referenceType: 'PurchaseOrderShortWriteOff', clearing: 'manual',
+    how: 'The journal is queued once, with the closing of the missing units; a closing whose journal is refused is not saved at all.',
+  },
+  po_short_write_off_undo_journal: {
+    type: 'INVENTORY_ADJUSTMENT', referenceType: 'PurchaseOrderShortWriteOffUndo', clearing: 'manual',
+    how: 'The reversing journal is queued once, with the undo of the closing; an undo whose journal cannot be queued is not saved at all.',
+  },
   stock_receipt_journal: {
     type: 'STOCK_RECEIPT', referenceType: 'PurchaseOrder', clearing: 'manual',
     how: 'The journal is queued once, with the receipt; receiving again is a different receipt.',

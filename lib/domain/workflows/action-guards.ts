@@ -128,6 +128,15 @@ export function validateReplacementReopen(from: string): WorkflowTransitionGuard
   return { success: false, error: `Cannot reopen a purchase order for a supplier replacement from ${from}` }
 }
 
+/** The order statuses from which closed units may be reopened. A CLOSED or CANCELLED order expects nothing more. */
+const SHORT_CLOSING_REOPENABLE_PO_STATUSES: ReadonlySet<string> = new Set(['PARTIALLY_RECEIVED', 'RECEIVED', 'INVOICED', 'PARTIALLY_RETURNED', 'RETURNED'])
+
+/** UNDOING A CLOSING OF MISSING UNITS ONLY, like the replacement reopen above and for the same reason not in the transition table. */
+export function validateShortClosingUndoReopen(from: string): WorkflowTransitionGuardResult {
+  if (SHORT_CLOSING_REOPENABLE_PO_STATUSES.has(from)) return { success: true }
+  return { success: false, error: `Closed units cannot be reopened on a ${from} order.` }
+}
+
 export function validateShipmentStatusTransition(
   from: string,
   to: string,

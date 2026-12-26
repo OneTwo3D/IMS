@@ -9,9 +9,9 @@ import { RETURN_BOOKING_CONNECTORS, scannedReturnIdPrefix } from '@/lib/domain/i
  * A request id (the scanner's `requestId`) belongs to ONE stock write. Each kind of write records it in a different place, so no
  * unique index stops two kinds from both committing under one id. Each booking transaction therefore claims the id here.
  */
-export type RequestWriteKind = 'move' | 'scrap' | 'change' | 'receipt' | 'count' | 'count_line' | 'hold' | 'return' | 'parcel' | 'parcel_line' | 'transfer_receipt' | 'short' | 'supplier_return'
+export type RequestWriteKind = 'move' | 'scrap' | 'change' | 'receipt' | 'count' | 'count_line' | 'hold' | 'return' | 'parcel' | 'parcel_line' | 'transfer_receipt' | 'short' | 'short_closing' | 'short_undo' | 'supplier_return'
 
-type ClaimClient = Pick<Prisma.TransactionClient, 'stockTransfer' | 'stockMovement' | 'purchaseReceipt' | 'stockCount' | 'stockCountLineSave' | 'quarantineHold' | 'wmsReturnsInbox' | 'parcelLineSave' | 'purchaseOrderLineShortNote' | 'purchaseReturn'>
+type ClaimClient = Pick<Prisma.TransactionClient, 'stockTransfer' | 'stockMovement' | 'purchaseReceipt' | 'stockCount' | 'stockCountLineSave' | 'quarantineHold' | 'wmsReturnsInbox' | 'parcelLineSave' | 'purchaseOrderLineShortNote' | 'purchaseOrderLineShortClosing' | 'purchaseReturn'>
 
 /** Whether a write of ANOTHER kind has already committed under this id. */
 export async function isRequestIdUsedByAnotherKind(client: ClaimClient, requestId: string, kind: RequestWriteKind): Promise<boolean> {
@@ -27,6 +27,8 @@ export async function isRequestIdUsedByAnotherKind(client: ClaimClient, requestI
   if (kind !== 'return' && await client.wmsReturnsInbox.findFirst({ where: { connector: { in: RETURN_BOOKING_CONNECTORS }, externalReturnId: { startsWith: scannedReturnIdPrefix(requestId) } }, select: { id: true } })) return true
   if (kind !== 'transfer_receipt' && await client.stockMovement.findFirst({ where: { idempotencyKey: { startsWith: transferReceiptMovementPrefix(requestId) } }, select: { id: true } })) return true
   if (kind !== 'short' && await client.purchaseOrderLineShortNote.findUnique({ where: { requestId }, select: { id: true } })) return true
+  if (kind !== 'short_closing' && await client.purchaseOrderLineShortClosing.findUnique({ where: { requestId }, select: { id: true } })) return true
+  if (kind !== 'short_undo' && await client.purchaseOrderLineShortClosing.findUnique({ where: { undoRequestId: requestId }, select: { id: true } })) return true
   if (kind !== 'supplier_return' && await client.purchaseReturn.findUnique({ where: { idempotencyKey: requestId }, select: { id: true } })) return true
   if (kind === 'receipt') return false
   return Boolean(

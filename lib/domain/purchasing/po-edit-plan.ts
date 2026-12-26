@@ -90,6 +90,8 @@ export type PoEditLineFact = {
   qtyClosedShort: number
   qtyClosedBilled: number
   receiptLineCount: number
+  /** Closings of missing units ever recorded on the line, undone ones included: their rows stay, so the line does. */
+  closingCount: number
   liveAsn: LiveAsnBlock[]
 }
 
@@ -119,12 +121,13 @@ export type PoEditFacts = {
   pristine: boolean
 }
 
-export function lineIsTouched(line: Pick<PoEditLineFact, 'landedQty' | 'billedQty' | 'returnedQty' | 'receiptLineCount' | 'qtyClosedShort'>): boolean {
+export function lineIsTouched(line: Pick<PoEditLineFact, 'landedQty' | 'billedQty' | 'returnedQty' | 'receiptLineCount' | 'qtyClosedShort' | 'closingCount'>): boolean {
   return line.landedQty > PO_LANDED_QTY_EPSILON
     || line.qtyClosedShort > PO_LANDED_QTY_EPSILON
     || line.billedQty > PO_LANDED_QTY_EPSILON
     || line.returnedQty > PO_LANDED_QTY_EPSILON
     || line.receiptLineCount > 0
+    || line.closingCount > 0
 }
 
 /**
@@ -168,7 +171,7 @@ export async function readPoEditFacts(tx: Prisma.TransactionClient, id: string):
           discountAmount: true,
           discountStr: true,
           product: { select: { sku: true } },
-          _count: { select: { receiptLines: true } },
+          _count: { select: { receiptLines: true, shortClosings: true } },
           invoiceLines: { select: { qtyBilled: true } },
         },
         orderBy: { id: 'asc' },
@@ -214,6 +217,7 @@ export async function readPoEditFacts(tx: Prisma.TransactionClient, id: string):
     qtyClosedShort: Number(l.qtyClosedShort),
     qtyClosedBilled: Number(l.qtyClosedBilled),
     receiptLineCount: l._count.receiptLines,
+      closingCount: l._count.shortClosings,
     liveAsn: liveBlocks.filter((b) => b.poLineId === l.id),
   }))
   const costLines: PoEditCostLineFact[] = po.freightCostLines.map((c) => ({

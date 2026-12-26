@@ -2,7 +2,7 @@ import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { grirJournalDate, loadGrirPoValuation, writeGrirMovement } from '@/lib/domain/accounting/grir-subledger-movement'
 import { loadPurchaseOrderLineLandedQty, purchaseOrderLineAwaitingReplacementQty, purchaseOrderLineCreditableReturnedQty, requirePoLineLandedQty } from '@/lib/domain/inventory/po-line-landed-quantity'
-import { GRIR_BALANCE_SOURCE_TYPES, allocateReturnCredit, loadBilledUnitBaseByLine } from '@/lib/domain/accounting/grir-subledger-movement'
+import { GRIR_BALANCE_SOURCE_TYPES, GRIR_SHORT_SOURCE_TYPES, allocateReturnCredit, loadBilledUnitBaseByLine } from '@/lib/domain/accounting/grir-subledger-movement'
 import { resolveSupplierCreditNoteTransitBase } from '@/lib/domain/purchasing/supplier-credit-note'
 import { roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 
@@ -76,6 +76,13 @@ export async function planGrirOpeningBalance(client: OpeningClient = db, options
     _sum: { qtyDelta: true },
   })
   const liveByLine = new Map(liveRows.map((row) => [row.poLineId, toDecimal(row._sum.qtyDelta)]))
+  // Billed units closed as missing and already settled (written off, or their refund credit posted): no longer billed-not-received.
+  const shortRows = lineIds.length === 0 ? [] : await client.grirSubledgerMovement.groupBy({
+    by: ['poLineId'],
+    where: { poLineId: { in: lineIds }, sourceType: { in: [...GRIR_SHORT_SOURCE_TYPES] } },
+    _sum: { qtyDelta: true },
+  })
+  const shortByLine = new Map(shortRows.map((row) => [row.poLineId, toDecimal(row._sum.qtyDelta)]))
   const receiptRows = lineIds.length === 0 ? [] : await client.purchaseReceipt.findMany({
     where: { lines: { some: { poLineId: { in: lineIds } } } },
     select: { receivedAt: true, lines: { select: { poLineId: true } } },
@@ -122,7 +129,8 @@ export async function planGrirOpeningBalance(client: OpeningClient = db, options
       const allocation = allocateReturnCredit(order.lines.map((line) => {
         const expectedBeforeCredit = requirePoLineLandedQty(landed, line.id).qty.sub(line.qtyReturned).sub(billedByLine.get(line.id) ?? 0)
         const credited = creditedByLine.get(line.id) ?? toDecimal(0)
-        const billedMissing = expectedBeforeCredit.neg().sub(credited).sub(purchaseOrderLineAwaitingReplacementQty(line))
+        // `qtyClosedBilled`, settled or not: a closed unit's money belongs to its closing, never to a return credit.
+        const billedMissing = expectedBeforeCredit.neg().sub(credited).sub(purchaseOrderLineAwaitingReplacementQty(line)).sub(line.qtyClosedBilled)
         return {
           id: line.id,
           billedNotReceived: billedMissing.gt(0) ? billedMissing : toDecimal(0),
@@ -140,7 +148,7 @@ export async function planGrirOpeningBalance(client: OpeningClient = db, options
       const received = requirePoLineLandedQty(landed, line.id).qty
       const returned = toDecimal(line.qtyReturned)
       const billed = billedByLine.get(line.id) ?? toDecimal(0)
-      const expected = received.sub(returned).sub(billed).add(creditedByLine.get(line.id) ?? 0)
+      const expected = received.sub(returned).sub(billed).add(creditedByLine.get(line.id) ?? 0).add(shortByLine.get(line.id) ?? 0)
       const live = liveByLine.get(line.id) ?? toDecimal(0)
       const openQty = expected.sub(live)
       if (openQty.isZero()) { if (expected.isZero()) settled += 1; else alreadyTracked += 1; continue }

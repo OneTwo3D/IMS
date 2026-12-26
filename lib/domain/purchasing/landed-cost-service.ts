@@ -131,6 +131,8 @@ export const LANDED_COST_REVALUATION_REASONS = [
   'freight_purchase_order_costs_updated',
   'freight_purchase_order_cancelled',
   'purchase_order_closed_short',
+  'purchase_order_line_closed_short',
+  'purchase_order_line_closed_short_undone',
 ] as const
 
 export type LandedCostRevaluationReason = typeof LANDED_COST_REVALUATION_REASONS[number]

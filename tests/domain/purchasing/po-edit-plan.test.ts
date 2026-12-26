@@ -34,6 +34,7 @@ function line(over: Partial<PoEditLineFact> & { id: string }): PoEditLineFact {
     qtyReopened: 0,
     qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0,
     receiptLineCount: 0,
+    closingCount: 0,
     liveAsn: [],
     ...over,
   }

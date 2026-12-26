@@ -96,7 +96,7 @@ import { validateRecordSupplierCreditNote, buildSupplierCreditNoteSyncPayload, r
 import { CREDIT_CAP_BILL_SELECT, PurchaseBillBelowPostedCreditError, exceedsCreditRoom, postedSupplierCreditForeign, supplierCreditCeilingForeign } from '@/lib/domain/purchasing/supplier-credit-cap'
 import { recordTransitSubledgerMovement } from '@/lib/domain/accounting/transit-subledger-movement'
 import { receiptJournalAmount } from '@/lib/domain/accounting/receipt-journal-amount'
-import { recordGrirBill, recordGrirBillEdit, recordGrirReceipt, recordGrirReplacementReceipt, recordGrirReturnCreditNote, returnCreditAllocation, returnCreditScope } from '@/lib/domain/accounting/grir-subledger-movement'
+import { recordGrirBill, recordGrirBillEdit, recordGrirReceipt, recordGrirReplacementReceipt, recordGrirReturnCreditNote, recordGrirShortRefundCredit, returnCreditAllocation, returnCreditScope } from '@/lib/domain/accounting/grir-subledger-movement'
 import { settlementStatus, type PaymentSyncRow, type SettlementVerdict } from '@/lib/domain/accounting/settlement-status'
 import { readPayloadRegisteredAmount } from '@/lib/domain/accounting/registered-amount'
 import {
@@ -189,6 +189,7 @@ import {
 } from '@/lib/domain/purchasing/freight-cost-lines'
 import { linkedFreightOrderIds, receiveCompletedFreightForGoodsOrders, receiveCompletedFreightOrders } from '@/lib/domain/purchasing/linked-freight-receipt'
 import { creditedUnitsOfLine, orderCreditUnits, parseReturnedUnits } from '@/lib/domain/purchasing/credited-units'
+import { closedUnitsHint, isShortClosingCredit, shortClosingBillRefusal, shortCreditAllocation, shortCreditNetShares, shortPiecesFingerprint, SHORT_CLOSING_CREDIT_SELECT, SHORT_CREDIT_PIECES } from '@/lib/domain/purchasing/short-closing-credit'
 import { describeFlooredLandedCredit, type FlooredLandedCreditEntry } from '@/lib/domain/purchasing/landed-cost-floor-text'
 import { logFlooredLandedCredit } from '@/lib/domain/purchasing/landed-cost-floor-activity'
 import type { CancelPurchaseOrderResult } from '@/lib/domain/purchasing/cancellation-service'
@@ -1116,6 +1117,7 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
           status: true,
           isReturnGenerated: true,
           returnedUnits: true,
+          shortClosingBills: SHORT_CLOSING_CREDIT_SELECT,
           accountingCreditNoteId: true,
           recordedAt: true,
           postedAt: true,
@@ -3210,7 +3212,7 @@ export async function receivePurchaseOrder(
     for (const [poLineId, totalQty] of receiveByPoLine) {
       const outstanding = requirePoLineOutstandingQty(earlyOutstanding, poLineId).total
       if (roundQuantity(totalQty, 6).greaterThan(roundQuantity(outstanding, 6))) {
-        return { success: false, error: `Cannot receive more than outstanding qty (${roundQuantity(outstanding, 6).toNumber()})` }
+        return { success: false, error: `Cannot receive more than outstanding qty (${roundQuantity(outstanding, 6).toNumber()})${closedUnitsHint(po.lines.find((l) => l.id === poLineId))}` }
       }
     }
 
@@ -3385,7 +3387,7 @@ export async function receivePurchaseOrder(
         if (!poLine) throw new Error('Invalid PO line: this order was changed while you were receiving. Reload the page and try again.')
         const outstanding = requirePoLineOutstandingQty(lockedOutstanding, poLineId).total
         if (roundQuantity(totalQty, 6).greaterThan(roundQuantity(outstanding, 6))) {
-          throw new Error(`Cannot receive more than outstanding qty (${roundQuantity(outstanding, 6).toNumber()}) for line ${poLineId}`)
+          throw new Error(`Cannot receive more than outstanding qty (${roundQuantity(outstanding, 6).toNumber()}) for line ${poLineId}${closedUnitsHint(poLine)}`)
         }
       }
 
@@ -4462,7 +4464,7 @@ export async function createInvoice(
           taxForeign: true,
           subtotalForeign: true,
           supplier: { select: { prepaid: true } },
-          supplierCreditNotes: { select: { status: true, isReturnGenerated: true, returnedUnits: true } },
+          supplierCreditNotes: { select: { status: true, isReturnGenerated: true, returnedUnits: true, shortClosingBills: SHORT_CLOSING_CREDIT_SELECT } },
           lines: {
             select: {
               id: true,
@@ -4839,6 +4841,8 @@ export async function updateInvoice(
     // o3d-ngmt.21: no edit of a bill whose delete is pending.
     const deletePendingForEdit = await pendingDeletionError(invoice.id)
     if (deletePendingForEdit) return { success: false, error: deletePendingForEdit }
+    const closedRefusal = await shortClosingBillRefusal(db, invoice.id)
+    if (closedRefusal) return { success: false, error: closedRefusal }
     try {
       assertPurchaseInvoiceEditable(invoice)
     } catch (error) {
@@ -5034,6 +5038,9 @@ export async function updateInvoice(
       await tx.$queryRaw`SELECT id FROM purchase_invoices WHERE id = ${invoice.id} FOR UPDATE`
       // o3d-ngmt.21: the binding pending-delete check, under the locks the delete request takes (the read before the transaction is only an early answer).
       await assertNoPendingDeletion(invoice.id, tx)
+      // The binding check for closed missing units, under the order lock closing takes.
+      const lockedClosedRefusal = await shortClosingBillRefusal(tx, invoice.id)
+      if (lockedClosedRefusal) throw new Error(lockedClosedRefusal)
       await tx.$queryRaw`SELECT id FROM purchase_invoice_lines WHERE "invoiceId" = ${invoice.id} FOR UPDATE`
       await tx.$queryRaw`SELECT id FROM purchase_order_lines WHERE "poId" = ${invoice.poId} FOR UPDATE`
       await tx.$queryRaw`SELECT id FROM freight_cost_lines WHERE "poId" = ${invoice.poId} FOR UPDATE`
@@ -5108,7 +5115,7 @@ export async function updateInvoice(
           taxForeign: true,
           subtotalForeign: true,
           supplier: { select: { prepaid: true } },
-          supplierCreditNotes: { select: { status: true, isReturnGenerated: true, returnedUnits: true } },
+          supplierCreditNotes: { select: { status: true, isReturnGenerated: true, returnedUnits: true, shortClosingBills: SHORT_CLOSING_CREDIT_SELECT } },
           lines: {
             select: {
               id: true,
@@ -6044,6 +6051,8 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
       select: {
         id: true, poId: true, supplierId: true, currency: true, fxRateToBase: true, fxRateSource: true, fxEventRateToBase: true, purchaseInvoiceId: true,
         amountForeign: true, creditNoteNumber: true, reference: true, reason: true, status: true, isReturnGenerated: true, returnedUnits: true,
+        // The closed missing units this note was drafted for, if any.
+        shortClosingBills: SHORT_CREDIT_PIECES,
         // audit-oy5p: the offset bill's tax + supplier tax type, to mirror the bill's tax treatment.
         // audit-v08m: + the bill's external (Xero) id, to allocate the credit to it.
         // o3d-j625 r3 (Codex HIGH 2): `accountingInvoiceId` goes into the payload as
@@ -6197,9 +6206,9 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
       const others = cn.purchaseInvoiceId ? await postedSupplierCreditForeign(db, cn.purchaseInvoiceId, cn.id) : 0
       const availableForeign = Math.max(0, payableForeign - others)
       const creditForeign = Number(cn.amountForeign)
-      if (creditForeign > availableForeign + 0.0001) return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE(payableForeign.toFixed(2), availableForeign.toFixed(2), cn.isReturnGenerated) }
+      if (creditForeign > availableForeign + 0.0001) return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE(payableForeign.toFixed(2), availableForeign.toFixed(2), cn.isReturnGenerated, isShortClosingCredit(cn)) }
       const planned = planReverseChargeSupplierCredit({ amount: creditForeign, lines: billTreatments, currency: cn.currency })
-      if (planned === 'exceeds') return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE(payableForeign.toFixed(2), availableForeign.toFixed(2), cn.isReturnGenerated) }
+      if (planned === 'exceeds') return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE(payableForeign.toFixed(2), availableForeign.toFixed(2), cn.isReturnGenerated, isShortClosingCredit(cn)) }
       if (planned === 'inexact') return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_INEXACT_MESSAGE }
       reverseChargePlan = planned
     }
@@ -6240,14 +6249,18 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
     // #1157 HIGH-1 / MED-1: the price-variance part is worked out PER CREDITED LINE (the quantity the GR/IR allocation clears on it x the bill's price
     // difference on it), never from the bill's overall proportion. A one-line credit becomes a stock line and a PPV line with exact amounts and tax; a
     // reverse-charge plan has the price-variance part of each credited line split off its own plan line. Re-checked under the locks (below).
-    const creditSplitApplies = cn.isReturnGenerated && Boolean(creditBill && billIsFxManaged(creditBill))
+    // A credit for closed missing units is split the same way, over exactly the units its closing names.
+    const forClosedUnits = isShortClosingCredit(cn)
+    const creditSplitApplies = (cn.isReturnGenerated || forClosedUnits) && Boolean(creditBill && billIsFxManaged(creditBill))
     // o3d-ygc2x: the credit clears only the lines of the return that raised it (its reference), on its own bill, at most what that return took back.
-    const creditScope = creditSplitApplies && creditBill
+    const creditScope = creditSplitApplies && creditBill && !forClosedUnits
       ? await returnCreditScope(db, { poId: cn.poId, creditReference: cn.reference, billLineIds: creditBill.lines.flatMap((l) => (l.poLineId ? [l.poLineId] : [])) })
       : undefined
     // The units the credit was drafted for, written once with the draft: GR/IR clears exactly those, however much has arrived since.
     const creditUnits = (cn.isReturnGenerated ? parseReturnedUnits(cn.returnedUnits) : null) ?? undefined
-    const creditAllocation = creditSplitApplies ? await returnCreditAllocation(db, cn.poId, creditNetBase, creditScope, creditUnits) : new Map<string, Prisma.Decimal>()
+    const creditAllocation = !creditSplitApplies
+      ? new Map<string, Prisma.Decimal>()
+      : forClosedUnits ? shortCreditAllocation(cn.shortClosingBills) : await returnCreditAllocation(db, cn.poId, creditNetBase, creditScope, creditUnits)
     const creditPpvByLine = creditSplitApplies && creditBill ? returnCreditPpvByLine({ allocation: creditAllocation, billLines: creditBill.lines, currency: cn.currency }) : new Map<string, Prisma.Decimal>()
     const creditPpvNetForeign = [...creditPpvByLine.values()].reduce((sum, v) => sum.add(v), new Prisma.Decimal(0))
     const splitCreditPpv = shouldQueueXero && !creditPpvNetForeign.isZero()
@@ -6403,7 +6416,7 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
         if (exceedsCreditRoom(cn.amountForeign, ceiling, posted)) {
           return {
             overCap: `This bill can be credited up to ${ceiling.toFixed(2)} and ${posted.toFixed(2)} is already posted, so at most `
-              + `${Math.max(0, ceiling - posted).toFixed(2)} more can be posted. This credit note of ${Number(cn.amountForeign).toFixed(2)} was not posted and is still a draft. ${supplierCreditDraftRemedy(cn.isReturnGenerated)}`,
+              + `${Math.max(0, ceiling - posted).toFixed(2)} more can be posted. This credit note of ${Number(cn.amountForeign).toFixed(2)} was not posted and is still a draft. ${supplierCreditDraftRemedy(cn.isReturnGenerated, isShortClosingCredit(cn))}`,
           }
         }
       }
@@ -6431,7 +6444,10 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
         const sameBill = creditInputsFingerprint(lockedCredit ? { ...lockedCredit, status: cn.status, fxRateToBase: cn.fxRateToBase, fxEventRateToBase: cn.fxEventRateToBase } : null, lockedBill, await otherCreditsForeign(tx)) === creditFingerprintBefore
           && lockedCredit !== null && String(lockedCredit.amountForeign) === String(cn.amountForeign)
         let sameAllocation = true
-        if (creditSplitApplies) {
+        if (forClosedUnits) {
+          const lockedPieces = await tx.purchaseOrderLineShortClosingBill.findMany({ ...SHORT_CREDIT_PIECES, where: { ...SHORT_CREDIT_PIECES.where, creditNoteId: cn.id } })
+          sameAllocation = shortPiecesFingerprint(lockedPieces) === shortPiecesFingerprint(cn.shortClosingBills)
+        } else if (creditSplitApplies) {
           const lockedScope = creditBill
             ? await returnCreditScope(tx, { poId: cn.poId, creditReference: cn.reference, billLineIds: (lockedBill?.lines ?? []).flatMap((l) => (l.poLineId ? [l.poLineId] : [])) })
             : undefined
@@ -6452,6 +6468,15 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
           description: `Supplier credit note ${cn.creditNoteNumber ?? cn.id} for ${cn.po.reference}: ${cn.currency} ${creditPpvResidueForeign.toFixed(2)} of the price variance it reverses `
             + 'is larger than the credit\'s share of the bill\'s lines, so it stays on Stock in Transit (the GR/IR report shows it). Review it with the accountant.',
           metadata: { creditNoteId: cn.id, reference: cn.po.reference, residueForeign: creditPpvResidueForeign.toString() },
+        })
+      }
+      // The supplier crediting units closed as missing: their GR/IR is cleared now, under its own type, as the units' closing valued it.
+      if (forClosedUnits) {
+        await recordGrirShortRefundCredit(tx, {
+          creditNoteId: cn.id, poId: cn.poId, supplierId: cn.supplierId, journalDate: creditNoteDate, at: new Date(),
+          pieces: shortCreditNetShares(cn.shortClosingBills, creditNetBase).map((piece) => ({
+            pieceId: piece.id, poLineId: piece.closing.poLineId, qty: piece.qty, grirBase: piece.grirBase, netBase: piece.netBase,
+          })),
         })
       }
       if (cn.isReturnGenerated) {
@@ -6608,6 +6633,7 @@ export async function discardSupplierCreditNote(poId: string, creditNoteId: stri
           amountForeign: true, currency: true, purchaseInvoiceId: true,
           purchaseInvoice: { select: { invoiceNumber: true } },
           po: { select: { reference: true } },
+          shortClosingBills: SHORT_CREDIT_PIECES,
         },
       })
       if (!cn) return 'Credit note not found on this purchase order. Reload the page.'
@@ -6619,6 +6645,8 @@ export async function discardSupplierCreditNote(poId: string, creditNoteId: stri
       if (cn.isReturnGenerated) {
         return 'This credit note was drafted by a supplier return, so it cannot be discarded: IMS does not draft it again for the same return.'
       }
+      const closed = cn.shortClosingBills[0]
+      if (closed) return `This draft belongs to missing units closed on ${closed.closing.poLine.product.sku}. Undo that closing instead.`
       const deleted = await tx.supplierCreditNote.deleteMany({ where: { id: input.creditNoteId, poId: input.poId, status: 'DRAFT' } })
       if (deleted.count === 0) return alreadyPosted
       const note = cn.creditNoteNumber ?? cn.reference ?? input.creditNoteId

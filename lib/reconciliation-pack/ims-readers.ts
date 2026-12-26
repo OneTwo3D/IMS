@@ -217,7 +217,7 @@ export type TransitPreWatermark = Record<string, number>
  * runs on an empty database, so nothing legitimately predates the watermark). `sync-log-reversals` is an ADDITIONAL signal only: its table is pruned by retention, so nothing rests on it alone.
  */
 export const TRANSIT_SOURCE_DOCUMENTS: ReadonlyArray<{ kind: string; sourceTypes: string; sql: string }> = [
-  { kind: 'purchase-orders', sourceTypes: 'PURCHASE_BILL, PURCHASE_BILL_UPDATE, STOCK_RECEIPT, PURCHASE_ORDER_CANCEL, LANDED_COST_RECLASS, LANDED_COST_CONSUMED_OFFSET', sql: `SELECT count(*)::text AS n FROM purchase_orders WHERE "createdAt" < ($1::date + 1)` },
+  { kind: 'purchase-orders', sourceTypes: 'PURCHASE_BILL, PURCHASE_BILL_UPDATE, STOCK_RECEIPT, PURCHASE_ORDER_CANCEL, LANDED_COST_RECLASS, LANDED_COST_CONSUMED_OFFSET, PURCHASE_SHORT_WRITE_OFF', sql: `SELECT count(*)::text AS n FROM purchase_orders WHERE "createdAt" < ($1::date + 1)` },
   { kind: 'purchase-invoices', sourceTypes: 'PURCHASE_BILL, PURCHASE_BILL_UPDATE', sql: `SELECT count(*)::text AS n FROM purchase_invoices WHERE "createdAt" < ($1::date + 1)` },
   { kind: 'purchase-receipts', sourceTypes: 'STOCK_RECEIPT', sql: `SELECT count(*)::text AS n FROM purchase_receipts WHERE "createdAt" < ($1::date + 1)` },
   { kind: 'purchase-returns', sourceTypes: 'SUPPLIER_RETURN', sql: `SELECT count(*)::text AS n FROM purchase_returns WHERE "createdAt" < ($1::date + 1)` },
@@ -815,6 +815,7 @@ export const TRANSIT_SOURCE_TYPES: ReadonlyArray<{ type: string }> = [
   { type: 'GRIR_RECLASS' },
   // Per-event FX (lib/domain/purchasing/purchase-bill-fx.ts): a purchase FX variance row names its purchase order in source_ref, so it falls to the ELSE branch above.
   { type: 'PURCHASE_FX_VARIANCE' },
+  { type: 'PURCHASE_SHORT_WRITE_OFF' },
 ]
 
 /**
