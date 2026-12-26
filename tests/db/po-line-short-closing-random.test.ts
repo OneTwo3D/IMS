@@ -11,7 +11,7 @@ import { shortClosingFixtures, round, type ShortOrder } from '../helpers/po-shor
  * of histories, SHORT_RANDOM_SEED the first seed; a failure prints its seed and its steps. GATED on RUN_DB_RETENTION_TESTS.
  */
 const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
-const RUNS = Number(process.env.SHORT_RANDOM_RUNS ?? 20)
+const RUNS = Number(process.env.SHORT_RANDOM_RUNS ?? 80)
 const FIRST_SEED = Number(process.env.SHORT_RANDOM_SEED ?? 1)
 
 function random(seed: number) {
@@ -192,7 +192,10 @@ test('random histories of closing missing units', { skip }, async (t) => {
       else if (choice < 0.66) await post()
       else if (choice < 0.74) await enter()
       else if (choice < 0.82) await linkLater()
-      else if (choice < 0.87) await discard()
+      else if (choice < 0.87) {
+        // Usually drafted again at once, or the units would rarely be seen waiting with no note.
+        if (await discard() && r.next() < 0.7) { await check(); await redraft() }
+      }
       else if (choice < 0.91) await redraft()
       else await giveBack(r.int(1, 2), r.next() < 0.7 ? 'CREDIT' : 'REPLACEMENT')
       await check()
@@ -215,5 +218,5 @@ test('random histories of closing missing units', { skip }, async (t) => {
     await f.setSetting('purchase_event_fx_rates_enabled', 'false')
   }
   t.diagnostic(`steps that took effect: ${JSON.stringify(tally)}`)
-  if (RUNS >= 20) for (const kind of ['receive', 'bill', 'close', 'undo', 'post', 'return', 'enter', 'link', 'linkposted', 'discard', 'redraft', 'settled']) assert.ok((tally[kind] ?? 0) > 0, `the histories never did: ${kind}`)
+  if (RUNS >= 80) for (const kind of ['receive', 'bill', 'close', 'undo', 'post', 'return', 'enter', 'link', 'linkposted', 'discard', 'redraft', 'settled']) assert.ok((tally[kind] ?? 0) > 0, `the histories never did: ${kind}`)
 })

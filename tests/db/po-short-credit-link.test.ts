@@ -51,6 +51,13 @@ test('supplier credits entered by hand for closed missing units', { skip }, asyn
     assert.deepEqual((await planGrirOpeningBalance(db)).rows.filter((row) => row.poId === po.id), [], 'no opening balance')
   }
 
+  /** What the page sends back with a confirmation: the preview at this moment. */
+  const shownFor = async (poLineId: string, resolution: 'SUPPLIER_REFUND' | 'WRITTEN_OFF' = 'SUPPLIER_REFUND') => {
+    const previewed = await actions.previewPoShortClosing({ poLineId, qty: 2, resolution })
+    assert.equal(previewed.success, true, JSON.stringify(previewed))
+    return previewed.success ? previewed.preview.shown : assert.fail()
+  }
+
   await t.test('ticked: the entered note replaces the draft, and posting it settles both ledgers', async () => {
     const { po, billId } = await billed()
     await refund(po)
@@ -161,8 +168,12 @@ test('supplier credits entered by hand for closed missing units', { skip }, asyn
     assert.equal((await notesOf(po)).length, 1)
     assert.match((await record(po, billId, 20.01, request)).error ?? '', /already used for a different request/)
     // Without any ticked unit the id works the same way.
-    const plain = { requestId: randomUUID(), creditNoteNumber: 'CN-PLAIN' }
-    assert.equal((await record(po, billId, 1, plain)).id, (await record(po, billId, 1, plain)).id)
+    // The entered note is still a draft, so another one is asked about first.
+    const asked = await record(po, billId, 1, { requestId: randomUUID() })
+    assert.deepEqual([asked.success, asked.needsConfirmation], [false, true], asked.error)
+    const plain = { requestId: randomUUID(), creditNoteNumber: 'CN-PLAIN', notForClosedUnits: true }
+    const [one, two] = [await record(po, billId, 1, plain), await record(po, billId, 1, plain)]
+    assert.deepEqual([one.success, two.success, two.id], [true, true, one.id], one.error)
     assert.equal((await notesOf(po)).length, 2)
     assert.match((await record(po, billId, 20, { pieceIds: [piece!.id], requestId: undefined })).error ?? '', /request id is required/)
   })
@@ -196,7 +207,7 @@ test('supplier credits entered by hand for closed missing units', { skip }, asyn
     const preview = await actions.previewPoShortClosing({ poLineId: po.lineId, qty: 2, resolution: 'SUPPLIER_REFUND' })
     assert.equal(preview.success, true, JSON.stringify(preview))
     if (preview.success) assert.deepEqual(preview.preview.linkable.map((b) => [b.gross, b.notes.map((n) => n.id)]), [[20, [noteId]]])
-    const request = { requestId: randomUUID(), poLineId: po.lineId, qty: 2, expectedMissing: 2, resolution: 'SUPPLIER_REFUND' as const, linkCreditNoteIds: [noteId] }
+    const request = { requestId: randomUUID(), poLineId: po.lineId, qty: 2, expectedMissing: 2, resolution: 'SUPPLIER_REFUND' as const, linkCreditNoteIds: [noteId], shown: await shownFor(po.lineId) }
     const closed = await actions.closePoShortUnits(request)
     assert.equal(closed.success, true, JSON.stringify(closed))
     assert.deepEqual(closed.success ? closed.warnings : null, [], 'a linked note is not warned about')
@@ -216,7 +227,7 @@ test('supplier credits entered by hand for closed missing units', { skip }, asyn
       const sit = await f.sit(po)
       const requestId = randomUUID()
       if (how === 'while closing') {
-        const request = { requestId, poLineId: po.lineId, qty: 2, expectedMissing: 2, resolution: 'SUPPLIER_REFUND' as const, linkCreditNoteIds: [noteId] }
+        const request = { requestId, poLineId: po.lineId, qty: 2, expectedMissing: 2, resolution: 'SUPPLIER_REFUND' as const, linkCreditNoteIds: [noteId], shown: await shownFor(po.lineId) }
         for (let i = 0; i < 2; i += 1) assert.equal((await actions.closePoShortUnits(request)).success, true)
       } else {
         await refund(po)
@@ -247,6 +258,80 @@ test('supplier credits entered by hand for closed missing units', { skip }, asyn
     assert.match((await link(po, billId, [piece!.id], returned.id) as any).error, /supplier return/)
     const view = await actions.getPoShortClosingView(po.id)
     assert.ok(!view.notes.some((n) => n.id === returned.id))
+  })
+
+  await t.test('one note cannot be linked twice, nor to units of another bill', async () => {
+    const { po, billId } = await billed()
+    const noteId = await loose(po, billId, 10)
+    await refund(po, 1)
+    await refund(po, 1)
+    const [first, second] = await piecesOf(po)
+    assert.equal((await link(po, billId, [first!.id], noteId)).success, true)
+    assert.match((await link(po, billId, [second!.id], noteId) as any).error, /already linked/)
+    assert.deepEqual((await piecesOf(po)).map((p) => p.creditNoteId === noteId), [true, false])
+
+    const other = await db.purchaseInvoice.create({ data: { poId: po.id, invoiceNumber: `INV2-${randomUUID().slice(0, 6)}`, invoiceDate: new Date(), subtotalForeign: 100, subtotalBase: 100, totalForeign: 100, totalBase: 100, fxRateToBase: 1 } })
+    const elsewhere = await loose(po, other.id, 10)
+    assert.match((await link(po, billId, [second!.id], elsewhere) as any).error, /another bill/)
+    assert.equal((await piecesOf(po))[1]!.creditNoteId === elsewhere, false)
+  })
+
+  await t.test('a draft IMS made that is queued to accounting is not replaced', async () => {
+    const { po, billId } = await billed()
+    const noteId = await loose(po, billId, 20)
+    await refund(po)
+    const [piece] = await piecesOf(po)
+    const auto = (await notesOf(po)).find((n) => n.id !== noteId)!
+    const queued = await db.accountingSyncLog.create({ data: { type: 'PURCHASE_CREDIT_NOTE', referenceType: 'SupplierCreditNote', referenceId: auto.id } })
+    try {
+      assert.match((await link(po, billId, [piece!.id], noteId) as any).error, /queued to accounting/)
+      assert.match((await record(po, billId, 20, { pieceIds: [piece!.id] })).error ?? '', /queued to accounting/)
+      assert.equal(await db.supplierCreditNote.count({ where: { id: auto.id } }), 1)
+      assert.equal((await piecesOf(po))[0]!.creditNoteId, auto.id)
+    } finally {
+      await db.accountingSyncLog.delete({ where: { id: queued.id } })
+    }
+  })
+
+  await t.test('closing with chosen notes refuses two for one bill, a write-off, and a note that is not on the order', async () => {
+    const { po, billId } = await billed()
+    const notes = [await loose(po, billId, 20), await loose(po, billId, 20)]
+    const request = async (resolution: 'SUPPLIER_REFUND' | 'WRITTEN_OFF', linkCreditNoteIds: string[], order = po) => actions.closePoShortUnits({
+      requestId: randomUUID(), poLineId: order.lineId, qty: 2, expectedMissing: 2, resolution, linkCreditNoteIds, shown: await shownFor(order.lineId, resolution),
+    }) as Promise<any>
+    assert.equal((await request('SUPPLIER_REFUND', notes)).error, 'Choose one credit note for each bill.')
+    assert.match((await request('WRITTEN_OFF', [notes[0]!])).error, /only be linked to units closed as a supplier refund/)
+    assert.equal(await db.purchaseOrderLineShortClosing.count({ where: { poLine: { poId: po.id } } }), 0)
+
+    const unbilled = await f.mkOrder()
+    await f.receive(unbilled, 8)
+    assert.match((await request('SUPPLIER_REFUND', [notes[0]!], unbilled)).error, /against another bill than these units/)
+    assert.equal(await db.purchaseOrderLineShortClosing.count({ where: { poLine: { poId: unbilled.id } } }), 0)
+  })
+
+  await t.test('a request id belongs to one thing: other figures, another kind of write, and a draft with no room', async () => {
+    const { po, billId } = await billed()
+    const shownBefore = await shownFor(po.lineId, 'WRITTEN_OFF')
+    await refund(po)
+    const [piece] = await piecesOf(po)
+    const [auto] = await notesOf(po)
+    await f.orders.recordSupplierFreightCreditNote({ poId: po.id, purchaseInvoiceId: billId, amountForeign: 20, pieceIds: [piece!.id], requestId: randomUUID() })
+    const noteId = (await notesOf(po)).find((n) => n.id !== auto!.id)!.id
+    await f.orders.discardSupplierCreditNote(po.id, noteId)
+    const requestId = randomUUID()
+    assert.equal((await link(po, billId, [piece!.id], null, requestId)).success, true)
+    assert.match((await link(po, billId, [piece!.id], noteId, requestId) as any).error, /already used/)
+    const closed = await actions.closePoShortUnits({ requestId, poLineId: po.lineId, qty: 1, expectedMissing: 0, resolution: 'WRITTEN_OFF', shown: shownBefore }) as any
+    assert.match(closed.error, /already used/)
+
+    // Every unit of the bill is credited already: there is nothing left to draft.
+    const full = await billed()
+    await loose(full.po, full.billId, 100)
+    await refund(full.po)
+    const [waiting] = await piecesOf(full.po)
+    const id = randomUUID()
+    assert.equal((await link(full.po, full.billId, [waiting!.id], null, id)).success, false)
+    assert.equal(await db.poShortCreditRequest.count({ where: { requestId: id } }), 0, 'nothing is saved')
   })
 
   await t.test('a role that may not see purchase money gets no figures, and may not link', async () => {
