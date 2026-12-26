@@ -132,7 +132,9 @@ test('a payment that arrives while a case holds an order that waited for it lets
     ['pending payment, paid during the hold', 'PENDING_PAYMENT', false, true, 'PROCESSING'],
   ] as const) {
     await withCaseRefunds(one, async (w) => {
-      await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { status: start, paidAt: paidBefore ? new Date() : null, invoiceNumber: null } })
+      // An order waiting on hold for its payment carries the import's record of that.
+      const awaiting = start === 'ON_HOLD' && !paidBefore ? { holdAwaitsPaymentSince: new Date() } : {}
+      await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { status: start, paidAt: paidBefore ? new Date() : null, invoiceNumber: null, ...awaiting } })
       await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
       const caseId = await w.open('CANCEL', 2)
       if (paidMeanwhile) await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { paidAt: new Date() } })

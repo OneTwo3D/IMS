@@ -1813,6 +1813,7 @@ model PurchaseOrderLine {
   invoiceLines    PurchaseInvoiceLine[]
   costLayers      CostLayer[]
   shortNotes      PurchaseOrderLineShortNote[]
+  shortClosings   PurchaseOrderLineShortClosing[]
 
   @@index([poId])
   @@index([productId])
@@ -1837,6 +1838,73 @@ model PurchaseOrderLineShortNote {
 
   @@index([poLineId])
   @@map("po_line_short_notes")
+}
+
+/// What happens to the money of purchase-order units closed as never arriving.
+enum PoShortResolution {
+  SUPPLIER_REFUND
+  WRITTEN_OFF
+}
+
+/// Units of a purchase order line closed as never arriving (lib/domain/purchasing/po-line-short-closing.ts). An undone closing keeps its
+/// row (`undoneAt`). Database checks: qty > 0, 0 <= billedQty <= qty, and the three undo columns are all null or all set.
+model PurchaseOrderLineShortClosing {
+  id         String            @id @default(cuid())
+  /// The order in which closings were made, taken under the order's row lock: the latest live closing of a line is the one with the highest.
+  seq        Int               @default(autoincrement())
+  requestId  String            @unique
+  poLineId   String
+  resolution PoShortResolution
+  qty        Decimal           @db.Decimal(12, 4)
+  /// Of `qty`, the units the supplier had billed: their money is settled by this closing.
+  billedQty  Decimal           @db.Decimal(12, 4)
+  note       String?
+  /// 'PAGE' | 'SCANNER'
+  source     String
+  /// Written off only, as used: the adjustment reason and its account.
+  reasonId    String?
+  accountCode String?
+  /// Set only when the write-off journal was queued: its key, the connector and Stock in Transit account it names, and its transit value.
+  journalKey            String?
+  journalConnector      String?
+  journalTransitAccount String?
+  journalBase           Decimal?  @db.Decimal(18, 6)
+  createdById   String
+  createdAt     DateTime  @default(now())
+  undoneAt      DateTime?
+  undoneById    String?
+  undoRequestId String?   @unique
+  undoNote      String?
+
+  poLine PurchaseOrderLine                  @relation(fields: [poLineId], references: [id], onDelete: Restrict)
+  bills  PurchaseOrderLineShortClosingBill[]
+
+  @@index([poLineId])
+  @@map("po_line_short_closings")
+}
+
+/// The billed units of one closing on one supplier bill, with the values the closing settled them at. Database check: qty > 0.
+model PurchaseOrderLineShortClosingBill {
+  id                String  @id @default(cuid())
+  closingId         String
+  /// Cleared only when the bill is deleted, which is refused while the closing is live: an undone closing's piece outlives its bill.
+  purchaseInvoiceId String?
+  qty               Decimal @db.Decimal(12, 4)
+  netForeign        Decimal @db.Decimal(18, 6)
+  transitBase       Decimal @db.Decimal(18, 6)
+  grirBase          Decimal @db.Decimal(18, 6)
+  /// IMS posted the bill (it has a PURCHASE_BILL row in the transit sub-ledger), so a write-off may post against Stock in Transit.
+  inTransit         Boolean
+  creditNoteId      String?
+
+  closing         PurchaseOrderLineShortClosing @relation(fields: [closingId], references: [id], onDelete: Cascade)
+  purchaseInvoice PurchaseInvoice?               @relation(fields: [purchaseInvoiceId], references: [id], onDelete: SetNull)
+  creditNote      SupplierCreditNote?           @relation(fields: [creditNoteId], references: [id], onDelete: SetNull)
+
+  @@unique([closingId, purchaseInvoiceId])
+  @@index([purchaseInvoiceId])
+  @@index([creditNoteId])
+  @@map("po_line_short_closing_bills")
 }
 
 /// Purchase units — conversion from purchase packaging to stock units
@@ -2032,6 +2100,7 @@ model PurchaseInvoice {
   po              PurchaseOrder @relation(fields: [poId], references: [id])
   lines           PurchaseInvoiceLine[]
   supplierCreditNotes SupplierCreditNote[]
+  shortClosingBills PurchaseOrderLineShortClosingBill[]
 
   @@index([poId])
   @@map("purchase_invoices")
@@ -2254,6 +2323,7 @@ model SupplierCreditNote {
 
   po                    PurchaseOrder            @relation(fields: [poId], references: [id])
   purchaseInvoice       PurchaseInvoice?         @relation(fields: [purchaseInvoiceId], references: [id])
+  shortClosingBills PurchaseOrderLineShortClosingBill[]
 
   @@index([poId])
   @@index([supplierId])
@@ -2391,6 +2461,8 @@ model SalesOrder {
   withdrawalHoldAt  DateTime?
   /// Set ONLY when the storefront import created the order held (PENDING_PAYMENT / ON_HOLD). The one-shot claim of the "order confirmation on release" customer e-mail: the first move to a despatch-pending status consumes it (set null), so an order that was ever released (or imported any other way) never gets a confirmation through the release path.
   confirmationOnReleasePendingAt DateTime?
+  /// Set ONLY by the storefront import that creates an UNPAID bank-transfer or cheque order ON_HOLD: the hold waits for the payment. A database trigger clears it on any change of `status`, so a hold placed later never carries it. A return case releases an order that was on hold before it only while this is set.
+  holdAwaitsPaymentSince DateTime?
   /// o3d-e1yb [wdraw]: set when an EU withdrawal request was APPROVED and the order
   /// cancelled. Deliberately separate from `withdrawalHoldAt`, which is cleared at that
   /// point: the hold is over, but the fact is permanent. A delayed pre-approval

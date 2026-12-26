@@ -1,0 +1,78 @@
+/**
+ * WHAT THE REST OF PURCHASING NEEDS TO KNOW ABOUT CLOSED MISSING UNITS: which credit notes and bills a live closing holds.
+ * No server imports: client-safe helpers read it too.
+ */
+import type { Prisma } from '@/app/generated/prisma/client'
+import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+
+/**
+ * A supplier credit note drafted for units closed as never arriving: a live closing's piece names it. Such a note is not "hand entered"
+ * (it says what it is for), covers no returned units (`kept` already carries the closed units) and cannot be discarded on its own.
+ */
+export function isShortClosingCredit(note: { shortClosingBills: ReadonlyArray<unknown> }): boolean {
+  return note.shortClosingBills.length > 0
+}
+
+/** The relation select the readers of the above use. An undone closing's pieces no longer link anything. */
+export const SHORT_CLOSING_CREDIT_SELECT = { where: { closing: { undoneAt: null } }, select: { id: true } } as const
+
+/** The credit's net in base currency shared over its pieces by their net value on the bill; the last takes what rounding leaves. */
+export function shortCreditNetShares<P extends { netForeign: DecimalInput }>(pieces: ReadonlyArray<P>, netBase: DecimalInput): Array<P & { netBase: Decimal }> {
+  const total = pieces.reduce((sum, piece) => sum.add(toDecimal(piece.netForeign)), toDecimal(0))
+  const net = toDecimal(netBase)
+  let left = net
+  return pieces.map((piece, index) => {
+    const share = index === pieces.length - 1
+      ? left
+      : total.gt(0) ? net.mul(toDecimal(piece.netForeign)).div(total).toDecimalPlaces(6) : net.div(pieces.length).toDecimalPlaces(6)
+    left = left.sub(share)
+    return { ...piece, netBase: share }
+  })
+}
+
+/**
+ * A bill that carries an order line with billed units closed as missing keeps its figures: the closing was valued from them. Null when
+ * the bill is free to be edited or deleted. Read it under the order's row lock, which closing and undoing take.
+ */
+export async function shortClosingBillRefusal(
+  client: Pick<Prisma.TransactionClient, 'purchaseOrderLineShortClosing'>,
+  invoiceId: string,
+): Promise<string | null> {
+  const closing = await client.purchaseOrderLineShortClosing.findFirst({
+    where: { undoneAt: null, billedQty: { gt: 0 }, poLine: { invoiceLines: { some: { invoiceId } } } },
+    select: { poLine: { select: { product: { select: { sku: true } } } } },
+  })
+  return closing ? `Undo the closed missing units of ${closing.poLine.product.sku} first.` : null
+}
+
+/** The pieces of a note as posting and discarding read them. */
+export const SHORT_CREDIT_PIECES = {
+  where: { closing: { undoneAt: null } },
+  select: {
+    id: true, qty: true, netForeign: true, grirBase: true,
+    closing: { select: { poLineId: true, poLine: { select: { product: { select: { sku: true } } } } } },
+  },
+  orderBy: { id: 'asc' },
+} as const
+
+type CreditPiece = { id: string; qty: DecimalInput; closing: { poLineId: string } }
+
+/** The units a credit for closed units clears, per order line: exactly its pieces. */
+export function shortCreditAllocation(pieces: ReadonlyArray<CreditPiece>): Map<string, Decimal> {
+  const out = new Map<string, Decimal>()
+  for (const piece of pieces) out.set(piece.closing.poLineId, (out.get(piece.closing.poLineId) ?? toDecimal(0)).add(toDecimal(piece.qty)))
+  return out
+}
+
+/** What posting compares under the locks: an undo between the two reads must refuse the post. */
+export function shortPiecesFingerprint(pieces: ReadonlyArray<CreditPiece>): string {
+  return JSON.stringify(pieces.map((piece) => [piece.id, toDecimal(piece.qty).toFixed(4)]).sort())
+}
+
+/** Added to the receiving refusal when the line has closed units: they are why less is outstanding. */
+export function closedUnitsHint(line: { qtyClosedShort: DecimalInput } | undefined): string {
+  if (!line) return ''
+  const closed = toDecimal(line.qtyClosedShort)
+  if (!closed.gt(0)) return ''
+  return `. ${closed.toNumber()} missing ${closed.eq(1) ? 'unit' : 'units'} of this line ${closed.eq(1) ? 'was' : 'were'} closed. Undo that on the order first.`
+}

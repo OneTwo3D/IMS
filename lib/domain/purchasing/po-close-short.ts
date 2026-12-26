@@ -257,7 +257,8 @@ const defaultSettleDeps: SettleCloseShortDeps = { logActivity, queueLandedCostAd
  */
 export async function settleCloseShortRevaluation(
   recalc: LandedCostRecalcResult | null,
-  outcome: Pick<RetireOutcome, 'reference'>,
+  /** `undone`: the revaluation follows closed units being reopened, not an order or a line being closed. */
+  outcome: Pick<RetireOutcome, 'reference'> & { undone?: boolean },
   poId: string,
   deps: SettleCloseShortDeps = defaultSettleDeps,
 ): Promise<string[]> {
@@ -283,8 +284,8 @@ export async function settleCloseShortRevaluation(
         action: 'cogs_adjusted',
         tag: 'purchase',
         level: 'INFO',
-        description: `Retrospective COGS correction of ${adj.totalDelta.toFixed(2)} for ${outcome.reference} after closing it short (freight reallocated onto the units received)`,
-        metadata: { totalDelta: adj.totalDelta, reason: 'purchase_order_closed_short' },
+        description: `Retrospective COGS correction of ${adj.totalDelta.toFixed(2)} for ${outcome.reference} ${outcome.undone ? 'after reopening closed units on it (freight reallocated)' : 'after closing it short (freight reallocated onto the units received)'}`,
+        metadata: { totalDelta: adj.totalDelta, reason: outcome.undone ? 'purchase_order_line_closed_short_undone' : 'purchase_order_closed_short' },
       })
     } catch (error) {
       console.error('Failed to log close-short COGS adjustment:', error)

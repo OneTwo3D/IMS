@@ -19,6 +19,7 @@
  */
 
 import { markInvoiceBasisDeferralUnwindOwed } from '@/lib/domain/accounting/invoice-basis-deferral'
+import { shortClosingBillRefusal } from '@/lib/domain/purchasing/short-closing-credit'
 import { MAY_HAVE_REACHED_LEDGER_WHERE } from '@/lib/domain/accounting/ledger-standing'
 import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
@@ -75,7 +76,7 @@ function dayOf(value: Date | string | null | undefined): string | null {
 
 /** Read every fact the decision needs. Reads only; no network. */
 export async function loadDocumentDeleteCandidate(
-  client: Pick<Client, 'salesOrder' | 'purchaseInvoice' | 'payment' | 'salesOrderRefund' | 'accountingSyncLog' | 'accountingDocumentDeletion'>,
+  client: Pick<Client, 'salesOrder' | 'purchaseInvoice' | 'payment' | 'salesOrderRefund' | 'accountingSyncLog' | 'accountingDocumentDeletion' | 'purchaseOrderLineShortClosing'>,
   kind: DeletableDocumentKind,
   documentId: string,
   settings: { featureEnabled: boolean; lockDate: string | null },
@@ -125,6 +126,7 @@ export async function loadDocumentDeleteCandidate(
         // A recorded receipt, or an order held as paid (the paid flag is stamped from the ledger's PAID status as well as from receipts).
         paymentCount: payments + (order.paidAt && payments === 0 ? 1 : 0),
         creditNoteCount: refunds,
+        shortClosingRefusal: null,
         documentDate: date,
         lockDate: settings.lockDate,
         openPostingTypes: openRows.map((row) => row.type),
@@ -189,6 +191,7 @@ export async function loadDocumentDeleteCandidate(
       deleteInProgress: pending !== null,
       paymentCount: (bill.paidAt ? 1 : 0) + paymentRows,
       creditNoteCount: bill._count.supplierCreditNotes,
+      shortClosingRefusal: await shortClosingBillRefusal(client, bill.id),
       documentDate: dayOf(bill.invoiceDate),
       lockDate: settings.lockDate,
       openPostingTypes: openRows.map((row) => row.type),
@@ -597,6 +600,7 @@ async function lateActivityOn(tx: Client, deletion: { kind: string; documentId: 
     ])
     if (bill?.paidAt) late.push('a payment')
     if (credits > 0) late.push(`${credits} supplier credit note(s)`)
+    if (await shortClosingBillRefusal(tx, deletion.documentId)) late.push('closed missing units')
     if (payments > 0) late.push(`${payments} bill payment posting(s)`)
     if (updates > 0) late.push(`${updates} bill update(s)`)
   }

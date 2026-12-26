@@ -4,10 +4,14 @@
  * units: a manual credit, and a return credit without the record, cover none.
  */
 
+import { isShortClosingCredit } from '@/lib/domain/purchasing/short-closing-credit'
+
 export type CreditNoteUnitsRow = {
   status: string
   isReturnGenerated: boolean
   returnedUnits: unknown
+  /** Live closings of missing units this note was drafted for (`isShortClosingCredit`). */
+  shortClosingBills: ReadonlyArray<unknown>
 }
 
 /** The recorded units of one credit note, or null when it records none. */
@@ -35,6 +39,8 @@ export function orderCreditUnits(notes: ReadonlyArray<CreditNoteUnitsRow>): Orde
   for (const note of notes) {
     const units = note.isReturnGenerated ? parseReturnedUnits(note.returnedUnits) : null
     if (!units) {
+      // A credit for units closed as missing frees no returned units, and it does say what it covers.
+      if (isShortClosingCredit(note)) continue
       if (note.status === 'POSTED') out.postedWithoutUnits = true
       continue
     }

@@ -15,7 +15,7 @@ import { voidMirroredAccountingEventsForOrder } from '@/lib/domain/accounting/ac
 import { ledgerStanding, mayHaveReachedLedger } from '@/lib/domain/accounting/ledger-standing'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { autoConfirmStoppedInTx } from '@/lib/domain/returns/return-stop'
-import { restageReturnCase } from '@/lib/domain/returns/stage'
+import { restageReturnCase, restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { refundDeleteCounterDate, refundDispositionAfterDelete } from '@/lib/domain/sales/refund-delete-policy'
@@ -84,7 +84,7 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
     const step = await input.beforeWithdraw?.(tx, { refundId: refund.id, orderId })
     if (step?.refuse) refuse(step.refuse)
 
-    const reversal: Record<string, unknown> = { movements: [], layers: [], retired: [], subledger: [], lines: JSON.parse(JSON.stringify(refund.lines)) }
+    const reversal: Record<string, unknown> = { [WITHDRAWAL_MARK]: true, movements: [], layers: [], retired: [], subledger: [], lines: JSON.parse(JSON.stringify(refund.lines)) }
 
     // ---- the stock entry: cancelled where never sent, countered where it may be in the accounts ----
     const rows = await tx.accountingSyncLog.findMany({ where: { referenceType: 'SalesOrderRefund', referenceId: refund.id }, select: SYNC_ROW_SELECT })
@@ -137,7 +137,7 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
       where: { id: refund.id },
       // Nothing of it stands in the accounts, so the figures later refunds net off are zero.
       data: {
-        deletedAt: now, deletedById: input.actorId, deleteReason: 'Refund request withdrawn',
+        deletedAt: now, deletedById: input.actorId, deleteReason: WITHDRAW_REASON,
         unearnedReversedAmount: 0, unearnedReversalParkedAmount: null, allocatedReliefAmount: 0,
       },
     })
@@ -157,7 +157,7 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
     await tx.salesOrderRefundDeletion.create({
       data: {
         refundId: refund.id, orderId, creditNoteNumber: refund.creditNoteNumber, accountingCreditNoteId: null,
-        totalBase: refund.totalBase, totalForeign: refund.totalForeign, reason: 'Refund request withdrawn',
+        totalBase: refund.totalBase, totalForeign: refund.totalForeign, reason: WITHDRAW_REASON,
         deletedById: input.actorId, deletedAt: now, voidSyncLogId: null, reversal: reversal as Prisma.InputJsonValue,
       },
     })
@@ -168,6 +168,8 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
     if (paidEarly.length > 0) await tx.returnCaseLine.updateMany({ where: { id: { in: paidEarly } }, data: { payBeforeGoods: false, payBeforeGoodsReason: null } })
     await autoConfirmStoppedInTx(tx, orderId, input.caseId)
     await restageReturnCase(tx, input.caseId, { code: 'refund_withdrawn', now, actorId: input.actorId, data: { refundId: refund.id } })
+    // The money of the request is owed again: another case of the order that closed for want of it opens again.
+    await restageReturnCasesOfOrder(tx, orderId, { code: 'order_refunded', now, actorId: input.actorId, data: { refundId: refund.id } }, { onlyIfChanged: true })
     await tx.activityLog.create({
       data: {
         entityType: 'SALES_ORDER', entityId: orderId, action: 'refund_request_withdrawn', tag: 'sales', level: 'INFO', userId: input.actorId,
@@ -181,15 +183,87 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
   if (!done.owed) return { alreadyWithdrawn: done.withdrawnBefore }
   const { warning, retry } = await reserveAgain(done.orderId, done.productIds)
   // Marked done only when nothing is left that asking again could do.
-  if (!retry) await db.salesOrderRefundDeletion.updateMany({ where: { refundId: input.refundId, followUpsDoneAt: null }, data: { followUpsDoneAt: new Date() } })
+  if (!retry) await markFollowUpsDone(input.refundId)
+  else await warnFollowUpOwed(done.orderId, input.refundId, warning ?? '').catch((error: unknown) => console.error('[return-cases] could not record an owed withdrawal follow-up', error))
   return { alreadyWithdrawn: done.withdrawnBefore, ...(warning ? { warning } : {}) }
+}
+
+const WITHDRAW_REASON = 'Refund request withdrawn'
+const FOLLOW_UP_FAILED = 'refund_withdraw_followup_failed'
+/** Set on the deletion record of a withdrawal: the reason alone is free text a person may also type when deleting a refund. */
+const WITHDRAWAL_MARK = 'caseRefundWithdrawal'
+
+const markFollowUpsDone = (refundId: string) => db.salesOrderRefundDeletion.updateMany({ where: { refundId, followUpsDoneAt: null }, data: { followUpsDoneAt: new Date() } })
+
+/** Once per refund: what a person sees while the follow-up is owed. The sweep keeps trying. True when this call wrote it. */
+async function warnFollowUpOwed(orderId: string, refundId: string, warning: string): Promise<boolean> {
+  const told = await db.activityLog.findFirst({
+    where: { entityType: 'SALES_ORDER', entityId: orderId, action: FOLLOW_UP_FAILED, metadata: { path: ['refundId'], equals: refundId } },
+    select: { id: true },
+  })
+  if (told) return false
+  await db.activityLog.create({
+    data: {
+      entityType: 'SALES_ORDER', entityId: orderId, action: FOLLOW_UP_FAILED, tag: 'sales', level: 'WARNING',
+      description: `A refund request was withdrawn, and the step after it did not finish. ${warning} IMS tries again by itself.`,
+      metadata: { refundId },
+    },
+  })
+  return true
+}
+
+/**
+ * THE FOLLOW-UPS OF WITHDRAWALS THAT ARE STILL OWED, after a crash or a failed step: reserve the stock again and queue the shop's stock figure.
+ * A withdrawal made in the last few minutes is left to the call that made it. Run by the reallocation sweep, within what is left of its
+ * time (at least one is done each run). `newlyOwed` counts those nobody had been told about yet: only they make the run report an error.
+ */
+export async function completeOwedWithdrawalFollowUps(options: { olderThanMs?: number; budgetMs?: number } = {}): Promise<{ completed: number; owed: number; newlyOwed: number }> {
+  const deadline = Date.now() + Math.max(0, options.budgetMs ?? 60_000)
+  const owedRows = await db.salesOrderRefundDeletion.findMany({
+    where: {
+      followUpsDoneAt: null, reason: WITHDRAW_REASON, reversal: { path: [WITHDRAWAL_MARK], equals: true },
+      deletedAt: { lte: new Date(Date.now() - (options.olderThanMs ?? 5 * 60_000)) },
+    },
+    orderBy: { deletedAt: 'asc' },
+    select: { refundId: true, orderId: true, reversal: true },
+    take: 50,
+  })
+  const result = { completed: 0, owed: 0, newlyOwed: 0 }
+  for (const row of owedRows) {
+    let failure: string | null = null
+    try {
+      // soft-delete exception: a withdrawn request is a deleted refund of a case.
+      const withdrawn = await db.salesOrderRefund.count({ where: { id: row.refundId, returnCaseId: { not: null }, deletedAt: { not: null } } })
+      // Nothing to follow up (the refund has gone): closed, so it does not take a place in every run.
+      if (withdrawn === 0) await markFollowUpsDone(row.refundId)
+      else {
+        const lines = (row.reversal as { lines?: Array<{ productId: string | null }> } | null)?.lines ?? []
+        const { warning, retry } = await reserveAgain(row.orderId, productIdsOf(lines))
+        if (retry) failure = warning ?? ''
+        else {
+          await markFollowUpsDone(row.refundId)
+          result.completed += 1
+        }
+      }
+    } catch (error) {
+      console.error('[return-cases] a withdrawal follow-up failed', row.refundId, error)
+      failure = ''
+    }
+    if (failure !== null) {
+      result.owed += 1
+      // A warning that cannot be written is counted: nobody has been told.
+      if (await warnFollowUpOwed(row.orderId, row.refundId, failure).catch(() => true)) result.newlyOwed += 1
+    }
+    if (Date.now() >= deadline) break
+  }
+  return result
 }
 
 const productIdsOf = (lines: ReadonlyArray<{ productId: string | null }>): string[] => [...new Set(lines.map((line) => line.productId).filter((id): id is string => id !== null))]
 
 /**
  * The units are owed again, so they are reserved again, also while the case holds the order and after part of it has been
- * sent. A step that failed is tried again when the withdrawal is asked again (`retry`). Stock that has gone is not a
+ * sent. A step that failed is tried again by the sweep, and when the withdrawal is asked again (`retry`). Stock that has gone is not a
  * failure: the order waits for it like any other back order.
  */
 async function reserveAgain(orderId: string, productIds: string[]): Promise<{ warning?: string; retry: boolean }> {

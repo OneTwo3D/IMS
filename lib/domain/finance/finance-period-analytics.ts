@@ -1347,7 +1347,7 @@ type GrirGroupRow = {
  * does not import the sub-ledger writer); tests/accounting/purchase-event-fx-census.test.ts holds them equal to GRIR_BALANCE_SOURCE_TYPES and
  * GRIR_VARIANCE_SOURCE_TYPES in lib/domain/accounting/grir-subledger-movement.ts, so a new source type cannot be added without this report learning it.
  */
-export const GRIR_REPORT_BALANCE_SOURCE_TYPES: readonly string[] = ['RECEIPT', 'BILL', 'BILL_UPDATE', 'SUPPLIER_RETURN', 'SUPPLIER_CREDIT_NOTE', 'OPENING_BALANCE']
+export const GRIR_REPORT_BALANCE_SOURCE_TYPES: readonly string[] = ['RECEIPT', 'BILL', 'BILL_UPDATE', 'SUPPLIER_RETURN', 'SUPPLIER_CREDIT_NOTE', 'OPENING_BALANCE', 'SHORT_WRITE_OFF', 'SHORT_REFUND_CREDIT']
 export const GRIR_REPORT_VARIANCE_SOURCE_TYPES: readonly string[] = ['BILL_PRICE_VARIANCE', 'BILL_FX_VARIANCE']
 const GRIR_REPORT_BALANCE_SET: ReadonlySet<string> = new Set(GRIR_REPORT_BALANCE_SOURCE_TYPES)
 
@@ -1404,7 +1404,7 @@ export async function getGrirReport(
     if (!GRIR_REPORT_BALANCE_SET.has(group.sourceType)) {
       throw new Error(`GR/IR report: the sub-ledger holds a movement of source type ${JSON.stringify(group.sourceType)}, which this report does not know; nothing is reported rather than a wrong balance`)
     }
-    if (group.sourceType === 'SUPPLIER_CREDIT_NOTE') po.creditsShown = po.creditsShown.add(base)
+    if (group.sourceType === 'SUPPLIER_CREDIT_NOTE' || group.sourceType === 'SHORT_REFUND_CREDIT') po.creditsShown = po.creditsShown.add(base)
     if (group.poLineId === null) {
       po.credits = po.credits.add(base)
       po.creditOldest = older(po.creditOldest, group._min.occurredAt)

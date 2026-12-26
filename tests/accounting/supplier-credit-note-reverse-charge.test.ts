@@ -85,6 +85,7 @@ let ledgerTenant: string | null = null
 let ledgerRates: Array<{ taxType: string; effectiveRate: number }> = []
 
 let CREDIT_NOTE: Record<string, unknown> = {
+  shortClosingBills: [],
   id: 'cn-1', poId: 'po-1', supplierId: 'sup-1', currency: 'GBP', fxRateToBase: new Prisma.Decimal('1'),
   amountForeign: new Prisma.Decimal('20'), creditNoteNumber: 'CN-1', reference: null, reason: null, status: 'DRAFT',
   purchaseInvoice: null,
@@ -156,7 +157,7 @@ mock.module('@/lib/db', {
 
 
 const baseCredit = (amount: string, lines: Array<Record<string, unknown>>, taxForeign = '20', accountingInvoiceId: string | null = null) => ({
-  id: 'cn-1', poId: 'po-1', supplierId: 'sup-1', currency: 'GBP', fxRateToBase: new Prisma.Decimal('1'), purchaseInvoiceId: 'inv-1',
+  shortClosingBills: [], id: 'cn-1', poId: 'po-1', supplierId: 'sup-1', currency: 'GBP', fxRateToBase: new Prisma.Decimal('1'), purchaseInvoiceId: 'inv-1',
   amountForeign: new Prisma.Decimal(amount), creditNoteNumber: 'CN-1', reference: null, reason: null, status: 'DRAFT',
   purchaseInvoice: { subtotalForeign: new Prisma.Decimal('100'), taxForeign: new Prisma.Decimal(taxForeign), accountingInvoiceId, accountingInvoiceConnector: accountingInvoiceId ? 'xero' : null, lines },
   po: { reference: 'PO-1', type: 'GOODS', taxRatePercent: null, taxRateName: null, supplier: { name: 'Supplier', taxRate: null }, lines: [], freightCostLines: [] },

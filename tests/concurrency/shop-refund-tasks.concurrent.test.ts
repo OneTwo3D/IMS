@@ -58,11 +58,12 @@ async function seedOrder(w: World, opts: { wc: boolean }) {
 type Seed = Awaited<ReturnType<typeof seedOrder>>
 
 async function cleanup(w: World, seed: Seed) {
-  await w.db.shoppingSyncLog.deleteMany({ where: { entityId: seed.orderId } }).catch(() => {})
-  await w.db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId: seed.orderId } } }).catch(() => {})
-  await w.db.salesOrderRefund.deleteMany({ where: { orderId: seed.orderId } }).catch(() => {})
-  await w.db.salesOrder.deleteMany({ where: { id: seed.orderId } }).catch(() => {}) // tasks and links cascade
-  await w.db.taxRate.deleteMany({ where: { id: seed.taxRateId } }).catch(() => {})
+  await w.db.shoppingSyncLog.deleteMany({ where: { entityId: seed.orderId } })
+  await w.db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId: seed.orderId } } })
+  await w.db.salesOrderRefund.deleteMany({ where: { orderId: seed.orderId } })
+  await w.db.salesOrderLine.deleteMany({ where: { orderId: seed.orderId } })
+  await w.db.salesOrder.deleteMany({ where: { id: seed.orderId } }) // tasks and links cascade
+  await w.db.taxRate.deleteMany({ where: { id: seed.taxRateId } })
 }
 
 /** An IMS-recorded refund of ONE £100 net line (gross £120 at 20%). */
