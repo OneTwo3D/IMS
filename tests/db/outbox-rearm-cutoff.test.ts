@@ -54,6 +54,8 @@ async function load() {
     import('../../lib/connectors/xero/sync-processor.ts'),
     import('../../lib/connectors/xero/outbox.ts'),
   ])
+  // Before the first write of this file.
+  await (await import('../helpers/xero-orphan-jobs.ts')).clearOrphanedXeroJobs(db)
   return { db, processor, outbox }
 }
 async function deps() { return (loaded ??= await load()) }

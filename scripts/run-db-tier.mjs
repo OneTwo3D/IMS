@@ -6,6 +6,9 @@
 // REQUIRE_ half alone), but nothing DEPENDS on them any more: a renamed pair, or both halves dropped, makes
 // the gated files skip, and the census fails the run for it.
 //
+// `DB_TIER_SHARD=k/n` runs one part of the tier's files (shardFiles in the census module); the census then
+// expects that part. Unset runs everything.
+//
 // FAIL-CLOSED ON THE CENSUS ITSELF. The verdict is read back from a file the reporter writes. A reporter
 // that did not load, did not finish, or was dropped from the command line leaves no verdict, and no verdict
 // is a failure - never "nothing to complain about".
@@ -14,7 +17,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { tierFiles } from './db-tier-census.mjs'
+import { filesToRun } from './db-tier-census.mjs'
 
 // `node scripts/run-db-tier.mjs` runs tests/db (npm run test:db); `node scripts/run-db-tier.mjs concurrency` runs
 // tests/concurrency (npm run test:concurrency) under the SAME census: that tier gates every test on
@@ -39,9 +42,16 @@ if (!tier || process.argv.length > 3) {
 }
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const files = tierFiles(repoRoot, tier.dir)
+const shard = process.env.DB_TIER_SHARD
+let files
+try {
+  files = filesToRun(repoRoot, tier.dir, shard)
+} catch (error) {
+  console.error(`db-tier: ${error.message}`)
+  process.exit(1)
+}
 if (files.length === 0) {
-  console.error(`db-tier: no ${tier.dir}/**/*.test.ts files found`)
+  console.error(`db-tier: no ${tier.dir}/**/*.test.ts files found${shard === undefined ? '' : ` (no files in DB_TIER_SHARD=${shard})`}`)
   process.exit(1)
 }
 
