@@ -1,4 +1,5 @@
 import type { Prisma } from '@/app/generated/prisma/client'
+import { logActivity } from '@/lib/activity-log'
 import { db } from '@/lib/db'
 import { resolveEuVatRegime } from '@/lib/domain/accounting/eu-vat-regime'
 import { toDecimal } from '@/lib/domain/math/decimal'
@@ -86,18 +87,47 @@ function standing(live: Live, cart: CartView, args: StartArgs, now: Date): Start
   return null
 }
 
+const START_REFUSED_ACTION = 'cart_checkout_not_started_vat'
+const START_REFUSAL_SAID_AGAIN_AFTER_MS = 24 * 60 * 60_000
+
+/**
+ * For staff: why baskets are turned away. Each reason once a day, however many baskets meet it; it names rates and accounts, never a person.
+ * A failure to write it does not change the answer to the shopper.
+ */
+async function recordStartRefusal(scheme: string, code: string, reason: string): Promise<void> {
+  try {
+    const since = new Date(Date.now() - START_REFUSAL_SAID_AGAIN_AFTER_MS)
+    const told = await db.activityLog.findMany({
+      where: { entityType: 'SYSTEM', entityId: `cart-vat:${code}`, action: START_REFUSED_ACTION, createdAt: { gte: since } }, select: { metadata: true },
+    })
+    if (told.some((entry) => (entry.metadata as { reason?: unknown } | null)?.reason === reason)) return
+    await logActivity({
+      userId: null, entityType: 'SYSTEM', entityId: `cart-vat:${code}`, action: START_REFUSED_ACTION, tag: 'sales', level: 'WARNING',
+      description: `The webshop does not start checkouts that the VAT rules do not agree with: ${reason}`,
+      metadata: { scheme, code, reason },
+    })
+  } catch (error) {
+    console.error(`[cart] a refused start could not be written to the activity log (${error instanceof Error ? error.name : typeof error})`)
+  }
+}
+
 /**
  * The order's VAT decision, asked now of what would be frozen: a scheme the VAT rules would not answer at completion is refused before anything is
- * paid. Nothing is written.
+ * paid. No checkout is written; staff find the reason in the activity log.
  */
 async function schemeSupport(priced: CompleteQuote, input: FrozenInput): Promise<StartRefusal | null> {
   const treatment = priced.treatment! // a complete quote has one
   const [rates, accounts] = await Promise.all([readRateMappings(db, priced), readRegimeAccounts()])
   const decision = resolveEuVatRegime(regimeInputFromQuote({ quote: priced, input, rates, accounts }))
-  if (regimeAgreesWithQuote(decision, priced).ok) return null
-  console.warn(`[cart] a checkout was not started: the VAT rules do not agree with its quote (${decision.kind === 'REFUSE' ? decision.code : decision.kind})`)
+  const agreement = regimeAgreesWithQuote(decision, priced)
+  if (agreement.ok) return null
+  const code = decision.kind === 'REFUSE' ? decision.code : 'other_scheme'
+  console.warn(`[cart] a checkout was not started: the VAT rules do not agree with its quote (${code})`)
+  await recordStartRefusal(treatment.scheme, code, agreement.reason)
   return {
-    ok: false, code: 'cross_border_not_supported', message: 'Baskets for this destination and delivery terms cannot be checked out yet.',
+    ok: false, code: 'cross_border_not_supported',
+    // A domestic basket is stopped by how its rate is set up, which the shopper is told nothing about.
+    message: treatment.scheme === 'domestic' ? 'This basket cannot be checked out at the moment.' : 'Baskets for this destination and delivery terms cannot be checked out yet.',
     details: { scheme: treatment.scheme, deliveryTerms: treatment.deliveryTerms },
   }
 }

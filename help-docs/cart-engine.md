@@ -48,6 +48,8 @@ No button refunds money. Do that at the payment provider.
 
 **Payment dealt with** and **Checked** ask for a reason. It is kept in the activity log, so do not write names, addresses, e-mail addresses or other personal details in it.
 
+A checkout that the webshop does not start because a tax rate or a VAT account is not set up to match what the shopper would be charged has an entry in the activity log with the reason, at most once a day for each reason. Nothing was paid; put the rate or account right.
+
 A paid checkout whose VAT scheme no longer comes out as it was priced is listed here too, with no order: a tax rate or a VAT account has changed since. The activity log says which. Put the rate or account right, then press **Try again**; otherwise refund the payment at the payment provider and use **Payment dealt with**.
 
 ## EORI numbers to check

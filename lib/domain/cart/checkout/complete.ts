@@ -6,6 +6,7 @@ import { atMost, TooSlow } from '@/lib/connectors/deadline'
 import { upsertCustomer } from '@/lib/connectors/woocommerce/sync/field-mapping'
 import { db } from '@/lib/db'
 import { readShopIossNumber } from '@/lib/domain/accounting/shop-ioss-number'
+import { warnShopIossNumberMissing } from '@/lib/domain/accounting/shop-ioss-number-missing'
 import { readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
 import { CustomerAnonymisedError, lockCustomerForOrderLink } from '@/lib/domain/erasure/customer-link'
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
@@ -401,7 +402,7 @@ export function errorKind(error: unknown): string {
   return [error.name, ...codes].join(' ')
 }
 
-/** Failures that no later try can heal: for staff from the first one. */
+/** Failures that no later try can heal without a person: for staff from the first one. */
 const FLAGGED_AT_ONCE: readonly string[] = ['frozen_input_unreadable', 'customer_erased', 'regime_disagrees'] satisfies CheckoutCode[]
 
 /**
@@ -421,9 +422,11 @@ async function recordFailure(row: Row, error: unknown, now: Date, claimed: Date 
       ...(FLAGGED_AT_ONCE.includes(code) ? flagged(row, code, now) : { lastErrorCode: code, ...(code === row.lastErrorCode ? {} : { attentionToldAt: null }) }),
     },
   })
-  // What no later try can heal is for staff whether or not this try is counted.
-  if (count === 0 && FLAGGED_AT_ONCE.includes(code)) await db.cartCheckout.updateMany({ where: standing, data: flagged(row, code, now) })
-  if (error instanceof RegimeDisagrees) await recordDisagreement(row.id, error)
+  // What is not healed without a person is for staff whether or not this try is counted.
+  let recorded = count > 0
+  if (!recorded && FLAGGED_AT_ONCE.includes(code)) recorded = (await db.cartCheckout.updateMany({ where: standing, data: flagged(row, code, now) })).count > 0
+  // Nothing is said of a checkout that was settled or completed meanwhile.
+  if (recorded && error instanceof RegimeDisagrees) await recordDisagreement(row.id, error)
 }
 
 const DISAGREES_ACTION = 'cart_order_regime_disagrees'
@@ -463,6 +466,7 @@ export async function completeCheckout(checkoutId: string, now: Date, options: C
   if (hasCredit(row)) return refuseCredit(row.id, now)
 
   let order: Awaited<ReturnType<typeof writeOrder>>
+  let iossNumberMissing = false
   try {
     const input = readFrozenInput(row.frozenInput)
     if (!input) throw new UnreadableInput()
@@ -470,6 +474,7 @@ export async function completeCheckout(checkoutId: string, now: Date, options: C
     const { getNumberingFormats } = await import('@/app/actions/company')
     const numbering = await getNumberingFormats({ internalBypassToken: INTERNAL_ACTION_BYPASS })
     const shop: RegimeShop = { accounts: await readRegimeAccounts(), iossNumber: await readShopIossNumber() }
+    iossNumberMissing = shop.iossNumber === null
     // The number is committed first, as for every sales order; a try that fails leaves a gap.
     order = await retryWhenNumberTaken(async () => {
       const orderNumber = await mintCommittedDocumentNumber((run) => db.$transaction(run), 'sales_order', { fallbackPrefix: numbering.so_prefix })
@@ -491,6 +496,10 @@ export async function completeCheckout(checkoutId: string, now: Date, options: C
     }
   }
   await after('its allocation', () => allocateNewOrder({ id: order.id, reference }, { internalBypassToken: INTERNAL_ACTION_BYPASS, onReconciledInTx: releaseHolds(row.id) }))
+  if (iossNumberMissing) await after('the check of its IOSS number', async () => {
+    const stamped = await db.salesOrder.findUnique({ where: { id: order.id }, select: { euVatRegime: true } })
+    if (stamped?.euVatRegime === 'IOSS') await warnShopIossNumberMissing(order.id)
+  })
   await after('its capture', () => captureCheckoutPayment(row.id, now, options))
   return { ok: true, orderId: order.id, orderNumber: reference, replayed: false }
 }

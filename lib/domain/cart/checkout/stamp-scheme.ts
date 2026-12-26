@@ -28,8 +28,13 @@ export async function stampScheme(tx: Prisma.TransactionClient, orderId: string,
   if (!agreement.ok) throw new RegimeDisagrees(decision.kind === 'REFUSE' ? decision.code : 'other_scheme', agreement.reason)
   const outcome = await stampEuVatRegime(tx, orderId, () => decided, now)
   if (outcome.kind !== 'stamped') throw new RegimeDisagrees(outcome.kind, `the scheme of the new order could not be stamped (${outcome.kind})`)
+  // The stamp decides again, from the same input: what it wrote must be what was compared with the quote.
+  const compared = decision.kind === 'SCHEME' ? decision.regime : null
+  if (outcome.stamp.regime !== compared) throw new RegimeDisagrees('stamp_differs', 'the scheme stamped on the new order is not the one compared with its quote')
   const fields = iossFieldsFromRegime(outcome.stamp.regime, shop.iossNumber)
-  // An export with the duty paid is outside the EU scheme, so the stamp says no term; the sale was made delivered duty paid.
-  const deliveryTerm = fields.deliveryTerm ?? (treatment.scheme === 'export' && treatment.deliveryTerms === 'DDP' ? 'DDP' : null)
+  // An export with the duty paid is outside the EU scheme, so the stamp says no term; the sale was made delivered duty paid. Where nothing is shipped
+  // (downloads only: the quote has no shipping) there is nothing to deliver.
+  const paidExport = treatment.scheme === 'export' && treatment.deliveryTerms === 'DDP' && quote.shipping !== null
+  const deliveryTerm = fields.deliveryTerm ?? (paidExport ? 'DDP' : null)
   await tx.salesOrder.update({ where: { id: orderId }, data: { iossNumber: fields.iossNumber, deliveryTerm } })
 }

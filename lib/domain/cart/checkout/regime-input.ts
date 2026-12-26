@@ -2,7 +2,7 @@ import {
   normaliseDestination, type EuVatRegimeDecision, type EuVatRegimeInput, type RateMappingFact, type ThresholdFxFact,
 } from '@/lib/domain/accounting/eu-vat-regime'
 import { toDecimal } from '@/lib/domain/math/decimal'
-import { identifierAsChecked } from '../providers/business-ids'
+import { identifierAsChecked } from '../providers/business-id-format'
 import { asksBusinessId } from '../quote/displayed-subtotal'
 import { sumMoney, toMoney } from '../quote/money'
 import type { CompleteQuote, QuoteInput, TaxTreatment } from '../quote/types'

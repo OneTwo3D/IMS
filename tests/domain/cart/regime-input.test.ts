@@ -169,6 +169,11 @@ test('a gift card beside goods counts as no goods, at the threshold', () => {
   assert.equal(judge({ country: 'DE', products: [item('150.00'), card()] }).resolverInput.goodsLines[1]!.voucher, 'yes')
 })
 
+test('a gift card beside goods counts as no goods at the Norwegian limit', () => {
+  assert.deepEqual(agrees({ country: 'NO', products: [item('3000.00'), card('9000.00')] }), ['voec', 'VOEC'])
+  assert.deepEqual(agrees({ country: 'NO', products: [item('3000.01'), card('9000.00')] }), ['export', 'SKIP'])
+})
+
 test('virtual goods only going abroad', () => {
   const download = (price: string) => item(price, { virtual: true })
   assert.deepEqual(agrees({ country: 'US', products: [download('20.00')] }), ['export', 'SKIP'])
