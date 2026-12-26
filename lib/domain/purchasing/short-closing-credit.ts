@@ -14,7 +14,12 @@ export function isShortClosingCredit(note: { shortClosingBills: ReadonlyArray<un
 }
 
 /** The relation select the readers of the above use. An undone closing's pieces no longer link anything. */
-export const SHORT_CLOSING_CREDIT_SELECT = { where: { closing: { undoneAt: null } }, select: { id: true } } as const
+export const SHORT_CLOSING_CREDIT_SELECT = { where: { closing: { undoneAt: null } }, select: { id: true, creditNoteByHand: true } } as const
+
+/** A linked note IMS drafted itself: it goes only by undoing its closing. A linked note a person entered may be discarded. */
+export function isDraftedByClosing(note: { shortClosingBills: ReadonlyArray<{ creditNoteByHand: boolean }> }): boolean {
+  return note.shortClosingBills.some((piece) => !piece.creditNoteByHand)
+}
 
 const CREDIT_QUESTION_TOLERANCE = '0.05'
 
@@ -52,7 +57,7 @@ export async function closedUnitsCreditQuestion(
     if (piece.closing.resolution === 'WRITTEN_OFF') {
       return `${bill} has ${what} written off as never arriving. If this credit note is for them, undo the closing, then close them as supplier refund.`
     }
-    if (!piece.creditNote) return `${bill} is waiting for the supplier's refund of ${what}. A credit note recorded here is not linked to them.`
+    if (!piece.creditNote) return `${bill} is waiting for the supplier's refund of ${what}. A credit note recorded without ticking those units is not linked to them.`
     const draft = toDecimal(piece.creditNote.amountForeign)
     const same = draft.sub(input.amountForeign).abs().lte(CREDIT_QUESTION_TOLERANCE)
     return `${bill} is waiting for the supplier's refund of ${what}: a draft credit note of ${input.currency} ${draft.toFixed(2)} already exists on it.`
@@ -94,7 +99,7 @@ export async function shortClosingBillRefusal(
 export const SHORT_CREDIT_PIECES = {
   where: { closing: { undoneAt: null } },
   select: {
-    id: true, qty: true, netForeign: true, grirBase: true,
+    id: true, qty: true, netForeign: true, grirBase: true, creditNoteByHand: true,
     closing: { select: { poLineId: true, poLine: { select: { product: { select: { sku: true } } } } } },
   },
   orderBy: { id: 'asc' },

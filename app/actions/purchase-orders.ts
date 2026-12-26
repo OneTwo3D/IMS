@@ -190,7 +190,11 @@ import {
 } from '@/lib/domain/purchasing/freight-cost-lines'
 import { linkedFreightOrderIds, receiveCompletedFreightForGoodsOrders, receiveCompletedFreightOrders } from '@/lib/domain/purchasing/linked-freight-receipt'
 import { creditedUnitsOfLine, orderCreditUnits, parseReturnedUnits } from '@/lib/domain/purchasing/credited-units'
-import { closedUnitsCreditQuestion, closedUnitsHint, isShortClosingCredit, shortClosingBillRefusal, shortCreditAllocation, shortCreditNetShares, shortPiecesFingerprint, SHORT_CLOSING_CREDIT_SELECT, SHORT_CREDIT_PIECES } from '@/lib/domain/purchasing/short-closing-credit'
+import { inFreshTransaction, lockOrderAndLinkedFreight } from '@/lib/domain/purchasing/po-line-short-closing'
+import { deleteReplacedDrafts, pointPiecesAtNote, readLinkablePieces, shortCreditMismatch } from '@/lib/domain/purchasing/po-short-credit-link'
+import { PoShortClosingRefusal } from '@/lib/domain/purchasing/po-short-closing-refusal'
+import { RequestIdClaimedError } from '@/lib/domain/inventory/request-claim'
+import { closedUnitsCreditQuestion, closedUnitsHint, isDraftedByClosing, isShortClosingCredit, shortClosingBillRefusal, shortCreditAllocation, shortCreditNetShares, shortPiecesFingerprint, SHORT_CLOSING_CREDIT_SELECT, SHORT_CREDIT_PIECES } from '@/lib/domain/purchasing/short-closing-credit'
 import { describeFlooredLandedCredit, type FlooredLandedCreditEntry } from '@/lib/domain/purchasing/landed-cost-floor-text'
 import { logFlooredLandedCredit } from '@/lib/domain/purchasing/landed-cost-floor-activity'
 import type { CancelPurchaseOrderResult } from '@/lib/domain/purchasing/cancellation-service'
@@ -425,6 +429,8 @@ export type SupplierCreditNoteRow = {
   isReturnGenerated: boolean
   /** Drafted by closing missing units: it goes away by undoing that closing, not by Discard. */
   isForClosedUnits: boolean
+  /** IMS drafted it for the closing, so it cannot be discarded on its own. */
+  isDraftedByClosing: boolean
   accountingCreditNoteId: string | null
   recordedAt: string
   postedAt: string | null
@@ -1390,6 +1396,7 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
       status: cn.status,
       isReturnGenerated: cn.isReturnGenerated,
       isForClosedUnits: isShortClosingCredit(cn),
+      isDraftedByClosing: isDraftedByClosing(cn),
       accountingCreditNoteId: cn.accountingCreditNoteId ?? null,
       recordedAt: cn.recordedAt.toISOString(),
       postedAt: cn.postedAt?.toISOString() ?? null,
@@ -5929,6 +5936,10 @@ export async function recordSupplierFreightCreditNote(input: {
   purchaseInvoiceId?: string
   /** The person has said this credit is not the refund of closed missing units that the bill is waiting for. */
   notForClosedUnits?: boolean
+  /** The waiting closed units of the bill this credit note pays for: it is linked to them, in place of IMS's draft. Needs `requestId`. */
+  pieceIds?: string[]
+  /** One per dialog opening: the same request again records nothing. */
+  requestId?: string
 }): Promise<{ success: boolean; id?: string; error?: string; needsConfirmation?: boolean }> {
   try {
     const session = await requirePermission('purchasing.invoice')
@@ -5944,6 +5955,24 @@ export async function recordSupplierFreightCreditNote(input: {
       },
     })
     if (!po) return { success: false, error: 'Purchase order not found' }
+
+    const pieceIds = [...new Set(input.pieceIds ?? [])]
+    if (pieceIds.length > 0 && !input.requestId) return { success: false, error: 'A request id is required.' }
+    const fingerprint = JSON.stringify([
+      'record', input.poId, input.purchaseInvoiceId ?? null, input.amountForeign, input.creditNoteNumber ?? '', input.reason ?? '',
+      [...pieceIds].sort(), Boolean(input.notForClosedUnits),
+    ])
+    // Before any check that the saved note itself would now fail.
+    const savedRequest = async (client: Pick<Prisma.TransactionClient, 'poShortCreditRequest'>) => {
+      if (!input.requestId) return null
+      const saved = await client.poShortCreditRequest.findUnique({ where: { requestId: input.requestId } })
+      if (!saved) return null
+      return saved.fingerprint === fingerprint && saved.creditNoteId
+        ? { replayed: saved.creditNoteId }
+        : { refusal: new RequestIdClaimedError().message }
+    }
+    const before = await savedRequest(db)
+    if (before) return 'replayed' in before ? { success: true, id: before.replayed } : { success: false, error: before.refusal }
 
     // With several bills the person says which one the credit is for: it is never assumed to be the last one entered.
     const WHICH_BILL = 'This order has more than one bill. Choose which bill this credit note is for.'
@@ -5977,8 +6006,10 @@ export async function recordSupplierFreightCreditNote(input: {
         remainingCreditableForeign,
       })
     }
-    const validationError = await recordingRefusal(db, selectedInvoice)
+    // With closed units ticked, IMS's draft for them still counts here and is about to go: only the check under the locks is asked.
+    const validationError = pieceIds.length > 0 ? null : await recordingRefusal(db, selectedInvoice)
     if (validationError) return { success: false, error: validationError }
+    if (pieceIds.length > 0 && !selectedInvoice) return { success: false, error: 'Choose the bill the closed units are on.' }
 
     // o3d-q0x56.8: the credit note reverses the bill it is recorded against, so it takes THAT bill's booked rate
     // (the PO's when no bill is selected). A foreign document with no usable stored rate REFUSES here, before the
@@ -6010,40 +6041,64 @@ export async function recordSupplierFreightCreditNote(input: {
     const amountBase = supplierCreditNoteAmountBase(roundQuantity(input.amountForeign, 4).toString(), fxRateToBase).toNumber()
 
     // o3d-ngmt.21: the binding pending-delete check, under the purchase order's lock (the bill delete's request takes it before it records the
-    // delete), so a request committed first is seen and a later one waits for this credit note and then refuses on it.
-    const creditNote = await db.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM purchase_orders WHERE id = ${po.id} FOR UPDATE`
+    // delete), so a request committed first is seen and a later one waits for this credit note and then refuses on it. A refusal after anything
+    // was written is thrown (PoShortClosingRefusal), so nothing of it stays.
+    const creditNote = await inFreshTransaction(async (tx) => {
+      if (input.requestId) await claimRequestId(tx, input.requestId, 'short_credit')
+      const saved = await savedRequest(tx)
+      if (saved) return saved
+      // The same locks as closing and undoing: a piece cannot change while it is being linked.
+      if (pieceIds.length > 0) await lockOrderAndLinkedFreight(tx, po.id)
+      else await tx.$queryRaw`SELECT id FROM purchase_orders WHERE id = ${po.id} FOR UPDATE`
+      let pieces: Awaited<ReturnType<typeof readLinkablePieces>> = []
       if (selectedInvoice) {
+        await tx.$queryRaw`SELECT id FROM purchase_invoices WHERE id = ${selectedInvoice.id} FOR UPDATE`
         await assertNoPendingDeletion(selectedInvoice.id, tx)
         const lockedBill = await tx.purchaseInvoice.findUnique({ where: { id: selectedInvoice.id }, select: CREDIT_CAP_BILL_SELECT })
         if (!lockedBill) return { refusal: 'The bill this credit note is against no longer exists. Reload the page.' }
+        if (pieceIds.length > 0) {
+          pieces = await readLinkablePieces(tx, { poId: po.id, billId: selectedInvoice.id, pieceIds })
+          const mismatch = shortCreditMismatch(toDecimal(input.amountForeign), pieces)
+          if (mismatch) return { refusal: mismatch }
+          await deleteReplacedDrafts(tx, pieces)
+        }
         const refusal = await recordingRefusal(tx, { ...selectedInvoice, ...lockedBill })
-        if (refusal) return { refusal }
+        if (refusal) throw new PoShortClosingRefusal(refusal)
       }
       if (!input.purchaseInvoiceId && await tx.purchaseInvoice.count({ where: { poId: po.id } }) > 1) return { refusal: WHICH_BILL }
-      // A credit recorded here carries no link to closed units, so the refund they wait for could be counted twice.
-      const question = input.notForClosedUnits ? null : await closedUnitsCreditQuestion(tx, { poId: po.id, amountForeign: input.amountForeign, currency: po.currency })
+      // A credit recorded with nothing ticked carries no link to closed units, so the refund they wait for could be counted twice.
+      const question = input.notForClosedUnits || pieceIds.length > 0
+        ? null
+        : await closedUnitsCreditQuestion(tx, { poId: po.id, amountForeign: input.amountForeign, currency: po.currency })
       if (question) return { refusal: question, needsConfirmation: true }
-      return tx.supplierCreditNote.create({
-      data: {
-        poId: po.id,
-        purchaseInvoiceId: selectedInvoice?.id ?? null,
-        supplierId: po.supplierId,
-        reference: input.creditNoteNumber || po.reference,
-        creditNoteNumber: input.creditNoteNumber || null,
-        amountForeign: roundQuantity(input.amountForeign, 4).toNumber(),
-        amountBase,
-        currency: po.currency,
-        fxRateToBase,
-        ...creditFxColumns,
-        reason: input.reason || null,
-        notes: input.notes || null,
-        status: 'DRAFT',
-        createdBy: session.user.id,
-      },
-      select: { id: true },
+      const created = await tx.supplierCreditNote.create({
+        data: {
+          poId: po.id,
+          purchaseInvoiceId: selectedInvoice?.id ?? null,
+          supplierId: po.supplierId,
+          reference: input.creditNoteNumber || po.reference,
+          creditNoteNumber: input.creditNoteNumber || null,
+          amountForeign: roundQuantity(input.amountForeign, 4).toNumber(),
+          amountBase,
+          currency: po.currency,
+          fxRateToBase,
+          ...creditFxColumns,
+          reason: input.reason || null,
+          notes: input.notes || null,
+          status: 'DRAFT',
+          createdBy: session.user.id,
+        },
+        select: { id: true },
       })
+      if (pieces.length > 0) await pointPiecesAtNote(tx, created.id, pieces)
+      if (input.requestId) {
+        await tx.poShortCreditRequest.create({
+          data: { requestId: input.requestId, kind: 'short_credit', fingerprint, creditNoteId: created.id, createdById: session.user.id },
+        })
+      }
+      return created
     })
+    if ('replayed' in creditNote) return { success: true, id: creditNote.replayed }
     if ('refusal' in creditNote) return { success: false, error: creditNote.refusal, ...('needsConfirmation' in creditNote ? { needsConfirmation: true } : {}) }
 
     revalidatePath(`/purchase-orders/${po.id}`)
@@ -6054,11 +6109,11 @@ export async function recordSupplierFreightCreditNote(input: {
       tag: 'purchase',
       level: 'INFO',
       description: `Recorded supplier credit note of ${po.currency} ${input.amountForeign.toFixed(2)} against ${po.reference}`,
-      metadata: { creditNoteId: creditNote.id, amountForeign: input.amountForeign, currency: po.currency, reason: input.reason ?? null },
+      metadata: { creditNoteId: creditNote.id, amountForeign: input.amountForeign, currency: po.currency, reason: input.reason ?? null, ...(pieceIds.length > 0 ? { closedUnitPieceIds: pieceIds } : {}) },
     })
     return { success: true, id: creditNote.id }
   } catch (e) {
-    if (e instanceof PendingDocumentDeletionError) return { success: false, error: e.message }
+    if (e instanceof PendingDocumentDeletionError || e instanceof PoShortClosingRefusal || e instanceof RequestIdClaimedError) return { success: false, error: e.message }
     return { success: false, error: String(e) }
   }
 }
@@ -6228,9 +6283,9 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
       const others = cn.purchaseInvoiceId ? await postedSupplierCreditForeign(db, cn.purchaseInvoiceId, cn.id) : 0
       const availableForeign = Math.max(0, payableForeign - others)
       const creditForeign = Number(cn.amountForeign)
-      if (creditForeign > availableForeign + 0.0001) return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE(payableForeign.toFixed(2), availableForeign.toFixed(2), cn.isReturnGenerated, isShortClosingCredit(cn)) }
+      if (creditForeign > availableForeign + 0.0001) return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE(payableForeign.toFixed(2), availableForeign.toFixed(2), cn.isReturnGenerated, isDraftedByClosing(cn)) }
       const planned = planReverseChargeSupplierCredit({ amount: creditForeign, lines: billTreatments, currency: cn.currency })
-      if (planned === 'exceeds') return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE(payableForeign.toFixed(2), availableForeign.toFixed(2), cn.isReturnGenerated, isShortClosingCredit(cn)) }
+      if (planned === 'exceeds') return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE(payableForeign.toFixed(2), availableForeign.toFixed(2), cn.isReturnGenerated, isDraftedByClosing(cn)) }
       if (planned === 'inexact') return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_INEXACT_MESSAGE }
       reverseChargePlan = planned
     }
@@ -6438,7 +6493,7 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
         if (exceedsCreditRoom(cn.amountForeign, ceiling, posted)) {
           return {
             overCap: `This bill can be credited up to ${ceiling.toFixed(2)} and ${posted.toFixed(2)} is already posted, so at most `
-              + `${Math.max(0, ceiling - posted).toFixed(2)} more can be posted. This credit note of ${Number(cn.amountForeign).toFixed(2)} was not posted and is still a draft. ${supplierCreditDraftRemedy(cn.isReturnGenerated, isShortClosingCredit(cn))}`,
+              + `${Math.max(0, ceiling - posted).toFixed(2)} more can be posted. This credit note of ${Number(cn.amountForeign).toFixed(2)} was not posted and is still a draft. ${supplierCreditDraftRemedy(cn.isReturnGenerated, isDraftedByClosing(cn))}`,
           }
         }
       }
@@ -6466,7 +6521,8 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
         const sameBill = creditInputsFingerprint(lockedCredit ? { ...lockedCredit, status: cn.status, fxRateToBase: cn.fxRateToBase, fxEventRateToBase: cn.fxEventRateToBase } : null, lockedBill, await otherCreditsForeign(tx)) === creditFingerprintBefore
           && lockedCredit !== null && String(lockedCredit.amountForeign) === String(cn.amountForeign)
         let sameAllocation = true
-        if (forClosedUnits) {
+        if (!cn.isReturnGenerated) {
+          // Also a note with no link when it was read: one linked since would post without its GR/IR rows.
           const lockedPieces = await tx.purchaseOrderLineShortClosingBill.findMany({ ...SHORT_CREDIT_PIECES, where: { ...SHORT_CREDIT_PIECES.where, creditNoteId: cn.id } })
           sameAllocation = shortPiecesFingerprint(lockedPieces) === shortPiecesFingerprint(cn.shortClosingBills)
         } else if (creditSplitApplies) {
@@ -6667,7 +6723,8 @@ export async function discardSupplierCreditNote(poId: string, creditNoteId: stri
       if (cn.isReturnGenerated) {
         return 'This credit note was drafted by a supplier return, so it cannot be discarded: IMS does not draft it again for the same return.'
       }
-      const closed = cn.shortClosingBills[0]
+      // A linked note a person entered may go: its units wait for a credit note again.
+      const closed = cn.shortClosingBills.find((piece) => !piece.creditNoteByHand)
       if (closed) return `This draft belongs to missing units closed on ${closed.closing.poLine.product.sku}. Undo that closing instead.`
       const deleted = await tx.supplierCreditNote.deleteMany({ where: { id: input.creditNoteId, poId: input.poId, status: 'DRAFT' } })
       if (deleted.count === 0) return alreadyPosted

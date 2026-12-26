@@ -48,6 +48,8 @@ export type ShortClosingPreview = {
   /** Sent back with the confirmation. */
   shown: ShortClosingShown
   warnings: string[]
+  /** Supplier refund: per bill, the unlinked credit notes already on the order that may be for these units, and what the units come to. */
+  linkable: Array<{ billNumber: string; gross: number; notes: Array<{ id: string; label: string; amount: number; posted: boolean }> }>
   trackingNumber: string | null
   /** The order carries freight or other costs, which stay on the units that arrived. */
   hasFreight: boolean
@@ -132,6 +134,24 @@ async function readPreview(
   }
   if (billedQty.gt(0)) warnings.push(...await handEnteredCreditWarnings(tx, po, true))
 
+  const linkable: ShortClosingPreview['linkable'] = []
+  if (input.resolution === 'SUPPLIER_REFUND' && pieces.length > 0) {
+    const notes = await tx.supplierCreditNote.findMany({
+      where: { poId: po.id, isReturnGenerated: false, purchaseInvoiceId: { in: pieces.map((p) => p.bill.id) }, shortClosingBills: { none: { closing: { undoneAt: null } } } },
+      select: { id: true, purchaseInvoiceId: true, creditNoteNumber: true, reference: true, amountForeign: true, status: true },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    })
+    for (const piece of [...pieces].reverse()) {
+      const own = notes.filter((note) => note.purchaseInvoiceId === piece.bill.id)
+      if (own.length === 0) continue
+      linkable.push({
+        billNumber: label(piece.bill),
+        gross: shortCreditAmount({ ...piece.bill, supplierCreditNotes: [] }, piece.netForeign, po.currency).gross.toNumber(),
+        notes: own.map((note) => ({ id: note.id, label: note.creditNoteNumber ?? note.reference ?? 'Credit note', amount: Number(note.amountForeign), posted: note.status === 'POSTED' })),
+      })
+    }
+  }
+
   const inTransit = pieces.filter((p) => p.inTransit).reduce((sum, p) => sum.add(p.transitBase), toDecimal(0))
   const notPosted = input.resolution === 'WRITTEN_OFF' ? pieces.filter((p) => !p.inTransit) : []
   for (const piece of notPosted) {
@@ -182,6 +202,7 @@ async function readPreview(
       writeOff: writeOff && reasonId ? { reasonId, ...writeOff } : null,
     },
     warnings,
+    linkable,
     trackingNumber: order.trackingNumber,
     hasFreight,
   }
