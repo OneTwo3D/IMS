@@ -25,14 +25,14 @@ export const STAFF_REASON_MAX_LENGTH = 500
 
 /**
  * An order made with no VAT for an EORI number that could not be checked, which no person has checked since (only an EORI is ever accepted
- * unchecked). A checkout whose order is gone is not one.
+ * unchecked). A checkout whose order is gone or erased is not one.
  */
 const EORI_TO_CHECK = {
-  status: 'COMPLETED', salesOrderId: { not: null }, businessIdCheckedAt: null, frozenQuote: { path: ['businessIdUnverified'], equals: true },
+  status: 'COMPLETED', salesOrder: { is: { erasedAt: null } }, businessIdCheckedAt: null, frozenQuote: { path: ['businessIdUnverified'], equals: true },
 } as const satisfies Prisma.CartCheckoutWhereInput
 
-const owesEoriCheck = (row: { status: string; salesOrderId: string | null; businessIdCheckedAt: Date | null; frozenQuote: Prisma.JsonValue }) =>
-  row.status === 'COMPLETED' && row.salesOrderId !== null && row.businessIdCheckedAt === null && madeUnchecked(row.frozenQuote)
+const owesEoriCheck = (row: { status: string; salesOrder: { erasedAt: Date | null } | null; businessIdCheckedAt: Date | null; frozenQuote: Prisma.JsonValue }) =>
+  row.status === 'COMPLETED' && row.salesOrder !== null && row.salesOrder.erasedAt === null && row.businessIdCheckedAt === null && madeUnchecked(row.frozenQuote)
 
 const madeUnchecked = (quote: Prisma.JsonValue) => (quote as { businessIdUnverified?: unknown } | null)?.businessIdUnverified === true
 
@@ -83,7 +83,7 @@ export async function listCheckoutsNeedingStaff(pageInput: number, now: Date = n
       id: true, status: true, amountDue: true, currency: true, createdAt: true, paidAt: true, completeAttempts: true, lastErrorCode: true,
       needsAttentionAt: true, settledByHandAt: true, paymentProvider: true, paymentReference: true, captureState: true, salesOrderId: true,
       businessIdCheckedAt: true, frozenQuote: true,
-      salesOrder: { select: { orderNumber: true, externalOrderNumber: true, status: true } },
+      salesOrder: { select: { orderNumber: true, externalOrderNumber: true, status: true, erasedAt: true } },
     },
   })
   const rows = found.map((row): StaffRow => ({
@@ -363,7 +363,8 @@ const EORI_ALREADY_CHECKED = 'This EORI number was already marked as checked.'
  */
 export async function markEoriChecked(checkoutId: string, userId: string, now: Date = new Date()): Promise<StaffResult> {
   const result = await underLock(checkoutId, async (tx, row): Promise<StaffResult> => {
-    if (row.status !== 'COMPLETED' || row.salesOrderId === null || !madeUnchecked(row.frozenQuote)) return refuse('This checkout has no EORI number to check.')
+    const order = row.salesOrderId === null ? null : await tx.salesOrder.findUnique({ where: { id: row.salesOrderId }, select: { erasedAt: true } })
+    if (row.status !== 'COMPLETED' || row.salesOrderId === null || order?.erasedAt !== null || !madeUnchecked(row.frozenQuote)) return refuse('This checkout has no EORI number to check.')
     // Compare-and-set: of two at once, one writes.
     const { count } = await tx.cartCheckout.updateMany({ where: { id: row.id, businessIdCheckedAt: null }, data: { businessIdCheckedAt: now, businessIdCheckedById: userId } })
     if (count !== 1) return done(EORI_ALREADY_CHECKED)

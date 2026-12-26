@@ -1063,10 +1063,14 @@ test('checkouts that need staff', { skip }, async (t) => {
     }
   })
 
-  await t.test('the row goes with its order', async () => {
-    const c = await unchecked()
-    await db.cartCheckout.update({ where: { id: c.id }, data: { salesOrderId: null } })
-    assert.equal(await listed(c.id), undefined)
-    assert.equal((await press(c.id) as { success: boolean }).success, false)
+  await t.test('the row goes with its order: erased, or gone from the checkout', async () => {
+    const erased = await unchecked()
+    await db.salesOrder.update({ where: { id: erased.orderId }, data: { erasedAt: new Date() } })
+    const detached = await unchecked()
+    await db.cartCheckout.update({ where: { id: detached.id }, data: { salesOrderId: null } })
+    for (const c of [erased, detached]) {
+      assert.equal(await listed(c.id), undefined)
+      assert.deepEqual(await press(c.id), { success: false, error: 'This checkout has no EORI number to check.' })
+    }
   })
 })
