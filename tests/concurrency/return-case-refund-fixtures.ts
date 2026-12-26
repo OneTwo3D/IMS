@@ -2,6 +2,7 @@
  * Refunds requested from a return case, through the app's own refund action. The caller imports
  * './scratch-database-setup' first and calls `mockRequestEnvironment()` at the top of its file.
  */
+import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mock } from 'node:test'
 
@@ -105,4 +106,25 @@ export async function withCaseRefunds(options: WorldOptions & OrderMoney, body: 
       }
     }
   })
+}
+
+const r2 = (value: number) => Math.round(value * 100) / 100 + 0 // (never -0)
+const n = (value: unknown) => Number(value ?? 0)
+
+/**
+ * What a finished order must show: `sent` units left stock at 4 each, `kept` money (order currency, at rate `fx`) stayed, the rest went back.
+ * Sales are the invoice, what the batch and refund journals moved, and the credit notes. Figures are DR less CR in the base currency.
+ */
+export async function assertFinished(w: CaseRefundWorld, expected: { sent: number; kept: number; fx?: number }, label: string) {
+  const books = await w.finish()
+  const credited = (await w.db.salesOrderRefund.findMany({ where: { orderId: w.s.orderId, deletedAt: null, creditNoteNumber: { not: null } }, select: { totalBase: true } }))
+    .reduce((sum, row) => sum + n(row.totalBase), 0)
+  const cost = 4 * expected.sent
+  const fx = expected.fx ?? 1
+  const net = async (batch: number, code: string) => r2(batch + await w.refundNet(code))
+  assert.deepEqual(
+    { allocated: await net(books.allocated, '1210'), unearned: await net(books.unearned, '2100'), sales: r2(await net(books.sales, '4000') + credited - 50 / fx), cogs: await net(books.cogs, '5000'), inventory: await net(books.inventory, '1200'), layers: books.layerChange, reserved: (await w.stock()).reserved },
+    { allocated: 0, unearned: 0, sales: r2(-expected.kept / fx), cogs: cost, inventory: r2(-cost), layers: r2(-cost), reserved: 0 },
+    label,
+  )
 }

@@ -7,13 +7,12 @@ import './scratch-database-setup'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { mockRequestEnvironment, withCaseRefunds, RUN, type CaseRefundWorld } from './return-case-refund-fixtures'
+import { assertFinished, mockRequestEnvironment, withCaseRefunds, RUN, type CaseRefundWorld } from './return-case-refund-fixtures'
 
 mockRequestEnvironment()
 const skip = !RUN
 const one = { lines: [5], layers: [{ wh: 'A' as const, qty: 5, cost: 4 }] }
 const n = (value: unknown) => Number(value ?? 0)
-const r2 = (value: number) => Math.round(value * 100) / 100 + 0 // (never -0)
 const today = () => new Date().toISOString().slice(0, 10)
 const day = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10)
 
@@ -37,24 +36,6 @@ async function assertLate(w: CaseRefundWorld, caseId: string, label: string) {
     assert.equal(facts.unpaidRefundSince !== null, true, label)
     assert.equal(facts.unpaidRefundSince! < cutoffs.unpaidBefore, late, label)
   }
-}
-
-/**
- * What a finished order must show: `sent` units left stock at 4 each, `kept` money (order currency, at rate `fx`) stayed, the rest went back.
- * Sales are the invoice, what the batch and refund journals moved, and the credit notes. Figures are DR less CR in the base currency.
- */
-async function assertFinished(w: CaseRefundWorld, expected: { sent: number; kept: number; fx?: number }, label: string) {
-  const books = await w.finish()
-  const credited = (await w.db.salesOrderRefund.findMany({ where: { orderId: w.s.orderId, deletedAt: null, creditNoteNumber: { not: null } }, select: { totalBase: true } }))
-    .reduce((sum, row) => sum + n(row.totalBase), 0)
-  const cost = 4 * expected.sent
-  const fx = expected.fx ?? 1
-  const net = async (batch: number, code: string) => r2(batch + await w.refundNet(code))
-  assert.deepEqual(
-    { allocated: await net(books.allocated, '1210'), unearned: await net(books.unearned, '2100'), sales: r2(await net(books.sales, '4000') + credited - 50 / fx), cogs: await net(books.cogs, '5000'), inventory: await net(books.inventory, '1200'), layers: books.layerChange, reserved: (await w.stock()).reserved },
-    { allocated: 0, unearned: 0, sales: r2(-expected.kept / fx), cogs: cost, inventory: r2(-cost), layers: r2(-cost), reserved: 0 },
-    label,
-  )
 }
 
 test('scenario A: units not sent, paid by hand, the rest sent', { skip }, async () => {
