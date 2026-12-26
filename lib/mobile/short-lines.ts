@@ -50,6 +50,8 @@ export async function loadIncompleteLines(): Promise<ShortLine[]> {
           qtyReceived: true,
           qtyReopened: true,
           qtyReplaced: true,
+          qtyClosedShort: true,
+          qtyClosedBilled: true,
           description: true,
           product: { select: { sku: true, name: true, barcode: true, imageUrl: true } },
         },
@@ -59,7 +61,7 @@ export async function loadIncompleteLines(): Promise<ShortLine[]> {
   })
   const lines = orders.flatMap((po) => po.lines.map((line) => ({ po, line })))
   const [outstanding, notes] = await Promise.all([
-    loadPurchaseOrderLineOutstandingQty(db, lines.map(({ po, line }) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: po.status }))),
+    loadPurchaseOrderLineOutstandingQty(db, lines.map(({ po, line }) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyClosedShort: line.qtyClosedShort, qtyClosedBilled: line.qtyClosedBilled, qtyReceived: line.qtyReceived, poStatus: po.status }))),
     loadCurrentShortNotes(db, lines.map(({ line }) => line.id)),
   ])
   const time = (value: string | null) => (value ? Date.parse(value) : Number.POSITIVE_INFINITY)
@@ -136,6 +138,8 @@ export async function saveComingLater(poLineId: string, input: ShortNoteInput, u
           qtyReceived: true,
           qtyReopened: true,
           qtyReplaced: true,
+          qtyClosedShort: true,
+          qtyClosedBilled: true,
           product: { select: { sku: true } },
           po: { select: { id: true, reference: true, type: true, status: true, destinationWarehouseId: true, destinationWarehouse: { select: { active: true } } } },
         },
@@ -146,7 +150,7 @@ export async function saveComingLater(poLineId: string, input: ShortNoteInput, u
         throw new MobileApiError(422, 'refused', DESTINATION_EXTERNAL)
       }
       const outstanding = requirePoLineOutstandingQty(
-        await loadPurchaseOrderLineOutstandingQty(tx, [{ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: po.status }]),
+        await loadPurchaseOrderLineOutstandingQty(tx, [{ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyClosedShort: line.qtyClosedShort, qtyClosedBilled: line.qtyClosedBilled, qtyReceived: line.qtyReceived, poStatus: po.status }]),
         line.id,
       )
       if (!hasPoOutstandingQty(outstanding) || !toDecimal(qty).equals(floorQuantity(outstanding.total, 4))) {

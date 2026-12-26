@@ -89,7 +89,7 @@ test('the hold never exceeds what the order line still lacks', () => {
 test('a peg over the unreceived quantity of the PO line is refused, and net of other pegs', () => {
   const base = {
     qty: D(5), salesLineQty: D(10), salesLineRefundedQty: D(0), salesLineAllocated: D(0), salesLineOtherPegRemaining: D(0),
-    purchaseLineQty: D(8), purchaseLineLanded: D(4), purchaseLineReopened: D(0), purchaseLineReplaced: D(0), purchaseLineOtherPegRemaining: D(0),
+    purchaseLineQty: D(8), purchaseLineLanded: D(4), purchaseLineReopened: D(0), purchaseLineReplaced: D(0), purchaseLineClosedShort: D(0), purchaseLineClosedBilled: D(0), purchaseLineOtherPegRemaining: D(0),
   }
   const over = decidePeg(base)
   assert.equal(over.ok, false)
@@ -102,7 +102,7 @@ test('a peg over the unreceived quantity of the PO line is refused, and net of o
 test('a peg over what the order line still lacks is refused', () => {
   const decision = decidePeg({
     qty: D(4), salesLineQty: D(10), salesLineRefundedQty: D(1), salesLineAllocated: D(4), salesLineOtherPegRemaining: D(2),
-    purchaseLineQty: D(50), purchaseLineLanded: D(0), purchaseLineReopened: D(0), purchaseLineReplaced: D(0), purchaseLineOtherPegRemaining: D(0),
+    purchaseLineQty: D(50), purchaseLineLanded: D(0), purchaseLineReopened: D(0), purchaseLineReplaced: D(0), purchaseLineClosedShort: D(0), purchaseLineClosedBilled: D(0), purchaseLineOtherPegRemaining: D(0),
   })
   assert.equal(decision.ok, false)
   assert.match(decision.ok ? '' : decision.error, /only still needs 3/)

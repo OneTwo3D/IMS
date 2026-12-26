@@ -229,6 +229,8 @@ type OpenPoLineSourceRow = {
   qtyReceived: DecimalInput
   qtyReopened: PoLineQty
   qtyReplaced: PoLineQty
+  qtyClosedShort: PoLineQty
+  qtyClosedBilled: PoLineQty
   /** The line's own estimated delivery; null = it follows `po.expectedDelivery` (effectiveLineEta). */
   expectedDelivery?: Date | null
   po: {
@@ -745,6 +747,8 @@ async function loadOpenPoLines(client: ReplenishmentReportClient, filters: Stock
       qtyReceived: true,
       qtyReopened: true,
       qtyReplaced: true,
+      qtyClosedShort: true,
+      qtyClosedBilled: true,
       expectedDelivery: true,
       po: {
         select: {
@@ -761,7 +765,7 @@ async function loadOpenPoLines(client: ReplenishmentReportClient, filters: Stock
   assertSourceLimit(lines.length, SOURCE_ROW_LIMIT, 'Replenishment open PO source rows')
   const outstanding = await loadPurchaseOrderLineOutstandingQty(
     client,
-    lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
+    lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyClosedShort: line.qtyClosedShort, qtyClosedBilled: line.qtyClosedBilled, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
   )
   return lines.map((line) => ({ ...line, outstandingQty: requirePoLineOutstandingQty(outstanding, line.id).total }))
 }

@@ -382,14 +382,14 @@ test('billing later deliveries after a supplier credit', SKIP, async (t) => {
     assert.doesNotMatch(String(refused.error), /credit/i, 'a credit frees nothing for a prepaid supplier, so none is mentioned')
   })
 
-  await t.test('a prepaid bill ahead of receipt: the credit is for all of its money and records no units', async () => {
+  await t.test('a prepaid bill ahead of receipt: the credit is for the returned unit only, not the units still to come', async () => {
     const prepaid = await db.supplier.create({ data: { name: `${run} prepaid ahead`, currency: 'GBP', prepaid: true } })
     extraSupplierIds.push(prepaid.id)
     const po = await multiOrder([{ qty: 10, price: 2 }], { supplierId: prepaid.id })
     ok(await billLines(po, [10]))
     await receiveLine(po, 0, 4)
     await returnLine(po, 0, 1)
-    assert.deepEqual((await creditsOf(po)).map((n) => [n.amount, n.units]), [[14, null]])
+    assert.deepEqual((await creditsOf(po)).map((n) => [n.amount, n.units]), [[2, [1]]])
   })
 
   // ── A credit note entered by hand records no units: the draft after it must never pay again for what it may have paid ──
@@ -465,7 +465,11 @@ test('billing later deliveries after a supplier credit', SKIP, async (t) => {
       ok(await billLines(po, [10, 4, 0]))
       await receiveLine(po, 0, 4)
       await receiveLine(po, 1, 4)
-      await returnLine(po, 1, 1) // billed ahead of receipt: all the over-billed money, no units
+      await returnLine(po, 1, 1) // billed ahead of receipt: the draft is for the returned unit only
+      assert.deepEqual((await creditsOf(po)).map((n) => [n.amount, n.units]), [[100, [0, 1, 0]]])
+      // An older draft paid all the over-billed money, the units still to come included, and recorded no units. Write it as it was left.
+      const { Prisma } = await import('@/app/generated/prisma/client')
+      await db.supplierCreditNote.updateMany({ where: { poId: po.poId, isReturnGenerated: true }, data: { returnedUnits: Prisma.DbNull, amountForeign: 160, amountBase: round(160 / ('rate' in options ? options.rate : 1)) } })
       await postAllMulti(po)
       assert.equal(await creditTotalOf(po), 160)
       await handOnFirstBill(po, 20)

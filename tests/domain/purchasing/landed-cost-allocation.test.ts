@@ -59,7 +59,7 @@ test('T1: a credit cost line is APPLIED, by the core and by the receipt-side ent
   // The wrapper the receipt, the preview, the WMS book-in and the align-up call. On the trunk this skipped the
   // credit (`amountBase.lte(0)) continue`) and answered 10 / 10.
   const viaWrapper = computeGrossUnitCostBaseByLine({
-    lines: lines.map((l) => ({ ...l })),
+    lines: lines.map((l) => ({ ...l, qtyClosedShort: 0 })),
     directCostLines: [{ amountBase: -4, distributionMethod: 'BY_VALUE' }],
   })
   assert.deepEqual(asNumbers(viaWrapper), { A: 8, B: 8 })
@@ -84,12 +84,12 @@ test('T2: the floor — a credit larger than the goods cost values the unit at Z
 
   // Receipt-side entry point: the trunk answered 1 (credit skipped), so this is red there as well.
   const viaWrapper = computeGrossUnitCostBaseByLine({
-    lines: lines.map((l) => ({ ...l })),
+    lines: lines.map((l) => ({ ...l, qtyClosedShort: 0 })),
     directCostLines: [{ amountBase: -3, distributionMethod: 'BY_VALUE' }],
   })
   assert.equal(viaWrapper.get('A')?.toString(), '0')
   const full = computeLandedCostForPendingLines({
-    lines: lines.map((l) => ({ ...l })),
+    lines: lines.map((l) => ({ ...l, qtyClosedShort: 0 })),
     directCostLines: [{ amountBase: -3, distributionMethod: 'BY_VALUE' }],
   })
   assert.equal(full.floors.length, 1)

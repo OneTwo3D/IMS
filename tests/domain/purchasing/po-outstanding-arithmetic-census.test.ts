@@ -135,15 +135,17 @@ test('the scan finds a planted example of each form', () => {
 })
 
 /**
- * THE REPLACEMENT COLUMNS ARE READ WHEREVER WHAT WAS RECEIVED IS READ.
+ * THE REPLACEMENT AND CLOSED-SHORT COLUMNS ARE READ WHEREVER WHAT WAS RECEIVED IS READ.
  *
- * tsc refuses a Prisma select that reaches the shared module without `qtyReopened` and `qtyReplaced`, but not one that
- * does its own reading, and it sees nothing inside raw SQL. So: every select of `qtyReceived: true` also selects both,
- * and every raw SQL text over purchase_order_lines that names "qtyReceived" names both. What is listed below reads a
+ * tsc refuses a Prisma select that reaches the shared module without `qtyReopened`, `qtyReplaced`, `qtyClosedShort` and
+ * `qtyClosedBilled`, but not one whose result is cast to a row type, or one that does its own reading, and it sees nothing
+ * inside raw SQL. So: every select of `qtyReceived: true` also selects all four, and every raw SQL text over
+ * purchase_order_lines that names "qtyReceived" names all four. What is listed below reads a
  * different table (receipt and transfer lines have their own qtyReceived) or asks a physical question.
  */
 const SELECTS = /\bqtyReceived\s*:\s*true\b/g
-const BOTH_SELECTED = [/\bqtyReopened\s*:\s*true\b/, /\bqtyReplaced\s*:\s*true\b/]
+const LINE_COLUMNS = ['qtyReopened', 'qtyReplaced', 'qtyClosedShort', 'qtyClosedBilled']
+const ALL_SELECTED = LINE_COLUMNS.map((column) => new RegExp(`\\b${column}\\s*:\\s*true\\b`))
 
 /** The object literal the position sits in, from its opening brace to its closing one. */
 function enclosingObject(text: string, at: number): string {
@@ -165,7 +167,7 @@ function selectsWithoutReplacementColumns(text: string): number[] {
   return [...stripped.matchAll(SELECTS)]
     .filter((match) => {
       const object = enclosingObject(stripped, match.index)
-      return !BOTH_SELECTED.every((column) => column.test(object))
+      return !ALL_SELECTED.every((column) => column.test(object))
     })
     .map((match) => stripped.slice(0, match.index).split('\n').length)
 }
@@ -176,7 +178,7 @@ function sqlWithoutReplacementColumns(text: string): number[] {
   const stripped = code(text)
   return [...stripped.matchAll(LITERAL)]
     .filter(([literal]) => /\bpurchase_order_lines\b/.test(literal) && /\bqtyReceived\b/.test(literal))
-    .filter(([literal]) => !/\bqtyReopened\b/.test(literal) || !/\bqtyReplaced\b/.test(literal))
+    .filter(([literal]) => !LINE_COLUMNS.every((column) => new RegExp(`\\b${column}\\b`).test(literal)))
     .map((match) => stripped.slice(0, match.index).split('\n').length)
 }
 
@@ -225,21 +227,26 @@ function unpaired(find: (text: string) => number[], allowed: Record<string, { hi
   return problems
 }
 
-test('every select of qtyReceived also selects qtyReopened and qtyReplaced, or is listed', () => {
+test('every select of qtyReceived also selects the replacement and closed-short columns, or is listed', () => {
   const problems = unpaired(selectsWithoutReplacementColumns, UNPAIRED_SELECTS)
-  assert.deepEqual(problems, [], `Select qtyReopened and qtyReplaced too, or list the reader with its reason:\n${problems.join('\n')}`)
+  assert.deepEqual(problems, [], `Select ${LINE_COLUMNS.join(', ')} too, or list the reader with its reason:\n${problems.join('\n')}`)
 })
 
-test('every raw SQL reader of purchase_order_lines.qtyReceived also reads qtyReopened and qtyReplaced, or is listed', () => {
+test('every raw SQL reader of purchase_order_lines.qtyReceived also reads the replacement and closed-short columns, or is listed', () => {
   const problems = unpaired(sqlWithoutReplacementColumns, UNPAIRED_SQL)
-  assert.deepEqual(problems, [], `Read qtyReopened and qtyReplaced too, or list the reader with its reason:\n${problems.join('\n')}`)
+  assert.deepEqual(problems, [], `Read ${LINE_COLUMNS.join(', ')} too, or list the reader with its reason:\n${problems.join('\n')}`)
 })
 
-test('the replacement-column scans find a planted omission and accept the complete form', () => {
+test('the column scans find a planted omission and accept the complete form', () => {
+  const all = LINE_COLUMNS.map((column) => `${column}: true`).join(', ')
   assert.equal(selectsWithoutReplacementColumns('db.purchaseOrderLine.findMany({ select: { id: true, qtyReceived: true } })').length, 1)
-  assert.equal(selectsWithoutReplacementColumns('({ select: { qtyReceived: true, qtyReopened: true, lines: { select: { qtyReplaced: true } } } })').length, 0, 'the whole object is read')
-  assert.equal(selectsWithoutReplacementColumns('({ a: { select: { qtyReceived: true } }, b: { select: { qtyReopened: true, qtyReplaced: true } } })').length, 1, 'a sibling does not count')
-  assert.equal(selectsWithoutReplacementColumns('({ select: { qtyReceived: true, qtyReopened: true, qtyReplaced: true } })').length, 0)
-  assert.equal(sqlWithoutReplacementColumns('sql`SELECT l."qtyReceived", l."qtyReopened" FROM purchase_order_lines l`').length, 1)
-  assert.equal(sqlWithoutReplacementColumns('sql`SELECT l."qtyReceived", l."qtyReopened", l."qtyReplaced" FROM purchase_order_lines l`').length, 0)
+  assert.equal(selectsWithoutReplacementColumns(`({ select: { qtyReceived: true, qtyReopened: true, qtyClosedShort: true, qtyClosedBilled: true, lines: { select: { qtyReplaced: true } } } })`).length, 0, 'the whole object is read')
+  assert.equal(selectsWithoutReplacementColumns(`({ a: { select: { qtyReceived: true } }, b: { select: { ${all} } } })`).length, 1, 'a sibling does not count')
+  assert.equal(selectsWithoutReplacementColumns(`({ select: { qtyReceived: true, ${all} } })`).length, 0)
+  const names = LINE_COLUMNS.map((column) => `l."${column}"`).join(', ')
+  assert.equal(sqlWithoutReplacementColumns(`sql\`SELECT l."qtyReceived", ${names} FROM purchase_order_lines l\``).length, 0)
+  for (const left of LINE_COLUMNS) {
+    assert.equal(selectsWithoutReplacementColumns(`({ select: { qtyReceived: true, ${LINE_COLUMNS.filter((c) => c !== left).map((c) => `${c}: true`).join(', ')} } })`).length, 1, `${left} left out of a select`)
+    assert.equal(sqlWithoutReplacementColumns(`sql\`SELECT l."qtyReceived", ${LINE_COLUMNS.filter((c) => c !== left).map((c) => `l."${c}"`).join(', ')} FROM purchase_order_lines l\``).length, 1, `${left} left out of SQL`)
+  }
 })

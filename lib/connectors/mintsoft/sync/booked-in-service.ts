@@ -1326,6 +1326,7 @@ export async function processBookedInEvent(
                 id: true,
                 productId: true,
                 qty: true,
+                qtyClosedShort: true,
                 qtyReceived: true,
                 unitCostBase: true,
                 landedUnitCostBase: true,
@@ -1421,6 +1422,7 @@ export async function processBookedInEvent(
           lines: po.lines.map((line) => ({
             id: line.id,
             qty: line.qty,
+            qtyClosedShort: line.qtyClosedShort,
             unitCostBase: line.unitCostBase,
             totalBase: line.totalBase,
             landedUnitCostBase: line.landedUnitCostBase,
@@ -1707,6 +1709,8 @@ export async function processBookedInEvent(
             qtyReceived: true,
             qtyReopened: true,
             qtyReplaced: true,
+            qtyClosedShort: true,
+            qtyClosedBilled: true,
           },
         })
         // o3d-papk (D1): "all received" means LANDED >= qty. A line the WMS stock-sync alignment brought in
@@ -1718,6 +1722,8 @@ export async function processBookedInEvent(
           qty: line.qty,
           qtyReopened: line.qtyReopened,
           qtyReplaced: line.qtyReplaced,
+          qtyClosedShort: line.qtyClosedShort,
+          qtyClosedBilled: line.qtyClosedBilled,
           landed: requirePoLineLandedQty(updatedLanded, line.id),
         }))
         const newStatus = derivePurchaseOrderReceiptStatus(receiptFacts)

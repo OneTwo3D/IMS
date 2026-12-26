@@ -125,9 +125,11 @@ export function imsSide(orders: readonly PoRow[], prefix: string, scope?: Readon
       const cost = dec(line.unitCostBase)
       const reopened = dec(line.qtyReopened)
       const replaced = dec(line.qtyReplaced)
-      if (qty === null || received === null || cost === null || reopened === null || replaced === null) return { ok: false, reason: 'BAD_VALUE' }
+      const closedShort = dec(line.qtyClosedShort)
+      const closedBilled = dec(line.qtyClosedBilled)
+      if (qty === null || received === null || cost === null || reopened === null || replaced === null || closedShort === null || closedBilled === null) return { ok: false, reason: 'BAD_VALUE' }
       // The ORDINARY quantity: units awaiting replacement are not outstanding in Qoblex and carry no further money.
-      const outstanding = purchaseOrderLineRemainder({ qty, qtyReopened: reopened, qtyReplaced: replaced }, received).ordinarySigned
+      const outstanding = purchaseOrderLineRemainder({ qty, qtyReopened: reopened, qtyReplaced: replaced, qtyClosedShort: closedShort, qtyClosedBilled: closedBilled }, received).ordinarySigned
       if (outstanding.isNegative()) return { ok: false, reason: 'BAD_VALUE' }
       if (lines.has(line.sku)) return { ok: false, reason: 'DUPLICATE_KEY' }
       lines.set(line.sku, { sku: line.sku, outstanding, qty, unit: cost })

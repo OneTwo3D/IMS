@@ -60,7 +60,7 @@ export async function getPegCandidatesForSalesLine(salesOrderLineId: string): Pr
   const poLines = await db.purchaseOrderLine.findMany({
     where: { productId: line.productId, po: { status: { in: [...PEGGABLE_PURCHASE_ORDER_STATUSES] } } },
     select: {
-      id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, expectedDelivery: true,
+      id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true, expectedDelivery: true,
       po: { select: { id: true, reference: true, status: true, expectedDelivery: true, supplier: { select: { name: true } } } },
       pegs: { where: { endedAt: null }, select: { qty: true, receivedQty: true } },
     },
@@ -150,7 +150,7 @@ export async function createPeg(input: { salesOrderLineId: string; purchaseOrder
       await tx.$queryRaw(Prisma.sql`SELECT id FROM "purchase_orders" WHERE id = ${poLineHead.poId} FOR UPDATE`)
       const poLine = await tx.purchaseOrderLine.findUnique({
         where: { id: input.purchaseOrderLineId },
-        select: { id: true, poId: true, productId: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, po: { select: { reference: true, status: true, destinationWarehouseId: true } } },
+        select: { id: true, poId: true, productId: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true, po: { select: { reference: true, status: true, destinationWarehouseId: true } } },
       })
       if (!poLine) return { error: 'Purchase order line not found' }
       if (poLine.productId !== line.productId) return { error: 'The purchase order line is for a different product' }
@@ -173,7 +173,7 @@ export async function createPeg(input: { salesOrderLineId: string; purchaseOrder
 
       const decision = decidePeg({
         qty, salesLineQty: line.qty, salesLineRefundedQty: refunded, salesLineAllocated: allocated, salesLineOtherPegRemaining: salesOther,
-        purchaseLineQty: poLine.qty, purchaseLineReopened: poLine.qtyReopened, purchaseLineReplaced: poLine.qtyReplaced, purchaseLineLanded: landed, purchaseLineOtherPegRemaining: purchaseOther,
+        purchaseLineQty: poLine.qty, purchaseLineReopened: poLine.qtyReopened, purchaseLineReplaced: poLine.qtyReplaced, purchaseLineClosedShort: poLine.qtyClosedShort, purchaseLineClosedBilled: poLine.qtyClosedBilled, purchaseLineLanded: landed, purchaseLineOtherPegRemaining: purchaseOther,
       })
       if (!decision.ok) return { error: decision.error }
 

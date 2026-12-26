@@ -152,7 +152,7 @@ async function prepare(db: Db, options: { named: ReadonlySet<string>; readXero: 
     orderBy: { reference: 'asc' },
     select: {
       id: true, reference: true, currency: true, subtotalForeign: true,
-      lines: { select: { id: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true, unitCostForeign: true, totalForeign: true } },
+      lines: { select: { id: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true, unitCostForeign: true, totalForeign: true } },
       supplierCreditNotes: { where: { status: 'POSTED', isReturnGenerated: true }, select: { purchaseInvoiceId: true, returnedUnits: true } },
       invoices: {
         orderBy: [{ invoiceDate: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],

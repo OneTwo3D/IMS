@@ -33,6 +33,7 @@ import {
   allocateLandedCost,
   grossUnitCostForGoods,
   headerDiscountFactorForPo,
+  landedAllocationBasis,
   unabsorbedBaseForQty,
   type LandedAllocation,
   type LandedAllocationCostLine,
@@ -50,10 +51,13 @@ export {
   type LandedCostDistributionMethod,
 } from './landed-cost-allocation'
 import { businessDateYmd } from '@/lib/business-date'
+import { purchaseOrderLineExpectedQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 
 export type PendingGrossCostLine = {
   id: string
   qty: Prisma.Decimal | number | string
+  /** Units of the line closed as never arriving; they take no freight (landedAllocationBasis). REQUIRED, so a select cannot leave it out. */
+  qtyClosedShort: Prisma.Decimal | number | string
   unitCostBase: Prisma.Decimal | number | string
   totalBase: Prisma.Decimal | number | string
   landedUnitCostBase?: Prisma.Decimal | number | string | null
@@ -1067,9 +1071,8 @@ export function computeLandedCostForPendingLines(params: {
   const allocation = allocateLandedCost(
     params.lines.map((line) => ({
       id: line.id,
-      qty: line.qty,
+      ...landedAllocationBasis(line),
       unitCostBase: line.unitCostBase,
-      totalBase: line.totalBase,
       weight: line.weight ?? null,
       headerDiscountFactor: line.headerDiscountFactor ?? null,
       goodsUnitCostBase: line.goodsUnitCostBase ?? null,
@@ -1439,6 +1442,7 @@ export async function recalculateLandedCosts(
           select: {
             id: true,
             qty: true,
+            qtyClosedShort: true,
             unitCostBase: true,
             landedUnitCostBase: true,
             totalBase: true,
@@ -1513,9 +1517,8 @@ export async function recalculateLandedCosts(
     const allocation = allocateLandedCost(
       primaryPo.lines.map((line) => ({
         id: line.id,
-        qty: line.qty,
+        ...landedAllocationBasis(line),
         unitCostBase: line.unitCostBase,
-        totalBase: line.totalBase,
         weight: line.product?.weight ?? null,
         headerDiscountFactor,
       })),
@@ -1542,6 +1545,7 @@ export async function recalculateLandedCosts(
     for (const line of primaryPo.lines) {
       const lineQty = decimal(line.qty)
       if (lineQty.lte(0)) continue
+      const allocationQty = purchaseOrderLineExpectedQty(line)
 
       const baseUnitCostBase = decimal(line.unitCostBase).mul(headerDiscountFactor)
       const landedForLine = decimal(allocation.landedAmountByLine.get(line.id))
@@ -1560,7 +1564,7 @@ export async function recalculateLandedCosts(
         const oldUnitCost = decimal(cl.unitCostBase)
         // Per-event FX: a layer that carries its own goods cost keeps it and takes only the new freight share; a legacy (NULL) layer takes the
         // line's gross cost exactly as before (layerUnitCostAfterRecalc).
-        const layerCost = layerUnitCostAfterRecalc({ layerGoodsUnitCostBase: cl.goodsUnitCostBase, lineGrossUnitCostBase: grossUnitCostBase, lineLandedAmountBase: landedForLine, allocationQty: lineQty, lineFloor: floor, lineId: line.id })
+        const layerCost = layerUnitCostAfterRecalc({ layerGoodsUnitCostBase: cl.goodsUnitCostBase, lineGrossUnitCostBase: grossUnitCostBase, lineLandedAmountBase: landedForLine, allocationQty, lineFloor: floor, lineId: line.id })
         const newUnitCost = layerCost.newUnitCost
         const layerFloor = layerCost.floor
         const receivedQty = decimal(cl.receivedQty)
@@ -1799,6 +1803,7 @@ export async function recalculateDirectLandedCosts(
         select: {
           id: true,
           qty: true,
+          qtyClosedShort: true,
           unitCostBase: true,
           landedUnitCostBase: true,
           totalBase: true,
@@ -1869,7 +1874,7 @@ export async function recalculateDirectLandedCosts(
     po.lines.map((line) => {
       const basis = options.landedQtyBasis
       if (!basis) {
-        return { id: line.id, qty: line.qty, unitCostBase: line.unitCostBase, totalBase: line.totalBase, weight: line.product?.weight ?? null, headerDiscountFactor }
+        return { id: line.id, ...landedAllocationBasis(line), unitCostBase: line.unitCostBase, weight: line.product?.weight ?? null, headerDiscountFactor }
       }
       const landed = decimal(basis.get(line.id) ?? 0)
       const ordered = decimal(line.qty)
@@ -1923,7 +1928,7 @@ export async function recalculateDirectLandedCosts(
       const oldUnitCost = decimal(cl.unitCostBase)
       // Per-event FX: a layer that carries its own goods cost keeps it and takes only the new freight share; a legacy (NULL) layer takes the
       // line's gross cost exactly as before (layerUnitCostAfterRecalc).
-      const layerCost = layerUnitCostAfterRecalc({ layerGoodsUnitCostBase: cl.goodsUnitCostBase, lineGrossUnitCostBase: grossUnitCostBase, lineLandedAmountBase: landedForLine, allocationQty: options.landedQtyBasis ? decimal(options.landedQtyBasis.get(line.id) ?? 0) : lineQty, lineFloor: floor, lineId: line.id })
+      const layerCost = layerUnitCostAfterRecalc({ layerGoodsUnitCostBase: cl.goodsUnitCostBase, lineGrossUnitCostBase: grossUnitCostBase, lineLandedAmountBase: landedForLine, allocationQty: options.landedQtyBasis ? decimal(options.landedQtyBasis.get(line.id) ?? 0) : purchaseOrderLineExpectedQty(line), lineFloor: floor, lineId: line.id })
       const newUnitCost = layerCost.newUnitCost
       const layerFloor = layerCost.floor
       const receivedQty = decimal(cl.receivedQty)

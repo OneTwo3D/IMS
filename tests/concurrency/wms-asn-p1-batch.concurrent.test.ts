@@ -193,7 +193,7 @@ test('o3d-hqvrp.117: a short-delivered ASN is closed by the operator action and 
   const asn = await db.wmsAsnMap.findUniqueOrThrow({ where: { id: s.asnMapId } })
   assert.notEqual(asn.closedAt, null)
   assert.equal((await findLiveAsnBlocks(db, [s.poLineId])).length, 0, 'manual receipt is no longer blocked')
-  const outstanding = await loadPurchaseOrderLineOutstandingQty(db, [{ id: s.poLineId, qty: 10, qtyReceived: 6, qtyReopened: 0, qtyReplaced: 0, poStatus: 'PARTIALLY_RECEIVED' }])
+  const outstanding = await loadPurchaseOrderLineOutstandingQty(db, [{ id: s.poLineId, qty: 10, qtyReceived: 6, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0, poStatus: 'PARTIALLY_RECEIVED' }])
   assert.equal(outstanding.get(s.poLineId)!.total.toNumber(), 4, 'the undelivered 4 are outstanding again, for a manual receipt or a new ASN')
   const level = await db.stockLevel.findUniqueOrThrow({ where: { productId_warehouseId: { productId: s.productId, warehouseId: s.warehouseId } } })
   assert.equal(Number(level.quantity), 6, 'closing short books and writes off nothing')

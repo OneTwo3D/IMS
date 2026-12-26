@@ -23,7 +23,7 @@ import { validatePurchaseInvoiceLineLimits } from '@/lib/domain/purchasing/purch
 const draft = (poLineId: string | null, costLineId: string | null, qty: number, total: number) => ({
   poLineId, costLineId, description: null, qtyBilled: qty, unitCostForeign: total / qty, totalForeign: total, totalBase: total,
 })
-const poLineById = new Map([['L', { id: 'L', qty: 10, qtyReceived: 10, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0, product: { sku: 'SKU-L' } }]])
+const poLineById = new Map([['L', { id: 'L', qty: 10, qtyReceived: 10, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0, product: { sku: 'SKU-L' } }]])
 const costLineById = new Map([['C', { id: 'C', amountForeign: 50, description: 'Freight', vatable: false }]])
 
 // o3d-hqvrp.128

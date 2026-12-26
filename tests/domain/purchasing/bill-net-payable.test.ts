@@ -45,7 +45,7 @@ test('return-draft credit: grossed up to and capped at the net payable of a reve
     alreadyCreditedForeign: 0, alreadyReturnCreditedForeign: 0, createdAt: 1,
     lines: [{ poLineId: 'l1', qtyBilled: '10', totalForeign: '100' }],
   }
-  const poLines = [{ poLineId: 'l1', qtyReceived: '10', qtyReturned: '10', qtyReopened: 0, qtyReplaced: 0 }] // all 10 returned: the whole 100 net is over-billed
+  const poLines = [{ poLineId: 'l1', qtyReceived: '10', qtyReturned: '10', qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 }] // all 10 returned: the whole 100 net is over-billed
   const withNet = computeReturnCreditNoteDraft({ poLines, bills: [bill] })
   assert.equal(withNet.draft?.amountForeign, 100, 'the whole bill is credited at what is owed (100), not 120')
   const withoutNet = computeReturnCreditNoteDraft({ poLines, bills: [{ ...bill, netPayableForeign: undefined }] })

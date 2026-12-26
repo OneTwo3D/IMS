@@ -51,7 +51,7 @@ import { getTrackingUrl } from '@/lib/tracking'
 import { buildRfqMailtoLink } from '@/lib/domain/purchasing/rfq-mailto'
 import type { AccountingBankAccount } from '@/lib/accounting'
 import type { RejectedAccountingDocumentUpdateWarning } from '@/lib/domain/accounting/rejected-sync-warnings'
-import { purchaseBillDialogCap, purchaseBillEditMaxQty } from '@/lib/domain/purchasing/bill-dialog-cap'
+import { purchaseBillDialogCap, purchaseBillEditMaxQty, purchaseBillOrderedQty } from '@/lib/domain/purchasing/bill-dialog-cap'
 import type { PurchaseOrderOverBillingSummary } from '@/lib/domain/purchasing/purchasing-reversal-alerts'
 import type { PrepaidReconciliationSummary } from '@/lib/domain/purchasing/prepaid-reconciliation'
 import type { SupplierRow } from '@/app/actions/suppliers'
@@ -889,7 +889,7 @@ function BillDialog({
   // receiving — the deposit / pro-forma flow. The server enforces the same
   // rule in validatePurchaseInvoiceLineLimits; the cap here keeps the UI
   // from offering quantities the server will reject.
-  const billableCap = (l: { qty: number; qtyKept: number; qtyBilled: number; qtyCredited: number }) => purchaseBillDialogCap(l, po.supplierPrepaid)
+  const billableCap = (l: { qty: number; qtyKept: number; qtyBilled: number; qtyClosedShort: number; qtyClosedBilled: number; qtyCredited: number }) => purchaseBillDialogCap(l, po.supplierPrepaid)
   const [billLines, setBillLines] = useState<BillLineState[]>(
     po.lines
       .filter((l) => billableCap(l) > 0)
@@ -2224,7 +2224,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
   // The statuses the return engine takes (lib/domain/purchasing/purchase-return.ts): not SHIPPED, which it refuses.
   const canReturn = ['PO_SENT', 'PARTIALLY_RECEIVED', 'RECEIVED', 'INVOICED', 'PARTIALLY_RETURNED'].includes(po.status)
   const canClose = ['RFQ_SENT', 'QUOTE_RECEIVED', 'PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'PARTIALLY_RETURNED', 'RECEIVED', 'INVOICED'].includes(po.status)
-  const hasBillableProduct = po.lines.some((l) => l.qty - l.qtyBilled > 0)
+  const hasBillableProduct = po.lines.some((l) => purchaseBillOrderedQty(l) - l.qtyBilled > 0)
   const hasBillableCost = po.freightCostLines.some((c) => c.amountForeign - c.amountBilled > 0)
   const hasBillableItems = hasBillableProduct || hasBillableCost
   const canBill = ['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'RECEIVED', 'PARTIALLY_RETURNED', 'CLOSED'].includes(po.status) && hasBillableItems

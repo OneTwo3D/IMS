@@ -39,6 +39,7 @@ const baseLines = [
   {
     id: 'line-a',
     qty: 2,
+    qtyClosedShort: 0,
     unitCostBase: 10,
     totalBase: 20,
     weight: 2,
@@ -46,6 +47,7 @@ const baseLines = [
   {
     id: 'line-b',
     qty: 1,
+    qtyClosedShort: 0,
     unitCostBase: 20,
     totalBase: 20,
     weight: 1,
@@ -109,7 +111,7 @@ test('flags BY_WEIGHT lines that receive zero freight because their weight is ze
   // line-b and none on line-a, which must raise a per-line diagnostic.
   const zeroWeightLines: string[][] = []
   const gross = grossNumbers(computeGrossUnitCostBaseByLine({
-    lines: [{ id: 'line-a', qty: 2, unitCostBase: 10, totalBase: 20, weight: 0 }, baseLines[1]],
+    lines: [{ id: 'line-a', qty: 2, qtyClosedShort: 0, unitCostBase: 10, totalBase: 20, weight: 0 }, baseLines[1]],
     directCostLines: [{ amountBase: 30, distributionMethod: 'BY_WEIGHT' }],
     onWeightZeroLines: (lineIds) => zeroWeightLines.push(lineIds),
   }))
@@ -123,7 +125,7 @@ test('flags BY_WEIGHT lines that receive zero freight because their weight is ze
 test('does not flag zero-weight lines when every weight is zero (equal-split fallback) or method is not BY_WEIGHT', () => {
   const allZero: string[][] = []
   computeGrossUnitCostBaseByLine({
-    lines: [{ id: 'line-a', qty: 2, unitCostBase: 10, totalBase: 20, weight: 0 }, { id: 'line-b', qty: 1, unitCostBase: 20, totalBase: 20, weight: 0 }],
+    lines: [{ id: 'line-a', qty: 2, qtyClosedShort: 0, unitCostBase: 10, totalBase: 20, weight: 0 }, { id: 'line-b', qty: 1, qtyClosedShort: 0, unitCostBase: 20, totalBase: 20, weight: 0 }],
     directCostLines: [{ amountBase: 30, distributionMethod: 'BY_WEIGHT' }],
     onWeightZeroLines: (lineIds) => allZero.push(lineIds),
   })
@@ -131,7 +133,7 @@ test('does not flag zero-weight lines when every weight is zero (equal-split fal
 
   const nonWeight: string[][] = []
   computeGrossUnitCostBaseByLine({
-    lines: [{ id: 'line-a', qty: 2, unitCostBase: 10, totalBase: 20, weight: 0 }, baseLines[1]],
+    lines: [{ id: 'line-a', qty: 2, qtyClosedShort: 0, unitCostBase: 10, totalBase: 20, weight: 0 }, baseLines[1]],
     directCostLines: [{ amountBase: 30, distributionMethod: 'BY_QUANTITY' }],
     onWeightZeroLines: (lineIds) => nonWeight.push(lineIds),
   })
@@ -2346,7 +2348,7 @@ test('T4: the receipt-side helper and BOTH revaluation paths write the SAME unit
   let compared = 0
   for (const fixture of AGREEMENT_FIXTURES) {
     const helper = computeGrossUnitCostBaseByLine({
-      lines: fixture.lines.map((l) => ({ ...l })),
+      lines: fixture.lines.map((l) => ({ ...l, qtyClosedShort: 0 })),
       directCostLines: fixture.direct,
       linkedCostLines: fixture.linked,
     })

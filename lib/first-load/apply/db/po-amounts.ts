@@ -61,6 +61,8 @@ export interface StoredPoAmounts {
     qtyReturned: Dec
     qtyReopened: Dec
     qtyReplaced: Dec
+    qtyClosedShort: Dec
+    qtyClosedBilled: Dec
     landedUnitCostBase: Dec
     reorderEvidence: unknown
     sortOrder: number
@@ -146,7 +148,7 @@ export function headerAmountMismatches(po: StoredPoAmounts, file: readonly FileL
     }
   }
   for (const line of stored) {
-    if (line.description !== null || line.purchaseUnitId !== null || line.purchaseUnitQty !== null || num(line.qtyReceived) !== 0 || num(line.qtyReturned) !== 0 || num(line.qtyReopened) !== 0 || num(line.qtyReplaced) !== 0
+    if (line.description !== null || line.purchaseUnitId !== null || line.purchaseUnitQty !== null || num(line.qtyReceived) !== 0 || num(line.qtyReturned) !== 0 || num(line.qtyReopened) !== 0 || num(line.qtyReplaced) !== 0 || num(line.qtyClosedShort) !== 0 || num(line.qtyClosedBilled) !== 0
       || num(line.landedUnitCostBase) !== 0 || line.reorderEvidence !== null) bad.add('line.defaults')
   }
 
