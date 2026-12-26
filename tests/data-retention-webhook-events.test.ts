@@ -67,6 +67,7 @@ mock.module('@/lib/db', {
       cogsEntry: noopDelegate(),
       costLayer: noopDelegate(),
       salesOrder: noopDelegate(),
+      salesOrderRefund: noopDelegate(),
       purchaseOrder: noopDelegate(),
       customer: noopDelegate(),
       // q66in.7.4: the WMS retention passes added to purgeExpiredData run unconditionally on

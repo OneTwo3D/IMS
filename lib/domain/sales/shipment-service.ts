@@ -1868,6 +1868,8 @@ export async function reconcileOrderAfterShipment(
     storefrontCompletion?: boolean
     /** Re-checked under the order lock, immediately before the order flip; a non-null answer leaves the order unflipped. */
     fence?: (tx: ShipmentServiceClient) => Promise<string | null>
+    /** The shop reported this despatch itself: nothing is sent back to it. */
+    skipStorefrontPush?: boolean
   },
 ): Promise<ShipmentReconciliationResult> {
   const allShipments = await client.shipment.findMany({
@@ -1887,6 +1889,12 @@ export async function reconcileOrderAfterShipment(
   if (outcome.shopStatusToCheck) {
     const { warnShopStatusAfterApprovedWithdrawal } = await import('@/lib/domain/sales/withdrawal-shop-warning')
     await warnShopStatusAfterApprovedWithdrawal(shipment.orderId, outcome.shopStatusToCheck)
+    // No completion is queued for this order, and its callers move no shipment, so nothing else sends the tracking numbers. Tracking only: the
+    // shop order's status is not written. A dispatch that moves a shipment never comes here (it is refused for an approved withdrawal).
+    if (options?.skipStorefrontPush !== true) {
+      const { pushShipmentCompletionToShopping } = await import('@/lib/fulfillment/shipment-completion-push')
+      await pushShipmentCompletionToShopping({ orderId: shipment.orderId, completionKey: null, reportTrackingFailure: true })
+    }
   }
 
   return reconciliationResultFor(client, shipment.orderId, outcome)

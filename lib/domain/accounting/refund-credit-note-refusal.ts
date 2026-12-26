@@ -202,6 +202,37 @@ export function refundCreditNoteRowText(
   }
 }
 
+/**
+ * THE REFUND'S CREDIT NOTE EXISTS (its ledger id is stored), so the refused-posting row of that credit note has nothing left to ask for. Closes it,
+ * unless a person holds it for hand posting: their claim is theirs to release. A failed write THROWS, unlike the enqueue's own tidy-up: no later
+ * enqueue of this posting will ever close the row, so the refund stays marked for retry and the retry tries again.
+ */
+export async function closeRefundCreditNoteRowOfExistingNote(
+  db: Pick<typeof import('@/lib/db').db, '$transaction'>,
+  refundId: string,
+): Promise<{ heldForHandPosting: boolean }> {
+  const key = refundCreditNotePostingKey(refundId)
+  return db.$transaction(async (tx) => {
+    await lockPostingKey(tx as never, key)
+    const closed = await tx.accountingPostingRefusal.updateMany({
+      where: { ...key, resolvedAt: null, handPostClaimedAt: null }, data: { resolvedAt: new Date(), resolution: 'queued' },
+    })
+    if (closed.count > 0) return { heldForHandPosting: false }
+    const standing = await tx.accountingPostingRefusal.findUnique({
+      where: { type_referenceType_referenceId_scope: key }, select: { resolvedAt: true, handPostClaimedAt: true },
+    })
+    return { heldForHandPosting: Boolean(standing && !standing.resolvedAt && standing.handPostClaimedAt) }
+  })
+}
+
+/** What the inbox row of a refund that already has its credit note says: never anything that asks for a posting by hand. */
+export function refundCreditNoteAlreadyPostedText(creditNote: string, { retryShown, claimed }: { retryShown: boolean; claimed: boolean }): string {
+  const next = retryShown
+    ? 'Use "Retry Accounting" on the refund (on the sales order), then "Close this row" here if it is still listed.'
+    : claimed ? 'Use "Release", then "Close this row".' : 'Use "Close this row".'
+  return `This refund already has credit note ${creditNote}. Do not add a second one in Xero. ${next}`
+}
+
 type CloseRecordedClient = RefundCreditNoteClient & {
   accountingPostingRefusal: Pick<Prisma.TransactionClient['accountingPostingRefusal'], 'findUnique' | 'updateMany'>
   salesOrderRefund: Pick<Prisma.TransactionClient['salesOrderRefund'], 'findUnique'>

@@ -1,6 +1,15 @@
 import { isShadowedObligation, workSlotStanding, type LedgerStandingRow } from '@/lib/domain/accounting/ledger-standing'
 
 /**
+ * THE REFUND ALREADY HAS ITS CREDIT NOTE: the ledger's id is stored on it. The one rule that stops a second one, asked before a credit note is
+ * built or queued. It outlives the sync row, which data retention deletes: with the row gone, no key or earlier attempt is left to refuse the
+ * enqueue. Nothing clears the id while the refund is live, so a refund that still owes a credit note is never held back by it.
+ */
+export function refundCreditNoteExists(accountingCreditNoteId: string | null | undefined): boolean {
+  return Boolean(accountingCreditNoteId)
+}
+
+/**
  * HAS THIS REFUND'S CREDIT NOTE BEEN HANDED TO THE ACCOUNTS? A refund that waits for a journal is left alone (no alarm, a
  * chargeback counts as raised) only with positive evidence: its warning text proves nothing, because a retry that waits
  * overwrites the warning of an earlier failed hand-off. Evidence is a stored credit note id, a CREDIT_NOTE sync row of this
@@ -18,7 +27,7 @@ export function refundCreditNoteHandedOff(input: {
 }): boolean {
   return !input.postingEnabled
     || input.markedHandled
-    || Boolean(input.accountingCreditNoteId)
+    || refundCreditNoteExists(input.accountingCreditNoteId)
     || input.creditNoteRows.some((row) => workSlotStanding(row).slot === 'OCCUPIED' || isShadowedObligation(row))
 }
 
