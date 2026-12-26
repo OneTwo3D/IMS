@@ -98,18 +98,19 @@ export async function shortClosingFixtures() {
     const taxRate = options.vat ? await mkTaxRate(options.vat) : zeroRate
     const supplier = await db.supplier.create({ data: { name: `${run} s${serial}`, currency: options.currency ?? 'GBP', taxRateId: taxRate.id, prepaid: options.prepaid ?? true } })
     supplierIds.push(supplier.id)
-    const lines = []
-    for (const [index, spec] of specs.entries()) {
+    const buildLine = async (spec: LineSpec, index: number) => {
       const product = await mkProduct(`p${serial}-${index}`)
-      lines.push({
+      return {
         product,
         data: {
           productId: product.id, qty: spec.qty, sortOrder: index, unitCostForeign: spec.unit, unitCostBase: Number((spec.unit / rate).toFixed(6)),
           totalForeign: Number((spec.unit * spec.qty).toFixed(4)), totalBase: Number(((spec.unit / rate) * spec.qty).toFixed(4)),
           ...(options.vat ? { taxRateId: taxRate.id, taxForeign: Number((spec.unit * spec.qty * options.vat).toFixed(4)) } : {}),
         },
-      })
+      }
     }
+    const lines: Array<Awaited<ReturnType<typeof buildLine>>> = []
+    for (const [index, spec] of specs.entries()) lines.push(await buildLine(spec, index))
     const total = lines.reduce((sum, l) => sum + l.data.totalForeign, 0)
     const totalBase = lines.reduce((sum, l) => sum + l.data.totalBase, 0)
     const vat = options.vat ?? 0
