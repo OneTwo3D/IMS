@@ -251,7 +251,7 @@ export async function listProducts(params: {
         productId: { in: allProductIds },
         po: { status: { in: INCOMING_PO_STATUSES }, type: 'GOODS' },
       },
-      select: { id: true, productId: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, po: { select: { status: true } } },
+      select: { id: true, productId: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true, po: { select: { status: true } } },
     }),
   ])
 
@@ -271,7 +271,7 @@ export async function listProducts(params: {
   }
   const incomingPoOutstanding = await loadPurchaseOrderLineOutstandingQty(
     db,
-    incomingPOs.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
+    incomingPOs.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyClosedShort: line.qtyClosedShort, qtyClosedBilled: line.qtyClosedBilled, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
   )
   const incomingPoTotals = aggregatePurchaseOrderLineOutstandingQty(
     incomingPOs.map((line) => [line.productId, requirePoLineOutstandingQty(incomingPoOutstanding, line.id)] as const),
@@ -425,7 +425,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
           type: 'GOODS',
         },
       },
-      select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, po: { select: { status: true, destinationWarehouseId: true, destinationWarehouse: { select: { id: true, code: true, name: true } } } } },
+      select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true, po: { select: { status: true, destinationWarehouseId: true, destinationWarehouse: { select: { id: true, code: true, name: true } } } } },
     }),
   ])
 
@@ -460,7 +460,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
   // PO incoming grouped by destination warehouse (null = unassigned)
   const openPoOutstanding = await loadPurchaseOrderLineOutstandingQty(
     db,
-    openPoLines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
+    openPoLines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyClosedShort: line.qtyClosedShort, qtyClosedBilled: line.qtyClosedBilled, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
   )
   // Branded all the way through (o3d-papk), keyed by destination warehouse.
   const openPoTotalsByWarehouse = aggregatePurchaseOrderLineOutstandingQty(
@@ -500,7 +500,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
           productId: { in: variantIds },
           po: { status: { in: INCOMING_PO_STATUSES }, type: 'GOODS' },
         },
-        select: { id: true, productId: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, po: { select: { status: true } } },
+        select: { id: true, productId: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true, po: { select: { status: true } } },
       }),
     ])
     const vTransferOutstanding = await loadTransferLineOutstandingQty(db, vTransfers)
@@ -512,7 +512,7 @@ export async function getProduct(id: string): Promise<ProductDetail | null> {
     }
     const vPoOutstanding = await loadPurchaseOrderLineOutstandingQty(
       db,
-      vPOs.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
+      vPOs.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyClosedShort: line.qtyClosedShort, qtyClosedBilled: line.qtyClosedBilled, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
     )
     const vPoTotals = aggregatePurchaseOrderLineOutstandingQty(
       vPOs.map((line) => [line.productId, requirePoLineOutstandingQty(vPoOutstanding, line.id)] as const),
@@ -2467,6 +2467,8 @@ export async function getIncomingDetails(productId: string, warehouseId: string)
         qtyReceived: true,
         qtyReopened: true,
         qtyReplaced: true,
+        qtyClosedShort: true,
+        qtyClosedBilled: true,
         po: { select: { id: true, reference: true, status: true, expectedDelivery: true } },
       },
     }),
@@ -2492,7 +2494,7 @@ export async function getIncomingDetails(productId: string, warehouseId: string)
 
   const poOutstanding = await loadPurchaseOrderLineOutstandingQty(
     db,
-    poLines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
+    poLines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyClosedShort: line.qtyClosedShort, qtyClosedBilled: line.qtyClosedBilled, qtyReceived: line.qtyReceived, poStatus: line.po.status })),
   )
   for (const line of poLines) {
     // A per-LINE display row: the field on the serialised row has to be a number, so `hasPoOutstandingQty`

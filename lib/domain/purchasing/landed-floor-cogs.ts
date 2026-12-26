@@ -5,11 +5,13 @@ import { businessDateYmd } from '@/lib/business-date'
 import { recordCogsSubledgerMovement } from '@/lib/domain/accounting/cogs-subledger-movement'
 import { isShadowedOutcome, postingIsOwed, type EnqueueOutcomeLike } from '@/lib/domain/accounting/enqueue-outcome'
 import { recordTransitSubledgerMovement } from '@/lib/domain/accounting/transit-subledger-movement'
+import { purchaseOrderLineExpectedQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import {
   allocateLandedCost,
   grossUnitCostForGoods,
   headerDiscountFactorForPo,
+  landedAllocationBasis,
   unabsorbedBaseForQty,
 } from '@/lib/domain/purchasing/landed-cost-allocation'
 
@@ -107,6 +109,7 @@ export async function computeLandedFloorUnabsorbedTx(
         select: {
           id: true,
           qty: true,
+          qtyClosedShort: true,
           unitCostBase: true,
           totalBase: true,
           product: { select: { weight: true } },
@@ -149,7 +152,7 @@ export async function computeLandedFloorUnabsorbedTx(
   }
   // The close-short basis, passed by the close-short itself (before its status write); see THE QUANTITY BASIS.
   const basis: LandedQtyBasis | undefined = options.landedQtyBasis
-  const allocQty = (line: { id: string; qty: Prisma.Decimal }): Decimal => (basis ? toDecimal(basis.get(line.id) ?? 0) : toDecimal(line.qty))
+  const allocQty = (line: { id: string; qty: Prisma.Decimal; qtyClosedShort: Prisma.Decimal }): Decimal => (basis ? toDecimal(basis.get(line.id) ?? 0) : purchaseOrderLineExpectedQty(line))
   const headerDiscountFactor = headerDiscountFactorForPo(po)
   const allocation = allocateLandedCost(
     po.lines.map((line) => {
@@ -159,8 +162,8 @@ export async function computeLandedFloorUnabsorbedTx(
         id: line.id,
         qty,
         unitCostBase: line.unitCostBase,
-        // The value basis follows the quantity basis, exactly as recalculateDirectLandedCosts builds it for a close-short.
-        totalBase: basis ? (ordered.gt(0) ? toDecimal(line.totalBase).mul(qty).div(ordered) : zero) : line.totalBase,
+        // The value basis follows the quantity basis, exactly as recalculateDirectLandedCosts builds it, for a close-short or for closed units.
+        totalBase: basis ? (ordered.gt(0) ? toDecimal(line.totalBase).mul(qty).div(ordered) : zero) : landedAllocationBasis(line).totalBase,
         weight: line.product?.weight ?? null,
         headerDiscountFactor,
       }

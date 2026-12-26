@@ -68,6 +68,8 @@ export type ReturnCreditNotePoLine = {
   qtyReturned: DecimalInput
   qtyReopened: PoLineQty
   qtyReplaced: PoLineQty
+  qtyClosedShort: PoLineQty
+  qtyClosedBilled: PoLineQty
 }
 
 export type ReturnCreditNoteDraft = {

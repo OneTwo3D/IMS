@@ -46,7 +46,7 @@ export async function receiveCompletedFreightOrders(
         asFreightFor: {
           select: {
             primaryPO: {
-              select: { status: true, lines: { select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true } } },
+              select: { status: true, lines: { select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true } } },
             },
           },
         },

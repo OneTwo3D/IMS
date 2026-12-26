@@ -16,7 +16,7 @@ test('the edit-bill dialog allows exactly the quantities the server accepts', ()
                 validatePurchaseInvoiceLineLimits({
                   lineData: [{ poLineId: 'l1', qtyBilled: qty, totalForeign: qty, description: null } as never],
                   alreadyBilledLines: elsewhere > 0 ? [{ poLineId: 'l1', costLineId: null, qtyBilled: elsewhere, totalForeign: elsewhere } as never] : [],
-                  poLineById: new Map([['l1', { qty: ordered, qtyReceived: received, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0, qtyCredited: credited, product: { sku: 'A' } } as never]]),
+                  poLineById: new Map([['l1', { qty: ordered, qtyReceived: received, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0, qtyCredited: credited, product: { sku: 'A' } } as never]]),
                   costLineById: new Map(),
                   allowBillBeforeReceipt: supplierPrepaid,
                   grandfatheredQtyByPoLineId: new Map([['l1', onRow]]),
@@ -28,7 +28,7 @@ test('the edit-bill dialog allows exactly the quantities the server accepts', ()
             }
             let serverMax = 0
             while (accepted(serverMax + 1)) serverMax += 1
-            const dialogMax = purchaseBillEditMaxQty({ qty: ordered, qtyKept: received, qtyBilled: onRow + elsewhere, qtyCredited: credited }, onRow, supplierPrepaid)
+            const dialogMax = purchaseBillEditMaxQty({ qty: ordered, qtyKept: received, qtyBilled: onRow + elsewhere, qtyCredited: credited, qtyClosedShort: 0, qtyClosedBilled: 0 }, onRow, supplierPrepaid)
             assert.equal(dialogMax, serverMax, `prepaid ${supplierPrepaid}, kept ${received}, row ${onRow}, elsewhere ${elsewhere}, credited ${credited}`)
           }
         }

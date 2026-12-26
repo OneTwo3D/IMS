@@ -121,7 +121,7 @@ const NO_RETURN_CREDIT: ReturnCreditResult = {
 export async function applyStatusAfterSupplierReturn(tx: Prisma.TransactionClient, id: string, statusBeforeReturn: PurchaseOrderStatus): Promise<void> {
   const updatedLines = await tx.purchaseOrderLine.findMany({
     where: { poId: id },
-    select: { id: true, qty: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true },
+    select: { id: true, qty: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true },
   })
   const anyReturned = updatedLines.some((line) => Number(line.qtyReturned) > 0)
   const allReceivedReturned = updatedLines
@@ -134,7 +134,7 @@ export async function applyStatusAfterSupplierReturn(tx: Prisma.TransactionClien
   // PARTIALLY_RETURNED / RETURNED. A RECEIVED / INVOICED order has nothing outstanding by definition.
   const landedAfterReturn = await loadPurchaseOrderLineLandedQty(tx, updatedLines)
   const remainders = updatedLines.map((line) => purchaseOrderLineRemainderNumber(
-    { qty: Number(line.qty), qtyReopened: Number(line.qtyReopened), qtyReplaced: Number(line.qtyReplaced) },
+    { qty: Number(line.qty), qtyReopened: Number(line.qtyReopened), qtyReplaced: Number(line.qtyReplaced), qtyClosedShort: Number(line.qtyClosedShort) },
     requirePoLineLandedQty(landedAfterReturn, line.id).qtyNumber,
   ))
   // Replacements awaited keep the order open whatever it was; an ordinary balance only on an order that was not yet fully received.
@@ -172,7 +172,7 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
   // exactly this return (a concurrent return cannot inflate the figure).
   const billingLines = await tx.purchaseOrderLine.findMany({
     where: { poId: id },
-    select: { id: true, productId: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true, product: { select: { sku: true } } },
+    select: { id: true, productId: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true, product: { select: { sku: true } } },
   })
   const billingInvoices = await tx.purchaseInvoice.findMany({
     where: { poId: id },
@@ -185,7 +185,7 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
   const postedCredits = await tx.supplierCreditNote.findMany({ where: { poId: id }, select: { status: true, isReturnGenerated: true, returnedUnits: true } })
   const creditUnits = orderCreditUnits(postedCredits)
   const overBillingComputed = computePurchaseOrderOverBilling({
-    lines: billingLines.map((l) => ({ id: l.id, productId: l.productId, sku: l.product?.sku ?? null, qtyCredited: creditedUnitsOfLine(creditUnits.posted.get(l.id), l), qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced })),
+    lines: billingLines.map((l) => ({ id: l.id, productId: l.productId, sku: l.product?.sku ?? null, qtyCredited: creditedUnitsOfLine(creditUnits.posted.get(l.id), l), qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced, qtyClosedShort: l.qtyClosedShort, qtyClosedBilled: l.qtyClosedBilled })),
     invoices: billingInvoices.map((inv) => ({ id: inv.id, invoiceNumber: inv.invoiceNumber, totalBase: inv.totalBase, lines: inv.lines })),
   })
 
@@ -236,7 +236,7 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
       knownCreditedUnits,
       currentReturnUnits: input.returnUnits,
       hasHandEnteredCredit: handEnteredCredit,
-      poLines: billingLines.map((l) => ({ poLineId: l.id, qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced })),
+      poLines: billingLines.map((l) => ({ poLineId: l.id, qtyReceived: l.qtyReceived, qtyReturned: l.qtyReturned, qtyReopened: l.qtyReopened, qtyReplaced: l.qtyReplaced, qtyClosedShort: l.qtyClosedShort, qtyClosedBilled: l.qtyClosedBilled })),
       bills: billingInvoices.map((inv) => ({
         invoiceId: inv.id,
         subtotalForeign: inv.subtotalForeign,

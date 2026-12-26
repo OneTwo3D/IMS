@@ -1,10 +1,10 @@
 import { accountingPayloadKey } from '@/lib/accounting/payload-key'
 import { rateBinding, resolvePurchaseLineTaxType } from '@/lib/accounting/reverse-charge'
 import { usableStoredFxRate } from '@/lib/currencies/stored-document-rate'
-import { addMoney, multiplyMoney, roundMoney, roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { addMoney, multiplyMoney, roundMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { noVatRateKind, type PurchaseNoTaxLineKind } from '@/lib/domain/accounting/purchase-document-tax-types'
 import { effectiveTaxRateFromComponents } from '@/lib/tax/tax-rate-components'
-import { purchaseOrderLineKeptQty, type PoLineQty } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { purchaseOrderLineBillableOrderedQty, purchaseOrderLineKeptQty, type PoLineQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import { purchaseBillQtyCap } from '@/lib/domain/purchasing/bill-dialog-cap'
 import { creditedUnitsOfLine, orderCreditUnits, type CreditNoteUnitsRow } from '@/lib/domain/purchasing/credited-units'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
@@ -58,6 +58,8 @@ export type PurchaseInvoicePoLine = {
 export type PurchaseInvoiceBillablePoLine = PurchaseInvoicePoLine & {
   qtyReopened: PoLineQty
   qtyReplaced: PoLineQty
+  qtyClosedShort: PoLineQty
+  qtyClosedBilled: PoLineQty
   /** Units a posted supplier credit for returned goods covers (credited-units.ts). Absent = none. */
   qtyCredited?: number
   /** Said after a refusal when a credit on the order frees nothing (yet) and returned units are the reason to look. */
@@ -625,7 +627,9 @@ export function validatePurchaseInvoiceLineLimits(params: {
       const earlierInRequest = requestProductByLine.get(line.poLineId) ?? 0
       const already = alreadyBilled + earlierInRequest
       requestProductByLine.set(line.poLineId, earlierInRequest + Number(line.qtyBilled))
-      const orderedQty = Number(poLine.qty)
+      // Closed units that were never billed cannot be billed any more.
+      const orderedQty = purchaseOrderLineBillableOrderedQty({ qty: Number(poLine.qty), qtyClosedShort: poLine.qtyClosedShort, qtyClosedBilled: poLine.qtyClosedBilled }).toNumber()
+      const closedUnbilled = roundQuantity(subtractMoney(toDecimal(poLine.qtyClosedShort), toDecimal(poLine.qtyClosedBilled)), 4).toNumber()
       // Three-way match: cap at the NET received quantity (received − returned)
       // unless the supplier is prepaid (allowBillBeforeReceipt). Goods returned
       // to the supplier before invoicing are not billable. Fall back to the
@@ -640,12 +644,13 @@ export function validatePurchaseInvoiceLineLimits(params: {
           qtyReturned: Number(poLine.qtyReturned ?? 0),
           qtyReopened: poLine.qtyReopened,
           qtyReplaced: poLine.qtyReplaced,
+          qtyClosedBilled: poLine.qtyClosedBilled,
         }).toNumber(),
       )
       const grandfathered = params.grandfatheredQtyByPoLineId?.get(line.poLineId) ?? 0
       const credited = Math.max(0, Math.min(poLine.qtyCredited ?? 0, alreadyBilled + grandfathered))
       const policyCap = (!params.allowBillBeforeReceipt && receivedKnown)
-        ? purchaseBillQtyCap({ qty: orderedQty, qtyKept: netReceived, qtyCredited: credited }, alreadyBilled + grandfathered, false)
+        ? purchaseBillQtyCap({ qty: orderedQty, qtyKept: netReceived, qtyClosedShort: 0, qtyClosedBilled: 0, qtyCredited: credited }, alreadyBilled + grandfathered, false)
         : orderedQty
       // Grandfather: when editing an existing bill, quantities billed under
       // the policy in force at creation stay valid; only increases beyond the
@@ -657,6 +662,9 @@ export function validatePurchaseInvoiceLineLimits(params: {
         const creditedNote = credited > 0 && !params.allowBillBeforeReceipt ? `, ${credited} of them credited by the supplier` : ''
         const billedSoFar = already > 0 ? ` (${already} already billed${creditedNote})` : ''
         // With credited units the gross cap can reach the ordered quantity while what is kept is still below it: say "net received" then too.
+        if (closedUnbilled > 0 && already + line.qtyBilled <= Number(poLine.qty) + 1e-6 && effectiveCap >= orderedQty) {
+          throw new Error(`${closedUnbilled} ${closedUnbilled === 1 ? 'unit' : 'units'} of ${poLine.product.sku} ${closedUnbilled === 1 ? 'was' : 'were'} closed as missing and cannot be billed. Undo that first.`)
+        }
         const reason = (!params.allowBillBeforeReceipt && receivedKnown && (effectiveCap < orderedQty || (credited > 0 && netReceived < orderedQty)))
           ? `exceeds net received qty ${netReceived}${billedSoFar} — only received, un-returned goods can be billed`
           : `exceeds remaining qty${billedSoFar}`

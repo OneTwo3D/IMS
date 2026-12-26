@@ -59,7 +59,7 @@ export async function planGrirOpeningBalance(client: OpeningClient = db, options
     where: { type: { not: FREIGHT_ORDER_TYPE }, status: { notIn: ['DRAFT', 'CANCELLED'] } },
     select: {
       id: true, reference: true, supplierId: true,
-      lines: { select: { id: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true } },
+      lines: { select: { id: true, qtyReceived: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true } },
     },
     orderBy: { id: 'asc' },
   })

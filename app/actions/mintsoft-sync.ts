@@ -1868,6 +1868,8 @@ export async function getMintsoftPurchaseOrderAsnState(
             qtyReceived: true,
             qtyReopened: true,
             qtyReplaced: true,
+            qtyClosedShort: true,
+            qtyClosedBilled: true,
             product: {
               select: {
                 wmsProductLinks: {
@@ -1940,7 +1942,7 @@ export async function getMintsoftPurchaseOrderAsnState(
   // The same reading the create sizes the ASN from: units the stock sync already booked in are not outstanding.
   const outstandingByLineId = await loadPurchaseOrderLineOutstandingQty(
     db,
-    po.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: po.status })),
+    po.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyClosedShort: line.qtyClosedShort, qtyClosedBilled: line.qtyClosedBilled, qtyReceived: line.qtyReceived, poStatus: po.status })),
   )
   const outstandingLines = po.lines.filter((line) => hasPoOrdinaryOutstandingQty(requirePoLineOutstandingQty(outstandingByLineId, line.id)))
   const unmappedOutstandingCount = outstandingLines.filter((line) => line.product.wmsProductLinks.length === 0).length
@@ -3954,6 +3956,8 @@ export async function createMintsoftPurchaseOrderAsn(
               qtyReceived: true,
               qtyReopened: true,
               qtyReplaced: true,
+              qtyClosedShort: true,
+              qtyClosedBilled: true,
               product: {
                 select: {
                   sku: true,
@@ -4106,7 +4110,7 @@ export async function createMintsoftPurchaseOrderAsn(
       // `tx`, so a concurrent alignment cannot land between the lock and this read. The BRANDED value travels.
       const outstandingByPoLineId = await loadPurchaseOrderLineOutstandingQty(
         tx,
-        po.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: po.status })),
+        po.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyClosedShort: line.qtyClosedShort, qtyClosedBilled: line.qtyClosedBilled, qtyReceived: line.qtyReceived, poStatus: po.status })),
       )
       const outstandingLines = po.lines
         .map((line) => ({
@@ -4400,6 +4404,8 @@ export async function createMintsoftPurchaseOrderAsn(
               qtyReceived: true,
               qtyReopened: true,
               qtyReplaced: true,
+              qtyClosedShort: true,
+              qtyClosedBilled: true,
             },
           },
         },
@@ -4414,7 +4420,7 @@ export async function createMintsoftPurchaseOrderAsn(
       // `qty - qtyReceived` they agree on the wrong number, which is how an over-sized ASN gets through.
       const outstandingByPoLineId = await loadPurchaseOrderLineOutstandingQty(
         tx,
-        po.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyReceived: line.qtyReceived, poStatus: po.status })),
+        po.lines.map((line) => ({ id: line.id, qty: line.qty, qtyReopened: line.qtyReopened, qtyReplaced: line.qtyReplaced, qtyClosedShort: line.qtyClosedShort, qtyClosedBilled: line.qtyClosedBilled, qtyReceived: line.qtyReceived, poStatus: po.status })),
       )
       // Branded on both sides: this map holds the readings the module produced, and the comparison below is
       // `poOrdinaryOutstandingQtyEquals`, so neither side of the check that gates a push to a live warehouse can be a

@@ -22,7 +22,7 @@ import { decidePeg } from '@/lib/domain/sales/peg-service'
 const D = (value: number | string) => new Prisma.Decimal(value)
 const ZERO = D(0)
 const EPS = D('0.0001')
-const NO_REPLACEMENT = { qtyReopened: ZERO, qtyReplaced: ZERO }
+const NO_REPLACEMENT = { qtyReopened: ZERO, qtyReplaced: ZERO, qtyClosedShort: ZERO, qtyClosedBilled: ZERO }
 const max0 = (value: Prisma.Decimal) => Prisma.Decimal.max(ZERO, value)
 
 function prng(seed: number) {
@@ -99,7 +99,7 @@ test('pegging, back-in-stock, close-short, edit plan, return status and floored 
     const received = Prisma.Decimal.min(landed, line.qty)
     assert.equal(purchaseOrderLineRemainder({ qty: line.qty, ...NO_REPLACEMENT }, received).ordinarySigned.toString(), line.qty.sub(received).toString())
     // close-short dropped quantity, edit plan and return status: the plain-number form is bit-identical
-    const number = purchaseOrderLineRemainderNumber({ qty: Number(line.qty), qtyReopened: 0, qtyReplaced: 0 }, landedNumber).ordinarySigned
+    const number = purchaseOrderLineRemainderNumber({ qty: Number(line.qty), qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0 }, landedNumber).ordinarySigned
     assert.equal(Math.max(0, number), Math.max(0, Number(line.qty) - landedNumber))
     assert.equal(number > 0.0001, Number(line.qty) - landedNumber > 0.0001)
   }
@@ -114,7 +114,7 @@ test('decidePeg gives the same decision as before', () => {
     const other = D(Math.floor(rnd() * 4))
     const decision = decidePeg({
       qty, salesLineQty: D(1000), salesLineRefundedQty: ZERO, salesLineAllocated: ZERO, salesLineOtherPegRemaining: ZERO,
-      purchaseLineQty: line.qty, purchaseLineLanded: landed, purchaseLineReopened: ZERO, purchaseLineReplaced: ZERO, purchaseLineOtherPegRemaining: other,
+      purchaseLineQty: line.qty, purchaseLineLanded: landed, purchaseLineReopened: ZERO, purchaseLineReplaced: ZERO, purchaseLineClosedShort: ZERO, purchaseLineClosedBilled: ZERO, purchaseLineOtherPegRemaining: other,
     })
     const available = max0(max0(line.qty.sub(landed)).sub(other))
     assert.equal(decision.ok, qty.gt(0) && !qty.gt(available.add(EPS)))

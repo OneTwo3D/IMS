@@ -119,7 +119,7 @@ test('A1 outstanding: qty minus landed, floored at zero, and ZERO for an order t
     wmsAsnLines: rows.map(([s, r]) => row(s, r)),
   })
   const outstanding = (lineQty: number, l: ReturnType<typeof landed>, poStatus: string) =>
-    resolvePurchaseOrderLineOutstandingQty({ qty: lineQty, qtyReopened: 0, qtyReplaced: 0, landed: l, poStatus })
+    resolvePurchaseOrderLineOutstandingQty({ qty: lineQty, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0, landed: l, poStatus })
 
   assert.equal(outstanding(10, landed(0, [6, 0]), 'PO_SENT').total.toNumber(), 4, 'aligned 6 of 10 leaves 4')
   assert.equal(outstanding(10, landed(4, [6, 0]), 'PARTIALLY_RECEIVED').total.toNumber(), 0, '4 manual + 6 aligned is all of it')
@@ -142,10 +142,10 @@ test('A1 outstanding: qty minus landed, floored at zero, and ZERO for an order t
 
 test('A1 isPurchaseOrderLineFullyLanded: landed >= qty, within the epsilon', () => {
   const l = (n: number) => resolvePurchaseOrderLineLandedQty({ poLineId: 'l', qtyReceived: 0, wmsAsnLines: [row(n, 0)] })
-  assert.equal(isPurchaseOrderLineFullyLanded({ qty: 10, qtyReopened: 0, qtyReplaced: 0 }, l(9.9999)), true, 'inside the epsilon')
-  assert.equal(isPurchaseOrderLineFullyLanded({ qty: 10, qtyReopened: 0, qtyReplaced: 0 }, l(9)), false)
-  assert.equal(isPurchaseOrderLineFullyLanded({ qty: 10, qtyReopened: 0, qtyReplaced: 0 }, l(10)), true)
-  assert.equal(isPurchaseOrderLineFullyLanded({ qty: 10, qtyReopened: 0, qtyReplaced: 0 }, l(12)), true)
+  assert.equal(isPurchaseOrderLineFullyLanded({ qty: 10, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 }, l(9.9999)), true, 'inside the epsilon')
+  assert.equal(isPurchaseOrderLineFullyLanded({ qty: 10, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 }, l(9)), false)
+  assert.equal(isPurchaseOrderLineFullyLanded({ qty: 10, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 }, l(10)), true)
+  assert.equal(isPurchaseOrderLineFullyLanded({ qty: 10, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 }, l(12)), true)
 })
 
 test('A1 the loaders, residual and aggregation compose', async () => {
@@ -153,9 +153,9 @@ test('A1 the loaders, residual and aggregation compose', async () => {
     { sourceLineId: 'a', sourceType: 'PURCHASE_ORDER_LINE', closed: false, snapshot: 6, receipt: 0 },
   ])
   const outstanding = await loadPurchaseOrderLineOutstandingQty(client, [
-    { id: 'a', qty: 10, qtyReceived: 0, qtyReopened: 0, qtyReplaced: 0, poStatus: 'PO_SENT' },
-    { id: 'b', qty: 5, qtyReceived: 1, qtyReopened: 0, qtyReplaced: 0, poStatus: 'PO_SENT' },
-    { id: 'c', qty: 7, qtyReceived: 0, qtyReopened: 0, qtyReplaced: 0, poStatus: 'CANCELLED' },
+    { id: 'a', qty: 10, qtyReceived: 0, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0, poStatus: 'PO_SENT' },
+    { id: 'b', qty: 5, qtyReceived: 1, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0, poStatus: 'PO_SENT' },
+    { id: 'c', qty: 7, qtyReceived: 0, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0, poStatus: 'CANCELLED' },
   ])
   assert.equal(outstanding.size, 3)
   assert.equal(requirePoLineOutstandingQty(outstanding, 'a').total.toNumber(), 4)
@@ -163,10 +163,10 @@ test('A1 the loaders, residual and aggregation compose', async () => {
   assert.equal(requirePoLineOutstandingQty(outstanding, 'c').total.toNumber(), 0)
   assert.equal(sumPurchaseOrderLineOutstandingQty(outstanding.values()).toNumber(), 8)
 
-  const residual = purchaseOrderLineRemainder({ qty: 10, qtyReopened: 0, qtyReplaced: 0 }, requirePoLineOutstandingQty(outstanding, 'a').landed.qty)
+  const residual = purchaseOrderLineRemainder({ qty: 10, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 }, requirePoLineOutstandingQty(outstanding, 'a').landed.qty)
   assert.equal(residual.total.toNumber(), 4)
   // Not status-gated: the CANCELLED line's residue is still its qty minus landed (its refusal is separate).
-  const cancelled = purchaseOrderLineRemainder({ qty: 7, qtyReopened: 0, qtyReplaced: 0 }, requirePoLineOutstandingQty(outstanding, 'c').landed.qty)
+  const cancelled = purchaseOrderLineRemainder({ qty: 7, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 }, requirePoLineOutstandingQty(outstanding, 'c').landed.qty)
   assert.equal(cancelled.total.toNumber(), 7)
 
   const totals = aggregatePurchaseOrderLineOutstandingQty([
@@ -186,16 +186,16 @@ test('C3 derivePurchaseOrderReceiptStatus: RECEIVED only when EVERY line has lan
     resolvePurchaseOrderLineLandedQty({ poLineId, qtyReceived, wmsAsnLines: credit > 0 ? [row(credit, 0)] : [] })
   // Both lines landed, line one entirely through an alignment credit (qtyReceived 0).
   assert.equal(derivePurchaseOrderReceiptStatus([
-    { qty: 10, qtyReopened: 0, qtyReplaced: 0, landed: landed('l1', 0, 10) },
-    { qty: 5, qtyReopened: 0, qtyReplaced: 0, landed: landed('l2', 5) },
+    { qty: 10, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0, landed: landed('l1', 0, 10) },
+    { qty: 5, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0, landed: landed('l2', 5) },
   ]), 'RECEIVED')
   // One line short.
   assert.equal(derivePurchaseOrderReceiptStatus([
-    { qty: 10, qtyReopened: 0, qtyReplaced: 0, landed: landed('l1', 0, 10) },
-    { qty: 5, qtyReopened: 0, qtyReplaced: 0, landed: landed('l2', 4) },
+    { qty: 10, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0, landed: landed('l1', 0, 10) },
+    { qty: 5, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0, landed: landed('l2', 4) },
   ]), 'PARTIALLY_RECEIVED')
   // The old derivation (qtyReceived >= qty) would have said PARTIALLY_RECEIVED for line one.
-  assert.equal(derivePurchaseOrderReceiptStatus([{ qty: 10, qtyReopened: 0, qtyReplaced: 0, landed: landed('l1', 0, 10) }]), 'RECEIVED')
-  assert.equal(derivePurchaseOrderReceiptStatus([{ qty: 10, qtyReopened: 0, qtyReplaced: 0, landed: landed('l1', 3, 4) }]), 'PARTIALLY_RECEIVED')
+  assert.equal(derivePurchaseOrderReceiptStatus([{ qty: 10, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0, landed: landed('l1', 0, 10) }]), 'RECEIVED')
+  assert.equal(derivePurchaseOrderReceiptStatus([{ qty: 10, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0, landed: landed('l1', 3, 4) }]), 'PARTIALLY_RECEIVED')
   console.log('# C3 derive: evaluated 4 fixtures')
 })

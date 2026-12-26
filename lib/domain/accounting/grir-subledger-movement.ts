@@ -447,7 +447,7 @@ export async function returnCreditAllocation(
   units?: ReadonlyMap<string, number>,
 ): Promise<Map<string, Decimal>> {
   const input = { poId, netBase }
-  const allLines = await client.purchaseOrderLine.findMany({ where: { poId: input.poId }, select: { id: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true } })
+  const allLines = await client.purchaseOrderLine.findMany({ where: { poId: input.poId }, select: { id: true, qtyReturned: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true } })
   const lines = scope ? allLines.filter((line) => scope.has(line.id)) : allLines
   const history = await client.grirSubledgerMovement.groupBy({
     by: ['poLineId', 'sourceType'],

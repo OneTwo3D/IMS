@@ -667,7 +667,7 @@ function poResidue(input: {
   wmsAsnLines?: Array<{ qtyAccountedViaSnapshot: number; qtyAccountedViaReceipt: number }>
 }): PurchaseOrderLineRemainder {
   return purchaseOrderLineRemainder(
-    { qty: input.lineQty, qtyReopened: 0, qtyReplaced: 0 },
+    { qty: input.lineQty, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 },
     resolvePurchaseOrderLineLandedQty({
       poLineId: input.poLineId,
       qtyReceived: input.qtyReceived ?? 0,

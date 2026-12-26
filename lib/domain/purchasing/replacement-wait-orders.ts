@@ -14,7 +14,7 @@ type CandidateOrder = {
   id: string
   status: PurchaseOrderStatus
   receivedAt: Date | null
-  lines: Array<{ id: string; qty: PoLineQty; qtyReceived: PoLineQty; qtyReopened: PoLineQty; qtyReplaced: PoLineQty }>
+  lines: Array<{ id: string; qty: PoLineQty; qtyReceived: PoLineQty; qtyReopened: PoLineQty; qtyReplaced: PoLineQty; qtyClosedShort: PoLineQty; qtyClosedBilled: PoLineQty }>
 }
 
 export type ReplacementWaitOrdersClient = PurchaseOrderLandedQtyClient & {
@@ -37,7 +37,7 @@ export async function loadReplacementWaitOrderIds(client: ReplacementWaitOrdersC
       id: true,
       status: true,
       receivedAt: true,
-      lines: { select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true } },
+      lines: { select: { id: true, qty: true, qtyReceived: true, qtyReopened: true, qtyReplaced: true, qtyClosedShort: true, qtyClosedBilled: true } },
     },
     take: SOURCE_ROW_LIMIT + 1,
   }) as CandidateOrder[]

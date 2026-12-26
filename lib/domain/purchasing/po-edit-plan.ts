@@ -60,6 +60,14 @@ export function headerDiscountAmendRefusal(input: { anyLanded: boolean; headerDi
   return input.anyLanded && input.headerDiscountForeign > 0 && input.lineMoneyChanged ? PO_HEADER_DISCOUNT_PART_RECEIVED_MESSAGE : null
 }
 
+export const PO_BILLED_CLOSING_PRICE_MESSAGE =
+  'This order has billed units closed as missing, so its prices and discounts cannot be changed. Undo those closings first.'
+
+/** A closing of billed units keeps the value it was settled at, so no price on the order may move while one stands. */
+export function billedClosingPriceRefusal(lines: ReadonlyArray<Pick<PoEditLineFact, 'qtyClosedBilled'>>, priceChanged: boolean): string | null {
+  return priceChanged && lines.some((line) => line.qtyClosedBilled > PO_LANDED_QTY_EPSILON) ? PO_BILLED_CLOSING_PRICE_MESSAGE : null
+}
+
 export type PoEditLineFact = {
   id: string
   productId: string
@@ -79,6 +87,8 @@ export type PoEditLineFact = {
   /** Returned units the supplier is to replace, and how many of those have arrived again. */
   qtyReopened: number
   qtyReplaced: number
+  qtyClosedShort: number
+  qtyClosedBilled: number
   receiptLineCount: number
   liveAsn: LiveAsnBlock[]
 }
@@ -109,21 +119,24 @@ export type PoEditFacts = {
   pristine: boolean
 }
 
-export function lineIsTouched(line: Pick<PoEditLineFact, 'landedQty' | 'billedQty' | 'returnedQty' | 'receiptLineCount'>): boolean {
+export function lineIsTouched(line: Pick<PoEditLineFact, 'landedQty' | 'billedQty' | 'returnedQty' | 'receiptLineCount' | 'qtyClosedShort'>): boolean {
   return line.landedQty > PO_LANDED_QTY_EPSILON
+    || line.qtyClosedShort > PO_LANDED_QTY_EPSILON
     || line.billedQty > PO_LANDED_QTY_EPSILON
     || line.returnedQty > PO_LANDED_QTY_EPSILON
     || line.receiptLineCount > 0
 }
 
 /**
- * The lowest quantity a line may be edited down to: what has landed, been billed or been returned. Replacements are
- * not counted again: not as landed, and a unit returned to be replaced is not one the order gives up.
+ * The lowest quantity a line may be edited down to: what has landed, been billed or been returned, on top of the units
+ * closed as never arriving (those stay part of the ordered quantity). Replacements are not counted again: not as
+ * landed, and a unit returned to be replaced is not one the order gives up.
  */
-export function lineQtyFloor(line: Pick<PoEditLineFact, 'landedQty' | 'billedQty' | 'returnedQty' | 'qtyReopened' | 'qtyReplaced'>): number {
+export function lineQtyFloor(line: Pick<PoEditLineFact, 'landedQty' | 'billedQty' | 'returnedQty' | 'qtyReopened' | 'qtyReplaced' | 'qtyClosedShort' | 'qtyClosedBilled'>): number {
   return Math.max(
-    purchaseOrderLineOrdinaryLandedQty(line, line.landedQty).toNumber(),
-    line.billedQty,
+    purchaseOrderLineOrdinaryLandedQty(line, line.landedQty).toNumber() + line.qtyClosedShort,
+    // Closed units that were never billed cannot be billed (purchaseOrderLineBillableOrderedQty).
+    line.billedQty + (line.qtyClosedShort - line.qtyClosedBilled),
     purchaseOrderLineCreditableReturnedQty({ qtyReturned: line.returnedQty, qtyReopened: line.qtyReopened }).toNumber(),
     0,
   )
@@ -144,6 +157,8 @@ export async function readPoEditFacts(tx: Prisma.TransactionClient, id: string):
           qtyReturned: true,
           qtyReopened: true,
           qtyReplaced: true,
+          qtyClosedShort: true,
+          qtyClosedBilled: true,
           unitCostForeign: true,
           unitCostBase: true,
           totalForeign: true,
@@ -196,6 +211,8 @@ export async function readPoEditFacts(tx: Prisma.TransactionClient, id: string):
     returnedQty: Number(l.qtyReturned),
     qtyReopened: Number(l.qtyReopened),
     qtyReplaced: Number(l.qtyReplaced),
+    qtyClosedShort: Number(l.qtyClosedShort),
+    qtyClosedBilled: Number(l.qtyClosedBilled),
     receiptLineCount: l._count.receiptLines,
     liveAsn: liveBlocks.filter((b) => b.poLineId === l.id),
   }))
@@ -278,7 +295,7 @@ export function planLineAmend(facts: PoEditFacts, requested: readonly RequestedE
     const touched = lineIsTouched(fact)
     if (req.productId !== fact.productId) {
       // A product swap is a removal plus an addition, which a touched line cannot take.
-      if (touched) return { ok: false, error: `${skuOf(fact)} has been received, billed or returned, so its product cannot be changed.` }
+      if (touched) return { ok: false, error: `${skuOf(fact)} has been received, billed${fact.qtyClosedShort > 0 ? ', closed as missing' : ''} or returned, so its product cannot be changed.` }
       create.push(index)
       continue
     }
@@ -287,7 +304,7 @@ export function planLineAmend(facts: PoEditFacts, requested: readonly RequestedE
     if (req.qty < floor - PO_LANDED_QTY_EPSILON) {
       return {
         ok: false,
-        error: `${skuOf(fact)} cannot go below ${fmt(floor)}: that much has already been received, billed or returned. To drop the rest of this line, set it to ${fmt(floor)}.`,
+        error: `${skuOf(fact)} cannot go below ${fmt(floor)}: that much has already been received, billed or returned${fact.qtyClosedShort > 0 ? ', or closed as missing' : ''}. To drop the rest of this line, set it to ${fmt(floor)}.`,
       }
     }
     const qtyChanged = Math.abs(req.qty - fact.qty) > PO_LANDED_QTY_EPSILON
@@ -300,7 +317,7 @@ export function planLineAmend(facts: PoEditFacts, requested: readonly RequestedE
   // Lines the request does not keep — absent from it, or swapped to another product — are removed.
   const removed = facts.lines.filter((l) => removeIds.has(l.id))
   for (const line of removed) {
-    if (lineIsTouched(line)) return { ok: false, error: `${skuOf(line)} has been received, billed or returned, so it cannot be removed from the order.` }
+    if (lineIsTouched(line)) return { ok: false, error: `${skuOf(line)} has been received, billed${line.qtyClosedShort > 0 ? ', closed as missing' : ''} or returned, so it cannot be removed from the order.` }
     if (line.liveAsn.length > 0) return { ok: false, error: liveAsnLineMessage(line, 'removed') }
   }
 
@@ -311,7 +328,7 @@ export function planLineAmend(facts: PoEditFacts, requested: readonly RequestedE
     for (const k of keep) finalQtyByLine.set(k.fact.id, requested[k.requestIndex]!.qty)
     const outstandingLeft = create.length > 0
       || [...finalQtyByLine.entries()].some(([lineId, qty]) => purchaseOrderLineRemainderNumber(
-        { qty, qtyReopened: byId.get(lineId)?.qtyReopened ?? 0, qtyReplaced: byId.get(lineId)?.qtyReplaced ?? 0 },
+        { qty, qtyReopened: byId.get(lineId)?.qtyReopened ?? 0, qtyReplaced: byId.get(lineId)?.qtyReplaced ?? 0, qtyClosedShort: byId.get(lineId)?.qtyClosedShort ?? 0 },
         byId.get(lineId)?.landedQty ?? 0,
       ).total > PO_LANDED_QTY_EPSILON)
     if (!outstandingLeft) {

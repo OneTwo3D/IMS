@@ -57,6 +57,8 @@ type PoLineInput = {
   qtyReturned: DecimalInput
   qtyReopened: PoLineQty
   qtyReplaced: PoLineQty
+  qtyClosedShort: PoLineQty
+  qtyClosedBilled: PoLineQty
   /** Units a posted supplier credit covers (credited-units.ts). Absent = none. */
   qtyCredited?: DecimalInput
 }

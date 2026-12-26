@@ -30,7 +30,7 @@ const sectionOf = async <K extends 'purchaseOrders' | 'transitSchedule' | 'fxRat
 // ---- purchaseOrders -------------------------------------------------------------------------------
 
 const orderRow = (over: Record<string, unknown> = {}) => ({ id: 'po1', reference: 'QBX-PO1', status: 'PO_SENT', currency: 'GBP', discount: '0.0000', created: '2026-03-01T10:00:00.000Z', ...over })
-const lineRow = (over: Record<string, unknown> = {}) => ({ id: 'l1', po_id: 'po1', sku: 'A', qty: '10', received: '4', reopened: '0', replaced: '0', cost: '2.500000', ...over })
+const lineRow = (over: Record<string, unknown> = {}) => ({ id: 'l1', po_id: 'po1', sku: 'A', qty: '10', received: '4', reopened: '0', replaced: '0', closed_short: '0', closed_billed: '0', cost: '2.500000', ...over })
 const poAnswer = (orders: Array<Record<string, unknown>>, lines: Array<Record<string, unknown>>) => (sql: string) => (/FROM purchase_order_lines/.test(sql) ? lines : /FROM purchase_orders/.test(sql) ? orders : [])
 
 // [mutation: the status list widened to draft/quote/received orders, or the type filter dropped, or the list restated in the SQL text]
@@ -39,7 +39,7 @@ test('purchaseOrders: reads every goods order in a committed-incoming status wit
   const section = await sectionOf('purchaseOrders', client)
   assert.ok(section.ok)
   assert.deepEqual(section.value.map((o) => [o.id, o.reference, o.status, o.currency, o.createdAt, o.discount, o.lines.map((l) => l.sku)]), [['po1', 'QBX-PO1', 'PO_SENT', 'GBP', '2026-03-01T10:00:00.000Z', '0.0000', ['A', 'B']], ['po2', 'QBX-PO2', 'PARTIALLY_RECEIVED', 'USD', '2026-03-01T10:00:00.000Z', '0.0000', ['A']]])
-  assert.deepEqual(section.value[0]!.lines[0], { id: 'l1', sku: 'A', qty: '10', qtyReceived: '4', qtyReopened: '0', qtyReplaced: '0', unitCostBase: '2.500000' })
+  assert.deepEqual(section.value[0]!.lines[0], { id: 'l1', sku: 'A', qty: '10', qtyReceived: '4', qtyReopened: '0', qtyReplaced: '0', qtyClosedShort: '0', qtyClosedBilled: '0', unitCostBase: '2.500000' })
   const queries = client.sent.filter((q) => /FROM purchase_order/.test(q.sql))
   assert.equal(queries.length, 2)
   for (const q of queries) {

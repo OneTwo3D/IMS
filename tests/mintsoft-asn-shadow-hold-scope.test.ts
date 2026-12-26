@@ -13,7 +13,7 @@ let transferLine: { id: string } | null = null
 let fixtureLines: Array<{ ordered: number; received: number; status: string }> | null = null
 let recentMovement: { id: string } | null = null
 const wheres: unknown[] = []
-type ReplacedReceipt = { poLine: { qty: number; qtyReceived: number; qtyReopened: number; qtyReplaced: number } }
+type ReplacedReceipt = { poLine: { qty: number; qtyReceived: number; qtyReopened: number; qtyReplaced: number; qtyClosedShort: number; qtyClosedBilled: number } }
 let replacedReceipts: ReplacedReceipt[] = []
 
 mock.module('@/lib/db', {
@@ -82,7 +82,7 @@ test('the hold reads the IMS-side receipt, not what has landed: units booked in 
   }
   // 10 ordered, 6 received in IMS, 4 booked in by the stock sync: fully landed, yet the 6 may still be unknown to the warehouse.
   const landed = resolvePurchaseOrderLineLandedQty({ poLineId: 'l', qtyReceived: 6, wmsAsnLines: [{ qtyAccountedViaSnapshot: 4, qtyAccountedViaReceipt: 0 }] })
-  assert.equal(isPurchaseOrderLineFullyLanded({ qty: 10, qtyReopened: 0, qtyReplaced: 0 }, landed), true)
+  assert.equal(isPurchaseOrderLineFullyLanded({ qty: 10, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 }, landed), true)
   assert.equal(await held(10, 6), true, 'partly sync-booked')
   assert.equal(await held(10, 0, 'PO_SENT'), false, 'only sync-booked units: no IMS-side receipt')
   assert.equal(await held(10, 10), false, 'received in full')
@@ -94,7 +94,7 @@ test('the hold reads the IMS-side receipt, not what has landed: units booked in 
 test('a line with replacements is part received by its ordinary units, not by what its receipt column adds up to', async () => {
   shadowed = 'ASN creation is held'; poLines = []; transferLine = null; recentMovement = null
   const held = async (qtyReceived: number) => {
-    replacedReceipts = [{ poLine: { qty: 10, qtyReceived, qtyReopened: 2, qtyReplaced: 2 } }]
+    replacedReceipts = [{ poLine: { qty: 10, qtyReceived, qtyReopened: 2, qtyReplaced: 2, qtyClosedShort: 0, qtyClosedBilled: 0 } }]
     try { return (await notice()) !== null } finally { replacedReceipts = [] }
   }
   // 10 received of which 2 are replacements: 8 of the 10 ordered units have arrived, so the line is still part received.
