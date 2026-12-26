@@ -1,6 +1,6 @@
 import { ProductType, type Prisma } from '@/app/generated/prisma/client'
 import { collectFulfillmentAffectedRootProducts } from '@/lib/products/component-graph-edit-guard'
-import { unbookedNoShipmentOrderWhere, unjournaledKitOrderWhere } from '@/lib/domain/accounting/unbooked-orders'
+import { findUnbookedOrders } from '@/lib/domain/accounting/unbooked-orders'
 import { findKitConversionRefusal, isKitIgnoredComponentType } from '@/lib/products/kit-component-policy'
 import { stockTrackingChange, type StockTrackingChange } from '@/lib/products/stock-tracking-change'
 import { db } from '@/lib/db'
@@ -490,12 +490,8 @@ async function findStockTrackingChangeBlockers(
   }
 
   // Closed orders the daily batch has not finished, which this change would leave unbooked or book without cost.
-  const unbooked = await client.salesOrder.findMany({
-    where: {
-      status: { notIn: [...OPEN_SALES_ORDER_STATUSES] },
-      OR: [unbookedNoShipmentOrderWhere(productId), ...(kitIds.length > 0 ? [unjournaledKitOrderWhere(kitIds)] : [])],
-    },
-    select: { id: true, orderNumber: true, externalOrderNumber: true },
+  const unbooked = await findUnbookedOrders(client, {
+    productId, change, kitIds, closed: { status: { notIn: [...OPEN_SALES_ORDER_STATUSES] } },
   })
   if (unbooked.length > 0) {
     const orders = unbooked.map((order) => orderRef({ orderId: order.id, order }))

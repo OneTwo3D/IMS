@@ -608,13 +608,13 @@ async function previewNoShipmentReleaseOrders(stampedIds: string[], deferrals: M
   const newlyStamped = stampedIds.filter((id) => (deferrals.get(id) ?? 0) > 0)
 
   // One read, so the run's own selection order and limit apply across all three kinds.
-  const ids = (await findNothingToShipOrderIds(db, {
+  const ids = await findNothingToShipOrderIds(db, {
     OR: [
       NO_SHIPMENT_RELEASE_ORDER_WHERE,
       { ...NO_SHIPMENT_RELEASABLE_ORDER_WHERE, id: { in: backlogStamped }, unearnedRevenueAmount: { gt: 0 } },
       { ...NO_SHIPMENT_RELEASABLE_ORDER_WHERE, id: { in: newlyStamped } },
     ],
-  })).slice(0, limit)
+  }, limit)
   return db.salesOrder.findMany({
     where: { id: { in: ids } },
     select: { ...PREVIEW_B_ORDER_SELECT, id: true },

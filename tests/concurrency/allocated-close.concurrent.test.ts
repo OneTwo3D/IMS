@@ -118,7 +118,7 @@ async function build(o: Options) {
   }
   let externalId = 500_000_000 + Math.floor(Math.random() * 100_000_000)
   /** Through the app action, so the reservation release runs as in the app. */
-  const refund = async (units: number[], kind: 'ims' | 'shop' = 'ims', options: { goods?: boolean; settle?: boolean } = {}) => {
+  const refund = async (units: number[], kind: 'ims' | 'shop' = 'ims', options: { goods?: boolean; settle?: boolean; wait?: boolean } = {}) => {
     const settle = options.settle ?? true
     if (settle) await post()
     const { createRefund } = await import('@/app/actions/sales')
@@ -130,7 +130,7 @@ async function build(o: Options) {
       units.flatMap((q, i) => (q > 0 ? [{ lineId: lines[i]!, productId: s.productId, description: 'sh', qty: q, totalBase: q * 10, totalForeign: q * 10 }] : [])),
       'Customer refund',
       options.goods ? s.returnsId : undefined,
-      kind === 'shop' ? { internalBypassToken: INTERNAL_ACTION_BYPASS, externalRefundId: ++externalId } : shipped > 0 ? { goodsCameBack: Boolean(options.goods) } : undefined,
+      kind === 'shop' ? { internalBypassToken: INTERNAL_ACTION_BYPASS, externalRefundId: ++externalId } : options.wait ? { internalBypassToken: INTERNAL_ACTION_BYPASS, waitForPayment: true } : shipped > 0 ? { goodsCameBack: Boolean(options.goods) } : undefined,
     )
     assert.equal(result.success, true, `refund (${result.success ? '' : result.error})`)
     const made = await db.salesOrderRefund.findFirstOrThrow({ where: { orderId: s.orderId, id: { notIn: before } }, select: { id: true, accountingWarning: true, accountingRetryRequired: true } })
@@ -642,9 +642,10 @@ test('a balance that cannot be closed because the allocation journal failed is r
     const warnings = await w.s.activity('allocated_inventory_close_unproven')
     assert.equal(warnings.length, 1)
     assert.equal(warnings[0]!.level, 'WARNING')
-    assert.match(warnings[0]!.description, /the allocation journal is FAILED\./)
+    assert.match(warnings[0]!.description, /one or more of the allocation journals is FAILED\./)
     assert.match(warnings[0]!.description, /Retry the failed journal on the Sync page first/)
-    assert.match(warnings[0]!.description, /check whether the order has been refunded since: a later refund clears the balance itself/)
+    assert.match(warnings[0]!.description, /check whether a refund has been requested since the retried journal posted: such a refund clears the balance itself/)
+    assert.match(warnings[0]!.description, /requested before that, including one still waiting for its payment, does not/)
     // The proof's own reason talks about reversing the debit by hand, which is not what is being asked here.
     assert.doesNotMatch(warnings[0]!.description, /revers|nothing to undo/i)
   })
@@ -655,9 +656,135 @@ test('a cancelled allocation journal is not described as one that can be retried
     await w.db.accountingSyncLog.update({ where: { id: journalId }, data: { status: 'CANCELLED' } })
     assert.equal(await ask(), null)
     const [warning] = await w.s.activity('allocated_inventory_close_unproven')
-    assert.match(warning!.description, /the allocation journal is CANCELLED\./)
+    assert.match(warning!.description, /one or more of the allocation journals is CANCELLED\./)
     assert.match(warning!.description, /A cancelled journal cannot be retried/)
+    // Two passes: each is named with what it debited, and the entries are about their total.
+    assert.match(warning!.description, /IMS debited £34\.00 in 2 journals: pass 1, £16\.00 \(SYNCED[^)]*\); pass 2, £18\.00 \(CANCELLED[^)]*\)\./)
+    assert.match(warning!.description, /If all £34\.00 of the allocation journals was posted/)
+    assert.doesNotMatch(warning!.description, /refund/i)
     assert.doesNotMatch(warning!.description, /Retry the failed journal/)
+  })
+})
+
+/**
+ * The warning gives an entry per state of the ledger. Each is applied to the real journals here: with the allocation journal
+ * cancelled, the account holds only what IMS credited; adding what really reached the ledger and the entry must give zero.
+ */
+const WARNED: Array<{ name: string; options: Options; debit: number; credited: number; sendElsewhere?: number }> = [
+  { name: 'left in the account', options: { lines: [5], layers: [{ wh: 'A', qty: 5, cost: 4 }, { wh: 'A', qty: 5, cost: 2.4 }] }, debit: 20, credited: 12, sendElsewhere: 5 },
+  { name: 'overdrawn', options: { lines: [5], layers: [{ wh: 'A', qty: 5, cost: 4 }, { wh: 'A', qty: 5, cost: 6 }] }, debit: 20, credited: 30, sendElsewhere: 5 },
+]
+for (const c of WARNED) {
+  test(`a cancelled allocation journal: the warning's entry is right whether it posted, did not, or posted in part (${c.name})`, { skip }, async () => {
+    await withWorld(c.options, async (w) => {
+      await w.batch()
+      const order = await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { allocationBatchSyncLogId: true, allocationBatchAmount: true } })
+      assert.equal(Number(order.allocationBatchAmount), c.debit)
+      await w.db.accountingSyncLog.update({ where: { id: order.allocationBatchSyncLogId! }, data: { status: 'CANCELLED' } })
+      if (c.sendElsewhere) await w.sendElsewhere(c.sendElsewhere)
+      await w.ship()
+      // The run also says it will not recreate the cancelled journal; its Group B pass still runs.
+      await w.s.rig.runDailyBatchSync()
+      await w.post()
+      const [warning, ...more] = await w.s.activity('allocated_inventory_close_unproven')
+      assert.equal(more.length, 0)
+      const text = warning!.description
+      /** 1210 as DR positive: without the cancelled journal. */
+      const actual = (await w.books()).allocated
+      assert.equal(actual, -c.credited)
+      const entry = (pattern: RegExp) => {
+        const found = pattern.exec(text)
+        assert.ok(found, `${pattern} in: ${text}`)
+        return (found[1] === 'DR Inventory / CR Allocated Inventory' ? -1 : 1) * Number(found[2])
+      }
+      const figure = '(DR (?:Inventory|Allocated Inventory) / CR (?:Inventory|Allocated Inventory)) £([0-9]+\\.[0-9]{2})'
+      // Posted in full (another way): the ledger holds the debit as well.
+      assert.equal(r2(actual + c.debit + entry(new RegExp(`all £${c.debit.toFixed(2)} of the allocation journal was posted[^.]*?post ${figure}`))), 0, 'posted')
+      // Not posted at all: the entry for a posted journal must not be used.
+      assert.equal(r2(actual + entry(new RegExp(`none of it was posted, do not post that entry[^£]*?${figure}`))), 0, 'not posted')
+      // Posted in part, or unknown: the stated rule, for any amount that reached the ledger.
+      assert.match(text, new RegExp(`only part of it was posted, post the difference between that part and the £${c.credited.toFixed(2)} credited: DR Inventory / CR Allocated Inventory if the part is larger, DR Allocated Inventory / CR Inventory if it is smaller`))
+      assert.match(text, /If you have already posted a correction for an earlier warning on this order, post only the difference/)
+      // No refund closes the account after a cancelled journal, so the warning does not send the reader to wait for one.
+      assert.doesNotMatch(text, /refund/i)
+    })
+  })
+}
+
+test('once a journal that had not reached the ledger has posted, a later refund clears the balance itself', { skip }, async () => {
+  await withWorld(WARNED[0]!.options, async (w) => {
+    await w.batch()
+    const order = await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { allocationBatchSyncLogId: true } })
+    const journal = (status: 'CANCELLED' | 'SYNCED') => w.db.accountingSyncLog.update({ where: { id: order.allocationBatchSyncLogId! }, data: { status } })
+    await journal('CANCELLED')
+    await w.sendElsewhere(5)
+    await w.ship()
+    await w.s.rig.runDailyBatchSync()
+    await w.post()
+    assert.equal((await w.s.activity('allocated_inventory_close_unproven')).length, 1)
+    await journal('SYNCED')
+    assert.equal((await w.books()).allocated, 8, 'the daily batch does not come back to it')
+    await w.refund([1])
+    assert.equal((await w.books()).allocated, 0)
+  })
+})
+
+test('a refund waiting for its payment does not move Allocated Inventory when paid, and the warning does not send the reader to wait for it', { skip }, async () => {
+  await withWorld(WARNED[0]!.options, async (w) => {
+    await w.batch()
+    const order = await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { allocationBatchSyncLogId: true } })
+    await w.db.accountingSyncLog.update({ where: { id: order.allocationBatchSyncLogId! }, data: { status: 'CANCELLED' } })
+    await w.sendElsewhere(5)
+    const refundId = await w.refund([1], 'ims', { wait: true, settle: false })
+    await w.post()
+    await w.ship()
+    await w.s.rig.runDailyBatchSync()
+    await w.post()
+    const [warning] = await w.s.activity('allocated_inventory_close_unproven')
+    assert.doesNotMatch(warning!.description, /refund/i)
+    const { balance, credited } = warning!.metadata as { balance: number; credited: number }
+    const before = (await w.books()).allocated
+    assert.equal(before, -credited)
+    const waiting = await w.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { paymentState: true } })
+    assert.equal(waiting.paymentState, 'WAITING')
+    const { settleRefund } = await import('@/lib/domain/sales/refund-settlement')
+    const settled = await settleRefund(refundId, 'BY_HAND', 10, new Date().toISOString().slice(0, 10))
+    assert.equal(settled.ok, true, JSON.stringify(settled))
+    await w.post()
+    const after = (await w.books()).allocated
+    assert.equal(after, before, 'recording the payment moves nothing in Allocated Inventory')
+    assert.equal(r2(after + (balance + credited) - balance), 0, 'the warned entry, on a journal that posted, leaves nothing')
+    assert.match(warning!.description, new RegExp(`post DR Inventory / CR Allocated Inventory £${balance.toFixed(2)} by hand`))
+  })
+})
+
+test('the same balance with another amount credited is warned about again', { skip }, async () => {
+  await withSecondPassQueued(async (w, journalId) => {
+    await w.db.accountingSyncLog.update({ where: { id: journalId }, data: { status: 'FAILED' } })
+    const { openAllocatedBalanceForClosing } = await import('@/lib/domain/accounting/allocated-close')
+    const last = await w.db.shipment.findMany({ where: { orderId: w.s.orderId, shipmentJournalDate: null }, select: { id: true } })
+    const ask = (closingRelief: number) => w.db.$transaction((tx) => openAllocatedBalanceForClosing(tx, { orderId: w.s.orderId, batchShipmentIds: new Set(last.map((row) => row.id)), otherBatchRelief: w.D(0), closingRelief: w.D(closingRelief), activeConnector: 'xero', allocatedInventoryAccount: '1210' }))
+    await ask(0)
+    await ask(0)
+    assert.equal((await w.s.activity('allocated_inventory_close_unproven')).length, 1)
+    const { allocationBatchAmount } = await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { allocationBatchAmount: true } })
+    await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { allocationBatchAmount: allocationBatchAmount!.add(1) } })
+    await ask(1)
+    const figures = (await w.s.activity('allocated_inventory_close_unproven')).map((row) => row.metadata as { balance: number; credited: number })
+    assert.equal(figures.length, 2)
+    assert.equal(figures[1]!.balance, figures[0]!.balance)
+    assert.equal(r2(figures[1]!.credited - figures[0]!.credited), 1)
+  })
+})
+
+test('with nothing credited, the warning says what to post for a journal that posted in part', { skip }, async () => {
+  await withSecondPassQueued(async (w, journalId, ask) => {
+    await w.db.accountingSyncLog.update({ where: { id: journalId }, data: { status: 'CANCELLED' } })
+    await w.db.shipment.updateMany({ where: { orderId: w.s.orderId }, data: { allocatedReliefAmount: w.D(0) } })
+    await ask()
+    const [warning] = await w.s.activity('allocated_inventory_close_unproven')
+    assert.equal((warning!.metadata as { credited: number }).credited, 0)
+    assert.match(warning!.description, /If none of it was posted, do not post any entry\. If only part of it was posted, post DR Inventory \/ CR Allocated Inventory for that part\./)
   })
 })
 

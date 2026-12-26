@@ -769,6 +769,7 @@ The delete is a **soft delete**: the refund is marked deleted and hidden everywh
 
 - The refund **came from WooCommerce** (it would be imported again) or was raised automatically, for example from a payment reversal. Delete or correct those in WooCommerce.
 - The credit note has **payments or allocations** recorded against it.
+- The order is **marked as shipped** (or completed or delivered) and units on this refund were **never sent**: deleting it would leave a shipped order still owing them, with their revenue released or due to be released. This covers an order whose goods were all refunded before anything was sent, and a part-sent order whose remainder was refunded. A refund of services or delivery, or of goods that did go out, is not held back by this. Keep the refund; if those units are to be sent after all, raise a new sales order for them.
 - The credit note's date is **on or before the accounting lock date** IMS last read from Xero.
 - The stock the refund returned has **since been used, reserved or moved**, or the return predates IMS recording which cost layers it created.
 - The order carries **store credit**, or has been **erased**.

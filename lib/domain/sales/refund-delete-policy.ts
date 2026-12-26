@@ -43,6 +43,7 @@ export const REFUND_DELETE_REFUSAL_CODES = [
   'warehouse_release_in_flight',
   'legacy_basis',
   'exchange_refund',
+  'order_closed_short',
 ] as const
 export type RefundDeleteRefusalCode = (typeof REFUND_DELETE_REFUSAL_CODES)[number]
 
@@ -127,6 +128,10 @@ export const refundDeleteRefusals = {
   exchangeRefund: (): RefundDeleteRefusal => ({
     code: 'exchange_refund',
     message: 'Replacement items were added to the order for this return (an exchange), and they have been reserved, shipped or invoiced on the strength of it. Deleting the refund would leave them unexplained, so it cannot be deleted here. Correct it with a new entry instead.',
+  }),
+  orderClosedShort: (): RefundDeleteRefusal => ({
+    code: 'order_closed_short',
+    message: 'This order is marked as shipped, and units on this refund were never sent. Deleting it would leave a shipped order that still owes them, with their revenue released or due to be released. Keep this refund; if those units are to be sent after all, raise a new sales order for them.',
   }),
   legacyBasis: (): RefundDeleteRefusal => ({
     code: 'legacy_basis',
