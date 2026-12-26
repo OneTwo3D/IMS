@@ -19,12 +19,16 @@ import { rateBinding, resolveSalesLineTaxType } from '@/lib/accounting/reverse-c
 import { COUPON_DISCOUNT_PAYLOAD_KEY, isAbandonedInvoiceRow, orderTakesCouponDiscountShape, payloadHasCouponDiscountShape, readCouponDiscountShapeEffective, resolveOrderCouponShape } from '@/lib/domain/accounting/coupon-discount-shape'
 import { multiComponentTaxRateNames } from '@/lib/accounting/multi-component-warning'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
-import { isStoredUntaxedFee } from '@/lib/domain/accounting/eu-vat-treatment'
+import { EU_VAT_TREATMENT_PAYLOAD_KEY, isStoredUntaxedFee, type TreatablePayload } from '@/lib/domain/accounting/eu-vat-treatment'
+import { currentRegimePolicy } from '@/lib/domain/accounting/eu-vat-regime-policy'
+import type { StoredEuVatRegimeBasis } from '@/lib/domain/accounting/eu-vat-regime-stamp'
+import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
+import { treatStampedOrderInvoice } from '@/lib/domain/sales/stamped-order-treatment'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { usableStoredFxRate } from '@/lib/currencies/stored-document-rate'
 import { loadExportOrderZeroRate } from '@/lib/tax/export-order-zero-rate'
 import { NO_TAX_TYPE, connectorEmitsDiscount, connectorEmitsShipping, droppedExtraMapping, findSalesDocumentTaxTypeProblems, isNoTaxType } from '@/lib/domain/accounting/sales-document-tax-types'
-import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
+import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceTreatmentRefusedError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import { LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
 import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
 import { isManualOrder } from '@/lib/domain/sales/manual-order'
@@ -74,6 +78,12 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
       ledgerTotalPinned: true,
       storeCreditForeign: true,
       accountingInvoiceId: true,
+      // The EU VAT stamp of an order made here, with what its invoice is treated from.
+      euVatRegime: true,
+      euVatLineAccount: true,
+      euVatRegimeStampedAt: true,
+      euVatRegimeBasis: true,
+      taxForeign: true,
       // A webshop order: its first invoice takes the date of the payment and the coupon-discount shape an imported order's would.
       cartCheckout: { select: { id: true, couponCodes: true } },
       paidAt: true,
@@ -96,6 +106,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
           couponDiscountAmount: true,
           totalForeign: true,
           taxForeign: true,
+          wclcFeeKind: true,
           productId: true,
           taxRateId: true,
           taxRate: {
@@ -389,9 +400,48 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   if (reconciliation) throw new SalesInvoiceDoesNotReconcileError(reconciliation, so.currency)
   if (options?.checkOnly) return
 
+  // THE EU VAT TREATMENT OF AN ORDER MADE HERE (lib/domain/sales/stamped-order-treatment.ts). A stamped order that did not come from WooCommerce (a webshop order) is invoiced the way the
+  // import invoices a WooCommerce one: from here on `document` is what is queued, on every path, and where it cannot be built nothing is queued at all. An imported order's invoice is
+  // treated by the importer, which hands its payload to the queue itself.
+  let document = payload
+  let retyped = false
+  if (so.euVatRegimeStampedAt && !hasImportedWooLink(so.shoppingLinks)) {
+    const basis = so.euVatRegimeBasis as unknown as StoredEuVatRegimeBasis | null
+    const postingType = so.euVatRegime ? basis?.scheme?.schemePostingTaxType : undefined
+    const { storedSchemePostingTypeProblem } = await import('@/lib/connectors/xero/scheme-posting-check')
+    const treatment = treatStampedOrderInvoice({
+      payload: payload as unknown as TreatablePayload,
+      stamp: { regime: so.euVatRegime, vatAccount: so.euVatLineAccount, stampedAt: so.euVatRegimeStampedAt },
+      basis,
+      lines: so.lines,
+      accounts: { ioss: settings.euVatIossAccount ?? null, ddp: settings.euVatDdpAccount ?? null, fee: settings.euFeeAccount ?? null, rounding: settings.roundingDifferenceAccount ?? null },
+      // The document states the full goods value: store credit used on the order is settled against it, not taken off it.
+      orderTotal: toDecimal(so.totalForeign).add(toDecimal(so.storeCreditForeign ?? 0)).toString(),
+      orderTax: String(so.taxForeign),
+      orderRatePercent: so.taxRatePercent === null ? null : String(so.taxRatePercent),
+      schemePostingTypeProblem: postingType ? await storedSchemePostingTypeProblem(postingType, new Date(), reader) : null,
+      regimePolicy: await currentRegimePolicy(),
+    })
+    // The treatment's lines and the poster's checks are Xero's: a document that needs them is not sent to another connector's books without them.
+    const refusal = treatment.kind !== 'untouched' && settings.connector !== 'xero'
+      ? new SalesInvoiceTreatmentRefusedError('the accounting connector in use is not Xero')
+      : treatment.kind === 'refused' ? new SalesInvoiceTreatmentRefusedError(treatment.reason, treatment.missing) : null
+    if (refusal) {
+      // Refused only where an invoice would be queued: with the type switched off nothing is queued and nothing is refused.
+      if (settings.connector && await isAccountingSyncTypeEnabledFor(settings.connector, so.accountingInvoiceId ? 'SALES_INVOICE_UPDATE' : 'SALES_INVOICE')) throw refusal
+      options?.onUpdateOutcome?.({ queued: false, reason: 'not-configured' })
+      return
+    }
+    if (treatment.kind === 'treated') {
+      document = treatment.payload as unknown as typeof payload
+      retyped = (treatment.payload as unknown as Record<string, { route?: string }>)[EU_VAT_TREATMENT_PAYLOAD_KEY]?.route !== 'none'
+    }
+  }
+
   // An UPDATE of a posted invoice built on the rates' CURRENT codes because IMS has no usable record of the posted ones (none, an unconfirmed update behind none, an unreadable one, a posted code the tenant archived, a record that
   // names no line's rate) is flagged with an activity WARNING, written only when the update is really queued (an edit that is refused or shadowed writes nothing).
-  const fallbackWarning = so.accountingInvoiceId && postedFallbackReason !== null
+  // (A re-typed document carries the treatment's codes, not the rates' current ones: nothing to warn about.)
+  const fallbackWarning = so.accountingInvoiceId && postedFallbackReason !== null && !retyped
     ? async () => {
         const reasonText: Record<string, string> = {
           'no-record': 'no record of the posted invoice',
@@ -418,7 +468,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   if (options?.updateInTx) {
     // AN UPDATE OF A POSTED INVOICE whose shipping or discount carries no tax code would be refused when it is posted, after the edit had reported success (a manual order moved from an export destination to a
     // home one, say). Where the update really is queued, the edit is refused instead, with the reason; one that is not sent (switched off, shadowed) blocks nothing. Manual orders only.
-    const uncoded = !isManualOrder(so) ? [] : findSalesDocumentTaxTypeProblems({ ...payload, lines: [] }).filter((problem) => problem.kind !== 'inconsistent')
+    const uncoded = !isManualOrder(so) ? [] : findSalesDocumentTaxTypeProblems({ ...document, lines: [] }).filter((problem) => problem.kind !== 'inconsistent')
     // AN EDIT OF A CONFIRMED ORDER WITH A POSTED INVOICE: the update of that document is queued INSIDE the edit's transaction (the caller holds the order row lock and has already rewritten the lines, which `reader` -- the same
     // transaction -- read above), so the edit and the update that it owes commit together or not at all. The same helper as ever does the queueing, with the facade's transactional enqueue handed in as its queue: the chart and
     // document provenance guards, the producer-side hold (a shadow is recorded and nothing is sent) and the refusal inbox all apply as they did.
@@ -427,7 +477,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
     const tx = options.client as unknown as Prisma.TransactionClient
     // #1132 MED-4: no update of an invoice whose delete is pending, read under the order lock the caller holds (the lock the delete request takes).
     await assertNoPendingDeletion(so.id, tx)
-    const updatePayload = { ...payload, accountingInvoiceId: so.accountingInvoiceId }
+    const updatePayload = { ...document, accountingInvoiceId: so.accountingInvoiceId }
     const idempotencyKey = accountingPayloadKey(`sales-invoice-update:${so.id}:${so.accountingInvoiceId}`, updatePayload)
     const { getActiveAccountingConnectorInfo } = await import('@/lib/accounting')
     await queueSalesInvoiceUpdateForExistingAccountingInvoice({
@@ -466,8 +516,8 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
       type: 'SALES_INVOICE',
       referenceType: 'SalesOrder',
       referenceId: so.id,
-      payload,
-      idempotencyKey: accountingPayloadKey(`sales-invoice:${so.id}`, payload),
+      payload: document,
+      idempotencyKey: accountingPayloadKey(`sales-invoice:${so.id}`, document),
       chartConnector: settings.connector,
     })
     // A refusal (the chart was retired, the connector moved, ...) rolls the whole transaction back; a shadow recorded by the producer-side hold, and a
@@ -478,7 +528,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
 
   if (so.accountingInvoiceId) {
     const updatePayload = {
-      ...payload,
+      ...document,
       accountingInvoiceId: so.accountingInvoiceId,
     }
     const idempotencyKey = accountingPayloadKey(`sales-invoice-update:${so.id}:${so.accountingInvoiceId}`, updatePayload)
@@ -521,8 +571,8 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
     type: 'SALES_INVOICE',
     referenceType: 'SalesOrder',
     referenceId: so.id,
-    payload,
-    idempotencyKey: accountingPayloadKey(`sales-invoice:${so.id}`, payload),
+    payload: document,
+    idempotencyKey: accountingPayloadKey(`sales-invoice:${so.id}`, document),
     chartConnector: settings.connector,
   })
   // o3d-j625 r3 (Codex HIGH 1 family) — AND THE ANSWER IS READ.

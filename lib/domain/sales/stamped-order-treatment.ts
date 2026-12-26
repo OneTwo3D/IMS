@@ -12,10 +12,10 @@
 import type { RegimePolicy } from '@/lib/domain/accounting/eu-vat-regime-policy'
 import type { StampedRegime, StoredEuVatRegimeBasis } from '@/lib/domain/accounting/eu-vat-regime-stamp'
 import {
-  applyEuVatTreatment, DESTINATION_LABEL, EU_VAT_TREATMENT_PAYLOAD_KEY, storedLineKindOf,
+  applyEuVatTreatment, DESTINATION_LABEL, EU_VAT_TREATMENT_PAYLOAD_KEY, predictedUntaxedTotal, storedLineKindOf,
   type EuVatTreatmentAccounts, type EuVatTreatmentRoute, type TreatablePayload,
 } from '@/lib/domain/accounting/eu-vat-treatment'
-import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { currencyMinorUnits, roundMoney, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 
 /** What the order stores about one of its lines, in the payload's line order. */
 export type StampedOrderLine = { wclcFeeKind: string | null; productId: string | null; taxRateId: string | null; taxForeign: unknown }
@@ -68,6 +68,24 @@ function percentText(lines: readonly StampedOrderLine[], orderRatePercent: strin
   const taxed = new Set(lines.filter((line) => !amount(line.taxForeign)?.isZero()).map((line) => line.taxRateId ?? ''))
   const rate = amount(orderRatePercent)
   return taxed.size === 1 && !taxed.has('') && rate !== null && rate.gt(0) ? ` ${Number(rate.times(100).toFixed(4))}%` : ''
+}
+
+/**
+ * ONE ROUNDING LINE PER DOCUMENT. The Xero connector sends a unit price at four places and posts its own rounding line for what that loses; the treatment posts one for what
+ * the document differs from the order. So a treated document that has passed the total check is carried at the four places sent, and its ONE rounding line is restated to cover
+ * both: the connector then finds nothing left to add. Returns null where a line is needed and no rounding account is set.
+ */
+const UNIT_PLACES = 4
+function atSentUnitPrices<P extends TreatablePayload>(payload: P, orderTotal: string, roundingAccount: string | null): { payload: P; roundingAdjustment: string | null } | null | 'unchanged' {
+  const sent = payload.lines.map((line) => roundQuantity(line.unitAmount, UNIT_PLACES).toNumber())
+  if (sent.every((unit, index) => unit === payload.lines[index]!.unitAmount)) return 'unchanged'
+  const lines = payload.lines.flatMap((line, index) => (line.noTaxKind === 'rounding-difference' ? [] : [{ ...line, unitAmount: sent[index]! }]))
+  const priced = predictedUntaxedTotal({ ...payload, lines })!
+  const difference = roundMoney(orderTotal, payload.currency).minus(priced)
+  if (difference.isZero()) return { payload: { ...payload, lines }, roundingAdjustment: null }
+  if (blank(roundingAccount)) return null
+  lines.push({ description: 'Rounding adjustment', quantity: 1, unitAmount: difference.toNumber(), accountCode: roundingAccount!.trim(), taxType: 'NONE', noTaxKind: 'rounding-difference' })
+  return { payload: { ...payload, lines }, roundingAdjustment: difference.toFixed(currencyMinorUnits(payload.currency)) }
 }
 
 /** The route the stored stamp and basis give, or why they give none. */
@@ -124,10 +142,15 @@ export function treatStampedOrderInvoice<P extends TreatablePayload>(args: Stamp
     if (blank(args.accounts.rounding) && apply('unset').ok) return notSet('rounding')
     return refused(treated.reason)
   }
+  // Outside the scheme and business routes the lines keep their tax, and the connector's own rounding is the only one there is.
+  const sent = route.kind === 'none' ? 'unchanged' : atSentUnitPrices(treated.payload, args.orderTotal, args.accounts.rounding)
+  if (sent === null) return notSet('rounding')
+  const document = sent === 'unchanged' ? treated.payload : sent.payload
+  const roundingAdjustment = sent === 'unchanged' ? treated.applied.roundingAdjustment : sent.roundingAdjustment
   return {
     kind: 'treated',
     payload: {
-      ...treated.payload,
+      ...document,
       // No `taxBinding`: it is what the importer compares a HELD WooCommerce invoice with before releasing it, and no other order's invoice is held.
       [EU_VAT_TREATMENT_PAYLOAD_KEY]: {
         applied: true,
@@ -137,7 +160,7 @@ export function treatStampedOrderInvoice<P extends TreatablePayload>(args: Stamp
         schemePostingTaxType: route.kind === 'scheme' ? route.schemePostingTaxType : null,
         vatAccount: route.kind === 'scheme' ? route.vatAccount : null,
         feesRecoded: treated.applied.feesRecoded,
-        roundingAdjustment: treated.applied.roundingAdjustment,
+        roundingAdjustment,
         regimePolicy: args.regimePolicy,
       },
     },

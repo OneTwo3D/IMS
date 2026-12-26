@@ -32,10 +32,19 @@ export async function stampScheme(tx: Prisma.TransactionClient, orderId: string,
   // The stamp decides again, from the same input: what it wrote must be what was compared with the quote.
   const compared = decision.kind === 'SCHEME' ? decision.regime : null
   if (outcome.stamp.regime !== compared) throw new RegimeDisagrees('stamp_differs', 'the scheme stamped on the new order is not the one compared with its quote')
+  await recordGiftCards(tx, orderId, quote)
   const fields = iossFieldsFromRegime(outcome.stamp.regime, shop.iossNumber)
   // An export with the duty paid is outside the EU scheme, so the stamp says no term; the sale was made delivered duty paid. Where nothing is shipped
   // (downloads only: the quote has no shipping) there is nothing to deliver.
   const paidExport = treatment.scheme === 'export' && treatment.deliveryTerms === 'DDP' && quote.shipping !== null
   const deliveryTerm = fields.deliveryTerm ?? (paidExport ? 'DDP' : null)
   await tx.salesOrder.update({ where: { id: orderId }, data: { iossNumber: fields.iossNumber, deliveryTerm } })
+}
+
+/** Which products of the order were sold as gift cards, kept in the stamp's basis: order lines carry no mark of it, and the invoice keeps those lines on No VAT. */
+async function recordGiftCards(tx: Prisma.TransactionClient, orderId: string, quote: CompleteQuote) {
+  const giftCardProductIds = [...new Set(quote.lines.flatMap((line) => (line.voucher ? [line.productId] : [])))]
+  if (giftCardProductIds.length === 0) return
+  const { euVatRegimeBasis } = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { euVatRegimeBasis: true } })
+  await tx.salesOrder.update({ where: { id: orderId }, data: { euVatRegimeBasis: { ...(euVatRegimeBasis as Prisma.JsonObject), giftCardProductIds } } })
 }

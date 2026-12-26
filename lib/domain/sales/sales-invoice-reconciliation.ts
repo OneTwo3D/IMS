@@ -171,6 +171,18 @@ export class SalesInvoiceNotQueuedError extends Error {
 }
 
 /**
+ * The invoice of a stamped order that did not come from WooCommerce needs its EU VAT treatment (lib/domain/sales/stamped-order-treatment.ts) and cannot be built with it. It is
+ * never queued without it. A subclass of the not-queued refusal, so every caller that refuses a declined invoice refuses this. `missing` names the setting where one is the cause.
+ */
+export class SalesInvoiceTreatmentRefusedError extends SalesInvoiceNotQueuedError {
+  constructor(reason: string, public readonly missing?: 'ioss' | 'ddp' | 'fee' | 'rounding') {
+    super(reason)
+    this.message = `The sales invoice of this order needs its EU VAT treatment and cannot be built with it: ${reason}. Nothing was saved.`
+    this.name = 'SalesInvoiceTreatmentRefusedError'
+  }
+}
+
+/**
  * The answer of an in-transaction invoice enqueue, turned into the decision the transaction needs: a queued row, a recorded shadow (the producer-side hold) and a
  * type that is not configured to post owe the ledger nothing; anything else (a refusal) throws so the order's transaction rolls back.
  */

@@ -13,7 +13,33 @@ import { quoted, rateCandidate, TEN_PERCENT_COUPON, type QuotedProduct, type Quo
 const SETTINGS: [string, string][] = [
   ['plugin_xero_enabled', 'true'], ['xero_sync_enabled', 'true'], ['xero_sync_sales_invoice', 'submitted'], ['xero_sales_account', '200'],
   ['xero_shipping_account', '260'], ['xero_discount_account', '210'], ['xero_eu_vat_ioss_account', '820'], ['xero_eu_vat_ddp_account', '821'],
+  ['xero_eu_fee_account', '232'], ['xero_rounding_difference_account', '860'],
 ]
+
+/**
+ * The stored Xero tax-rate list (a connected organisation and a list just checked): the zero-rated type a scheme order's invoice is posted on is proven
+ * against it before the invoice is queued. Returns what takes it away again.
+ */
+async function storedXeroList(db: Awaited<ReturnType<typeof checkoutShop>>['db']) {
+  const { replaceXeroTaxRateList } = await import('@/lib/connectors/xero/tax-rate-store')
+  const { TAX_RATE_DRIFT_LAST_CHECKED_SETTING } = await import('@/lib/connectors/xero/tax-rate-drift-sweeper')
+  const now = new Date()
+  const tenantId = 'tenant-cart-test'
+  const remove = async () => {
+    await db.xeroTaxRateList.deleteMany({})
+    await db.xeroTaxRate.deleteMany({})
+    await db.setting.deleteMany({ where: { key: TAX_RATE_DRIFT_LAST_CHECKED_SETTING } })
+    await db.accountingToken.deleteMany({ where: { tenantId } })
+  }
+  await remove()
+  await db.accountingToken.create({ data: { connector: 'xero', accessToken: 'test', expiresAt: new Date(now.getTime() + 3_600_000), tenantId } })
+  const type = (taxType: string, effectiveRate: string) => ({ taxType, name: taxType, status: 'ACTIVE' as const, reportTaxType: null, effectiveRate, displayTaxRate: effectiveRate, components: [], canApply: { assets: false, equity: false, expenses: false, liabilities: false, revenue: true } })
+  await db.$transaction(async (tx) => {
+    await replaceXeroTaxRateList(tx, { tenantId, fetchedAt: now, rows: [type('ZERORATEDOUTPUT', '0.000000'), type('OUTPUT2', '20.000000')] })
+    await tx.setting.create({ data: { key: TAX_RATE_DRIFT_LAST_CHECKED_SETTING, value: now.toISOString() } })
+  })
+  return remove
+}
 
 export async function completionShop() {
   const shop = await checkoutShop()
@@ -27,6 +53,7 @@ export async function completionShop() {
   shop.made.rates.push((await db.taxRate.create({ data: { name: `${shop.RUN} zero`, rate: '0', countryCode: 'gb', taxCategory: 'ZERO', accountingTaxType: 'ZERORATEDOUTPUT', usedFor: 'SALES' }, select: { id: true } })).id)
   const hadEur = await db.currency.findUnique({ where: { code: 'EUR' } })
   if (!hadEur) await db.currency.create({ data: { code: 'EUR', name: 'EUR', symbol: 'EUR' } })
+  const removeXeroList = await storedXeroList(db)
   const fx = await db.fxRate.create({ data: { fromCurrency: 'GBP', toCurrency: 'EUR', rate: 1.17, fetchedAt: new Date(), source: 'manual', manualOverride: true }, select: { id: true } })
   const customers: string[] = []
   let skus = 0
@@ -83,6 +110,7 @@ export async function completionShop() {
     await db.salesOrder.deleteMany({ where: { id: { in: orders } } })
     await shop.cleanUp()
     await db.customer.deleteMany({ where: { OR: [{ id: { in: customers } }, { email: { endsWith: `${shop.RUN.toLowerCase()}@example.test` } }] } })
+    await removeXeroList()
     await db.fxRate.deleteMany({ where: { id: fx.id } })
     if (!hadEur) await db.currency.deleteMany({ where: { code: 'EUR' } })
     await db.setting.deleteMany({ where: { key: { in: SETTINGS.map(([key]) => key) } } })

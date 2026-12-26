@@ -9,6 +9,7 @@ import { EU_VAT_TREATMENT_PAYLOAD_KEY, predictedUntaxedTotal } from '@/lib/domai
 import type { StoredEuVatRegimeBasis, StampedRegime } from '@/lib/domain/accounting/eu-vat-regime-stamp'
 import { retiredTaxCodesInPayload } from '@/lib/tax/retired-tax-code-guard'
 import { taxRateBindings } from '@/lib/tax/tax-code-fields'
+import { buildSalesInvoicePayload } from '@/lib/connectors/xero/invoices'
 
 const ACCOUNTS = { ioss: '820', ddp: '821', fee: '232', rounding: '860' }
 const POLICY = { mode: 'decide', cutIn: 'unset', ioss: '820', ddp: '821', fee: '232', rounding: '860', baseCurrency: 'GBP' }
@@ -219,7 +220,7 @@ test('a gift card recorded in the basis stays on No VAT on a scheme and on a bus
 test('every kind of payload the queue builds: no re-typed part keeps a rate binding, and the retired-code guard accepts it', async () => {
   const posted = { postedFromRateId: 'r19', postedFromRateBasis: 'sales_line' }
   const payload = {
-    currency: 'EUR', dateUnknown: true, _couponDiscountShape: true, orderTotal: 28.56, orderTotalRequired: true,
+    currency: 'EUR', dateUnknown: true, couponDiscountToAccount: true, orderTotal: 28.56, orderTotalRequired: true,
     lines: [{ ...goods, taxType: 'TAX001', ...posted, couponDiscountAmount: 0 }],
     shippingAmount: 5, shippingAccountCode: '260', shippingTaxType: 'TAX001', shippingPostedFromRateId: 'r19', shippingPostedFromRateBasis: 'plain',
     discountAmount: 1, discountAccountCode: '210', discountTaxType: 'TAX001', discountPostedFromRateId: 'r19', discountPostedFromRateBasis: 'plain',
@@ -228,10 +229,39 @@ test('every kind of payload the queue builds: no re-typed part keeps a rate bind
   const out = treated(treatStampedOrderInvoice(args({ payload })))
   assert.doesNotMatch(JSON.stringify(out), /[Rr]ate(Id|Basis)"/)
   assert.deepEqual(out.discountParts, [{ amount: 0.5, taxType: 'ZERORATEDOUTPUT' }, { amount: 0.5, taxType: 'ZERORATEDOUTPUT' }])
-  assert.deepEqual([out.dateUnknown, out._couponDiscountShape, out.orderTotal, out.orderTotalRequired, out.lines[0].couponDiscountAmount], [true, true, 28.56, true, 0])
+  assert.deepEqual([out.dateUnknown, out.couponDiscountToAccount, out.orderTotal, out.orderTotalRequired, out.lines[0].couponDiscountAmount], [true, true, 28.56, true, 0])
   assert.deepEqual(taxRateBindings(out), [])
   // Every code of the document a tax re-key could retire is gone: only Xero's built-in codes are left, which the guard never reads.
   const client = { $executeRaw: async () => 0, taxRate: { findMany: async () => [] }, setting: { findUnique: async () => ({ value: JSON.stringify({ TAX001: {} }) }) } }
   assert.deepEqual(await retiredTaxCodesInPayload(client, { type: 'SALES_INVOICE', payload: out }), [])
   assert.notDeepEqual(await retiredTaxCodesInPayload(client, { type: 'SALES_INVOICE', payload }), [], 'the guard does refuse the untreated document')
+})
+
+test('one rounding line: a unit price of six places is carried at the four Xero keeps, so the connector adds none of its own', () => {
+  // 300 units at 0.333333 is 99.9999 (100.00 at full precision) and 99.99 at four places; the order says 100.01. Two sources of difference, one line.
+  const payload = treated(treatStampedOrderInvoice(args({
+    stamp: stamp(null, null), basis: skip(true), orderTax: '0', orderTotal: '100.01',
+    payload: { invoiceNumber: 'INV-2', contactName: 'A', date: '2026-12-01', currency: 'GBP', orderTotal: 100.01, orderTotalRequired: true, lines: [{ ...goods, quantity: 300, unitAmount: 0.333333 }] },
+    lines: [{ ...goodsLine, taxForeign: '0' }],
+  })))
+  assert.equal(payload.lines[0].unitAmount, 0.3333)
+  const sent = buildSalesInvoicePayload(payload, 'AUTHORISED', 'contact', new Set(), 'GBP', '860', () => 0) as { LineItems: Array<{ Description: string; UnitAmount: number }> }
+  assert.deepEqual(sent.LineItems.filter((l) => l.Description === 'Rounding adjustment').map((l) => l.UnitAmount), [0.02])
+  assert.equal(sent.LineItems.length, 2)
+  assert.equal(payload[EU_VAT_TREATMENT_PAYLOAD_KEY].roundingAdjustment, '0.02')
+  // A large quantity loses more at four places than the treatment's own allowance for a difference: it is the price places, not a wrong document.
+  const large = treated(treatStampedOrderInvoice(args({
+    stamp: stamp(null, null), basis: skip(true), orderTax: '0', orderTotal: '333.33',
+    payload: { currency: 'GBP', lines: [{ ...goods, quantity: 1000, unitAmount: 0.333333 }] }, lines: [{ ...goodsLine, taxForeign: '0' }],
+  })))
+  assert.deepEqual(large.lines.map((l: any) => l.unitAmount), [0.3333, 0.03])
+})
+
+test('the coupon-discount shape of a treated document is sent on the zero-rated type and needs no second rounding line', () => {
+  const payload = treated(treatStampedOrderInvoice(args({
+    payload: { invoiceNumber: 'INV-3', contactName: 'A', date: '2026-12-01', currency: 'GBP', couponDiscountToAccount: true, discountAccountCode: '210', orderTotal: 24, lines: [{ ...goods, quantity: 2, unitAmount: 10, discountAmount: 2, couponDiscountAmount: 2 }] },
+    basis: schemeBasis('6.00'), orderTax: '6.00', orderTotal: '24.00', lines: [{ ...goodsLine, taxForeign: '6.00' }],
+  })))
+  const sent = buildSalesInvoicePayload(payload, 'AUTHORISED', 'contact', new Set(), 'GBP', '860', () => 0) as { LineItems: Array<{ Description: string; TaxType: string; AccountCode: string; UnitAmount: number }> }
+  assert.deepEqual(sent.LineItems.map((l) => [l.AccountCode, l.TaxType]), [['200', 'ZERORATEDOUTPUT'], ['820', 'NONE'], ['210', 'ZERORATEDOUTPUT']])
 })
