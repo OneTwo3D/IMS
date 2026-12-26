@@ -10,14 +10,28 @@ import { closeFromScanner, findShortRequest, saveComingLater, type ShortNoteInpu
 
 export const dynamic = 'force-dynamic'
 
+// A line keeps 4 decimals: a finer figure is refused, never rounded.
+const fourDecimals = (value: number) => toDecimal(value).decimalPlaces() <= 4
+const qtyMissingSchema = z.number().min(0).max(10_000_000).refine(fourDecimals)
+
 const bodySchema = z.object({
   requestId: z.uuid(),
-  // A line keeps 4 decimals: a finer figure is refused, never rounded.
-  qty: z.number().min(0.0001).max(10_000_000).refine((value) => toDecimal(value).decimalPlaces() <= 4),
+  qty: z.number().min(0.0001).max(10_000_000).refine(fourDecimals),
   resolution: z.enum(SHORT_RESOLUTIONS),
   // Plain text the database can hold as sent, so that a repeat compares equal: no NUL, no lone surrogate.
   note: z.string().trim().max(PO_SHORT_NOTE_MAX_LENGTH).refine((value) => !/[\u0000\p{Surrogate}]/u.test(value)).nullish(),
-}).transform((body): ShortNoteInput => ({ ...body, note: body.note || null }))
+  // What the scanner showed as closable. Read for a closing only, and required there.
+  qtyMissing: z.unknown().optional(),
+}).transform(({ qtyMissing, ...body }, ctx): ShortNoteInput => {
+  const input = { ...body, note: body.note || null }
+  if (input.resolution === 'COMING_LATER') return input
+  const shown = qtyMissingSchema.safeParse(qtyMissing)
+  if (!shown.success) {
+    ctx.addIssue({ code: 'custom', path: ['qtyMissing'], message: 'qtyMissing is required to close units' })
+    return z.NEVER
+  }
+  return { ...input, qtyMissing: shown.data }
+})
 
 /**
  * POST /pos/lines/:poLineId/short: what happens to the units of a line that are short. "Coming later" is a note and books nothing, so no
@@ -37,7 +51,9 @@ export const POST = mobileRoute<{ poLineId: string }, ShortNoteInput>(
     const { resolution } = input
     if (resolution !== 'COMING_LATER') {
       await requirePermission('purchasing.create')
-      const { poId, answer } = await closeFromScanner(poLineId, { ...input, resolution }, ctx.session.user.id)
+      // The schema has required it for a closing.
+      const closing = { ...input, resolution, qtyMissing: input.qtyMissing! }
+      const { poId, answer } = await closeFromScanner(poLineId, closing, ctx.session.user.id)
       revalidatePath('/purchase-orders')
       revalidatePath(`/purchase-orders/${poId}`)
       return answer

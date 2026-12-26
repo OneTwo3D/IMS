@@ -22,7 +22,7 @@ Every error has the body `{ "error": { "code": "...", "message": "..." } }`. A b
 | 403 | `pin_required`, `forbidden` | Sign in with the PIN; or the role may not do this |
 | 404 | `not_found` | No such thing, or the API is off |
 | 409 | `conflict` | The `requestId` was already used for a different request; or the barcode belongs to another product |
-| 409 | `changed` | `POST /pos/lines/:poLineId/short`: the short quantity is another one now (for a closing: more was asked than is still missing); fetch `GET /pos/incomplete` again. Nothing was done |
+| 409 | `changed` | `POST /pos/lines/:poLineId/short`: the short quantity is another one now (for a closing: `qtyMissing` is another figure now, or more was asked than is missing); fetch `GET /pos/incomplete` again. Nothing was done |
 | 409 | `changed` | Parcel writes: what was shown is no longer so; fetch `GET /parcel` again. Nothing was done, unless the answer carries `saved: true`: then this `requestId`'s line save was applied earlier and the figure has changed since |
 | 409 | `pin_not_required` | PIN sign-in on a scanner that does not ask for one |
 | 422 | `already_in_stock` | `POST /returns` only: units are already booked back into stock (by a refund, or by an arrival into another warehouse). Nothing was booked |
@@ -42,7 +42,7 @@ A repeated move, write-off, receipt or stock change also finishes the follow-up 
 
 A repeated `POST /transfers/:id/receive` must name the same transfer, lines and quantities (the order of the lines is free). It answers success whatever the transfer's status, the destination or the role are by then, also for the receipt that completed the transfer; `complete` is the state of the transfer now, so it may be `true` where the first answer was `false`. It finishes the follow-up work (allocating backorders, queuing the store stock sync) except while the API is switched off.
 
-A repeated `POST /pos/lines/:poLineId/short` must name the same line, `qty`, `resolution` and `note` (an empty note and no note are the same). It answers success also after the quantity has changed or the note has been replaced, and writes nothing. A repeated closing (`SUPPLIER_REFUND`, `WRITTEN_OFF`) gives the first answer again, with the same `closing`; only `closing.undone` is `true` once the closing has been undone on the order page. A closing made on the order page is never a repeat of a scanner request.
+A repeated `POST /pos/lines/:poLineId/short` must name the same line, `qty`, `resolution` and `note` (an empty note and no note are the same). It answers success also after the quantity has changed or the note has been replaced, and writes nothing. `qtyMissing` is not compared. A repeated closing (`SUPPLIER_REFUND`, `WRITTEN_OFF`) gives the first answer again, with the same `closing`; only `closing.undone` is `true` once the closing has been undone on the order page. A closing made on the order page is never a repeat of a scanner request.
 
 A repeated `POST /supplier-returns` must name the same `poLineId`, `warehouseId`, `qty`, `outcome`, `reasonId` and `note` (an empty note and no note are the same); it answers the first `reference`, also when the order has ended since, and queues the store stock sync again (and releases reservations left uncovered) unless writes are refused just then. The reason may have been renamed or set inactive since.
 
@@ -84,7 +84,7 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 | `GET /transfers/:id` | | `TransferForReceipt` |
 | `POST /transfers/:id/receive` | `{ requestId, lines: [{ lineId, qty }] }` | `{ requestId, complete: boolean }` |
 | `GET /pos/incomplete` | | `{ items: ShortLine[] }`, see [Incomplete orders](#incomplete-orders) |
-| `POST /pos/lines/:poLineId/short` | `{ requestId, qty, resolution, note? }` | `{ requestId, closing? }`, see [Incomplete orders](#incomplete-orders) |
+| `POST /pos/lines/:poLineId/short` | `{ requestId, qty, resolution, qtyMissing?, note? }` | `{ requestId, closing? }`, see [Incomplete orders](#incomplete-orders) |
 | `GET /supplier-returns/sources?productId=&warehouseId=` | | `{ items: SupplierReturnSource[] }`, see [Returning to the supplier](#returning-to-the-supplier) |
 | `POST /supplier-returns` | `{ requestId, poLineId, warehouseId, qty, outcome, reasonId, note? }` | `{ requestId, reference }` |
 | `POST /adjustments` | `{ requestId, productId, warehouseId, fromQty, toQty, reasonId }` | `{ requestId, qty, replayed }`, see [Changing a product's stock](#changing-a-products-stock) |
@@ -140,7 +140,7 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 
 ### What can be done with a short line
 
-`POST /pos/lines/:poLineId/short` takes `requestId`, `qty` (at least 0.0001, at most 4 decimals), `resolution`, and an optional `note` (plain text, at most 500 characters after trimming; empty or `null` means none). Anything else is `400 invalid`. No answer or refusal carries a cost or price.
+`POST /pos/lines/:poLineId/short` takes `requestId`, `qty` (at least 0.0001, at most 4 decimals), `resolution`, `qtyMissing` (closings only, below), and an optional `note` (plain text, at most 500 characters after trimming; empty or `null` means none). Anything else is `400 invalid`. No answer or refusal carries a cost or price.
 
 | `resolution` | What it does | Needs | Answer |
 |---|---|---|---|
@@ -151,7 +151,7 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 Request and answer:
 
 ```json
-{ "requestId": "7b0f9a4e-5c2d-4a1b-9e57-0f4f3c2a1d10", "qty": 2, "resolution": "SUPPLIER_REFUND", "note": "Box was short" }
+{ "requestId": "7b0f9a4e-5c2d-4a1b-9e57-0f4f3c2a1d10", "resolution": "SUPPLIER_REFUND", "qty": 2, "qtyMissing": 4, "note": "Box was short" }
 ```
 
 ```json
@@ -170,6 +170,7 @@ Request and answer:
 **Closing units** (`SUPPLIER_REFUND`, `WRITTEN_OFF`) is the order page's **Close missing units**: see [Close missing units of one line](../help-docs/purchasing.md).
 
 - `qty` may be part of what is missing. What can be closed is `qtyShort` less `qtyAwaitingReplacement`: a replacement the supplier owes cannot be closed. More than that is `409 changed`.
+- `qtyMissing` is required (`400 invalid` without it): the closable quantity the screen showed when the person chose, that is `qtyShort - qtyAwaitingReplacement` of that line from `GET /pos/incomplete`. Work it out in decimals, or round the result to 4 places: both fields have at most 4, so the difference is exact, and a number with more decimals is `400`. If the line now has another closable quantity (someone closed or received some), the answer is `409 changed` and nothing is done: fetch the list again. This stops the same units being closed twice, by two people or by a second send under a new `requestId`. It is not compared on a repeat: the same `requestId` still gets the first answer. `COMING_LATER` does not need it and ignores it.
 - In the answer, `qty` and `billedQty` are decimal strings. `billedQty` is how many of the closed units the supplier had billed; units it had not billed are closed first. `creditNoteDrafted` says whether a draft supplier credit note was made when the units were closed. With `SUPPLIER_REFUND`, `billedQty` above 0 and `creditNoteDrafted: false`, the order page shows the units as waiting for a credit note.
 - The scanner cannot ask, as the page does, whether a credit note already on the order is for these units. So while the order has a supplier credit note entered by hand and linked to no closed units, a refund is saved **without** a draft (`creditNoteDrafted: false`; a person links or drafts it on the order page), and a write-off of billed units is `422 refused` (close them on the page). No draft is made either when the bill's credit notes already cover it.
 - When nothing more is missing on the order it becomes Received. A line with nothing left to come is no longer in `GET /pos/incomplete`.
@@ -180,7 +181,7 @@ Request and answer:
 | 200 | | saved, or the same request repeated |
 | 401 / 403 | `unauthorized` / `pin_required`, `forbidden` | no device token; no PIN sign-in or the role may not do this |
 | 404 | `not_found` | unknown line |
-| 409 | `changed` | more than is still missing (also when someone else closed or received the units a moment before) |
+| 409 | `changed` | `qtyMissing` is not what can be closed now, or `qty` is more than that (someone else closed or received units a moment before) |
 | 409 | `conflict` | the `requestId` was used for something else |
 | 422 | `refused` | the order is not a partly received goods order (also one that has become Received); no usable write-off reason; destination run by a 3PL or not active; a live ASN on the order, or warehouse stock not yet booked into it; a bill of the line is being deleted; the write-off journal cannot be queued; a supplier credit note on the order stops a write-off |
 | 500 | `server_error` | nothing, or everything, was saved: repeat with the same `requestId` |

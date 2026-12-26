@@ -66,14 +66,14 @@ test('scanners closing missing units at the same time as other writes', SKIP, as
     return [await ra!, await rb!]
   }
 
-  async function seed() {
+  async function seed(received = 8) {
     const po = await f.mkOrder()
-    await f.receive(po, 8)
+    await f.receive(po, received)
     await f.bill(po, 10)
     return po
   }
-  const close = (po: ShortOrder, token: string, qty = 2, requestId: string = randomUUID()) =>
-    call(short.POST, token, { body: { requestId, qty, resolution: 'WRITTEN_OFF' }, params: { poLineId: po.lineId } })
+  const close = (po: ShortOrder, token: string, qty = 2, requestId: string = randomUUID(), qtyMissing = 2, resolution = 'WRITTEN_OFF') =>
+    call(short.POST, token, { body: { requestId, qty, qtyMissing, resolution }, params: { poLineId: po.lineId } })
   const take = (po: ShortOrder) => call(receive.POST, first.token, { body: { requestId: randomUUID(), lines: [{ poLineId: po.lineId, qty: 2 }] }, params: { id: po.id } })
   const count = (po: ShortOrder) => db.purchaseOrderLineShortClosing.count({ where: { poLineId: po.lineId } })
 
@@ -87,6 +87,17 @@ test('scanners closing missing units at the same time as other writes', SKIP, as
       assert.equal(await count(po), 1)
       assert.equal((await f.journals(po)).length, 1)
       assert.equal((await f.lineFacts(po)).closed, qty)
+    }
+  })
+
+  await t.test('two scanners closing the same 2 of 4 missing at once: closed once', async () => {
+    for (const resolution of ['WRITTEN_OFF', 'SUPPLIER_REFUND']) {
+      const po = await seed(6)
+      const [a, b] = await race(po, () => close(po, first.token, 2, randomUUID(), 4, resolution), () => close(po, second.token, 2, randomUUID(), 4, resolution))
+      assert.equal(a.status, 200, JSON.stringify(a.body))
+      assert.deepEqual([b.status, b.body.error?.code], [409, 'changed'], JSON.stringify(b.body))
+      assert.deepEqual([await count(po), (await f.journals(po)).length, (await f.drafts(po)).length], resolution === 'WRITTEN_OFF' ? [1, 1, 0] : [1, 0, 1], resolution)
+      assert.equal((await f.lineFacts(po)).closed, 2)
     }
   })
 

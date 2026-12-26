@@ -38,7 +38,7 @@ import {
   requirePoLineLandedQty,
   resolvePoLineShortClosingBilledQty,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
-import { roundMoney, roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import {
   CONTRIBUTING_LANDED_COST_LINK_WHERE,
   chartOrThrow,
@@ -51,7 +51,7 @@ import { linkedFreightOrderIds, receiveCompletedFreightForGoodsOrders } from '@/
 import { assertNoLiveAsnForRetirement, PoLiveAsnRefusedError, settleCloseShortRevaluation } from '@/lib/domain/purchasing/po-close-short'
 import { postPoShortWriteOffJournalTx, postPoShortWriteOffUndoJournalTx } from '@/lib/domain/purchasing/po-short-write-off-journal'
 import { PoShortClosingRefusal } from '@/lib/domain/purchasing/po-short-closing-refusal'
-import { linkExistingCreditNote, postedNoteTransitWarning, readLinkablePieces } from '@/lib/domain/purchasing/po-short-credit-link'
+import { linkExistingCreditNote, postedNoteTransitWarning, readLinkablePieces, shortCreditGross } from '@/lib/domain/purchasing/po-short-credit-link'
 import { readPoShortWriteOffReason } from '@/lib/domain/purchasing/po-short-write-off-setup'
 import { isShortClosingCredit, SHORT_CLOSING_CREDIT_SELECT } from '@/lib/domain/purchasing/short-closing-credit'
 import { billCreditRate, billIsFxManaged } from '@/lib/domain/purchasing/purchase-bill-fx'
@@ -327,10 +327,8 @@ export function shortCreditAmount(
   netForeign: Decimal,
   currency: string,
 ): { gross: Decimal; amount: Decimal | null } {
-  const subtotal = toDecimal(bill.subtotalForeign)
   const ceiling = toDecimal(supplierCreditCeilingForeign(bill, currency))
-  // Net grossed up as the supplier's return credit is.
-  const gross = subtotal.gt(0) ? roundMoney(netForeign.mul(ceiling).div(subtotal), currency) : toDecimal(0)
+  const gross = shortCreditGross(bill, netForeign, currency)
   const room = ceiling.sub(bill.supplierCreditNotes.reduce((sum, note) => sum.add(toDecimal(note.amountForeign)), toDecimal(0)))
   if (gross.gt(room.add('0.01'))) return { gross, amount: null }
   return { gross, amount: gross.gt(room) ? room : gross }
@@ -363,11 +361,13 @@ async function unlinkedCreditNoteLabels(tx: Prisma.TransactionClient, poId: stri
  */
 export function closingDraftedCredit(closing: {
   resolution: PoShortResolutionValue
-  bills: ReadonlyArray<{ netForeign: DecimalInput }>
+  currency: string
+  bills: ReadonlyArray<{ netForeign: DecimalInput; purchaseInvoice: Parameters<typeof shortCreditGross>[0] | null }>
   warnings: readonly string[]
 }): boolean {
   if (closing.resolution !== 'SUPPLIER_REFUND' || closing.warnings.some((warning) => warning.includes(NO_DRAFT_WITHOUT_A_PERSON))) return false
-  const withValue = closing.bills.filter((piece) => toDecimal(piece.netForeign).gt(0)).length
+  // As draftShortCredits decides: a value that rounds to nothing is not drafted, and says nothing.
+  const withValue = closing.bills.filter((piece) => piece.purchaseInvoice && shortCreditGross(piece.purchaseInvoice, piece.netForeign, closing.currency).gt(0)).length
   return withValue > closing.warnings.filter((warning) => warning.includes(NO_ROOM_PHRASE)).length
 }
 

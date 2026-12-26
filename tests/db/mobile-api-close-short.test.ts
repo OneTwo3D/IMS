@@ -37,7 +37,9 @@ test('scanner API: closing missing units', { skip }, async (t) => {
   const noPin = await mkDevice({ role: 'ADMIN', requirePin: false })
 
   type Body = Record<string, unknown>
-  const body = (resolution: string, qty = 2, extra: Body = {}) => ({ requestId: randomUUID(), qty, resolution, ...extra })
+  // `qtyMissing` is what the scanner showed: 2 on the usual order.
+  const body = (resolution: string, qty = 2, extra: Body = {}) =>
+    ({ requestId: randomUUID(), qty, resolution, ...(resolution === 'COMING_LATER' ? {} : { qtyMissing: 2 }), ...extra })
   const post = (lineId: string, payload: Body, token = admin.token) => call(short.POST, token, { body: payload, params: { poLineId: lineId } })
   const error = (res: { status: number; body: any }) => [res.status, res.body.error?.code]
   const listed = async (po: ShortOrder) => ((await call(incomplete.GET, admin.token)).body.items as any[]).filter((item) => item.poId === po.id)
@@ -151,7 +153,7 @@ test('scanner API: closing missing units', { skip }, async (t) => {
     assert.deepEqual([first.status, first.body.closing.billedQty, first.body.closing.creditNoteDrafted], [200, '1', false], JSON.stringify(first.body))
     assert.equal(await f.status(po), 'PARTIALLY_RECEIVED')
     assert.equal((await listed(po))[0].qtyShort, '1')
-    assert.equal((await post(po.lineId, body('WRITTEN_OFF', 1))).status, 200)
+    assert.equal((await post(po.lineId, body('WRITTEN_OFF', 1, { qtyMissing: 1 }))).status, 200)
     assert.equal(await f.status(po), 'RECEIVED')
     assert.deepEqual((await f.journals(po)).map((j) => [j.debit, j.credit, j.amount]), [[ACCOUNTS.writeOff, ACCOUNTS.transit, 10], [ACCOUNTS.writeOff, ACCOUNTS.transit, 10]])
     assert.deepEqual([await f.sit(po), await f.grir(po)], [0, 0])
@@ -234,10 +236,10 @@ test('scanner API: closing missing units', { skip }, async (t) => {
     const po = await seed()
     const note = body('COMING_LATER')
     assert.equal((await post(po.lineId, note)).status, 200)
-    assert.deepEqual(error(await post(po.lineId, { ...note, resolution: 'WRITTEN_OFF' })), [409, 'conflict'])
+    assert.deepEqual(error(await post(po.lineId, { ...note, resolution: 'WRITTEN_OFF', qtyMissing: 2 })), [409, 'conflict'])
     const onPage = await f.close(po, { qty: 1 })
     const page = await db.purchaseOrderLineShortClosing.findUniqueOrThrow({ where: { id: onPage.closingId } })
-    assert.deepEqual(error(await post(po.lineId, { requestId: page.requestId, qty: 1, resolution: 'WRITTEN_OFF' })), [409, 'conflict'], 'a closing made on the page')
+    assert.deepEqual(error(await post(po.lineId, { requestId: page.requestId, qty: 1, resolution: 'WRITTEN_OFF', qtyMissing: 1 })), [409, 'conflict'], 'a closing made on the page')
     assert.deepEqual(error(await post(po.lineId, { requestId: page.requestId, qty: 1, resolution: 'COMING_LATER' })), [409, 'conflict'])
     assert.equal((await closings(po)).length, 1)
   })
@@ -282,17 +284,85 @@ test('scanner API: closing missing units', { skip }, async (t) => {
     // The draft of an earlier closing is linked to its units, so it holds nothing back.
     const po = await seed()
     for (let i = 0; i < 2; i++) {
-      const closed = await post(po.lineId, body('SUPPLIER_REFUND', 1))
+      const closed = await post(po.lineId, body('SUPPLIER_REFUND', 1, { qtyMissing: 2 - i }))
       assert.deepEqual([closed.status, closed.body.closing.creditNoteDrafted], [200, true], JSON.stringify(closed.body))
     }
     assert.equal((await f.drafts(po)).length, 2)
   })
 
+  await t.test('qtyMissing: required to close, and a part of a line is not closed twice', async () => {
+    const po = await f.mkOrder()
+    await f.receive(po, 6)
+    await f.bill(po, 10)
+    const shown = async () => {
+      const [item] = await listed(po)
+      return Number(item.qtyShort) - Number(item.qtyAwaitingReplacement)
+    }
+    assert.equal(await shown(), 4)
+    for (const resolution of ['SUPPLIER_REFUND', 'WRITTEN_OFF']) {
+      for (const qtyMissing of [undefined, null, '4', -1, 4.00001]) {
+        const res = await post(po.lineId, { requestId: randomUUID(), qty: 2, resolution, qtyMissing })
+        assert.deepEqual(error(res), [400, 'invalid'], `${resolution} ${qtyMissing}`)
+      }
+    }
+    assert.equal((await closings(po)).length, 0)
+    // Not needed, and not read, for "coming later".
+    assert.equal((await post(po.lineId, { requestId: randomUUID(), qty: 4, resolution: 'COMING_LATER', qtyMissing: 'x' })).status, 200)
+
+    for (const resolution of ['WRITTEN_OFF', 'SUPPLIER_REFUND']) {
+      const line = await f.mkOrder()
+      await f.receive(line, 6)
+      await f.bill(line, 10)
+      const payload = body(resolution, 2, { qtyMissing: 4 })
+      const first = await post(line.lineId, payload)
+      assert.equal(first.status, 200, JSON.stringify(first.body))
+      // A second manager, or the same app under a new id, still showing 4.
+      const second = await post(line.lineId, body(resolution, 2, { qtyMissing: 4 }), manager.token)
+      assert.deepEqual(error(second), [409, 'changed'], JSON.stringify(second.body))
+      assert.deepEqual([(await closings(line)).length, (await f.journals(line)).length, (await f.drafts(line)).length],
+        resolution === 'WRITTEN_OFF' ? [1, 1, 0] : [1, 0, 1], resolution)
+      // The same id still gets the first answer, whatever figure it names now.
+      for (const qtyMissing of [4, 2, 0]) {
+        const again = await post(line.lineId, { ...payload, qtyMissing })
+        assert.deepEqual([again.status, again.body], [200, first.body], String(qtyMissing))
+      }
+    }
+  })
+
+  await t.test('qtyMissing leaves an owed replacement out, to the fourth decimal', async () => {
+    const po = await f.mkOrder()
+    await f.receive(po, 7.6543)
+    await f.giveBack(po, 1.1111, 'REPLACEMENT')
+    const [item] = await listed(po)
+    assert.deepEqual([item.qtyShort, item.qtyAwaitingReplacement], ['3.4568', '1.1111'])
+    for (const qtyMissing of [3.4568, 2.3455, 2.3459]) {
+      const res = await post(po.lineId, body('SUPPLIER_REFUND', 1, { qtyMissing }))
+      assert.deepEqual(error(res), [409, 'changed'], String(qtyMissing))
+    }
+    assert.equal((await closings(po)).length, 0)
+    const res = await post(po.lineId, body('SUPPLIER_REFUND', 2.3457, { qtyMissing: 2.3457 }))
+    assert.deepEqual([res.status, res.body.closing?.qty], [200, '2.3457'], JSON.stringify(res.body))
+  })
+
+  await t.test('a value that rounds to nothing drafts no note, and the answer says so', async () => {
+    const po = await f.mkOrder({ unit: 0.002 })
+    await f.receive(po, 8)
+    await f.bill(po, 10)
+    const payload = body('SUPPLIER_REFUND')
+    const res = await post(po.lineId, payload)
+    assert.deepEqual([res.status, res.body.closing?.billedQty, res.body.closing?.creditNoteDrafted], [200, '2', false], JSON.stringify(res.body))
+    assert.deepEqual(await f.drafts(po), [])
+    assert.deepEqual((await post(po.lineId, payload)).body, res.body)
+  })
+
   await t.test('whether closing drafted a note, from what the closing keeps', () => {
     const noRoom = 'Bill INV-1 has no room left for a supplier credit of 20.00 GBP (its credit notes already cover it), so no credit note was drafted for it.'
     const of = (nets: number[], warnings: string[], resolution: 'SUPPLIER_REFUND' | 'WRITTEN_OFF' = 'SUPPLIER_REFUND') =>
-      closingDraftedCredit({ resolution, bills: nets.map((netForeign) => ({ netForeign })), warnings })
-    assert.deepEqual([of([20], []), of([20, 10], [noRoom]), of([20], [noRoom]), of([0], []), of([], []), of([20], [], 'WRITTEN_OFF')],
-      [true, true, false, false, false, false])
+      closingDraftedCredit({
+        resolution, currency: 'GBP', warnings,
+        bills: nets.map((netForeign) => ({ netForeign, purchaseInvoice: { subtotalForeign: 100, taxForeign: 20, totalForeign: 120, lines: [] } as never })),
+      })
+    assert.deepEqual([of([20], []), of([20, 10], [noRoom]), of([20], [noRoom]), of([0], []), of([], []), of([20], [], 'WRITTEN_OFF'), of([0.004], []), of([0.005], [])],
+      [true, true, false, false, false, false, false, true])
   })
 })

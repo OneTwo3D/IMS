@@ -27,7 +27,14 @@ import { MobileApiError } from '@/lib/mobile/route'
  * (lib/domain/purchasing/po-line-short-closing.ts). Permission is the caller's.
  */
 
-export type ShortNoteInput = { requestId: string; qty: number; resolution: ShortResolution; note: string | null }
+export type ShortNoteInput = {
+  requestId: string
+  qty: number
+  resolution: ShortResolution
+  note: string | null
+  /** A closing only: what the scanner showed as closable. Not part of what a repeat must match. */
+  qtyMissing?: number
+}
 
 const DESTINATION_EXTERNAL =
   'This purchase order goes to a warehouse run by an external warehouse system, so it is not handled on the scanner.'
@@ -217,7 +224,8 @@ async function closingAnswer(requestId: string) {
     where: { requestId },
     select: {
       id: true, poLineId: true, resolution: true, qty: true, billedQty: true, note: true, source: true, undoneAt: true, warnings: true,
-      bills: { select: { netForeign: true } },
+      bills: { select: { netForeign: true, purchaseInvoice: { include: { lines: true } } } },
+      poLine: { select: { po: { select: { currency: true } } } },
     },
   })
   if (!row) return null
@@ -228,7 +236,7 @@ async function closingAnswer(requestId: string) {
       resolution: row.resolution,
       qty: row.qty.toString(),
       billedQty: row.billedQty.toString(),
-      creditNoteDrafted: closingDraftedCredit(row),
+      creditNoteDrafted: closingDraftedCredit({ ...row, currency: row.poLine.po.currency }),
       undone: row.undoneAt !== null,
     },
   }
@@ -269,7 +277,7 @@ async function assertScannerDestination(tx: Prisma.TransactionClient, poId: stri
 /** Closes missing units as a supplier refund or as written off. Permission is the caller's. */
 export async function closeFromScanner(
   poLineId: string,
-  input: ShortNoteInput & { resolution: Exclude<ShortResolution, 'COMING_LATER'> },
+  input: ShortNoteInput & { resolution: Exclude<ShortResolution, 'COMING_LATER'>; qtyMissing: number },
   userId: string,
 ): Promise<{ poId: string; answer: ShortAnswer }> {
   let poId: string
@@ -280,6 +288,8 @@ export async function closeFromScanner(
       qty: input.qty,
       resolution: input.resolution,
       note: input.note,
+      // Closing part of a line twice over, by two people or by a repeat under a new id, finds another figure here.
+      expectedMissing: input.qtyMissing,
       source: 'SCANNER',
       userId,
       chart: await tryReadLandedCostChartBeforeTx(),
