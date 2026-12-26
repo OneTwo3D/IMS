@@ -104,7 +104,7 @@ function random(seed: number) {
 async function history(seed: number) {
   const r = random(seed)
   const money = [{}, { vat: 0.2 }, { currency: 'EUR', fx: 1.25 }][r.int(0, 2)]!
-  const vat = 'vat' in money ? money.vat : 0
+  const vat = 'vat' in money ? money.vat! : 0
   const steps: string[] = []
   try {
     await withCaseRefunds({ ...one, ...money }, async (w) => {
