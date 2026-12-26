@@ -29,7 +29,7 @@ export async function mobileFixtures() {
   }
   await setSwitch(true)
 
-  const mkDevice = async (options: { role?: 'ADMIN' | 'WAREHOUSE' | 'FINANCE'; requirePin?: boolean; suffix?: string } = {}) => {
+  const mkDevice = async (options: { role?: 'ADMIN' | 'MANAGER' | 'WAREHOUSE' | 'FINANCE'; requirePin?: boolean; suffix?: string } = {}) => {
     const user = await db.user.create({
       data: { email: `${run}-${randomUUID().slice(0, 8)}@example.test`, name: `Scanner ${options.suffix ?? ''}`.trim(), passwordHash: 'x', role: options.role ?? 'ADMIN' },
     })
