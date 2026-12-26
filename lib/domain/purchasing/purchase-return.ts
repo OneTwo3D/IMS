@@ -7,9 +7,8 @@ import { logActivity } from '@/lib/activity-log'
 import { businessDateYmd } from '@/lib/business-date'
 import { cogsEntryDataFromConsumed, consumeFifoLayersStrict, getPoLineAttributableLayerQty } from '@/lib/cost-layers'
 import { assertNoPendingDeletion } from '@/lib/domain/accounting/document-delete-pending'
-import { postingIsOwed, reportPostingNotQueued, type EnqueueOutcomeLike } from '@/lib/domain/accounting/enqueue-outcome'
+import { type EnqueueOutcomeLike } from '@/lib/domain/accounting/enqueue-outcome'
 import { loadGrirPoValuation, recordGrirSupplierReturn, returnGoodsValueByLine } from '@/lib/domain/accounting/grir-subledger-movement'
-import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { recordTransitSubledgerMovement } from '@/lib/domain/accounting/transit-subledger-movement'
 import {
   loadPurchaseOrderLineLandedQty,
@@ -22,14 +21,13 @@ import { buildStockMovementValueFieldsFromConsumed } from '@/lib/domain/inventor
 import { addMoney, multiplyMoney, roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import { creditedUnitsOfLine, orderCreditUnits, parseReturnedUnits } from '@/lib/domain/purchasing/credited-units'
 import { isShortClosingCredit, SHORT_CLOSING_CREDIT_SELECT } from '@/lib/domain/purchasing/short-closing-credit'
-import { returnCreditCheckNotice } from '@/lib/domain/purchasing/return-credit-notice'
+import { keepPendingReturnReport, pendingReturnReport, RETURN_JOURNAL_REMEDY, writePendingReturnReports } from '@/lib/domain/purchasing/return-reports'
 import { supplierCreditCeilingForeign } from '@/lib/domain/purchasing/supplier-credit-cap'
 import {
   billCreditRate,
   NO_BILL_FX_RECONCILE,
   purchaseFxOrderHasHistory,
   reconcilePurchaseBillFx,
-  reportPurchaseFxVarianceNotQueued,
   type PurchaseBillFxReconcileResult,
 } from '@/lib/domain/purchasing/purchase-bill-fx'
 import { computePurchaseOrderOverBilling, type PurchaseOrderOverBillingSummary } from '@/lib/domain/purchasing/purchasing-reversal-alerts'
@@ -615,6 +613,9 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
       // `accountingSettings.inventoryAccount`, so the row goes through that chart's connector.
       chartConnector: accountingSettings.connector,
       reportOutcome: (outcome) => { returnPostingOutcome.outcome = outcome },
+      // The return commits whatever this answers, so a refusal is owed: the inbox row commits with it.
+      recordRefusalAsOutstanding: true,
+      refusalRemedyOverride: RETURN_JOURNAL_REMEDY,
     })
     // 6oyu.4 (khdw): a supplier return reverses received stock DR transit / CR
     // inventory → DEBITS the transit clearing account (+amount). Record the transit
@@ -635,6 +636,15 @@ export async function returnPurchaseOrderInTx(tx: Prisma.TransactionClient, inpu
   const billFx = await purchaseFxOrderHasHistory(tx, id)
     ? await reconcilePurchaseBillFx(tx, { poId: id, connector: accountingSettings.connector, syncEnabled: accountingSettings.syncEnabled, at: new Date() })
     : NO_BILL_FX_RECONCILE
+  // What is still to be said once this commits, kept with the return so that a repeat can say it if this process dies.
+  await keepPendingReturnReport(tx, purchaseReturn.id, pendingReturnReport({
+    userId: input.userId,
+    po: { id, reference: po.reference, currency: po.currency },
+    chartConnector: accountingSettings.connector,
+    credit,
+    billFx,
+    journalOutcome: returnPostingOutcome.outcome,
+  }))
   return {
     purchaseReturnId: purchaseReturn.id,
     returnRef,
@@ -687,107 +697,18 @@ export async function repeatPurchaseReturnStockFollowUps(client: Pick<Prisma.Tra
   }
 }
 
-/** What finance must be told after the commit about the bills a return (or its conversion to a credit) leaves over-billed. */
-export async function logReturnCreditWarnings(po: { id: string; reference: string; currency: string }, booked: ReturnCreditResult): Promise<void> {
-  const id = po.id
-  const { overBilling, creditNote, suppressedReturnCredit } = booked
-  // audit-C4: returns reverse stock/cost but never touch supplier bills. When a
-  // line is now billed beyond what is kept, flag the over-billed bill(s) so
-  // finance can raise a supplier credit. Computed inside the tx above; logging
-  // is isolated so a log failure can't fail the already-committed return.
-  try {
-    if (overBilling.hasInvoices && overBilling.hasOverBilling) {
-      await logActivity({
-        entityType: 'PURCHASE_ORDER',
-        entityId: id,
-        action: 'return_overbilled_bill',
-        tag: 'purchase',
-        level: creditNote ? 'INFO' : 'WARNING',
-        description: creditNote
-          ? withLedgerCheck(`Return on PO ${po.reference} leaves ${overBilling.totalOverBilledQty} returned unit(s) still billed — a DRAFT supplier credit note of ${po.currency} ${creditNote.amountForeign.toFixed(2)} was created for review. Post it to credit the supplier bill.`)
-          : booked.earlierCreditCounted
-            ? withLedgerCheck(`Return on PO ${po.reference} leaves ${overBilling.totalOverBilledQty} returned unit(s) still billed. Check the supplier credit notes before raising a credit by hand: an earlier return credit does not say which units it covers and may already pay for these.`)
-            : `Return on PO ${po.reference} leaves ${overBilling.totalOverBilledQty} returned unit(s) still billed — ${overBilling.totalOverBilledValueBase} over-billed (base currency) across ${overBilling.bills.length} bill(s). Raise a supplier credit.`,
-        metadata: {
-          reference: po.reference,
-          totalOverBilledQty: overBilling.totalOverBilledQty,
-          totalOverBilledValueBase: overBilling.totalOverBilledValueBase,
-          overBilledLines: overBilling.lines,
-          bills: overBilling.bills,
-          ...(creditNote ? { draftCreditNoteId: creditNote.id, draftCreditNoteAmountForeign: creditNote.amountForeign, currency: po.currency } : {}),
-        },
-      })
-    }
-
-    // audit-rz6e: the over-billing warrants more return credit than could be
-    // auto-created because existing (e.g. manual) credit notes already consumed
-    // the bill's creditable capacity. Surface the CUMULATIVE outstanding amount
-    // (for the current return state) so finance raises it manually instead of
-    // it silently vanishing — treat the latest warning as the running figure,
-    // not additive across repeated returns. Threshold at 1 cent so sub-cent
-    // rounding noise can't warn (and the toFixed(2) figure is meaningful).
-    const checkNote = returnCreditCheckNotice(booked)
-    if (checkNote) {
-      await logActivity({
-        entityType: 'PURCHASE_ORDER',
-        entityId: id,
-        action: booked.handEnteredCredit ? 'return_credit_check_hand_entered' : 'return_credit_check_earlier',
-        tag: 'purchase',
-        level: 'WARNING',
-        description: `Return on PO ${po.reference}: ${checkNote}`,
-        metadata: { reference: po.reference, ...(creditNote ? { draftCreditNoteId: creditNote.id } : {}), earlierUnitsUnpaid: booked.earlierUnitsUnpaid },
-      })
-    }
-
-    if (suppressedReturnCredit >= 0.01) {
-      await logActivity({
-        entityType: 'PURCHASE_ORDER',
-        entityId: id,
-        action: 'return_credit_suppressed',
-        tag: 'purchase',
-        level: 'WARNING',
-        description: withLedgerCheck(`Return on PO ${po.reference}: ${po.currency} ${suppressedReturnCredit.toFixed(2)} of ${booked.handEnteredCredit ? "this return's credit" : 'return credit (cumulative)'} could not be auto-created because existing credit notes (e.g. a manual allowance) already use the bill's creditable amount. Review and raise the outstanding supplier credit manually.`),
-        metadata: { reference: po.reference, suppressedReturnCreditForeign: suppressedReturnCredit, currency: po.currency },
-      })
-    }
-  } catch (billingWarnError) {
-    console.error(billingWarnError)
-  }
-}
-
 /** Everything after the commit: the reports, the activity entries and warnings, and the stock follow-ups. */
 export async function finishPurchaseReturn(input: {
   po: PurchaseReturnOrder
   lines: ReturnLineInput[]
   reason: string
   booked: BookedPurchaseReturn
-  chartConnector: AccountingSettings['connector']
   /** The caller wrote the "returned" entry inside its transaction. */
   bookingLogged?: boolean
   outcome?: SupplierReturnOutcome | null
 }): Promise<void> {
   const { po, lines: linesWithQty, reason, booked } = input
   const id = po.id
-  const accountingSettings = { connector: input.chartConnector }
-  await reportPurchaseFxVarianceNotQueued(id, po.reference, booked.billFx)
-
-  // o3d-j625 r3 (Codex HIGH 1 family): the enqueue declined and the local state committed anyway.
-  if (booked.postingOutcome && postingIsOwed(booked.postingOutcome)) {
-    await reportPostingNotQueued({
-      entityType: 'PURCHASE_ORDER',
-      entityId: id,
-      action: 'supplier_return_journal_not_queued',
-      // o3d-j625 r6 (review H4): which site refused, and so whether its row clears itself or is marked handled.
-      kind: 'supplier_return_reversal',
-      posting: `the supplier return journal for PO ${po.reference}`,
-      committed: 'the return is booked and the stock reduced in IMS',
-      remedy:
-        'The reversal out of inventory into goods-in-transit is NOT in the ledger. Post it by hand.',
-      outcome: booked.postingOutcome,
-      metadata: { reference: po.reference, chartConnector: accountingSettings.connector },
-    })
-  }
-
   if (!input.bookingLogged) {
     await logActivity({
       entityType: 'PURCHASE_ORDER',
@@ -813,7 +734,7 @@ export async function finishPurchaseReturn(input: {
     })
   }
 
-  await logReturnCreditWarnings(po, booked)
+  await writePendingReturnReports({ id: booked.purchaseReturnId })
 
   await runPurchaseReturnStockFollowUps({
     returnId: booked.purchaseReturnId,

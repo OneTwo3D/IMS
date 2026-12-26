@@ -16,6 +16,7 @@ import {
   type ReturnCreditResult,
 } from '@/lib/domain/purchasing/purchase-return'
 import { linkedFreightOrderIds, receiveCompletedFreightForGoodsOrders } from '@/lib/domain/purchasing/linked-freight-receipt'
+import { keepPendingReturnReport, pendingReturnReport } from '@/lib/domain/purchasing/return-reports'
 import { openReplacementQty } from '@/lib/domain/purchasing/replacement-value'
 import { lockPurchaseOrders } from '@/lib/domain/wms/transfer-asn-lock-order'
 
@@ -112,6 +113,15 @@ export async function convertReplacementToCreditInTx(tx: Prisma.TransactionClien
   const billFx = await purchaseFxOrderHasHistory(tx, poId)
     ? await reconcilePurchaseBillFx(tx, { poId, connector: accountingSettings.connector, syncEnabled: accountingSettings.syncEnabled, at: new Date() })
     : NO_BILL_FX_RECONCILE
+
+  // Kept with the return, so that a repeat of this request can report it if this process dies after the commit.
+  await keepPendingReturnReport(tx, returnId, pendingReturnReport({
+    userId: input.userId,
+    po: { id: po.id, reference: po.reference, currency: po.currency },
+    chartConnector: accountingSettings.connector,
+    credit,
+    billFx,
+  }))
 
   const units = roundQuantity([...openByLine.values()].reduce((sum, qty) => sum.add(qty), toDecimal(0)), 4).toNumber()
   await logActivityInTransaction(tx, {

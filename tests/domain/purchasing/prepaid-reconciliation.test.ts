@@ -39,15 +39,18 @@ test('only genuine non-delivery counts; returns are ignored: billed 100, receive
   assert.equal(summary.lines[0].receivedQty, '90')
 })
 
-test('pay-on-receipt (non-prepaid) supplier never surfaces the banner', () => {
+test('a supplier no longer marked prepaid still shows what it billed and never sent, and no balancing bill', () => {
+  const line = (id: string, qtyReceived: number) => ({ id, productId: id, sku: id, qtyReceived, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 })
   const summary = computePrepaidReconciliation({
     isPrepaidSupplier: false,
-    lines: [{ id: 'l1', productId: 'p1', sku: 'SKU-1', qtyReceived: 90, qtyReturned: 0, qtyReopened: 0, qtyReplaced: 0, qtyClosedShort: 0, qtyClosedBilled: 0 }],
-    invoices: [{ lines: [{ poLineId: 'l1', qtyBilled: 100, totalBase: 1000 }] }],
+    lines: [line('l1', 90), line('l2', 50)],
+    invoices: [{ lines: [{ poLineId: 'l1', qtyBilled: 100, totalBase: 1000 }, { poLineId: 'l2', qtyBilled: 40, totalBase: 400 }] }],
   })
   assert.equal(summary.isPrepaidSupplier, false)
-  assert.equal(summary.hasShortfall, false)
-  assert.deepEqual(summary.lines, [])
+  assert.equal(summary.totalShortfallQty, '10')
+  assert.equal(summary.hasShortfall, true)
+  assert.equal(summary.hasUnderBilled, false)
+  assert.deepEqual(summary.lines.map((l) => l.poLineId), ['l1'])
 })
 
 test('fully reconciled prepaid PO (billed == net received) shows nothing', () => {

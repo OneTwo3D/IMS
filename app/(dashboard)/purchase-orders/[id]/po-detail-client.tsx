@@ -2485,7 +2485,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
             <div className="space-y-2">
               <p className="font-medium">
                 Supplier bill exceeds goods kept after return. {overBilling.totalOverBilledQty} unit(s) are billed but were returned —{' '}
-                {formatMoney(Number(overBilling.totalOverBilledValueBase), baseCurrency.symbol, baseCurrency.symbolPosition)} over-billed.
+                {formatMoney(Number(overBilling.totalOverBilledValueBase), baseCurrency.symbol, baseCurrency.symbolPosition)} over-billed, excluding VAT.
                 {po.supplierCreditNotes.some((cn) => cn.status === 'DRAFT')
                   ? ' A DRAFT supplier credit note is waiting: check that it covers these units before you post it (Supplier credit notes, below) to credit the bill.'
                   : ' No draft supplier credit note is waiting. Check Supplier credit notes, below: a credit for these units that is not shown there has to be raised by hand.'}
@@ -2512,9 +2512,9 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
             <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
             <div className="space-y-2">
               <p className="font-medium">
-                Prepaid reconciliation: {prepaidReconciliation.totalShortfallQty} unit(s) prepaid/billed but never delivered —{' '}
+                {prepaidReconciliation.isPrepaidSupplier ? 'Prepaid reconciliation' : 'Billed but not received'}: {prepaidReconciliation.totalShortfallQty} unit(s) {prepaidReconciliation.isPrepaidSupplier ? 'prepaid/billed' : 'billed'} but never delivered —{' '}
                 {formatMoney(Number(prepaidReconciliation.totalShortfallValueBase), baseCurrency.symbol, baseCurrency.symbolPosition)} (ex-VAT) paid for but not arrived.
-                Chase the outstanding delivery, or claim a supplier credit for the shortfall. Returned goods are handled separately by an auto-created credit note. The three-way-match block is intentionally off for prepaid suppliers.
+                Chase the outstanding delivery, or claim a supplier credit for the shortfall. Returned goods are handled separately by an auto-created credit note.{prepaidReconciliation.isPrepaidSupplier ? ' The three-way-match block is intentionally off for prepaid suppliers.' : ''}
               </p>
               <ul className="space-y-1 text-xs">
                 {prepaidReconciliation.lines.map((line) => (
