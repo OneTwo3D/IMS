@@ -36,6 +36,13 @@ export const caseUnjournaledKey = (receiptId: string, shipmentId: string): strin
 export const unjournaledCreditKey = (credit: UnjournaledReturnCredit): string =>
   credit.caseReceiptId ? caseUnjournaledKey(credit.caseReceiptId, credit.shipmentId) : unjournaledReturnKey(credit.refundId!, credit.shipmentId)
 
+/**
+ * The part of a booking no batch had costed is owed under its own key: a booking can also owe the part it posted at once
+ * (refused by the queue), and the batch crediting the one must not clear the other.
+ */
+export const caseUncostedRefusalKey = (receiptId: string) =>
+  ({ type: 'COGS_REVERSAL', referenceType: 'ReturnCaseReceipt', referenceId: receiptId, scope: 'not-yet-costed' })
+
 /** A unit of a case booking as its receipt records it; `costed: false` = not in COGS when it was booked. */
 type CaseUnit = { shipmentLineId: string | null; qty: string; unitCostBase: string | null; costed?: boolean }
 
@@ -67,11 +74,9 @@ export async function recordCaseBatchCredit(tx: Prisma.TransactionClient, credit
   })
 }
 
-/** What the daily batch has credited for one booking: its value, and the part of it that left the COGS account. */
-export function readCaseBatchCredit(unitCosts: unknown, warranty: boolean): { value: Decimal; cogsBase: Decimal } {
-  const value = Object.values(costsOf(unitCosts).batchCredit ?? {}).reduce((sum, amount) => addMoney(sum, amount), toDecimal(0))
-  // A warranty replacement's cost is in the warranty account, which the sub-ledger does not track.
-  return { value, cogsBase: warranty ? toDecimal(0) : value }
+/** What the daily batch has credited for one booking, per shipment. */
+export function readCaseBatchCredit(unitCosts: unknown): Record<string, string> {
+  return costsOf(unitCosts).batchCredit ?? {}
 }
 
 /**
@@ -94,7 +99,7 @@ async function loadCaseCredits(
     const costs = costsOf(receipt.unitCosts)
     const values = await uncostedByShipment(tx, costs.units ?? [])
     if (![...values.keys()].some((shipmentId) => batch.has(shipmentId))) continue
-    const key = { type: 'COGS_REVERSAL', referenceType: 'ReturnCaseReceipt', referenceId: receipt.id, scope: '' }
+    const key = caseUncostedRefusalKey(receipt.id)
     const owed = await tx.accountingPostingRefusal.findUnique({
       where: { type_referenceType_referenceId_scope: key },
       select: { resolvedAt: true, resolution: true, handPostClaimedAt: true },

@@ -241,6 +241,62 @@ world('part posted and part not costed, taken back: nothing is left owed by hand
   assert.equal(await openRefusals(w), 0)
 })
 
+/** The nightly batch while the parallel-run hold is on: its journals are recorded as shadows and never sent. */
+const shadowedBatch = async (w: World) => {
+  process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS = 'xero'
+  try { await w.rig.runDailyBatchSync() } finally { delete process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS }
+}
+const uncostedThenBatch = async (w: World, batch: (w: World) => Promise<unknown>) => {
+  await uninvoice(w, null); await w.ship()
+  const [b] = await w.book(0, 2)
+  await uninvoice(w, 'INV-late')
+  await batch(w)
+  return b!.receiptId
+}
+
+world('credited by a batch journal that was only shadowed: taking it back mirrors nothing', five, async (w) => {
+  const receiptId = await uncostedThenBatch(w, shadowedBatch)
+  assert.equal(await subledger(w), -8)
+  assert.equal((await undo(w, receiptId)).posting, 'none')
+  assert.equal(await w.db.accountingSyncLog.count({ where: { referenceType: 'ReturnCaseReceiptReversal', referenceId: receiptId } }), 0)
+  assert.equal(await subledger(w), 0)
+})
+
+world('refused when nobody can tell whether the batch journal that credited it was sent', five, async (w) => {
+  const receiptId = await uncostedThenBatch(w, (world) => world.rig.runDailyBatchSync())
+  await w.db.accountingSyncLog.updateMany({ where: { type: 'DAILY_BATCH_GROUP_B', status: 'PENDING' }, data: { status: 'PROCESSING' } })
+  const before = await w.stock()
+  await assert.rejects(undo(w, receiptId), code('journal_uncertain'))
+  assert.deepEqual(await w.stock(), before)
+})
+
+for (const takeBack of [false, true]) {
+  world(`part refused by the queue and part not costed: the batch credit leaves the refused part owed${takeBack ? ', and taking it back ends both' : ''}`, five, async (w) => {
+    await uninvoice(w, null)
+    await w.ship([3]); await w.ship([2])
+    const shipments = await w.db.shipment.findMany({ where: { orderId: w.s.orderId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] })
+    await w.db.shipment.update({ where: { id: shipments[0]!.id }, data: { cogsRelievedFromInventoryAt: new Date(), shipmentJournalDate: new Date() } })
+    const cogsAccount = await w.db.setting.findUniqueOrThrow({ where: { key: 'xero_cogs_account' } })
+    await w.db.setting.update({ where: { key: 'xero_cogs_account' }, data: { value: '' } })
+    let receiptId: string
+    try {
+      const [b] = await w.book(0, 5)
+      assert.equal(b!.posting, 'owed')
+      receiptId = b!.receiptId
+    } finally {
+      await w.db.setting.update({ where: { key: 'xero_cogs_account' }, data: { value: cogsAccount.value } })
+    }
+    assert.equal(await openRefusals(w), 2)
+    await uninvoice(w, 'INV-late')
+    await w.batch()
+    const open = await w.db.accountingPostingRefusal.findMany({ where: { referenceId: receiptId, resolvedAt: null }, select: { scope: true, remedy: true } })
+    assert.deepEqual(open.map((row) => row.scope), [''], JSON.stringify(open))
+    if (!takeBack) return
+    await undo(w, receiptId)
+    assert.equal(await openRefusals(w), 0)
+  })
+}
+
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* The old return routes beside a booking                                                                             */
 

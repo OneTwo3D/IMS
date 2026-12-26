@@ -69,6 +69,7 @@ When the parcel arrives, open the case and use **Goods coming back**. Each line 
 **Booking goods in does not refund the customer.** The refund is a separate step.
 
 - Stock enters the warehouse at the cost at which it left, and the books get one entry, dated today: stock up, cost of goods sold down. A warranty replacement's cost goes back to the warranty account.
+- For goods on an order that has not been invoiced yet, cost of goods sold does not hold their cost, so the nightly batch makes the entry once the order is invoiced.
 - **Scrap** records that the units came back. Nothing enters stock and their cost stays in cost of goods sold. The page asks you to confirm.
 - Booking more than was approved asks you to confirm, and needs permission to adjust stock. You can never book more than was sent and has not come back already.
 - If IMS has no record of what a unit cost when it left, it uses the average cost. Someone who may adjust stock can enter a unit cost instead; a cost of 0 has to be confirmed.

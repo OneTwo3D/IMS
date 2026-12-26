@@ -438,7 +438,7 @@ export async function reverseReturnReceipt(
     const warranty = orderLine?.warrantyReplacement === true
     const posting = await postGoodsInUndoTx(tx, { receiptId: receipt.id, caseId, caseNumber: returnCase.number, sku: product.sku, now }, record.posting, {
       // What the daily batch has since credited for units it had not costed when they were booked.
-      batch: readCaseBatchCredit(receipt.unitCosts, warranty),
+      batchCredit: readCaseBatchCredit(receipt.unitCosts),
       warranty,
       settings,
     })
