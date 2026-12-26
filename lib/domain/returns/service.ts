@@ -14,6 +14,7 @@ import { computeAvailability, isKitLine, readCaseClaims, readOrderLineUnits, typ
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { QUOTE_REFUSAL, canHaveReturnCase } from '@/lib/domain/returns/order-eligibility'
 import { restageReturnCase, type DerivedStage } from '@/lib/domain/returns/stage'
+import { autoConfirmStoppedInTx } from '@/lib/domain/returns/return-stop'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { shopOrderNumber } from '@/lib/domain/sales/scanned-return-order'
@@ -516,6 +517,8 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
   if (approvedUnits.isZero() && (amounts ?? found.amounts).length === 0) throw new ReturnCaseError('nothing_approved', 'nothing is approved: reject the case instead')
 
   await tx.returnCase.update({ where: { id: found.id }, data: { decidedAt: now, decidedById: input.actorId, rmaIssuedAt: anyReturn ? now : null } })
+  // Units of an order that was never sent to a warehouse need nobody's confirmation.
+  await autoConfirmStoppedInTx(tx, found.orderId, found.id)
   return restageReturnCase(tx, found.id, {
     code: 'approved',
     now,

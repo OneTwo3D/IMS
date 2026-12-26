@@ -2896,9 +2896,15 @@ export async function updateSalesOrderStatusUnderLock(
   await lockSalesOrder(tx, input.orderId)
   const lockedOrder = await tx.salesOrder.findUnique({
     where: { id: input.orderId },
-    select: { status: true, paidAt: true, ...DEMOTION_FACTS_SELECT },
+    select: { status: true, paidAt: true, returnHoldAt: true, ...DEMOTION_FACTS_SELECT },
   })
   if (!lockedOrder) throw new Error('Order not found')
+  // A return case holds the order: it leaves ON_HOLD only when the case lets it go (or by being cancelled).
+  if (lockedOrder.returnHoldAt && lockedOrder.status === 'ON_HOLD' && input.targetStatus !== 'ON_HOLD' && input.targetStatus !== 'CANCELLED') {
+    const reason = 'a return case holds this order: some of its units are not to be sent. Refund them from the case, or reject or withdraw it, first.'
+    if (input.guardUnderLock) throw new PermanentStatusTransitionError(`${STATUS_GUARD_REFUSAL_PREFIX}${reason}`)
+    throw new Error(`Cannot move this order: ${reason}`)
+  }
   const guardRefusal = input.guardUnderLock?.(lockedOrder.status, { paidAt: lockedOrder.paidAt, demotionBlocker: demotionBlocker(demotionFactsOf(lockedOrder)) }) ?? null
   if (guardRefusal) throw new PermanentStatusTransitionError(`${STATUS_GUARD_REFUSAL_PREFIX}${guardRefusal}`)
 

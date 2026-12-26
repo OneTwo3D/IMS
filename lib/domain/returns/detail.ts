@@ -43,7 +43,7 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
         where: { deletedAt: null },
         orderBy: { refundedAt: 'asc' },
         select: {
-          id: true, creditNoteNumber: true, refundedAt: true, storeCreditRefund: true, totalForeign: true, totalsBasis: true,
+          id: true, creditNoteNumber: true, refundedAt: true, paymentState: true, settledAt: true, storeCreditRefund: true, totalForeign: true, totalsBasis: true,
           statedGrossForeign: true, storefrontAmountForeign: true,
         },
       },

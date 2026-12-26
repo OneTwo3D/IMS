@@ -115,7 +115,7 @@ export type TakeOverResult =
 
 export type TakeOverDeps = {
   db: {
-    salesOrder: { findUnique(args: unknown): Promise<{ id: string; status: string; refundStatus?: string | null; paymentRemovedForeign?: unknown; withdrawalHoldAt?: Date | null; withdrawalApprovedAt?: Date | null; erasedAt?: Date | null; orderNumber: string | null; externalOrderNumber: string | null; paidAt: Date | null; shippedAt: Date | null; shipFromWarehouseId: string | null; shoppingLinks: Array<{ externalOrderId: string }>; wmsOrderPush: { externalOrderId: string | null; state: string } | null } | null> }
+    salesOrder: { findUnique(args: unknown): Promise<{ id: string; status: string; refundStatus?: string | null; paymentRemovedForeign?: unknown; withdrawalHoldAt?: Date | null; withdrawalApprovedAt?: Date | null; returnHoldAt?: Date | null; erasedAt?: Date | null; orderNumber: string | null; externalOrderNumber: string | null; paidAt: Date | null; shippedAt: Date | null; shipFromWarehouseId: string | null; shoppingLinks: Array<{ externalOrderId: string }>; wmsOrderPush: { externalOrderId: string | null; state: string } | null } | null> }
     wmsOrderPushLink: { upsert(args: unknown): Promise<unknown> }
     $transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T>
   }
@@ -133,7 +133,7 @@ export type TakeOverDeps = {
 export async function takeOverGapOrder(orderId: string, since: Date, apply: boolean, deps: TakeOverDeps): Promise<TakeOverResult> {
   const order = await deps.db.salesOrder.findUnique({
     where: { id: orderId },
-    select: { id: true, status: true, refundStatus: true, paymentRemovedForeign: true, withdrawalHoldAt: true, withdrawalApprovedAt: true, erasedAt: true, orderNumber: true, externalOrderNumber: true, paidAt: true, shippedAt: true, shipFromWarehouseId: true, shoppingLinks: { where: { connector: 'woocommerce' }, select: { externalOrderId: true }, take: 1 }, wmsOrderPush: { select: { externalOrderId: true, state: true } } },
+    select: { id: true, status: true, refundStatus: true, paymentRemovedForeign: true, withdrawalHoldAt: true, withdrawalApprovedAt: true, returnHoldAt: true, erasedAt: true, orderNumber: true, externalOrderNumber: true, paidAt: true, shippedAt: true, shipFromWarehouseId: true, shoppingLinks: { where: { connector: 'woocommerce' }, select: { externalOrderId: true }, take: 1 }, wmsOrderPush: { select: { externalOrderId: true, state: true } } },
   })
   if (!order) return { outcome: 'refused', kind: null, why: 'No such order in IMS.' }
   const now = (deps.now ?? (() => new Date()))()
@@ -158,7 +158,7 @@ export async function takeOverGapOrder(orderId: string, since: Date, apply: bool
   if (order.paidAt === null || order.paidAt.getTime() >= since.getTime()) return { outcome: 'refused', kind: 'G_create', why: 'The order was not paid before S: IMS creates it itself, it is not a gap.' }
   // Re-check, at the instant of the take-over, that the order is STILL wanted: it may have been cancelled, refunded, erased or withdrawal-held since the list was taken.
   const stillWanted = (WMS_CREATE_READY_STATUSES as readonly string[]).includes(order.status)
-    && order.refundStatus !== 'FULL' && !order.paymentRemovedForeign && !order.withdrawalHoldAt && !order.withdrawalApprovedAt && !order.erasedAt
+    && order.refundStatus !== 'FULL' && !order.paymentRemovedForeign && !order.withdrawalHoldAt && !order.withdrawalApprovedAt && !order.returnHoldAt && !order.erasedAt
   if (!stillWanted) return { outcome: 'refused', kind: 'G_create', why: `The order is no longer eligible to be created (status ${order.status}, a refund, withdrawal, erasure or removed payment): nothing was adopted.` }
   if (order.wmsOrderPush?.externalOrderId) return { outcome: 'nothing-to-do', kind: 'G_create', why: 'IMS already holds a Mintsoft link for this order.' }
   const parts = await deps.fetchParts(reference(order), deps.clientId)

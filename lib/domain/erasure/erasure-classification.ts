@@ -93,7 +93,7 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   // Append-only history of the order's paid date: instants and the name of the writer, nothing personal.
   SalesOrderPaidEvent: { erased: [], notPersonal: ['source'], retained: {} },
   SalesOrderRefund: {
-    erased: ['accountingWarning'],
+    erased: ['accountingWarning', 'settlementReference'],
     notPersonal: ['feeRepaymentAppliedBy', 'creditNoteDuplicateHold', 'deletedById', 'id', 'orderId', 'creditNoteNumber', 'accountingCreditNoteId', 'accountingCreditNoteConnector', 'returnWarehouseId', 'returnReasonId', 'totalsBasis', 'source', 'allocationBasisUnresolved', 'accountingRetrySyncs', 'reversalStagingState', 'returnCostSplit', 'returnShipmentQty', 'deferralAdjustmentRef', 'paymentState', 'settledBy', 'heldEntries'],
     retained: {
       reason: 'owner decision: the refund reason text is kept',
@@ -170,8 +170,8 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
     notPersonal: ['id', 'number', 'orderId', 'decidedById', 'replacementOrderId', 'idempotencyKey', 'externalRequestKey', 'openQuestion'],
     retained: {},
   },
-  ReturnCaseLine: { erased: ['notArrivedReason'], notPersonal: ['id', 'caseId', 'salesOrderLineId', 'componentProductId', 'reasonId'], retained: {} },
-  ReturnCaseAmount: { erased: ['note'], notPersonal: ['id', 'caseId', 'salesOrderLineId'], retained: {} },
+  ReturnCaseLine: { erased: ['notArrivedReason', 'payBeforeGoodsReason'], notPersonal: ['id', 'caseId', 'salesOrderLineId', 'componentProductId', 'reasonId'], retained: {} },
+  ReturnCaseAmount: { erased: ['note'], notPersonal: ['id', 'caseId', 'salesOrderLineId', 'refundId'], retained: {} },
   ReturnCaseReceipt: { erased: [], notPersonal: ['id', 'caseLineId', 'productId', 'destination', 'requestId', 'movementId', 'unitCosts', 'bookedById', 'requestFingerprint', 'reversedById', 'reversalRequestId'], retained: {} },
   ReturnCaseEvent: { erased: [], notPersonal: ['id', 'caseId', 'code', 'actorId', 'data'], retained: {} },
   StockMovement: { erased: ['note'], notPersonal: ['referenceType', 'referenceId', 'idempotencyKey'], retained: {} },

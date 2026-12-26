@@ -9,6 +9,7 @@ import type { Prisma, ReturnCaseOutcome, ReturnCaseSource, ReturnCaseStage, Retu
 import { NEVER_SHIPS_LINE } from '@/lib/domain/accounting/no-shipment-release'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { readRefundPayment } from '@/lib/domain/returns/refund-payment'
+import { syncReturnHold } from '@/lib/domain/returns/return-hold'
 
 export type StageLineFacts = {
   route: ReturnCaseRoute | null
@@ -111,16 +112,16 @@ export const RETURN_CASE_FACTS_SELECT = {
   order: { select: { taxForeign: true, status: true } },
   lines: {
     select: {
-      id: true, salesOrderLineId: true, route: true, approvedQty: true, receivedQty: true, scrappedQty: true,
+      id: true, salesOrderLineId: true, route: true, approvedQty: true, stoppedQty: true, receivedQty: true, scrappedQty: true,
       notArrivedQty: true, payBeforeGoods: true, agreedNet: true,
       salesOrderLine: { select: { totalForeign: true } },
     },
   },
-  amounts: { select: { id: true } },
+  amounts: { select: { id: true, refundId: true } },
   refunds: {
     where: { deletedAt: null },
     select: {
-      id: true, refundedAt: true, storeCreditRefund: true, totalForeign: true, totalsBasis: true,
+      id: true, refundedAt: true, paymentState: true, settledAt: true, storeCreditRefund: true, totalForeign: true, totalsBasis: true,
       statedGrossForeign: true, storefrontAmountForeign: true,
       lines: { select: { returnCaseLineId: true, qty: true, paidForQty: true } },
     },
@@ -140,12 +141,9 @@ export async function neverShippingLineIds(client: Prisma.TransactionClient, ord
 }
 
 /**
- * The stored rows as stage facts. UNTIL LATER STEPS RECORD THEM:
- *  - a CANCEL unit of goods is "stopped" only once a refund covers it (there is no stop confirmation yet); a line that
- *    never ships needs no stopping, and nothing on a CANCELLED order can still ship;
- *  - money without an item is never marked as covered by a refund (no rule yet says which refund line pays it);
- *  - there is no "never charged";
- *  - every linked refund counts as paid (refund-payment.ts).
+ * The stored rows as stage facts. A CANCEL unit of goods is stopped once confirmed (`stoppedQty`); a line that never ships
+ * needs no stopping, and nothing on a CANCELLED order can still ship. An amount without an item is covered once it names a
+ * refund of the case that is not deleted. UNTIL A LATER STEP RECORDS IT there is no "never charged".
  */
 export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<string>): StageFacts {
   const cancelledOrder = row.order.status === 'CANCELLED'
@@ -163,16 +161,18 @@ export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<st
       return {
         route: line.route,
         approvedQty,
-        stoppedQty: cancelledOrder || neverShips.has(line.salesOrderLineId) ? approvedQty : ZERO,
+        stoppedQty: cancelledOrder || neverShips.has(line.salesOrderLineId) ? approvedQty : toDecimal(line.stoppedQty),
         refundedQty: covered.reduce((sum, refundLine) => sum.add(toDecimal((line.route === 'CANCEL' ? refundLine.qty : refundLine.paidForQty) ?? 0)), ZERO),
         receivedQty: toDecimal(line.receivedQty),
         scrappedQty: toDecimal(line.scrappedQty),
         notArrivedQty: toDecimal(line.notArrivedQty),
         payBeforeGoods: line.payBeforeGoods,
-        nothingToPay: toDecimal(line.agreedNet ?? line.salesOrderLine.totalForeign).isZero(),
+        // Units not to be sent come off the order only by a refund of them, also one of 0.
+        nothingToPay: toDecimal(line.agreedNet ?? line.salesOrderLine.totalForeign).isZero()
+          && !(line.route === 'CANCEL' && !cancelledOrder && !neverShips.has(line.salesOrderLineId)),
       }
     }),
-    amountsOutstanding: row.amounts.length > 0,
+    amountsOutstanding: row.amounts.some((amount) => !row.refunds.some((refund) => refund.id === amount.refundId)),
     refunds: row.refunds.map((refund) => ({ paid: readRefundPayment(refund, row.order).paid })),
   }
 }
@@ -200,6 +200,8 @@ export async function restageReturnCase(
 ): Promise<DerivedStage> {
   const row = await tx.returnCase.findUniqueOrThrow({ where: { id: caseId }, select: RETURN_CASE_FACTS_SELECT })
   const neverShips = await neverShippingLineIds(tx, row.lines.map((line) => line.salesOrderLineId))
+  // Every change to a case passes here, so its hold on the order can never be left behind.
+  await syncReturnHold(tx, row, neverShips, change.now)
   const derived = deriveReturnCaseStage(stageFactsOf(row, neverShips))
   if (options.onlyIfChanged && derived.stage === row.stage && derived.outcome === row.outcome) return derived
   await tx.returnCase.update({

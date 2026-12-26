@@ -89,7 +89,7 @@ const ROW_SELECT = {
   amounts: { select: { kind: true, agreedNet: true, salesOrderLine: { select: { totalForeign: true, taxForeign: true } } } },
   refunds: {
     where: { deletedAt: null },
-    select: { id: true, refundedAt: true, storeCreditRefund: true, totalForeign: true, totalsBasis: true, statedGrossForeign: true, storefrontAmountForeign: true },
+    select: { id: true, refundedAt: true, paymentState: true, settledAt: true, storeCreditRefund: true, totalForeign: true, totalsBasis: true, statedGrossForeign: true, storefrontAmountForeign: true },
   },
 } satisfies Prisma.ReturnCaseSelect
 

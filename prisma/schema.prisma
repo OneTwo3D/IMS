@@ -2387,6 +2387,8 @@ model SalesOrder {
   /// request". Releasing compares this instead, so a stale release cannot clear
   /// a hold that now represents a newer request.
   withdrawalHoldGeneration Int @default(0)
+  /// A return case holds this order back from the warehouse: units on it are not to be sent (lib/domain/returns/return-hold.ts).
+  returnHoldAt             DateTime?
   /// The withdrawal-related WooCommerce status last HANDLED for this order.
   /// Distinguishes a redelivery of the same event (same slug — do not bump the
   /// generation) from a genuinely NEW customer submission after a rejection
@@ -3084,6 +3086,8 @@ model SalesOrderRefund {
   paymentState    String?    @map("payment_state")
   /// When the money was paid back. "Paid" means this is set; written only by lib/domain/sales/refund-settlement.ts.
   settledAt       DateTime?  @map("settled_at")
+  /// The payment reference typed when the money was paid back by hand.
+  settlementReference String? @map("settlement_reference")
   /// Which route paid: WOOCOMMERCE, PROVIDER, BY_HAND or STORE_CREDIT.
   settledBy       String?    @map("settled_by")
   /// The entries of a refund that waits, and the order marks as they were before it (lib/domain/sales/refund-settlement.ts). NULL: the refund never waited.
@@ -7688,7 +7692,11 @@ model ReturnCaseLine {
   notArrivedQty      Decimal          @default(0) @db.Decimal(12, 4)
   /// Why staff recorded units as never arrived. Staff text, erased with the customer.
   notArrivedReason   String?
+  /// CANCEL units confirmed stopped: they will not ship.
+  stoppedQty         Decimal          @default(0) @db.Decimal(12, 4)
   payBeforeGoods     Boolean          @default(false)
+  /// Why money went back before the goods did. Staff text, erased with the customer.
+  payBeforeGoodsReason String?
   /// Order currency, excluding VAT.
   agreedNet          Decimal?         @db.Decimal(18, 4)
 
@@ -7712,6 +7720,8 @@ model ReturnCaseAmount {
   salesOrderLineId String?
   agreedNet        Decimal              @db.Decimal(18, 4)
   note             String?
+  /// The refund that pays this amount. It counts only while that refund is not deleted.
+  refundId         String?
 
   returnCase     ReturnCase      @relation(fields: [caseId], references: [id], onDelete: Cascade)
   salesOrderLine SalesOrderLine? @relation(fields: [salesOrderLineId], references: [id], onDelete: Restrict)
