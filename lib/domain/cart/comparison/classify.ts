@@ -14,7 +14,8 @@ export type ComparisonCause = 'rounding' | 'price_changed' | 'rule_or_coupon_cha
 export const PASSING_CAUSES: readonly ComparisonCause[] = ['price_changed', 'rule_or_coupon_changed', 'fixed_currency_price', 'manual_edit', 'sale_price_kept']
 export const FAILING_CAUSES: readonly ComparisonCause[] = ['rounding', 'shipping_rate', 'duty_quote', 'tax_treatment', 'unsupported', 'unexplained']
 export type ComparisonStatus = 'MATCH' | 'PASS_INPUT_CHANGED' | 'FAIL' | 'SKIPPED'
-export type ComparisonSkip = SkipReason | 'other_channel' | 'stored_total_rewritten'
+// 'unmarked_free_product': the engine refuses the order only because a product with a price of 0 is not marked as sold free of charge.
+export type ComparisonSkip = SkipReason | 'other_channel' | 'stored_total_rewritten' | 'unmarked_free_product'
 /**
  * What the caller knows to have changed since the order. A product's modified date in WooCommerce is deliberately not evidence of a price change:
  * nearly every product of the shop is modified within a month (2,146 of 2,526 published ones in the 30 days to 2026-12-23), so it would excuse real

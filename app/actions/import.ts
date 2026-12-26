@@ -325,7 +325,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
   if (system?.systemImportToken !== SYSTEM_IMPORT) {
     const session = await requirePermission('inventory.edit')
     if (!hasPermission(session.user.role, 'inventory.prices') && rows.some((r) => hasCsvValue(
-      r, 'salesPriceBase', 'salespricegbp', 'salePriceBase', 'salepricegbp', 'salesPriceTaxInclusive', 'salespricetaxinclusive',
+      r, 'salesPriceBase', 'salespricegbp', 'salePriceBase', 'salepricegbp', 'salesPriceTaxInclusive', 'salespricetaxinclusive', 'soldFree', 'soldfree',
     ))) {
       const error = 'Price columns need the inventory.prices permission. Remove the price columns from the file and re-upload.'
       const denied = { created: 0, updated: 0, skipped: 0, errors: [error] }
@@ -504,6 +504,12 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
     } else if (hasCsvValue(row, 'preferredSupplierId', 'preferredsupplierid', 'preferredSupplierName', 'preferredsuppliername', 'supplier')) {
       preferredSupplierId = null
     }
+    // "Sold free of charge": only a cell that reads as yes or no changes it. An unreadable one is reported and leaves the stored value.
+    const soldFreeRaw = readCsvValue(row, 'soldFree', 'soldfree').trim()
+    const soldFree = /^(?:1|true|yes|y)$/i.test(soldFreeRaw) ? true : /^(?:0|false|no|n)$/i.test(soldFreeRaw) ? false : undefined
+    if (soldFreeRaw && soldFree === undefined) {
+      result.errors.push(`Row ${lineNum} (${sku}): soldFree "${soldFreeRaw}" is not TRUE or FALSE — left unchanged`)
+    }
     const preferredSupplierLocked = hasCsvValue(row, 'preferredSupplierLocked', 'preferredsupplierlocked')
       ? parseCsvBoolean(readCsvValue(row, 'preferredSupplierLocked', 'preferredsupplierlocked'))
       : undefined
@@ -548,6 +554,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
         if (hasCsvValue(row, 'salesPriceTaxInclusive', 'salespricetaxinclusive')) updateData.salesPriceTaxInclusive = parseCsvBoolean(readCsvValue(row, 'salesPriceTaxInclusive', 'salespricetaxinclusive'))
         if (hasCsvValue(row, 'stockUnit', 'stockunit')) updateData.stockUnit = readCsvValue(row, 'stockUnit', 'stockunit').trim()
         if (hasCsvValue(row, 'oversellAllowed', 'oversellallowed')) updateData.oversellAllowed = parseCsvBoolean(readCsvValue(row, 'oversellAllowed', 'oversellallowed'))
+        if (soldFree !== undefined) updateData.soldFree = soldFree
         if (hasCsvValue(row, 'imageUrl', 'imageurl')) updateData.imageUrl = readCsvValue(row, 'imageUrl', 'imageurl').trim()
         if (preferredSupplierId !== undefined) {
           updateData.preferredSupplierId = preferredSupplierId
@@ -827,6 +834,7 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
           salesPriceTaxInclusive: hasCsvValue(row, 'salesPriceTaxInclusive', 'salespricetaxinclusive') ? parseCsvBoolean(readCsvValue(row, 'salesPriceTaxInclusive', 'salespricetaxinclusive')) : false,
           stockUnit: hasCsvValue(row, 'stockUnit', 'stockunit') ? readCsvValue(row, 'stockUnit', 'stockunit').trim() : 'pcs',
           oversellAllowed: hasCsvValue(row, 'oversellAllowed', 'oversellallowed') ? parseCsvBoolean(readCsvValue(row, 'oversellAllowed', 'oversellallowed')) : true,
+          soldFree: soldFree ?? false,
           imageUrl: hasCsvValue(row, 'imageUrl', 'imageurl') ? readCsvValue(row, 'imageUrl', 'imageurl').trim() : null,
           preferredSupplierId: preferredSupplierId ?? null,
           preferredSupplierLocked: preferredSupplierLocked ?? false,

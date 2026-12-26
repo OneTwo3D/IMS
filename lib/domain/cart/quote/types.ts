@@ -9,7 +9,7 @@ import type { LineRefusal } from './steps/lines'
 
 /** Types of the cart quote: input, facts, working state and result. See docs/cart-engine.md. */
 
-export const ENGINE_VERSION = 4
+export const ENGINE_VERSION = 5
 
 export type Money = string // decimal string, exactly 2 decimals, quote currency
 export type ExactAmount = string // decimal string, quote currency, at least 2 decimals, never rounded: '13.47' or '13.473'
@@ -134,6 +134,7 @@ export type ProductFact = {
   parentProductId: string | null // the VARIABLE parent; null for a simple product
   categoryIds: string[]; categoryIdsWithAncestors: string[]; brandIds: string[] // canonical shop term ids, as on QuoteLine; a variant carries its parent's
   hsCodes: string[]; countryOfOrigin: string | null; weightKg: string | null; oversellAllowed: boolean
+  soldFree: boolean // the product's own mark: without it a price of 0 is refused (R112)
   lengthCm: string | null; widthCm: string | null; heightCm: string | null // lengthCm is Product.depthCm: the WooCommerce import stores the shop's length there
   shippingClass: string | null; originCodes: string[] | null; isBackorder: boolean
   virtual: boolean | null // the shop's own flag of this product or variation; null: not known
@@ -173,6 +174,8 @@ export type VatRoundingFact = 'at_subtotal' | 'per_line'
 /** Everything a quote needs from outside, gathered before the calculation. */
 export type QuoteFacts = {
   products?: ProductFact[]
+  /** Set only by the comparison with past orders, never gathered: a price of 0 is taken as sold without the product's mark. */
+  zeroPriceAsSold?: boolean
   fx?: FxFact
   thresholdFx?: ThresholdFxFact
   rules?: RulesFact

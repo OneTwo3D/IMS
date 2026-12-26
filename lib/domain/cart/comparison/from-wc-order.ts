@@ -158,7 +158,7 @@ export function replayCatalogueOf(recording: WooRecording, settings: ReplaySetti
         parentProductId: entry.variationId ? maps.productIdByExternal.get(String(entry.productId)) ?? null : null,
         ...terms,
         hsCodes: entry.hsCode ? [entry.hsCode] : [], countryOfOrigin: entry.countryOfOrigin ?? null, weightKg: entry.weight ?? null,
-        oversellAllowed: false, lengthCm: entry.length ?? null, widthCm: entry.width ?? null, heightCm: entry.height ?? null,
+        oversellAllowed: false, soldFree: false, lengthCm: entry.length ?? null, widthCm: entry.width ?? null, heightCm: entry.height ?? null,
         shippingClass: entry.shippingClass ?? null, originCodes: terms.originCodes, isBackorder: false,
         virtual: terms.virtual ?? entry.virtual ?? null,
       },
@@ -499,7 +499,9 @@ const saleInstant = (text: string | null, absent: number): number | null => {
  * cannot be dated.
  */
 function productAtOrder(line: PricedLine, catalogue: ReplayCatalogue, fx: FxFact, at: number, ruleCoupon: boolean): ProductFact | SkipReason {
-  const { fact, regular, sale, saleFrom, saleTo } = catalogue.products[line.productId]!
+  const { fact: recorded, regular, sale, saleFrom, saleTo } = catalogue.products[line.productId]!
+  // What the order took was sold: a recorded price of 0 asks for no mark.
+  const fact: ProductFact = { ...recorded, soldFree: true }
   const reduced = regular && sale && toDecimal(sale).lt(regular) ? sale : null
   const [from, to] = [saleInstant(saleFrom, -Infinity), saleInstant(saleTo, Infinity)]
   if (reduced && (from === null || to === null)) return 'unreadable_sale_date'

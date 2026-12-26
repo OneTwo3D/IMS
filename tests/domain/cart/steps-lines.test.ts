@@ -22,7 +22,7 @@ const input: QuoteInput = {
 const product = (over: Partial<ProductFact> = {}): ProductFact => ({
   productId: 'p1', sku: 'SKU-1', name: 'Part', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
   salesPriceBase: '4.99', salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
-  parentProductId: null, categoryIds: ['c1'], categoryIdsWithAncestors: ['c1'], brandIds: [], hsCodes: ['848590'], countryOfOrigin: 'GB', weightKg: '0.1', oversellAllowed: false,
+  parentProductId: null, categoryIds: ['c1'], categoryIdsWithAncestors: ['c1'], brandIds: [], hsCodes: ['848590'], countryOfOrigin: 'GB', weightKg: '0.1', oversellAllowed: false, soldFree: false,
   lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: false, ...over,
 })
 
@@ -176,8 +176,46 @@ test('refuses a negative list or sale price', () => {
   }
 })
 
-test('a price of 0 is a price', () => {
-  assert.deepEqual([onlyLine({ product: { salesPriceBase: '0' } }).unitPrice, onlyLine({ product: { salePriceBase: '0' } }).unitPrice], ['0.00', '0.00'])
+const zeroRefused = (c: Case) => {
+  const state = run(c)
+  assert.deepEqual([state.lines, state.reasons, state.details], [[], ['product_unavailable'], [{ reason: 'product_unavailable', line: 0, productId: 'p1', why: 'zero_price' }]], JSON.stringify(c))
+  assert.deepEqual(state.trace.filter((entry) => entry.code === 'line_refused'), [{ step: 1, code: 'line_refused', detail: { productId: 'p1', why: 'zero_price' } }])
+}
+
+test('a price of 0 is refused unless the product is marked as sold free of charge', () => {
+  zeroRefused({ product: { salesPriceBase: '0' } })
+  zeroRefused({ product: { salePriceBase: '0' } })
+  zeroRefused({ product: { salesPriceBase: '0.0000', salePriceBase: '0' } })
+})
+
+test('an amount that rounds to 0 in the currency of the basket is a price of 0', () => {
+  zeroRefused({ product: { salesPriceBase: '0.0049' } })
+  zeroRefused({ currency: 'EUR', fx: rate('0'), product: { salesPriceBase: '0.0042' } }) // 0.0042 x 1.173 = 0.0049
+  assert.equal(onlyLine({ currency: 'EUR', fx: rate('0'), product: { salesPriceBase: '0.0043' } }).unitPrice, '0.01')
+})
+
+test('a marked product is priced at 0', () => {
+  for (const over of [{ salesPriceBase: '0' }, { salePriceBase: '0' }, { salesPriceBase: '0.001' }]) {
+    assert.equal(onlyLine({ product: { ...over, soldFree: true } }).unitPrice, '0.00', JSON.stringify(over))
+  }
+})
+
+test('the mark on a product with a price does nothing', () => {
+  assert.deepEqual(onlyLine({ product: { soldFree: true } }), onlyLine({}))
+  assert.deepEqual(onlyLine({ product: { soldFree: true, salePriceBase: '1.00' } }), onlyLine({ product: { salePriceBase: '1.00' } }))
+})
+
+test('a missing price stays no_price, also for a marked product', () => {
+  for (const over of [{ salesPriceBase: null }, { salesPriceBase: null, salePriceBase: '0' }]) {
+    const state = run({ product: { ...over, soldFree: true } })
+    assert.deepEqual(state.details.map((detail) => 'why' in detail && detail.why), ['no_price'], JSON.stringify(over))
+  }
+})
+
+test('a replay that takes the recorded prices as sold needs no mark', () => {
+  const facts: QuoteFacts = { baseCurrency: 'GBP', products: [product({ salesPriceBase: '0' })], zeroPriceAsSold: true }
+  const state = applyLines(emptyState(), input, facts)
+  assert.deepEqual([state.lines.map((l) => l.unitPrice), state.reasons], [['0.00'], []])
 })
 
 test('facts without a base currency need a rate, also for a GBP quote', () => {

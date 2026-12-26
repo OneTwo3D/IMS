@@ -273,7 +273,7 @@ export function replayOverlay(replay: WcOrderFacts, live: QuoteFacts, shippingOp
   const prices = new Map((replay.overrides.products ?? []).map((product) => [product.productId, product]))
   overrides.products = (live.products ?? []).map((product) => {
     const recorded = prices.get(product.productId)
-    return recorded ? { ...product, salesPriceBase: recorded.salesPriceBase, salePriceBase: recorded.salePriceBase } : product
+    return recorded ? { ...product, salesPriceBase: recorded.salesPriceBase, salePriceBase: recorded.salePriceBase, soldFree: recorded.soldFree } : product
   })
   // The order was priced by the shop, which drops the sale price of an item a rule wins: its recorded prices are judged the same way.
   return { input: { ...replay.input, shippingOptionId }, overrides: { ...overrides, saleAgainstRule: 'shop' } }
@@ -438,6 +438,8 @@ type Judged = {
   otherSources?: boolean
   /** The marks of the order's facts. */
   marks?: string[]
+  /** The live quote that refused a product with a price of 0 for want of the mark; `live` and the verdict are those of the order with it taken as sold. */
+  unmarkedFree?: Quoted
 }
 
 const NO_EVIDENCE: ChangeEvidence = { priceChangedSince: false, ruleOrCouponChangedSince: false, manualEdit: false, fixedCurrencyPrice: false }
@@ -473,11 +475,20 @@ async function judgeLive(ports: ComparisonPorts, run: RunWide, order: WcFullOrde
     },
   })
   const lines = shippingLinesOf(order)
-  const ask = (shippingOptionId: string | null) => quoted({ ...facts.input, shippingOptionId }, deps, facts.overrides)
+  let asSold: Partial<QuoteFacts> = {}
+  const ask = (shippingOptionId: string | null) => quoted({ ...facts.input, shippingOptionId }, deps, { ...facts.overrides, ...asSold })
 
   // The engine chooses no option: the first pass lists them, the second is asked with the order's. An order that is to be tried again is left
   // after the first pass, before the duty provider (billed) is asked.
   let live = await ask(null)
+  // A product with a price of 0 that is not marked is refused. The order is judged again with its price taken as sold, so that what else differs
+  // is still found. The refused quote asked no shipping and no duty provider.
+  let unmarkedFree: Quoted | undefined
+  if (live.quote.trace.some((entry) => entry.code === 'line_refused' && entry.detail.why === 'zero_price')) {
+    unmarkedFree = live
+    asSold = { zeroPriceAsSold: true }
+    live = await ask(null)
+  }
   const chosen = lines.length > 0 ? chooseShippingOption(lines, live.quote.shippingOptions) : null
   const needsShipping = lines.length > 0 && chosen?.source !== 'free_shipping'
   judgeable(live, sources, needsShipping)
@@ -487,7 +498,7 @@ async function judgeLive(ports: ComparisonPorts, run: RunWide, order: WcFullOrde
   if (notJudgeableTerms(live, wooPartsOf(order))) throw new Retried('product_terms')
 
   const replays: Judged['replays'] = {}
-  if (!differs(wooPartsOf(order), live.quote)) return { live, replays, evidence: NO_EVIDENCE, skip: null, marks: facts.marks }
+  if (!differs(wooPartsOf(order), live.quote)) return { live, replays, evidence: NO_EVIDENCE, skip: null, marks: facts.marks, unmarkedFree }
 
   // The live facts, the shop's way with sale items; shipping and duty are asked again, for what the basket then comes to.
   const { replay: asShop, shopLike } = await shopSaleReplay(wooPartsOf(order), live, async () => {
@@ -498,7 +509,7 @@ async function judgeLive(ports: ComparisonPorts, run: RunWide, order: WcFullOrde
   })
   if (asShop) {
     replays.sale_as_shop = asShop
-    if (allEqual(comparePartsOf(wooPartsOf(order), asShop))) return { live, replays, evidence: NO_EVIDENCE, skip: null, marks: facts.marks }
+    if (allEqual(comparePartsOf(wooPartsOf(order), asShop))) return { live, replays, evidence: NO_EVIDENCE, skip: null, marks: facts.marks, unmarkedFree }
   }
 
   const createdAt = instantOf(order)
@@ -511,7 +522,8 @@ async function judgeLive(ports: ComparisonPorts, run: RunWide, order: WcFullOrde
     ...live.facts,
     products: (live.facts.products ?? []).flatMap((product) => {
       const then = history.get(product.productId)
-      return then?.changedSince ? [{ ...product, salesPriceBase: then.regularPrice, salePriceBase: then.salePrice }] : []
+      // A price that was in force when the order was placed was sold at then.
+      return then?.changedSince ? [{ ...product, salesPriceBase: then.regularPrice, salePriceBase: then.salePrice, soldFree: true }] : []
     }),
   }, applyLines).lines
   const changed = discountEvidenceOf(ruleChangedSince(facts.marks, shopLike.quote, live.facts.rules, createdAt), discountSourcesOf(order, catalogue), shopLike, createdAt)
@@ -530,7 +542,7 @@ async function judgeLive(ports: ComparisonPorts, run: RunWide, order: WcFullOrde
     const overlay = replayOverlay(quoteInputFromWcOrder(order, catalogue, mode), live.facts, chosen?.id ?? null)
     if (overlay) replays[mode] = judgeable(await quoted(overlay.input, deps, overlay.overrides), sources, needsShipping).quote
   }
-  return { live, replays, evidence, skip: null, otherSources: changed.otherSources, marks: facts.marks }
+  return { live, replays, evidence, skip: null, otherSources: changed.otherSources, marks: facts.marks, unmarkedFree }
 }
 
 /**
@@ -580,7 +592,10 @@ async function rowOf(ports: ComparisonPorts, run: RunWide, options: ComparisonOp
   const orderCreatedAt = Number.isNaN(created.getTime()) ? new Date(ref.orderCreatedAt) : created
   const woo = wooPartsOrNull(order)
   const wooScheme = skip ? null : wooTreatmentOf(order)
-  const verdict = classify({ woo, live: live?.quote ?? null, replays: judged.replays, evidence: judged.evidence, wooTreatment: wooScheme, skip, currency: order.currency })
+  const judgement = classify({ woo, live: live?.quote ?? null, replays: judged.replays, evidence: judged.evidence, wooTreatment: wooScheme, skip, currency: order.currency })
+  // An order that would pass but for the missing mark is no fault of the engine: it is left out under its own name, with the quote that refused.
+  const unmarkedOnly = judged.unmarkedFree !== undefined && (judgement.status === 'MATCH' || judgement.status === 'PASS_INPUT_CHANGED')
+  const verdict = unmarkedOnly ? { ...judgement, status: 'SKIPPED' as const, cause: null, skipReason: 'unmarked_free_product' satisfies ComparisonSkip } : judgement
   const fx = order.currency !== BASE_CURRENCY && live?.facts.fx?.ok ? live.facts.fx : null
   const foreign = order.currency !== BASE_CURRENCY && live !== null
   const imsFxRate = foreign ? await ports.imsFxRate(order.currency, orderCreatedAt) : null
@@ -599,12 +614,13 @@ async function rowOf(ports: ComparisonPorts, run: RunWide, options: ComparisonOp
       ...(order.customer_id && catalogue && !rolesOf(order, catalogue) ? ['customer_missing'] : []),
       ...(limitedTaxRates > 0 ? ['limited_tax_rates'] : []),
       ...(judged.otherSources ? ['other_discount_sources'] : []),
+      ...(judged.unmarkedFree && !unmarkedOnly ? ['unmarked_free_product'] : []),
     ] : [],
     recordedFxRate: fx?.rate ?? null, imsFxRate, fxRateDiffers: foreign && !sameRate,
     surchargePercent: fx ? toDecimal(fx.surchargePercent).toFixed(2) : null, surchargeDiffers,
     shopMarkup: foreign ? run.markups[order.currency] ?? 'none' : null,
     wooScheme, imsScheme: live?.quote.treatment?.scheme ?? null,
-    trace: live ? redactTrace(live.quote) : null, engineVersion: ENGINE_VERSION, comparedAt: options.now,
+    trace: live ? redactTrace((unmarkedOnly ? judged.unmarkedFree! : live).quote) : null, engineVersion: ENGINE_VERSION, comparedAt: options.now,
   }
 }
 

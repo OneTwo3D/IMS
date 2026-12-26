@@ -22,7 +22,7 @@ export type QuotedProduct = { id: string; price: string; sale?: string; quantity
 const productFact = ({ id, price, sale, virtual = false }: QuotedProduct): ProductFact => ({
   productId: id, sku: `SKU-${id}`, name: `Item ${id}`, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
   salesPriceBase: price, salePriceBase: sale ?? null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
-  parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: ['847780'], countryOfOrigin: 'GB', weightKg: null, oversellAllowed: false,
+  parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: ['847780'], countryOfOrigin: 'GB', weightKg: null, oversellAllowed: false, soldFree: false,
   lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual,
 })
 

@@ -26,7 +26,7 @@ type Row = Record<string, unknown>
 const productRow = (id: string, over: Row = {}): Row => ({
   id, sku: `SKU-${id}`, name: id, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', active: true, parentId: null,
   salesPriceBase: dec('100'), salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
-  hsCode: '847780', countryOfOrigin: 'GB', weight: dec('0.5'), oversellAllowed: true, depthCm: dec('10'), widthCm: dec('20'), heightCm: dec('30'), ...over,
+  hsCode: '847780', countryOfOrigin: 'GB', weight: dec('0.5'), oversellAllowed: true, soldFree: false, depthCm: dec('10'), widthCm: dec('20'), heightCm: dec('30'), ...over,
 })
 const vatRow = (countryCode: string, rate: string) => ({
   id: `vat-${countryCode}`, name: `${countryCode.toUpperCase()} VAT`, rate: dec(rate), accountingTaxType: null, countryCode, taxCategory: 'STANDARD',
@@ -76,7 +76,7 @@ const replayProduct = (id: string, regular = '100'): ReplayProduct => ({
   fact: {
     productId: id, sku: `SKU-${id}`, name: id, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: null, salePriceBase: null,
     salesPriceTaxInclusive: false, taxCategory: 'STANDARD', parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [],
-    hsCodes: ['847780'], countryOfOrigin: 'GB', weightKg: '0.5', oversellAllowed: true, lengthCm: '10', widthCm: '20', heightCm: '30',
+    hsCodes: ['847780'], countryOfOrigin: 'GB', weightKg: '0.5', oversellAllowed: true, soldFree: false, lengthCm: '10', widthCm: '20', heightCm: '30',
     shippingClass: null, originCodes: null, isBackorder: false, virtual: false,
   },
 })
@@ -1464,4 +1464,46 @@ test('a replayed older order with a sale line passes as sale_price_kept', async 
   const h = harness({ orders: [order], shipping: neverShipping(), catalogue: catalogueOf({ products, ruleRows: [ruleRow('7', '2026-12-01T00:00:00')] }, ['p1']) })
   await replayRun(h)
   assert.deepEqual(verdictOf(only(h.rows)), ['PASS_INPUT_CHANGED', 'sale_price_kept', null], JSON.stringify(only(h.rows).parts))
+})
+
+// --- A price of 0 ---
+
+/** A GB order of one product given away: shipping 5.00, VAT 1.00, total 6.00. */
+const freeOrder = (over: Order = {}) => wcOrder({ line_items: [{ subtotal: '0.00', total: '0.00', product_id: 1, quantity: 1 }], total: '6.00', total_tax: '1.00', ...over })
+const zeroProduct = (soldFree: boolean) => [productRow('p1', { salesPriceBase: dec('0'), soldFree })]
+
+test('an order that differs only because an unmarked product costs 0 is left out under its own name, not failed', async () => {
+  const h = harness({ orders: [freeOrder()], products: zeroProduct(false) })
+  const summary = await h.run()
+  assert.deepEqual([summary.skipped, summary.failed, summary.matched], [1, 0, 0])
+  const row = only(h.rows)
+  assert.deepEqual(verdictOf(row), ['SKIPPED', null, 'unmarked_free_product'])
+  assert.match(JSON.stringify(row.trace), /"why":"zero_price"/, 'the stored quote says which product')
+  assert.deepEqual(h.calledProviders(), { shipping: 1, duty: 0 }, 'the refused quote asked no provider')
+})
+
+test('the same order with the product marked matches', async () => {
+  const h = harness({ orders: [freeOrder()], products: zeroProduct(true) })
+  await h.run()
+  assert.deepEqual(verdictOf(only(h.rows)), ['MATCH', null, null])
+})
+
+test('an unmarked product does not hide another difference of the order', async () => {
+  const h = harness({ orders: [freeOrder()], products: zeroProduct(false), options: [option({ net: '9.00' })] })
+  await h.run()
+  const row = only(h.rows)
+  assert.deepEqual(verdictOf(row), ['FAIL', 'shipping_rate', null])
+  assert.ok(row.marks.includes('unmarked_free_product'))
+})
+
+test('a price of 0 that was in force at the order is price evidence without the mark', async () => {
+  const h = harness({ orders: [freeOrder()], ports: { pricesInForce: earlier('0') } })
+  await h.run()
+  assert.deepEqual(verdictOf(only(h.rows)), ['PASS_INPUT_CHANGED', 'price_changed', null])
+})
+
+test('a REPLAY takes the recorded price of 0 as sold', async () => {
+  const h = harness({ orders: [freeOrder()], products: zeroProduct(false) })
+  await h.run({ kind: 'REPLAY', selection: { from: new Date('2026-12-01'), to: NOW, regions: [] } })
+  assert.deepEqual(verdictOf(only(h.rows)), ['MATCH', null, null])
 })

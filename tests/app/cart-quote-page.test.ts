@@ -832,3 +832,8 @@ test('the page says which EU fee settings a quote with Calcurates uses', async (
   assert.match(await said('absent'), /With typed values, EU fees are at their defaults/)
   feesStored = 'absent'
 })
+
+test('a product refused for a price of 0 is named with what would let it be sold', async () => {
+  const html = await resultView({ ...incomplete, reasons: ['product_unavailable'], trace: [{ step: 1, code: 'line_refused', detail: { productId: 'p9', why: 'zero_price' } }] }, { labels: { p9: 'SKU-9 Gadget' } })
+  assert.match(html, /Affected: SKU-9 Gadget\. A product with a price of 0 is refused unless it is marked as sold free of charge\./)
+})

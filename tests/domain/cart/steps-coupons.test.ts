@@ -20,7 +20,7 @@ const input: QuoteInput = {
 const product = (productId: string, price: string, over: Partial<ProductFact> = {}): ProductFact => ({
   productId, sku: `SKU-${productId}`, name: productId, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
   salesPriceBase: price, salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
-  parentProductId: null, categoryIds: [], brandIds: [], hsCodes: [], countryOfOrigin: null, weightKg: null, oversellAllowed: false,
+  parentProductId: null, categoryIds: [], brandIds: [], hsCodes: [], countryOfOrigin: null, weightKg: null, oversellAllowed: false, soldFree: false,
   lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: false, ...over,
   categoryIdsWithAncestors: over.categoryIdsWithAncestors ?? over.categoryIds ?? [],
 })
@@ -437,4 +437,12 @@ test('the steps do not change the state they were given', () => {
   const beforeApply = structuredClone(resolved)
   applyCoupons(resolved, quoteInput, facts)
   assert.deepEqual(resolved, beforeApply)
+})
+
+test('a coupon or a rule that brings a product with a price to 0 is no refusal', () => {
+  const rule100: DiscountRule = { ...rule10, adjustment: { type: 'percentage', value: '100' } }
+  for (const basket of [{ coupons: [percent('100')] }, { rules: [rule100] }]) {
+    const state = run({ ...basket, products: [product('A', '4.99')] })
+    assert.deepEqual([state.lines.map((l) => [l.unitPrice, l.net]), state.reasons], [[['4.99', '0.00']], []], JSON.stringify(basket))
+  }
 })

@@ -168,7 +168,10 @@ export function reasonSentence(reason: string, trace: QuoteTraceEntry[], labels:
   if (reason !== 'product_unavailable') return `${reasonText(reason)}${pointedAt(reason, details)}`
   const refused = trace.filter((entry) => entry.code === 'line_refused').map((entry) => String(entry.detail.productId))
   const names = [...new Set(refused)].map((id) => labels[id] ?? id)
-  return names.length === 0 ? reasonText(reason) : `${reasonText(reason)} Affected: ${names.join(', ')}.`
+  const free = trace.some((entry) => entry.code === 'line_refused' && entry.detail.why === 'zero_price')
+    ? ' A product with a price of 0 is refused unless it is marked as sold free of charge.'
+    : ''
+  return `${reasonText(reason)}${names.length === 0 ? '' : ` Affected: ${names.join(', ')}.`}${free}`
 }
 
 /** Which discounts of the lines are unknown, because what gives them was not read or could not be used: 0.00 would be a guess. */

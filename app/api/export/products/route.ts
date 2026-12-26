@@ -13,7 +13,7 @@ const HEADERS = [
   'preferredSupplierId', 'preferredSupplierName', 'preferredSupplierLocked',
   'weight', 'widthCm', 'heightCm', 'depthCm',
   'salesPriceBase', 'salePriceBase', 'salesPriceTaxInclusive',
-  'stockUnit', 'oversellAllowed', 'imageUrl', 'active', 'lifecycleStatus',
+  'stockUnit', 'oversellAllowed', 'soldFree', 'imageUrl', 'active', 'lifecycleStatus',
   'components',
   'totalStock', 'inventoryValue', 'category',
 ]
@@ -146,6 +146,7 @@ export async function GET(req: Request) {
       salesPriceTaxInclusive: p.salesPriceTaxInclusive ? 'TRUE' : 'FALSE',
       stockUnit: p.stockUnit,
       oversellAllowed: p.oversellAllowed ? 'TRUE' : 'FALSE',
+      soldFree: p.soldFree ? 'TRUE' : 'FALSE',
       imageUrl: p.imageUrl ?? '',
       active: p.active ? 'TRUE' : 'FALSE',
       lifecycleStatus: p.lifecycleStatus,

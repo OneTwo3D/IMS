@@ -56,7 +56,7 @@ export type ProductCsvDb = Pick<typeof appDb, 'product' | 'supplier' | 'productC
 const PRODUCT_SELECT = {
   id: true, sku: true, name: true, description: true, barcode: true, mpn: true, countryOfOrigin: true,
   weight: true, widthCm: true, heightCm: true, depthCm: true, imageUrl: true,
-  salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, stockUnit: true, oversellAllowed: true,
+  salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, stockUnit: true, oversellAllowed: true, soldFree: true,
   preferredSupplierId: true, preferredSupplierLocked: true, categoryId: true, lifecycleStatus: true, updatedAt: true,
 } as const
 
@@ -80,6 +80,7 @@ export function toRoundTripProduct(row: Record<string, unknown>): RoundTripProdu
     salesPriceTaxInclusive: row.salesPriceTaxInclusive as boolean,
     stockUnit: row.stockUnit as string,
     oversellAllowed: row.oversellAllowed as boolean,
+    soldFree: row.soldFree as boolean,
     preferredSupplierId: (row.preferredSupplierId as string | null) ?? null,
     preferredSupplierLocked: row.preferredSupplierLocked as boolean,
     categoryId: (row.categoryId as string | null) ?? null,

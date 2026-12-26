@@ -198,3 +198,8 @@ test('the plain exchange rate of the quote is kept, and it is part of the hash',
   assert.equal((redactTrace(quote) as Quote).fxRateToBase, '1')
   assert.notEqual(quoteHash(quote as CompleteQuote), quoteHash({ ...quote, fxRateToBase: '1.1' } as CompleteQuote))
 })
+
+test('the refusal of a price of 0 keeps its word in a stored trace', () => {
+  const redacted = redactTrace({ status: 'incomplete', reasons: ['product_unavailable'], details: [], trace: [{ step: 1, code: 'line_refused', detail: { productId: 'p1', why: 'zero_price' } }], lines: [], fees: [], rejectedCodes: [] } as never)
+  assert.match(JSON.stringify(redacted), /"why":"zero_price"/)
+})

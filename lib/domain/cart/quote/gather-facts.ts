@@ -91,7 +91,7 @@ const provider = <T>(call: () => Promise<ProviderResult<T>>): Promise<ProviderRe
 const PRODUCT_FIELDS = {
   id: true, sku: true, name: true, type: true, lifecycleStatus: true, active: true, parentId: true,
   salesPriceBase: true, salePriceBase: true, salesPriceTaxInclusive: true, taxCategory: true,
-  hsCode: true, countryOfOrigin: true, weight: true, oversellAllowed: true, depthCm: true, widthCm: true, heightCm: true,
+  hsCode: true, countryOfOrigin: true, weight: true, oversellAllowed: true, soldFree: true, depthCm: true, widthCm: true, heightCm: true,
 } satisfies Prisma.ProductSelect
 
 type ProductRow = Prisma.ProductGetPayload<{ select: typeof PRODUCT_FIELDS }>
@@ -116,6 +116,7 @@ function productFact(row: ProductRow, parent: ProductRow | null): ProductFact {
     countryOfOrigin: own((from) => text(from.countryOfOrigin)),
     weightKg: own((from) => plain(from.weight)),
     oversellAllowed: row.oversellAllowed,
+    soldFree: row.soldFree, // its own only: a variant does not take its parent's mark
     lengthCm: own((from) => plain(from.depthCm)), // the WooCommerce import stores the shop's length as the depth
     widthCm: own((from) => plain(from.widthCm)),
     heightCm: own((from) => plain(from.heightCm)),
@@ -224,6 +225,7 @@ export async function gatherQuoteFacts(input: QuoteInput, deps: QuoteDeps): Prom
     isGiven(key) ? given[key] : await gather()
   const facts: QuoteFacts = {}
   if (given.recordedLines !== undefined) facts.recordedLines = given.recordedLines // of a replayed order: nothing to gather it from
+  if (given.zeroPriceAsSold !== undefined) facts.zeroPriceAsSold = given.zeroPriceAsSold // of the comparison: never gathered
   if (given.saleAgainstRule !== undefined) facts.saleAgainstRule = given.saleAgainstRule // of the comparison with the shop: never gathered
   /** A fact that is left out has no key, so that a stored copy is the same. */
   const set = <K extends keyof QuoteFacts>(key: K, value: QuoteFacts[K]) => {

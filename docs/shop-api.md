@@ -97,7 +97,7 @@ POST /api/shop/v1/carts/cm.../quote
 X-Cart-Token: <guestToken>
 {}
 200 { "cart": { ... },
-      "quote": { "status": "complete", "engineVersion": 4, "currency": "GBP", "pricedAt": "2026-12-25T09:20:39.764Z", "fxRateToBase": "1",
+      "quote": { "status": "complete", "engineVersion": 5, "currency": "GBP", "pricedAt": "2026-12-25T09:20:39.764Z", "fxRateToBase": "1",
         "lines": [{ "productId": "cm...", "sku": "PART-A", "description": "Part A", "quantity": 3, "unitPrice": "4.99", "priceSource": "base",
           "onSale": false, "regularUnitPrice": "4.99", "ruleDiscount": "0.00", "couponDiscount": "0.00", "net": "14.97", "rulePriceChange": "0.00",
           "taxRate": "0.2", "tax": "2.9940", "hsCodes": ["847790"], "countryOfOrigin": "GB", "weightKg": null }],
@@ -200,6 +200,7 @@ A provider that fails, or that is being left alone after failures (`provider_pau
 | `not_sellable` | The product is not sold. |
 | `tax_inclusive_price` | Its price is held with VAT, which cannot be priced yet. |
 | `no_price` | It has no price. |
+| `zero_price` | Its price is 0 and the product is not marked as sold free of charge. Staff mark it on the product, or give it a price. |
 | `no_exchange_rate` | No rate turns its price into the currency. |
 
 ### Why a code cannot be priced

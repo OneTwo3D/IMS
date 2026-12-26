@@ -2,6 +2,10 @@
 
 This page is about the webshop's checkouts in IMS. The webshop is **switched off**, so none of what follows happens yet.
 
+## Products with a price of 0
+
+The webshop refuses a product whose price is 0 unless it is marked **Sold free of charge** on the product (see [Products](products.md)). In the comparison of the cart engine with past orders, an order that would match but for such an unmarked product is listed as not compared for that reason, not as a failure.
+
 ## Interrupted checkouts
 
 A customer can close the browser after paying, or a message from the payment provider can get lost. The job **Checkout recovery** (**Settings > System > Scheduler**, group *Cart engine*, every 5 minutes, off until it is switched on) finishes such checkouts:

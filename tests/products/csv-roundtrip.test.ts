@@ -31,7 +31,7 @@ function product(sku: string, overrides: Partial<RoundTripProduct> = {}): RoundT
   return {
     id: `id-${sku}`, sku, name: `Name ${sku}`, description: `Desc ${sku}`, barcode: null, mpn: null, countryOfOrigin: 'GB',
     weight: '0.5000', widthCm: '10.00', heightCm: null, depthCm: null, imageUrl: null,
-    salesPriceBase: '9.9900', salePriceBase: null, salesPriceTaxInclusive: true, stockUnit: 'pcs', oversellAllowed: true,
+    salesPriceBase: '9.9900', salePriceBase: null, salesPriceTaxInclusive: true, stockUnit: 'pcs', oversellAllowed: true, soldFree: false,
     preferredSupplierId: null, preferredSupplierLocked: false, categoryId: null, lifecycleStatus: 'ACTIVE',
     updatedAt: new Date('2026-11-01T10:00:00.000Z'),
     ...overrides,
@@ -104,7 +104,8 @@ function editCell(file: string, sku: string, column: string, value: string): str
 
 test('every offered column is one the existing product import already reads, under the same header', () => {
   const importSource = readFileSync(join(ROOT, 'app/actions/import.ts'), 'utf8')
-  const headers = new Set<string>(PRODUCTS_IMPORT_HEADERS)
+  // `soldFree` is not a first-load column (products start unmarked), so it is not in that list; the importer reads it all the same.
+  const headers = new Set<string>([...PRODUCTS_IMPORT_HEADERS, 'soldFree'])
   for (const column of PRODUCT_CSV_COLUMNS) {
     assert.ok(headers.has(column.key), `${column.key} is not an importer header`)
     assert.ok(importSource.includes(`'${column.key}'`), `importProductsCsv does not read ${column.key}`)
@@ -543,4 +544,22 @@ test('an edit TO a guard-looking value is stored verbatim, not stripped', async 
   const store = new FakeStore([original])
   await apply(store, editCell(file, 'A', 'description', "'=keep the apostrophe"))
   assert.equal(store.products.get('A')!.description, "'=keep the apostrophe")
+})
+
+test('the mark "sold free of charge" is a price column: it needs inventory.prices, keeps its value when blank and refuses an unreadable cell', async () => {
+  assert.ok(allowedProductCsvColumns(canAll).some((column) => column.key === 'soldFree' && column.group === 'Prices'))
+  assert.ok(!allowedProductCsvColumns(canWithoutPrices).some((column) => column.key === 'soldFree'))
+  const refused = analyseProductCsvHeaders(['sku', 'soldFree'], canWithoutPrices)
+  assert.ok(!refused.ok && /inventory\.prices/.test(refused.error))
+  const store = new FakeStore([product('A', { soldFree: true })])
+  const file = download([...store.products.values()], ['soldFree'])
+  assert.match(file, /TRUE/)
+  const run = (text: string) => runProductCsvEdit({ mode: 'apply', text, canUse: canAll, store })
+  await run(editCell(file, 'A', 'soldFree', ''))
+  assert.equal(store.products.get('A')!.soldFree, true)
+  const unreadable = await run(editCell(file, 'A', 'soldFree', 'perhaps'))
+  assert.match(JSON.stringify(unreadable), /not TRUE or FALSE/)
+  assert.equal(store.products.get('A')!.soldFree, true)
+  await run(editCell(file, 'A', 'soldFree', 'no'))
+  assert.equal(store.products.get('A')!.soldFree, false)
 })

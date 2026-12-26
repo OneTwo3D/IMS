@@ -40,6 +40,7 @@ export const productSchema = z.object({
   taxCategory: z.enum(['STANDARD', 'REDUCED', 'SECOND_REDUCED', 'ZERO', 'EXEMPT']).default('STANDARD'),
   stockUnit: z.string().default('pcs'),
   oversellAllowed: z.boolean().default(true),
+  soldFree: z.boolean().optional(), // absent: the form says nothing about it, and the stored value stays
   imageUrl: z.string().optional().nullable(),
   widthCm: z.string().optional().nullable(),
   heightCm: z.string().optional().nullable(),

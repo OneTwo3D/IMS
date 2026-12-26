@@ -7,7 +7,7 @@ import { fixedBalances, fixedBusinessId, fixedDuty, fixedShipping } from '../../
 import type { DutyQuote } from '../../../lib/domain/cart/providers/types'
 import type { WooCatalogue } from '../../../lib/domain/cart/providers/woo-catalogue'
 import { computeQuote } from '../../../lib/domain/cart/quote/compute-quote'
-import { couponNeedsTerms, gatherQuoteFacts, quote, ruleNeedsTerms, type QuoteDeps } from '../../../lib/domain/cart/quote/gather-facts'
+import { couponNeedsTerms, gatherQuoteFacts, quote, ruleNeedsTerms, type QuoteDeps, readProducts } from '../../../lib/domain/cart/quote/gather-facts'
 import type { CouponFact, Quote, QuoteInput } from '../../../lib/domain/cart/quote/types'
 import type { DiscountRule } from '../../../lib/domain/cart/rules/types'
 import { Prisma } from '../../../app/generated/prisma/client'
@@ -26,7 +26,7 @@ type Row = Record<string, unknown>
 const row = (id: string, over: Row = {}): Row => ({
   id, sku: `SKU-${id}`, name: id, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', active: true, parentId: null,
   salesPriceBase: dec('100'), salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
-  hsCode: '847780', countryOfOrigin: 'GB', weight: dec('0.5'), oversellAllowed: true, depthCm: dec('10'), widthCm: dec('20'), heightCm: dec('30'), ...over,
+  hsCode: '847780', countryOfOrigin: 'GB', weight: dec('0.5'), oversellAllowed: true, soldFree: false, depthCm: dec('10'), widthCm: dec('20'), heightCm: dec('30'), ...over,
 })
 
 const vatRow = (countryCode: string, rate: string) => ({
@@ -130,7 +130,7 @@ test('gathers the facts of a GB basket and calls neither duty nor business id', 
   assert.deepEqual(facts.products, [{
     productId: 'p1', sku: 'SKU-p1', name: 'p1', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: '100', salePriceBase: null,
     salesPriceTaxInclusive: false, taxCategory: 'STANDARD', parentProductId: null, categoryIds: ['c1'], categoryIdsWithAncestors: ['c1', 'c0'], brandIds: ['b1'],
-    hsCodes: ['847780'], countryOfOrigin: 'GB', weightKg: '0.5', oversellAllowed: true, lengthCm: '10', widthCm: '20', heightCm: '30',
+    hsCodes: ['847780'], countryOfOrigin: 'GB', weightKg: '0.5', oversellAllowed: true, soldFree: false, lengthCm: '10', widthCm: '20', heightCm: '30',
     shippingClass: null, originCodes: null, isBackorder: false, virtual: false,
   }])
   assert.deepEqual(s.providerCalls(), [1, 0, 0, 0])
@@ -514,4 +514,13 @@ test('a basket the shop says is all virtual calls no shipping provider and needs
   const result = complete(computeQuote(input, facts))
   assert.equal(result.totals.shippingNet, '0.00')
   assert.equal(result.shipping, null)
+})
+
+test('the mark "sold free of charge" is read of the product itself, never of its parent', async () => {
+  const asked: Record<string, unknown>[] = []
+  const rows = [row('v', { parentId: 'parent', type: 'VARIANT', soldFree: false }), row('parent', { type: 'VARIABLE', soldFree: true }), row('m', { soldFree: true })]
+  const db = { product: { findMany: async (args: { where: { id: { in: string[] } }; select: Record<string, unknown> }) => { asked.push(args.select); return rows.filter((r) => args.where.id.in.includes(r.id as string)) } } } as unknown as QuoteDeps['db']
+  const facts = await readProducts(db, ['v', 'm'])
+  assert.deepEqual(Object.fromEntries(facts.map((fact) => [fact.productId, fact.soldFree])), { m: true, v: false, parent: true })
+  assert.ok(asked.length > 0 && asked.every((select) => select.soldFree === true))
 })

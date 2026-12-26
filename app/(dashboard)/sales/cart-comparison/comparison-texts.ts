@@ -42,6 +42,7 @@ export const skipText = textOf({
   coupon_missing: 'A coupon of the order is no longer in the shop.',
   legacy_duty: 'The duty of the order is recorded the old way, which cannot be compared.',
   other_channel: 'The order is from eBay, which sets those prices.',
+  unmarked_free_product: 'A product of the order has a price of 0 and is not marked as sold free of charge, so the cart engine refuses it.',
   stored_total_rewritten: 'The shop rounded the stored total of the order again after it was paid.',
   not_comparable_provider: 'The order could not be compared: the shipping or duty provider did not answer.',
   not_comparable_business_id: 'The order could not be compared: the business identifier check did not answer.',
@@ -54,6 +55,7 @@ export const skipText = textOf({
 
 export const markText = textOf({
   edited_since_order: 'A discount rule or coupon of the order has been edited since.',
+  unmarked_free_product: 'A product of the order has a price of 0 and is not marked as sold free of charge.',
   vat_rounding_undecided: 'The VAT of the order fits both ways of rounding.',
   customer_missing: 'The shop no longer has the customer, so customer roles were not used.',
   limited_tax_rates: 'Some VAT rates of the shop apply only to certain postcodes or cities and were left out.',

@@ -56,6 +56,7 @@ export type RoundTripProduct = {
   salesPriceTaxInclusive: boolean
   stockUnit: string
   oversellAllowed: boolean
+  soldFree: boolean
   preferredSupplierId: string | null
   preferredSupplierLocked: boolean
   categoryId: string | null

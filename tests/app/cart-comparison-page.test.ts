@@ -402,3 +402,9 @@ test('orders given up after an error are listed with the way to judge them again
   const none = words(await view({ gaveUpOnError: [], olderEngine: 0 }))
   assert.doesNotMatch(none, /npm run cart:compare|older version of the engine/)
 })
+
+test('the words of an order left out for an unmarked product', async () => {
+  const { skipText, markText } = await import('@/app/(dashboard)/sales/cart-comparison/comparison-texts')
+  assert.equal(skipText('unmarked_free_product'), 'A product of the order has a price of 0 and is not marked as sold free of charge, so the cart engine refuses it.')
+  assert.equal(markText('unmarked_free_product'), 'A product of the order has a price of 0 and is not marked as sold free of charge.')
+})

@@ -15,7 +15,7 @@ const AT = '2026-12-01T10:00:00.000Z'
 const product = (productId: string, price: string, over: Partial<ProductFact> = {}): ProductFact => ({
   productId, sku: `SKU-${productId}`, name: `Item ${productId}`, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
   salesPriceBase: price, salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
-  parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: ['8477.80'], countryOfOrigin: 'CN', weightKg: null, oversellAllowed: false,
+  parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: ['8477.80'], countryOfOrigin: 'CN', weightKg: null, oversellAllowed: false, soldFree: false,
   lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: false, ...over,
 })
 const card = (productId: string, price: string, over: Partial<ProductFact> = {}) => product(productId, price, { virtual: true, taxCategory: 'ZERO', hsCodes: [], countryOfOrigin: null, ...over })

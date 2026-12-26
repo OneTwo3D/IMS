@@ -55,6 +55,7 @@ export const PRODUCT_CSV_COLUMNS: readonly ProductCsvColumn[] = [
   { key: 'salesPriceBase', label: 'Regular price', group: 'Prices', kind: 'decimal', nullable: true, requires: 'inventory.prices', field: 'salesPriceBase', decimal: { precision: 12, scale: 4 } },
   { key: 'salePriceBase', label: 'Sale price', group: 'Prices', kind: 'decimal', nullable: true, requires: 'inventory.prices', field: 'salePriceBase', decimal: { precision: 12, scale: 4 } },
   { key: 'salesPriceTaxInclusive', label: 'Prices include tax', group: 'Prices', kind: 'boolean', nullable: false, requires: 'inventory.prices', field: 'salesPriceTaxInclusive' },
+  { key: 'soldFree', label: 'Sold free of charge', group: 'Prices', kind: 'boolean', nullable: false, requires: 'inventory.prices', field: 'soldFree' },
   { key: 'preferredSupplierName', label: 'Preferred supplier (name)', group: 'Supplier', kind: 'supplier', nullable: true, requires: null, field: 'preferredSupplierId' },
   { key: 'preferredSupplierLocked', label: 'Preferred supplier locked', group: 'Supplier', kind: 'boolean', nullable: false, requires: null, field: 'preferredSupplierLocked' },
   { key: 'lifecycleStatus', label: 'Lifecycle status', group: 'Status', kind: 'lifecycle', nullable: false, requires: null, field: 'lifecycleStatus' },

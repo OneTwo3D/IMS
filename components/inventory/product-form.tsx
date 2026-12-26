@@ -55,6 +55,7 @@ type Props = {
     taxCategory?: 'STANDARD' | 'REDUCED' | 'SECOND_REDUCED' | 'ZERO' | 'EXEMPT'
     stockUnit?: string
     oversellAllowed?: boolean
+    soldFree?: boolean
     active?: boolean
     lifecycleStatus?: 'DRAFT' | 'ACTIVE' | 'EOL' | 'ARCHIVED'
     leadTimeDays?: number | null
@@ -64,6 +65,8 @@ type Props = {
   onClose?: () => void
   title?: string
   inline?: boolean
+  /** The role holds inventory.prices. The server checks it again on save. */
+  canEditPrices?: boolean
 }
 
 const PRODUCT_TYPES = [
@@ -89,7 +92,7 @@ function normalizeCategoryOption(value: string) {
     .toLocaleLowerCase('en-US')
 }
 
-export function ProductForm({ action, variableProducts, productCategories, supplierOptions, defaultValues, stockUnitOptions, onClose, title, inline }: Props) {
+export function ProductForm({ action, variableProducts, productCategories, supplierOptions, defaultValues, stockUnitOptions, onClose, title, inline, canEditPrices = true }: Props) {
   const baseCurrency = useBaseCurrency()
   const [state, formAction, isPending] = useActionState(action, {})
 
@@ -127,6 +130,7 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
     taxCategory:          defaultValues?.taxCategory          ?? 'STANDARD',
     stockUnit:            defaultValues?.stockUnit            ?? 'pcs',
     oversellAllowed:      defaultValues?.oversellAllowed      ?? true,
+    soldFree:             defaultValues?.soldFree             ?? false,
     imageUrl:             defaultValues?.imageUrl             ?? '',
     widthCm:              defaultValues?.widthCm              ?? '',
     heightCm:             defaultValues?.heightCm             ?? '',
@@ -209,6 +213,12 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
   const categoryMatchesExisting = cleanedCategoryPath.length > 0
     && (productCategories ?? []).some((category) => normalizeCategoryOption(category.path) === normalizeCategoryOption(cleanedCategoryPath))
   const willCreateCategory = cleanedCategoryPath.length > 0 && !categoryMatchesExisting
+
+  // The price the webshop would sell at (the sale price where it is below the list price), and whether it comes to 0.
+  const list = fields.salesPriceBase === '' ? null : Number(fields.salesPriceBase)
+  const sale = fields.salePriceBase === '' ? null : Number(fields.salePriceBase)
+  const selling = list === null ? null : sale !== null && sale < list ? sale : list
+  const unmarkedZero = !fields.soldFree && selling !== null && selling >= 0 && selling.toFixed(2) === '0.00'
 
   const formContent = (
     <form ref={attachForm} id="product-detail-form" action={formAction} onSubmit={confirmBeforeSave} className="space-y-6">
@@ -519,6 +529,32 @@ export function ProductForm({ action, variableProducts, productCategories, suppl
               placeholder="0.00"
             />
           </div>
+        </div>
+        <div className="space-y-1.5">
+          <div className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              id="soldFree"
+              checked={fields.soldFree}
+              disabled={!canEditPrices}
+              onChange={(ev) => set('soldFree', ev.target.checked)}
+              aria-describedby="soldFree-help"
+              className="h-4 w-4"
+            />
+            <Label htmlFor="soldFree" className="cursor-pointer">
+              Sold free of charge
+            </Label>
+          </div>
+          {/* Posted as a word, so that a form without the box (no price permission, a variable parent) leaves the stored value. */}
+          {canEditPrices && <input type="hidden" name="soldFree" value={fields.soldFree ? 'true' : 'false'} />}
+          <p id="soldFree-help" className="text-xs text-muted-foreground">
+            The webshop refuses a product with a price of 0 unless this is ticked.
+          </p>
+          {unmarkedZero && (
+            <p role="status" className="text-sm text-destructive">
+              This product has a price of 0 and is not marked, so the webshop refuses it.
+            </p>
+          )}
         </div>
         <div className="flex items-center gap-2">
           <input

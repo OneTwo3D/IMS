@@ -16,6 +16,10 @@ import type { ProductFact, QuoteInput, QuoteLine, QuoteState, QuoteStep, QuoteTr
  * - `sellable` is `isSellableProductStatus` (lib/products/lifecycle.ts, the rule of the sales order actions): ACTIVE or EOL.
  *
  * A line that cannot be priced is left out of the quote, with its reason and a trace entry naming the product. It is never priced at zero.
+ *
+ * A PRICE OF 0 (a list price or sale price of 0, or an amount that rounds to 0 in the basket's currency) is refused as `zero_price` unless the
+ * product is marked as sold free of charge (`Product.soldFree`). Only the price of the product is judged here: a rule or coupon may still take a
+ * priced line to 0.
  */
 
 const MAX_QUANTITY = 9999
@@ -32,7 +36,7 @@ function mergeQuantities(lines: QuoteInput['lines']): Map<string, number> {
 }
 
 /** The `why` words of a refused line. */
-export type LineRefusal = 'quantity' | 'unknown_product' | 'variable_parent' | 'not_sellable' | 'tax_inclusive_price' | 'no_price' | 'no_exchange_rate'
+export type LineRefusal = 'quantity' | 'unknown_product' | 'variable_parent' | 'not_sellable' | 'tax_inclusive_price' | 'no_price' | 'zero_price' | 'no_exchange_rate'
 
 function refusal(product: ProductFact | undefined, quantity: number): LineRefusal | null {
   if (!isQuantity(quantity)) return 'quantity'
@@ -80,6 +84,10 @@ export const applyLines: QuoteStep = (state, input, facts) => {
     const price = (amountBase: string) => (isBase ? toMoney(amountBase) : toQuoteCurrency(amountBase, fx!))
     const salePrice = product.salePriceBase !== null && toDecimal(product.salePriceBase).lt(toDecimal(listPrice)) ? product.salePriceBase : null
     const unitPrice = price(salePrice ?? listPrice)
+    if (toDecimal(unitPrice).isZero() && !product.soldFree && !facts.zeroPriceAsSold) {
+      refuse(productId, 'zero_price', 'product_unavailable')
+      continue
+    }
     lines.push({
       productId, sku: product.sku, description: product.name, quantity,
       unitPrice, priceSource: isBase ? 'base' : 'converted', onSale: salePrice !== null,

@@ -30,15 +30,26 @@
 | Basics | `name`, `description`, `category`, `imageUrl` |
 | Identifiers | `barcode`, `mpn`, `countryOfOrigin` |
 | Logistics | `weight`, `widthCm`, `heightCm`, `depthCm`, `stockUnit`, `oversellAllowed` |
-| Prices | `salesPriceBase` (regular price), `salePriceBase` (sale price), `salesPriceTaxInclusive` |
+| Prices | `salesPriceBase` (regular price), `salePriceBase` (sale price), `salesPriceTaxInclusive`, `soldFree` (sold free of charge) |
 | Supplier | `preferredSupplierName`, `preferredSupplierLocked` |
 | Status | `lifecycleStatus` (DRAFT, ACTIVE, EOL, ARCHIVED) |
 
-These are the columns the ordinary product import already updates, under the same headings, so a file edited here is also a valid import file. Commodity code (HS code) is not editable this way.
+These are the columns the ordinary product import already updates, under the same headings, so a file edited here is also a valid import file. The blank import template does not list `soldFree`; add the column to a file to set it. Commodity code (HS code) is not editable this way.
 
 ## Permissions
 
-Edit by CSV needs the same permission as editing a product (inventory edit). The three **Prices** columns also need the price permission (inventory prices): without it they are greyed out in the picker, and a file that contains them is refused as a whole.
+Edit by CSV needs the same permission as editing a product (inventory edit). The **Prices** columns also need the price permission (inventory prices): without it they are greyed out in the picker, and a file that contains them is refused as a whole.
+
+## Sold free of charge
+
+The webshop refuses a product with a price of 0 unless the product is marked **Sold free of charge**. This protects against a price that was left at 0 by mistake.
+
+- The box is on the product form, beside the prices. Where the price is 0 and the box is empty, the form says so. The product page shows the mark.
+- Changing it needs the price permission (inventory prices). Without it the box cannot be changed, and saving the product leaves it as it is.
+- A price of 0 means a regular price of 0, a sale price of 0, or an amount that rounds to 0 in the customer's currency. A product with no price at all is refused whether or not it is marked. The mark does nothing on a product with a price, and a discount rule or coupon may still bring such a product to 0.
+- Variants are marked one by one; they do not take the mark from their parent. Every product starts unmarked, and nothing that comes from WooCommerce or another connected system sets it.
+- The product export, **Import CSV** and **Edit by CSV** carry it in the column `soldFree` (TRUE or FALSE). An empty or missing column leaves it unchanged; any other word is reported and changes nothing.
+- Only the webshop uses it. Manual orders, WooCommerce orders, invoices and stock are not affected.
 
 ## What happens after Apply
 
