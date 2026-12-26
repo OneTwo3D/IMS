@@ -7,6 +7,7 @@
  * It deletes only jobs that a drain could still claim and whose sync row no longer exists: a settled or dead-lettered job is evidence
  * and stays.
  */
+import { INTEGRATION_OUTBOX_DRAIN_LEASES_MS } from '../../lib/domain/integrations/outbox-leases'
 import { ALWAYS_REFUSED_DATABASE, SCRATCH_DATABASE_OPT_IN_ENV, expectedScratchDatabaseMarker } from '../concurrency/scratch-database-guard'
 
 type Db = {
@@ -14,8 +15,8 @@ type Db = {
   $executeRaw: (query: TemplateStringsArray, ...values: unknown[]) => Promise<number>
 }
 
-/** A claim older than this is treated as abandoned by the runner itself, so the job can be claimed again. */
-const ABANDONED_CLAIM_MS = 10 * 60_000
+/** A claim older than this is treated as abandoned by the drain itself (its CLAIM_STALE_MS), so the job can be claimed again. */
+const ABANDONED_CLAIM_MS = INTEGRATION_OUTBOX_DRAIN_LEASES_MS.xeroAccountingEntry
 
 /**
  * Refuses (throws, before any write) unless the connected database is stamped disposable FOR ITS OWN NAME and declared in

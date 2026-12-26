@@ -6507,7 +6507,7 @@ container's **own bridge address** is a direct route, because host-to-container 
 the bridge interface and Docker's `MASQUERADE` rule excludes it, so the backend sees this process's
 socket byte for byte. `DATABASE_SESSION_LOCK_URL` pointed there — same server, same database, same
 schema — passes both the peer comparison and the shared-lock-space measurement; see the
-`fresh-db-drift` job in `.github/workflows/schema-guardrails.yml` for the shape. The same applies to
+`concurrency-regressions-part` job in `.github/workflows/schema-guardrails.yml` for the shape. The same applies to
 any published container port, Docker Desktop's VM port forward included.
 Setting `DATABASE_SESSION_LOCK_URL` to a direct URL takes the lock connections past the pooler and
 with them the refusal — the data path stays pooled, stays unsupported, and nothing reports it. Over a

@@ -57,7 +57,7 @@ const MARKER = 'CN-POST-1'
 test('[eu vat credit note] the poster checks: a treated credit note is judged on the recorded policy and the stored proof of its type; anything else passes untouched', { skip }, async (t) => {
   const { db } = await loadDeps()
   const restore = await configure(db, true)
-  t.after(async () => { await restore(); await db.xeroTaxRateList.deleteMany({ where: { connector: 'xero' } }); await db.xeroTaxRate.deleteMany({ where: { connector: 'xero' } }).catch(() => {}); await db.accountingToken.deleteMany({ where: { connector: 'xero', tenantId: 'tenant-eu-vat-cn-test' } }); await db.setting.deleteMany({ where: { key: 'eu_vat_gift_card_flag_cut_in' } }) })
+  t.after(async () => { await restore(); await db.xeroTaxRateList.deleteMany({ where: { connector: 'xero' } }); await db.xeroTaxRate.deleteMany({ where: { connector: 'xero' } }).catch(() => {}); await db.accountingToken.deleteMany({ where: { connector: 'xero', tenantId: 'tenant-eu-vat-cn-test' } }); await db.setting.deleteMany({ where: { key: { in: ['eu_vat_gift_card_flag_cut_in', 'xero_tax_rate_drift_last_checked_at'] } } }) })
   const { euCreditNoteSchemePostingRefusal, finalCreditNoteSchemeAndPolicyCheck, creditNoteBeforePost } = await import('../../lib/connectors/xero/scheme-posting-check.ts')
   const { currentRegimePolicy } = await import('../../lib/domain/accounting/eu-vat-regime-policy.ts')
   await seedXeroList(db, { TAX131: '0.000000' })

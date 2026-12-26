@@ -27,7 +27,7 @@ import { PROBE_SESSION_OPTIONS } from './scratch-database-data-probe'
  * function that created a table whenever the transaction was read-write, and it did. The two
  * row-security cases need a role that is SUBJECT to row-level security: a superuser or a BYPASSRLS
  * role never evaluates a policy and sees every row, so for it there is nothing to show, and those
- * cases SKIP and say so rather than pass. (CI's fresh-db-drift job connects as `postgres`, a
+ * cases SKIP and say so rather than pass. (CI's concurrency jobs connect as `postgres`, a
  * superuser, so there they skip; a developer's non-superuser role runs them.) Policies are made to
  * apply to the table's OWNER with FORCE ROW LEVEL SECURITY, so no second role has to be created.
  *
