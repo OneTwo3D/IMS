@@ -685,12 +685,15 @@ export function withSupplierCreditUnits<L extends PurchaseInvoiceBillablePoLine 
   creditNotes: ReadonlyArray<CreditNoteUnitsRow>,
 ): Map<string, L> {
   const units = orderCreditUnits(creditNotes)
+  const handPosted = creditNotes.some((note) => !note.isReturnGenerated && note.status === 'POSTED')
   return new Map(lines.map((line) => {
     const qtyCredited = creditedUnitsOfLine(units.posted.get(line.id), line)
     const uncredited = creditedUnitsOfLine(Number.MAX_SAFE_INTEGER, line) - qtyCredited
     let creditHint: string | undefined
     if (uncredited > 0 && units.draft.has(line.id)) {
       creditHint = 'A draft supplier credit note for returned goods is not posted yet: the units it covers can be billed once it is posted'
+        // With a posted hand-entered note on the order that draft may duplicate it, and then stays as it is.
+        + (handPosted ? '. It stays unposted if a posted hand-entered credit note already covers them; then ask Finance about the rest of the supplier\'s bill' : '')
     } else if (uncredited > 0 && units.postedWithoutUnits) {
       creditHint = 'A posted supplier credit note on this order does not say how many units it covers, so it frees none to be billed again. '
         + 'Bill what is offered here. Then ask Finance to check whether the accounting system already has the rest of the supplier\'s bill, and to add it there only if it does not'

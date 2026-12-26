@@ -27,3 +27,10 @@ test('a hand-entered credit note is said: check the draft, and earlier units onl
   assert.equal(handEnteredCreditNotice({ creditNote: { id: 'c' }, suppressedReturnCredit: 0, severalBills: false }), null)
   assert.doesNotMatch(said({ id: 'c' }, true)!, /[0-9£$€]/)
 })
+
+test('which credit note to keep, and an earlier return credit that was counted', () => {
+  const base = { suppressedReturnCredit: 0, severalBills: false, handEnteredCredit: true }
+  assert.match(returnCreditNotice({ ...base, creditNote: { id: 'c' } })!, /still a draft, discard it and post the return draft\. Only if the hand-entered credit note is already posted, leave the return draft unposted/)
+  assert.match(returnCreditNotice({ ...base, creditNote: { id: 'c' }, earlierCreditCounted: true })!, /taken into account and the draft is for less/)
+  assert.match(returnCreditNotice({ ...base, creditNote: null, earlierCreditCounted: true })!, /^An earlier return credit[\s\S]*no draft was created/)
+})

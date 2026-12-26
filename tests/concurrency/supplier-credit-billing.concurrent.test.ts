@@ -441,6 +441,75 @@ test('billing later deliveries after a supplier credit', SKIP, async (t) => {
     assert.match(String(booked.notice), /less than is owed[\s\S]*hand-entered credit note/)
   })
 
+  // ── An earlier return credit with no recorded units is still money already taken back ──────────────────────────────
+  const forgetUnits = async (po: Multi) => {
+    const { Prisma } = await import('@/app/generated/prisma/client')
+    await db.supplierCreditNote.updateMany({ where: { poId: po.poId, isReturnGenerated: true }, data: { returnedUnits: Prisma.DbNull } })
+  }
+  const creditTotalOf = async (po: Multi) => round((await creditsOf(po)).reduce((sum, n) => sum + n.amount, 0))
+  const handOnFirstBill = async (po: Multi, amount: number) => {
+    const bill = await db.purchaseInvoice.findFirstOrThrow({ where: { poId: po.poId }, orderBy: { createdAt: 'asc' } })
+    ok(await handCredit(po, amount, bill.id))
+    await postAllMulti(po)
+  }
+
+  for (const [name, options, otherBill] of [
+    ['in pounds', {}, false],
+    ['in euros', { currency: 'EUR', rate: 1.17 }, false],
+    ['with another line billed on a second bill', {}, true],
+  ] as const) {
+    await t.test(`a prepaid credit without units is not paid again after a hand-entered one (${name})`, async () => {
+      const prepaid = await db.supplier.create({ data: { name: `${run} prepaid ${name}`, currency: options.currency ?? 'GBP', prepaid: true } })
+      extraSupplierIds.push(prepaid.id)
+      const po = await multiOrder([{ qty: 10, price: 10 }, { qty: 4, price: 100 }, { qty: 4, price: 50 }], { ...options, supplierId: prepaid.id })
+      ok(await billLines(po, [10, 4, 0]))
+      await receiveLine(po, 0, 4)
+      await receiveLine(po, 1, 4)
+      await returnLine(po, 1, 1) // billed ahead of receipt: all the over-billed money, no units
+      await postAllMulti(po)
+      assert.equal(await creditTotalOf(po), 160)
+      await handOnFirstBill(po, 20)
+      await receiveLine(po, 0, 6)
+      // A later bill for something else is billed ahead of receipt too: it is not part of this bill's figure.
+      if (otherBill) ok(await billLines(po, [0, 0, 4]))
+      const booked = await returnAgain(po, 1)
+      await postAllMulti(po)
+      assert.equal((await creditsOf(po)).at(-1)!.amount, 40)
+      assert.equal(await creditTotalOf(po), 220)
+      assert.match(String(booked.notice), /taken into account and the draft is for less/)
+    })
+  }
+
+  await t.test('an old credit that already pays for a returned unit leaves no draft after a re-delivery', async () => {
+    const po = await multiOrder([{ qty: 5, price: 100 }, { qty: 4, price: 10 }])
+    await receiveLine(po, 0, 4)
+    await receiveLine(po, 1, 4)
+    ok(await billLines(po, [4, 4]))
+    await returnLine(po, 0, 1)
+    await forgetUnits(po)
+    await postAllMulti(po)
+    await receiveLine(po, 0, 1)
+    await handOnFirstBill(po, 5)
+    const booked = await returnAgain(po, 0)
+    await postAllMulti(po)
+    assert.equal(await creditTotalOf(po), 105)
+    assert.match(String(booked.notice), /no draft was created for this return/)
+  })
+
+  await t.test('an old credit for one line does not shrink the credit for units it did not pay for', async () => {
+    const po = await multiOrder([{ qty: 4, price: 100 }, { qty: 4, price: 10 }])
+    await receiveLine(po, 0, 4)
+    await receiveLine(po, 1, 4)
+    ok(await billLines(po, [4, 4]))
+    await returnLine(po, 0, 1)
+    await forgetUnits(po)
+    await postAllMulti(po)
+    await handOnFirstBill(po, 5)
+    await returnLine(po, 1, 1)
+    await returnLine(po, 0, 1)
+    assert.deepEqual((await creditsOf(po)).map((n) => n.amount), [100, 5, 10, 100])
+  })
+
   await t.test('random histories over two and three lines match a model that knows nothing of the code', async () => {
     let histories = 0, posted = 0, billsAfterCredit = 0, byHand = 0, handNotes = 0, draftsAfterHandNote = 0
     for (let seed = 1; seed <= 80; seed++) {

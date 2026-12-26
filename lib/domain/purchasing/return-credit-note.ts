@@ -98,6 +98,8 @@ export type ReturnCreditNoteComputation = {
   severalBills?: boolean
   /** With a hand-entered credit note on the order: units returned earlier that no return credit records, so may still be owed. */
   earlierUnitsUnpaid?: boolean
+  /** With a hand-entered credit note: an earlier return credit that records no units made this draft smaller, or left none. */
+  earlierCreditCounted?: boolean
 }
 
 const EPSILON = 0.0001
@@ -213,7 +215,7 @@ export function computeReturnCreditNoteDraft(input: {
     for (const poLineId of Object.keys(newUnits)) delete newUnits[poLineId]
     for (const l of chosen) newUnits[l.poLineId] = roundQuantity(l.qty, 4).toString()
   }
-  const report = earlierUnitsUnpaid ? { earlierUnitsUnpaid } : {}
+  const report: Pick<ReturnCreditNoteComputation, 'earlierUnitsUnpaid' | 'earlierCreditCounted'> = earlierUnitsUnpaid ? { earlierUnitsUnpaid } : {}
 
   let overBilledNetForeign = toDecimal(0)
   const contributingBillIds = new Set<string>()
@@ -250,6 +252,23 @@ export function computeReturnCreditNoteDraft(input: {
     return !!billed && billed.billIds.size === 1
       && addMoney(input.coveredUnits!.get(line.poLineId!) ?? 0, newUnits[line.poLineId!] ?? 0).gte(billed.qty)
   })
+  // This return only, but an earlier return credit does not say which units it paid for: these units may be among them. Never take
+  // the return credits of this bill above what they warrant together (per line, the larger of recorded credited and over-billed units).
+  if (thisReturnOnly && !input.coveredUnits) {
+    let warranted = toDecimal(0)
+    for (const l of over) {
+      const paid = toDecimal(input.knownCreditedUnits?.get(l.poLineId) ?? 0)
+      const qty = paid.gt(l.overBilledQty) ? paid : l.overBilledQty
+      if (qty.gt(0) && [...l.billed.billIds].every((id) => id === targetBill.invoiceId)) {
+        warranted = addMoney(warranted, multiplyMoney(multiplyMoney(qty, l.avgNetUnitForeign), grossUpRatio))
+      }
+    }
+    const room = subtractMoney(warranted, targetBill.alreadyReturnCreditedForeign)
+    if (room.lt(incremental)) {
+      incremental = room
+      report.earlierCreditCounted = true
+    }
+  }
   if (paysOffBill) incremental = subtractMoney(grossTotal, targetBill.alreadyReturnCreditedForeign)
   if (incremental.lte(EPSILON)) return { draft: null, suppressedForeign: 0, ...report }
 
