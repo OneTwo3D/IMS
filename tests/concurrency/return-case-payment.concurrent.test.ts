@@ -24,6 +24,21 @@ const withdraw = async (w: CaseRefundWorld, caseId: string, refundId: string) =>
 const theCase = (w: CaseRefundWorld, caseId: string) => w.db.returnCase.findUniqueOrThrow({ where: { id: caseId } })
 const theOrder = (w: CaseRefundWorld) => w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId } })
 
+/** A refund requested and not paid makes the case late after the limit, in the database condition and in the row alike. */
+async function assertLate(w: CaseRefundWorld, caseId: string, label: string) {
+  const { lateReturnCaseWhere, caseWorkFacts, returnCaseContext } = await import('@/lib/domain/returns/list')
+  for (const [days, late] of [[0, false], [10, true]] as const) {
+    const context = await returnCaseContext(w.db as never, new Date(Date.now() + days * 86_400_000), 'Europe/London')
+    // The refund due date is a rule of its own: moved out of the way.
+    const cutoffs = { ...context.cutoffs, refundDueBefore: new Date(0) }
+    assert.equal(await w.db.returnCase.count({ where: { AND: [{ id: caseId }, lateReturnCaseWhere(cutoffs)] } }), late ? 1 : 0, `${label} late after ${days} days`)
+    const row = await w.db.returnCase.findUniqueOrThrow({ where: { id: caseId }, include: { lines: true, refunds: { where: { deletedAt: null } } } })
+    const facts = caseWorkFacts(row)
+    assert.equal(facts.unpaidRefundSince !== null, true, label)
+    assert.equal(facts.unpaidRefundSince! < cutoffs.unpaidBefore, late, label)
+  }
+}
+
 /**
  * What a finished order must show: `sent` units left stock at 4 each, `kept` money (order currency, at rate `fx`) stayed, the rest went back.
  * Sales are the invoice, what the batch and refund journals moved, and the credit notes. Figures are DR less CR in the base currency.
@@ -50,6 +65,7 @@ test('scenario A: units not sent, paid by hand, the rest sent', { skip }, async 
         const caseId = await w.open('CANCEL', units)
         const made = await w.request(caseId)
         await w.post()
+        await assertLate(w, caseId, label)
         await assert.rejects(() => pay(w, caseId, made.refundId, { day: day(1) }), /future/)
         await assert.rejects(() => pay(w, caseId, made.refundId, { day: day(-2) }), /before the day the refund was requested/)
         assert.deepEqual(await pay(w, caseId, made.refundId), { alreadyPaid: false })

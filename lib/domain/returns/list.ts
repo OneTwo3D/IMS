@@ -24,7 +24,7 @@ export * from '@/lib/domain/returns/list-query'
 export const RETURN_CASE_PAGE_SIZE = 25
 const DAY_MS = 24 * 60 * 60 * 1000
 
-/** The four late rules of next-step.ts, as a condition. (No refund can be unpaid yet: refund-payment.ts.) */
+/** The four late rules of next-step.ts, as a condition. */
 export function lateReturnCaseWhere(cutoffs: LateCutoffs): Prisma.ReturnCaseWhereInput {
   return {
     stage: { in: [...OPEN_STAGES] },
@@ -32,6 +32,8 @@ export function lateReturnCaseWhere(cutoffs: LateCutoffs): Prisma.ReturnCaseWher
       { refundDueAt: { not: null, lt: cutoffs.refundDueBefore }, NOT: { stage: 'WAITING_GOODS', refunds: { some: { deletedAt: null } } } },
       { stage: 'WAITING_GOODS', decidedAt: { not: null, lt: cutoffs.goodsBefore } },
       { stage: 'TO_DECIDE', receivedAt: { lt: cutoffs.unansweredBefore } },
+      // Requested and not paid: a refund that waits for its payment, as readRefundPayment reads it.
+      { refunds: { some: { deletedAt: null, paymentState: { not: null }, settledAt: null, createdAt: { lt: cutoffs.unpaidBefore } } } },
     ],
   }
 }
@@ -89,7 +91,7 @@ const ROW_SELECT = {
   amounts: { select: { kind: true, agreedNet: true, salesOrderLine: { select: { totalForeign: true, taxForeign: true } } } },
   refunds: {
     where: { deletedAt: null },
-    select: { id: true, refundedAt: true, paymentState: true, settledAt: true, storeCreditRefund: true, totalForeign: true, totalsBasis: true, statedGrossForeign: true, storefrontAmountForeign: true },
+    select: { id: true, createdAt: true, refundedAt: true, paymentState: true, settledAt: true, storeCreditRefund: true, totalForeign: true, totalsBasis: true, statedGrossForeign: true, storefrontAmountForeign: true },
   },
 } satisfies Prisma.ReturnCaseSelect
 
@@ -121,7 +123,7 @@ export type ReturnCaseListRow = {
 export function caseWorkFacts(row: {
   stage: ReturnCaseStage; kind: ReturnCaseKind; outcome: ReturnCaseOutcome | null; receivedAt: Date; decidedAt: Date | null; refundDueAt: Date | null; openQuestion: string | null
   lines: ReadonlyArray<{ route: string | null; approvedQty: unknown; receivedQty: unknown; scrappedQty: unknown }>
-  refunds: ReadonlyArray<unknown>
+  refunds: ReadonlyArray<{ paymentState: string | null; settledAt: Date | null; createdAt: Date }>
 }): CaseWorkFacts {
   const back = row.lines.filter((line) => line.route === 'RETURN')
   const sum = (pick: (line: (typeof back)[number]) => unknown) => back.reduce((total, line) => total + Number(pick(line) ?? 0), 0)
@@ -132,8 +134,9 @@ export function caseWorkFacts(row: {
     receivedAt: row.receivedAt,
     decidedAt: row.decidedAt,
     refundDueAt: row.refundDueAt,
-    // Every linked refund counts as paid (refund-payment.ts).
-    unpaidRefundSince: null,
+    // A refund without a payment state is paid (readRefundPayment).
+    unpaidRefundSince: row.refunds.filter((refund) => refund.paymentState && !refund.settledAt)
+      .reduce<Date | null>((oldest, refund) => (!oldest || refund.createdAt < oldest ? refund.createdAt : oldest), null),
     hasRefund: row.refunds.length > 0,
     expectedUnits: sum((line) => line.approvedQty),
     arrivedUnits: sum((line) => Number(line.receivedQty) + Number(line.scrappedQty)),
