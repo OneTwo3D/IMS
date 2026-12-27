@@ -213,6 +213,12 @@ test('a paid, unshipped webshop order is refunded and then cancelled', { skip },
     assert.equal((note._euVatTreatment as { document?: string } | undefined)?.document, 'credit-note')
   })
 
+  await t.test('a DDP order, with its duty fee', async () => {
+    const { made } = await inFull({ country: 'DE', items: [{ price: '200.00', quantity: 1 }] })
+    assert.equal(made.order.euVatRegime, 'DDP')
+    assert.ok(made.order.lines.some((l) => l.wclcFeeKind !== null), 'a duty fee was charged')
+  })
+
   await t.test('an order with a coupon and shipping whose lines do not add up to the pinned total', async () => {
     const { made } = await inFull(COUPON)
     assert.ok(made.order.ledgerTotalPinned)
