@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto'
 
 import type { Prisma, ReturnCaseAmountKind } from '@/app/generated/prisma/client'
 import { getAccountingSettings } from '@/lib/accounting'
+import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { db } from '@/lib/db'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
@@ -127,7 +128,8 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       refunds: { where: { deletedAt: null }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { returnCaseId: true, totalForeign: true, totalBase: true, totalsBasis: true, returnCaseCover: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, discountTaxRateId: true, qty: true, totalForeign: true, totalBase: true, ...PAID_UNITS_SELECT, returnCaseLine: { select: { ...PAID_UNITS_SELECT.returnCaseLine.select, agreedNet: true } } } } } },
     },
   })
-  if (order.status === 'CANCELLED') refuse('The order is cancelled: refund it from the order instead.')
+  // The refund writer refuses a cancelled order, from a case and from the order page alike.
+  if (order.status === 'CANCELLED') refuse(withLedgerCheck('The order is cancelled, so IMS cannot refund it from this case. If its invoice is already in the accounting system, credit it there by hand; the task on the order says how.'))
   const fx = number(order.fxRateToBase) || 1
   const minorUnits = currencyMinorUnits(order.currency)
   // A share of a base figure is rounded as the base currency is: rounded as a yen order is, 0.21 GBP would be nothing.
