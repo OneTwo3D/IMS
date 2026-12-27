@@ -29,11 +29,13 @@ import {
   undoPoLineShortClosing,
   type PoShortResolutionValue,
   type ShortClosingShown,
-  shortCreditAmount,
 } from '@/lib/domain/purchasing/po-line-short-closing'
 import { readWaitingPieces, shortPieceGross } from '@/lib/domain/purchasing/po-short-credit-link'
 import { previewPoLineShortClosing, type ShortClosingPreview } from '@/lib/domain/purchasing/po-line-short-preview'
 import { PoShortJournalRefused } from '@/lib/domain/purchasing/po-short-write-off-journal'
+import { noRoomKind, shortCreditAmount } from '@/lib/domain/purchasing/short-closing-credit'
+import { xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
+import { businessDateYmd } from '@/lib/business-date'
 import {
   PO_SHORT_WRITE_OFF_IS_TRANSIT,
   PO_SHORT_WRITE_OFF_REASON_KEY,
@@ -73,6 +75,14 @@ function unusable(input: { qty: number | null; resolution: PoShortResolutionValu
 }
 
 const ID = z.string().min(1).max(100)
+/** What the preview said, as the confirmation must send it back. */
+const SHOWN = z.object({
+  billedQty: z.number(),
+  bills: z.array(z.object({ purchaseInvoiceId: ID, qty: z.number() })),
+  drafts: z.array(z.object({ purchaseInvoiceId: ID, amountForeign: z.number() })),
+  writeOff: z.object({ reasonId: ID, accountCode: z.string(), amountBase: z.number(), posts: z.boolean() }).nullable(),
+  receivesOrder: z.boolean(),
+})
 const LINK_NOTE_IDS = z.array(ID).max(100).optional()
 const LINK_OR_DRAFT = z.object({ requestId: ID, poId: ID, billId: ID, pieceIds: z.array(ID).min(1).max(500), creditNoteId: ID.nullable() })
 const INCOMPLETE = 'The request did not arrive complete, so nothing was saved. Reload the page and try again.'
@@ -94,7 +104,11 @@ export async function previewPoShortClosing(input: {
     const chart = await tryReadLandedCostChartBeforeTx()
     const transitAccount = await transitAccountOf(chart)
     const connector = chartOrThrow(chart).connector
-    const journalPosts = connector ? (await accountingPostingVerdictForChart(connector, 'INVENTORY_ADJUSTMENT')).verdict === 'post' : false
+    // As the close finds it: the type posts, and no producer hold keeps a journal of today back.
+    const journalPosts = connector
+      ? (await accountingPostingVerdictForChart(connector, 'INVENTORY_ADJUSTMENT')).verdict === 'post'
+        && xeroProducerSeamVerdict({ connector, type: 'INVENTORY_ADJUSTMENT', payload: { date: businessDateYmd(new Date()) } }).kind !== 'shadow'
+      : false
     return { success: true, preview: await previewPoLineShortClosing({ ...input, transitAccount, journalPosts, canLink: hasPermission(session.user.role, 'purchasing.invoice') }) }
   } catch (error) {
     return failure(error)
@@ -115,7 +129,7 @@ export async function closePoShortUnits(input: {
   try {
     const session = await requirePermission('purchasing.create')
     const bad = unusable(input, true)
-      ?? (input.shown && Array.isArray(input.shown.bills) && Array.isArray(input.shown.drafts) ? null : 'What you were shown did not arrive, so nothing was saved. Reload the page and try again.')
+      ?? (SHOWN.safeParse(input.shown).success ? null : 'What you were shown did not arrive, so nothing was saved. Reload the page and try again.')
     if (bad) return { success: false, error: bad }
     const links = LINK_NOTE_IDS.safeParse(input.linkCreditNoteIds)
     if (!links.success) return { success: false, error: INCOMPLETE }
@@ -205,7 +219,7 @@ export type PoShortClosingRow = {
   /** Some billed units have no credit note and one is still expected. */
   waitingForNote: boolean
   /** Bills whose billed units have no credit note and none can be drafted, and why. */
-  notDrafted: Array<{ billNumber: string; why: 'covered' | 'no_value' }>
+  notDrafted: Array<{ billNumber: string; why: 'covered' | 'part_covered' | 'no_value' }>
 }
 
 /** Closed units a supplier credit note can still be entered for. */
@@ -242,6 +256,7 @@ async function readLinkableNotes(poId: string): Promise<PoShortLinkableNote[]> {
 function uncredited(
   closing: {
     resolution: PoShortResolutionValue
+    poLineId: string
     bills: ReadonlyArray<{
       netForeign: Prisma.Decimal
       creditNote: unknown
@@ -256,8 +271,8 @@ function uncredited(
     for (const piece of closing.bills) {
       if (piece.creditNote) continue
       const bill = piece.purchaseInvoice
-      const draft = bill ? shortCreditAmount(bill, toDecimal(piece.netForeign), currency) : null
-      const why = draft && !draft.gross.gt(0) ? 'no_value' : draft && draft.amount === null ? 'covered' : null
+      const draft = bill ? shortCreditAmount(bill, closing.poLineId, piece.netForeign, currency) : null
+      const why = draft && !draft.gross.gt(0) ? 'no_value' : draft && draft.amount === null ? noRoomKind(draft.room) : null
       if (why) notDrafted.push({ billNumber: bill!.invoiceNumber ?? bill!.id, why })
       else waitingForNote = true
     }

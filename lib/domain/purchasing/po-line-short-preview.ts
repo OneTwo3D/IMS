@@ -21,13 +21,13 @@ import {
   postingOffWarning,
   readClosableLine,
   readLineBills,
-  shortCreditAmount,
   takePieces,
   unpostedBillWarning,
   type PoShortResolutionValue,
   type ShortClosingShown,
 } from '@/lib/domain/purchasing/po-line-short-closing'
 import { postedBeforeLinkWarning, SHORT_CREDIT_TOLERANCE } from '@/lib/domain/purchasing/po-short-credit-link'
+import { shortCreditAmount } from '@/lib/domain/purchasing/short-closing-credit'
 import { PO_SHORT_TRANSIT_NOT_MAPPED } from '@/lib/domain/purchasing/po-short-write-off-journal'
 import { readPoShortWriteOffReason } from '@/lib/domain/purchasing/po-short-write-off-setup'
 
@@ -123,12 +123,13 @@ async function readPreview(
       select: { purchaseInvoiceId: true, amountForeign: true },
     })
     for (const piece of pieces) {
-      const { gross, amount } = shortCreditAmount(
+      const credit = shortCreditAmount(
         { ...piece.bill, supplierCreditNotes: credits.filter((c) => c.purchaseInvoiceId === piece.bill.id) },
-        piece.netForeign, po.currency,
+        line.id, piece.netForeign, po.currency,
       )
+      const { gross, amount } = credit
       if (!gross.gt(0)) continue
-      if (amount === null) warnings.push(noRoomWarning(label(piece.bill), gross, po.currency, true))
+      if (amount === null) warnings.push(noRoomWarning(label(piece.bill), credit, po.currency, true))
       else {
         drafts.push({ billId: piece.bill.id, billNumber: label(piece.bill), amountForeign: amount.toNumber(), currency: po.currency })
         shownDrafts.push({ purchaseInvoiceId: piece.bill.id, amountForeign: amount.toNumber() })
@@ -148,7 +149,7 @@ async function readPreview(
       linkable.push({
         billId: piece.bill.id,
         billNumber: label(piece.bill),
-        gross: shortCreditAmount({ ...piece.bill, supplierCreditNotes: [] }, piece.netForeign, po.currency).gross.toNumber(),
+        gross: shortCreditAmount({ ...piece.bill, supplierCreditNotes: [] }, line.id, piece.netForeign, po.currency).gross.toNumber(),
         notes: own.map((note) => {
           const name = note.creditNoteNumber ?? note.reference ?? 'Credit note'
           return {
@@ -215,6 +216,7 @@ async function readPreview(
       bills: pieces.map((p) => ({ purchaseInvoiceId: p.bill.id, qty: roundQuantity(p.qty, 4).toNumber() })),
       drafts: shownDrafts,
       writeOff: writeOff && reasonId ? { reasonId, ...writeOff } : null,
+      receivesOrder,
     },
     warnings,
     linkable,
