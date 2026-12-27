@@ -1,6 +1,7 @@
 import { db } from '@/lib/db'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { journalNetMovement } from './journal-account-nets'
+import { ADJUSTMENT_COGS_MARK, ADJUSTMENT_COGS_SOURCE } from './adjustment-cogs-row'
 
 /**
  * An INDEPENDENT check of a movement sub-ledger (cogs_subledger_movements / transit_subledger_movements).
@@ -28,6 +29,8 @@ export type SubledgerCrossCheckInput = {
   ledgerSourceTypes: readonly string[]
   /** Journals picked by type AND reference type (a type shared with flows that do not touch this account). */
   extraLogSelectors?: ReadonlyArray<{ type: string; referenceType: string }>
+  /** Reference types of which only journals carrying ADJUSTMENT_COGS_MARK are read: most never touch the account, and the older ones have no row. */
+  markedOnlyReferenceTypes?: readonly string[]
 }
 
 export type SubledgerCrossCheck = {
@@ -113,7 +116,7 @@ export async function crossCheckSubledgerAgainstQueuedJournals(
       createdAt: { gte: new Date(opening.getTime() - QUEUED_LOOKBACK_MS) },
       ...(input.excludeReferenceTypes?.length ? { referenceType: { notIn: [...input.excludeReferenceTypes] } } : {}),
     },
-    select: { type: true, status: true, createdAt: true, payload: true, payloadAccountNets: true, backReferenceEvidenceCompactedAt: true },
+    select: { type: true, referenceType: true, status: true, createdAt: true, payload: true, payloadAccountNets: true, backReferenceEvidenceCompactedAt: true },
   })
   let queuedNet = 0
   let journalCount = 0
@@ -124,6 +127,8 @@ export async function crossCheckSubledgerAgainstQueuedJournals(
   let preCutInJournalCount = 0
   let otherAccountJournalCount = 0
   for (const log of logs) {
+    // Before anything is counted: an unmarked one, compacted ones included, is not part of this comparison at all.
+    if (input.markedOnlyReferenceTypes?.includes(log.referenceType) && (log.payload as Record<string, unknown> | null)?.[ADJUSTMENT_COGS_MARK] !== true) continue
     const live = (LIVE_STATUSES as readonly string[]).includes(log.status)
     if (log.type === 'MANUFACTURING_RECLASS' && (!reclassCutIn || log.createdAt < reclassCutIn)) { preCutInJournalCount += 1; continue }
     const date = (log.payload as { date?: unknown } | null)?.date
@@ -179,9 +184,15 @@ export async function crossCheckSubledgerAgainstQueuedJournals(
 /** The COGS account's journal-shaped flows. Dispatch rides the Group B batch journal, refunds and revaluations COGS_REVERSAL, landed-cost COGS_JOURNAL. */
 export const COGS_CROSS_CHECK_FLOWS = {
   logTypes: ['DAILY_BATCH_GROUP_B', 'COGS_REVERSAL', 'COGS_JOURNAL', 'MANUFACTURING_RECLASS'],
-  ledgerSourceTypes: ['DISPATCH', 'REFUND_REVERSAL', 'SHIPMENT_REVALUATION', 'LANDED_COST_ADJUSTMENT', 'MANUFACTURING_RECLASS', 'RETURN_WRITE_OFF', 'RETURN_CASE'],
+  ledgerSourceTypes: ['DISPATCH', 'REFUND_REVERSAL', 'SHIPMENT_REVALUATION', 'LANDED_COST_ADJUSTMENT', 'MANUFACTURING_RECLASS', 'RETURN_WRITE_OFF', 'RETURN_CASE', ADJUSTMENT_COGS_SOURCE],
   // The write-off journal is an INVENTORY_ADJUSTMENT, a type most other journals share without touching COGS, so it is selected by its reference type.
-  extraLogSelectors: [{ type: 'INVENTORY_ADJUSTMENT', referenceType: 'ReturnExpectationWriteOff' }],
+  // Stock adjustments and priced return restocks move COGS only when their reason's account is the COGS account; those are marked.
+  extraLogSelectors: [
+    { type: 'INVENTORY_ADJUSTMENT', referenceType: 'ReturnExpectationWriteOff' },
+    { type: 'INVENTORY_ADJUSTMENT', referenceType: 'StockMovement' },
+    { type: 'INVENTORY_ADJUSTMENT', referenceType: 'WmsReturnsInbox' },
+  ],
+  markedOnlyReferenceTypes: ['StockMovement', 'WmsReturnsInbox'],
 } as const
 
 /** The transit flows that are journals on both sides: the stock receipt (not a customer-return arrival), the GR/IR reclass and the per-event purchase FX variance journal. */
