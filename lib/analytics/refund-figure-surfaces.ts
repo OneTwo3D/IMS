@@ -498,6 +498,13 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
       'Not a figure: `revenueDeferredDate` is a TIMESTAMP, read only to tell whether the daily batch will put a shipment in Cost of goods sold. No refund line moves it, and this file computes no revenue, profit or margin.',
   },
   {
+    file: 'lib/domain/returns/case-refund-withdraw.ts',
+    figures: ['unearnedRevenueAmount'],
+    treatment: 'not-refund-sensitive',
+    reason:
+      'Publishes no figure: `unearnedRevenueAmount` is only written, raised by the amount the nightly batch had taken out of the deferral for a refund request that is now withdrawn. Nothing here nets, renders or exports revenue.',
+  },
+  {
     file: 'lib/cost-layers.ts',
     figures: ['revenueDeferredDate'],
     treatment: 'not-refund-sensitive',
