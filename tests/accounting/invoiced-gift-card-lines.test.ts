@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { invoicedGiftCardVerdict, type GiftCardMatchLine } from '../../lib/domain/sales/invoiced-gift-card-lines'
 
-const orderLine = (patch: Partial<GiftCardMatchLine> = {}): GiftCardMatchLine => ({ sku: 'GIFT', description: 'Gift card', qty: '1', unitPriceForeign: '50', taxRateId: null, taxForeign: '0', wclcFeeKind: null, ...patch })
+const orderLine = (patch: Partial<GiftCardMatchLine> = {}): GiftCardMatchLine => ({ sku: 'GIFT', productId: 'p-gift', description: 'Gift card', qty: '1', unitPriceForeign: '50', taxRateId: null, taxForeign: '0', wclcFeeKind: null, ...patch })
 const posted = (patch: Record<string, unknown> = {}) => ({ itemCode: 'GIFT', description: 'Gift card', quantity: 1, unitAmount: 50, ...patch })
 const card = (patch: Record<string, unknown> = {}) => posted({ noTaxKind: 'gift-card-no-tax', ...patch })
 const widget = { itemCode: 'WIDGET', description: 'Widget', quantity: 1, unitAmount: 100 }
@@ -34,4 +34,24 @@ test('[invoiced gift card] the same item as a card and not: price and quantity d
   assert.equal(invoicedGiftCardVerdict({ lines: [card(), posted({ unitAmount: 20 })] }, orderLine({ unitPriceForeign: '20' })), 'other')
   assert.equal(invoicedGiftCardVerdict({ lines: [card(), posted()] }, orderLine()), 'uncertain')
   assert.equal(invoicedGiftCardVerdict({ lines: [card(), posted()] }, orderLine({ unitPriceForeign: '7' })), 'uncertain')
+})
+
+const fee = (patch: Record<string, unknown> = {}) => ({ quantity: 1, unitAmount: 5, noTaxKind: 'fee-no-tax', ...patch })
+const feeLine = (patch: Partial<GiftCardMatchLine> = {}) => orderLine({ sku: null, productId: null, description: 'Packing', unitPriceForeign: '5', ...patch })
+
+test('[invoiced gift card] a line with no product is matched on the description of the lines without an item code, before any SKU: a fee that shares the card\'s SKU is not the card', () => {
+  assert.equal(invoicedGiftCardVerdict({ lines: [card(), fee({ description: 'Packing' })] }, feeLine({ sku: 'GIFT' })), 'other')
+  assert.equal(invoicedGiftCardVerdict({ lines: [card(), fee({ description: 'Handling' })] }, feeLine({ sku: 'GIFT', description: 'Handling' })), 'other')
+})
+
+test('[invoiced gift card] a compacted record (no descriptions): a line with no item code is not a card when every card line has one, or when a fee-no-tax line matches its amount', () => {
+  const bare = (line: Record<string, unknown>) => ({ ...line, description: undefined })
+  // Every card names its item: a line the invoice sent without one is none of them.
+  assert.equal(invoicedGiftCardVerdict({ lines: [bare(card()), bare(fee())] }, feeLine()), 'other')
+  assert.equal(invoicedGiftCardVerdict({ lines: [bare(card()), bare(fee())] }, feeLine({ sku: 'GIFT' })), 'other')
+  // A card without an item code too: only the marked fee's own amount settles it.
+  const unlinked = { lines: [bare(card({ itemCode: undefined })), bare(fee())] }
+  assert.equal(invoicedGiftCardVerdict(unlinked, feeLine()), 'other')
+  assert.equal(invoicedGiftCardVerdict(unlinked, feeLine({ unitPriceForeign: '50' })), 'uncertain')
+  assert.equal(invoicedGiftCardVerdict({ lines: [bare(card({ itemCode: undefined, unitAmount: 5 })), bare(fee())] }, feeLine()), 'uncertain')
 })

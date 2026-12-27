@@ -272,7 +272,7 @@ async function withGiftCardLines(client: RecordClient, orderId: string, accounti
   const { original } = await readImportedInvoiceEvidence(client, orderId, accountingInvoiceId)
   const order = await client.salesOrder.findUnique({
     where: { id: orderId },
-    select: { lines: { select: { id: true, sku: true, description: true, qty: true, unitPriceForeign: true, taxRateId: true, taxForeign: true, wclcFeeKind: true } } },
+    select: { lines: { select: { id: true, productId: true, sku: true, description: true, qty: true, unitPriceForeign: true, taxRateId: true, taxForeign: true, wclcFeeKind: true } } },
   })
   const ids = new Set((order?.lines ?? []).filter((line) => invoicedGiftCardVerdict(original, line) === 'gift-card' && invoicedGiftCardVerdict(posted as Record<string, unknown>, line) === 'gift-card').map((line) => line.id))
   if (ids.size === 0) return codes
