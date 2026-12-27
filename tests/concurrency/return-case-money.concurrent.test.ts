@@ -396,18 +396,54 @@ async function claimsHistory(seed: number): Promise<string | null> {
   }
 }
 
+/** The order's shipping is not taxed, its items are: the order's own rate (the shipping's) is 0 %, the lines keep theirs, and the discount is off the items. */
+async function untaxedShipping(w: CaseRefundWorld, money: { discount: number; shipping: number; vat: number; fx: number }) {
+  const { db, rig } = w
+  const D = (value: number) => new rig.Prisma.Decimal(value.toFixed(4))
+  const suffix = randomUUID().slice(0, 8)
+  const zero = await db.taxRate.create({ data: { name: `money zero ${suffix}`, rate: D(0), usedFor: 'SALES', accountingTaxType: `ZERO_${suffix}`, active: true } })
+  const line = await db.salesOrderLine.findUniqueOrThrow({ where: { id: w.lines[0]! }, select: { taxRateId: true, taxRate: { select: { accountingTaxType: true } } } })
+  const { discount, shipping, vat, fx } = money
+  const tax = (50 - discount) * vat
+  const total = 50 - discount + shipping + tax
+  const split = [{ taxRateId: line.taxRateId!, accountingTaxType: line.taxRate!.accountingTaxType!, reverseCharge: false, rate: vat, netForeign: discount, taxForeign: discount * vat, netBase: discount / fx, taxBase: (discount * vat) / fx }]
+  await db.salesOrder.update({
+    where: { id: w.s.orderId },
+    data: { taxRateName: zero.name, taxRatePercent: D(0), taxForeign: D(tax), taxBase: D(tax / fx), totalForeign: D(total), totalBase: D(total / fx), ...(discount ? { discountTaxSplit: split as never } : {}) },
+  })
+  return async () => { await db.taxRate.update({ where: { id: zero.id }, data: { active: false } }) }
+}
+
+/** What the refunds of an order of one line add up to, net and with the VAT each row is credited with. */
+async function refunded(w: CaseRefundWorld) {
+  const rows = (await w.db.salesOrderRefund.findMany({ where: { orderId: w.s.orderId, deletedAt: null }, select: { lines: { select: { lineKind: true, totalForeign: true, totalBase: true, accountingTaxType: true } } } })).flatMap((refund) => refund.lines)
+  const rates = new Map((await w.db.taxRate.findMany({ where: { accountingTaxType: { in: rows.map((row) => row.accountingTaxType!) } }, select: { accountingTaxType: true, rate: true } })).map((rate) => [rate.accountingTaxType, n(rate.rate)]))
+  const sum = (of: (row: (typeof rows)[number]) => number) => r2(rows.reduce((total, row) => total + of(row), 0))
+  return {
+    items: sum((row) => (row.lineKind === 'shipping' ? 0 : n(row.totalForeign))),
+    shipping: sum((row) => (row.lineKind === 'shipping' ? n(row.totalForeign) : 0)),
+    base: sum((row) => n(row.totalBase)),
+    gross: sum((row) => n(row.totalForeign) * (1 + (rates.get(row.accountingTaxType!) ?? 99))),
+  }
+}
+
 /**
- * One line of 5, all sent, mostly with an order discount. Goodwill and units are claimed one after the other, each paid before the next is
- * opened. Units are never refused and are paid their price or the money left, whichever is less; goodwill within the money left is paid whole.
+ * One line of 5, all sent, mostly with an order discount and shipping (taxed as the items are, or not). Goodwill, units and shipping are
+ * claimed one after the other, each paid before the next is opened. Units are never refused and are paid their price or the money left for
+ * the items, whichever is less; goodwill within that money is paid whole, and so is the shipping, whatever was paid before it.
  */
 async function paidThenClaimedHistory(seed: number): Promise<string | null> {
   const r = random(seed)
   const discount = [0, 5, 25, 25][r.int(0, 3)]!
-  const vat = r.chance(0.3) ? 0.2 : 0
+  const vat = r.chance(0.5) ? 0.2 : 0
+  const shipping = r.chance(0.7) ? 10 : 0
+  const shippingUntaxed = vat > 0 && shipping > 0 && r.chance(0.5)
+  const fx = r.chance(0.3) ? 1.25 : 1
   const price = (50 - discount) / 5
   const log: string[] = []
   try {
-    await withCaseRefunds({ ...five, discount, vat }, async (w) => {
+    await withCaseRefunds({ ...five, discount, vat, shipping, fx, ...(fx === 1 ? {} : { currency: 'EUR' }) }, async (w) => {
+      const retire = shippingUntaxed ? await untaxedShipping(w, { discount, shipping, vat, fx }) : null
       await w.batch()
       await w.ship([5])
       await w.batch()
@@ -415,7 +451,18 @@ async function paidThenClaimedHistory(seed: number): Promise<string | null> {
       const { previewCaseRefund } = await import('@/lib/domain/returns/case-refund')
       let left = 50 - discount
       let units = 5
-      for (let attempt = 0; attempt < 6 && left > 0.005; attempt++) {
+      let shippingLeft = shipping
+      for (let attempt = 0; attempt < 7 && (left > 0.005 || shippingLeft > 0); attempt++) {
+        if (shippingLeft > 0 && (left <= 0.005 || r.chance(0.2))) {
+          log.push(`shipping ${shippingLeft}`)
+          const caseId = await w.open('CANCEL', 0, { amounts: [{ kind: 'SHIPPING', agreedNet: shippingLeft }] })
+          assert.equal(await refundOf(w, caseId, early), shippingLeft)
+          const made = (await w.refunds()).at(-1)!
+          await markCaseRefundPaid({ caseId, refundId: made.id, day: new Date().toISOString().slice(0, 10), reference: 'bank', actorId: null, paidIn: 'BANK' })
+          await w.post()
+          shippingLeft = 0
+          continue
+        }
         const gift = units === 0 || r.chance(0.4)
         const value = gift ? r.int(1, Math.min(15, Math.floor(left))) : r.int(1, Math.min(3, units))
         const expected = gift ? value : r2(Math.min(price * value, left))
@@ -428,15 +475,23 @@ async function paidThenClaimedHistory(seed: number): Promise<string | null> {
         await w.post()
         left = r2(left - expected)
         if (!gift) units -= value
+        const sofar = await refunded(w)
+        assert.ok(sofar.items <= 50 - discount + 0.005, `items ${sofar.items} of ${50 - discount}`)
+        assert.ok(sofar.gross <= (50 - discount) * (1 + vat) + shipping * (1 + (shippingUntaxed ? 0 : vat)) + 0.02, `gross ${sofar.gross}`)
       }
       const lines = (await w.refunds()).flatMap((refund) => refund.lines)
       const of = (kind: string) => r2(lines.filter((row) => row.lineKind === kind).reduce((sum, row) => sum + n(row.totalForeign), 0))
       assert.ok(of('sale') <= 50 && -of('discount') <= discount && r2(of('sale') + of('discount')) === r2(50 - discount - left), `sale ${of('sale')} discount ${of('discount')} left ${left}`)
-      await assertFinished(w, { sent: 5, kept: r2(50 - (50 - discount - left)) }, 'finished')
+      assert.equal(of('shipping'), r2(shipping - shippingLeft))
+      const all = await refunded(w)
+      assert.ok(Math.abs(all.base - (all.items + all.shipping) / fx) <= 0.02, `base ${all.base} of ${all.items + all.shipping}`)
+      // assertFinished nets the sale of the items (50) against every credit note, the shipping's too.
+      await assertFinished(w, { sent: 5, kept: r2(50 - (50 - discount - left) - (shipping - shippingLeft)), fx }, 'finished')
+      await retire?.()
     })
     return null
   } catch (error) {
-    return `seed ${seed} [discount ${discount} vat ${vat}] ${log.join(' | ')}: ${(error as Error).message.slice(0, 500)}`
+    return `seed ${seed} [discount ${discount} vat ${vat} shipping ${shipping}${shippingUntaxed ? ' untaxed' : ''} fx ${fx}] ${log.join(' | ')}: ${(error as Error).message.slice(0, 500)}`
   }
 }
 
@@ -530,6 +585,41 @@ test('own-price units after goodwill on a discounted order are paid their price 
     }
   }
 })
+
+// 5 units of 10 with 25 off and 10 shipping: 25 was paid for the items. 10 of it goes back first, so the units have 15 left.
+for (const [first, fx] of [['goodwill', 1], ['money', 1], ['goodwill', 1.25], ['money', 1.25]] as const) {
+  test(`units on a discounted order are never paid from the shipping money, which can still be refunded (${first} first, fx ${fx})`, { skip }, async () => {
+    await withCaseRefunds({ ...five, discount: 25, shipping: 10, fx, ...(fx === 1 ? {} : { currency: 'EUR' }) }, async (w) => {
+      const label = `${first} first, fx ${fx}`
+      await w.batch()
+      await w.ship([5])
+      await w.batch()
+      const { markCaseRefundPaid } = await import('@/lib/domain/returns/case-refund-payment')
+      const paid = async (caseId: string) => {
+        const got = await refundOf(w, caseId, early)
+        await markCaseRefundPaid({ caseId, refundId: (await w.refunds()).at(-1)!.id, day: new Date().toISOString().slice(0, 10), reference: 'bank', actorId: null, paidIn: 'BANK' })
+        await w.post()
+        return got
+      }
+      if (first === 'goodwill') assert.equal(await paid(await w.open('CANCEL', 0, goodwill(10))), 10)
+      else await shopOrder(w, async (deliver) => { assert.equal((await deliver('10.00')).outcome, 'applied', label); await w.post() })
+      const units = await w.open('RETURN', 5)
+      const { previewCaseRefund } = await import('@/lib/domain/returns/case-refund')
+      assert.equal((await previewCaseRefund(units, early)).totalForeign, 15, label)
+      assert.equal(await paid(units), 15, label)
+      const shippingCase = await w.open('CANCEL', 0, { amounts: [{ kind: 'SHIPPING', agreedNet: 10 }] })
+      assert.equal(await paid(shippingCase), 10, label)
+      const all = await refunded(w)
+      assert.deepEqual([all.items, all.shipping, all.gross, all.base], [25, 10, 35, r2(35 / fx)], label)
+      // Every account ends at 0: what was invoiced on 4000 (sales 50), 4020 (discount 25) and 4010 (shipping 10) has all gone back.
+      const rows = (await w.db.salesOrderRefund.findMany({ where: { orderId: w.s.orderId, deletedAt: null }, select: { lines: { select: { lineKind: true, totalForeign: true } } } })).flatMap((refund) => refund.lines)
+      const of = (kind: string) => r2(rows.filter((row) => row.lineKind === kind).reduce((sum, row) => sum + n(row.totalForeign), 0))
+      // A shop refund of money alone is one line of 10 of its own; it names no line and no discount.
+      assert.deepEqual([of('sale'), of('discount'), of('shipping')], [50, -25, 10], `${label} ${JSON.stringify(rows.map((row) => [row.lineKind, n(row.totalForeign)]))}`)
+      await assertFinished(w, { sent: 5, kept: 15, fx }, label)
+    })
+  })
+}
 
 test('lines at different VAT rates: units after goodwill are paid to the cent, rows, discount and gross agreeing', { skip }, async () => {
   await withCaseRefunds({ ...two, discount: 40 }, async (w) => {

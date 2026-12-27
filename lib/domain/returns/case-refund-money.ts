@@ -1,8 +1,8 @@
 /**
  * WHAT A CASE'S OWN UNITS ARE PAID where money already given back stands in their way: their price after the order discount, or the
- * money left on the order if that is less. Item rows are at the lines' prices before the discount and never above what is left of a
+ * money left for the items if that is less (not the shipping's). Item rows are at the lines' prices before the discount and never above what is left of a
  * line, so the difference is made up in the discount reversed: less of it where goodwill has used up line money, more of it (all that
- * is left of it, then less on the rows) where the order has less money left than the rows come to. Sales and discount stay within the
+ * is left of it, then less on the rows) where the items have less money left than the rows come to. Sales and discount stay within the
  * order's own either way. Pure.
  */
 import { currencyMinorUnits } from '@/lib/domain/math/decimal'
