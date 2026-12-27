@@ -30,6 +30,10 @@ type Shape = {
   noCard?: boolean
   /** The posted invoice names the card under another item code and description: nothing matches the order's card line. */
   unmatched?: boolean
+  /** A discount of 15.00 over the whole order, taxed per line rate (the apportionment switched on by the edit). */
+  discount?: boolean
+  /** The order names no default VAT rate (an export): goods zero-rated, no shipping. */
+  noDefault?: boolean
 }
 type World = Awaited<ReturnType<typeof seed>>
 
@@ -41,33 +45,35 @@ async function seed(t: { after: (fn: () => Promise<void>) => void }, shape: Shap
   const tag = uid()
   const country = shape.country ?? 'DE'
   const percent = shape.percent ?? 0.19
-  const goodsPercent = shape.zeroGoods ? 0 : percent
-  const shipping = shape.inclusive ? 0 : 10
+  const goodsPercent = shape.zeroGoods || shape.noDefault ? 0 : percent
+  const shipping = shape.inclusive || shape.noDefault ? 0 : 10
   const leftover = await db.setting.findMany({ where: { OR: [{ key: { startsWith: 'xero_' } }, { key: 'plugin_xero_enabled' }, { key: 'return_exchange_enabled' }] } })
   await db.setting.deleteMany({ where: { key: { in: leftover.map((r) => r.key) } } })
-  const settings: Array<[string, string]> = [['plugin_xero_enabled', 'true'], ['xero_sync_enabled', 'true'], ['xero_sync_sales_invoice', 'submitted'], ['xero_sync_credit_note', 'draft'], ['xero_sales_account', '200'], ['xero_shipping_account', '260'], ['return_exchange_enabled', 'true']]
+  const settings: Array<[string, string]> = [['plugin_xero_enabled', 'true'], ['xero_sync_enabled', 'true'], ['xero_sync_sales_invoice', 'submitted'], ['xero_sync_credit_note', 'draft'], ['xero_sales_account', '200'], ['xero_shipping_account', '260'], ['return_exchange_enabled', 'true'], ['xero_discount_account', '270'], ...(shape.discount ? [['sales_order_discount_tax_apportion_enabled', 'true'] as [string, string]] : [])]
   for (const [key, value] of settings) await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
   await db.user.upsert({ where: { id: 'test-user' }, create: { id: 'test-user', email: 'test-user@example.invalid', name: 'test user', passwordHash: 'x' }, update: {} })
   const code = `GCU_STD_${tag}`
   const zeroCode = `GCU_ZERO_${tag}`
   const rate = await db.taxRate.create({ data: { name: `GCU Std ${tag}`, rate: String(percent), usedFor: 'SALES', taxCategory: 'STANDARD', accountingTaxType: code, active: true } })
   const zero = await db.taxRate.create({ data: { name: `GCU Zero ${tag}`, rate: '0', usedFor: 'SALES', taxCategory: 'ZERO', accountingTaxType: zeroCode, active: true } })
-  const goodsRate = shape.zeroGoods ? zero : rate
+  const goodsRate = shape.zeroGoods || shape.noDefault ? zero : rate
   const warehouse = await db.warehouse.create({ data: { code: `GU${tag.slice(0, 8)}`, name: `Gift card update ${tag}`, active: true, availableForSale: true, syncToStore: true } })
   const goods = await db.product.create({ data: { sku: `GCU-G-${tag}`, name: 'Widget', type: 'SIMPLE', taxCategory: 'STANDARD', oversellAllowed: false } })
   const card = await db.product.create({ data: { sku: `GCU-C-${tag}`, name: 'Gift card', type: 'NON_INVENTORY', taxCategory: 'STANDARD' } })
   await db.stockLevel.create({ data: { productId: goods.id, warehouseId: warehouse.id, quantity: 50 } })
 
   const cardNet = shape.noCard ? 0 : 50
-  const vat = 100 * goodsPercent + shipping * percent
-  const total = 100 + cardNet + shipping + vat
+  const off = shape.discount ? 15 : 0
+  // The order as the import stores it: the discount's VAT at the header rate.
+  const vat = 100 * goodsPercent + (shipping - off) * percent
+  const total = 100 + cardNet + shipping - off + vat
   const invoiceId = `XERO-GCU-${tag}`
   const line = (productId: string, sku: string, description: string, net: number, tax: number, taxRateId: string | null) => ({ productId, sku, description, qty: 1, unitPriceForeign: net, unitPriceBase: net, discountAmount: 0, taxForeign: tax, taxBase: tax, totalForeign: net, totalBase: net, taxRateId })
   const order = await db.salesOrder.create({
     data: {
-      orderNumber: `GCU-${tag}`, status: 'PROCESSING', currency: 'GBP', fxRateToBase: 1, pricesIncludeVat: shape.inclusive === true, taxRateName: rate.name, taxRatePercent: percent, customerName: 'Gift Card Customer',
+      orderNumber: `GCU-${tag}`, status: 'PROCESSING', currency: 'GBP', fxRateToBase: 1, pricesIncludeVat: shape.inclusive === true, taxRateName: shape.noDefault ? null : rate.name, taxRatePercent: shape.noDefault ? null : percent, customerName: 'Gift Card Customer',
       shippingAddress: { line1: '2 Ship St', country }, billingAddress: { line1: '1 Bill St', country }, shipFromWarehouseId: warehouse.id,
-      subtotalForeign: 100 + cardNet, subtotalBase: 100 + cardNet, taxForeign: vat, taxBase: vat, totalForeign: total, totalBase: total, shippingForeign: shipping, shippingBase: shipping,
+      subtotalForeign: 100 + cardNet, subtotalBase: 100 + cardNet, taxForeign: vat, taxBase: vat, totalForeign: total, totalBase: total, shippingForeign: shipping, shippingBase: shipping, ...(off ? { discountAmount: off } : {}),
       accountingInvoiceId: invoiceId, accountingInvoiceConnector: 'xero', invoiceNumber: `INV-GCU-${tag}`, invoicedAt: new Date('2026-09-30T00:00:00Z'),
       lines: { create: [line(goods.id, goods.sku, 'Widget', 100, 100 * goodsPercent, goodsRate.id), ...(shape.noCard ? [] : [line(card.id, card.sku, 'Gift card', 50, 0, null)])] },
     },
@@ -89,7 +95,7 @@ async function seed(t: { after: (fn: () => Promise<void>) => void }, shape: Shap
   })
 
   const world = {
-    db, tag, orderId: order.id, invoiceId, warehouseId: warehouse.id, rate, zero, goodsRate, goods, card, code, zeroCode, country, percent, shipping, inclusive: shape.inclusive === true,
+    db, tag, orderId: order.id, invoiceId, warehouseId: warehouse.id, rate, zero, goodsRate, goods, card, code, zeroCode, country, percent, shipping, off, noDefault: shape.noDefault === true, inclusive: shape.inclusive === true,
     goodsLineId: order.lines.find((l) => l.productId === goods.id)!.id, cardLineId: order.lines.find((l) => l.productId === card.id)?.id ?? null,
   }
   t.after(async () => {
@@ -128,7 +134,7 @@ async function edit(w: World, qty: { goods: number; card?: number }, cardRate: s
   const version = (await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.orderId }, select: { updatedAt: true } })).updatedAt.toISOString()
   return updateSalesOrder(w.orderId, {
     customerName: 'Gift Card Customer', billingAddress: { line1: '1 Bill St', country: w.country }, shippingAddress: { line1: '2 Ship St', country: w.country },
-    currency: 'GBP', shipFromWarehouseId: w.warehouseId, taxRateName: w.rate.name, taxRateValue: w.percent, pricesIncludeVat: w.inclusive, shippingForeign: w.shipping, isDraft: false,
+    currency: 'GBP', shipFromWarehouseId: w.warehouseId, ...(w.noDefault ? {} : { taxRateName: w.rate.name, taxRateValue: w.percent }), ...(w.off ? { orderDiscountForeign: w.off } : {}), pricesIncludeVat: w.inclusive, shippingForeign: w.shipping, isDraft: false,
     lines: [
       { orderLineId: w.goodsLineId, productId: w.goods.id, sku: w.goods.sku, description: 'Widget', qty: qty.goods, unitPriceForeign: 100, taxRateId: w.goodsRate.id },
       ...(w.cardLineId ? [{ orderLineId: w.cardLineId, productId: w.card.id, sku: w.card.sku, description: 'Gift card', qty: qty.card ?? 1, unitPriceForeign: 50, taxRateId: cardRate }] : []),
@@ -258,13 +264,85 @@ test('beside a fee the shop charged no tax on, the card keeps the card marker an
     select: { id: true, accountingInvoiceId: true, shoppingLinks: { select: { connector: true, handLinked: true } }, lines: { orderBy: { id: 'asc' }, select: { productId: true, sku: true, description: true, qty: true, unitPriceForeign: true, taxRateId: true, taxForeign: true, wclcFeeKind: true } } },
   })
   // As the builder has them before the marker: the card on the default code, the fee already on No VAT.
-  const sent = order.lines.map((l) => (l.productId ? { taxType: w.code } : { taxType: 'NONE', noTaxKind: 'fee-no-tax' }))
-  const { markInvoicedGiftCards } = await import('@/lib/domain/sales/invoiced-gift-card-update')
-  await markInvoicedGiftCards(w.db, order, sent)
-  const byDescription = Object.fromEntries(order.lines.map((l, i) => [l.description, sent[i]]))
+  const sent = order.lines.map((l) => ({ description: l.description!, ...(l.productId ? { taxType: w.code } : { taxType: 'NONE', noTaxKind: 'fee-no-tax' }) }))
+  const { invoicedGiftCardsOnUpdate } = await import('@/lib/domain/sales/invoiced-gift-card-update')
+  const mark = async (of: typeof order, lines: typeof sent) => (await invoicedGiftCardsOnUpdate(w.db, of)).apply({ lines, lineAmountsIncludeTax: false }, null, () => null)
+  await mark(order, sent)
+  const byDescription = Object.fromEntries(sent.map(({ description, ...line }) => [description, line]))
   assert.deepEqual(byDescription, { Widget: { taxType: w.code }, 'Gift card': { taxType: 'NONE', noTaxKind: 'gift-card-no-tax' }, 'Packing fee': { taxType: 'NONE', noTaxKind: 'fee-no-tax' } })
   // A hand-linked (manual) order is not touched.
-  const manual = order.lines.map(() => ({ taxType: w.code }))
-  await markInvoicedGiftCards(w.db, { ...order, shoppingLinks: [{ connector: 'woocommerce', handLinked: true }] }, manual)
-  assert.deepEqual(manual, order.lines.map(() => ({ taxType: w.code })))
+  const manual = order.lines.map((l) => ({ description: l.description!, taxType: w.code }))
+  await mark({ ...order, shoppingLinks: [{ connector: 'woocommerce', handLinked: true }] }, manual)
+  assert.deepEqual(manual, order.lines.map((l) => ({ description: l.description!, taxType: w.code })))
+})
+
+type Doc = { lines: Sent[]; discountParts?: Array<{ amount: number; taxType?: string; noTaxKind?: string }>; shippingAmount?: number }
+const parts = (p: Doc) => (p.discountParts ?? []).map((part) => [part.amount, part.taxType, part.noTaxKind ?? null]).sort((a, b) => Number(b[0]) - Number(a[0]))
+
+test('a discount over the whole order taxed per line rate: the card\'s share is on No VAT, the goods\' share as ever, and the order and the invoice agree; the whole-order credit note can be posted', SKIP, async (t) => {
+  const w = await seed(t, { discount: true })
+  const first = await edit(w, { goods: 1 })
+  assert.equal(first.success, true, first.error)
+  assert.deepEqual(await stored(w), { total: 164, vat: 19, card: UNTAXED })
+  const doc = await takeUpdate(w) as Doc
+  assert.deepEqual(parts(doc), [[10, w.code, null], [5, 'NONE', 'gift-card-no-tax']])
+  const { salesDocumentTaxTypeRefusal } = await import('@/lib/domain/accounting/sales-document-tax-types')
+  assert.equal(salesDocumentTaxTypeRefusal('The update', { ...doc, discountAmount: 15, discountAccountCode: '270', shippingAccountCode: '260', shippingTaxType: w.code }), null)
+  await confirmUpdates(w)
+
+  const second = await edit(w, { goods: 2 })
+  assert.equal(second.success, true, second.error)
+  assert.deepEqual(parts(await takeUpdate(w) as Doc), [[12, w.code, null], [3, 'NONE', 'gift-card-no-tax']])
+  await confirmUpdates(w)
+
+  const { createRefund } = await import('@/app/actions/sales')
+  await w.db.salesOrder.update({ where: { id: w.orderId }, data: { status: 'SHIPPED' } })
+  const result = await createRefund(w.orderId, [
+    { lineId: w.goodsLineId, productId: w.goods.id, description: 'Widget', qty: 2, totalBase: 200, lineKind: 'sale', chargedTaxForeign: 38 },
+    { lineId: w.cardLineId, productId: w.card.id, description: 'Gift card', qty: 1, totalBase: 50, lineKind: 'sale', chargedTaxForeign: 0 },
+    { lineId: null, productId: null, description: 'Shipping', qty: 0, totalBase: 10, lineKind: 'shipping', chargedTaxForeign: 1.9 },
+  ], 'whole order')
+  assert.equal(result.success, true, result.error)
+  const refund = await w.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: w.orderId }, select: { id: true } })
+  const note = await w.db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: refund.id, type: 'CREDIT_NOTE' }, select: { status: true, payload: true } })
+  assert.equal(note.status, 'PENDING', JSON.stringify(note.payload))
+  const lines = (note.payload as unknown as { lines: Array<Sent & { unitAmount: number }> }).lines
+  assert.equal(salesDocumentTaxTypeRefusal('The credit note', { lines }), null, JSON.stringify(lines))
+  const reversed = (lines as Array<Sent & { unitAmount: number; description: string }>).filter((l) => l.description === 'Order discount')
+  assert.deepEqual(reversed.map((l) => [Math.abs(l.unitAmount), l.taxType, l.noTaxKind ?? null]).sort((a, b) => Number(b[0]) - Number(a[0])), [[12, w.code, null], [3, 'NONE', 'gift-card-no-tax']])
+})
+
+test('the same discount on an order with no gift card: its parts are what they were', SKIP, async (t) => {
+  const w = await seed(t, { discount: true, noCard: true })
+  const result = await edit(w, { goods: 1 })
+  assert.equal(result.success, true, result.error)
+  assert.deepEqual(parts(await takeUpdate(w) as Doc), [[15, w.code, null]])
+})
+
+test('an export with no default VAT rate: a matched card saves (with and without the per-rate discount)', SKIP, async (t) => {
+  for (const discount of [false, true]) {
+    await t.test(`discount ${discount}`, async (sub) => {
+      const w = await seed(sub, { noDefault: true, country: 'US' as Country, discount })
+      const result = await edit(w, { goods: 2 })
+      assert.equal(result.success, true, result.error)
+      const doc = await takeUpdate(w) as Doc
+      assert.deepEqual(shape(doc), [CARD(), ['Widget', 2, w.zeroCode, null]])
+      if (discount) assert.deepEqual(parts(doc), [[12, w.zeroCode, null], [3, 'NONE', 'gift-card-no-tax']])
+    })
+  }
+})
+
+test('an export with no default VAT rate and a card that cannot be matched: the update would carry no tax code, so the edit is refused and nothing changes', SKIP, async (t) => {
+  for (const discount of [false, true]) {
+    await t.test(`discount ${discount}`, async (sub) => {
+      const w = await seed(sub, { noDefault: true, country: 'US' as Country, unmatched: true, discount })
+      const before = await stored(w)
+      const result = await edit(w, { goods: 2 })
+      assert.equal(result.success, false)
+      // With the discount split the card's share has no code either, which refuses first.
+      assert.match(result.error ?? '', discount ? /nothing was changed.*no accounting tax code/i : /nothing was changed.*cannot tell for certain/i)
+      assert.deepEqual(await stored(w), before)
+      assert.equal(await w.db.accountingSyncLog.count({ where: { referenceId: w.orderId, type: 'SALES_INVOICE_UPDATE' } }), 0)
+    })
+  }
 })

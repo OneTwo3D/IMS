@@ -47,7 +47,7 @@ export const POSTED_INVOICE_RECORD_WHERE: Prisma.AccountingSyncLogWhereInput = {
 }
 
 const PROJECTED_LINE_KEYS = ['taxRateId', 'taxRateBasis', 'postedFromRateId', 'postedFromRateBasis', 'taxType', 'quantity', 'unitAmount', 'discountAmount', 'accountCode', 'itemCode', 'noTaxKind', 'lineAmount', 'taxAmount'] as const
-const PROJECTED_PART_KEYS = ['taxRateId', 'taxRateBasis', 'postedFromRateId', 'postedFromRateBasis', 'taxType', 'amount'] as const
+const PROJECTED_PART_KEYS = ['taxRateId', 'taxRateBasis', 'postedFromRateId', 'postedFromRateBasis', 'taxType', 'amount', 'noTaxKind'] as const
 const PROJECTED_SCALAR_KEYS = [
   'accountingInvoiceId', 'invoiceNumber', 'date', 'dateUnknown', 'dueDate', 'currency', 'currencyRateToBase', 'lineAmountsIncludeTax', 'orderTotal',
   'shippingAmount', 'shippingAccountCode', 'shippingTaxType', 'shippingTaxRateId', 'shippingTaxRateBasis', 'shippingPostedFromRateId', 'shippingPostedFromRateBasis',

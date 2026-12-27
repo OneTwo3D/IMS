@@ -77,7 +77,7 @@ export type SalesDocumentTaxTypeInput = {
   discountAccountCode?: unknown
   discountTaxType?: unknown
   /** The order discount split by tax code (its tax was apportioned across the line rates): when present each part carries its own code and they add up to `discountAmount`. */
-  discountParts?: ReadonlyArray<{ amount?: unknown; taxType?: unknown }> | null
+  discountParts?: ReadonlyArray<{ amount?: unknown; taxType?: unknown; noTaxKind?: unknown }> | null
 }
 
 function isBlank(value: unknown): boolean {
@@ -113,10 +113,10 @@ export function connectorEmitsShipping<T extends SalesDocumentExtras>(doc: T): d
 }
 
 /** The valid parts of an order discount split by tax code, or null when the document carries none (the single discount line then). A malformed or non-adding set is reported by findSalesDocumentTaxTypeProblems, never silently dropped. */
-export function discountPartsOf(doc: Pick<SalesDocumentTaxTypeInput, 'discountParts'>): ReadonlyArray<{ amount: number; taxType?: string }> | null {
+export function discountPartsOf(doc: Pick<SalesDocumentTaxTypeInput, 'discountParts'>): ReadonlyArray<{ amount: number; taxType?: string; noTaxKind?: string }> | null {
   const parts = doc.discountParts
   if (!Array.isArray(parts) || parts.length === 0) return null
-  return parts as ReadonlyArray<{ amount: number; taxType?: string }>
+  return parts as ReadonlyArray<{ amount: number; taxType?: string; noTaxKind?: string }>
 }
 
 function discountPartsAddUp(doc: SalesDocumentTaxTypeInput): boolean {
@@ -162,7 +162,8 @@ export function findSalesDocumentTaxTypeProblems(doc: SalesDocumentTaxTypeInput)
   parts?.forEach((part, index) => {
     const where = `order discount part ${index + 1}`
     if (isBlank(part.taxType)) problems.push({ where, kind: 'missing' })
-    else if (isNoTaxType(part.taxType as string)) problems.push({ where, kind: 'explicit-none' })
+    // Only the gift cards' share of a discount may carry No VAT.
+    else if (isNoTaxType(part.taxType as string) && part.noTaxKind !== 'gift-card-no-tax') problems.push({ where, kind: 'explicit-none' })
   })
   return problems
 }

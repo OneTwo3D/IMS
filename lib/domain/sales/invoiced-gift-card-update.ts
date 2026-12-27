@@ -8,6 +8,8 @@
  */
 import type { db } from '@/lib/db'
 import { NO_TAX_TYPE } from '@/lib/domain/accounting/sales-document-tax-types'
+import { toDecimal } from '@/lib/domain/math/decimal'
+import type { DiscountTaxSplitEntry } from './discount-tax-split'
 import { readImportedInvoiceEvidence, type EvidenceReader } from './imported-order-invoice-evidence'
 import { hasImportedWooLink, type ShoppingLinkBasis } from './imported-woo-link'
 import { invoicedGiftCardVerdict, type GiftCardMatchLine, type InvoicedGiftCardVerdict } from './invoiced-gift-card-lines'
@@ -23,12 +25,49 @@ export async function invoicedGiftCardUpdateVerdicts(client: EvidenceReader, ord
   return lines.map((line) => invoicedGiftCardVerdict(invoice, line))
 }
 
-/** Puts each card line of the built update (aligned with `lines`) back on No VAT with its marker. A line whose verdict is uncertain is left as built: it is not guessed, and the reconciliation to the order total judges it. */
-export async function markInvoicedGiftCards(client: EvidenceReader, order: InvoicedOrder & { lines: ReadonlyArray<GiftCardMatchLine> }, sent: ReadonlyArray<{ taxType?: string | null; noTaxKind?: string }>): Promise<void> {
+type SentLine = { taxType?: string | null; noTaxKind?: string }
+type SentPart = { amount: number; taxType?: string; noTaxKind?: string }
+
+/**
+ * THE GIFT CARDS OF AN INVOICE UPDATE, for queueSalesInvoiceForOrder.
+ *
+ * `isCardDiscountGroup`: the discount split's no-rate group when every line with no rate is a card of the posted invoice. Its share goes on No VAT with the cards, so it needs no accounting tax code.
+ *
+ * `apply` (not for a document the EU treatment built, which has decided its own): each matched card line of `sent` (one per order line, in order) goes on No VAT, naming why; so does the cards' share of a discount split
+ * by tax code, taken out of the part of the code that group would otherwise have gone on (the other parts are not touched). Returns the descriptions of the lines that may be a card ('uncertain'), carry no rate and
+ * would be sent with no tax code.
+ */
+export async function invoicedGiftCardsOnUpdate(client: EvidenceReader, order: InvoicedOrder & { lines: ReadonlyArray<GiftCardMatchLine & { taxRateId: string | null }> }) {
   const verdicts = await invoicedGiftCardUpdateVerdicts(client, order, order.lines)
-  verdicts.forEach((verdict, index) => {
-    if (verdict === 'gift-card') Object.assign(sent[index]!, { taxType: NO_TAX_TYPE, noTaxKind: 'gift-card-no-tax' })
-  })
+  const unrated = order.lines.flatMap((line, index) => (line.taxRateId ? [] : [verdicts[index]]))
+  const cardsOnly = unrated.length > 0 && unrated.every((verdict) => verdict === 'gift-card')
+  const isCardDiscountGroup = (entry: DiscountTaxSplitEntry): boolean => cardsOnly && entry.taxRateId === null && entry.rate === 0
+  return {
+    isCardDiscountGroup,
+    apply(
+      payload: { lines: ReadonlyArray<SentLine & { description: string }>; discountParts?: ReadonlyArray<SentPart>; lineAmountsIncludeTax: boolean },
+      split: ReadonlyArray<DiscountTaxSplitEntry> | null,
+      partTaxTypeOf: (entry: DiscountTaxSplitEntry) => string | null,
+    ): string[] {
+      payload.lines.forEach((line, index) => {
+        if (verdicts[index] === 'gift-card') Object.assign(line, { taxType: NO_TAX_TYPE, noTaxKind: 'gift-card-no-tax' as const })
+      })
+      const card = split?.find(isCardDiscountGroup)
+      if (card && payload.discountParts) {
+        const code = partTaxTypeOf(card)
+        const from = payload.discountParts.find((part) => (part.taxType ?? null) === code && (code !== null || !Object.keys(part).some((key) => key.endsWith('RateId'))))
+        if (from) {
+          // Where no other group shares the part it is the cards' whole, rounding penny included.
+          const shared = split!.some((entry) => !isCardDiscountGroup(entry) && partTaxTypeOf(entry) === code)
+          const amount = shared ? toDecimal(card.netForeign).add(payload.lineAmountsIncludeTax ? card.taxForeign : 0).toDecimalPlaces(2).toNumber() : from.amount
+          const rest = toDecimal(from.amount).sub(amount).toDecimalPlaces(2).toNumber()
+          const cardPart = { amount, taxType: NO_TAX_TYPE, noTaxKind: 'gift-card-no-tax' }
+          Object.assign(payload, { discountParts: payload.discountParts.flatMap((part) => (part !== from ? [part] : [...(rest > 0 ? [{ ...part, amount: rest }] : []), ...(amount > 0 ? [cardPart] : [])])) })
+        }
+      }
+      return payload.lines.filter((line, index) => verdicts[index] === 'uncertain' && !order.lines[index]!.taxRateId && !line.taxType?.trim()).map((line) => line.description)
+    },
+  }
 }
 
 /**
