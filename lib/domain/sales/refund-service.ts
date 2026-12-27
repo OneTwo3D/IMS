@@ -8,6 +8,7 @@ import { ordersWithOrderLevelUnearnedReversal, reportAllocatedBelowZero } from '
 import { shareLockOrderTaxRates } from '@/lib/tax/writable-tax-rate'
 import { mintRequiredDocumentNumber } from '@/lib/domain/numbering/mint'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
+import { giftCardAdvice, giftCardAdviceText, giftCardDiscountRefusal } from '@/lib/domain/sales/gift-card-refund-rules'
 import { liveRemovalCreditNotes, shortfallFreeForNewRemovalCredit } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { resolveWarrantyCostAccount } from '@/lib/domain/accounting/warranty-coupons'
 import { isRegisteredAccountingConnector, type AccountingConnectorId } from '@/lib/connectors/accounting-registry'
@@ -5686,10 +5687,10 @@ export async function createSalesOrderRefund(
         postedInvoiceCodes: postedInvoiceCodes,
       })
       if ('error' in reversal) return { error: reversal.error } as const
-      // A GIFT CARD AND AN ORDER DISCOUNT: nothing says how much of the discount the card bore, so only a refund of every sale line's whole net (which reverses the whole discount) is certain.
-      if (reversal.parts.length > 0 && [...refundedNetByLine.keys()].some((id) => postedInvoiceCodes?.giftCardLineIds?.has(id))
-        && so.lines.some((line) => (refundedNetByLine.get(line.id) ?? 0) < refundBoundaryNumber(line.totalForeign) - 0.005)) {
-        return { error: withLedgerCheck('This order has a discount over the whole order, and IMS cannot tell how much of it belongs to the gift card, so a part refund that includes the gift card cannot be worked out and no refund was created. Raise this credit note by hand in the accounting system (the gift card on No VAT), or refund every line of the order in one refund.') } as const
+      if (reversal.parts.length > 0) {
+        const alreadyRefunded = (await tx.salesOrderRefundLine.count({ where: { refund: { orderId: input.orderId, deletedAt: null }, salesOrderLineId: { not: null } } })) > 0
+        const refusal = giftCardDiscountRefusal({ reversalParts: reversal.parts.length, refundedNetByLine, lines: so.lines, giftCardLineIds: postedInvoiceCodes?.giftCardLineIds, alreadyRefunded })
+        if (refusal) return { error: refusal } as const
       }
       // Each share posts on the code the INVOICE posted that rate's discount part on (discountSplitEntryTaxType, the one derivation): the group's own code, else the order default rate's (the same
       // active-rate-by-name lookup the invoice and the snapshot below make), so a group with no code of its own (the no-rate lines) is reversed on the code its sale was discounted on.
@@ -5722,6 +5723,8 @@ export async function createSalesOrderRefund(
     // mis-taxed deactivated-rate, reverse-charged and mixed-rate refunds.
     // (`orderDefaultTaxType`, read once above.)
     const salesLineTaxById = new Map(so.lines.map((line) => [line.id, line.taxRate]))
+    // What a refusal below may say about gift cards: nothing where the order cannot hold one.
+    const cardAdvice = giftCardAdvice({ accountingInvoiceId: so.accountingInvoiceId, postedCodes: postedInvoiceCodes, lines: so.lines, postedTaxTypeByLineId: postedCodeByLineId })
     const reverseChargeSalesTaxType = input.accountingSettings?.reverseChargeSalesTaxType
 
     // A public refund's credit note, GROSSED UP at the rate it posts under, must stay within what the customer paid for each line.
@@ -5753,7 +5756,7 @@ export async function createSalesOrderRefund(
       if (overGross) {
         // A line charged no VAT, with no rate and no posted code, is priced at the order default's: for a gift card, say what works (never a VAT rate on the card).
         const unrated = so.lines.some((l) => (l.description || `line ${l.id}`) === overGross.label && !l.taxRate && refundBoundaryNumber(l.taxForeign) === 0 && !postedCodeByLineId.has(l.id))
-        const advice = unrated ? ` ${withLedgerCheck('If this is a gift card: a gift card the posted invoice carried on No VAT is credited on No VAT, so record this refund once the order\'s invoice has posted, or else raise the credit note by hand in the accounting system. Do not set a VAT rate on it.')}` : ''
+        const advice = unrated && cardAdvice ? ` ${giftCardAdviceText(cardAdvice)}` : ''
         return { error: `The credit note for ${overGross.label} would be ${overGross.refundedGross.toFixed(2)} including VAT, more than the ${overGross.paidGross.toFixed(2)} it was paid.${advice}` } as const
       }
       // The rate each row is grossed up at in the cumulative foreign check below: a sale row at the higher of its charged and posted rate;
@@ -6672,6 +6675,7 @@ export async function createSalesOrderRefund(
           reverseChargeSalesTaxType,
           rateByTaxType: postingRates,
           label,
+          giftCardAdvice: cardAdvice,
         })
         // An identity that cannot be established or priced is refused whatever the money says: an
         // unmapped accounting tax code is not a 0% one, it is a code IMS cannot say the value of.
