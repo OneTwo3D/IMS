@@ -109,7 +109,7 @@
 - The shipping of a webshop export order that holds a gift card keeps its zero rate, on its invoice and its refunds.
 - A webshop order with goods and a gift card is not taxed uniformly, also when it is an export or a zero-rated domestic order, so a refund of an amount alone (not tied to lines) is refused for it: allocate the refund to the lines.
 - A late or out of order payment notification of the webshop checks with the payment provider before it marks an ended checkout paid or a paid one reversed. An answer that is older than what happened to the checkout meanwhile is not applied, and a failed payment that the provider does not confirm for a paid checkout writes one warning to the activity log. A checkout paid while such a word was being checked is still flagged where the amount differs.
-- An edit or exchange that would update the invoice of a webshop order for a delivery country the order was not sold for is now refused, also when the VAT total stays the same. Build again still works for an erased order.
+- An edit or exchange that would update the invoice of a webshop order for a delivery country the order was not sold for is now refused, also when the VAT total stays the same. Build again still works for an erased order. Editing the addresses of a webshop order warns where a later edit, exchange or Build again will be refused for the new country.
 - A reverse-charge VAT rate without a country no longer leaves a webshop export order's lines without a rate.
 - A refused edit or exchange of a webshop order now says that nothing was changed or recorded, why, and what to do, instead of speaking of an invoice out of step with its total.
 - Erasing a person also blanks the reasons staff typed about that person's webshop checkouts.

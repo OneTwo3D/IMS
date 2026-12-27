@@ -540,23 +540,68 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
   await t.test('an edit that changes the delivery country of a webshop order is refused and writes nothing', async (t) => {
     await staffAtWork(t)
     const tried: string[] = []
+    const stopped: string[] = []
     for (const [name, spec, , refusedCountry] of routes) {
       const { order } = await posted(spec)
-      // A landed-cost fee line stops any edit of a confirmed order: the update of such an order is asked for above.
-      if (order.lines.some((line) => line.wclcFeeKind !== null)) continue
-      tried.push(name)
       const before = await written(order.id)
-      const moved = await edited(order.id, refusedCountry)
-      assert.equal(moved.success, false, name)
-      assert.match(String(moved.error), /Set the delivery country back to /, `${name}: ${moved.error}`)
-      assert.equal(await written(order.id), before, name)
+      // A landed-cost fee line stops any edit of a confirmed order, whatever it changes: the update of such an order is asked for above.
+      if (order.lines.some((line) => line.wclcFeeKind !== null)) {
+        stopped.push(name)
+        for (const country of [refusedCountry, spec.country]) {
+          const result = await edited(order.id, country)
+          assert.equal(result.success, false, name)
+          assert.match(String(result.error), /fee lines/, `${name}: ${result.error}`)
+          assert.equal(await written(order.id), before, name)
+        }
+        continue
+      }
+      tried.push(name)
+      // As the form sends it: with the line's rate, and without one, where the new country's rate would change the total of a paid order.
+      for (const lines of [undefined, order.lines.map((l) => ({ orderLineId: l.id, productId: l.productId!, sku: l.sku!, description: l.description, qty: Number(l.qty), unitPriceForeign: Number(l.unitPriceForeign) }))]) {
+        const moved = await edited(order.id, refusedCountry, lines ? { lines, taxRateName: undefined, taxRateValue: undefined } : {})
+        assert.equal(moved.success, false, name)
+        assert.match(String(moved.error), /^The edit was refused, so nothing was changed: .*Set the delivery country back to /, `${name} ${lines ? 'without rates' : ''}: ${moved.error}`)
+        assert.equal(await written(order.id), before, name)
+      }
       // The same edit, the country left as it was.
       const kept = await edited(order.id, spec.country, { notes: 'ring the bell' })
       assert.equal(kept.success, true, `${name}: ${kept.error}`)
       assert.equal(await updates(order.id), 1, name)
     }
-    t.diagnostic(`edited: ${tried.join(', ')}`)
-    assert.ok(tried.includes('a domestic sale') && tried.includes('an export moved into the UK'), tried.join(', '))
+    assert.deepEqual([tried, stopped], [['VOEC', 'an EU business sale', 'a domestic sale', 'an export moved into the EU', 'an export moved into the UK'], ['IOSS', 'DDP']])
+  })
+
+  await t.test('an exchange on a scheme order whose delivery country was changed since is refused and records nothing', async (t) => {
+    await staffAtWork(t)
+    const { order } = await posted({ country: 'NO' })
+    await moveTo(order.id, 'SE')
+    const before = await written(order.id)
+    const refusedExchange = await exchanged(order)
+    assert.equal(refusedExchange.success, false)
+    assert.match(String(refusedExchange.error), /^The exchange was refused, so nothing was recorded: this order was sold under VOEC for delivery to NO.*Set the delivery country back to NO/)
+    assert.equal(await written(order.id), before)
+    // With the country back the refusal is no longer the country's: a replacement line adds to the VAT collected under the scheme, which is refused as before.
+    await moveTo(order.id, 'NO')
+    const still = await exchanged(order)
+    assert.equal(still.success, false)
+    assert.match(String(still.error), /the VAT collected was .* and the order now carries /)
+    assert.doesNotMatch(String(still.error), /delivery country/)
+  })
+
+  await t.test('editing the addresses of a webshop order to another country warns that its invoice will be refused', async (t) => {
+    await staffAtWork(t)
+    const { updateSalesOrderAddressesAndNotes } = await import('@/app/actions/sales')
+    const save = async (orderId: string, country: string) => {
+      const { updatedAt } = await db.salesOrder.findUniqueOrThrow({ where: { id: orderId } })
+      const result = await updateSalesOrderAddressesAndNotes(orderId, { billingAddress: address(country), shippingAddress: address(country) }, updatedAt.toISOString())
+      assert.equal(result.success, true, result.error)
+      return result.warning
+    }
+    for (const [name, spec, held, refusedCountry] of routes) {
+      const { order } = await ordered(spec)
+      assert.match(String(await save(order.id, refusedCountry)), /A later edit, exchange or "Build again" of this order will be refused for this delivery country: .*Set the delivery country back to /, name)
+      assert.equal(await save(order.id, held ?? spec.country), undefined, name)
+    }
   })
 
   await t.test('an exchange on a webshop order whose delivery country was changed since is refused and records nothing', async (t) => {

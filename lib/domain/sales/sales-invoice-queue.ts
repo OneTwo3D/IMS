@@ -21,9 +21,7 @@ import { multiComponentTaxRateNames } from '@/lib/accounting/multi-component-war
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { EU_VAT_TREATMENT_PAYLOAD_KEY, isStoredUntaxedFee, type TreatablePayload } from '@/lib/domain/accounting/eu-vat-treatment'
 import { currentRegimePolicy } from '@/lib/domain/accounting/eu-vat-regime-policy'
-import type { StoredEuVatRegimeBasis } from '@/lib/domain/accounting/eu-vat-regime-stamp'
-import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
-import { deliveryCountry, treatStampedOrderInvoice, stampedInvoiceIsBuiltAsItStands, withStampedGiftCards } from '@/lib/domain/sales/stamped-order-treatment'
+import { storedDestinationFacts, treatStampedOrderInvoice, stampedInvoiceIsBuiltAsItStands, withStampedGiftCards } from '@/lib/domain/sales/stamped-order-treatment'
 import { treatImportedOrderUpdate } from '@/lib/domain/sales/imported-order-invoice-treatment'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { usableStoredFxRate } from '@/lib/currencies/stored-document-rate'
@@ -420,9 +418,8 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   // treated by the importer, which hands its payload to the queue itself.
   let document = payload
   let retyped = false
-  const stampedHere = so.euVatRegimeStampedAt && !hasImportedWooLink(so.shoppingLinks)
-    ? { stamp: { regime: so.euVatRegime, vatAccount: so.euVatLineAccount, stampedAt: so.euVatRegimeStampedAt }, basis: so.euVatRegimeBasis as unknown as StoredEuVatRegimeBasis | null, lines: so.lines, orderTax: String(so.taxForeign), destination: deliveryCountry(so.shippingAddress, so.billingAddress), soldTo: (so.cartCheckout?.frozenQuote as { treatment?: { destination?: string } | null } | null | undefined)?.treatment?.destination ?? null, erased: so.erasedAt !== null, delivered: so.status === 'DELIVERED' }
-    : null
+  const facts = storedDestinationFacts(so)
+  const stampedHere = facts ? { ...facts, lines: so.lines, orderTax: String(so.taxForeign) } : null
   // AN UPDATE TAKES THE SAME: a gift card goes on No VAT whatever code an earlier posting of the invoice carried it on. No webshop invoice has ever been
   // posted (the webshop has never been switched on), so there is no older code to keep.
   // A domestic sale with no landed-cost fee is queued as it was built, its gift cards on No VAT, and nothing more is read for it.

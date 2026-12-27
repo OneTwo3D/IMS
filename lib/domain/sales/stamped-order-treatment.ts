@@ -18,6 +18,7 @@ import {
   type EuVatTreatmentAccounts, type EuVatTreatmentRoute, type TreatablePayload,
 } from '@/lib/domain/accounting/eu-vat-treatment'
 import { isStampedGiftCardLine } from '@/lib/domain/accounting/gift-card-lines'
+import { hasImportedWooLink, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { currencyMinorUnits, roundMoney, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 
 /** What the order stores about one of its lines, in the payload's line order. */
@@ -74,6 +75,32 @@ const notSet = (setting: keyof EuVatTreatmentAccounts) => ({
 const refused = (reason: string) => ({ kind: 'refused' as const, reason })
 const blank = (value: string | null | undefined): boolean => (value ?? '').trim() === ''
 const EDITED = 'the order has changed since its EU VAT treatment was recorded'
+/** A stored fact that cannot be read is not mended by a refund or a new order, so the refusal says so instead. */
+const unreadableFact = (what: string) => ({ ...refused(`${what}. Nothing on the order's screens can put this right: an administrator has to look at the stored order`), statesWayOut: true as const })
+
+/** What a stamped order's delivery country is judged by, as stored. */
+export const STAMPED_DESTINATION_SELECT = {
+  euVatRegime: true, euVatLineAccount: true, euVatRegimeStampedAt: true, euVatRegimeBasis: true, status: true, erasedAt: true,
+  shippingAddress: true, billingAddress: true, shoppingLinks: { select: { connector: true, handLinked: true } }, cartCheckout: { select: { frozenQuote: true } },
+} as const
+
+type StoredOrder = {
+  euVatRegime: StampedRegime['regime']; euVatLineAccount: string | null; euVatRegimeStampedAt: Date | null; euVatRegimeBasis: unknown; status: string; erasedAt: Date | null
+  shippingAddress: unknown; billingAddress: unknown; shoppingLinks: ShoppingLinkBasis[]; cartCheckout: { frozenQuote: unknown } | null
+}
+
+/** The facts of an order as stored; null for one without a stamp, and for one whose invoice the importer treats. */
+export function storedDestinationFacts(order: StoredOrder): (DestinationFacts & { stamp: StampedRegime }) | null {
+  if (!order.euVatRegimeStampedAt || hasImportedWooLink(order.shoppingLinks)) return null
+  return {
+    stamp: { regime: order.euVatRegime, vatAccount: order.euVatLineAccount, stampedAt: order.euVatRegimeStampedAt },
+    basis: order.euVatRegimeBasis as StoredEuVatRegimeBasis | null,
+    destination: deliveryCountry(order.shippingAddress, order.billingAddress),
+    soldTo: (order.cartCheckout?.frozenQuote as { treatment?: { destination?: string } | null } | null | undefined)?.treatment?.destination ?? null,
+    erased: order.erasedAt !== null,
+    delivered: order.status === 'DELIVERED',
+  }
+}
 
 function amount(value: unknown): Decimal | null {
   const text = String(value ?? '').trim()
@@ -163,8 +190,8 @@ const UK_VAT_AREA: ReadonlySet<string> = new Set(['GB', 'IM'])
  *     schemes cover (`SCHEME_DESTINATIONS`) from outside the EU, Norway being its own; and, sold abroad, no recognised country at all.
  * An erased order is not compared: its addresses are gone and cannot be written again, and a sale that was made is still invoiced, as it was sold.
  */
-type DestinationFacts = Pick<StampedOrderTreatmentArgs<TreatablePayload>, 'stamp' | 'basis' | 'destination' | 'soldTo' | 'erased' | 'delivered'>
-function movedDestination(args: DestinationFacts): string | null {
+export type DestinationFacts = Pick<StampedOrderTreatmentArgs<TreatablePayload>, 'stamp' | 'basis' | 'destination' | 'soldTo' | 'erased' | 'delivered'>
+export function movedDestination(args: DestinationFacts): string | null {
   const { stamp, basis, destination } = args
   if (args.erased) return null
   const now = destination || 'no recognised country'
@@ -226,10 +253,10 @@ export function stampedInvoiceIsBuiltAsItStands(args: DestinationFacts & Pick<St
 /** The route the stored stamp and basis give, or why they give none. */
 function storedRoute<P extends TreatablePayload>(args: StampedOrderTreatmentArgs<P>, stamp: StampedRegime): { route: EuVatTreatmentRoute } | StampedOrderTreatment<P> {
   const basis = args.basis
-  const unreadable = refused('the EU VAT stamp of the order cannot be read, so its invoice cannot be built')
+  const unreadable = unreadableFact('the EU VAT stamp of the order cannot be read, so its invoice cannot be built')
   if (basis === null || typeof basis !== 'object' || basis.version !== 1) return unreadable
   const tax = amount(args.orderTax)
-  if (tax === null) return refused('the tax of the order cannot be read')
+  if (tax === null) return unreadableFact('the tax of the order cannot be read')
   if (basis.outcome === 'SKIP') {
     if (stamp.regime !== null || typeof basis.vatExemptB2b !== 'boolean') return unreadable
     if (!basis.vatExemptB2b) return { route: { kind: 'none' } }
@@ -257,7 +284,7 @@ function storedRoute<P extends TreatablePayload>(args: StampedOrderTreatmentArgs
 export function treatStampedOrderInvoice<P extends TreatablePayload>(args: StampedOrderTreatmentArgs<P>): StampedOrderTreatment<P> {
   const { stamp, lines } = args
   if (stamp === null) return { kind: 'untouched' }
-  if (soldForUnreadable(args)) return refused('the country the order was sold for cannot be read, so its invoice cannot be built')
+  if (soldForUnreadable(args)) return unreadableFact('the country the order was sold for cannot be read, so its invoice cannot be built')
   const moved = movedDestination(args)
   if (moved !== null) return { ...refused(moved), statesWayOut: true }
   const built = withStampedGiftCards(args.payload, args)

@@ -376,6 +376,19 @@ test('an order whose sold-for country cannot be read is refused as unreadable; a
   stays(args({ ...untaxed, stamp: stamp(null, null), basis: skip(true), soldTo: null, destination: 'FR' }))
 })
 
+test('a stamp or tax that cannot be read says that the order itself has to be looked at, not to refund it', () => {
+  for (const [a, reason] of [
+    [args({ basis: null }), /the EU VAT stamp of the order cannot be read/],
+    [args({ orderTax: 'x' }), /the tax of the order cannot be read/],
+    [args({ stamp: stamp(null, null), basis: skip(false), soldTo: null }), /the country the order was sold for cannot be read/],
+  ] as const) {
+    const treatment = treatStampedOrderInvoice(a)
+    assert.ok(treatment.kind === 'refused' && treatment.statesWayOut, String(reason))
+    assert.match(treatment.reason, reason)
+    assert.match(treatment.reason, /\. Nothing on the order's screens can put this right: an administrator has to look at the stored order$/)
+  }
+})
+
 test('the delivery country is the shipping address\'s, else the billing address\'s, a name read as its code', () => {
   assert.equal(deliveryCountry({ country: 'Germany' }, { country: 'FR' }), 'DE')
   assert.equal(deliveryCountry(null, { country: 'uk' }), 'GB')

@@ -162,6 +162,7 @@ import { matchContinuedOrderLines } from '@/lib/domain/sales/order-edit-lines'
 import { draftLinesKeptForEndedCases, returnCaseOrderEditRefusal } from '@/lib/domain/returns/order-edit-guard'
 import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
+import { movedDestination, storedDestinationFacts, STAMPED_DESTINATION_SELECT } from '@/lib/domain/sales/stamped-order-treatment'
 import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceTreatmentRefusedError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceEuTreatmentError, assertInvoiceQueuedOrNotOwed } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import {
   INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE,
@@ -1951,7 +1952,11 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
         totalBefore: Number(current.totalForeign),
         totalAfter: prepared.model.totals.totalForeign,
       })
-      if (moneyRefusal) return { error: moneyRefusal } as const
+      if (moneyRefusal) {
+        // A webshop order moved to a country it was not sold for is told that, whatever the new country's VAT made of the total.
+        const moved = await movedStampedOrder(tx, id, input)
+        return { error: moved ? `The edit was refused, so nothing was changed: ${moved}.` : moneyRefusal } as const
+      }
 
       // A RETURN CASE points at order lines. Asked before anything is written (a refusal here commits an empty transaction): a draft replaces every line, a confirmed order keeps the ones that continue.
       const linesBefore = await tx.salesOrderLine.findMany({ where: { orderId: id }, select: { id: true, productId: true }, orderBy: { id: 'asc' } })
@@ -2157,6 +2162,13 @@ function destinationChangeWayOut(gate: SalesOrderEditInput): string {
   return `Edit order is not available: ${block.reason} ${way}`
 }
 
+/** Why the invoice of a stamped order is refused once it is delivered to these addresses, or null (`movedDestination`). */
+async function movedStampedOrder(tx: Prisma.TransactionClient, orderId: string, addresses: { shippingAddress?: unknown; billingAddress?: unknown }): Promise<string | null> {
+  const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: STAMPED_DESTINATION_SELECT })
+  const facts = storedDestinationFacts({ ...order, shippingAddress: addresses.shippingAddress, billingAddress: addresses.billingAddress })
+  return facts ? movedDestination(facts) : null
+}
+
 /**
  * Whether a goods line the order holds on zero-rated output would get another rate for `destination`: the shared picker's answer, so goods that are zero-rated there too (UK zero-rated goods, another
  * export) do not count.
@@ -2245,6 +2257,11 @@ export async function updateSalesOrderAddressesAndNotes(
         if (before !== after && current.status !== 'DRAFT' && before && takesExportZeroRate(before) && await zeroRatedGoodsWouldChange(tx, id, after)) {
           warning = `This order's destination moved ${move}, but its VAT rates were not chosen again: goods are still on the zero-rated export rate, so its invoice stays zero-rated. Once the invoice is in the accounting system, open it there and check its VAT for the new destination; if VAT is due, correct that invoice in the accounting system; do not raise a second one.`
         }
+      }
+      // A webshop order's invoice is not updated or built for a country it was not sold for: said now, not only at the later edit that meets it.
+      const moved = await movedStampedOrder(tx, id, input)
+      if (moved) {
+        warning = [warning, `A later edit, exchange or "Build again" of this order will be refused for this delivery country: ${moved}.`].filter(Boolean).join(' ')
       }
       await tx.salesOrder.update({
         where: { id },
