@@ -5818,7 +5818,8 @@ export async function acknowledgeRefundParkSettledOutsideIms(parkId: string, rea
       await lockSalesOrder(tx, park.entityId!)
       const order = await tx.salesOrder.findUnique({ where: { id: park.entityId! }, select: { status: true, refundStatus: true } })
       const externalRefundId = Number(park.externalId)
-      const live = Number.isSafeInteger(externalRefundId)
+      // The column is a 32-bit integer: a parked id outside it names no recorded refund.
+      const live = Number.isSafeInteger(externalRefundId) && externalRefundId > 0 && externalRefundId <= 2_147_483_647
         ? await tx.salesOrderRefund.findFirst({ where: { externalRefundId, deletedAt: null }, select: { id: true, creditNoteNumber: true } })
         : null
       // An unfinished record is not a recorded refund: closing it here is its way out.
