@@ -40,7 +40,7 @@ function chargedRate(line: ShortCreditBill['lines'][number]): Decimal | null {
  * The order line's lines on a bill that charges more than one VAT rate: their net and their gross, each line at its own rate. Null when the
  * bill has one rate, or the line's rate is not stored: the bill's own figures then say it (and to the cent as the bill does).
  */
-function ownLineVat(bill: ShortCreditBill, poLineId: string, currency: string): { net: Decimal; gross: Decimal } | null {
+export function ownLineVat(bill: Pick<ShortCreditBill, 'lines'>, poLineId: string, currency: string): { net: Decimal; gross: Decimal } | null {
   const own = bill.lines.filter((line) => line.poLineId === poLineId)
   if (own.some((line) => chargedRate(line) === null)) return null
   const rates = new Set(bill.lines.flatMap((line) => chargedRate(line)?.toFixed(6) ?? []))
@@ -69,8 +69,8 @@ export function shortCreditLineNets(
   })
 }
 
-/** `netForeign` of the order line on the bill with its VAT, not rounded. */
-function unroundedGross(bill: ShortCreditBill, poLineId: string, netForeign: DecimalInput, currency: string): Decimal {
+/** `netForeign` of the order line on the bill with its VAT, not rounded: the line's own rate on a mixed-VAT bill, else the bill's figures. */
+export function unroundedGross(bill: ShortCreditBill, poLineId: string, netForeign: DecimalInput, currency: string): Decimal {
   const own = ownLineVat(bill, poLineId, currency)
   if (own) return toDecimal(netForeign).mul(own.gross).div(own.net)
   const subtotal = toDecimal(bill.subtotalForeign)
@@ -123,6 +123,24 @@ export function shortCreditNetBase(
 
 const CREDIT_QUESTION_TOLERANCE = '0.05'
 
+/** What says whether a closing can be undone, as `undoPoLineShortClosingInTx` asks it. */
+export const UNDO_FACTS_SELECT = {
+  seq: true,
+  bills: { select: { creditNote: { select: { status: true } } } },
+  poLine: { select: { shortClosings: { where: { undoneAt: null }, select: { seq: true } }, po: { select: { status: true } } } },
+} as const
+
+/** Why the undo of this closing would be refused, or null: the order's status, a posted credit note on any of its pieces, a later closing. */
+export function shortClosingUndoBlocker(closing: {
+  seq: number
+  bills: ReadonlyArray<{ creditNote: { status: string } | null }>
+  poLine: { shortClosings: ReadonlyArray<{ seq: number }>; po: { status: Parameters<typeof validateShortClosingUndoReopen>[0] } }
+}): 'status' | 'posted' | 'later' | null {
+  if (!validateShortClosingUndoReopen(closing.poLine.po.status).success) return 'status'
+  if (closing.bills.some((piece) => piece.creditNote?.status === 'POSTED')) return 'posted'
+  return closing.poLine.shortClosings.some((other) => other.seq > closing.seq) ? 'later' : null
+}
+
 /**
  * The question asked before a supplier credit note that is linked to nothing is recorded on an order with closed billed units whose
  * money is still open, on ANY of its bills: a refund that is waiting (no note, or a draft), or a write-off. Null when there is none.
@@ -154,7 +172,12 @@ export async function closedUnitsCreditQuestion(
         },
       },
       creditNote: { select: { amountForeign: true } },
-      closing: { select: { resolution: true, poLineId: true, poLine: { select: { po: { select: { status: true } }, product: { select: { sku: true } } } } } },
+      closing: {
+        select: {
+          ...UNDO_FACTS_SELECT, resolution: true, poLineId: true,
+          poLine: { select: { ...UNDO_FACTS_SELECT.poLine.select, product: { select: { sku: true } } } },
+        },
+      },
     },
     orderBy: [{ closing: { seq: 'asc' } }, { id: 'asc' }],
   })
@@ -171,13 +194,17 @@ export async function closedUnitsCreditQuestion(
     const bySku = new Map<string, Decimal>()
     for (const one of group) bySku.set(one.closing.poLine.product.sku, (bySku.get(one.closing.poLine.product.sku) ?? toDecimal(0)).add(toDecimal(one.qty)))
     const what = [...bySku].map(([sku, units]) => `${units.toNumber()} closed ${units.eq(1) ? 'unit' : 'units'} of ${sku}`).join(' and ')
-    // An order that cannot be reopened refuses the undo, so it is not advised.
+    // An undo that would be refused is not advised.
     const { status } = piece.closing.poLine.po
-    const canUndo = validateShortClosingUndoReopen(status).success
+    const blocker = shortClosingUndoBlocker(piece.closing)
+    const canUndo = blocker === null
     if (piece.closing.resolution === 'WRITTEN_OFF') {
-      return `${bill} has ${what} written off as never arriving. ` + (canUndo
+      const advice = blocker === null
         ? 'If this credit note is for them, undo the closing, then close them as supplier refund.'
-        : `The order is ${status}, so that closing cannot be undone. If this credit note is for them, record it, and after posting it move its value before VAT by hand: debit Stock in Transit, credit the write-off account.`)
+        : blocker === 'later'
+          ? 'If this credit note is for them, undo the later closing of that line first, then this one, and close them as supplier refund.'
+          : `The order is ${status}, so that closing cannot be undone. If this credit note is for them, record it, and after posting it move its value before VAT by hand: debit Stock in Transit, credit the write-off account.`
+      return `${bill} has ${what} written off as never arriving. ${advice}`
     }
     if (!piece.creditNote) {
       const invoice = piece.purchaseInvoice

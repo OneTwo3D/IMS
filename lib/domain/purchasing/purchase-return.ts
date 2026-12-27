@@ -231,6 +231,7 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
       for (const [poLineId, qty] of units) knownCreditedUnits.set(poLineId, (knownCreditedUnits.get(poLineId) ?? 0) + qty)
     }
     const { draft, suppressedForeign, severalBills: overSeveralBills = false, earlierUnitsUnpaid: owedFromEarlier = false, earlierCreditCounted: countedEarlier = false } = computeReturnCreditNoteDraft({
+      currency: po.currency,
       coveredUnits: allRecorded ? knownCreditedUnits : null,
       knownCreditedUnits,
       currentReturnUnits: input.returnUnits,
@@ -247,7 +248,7 @@ export async function draftReturnCredit(tx: Prisma.TransactionClient, input: {
         alreadyCreditedForeign: allCreditedByInvoice.get(inv.id) ?? 0,
         alreadyReturnCreditedForeign: returnCreditedByInvoice.get(inv.id) ?? 0,
         createdAt: inv.createdAt.getTime(),
-        lines: inv.lines.map((il) => ({ poLineId: il.poLineId, qtyBilled: il.qtyBilled, totalForeign: il.totalForeign })),
+        lines: inv.lines.map((il) => ({ poLineId: il.poLineId, qtyBilled: il.qtyBilled, totalForeign: il.totalForeign, taxRateValue: il.taxRateValue, taxReverseCharge: il.taxReverseCharge })),
       })),
     })
     suppressedReturnCreditForeign = suppressedForeign

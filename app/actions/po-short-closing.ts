@@ -105,11 +105,11 @@ export async function previewPoShortClosing(input: {
     const transitAccount = await transitAccountOf(chart)
     const connector = chartOrThrow(chart).connector
     // As the close finds it: the type posts, and no producer hold keeps a journal of today back.
-    const journalPosts = connector
-      ? (await accountingPostingVerdictForChart(connector, 'INVENTORY_ADJUSTMENT')).verdict === 'post'
-        && xeroProducerSeamVerdict({ connector, type: 'INVENTORY_ADJUSTMENT', payload: { date: businessDateYmd(new Date()) } }).kind !== 'shadow'
-      : false
-    return { success: true, preview: await previewPoLineShortClosing({ ...input, transitAccount, journalPosts, canLink: hasPermission(session.user.role, 'purchasing.invoice') }) }
+    const postingOn = connector ? (await accountingPostingVerdictForChart(connector, 'INVENTORY_ADJUSTMENT')).verdict === 'post' : false
+    const journalHeld = connector !== null && postingOn
+      && xeroProducerSeamVerdict({ connector, type: 'INVENTORY_ADJUSTMENT', payload: { date: businessDateYmd(new Date()) } }).kind === 'shadow'
+    const journalPosts = postingOn && !journalHeld
+    return { success: true, preview: await previewPoLineShortClosing({ ...input, transitAccount, journalPosts, journalHeld, canLink: hasPermission(session.user.role, 'purchasing.invoice') }) }
   } catch (error) {
     return failure(error)
   }

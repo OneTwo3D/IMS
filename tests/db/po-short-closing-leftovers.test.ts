@@ -171,8 +171,14 @@ test('closing missing units: mixed VAT, discarded notes, holds and wording', { s
       const preview = await shownFor(po, 'WRITTEN_OFF')
       assert.equal(preview.writeOff?.posts, false)
       assert.equal(preview.warnings.filter((w) => /stay in Stock in Transit/.test(w)).length, 1, preview.warnings.join(' | '))
+      assert.match(preview.warnings.join(' '), /on hold/)
+      assert.doesNotMatch(preview.warnings.join(' '), /posting is off|turn posting on/i)
       const closed = await send(po, 'WRITTEN_OFF', preview.shown)
       assert.equal(closed.success, true, JSON.stringify(closed))
+      const saved = await db.purchaseOrderLineShortClosing.findFirstOrThrow({ where: { poLineId: po.lineId } })
+      const warnings = (saved.warnings as string[]).join(' ')
+      assert.match(warnings, /on hold, so no journal was sent/)
+      assert.doesNotMatch(warnings, /posting is off|turn posting on/i)
     } finally {
       delete process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS
       if (saved !== undefined) process.env.XERO_WRITES_LIVE_FROM = saved
@@ -201,6 +207,36 @@ test('closing missing units: mixed VAT, discarded notes, holds and wording', { s
     assert.equal(asked.needsConfirmation, true, JSON.stringify(asked))
     assert.doesNotMatch(asked.error!, /undo/)
     assert.match(asked.error!, /do not record it here: post the draft/)
+  })
+
+  await t.test('undo is not advised where it would be refused: a later closing, or a posted note on another piece', async () => {
+    const written = await plain()
+    await f.close(written.po, { qty: 1 })
+    await f.close(written.po, { qty: 1 })
+    const asked = await record(written.po, written.billId, 5)
+    assert.equal(asked.needsConfirmation, true, JSON.stringify(asked))
+    assert.match(asked.error!, /undo the later closing of that line first/)
+
+    const drafted = await plain()
+    await refund(drafted.po, 1)
+    await refund(drafted.po, 1)
+    const earlier = await record(drafted.po, drafted.billId, 5)
+    assert.equal(earlier.needsConfirmation, true, JSON.stringify(earlier))
+    assert.match(earlier.error!, /post the draft, or undo the closing first/, 'the latest closing can be undone')
+    assert.equal(earlier.error!.split('or undo the closing first').length, 2, 'and only that one is advised')
+
+    // One closing over two bills: with one draft posted, the other cannot be got rid of by undoing.
+    const po = await f.mkOrder({})
+    await f.receive(po, 8)
+    const large = await f.bill(po, 9)
+    await f.bill(po, 1)
+    await refund(po)
+    const notes = await notesOf(po)
+    assert.equal(notes.length, 2, 'precondition: a draft on each bill')
+    await f.post(notes.find((n) => n.purchaseInvoiceId !== large)!.id)
+    const open = await record(po, large, 5)
+    assert.equal(open.needsConfirmation, true, JSON.stringify(open))
+    assert.doesNotMatch(open.error!, /undo/)
   })
 
   await t.test('credits that cover all the units: said as covered, not as waiting for a refund', async () => {
