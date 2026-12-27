@@ -146,7 +146,7 @@ export function postedNoteDifferenceWarning(input: {
       + 'Check it in the accounting system and move any difference by hand.')
   }
   const rate = note.fxEventRateToBase ?? note.fxRateToBase
-  const grossBase = supplierCreditNoteAmountBase(note.amountForeign, rate)
+  const grossBase = supplierCreditNoteAmountBase(toDecimal(note.amountForeign), toDecimal(rate))
   const unitsNet = shortCreditNetBase(bill, pieces, grossBase, currency) ?? toDecimal(resolveSupplierCreditNoteTransitBase({
     grossBase: grossBase.toNumber(), billSubtotalForeign: Number(bill.subtotalForeign), billTaxForeign: Number(bill.taxForeign),
   }))
@@ -168,16 +168,9 @@ export function postedNoteDifferenceWarning(input: {
   if (vatPart.abs().lte(TRANSIT_DIFFERENCE_ROUNDING)) vatPart = toDecimal(0)
   let pricePart = difference.sub(vatPart)
   if (pricePart.abs().lte(TRANSIT_DIFFERENCE_ROUNDING)) { pricePart = toDecimal(0); if (!vatPart.isZero()) vatPart = difference }
-  const steps: string[] = []
-  if (!vatPart.isZero()) {
-    steps.push(`The net of the note is wrong, and its VAT by as much the other way: change the lines of that credit note in the accounting system (same total, on the VAT codes these units have on their bill) `
-      + `so that their net is ${money(dueNet)} instead of ${money(postedNet)}.`)
-  }
-  if (!pricePart.isZero()) {
-    const [debit, credit] = pricePart.gt(0) ? ['Stock in Transit', 'the purchase price variance account'] : ['the purchase price variance account', 'Stock in Transit']
-    steps.push(`The difference between the bill price and the order price was not split off: debit ${debit} ${money(pricePart)}, credit ${credit}.`)
-  }
-  return withLedgerCheck(`${head}. ${money(difference)} too ${difference.gt(0) ? 'much' : 'little'} was taken out of Stock in Transit, to be put right by hand. ${steps.join(' ')}`)
+  const priceSides = pricePart.gt(0) ? ['Stock in Transit', 'the purchase price variance account'] : ['the purchase price variance account', 'Stock in Transit']
+  // One literal per step, inside the guard: the ledger-check preamble is said once, in front of all of it.
+  return withLedgerCheck(`${head}. ${money(difference)} too ${difference.gt(0) ? 'much' : 'little'} was taken out of Stock in Transit, to be put right by hand.${vatPart.isZero() ? '' : ` The net of the note is wrong, and its VAT by as much the other way: change the lines of that credit note in the accounting system (same total, on the VAT codes these units have on their bill) so that their net is ${money(dueNet)} instead of ${money(postedNet)}.`}${pricePart.isZero() ? '' : ` The difference between the bill price and the order price was not split off: debit ${priceSides[0]} ${money(pricePart)}, credit ${priceSides[1]}.`}`)
 }
 
 function unitAllocation(pieces: ReadonlyArray<{ poLineId: string; qty: DecimalInput }>): Map<string, Decimal> {
