@@ -116,6 +116,8 @@ async function seed(t: { after: (fn: () => Promise<void>) => void }, shape: Shap
     await db.taxRate.deleteMany({ where: { id: { in: [rate.id, zero.id] } } })
     await db.setting.deleteMany({ where: { key: { in: [...settings.map(([k]) => k), ...leftover.map((r) => r.key)] } } })
     for (const r of leftover) await db.setting.create({ data: { key: r.key, value: r.value } })
+    // The scratch guard refuses a database that holds users, so the one the mocked session names is removed again.
+    await db.user.deleteMany({ where: { id: 'test-user' } })
   })
   return world
 }
