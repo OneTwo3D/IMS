@@ -134,3 +134,4 @@
 ### Credit notes and posting refusals
 
 - A refund that counts as full but is not the invoice's total (a small shipping charge kept, or only what was paid beside store credit returned) posts its own credit note again, instead of being refused for missing the invoice's total.
+- The PDF of a posted credit note that carries its invoice's total now shows the same total as the accounting system, not one a penny apart.

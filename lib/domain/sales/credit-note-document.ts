@@ -105,6 +105,8 @@ export function postedCreditNoteModel(input: {
   lineAmountsIncludeTax: boolean
   vatIsOwnLine: boolean
   rateOf: (index: number) => number | null
+  /** The payload's `orderTotal`, where it has one: the connector sizes the rounding line to reach it, so the PDF does too. */
+  orderTotal?: unknown
 }): CreditNoteDocumentModel {
   const unprovable: number[] = []
   // Each line exactly as the credit-note writer sends it: Quantity x UnitAmount at Xero's 4 decimals (xeroUnitDpFields), the line amount rounded to
@@ -132,7 +134,7 @@ export function postedCreditNoteModel(input: {
   })
   if (unprovable.length > 0) throw new CreditNoteRateUnprovableError(unprovable)
 
-  // The untaxed "Rounding adjustment" line the writer adds when 4-decimal unit prices change a line amount: sized by the writer's own planner on the
+  // The untaxed "Rounding adjustment" line the writer adds when 4-decimal unit prices change a line amount or the note has an order total to reach: sized by the writer's own planner on the
   // frozen rates, so the document's total is the one the posting produces. A document the planner would refuse is refused here.
   const ratePercentByType = new Map<string, number>()
   input.payloadLines.forEach((l) => {
@@ -143,7 +145,8 @@ export function postedCreditNoteModel(input: {
   let adjustment: Record<string, unknown> | null
   try {
     // The account is not printed; any non-blank value lets the planner size the line (the posting already had one, or it would have been refused).
-    adjustment = planXeroRoundingLine({ lines: planLines, lineAmountsIncludeTax: input.lineAmountsIncludeTax, rateOf: (t) => ratePercentByType.get(t.trim()) ?? null, account: 'rounding', what: 'This credit note' })
+    const orderTotal = typeof input.orderTotal === 'number' && Number.isFinite(input.orderTotal) ? input.orderTotal : null
+    adjustment = planXeroRoundingLine({ lines: planLines, lineAmountsIncludeTax: input.lineAmountsIncludeTax, rateOf: (t) => ratePercentByType.get(t.trim()) ?? null, orderTotal, account: 'rounding', what: 'This credit note' })
   } catch (e) {
     throw new CreditNotePostingUnprovableError(e instanceof Error ? e.message : String(e))
   }

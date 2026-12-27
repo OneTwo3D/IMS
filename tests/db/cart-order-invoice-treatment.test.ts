@@ -31,7 +31,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
   const realAuth = await import('@/lib/auth/server')
   const session = { user: { id: STAFF, role: 'ADMIN' } }
   mock.module('@/lib/auth/server', {
-    namedExports: { ...realAuth, requirePermission: async () => session, requireInternalUser: async () => session, requireRole: async () => session, requireFreshPermission: async () => session, freshAuthFailureResult: () => null },
+    namedExports: { ...realAuth, requirePermission: async () => session, requireInternalUser: async () => session, requireRole: async () => session, requireApiAuth: async () => session, requireFreshPermission: async () => session, freshAuthFailureResult: () => null },
   })
   const world = await completionShop()
   const { shop, item } = world
@@ -56,6 +56,19 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
   const { buildSalesInvoicePayload } = await import('@/lib/connectors/xero/invoices')
   const { predictedUntaxedTotal } = await import('@/lib/domain/accounting/eu-vat-treatment')
 
+  // The total of every posted credit note printed. Mocked before the PDF route is imported.
+  const printed: number[] = []
+  const document = await import('@/lib/domain/sales/credit-note-document')
+  mock.module('@/lib/domain/sales/credit-note-document', {
+    namedExports: {
+      ...document,
+      postedCreditNoteModel: (input: Parameters<typeof document.postedCreditNoteModel>[0]) => {
+        const model = document.postedCreditNoteModel(input)
+        printed.push(model.total.gross)
+        return model
+      },
+    },
+  })
   t.after(() => world.cleanUp())
   const [, de, no] = shop.made.rates
   const onScheme = (id: string, category: 'IOSS' | 'VOEC') => db.taxRate.update({ where: { id }, data: { reportingCategory: category, schemePostingTaxType: 'ZERORATEDOUTPUT', accountingTaxType: 'OUTPUT2' } })
@@ -481,6 +494,20 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
       // Both count as a FULL refund: the shipping is under 0.1% of the order.
       assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: order.id } })).refundStatus, 'FULL')
       assert.equal(note.orderTotal, full ? payload.orderTotal : undefined)
+      if (!full) continue
+      // The PDF of the queued note is planned with the same total as the posting. A penny more on the stored payload must show on it.
+      const refund = await db.salesOrderRefund.findFirstOrThrow({ where: { orderId: order.id } })
+      const stored = await db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: refund.id, type: 'CREDIT_NOTE' } })
+      const { GET } = await import('@/app/api/credit-note/[id]/route')
+      const print = async (orderTotal: number) => {
+        await db.accountingSyncLog.update({ where: { id: stored.id }, data: { payload: { ...(stored.payload as object), orderTotal } } })
+        printed.length = 0
+        const response = await GET(new Request(`http://localhost/api/credit-note/${refund.id}`) as never, { params: Promise.resolve({ id: refund.id }) })
+        assert.equal(response.status, 200)
+        return printed
+      }
+      assert.deepEqual(await print(Number(note.orderTotal)), [note.orderTotal])
+      assert.deepEqual(await print(Math.round((Number(note.orderTotal) + 0.01) * 100) / 100), [Math.round((Number(note.orderTotal) + 0.01) * 100) / 100])
     }
   })
 

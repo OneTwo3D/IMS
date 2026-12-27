@@ -10,7 +10,7 @@ import {
   CreditNotePostingUnprovableError,
   schemePostedPayloadLines,
 } from '@/lib/domain/sales/credit-note-document'
-import { predictXeroDocumentTotal, xeroUnitDpFields } from '@/lib/connectors/xero/write-path'
+import { planXeroRoundingLine, predictXeroDocumentTotal, xeroUnitDpFields } from '@/lib/connectors/xero/write-path'
 import { EU_VAT_TREATMENT_PAYLOAD_KEY } from '@/lib/domain/accounting/eu-vat-treatment'
 import { creditNoteAmounts } from '@/lib/domain/sales/sales-order-money-view'
 
@@ -168,4 +168,17 @@ test('a scheme credit note queued before the rate was re-frozen (pre-treatment 0
   // a payload without the scheme marker is left alone
   assert.deepEqual(schemePostedPayloadLines({}, old), old)
   assert.deepEqual(schemePostedPayloadLines(null, old), old)
+})
+
+test('two lines of 0.03 at 20% that reverse an invoice of 0.07: the PDF totals 0.07, as the connector posts it; without the order total it totals 0.08', () => {
+  const lines = [line(0.2, 0.03, 'A', 1, 'OUTPUT2'), line(0.2, 0.03, 'B', 1, 'OUTPUT2')]
+  const model = (orderTotal?: unknown) => postedCreditNoteModel({ currency: 'GBP', payloadLines: lines, lineAmountsIncludeTax: false, vatIsOwnLine: false, rateOf: () => 0.2, orderTotal })
+  assert.equal(model(0.07).total.gross, 0.07)
+  assert.deepEqual(model(0.07).rows.map((r) => [r.description, r.gross]), [['A', 0.04], ['B', 0.04], ['Rounding adjustment', -0.01]])
+  const rounding = planXeroRoundingLine({ lines: lines.map((l) => ({ ...l, taxType: l.taxType! })), lineAmountsIncludeTax: false, rateOf: () => 20, account: '860', what: 'This credit note', orderTotal: 0.07 })!
+  const posted = predictXeroDocumentTotal([...lines, { quantity: 1, unitAmount: Number(rounding.UnitAmount), taxType: 'NONE' }], false, (t) => (t === 'NONE' ? 0 : 20))
+  assert.ok(posted.ok)
+  assert.equal(posted.total.toNumber(), 0.07)
+  assert.equal(model().total.gross, 0.08)
+  assert.equal(model('0.07').total.gross, 0.08, 'only a figure the connector would send is used')
 })

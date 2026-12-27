@@ -97,6 +97,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
       lineAmountsIncludeTax: payload?.lineAmountsIncludeTax === true,
       vatIsOwnLine: payload?.[EU_VAT_TREATMENT_PAYLOAD_KEY] != null,
       rateOf,
+      orderTotal: payload?.orderTotal,
     })
     } catch (e) {
       if (e instanceof CreditNoteDocumentRefusedError) return NextResponse.json({ error: e.message }, { status: 409 })
