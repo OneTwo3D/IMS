@@ -198,6 +198,22 @@ export type RefundSelection = { lineId: string; qty: number }
  * The refund dialog's lines AS SENT to createRefund, and the figures it shows. What is sent is a PREVIEW: the server cuts each line again
  * from what the order line has left, under the order lock, with the same function. What is displayed is what is sent.
  */
+export type RefundRequestPayloadLine = {
+  lineId: string | null
+  productId: string | null
+  description: string
+  qty: number
+  totalForeign: number
+  totalBase: number
+  lineKind?: 'shipping'
+}
+
+/** The NET shipping charge no refund has given back yet (shipping is stored net). */
+export function refundableShippingNet(shippingForeign: number, priorRefundLines: ReadonlyArray<{ lineKind?: string | null; totalForeign: number }>): number {
+  const refunded = priorRefundLines.filter((line) => line.lineKind === 'shipping').reduce((sum, line) => sum + line.totalForeign, 0)
+  return Math.max(0, round4(shippingForeign - refunded))
+}
+
 export function buildRefundRequest(
   order: {
     taxRatePercent: number | null
@@ -209,15 +225,17 @@ export function buildRefundRequest(
     lines: ReadonlyArray<MoneyViewLine & { id: string; productId: string | null; description: string; totalBase?: number; taxRateId?: string | null }>
   },
   selections: ReadonlyArray<RefundSelection>,
+  /** The NET shipping charge to refund with the lines (order currency); see `refundableShippingNet`. */
+  shippingNet = 0,
 ): {
-  lines: { lineId: string; productId: string | null; description: string; qty: number; totalForeign: number; totalBase: number }[]
+  lines: RefundRequestPayloadLine[]
   perLine: Record<string, RefundAmounts>
   /** The order discount the server adds back (negative amounts), at the order's default rate; zeros when there is none. */
   discountReversal: RefundAmounts
   total: RefundAmounts
 } {
   const perLine: Record<string, RefundAmounts> = {}
-  const lines: { lineId: string; productId: string | null; description: string; qty: number; totalForeign: number; totalBase: number }[] = []
+  const lines: RefundRequestPayloadLine[] = []
   for (const sel of selections) {
     const line = order.lines.find((l) => l.id === sel.lineId)
     if (!line) continue
@@ -238,7 +256,7 @@ export function buildRefundRequest(
   if (order.discount && order.discount.amount > 0 && order.discount.split && order.discount.split.length > 0) {
     const prior = order.priorRefundLines ?? []
     const fx = order.fxRateToBase
-    const refundedNetByLine = new Map(lines.map((l) => [l.lineId, l.totalForeign]))
+    const refundedNetByLine = new Map(lines.map((l) => [l.lineId as string, l.totalForeign]))
     const plan = planSplitDiscountReversal({
       split: order.discount.split,
       lines: order.lines.map((l) => ({ id: l.id, taxRateId: l.taxRateId ?? null, totalForeign: l.totalForeign })),
@@ -272,7 +290,12 @@ export function buildRefundRequest(
       discountReversal = { net: -credit.net, vat: -credit.vat, gross: -credit.gross }
     }
   }
-  return { lines, perLine, discountReversal, total: sumRefundAmounts([...Object.values(perLine), discountReversal]) }
+  // Shipping is added after the discount is worked out: the discount is shared over the goods only.
+  const shipping = shippingNet > 0 ? creditAmounts(shippingNet, Number(order.taxRatePercent ?? 0), order.currencyMinorUnits ?? 2) : null
+  if (shipping) {
+    lines.push({ lineId: null, productId: null, description: 'Shipping', qty: 0, totalForeign: shippingNet, totalBase: round4(shippingNet / (order.fxRateToBase || 1)), lineKind: 'shipping' })
+  }
+  return { lines, perLine, discountReversal, total: sumRefundAmounts([...Object.values(perLine), discountReversal, ...(shipping ? [shipping] : [])]) }
 }
 
 /**

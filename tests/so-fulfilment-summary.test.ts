@@ -59,6 +59,17 @@ test('Refund is offered from Shipped on, on a partly shipped order not yet Shipp
   }
 })
 
+test('Refund is offered before anything ships where only a refund made here lets the order be cancelled, on the server\'s status rule', () => {
+  const offer = (status: string, refundStatus = 'NONE', booked = { hasPayment: false, hasInvoice: false, paidAt: null as Date | null }) =>
+    canRefundOrder({ status, refundStatus, partlyShipped: false, exchangeOffered: false, refundBeforeCancel: true, booked })
+  for (const status of ['ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING']) assert.equal(offer(status), true, status)
+  for (const status of ['DRAFT', 'PENDING_PAYMENT', 'CANCELLED']) assert.equal(offer(status), false, status)
+  assert.equal(offer('PENDING_PAYMENT', 'NONE', { hasPayment: true, hasInvoice: false, paidAt: null }), true)
+  assert.equal(offer('PENDING_PAYMENT', 'NONE', { hasPayment: false, hasInvoice: true, paidAt: null }), true)
+  assert.equal(offer('PENDING_PAYMENT', 'NONE', { hasPayment: false, hasInvoice: false, paidAt: new Date() }), true)
+  assert.equal(offer('ALLOCATED', 'FULL'), false)
+})
+
 // With no parcel at all, the server reports 0 outstanding only where refunds took every unit that could ship.
 test('Mark as shipped needs every parcel dispatched and nothing owed', () => {
   const statuses = ['DRAFT', 'PENDING_PAYMENT', 'ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED']
