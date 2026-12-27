@@ -162,9 +162,22 @@ export async function reportPostingNotQueued(params: {
    * that later throws leaves no outstanding row for a stock movement that never existed. Omitted, the row
    * is written through the pool, which is right for a site that reports after its commit.
    */
-  inTransaction?: { client: PostingRefusalClient; withSavepoint: <T>(fn: () => Promise<T>) => Promise<T> }
+  inTransaction?: {
+    client: PostingRefusalClient
+    withSavepoint: <T>(fn: () => Promise<T>) => Promise<T>
+    /** Given by a caller that may run this again after a rollback: the activity entries are written through `client` too, as this user, so they are not doubled. */
+    activity?: { userId: string | null }
+  }
 }): Promise<void> {
-  await logActivity({
+  const { inTransaction } = params
+  const log: typeof logActivity = inTransaction?.activity
+    ? async (entry) => {
+      // Imported here: many test doubles of the activity log give `logActivity` alone.
+      const { logActivityInTransaction } = await import('@/lib/activity-log')
+      await logActivityInTransaction(inTransaction.client as unknown as Parameters<typeof logActivityInTransaction>[0], { ...entry, userId: inTransaction.activity!.userId })
+    }
+    : logActivity
+  await log({
     entityType: params.entityType,
     entityId: params.entityId ?? null,
     action: params.action,
@@ -189,7 +202,7 @@ export async function reportPostingNotQueued(params: {
   // none is written and the omission is reported rather than guessed at.
   const posting = params.outcome.posting
   if (!posting) {
-    await logActivity({
+    await log({
       entityType: params.entityType,
       entityId: params.entityId ?? null,
       action: 'accounting_posting_refusal_not_recorded',

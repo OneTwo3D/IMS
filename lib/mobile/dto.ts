@@ -45,6 +45,8 @@ export type Meta = {
   transfers: boolean
   /** What can be chosen for a short PO line (POST /pos/lines/:poLineId/short); [] when the role may not receive orders. */
   shortResolutions: ShortResolution[]
+  /** Missing units can be closed on this scanner once the right person signs in with a PIN, whoever is signed in now. */
+  shortClosing: boolean
   /** What can be asked of the supplier (POST /supplier-returns); [] = the scanner cannot return to a supplier. */
   supplierReturnOutcomes: SupplierReturnOutcomeName[]
   /** The active supplier return reasons, in their order. [] with no outcomes. */
@@ -132,6 +134,22 @@ export type PoForReceipt = ExpectedPo & {
 
 export const SHORT_RESOLUTIONS = ['COMING_LATER', 'SUPPLIER_REFUND', 'WRITTEN_OFF'] as const
 export type ShortResolution = (typeof SHORT_RESOLUTIONS)[number]
+
+/**
+ * The answer of POST /pos/lines/:poLineId/short. `closing` is there when the units were closed (supplier refund or written off), not for
+ * "coming later".
+ */
+export type ShortAnswer = {
+  requestId: string
+  closing?: {
+    id: string
+    resolution: Exclude<ShortResolution, 'COMING_LATER'>
+    qty: string
+    billedQty: string
+    creditNoteDrafted: boolean
+    undone: boolean
+  }
+}
 
 /** One line of a partly received order with something still outstanding. */
 export type ShortLine = {

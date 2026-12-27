@@ -226,6 +226,7 @@ import { sumReceiptQtyByPoLine } from '@/lib/domain/purchasing/receipt-quantitie
 import { billNetPayableBase, billNetPayableForeign } from '@/lib/domain/purchasing/bill-net-payable'
 import {
   finishPurchaseReturn,
+  logPurchaseReturnBooked,
   matchPurchaseReturnSubmit,
   PURCHASE_RETURN_KEY_REUSED_MESSAGE,
   PURCHASE_RETURN_TX_OPTIONS,
@@ -4049,13 +4050,17 @@ export async function returnPurchaseOrder(
       }
     }
 
-    const booked = await db.$transaction(async (tx) => returnPurchaseOrderInTx(tx, {
-      po, lines: linesWithQty, reason, notes, idempotencyKey, outcome: storedOutcome, userId: session.user.id, accountingSettings,
-    }), PURCHASE_RETURN_TX_OPTIONS)
+    const booked = await db.$transaction(async (tx) => {
+      const done = await returnPurchaseOrderInTx(tx, {
+        po, lines: linesWithQty, reason, notes, idempotencyKey, outcome: storedOutcome, userId: session.user.id, accountingSettings,
+      })
+      await logPurchaseReturnBooked(tx, { po, lineCount: linesWithQty.length, reason, userId: session.user.id, outcome: storedOutcome })
+      return done
+    }, PURCHASE_RETURN_TX_OPTIONS)
 
     revalidatePath('/purchase-orders')
     revalidatePath(`/purchase-orders/${id}`)
-    await finishPurchaseReturn({ po, lines: linesWithQty, reason, booked, outcome: storedOutcome })
+    await finishPurchaseReturn({ po, lines: linesWithQty, booked })
 
     return { success: true, notice: returnCreditNotice(booked) ?? undefined }
   } catch (e) {

@@ -238,7 +238,7 @@ test('scanner API: incomplete purchase orders', { skip }, async (t) => {
       [po.lineIds[0], { qty: 3 }],
       [po.lineIds[0], { note: 'something else' }],
       [po.lineIds[0], { note: undefined }],
-      [po.lineIds[0], { resolution: 'WRITTEN_OFF' }],
+      [po.lineIds[0], { resolution: 'WRITTEN_OFF', qtyMissing: 4 }],
       [other.lineIds[0], {}],
     ] as const) {
       assert.deepEqual(error(await post(line, { ...body, ...changed })), [409, 'conflict'], JSON.stringify(changed))
@@ -316,8 +316,9 @@ test('scanner API: incomplete purchase orders', { skip }, async (t) => {
     ]) {
       assert.deepEqual(error(await post(line, body)), [400, 'invalid'], JSON.stringify(body))
     }
+    // Closing needs a PIN sign-in; this scanner asks for none, so it acts as Warehouse (tests/db/mobile-api-close-short).
     for (const resolution of ['SUPPLIER_REFUND', 'WRITTEN_OFF']) {
-      assert.deepEqual(error(await post(line, note(1.5, undefined, { resolution }))), [422, 'refused'])
+      assert.deepEqual(error(await post(line, note(1.5, undefined, { resolution, qtyMissing: 1.5 }))), [403, 'forbidden'])
     }
     assert.equal((await notes(line)).length, 0)
     const long = note(1.5, '<b>x</b>'.padEnd(500, '.'))

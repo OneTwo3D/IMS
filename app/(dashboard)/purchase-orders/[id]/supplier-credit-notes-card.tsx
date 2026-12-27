@@ -241,7 +241,7 @@ export function SupplierCreditNotesCard({
             {bills.length > 1 && (
               <div className="space-y-1">
                 <Label htmlFor="cn-bill">Against bill</Label>
-                <select id="cn-bill" className="h-9 w-full rounded-md border bg-background px-2 text-sm" value={creditedBillId} disabled={pending} onChange={(e) => { setBillId(e.target.value); setError('') }}>
+                <select id="cn-bill" className="h-9 w-full rounded-md border bg-background px-2 text-sm" value={creditedBillId} disabled={pending} onChange={(e) => chooseBill(e.target.value)}>
                   <option value="">Choose a bill</option>
                   {bills.map((bill) => <option key={bill.id} value={bill.id}>{bill.label}</option>)}
                 </select>

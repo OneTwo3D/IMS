@@ -131,7 +131,7 @@ export type EuVatTreatmentResult<P extends TreatablePayload> =
   | { ok: true; payload: P; applied: { route: EuVatTreatmentRoute['kind']; regime: string | null; feesRecoded: number; roundingAdjustment: string | null } }
   | { ok: false; reason: string }
 
-/** A re-typed part loses every key that says which rate its code came from: the live binding and the one of a posted code that is re-sent. */
+/** A re-typed part loses every key that says which rate its code came from: the live binding and the one of a posted code that is re-sent (the `posted…` keys an order edit writes), so it binds no ordinary rate to the scheme's type in the posted record. */
 const BINDING_KEYS = {
   line: ['taxRateId', 'taxRateBasis', 'postedFromRateId', 'postedFromRateBasis'],
   shipping: ['shippingTaxRateId', 'shippingTaxRateBasis', 'shippingPostedFromRateId', 'shippingPostedFromRateBasis'],

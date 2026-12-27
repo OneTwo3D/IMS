@@ -6,6 +6,7 @@ import { postingIsOwed, reportPostingNotQueued, type EnqueueOutcomeLike } from '
 import { WORK_SLOT_OCCUPIED_WHERE } from '@/lib/domain/accounting/ledger-standing'
 import type { PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { buildInventoryAdjustmentJournal } from '@/lib/domain/inventory/stock-adjustment-apply'
+import { markAdjustmentCogsPayload, recordAdjustmentCogsRow } from '@/lib/domain/accounting/adjustment-cogs-row'
 import { getAverageUnitCost, getHistoricalAverageUnitCost } from '@/lib/cost-layers'
 import { loadReturnParcelLedger, parseClearedLines } from '@/lib/domain/inventory/return-parcel-ledger'
 import type { RefundReturnRow } from '@/lib/domain/sales/refund-service'
@@ -183,10 +184,13 @@ export async function queueReturnRestockValueJournal(
       type: 'INVENTORY_ADJUSTMENT',
       referenceType: 'WmsReturnsInbox',
       referenceId: params.inboxId,
-      payload: journal as unknown as Record<string, unknown>,
+      payload: markAdjustmentCogsPayload(journal, settings.cogsAccount),
       chartConnector: settings.connector,
       recordRefusalAsOutstanding: true,
     })
+    if (enqueued.queued) {
+      await recordAdjustmentCogsRow(tx, { journal, cogsAccount: settings.cogsAccount, sourceRef: params.inboxId, idempotencyKey: `returns-inbox-restock:${params.inboxId}:${productId}` })
+    }
     if (postingIsOwed(enqueued)) {
       await reportPostingNotQueued({
         entityType: 'STOCK_ADJUSTMENT',

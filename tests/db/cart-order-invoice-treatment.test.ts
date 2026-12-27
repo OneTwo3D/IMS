@@ -43,7 +43,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
   const { startCheckout } = await import('@/lib/domain/cart/checkout/start')
   const { payCheckout } = await import('@/lib/domain/cart/checkout/pay')
   const { completeCheckout } = await import('@/lib/domain/cart/checkout/complete')
-  const { euSchemePostingRefusal, euCreditNoteSchemePostingRefusal, finalSchemeAndPolicyCheck } = await import('@/lib/connectors/xero/scheme-posting-check')
+  const { euSchemePostingRefusal, euCreditNoteSchemePostingRefusal, finalSchemeAndPolicyCheck, missingSchemeTreatmentRefusal } = await import('@/lib/connectors/xero/scheme-posting-check')
   const { retiredTaxCodesInPayload } = await import('@/lib/tax/retired-tax-code-guard')
   const { buildSalesInvoicePayload } = await import('@/lib/connectors/xero/invoices')
   const { predictedUntaxedTotal } = await import('@/lib/domain/accounting/eu-vat-treatment')
@@ -93,6 +93,8 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     const order = await db.salesOrder.findUniqueOrThrow({ where: { id: result.orderId }, include: { lines: true } })
     const queued = await invoices(order.id)
     assert.equal(queued.length, 1, 'one SALES_INVOICE')
+    // The poster's test for a missing treatment passes every invoice built here: treated, built as it stands, or with a gift card.
+    assert.equal(await missingSchemeTreatmentRefusal(db, { orderId: order.id, payload: queued[0]!.payload as Record<string, unknown>, kind: 'create' }), null)
     return { order, payload: queued[0]!.payload as unknown as Payload, products: checkout.products }
   }
 
@@ -422,6 +424,39 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     await db.salesOrder.update({ where: { id: order.id }, data: { taxForeign: order.taxForeign.add('1.00') } })
     await assert.rejects(updated(order), { name: 'SalesInvoiceTreatmentRefusedError' })
     assert.equal(await db.accountingSyncLog.count({ where: { referenceId: order.id, type: 'SALES_INVOICE_UPDATE' } }), 0)
+  })
+
+  await t.test('an update takes one path only: the importer\'s for an imported order, the stamped one for a webshop order', async (t) => {
+    const was = await db.setting.findUnique({ where: { key: 'xero_sync_sales_invoice_update' } })
+    await db.setting.upsert({ where: { key: 'xero_sync_sales_invoice_update' }, create: { key: 'xero_sync_sales_invoice_update', value: 'submitted' }, update: { value: 'submitted' } })
+    t.after(async () => {
+      if (was) await db.setting.update({ where: { key: was.key }, data: { value: was.value } })
+      else await db.setting.deleteMany({ where: { key: 'xero_sync_sales_invoice_update' } })
+      await db.shoppingOrderLink.deleteMany({ where: { orderId: { in: await world.orderIds() } } })
+    })
+    const giftCard: Spec = { country: 'DE', items: [{}, { price: '25.00', product: { taxCategory: 'ZERO' }, virtual: true }] }
+    for (const imported of [false, true]) {
+      // The stamped path reads the regime settings through the edit's transaction, the importer's does not; a domestic order reads none.
+      for (const [spec, route] of [[{ country: 'DE' }, 'scheme'], [giftCard, 'scheme'], [{ country: 'GB' }, undefined]] as Array<[Spec, string | undefined]>) {
+        const { order } = await posted(spec)
+        if (imported) await db.shoppingOrderLink.create({ data: { orderId: order.id, connector: 'woocommerce', externalOrderId: `x-${order.id}` } })
+        policyReads.length = 0
+        const { rows } = await updated(order)
+        assert.equal(rows.length, 1)
+        const update = rows[0]!.payload as unknown as Payload
+        assert.equal(update._euVatTreatment?.route, route, `${imported} ${JSON.stringify(spec)}`)
+        assert.deepEqual(policyReads, route === undefined ? [] : [!imported], `${imported} ${JSON.stringify(spec)}`)
+        assert.equal(await missingSchemeTreatmentRefusal(db, { orderId: order.id, payload: update, kind: 'update' }), null)
+        // A webshop order's gift card line keeps a rate, which an imported one's does not, so only the stamped path is asked about the card.
+        if (spec === giftCard && !imported) assert.deepEqual(update.lines.filter((l) => l.noTaxKind === 'gift-card-no-tax').map((l) => [l.unitAmount, l.taxType, l.taxRateId]), [[25, 'NONE', undefined]])
+      }
+      // A change of the VAT collected is refused, by the path's own refusal.
+      const { order } = await posted({ country: 'DE' })
+      if (imported) await db.shoppingOrderLink.create({ data: { orderId: order.id, connector: 'woocommerce', externalOrderId: `x-${order.id}` } })
+      await db.salesOrder.update({ where: { id: order.id }, data: { taxForeign: order.taxForeign.add('1.00') } })
+      await assert.rejects(updated(order), { name: imported ? 'SalesInvoiceEuTreatmentError' : 'SalesInvoiceTreatmentRefusedError' })
+      assert.equal(await db.accountingSyncLog.count({ where: { referenceId: order.id, type: 'SALES_INVOICE_UPDATE' } }), 0)
+    }
   })
 
   /** The order's invoice rows taken away and asked for again, with a shopping link of the order as given. */

@@ -11,6 +11,7 @@ import { countWarehouses } from '@/lib/mobile/stock-counts'
 import { findQuarantineWarehouse } from '@/lib/mobile/quarantine'
 import { findParcelRoute } from '@/lib/mobile/parcel'
 import { loadActiveSupplierReturnReasons } from '@/lib/mobile/supplier-returns'
+import { shortResolutionsFor } from '@/lib/mobile/short-lines'
 import type { Meta } from '@/lib/mobile/dto'
 import { isPushAvailable } from '@/lib/mobile/push/settings'
 
@@ -19,7 +20,7 @@ export const dynamic = 'force-dynamic'
 export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
   const mayAdjust = hasPermission(ctx.session.user.role, 'stock_control.adjust')
   const mayTransfer = hasPermission(ctx.session.user.role, 'stock_control.transfer')
-  const [goodsIn, moveTargets, scrapReasons, stockWarehouses, adjustReasons, push, quarantine, returnSetup, returnReasons, parcel, app, supplierReturnReasons] = await Promise.all([
+  const [goodsIn, moveTargets, scrapReasons, stockWarehouses, adjustReasons, push, quarantine, returnSetup, returnReasons, parcel, app, supplierReturnReasons, shortResolutions] = await Promise.all([
     getGoodsInWarehouse(),
     hasPermission(ctx.session.user.role, 'stock_control') ? getGoodsInTargets() : Promise.resolve([]),
     db.adjustmentReason.findMany({ where: SCRAP_REASON_WHERE, select: { id: true, name: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),
@@ -34,6 +35,7 @@ export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
     mayTransfer ? findParcelRoute() : Promise.resolve(null),
     findLatestScannerApp(),
     hasPermission(ctx.session.user.role, 'purchasing.receive') ? loadActiveSupplierReturnReasons() : Promise.resolve([]),
+    shortResolutionsFor(ctx.session.user.role),
   ])
   return {
     apiVersion: 1,
@@ -47,7 +49,8 @@ export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
     scrapReasons,
     stockCounts: true,
     transfers: mayTransfer,
-    shortResolutions: hasPermission(ctx.session.user.role, 'purchasing.receive') ? ['COMING_LATER'] : [],
+    shortResolutions,
+    shortClosing: ctx.requirePin,
     supplierReturnOutcomes: supplierReturnReasons.length > 0 ? ['CREDIT', 'REPLACEMENT'] : [],
     supplierReturnReasons,
     parcel: parcel ? { from: parcel.from, to: parcel.to } : null,

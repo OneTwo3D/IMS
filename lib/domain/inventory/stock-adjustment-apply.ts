@@ -16,6 +16,7 @@ import { claimRequestId } from '@/lib/domain/inventory/request-claim'
 import { SCANNER_STOCK_WAREHOUSE_REFUSAL, SCRAP_WAREHOUSE_REFUSAL } from '@/lib/domain/inventory/stock-level-change'
 import { ADDS_ONLY_SCRAP_REFUSAL, canAddStock, canReduceStock, INACTIVE_REASON_REFUSAL, REDUCES_ONLY_ADD_REFUSAL, type AdjustmentReasonDirection } from '@/lib/domain/inventory/adjustment-reason-direction'
 import { businessDateYmd } from '@/lib/business-date'
+import { markAdjustmentCogsPayload, recordAdjustmentCogsRow } from '@/lib/domain/accounting/adjustment-cogs-row'
 import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
 import { multiplyMoney, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import {
@@ -631,7 +632,7 @@ export async function applyStockAdjustment({
       // `tx`, the sync row and the refusal row share the movement's fate.
       const enqueued = await queueAccountingSyncTxWithOutcome(tx, {
         ...journalIdentity,
-        payload: journal as unknown as Record<string, unknown>,
+        payload: markAdjustmentCogsPayload(journal, settings.cogsAccount),
         // o3d-j625: `inventoryAccountCode` on the journal is `settings.inventoryAccount`. The window is
         // wider here than at a single call site, because `providedSettings` is read ONCE for a whole
         // batch of adjustments by the caller (see the `settings` option) and every row in that batch is
@@ -640,6 +641,10 @@ export async function applyStockAdjustment({
         chartConnector: settings.connector,
         recordRefusalAsOutstanding: true,
       })
+      // Only a queued journal gets a sub-ledger row: a refused, switched-off or shadowed one moves nothing from here.
+      if (enqueued.queued) {
+        await recordAdjustmentCogsRow(tx, { journal, cogsAccount: settings.cogsAccount, sourceRef: movement.id, idempotencyKey: `stock-adjustment:${movement.id}` })
+      }
       // o3d-j625 r3 (Codex HIGH 1 family) — THE ANSWER IS READ. The movement and its cost layers are
       // already written, and a non-null return from this function is every caller's success signal
       // (stock actions, stock counts, the import, the WMS stock sync), so a refusal committed the

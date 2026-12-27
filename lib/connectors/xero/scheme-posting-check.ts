@@ -13,6 +13,7 @@ import { readStoredXeroList, type Client } from '@/lib/tax/purchase-tax-import'
 import { regimePolicyProblem } from '@/lib/domain/accounting/eu-vat-regime-policy'
 import { REGIME_POLICY_BLOCKED_REFUSAL } from '@/lib/connectors/woocommerce/sync/regime-policy-hold'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
+import { isSchemeMarker, isTreatedMarker, readImportedInvoiceEvidence, readImportedInvoiceStamp, treatmentMarkerOf, type EvidenceReader } from '@/lib/domain/sales/imported-order-invoice-evidence'
 import type { BeforeRemoteWrite } from './invoices'
 
 /** Null when `taxType` is shown to be a known, ACTIVE, revenue, exactly 0% type by the proven stored list; otherwise the reason. */
@@ -185,4 +186,31 @@ export function creditNoteBeforePost(payload: Record<string, unknown>): BeforeRe
   const marker = payload[EU_VAT_TREATMENT_PAYLOAD_KEY] as { applied?: unknown; document?: unknown } | null | undefined
   if (typeof marker !== 'object' || marker === null || marker.applied !== true || marker.document !== 'credit-note') return undefined
   return composeFinalBeforePost(null, payload, 'create')
+}
+
+/**
+ * THE POSTER'S OTHER HALF: a sales-invoice payload that SHOULD carry an EU VAT treatment and does not (built before the builder kept it, or by a path that does not treat) would book the collected VAT as ordinary VAT.
+ *   create: the order is stamped with a regime and the payload has no scheme marker. Every stamped create the importer queues carries one.
+ *   update: the order is stamped with a regime, or the invoice's original create was treated, and this update does not match. An invoice IMS did not post is not judged, as the builder does not treat it.
+ * Returns the operator-facing refusal, or null to proceed. The caller skips parallel-phase drafts. The evidence is write-once, so there is no pre-socket repeat.
+ */
+export async function missingSchemeTreatmentRefusal(
+  client: EvidenceReader,
+  input: { orderId: string; payload: Record<string, unknown>; kind: 'create' | 'update' },
+): Promise<string | null> {
+  const marker = treatmentMarkerOf(input.payload)
+  if (isSchemeMarker(marker)) return null
+  const number = String(input.payload.invoiceNumber ?? '(no number)')
+  if (input.kind === 'create') {
+    if (await readImportedInvoiceStamp(client, input.orderId) === null) return null
+    return withLedgerCheck(`NOTHING WAS SENT. Sales invoice ${number} was refused: the order was sold under an EU VAT treatment, but this invoice does not carry it and would book the VAT as ordinary VAT. Post the invoice by hand in Xero, then record it on this row with the settle action on /sync.`)
+  }
+  const accountingInvoiceId = typeof input.payload.accountingInvoiceId === 'string' ? input.payload.accountingInvoiceId : ''
+  if (accountingInvoiceId === '') return null
+  const { stamp, original, unlinkedScheme } = await readImportedInvoiceEvidence(client, input.orderId, accountingInvoiceId)
+  const refuse = stamp !== null
+    ? original !== null || unlinkedScheme
+    : (unlinkedScheme || isTreatedMarker(treatmentMarkerOf(original))) && !isTreatedMarker(marker)
+  if (!refuse) return null
+  return withLedgerCheck(`NOTHING WAS SENT. The update of sales invoice ${number} was refused: the order was sold under an EU VAT treatment, but this update does not carry it and would book the VAT as ordinary VAT. Save the order again in IMS to build a new update, or correct the invoice by hand in Xero, then record it on this row with the settle action on /sync.`)
 }
