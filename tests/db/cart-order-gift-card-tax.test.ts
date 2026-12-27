@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 
 import type { BusinessIdFact } from '@/lib/domain/cart/quote/types'
-import type { DepsOptions } from '../helpers/cart-checkout-fixtures'
+import { couponFact, type DepsOptions } from '../helpers/cart-checkout-fixtures'
 import { completionShop } from '../helpers/cart-completion-world'
 
 /**
@@ -16,6 +16,7 @@ if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
 }
 process.env.SETTINGS_ENCRYPTION_KEY ||= 'a'.repeat(64)
 process.env.XERO_ACCOUNTING_OUTBOX_ENABLED = 'false'
+const STAFF = 'test-webshop-card-staff'
 
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {}, unstable_cache: (fn: unknown) => fn } })
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
@@ -27,6 +28,12 @@ type Line = { description: string; quantity: number; unitAmount: number; account
 type Payload = Record<string, unknown> & { lines: Line[]; _euVatTreatment?: { route: string; schemePostingTaxType: string | null } }
 
 test('a gift card bought in the webshop posts on No VAT, invoice and credit note', { skip }, async (t) => {
+  // A refund staff record themselves (the discount rules are asked of it, not of the shop's own): the signed-in person the action asks for.
+  const realAuth = await import('@/lib/auth/server')
+  const session = { user: { id: STAFF, role: 'ADMIN' } }
+  mock.module('@/lib/auth/server', {
+    namedExports: { ...realAuth, requirePermission: async () => session, requireInternalUser: async () => session, requireRole: async () => session, requireFreshPermission: async () => session, freshAuthFailureResult: () => null },
+  })
   const world = await completionShop()
   const { shop, item } = world
   const { db, basket, deps } = shop
@@ -108,9 +115,9 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     lineId: line.id, productId: line.productId, description: line.description ?? 'Line', qty,
     totalBase: Number(line.totalBase) * qty / Number(line.qty), totalForeign: Number(line.totalForeign) * qty / Number(line.qty), lineKind: 'sale' as const,
   })
-  async function refund(made: Ordered, lines: Parameters<typeof createRefund>[1], what: string) {
+  async function refund(made: Ordered, lines: Parameters<typeof createRefund>[1], what: string, byStaff = false) {
     const before = await db.salesOrderRefund.findMany({ where: { orderId: made.order.id }, select: { id: true } })
-    const result = await createRefund(made.order.id, lines, what, undefined, { internalBypassToken: INTERNAL_ACTION_BYPASS })
+    const result = await createRefund(made.order.id, lines, what, undefined, byStaff ? undefined : { internalBypassToken: INTERNAL_ACTION_BYPASS })
     assert.equal(result.success, true, `${what}: ${result.error}`)
     const row = await db.salesOrderRefund.findFirstOrThrow({ where: { orderId: made.order.id, id: { notIn: before.map((r) => r.id) } }, select: { id: true } })
     const note = await db.accountingSyncLog.findFirst({ where: { type: 'CREDIT_NOTE', referenceId: row.id }, select: { payload: true } })
@@ -208,6 +215,21 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
       await check(await refund(amount, [{ lineId: null, productId: null, description: 'Amount refund', qty: 0, totalBase: 10, totalForeign: 10, lineKind: 'sale' as const }], 'unlinked amount refund'), 10)
     })
   }
+
+  await t.test('a part refund with the card of an order with a coupon is recorded: the card on No VAT, at what it was sold for', async (t) => {
+    const made = await ordered({ country: 'GB', patch: { codes: ['TEN'] }, deps: { coupons: [couponFact(0, 'percent', '10')] } })
+    assert.ok(Number(made.goods.couponDiscountAmount) + Number(made.card.couponDiscountAmount) > 0, 'the coupon took something off')
+    assert.equal(Number(made.order.discountAmount), 0, 'it sits on the lines, not on the order')
+    await post(made)
+    await db.user.upsert({ where: { id: STAFF }, create: { id: STAFF, email: `${STAFF}@example.invalid`, name: 'staff', passwordHash: 'x' }, update: {} })
+    t.after(() => db.user.deleteMany({ where: { id: STAFF } }))
+    const note = await refund(made, [share(made.goods, 1), share(made.card, 1)], 'part refund with the card', true)
+    const half = (line: Ordered['card']) => Number(line.totalForeign) / Number(line.qty)
+    onNoVat(note, [half(made.card)])
+    assert.deepEqual(note.lines.filter((l) => l.noTaxKind === undefined).map((l) => [l.quantity * l.unitAmount, l.taxType]), [[half(made.goods), made.payload.lines.find((l) => l.noTaxKind === undefined)!.taxType]])
+    assert.equal(note.lines.length, 2)
+    await postableNote(note)
+  })
 
   await t.test('the regimes of the VOEC and DDP cases are the ones named', async () => {
     for (const [regime, spec] of [['VOEC', { country: 'NO' }], ['DDP', { country: 'DE', price: '200.00' }]] as const) {

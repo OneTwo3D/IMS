@@ -733,7 +733,6 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     assert.equal(await updates(order.id), 0)
   })
 
-  /** The order's invoice rows taken away and asked for again, with a shopping link of the order as given. */
   /** "Build again", as pressed on the order's invoice row once it has failed. */
   async function builtAgain(orderId: string) {
     const { rebuildOrderInvoice } = await import('@/lib/domain/sales/invoice-rebuild')
@@ -767,6 +766,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     assert.doesNotMatch(result.error, /Set the delivery country back/)
   })
 
+  /** The order's invoice rows taken away and asked for again, with a shopping link of the order as given. */
   async function requeuedWithLink(orderId: string, handLinked: boolean) {
     const { queueSalesInvoiceForOrder } = await import('@/lib/domain/sales/sales-invoice-queue')
     const link = await db.shoppingOrderLink.create({ data: { orderId, connector: 'woocommerce', externalOrderId: `x-${orderId}`, handLinked } })
@@ -861,6 +861,19 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     assert.equal(order.lines.find((l) => l.productId === products[1]!.id)!.taxRateId, null)
   })
 
+  await t.test('an order discount added by staff refuses their part refund that includes the gift card, and records nothing', async (t) => {
+    await staffAtWork(t)
+    const { order, products } = await ordered({ country: 'GB', items: [{}, { price: '25.00', product: { taxCategory: 'ZERO' }, virtual: true }] })
+    // What saving the order with a discount in the edit form leaves on it.
+    await db.salesOrder.update({ where: { id: order.id }, data: { discountAmount: '1.00' } })
+    const card = order.lines.find((l) => l.productId === products[1]!.id)!
+    const { createRefund } = await import('@/app/actions/sales')
+    const result = await createRefund(order.id, [{ lineId: card.id, productId: card.productId, description: card.description, qty: Number(card.qty), totalForeign: Number(card.totalForeign), totalBase: Number(card.totalBase), lineKind: 'sale' as const }], 'card back')
+    assert.equal(result.success, false)
+    assert.match(String(result.error), /This order has a discount over the whole order, and IMS cannot tell how much of it belongs to the gift card, so a part refund that includes the gift card cannot be worked out and no refund was created\. Raise this credit note by hand in the accounting system \(the gift card on No VAT\)/)
+    assert.equal(await db.salesOrderRefund.count({ where: { orderId: order.id } }), 0)
+  })
+
   await t.test('the poster refuses a webshop invoice whose regime settings changed, and offers no re-import', async () => {
     const { holdInvoiceOnRegimePolicyChange } = await import('@/lib/connectors/woocommerce/sync/regime-policy-hold')
     const { order, payload } = await ordered({ country: 'DE' })
@@ -901,6 +914,13 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     const webshop = (await ask())!
     assert.match(webshop, head)
     assert.match(webshop, /Once this row shows Failed, use Build again on it to build the invoice from the order; or, where the row does not offer it, post the invoice by hand in Xero and record it on this row with the settle action on \/sync\./)
+    // And the row does offer it once it shows Failed after such a refusal.
+    const { invoiceRebuildRefusal } = await import('@/lib/domain/sales/invoice-rebuild-rule')
+    const [queued] = await invoices(order.id)
+    await db.accountingSyncLog.update({ where: { id: queued!.id }, data: { status: 'FAILED' } })
+    const rows = await invoices(order.id)
+    const stored = await db.salesOrder.findUniqueOrThrow({ where: { id: order.id }, include: { shoppingLinks: { select: { connector: true, handLinked: true } } } })
+    assert.equal(invoiceRebuildRefusal(stored, rows, { syncLogId: rows[0]!.id, attemptRevision: rows[0]!.attemptRevision }), null)
     const link = await db.shoppingOrderLink.create({ data: { orderId: order.id, connector: 'woocommerce', externalOrderId: `m4-${order.id}` } })
     try {
       const imported = (await ask())!
