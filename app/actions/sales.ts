@@ -3113,7 +3113,8 @@ async function queueRefundAccountingActions(input: {
   // The fees the posted invoice carried as No VAT, and the account each went to: credited as they were posted, whatever the accounts are set to today.
   const noVatFeeAccounts = postedNoVatFeeAccounts(orderForCN?.lines ?? [], postedCnCodes)
   const noVatFeeAccountOf = (line: { lineId?: string | null; lineKind?: string | null }): string | undefined =>
-    (line.lineKind ?? 'sale') === 'sale' && line.lineId ? noVatFeeAccounts.get(line.lineId) : undefined
+    // Only for a line that is credited as No VAT too: one that keeps a tax code from an older snapshot keeps the account that goes with it.
+    (line.lineKind ?? 'sale') === 'sale' && line.lineId && creditNoteTaxTypeOf(line) === 'NONE' ? noVatFeeAccounts.get(line.lineId) : undefined
 
   // THE RECORDED OBLIGATIONS OF THIS HAND-OFF: the credit note, plus every sync staging recorded.
   // Opened before the first enqueue so the configuration it checks against is the one that held when
@@ -3219,7 +3220,7 @@ async function queueRefundAccountingActions(input: {
           : line.lineKind === 'discount'
             ? (settings.discountAccount || settings.salesAccount)
             : settings.salesAccount),
-        ...(noVatFeeAccountOf(line) && creditNoteTaxTypeOf(line) === 'NONE' ? { noTaxKind: 'fee-no-tax' as const } : {}),
+        ...(noVatFeeAccountOf(line) ? { noTaxKind: 'fee-no-tax' as const } : {}),
         // Post under the tax identity SNAPSHOTTED at refund creation (o3d-w00) — the rate the invoice
         // actually validated — instead of re-predicting it from the order default here, which mis-taxed
         // deactivated-rate/reverse-charge/mixed-rate refunds. Fall back to the old prediction only for
