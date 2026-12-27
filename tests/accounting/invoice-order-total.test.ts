@@ -109,7 +109,7 @@ test('goods refunded and a small shipping charge kept: the note posts its own to
 
 test('an order part-paid with store credit, what was paid refunded: the invoice\'s total is not carried', async () => {
   // Invoice 120 (net 100, VAT 20): 50 came off store credit and the 70 paid is refunded.
-  assert.deepEqual(await carried(readerWith([{ orderTotal: 120 }]), order([refund('r1', { net: 58.3333 })])), {})
+  assert.deepEqual(await carried(readerWith([{ orderTotal: 120 }]), order([refund('r1', { net: 58.3333 })], { totalForeign: 70 })), {})
 })
 
 test('the full refund of two lines of 0.03 carries the order total, and the note clears the invoice to the penny', async () => {

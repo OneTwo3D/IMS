@@ -38,22 +38,22 @@ export async function storedSchemePostingTypeProblem(taxType: string, now: Date 
 /** The way out where the stored list proves nothing: there is no button that reads it, so the hourly job is what staff wait for. Changing the type in Xero would not help. */
 const WAIT_FOR_THE_LIST = 'The stored list is refreshed hourly by the job Xero Tax Rate Drift Detection (Settings, System, Scheduler). Wait for its next run, with Xero connected and the job on, then retry this row on /sync.'
 /**
- * THE WAY OUT WHERE THE TYPE ITSELF IS WRONG. A queued posting keeps the type it was built with (its marker and its lines) and a retry sends the same row, so correcting the IMS rate changes nothing for it:
- * a new posting or a person has to carry it. Build again is named only for the look before a create: it is offered for a failed invoice row with no invoice number recorded on it (invoice-rebuild-rule.ts),
- * the look before the request runs after that number is recorded, and an update or a credit note is never built again.
+ * THE WAY OUT WHERE THE TYPE ITSELF IS WRONG. A queued posting keeps the type it was built with (its marker and its lines) and a retry sends the same row. Build again is NOT named: it builds with the type in the
+ * order's write-once stamp (sales-invoice-queue.ts, stamped-order-treatment.ts), not the one on the IMS rate, so it is refused again (tests/db/cart-invoice-rebuild.test.ts). Correcting the rate helps later orders
+ * only, and a person carries this document.
  */
-type ByHand = 'create' | 'create-at-socket' | 'update' | 'credit-note' | 'parallel-draft'
+type ByHand = 'invoice' | 'update' | 'credit-note' | 'parallel-draft'
 const BY_HAND: Record<Exclude<ByHand, 'parallel-draft'>, string> = {
-  create: 'check Xero for the invoice and, only if it is not there, use Build again where this row offers it, or post the invoice by hand in Xero and record it on this row with the settle action on /sync.',
-  'create-at-socket': 'check Xero for the invoice and, only if it is not there, post the invoice by hand in Xero and record it on this row with the settle action on /sync.',
-  update: 'make the change by hand in Xero and record it on this row with the settle action on /sync.',
-  'credit-note': 'check Xero for the credit note and, only if it is not there, post the credit note by hand in Xero and record it on this row with the settle action on /sync.',
+  invoice: 'check Xero for the invoice and, only if it is not there, post the invoice by hand in Xero and record it on this row with the settle action on /sync.',
+  update: 'check Xero for the current version of the invoice and, only if the change is not there, correct the invoice by hand in Xero and record it on this row with the settle action on /sync.',
+  'credit-note': 'check Xero for the credit note and, only if it is not there, post the credit note by hand in Xero and record it on this row with the settle action on /sync. Use the tax type that the posted invoice carries.',
 }
 /** A parallel-phase draft is a comparison document, so nothing is asked to be posted for it. */
 const DRAFT_ONLY = "this is a comparison draft only (Xeroom's invoice is the real one), so nothing needs to be posted by hand."
-const wrongType = (byHand: ByHand) => (byHand === 'parallel-draft'
-  ? `correct the type on the IMS tax rate; ${DRAFT_ONLY}`
-  : `this posting keeps the type it was built with, so retrying it cannot succeed: correct the type on the IMS tax rate, then ${BY_HAND[byHand]}`)
+const KEEPS = 'this posting keeps the type it was built with, so retrying it cannot succeed: correct the type on the IMS tax rate, which helps later orders only'
+const wrongType = (byHand: ByHand) => (byHand === 'parallel-draft' ? `${KEEPS}; ${DRAFT_ONLY}` : `${KEEPS}, then ${BY_HAND[byHand]}`)
+
+const UNNAMED = 'This posting was built without a scheme posting type, so retrying it cannot succeed: set it on the IMS tax rate, which helps later orders only'
 
 /** The closing advice of a type refusal: what works in each case the refusal can be in. */
 function typeAdvice(basis: SchemeTypeProblem['basis'], byHand: ByHand): string {
@@ -62,8 +62,8 @@ function typeAdvice(basis: SchemeTypeProblem['basis'], byHand: ByHand): string {
   if (basis === 'not-listed') return `${WAIT_FOR_THE_LIST} The list is current and does not hold this type, so also check the scheme posting type on the IMS tax rate: waiting does not help with a mistyped or removed type. Where the type itself is wrong: ${wrongType(byHand)}`
   if (basis === 'unfit') return `Where the type on the IMS tax rate is the right one, the fix is in Xero. Make the tax type active and zero-rated in Xero, wait for the next hourly refresh of the stored list, then retry this row on /sync. Where the type itself is wrong: ${wrongType(byHand)}`
   return byHand === 'parallel-draft'
-    ? `Set the scheme posting type on the IMS tax rate; ${DRAFT_ONLY}`
-    : `This posting was built without a scheme posting type, so retrying it cannot succeed: set it on the IMS tax rate, then ${BY_HAND[byHand]}`
+    ? `${UNNAMED}; ${DRAFT_ONLY}`
+    : `${UNNAMED}, then ${BY_HAND[byHand]}`
 }
 
 /**
@@ -127,7 +127,7 @@ export async function euSchemePostingRefusal(payload: Record<string, unknown>, n
   if (found === null) return null
   const { problem, basis } = found
   if (kind === 'update') return SALES_INVOICE_UPDATE_TYPE_REFUSAL(String(payload.invoiceNumber ?? '(no number)'), problem, false, basis)
-  return withLedgerCheck(`NOTHING WAS SENT. Sales invoice ${String(payload.invoiceNumber ?? '(no number)')} was refused: ${problem}. The invoice was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the order on any other. ${typeAdvice(basis, isParallelDraftSyncRow({ payload }) ? 'parallel-draft' : 'create')}`)
+  return withLedgerCheck(`NOTHING WAS SENT. Sales invoice ${String(payload.invoiceNumber ?? '(no number)')} was refused: ${problem}. The invoice was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the order on any other. ${typeAdvice(basis, isParallelDraftSyncRow({ payload }) ? 'parallel-draft' : 'invoice')}`)
 }
 
 /** What the operator is told when a queued credit note's regime settings changed since it was prepared. A credit note is never superseded or rebuilt in place (its row may already have been claimed, and a claimed row is never provably unsent), so the two ways out are the ones that work: restore the setting, or post it by hand. */
@@ -187,7 +187,7 @@ export function finalSchemeAndPolicyCheck(payload: Record<string, unknown>, kind
     if (typeProblem !== null) {
       const { problem, basis } = typeProblem
       if (kind === 'update') return { ok: false, error: SALES_INVOICE_UPDATE_TYPE_REFUSAL(number, problem, true, basis) }
-      return { ok: false, error: withLedgerCheck(`NOTHING WAS SENT. Sales invoice ${number} was refused immediately before it left: ${problem}. The invoice was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the order on any other. The dispatch for this row was already recorded, so check Xero for invoice ${number} first. If it is not there: ${typeAdvice(basis, isParallelDraftSyncRow({ payload }) ? 'parallel-draft' : 'create-at-socket')}`) }
+      return { ok: false, error: withLedgerCheck(`NOTHING WAS SENT. Sales invoice ${number} was refused immediately before it left: ${problem}. The invoice was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the order on any other. The dispatch for this row was already recorded, so check Xero for invoice ${number} first. If it is not there: ${typeAdvice(basis, isParallelDraftSyncRow({ payload }) ? 'parallel-draft' : 'invoice')}`) }
     }
     const marker = payload[EU_VAT_TREATMENT_PAYLOAD_KEY] as { applied?: unknown; regimePolicy?: unknown } | null | undefined
     if (typeof marker !== 'object' || marker === null || marker.applied !== true) return { ok: true }

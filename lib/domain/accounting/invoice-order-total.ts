@@ -59,7 +59,7 @@ function netWithOrderVat(net: Decimal, order: OrderAmounts): Decimal {
 /**
  * Whether the refund's OWN amount is the whole invoice, within what the rounding planner accepts for the note. Its gross is the source's stated figure where one is stored,
  * else its net plus the order's VAT in proportion to that net (a part kept back is kept with its VAT). An order with no net (its total is all VAT) has no proportion to take:
- * the whole VAT is added. Never the sum of the note's lines: a note that should
+ * the whole VAT is added. The proportion is the order's AVERAGE rate: on mixed rates a part kept at a higher rate than that is counted with too little VAT, so it can still be taken as whole. Never the sum of the note's lines: a note that should
  * reverse the whole invoice and lacks a line must still be refused when it is sent. A refund stored before the net basis cannot be judged and is taken as whole.
  */
 function refundsWholeInvoice(refund: ReversingRefund, order: OrderAmounts, invoiceTotal: number, noteLines: ReadonlyArray<{ quantity: number }>): boolean {

@@ -187,6 +187,46 @@ test('build a webshop invoice again', { skip }, async (t) => {
     assert.equal(await listed(old!.id), false)
   })
 
+  await t.test('a scheme posting type corrected on the tax rate does not reach Build again: the order keeps the type it was sold under, so the refusal names the hand posting', async (t) => {
+    await feeAccountSetting('232')
+    const { orderId, row: queued } = await ordered()
+    const { readStoredXeroList } = await import('@/lib/tax/purchase-tax-import')
+    const { replaceXeroTaxRateList } = await import('@/lib/connectors/xero/tax-rate-store')
+    const stored = await readStoredXeroList(db as never, new Date(), 'tenant-cart-test')
+    assert.ok(stored.ok, JSON.stringify(stored))
+    const store = (rows: typeof stored.list.rows) => db.$transaction((tx) => replaceXeroTaxRateList(tx, { tenantId: stored.list.tenantId, fetchedAt: stored.list.fetchedAt, rows }))
+    const sold = stored.list.rows.find((r) => r.taxType === 'ZERORATEDOUTPUT')!
+    const rates = await db.taxRate.findMany({ where: { schemePostingTaxType: 'ZERORATEDOUTPUT' }, select: { id: true } })
+    assert.ok(rates.length > 0, 'PRECONDITION: a rate names the type')
+    const rateIds = rates.map((r) => r.id)
+    t.after(async () => {
+      await store(stored.list.rows)
+      await db.taxRate.updateMany({ where: { id: { in: rateIds } }, data: { schemePostingTaxType: 'ZERORATEDOUTPUT' } })
+    })
+    // The type the order was sold under is archived in Xero, and the IMS tax rate is corrected to another zero-rated one.
+    await store([...stored.list.rows.filter((r) => r !== sold), { ...sold, status: 'ARCHIVED' }, { ...sold, taxType: 'ZEROCORRECTED', name: 'Corrected zero rate' }])
+    await db.taxRate.updateMany({ where: { id: { in: rateIds } }, data: { schemePostingTaxType: 'ZEROCORRECTED' } })
+    const before = ledger.posts.length
+    const failed = await send(queued.id)
+    assert.equal(failed.status, 'FAILED', String(failed.errorMessage))
+    assert.equal(await listed(failed.id), true, 'PRECONDITION: the row offers the button')
+    const was = await snapshot(orderId)
+    const refused = await press(failed)
+    assert.equal(refused.success, false, 'the corrected rate is not what the invoice is built from')
+    assert.match(String(refused.error), /ZERORATEDOUTPUT/)
+    assert.deepEqual(await snapshot(orderId), was, 'nothing changed')
+    assert.equal(ledger.posts.length, before, 'nothing was sent')
+    // With the sold type usable again (the rate still corrected) it is built, on that type: it comes from the stamp.
+    await store(stored.list.rows)
+    const built = await press(failed)
+    assert.equal(built.success, true, built.error)
+    const types = payloadOf((await invoices(orderId))[1]!).lines.map((l) => (l as unknown as { taxType: string }).taxType)
+    assert.ok(types.includes('ZERORATEDOUTPUT') && !types.includes('ZEROCORRECTED'), JSON.stringify(types))
+    await processor.processPendingXeroSync()
+    assert.doesNotMatch(String(failed.errorMessage), /Build again/)
+    assert.match(String(failed.errorMessage), /correct the type on the IMS tax rate, which helps later orders only, then check Xero for the invoice/)
+  })
+
   await t.test('an invoice still waiting is not posted for a delivery country the order was not sold for', async () => {
     const { movedDestinationPostingRefusal } = await import('@/lib/connectors/xero/scheme-posting-check')
     await feeAccountSetting('232')

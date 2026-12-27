@@ -276,12 +276,13 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
       lastCreditNote: JSON.stringify(await finalSchemeAndPolicyCheck(creditNote, 'create')({ method: 'PUT', path: 'CreditNotes' } as never)),
     })
     const type = await db.xeroTaxRate.findFirstOrThrow({ where: { taxType: 'ZERORATEDOUTPUT' } })
-    /** What works where the type itself was wrong. Only the look before the create can leave a row that offers Build again: the one before the request runs after the number is recorded on the row, and an update or a credit note is never built again. */
+    /** What works where the type itself was wrong: never Build again, which takes the type from the order's stamp (cart-invoice-rebuild.test.ts). */
     const wrongType = (where: string, text: string) => {
-      assert.match(text, /keeps the type it was built with, so retrying it cannot succeed: correct the type on the IMS tax rate, then /, where)
+      assert.match(text, /keeps the type it was built with, so retrying it cannot succeed: correct the type on the IMS tax rate, which helps later orders only, then /, where)
       assert.match(text, /by hand in Xero and record it on this row with the settle action on \/sync\./, where)
-      if (where === 'create') assert.match(text, /only if it is not there, use Build again where this row offers it, or post the invoice by hand/, where)
-      else assert.doesNotMatch(text, /Build again/, where)
+      assert.doesNotMatch(text, /Build again/, where)
+      if (/creditnote/i.test(where)) assert.match(text, /on \/sync\. Use the tax type that the posted invoice carries\./, where)
+      else assert.doesNotMatch(text, /tax type that the posted invoice carries/, where)
       if (/by hand/.test(text)) assert.match(text, /BEFORE acting on this: check whether the current version is already in the accounting system/, where)
     }
 
@@ -328,11 +329,13 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
       // A posting that names no type: no list and no retry can help it.
       const nameless = { ...payload, _euVatTreatment: { ...(payload._euVatTreatment as object), schemePostingTaxType: '' } } as unknown as Record<string, unknown>
       const unnamed = String(await euSchemePostingRefusal(nameless))
-      assert.match(unnamed, /was built without a scheme posting type, so retrying it cannot succeed: set it on the IMS tax rate, then check Xero for the invoice and, only if it is not there, use Build again where this row offers it, or post the invoice by hand/)
+      assert.match(unnamed, /was built without a scheme posting type, so retrying it cannot succeed: set it on the IMS tax rate, which helps later orders only, then check Xero for the invoice and, only if it is not there, post the invoice by hand/)
+      assert.doesNotMatch(unnamed, /Build again/)
       assert.doesNotMatch(unnamed, /fix is in Xero/)
       // A parallel-phase draft is a comparison document: nothing is posted by hand for it.
       const draft = String(await euSchemePostingRefusal({ ...payload, _parallelDraft: { version: 1, prefix: DEFAULT_PARALLEL_DRAFT_PREFIX, sourceInvoiceNumber: 'T-1' } } as unknown as Record<string, unknown>))
       assert.match(draft, /comparison draft only/)
+      assert.match(draft, /keeps the type it was built with, so retrying it cannot succeed: correct the type on the IMS tax rate/)
       assert.doesNotMatch(draft, /Build again|by hand in Xero and record/)
     } finally {
       await store('ACTIVE')
