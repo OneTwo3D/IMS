@@ -37,7 +37,9 @@ import {
 import { eas182RefundFigures } from '@/lib/domain/accounting/eu-vat-credit-note'
 import { unstampedOrderIsScheme } from '@/lib/domain/sales/eu-vat-scheme-evidence'
 import { readPaidUnits } from '@/lib/domain/returns/case-paid-units'
-import { CANCELLED_REFUND_REFUSAL, manualRefundStatusRefusal } from '@/lib/domain/sales/refund-status-rule'
+import { manualRefundStatusRefusal } from '@/lib/domain/sales/refund-status-rule'
+import { findPostedSalesInvoiceSync } from '@/lib/domain/accounting/cancel-order-invoice-sync'
+import { CANCELLED_ORDER_CREDIT_NOTES_OFF_REFUSAL, CANCELLED_ORDER_NO_INVOICE_REFUSAL, CANCELLED_ORDER_REFUND_REFUSAL, findUnfinishedCancelledRefund, settleCancelledInvoiceTask, unfinishedCancelledRefundMessage } from '@/lib/domain/sales/cancelled-order-refund'
 import { priorRefundedTax } from '@/lib/domain/sales/refund-182-prior-tax'
 import { addMoney, currencyMinorUnits, multiplyMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { parseLateCostShares } from '@/lib/domain/accounting/group-b-late-cost-transit'
@@ -513,6 +515,8 @@ export type ReturnExchangeHook = {
 }
 
 /** Thrown inside the refund transaction to roll it back with an operator-wording message (the exchange would leave the order fully refunded). */
+class CancelledOrderRefundError extends Error {}
+
 class ReturnExchangeRefusedError extends Error {
   constructor(message: string) {
     super(message)
@@ -553,7 +557,7 @@ function refundUnitSplit(refundLines: readonly RefundRequestLine[], bookedUnship
 }
 
 export type CreateSalesOrderRefundResult =
-  | { success: false; error: string; conflict?: RefundCreationConflict; quarantine?: true }
+  | { success: false; error: string; conflict?: RefundCreationConflict; quarantine?: true; /** Refused because the order is cancelled (see cancelled-order-refund.ts). */ cancelledOrder?: true }
   | {
       success: true
       orderId: string
@@ -5334,6 +5338,8 @@ export async function createSalesOrderRefund(
      * operator-typed refund; storefront and chargeback refunds state their own amounts and are not re-cut.
      */
     deriveSaleLineNetsFromStoredBalance?: boolean
+    /** A person records a parked storefront refund on a CANCELLED order (internal callers only). Accepted only when the order has a posted invoice. */
+    recordOnCancelledOrder?: boolean
     /**
      * o3d-w00 (Codex r4 #2): the accounting tax identity each target was CONVERTED at by the caller,
      * re-checked here against the identity this transaction will actually post it under.
@@ -5878,6 +5884,8 @@ export async function createSalesOrderRefund(
         },
       })
       if (existingExternalRefund) {
+        const unfinished = await findUnfinishedCancelledRefund(tx, existingExternalRefund.id, so)
+        if (unfinished) return { error: unfinishedCancelledRefundMessage(unfinished.creditNoteNumber), quarantine: true as const, cancelledOrder: true as const } as const
         return {
           replay: true as const,
           so,
@@ -5987,6 +5995,8 @@ export async function createSalesOrderRefund(
         },
       })
       if (existingChargeback) {
+        const unfinished = await findUnfinishedCancelledRefund(tx, existingChargeback.id, so)
+        if (unfinished) return { error: unfinishedCancelledRefundMessage(unfinished.creditNoteNumber), quarantine: true as const, cancelledOrder: true as const } as const
         // If the first run's reversal staging hasn't completed (accountingRetryRequired),
         // the financial reversal is incomplete — a pending/deferred chargeback may still
         // owe its UNEARNED/allocation reversal. Fail closed so the caller (poller) holds
@@ -6006,6 +6016,17 @@ export async function createSalesOrderRefund(
           newStatus: so.refundStatus === 'FULL' ? 'REFUNDED' as const : 'PARTIALLY_REFUNDED' as const,
         }
       }
+    }
+
+    // A CANCELLED ORDER IS NOT REFUNDED, except by a person who records a parked shop refund against its posted invoice. Decided here: after
+    // the replays (a refund recorded before the cancel still answers) and before any write, with the status read under the order lock.
+    if (so.status === 'CANCELLED') {
+      const byHand = input.recordOnCancelledOrder === true && input.externalRefundId != null && !input.chargeback && !input.paymentRemovalRecordId && !input.exchange
+      const refusal = !byHand ? CANCELLED_ORDER_REFUND_REFUSAL
+        : !(await findPostedSalesInvoiceSync(tx, input.orderId)) ? CANCELLED_ORDER_NO_INVOICE_REFUSAL
+        : input.creditNotePostingEnabled === false ? CANCELLED_ORDER_CREDIT_NOTES_OFF_REFUSAL
+        : null
+      if (refusal) return { error: refusal, quarantine: true as const, cancelledOrder: true as const } as const
     }
 
     // -----------------------------------------------------------------------
@@ -7048,12 +7069,8 @@ export async function createSalesOrderRefund(
     const newStatus: 'REFUNDED' | 'PARTIALLY_REFUNDED' = limits.wouldBeFull(totalBase, exchangeApplied?.addedNetBase ?? 0)
       ? 'REFUNDED'
       : 'PARTIALLY_REFUNDED'
-    // A cancelled order has nothing to refund — preserve the prior reject (the old
-    // status machine blocked CANCELLED → REFUNDED/PARTIALLY_REFUNDED).
-    if (so.status === 'CANCELLED') {
-      if (exchangeApplied) throw new ReturnExchangeRefusedError(CANCELLED_REFUND_REFUSAL)
-      return { error: CANCELLED_REFUND_REFUSAL } as const
-    }
+    // Safety net for the refusal above. THROWN, never returned: the refund rows are written by now, and a return would commit them.
+    if (so.status === 'CANCELLED' && input.recordOnCancelledOrder !== true) throw new CancelledOrderRefundError(CANCELLED_ORDER_REFUND_REFUSAL)
     // A replaced return that STILL refunds the whole order (replacement worth nothing) would leave the order fully refunded: it would hold no demand and the replacement lines could not be shipped.
     if (exchangeApplied && newStatus === 'REFUNDED') {
       throw new ReturnExchangeRefusedError(returnExchangeRefusals.wouldFullyRefund)
@@ -7065,6 +7082,7 @@ export async function createSalesOrderRefund(
       where: { id: input.orderId },
       data: { refundStatus: refundDispositionForStatus(newStatus) },
     })
+    if (so.status === 'CANCELLED') await settleCancelledInvoiceTask(tx, { orderId: input.orderId, full: newStatus === 'REFUNDED', creditNoteNumber })
 
     // THE WAREHOUSE MUST ACT: a refund of an order already pushed to a warehouse is an operator task ("raise a query"; IMS writes no comment
     // to the warehouse). It is recorded HERE, in the refund's own transaction, so the refund and its task commit together and a failure of
@@ -7290,7 +7308,7 @@ export async function createSalesOrderRefund(
     if (isRefundReturnSourceError(error)) {
       return { error: refundReturnSourceErrorMessage(error) } as const
     }
-    if (error instanceof ReturnExchangeRefusedError) return { error: error.message } as const
+    if (error instanceof ReturnExchangeRefusedError || error instanceof CancelledOrderRefundError) return { error: error.message } as const
     throw error
   })
 
@@ -7312,6 +7330,7 @@ export async function createSalesOrderRefund(
       success: false,
       error: txResult.error ?? 'Refund failed',
       ...('quarantine' in txResult && txResult.quarantine ? { quarantine: true as const } : {}),
+      ...('cancelledOrder' in txResult && txResult.cancelledOrder ? { cancelledOrder: true as const } : {}),
     }
   }
   if (caseGoodsAlreadyBooked.length > 0) {
