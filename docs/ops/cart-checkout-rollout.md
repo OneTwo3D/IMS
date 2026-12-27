@@ -159,10 +159,13 @@ A checkout is refused, or an invoice or refund later fails, without them.
 | **EU IOSS/VOEC VAT collected**, **EU DDP charges collected**, **EU landed-cost fees**, **Rounding Difference**, **Shipping Income**, **Discounts Given** | the Xero screen, tab **Accounts** |
 | The reverse-charge sales tax type | the Xero screen, tab **Accounts**, card **Reverse-charge tax types** |
 | The shop's IOSS number (without it orders are made, but carry no number) | **Integrations**, the Mintsoft screen, **IOSS number on order push**, field **Shop IOSS number** |
+| Sending that number to the warehouse, on **before the first sale to the EU**. While it is off the warehouse is not sent the number, and the buyer may be charged the VAT again at the border. Orders already in Mintsoft are not changed by switching it on later | the same screen and section, checkbox **Send the IOSS number to Mintsoft** (off unless switched on; a change is saved at once). On the test installation it has no effect, because writes to Mintsoft are held |
 | The fee and duty settings `cart_eu_fee_settings` and the four `cart_duty_*` (without them nothing is quoted) | `npm run settings:set`, as in the comparison rollout |
 | An **active 0% sales VAT rate** with the tax type `ZERORATEDOUTPUT` (without it a credit note of an EU business order is refused) | **Settings → Accounting**, tab **Tax** |
 
 **Check:** `npm run eu-vat:preflight` (only reads) reports no error. It compares with the accounts written in `lib/tax/eu-vat-seed.json`, so a demo ledger with other account codes reports differences there.
+
+**Check of the IOSS number**, on the live installation: the first IOSS order (`eu_ioss`) shows the shop's IOSS number on the order in Mintsoft.
 
 **Two VAT rates on one Xero tax type.** Two rates of different percentages that share one accounting tax type make a refund fail. The preflight finds this only for the tax types its declared rates carry, not for rates typed in by hand on other types. This query finds all of them (it only reads; inactive rates count too):
 
@@ -231,7 +234,7 @@ Compare these with what the code expects, and give a developer any difference be
 
 ### 4.8 The warehouse
 
-The warehouse is **not** sent the EORI number, whether a parcel goes duty paid or unpaid, or the duty amounts. **Before sales across a border open**, find out how the live shop tells the warehouse about duty-unpaid and duty-paid parcels, and do the same or agree another way. **Check:** the owner has it in writing.
+The warehouse is sent the shop's IOSS number only where **Send the IOSS number to Mintsoft** is on ([4.2](#42-accounts-and-tax-types-for-sales-to-the-eu-and-norway)). It is **not** sent the EORI number, whether a parcel goes duty paid or unpaid, or the duty amounts. **Before sales across a border open**, find out how the live shop tells the warehouse about duty-unpaid and duty-paid parcels, and do the same or agree another way. **Check:** the owner has it in writing.
 
 ### 4.9 Products and the shop's plugin
 
