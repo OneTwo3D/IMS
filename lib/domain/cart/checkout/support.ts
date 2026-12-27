@@ -62,7 +62,7 @@ const refuse = (code: CheckoutRefusal, message: string, details: CheckoutRefusal
 type AddressPart = `${'shipTo' | 'billTo'}.${'line1' | 'city' | 'postcode'}`
 
 /** Countries that have no postcode, and those whose address has no city. */
-const NO_POSTCODE: ReadonlySet<string> = new Set('AE AO BD BH BO BS BW BZ CL CO CW GH GT HK JM KN MZ NG NP QA SR UG ST VN WS ZW'.split(' '))
+const NO_POSTCODE: ReadonlySet<string> = new Set(['AE', 'AO', 'BD', 'BH', 'BO', 'BS', 'BW', 'BZ', 'CL', 'CO', 'CW', 'GH', 'GT', 'HK', 'JM', 'KN', 'MZ', 'NG', 'NP', 'QA', 'SR', 'UG', 'ST', 'VN', 'WS', 'ZW'])
 const NO_CITY: ReadonlySet<string> = new Set(['SG'])
 
 /**

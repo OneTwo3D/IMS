@@ -10,7 +10,7 @@ import { applyLines } from '../quote/steps/lines'
 import { ENGINE_VERSION, type Quote, type QuoteFacts, type QuoteInput } from '../quote/types'
 import { hasUnknownVirtual, unknownVirtualLines } from '../quote/virtual'
 import { classify, type ChangeEvidence, type ClassifyArgs, type ComparisonCause, type ComparisonSkip, type ComparisonStatus, type PartDiff } from './classify'
-import { channelSkip, comparePartsOf, madeByStaff, quoteMatches, storedTotalSkip, wooTreatmentOf } from './compare'
+import { channelSkip, madeByStaff, quoteMatches, storedTotalSkip, wooTreatmentOf } from './compare'
 import {
   BASE_CURRENCY, discountSourcesOf, goodsPartsOf, identityOf, instantOf, legacyDutySkip, orderOnlySkip, quoteInputFromWcOrder, settledDeps, shipToOf, shippingLinesOf, wooPartsOf,
   type DiscountSources, type ReplayCatalogue, type ReplayMode, type WcOrderFacts, type WooParts,
