@@ -98,6 +98,15 @@ export class SalesInvoiceDiscountSplitError extends SalesInvoiceDoesNotReconcile
   }
 }
 
+/** An update of an imported order's invoice that cannot keep the order's EU VAT treatment (lib/domain/sales/imported-order-invoice-treatment.ts). */
+export class SalesInvoiceEuTreatmentError extends SalesInvoiceDoesNotReconcileError {
+  constructor(message: string, currency: string) {
+    super({ expected: 0, orderTotal: 0, difference: 0 }, currency)
+    this.message = message
+    this.name = 'SalesInvoiceEuTreatmentError'
+  }
+}
+
 /** A group of the order discount's per-rate split has no tax code to be posted on (discountSplitTaxCodeRefusal): refused here rather than queued for the sync processor to refuse. */
 export class SalesInvoiceDiscountSplitTaxCodeError extends SalesInvoiceDoesNotReconcileError {
   constructor(message: string, currency: string) {
