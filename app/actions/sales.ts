@@ -146,6 +146,7 @@ import { loadExportOrderZeroRate, salesOrderDestinationCountry } from '@/lib/tax
 import { decideManualShippingRate } from '@/lib/tax/manual-order-shipping-rate'
 import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
 import { treatImportedOrderUpdate } from '@/lib/domain/sales/imported-order-invoice-treatment'
+import { editedLinesKeptWithoutVat, markInvoicedGiftCards } from '@/lib/domain/sales/invoiced-gift-card-update'
 import type { TreatablePayload } from '@/lib/domain/accounting/eu-vat-treatment'
 import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, takesExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
 import {
@@ -1333,7 +1334,7 @@ async function discountSplitTaxCodeRefusalFor(
  * (manual override, else the category / destination resolver, else the order default), the inclusive-prices-without-a-rate refusal and the caller's tax assertions. Shared by createSalesOrder and
  * updateSalesOrder so an edited draft is priced by the same path as a fresh one (no second pricing path). Writes nothing.
  */
-async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFxRate?: number; liveOrder?: boolean; manualOrder?: boolean; sentLineTaxType?: (taxRateId: string | null, current: string | null) => string | null }) {
+async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFxRate?: number; liveOrder?: boolean; manualOrder?: boolean; sentLineTaxType?: (taxRateId: string | null, current: string | null) => string | null; linesWithoutVat?: ReadonlySet<number> }) {
   // THE ORDER'S RATE IS THE TABLE RATE (owner ruling 2026-10-25, one rate). There is no typed rate: a foreign order is priced by the central lookup at the moment it is created
   // (end-of-day rule inside getFxRateToBase), and a missing rate REFUSES the order ("Missing <base> FX rate for <cur> on or before <date>"); it is never read as 1:1. The base currency is 1.
   // A CONFIRMED order's edit pins the rate the order was booked at (its invoice, its payment and its base-currency figures were made at it): `pinnedFxRate` replaces the lookup and the form's expected-rate check.
@@ -1417,6 +1418,8 @@ async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFx
   const overrideById = new Map(overrideRows.map((r) => [r.id, r]))
 
   const lineResolved: ResolvedTaxRate[] = input.lines.map((l, idx) => {
+    // A gift card of the posted invoice (updateSalesOrder): no rate is chosen for it and it carries no VAT.
+    if (options?.linesWithoutVat?.has(idx)) return { taxRateId: null, taxRateName: null, taxRateValue: 0, accountingTaxType: null, isCompound: false, reverseCharge: false, reportingCategory: null, components: [], matched: 'exact', warning: null }
     if (l.taxRateId) {
       const row = overrideById.get(l.taxRateId)
       if (row) {
@@ -1927,7 +1930,9 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       ? await readPostedInvoiceTaxCodes(db, id, preRead.accountingInvoiceId, { reverseChargeSalesTaxType: (await getAccountingSettings()).reverseChargeSalesTaxType, allowPendingUpdate: true })
       : null
     const sentLineTaxType = posted ? (rateId: string | null, current: string | null) => updateLineTaxType(posted, rateId, current ?? undefined) ?? null : undefined
-    const prepared = await prepareSalesOrderWrite(input, { ...(confirmedEdit ? { pinnedFxRate: Number(preRead.fxRateToBase), liveOrder: true } : {}), manualOrder, sentLineTaxType })
+    // A line that moved since this read is caught by the stale-edit check under the order lock.
+    const linesWithoutVat = confirmedEdit && preRead.accountingInvoiceId ? await editedLinesKeptWithoutVat(db, id, input.lines) : undefined
+    const prepared = await prepareSalesOrderWrite(input, { ...(confirmedEdit ? { pinnedFxRate: Number(preRead.fxRateToBase), liveOrder: true } : {}), manualOrder, sentLineTaxType, linesWithoutVat })
     if (!prepared.ok) return { success: false, error: prepared.error }
     // THE STORED RATE IS GONE (renamed or switched off), shipping is charged and nothing was picked: taking the products' rate must not move the shipping VAT unseen. The same percentage (a rename) saves as ever; a
     // different one is refused on a posted invoice and said on an order without one.
@@ -2655,6 +2660,8 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
   const euUpdate = options?.updateInTx && so.accountingInvoiceId && settings.connector === 'xero'
     ? await treatImportedOrderUpdate(reader, { accountingInvoiceId: so.accountingInvoiceId, payload: payload as unknown as TreatablePayload, order: so, feeAccount: settings.euFeeAccount, roundingAccount: settings.roundingDifferenceAccount })
     : null
+  // A gift card the posted invoice carried stays on No VAT (lib/domain/sales/invoiced-gift-card-update.ts). A document the EU treatment built has decided its own.
+  if (euUpdate?.kind !== 'treated') await markInvoicedGiftCards(reader, so, payload.lines)
 
   const sentCodes = [...new Set([...payload.lines.map((l) => l.taxType), payload.shippingTaxType, payload.discountTaxType, ...(payload.discountParts ?? []).map((part) => part.taxType)].filter((c): c is string => typeof c === 'string' && c.trim() !== '' && !isNoTaxType(c)))]
   const codeRates = sentCodes.length ? await reader.taxRate.findMany({ where: { accountingTaxType: { in: sentCodes }, active: true }, select: { accountingTaxType: true, rate: true } }) : []
