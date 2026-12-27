@@ -3250,9 +3250,11 @@ async function queueRefundAccountingActions(input: {
     return outcome
   }
 
+  // The quantity a note line is sent with: an amount alone goes as one.
+  const noteQuantityOf = (line: { qty: number }): { quantity: number } => ({ quantity: line.qty > 0 ? line.qty : 1 })
+
   // THE COUPON DISCOUNT SHAPE of the order's invoice (queued, held or posted): a credit note takes it. With the new shape each refunded line hands back its share of the coupon discount (planRefundCouponShares),
   // which the connector returns on the invoice's discount account at the line's own tax type, the document's total and tax unchanged. An invoice shape that cannot be established refuses the credit note (below).
-  const noteQuantityOf = (line: { qty: number }): { quantity: number } => ({ quantity: line.qty > 0 ? line.qty : 1 })
   const handOffCreditNote = async () => {
     const couponShape = await resolveOrderCouponShape(db, input.orderId)
     // Plan and fix each line's share as one unit under a per-order lock (lib/domain/sales/refund-coupon-shares.ts): later refunds of the line, and a retry of this one, take the share from the stored amount, and the credit note
