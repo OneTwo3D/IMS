@@ -6,11 +6,11 @@ import { percentDiscountOfTotal } from '@/lib/domain/purchasing/parse-discount'
  * ("8mw2", "welcome"), and a CSV import stores whatever the cell held. So the text is read only when the WHOLE of it is a number or a percentage; anything else is unreadable
  * (null), never the leading digits of it.
  *
- * A comma followed by one or two digits ("10,50") is read as the form has always read it: the part before the comma ("10"). "1,000" is not that shape and is unreadable.
+ * A comma is unreadable too: "10,50" was once read as 10, which dropped the decimals without a word, and "1,000" as 1.
  */
 export type DiscountText = { kind: 'amount' | 'percent'; value: number }
 
-const DISCOUNT_TEXT = /^(\d+,\d{1,2}|\d+(?:\.\d*)?|\.\d+)\s*(%?)$/
+const DISCOUNT_TEXT = /^(\d+(?:\.\d*)?|\.\d+)\s*(%?)$/
 
 /** Blank is no discount (amount 0); null means the text is not a discount at all. */
 export function readDiscountText(input: string): DiscountText | null {

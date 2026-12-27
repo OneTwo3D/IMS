@@ -3,21 +3,16 @@ import test from 'node:test'
 import { discountTextAmount, readDiscountText, savedDiscountText, storedDiscountField } from '@/lib/domain/sales/discount-text'
 import { buildSalesOrderWriteModel, type SalesOrderWriteModel } from '@/lib/domain/sales/sales-order-write-model'
 
-test('only a whole number or percentage is read; trailing text, codes and thousands separators are not', () => {
+test('only a whole number or percentage is read; trailing text, codes and commas are not', () => {
   assert.deepEqual(readDiscountText('5'), { kind: 'amount', value: 5 })
   assert.deepEqual(readDiscountText(' 12.50 '), { kind: 'amount', value: 12.5 })
   assert.deepEqual(readDiscountText('10%'), { kind: 'percent', value: 10 })
   assert.deepEqual(readDiscountText('10 %'), { kind: 'percent', value: 10 })
   assert.deepEqual(readDiscountText(''), { kind: 'amount', value: 0 })
-  for (const text of ['8mw2', 'welcome', '8 off', '10% off', '5x', '£5', '-5', '1e3', '2024, 10', '1,000', '1,000.00', '10%%']) {
+  for (const text of ['8mw2', 'welcome', '8 off', '10% off', '5x', '£5', '-5', '1e3', '2024, 10', '1,000', '1,000.00', '10,50', '10,5%', '10%%']) {
     assert.equal(readDiscountText(text), null, text)
     assert.equal(discountTextAmount(text, 100), null, text)
   }
-})
-
-test('comma decimals are read as before: the part before the comma', () => {
-  assert.equal(discountTextAmount('10,50', 100), 10)
-  assert.equal(discountTextAmount('10,5%', 200), 20)
 })
 
 test('the field takes the stored text only when it works out to the stored amount', () => {
