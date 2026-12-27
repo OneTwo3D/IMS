@@ -458,6 +458,32 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     return { order, payload }
   }
 
+  await t.test('a credit note carries the invoice total only where the refund is the invoice total: a kept shipping charge is not credited', async (t) => {
+    const was = await db.setting.findUnique({ where: { key: 'xero_sync_credit_note' } })
+    await db.setting.upsert({ where: { key: 'xero_sync_credit_note' }, create: { key: 'xero_sync_credit_note', value: 'draft' }, update: { value: 'draft' } })
+    t.after(async () => {
+      if (was) await db.setting.update({ where: { key: was.key }, data: { value: was.value } })
+      else await db.setting.deleteMany({ where: { key: 'xero_sync_credit_note' } })
+      const refunds = await db.salesOrderRefund.findMany({ where: { orderId: { in: await world.orderIds() } }, select: { id: true } })
+      const ids = refunds.map((r) => r.id)
+      await db.accountingSyncLog.deleteMany({ where: { referenceId: { in: ids } } })
+      await db.salesOrderRefundLine.deleteMany({ where: { refundId: { in: ids } } })
+      await db.salesOrderRefund.deleteMany({ where: { id: { in: ids } } })
+    })
+    // A home order, so that the note is the plain one: its rate needs a tax code to be credited under.
+    const gb = await db.taxRate.findUniqueOrThrow({ where: { id: shop.made.rates[0]! } })
+    await db.taxRate.update({ where: { id: gb.id }, data: { accountingTaxType: 'OUTPUT2' } })
+    t.after(() => db.taxRate.update({ where: { id: gb.id }, data: { accountingTaxType: gb.accountingTaxType } }))
+    for (const full of [false, true]) {
+      const { order, payload } = await posted({ country: 'GB', items: [{ price: '5000.00' }] })
+      assert.ok(Number(order.shippingForeign) > 0, 'shipping is charged')
+      const note = await refunded(order, full)
+      // Both count as a FULL refund: the shipping is under 0.1% of the order.
+      assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: order.id } })).refundStatus, 'FULL')
+      assert.equal(note.orderTotal, full ? payload.orderTotal : undefined)
+    }
+  })
+
   await t.test('an update of a treated invoice is treated again', async (t) => {
     const was = await db.setting.findUnique({ where: { key: 'xero_sync_sales_invoice_update' } })
     await db.setting.upsert({ where: { key: 'xero_sync_sales_invoice_update' }, create: { key: 'xero_sync_sales_invoice_update', value: 'submitted' }, update: { value: 'submitted' } })

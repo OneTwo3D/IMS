@@ -1,5 +1,7 @@
 import { invoiceToReverse } from '@/lib/domain/accounting/eu-vat-credit-note'
 import { LEDGER_STANDING_SELECT, type LedgerStandingRow } from '@/lib/domain/accounting/ledger-standing'
+import { orderTotalRoundingBound } from '@/lib/connectors/xero/write-path'
+import { toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 
 /**
  * o3d-hqvrp.389: whether a credit note that FULLY reverses an invoice carries the order total follows HOW THE INVOICE WAS POSTED, never the setting's current value.
@@ -34,16 +36,42 @@ export async function invoicePostedOrderTotal(client: InvoiceSyncRowReader, orde
   return typeof total === 'number' && Number.isFinite(total) && total > 0 ? total : null
 }
 
-/** The `orderTotal` a credit note carries: the invoice's own, and only when this refund is the order's single FULL refund or a chargeback. A partial refund never carries one. */
+type ReversingRefund = {
+  id: string
+  chargeback: boolean
+  /** Net, in the order's currency (`totalsBasis` 'NET'; older rows hold gross). */
+  totalForeign: DecimalInput
+  /** Gross, as the refund's source stated it; stored for EU scheme orders only. */
+  statedGrossForeign: DecimalInput | null
+  totalsBasis: string | null
+}
+
+/**
+ * Whether the refund's OWN amount is the whole invoice, within what the rounding planner accepts for the note. Its gross is the source's stated figure where one is stored,
+ * else its net plus the order's whole VAT, which comes to the invoice total only when the net is the order's. Never the sum of the note's lines: a note that should
+ * reverse the whole invoice and lacks a line must still be refused when it is sent. A refund stored before the net basis cannot be judged and is taken as whole.
+ */
+function refundsWholeInvoice(refund: ReversingRefund, orderTax: DecimalInput, invoiceTotal: number, noteLines: ReadonlyArray<{ quantity: number }>): boolean {
+  if (refund.totalsBasis !== 'NET') return true
+  const gross = refund.statedGrossForeign != null ? toDecimal(refund.statedGrossForeign) : toDecimal(refund.totalForeign).add(toDecimal(orderTax))
+  return gross.sub(invoiceTotal).abs().lte(orderTotalRoundingBound({ lines: noteLines, lineAmountsIncludeTax: false }))
+}
+
+/**
+ * The `orderTotal` a credit note carries: the invoice's own, for a chargeback, or for the order's single FULL refund when that refund's amount is the invoice total.
+ * "FULL" alone is not enough: it is reached from 99.9% of the net total, and from what was paid after store credit.
+ */
 export async function fullReversalOrderTotal(
   client: InvoiceSyncRowReader,
   orderId: string,
-  order: { refundStatus: string; refunds: Array<{ id: string; chargeback: boolean }> } | null,
+  order: { refundStatus: string; taxForeign: DecimalInput; refunds: ReversingRefund[] } | null,
   refundId: string,
+  noteLines: ReadonlyArray<{ quantity: number }>,
 ): Promise<{ orderTotal?: number }> {
   if (!order) return {}
   const only = order.refunds.length === 1 && order.refunds[0]!.id === refundId ? order.refunds[0]! : null
   if (!only || !(only.chargeback || order.refundStatus === 'FULL')) return {}
   const total = await invoicePostedOrderTotal(client, orderId)
-  return total == null ? {} : { orderTotal: total }
+  if (total == null || !(only.chargeback || refundsWholeInvoice(only, order.taxForeign, total, noteLines))) return {}
+  return { orderTotal: total }
 }

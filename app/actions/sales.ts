@@ -3121,7 +3121,8 @@ async function queueRefundAccountingActions(input: {
         taxRateName: true,
         accountingInvoiceId: true,
         refundStatus: true,
-        refunds: { select: { id: true, chargeback: true } },
+        taxForeign: true,
+        refunds: { select: { id: true, chargeback: true, totalForeign: true, statedGrossForeign: true, totalsBasis: true } },
         lines: {
           select: {
             id: true,
@@ -3251,6 +3252,7 @@ async function queueRefundAccountingActions(input: {
 
   // THE COUPON DISCOUNT SHAPE of the order's invoice (queued, held or posted): a credit note takes it. With the new shape each refunded line hands back its share of the coupon discount (planRefundCouponShares),
   // which the connector returns on the invoice's discount account at the line's own tax type, the document's total and tax unchanged. An invoice shape that cannot be established refuses the credit note (below).
+  const noteQuantityOf = (line: { qty: number }): { quantity: number } => ({ quantity: line.qty > 0 ? line.qty : 1 })
   const handOffCreditNote = async () => {
     const couponShape = await resolveOrderCouponShape(db, input.orderId)
     // Plan and fix each line's share as one unit under a per-order lock (lib/domain/sales/refund-coupon-shares.ts): later refunds of the line, and a retry of this one, take the share from the stored amount, and the credit note
@@ -3266,9 +3268,9 @@ async function queueRefundAccountingActions(input: {
       date: refundDocumentDay ?? creditNoteDocumentDay(new Date()),
       currency: orderForCN?.currency ?? baseCurrency,
       reference: input.externalOrderNumber ?? undefined,
-      // o3d-hqvrp.389, behind `xero_round_to_order_total_enabled`: a credit note that FULLY reverses the invoice (a chargeback, or the one refund of an order now fully refunded) carries
+      // o3d-hqvrp.389, behind `xero_round_to_order_total_enabled`: a credit note that FULLY reverses the invoice (a chargeback, or the one refund of an order whose amount is the invoice total) carries
       // the order total the invoice was POSTED with (read from the invoice's own sync row, not the setting's value now), so the connector posts the same Rounding line and the credit note matches the invoice it clears. A partial refund never does.
-      ...(await fullReversalOrderTotal(db, input.orderId, orderForCN, input.refundId)),
+      ...(await fullReversalOrderTotal(db, input.orderId, orderForCN, input.refundId, input.lines.map(noteQuantityOf))),
       lines: input.lines.map((line) => ({
         // Never sent: ties this posted line to its refund line so the credit-note PDF can read that line's frozen VAT rate (a description cannot: it may be blank or repeated).
         refundLineId: line.id,
@@ -3279,7 +3281,7 @@ async function queueRefundAccountingActions(input: {
           return priced?.ok ? { taxRatePosted: priced.rate.toNumber() } : {}
         })(),
         description: line.description || 'Refund line',
-        quantity: line.qty > 0 ? line.qty : 1,
+        ...noteQuantityOf(line),
         unitAmount: creditNoteLinePricing(line, orderForCN?.currency === baseCurrency).unitAmount,
         // Never changes what the line credits: the coupon discount this line hands back (new invoice shape only), returned by the connector on the discount account.
         ...(couponShares.has(line.id) ? { couponDiscountShare: couponShares.get(line.id)!.toNumber() } : {}),

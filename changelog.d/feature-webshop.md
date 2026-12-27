@@ -130,3 +130,7 @@
 - A fee line that carries a landed-cost kind is never expected to ship, also on an imported order whose fee line names no fee item.
 - The refund dialog no longer offers an exchange on a webshop order sold under an EU VAT scheme once its invoice is posted; it says to record a refund and raise a new order.
 - An unused way to send a sales invoice to Xero outside the sync queue was removed.
+
+### Credit notes and posting refusals
+
+- A refund that counts as full but is not the invoice's total (a small shipping charge kept, or only what was paid beside store credit returned) posts its own credit note again, instead of being refused for missing the invoice's total.
