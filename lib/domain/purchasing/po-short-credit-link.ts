@@ -9,7 +9,6 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { Prisma as PrismaRuntime } from '@/app/generated/prisma/client'
 import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { businessDateYmd } from '@/lib/business-date'
-import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { recordGrirShortRefundCredit } from '@/lib/domain/accounting/grir-subledger-movement'
 import { roundMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { PoShortClosingRefusal } from '@/lib/domain/purchasing/po-short-closing-refusal'
@@ -120,13 +119,20 @@ export async function pointPiecesAtNote(tx: Client, creditNoteId: string, pieces
 }
 
 /** A penny in base currency is what splitting a credit line by line can leave: not a difference. */
-const TRANSIT_DIFFERENCE_ROUNDING = '0.01'
+const DIFFERENCE_ROUNDING = '0.01'
+
+const isNoDifference = (value: Decimal) => value.abs().lte(DIFFERENCE_ROUNDING)
+
+/** One VAT treatment on every line of the bill, as the bill stores it: posting then splits a credit the same way with or without the units. */
+function billHasOneTreatment(lines: ReadonlyArray<ShortCreditBill['lines'][number] & { taxType?: string | null }>): boolean {
+  return new Set(lines.map((line) => `${line.taxReverseCharge === true}|${line.taxRateValue == null ? '' : toDecimal(line.taxRateValue).toFixed(6)}|${line.taxType?.trim().toUpperCase() ?? ''}`)).size < 2
+}
 
 /**
- * A note posted BEFORE it was linked was worked out without the units. Measured from its own posted record: what it took out of Stock in
- * Transit (the sub-ledger row written with its journal, at its own rate) against what it would have taken out had it been linked first
- * (the units' net at their own VAT, less the part that is the bill's price above the order's: per-event rates only). No posting is changed:
- * the person is told which way, how much and what to do. Null when there is no difference.
+ * A note posted BEFORE it was linked was worked out without the units. Measured from its own posted record (the sub-ledger row written with
+ * its journal, at its own rate) against what linking it first would have posted, in two parts: the VAT (its net against the units' net at
+ * their own VAT) and the price (the bill's price above the order's, not split off: per-event rates only). The two can cancel on Stock in
+ * Transit, so each is judged by itself. No posting is changed: the person is told what to correct. Null when neither part is out.
  */
 export function postedNoteDifferenceWarning(input: {
   label: string
@@ -141,36 +147,53 @@ export function postedNoteDifferenceWarning(input: {
   const { note, bill, pieces, currency, baseCurrency } = input
   const head = `Credit note ${input.label} was posted before it was linked to these units`
   const money = (value: Decimal) => `${value.abs().toFixed(2)} ${baseCurrency}`
-  if (shortCreditVatUnknown(bill, pieces)) {
-    return withLedgerCheck(`${head}, and the bill does not record the VAT of their line, so IMS cannot work out what it should have taken out of Stock in Transit for them. `
-      + 'Check it in the accounting system and move any difference by hand.')
-  }
-  const rate = note.fxEventRateToBase ?? note.fxRateToBase
-  const grossBase = supplierCreditNoteAmountBase(toDecimal(note.amountForeign), toDecimal(rate))
-  const unitsNet = shortCreditNetBase(bill, pieces, grossBase, currency) ?? toDecimal(resolveSupplierCreditNoteTransitBase({
-    grossBase: grossBase.toNumber(), billSubtotalForeign: Number(bill.subtotalForeign), billTaxForeign: Number(bill.taxForeign),
-  }))
+  const rate = toDecimal(note.fxEventRateToBase ?? note.fxRateToBase)
+  const amount = toDecimal(note.amountForeign)
   const priceForeign = billIsFxManaged(bill)
     ? [...returnCreditPpvByLine({ allocation: unitAllocation(pieces), billLines: bill.lines, currency }).values()].reduce((sum, value) => sum.add(value), toDecimal(0))
     : toDecimal(0)
-  const due = roundMoney(unitsNet.sub(priceForeign.div(toDecimal(rate))), baseCurrency)
+  const price = roundMoney(priceForeign.div(rate), baseCurrency)
+  // With no posting to measure, a note the order of linking cannot change has nothing to be said about it.
+  if (input.cleared === null && price.isZero() && billHasOneTreatment(bill.lines)) return null
+  const unknownVat = () => (input.cleared === null
+    ? `${head}, and IMS has no record of sending it to the accounting system. The bill does not record the VAT of their line, so IMS cannot work out the note's net and VAT. `
+      + 'Look for it in the accounting system and enter it there if it is missing, with the VAT the bill has for these units.'
+    : `${head}, and the bill does not record the VAT of their line, so IMS cannot work out what the note should have posted. `
+      + 'Open that credit note in the accounting system and check its net and VAT against the bill.')
+  if (shortCreditVatUnknown(bill, pieces)) return unknownVat()
+
+  /** The units' net within `gross`, in the units of `gross`. */
+  const netOf = (gross: Decimal) => shortCreditNetBase(bill, pieces, gross, currency) ?? toDecimal(resolveSupplierCreditNoteTransitBase({
+    grossBase: gross.toNumber(), billSubtotalForeign: Number(bill.subtotalForeign), billTaxForeign: Number(bill.taxForeign),
+  }))
+  const unitsNet = netOf(supplierCreditNoteAmountBase(amount, rate))
+  const dueNetForeign = roundMoney(netOf(amount), currency)
+  const lines = (net: Decimal) => `net ${net.toFixed(2)} ${currency} and VAT ${amount.sub(net).toFixed(2)} ${currency}`
+
   if (input.cleared === null) {
-    return withLedgerCheck(`${head}, and IMS holds no record of what it took out of Stock in Transit (it has no accounting posting of the note). `
-      + `For these units the amount taken out should be ${money(due)}: check it in the accounting system and move any difference by hand.`)
+    const due = roundMoney(unitsNet.sub(priceForeign.div(rate)), baseCurrency)
+    return `${head}, and IMS has no record of sending it to the accounting system. Look for it there and enter it if it is missing. `
+      + `For these units, on the VAT codes they have on their bill, it should have ${lines(dueNetForeign)}, taking ${money(due)} out of Stock in Transit`
+      + `${price.isZero() ? '' : ` and putting the price difference of ${money(price)} on the purchase price variance account`}.`
   }
+
   const taken = toDecimal(input.cleared).neg()
-  const difference = roundMoney(taken.sub(due), baseCurrency)
-  if (difference.abs().lte(TRANSIT_DIFFERENCE_ROUNDING)) return null
   // The posted record holds the transit part; with the price-variance part (if the posting split one off) it is the note's posted net.
-  const postedNet = roundMoney(taken.add(toDecimal(note.ppvBase ?? 0)), baseCurrency)
-  const dueNet = roundMoney(unitsNet, baseCurrency)
-  let vatPart = postedNet.sub(dueNet)
-  if (vatPart.abs().lte(TRANSIT_DIFFERENCE_ROUNDING)) vatPart = toDecimal(0)
-  let pricePart = difference.sub(vatPart)
-  if (pricePart.abs().lte(TRANSIT_DIFFERENCE_ROUNDING)) { pricePart = toDecimal(0); if (!vatPart.isZero()) vatPart = difference }
-  const priceSides = pricePart.gt(0) ? ['Stock in Transit', 'the purchase price variance account'] : ['the purchase price variance account', 'Stock in Transit']
-  // One literal per step, inside the guard: the ledger-check preamble is said once, in front of all of it.
-  return withLedgerCheck(`${head}. ${money(difference)} too ${difference.gt(0) ? 'much' : 'little'} was taken out of Stock in Transit, to be put right by hand.${vatPart.isZero() ? '' : ` The net of the note is wrong, and its VAT by as much the other way: change the lines of that credit note in the accounting system (same total, on the VAT codes these units have on their bill) so that their net is ${money(dueNet)} instead of ${money(postedNet)}.`}${pricePart.isZero() ? '' : ` The difference between the bill price and the order price was not split off: debit ${priceSides[0]} ${money(pricePart)}, credit ${priceSides[1]}.`}`)
+  const postedNet = taken.add(toDecimal(note.ppvBase ?? 0))
+  const difference = roundMoney(taken.sub(unitsNet.sub(priceForeign.div(rate))), baseCurrency)
+  const vatPart = roundMoney(postedNet.sub(unitsNet), baseCurrency)
+  const pricePart = difference.sub(vatPart)
+  if (isNoDifference(vatPart) && isNoDifference(pricePart)) return null
+  // A bill that stores no VAT at all was averaged here; where the posting differs from that average, IMS cannot say which of the two is right.
+  if (!isNoDifference(vatPart) && pieces.some((piece) => bill.lines.some((line) => line.poLineId === piece.poLineId && line.taxRateValue == null && line.taxReverseCharge !== true))) return unknownVat()
+
+  const transit = isNoDifference(difference)
+    ? 'Stock in Transit is right, but the VAT on the note is not.'
+    : `${money(difference)} too ${difference.gt(0) ? 'much' : 'little'} was taken out of Stock in Transit.`
+  const vatStep = isNoDifference(vatPart) ? '' : ` Open that credit note in the accounting system and correct its lines (same total, the VAT codes these units have on their bill): ${lines(dueNetForeign)}, not ${lines(roundMoney(postedNet.mul(rate), currency))}; remove its allocation to the bill first if the accounting system asks for it.`
+  const [debit, credit] = pricePart.gt(0) ? ['Stock in Transit', 'the purchase price variance account'] : ['the purchase price variance account', 'Stock in Transit']
+  const priceStep = isNoDifference(pricePart) ? '' : ` The difference between the bill price and the order price was not split off: if the accounting system has no journal for it yet, debit ${debit} ${money(pricePart)}, credit ${credit}.`
+  return `${head}. ${transit}${vatStep}${priceStep}`
 }
 
 function unitAllocation(pieces: ReadonlyArray<{ poLineId: string; qty: DecimalInput }>): Map<string, Decimal> {

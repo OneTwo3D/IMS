@@ -76,11 +76,11 @@ test('a posted credit note linked to closed units: the difference left in Stock 
   type Case = { name: string; goods: () => Promise<Rate[]>; carriage?: () => Promise<Rate>; amount: number; unitsNet: number; says: RegExp[] | null }
   const cases: Case[] = [
     { name: '20% units beside reverse-charge goods', goods: async () => [await rc(), await std()], amount: 24, unitsNet: 20,
-      says: [/1\.82 GBP too much was taken out of Stock in Transit/, /net is 20\.00 GBP instead of 21\.82 GBP/] },
+      says: [/1\.82 GBP too much was taken out of Stock in Transit/, /net 20\.00 GBP and VAT 4\.00 GBP, not net 21\.82 GBP and VAT 2\.18 GBP; remove its allocation to the bill first/] },
     { name: 'reverse-charge units beside 20% goods', goods: async () => [await std(), await rc()], amount: 20, unitsNet: 20,
-      says: [/1\.82 GBP too little was taken out of Stock in Transit/, /net is 20\.00 GBP instead of 18\.18 GBP/] },
+      says: [/1\.82 GBP too little was taken out of Stock in Transit/, /net 20\.00 GBP and VAT 0\.00 GBP, not net 18\.18 GBP and VAT 1\.82 GBP/] },
     { name: '20% units with reverse-charge carriage', goods: async () => [await std()], carriage: rc, amount: 24, unitsNet: 20,
-      says: [/1\.18 GBP too much was taken out of Stock in Transit/, /net is 20\.00 GBP instead of 21\.18 GBP/] },
+      says: [/1\.18 GBP too much was taken out of Stock in Transit/, /net 20\.00 GBP and VAT 4\.00 GBP, not net 21\.18 GBP and VAT 2\.82 GBP/] },
     { name: 'a fully standard-rated bill', goods: async () => [await std(), await std()], amount: 24, unitsNet: 20, says: null },
     { name: 'a fully reverse-charge bill', goods: async () => [await rc(), await rc()], amount: 20, unitsNet: 20, says: null },
   ]
@@ -88,6 +88,7 @@ test('a posted credit note linked to closed units: the difference left in Stock 
     if (!says) return assert.deepEqual(about(warnings), [], label)
     assert.equal(about(warnings).length, 1, `${label}: ${warnings.join(' | ')}`)
     for (const pattern of says) assert.match(about(warnings)[0]!, pattern, label)
+    assert.doesNotMatch(about(warnings)[0]!, /only if it is absent/, `${label}: the note is there to be corrected`)
   }
 
   for (const c of cases) {
@@ -135,7 +136,7 @@ test('a posted credit note linked to closed units: the difference left in Stock 
     const noteId = await loose(po, billId, 12)
     await f.post(noteId)
     await f.close(po, { qty: 1, resolution: 'SUPPLIER_REFUND', lineId })
-    expectSays(await link(po, billId, noteId), [/0\.91 GBP too much/, /net is 10\.00 GBP instead of 10\.91 GBP/], 'one of two')
+    expectSays(await link(po, billId, noteId), [/0\.91 GBP too much/, /net 10\.00 GBP and VAT 2\.00 GBP, not net 10\.91 GBP and VAT 1\.09 GBP/], 'one of two')
   })
 
   await t.test('linked, closing undone, linked again, then posted: nothing to say', async () => {
@@ -150,12 +151,12 @@ test('a posted credit note linked to closed units: the difference left in Stock 
     near(-(await transitOf(noteId)), 20, 'transit', 0.01)
   })
 
-  await t.test('a foreign bill at one rate: the difference in base currency', async () => {
+  await t.test('a foreign bill at one rate: the difference in base currency, the lines of the note in its own', async () => {
     const currency = await f.mkCurrency(1.25)
     const { po, billId } = await closedOn([await rc(), await std()], undefined, { currency, rate: 1.25 })
     const noteId = await loose(po, billId, 24)
     await f.post(noteId)
-    expectSays(await link(po, billId, noteId), [/1\.46 GBP too much/, /net is 16\.00 GBP instead of 17\.46 GBP/], 'EUR')
+    expectSays(await link(po, billId, noteId), [/1\.46 GBP too much/, new RegExp(`net 20\\.00 ${currency} and VAT 4\\.00 ${currency}, not net 21\\.82 ${currency} and VAT 2\\.18 ${currency}`)], 'EUR')
   })
 
   await t.test('per-event rates, billed above the order price: the real difference, and none when there is none', async () => {
@@ -165,8 +166,9 @@ test('a posted credit note linked to closed units: the difference left in Stock 
     try {
       const options = { currency, rate: 1.25, billUnit: 11 }
       const rows: Array<{ goods: Rate[]; amount: number; says: RegExp[] | null }> = [
-        { goods: [await rc(), await std()], amount: 26.4, says: [/3\.20 GBP too much was taken out/, /net is 17\.60 GBP instead of 19\.20 GBP/, /debit Stock in Transit 1\.60 GBP, credit the purchase price variance account/] },
-        { goods: [await std(), await rc()], amount: 22, says: null },
+        { goods: [await rc(), await std()], amount: 26.4, says: [/3\.20 GBP too much was taken out/, new RegExp(`net 22\\.00 ${currency} and VAT 4\\.40 ${currency}, not net 24\\.00 ${currency} and VAT 2\\.40 ${currency}`), /debit Stock in Transit 1\.60 GBP, credit the purchase price variance account/] },
+        // The two faults cancel on Stock in Transit: the VAT on the note is still wrong.
+        { goods: [await std(), await rc()], amount: 22, says: [/Stock in Transit is right, but the VAT on the note is not\./, new RegExp(`net 22\\.00 ${currency} and VAT 0\\.00 ${currency}, not net 20\\.00 ${currency} and VAT 2\\.00 ${currency}`), /debit Stock in Transit 1\.60 GBP, credit the purchase price variance account/] },
         { goods: [await std(), await std()], amount: 26.4, says: [/1\.60 GBP too much was taken out/, /debit Stock in Transit 1\.60 GBP, credit the purchase price variance account/] },
       ]
       for (const row of rows) {
@@ -185,21 +187,44 @@ test('a posted credit note linked to closed units: the difference left in Stock 
     }
   })
 
-  await t.test('credit note posting off: no figure is invented, and a reverse-charge bill shows no GR/IR variance', async () => {
+  await t.test('a reverse-charge bill whose lines store no VAT: no net is made up', async () => {
+    const { po, billId } = await closedOn([await rc(), await rc()], undefined, { close: false })
+    const noteId = await loose(po, billId, 24)
+    await f.post(noteId)
+    await db.purchaseInvoiceLine.updateMany({ where: { invoiceId: billId }, data: { taxRateValue: null, taxReverseCharge: null, taxType: null, taxRateId: null } })
+    await f.close(po, { qty: 2, resolution: 'SUPPLIER_REFUND', lineId: po.lines[1]!.lineId })
+    const warnings = await link(po, billId, noteId)
+    expectSays(warnings, [/does not record the VAT of their line, so IMS cannot work out what the note should have posted/], 'no VAT stored')
+    assert.doesNotMatch(about(warnings)[0]!, /net \d/)
+  })
+
+  await t.test('credit note posting off: nothing where the order of linking cannot matter, and no false GR/IR variance', async () => {
     await f.setSetting('xero_sync_enabled', 'false')
     try {
-      for (const order of ['posted then linked', 'linked then posted'] as const) {
-        const { po, billId } = await closedOn([await rc()])
-        const noteId = await loose(po, billId, 20)
-        if (order === 'posted then linked') await f.post(noteId)
-        const warnings = await link(po, billId, noteId)
-        if (order === 'linked then posted') await f.post(noteId)
-        assert.equal(await db.transitSubledgerMovement.count({ where: { sourceRef: noteId } }), 0, 'nothing sent')
-        if (order === 'posted then linked') expectSays(warnings, [/IMS holds no record of what it took out of Stock in Transit/, /should be 20\.00 GBP/], order)
-        else assert.deepEqual(about(warnings), [])
-        near(await f.variance(po), 0, `variance, ${order}`)
-        const rows = (await f.grirRows(po)).filter((row) => row.idempotencyKey.startsWith('grir:short-refund'))
-        near(rows.reduce((sum, row) => sum + Number(row.baseDelta), 0), 20, `GR/IR, ${order}`)
+      for (const [name, goods, amount] of [['reverse charge', [await rc()], 20], ['standard rated', [await std()], 24], ['mixed', [await rc(), await std()], 24]] as const) {
+        for (const order of ['posted then linked', 'linked then posted'] as const) {
+          const label = `${name}, ${order}`
+          const { po, billId } = await closedOn([...goods])
+          const noteId = await loose(po, billId, amount)
+          if (order === 'posted then linked') await f.post(noteId)
+          const requestId = randomUUID()
+          const warnings = await link(po, billId, noteId, requestId)
+          if (order === 'linked then posted') {
+            await f.post(noteId)
+            assert.deepEqual(about(await link(po, billId, noteId, requestId)), [], `${label}: repeated after posting`)
+          }
+          assert.equal(await db.transitSubledgerMovement.count({ where: { sourceRef: noteId } }), 0, 'nothing sent')
+          if (name === 'mixed' && order === 'posted then linked') {
+            expectSays(warnings, [/IMS has no record of sending it to the accounting system\. Look for it there and enter it if it is missing/, /net 20\.00 GBP and VAT 4\.00 GBP, taking 20\.00 GBP out of Stock in Transit/], label)
+            assert.doesNotMatch(about(warnings)[0]!, /by hand/)
+          } else assert.deepEqual(about(warnings), [], label)
+          // A mixed note posted before it was linked was spread over the bill, and the GR/IR record keeps what was posted.
+          if (name !== 'mixed') {
+            near(await f.variance(po), 0, `variance, ${label}`)
+            const rows = (await f.grirRows(po)).filter((row) => row.idempotencyKey.startsWith('grir:short-refund'))
+            near(rows.reduce((sum, row) => sum + Number(row.baseDelta), 0), 20, `GR/IR, ${label}`)
+          }
+        }
       }
     } finally {
       await f.setSetting('xero_sync_enabled', 'true')
