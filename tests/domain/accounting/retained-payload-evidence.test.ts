@@ -7,7 +7,7 @@ import {
 } from '@/lib/domain/accounting/retained-payload-evidence'
 
 test('the fields retention keeps are pinned: adding one means checking it holds no personal data', () => {
-  assert.deepEqual([...RETAINED_EVIDENCE_PAYLOAD_KEYS], ['_idempotencyKey', 'accountingInvoiceId', 'creditNoteId', '_euVatTreatment', '_connectionProvenance'])
+  assert.deepEqual([...RETAINED_EVIDENCE_PAYLOAD_KEYS], ['_idempotencyKey', 'accountingInvoiceId', 'creditNoteId', '_euVatTreatment', '_cogsSubledger', '_connectionProvenance'])
 })
 
 test('only the evidence fields survive; a payload with none of them empties completely', () => {

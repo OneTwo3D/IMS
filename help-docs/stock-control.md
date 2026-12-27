@@ -73,7 +73,7 @@ Adjustment reasons are **configurable in Settings**. You can add, rename, or rem
 
 ### Xero Account Mapping
 
-Each adjustment reason can be mapped to a Xero account. When adjustments are synced to Xero, the mapped account is used for the journal entry, ensuring your accounting records stay accurate.
+Each adjustment reason can be mapped to a Xero account. When adjustments are synced to Xero, the mapped account is used for the journal entry, ensuring your accounting records stay accurate. A reason may use the cost of goods sold (COGS) account: IMS then also records the amount in its COGS sub-ledger, so the nightly COGS check agrees with Xero.
 
 
 ## Stock Counts (Stocktakes)

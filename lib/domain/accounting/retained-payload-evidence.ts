@@ -1,5 +1,6 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { ACCOUNTING_PAYLOAD_CONNECTION_KEY } from '@/lib/connectors/accounting-connection-provenance'
+import { ADJUSTMENT_COGS_MARK } from '@/lib/domain/accounting/adjustment-cogs-row'
 
 /**
  * WHAT DATA RETENTION MUST LEAVE IN AN `AccountingSyncLog.payload` IT EMPTIES, and what a reader does about a row emptied before this existed.
@@ -8,7 +9,7 @@ import { ACCOUNTING_PAYLOAD_CONNECTION_KEY } from '@/lib/connectors/accounting-c
  * proven (cancelled after a claim, or typed in by an operator) is only found again through them: without `_idempotencyKey` the prior-attempt
  * lookup misses it, and the same document can be queued, and posted, a second time.
  *
- * NONE OF THESE MAY HOLD PERSONAL DATA: internal ids, content hashes, ledger document ids, the connection id and the EU VAT treatment facts.
+ * NONE OF THESE MAY HOLD PERSONAL DATA: internal ids, content hashes, ledger document ids, the connection id, a yes/no mark and the EU VAT treatment facts.
  * A new reader of an emptied payload adds its field here (tests/domain/accounting/retained-payload-evidence.test.ts pins the list).
  */
 export const RETAINED_EVIDENCE_PAYLOAD_KEYS = [
@@ -19,6 +20,8 @@ export const RETAINED_EVIDENCE_PAYLOAD_KEYS = [
   'creditNoteId',
   /** Whether the invoice was sent under an EU VAT scheme: a later credit note is built in the same shape. */
   '_euVatTreatment',
+  /** That a stock adjustment journal has a row in the COGS sub-ledger: without it the cross-check would leave the emptied journal out but count the row. */
+  ADJUSTMENT_COGS_MARK,
   /** The organisation the row was raised against. */
   ACCOUNTING_PAYLOAD_CONNECTION_KEY,
 ] as const

@@ -14,6 +14,7 @@ import { roundQuantity, type DecimalInput } from '@/lib/domain/math/decimal'
  *   - RETURN_WRITE_OFF       — operator write-off of refunded units that never came back (positive: COGS debited; 2dp, the amount the journal posts)
  *   - PURCHASE_SHORT_WRITE_OFF — billed purchase-order units that never arrived, written off to a reason whose account is COGS (positive),
  *                             and the mirror when the closing is undone (negative). The sourceRef is the purchase order id.
+ *   - STOCK_ADJUSTMENT      — a stock adjustment, scrap or priced return restock whose reason's account is COGS (signed as the journal).
  *
  * Dispatch is recorded here (not read live from Shipment.cogsBatchAmount) BECAUSE
  * cogsBatchAmount is MUTATED in place by revaluation (cost-layers.ts) — reading it
@@ -31,7 +32,7 @@ export type CogsSubledgerMovementSource =
   | 'SHIPMENT_REVALUATION'
   | 'LANDED_COST_ADJUSTMENT'
   | 'MANUFACTURING_RECLASS'
-  | 'RETURN_WRITE_OFF' | 'RETURN_CASE' | 'PURCHASE_SHORT_WRITE_OFF'
+  | 'RETURN_WRITE_OFF' | 'RETURN_CASE' | 'PURCHASE_SHORT_WRITE_OFF' | 'STOCK_ADJUSTMENT'
 
 type CogsSubledgerMovementClient = Pick<Prisma.TransactionClient, 'cogsSubledgerMovement'>
 
