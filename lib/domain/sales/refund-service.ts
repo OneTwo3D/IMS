@@ -5686,6 +5686,11 @@ export async function createSalesOrderRefund(
         postedInvoiceCodes: postedInvoiceCodes,
       })
       if ('error' in reversal) return { error: reversal.error } as const
+      // A GIFT CARD AND AN ORDER DISCOUNT: nothing says how much of the discount the card bore, so only a refund of every sale line's whole net (which reverses the whole discount) is certain.
+      if (reversal.parts.length > 0 && [...refundedNetByLine.keys()].some((id) => postedInvoiceCodes?.giftCardLineIds?.has(id))
+        && so.lines.some((line) => (refundedNetByLine.get(line.id) ?? 0) < refundBoundaryNumber(line.totalForeign) - 0.005)) {
+        return { error: withLedgerCheck('This order has a discount over the whole order, and IMS cannot tell how much of it belongs to the gift card, so a part refund that includes the gift card cannot be worked out and no refund was created. Raise this credit note by hand in the accounting system (the gift card on No VAT), or refund every line of the order in one refund.') } as const
+      }
       // Each share posts on the code the INVOICE posted that rate's discount part on (discountSplitEntryTaxType, the one derivation): the group's own code, else the order default rate's (the same
       // active-rate-by-name lookup the invoice and the snapshot below make), so a group with no code of its own (the no-rate lines) is reversed on the code its sale was discounted on.
       for (const part of reversal.parts) {
@@ -5746,7 +5751,10 @@ export async function createSalesOrderRefund(
         postedRate: findPostedRate,
       })
       if (overGross) {
-        return { error: `The credit note for ${overGross.label} would be ${overGross.refundedGross.toFixed(2)} including VAT, more than the ${overGross.paidGross.toFixed(2)} it was paid.` } as const
+        // A line charged no VAT, with no rate and no posted code, is priced at the order default's: for a gift card, say what works (never a VAT rate on the card).
+        const unrated = so.lines.some((l) => (l.description || `line ${l.id}`) === overGross.label && !l.taxRate && refundBoundaryNumber(l.taxForeign) === 0 && !postedCodeByLineId.has(l.id))
+        const advice = unrated ? ` ${withLedgerCheck('If this is a gift card: a gift card the posted invoice carried on No VAT is credited on No VAT, so record this refund once the order\'s invoice has posted, or else raise the credit note by hand in the accounting system. Do not set a VAT rate on it.')}` : ''
+        return { error: `The credit note for ${overGross.label} would be ${overGross.refundedGross.toFixed(2)} including VAT, more than the ${overGross.paidGross.toFixed(2)} it was paid.${advice}` } as const
       }
       // The rate each row is grossed up at in the cumulative foreign check below: a sale row at the higher of its charged and posted rate;
       // shipping at the order default's posted rate, else the order's own rate.
@@ -5794,7 +5802,7 @@ export async function createSalesOrderRefund(
     const reverseChargedLineCount = so.lines.filter((line) => line.taxRate?.reverseCharge).length
     const orderHasReverseCharge = reverseChargedLineCount > 0
     const reverseChargeSwapUnavailable = orderHasReverseCharge && !reverseChargeSalesTaxType
-    const orderEffectiveTaxTypes = new Set(so.lines.map((line) => resolveSalesLineTaxType({
+    const orderEffectiveTaxTypes = new Set(so.lines.map((line) => postedInvoiceCodes?.giftCardLineIds?.has(line.id) ? 'NONE' : resolveSalesLineTaxType({
       baseTaxType: line.taxRate?.accountingTaxType ?? null,
       reverseCharge: line.taxRate?.reverseCharge,
       reverseChargeSalesTaxType,
@@ -5817,7 +5825,7 @@ export async function createSalesOrderRefund(
       if (lineKind === 'discount' && discountTaxIdentity) {
         return { accountingTaxType: discountTaxIdentity.accountingTaxType, reverseCharge: discountTaxIdentity.reverseCharge }
       }
-      // A fee the invoice posted as No VAT keeps that identity, whatever the rest of the order is taxed at.
+      // A fee or a gift card the invoice posted as No VAT keeps that identity, whatever the rest of the order is taxed at.
       if (lineKind === 'sale' && lineId && postedCodeByLineId.get(lineId) === 'NONE' && !salesLineTaxById.get(lineId)) return { accountingTaxType: 'NONE', reverseCharge: false }
       // A line-linked refund carries its OWN rate (read via the relation, so a rate deactivated after the
       // sale still resolves).

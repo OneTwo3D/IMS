@@ -23,6 +23,8 @@ import { COUPON_DISCOUNT_PAYLOAD_KEY, payloadHasCouponDiscountShape } from '@/li
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import type { DiscountTaxSplitEntry } from '@/lib/domain/sales/discount-tax-split'
+import { readImportedInvoiceEvidence } from '@/lib/domain/sales/imported-order-invoice-evidence'
+import { invoicedGiftCardVerdict } from '@/lib/domain/sales/invoiced-gift-card-lines'
 import { buildTaxTypeRateIndex, type TaxTypeRateIndex } from '@/lib/domain/sales/refund-posted-tax-identity'
 
 /**
@@ -125,6 +127,10 @@ export type PostedInvoiceTaxCodes = {
   ratesByCode: ReadonlyMap<string, ReadonlySet<string>>
   /** The fee lines the invoice posted as No VAT (`fee-no-tax` on NONE): the account each went to and its amount at two places (`postedNoVatFeeAccounts`). */
   noVatFeeLines: ReadonlyArray<{ accountCode: string; amount: string }>
+  /** True when the posted invoice carried at least one gift card line as No VAT (`gift-card-no-tax` on NONE). */
+  giftCardsOnNoVat: boolean
+  /** The order lines that invoice carried that way (`withGiftCardLines`, filled by the reader only): credited as No VAT. */
+  giftCardLineIds?: ReadonlySet<string>
   /** True when the posted invoice carried its coupon discount on the discount account (lib/domain/accounting/coupon-discount-shape.ts). A credit note against it is refused until credit notes know that shape. */
   couponDiscountToAccount?: boolean
   /** Rates the record gives two different codes (in its goods lines or its discount parts): never guessed, and a refund of such a rate is refused (`postedCodesAmbiguityRefusal`). */
@@ -189,6 +195,7 @@ export function postedNoVatFeeAccounts(lines: ReadonlyArray<PostedFeeOrderLine>,
   if (!posted || posted.noVatFeeLines.length === 0) return out
   const byAmount = new Map<string, string[]>()
   for (const line of lines) {
+    if (posted.giftCardLineIds?.has(line.id)) continue
     if (line.productId || line.taxRateId || Number(line.taxForeign) !== 0 || !(Number(line.totalForeign) > 0)) continue
     const amount = toDecimal(String(line.totalForeign)).toFixed(2)
     byAmount.set(amount, [...(byAmount.get(amount) ?? []), line.id])
@@ -246,8 +253,31 @@ export function postedTaxCodesFromPayload(payload: unknown): PostedInvoiceTaxCod
     ratesByCode: new Map(),
     ambiguousRateIds,
     noVatFeeLines: noVatFeeLinesOf(record.lines),
+    giftCardsOnNoVat: record.lines.some((line) => {
+      const l = line as { noTaxKind?: unknown; taxType?: unknown } | null
+      return l?.noTaxKind === 'gift-card-no-tax' && l.taxType === NO_VAT
+    }),
     ...(payloadHasCouponDiscountShape(record) ? { couponDiscountToAccount: true } : {}),
   }
+}
+
+type RecordClient = Pick<typeof db, 'accountingSyncLog' | 'taxRate' | 'salesOrder'>
+
+/**
+ * WHICH ORDER LINES DID THE INVOICE POST AS A GIFT CARD WITH NO VAT? The one matcher (invoiced-gift-card-lines.ts), against the invoice the credit note treatment reads (the create that posted the document), so the two can
+ * never disagree; and against the version whose codes were just read, so a card a later update moved onto a tax code is not answered. Only a certain match counts: anything else is judged as before, never guessed.
+ */
+async function withGiftCardLines(client: RecordClient, orderId: string, accountingInvoiceId: string, posted: unknown, codes: PostedInvoiceTaxCodes): Promise<PostedInvoiceTaxCodes> {
+  if (!codes.giftCardsOnNoVat) return codes
+  const { original } = await readImportedInvoiceEvidence(client, orderId, accountingInvoiceId)
+  const order = await client.salesOrder.findUnique({
+    where: { id: orderId },
+    select: { lines: { select: { id: true, sku: true, description: true, qty: true, unitPriceForeign: true, taxRateId: true, taxForeign: true, wclcFeeKind: true } } },
+  })
+  const ids = new Set((order?.lines ?? []).filter((line) => invoicedGiftCardVerdict(original, line) === 'gift-card' && invoicedGiftCardVerdict(posted as Record<string, unknown>, line) === 'gift-card').map((line) => line.id))
+  if (ids.size === 0) return codes
+  // A card posted on NONE was posted at no VAT, whatever the tax table holds.
+  return { ...codes, giftCardLineIds: ids, ratesByCode: new Map([...codes.ratesByCode, [NO_VAT, new Set(['0'])]]) }
 }
 
 /**
@@ -276,7 +306,7 @@ export type PostedRecordReadOptions = {
 }
 
 export async function readPostedInvoiceTaxCodes(
-  client: Pick<typeof db, 'accountingSyncLog' | 'taxRate'>,
+  client: RecordClient,
   orderId: string,
   accountingInvoiceId: string | null | undefined,
   options: PostedRecordReadOptions = {},
@@ -289,7 +319,7 @@ export async function readPostedInvoiceTaxCodes(
  * PENDING or PROCESSING) or `unusable` (the newest row is not a connector-confirmed fact, or its payload is unreadable).
  */
 export async function readPostedInvoiceRecord(
-  client: Pick<typeof db, 'accountingSyncLog' | 'taxRate'>,
+  client: RecordClient,
   orderId: string,
   accountingInvoiceId: string | null | undefined,
   options: PostedRecordReadOptions = {},
@@ -324,12 +354,15 @@ export async function readPostedInvoiceRecord(
   if (chosen === null) return none('no-record')
   const body = await client.accountingSyncLog.findUnique({ where: { id: chosen }, select: { payload: true } })
   const pendingBody = pendingUpdate ? await client.accountingSyncLog.findUnique({ where: { id: pendingUpdate }, select: { payload: true } }) : null
-  const codes = (pendingBody ? postedTaxCodesFromPayload(pendingBody.payload) : null) ?? (body ? postedTaxCodesFromPayload(body.payload) : null)
+  const pendingCodes = pendingBody ? postedTaxCodesFromPayload(pendingBody.payload) : null
+  const codes = pendingCodes ?? (body ? postedTaxCodesFromPayload(body.payload) : null)
   if (!codes) return none('unusable')
+  const readPayload = pendingCodes ? pendingBody?.payload : body?.payload
+  const answer = async (withRates: PostedInvoiceTaxCodes) => ({ codes: await withGiftCardLines(client, orderId, accountingInvoiceId, readPayload, withRates), reason: null })
   const rateIds = [...new Set([...codes.rateIdsByCode.values()].flatMap((bound) => bound.map((b) => b.rateId)))]
   // A fee posted on NONE was posted at no VAT, whatever the tax table holds.
   const noVat: Array<[string, Set<string>]> = codes.noVatFeeLines.length > 0 ? [[NO_VAT, new Set(['0'])]] : []
-  if (rateIds.length === 0) return { codes: { ...codes, ratesByCode: new Map(noVat) }, reason: null }
+  if (rateIds.length === 0) return answer({ ...codes, ratesByCode: new Map(noVat) })
   const rates = await client.taxRate.findMany({ where: { id: { in: rateIds } }, select: { id: true, rate: true, reverseCharge: true, accountingTaxType: true } })
   const byId = new Map(rates.map((r) => [r.id, r] as const))
   const ratesByCode = new Map<string, Set<string>>(noVat)
@@ -345,7 +378,7 @@ export async function readPostedInvoiceRecord(
     }
     if (pcts.size > 0) ratesByCode.set(code, pcts)
   }
-  return { codes: { ...codes, ratesByCode }, reason: null }
+  return answer({ ...codes, ratesByCode })
 }
 
 /** The rate index with the posted codes' rates unioned in (a code the table no longer maps is priced at the rate it was posted at; one mapped to a different rate stays ambiguous). */
@@ -397,13 +430,14 @@ export function postedShippingTaxType(posted: PostedInvoiceTaxCodes | null, curr
   return posted.shippingCode
 }
 
-/** lineId -> the code that order line was posted on: every line whose rate the posted record states, and every fee it posted as No VAT. Any other line is absent (its code is derived as before). */
+/** lineId -> the code that order line was posted on: every line whose rate the posted record states, and every fee and gift card it posted as No VAT. Any other line is absent (its code is derived as before). */
 export function postedTaxTypeByLineId(
   lines: ReadonlyArray<PostedFeeOrderLine>,
   posted: PostedInvoiceTaxCodes | null,
 ): Map<string, string> {
   const out = new Map<string, string>([...postedNoVatFeeAccounts(lines, posted).keys()].map((id) => [id, NO_VAT]))
   for (const line of lines) {
+    if (posted?.giftCardLineIds?.has(line.id)) { out.set(line.id, NO_VAT); continue }
     const code = postedLineTaxType(posted, line.taxRateId)
     if (code) out.set(line.id, code)
   }
