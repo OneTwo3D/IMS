@@ -250,6 +250,26 @@ test('goods or shipping with an amount on a 0% rate do not agree with a skip, an
   }
 })
 
+test('one taxed item does not hide goods on a 0% rate, in any scheme', () => {
+  const atZero = (price: string): QuotedProduct => ({ ...zeroRated(price), id: 'b' })
+  const cases: [string, string, string, Spec][] = [
+    ['eu_ioss', 'IOSS', 'DE zero', { country: 'DE', rates: WITH_ZERO, products: [item('50.00'), atZero('20.00')], facts: FEES_OFF }],
+    ['eu_ddp', 'DDP', 'DE zero', { country: 'DE', rates: WITH_ZERO, products: [item('200.00'), atZero('20.00')], facts: FEES_OFF }],
+    ['voec', 'VOEC', 'NO zero', { country: 'NO', rates: WITH_ZERO, products: [item('100.00'), atZero('20.00')] }],
+  ]
+  for (const [scheme, resolved, rate, spec] of cases) {
+    const { quote, decision, agreement } = judge(spec)
+    assert.notEqual(quote.totals.taxTotal, '0.00', scheme)
+    assert.deepEqual([quote.treatment!.scheme, answer(decision)], [scheme, resolved])
+    assert.ok(!agreement.ok, scheme)
+    assert.equal(agreement.code, 'scheme_sale_at_zero_rate')
+    assert.equal(agreement.reason, `the quote says ${scheme} and goods or shipping with an amount carry the 0% tax rate "${rate}"`)
+    const taxedItem = spec.products![0]!
+    // A gift card in the place of the 0% item passes.
+    assert.deepEqual(agrees({ ...spec, products: [taxedItem, card('20.00')] }), [scheme, resolved])
+  }
+})
+
 test('free goods with paid shipping on a positive rate are on the scheme as before', () => {
   const spec: Spec = { ...free({ country: 'NO', products: [item('100.00')] }), shippingNet: '3.95' }
   assert.deepEqual(agrees(spec), ['voec', 'VOEC'])

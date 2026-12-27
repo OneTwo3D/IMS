@@ -96,7 +96,8 @@ export type RegimeAgreement = { ok: true } | { ok: false; code: string; reason: 
  * Whether the resolver's answer is the quote's scheme. A basket of gift cards only is named after its destination (`eu_ioss`, `voec`) without a
  * judged threshold: no VAT is charged on it, so it is outside the scheme. The same for a scheme quote whose tax is exactly nothing (free goods and
  * shipping, or an amount too small to tax): the VAT rules skip an order without tax, and the order is stamped as they say, with no scheme, as an
- * imported one is. Not where goods or shipping with an amount carry a 0% rate: a rate set to nothing by mistake would sell without VAT.
+ * imported one is. In no scheme quote may goods or shipping with an amount carry a 0% rate, whatever else is taxed: a rate set to nothing by
+ * mistake would sell without VAT.
  */
 export function regimeAgreesWithQuote(decision: EuVatRegimeDecision, quote: CompleteQuote, rates: ReadonlyMap<string, RateMappingFact>): RegimeAgreement {
   const treatment = quote.treatment! // a complete quote has one
@@ -107,7 +108,7 @@ export function regimeAgreesWithQuote(decision: EuVatRegimeDecision, quote: Comp
   const vouchersOnly = treatment.thresholdCurrency === null && treatment.deliveryTerms === null
   const untaxed = vouchersOnly || quote.totals.taxTotal === '0.00'
   const scheme = treatment.scheme === 'eu_ioss' || treatment.scheme === 'voec' || treatment.scheme === 'eu_ddp'
-  const zero = scheme && untaxed && answered === 'SKIP' ? zeroRatedSale(quote) : null
+  const zero = scheme ? zeroRatedSale(quote) : null
   if (zero) {
     const mapped = zero.taxRateId === null ? undefined : rates.get(zero.taxRateId)
     const name = mapped?.state === 'mapped' ? mapped.name : zero.taxRateId

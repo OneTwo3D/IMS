@@ -5,6 +5,7 @@ import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { atMost, TooSlow } from '@/lib/connectors/deadline'
 import { upsertCustomer } from '@/lib/connectors/woocommerce/sync/field-mapping'
 import { db } from '@/lib/db'
+import { B2B_ZERO_RATE_TAX_TYPE } from '@/lib/domain/accounting/eu-vat-treatment'
 import { readShopIossNumber } from '@/lib/domain/accounting/shop-ioss-number'
 import { warnShopIossNumberMissing } from '@/lib/domain/accounting/shop-ioss-number-missing'
 import { readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
@@ -15,11 +16,12 @@ import { mintCommittedDocumentNumber, retryWhenNumberTaken } from '@/lib/domain/
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { allocateNewOrder, createSalesOrderInTx, ORDER_TX_OPTIONS } from '@/lib/domain/sales/order-creation'
 import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
-import { SalesInvoiceDoesNotReconcileError, SalesInvoiceExtraNotMappedError, SalesInvoiceNotQueuedError } from '@/lib/domain/sales/sales-invoice-reconciliation'
+import { SalesInvoiceDoesNotReconcileError, SalesInvoiceExtraNotMappedError, SalesInvoiceNotQueuedError, SalesInvoiceTreatmentRefusedError } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import { queueSalesInvoiceForOrder } from '@/lib/domain/sales/sales-invoice-queue'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { salesOrderDestinationCountry } from '@/lib/tax/export-order-zero-rate'
+import { pickExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
 import { resolveLineTaxRateBatch } from '@/lib/tax/resolve-rate'
 import { isStorableText } from '../basket/input'
 import { lockCartForPayment } from '../basket/service'
@@ -134,10 +136,12 @@ async function customerOf(tx: Prisma.TransactionClient, input: FrozenInput): Pro
 }
 
 /**
- * An export's lines are quoted without a rate (there is no VAT). An imported export line stands on the store's zero-rated output rate, which the
- * invoice needs for its tax code, so the order's lines take the same one, by the same resolver. No amount changes.
+ * An export's and an EU business order's lines are quoted without a rate (there is no VAT). The order stands them on the store's zero-rated output rate, which its
+ * documents need for a tax code: without one a credit note has no VAT identity to post under. An export line takes the rate an imported one would, by the same
+ * resolver. An EU business order, whose destination charges VAT of its own, takes the zero rate of the business tax type, on the shipping too. No amount changes.
  */
-async function withExportRates(tx: Prisma.TransactionClient, quote: CompleteQuote, input: FrozenInput): Promise<CompleteQuote> {
+async function withZeroRates(tx: Prisma.TransactionClient, quote: CompleteQuote, input: FrozenInput): Promise<CompleteQuote> {
+  if (quote.treatment?.scheme === 'eu_business' && quote.treatment.vatRemoved) return onBusinessZeroRate(tx, quote)
   if (quote.treatment?.scheme !== 'export') return quote
   const { billing, shipping } = checkoutParties(input)
   const destinationCountry = await salesOrderDestinationCountry(shipping, billing, tx)
@@ -155,6 +159,19 @@ async function withExportRates(tx: Prisma.TransactionClient, quote: CompleteQuot
       return line.taxRateId === null && zero && requireDecimal(line.tax!).isZero() ? { ...line, taxRateId: rate.taxRateId } : line
     }),
   }
+}
+
+/** With no such rate set up the order is written as quoted: it is still a sale with no VAT, and its invoice states the business tax type either way. */
+async function onBusinessZeroRate(tx: Prisma.TransactionClient, quote: CompleteQuote): Promise<CompleteQuote> {
+  const rates = await tx.taxRate.findMany({
+    where: { active: true, accountingTaxType: B2B_ZERO_RATE_TAX_TYPE, reverseCharge: false, usedFor: { in: ['SALES', 'BOTH'] } },
+    select: { id: true, rate: true, accountingTaxType: true, reverseCharge: true, active: true, countryCode: true },
+  })
+  const zero = pickExportZeroRate(rates.map((rate) => ({ ...rate, rate: Number(rate.rate) })))
+  if (!zero) return quote
+  const onZero = <T extends { taxRateId: string | null; tax: string | null }>(item: T): T =>
+    item.taxRateId === null && requireDecimal(item.tax!).isZero() ? { ...item, taxRateId: zero.id } : item
+  return { ...quote, lines: quote.lines.map(onZero), shipping: quote.shipping ? onZero(quote.shipping) : quote.shipping }
 }
 
 /**
@@ -318,7 +335,7 @@ async function writeOrder(row: Row, input: FrozenInput, orderNumber: string, bas
     if (frozen.contact.email !== input.contact.email || owner(frozen) !== owner(input)) throw new Error('cart_checkout_input_moved')
 
     const paidAt = locked.paidAt ?? now
-    const quote = await withExportRates(tx, quoteOf(locked), frozen)
+    const quote = await withZeroRates(tx, quoteOf(locked), frozen)
     const rateId = headerTaxRate(quote).taxRateId
     const rate = rateId === null ? null : await tx.taxRate.findUnique({ where: { id: rateId }, select: { name: true } })
     const { codes: warrantyCouponCodes } = await readWarrantySettings(tx)
@@ -386,10 +403,17 @@ class UnreadableInput extends Error {
 }
 
 /** A code for staff, never the error's text: it may name the person. */
+/** The setting an order's invoice was refused for, as staff are told of it. */
+const SETUP_CODES: Record<NonNullable<SalesInvoiceTreatmentRefusedError['missing']>, CheckoutCode> = {
+  ioss: 'invoice_vat_account_missing', ddp: 'invoice_vat_account_missing', fee: 'invoice_fee_account_missing', rounding: 'invoice_rounding_account_missing',
+  posting_type: 'invoice_tax_type_unproven',
+}
+
 function failureCode(error: unknown): CheckoutCode {
   if (error instanceof UnreadableInput) return 'frozen_input_unreadable'
   if (error instanceof RegimeDisagrees) return 'regime_disagrees'
   if (error instanceof CustomerAnonymisedError) return 'customer_erased'
+  if (error instanceof SalesInvoiceTreatmentRefusedError && error.missing) return SETUP_CODES[error.missing]
   if (error instanceof SalesInvoiceDoesNotReconcileError || error instanceof SalesInvoiceExtraNotMappedError || error instanceof SalesInvoiceNotQueuedError) return 'invoice_not_queued'
   return 'completion_failed'
 }
@@ -403,7 +427,11 @@ export function errorKind(error: unknown): string {
 }
 
 /** Failures that no later try can heal without a person: for staff from the first one. */
-const FLAGGED_AT_ONCE: readonly string[] = ['frozen_input_unreadable', 'customer_erased', 'regime_disagrees'] satisfies CheckoutCode[]
+const FLAGGED_AT_ONCE: readonly string[] = [
+  'frozen_input_unreadable', 'customer_erased', 'regime_disagrees',
+  // No try heals a setting that is not there; a stale Xero tax-rate list can heal, so that one is left to the recovery job.
+  'invoice_vat_account_missing', 'invoice_fee_account_missing', 'invoice_rounding_account_missing',
+] satisfies CheckoutCode[]
 
 /**
  * Counted on the checkout, which stays PAID, to be tried again after the next step of RECOVERY_BACKOFF_MINUTES. At most one failure is counted in

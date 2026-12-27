@@ -20,6 +20,9 @@ export async function readRateMappings(client: Prisma.TransactionClient | typeof
 
 /** Read before a transaction is opened: the settings are read over the pool. */
 export async function readRegimeAccounts(): Promise<RegimeAccounts> {
-  const settings = await getAccountingSettings()
+  return regimeAccountsOf(await getAccountingSettings())
+}
+
+export function regimeAccountsOf(settings: Awaited<ReturnType<typeof getAccountingSettings>>): RegimeAccounts {
   return { ioss: settings.euVatIossAccount || null, ddp: settings.euVatDdpAccount || null }
 }

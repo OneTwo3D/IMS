@@ -10,6 +10,8 @@ export const CHECKOUT_CODES = [
   // completion and capture (complete.ts)
   'credit_not_supported', 'order_cancelled', 'capture_failed', 'capture_not_recorded', 'paid_date_removed', 'receipt_exists',
   'settlement_rate_missing', 'customer_erased', 'frozen_input_unreadable', 'invoice_not_queued', 'completion_failed', 'regime_disagrees', 'captured_after_check', 'capture_unknown_after_check',
+  // completion: a setting the order's invoice needs is not there (complete.ts)
+  'invoice_vat_account_missing', 'invoice_fee_account_missing', 'invoice_rounding_account_missing', 'invoice_tax_type_unproven',
   // recovery (recovery.ts)
   'payment_overdue', 'capture_unanswered', 'capture_not_possible',
 ] as const
