@@ -266,6 +266,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     const { payload } = await ordered({ country: 'DE' })
     const creditNote = { creditNoteNumber: 'CN-TEST', _euVatTreatment: { ...payload._euVatTreatment, document: 'credit-note' } } as unknown as Record<string, unknown>
     const { euCreditNoteSchemePostingRefusal } = await import('@/lib/connectors/xero/scheme-posting-check')
+    const { DEFAULT_PARALLEL_DRAFT_PREFIX } = await import('@/lib/domain/accounting/parallel-draft-invoice')
     const asked = async () => ({
       create: String(await euSchemePostingRefusal(payload)),
       update: String(await euSchemePostingRefusal({ ...payload, accountingInvoiceId: 'x' }, new Date(), 'update')),
@@ -275,6 +276,14 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
       lastCreditNote: JSON.stringify(await finalSchemeAndPolicyCheck(creditNote, 'create')({ method: 'PUT', path: 'CreditNotes' } as never)),
     })
     const type = await db.xeroTaxRate.findFirstOrThrow({ where: { taxType: 'ZERORATEDOUTPUT' } })
+    /** What works where the type itself was wrong. Only the look before the create can leave a row that offers Build again: the one before the request runs after the number is recorded on the row, and an update or a credit note is never built again. */
+    const wrongType = (where: string, text: string) => {
+      assert.match(text, /keeps the type it was built with, so retrying it cannot succeed: correct the type on the IMS tax rate, then /, where)
+      assert.match(text, /by hand in Xero and record it on this row with the settle action on \/sync\./, where)
+      if (where === 'create') assert.match(text, /then use Build again where this row offers it, or post the invoice by hand/, where)
+      else assert.doesNotMatch(text, /Build again/, where)
+      if (/by hand/.test(text)) assert.match(text, /BEFORE acting on this: check whether the current version is already in the accounting system/, where)
+    }
 
     // A row changed without its digest: the list proves nothing about any type.
     await db.xeroTaxRate.update({ where: { id: type.id }, data: { status: 'ARCHIVED' } })
@@ -283,6 +292,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
         assert.match(text, /hourly by the job Xero Tax Rate Drift Detection .*retry this row on \/sync/, where)
         assert.doesNotMatch(text, /make the tax type active|fix the Xero tax type/i, where)
         assert.doesNotMatch(text, /scheme posting type on the IMS tax rate/, where)
+        assert.doesNotMatch(text, /keeps the type it was built with|Build again/, where)
       }
     } finally {
       await db.xeroTaxRate.update({ where: { id: type.id }, data: { status: 'ACTIVE' } })
@@ -302,6 +312,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
         assert.match(text, /not in the stored Xero tax-rate list/, where)
         assert.match(text, /hourly by the job Xero Tax Rate Drift Detection .*retry this row on \/sync/, where)
         assert.match(text, /check the scheme posting type on the IMS tax rate: waiting does not help with a mistyped or removed type/, where)
+        wrongType(where, text)
       }
     } finally {
       await store('ACTIVE')
@@ -309,10 +320,20 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     await store('ARCHIVED')
     try {
       for (const [where, text] of Object.entries(await asked())) {
-        assert.match(text, /make the tax type active and zero-rated in Xero|fix the Xero tax type/i, where)
+        assert.match(text, /Where the type on the IMS tax rate is the right one, the fix is in Xero\. Make the tax type active and zero-rated in Xero, wait for the next hourly refresh of the stored list, then retry this row on \/sync\./, where)
+        assert.match(text, /Where the type itself is wrong: /, where)
         assert.doesNotMatch(text, /cannot be relied on/, where)
+        wrongType(where, text)
       }
-      assert.match(String(await euSchemePostingRefusal(payload)), /Make the tax type active and zero-rated in Xero, wait for the next hourly refresh of the stored list, then retry this row on \/sync\./)
+      // A posting that names no type: no list and no retry can help it.
+      const nameless = { ...payload, _euVatTreatment: { ...(payload._euVatTreatment as object), schemePostingTaxType: '' } } as unknown as Record<string, unknown>
+      const unnamed = String(await euSchemePostingRefusal(nameless))
+      assert.match(unnamed, /was built without a scheme posting type, so retrying it cannot succeed: set it on the IMS tax rate, then use Build again where this row offers it, or post the invoice by hand/)
+      assert.doesNotMatch(unnamed, /fix is in Xero/)
+      // A parallel-phase draft is a comparison document: nothing is posted by hand for it.
+      const draft = String(await euSchemePostingRefusal({ ...payload, _parallelDraft: { version: 1, prefix: DEFAULT_PARALLEL_DRAFT_PREFIX, sourceInvoiceNumber: 'T-1' } } as unknown as Record<string, unknown>))
+      assert.match(draft, /comparison draft only/)
+      assert.doesNotMatch(draft, /Build again|by hand in Xero and record/)
     } finally {
       await store('ACTIVE')
     }
@@ -526,6 +547,70 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
       assert.deepEqual(await print(Number(note.orderTotal)), [note.orderTotal])
       assert.deepEqual(await print(Math.round((Number(note.orderTotal) + 0.01) * 100) / 100), [Math.round((Number(note.orderTotal) + 0.01) * 100) / 100])
     }
+  })
+
+  await t.test('a deleted refund is not one of the order\'s refunds when a credit note is given the invoice total; a live one is', async (t) => {
+    const keys = ['xero_sync_credit_note', 'refund_delete_enabled']
+    const was = await db.setting.findMany({ where: { key: { in: keys } } })
+    for (const [key, value] of [['xero_sync_credit_note', 'draft'], ['refund_delete_enabled', 'true']] as const) await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+    t.after(async () => {
+      for (const key of keys) {
+        const before = was.find((setting) => setting.key === key)
+        if (before) await db.setting.update({ where: { key }, data: { value: before.value } })
+        else await db.setting.deleteMany({ where: { key } })
+      }
+      const ids = (await db.salesOrderRefund.findMany({ where: { orderId: { in: await world.orderIds() } }, select: { id: true } })).map((r) => r.id)
+      await db.accountingSyncLog.deleteMany({ where: { referenceId: { in: ids } } })
+      await db.salesOrderRefundLine.deleteMany({ where: { refundId: { in: ids } } })
+      await db.salesOrderRefund.deleteMany({ where: { id: { in: ids } } })
+    })
+    // The delete is logged against the person who asked.
+    await db.user.upsert({ where: { id: STAFF }, create: { id: STAFF, email: `${STAFF}@example.invalid`, name: 'staff', passwordHash: 'x' }, update: {} })
+    const gb = await db.taxRate.findUniqueOrThrow({ where: { id: shop.made.rates[0]! } })
+    await db.taxRate.update({ where: { id: gb.id }, data: { accountingTaxType: 'OUTPUT2' } })
+    t.after(() => db.taxRate.update({ where: { id: gb.id }, data: { accountingTaxType: gb.accountingTaxType } }))
+    const { createRefund, raiseChargebackForReversedOrder } = await import('@/app/actions/sales')
+    const { deleteRefund } = await import('@/app/actions/refund-delete')
+    const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
+    type Request = Parameters<typeof createRefund>[1]
+    const goods = (order: Ordered): Request => order.lines.filter((l) => l.wclcFeeKind === null).map((l) => ({ lineId: l.id, productId: l.productId, description: l.description, qty: Number(l.qty), totalForeign: Number(l.totalForeign), totalBase: Number(l.totalBase), lineKind: 'sale' as const }))
+    const shipping = (order: Ordered): Request => [{ productId: null, description: 'Shipping', qty: 0, totalForeign: Number(order.shippingForeign), totalBase: Number(order.shippingBase), lineKind: 'shipping' as const }]
+    /** The refunds asked for in turn; answers the order total on the credit note of the last. */
+    const recorded = async (order: Ordered, request: Request) => {
+      const result = await createRefund(order.id, request, 'test', undefined, { internalBypassToken: INTERNAL_ACTION_BYPASS })
+      assert.ok(result.success, JSON.stringify(result))
+    }
+    const lastNote = async (orderId: string) => {
+      const refund = await db.salesOrderRefund.findFirstOrThrow({ where: { orderId, deletedAt: null }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] })
+      const queued = await db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: refund.id, type: 'CREDIT_NOTE' } })
+      return { orderTotal: (queued.payload as { orderTotal?: number }).orderTotal, chargeback: refund.chargeback }
+    }
+    /** A posted order with its shipping refunded in error, and that refund deleted. */
+    const mistaken = async () => {
+      const { order, payload } = await posted({ country: 'GB', items: [{ price: '50.00' }] })
+      await recorded(order, shipping(order))
+      const wrong = await db.salesOrderRefund.findFirstOrThrow({ where: { orderId: order.id } })
+      const deleted = await deleteRefund(wrong.id, 'recorded in error')
+      assert.ok(deleted.success && !deleted.pending, JSON.stringify(deleted))
+      assert.ok((await db.salesOrderRefund.findUniqueOrThrow({ where: { id: wrong.id } })).deletedAt)
+      assert.ok(payload.orderTotal)
+      return { order, payload }
+    }
+
+    const full = await mistaken()
+    await recorded(full.order, [...goods(full.order), ...shipping(full.order)])
+    assert.deepEqual(await lastNote(full.order.id), { orderTotal: full.payload.orderTotal, chargeback: false })
+
+    const reversed = await mistaken()
+    const raised = await raiseChargebackForReversedOrder(reversed.order.id, { internalBypassToken: INTERNAL_ACTION_BYPASS })
+    assert.ok(raised.raised, JSON.stringify(raised))
+    assert.deepEqual(await lastNote(reversed.order.id), { orderTotal: reversed.payload.orderTotal, chargeback: true })
+
+    // Two refunds that both stand: neither is the whole invoice, so the second is posted line by line.
+    const two = await posted({ country: 'GB', items: [{ price: '50.00' }] })
+    await recorded(two.order, shipping(two.order))
+    await recorded(two.order, goods(two.order))
+    assert.deepEqual(await lastNote(two.order.id), { orderTotal: undefined, chargeback: false })
   })
 
   await t.test('an update of a treated invoice is treated again', async (t) => {

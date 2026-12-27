@@ -1,7 +1,7 @@
 import { invoiceToReverse } from '@/lib/domain/accounting/eu-vat-credit-note'
 import { LEDGER_STANDING_SELECT, type LedgerStandingRow } from '@/lib/domain/accounting/ledger-standing'
 import { orderTotalRoundingBound } from '@/lib/connectors/xero/write-path'
-import { toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 
 /**
  * o3d-hqvrp.389: whether a credit note that FULLY reverses an invoice carries the order total follows HOW THE INVOICE WAS POSTED, never the setting's current value.
@@ -46,14 +46,25 @@ type ReversingRefund = {
   totalsBasis: string | null
 }
 
+/** The order as it stands, in its own currency: the gross total and the VAT in it. */
+type OrderAmounts = { totalForeign: DecimalInput; taxForeign: DecimalInput }
+
+function netWithOrderVat(net: Decimal, order: OrderAmounts): Decimal {
+  const tax = toDecimal(order.taxForeign)
+  const orderNet = toDecimal(order.totalForeign).sub(tax)
+  // Multiplied before it is divided, so that the order's own net gives back its VAT exactly.
+  return net.add(orderNet.isZero() ? tax : tax.mul(net).div(orderNet))
+}
+
 /**
  * Whether the refund's OWN amount is the whole invoice, within what the rounding planner accepts for the note. Its gross is the source's stated figure where one is stored,
- * else its net plus the order's whole VAT, which comes to the invoice total only when the net is the order's. Never the sum of the note's lines: a note that should
+ * else its net plus the order's VAT in proportion to that net (a part kept back is kept with its VAT). An order with no net (its total is all VAT) has no proportion to take:
+ * the whole VAT is added. Never the sum of the note's lines: a note that should
  * reverse the whole invoice and lacks a line must still be refused when it is sent. A refund stored before the net basis cannot be judged and is taken as whole.
  */
-function refundsWholeInvoice(refund: ReversingRefund, orderTax: DecimalInput, invoiceTotal: number, noteLines: ReadonlyArray<{ quantity: number }>): boolean {
+function refundsWholeInvoice(refund: ReversingRefund, order: OrderAmounts, invoiceTotal: number, noteLines: ReadonlyArray<{ quantity: number }>): boolean {
   if (refund.totalsBasis !== 'NET') return true
-  const gross = refund.statedGrossForeign != null ? toDecimal(refund.statedGrossForeign) : toDecimal(refund.totalForeign).add(toDecimal(orderTax))
+  const gross = refund.statedGrossForeign != null ? toDecimal(refund.statedGrossForeign) : netWithOrderVat(toDecimal(refund.totalForeign), order)
   return gross.sub(invoiceTotal).abs().lte(orderTotalRoundingBound({ lines: noteLines, lineAmountsIncludeTax: false }))
 }
 
@@ -64,7 +75,7 @@ function refundsWholeInvoice(refund: ReversingRefund, orderTax: DecimalInput, in
 export async function fullReversalOrderTotal(
   client: InvoiceSyncRowReader,
   orderId: string,
-  order: { refundStatus: string; taxForeign: DecimalInput; refunds: ReversingRefund[] } | null,
+  order: (OrderAmounts & { refundStatus: string; refunds: ReversingRefund[] }) | null,
   refundId: string,
   noteLines: ReadonlyArray<{ quantity: number }>,
 ): Promise<{ orderTotal?: number }> {
@@ -72,6 +83,6 @@ export async function fullReversalOrderTotal(
   const only = order.refunds.length === 1 && order.refunds[0]!.id === refundId ? order.refunds[0]! : null
   if (!only || !(only.chargeback || order.refundStatus === 'FULL')) return {}
   const total = await invoicePostedOrderTotal(client, orderId)
-  if (total == null || !(only.chargeback || refundsWholeInvoice(only, order.taxForeign, total, noteLines))) return {}
+  if (total == null || !(only.chargeback || refundsWholeInvoice(only, order, total, noteLines))) return {}
   return { orderTotal: total }
 }

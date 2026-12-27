@@ -3121,8 +3121,10 @@ async function queueRefundAccountingActions(input: {
         taxRateName: true,
         accountingInvoiceId: true,
         refundStatus: true,
+        totalForeign: true,
         taxForeign: true,
-        refunds: { select: { id: true, chargeback: true, totalForeign: true, statedGrossForeign: true, totalsBasis: true } },
+        // A deleted refund stays as a marked row and is not one of the order's refunds. Only the credit note's order total reads these.
+        refunds: { where: { deletedAt: null }, select: { id: true, chargeback: true, totalForeign: true, statedGrossForeign: true, totalsBasis: true } },
         lines: {
           select: {
             id: true,

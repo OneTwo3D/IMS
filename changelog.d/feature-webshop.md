@@ -136,3 +136,5 @@
 - A refund that counts as full but is not the invoice's total (a small shipping charge kept, or only what was paid beside store credit returned) posts its own credit note again, instead of being refused for missing the invoice's total.
 - The PDF of a posted credit note that carries its invoice's total now shows the same total as the accounting system, not one a penny apart.
 - A refusal for a tax type that a current Xero tax-rate list does not hold now also says to check the scheme posting type on the IMS tax rate, and the activity log entry for a sales invoice not queued says whether it was the invoice or its update.
+- A credit note takes its invoice's total less often by mistake: a kept part of a refund is now counted with its VAT, and a deleted refund no longer counts against the one full refund or chargeback that follows it.
+- A refusal for a wrong scheme posting type now says that the queued posting keeps the type it was built with, and what to do instead of retrying it.

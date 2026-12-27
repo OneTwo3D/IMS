@@ -23,7 +23,7 @@ const refund = (id: string, over: { chargeback?: boolean; net?: number; statedGr
   id, chargeback: over.chargeback ?? false, totalForeign: over.net ?? 80, statedGrossForeign: over.statedGross ?? null, totalsBasis: over.basis === undefined ? 'NET' : over.basis,
 })
 /** The order with its VAT, and its refunds. The default is one refund of everything: 80 net plus 20 VAT, the invoice's 100. */
-const order = (refunds = [refund('r1')], over: { refundStatus?: string; taxForeign?: number } = {}) => ({ refundStatus: over.refundStatus ?? 'FULL', taxForeign: over.taxForeign ?? 20, refunds })
+const order = (refunds = [refund('r1')], over: { refundStatus?: string; taxForeign?: number; totalForeign?: number } = {}) => ({ refundStatus: over.refundStatus ?? 'FULL', taxForeign: over.taxForeign ?? 20, totalForeign: over.totalForeign ?? 100, refunds })
 const FULL = order()
 /** `fullReversalOrderTotal` for the refund r1, whose credit note has one line of quantity 1. */
 const carried = (reader: InvoiceSyncRowReader, o: Parameters<typeof fullReversalOrderTotal>[2]) => fullReversalOrderTotal(reader, 'o1', o, 'r1', [{ quantity: 1 }])
@@ -101,7 +101,7 @@ test('the newest CONFIRMED_POSTED update decides, over an older invoice', async 
 // "FULL" is reached from 99.9% of the net total, and from what was paid after store credit: neither means the refund is the invoice's total.
 test('goods refunded and a small shipping charge kept: the note posts its own total, not the invoice\'s', async () => {
   // Order 6004.80: goods 5000 and shipping 4, VAT 1000.80. Refunded 6000.00: the goods and their VAT.
-  const result = await carried(readerWith([{ orderTotal: 6004.8 }]), order([refund('r1', { net: 5000 })], { taxForeign: 1000.8 }))
+  const result = await carried(readerWith([{ orderTotal: 6004.8 }]), order([refund('r1', { net: 5000 })], { taxForeign: 1000.8, totalForeign: 6004.8 }))
   assert.deepEqual(result, {})
   assert.equal(connectorRounds([5000], result.orderTotal), null)
   assert.throws(() => connectorRounds([5000], 6004.8), /6000\.00 against the order's 6004\.80/)
@@ -114,7 +114,7 @@ test('an order part-paid with store credit, what was paid refunded: the invoice\
 
 test('the full refund of two lines of 0.03 carries the order total, and the note clears the invoice to the penny', async () => {
   // Net 0.06, VAT 0.01 on the whole order: 0.07 was paid. Line by line Xero would make 0.08.
-  const result = await carried(readerWith([{ orderTotal: 0.07 }]), order([refund('r1', { net: 0.06 })], { taxForeign: 0.01 }))
+  const result = await carried(readerWith([{ orderTotal: 0.07 }]), order([refund('r1', { net: 0.06 })], { taxForeign: 0.01, totalForeign: 0.07 }))
   assert.deepEqual(result, { orderTotal: 0.07 })
   assert.equal(connectorRounds([0.03, 0.03], result.orderTotal)!.UnitAmount, -0.01)
 })
@@ -132,11 +132,24 @@ test('the gross the refund\'s source stated decides over its net and the order\'
 })
 
 test('the difference allowed is the rounding planner\'s own, which grows with the quantities', async () => {
-  // Two pennies short: inside one line's bound. Fourteen pennies: outside it, but inside what 4dp can lose on 2000 units.
+  // With their VAT (a quarter on this order): 2.5 pennies short is inside one line's bound. Fourteen pennies: outside it, but inside what 4dp can lose on 2000 units.
   const reader = readerWith([{ orderTotal: 100 }])
   assert.deepEqual(await carried(reader, order([refund('r1', { net: 79.98 })])), { orderTotal: 100 })
-  assert.deepEqual(await carried(reader, order([refund('r1', { net: 79.86 })])), {})
-  assert.deepEqual(await fullReversalOrderTotal(reader, 'o1', order([refund('r1', { net: 79.86 })]), 'r1', [{ quantity: 2000 }]), { orderTotal: 100 })
+  assert.deepEqual(await carried(reader, order([refund('r1', { net: 79.89 })])), {})
+  assert.deepEqual(await fullReversalOrderTotal(reader, 'o1', order([refund('r1', { net: 79.89 })]), 'r1', [{ quantity: 2000 }]), { orderTotal: 100 })
+})
+
+test('a kept part is judged with its VAT: 0.90 net kept is 1.08 gross, beyond what 40 lines allow', async () => {
+  // Order net 1000.00, VAT 200.00. Net 999.10 refunded: the note totals 1198.92. The net kept (0.90) is inside the 40-line bound of 1.03, the gross kept (1.08) is not.
+  const reader = readerWith([{ orderTotal: 1200 }])
+  const lines = Array.from({ length: 40 }, () => ({ quantity: 1 }))
+  const asked = (net: number) => fullReversalOrderTotal(reader, 'o1', order([refund('r1', { net })], { taxForeign: 200, totalForeign: 1200 }), 'r1', lines)
+  assert.deepEqual(await asked(999.1), {})
+  assert.deepEqual(await asked(1000), { orderTotal: 1200 })
+})
+
+test('an order with no net has no proportion to take: the refund is judged with the order\'s whole VAT', async () => {
+  assert.deepEqual(await carried(readerWith([{ orderTotal: 100 }]), order([refund('r1')], { totalForeign: 20 })), { orderTotal: 100 })
 })
 
 test('a refund stored before the net basis keeps the old rule: its total is not net, so it cannot be judged', async () => {

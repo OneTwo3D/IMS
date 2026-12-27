@@ -408,7 +408,7 @@ test('[eu vat] the poster re-checks the scheme posting type: proven zero-rated p
   assert.equal(await euSchemePostingRefusal({ invoiceNumber: 'INV-2' }), null)
   assert.equal(await euSchemePostingRefusal({ invoiceNumber: 'INV-3', _euVatTreatment: { applied: true, route: 'none', regimePolicy: { mode: 'adopt_plugin', cutIn: 'unset', ioss: '821', ddp: '232', fee: '232', rounding: '860', baseCurrency: 'GBP' } } }), null)
   await seedXeroList(db, { TAX131: '20.000000' })
-  assert.match((await euSchemePostingRefusal(treated)) ?? '', /^NOTHING WAS SENT\. Sales invoice INV-1 was refused: .*20.*% in Xero, not zero-rated/)
+  assert.match((await euSchemePostingRefusal(treated)) ?? '', /^BEFORE acting on this: [^\n]*? NOTHING WAS SENT\. Sales invoice INV-1 was refused: .*20.*% in Xero, not zero-rated/)
   await seedXeroList(db, { TAX999: '0.000000' })
   assert.match((await euSchemePostingRefusal(treated)) ?? '', /not in the stored Xero tax-rate list/)
   await db.xeroTaxRateList.deleteMany({ where: { connector: 'xero' } })
