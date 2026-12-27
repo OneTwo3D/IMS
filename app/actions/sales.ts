@@ -1709,7 +1709,9 @@ export async function createSalesOrder(input: CreateSoInput): Promise<CreateSale
     return postCommitWarnings.length > 0 ? { success: true, order: mapped, postCommitWarnings } : { success: true, order: mapped }
   } catch (e) {
     if (e instanceof CustomerAnonymisedError) return { success: false, error: e.message }
-    if (e instanceof SalesInvoiceDoesNotReconcileError || e instanceof SalesInvoiceNotQueuedError) return { success: false, error: e.message }
+    // The creating transaction rolled back. A declined enqueue says so itself; a refused invoice does not, as it is shown after other things too.
+    if (e instanceof SalesInvoiceDoesNotReconcileError) return { success: false, error: `The order was not saved: ${e.message}` }
+    if (e instanceof SalesInvoiceNotQueuedError) return { success: false, error: e.message }
     await logActivity({
       entityType: 'SALES_ORDER',
       entityId: null,
@@ -2516,7 +2518,7 @@ export async function applySalesOrderStatusTransition(
       try {
         await queueSalesInvoiceForOrder(id, { checkOnly: true })
       } catch (checkError) {
-        if (checkError instanceof SalesInvoiceDoesNotReconcileError) return { success: false, error: checkError.message }
+        if (checkError instanceof SalesInvoiceDoesNotReconcileError) return { success: false, error: `The draft was not finalised: ${checkError.message}` }
       }
     }
 
@@ -2934,7 +2936,8 @@ export async function applySalesOrderStatusTransition(
           : `Did not finalise the order: its sales invoice could not be queued (${e.name})`,
         metadata: { targetStatus, error: errorMessage },
       })
-      return { success: false, error: errorMessage }
+      // Only a finalisation queues an invoice here, so it is the draft that was not finalised. The other two sentences say what was not done themselves.
+      return { success: false, error: e instanceof SalesInvoiceDoesNotReconcileError ? `The draft was not finalised: ${errorMessage}` : errorMessage }
     }
     await logActivity({
       entityType: 'SALES_ORDER',
