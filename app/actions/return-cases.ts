@@ -541,7 +541,7 @@ export async function dropCaseRestAction(caseId: string, input: { wcRefundId: nu
 const shopPaymentSchema = z.object({
   parkId: z.string().min(1).max(100),
   refundId: z.string().max(100),
-  answer: z.enum(['PAID_THIS', 'REST_FOLLOWS', 'ONLY_THIS', 'SEPARATE']),
+  answer: z.enum(['PAID_THIS', 'REST_FOLLOWS', 'ONLY_THIS', 'REST_PAID', 'SEPARATE']),
 })
 
 export async function answerCaseShopPaymentAction(caseId: string, input: z.input<typeof shopPaymentSchema>): Promise<ReturnCaseActionResult> {

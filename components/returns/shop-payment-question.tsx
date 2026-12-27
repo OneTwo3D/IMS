@@ -13,7 +13,7 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import type { ReturnCaseDetail } from '@/lib/domain/returns/detail'
 
 type Payment = ReturnCaseDetail['shopPayments'][number]
-type Answer = 'PAID_THIS' | 'REST_FOLLOWS' | 'ONLY_THIS' | 'SEPARATE'
+type Answer = 'PAID_THIS' | 'REST_FOLLOWS' | 'ONLY_THIS' | 'REST_PAID' | 'SEPARATE'
 
 type Props = {
   view: ReturnCaseDetail
@@ -126,6 +126,9 @@ function Question({ view, mayAnswer, pending, run, errorOf, clearProblem, paymen
           )}
           {choice?.paidLessThanRecorded && (
             <Button type="button" size="sm" disabled={pending} onClick={() => answer('ONLY_THIS', 'Linked. Nothing was booked.')}>Only {paidText} was paid</Button>
+          )}
+          {payment.restOfPaid !== null && (
+            <Button type="button" size="sm" disabled={pending} onClick={() => answer('REST_PAID', 'Recorded. Nothing was booked.')}>This was the rest: book nothing</Button>
           )}
           <Button type="button" size="sm" variant="outline" disabled={pending || (Boolean(recordedMore) && !extra)} onClick={() => answer('SEPARATE', 'Recorded as a separate refund.')}>This is a separate refund</Button>
         </div>
