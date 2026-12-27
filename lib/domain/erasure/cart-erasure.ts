@@ -70,17 +70,21 @@ async function matchingCartIds(tx: Prisma.TransactionClient, subject: CartErasur
 const openPayment = async (tx: Prisma.TransactionClient, cartIds: string[]) => (await tx.cartCheckout.count({ where: { cartId: { in: cartIds }, OR: OPEN_PAYMENT } })) > 0
 
 /**
- * Blanks the reason staff typed, on the entries of these checkouts and of their orders and of the orders being erased. It is free text, so matching
- * the person's names in it is not enough. The rest of the entry, its operational and money fields, stays. The entry is on the checkout, or on its
- * order where it has one; a checkout deleted with its basket before now is not found any more.
+ * Blanks the reason staff typed, on the entries of the orders being erased and on the entries about the person's checkouts (`metadata.checkoutId`):
+ * those of their baskets and of those orders. It is free text, so matching the person's names in it is not enough. The rest of the entry, its
+ * operational and money fields, stays. The entry is on the checkout, or on its order where it has one; that order may be another customer's by now,
+ * so nothing else on it is touched. A checkout deleted with its basket before now is not found any more.
  */
 async function blankStaffReasons(tx: Prisma.TransactionClient, cartIds: string[], orderIds: string[]) {
   if (cartIds.length === 0 && orderIds.length === 0) return
   const checkouts = await tx.cartCheckout.findMany({ where: { OR: [{ cartId: { in: cartIds } }, { salesOrderId: { in: orderIds } }] }, select: { id: true, salesOrderId: true } })
-  const entityIds = [...orderIds, ...checkouts.flatMap((row) => (row.salesOrderId ? [row.id, row.salesOrderId] : [row.id]))]
+  const checkoutIds = checkouts.map((row) => row.id)
+  // By `entityId` first, which is indexed.
+  const entityIds = [...orderIds, ...checkoutIds, ...checkouts.flatMap((row) => row.salesOrderId ?? [])]
   await tx.$executeRaw`
     UPDATE "activity_logs" SET "metadata" = jsonb_set("metadata", '{reason}', '"[erased]"'::jsonb)
-     WHERE "entityId" = ANY(${entityIds}::text[]) AND "action" = ANY(${STAFF_REASON_ACTIONS}::text[]) AND "metadata" ->> 'reason' IS NOT NULL`
+     WHERE "entityId" = ANY(${entityIds}::text[]) AND ("entityId" = ANY(${orderIds}::text[]) OR "metadata" ->> 'checkoutId' = ANY(${checkoutIds}::text[]))
+       AND "action" = ANY(${STAFF_REASON_ACTIONS}::text[]) AND "metadata" ->> 'reason' IS NOT NULL`
 }
 
 /**

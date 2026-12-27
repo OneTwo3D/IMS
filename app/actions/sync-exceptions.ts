@@ -3723,6 +3723,7 @@ export async function recordRefundParkManually(
         kind: allocation.lineKind,
         lineTaxRate: line?.taxRate ?? null,
         postedTaxType: line ? postedCodeByLineId.get(line.id) ?? null : null,
+        giftCard: Boolean(line && postedCodes?.giftCardLineIds?.has(line.id)),
         chargedLine: line ? { currency: order.currency, netForeign: line.totalForeign, taxForeign: line.taxForeign } : null,
         chargedShipping,
         orderDefaultTaxType: allocation.lineKind === 'shipping' ? shippingTaxType : orderDefaultTaxType,
