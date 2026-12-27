@@ -5247,7 +5247,7 @@ export async function orderDiscountReversalParts(
 export type ReturnCaseRefundRequest = {
   discountable: readonly boolean[]
   /** Given: the order discount this refund reverses (positive figures), instead of the share worked out from its rows. */
-  discountParts?: ReadonlyArray<{ taxRateId: string | null; foreign: number; base: number }>
+  discountParts?: ReadonlyArray<{ taxRateId: string | null; foreign: number; base: number; entry?: NonNullable<ReturnType<typeof parseDiscountTaxSplit>>[number] }>
   check: (tx: Prisma.TransactionClient) => Promise<string | null>
   apply: (tx: Prisma.TransactionClient, created: { refundId: string; lineIds: readonly string[] }) => Promise<void>
 }
@@ -5688,7 +5688,7 @@ export async function createSalesOrderRefund(
       const given = input.returnCaseRequest?.discountParts
       const split = given ? parseDiscountTaxSplit(so.discountTaxSplit) : null
       const reversal = given
-        ? { parts: given.map((part) => ({ foreign: part.foreign, base: part.base, entry: split?.find((entry) => (entry.taxRateId ?? '') === part.taxRateId) })) }
+        ? { parts: given.map((part) => ({ foreign: part.foreign, base: part.base, entry: part.entry ?? split?.find((entry) => (entry.taxRateId ?? '') === part.taxRateId) })) }
         : await orderDiscountReversalParts(tx, {
           orderId: input.orderId, order: so, fxRate, refundedNetByLine, caseRefund: Boolean(input.returnCaseRequest),
           postedInvoiceCodes: postedInvoiceCodes,

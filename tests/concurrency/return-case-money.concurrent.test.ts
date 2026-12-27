@@ -449,3 +449,96 @@ test('an amount typed a penny under the one proposed is the amount requested', {
     assert.equal(await refundOf(w, caseId, { amounts: { [`amount:${amount.id}:${w.lines[0]!}`]: 10 } }), 10)
   })
 })
+
+test('own-price units after goodwill on a discounted order are paid their price or the money left, never refused', { skip }, async () => {
+  // Prices 10, the figures are: discount, goodwill paid first, units asked, what the units must be paid.
+  for (const [discount, gift, units, expected] of [[25, 10, 5, 15], [25, 10, 4, 15], [25, 1, 5, 24], [5, 5, 5, 40], [25, 10, 2, 10]] as const) {
+    for (const vat of [0, 0.2]) {
+      await withCaseRefunds({ ...five, discount, vat }, async (w) => {
+        const label = `discount ${discount} goodwill ${gift} units ${units} vat ${vat}`
+        await w.batch()
+        await w.ship([5])
+        await w.batch()
+        assert.equal(await refundOf(w, await w.open('CANCEL', 0, goodwill(gift))), gift)
+        const caseId = await w.open('RETURN', units)
+        const { previewCaseRefund } = await import('@/lib/domain/returns/case-refund')
+        const shown = await previewCaseRefund(caseId, early)
+        assert.equal(shown.totalForeign, expected, label)
+        assert.equal(await refundOf(w, caseId, early), expected, label)
+        const stored = await w.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: w.s.orderId, returnCaseId: caseId }, select: { totalForeign: true, lines: { select: { lineKind: true, totalForeign: true } } } })
+        assert.equal(r2(stored.lines.reduce((sum, row) => sum + n(row.totalForeign), 0)), expected, label)
+        // The rest of the order, if any: sales and discount both end within the order's own, and the money is what was paid.
+        if (units < 5 && gift + expected < 50 - discount) await refundOf(w, await w.open('RETURN', 5 - units), early)
+        const lines = (await w.refunds()).flatMap((refund) => refund.lines)
+        const of = (kind: string) => r2(lines.filter((row) => row.lineKind === kind).reduce((sum, row) => sum + n(row.totalForeign), 0))
+        assert.deepEqual([of('sale'), of('discount'), r2(of('sale') + of('discount'))], [50, -discount, 50 - discount], `${label} ${JSON.stringify(lines.map((row) => [row.lineKind, n(row.totalForeign)]))}`)
+      })
+    }
+  }
+})
+
+test('lines at different VAT rates: units after goodwill are paid to the cent, rows, discount and gross agreeing', { skip }, async () => {
+  await withCaseRefunds({ ...two, discount: 40 }, async (w) => {
+    const D = (value: number) => new w.rig.Prisma.Decimal(value.toFixed(4))
+    const suffix = randomUUID().slice(0, 8)
+    const rate = await w.db.taxRate.create({ data: { name: `money VAT ${suffix}`, rate: D(0.2), usedFor: 'SALES', accountingTaxType: `MONEY_${suffix}`, active: true } })
+    try {
+      const zero = await w.db.salesOrderLine.findUniqueOrThrow({ where: { id: w.lines[0]! }, select: { taxRateId: true } })
+      await w.db.salesOrderLine.update({ where: { id: w.lines[1]! }, data: { taxRateId: rate.id, taxForeign: D(10), taxBase: D(10) } })
+      const zeroRate = await w.db.taxRate.findUniqueOrThrow({ where: { id: zero.taxRateId! } })
+      const entry = (taxRateId: string, value: number, accountingTaxType: string) => ({ taxRateId, rate: value, accountingTaxType, reverseCharge: false, netForeign: 20, netBase: 20, taxForeign: 20 * value, taxBase: 20 * value })
+      await w.db.salesOrder.update({
+        where: { id: w.s.orderId },
+        data: { taxForeign: D(6), taxBase: D(6), totalForeign: D(66), totalBase: D(66), discountTaxSplit: [entry(zero.taxRateId!, 0, zeroRate.accountingTaxType!), entry(rate.id, 0.2, rate.accountingTaxType!)] },
+      })
+      await w.batch()
+      await w.ship([5, 5])
+      await w.batch()
+      await refundOf(w, await w.open('CANCEL', 0, goodwill(20)))
+      // The first line's 5 units list at 50 with 20 off: 30, and the order has 40 left.
+      assert.equal(await refundOf(w, await w.open('RETURN', 5), early), 30)
+      const { openReturnCase, approveReturnCase } = await import('@/lib/domain/returns/service')
+      const opened = await openReturnCase({ orderId: w.s.orderId, kind: 'UNKNOWN', idempotencyKey: randomUUID(), lines: [{ salesOrderLineId: w.lines[1]!, qty: 5 }] }, 'SUPPORT', new Date(), w.db)
+      const row = await w.db.returnCaseLine.findFirstOrThrow({ where: { caseId: opened.id }, select: { id: true } })
+      await approveReturnCase(opened.id, { actorId: null, lines: [{ caseLineId: row.id, route: 'RETURN' }] }, new Date(), w.db)
+      const { previewCaseRefund } = await import('@/lib/domain/returns/case-refund')
+      const shown = await previewCaseRefund(opened.id, early)
+      assert.equal(await refundOf(w, opened.id, early), 10)
+      assert.equal(shown.totalForeign, 10)
+      const refunds = await w.db.salesOrderRefund.findMany({ where: { orderId: w.s.orderId }, orderBy: { createdAt: 'asc' }, select: { totalForeign: true, lines: { select: { totalForeign: true, postedTaxRate: true } } } })
+      assert.equal(r2(refunds.reduce((sum, refund) => sum + n(refund.totalForeign), 0)), 60)
+      const gross = refunds.flatMap((refund) => refund.lines).reduce((sum, line) => sum + n(line.totalForeign) * (1 + n(line.postedTaxRate)), 0)
+      assert.equal(r2(gross), 66, JSON.stringify(refunds.map((refund) => refund.lines.map((line) => [n(line.totalForeign), n(line.postedTaxRate)]))))
+      const lastLines = refunds.at(-1)!.lines
+      assert.equal(shown.grossForeign, lastLines.reduce((sum, line) => sum + n(line.totalForeign) * (1 + n(line.postedTaxRate)), 0).toFixed(2))
+    } finally {
+      await w.db.taxRate.update({ where: { id: rate.id }, data: { active: false } })
+    }
+  })
+})
+
+test('goodwill without a line leaves the money of the case\'s own units that are still to come', { skip }, async () => {
+  await withCaseRefunds({ lines: [2, 3], layers: [{ wh: 'A', qty: 5, cost: 4 }] }, async (w) => {
+    await w.batch()
+    await w.ship([2, 3])
+    await w.batch()
+    const id = await w.open('RETURN', 2, goodwill(30))
+    const row = await w.db.returnCaseLine.findFirstOrThrow({ where: { caseId: id }, select: { id: true } })
+    const arrived = (receivedQty: number) => w.db.returnCaseLine.update({ where: { id: row.id }, data: { receivedQty } })
+    await arrived(1)
+    assert.equal(await refundOf(w, id), 40)
+    await arrived(2)
+    assert.equal(await refundOf(w, id), 10)
+  })
+  // Also a unit row left out of the first request.
+  await withCaseRefunds({ lines: [2, 3], layers: [{ wh: 'A', qty: 5, cost: 4 }] }, async (w) => {
+    await w.batch()
+    await w.ship([2, 3])
+    await w.batch()
+    const id = await w.open('RETURN', 2, goodwill(30))
+    const row = await w.db.returnCaseLine.findFirstOrThrow({ where: { caseId: id }, select: { id: true } })
+    await w.db.returnCaseLine.update({ where: { id: row.id }, data: { receivedQty: 2 } })
+    assert.equal(await refundOf(w, id, { leaveOut: [`line:${row.id}`] }), 30)
+    assert.equal(await refundOf(w, id), 20)
+  })
+})
