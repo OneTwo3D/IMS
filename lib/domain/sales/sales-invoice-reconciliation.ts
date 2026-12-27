@@ -7,6 +7,7 @@
  * customer was quoted, and nobody finds out until the receivable does not settle. This computes what the ledger would book from the payload alone and
  * compares it with the stored total, so a mismatch is refused where the invoice would be queued rather than posted.
  */
+import { XERO_ACCOUNTS_PLACE } from '@/lib/domain/sales/stamped-order-treatment'
 
 export type ReconcilableInvoice = {
   lineAmountsIncludeTax: boolean
@@ -82,7 +83,7 @@ export class SalesInvoiceDoesNotReconcileError extends Error {
   constructor(problem: { expected: number; orderTotal: number; difference: number }, currency: string) {
     super(
       `The invoice built for this order would total ${problem.expected.toFixed(2)} ${currency} but the order totals ${problem.orderTotal.toFixed(2)} ${currency} `
-      + `(difference ${problem.difference.toFixed(2)}), so it was not queued and the order was not moved. The order's amounts and its tax treatment disagree `
+      + `(difference ${problem.difference.toFixed(2)}), so it was not queued. The order's amounts and its tax treatment disagree `
       + `(for example shipping or a discount taxed at a different rate from the order's default rate). A new order has to be created with them consistent.`,
     )
     this.name = 'SalesInvoiceDoesNotReconcileError'
@@ -93,7 +94,7 @@ export class SalesInvoiceDoesNotReconcileError extends Error {
 export class SalesInvoiceDiscountSplitError extends SalesInvoiceDoesNotReconcileError {
   constructor(amount: number, currency: string) {
     super({ expected: 0, orderTotal: 0, difference: 0 }, currency)
-    this.message = `This order's discount of ${amount.toFixed(2)} ${currency} was taxed per VAT rate, but the stored split no longer adds up to it, so the invoice would put the discount's VAT on the wrong rates. It was not queued and the order was not moved or saved. The order's discount has to be re-entered (edit the order) so it is re-split.`
+    this.message = `This order's discount of ${amount.toFixed(2)} ${currency} was taxed per VAT rate, but the stored split no longer adds up to it, so the invoice would put the discount's VAT on the wrong rates. It was not queued. The order's discount has to be re-entered (edit the order) so it is re-split.`
     this.name = 'SalesInvoiceDiscountSplitError'
   }
 }
@@ -102,7 +103,7 @@ export class SalesInvoiceDiscountSplitError extends SalesInvoiceDoesNotReconcile
 export class SalesInvoiceDiscountSplitTaxCodeError extends SalesInvoiceDoesNotReconcileError {
   constructor(message: string, currency: string) {
     super({ expected: 0, orderTotal: 0, difference: 0 }, currency)
-    this.message = `${message} It was not queued and the order was not moved or saved.`
+    this.message = `${message} It was not queued.`
     this.name = 'SalesInvoiceDiscountSplitTaxCodeError'
   }
 }
@@ -113,7 +114,7 @@ export class SalesInvoiceDiscountSplitTaxCodeError extends SalesInvoiceDoesNotRe
  */
 export class SalesInvoicePostedCodesAmbiguousError extends Error {
   constructor(message: string, readonly currency: string) {
-    super(`${message} It was not queued and the order was not moved or saved.`)
+    super(`${message} It was not queued.`)
     this.name = 'SalesInvoicePostedCodesAmbiguousError'
   }
 }
@@ -126,8 +127,8 @@ export class SalesInvoiceExtraNotMappedError extends SalesInvoiceDoesNotReconcil
   constructor(public readonly which: 'shipping' | 'discount', amount: number, currency: string) {
     super({ expected: 0, orderTotal: 0, difference: 0 }, currency)
     this.message = which === 'shipping'
-      ? `This order has shipping of ${amount.toFixed(2)} ${currency}, but the shipping account is not set in the accounting settings, so the invoice would leave the shipping out and total less than the order. It was not queued and the order was not moved or saved. The shipping account is set under Settings, Accounting.`
-      : `This order has an order discount of ${amount.toFixed(2)} ${currency}, but the discount account is not set in the accounting settings, so the invoice would leave the discount out and total more than the order. It was not queued and the order was not moved or saved. The discount account is set under Settings, Accounting.`
+      ? `This order has shipping of ${amount.toFixed(2)} ${currency}, but the shipping account is not set under ${XERO_ACCOUNTS_PLACE} (the Shipping Income field), so the invoice would leave the shipping out and total less than the order. It was not queued.`
+      : `This order has an order discount of ${amount.toFixed(2)} ${currency}, but the discount account is not set under ${XERO_ACCOUNTS_PLACE} (the Discounts Given field), so the invoice would leave the discount out and total more than the order. It was not queued.`
     this.name = 'SalesInvoiceExtraNotMappedError'
   }
 }
@@ -149,7 +150,7 @@ export class SalesInvoiceExtraWithoutTaxCodeError extends SalesInvoiceDoesNotRec
 export class SalesInvoiceReverseChargeSwapNotSetError extends SalesInvoiceDoesNotReconcileError {
   constructor(currency: string) {
     super({ expected: 0, orderTotal: 0, difference: 0 }, currency)
-    this.message = 'This order has a reverse-charge line, but no reverse-charge sales tax type is set in the accounting settings, so the line would post on its taxable code and the ledger would add VAT to it. It was not queued and the order was not moved or saved. The reverse-charge sales tax type is set under Settings, Accounting.'
+    this.message = `This order has a reverse-charge line, but no reverse-charge sales tax type is set under ${XERO_ACCOUNTS_PLACE}, Reverse-charge tax types, so the line would post on its taxable code and the ledger would add VAT to it. It was not queued.`
     this.name = 'SalesInvoiceReverseChargeSwapNotSetError'
   }
 }

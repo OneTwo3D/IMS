@@ -102,4 +102,4 @@
 - Goods or paid shipping on a 0% tax rate stop a checkout in every EU scheme sale, also when other goods of the basket are taxed (gift cards excepted).
 - A webshop order's sales invoice and credit notes take the EU VAT treatment (IOSS, VOEC, DDP, EU business) that an imported order's do; a checkout whose invoice could not be built is refused before payment, and the missing setting is named.
 - A setting that is missing when a paid webshop checkout is completed is now named on the checkout for every case (VAT accounts, shipping, discount, reverse charge, rate set-up, accounting connector), and a gift card on an EU business order keeps no VAT rate.
-- /sync offers **Build again** on a failed sales invoice of an order made in IMS or its webshop, when nothing can have reached Xero: the invoice is built from the order again with the corrected settings, under the same number.
+- /sync offers **Build again** on a failed sales invoice of a webshop order, when nothing can have reached Xero: the invoice is built from the order again with the corrected settings, under the same number.

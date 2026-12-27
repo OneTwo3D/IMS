@@ -1,9 +1,9 @@
 /**
- * MAY THE SALES INVOICE OF AN ORDER MADE HERE BE BUILT AGAIN FROM THE ORDER? One function, asked both by the button on /sync and by the action behind it.
+ * MAY THE SALES INVOICE OF A WEBSHOP ORDER BE BUILT AGAIN FROM THE ORDER? One function, asked both by the button on /sync and by the action behind it.
  *
  * THE FACT IT RELIES ON, for a FAILED Xero SALES_INVOICE row: the poster stamps `attemptedInvoiceNumber` on the row, inside the claim it holds, as the last step
  * before `POST /Invoices`, and a stamp that cannot be written sends nothing (sync-processor.ts, the number fence). No retry clears it. So a FAILED row with no number
- * stamp never reached Xero. That is true only because of WHICH ROWS are asked about: only an order made here (stamped, no imported WooCommerce link) qualifies, and the
+ * stamp never reached Xero. That is true only because of WHICH ROWS are asked about: only a webshop order (stamped, no imported WooCommerce link) qualifies, and the
  * code that creates such orders is newer than the number stamp, so no version that posted without stamping can have processed their rows. The scope check is therefore
  * part of the rule, inside the one exported function, and must not be separated from it or widened to imported orders.
  *
@@ -24,8 +24,6 @@ export type InvoiceRebuildOrder = {
   accountingInvoiceId: string | null
   euVatRegimeStampedAt: Date | null
   shoppingLinks: ReadonlyArray<ShoppingLinkBasis>
-  paidAt: Date | null
-  cartCheckout: { id: string } | null
 }
 
 /** Every sales-invoice row of the order (create and update rows), of every connector. */
@@ -83,17 +81,14 @@ function rowRefusal(row: InvoiceRebuildRow): string | null {
 
 /**
  * The sentence that refuses, or null. `clicked` is the FAILED row the person was shown, at the attempt they were shown it: a second press (or a retry in between)
- * finds it changed and does nothing.
+ * finds it changed and does nothing. An order with no invoice row has nothing to be shown and is refused with it.
  */
-export function invoiceRebuildRefusal(order: InvoiceRebuildOrder, rows: ReadonlyArray<InvoiceRebuildRow>, clicked?: { syncLogId: string; attemptRevision: number }): string | null {
-  if (order.euVatRegimeStampedAt === null || hasImportedWooLink(order.shoppingLinks)) return 'IMS builds an invoice again only for an order made in IMS or in its webshop, not for an imported one.'
+export function invoiceRebuildRefusal(order: InvoiceRebuildOrder, rows: ReadonlyArray<InvoiceRebuildRow>, clicked: { syncLogId: string; attemptRevision: number }): string | null {
+  if (order.euVatRegimeStampedAt === null || hasImportedWooLink(order.shoppingLinks)) return 'IMS builds an invoice again only for a webshop order, not for an imported one or one entered in IMS.'
   if (order.accountingInvoiceId !== null) return 'This order already has an invoice in Xero, so IMS does not build it again.'
   if (order.status === 'CANCELLED') return 'This order is cancelled, so no invoice is built for it.'
-  if (clicked) {
-    const shown = rows.find((row) => row.id === clicked.syncLogId)
-    if (!shown || shown.status !== 'FAILED' || shown.attemptRevision !== clicked.attemptRevision) return 'This row has changed since the page was loaded. Reload the page and look at it again; nothing was changed.'
-  }
-  if (rows.length === 0 && !(order.cartCheckout && order.paidAt)) return 'IMS has no invoice row for this order and cannot tell that one was due, so it builds none.'
+  const shown = rows.find((row) => row.id === clicked.syncLogId)
+  if (!shown || shown.status !== 'FAILED' || shown.attemptRevision !== clicked.attemptRevision) return 'This row has changed since the page was loaded. Reload the page and look at it again; nothing was changed.'
   for (const row of rows) {
     const refusal = rowRefusal(row)
     if (refusal) return refusal

@@ -760,7 +760,7 @@ export async function retryFailedAccountingSync(
 }
 
 /**
- * Have the sales invoice of a FAILED row built again from its order (orders made in IMS or in its webshop). The same permission as Retry. Which rows allow it, and why,
+ * Have the sales invoice of a FAILED row built again from its order (webshop orders only). The same permission as Retry. Which rows allow it, and why,
  * is lib/domain/sales/invoice-rebuild-rule.ts.
  */
 export async function buildSalesInvoiceAgain(
@@ -768,8 +768,11 @@ export async function buildSalesInvoiceAgain(
   expectedAttemptRevision: number,
 ): Promise<{ success: boolean; invoiceNumber?: string | null; error?: string }> {
   const session = await requirePermission('sync')
+  const notARow = { success: false, error: 'That row is not a sales invoice of an order. Reload the page.' }
+  // A server action is called with whatever the request holds.
+  if (typeof entryId !== 'string' || entryId === '' || !Number.isInteger(expectedAttemptRevision)) return notARow
   const row = await db.accountingSyncLog.findUnique({ where: { id: entryId }, select: { type: true, referenceType: true, referenceId: true } })
-  if (!row || row.type !== 'SALES_INVOICE' || row.referenceType !== 'SalesOrder') return { success: false, error: 'That row is not a sales invoice of an order. Reload the page.' }
+  if (!row || row.type !== 'SALES_INVOICE' || row.referenceType !== 'SalesOrder') return notARow
   const { rebuildOrderInvoice } = await import('@/lib/domain/sales/invoice-rebuild')
   const result = await rebuildOrderInvoice({ orderId: row.referenceId, clicked: { syncLogId: entryId, attemptRevision: expectedAttemptRevision }, userId: session.user.id ?? null })
   revalidatePath('/sync')

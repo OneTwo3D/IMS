@@ -39,7 +39,7 @@ test('a refund of a fee the invoice posted as No VAT', { skip }, async (t) => {
   config({ quiet: true })
   const { db } = await import('@/lib/db')
   const { Prisma } = await import('@/app/generated/prisma/client')
-  const { createRefund } = await import('@/app/actions/sales')
+  const { createRefund, retryRefundAccounting } = await import('@/app/actions/sales')
   const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
   const { replaceXeroTaxRateList } = await import('@/lib/connectors/xero/tax-rate-store')
   const { TAX_RATE_DRIFT_LAST_CHECKED_SETTING } = await import('@/lib/connectors/xero/tax-rate-drift-sweeper')
@@ -204,6 +204,21 @@ test('a refund of a fee the invoice posted as No VAT', { skip }, async (t) => {
       assert.deepEqual(feeLines(lines), [['232', 'NONE', 12.5]], regime)
       assert.equal(paidBack(lines), '262.40', regime)
     }
+  })
+
+  await t.test('a refund line kept on a tax code is not moved to the fee account', async () => {
+    // A refund recorded before the fee was credited as posted keeps its own snapshot: its account and its code stay together. (An EU scheme order's credit note is built by its own treatment.)
+    const order = await seed({ regime: 'none' })
+    assert.ok((await refund(order, [parts.fee(order)])).success)
+    const { id } = await db.salesOrderRefund.findFirstOrThrow({ where: { orderId: order.id }, select: { id: true } })
+    await db.accountingSyncLog.deleteMany({ where: { referenceId: id } })
+    await db.accountingEvent.deleteMany({ where: { sourceEntityId: id } })
+    await db.salesOrderRefundLine.updateMany({ where: { refundId: id }, data: { accountingTaxType: rate.accountingTaxType } })
+    await db.salesOrderRefund.update({ where: { id }, data: { accountingRetryRequired: true } })
+    const retried = await retryRefundAccounting(id, { internalBypassToken: INTERNAL_ACTION_BYPASS })
+    assert.ok(retried.success, JSON.stringify(retried))
+    const [line] = await creditNote(order.id)
+    assert.deepEqual([line!.accountCode, line!.taxType, line!.noTaxKind], ['200', rate.accountingTaxType, undefined])
   })
 
   await t.test('a rate-less line the invoice did not post as No VAT is refused as before', async () => {

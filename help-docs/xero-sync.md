@@ -2346,7 +2346,7 @@ An order made by the IMS's own webshop checkout (not open yet) has no link to Wo
 
 **Build again.** After a wrong setting is corrected, **Build again**, next to **Retry** on a failed sales invoice row on /sync, builds the invoice from the order with the settings as they are now, keeps its invoice number and date, and queues it to be sent. It needs the same permission as Retry. The failed row becomes Cancelled, and the activity log records who did it.
 
-It is offered only for an order made in IMS or in its webshop, with no imported WooCommerce link, and only when nothing of the order's invoice can have reached Xero. It is not offered, or it refuses with the reason, when:
+It is offered only for a webshop order (not an imported one, and not one entered in IMS), and only when nothing of the order's invoice can have reached Xero. It is not offered, or it refuses with the reason, when:
 
 - an invoice of the order is recorded as posted, or is being sent now;
 - the row carries the number stamp, which the poster writes just before it sends: the request may have reached Xero, also after **Retry** was pressed. Look in Xero for that invoice number first, then settle the row on /sync;
@@ -2355,6 +2355,8 @@ It is offered only for an order made in IMS or in its webshop, with no imported 
 - a setting is still wrong. The message names it and nothing changes.
 
 If Xero turns out to hold the invoice number already, the posting refuses it as for any other invoice and sends nothing.
+
+**When the invoice date is locked in Xero.** The new invoice keeps the original date. Xero does not accept an invoice dated on or before its lock date, so such a row fails each time it is sent; having been sent, it carries the number stamp and **Build again** is no longer offered on it. Agree with whoever keeps the books which to do: either someone with the right to change lock dates in Xero moves the lock date back, you press **Retry** on the row, and the lock date is restored; or the invoice is raised in Xero by hand in an open period and the row is settled on /sync with the Xero invoice id.
 
 ### EU IOSS / VOEC / DDP go-live: shadow comparison and cut-over runbook
 

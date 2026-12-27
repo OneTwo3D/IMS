@@ -5,7 +5,7 @@ import { invoiceRebuildRefusal, type InvoiceRebuildOrder, type InvoiceRebuildRow
 import { PARALLEL_DRAFT_PAYLOAD_KEY, PARALLEL_DRAFT_PREFIXES } from '@/lib/domain/accounting/parallel-draft-invoice'
 
 const order = (over: Partial<InvoiceRebuildOrder> = {}): InvoiceRebuildOrder => ({
-  status: 'PROCESSING', accountingInvoiceId: null, euVatRegimeStampedAt: new Date(), shoppingLinks: [], paidAt: new Date(), cartCheckout: { id: 'c1' }, ...over,
+  status: 'PROCESSING', accountingInvoiceId: null, euVatRegimeStampedAt: new Date(), shoppingLinks: [], ...over,
 })
 const row = (over: Partial<InvoiceRebuildRow> = {}): InvoiceRebuildRow => ({
   id: 'r1', connector: 'xero', type: 'SALES_INVOICE', status: 'FAILED', externalTransactionId: null, settlementBasis: null, abandonedBeforeRemoteCall: null,
@@ -13,7 +13,8 @@ const row = (over: Partial<InvoiceRebuildRow> = {}): InvoiceRebuildRow => ({
   processingStartedAt: null, retryCount: 3, payload: { invoiceNumber: 'INV-7' }, ...over,
 })
 const clicked = { syncLogId: 'r1', attemptRevision: 1 }
-const refusal = (rows: InvoiceRebuildRow[], o = order()) => invoiceRebuildRefusal(o, rows)
+// The row the person is shown: the first one, taken as failed, so that each case judges what stands around it.
+const refusal = (rows: InvoiceRebuildRow[], o = order()) => invoiceRebuildRefusal(o, [row({ id: 'r0' }), ...rows], { syncLogId: 'r0', attemptRevision: 1 })
 const PENDING_NEW = { status: 'PENDING', attemptRevision: 0, retryCount: 0 } as const
 
 test('rows that prove nothing was sent can be built again', () => {
@@ -22,7 +23,6 @@ test('rows that prove nothing was sent can be built again', () => {
   assert.equal(refusal([row(PENDING_NEW)]), null, 'never claimed')
   assert.equal(refusal([row({ status: 'CANCELLED', abandonedBeforeRemoteCall: true })]), null, 'cancelled, proven')
   assert.equal(refusal([row({ status: 'CANCELLED', settlementBasis: 'OPERATOR_ASSERTION', attemptedInvoiceNumber: 'INV-7' })]), null, 'cancelled, a person said it was not posted')
-  assert.equal(refusal([]), null, 'a paid webshop order with no row')
 })
 
 // [mutation: drop any one of these conditions: red]
@@ -55,17 +55,16 @@ test('one row that may have been sent refuses, whichever row was clicked', () =>
 test('the clicked row must still be the failed row that was shown', () => {
   assert.match(invoiceRebuildRefusal(order(), [row({ status: 'CANCELLED', abandonedBeforeRemoteCall: true, attemptRevision: 2 })], clicked) ?? 'ALLOWED', /changed since/)
   assert.match(invoiceRebuildRefusal(order(), [row({ attemptRevision: 2 })], clicked) ?? 'ALLOWED', /changed since/)
-  assert.match(invoiceRebuildRefusal(order(), [], clicked) ?? 'ALLOWED', /changed since/)
 })
 
 test('which orders', () => {
   // [mutation: judge the row without the order's scope: red] The row rule is only true for orders made here.
-  assert.match(invoiceRebuildRefusal(order({ shoppingLinks: [{ connector: 'woocommerce', handLinked: false }] }), [row({ attemptStampingCustodyAt: null })], clicked) ?? 'ALLOWED', /made in IMS/)
-  assert.match(refusal([row()], order({ euVatRegimeStampedAt: null })) ?? 'ALLOWED', /made in IMS/)
-  assert.match(refusal([row()], order({ shoppingLinks: [{ connector: 'woocommerce', handLinked: false }] })) ?? 'ALLOWED', /made in IMS/)
+  assert.match(invoiceRebuildRefusal(order({ shoppingLinks: [{ connector: 'woocommerce', handLinked: false }] }), [row({ attemptStampingCustodyAt: null })], clicked) ?? 'ALLOWED', /only for a webshop order/)
+  assert.match(refusal([row()], order({ euVatRegimeStampedAt: null })) ?? 'ALLOWED', /only for a webshop order/)
+  assert.match(refusal([row()], order({ shoppingLinks: [{ connector: 'woocommerce', handLinked: false }] })) ?? 'ALLOWED', /only for a webshop order/)
   assert.equal(refusal([row()], order({ shoppingLinks: [{ connector: 'woocommerce', handLinked: true }] })), null)
   assert.match(refusal([row()], order({ accountingInvoiceId: 'x' })) ?? 'ALLOWED', /already has an invoice/)
   assert.match(refusal([row()], order({ status: 'CANCELLED' })) ?? 'ALLOWED', /cancelled/)
-  assert.match(refusal([], order({ cartCheckout: null })) ?? 'ALLOWED', /no invoice/)
-  assert.match(refusal([], order({ paidAt: null })) ?? 'ALLOWED', /no invoice/)
+  // No row at all: there is nothing to have been shown, so it is refused.
+  assert.match(invoiceRebuildRefusal(order(), [], clicked) ?? 'ALLOWED', /changed since/)
 })
