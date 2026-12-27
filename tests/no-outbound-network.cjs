@@ -135,7 +135,7 @@ function isIpLiteral(host) {
  * WHAT WENT WRONG. Round 9 added this trap to `test:db` and `test:concurrency`, which until then did not
  * load it. Locally `DATABASE_URL` is loopback, so every DB-backed test passed. In CI the postgres service
  * container is reached at its Docker BRIDGE address — `db-backed-regressions` resolves it explicitly and
- * re-points `DATABASE_URL` at `172.18.0.2:5432`, and the concurrency job does the same for
+ * re-points `DATABASE_URL` at `172.18.0.2:5432`, and each concurrency job does the same for
  * `DATABASE_SESSION_LOCK_URL` — and the trap admits only loopback, so every one of those tests was
  * refused inside `pg-pool` before a socket was opened. Two careful readers missed it because a local run
  * cannot see it.

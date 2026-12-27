@@ -21,8 +21,8 @@ on:
     # spends a new generator and a new check — themselves things that rot — to save what the measured
     # cost below shows is not worth saving.
     #
-    # THE COST: these jobs take tens of minutes of runner time, run in parallel (the tests/db tier in
-    # parts, so that no one job reaches its time limit). That is less than one missed lock regression.
+    # THE COST: these jobs take tens of minutes of runner time, run in parallel (the tests/concurrency and
+    # tests/db tiers each in parts, so that no one job takes too long). That is less than one missed lock regression.
     #
     # WHY DOCUMENTATION IS STILL EXCLUDED: a Markdown-only change cannot alter what any of these
     # tests execute. `paths-ignore` skips the run only when EVERY changed file matches, so a PR that
@@ -102,6 +102,43 @@ jobs:
         env:
           RUN_DB_OBJECT_ACCESS_TEST: "1"
         run: npx tsx --test --experimental-test-module-mocks tests/scripts/app-db-object-access.test.ts
+
+  # THE CONCURRENCY TIER, IN FIVE PARTS. It pins locks and races against a real database. One database takes one test
+  # file at a time, and the whole tier that way is far the longest check. Each part is its own job with its own service
+  # container and runs its share of the files (DB_TIER_SHARD). `concurrency-regressions` below is the one result: it
+  # passes only if every part passed. The matrix must list k/n for every k; tests/scripts/db-tier-census.test.ts pins it.
+  concurrency-regressions-part:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/5', '2/5', '3/5', '4/5', '5/5']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ims_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ims_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ims_ci?schema=public
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate --schema prisma/schema.prisma
+      - run: npx prisma migrate deploy --schema prisma/schema.prisma
       # THE SESSION-LOCK GUARD NEEDS A ROUTE THAT IS NOT BEHIND DOCKER'S PORT NAT (o3d-2k5r).
       #
       # `services:` publishes the container's 5432 on the runner, and a connection to
@@ -155,6 +192,9 @@ jobs:
       # tables the stamper exempts) and BEFORE the tier seeds fixtures.
       - name: Stamp the service database as disposable
         run: npm run db:stamp-scratch -- ims_ci
+      # `test:concurrency` is scripts/run-db-tier.mjs concurrency: it sets RUN_DB_CONCURRENCY_TESTS=1, runs this part of
+      # tests/concurrency/**, and fails the run if any of its files executed nothing or skipped a test (the named
+      # exceptions are in scripts/db-tier-census.mjs).
       - name: Run DB-backed concurrency regressions
         env:
           # Scoped to THIS step on purpose. It must not reach a step that re-points DATABASE_URL at
@@ -164,7 +204,25 @@ jobs:
           # The run's declaration, which the guard requires IN ADDITION to the stamp applied by
           # the step above: it must name the connected database exactly.
           IMS_CONCURRENCY_SCRATCH_DB: ims_ci
+          DB_TIER_SHARD: ${{ matrix.shard }}
         run: npm run test:concurrency
+
+  concurrency-regressions:
+    needs: concurrency-regressions-part
+    # always(): a skipped job counts as a passing check, so this one must run and judge a failed, cancelled
+    # or skipped part itself.
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every part of the concurrency tier to have passed
+        env:
+          PARTS_RESULT: ${{ needs.concurrency-regressions-part.result }}
+        run: |
+          if [ "$PARTS_RESULT" != "success" ]; then
+            echo "concurrency-regressions-part: ${PARTS_RESULT:-no result}" >&2
+            exit 1
+          fi
 
   # ===========================================================================================
   # THE tests/db TIER, WHICH RAN NOWHERE (Codex r13/r18, HIGH)
@@ -193,7 +251,8 @@ jobs:
   # whose skip census (scripts/db-tier-census.mjs) fails the run unless every file it was to run (all
   # of tests/db/, or with DB_TIER_SHARD that part of it) executed at least one test and skipped none.
   # A NEW gated file that invents a variable this job does not set, or an edit that drops or renames the
-  # RUN_/REQUIRE_ pair, therefore turns this job red instead of skipping green. Two earlier SYNTACTIC guards were withdrawn for asking whether source text reads a gate.
+  # RUN_/REQUIRE_ pair, therefore turns this job red instead of skipping green. Two earlier SYNTACTIC
+  # guards were withdrawn for asking whether source text reads a gate.
   #
   # WHY A SIBLING JOB AND NOT MORE STEPS ON `fresh-db-drift`. Both were available; the deciding
   # facts are about the DATABASE and about what a red job means.
@@ -206,31 +265,30 @@ jobs:
   #      domain suite's cleanup — the drift check would still be about a freshly migrated database
   #      only for as long as that stayed true. A separate job gets a separate container and the
   #      question stays clean.
-  #   2. A RED JOB SHOULD NAME ITS OWN SUBJECT. `fresh-db-drift` is already a five-link chain (drift
-  #      -> migration verifications -> object access -> direct-address resolution -> concurrency).
-  #      Appending a sixth means a domain regression is reported as a schema guardrail, and it means
-  #      this tier is reachable only after five other things pass — the mask that o3d-amy8 was
-  #      about, one workflow up.
+  #   2. A RED JOB SHOULD NAME ITS OWN SUBJECT. `fresh-db-drift` is already a three-link chain (drift
+  #      -> migration verifications -> object access). Appending a fourth means a domain regression is
+  #      reported as a schema guardrail, and it means this tier is reachable only after three other
+  #      things pass — the mask that o3d-amy8 was about, one workflow up.
   #   3. IT COSTS NO WALL-CLOCK. The jobs run in parallel, so the duplicated `npm ci` +
   #      `migrate deploy` is runner time and not time on the critical path.
   #
   # It is MODELLED ON `fresh-db-drift` and not on a new pattern: the same pinned action SHAs, the
   # same `postgres:16` service with the same health check, the same generate-then-deploy prelude, and
-  # — as of r20 — the same direct-address resolution step, for the reason below.
+  # — as of r20 — the direct-address resolution step of `concurrency-regressions-part`, for the reason below.
   #
   # THE SUITES RUN AGAINST THE CONTAINER'S BRIDGE ADDRESS, NOT THE PUBLISHED PORT (Codex r19, HIGH).
   # `tests/db/session-lock-affinity.test.ts` contains LIVE tests that build a deliberately interposed
   # data path (a TCP relay of their own) and a deliberately DIRECT lock endpoint, and require
   # `pgSessionLockConnectionConfig()` to admit the second. The direct endpoint is DATABASE_URL's own
   # host and port. On `127.0.0.1:5432` that endpoint is not direct at all: it is carried by
-  # docker-proxy, which is the NAT the comment on `fresh-db-drift` above describes at length, and the
+  # docker-proxy, which is the NAT the comment in `concurrency-regressions-part` above describes at length, and the
   # affinity check refuses it. The job would then have gone RED on an unrelated false positive before
   # ever reaching the retention verdict this whole tier exists to run — a red job that says nothing
   # about its own subject. So the same `docker inspect` step resolves the service container's bridge
   # address and the suites are given it as DATABASE_URL. Ordinary query traffic is indifferent to which
   # of the two routes it takes; the affinity check is not, and it is the one with an opinion.
   #
-  # It still deliberately does NOT take the DATABASE_SESSION_LOCK_URL override `fresh-db-drift` needs:
+  # It still deliberately does NOT take the DATABASE_SESSION_LOCK_URL override `concurrency-regressions-part` needs:
   # nothing here reads that variable, and the live tests construct both of their endpoints themselves.
   #
   # SUPERUSER ON PURPOSE. The service's `POSTGRES_USER: postgres` is a superuser, which gives the
@@ -274,7 +332,7 @@ jobs:
       - run: npm ci
       - run: npx prisma generate --schema prisma/schema.prisma
       - run: npx prisma migrate deploy --schema prisma/schema.prisma
-      # The bridge address, resolved exactly as `fresh-db-drift` resolves it, for the reason written
+      # The bridge address, resolved exactly as `concurrency-regressions-part` resolves it, for the reason written
       # above the job: the live session-lock tests in tests/db build their DIRECT endpoint out of
       # DATABASE_URL, and the published port is not one.
       - name: Resolve the postgres service's direct, non-NAT address

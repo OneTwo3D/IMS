@@ -666,6 +666,10 @@ async function withScheme(w: CaseRefundWorld, body: () => Promise<void>) {
     await body()
   } finally {
     await w.db.accountingToken.deleteMany({ where: { connector: 'xero' } })
+    // Other tests need an empty Xero tax list, in whatever order the files run.
+    await w.db.xeroTaxRate.deleteMany({ where: { tenantId: 'tenant-shop-question' } })
+    await w.db.xeroTaxRateList.deleteMany({ where: { tenantId: 'tenant-shop-question' } })
+    await w.db.setting.deleteMany({ where: { key: TAX_RATE_DRIFT_LAST_CHECKED_SETTING } })
     for (const key of Object.keys(settings)) {
       const previous = before.get(key)
       if (previous === undefined) await w.db.setting.deleteMany({ where: { key } })

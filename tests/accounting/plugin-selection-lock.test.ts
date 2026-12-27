@@ -1026,7 +1026,7 @@ function executableFiles(dir: string, found: string[] = []): string[] {
  *                             database is `ims_<slug>`, which no name rule separates from CI's
  *                             `ims_ci`; the data check and the argument are what cover that (o3d-zzgp
  *                             r7, review HIGH-1/LOW-2). Never runs in production: CI's
- *                             fresh-db-drift job and a developer setting up a scratch database are
+ *                             CI's database jobs and a developer setting up a scratch database are
  *                             its only callers.
  *   'lane-email-outbox-client'
  *                           — builds a Prisma client for ONE connection string and hands its

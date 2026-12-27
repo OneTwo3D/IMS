@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -217,6 +217,42 @@ test('the listed files are spread by their seconds, and a listed file the tier d
   assert.deepEqual(partsOf(one, 3).flat().sort(), [...one].sort())
 })
 
+const weights = SLOW_FILE_SECONDS as Record<string, number>
+const listedUnder = (prefix: string) => Object.keys(weights).filter((file) => file.startsWith(prefix))
+
+test('for n = 1..5 the parts of the real tests/concurrency list are disjoint and together are the whole list', () => {
+  const all = tierFiles(repoRoot, 'tests/concurrency')
+  for (let n = 1; n <= 5; n++) {
+    const parts = partsOf(all, n)
+    assert.deepEqual(parts.flat().sort(), [...all].sort(), `n=${n}: every file exactly once`)
+    for (const part of parts) {
+      assert.ok(part.length > 0, `n=${n}: no part is empty`)
+      assert.deepEqual(part, all.filter((file) => part.includes(file)), 'a part keeps the order of the list')
+    }
+  }
+})
+
+test('the slow files of tests/concurrency are spread over its five parts by their seconds', () => {
+  const listed = listedUnder('tests/concurrency/')
+  assert.ok(listed.length > 0, 'the concurrency tier has weights')
+  const load = partsOf(tierFiles(repoRoot, 'tests/concurrency'), 5).map((part) => part.reduce((sum, file) => sum + (weights[file] ?? 0), 0))
+  assert.ok(Math.max(...load) - Math.min(...load) <= Math.max(...listed.map((file) => weights[file])), `${load}`)
+})
+
+test('the weights of tests/concurrency move no tests/db file', () => {
+  const all = tierFiles(repoRoot)
+  const listed = listedUnder('tests/concurrency/')
+  assert.ok(listed.length > 0, 'PRECONDITION: there are concurrency weights to take away')
+  const withThem = [1, 2, 3, 4, 5].map((n) => partsOf(all, n))
+  const saved = listed.map((file) => [file, weights[file]] as const)
+  try {
+    for (const file of listed) delete weights[file]
+    assert.deepEqual([1, 2, 3, 4, 5].map((n) => partsOf(all, n)), withThem)
+  } finally {
+    for (const [file, seconds] of saved) weights[file] = seconds
+  }
+})
+
 test('every weight entry names an existing file', () => {
   const entries = Object.entries(SLOW_FILE_SECONDS)
   assert.ok(entries.length > 0)
@@ -286,7 +322,7 @@ test('the census of a part flags a missing file of that part and a file of anoth
   assert.ok(foreign.problems[0].includes(`${theirs[0]}: ran but is not`), foreign.problems[0])
 })
 
-type Step = { name?: string; run?: string; env?: Record<string, string>; if?: string; 'continue-on-error'?: unknown }
+type Step = { id?: string; name?: string; run?: string; env?: Record<string, string>; if?: string; 'continue-on-error'?: unknown }
 type Job = {
   name?: string
   needs?: string | string[]
@@ -317,21 +353,72 @@ test('the workflow runs every part of 3, and db-backed-regressions passes only w
   assert.equal(part.env?.DB_TIER_SHARD, undefined, 'the part is set on the test step only')
   assert.equal(part.steps.filter((step) => step.env?.DB_TIER_SHARD !== undefined).length, 1)
   // Anywhere else (workflow env, another job's env, a run line) it would cut that tier to a part of its files and stay green.
-  assert.equal(JSON.stringify(workflow).match(/DB_TIER_SHARD/g)?.length, 1, 'the variable appears on that one step and nowhere else')
+  // The other place is the concurrency tier's test step, pinned below.
+  assert.equal(JSON.stringify(workflow).match(/DB_TIER_SHARD/g)?.length, 2, 'the variable appears on the two test steps and nowhere else')
 
-  const gate = workflow.jobs['db-backed-regressions']
-  assert.ok(gate, 'the job a branch rule can require keeps its key')
-  assert.equal(gate.name, undefined, 'and its name')
-  assert.deepEqual([gate.needs].flat(), ['db-backed-regressions-part'])
+  assertGate(workflow.jobs, 'db-backed-regressions')
+})
+
+/** The one result over a matrix of parts: it runs whatever happened to them and passes on `success` alone. */
+function assertGate(jobs: Record<string, Job>, key: string) {
+  const gate = jobs[key]
+  assert.ok(gate, 'the job a branch rule can require exists under its key')
+  assert.equal(gate.name, undefined, 'and has no other name')
+  assert.deepEqual([gate.needs].flat(), [`${key}-part`])
   assert.equal(gate.if, 'always()')
   assert.equal(gate['continue-on-error'], undefined)
   assert.equal(gate.steps.length, 1)
   const [step] = gate.steps
   assert.equal(step.if, undefined)
   assert.equal(step['continue-on-error'], undefined)
-  assert.deepEqual(step.env, { PARTS_RESULT: '${{ needs.db-backed-regressions-part.result }}' })
+  assert.deepEqual(step.env, { PARTS_RESULT: `\${{ needs.${key}-part.result }}` })
   for (const [result, passes] of [['success', true], ['failure', false], ['cancelled', false], ['skipped', false], ['', false]] as const) {
     const run = spawnSync('bash', ['-eo', 'pipefail', '-c', step.run ?? 'exit 99'], { encoding: 'utf8', env: { ...process.env, PARTS_RESULT: result } })
     assert.equal(run.status === 0, passes, `result ${JSON.stringify(result)}`)
   }
+}
+
+test('the workflow runs every part of 5 of the concurrency tier, and concurrency-regressions passes only when all of them did', () => {
+  const workflow = yaml.load(readFileSync(path.join(repoRoot, '.github', 'workflows', 'schema-guardrails.yml'), 'utf8')) as { jobs: Record<string, Job> }
+  const part = workflow.jobs['concurrency-regressions-part']
+  assert.ok(part, 'the matrix job exists')
+  assert.deepEqual(part.strategy, { 'fail-fast': false, matrix: { shard: ['1/5', '2/5', '3/5', '4/5', '5/5'] } })
+  assert.equal(part['timeout-minutes'], 45)
+  assert.ok(part.services?.postgres, 'each part has its own database')
+  assert.equal(part.if, undefined)
+  assert.equal(part['continue-on-error'], undefined)
+  assert.deepEqual(part.env, { DATABASE_URL: 'postgresql://postgres:postgres@127.0.0.1:5432/ims_ci?schema=public' }, 'ordinary queries use the published port')
+
+  const index = part.steps.findIndex((step) => step.run?.trim() === 'npm run test:concurrency')
+  assert.ok(index >= 0, 'the part runs the tier')
+  const testStep = part.steps[index]
+  assert.equal(testStep.if, undefined)
+  assert.equal(testStep['continue-on-error'], undefined)
+  assert.deepEqual(testStep.env, {
+    DATABASE_SESSION_LOCK_URL: '${{ steps.direct-db.outputs.url }}',
+    IMS_CONCURRENCY_SCRATCH_DB: 'ims_ci',
+    DB_TIER_SHARD: '${{ matrix.shard }}',
+  })
+  assert.equal(part.steps.filter((step) => step.env?.DB_TIER_SHARD !== undefined).length, 1)
+  const before = part.steps.slice(0, index)
+  assert.ok(before.some((step) => step.id === 'direct-db'), 'the direct address is resolved first')
+  const migrated = before.findIndex((step) => step.run?.startsWith('npx prisma migrate deploy'))
+  const stamped = before.findIndex((step) => step.run === 'npm run db:stamp-scratch -- ims_ci')
+  assert.ok(migrated >= 0 && stamped > migrated, 'the database is migrated and then stamped')
+
+  assertGate(workflow.jobs, 'concurrency-regressions')
+})
+
+test('no other job of any workflow runs the concurrency tier', () => {
+  const dir = path.join(repoRoot, '.github', 'workflows')
+  const runners: string[] = []
+  for (const name of readdirSync(dir).filter((file) => /\.ya?ml$/.test(file))) {
+    const workflow = yaml.load(readFileSync(path.join(dir, name), 'utf8')) as { jobs: Record<string, { steps?: Step[] }> }
+    for (const [key, job] of Object.entries(workflow.jobs)) {
+      for (const step of job.steps ?? []) {
+        if (/test:concurrency|run-db-tier\.mjs\s+concurrency|tests\/concurrency\//.test(step.run ?? '')) runners.push(`${name}:${key}`)
+      }
+    }
+  }
+  assert.deepEqual(runners, ['schema-guardrails.yml:concurrency-regressions-part'])
 })
