@@ -43,6 +43,7 @@ export function orderStampsToRestore(
  * smaller, which puts them back from what IT saw before it, and a mark the nightly batch set after it was made is not in that: record it now.
  */
 export async function keepOrderStampsForWaitingRefunds(tx: Prisma.TransactionClient, orderId: string): Promise<void> {
+  if ((await tx.returnCase.count({ where: { orderId } })) === 0) return // only a return case's refund waits
   const waiting = await tx.salesOrderRefund.findMany({ where: { orderId, deletedAt: null, paymentState: REFUND_PAYMENT_WAITING }, select: { id: true, heldEntries: true } })
   if (waiting.length === 0) return
   const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: REFUND_ORDER_STAMP_SELECT })

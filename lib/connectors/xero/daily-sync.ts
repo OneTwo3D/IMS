@@ -1615,7 +1615,7 @@ export async function recreateMissingDailyBatchLogs(
     }
   }
   // A refund request withdrawn after the adjustment took it out has a counter entry of its own, so a lost adjustment is rebuilt WITH it.
-  const withdrawnDeletions = await db.salesOrderRefundDeletion.findMany({
+  const withdrawnDeletions = orphanA1Orders.length === 0 ? [] : await db.salesOrderRefundDeletion.findMany({
     where: { orderId: { in: orphanA1Orders.map((order) => order.id) }, reversal: { path: ['netted'], not: Prisma.AnyNull } },
     select: { orderId: true, reversal: true },
   })
