@@ -172,6 +172,7 @@ import { describeAllocationAttempt } from '@/lib/domain/sales/allocation-activit
 import { matchContinuedOrderLines } from '@/lib/domain/sales/order-edit-lines'
 import { draftLinesKeptForEndedCases, returnCaseOrderEditRefusal } from '@/lib/domain/returns/order-edit-guard'
 import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
+import { readRefundBeforeCancel } from '@/lib/domain/sales/refund-before-cancel'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
 import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceEuTreatmentError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import {
@@ -406,6 +407,8 @@ export type SoDetail = SoRow & {
   shopOrder: boolean
   /** Something is dispatched and units are still to send: the refund dialog asks whether the goods came back (see refund-partly-shipped.ts). */
   partlyShipped?: boolean
+  /** Unshipped, invoice posted, and only a refund made in IMS lets it be cancelled (see `readRefundBeforeCancel`). */
+  refundBeforeCancel?: boolean
   /** A refund on the order is saved but its accounting is not booked yet: the order cannot be marked as shipped. */
   refundWaitingAccounting?: boolean
   /** Set while a WooCommerce cancellation or withdrawal on this hand-linked order is open: the order is held from the warehouse until an operator marks it handled. */
@@ -1236,11 +1239,13 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
 
   const handLinkedStatusHoldRow = await db.shoppingSyncLog.findFirst({ where: { ...wcHandLinkedStatusWhere(), entityId: so.id }, select: { errorMessage: true, payload: true } })
   const partlyShipped = await isOrderPartlyShipped(db, id)
+  const refundBeforeCancel = await readRefundBeforeCancel(db, id)
   const refundWaitingAccounting = (await findWaitingRefund(db, id)) !== null
 
   return {
     shopOrder: so._count.shoppingLinks > 0,
     partlyShipped,
+    refundBeforeCancel,
     refundWaitingAccounting,
     ...(canSeeCosts ? detailRow : withholdSoRowCosts(detailRow)),
     handLinkedStatusHold: handLinkedStatusHoldRow
