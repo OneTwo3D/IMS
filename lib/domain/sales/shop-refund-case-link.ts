@@ -11,6 +11,7 @@
  *
  * Locks, in the refund writer's order: the accounting key, the per-shop-refund key, the order. Everything is read again under them.
  */
+import { isShopRefundSettledOutside } from '@/lib/domain/sales/refund-settled-outside'
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { businessDateYmd } from '@/lib/business-date'
 import type { db as appDb } from '@/lib/db'
@@ -234,6 +235,7 @@ export type CaseShopRefundImport = {
 export type CaseShopRefundImportResult =
   | { kind: 'linked'; refundId: string; accountingError?: string; productIds: string[] }
   | { kind: 'already' }
+  | { kind: 'settled' }
   | { kind: 'park'; message: string }
   | { kind: 'not-case' }
 
@@ -250,6 +252,8 @@ export async function importCaseShopRefund(client: Client, input: CaseShopRefund
       await lockShopRefund(tx, input.orderId, input.wcRefundId)
       const held = await holderOf(tx, input.wcRefundId)
       if (held) return held.orderId === input.orderId ? { kind: 'already' } : { kind: 'not-case' }
+      // A person may have answered its parked row since the delivery was read: it must not be linked to another waiting case.
+      if (await isShopRefundSettledOutside(tx, input.orderId, String(input.wcRefundId))) return { kind: 'settled' }
       const state = await readCaseShopState(tx, input.orderId)
       const decision = decideCaseShopRefund(state, input)
       if (decision.kind === 'not-case') return decision

@@ -886,6 +886,36 @@ test('more than was short after "only this was paid" is a refund of its own, as 
   }))
 })
 
+test('the rest settled while a redelivery is being imported is never linked to another waiting case of the same amount', { skip }, async () => {
+  await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
+    const { caseId } = await onlyThis(w, shop)
+    const rest = shopRefund(wcId(), 5)
+    await shop.deliver(rest)
+    const [payment] = await readPayments(w, caseId)
+    const other = await w.request(await w.open('RETURN', 0, { amounts: [{ kind: 'GOODWILL', agreedNet: 5 }] }), { payBeforeGoods: { reason: 'agreed' } })
+    await w.post()
+    // The redelivery has read the case; the person answers before it takes the shop refund's lock.
+    let answered = false
+    const client = new Proxy(w.db, {
+      get: (target, key) => key !== '$transaction' ? Reflect.get(target, key) : async (...args: unknown[]) => {
+        if (!answered) {
+          answered = true
+          await answer(w, { caseId, parkId: payment!.parkId, answer: 'REST_PAID' })
+        }
+        return (target.$transaction as (...all: unknown[]) => Promise<unknown>).apply(target, args)
+      },
+    })
+    const { importCaseShopRefund } = await import('@/lib/domain/sales/shop-refund-case-link')
+    const { toDecimal } = await import('@/lib/domain/math/decimal')
+    const result = await importCaseShopRefund(client as never, {
+      orderId: w.s.orderId, wcRefundId: rest.id, amount: toDecimal(5), storeCredit: false, dateCreated: rest.date_created, park: async () => {},
+    })
+    assert.equal(answered, true)
+    assert.equal((await refundRow(w, other.refundId)).externalRefundId, null)
+    assert.equal(result.kind, 'settled')
+  }))
+})
+
 // TWO ANSWERS TO ONE SHOP REFUND AT ONCE: it is the rest, or it is a refund of its own, never both.
 async function restAsked(w: CaseRefundWorld, shop: Shop) {
   const { caseId } = await onlyThis(w, shop)
