@@ -22,6 +22,8 @@ test('the field takes the stored text only when it works out to the stored amoun
   assert.equal(field('welcome', 7.25), '7.25', 'a letter code with an amount')
   assert.equal(field('welcome', 0), '', 'a letter code with no amount')
   assert.equal(field('2024', 0), '', 'a purely numeric code')
+  assert.equal(field('-5', -5), '-5', 'a negative amount is shown, not cleared')
+  assert.equal(readDiscountText(field(null, -5)), null, 'and saving it is refused')
   assert.equal(field('2024', 7), '7', 'a purely numeric code beside an amount')
   assert.equal(field('100%', 0), '', 'a percentage-shaped code with no order-level amount')
   assert.equal(field('10%', 20), '10%')

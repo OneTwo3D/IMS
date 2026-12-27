@@ -34,13 +34,14 @@ const STORED_TOLERANCE = 0.0001 + 1e-9
 /**
  * What the discount field of a saved order (or line) is filled with when it is opened for editing. The stored text is used only when it works out to the stored amount;
  * otherwise the field takes the amount, so that opening and saving changes no money. A coupon code, numeric or not, does not work out to the amount.
+ * A negative stored amount is shown too: it is not readable as a discount, so the sales form refuses to save until it is corrected instead of clearing it without a word.
  * `keepPercentage`: a percentage is used whether or not it matches (the purchase-order form, whose reconstructed line total need not reproduce the stored one).
  */
 export function storedDiscountField(stored: { text: string | null; amount: number; base: number; keepPercentage?: boolean }): string {
   const { text, amount, base } = stored
   const read = text?.trim() ? readDiscountText(text) : null
   if (text && read?.kind === 'percent' && stored.keepPercentage) return text
-  if (!(amount > 0)) return ''
+  if (!amount) return ''
   if (text && read && Math.abs(discountTextAmount(text, base)! - amount) <= STORED_TOLERANCE) return text
   return String(amount)
 }
