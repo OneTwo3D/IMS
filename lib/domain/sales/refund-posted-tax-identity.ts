@@ -146,6 +146,7 @@
 
 import { resolveSalesLineTaxType } from '@/lib/accounting/reverse-charge'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
+import { giftCardAdviceText, type GiftCardAdvice } from '@/lib/domain/sales/gift-card-refund-rules'
 import { currencyMinorUnits, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 
 /**
@@ -546,6 +547,8 @@ export type PostedRefundTaxIdentityInput = {
   rateByTaxType: TaxTypeRateIndex
   /** For the refusal messages: what this target is called on screen. */
   label: string
+  /** Set where the line may be a gift card IMS could not prove (gift-card-refund-rules.ts): the refusal then says what works for one. */
+  giftCardAdvice?: GiftCardAdvice | null
 }
 
 /**
@@ -870,7 +873,9 @@ function resolveIdentityCode(input: PostedRefundTaxIdentityInput): ResolvedIdent
             ? `${input.label} carries no VAT rate of its own, so its credit note posts under the order's ` +
               'single VAT identity — and this order is not taxed uniformly, so there is no single ' +
               'identity to post it under. Set this line\'s tax rate on the order (or allocate the refund ' +
-              'to the lines that do carry one), then record this refund.'
+              'to the lines that do carry one), then record this refund.' +
+              // Where the line may be a gift card, what works for one follows.
+              (input.giftCardAdvice ? ` ${giftCardAdviceText(input.giftCardAdvice)}` : '')
             : `${input.label} has no accounting tax code — neither its own VAT rate nor the order's default ` +
               'rate is mapped to one, so the credit note has no identity to post it under. Map the tax rate ' +
               'to an accounting tax code in Settings → Tax Rates, then record this refund.')

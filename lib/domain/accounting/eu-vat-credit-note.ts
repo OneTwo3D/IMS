@@ -134,6 +134,11 @@ export const noStampRefusal = (creditNoteNumber: string): string =>
   withLedgerCheck(`NOTHING WAS SENT. Credit note ${creditNoteNumber} is on an order sold under the EU IOSS/VOEC/DDP scheme, but the order has no recorded VAT regime (it was imported before the Sales Invoices switch was on, or its regime could not be decided), so IMS cannot tell which account its VAT was posted to and will not guess. `
   + `This row is refused and is never sent. Check Xero for credit note ${creditNoteNumber} first. If it is not there, post the credit note by hand in Xero on the same VAT account the order's invoice used (821 for IOSS and VOEC, 232 for DDP) and the zero-rated type of the order's scheme rate. Then record the outcome on this row with the settle action on /sync.`)
 
+/** What the operator reads when the posted invoice carried gift card lines and IMS cannot tell whether a refunded line is one of them. The same refused, settleable row. */
+export const unmatchedGiftCardRefusal = (creditNoteNumber: string): string =>
+  withLedgerCheck(`NOTHING WAS SENT. Credit note ${creditNoteNumber} is on an order sold under the EU IOSS/VOEC/DDP scheme whose invoice has gift card lines on No VAT, and IMS cannot tell for certain whether a refunded line is one of them, so it will not guess its tax code. `
+  + `This row is refused and is never sent. Check Xero for credit note ${creditNoteNumber} first. If it is not there, open the order's invoice in Xero and post the credit note by hand, each line on the tax type the invoice used for it (No VAT for a gift card) and the VAT on the stamped VAT account (821 for IOSS and VOEC, 232 for DDP). Then record the outcome on this row with the settle action on /sync.`)
+
 /** What the operator reads when a whole-order reversal cannot be proven equal to the invoice it cancels (no readable invoice payload, or its figures differ from the refund's lines). The same refused, settleable row. */
 export const reversalNotProvenRefusal = (creditNoteNumber: string, why: string): string =>
   withLedgerCheck(`NOTHING WAS SENT. Credit note ${creditNoteNumber} reverses a whole order sold under the EU IOSS/VOEC/DDP scheme, but IMS cannot prove it equals the invoice it cancels: ${why}. IMS will not post a credit note that may differ from the invoice (for example one that misses the invoice's rounding line). `
@@ -168,8 +173,9 @@ export function refusedCreditNoteError(payload: Record<string, unknown>): string
   return typeof marker.reason === 'string' && marker.reason !== '' ? marker.reason : 'NOTHING WAS SENT. This credit note was refused when it was built and is never sent.'
 }
 
-/** `untaxed-fee`: an unmarked fee the shop charged no tax on. As on the invoice, it stays on NONE as a `fee-no-tax` line on its own account; it is not a scheme-typed goods line and not moved to the fee account. */
-export type CreditNoteLineKind = 'goods' | 'marked-fee' | 'untaxed-fee'
+/** `gift-card`: a gift card (the caller says which lines are). It is No VAT on its own account, and names no part of the scheme's type or of the refund's VAT.
+ * `untaxed-fee`: an unmarked fee the shop charged no tax on. As on the invoice, it stays on NONE as a `fee-no-tax` line on its own account; it is not a scheme-typed goods line and not moved to the fee account. */
+export type CreditNoteLineKind = 'goods' | 'marked-fee' | 'untaxed-fee' | 'gift-card'
 
 export type EuVatCreditNotePlan = {
   /** From the order's stamp: never decided again. */
@@ -194,7 +200,7 @@ export type EuVatCreditNotePlan = {
 }
 
 export type EuVatCreditNoteResult<P extends TreatablePayload> =
-  | { ok: true; payload: P; applied: { regime: string; schemePostingTaxType: string; feesRecoded: number; vatLine: boolean } }
+  | { ok: true; payload: P; applied: { regime: string; /** Null where no line of the credit note is on a scheme type (gift cards, and untaxed fees beside them). */ schemePostingTaxType: string | null; feesRecoded: number; vatLine: boolean } }
   | { ok: false; reason: string }
 
 const refuse = (reason: string): { ok: false; reason: string } => ({ ok: false, reason })
@@ -214,6 +220,13 @@ function withoutBinding<T extends Record<string, unknown>>(value: T): T {
   return copy as T
 }
 
+/** The positions whose snapshot names the scheme's type: never a gift card, and an untaxed fee only where there is nothing else to ask and no gift card (a card and untaxed fees post on No VAT alone). */
+export function creditNoteTypedPositions(kinds: readonly CreditNoteLineKind[]): number[] {
+  const of = (keep: (kind: CreditNoteLineKind) => boolean) => kinds.flatMap((kind, index) => (keep(kind) ? [index] : []))
+  const typed = of((kind) => kind !== 'untaxed-fee' && kind !== 'gift-card')
+  return typed.length > 0 || kinds.includes('gift-card') ? typed : of(() => true)
+}
+
 export function applyEuVatCreditNoteTreatment<P extends TreatablePayload>(payload: P, plan: EuVatCreditNotePlan): EuVatCreditNoteResult<P> {
   if (plan.lineKinds.length !== payload.lines.length || plan.linePostingTypes.length !== payload.lines.length) {
     return refuse('the credit note lines and the refund lines do not line up, so the EU VAT treatment cannot be applied')
@@ -225,31 +238,38 @@ export function applyEuVatCreditNoteTreatment<P extends TreatablePayload>(payloa
 
   // The refund lines were snapshotted together, so they name ONE posting type. A line with none, or two types, is a refund IMS cannot post on a decided type.
   // An untaxed fee is not on the scheme type, so its snapshot is not part of the one type the others name (unless it is the only kind of line there is).
-  const typedIndexes = plan.lineKinds.map((kind, index) => (kind === 'untaxed-fee' ? -1 : index)).filter((index) => index >= 0)
-  const typeIndexes = typedIndexes.length > 0 ? typedIndexes : plan.lineKinds.map((_, index) => index)
+  const typeIndexes = creditNoteTypedPositions(plan.lineKinds)
   const types = new Set(typeIndexes.map((index) => (plan.linePostingTypes[index] ?? '').trim()))
   if (types.has('')) return refuse('a refund line has no scheme posting type snapshot (the refund predates the order\'s regime stamp, or the order\'s rates name none), so IMS cannot book it on the scheme\'s zero-rated type')
-  if (types.size !== 1) return refuse(`the refund lines name more than one scheme posting type (${[...types].join(', ')})`)
-  const schemePostingTaxType = [...types][0]!
+  if (types.size > 1) return refuse(`the refund lines name more than one scheme posting type (${[...types].join(', ')})`)
+  const schemePostingTaxType = [...types][0] ?? null
+
+  // Only a line that goes out on the scheme type needs one.
+  if (schemePostingTaxType === null && plan.lineKinds.some((kind) => kind === 'goods')) return refuse('a refund line has no scheme posting type, so IMS cannot book it on the scheme\'s zero-rated type')
 
   // A fee the builder already credits as the invoice posted it (No VAT, on the invoice's own account) keeps that account: the setting is for the others.
   const marked = plan.lineKinds.filter((kind, index) => kind === 'marked-fee' && payload.lines[index]?.noTaxKind !== 'fee-no-tax').length
   if (marked > 0 && isBlank(plan.feeAccount)) return refuse('a landed-cost fee is on the refund but the "EU landed-cost fees" account is not configured, so the fee cannot be posted')
 
   const lines: TreatableLine[] = payload.lines.map((line, index) => {
+    if (plan.lineKinds[index] === 'gift-card') return { ...withoutBinding(line), taxType: NO_TAX, noTaxKind: 'gift-card-no-tax', taxRatePosted: 0 }
     if (plan.lineKinds[index] === 'marked-fee') {
       return { ...withoutBinding(line), accountCode: line.noTaxKind === 'fee-no-tax' ? line.accountCode : plan.feeAccount!.trim(), taxType: NO_TAX, noTaxKind: 'fee-no-tax', euFeeMarked: true, taxRatePosted: 0 }
     }
     // `taxRatePosted` is the rate of the type the line POSTS on (never sent; read by the credit-note PDF and its rounding row). The treatment retypes the line, so the rate
     // frozen on the plain payload (the order's own VAT rate) no longer applies: the scheme type is proven exactly 0% (storedSchemePostingTypeProblem) and NONE carries no tax.
     if (plan.lineKinds[index] === 'untaxed-fee') return { ...withoutBinding(line), taxType: NO_TAX, noTaxKind: 'fee-no-tax', taxRatePosted: 0 }
-    return { ...withoutBinding(line), taxType: schemePostingTaxType, taxRatePosted: 0 }
+    return { ...withoutBinding(line), taxType: schemePostingTaxType as string, taxRatePosted: 0 }
   })
 
   const vat = dec(plan.vatAmount)
   if (vat === null) return refuse('the refund\'s tax cannot be read')
   if (vat.isNegative()) return refuse('the refund\'s tax is negative, so it cannot be reversed on the VAT account')
   const currency = payload.currency
+  // With no line on the scheme type the document is of gift cards and untaxed fees only, which carry no VAT and need no rounding: anything else there is a wrong figure.
+  if (schemePostingTaxType === null && (!vat.isZero() || (plan.roundingReversal != null && !dec(plan.roundingReversal.amount)?.isZero()))) {
+    return refuse('the credit note is of gift cards and untaxed fees only, which carry no VAT, but it would carry a VAT or rounding line')
+  }
   let next: P = { ...payload, lines }
   const vatLine = !vat.isZero()
   if (vatLine) {

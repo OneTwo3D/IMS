@@ -3,8 +3,6 @@
  * (which cannot import the database side).
  */
 
-export const CANCELLED_REFUND_REFUSAL = 'Cannot refund a cancelled order'
-
 /**
  * An operator-typed refund needs a booked sale. A DRAFT never has one. A PENDING_PAYMENT order is refused only while it carries no recorded payment, receipt (`paidAt`) or invoice:
  * `addPayment` never moves an order's status, so a confirmed order can hold real money while still PENDING_PAYMENT, and that money must stay refundable (cancelling it would be terminal and unrefundable).

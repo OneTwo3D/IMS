@@ -454,7 +454,7 @@ export function creditNotePayloadGrossCents(payload: { lines?: unknown; lineAmou
 export async function lookupSalesCreditNoteByNumber(
   creditNoteNumber: string,
   deps: { get: Get } = { get: (path) => xeroGet(path) },
-): Promise<{ ok: true; found: Array<{ creditNoteId: string; status: string; reference: string | null; total: number | null }> } | { ok: false; error: string }> {
+): Promise<{ ok: true; found: Array<{ creditNoteId: string; status: string; reference: string | null; total: number | null; currency: string | null }> } | { ok: false; error: string }> {
   const wanted = creditNoteNumber.trim()
   if (!/^[A-Za-z0-9][A-Za-z0-9 ._/-]{0,49}$/.test(wanted)) return { ok: false, error: `"${creditNoteNumber}" is not a credit note number IMS can look up` }
   let res: Awaited<ReturnType<Get>>
@@ -469,7 +469,7 @@ export async function lookupSalesCreditNoteByNumber(
   const found = rows
     .filter((row): row is Record<string, unknown> => typeof row === 'object' && row !== null)
     .filter((row) => typeof row.CreditNoteNumber === 'string' && row.CreditNoteNumber.trim().toLowerCase() === wanted.toLowerCase() && typeof row.CreditNoteID === 'string')
-    .map((row) => ({ creditNoteId: row.CreditNoteID as string, status: typeof row.Status === 'string' ? row.Status.toUpperCase() : 'UNKNOWN', reference: typeof row.Reference === 'string' ? row.Reference : null, total: typeof row.Total === 'number' ? row.Total : null }))
+    .map((row) => ({ creditNoteId: row.CreditNoteID as string, status: typeof row.Status === 'string' ? row.Status.toUpperCase() : 'UNKNOWN', reference: typeof row.Reference === 'string' ? row.Reference : null, total: typeof row.Total === 'number' ? row.Total : null, currency: typeof row.CurrencyCode === 'string' && row.CurrencyCode.trim() ? row.CurrencyCode.trim().toUpperCase() : null }))
     .filter((row) => !isDeadCreditNote(row.status))
   return { ok: true, found }
 }

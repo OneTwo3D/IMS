@@ -484,9 +484,12 @@ function createClient(state: MemoryState): AllocationServiceClient {
       return []
     },
     $transaction: async (callback: (tx: unknown) => Promise<unknown>) => callback(client),
+    // The cancel of an order with a posted invoice reads what is already credited: here, nothing (no refunds, no held refund settled).
+    shoppingSyncLog: { findMany: async () => [] },
     salesOrder: {
       // The unpaid-reservation release's markers (cleared by an allocation, set by a person's): not modelled, nothing to change here.
       updateMany: async () => ({ count: 0 }),
+      findUniqueOrThrow: async () => ({ ...state.order, orderNumber: null, externalOrderNumber: null, currency: 'GBP', totalForeign: 0, taxForeign: 0, refundStatus: 'NONE', refunds: [] }),
       findUnique: async ({ where }: { where: { id: string } }) => {
         if (where.id !== state.order.id) return null
         return { ...state.order, allocationBatchPasses: a2PassHistory(state.order) }
