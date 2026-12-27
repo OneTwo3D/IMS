@@ -24,7 +24,7 @@ export async function invoicedGiftCardUpdateVerdicts(client: EvidenceReader, ord
 }
 
 /** Puts each card line of the built update (aligned with `lines`) back on No VAT with its marker. A line whose verdict is uncertain is left as built: it is not guessed, and the reconciliation to the order total judges it. */
-export async function markInvoicedGiftCards(client: EvidenceReader, order: InvoicedOrder & { lines: ReadonlyArray<GiftCardMatchLine> }, sent: ReadonlyArray<{ taxType?: string; noTaxKind?: string }>): Promise<void> {
+export async function markInvoicedGiftCards(client: EvidenceReader, order: InvoicedOrder & { lines: ReadonlyArray<GiftCardMatchLine> }, sent: ReadonlyArray<{ taxType?: string | null; noTaxKind?: string }>): Promise<void> {
   const verdicts = await invoicedGiftCardUpdateVerdicts(client, order, order.lines)
   verdicts.forEach((verdict, index) => {
     if (verdict === 'gift-card') Object.assign(sent[index]!, { taxType: NO_TAX_TYPE, noTaxKind: 'gift-card-no-tax' })
