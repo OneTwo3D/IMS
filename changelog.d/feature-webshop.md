@@ -107,3 +107,4 @@
 - A webshop checkout now accepts sales across a border: EU IOSS, EU duty paid, EU business, Norway VOEC and exports delivered duty paid, each with its VAT scheme, identifiers and one treated sales invoice for the amount the shopper was quoted. The warehouse is not sent the EORI number, the delivery term or the duty amounts. The webshop stays switched off.
 - Gift cards sold in the webshop are on No VAT on every invoice and credit note, domestic and export sales included.
 - A late or out of order payment notification of the webshop checks with the payment provider before it marks an ended checkout paid or a paid one reversed.
+- Erasing a person also blanks the reasons staff typed about that person's webshop checkouts.

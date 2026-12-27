@@ -46,6 +46,9 @@ const OPEN_PAYMENT: Prisma.CartCheckoutWhereInput[] = [
   { salesOrderId: null, needsAttentionAt: { not: null }, OR: [{ paidAt: { not: null } }, { captureState: { not: null } }, { lastErrorCode: { in: MONEY_FLAGS } }] },
 ]
 
+/** The entries that hold what staff wrote about a checkout (lib/domain/cart/checkout/staff.ts, "Payment dealt with" and "Checked"). */
+const STAFF_REASON_ACTIONS = ['cart_checkout_payment_dealt_with', 'cart_checkout_checked']
+
 /** What may surround an address, in and outside ASCII. Passed as a value, so that no database encoding has to read an escape. */
 const AROUND_EMAIL = ' \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
 
@@ -67,6 +70,20 @@ async function matchingCartIds(tx: Prisma.TransactionClient, subject: CartErasur
 const openPayment = async (tx: Prisma.TransactionClient, cartIds: string[]) => (await tx.cartCheckout.count({ where: { cartId: { in: cartIds }, OR: OPEN_PAYMENT } })) > 0
 
 /**
+ * Blanks the reason staff typed, on the entries of these checkouts and of their orders and of the orders being erased. It is free text, so matching
+ * the person's names in it is not enough. The rest of the entry, its operational and money fields, stays. The entry is on the checkout, or on its
+ * order where it has one; a checkout deleted with its basket before now is not found any more.
+ */
+async function blankStaffReasons(tx: Prisma.TransactionClient, cartIds: string[], orderIds: string[]) {
+  if (cartIds.length === 0 && orderIds.length === 0) return
+  const checkouts = await tx.cartCheckout.findMany({ where: { OR: [{ cartId: { in: cartIds } }, { salesOrderId: { in: orderIds } }] }, select: { id: true, salesOrderId: true } })
+  const entityIds = [...orderIds, ...checkouts.flatMap((row) => (row.salesOrderId ? [row.id, row.salesOrderId] : [row.id]))]
+  await tx.$executeRaw`
+    UPDATE "activity_logs" SET "metadata" = jsonb_set("metadata", '{reason}', '"[erased]"'::jsonb)
+     WHERE "entityId" = ANY(${entityIds}::text[]) AND "action" = ANY(${STAFF_REASON_ACTIONS}::text[]) AND "metadata" ->> 'reason' IS NOT NULL`
+}
+
+/**
  * Erases the subject from the baskets. `refused` is the reason this call wrote nothing, with `code`; the caller then writes nothing either.
  * `cartsErased` counts the baskets deleted and those blanked.
  */
@@ -75,9 +92,14 @@ export async function eraseCartsInTx(
   subject: CartErasureSubject,
 ): Promise<{ refused: string | null; code: typeof CART_ERASURE_REFUSED_CODE | null; cartsErased: number }> {
   const ids = await matchingCartIds(tx, subject, true)
-  if (ids.length === 0) return { refused: null, code: null, cartsErased: 0 }
+  if (ids.length === 0) {
+    await blankStaffReasons(tx, ids, subject.orderIds)
+    return { refused: null, code: null, cartsErased: 0 }
+  }
   await tx.$queryRaw`SELECT "id" FROM "cart_checkouts" WHERE "cart_id" IN (${Prisma.join(ids)}) ORDER BY "id" FOR UPDATE`
   if (await openPayment(tx, ids)) return { refused: CART_ERASURE_REFUSED, code: CART_ERASURE_REFUSED_CODE, cartsErased: 0 }
+  // Before any checkout goes: by it the entries are found.
+  await blankStaffReasons(tx, ids, subject.orderIds)
 
   const carts = await tx.cart.findMany({ where: { id: { in: ids } }, select: { id: true, status: true, customerId: true } })
   const open = carts.filter((cart) => cart.status !== 'CONVERTED').map((cart) => cart.id)

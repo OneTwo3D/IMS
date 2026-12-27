@@ -339,6 +339,80 @@ test('erasure covers baskets and checkouts', { skip }, async (t) => {
     assert.equal(asked.length, 1)
   })
 
+  await t.test("erasing a person blanks what staff wrote about their checkouts, after payment dealt with and after checked, and nothing else", async () => {
+    const staff = await import('@/lib/domain/cart/checkout/staff')
+    const user = await db.user.create({ data: { email: `erasure-staff-${randomUUID()}@example.test`, name: 'staff', passwordHash: 'x', role: 'ADMIN' }, select: { id: true } })
+    const entries: string[] = []
+    // Free text that names the person in no way their records do: matching names cannot find it.
+    const reason = 'Rang the neighbour at number 4, who takes the parcels'
+    const flag = { needsAttentionAt: new Date(), lastErrorCode: 'capture_failed' }
+    const decide = async (id: string) => ({ reason, userId: user.id, version: (await staff.listCheckoutsNeedingStaff(0, new Date())).rows.find((r) => r.id === id)!.version })
+    async function dealtWith(cartId: string) {
+      const id = await checkout(cartId, 'FAILED', { ...flag })
+      assert.equal((await staff.dealWithCheckoutPayment(id, await decide(id))).success, true)
+      return { id, entity: id }
+    }
+    async function checkedOrder(cartId: string, orderId: string | null) {
+      const id = await checkout(cartId, 'COMPLETED', { ...flag, salesOrderId: orderId, paidAt: new Date() })
+      assert.equal((await staff.markCheckoutChecked(id, await decide(id))).success, true)
+      return { id, entity: orderId ?? id }
+    }
+    const said = async ({ id, entity }: { id: string; entity: string }) => {
+      const rows = await db.activityLog.findMany({ where: { entityId: entity, action: { in: ['cart_checkout_payment_dealt_with', 'cart_checkout_checked'] }, metadata: { path: ['checkoutId'], equals: id } } })
+      assert.equal(rows.length, 1)
+      return rows[0]!.metadata as Record<string, unknown>
+    }
+    const all = async (list: { id: string; entity: string }[]) => {
+      entries.push(...list.map((each) => each.entity))
+      return Promise.all(list.map(said))
+    }
+    const blanked = async (list: { id: string; entity: string }[], before: Record<string, unknown>[]) => {
+      for (const [index, each] of list.entries()) assert.deepEqual(await said(each), { ...before[index], reason: '[erased]' }, `entry ${index}`)
+    }
+    try {
+      // A customer: a basket that goes, a basket that became an order, and a completed checkout whose order is gone from it.
+      const address = email()
+      const person = await customer(address)
+      const converted = await cart(person, address, { status: 'CONVERTED' })
+      const theirs = [
+        await dealtWith(await cart(person, address)),
+        await checkedOrder(converted, await order({ customerId: person, customerEmail: address })),
+        await checkedOrder(converted, null),
+      ]
+      const theirsBefore = await all(theirs)
+      assert.deepEqual(theirsBefore.map((each) => each.reason), [reason, reason, reason])
+
+      // A guest order: its own basket, and another basket of the same e-mail.
+      const guestAddress = email()
+      const guestOrder = await order({ customerEmail: guestAddress })
+      const guests = [await checkedOrder(await cart(null, guestAddress, { status: 'CONVERTED' }), guestOrder), await dealtWith(await cart(null, guestAddress))]
+      // An order whose basket is gone already: its entry is found by the order.
+      const lone = await order({ customerEmail: email() })
+      const loneCart = await cart(null, email(), { status: 'CONVERTED' })
+      const loneEntry = await checkedOrder(loneCart, lone)
+      await db.cartCheckout.update({ where: { id: loneEntry.id }, data: { cartId: null } })
+      const guestsBefore = await all(guests)
+      const loneBefore = await all([loneEntry])
+
+      const others = [await dealtWith(await cart(null, email()))]
+      const othersBefore = await all(others)
+
+      assert.ok((await erase(person)).success)
+      await blanked(theirs, theirsBefore)
+      assert.deepEqual(await Promise.all(guests.map(said)), guestsBefore, 'not the customer\'s')
+      for (const orderId of [guestOrder, lone]) {
+        const result = await eraseOrderPersonalData(orderId, { trigger: 'ON_REQUEST', userId: null })
+        assert.ok(result.success, JSON.stringify(result))
+      }
+      await blanked(guests, guestsBefore)
+      await blanked([loneEntry], loneBefore)
+      assert.deepEqual(await Promise.all(others.map(said)), othersBefore)
+    } finally {
+      await db.activityLog.deleteMany({ where: { OR: [{ userId: user.id }, { entityId: { in: entries } }] } })
+      await db.user.delete({ where: { id: user.id } })
+    }
+  })
+
   await t.test('a checkout started through the service is gone with its hold, and the units are free for another basket', async () => {
     const own = await basket([{ productId: item, quantity: 4 }], { contact: { name: 'Zebediah Quillfeather', email: email(), phone: null } })
     carts.push(own.id)
