@@ -61,7 +61,7 @@ export const STAFF_SENTENCES: Record<CheckoutCode, Sentence> = {
     retry: false,
   },
   invoice_not_queued: {
-    text: 'The order could not be made, because its invoice did not add up or an accounting setting is missing. Trying again can help once that is put right.',
+    text: 'The order could not be made, because its invoice did not add up or was not accepted for posting. Trying again can help once that is put right.',
     retry: true,
   },
   invoice_vat_account_missing: {
@@ -103,6 +103,10 @@ export const STAFF_SENTENCES: Record<CheckoutCode, Sentence> = {
   invoice_fee_taxed_outside_scheme: {
     text: 'The order could not be made: a duty or handling fee carries VAT on a sale outside the EU VAT schemes, and IMS cannot invoice that. Refund the payment at the payment provider, or make the order by hand.',
     retry: false,
+  },
+  invoice_tax_code_missing: {
+    text: 'The order could not be made: a VAT rate of this order has a retired tax code or none. Check the tax code of the order\'s VAT rates under Integrations, Xero, Tax, then try again.',
+    retry: true,
   },
   completion_failed: { text: 'The order could not be made. Trying again can help.', retry: true },
   regime_disagrees: {

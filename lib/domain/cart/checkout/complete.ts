@@ -1,4 +1,5 @@
 import { Prisma } from '@/app/generated/prisma/client'
+import { RetiredTaxCodeInPayloadError } from '@/lib/tax/retired-tax-code-guard'
 import { resolveSettlementFxRateToBase } from '@/lib/accounting-fx'
 import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
@@ -423,6 +424,7 @@ function failureCode(error: unknown): CheckoutCode {
   // Before the reconciliation refusal: both are kinds of it.
   if (error instanceof SalesInvoiceExtraNotMappedError) return error.which === 'shipping' ? 'invoice_shipping_account_missing' : 'invoice_discount_account_missing'
   if (error instanceof SalesInvoiceReverseChargeSwapNotSetError) return 'invoice_reverse_charge_type_missing'
+  if (error instanceof RetiredTaxCodeInPayloadError) return 'invoice_tax_code_missing'
   if (error instanceof SalesInvoiceDoesNotReconcileError || error instanceof SalesInvoiceNotQueuedError) return 'invoice_not_queued'
   return 'completion_failed'
 }
@@ -441,7 +443,7 @@ const FLAGGED_AT_ONCE: readonly string[] = [
   // No try heals a setting that is not there; a stale Xero tax-rate list can heal, so that one is left to the recovery job.
   'invoice_vat_account_missing', 'invoice_fee_account_missing', 'invoice_rounding_account_missing', 'invoice_shipping_account_missing',
   'invoice_discount_account_missing', 'invoice_reverse_charge_type_missing', 'invoice_rate_scheme_incomplete', 'invoice_connector_unsupported',
-  'invoice_fee_taxed_outside_scheme',
+  'invoice_fee_taxed_outside_scheme', 'invoice_tax_code_missing',
 ] satisfies CheckoutCode[]
 
 /**

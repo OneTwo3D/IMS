@@ -1351,7 +1351,7 @@ export function XeroClient({ settings: init, connected: initConnected, tenantNam
                                   {retryingId === log.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCcw className="h-3 w-3" />}
                                 </Button>
                                 {log.canBuildAgain && (
-                                  <BuildInvoiceAgainControl syncLogId={log.id} attemptRevision={log.attemptRevision ?? 0} onDone={(message) => { setRetryMsg(message); router.refresh() }} />
+                                  <BuildInvoiceAgainControl syncLogId={log.id} attemptRevision={log.attemptRevision ?? 0} disabled={retryingId === log.id || reconcilingId === log.id} onDone={(message) => { setRetryMsg(message); router.refresh() }} />
                                 )}
                                 {/*
                                   o3d-0m56: the way out of a payment that reached the ledger but lost

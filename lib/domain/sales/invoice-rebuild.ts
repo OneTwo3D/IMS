@@ -1,5 +1,5 @@
 /**
- * BUILD THE SALES INVOICE OF AN ORDER MADE HERE AGAIN, after the setting that stopped it was put right. The retry on /sync re-sends the stored document; this builds a
+ * BUILD THE SALES INVOICE OF A WEBSHOP ORDER AGAIN, after the setting that stopped it was put right. The retry on /sync re-sends the stored document; this builds a
  * new one from the order. WHETHER it may is one function (invoice-rebuild-rule.ts).
  *
  * One transaction: the order row lock, then the order's sales-invoice rows locked and read again, the rows that could still send retired by compare-and-set (a worker
@@ -19,6 +19,7 @@ import { assertNoPendingDeletion, PendingDocumentDeletionError } from '@/lib/dom
 import { UNCLAIMED_ATTEMPT_REVISION } from '@/lib/domain/accounting/sync-log-attempt'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { invoiceNumberOfPayload, invoiceRebuildRefusal } from '@/lib/domain/sales/invoice-rebuild-rule'
+import { ORDER_TX_OPTIONS } from '@/lib/domain/sales/order-creation'
 import { recomputeSalesOrderInvoicingState } from '@/lib/domain/sales/invoicing-state-sites'
 import { SalesInvoiceDoesNotReconcileError, SalesInvoiceNotQueuedError } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import { queueSalesInvoiceForOrder } from '@/lib/domain/sales/sales-invoice-queue'
@@ -38,7 +39,6 @@ export const INVOICE_REBUILD_ORDER_SELECT = {
   euVatRegimeStampedAt: true,
   paidAt: true,
   shoppingLinks: { select: { connector: true, handLinked: true } },
-  cartCheckout: { select: { id: true } },
 } as const satisfies Prisma.SalesOrderSelect
 
 export const INVOICE_REBUILD_ROWS_WHERE = (orderIds: string[]): Prisma.AccountingSyncLogWhereInput =>
@@ -51,7 +51,7 @@ export type InvoiceRebuildResult = { ok: true; syncLogId: string; invoiceNumber:
 export async function rebuildOrderInvoice(input: {
   orderId: string
   /** The FAILED row the person pressed the button on, at the attempt they were shown. */
-  clicked?: { syncLogId: string; attemptRevision: number }
+  clicked: { syncLogId: string; attemptRevision: number }
   userId: string | null
 }): Promise<InvoiceRebuildResult> {
   const { orderId } = input
@@ -89,7 +89,8 @@ export async function rebuildOrderInvoice(input: {
         client: tx as unknown as typeof db,
         enqueueInTx: true,
         rebuild: {
-          keySuffix: `again:${rows.length}`,
+          // The replaced row's id, never a count of rows: retention removes old ones, and a row id is not used twice.
+          keySuffix: `again:${input.clicked.syncLogId}`,
           invoiceNumber: invoiceNumberOfPayload(original?.payload),
           date: typeof originalDate === 'string' ? originalDate : order.paidAt ? businessDateYmd(order.paidAt) : null,
         },
@@ -112,7 +113,7 @@ export async function rebuildOrderInvoice(input: {
         metadata: { newSyncLogId: queued.id, replacedSyncLogIds: replaced.map((row) => row.id) },
       })
       return { ok: true as const, syncLogId: queued.id, invoiceNumber }
-    })
+    }, ORDER_TX_OPTIONS)
   } catch (error) {
     // A setting that is still wrong refuses the build with the same staff sentence as at queueing, and the transaction takes the retirement back with it.
     if (error instanceof InvoiceRebuildRefused || error instanceof SalesInvoiceNotQueuedError || error instanceof SalesInvoiceDoesNotReconcileError) return { ok: false, error: error.message }
