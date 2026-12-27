@@ -24,7 +24,7 @@ import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
 import type { ReturnCaseAction } from '@/lib/domain/returns/access'
-import { ROUTE_TEXT, approvalFormLines, approvalPayload } from '@/lib/domain/returns/approval-form'
+import { ROUTE_TEXT, approvalFormLines, approvalPayload, type ApprovalChoice } from '@/lib/domain/returns/approval-form'
 import type { ReturnCaseDetail } from '@/lib/domain/returns/detail'
 import type { CaseGoodsIn } from '@/lib/domain/returns/goods-in-view'
 import { KIND_LABELS, SOURCE_LABELS, STAGE_LABELS, nextStepLine, stageLabel } from '@/lib/domain/returns/next-step'
@@ -107,9 +107,9 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
   const problem = (where: string) => failure?.where === where && <p role="alert" className="text-sm text-destructive">{failure.text}</p>
 
   // What is typed for approval. A line starts at what was asked, or at the most that can be approved.
-  const [approval, setApproval] = useState<Record<string, { qty?: string; route?: 'CANCEL' | 'RETURN' | '' }>>({})
+  const [approval, setApproval] = useState<Record<string, { qty?: string; route?: ApprovalChoice; cancelQty?: string }>>({})
   const lines = approvalFormLines(view.items, view.approval, approval)
-  const setLine = (id: string, patch: { qty?: string; route?: 'CANCEL' | 'RETURN' | '' }) => {
+  const setLine = (id: string, patch: { qty?: string; route?: ApprovalChoice; cancelQty?: string }) => {
     // A refusal is about what was entered before: it goes away once that changes.
     setFailure((previous) => (previous?.where === 'approve' ? null : previous))
     setApproval((previous) => ({ ...previous, [id]: { ...previous[id], ...patch } }))
@@ -253,7 +253,7 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
         <Card>
           <CardHeader><CardTitle>Approve</CardTitle></CardHeader>
           <CardContent className="space-y-3">
-            {lines.map(({ item, max, maxCancel, maxReturn, choice, route, qty, note }) => (
+            {lines.map(({ item, max, maxCancel, maxReturn, choice, route, qty, cancelQty, note }) => (
               <div key={item.caseLineId} className="space-y-1">
                 <div className="grid items-end gap-2 sm:grid-cols-[1fr_8rem_16rem]">
                   <p className="min-w-0 break-words text-sm">{item.description} (asked {item.asked}, at most {max})</p>
@@ -264,17 +264,23 @@ export function CaseClient({ view, actions, goods, mayAdjustStock }: { view: Ret
                   {choice ? (
                     <div>
                       <Label htmlFor={`route-${item.caseLineId}`} className="text-xs">What happens</Label>
-                      <Select id={`route-${item.caseLineId}`} aria-label={`What happens: ${item.description}`} value={route} onChange={(event) => setLine(item.caseLineId, { route: event.target.value as 'CANCEL' | 'RETURN' | '' })}>
+                      <Select id={`route-${item.caseLineId}`} aria-label={`What happens: ${item.description}`} value={route} onChange={(event) => setLine(item.caseLineId, { route: event.target.value as ApprovalChoice })}>
                         <option value="">Choose</option>
                         <option value="CANCEL">Do not send ({maxCancel} possible)</option>
                         <option value="RETURN">Comes back ({maxReturn} possible)</option>
+                        <option value="SPLIT">Some of each</option>
                       </Select>
                     </div>
-                  ) : <p className="text-sm">{route ? ROUTE_TEXT[route] : ''}</p>}
+                  ) : <p className="text-sm">{route && route !== 'SPLIT' ? ROUTE_TEXT[route] : ''}</p>}
                 </div>
                 {note && <p className="text-sm font-medium">{note}</p>}
                 {item.unreadable && <p className="text-sm text-destructive">The stock records of this line cannot be read, so it cannot be approved here.</p>}
-                {choice && <p className="text-xs text-muted-foreground">One case cannot split a line between &quot;do not send&quot; and &quot;comes back&quot;. Put the rest in a second case.</p>}
+                {choice && route === 'SPLIT' && (
+                  <div className="w-64">
+                    <Label htmlFor={`cancel-${item.caseLineId}`} className="text-xs">Of these, how many are not to be sent (the rest come back)</Label>
+                    <Input id={`cancel-${item.caseLineId}`} aria-label={`Quantity not to send: ${item.description}`} inputMode="numeric" value={cancelQty} onChange={(event) => setLine(item.caseLineId, { cancelQty: event.target.value })} />
+                  </div>
+                )}
               </div>
             ))}
             {problem('approve')}

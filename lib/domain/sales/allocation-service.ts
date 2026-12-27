@@ -3534,7 +3534,7 @@ export function subtractShippedLayers(pinned: CostLayerSnapshotEntry[], shipped:
 /** The columns {@link isInvoiceGoneDeferral} and {@link assessNoRefundClose} read, selected together. */
 export const NO_REFUND_CLOSE_ORDER_SELECT = {
   status: true, archived: true, refundStatus: true, orderNumber: true, externalOrderNumber: true, noRefundClosedAt: true,
-  withdrawalHoldAt: true, withdrawalApprovedAt: true,
+  withdrawalHoldAt: true, withdrawalApprovedAt: true, returnHoldAt: true,
   wmsOrderPush: {
     select: {
       id: true, state: true, externalOrderId: true, dispatchedCallFloor: true, pushedAt: true, despatchSettledAt: true, sentLineSkus: true,
@@ -3649,7 +3649,7 @@ export async function wmsSentScopeDespatched(
 /** The facts {@link assessNoRefundClose} judges, from a row read with {@link NO_REFUND_CLOSE_ORDER_SELECT} (and, for a warehouse link, {@link wmsSentScopeDespatched}). */
 export function noRefundCloseFacts(order: {
   status: string; archived: boolean; refundStatus: string
-  withdrawalHoldAt: Date | null; withdrawalApprovedAt: Date | null
+  withdrawalHoldAt: Date | null; withdrawalApprovedAt: Date | null; returnHoldAt: Date | null
   accountingInvoiceId: string | null; revenueDeferralBasis: string | null; revenueDeferredDate: Date | null
   revenueDeferralUnwindOwedAt: Date | null; revenueDeferralUnwoundAmount: unknown; revenueDeferralUnwindInvoiceId: string | null
   shipments: ReadonlyArray<{ status: string; shipmentJournalDate: Date | null }>
@@ -3666,6 +3666,7 @@ export function noRefundCloseFacts(order: {
     refundStatus: order.refundStatus,
     // Approval keeps the hold marker when its cancellation is refused (a parcel has left): only an undecided request refuses.
     withdrawalUndecided: order.withdrawalHoldAt !== null && order.withdrawalApprovedAt === null,
+    returnCaseHold: order.returnHoldAt !== null,
     invoiceGone: isInvoiceGoneDeferral(order),
     shipments: order.shipments,
     wmsLink: link

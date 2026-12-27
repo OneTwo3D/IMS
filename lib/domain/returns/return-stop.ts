@@ -12,7 +12,7 @@ import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { coverOf, orderRoom, ORDER_ROOM_SELECT } from '@/lib/domain/returns/case-cover'
 import { readOrderLineUnits } from '@/lib/domain/returns/availability'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
-import { restageReturnCase, type DerivedStage } from '@/lib/domain/returns/stage'
+import { restageReturnCase, unstoppedQty, type DerivedStage } from '@/lib/domain/returns/stage'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 
 type Tx = Prisma.TransactionClient
@@ -127,16 +127,22 @@ export async function confirmStopped(
     const lines = (named ? all.filter((line) => named.includes(line.id)) : all).map((line) => {
       const approved = toDecimal(line.approvedQty ?? 0)
       const asked = input.lines?.find((each) => each.caseLineId === line.id)
-      if (!asked) return { ...line, stopped: approved, confirmed: approved }
       const refunded = line.refundLines.reduce((sum, row) => sum.add(toDecimal(row.qty ?? 0)), coverOf(line.returnCase.order.refunds)
         .filter((part) => part.caseLineId === line.id).reduce((sum, part) => sum.add(toDecimal(part.qty)), toDecimal(0)))
       const settled = refunded.gt(line.stoppedQty) ? refunded : toDecimal(line.stoppedQty)
-      if (!approved.sub(settled).equals(asked.shown)) throw new ReturnCaseError('not_stoppable', CHANGED_SINCE_LOADED)
-      if (!Number.isInteger(asked.units) || asked.units <= 0 || toDecimal(asked.units).gt(approved.sub(settled))) {
-        throw new ReturnCaseError('not_stoppable', `enter how many will not be sent, from 1 to ${approved.sub(settled).toFixed()}`)
+      // What the page shows: never more than the order line still has (stage.ts).
+      const waiting = unstoppedQty({
+        route: 'CANCEL', approvedQty: approved, stoppedQty: toDecimal(line.stoppedQty), refundedQty: refunded,
+        unitsLeft: line.componentProductId === null ? orderRoom(line.returnCase.order).units(line.salesOrderLineId) : undefined,
+      })
+      // Only what is confirmed is stored: should the order line get room again, the rest asks for its own confirmation.
+      if (!asked) return { ...line, stopped: settled.add(waiting), confirmed: waiting }
+      if (!waiting.equals(asked.shown)) throw new ReturnCaseError('not_stoppable', CHANGED_SINCE_LOADED)
+      if (!Number.isInteger(asked.units) || asked.units <= 0 || toDecimal(asked.units).gt(waiting)) {
+        throw new ReturnCaseError('not_stoppable', `enter how many will not be sent, from 1 to ${waiting.toFixed()}`)
       }
       return { ...line, stopped: settled.add(asked.units), confirmed: toDecimal(asked.units) }
-    })
+    }).filter((line) => line.confirmed.gt(0))
     if (lines.length === 0) throw new ReturnCaseError('not_stoppable', 'this case has no units waiting to be stopped')
 
     // Units that have already left cannot be stopped: the dispatch turns them into units that come back.

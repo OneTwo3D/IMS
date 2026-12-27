@@ -32,13 +32,15 @@ type HoldFacts = {
   decidedAt: Date | null
   rejectedAt: Date | null
   withdrawnAt: Date | null
-  order: { status: SalesOrderStatus } & OrderRoomRow
+  order: { status: SalesOrderStatus; noRefundClosedAt: Date | null } & OrderRoomRow
   lines: ReadonlyArray<{ id: string; salesOrderLineId: string; componentProductId: string | null; route: string | null; approvedQty: Prisma.Decimal | null; refundLines: ReadonlyArray<{ qty: Prisma.Decimal | null }> }>
 }
 
 /** True while the case has units of goods that are not to be sent and that no refund has taken off the order. */
 function needsHold(row: HoldFacts, neverShips: ReadonlySet<string>): boolean {
   if (row.decidedAt === null || row.rejectedAt !== null || row.withdrawnAt !== null || row.order.status === 'CANCELLED') return false
+  // Closed without a refund: nothing of the order ships any more, so nothing is left to hold back.
+  if (row.order.noRefundClosedAt !== null) return false
   const room = orderRoom(row.order)
   const cover = coverOf(row.order.refunds)
   return row.lines.some((line) => {

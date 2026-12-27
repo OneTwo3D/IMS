@@ -1120,8 +1120,9 @@ export async function syncWcRefund(
     // on the case (lib/domain/sales/shop-refund-case-link.ts). Every other order falls through to what follows, unchanged.
     // (A client without a settings table is a test double of the older import: there is no switch to be on.)
     if (!dependencies.separateFromCase && client.setting && await readReturnCasesEnabled(client as typeof db)) {
+      const statedAmount = String(wcRefund.amount ?? '').trim()
       const forCase = await importCaseShopRefund(client as typeof db, {
-        orderId: so.id, wcRefundId: wcRefund.id, amount: wcAmount, storeCredit: storeCreditAttemptOf(wcRefund) !== null, dateCreated: wcRefund.date_created,
+        orderId: so.id, wcRefundId: wcRefund.id, amount: wcAmount, amountMissing: statedAmount === '' || !Number.isFinite(Number(statedAmount)), storeCredit: storeCreditAttemptOf(wcRefund) !== null, dateCreated: wcRefund.date_created,
         ...(dependencies.queueSettledRefund ? { queue: dependencies.queueSettledRefund } : {}),
         park: (tx, message) => writeRefundParkTx(tx, { soId: so.id, externalId: String(wcRefund.id), status: 'QUARANTINED', errorMessage: message, payload: wcRefund }),
       })

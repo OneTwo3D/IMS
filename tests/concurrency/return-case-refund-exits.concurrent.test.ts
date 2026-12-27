@@ -104,8 +104,9 @@ test('two claims on one line, one shop refund over both: each is covered for its
 test('an agreed amount that no longer fits ends the case, and the history says so', { skip }, async () => {
   await withCaseRefunds(one, async (w) => {
     await w.batch()
-    const goodwill = await w.open('CANCEL', 1, { amounts: [{ kind: 'GOODWILL', agreedNet: 5 }] })
+    const goodwill = await w.open('CANCEL', 1)
     const rest = await w.open('CANCEL', 4)
+    await w.stated(goodwill, 5)
     const first = await w.request(rest); await w.post(); await pay(rest, first.refundId); await w.post()
     const second = await w.request(goodwill); await w.post(); await pay(goodwill, second.refundId); await w.post()
     assert.equal((await theCase(w, goodwill)).stage, 'CLOSED')
@@ -115,9 +116,10 @@ test('an agreed amount that no longer fits ends the case, and the history says s
   // The money runs out by another case's refund, without the case being touched itself.
   await withCaseRefunds(one, async (w) => {
     await w.batch()
-    const amountOnly = await w.open('CANCEL', 0, { amounts: [{ kind: 'GOODWILL', agreedNet: 5 }] })
+    const amountOnly = await w.open('CANCEL', 0, { amounts: [{ kind: 'GOODWILL', agreedNet: 0.01 }] })
     assert.equal((await theCase(w, amountOnly)).stage, 'REFUND_DUE')
     const all = await w.open('CANCEL', 5)
+    await w.stated(amountOnly, 5)
     const made = await w.request(all); await w.post(); await pay(all, made.refundId)
     assert.equal((await theCase(w, amountOnly)).stage, 'CLOSED')
     assert.ok((await history(w, amountOnly)).includes('nothing_left_to_refund'))

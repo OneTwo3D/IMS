@@ -16,6 +16,8 @@ export type OpenShopQuestion = {
   /** What the shop paid, VAT included, order currency, as it said it; null when the row does not carry it. */
   amount: string | null
   storeCredit: boolean
+  /** Sync > Exceptions has put the row back to be read again: still unanswered, and not to be answered until it is read. */
+  retrying: boolean
 }
 
 /**
@@ -31,12 +33,14 @@ export async function readOpenShopQuestions(
   const parks = await client.shoppingSyncLog.findMany({
     where: { ...activeRefundParkWhere(), status: { in: opts.includeRetrying ? ['QUARANTINED', 'PENDING'] : ['QUARANTINED'] }, entityId: { in: [...orderIds] }, errorMessage: { contains: CASE_PARK_MARK } },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-    select: { id: true, entityId: true, externalId: true, payload: true, errorMessage: true },
+    select: { id: true, entityId: true, externalId: true, payload: true, errorMessage: true, status: true },
   })
   return parks.flatMap((park) => {
     if (!park.entityId || !park.externalId) return []
     const stated = (park.payload as { amount?: unknown } | null)?.amount
     const amount = (typeof stated === 'string' || typeof stated === 'number') && String(stated).trim() !== '' && Number.isFinite(Number(stated)) ? String(stated).trim() : null
-    return [{ id: park.id, orderId: park.entityId, wcRefundId: park.externalId, amount, storeCredit: park.errorMessage?.includes(STORE_CREDIT_PARK_MARK) === true }]
+    // A refund of nothing is no question and holds nothing up.
+    if (amount !== null && Number(amount) === 0) return []
+    return [{ id: park.id, orderId: park.entityId, wcRefundId: park.externalId, amount, storeCredit: park.errorMessage?.includes(STORE_CREDIT_PARK_MARK) === true, retrying: park.status === 'PENDING' }]
   })
 }

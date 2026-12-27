@@ -44,7 +44,8 @@ const threeBack = async (w: CaseRefundWorld) => {
 test('a withdrawn request gives another case what it had lost', { skip }, async () => {
   await withCaseRefunds(one, async (w) => {
     const b = await threeBack(w)
-    const a = await w.open('CANCEL', 2, goodwill(30))
+    const a = await w.open('CANCEL', 2)
+    await w.stated(a, 30)
     const made = await w.request(a)
     await w.post()
     assert.equal((await theCase(w, b)).stage, 'CLOSED')
@@ -61,7 +62,8 @@ test('a short payment gives another case what it had lost', { skip }, async () =
     await w.ship([3])
     await w.batch()
     const a = await w.open('CANCEL', 2, goodwill(30))
-    const b = await w.open('CANCEL', 0, goodwill(5))
+    const b = await w.open('CANCEL', 0, goodwill(0.01))
+    await w.stated(b, 5)
     const made = await w.request(a)
     await w.post()
     assert.equal((await theCase(w, b)).stage, 'CLOSED')
@@ -128,8 +130,9 @@ test('units another approved case does not want sent count as not to be sent, in
   for (const first of ['A', 'B'] as const) {
     await withCaseRefunds(one, async (w) => {
       await w.batch()
-      const a = await w.open('CANCEL', 2, goodwill(30))
+      const a = await w.open('CANCEL', 2)
       const b = await w.open('CANCEL', 3)
+      await w.stated(a, 30)
       // Nothing confirmed yet, and no warehouse system: the request confirms both cases' units itself.
       await w.db.returnCaseLine.updateMany({ where: { caseId: { in: [a, b] } }, data: { stoppedQty: 0 } })
       for (const caseId of first === 'A' ? [a, b] : [b, a]) {
@@ -150,8 +153,9 @@ test('with a warehouse system, another case\'s units count only once their stop 
     await w.batch()
     const connection = await w.db.wmsConnection.create({ data: { connector: 'mintsoft', label: `stop-${randomUUID()}`, active: true } })
     try {
-    const a = await w.open('CANCEL', 2, goodwill(30))
+    const a = await w.open('CANCEL', 2)
     const b = await w.open('CANCEL', 3)
+    await w.stated(a, 30)
     const stopped = async (caseId: string) => (await import('@/lib/domain/returns/return-stop')).confirmStopped({ caseId, actorId: null }, new Date(), w.db)
     await stopped(a)
     assert.match((await propose(w, a)).warning ?? '', /still to be confirmed as stopped/)
@@ -176,8 +180,9 @@ test('with a warehouse system, another case\'s units count only once their stop 
 test('a case cannot be withdrawn once another has refunded the whole order with its units counted as not sent', { skip }, async () => {
   await withCaseRefunds(one, async (w) => {
     await w.batch()
-    const a = await w.open('CANCEL', 2, goodwill(30))
+    const a = await w.open('CANCEL', 2)
     const b = await w.open('CANCEL', 3)
+    await w.stated(a, 30)
     await w.request(a)
     await w.post()
     await assert.rejects(() => endCase(w, b), /refunded in full/)
