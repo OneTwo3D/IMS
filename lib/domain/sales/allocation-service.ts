@@ -3479,12 +3479,13 @@ export async function cancelSalesOrderFulfillmentState(
     const orderLabel = orderRow?.orderNumber ?? orderRow?.externalOrderNumber ?? input.orderId
     // What refunds before the cancel (or settled outside IMS) already credited is said, so nobody credits the whole invoice on top.
     const credit = await readCancelledInvoiceCredit(tx, input.orderId)
-    const taskText = credit.recorded.length + credit.settled.length > 0 && credit.left > 0
-      ? partlyCreditedTaskText(credit)
-      : cancelledWithPostedInvoiceTaskText(postedInvoiceAtCancel, orderLabel)
+    const somethingCredited = credit.recorded.length + credit.settled.length > 0
+    // Null: everything is already credited, so there is nothing to ask anybody to credit.
+    const taskText = !somethingCredited ? cancelledWithPostedInvoiceTaskText(postedInvoiceAtCancel, orderLabel)
+      : credit.left > 0 || credit.unknown ? partlyCreditedTaskText(credit) : null
     // A DURABLE task on the order, not just an activity row: a cancelled order drops out of the standing invariants, so nothing else would
     // ever say that a receivable is still open. One task per (order, invoice): a repeated cancel does not raise a second.
-    await raiseWmsOperatorTask(tx, {
+    if (taskText !== null) await raiseWmsOperatorTask(tx, {
       connector: postedInvoiceAtCancel.connector,
       orderId: input.orderId,
       externalOrderId: postedInvoiceAtCancel.id,
@@ -3493,7 +3494,7 @@ export async function cancelSalesOrderFulfillmentState(
       dedupeBasis: `cancelled-posted-invoice:${input.orderId}:${postedInvoiceAtCancel.id}`,
       payload: { orderNumber: orderRow?.orderNumber ?? null, externalOrderNumber: postedInvoiceAtCancel.id },
     })
-    await tx.activityLog.create({
+    if (taskText !== null) await tx.activityLog.create({
       data: withScannerActivity({
         entityType: 'SALES_ORDER',
         entityId: input.orderId,

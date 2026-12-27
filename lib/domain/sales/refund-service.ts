@@ -39,7 +39,7 @@ import { unstampedOrderIsScheme } from '@/lib/domain/sales/eu-vat-scheme-evidenc
 import { readPaidUnits } from '@/lib/domain/returns/case-paid-units'
 import { manualRefundStatusRefusal } from '@/lib/domain/sales/refund-status-rule'
 import { findPostedSalesInvoiceSync } from '@/lib/domain/accounting/cancel-order-invoice-sync'
-import { CANCELLED_ORDER_CREDIT_NOTES_OFF_REFUSAL, CANCELLED_ORDER_NO_INVOICE_REFUSAL, CANCELLED_ORDER_PARK_GONE_REFUSAL, findOrderUnfinishedCancelledRefund, unfinishedRefundBlocksRecordingMessage, CANCELLED_ORDER_REFUND_REFUSAL, findUnfinishedCancelledRefund, settleCancelledInvoiceTask, unfinishedCancelledRefundMessage } from '@/lib/domain/sales/cancelled-order-refund'
+import { CANCELLED_ORDER_CREDIT_NOTES_OFF_REFUSAL, CANCELLED_ORDER_NO_INVOICE_REFUSAL, CANCELLED_ORDER_PARK_GONE_REFUSAL, findOrderUnfinishedCancelledRefund, overCreditRefusal, unfinishedRefundBlocksRecordingMessage, CANCELLED_ORDER_REFUND_REFUSAL, findUnfinishedCancelledRefund, settleCancelledInvoiceTask, unfinishedCancelledRefundMessage } from '@/lib/domain/sales/cancelled-order-refund'
 import { priorRefundedTax } from '@/lib/domain/sales/refund-182-prior-tax'
 import { addMoney, currencyMinorUnits, multiplyMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { parseLateCostShares } from '@/lib/domain/accounting/group-b-late-cost-transit'
@@ -6036,6 +6036,8 @@ export async function createSalesOrderRefund(
       if (!park) return { error: CANCELLED_ORDER_PARK_GONE_REFUSAL, quarantine: true as const, cancelledOrder: true as const } as const
       const unfinished = await findOrderUnfinishedCancelledRefund(tx, input.orderId, so)
       if (unfinished) return { error: unfinishedRefundBlocksRecordingMessage(unfinished), quarantine: true as const, cancelledOrder: true as const } as const
+      const overCredit = input.statedGrossForeign == null ? null : await overCreditRefusal(tx, input.orderId, Number(input.statedGrossForeign))
+      if (overCredit) return { error: overCredit, quarantine: true as const, cancelledOrder: true as const } as const
     }
 
     // -----------------------------------------------------------------------

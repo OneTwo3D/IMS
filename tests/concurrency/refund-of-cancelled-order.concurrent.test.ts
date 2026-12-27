@@ -952,3 +952,95 @@ for (const legacy of [false, true]) {
     })
   })
 }
+
+/** A held fee repayment (a refund parity hold), as the import words it: it refunds no goods and names the first refund's credit note. */
+async function feeRepaymentPark(w: World, amount: string) {
+  const { feeRepaymentHold } = await import('@/lib/domain/sales/refund-cn-parity')
+  const externalId = String(nextExternalId++)
+  const errorMessage = feeRepaymentHold({
+    refundId: externalId, amount, currency: 'GBP',
+    breakdown: { goods: 0, otherFees: 0, markedFees: 0, feeGrossMinor: 0 } as never,
+    earlier: [{ label: 'the first refund', carriedMarkedFee: true, owedMinor: Math.round(Number(amount) * 100) }] as never,
+  })!
+  return w.db.shoppingSyncLog.create({
+    data: { connector: 'woocommerce', direction: 'FROM_CONNECTOR', status: 'QUARANTINED', entityType: 'SalesOrder', entityId: w.s.orderId, externalId, recordKind: 'WC_REFUND_PARK', errorMessage, payload: { amount }, syncedAt: new Date() },
+    select: { id: true },
+  })
+}
+const namedCreditNote = (w: World, number: string, total: number | null, facts: { status?: string; currency?: string } = {}) => xeroCreditNotes.set(number, { total, reference: w.externalOrderId, ...facts })
+const creditNoteOf = async (w: World) => (await w.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: w.s.orderId } })).creditNoteNumber!
+
+test('a held fee repayment on a cancelled order is settled with the first refund\'s credit note, which must still be posted and in the order\'s currency', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const shop = await priced(w, PLAIN, 4)
+    await w.cancelByShop()
+    await shop.deliver()
+    assert.equal((await record(w, shop, (await rowOf(w, shop)).id)).success, true)
+    const number = await creditNoteOf(w)
+    const park = await feeRepaymentPark(w, '5.00')
+    namedCreditNote(w, number, 40, { status: 'DRAFT' })
+    assert.equal((await settle(park.id, number)).success, false, 'a draft')
+    namedCreditNote(w, number, 40, { currency: 'EUR' })
+    assert.equal((await settle(park.id, number)).success, false, 'another currency')
+    namedCreditNote(w, number, 40)
+    const settled = await settle(park.id, number)
+    say(t, 'settled', settled)
+    assert.equal(settled.success, true, JSON.stringify(settled))
+  })
+})
+
+for (const total of [40, 30]) {
+  test(`a credit note named for a 20.00 refund counts at its total of ${total}.00: the task says what is left, and Record manually credits no more than that`, { skip, timeout: 300_000 }, async (t) => {
+    await withOrder({ invoicePosted: true }, async (w) => {
+      const a = await priced(w, PLAIN, 2)
+      const b = await priced(w, PLAIN, 2)
+      await w.cancelByShop()
+      await a.deliver()
+      await b.deliver()
+      namedCreditNote(w, 'CN-ALL', total)
+      assert.equal((await settle((await rowOf(w, a)).id, 'CN-ALL')).success, true)
+      const [open] = await task(w)
+      say(t, 'task', open)
+      if (total === 40) assert.equal(open!.status, 'DONE')
+      else assert.match(open!.queryText, /Still to credit: 10\.00 GBP including VAT/)
+      const second = (await rowOf(w, b)).id
+      const refused = await record(w, b, second)
+      say(t, 'record', refused)
+      assert.equal(refused.success, false)
+      assert.match((refused as { error: string }).error, new RegExp(`Only ${(40 - total).toFixed(2)} GBP of this order's invoice is left to credit`))
+      assert.deepEqual(await creditedOnce(w), { refunds: 0, credited: 0 })
+      // The way out, where the note covers this refund too.
+      if (total === 40) assert.equal((await settle(second, 'CN-ALL')).success, true)
+    })
+  })
+}
+
+for (const total of [20, null]) {
+  test(`a repayment settled with IMS's own credit note (total ${total ?? 'not stated'}) does not count that note twice at the cancel`, { skip, timeout: 300_000 }, async (t) => {
+    await withOrder({ invoicePosted: true }, async (w) => {
+      const shop = await priced(w, PLAIN, 2)
+      assert.equal((await shop.deliver()).outcome, 'applied')
+      const number = await creditNoteOf(w)
+      const park = await feeRepaymentPark(w, '5.00')
+      namedCreditNote(w, number, total)
+      assert.equal((await settle(park.id, number)).success, true)
+      await w.cancelByShop()
+      const [open] = await task(w)
+      say(t, 'task', open)
+      assert.match(open!.queryText, /Still to credit: 20\.00 GBP including VAT/)
+    })
+  })
+}
+
+test('a cancel after everything is already credited raises no task to credit the invoice', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const park = await feeRepaymentPark(w, '5.00')
+    namedCreditNote(w, 'CN-WHOLE', 40)
+    assert.equal((await settle(park.id, 'CN-WHOLE')).success, true)
+    await w.cancelByShop()
+    const tasks = await task(w)
+    say(t, 'tasks', tasks)
+    assert.deepEqual(tasks, [])
+    assert.equal(await w.db.activityLog.count({ where: { entityId: w.s.orderId, action: 'cancelled_with_posted_invoice' } }), 0)
+  })
+})

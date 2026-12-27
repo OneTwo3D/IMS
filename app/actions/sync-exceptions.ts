@@ -5828,13 +5828,13 @@ export async function acknowledgeRefundParkSettledOutsideIms(parkId: string, rea
       }
       const orderCancelled = order?.status === 'CANCELLED'
       if (orderCancelled && number !== '') {
-        const refusal = await settledCreditNoteRefusal(tx, { orderId: park.entityId!, parkId: park.id, creditNoteNumber: number, creditNote: verified, parkedGross: readParkedRefundGross(park.payload) })
+        const refusal = await settledCreditNoteRefusal(tx, { orderId: park.entityId!, parkId: park.id, creditNoteNumber: number, creditNote: verified, parkedGross: readParkedRefundGross(park.payload), parityHold: parity })
         if (refusal) return refusal
       }
       // Compare-and-set on the hold still standing as it was read: a Retry or another acknowledgement in between wins, and this one changes nothing.
       const updated = await tx.shoppingSyncLog.updateMany({
         where: { id: park.id, status: 'QUARANTINED', errorMessage: park.errorMessage },
-        data: { status: 'SYNCED', errorMessage: note, syncedAt: new Date(), ...(number !== '' ? { payload: parkPayloadWithSettlement(park.payload, number) } : {}) },
+        data: { status: 'SYNCED', errorMessage: note, syncedAt: new Date(), ...(number !== '' ? { payload: parkPayloadWithSettlement(park.payload, number, verified?.total ?? null) } : {}) },
       })
       if (updated.count !== 1) return false
       // The "credit this invoice" task must not go on asking for what this credit note already covers.
