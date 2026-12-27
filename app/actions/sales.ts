@@ -144,6 +144,8 @@ import { toIsoCountryCode } from '@/lib/countries'
 import { loadExportOrderZeroRate, salesOrderDestinationCountry } from '@/lib/tax/export-order-zero-rate'
 import { decideManualShippingRate } from '@/lib/tax/manual-order-shipping-rate'
 import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
+import { treatImportedOrderUpdate } from '@/lib/domain/sales/imported-order-invoice-treatment'
+import type { TreatablePayload } from '@/lib/domain/accounting/eu-vat-treatment'
 import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, takesExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
 import {
   buildChargebackRefundLines,
@@ -170,7 +172,7 @@ import { matchContinuedOrderLines } from '@/lib/domain/sales/order-edit-lines'
 import { draftLinesKeptForEndedCases, returnCaseOrderEditRefusal } from '@/lib/domain/returns/order-edit-guard'
 import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
-import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
+import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceExtraNotMappedError, SalesInvoiceDiscountSplitError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceReverseChargeSwapNotSetError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceEuTreatmentError, reverseChargeSwapMissing, assertInvoiceQueuedOrNotOwed, invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import {
   INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE,
   STORED_INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE,
@@ -2183,6 +2185,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
     if (e instanceof SalesInvoiceDiscountSplitTaxCodeError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
     if (e instanceof SalesInvoiceExtraWithoutTaxCodeError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
     if (e instanceof SalesInvoicePostedCodesAmbiguousError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
+    if (e instanceof SalesInvoiceEuTreatmentError) return { success: false, error: `The edit was refused, so nothing was changed: ${e.message}` }
     if (e instanceof SalesInvoiceDoesNotReconcileError || e instanceof SalesInvoiceNotQueuedError) return { success: false, error: `The edit would leave the order's invoice out of step with its total, so nothing was changed: ${e.message}` }
     await logActivity({
       entityType: 'SALES_ORDER',
@@ -2390,6 +2393,7 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
       discountAmount: true,
       discountTaxSplit: true,
       totalForeign: true,
+      taxForeign: true,
       // Accepted on the WooCommerce rounding allowance: every invoice built for it must total the order (plus its store credit, which the document states in full).
       ledgerTotalPinned: true,
       storeCreditForeign: true,
@@ -2415,6 +2419,7 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
           taxForeign: true,
           productId: true,
           taxRateId: true,
+          wclcFeeKind: true,
           taxRate: {
             select: {
               accountingTaxType: true,
@@ -2645,6 +2650,11 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
       : roundToOrderTotal ? { orderTotal: Number(so.totalForeign) } : {}),
   }
 
+  // AN UPDATE OF AN IMPORTED ORDER'S INVOICE KEEPS ITS EU VAT TREATMENT (lib/domain/sales/imported-order-invoice-treatment.ts). A refusal is thrown below, only where the update really is queued.
+  const euUpdate = options?.updateInTx && so.accountingInvoiceId && settings.connector === 'xero'
+    ? await treatImportedOrderUpdate(reader, { accountingInvoiceId: so.accountingInvoiceId, payload: payload as unknown as TreatablePayload, order: so, feeAccount: settings.euFeeAccount, roundingAccount: settings.roundingDifferenceAccount })
+    : null
+
   const sentCodes = [...new Set([...payload.lines.map((l) => l.taxType), payload.shippingTaxType, payload.discountTaxType, ...(payload.discountParts ?? []).map((part) => part.taxType)].filter((c): c is string => typeof c === 'string' && c.trim() !== '' && !isNoTaxType(c)))]
   const codeRates = sentCodes.length ? await reader.taxRate.findMany({ where: { accountingTaxType: { in: sentCodes }, active: true }, select: { accountingTaxType: true, rate: true } }) : []
   const rateOfSentCode = (code: string | null | undefined): number | null => {
@@ -2661,7 +2671,8 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
   const droppedExtra = droppedExtraMapping(payload)
   if (droppedExtra === 'shipping') throw new SalesInvoiceExtraNotMappedError('shipping', Number(payload.shippingAmount), so.currency)
   if (droppedExtra === 'discount') throw new SalesInvoiceExtraNotMappedError('discount', Number(payload.discountAmount), so.currency)
-  const reconciliation = invoiceReconciliationProblem({
+  // A treated document has proved its own total.
+  const reconciliation = euUpdate?.kind === 'treated' ? null : invoiceReconciliationProblem({
     lineAmountsIncludeTax,
     headerRate: vatPct,
     // The VAT of an exclusive document is what the ledger computes from the code each part is SENT on, so each code is priced here (a no-tax code is 0;
@@ -2678,7 +2689,7 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
 
   // An UPDATE of a posted invoice built on the rates' CURRENT codes because IMS has no usable record of the posted ones (none, an unconfirmed update behind none, an unreadable one, a posted code the tenant archived, a record that
   // names no line's rate) is flagged with an activity WARNING, written only when the update is really queued (an edit that is refused or shadowed writes nothing).
-  const fallbackWarning = so.accountingInvoiceId && postedFallbackReason !== null
+  const fallbackWarning = so.accountingInvoiceId && postedFallbackReason !== null && euUpdate?.kind !== 'treated'
     ? async () => {
         const reasonText: Record<string, string> = {
           'no-record': 'no record of the posted invoice',
@@ -2714,7 +2725,7 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
     const tx = options.client as unknown as Prisma.TransactionClient
     // #1132 MED-4: no update of an invoice whose delete is pending, read under the order lock the caller holds (the lock the delete request takes).
     await assertNoPendingDeletion(so.id, tx)
-    const updatePayload = { ...payload, accountingInvoiceId: so.accountingInvoiceId }
+    const updatePayload = { ...(euUpdate?.kind === 'treated' ? euUpdate.payload : payload), accountingInvoiceId: so.accountingInvoiceId }
     const idempotencyKey = accountingPayloadKey(`sales-invoice-update:${so.id}:${so.accountingInvoiceId}`, updatePayload)
     const { getActiveAccountingConnectorInfo } = await import('@/lib/accounting')
     await queueSalesInvoiceUpdateForExistingAccountingInvoice({
@@ -2732,6 +2743,7 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
         const outcome = await queueAccountingSyncTxWithOutcome(tx, { ...queueParams, chartConnector: queueParams.chartConnector })
         // Thrown inside the transaction: the row just written goes with the edit.
         if (outcome.queued && uncoded.length > 0) throw new SalesInvoiceExtraWithoutTaxCodeError(uncoded.map((problem) => problem.where), so.currency)
+        if (outcome.queued && euUpdate?.kind === 'refused') throw new SalesInvoiceEuTreatmentError(euUpdate.reason, so.currency)
         options.onUpdateOutcome?.(outcome)
         return outcome
       },
@@ -4844,6 +4856,7 @@ export async function createRefund(
     if (e instanceof PendingDocumentDeletionError) return { success: false, error: e.message }
     if (e instanceof SalesInvoiceDiscountSplitTaxCodeError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
     if (e instanceof SalesInvoicePostedCodesAmbiguousError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
+    if (e instanceof SalesInvoiceEuTreatmentError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
     if (e instanceof SalesInvoiceDoesNotReconcileError || e instanceof SalesInvoiceNotQueuedError) return { success: false, error: `The exchange would leave the order's invoice out of step with its total, so nothing was recorded: ${e.message}` }
     if (options?.externalRefundId && isExternalRefundIdUniqueConflict(e)) {
       // o3d-7yf: externalRefundId is globally unique, so this conflict may be a CROSS-ORDER race — the

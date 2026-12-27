@@ -5,7 +5,7 @@
 
 import { businessDateYmd, LONDON_POSTED_DAY_CONVENTION, POSTED_DAY_CONVENTION_FIELD } from '@/lib/business-date'
 import { refusedCreditNoteError as refusedCreditNoteErrorOf } from '@/lib/domain/accounting/eu-vat-credit-note'
-import { composeFinalBeforePost, creditNoteBeforePost, euCreditNoteSchemePostingRefusal, euSchemePostingRefusal } from './scheme-posting-check'
+import { composeFinalBeforePost, creditNoteBeforePost, euCreditNoteSchemePostingRefusal, euSchemePostingRefusal, missingSchemeTreatmentRefusal } from './scheme-posting-check'
 import { holdInvoiceOnRegimePolicyChange, REGIME_ACCOUNT_CHANGED_REFUSAL, REGIME_POLICY_BLOCKED_REFUSAL } from '@/lib/connectors/woocommerce/sync/regime-policy-hold'
 import { resolveSalesPostContact } from '@/lib/domain/erasure/accounting-contact'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
@@ -8018,6 +8018,10 @@ export async function processClaimedEntry(
       if (policyHold.kind === 'blocked') return { success: false, error: REGIME_POLICY_BLOCKED_REFUSAL(String(payload.invoiceNumber ?? '(no number)'), policyHold.problem) }
       const schemeRefusal = await euSchemePostingRefusal(payload as Record<string, unknown>)
       if (schemeRefusal) return { success: false, error: schemeRefusal }
+      if (referenceType === 'SalesOrder' && !isParallelDraftSyncRow({ payload })) {
+        const untreated = await missingSchemeTreatmentRefusal(db, { orderId: referenceId, payload: payload as Record<string, unknown>, kind: 'create' })
+        if (untreated) return { success: false, error: untreated }
+      }
       // Store-credit settlement: the plan the importer recorded on the payload (only ever there while the switch was on). The guard admits an order that carries credit only for exactly this credit.
       const settlementPlan = referenceType === 'SalesOrder' ? readSettlementPlan(payload as Record<string, unknown>) : null
       const settlementPlanGross = settlementPlan ? settlementPlan.credits.reduce<Decimal>((sum, c) => sum.plus(toDecimal(c.gross)), toDecimal(0)) : null
@@ -8110,6 +8114,10 @@ export async function processClaimedEntry(
       if (untypedUpdate) return { success: false, error: untypedUpdate }
       const schemeRefusalUpdate = await euSchemePostingRefusal(payload as Record<string, unknown>, new Date(), 'update')
       if (schemeRefusalUpdate) return { success: false, error: schemeRefusalUpdate }
+      if (referenceType === 'SalesOrder' && !isParallelDraftSyncRow({ payload })) {
+        const untreated = await missingSchemeTreatmentRefusal(db, { orderId: referenceId, payload: payload as Record<string, unknown>, kind: 'update' })
+        if (untreated) return { success: false, error: untreated }
+      }
       const accountingInvoiceId = payload.accountingInvoiceId as string | undefined
       if (!accountingInvoiceId) {
         return { success: false, error: 'Missing accountingInvoiceId for SALES_INVOICE_UPDATE' }
