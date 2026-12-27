@@ -414,8 +414,10 @@ test('completing a checkout', { skip }, async (t) => {
       await db.taxRate.delete({ where: { id: stray.id } })
     })
     const EU_BUSINESS = { country: 'DE', input: { customerType: 'business' as const, vatNumber: 'DE123456789', shipTo: { country: 'DE', postcode: '10115' } }, facts: { businessId: { state: 'valid' as const, identifier: { kind: 'vat_number' as const, value: 'DE123456789' } }, dutyConfig: DDU_DUTY } }
-    for (const [name, spec] of [['export', EXPORT], ['EU business', EU_BUSINESS]] as const) {
-      const c = await paid({ products: [await item('20.00')], ...spec })
+    // A product that is exempt at home is zero-rated when exported, like any other: without a code its invoice could not be posted.
+    for (const [name, spec, taxCategory] of [['export', EXPORT, 'STANDARD'], ['EU business', EU_BUSINESS, 'STANDARD'], ['export of an exempt product', EXPORT, 'EXEMPT']] as const) {
+      await db.taxRate.update({ where: { id: stray.id }, data: { taxCategory } })
+      const c = await paid({ products: [await item('20.00', 1000, { taxCategory })], ...spec })
       await completed(c.id)
       const order = await orderOf(c.id)
       const codes = await db.taxRate.findMany({ where: { id: { in: order.lines.map((l) => l.taxRateId ?? '') } }, select: { accountingTaxType: true, reverseCharge: true } })
@@ -424,11 +426,6 @@ test('completing a checkout', { skip }, async (t) => {
       const payload = invoice!.payload as { lines: Array<{ taxType?: string; noTaxKind?: string }>; shippingTaxType?: string }
       assert.deepEqual([payload.lines.filter((l) => l.noTaxKind === undefined).map((l) => l.taxType), payload.shippingTaxType], [['ZERORATEDOUTPUT'], 'ZERORATEDOUTPUT'], name)
     }
-    // An exempt product is not zero-rated goods: as the picker's own export rule, the fallback leaves it alone.
-    await db.taxRate.update({ where: { id: stray.id }, data: { taxCategory: 'EXEMPT' } })
-    const c = await paid({ products: [await item('20.00', 1000, { taxCategory: 'EXEMPT' })], ...EXPORT })
-    await completed(c.id)
-    assert.deepEqual((await orderOf(c.id)).lines.map((l) => l.taxRateId), [null])
   })
 
   await t.test('a failure leaves the checkout PAID with the attempt counted and no error text, and nothing written', async (tt) => {

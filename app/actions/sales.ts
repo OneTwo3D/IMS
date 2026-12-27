@@ -163,6 +163,7 @@ import { matchContinuedOrderLines } from '@/lib/domain/sales/order-edit-lines'
 import { draftLinesKeptForEndedCases, returnCaseOrderEditRefusal } from '@/lib/domain/returns/order-edit-guard'
 import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
+import { rebuildableInvoiceRows, INVOICE_REBUILD_ROWS_WHERE } from '@/lib/domain/sales/invoice-rebuild'
 import { destinationRefusal, storedDestinationFacts, STAMPED_DESTINATION_SELECT } from '@/lib/domain/sales/stamped-order-treatment'
 import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceTreatmentRefusedError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceEuTreatmentError, assertInvoiceQueuedOrNotOwed } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import {
@@ -236,7 +237,7 @@ import { isManualOrder } from '@/lib/domain/sales/manual-order'
 import { ORDER_TX_OPTIONS, allocateNewOrder, createSalesOrderInTx } from '@/lib/domain/sales/order-creation'
 import { deleteSalesOrderAttachmentsInTx, drainOrderAttachmentFileDeletions } from '@/lib/domain/order-attachments'
 import { recordPegsRemovedWithLines } from '@/lib/domain/sales/peg-service'
-import { SHOP_DESYNC_WARNING, paidOrderTotalChangeRefusal, resolveSalesOrderAddressEditBlock, resolveSalesOrderEditBlock, shopDesyncAcknowledgementRefusal, type SalesOrderEditInput } from '@/lib/domain/sales/order-edit-affordance'
+import { SHOP_DESYNC_WARNING, paidOrderTotalChangeRefusal, resolveSalesOrderAddressEditBlock, resolveSalesOrderEditBlock, isDispatchedForEdit, shopDesyncAcknowledgementRefusal, type SalesOrderEditInput } from '@/lib/domain/sales/order-edit-affordance'
 import { RETURN_EXCHANGE_OFF_REFUSAL, RETURN_EXCHANGE_SETTING_KEY, exchangeRequestRefusal, resolveReturnExchangeBlock, returnExchangeEnabledFromSetting, returnExchangeRefusals } from '@/lib/domain/sales/return-exchange'
 import { readReturnsInTransitEnabled } from '@/lib/domain/sales/return-expectation'
 import { loadWmsWriteOffRoute } from '@/lib/domain/inventory/wms-write-off-route'
@@ -2170,19 +2171,24 @@ async function movedStampedOrder(tx: Prisma.TransactionClient, orderId: string, 
   return facts ? destinationRefusal(facts) : null
 }
 
-/** What a later attempt meets that refusal through: the edit, the exchange and "Build again", as far as the order's state still offers each. */
-async function invoiceActionsOffered(tx: Prisma.TransactionClient, orderId: string): Promise<string[]> {
+/**
+ * What a later attempt meets that refusal through: the edit, the exchange and "Build again", as far as the order's state still offers each. `settled`: the goods have
+ * gone and the invoice has posted, so none of them will ever reach it.
+ */
+async function invoiceActionsOffered(tx: Prisma.TransactionClient, orderId: string): Promise<{ offered: string[]; settled: boolean }> {
   const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { ...EDIT_GUARD_SELECT, ...EXCHANGE_BOOKED_AHEAD_SELECT } })
   const { gate } = await readOrderEditGateInput(tx, orderId, order)
-  // An invoice still waiting to be posted holds an edit only until it is posted.
-  const later = { ...gate, invoiceNotPosted: false }
+  // A hold that passes is not counted: an invoice waiting to be posted, and a shipment picked or packed, which can be reopened.
+  const later = { ...gate, invoiceNotPosted: false, committedShipments: 0 }
   const exchanges = await tx.setting.findUnique({ where: { key: RETURN_EXCHANGE_SETTING_KEY }, select: { value: true } })
-  return [
+  // "Build again" is a button of a failed invoice row: named where the screen that shows it would offer it.
+  const rows = await tx.accountingSyncLog.findMany({ where: INVOICE_REBUILD_ROWS_WHERE([orderId]), select: { id: true, type: true, status: true, referenceType: true, referenceId: true, attemptRevision: true } })
+  const offered = [
     ...(resolveSalesOrderEditBlock(later) ? [] : ['edit']),
     ...(returnExchangeEnabledFromSetting(exchanges?.value) && !resolveReturnExchangeBlock({ ...later, accountingBookedAhead: exchangeBookedAhead(order) }) ? ['exchange'] : []),
-    // Only an invoice that has not posted can be built again.
-    ...(order.accountingInvoiceId === null ? ['"Build again"'] : []),
+    ...((await rebuildableInvoiceRows(tx, rows)).size > 0 ? ['"Build again"'] : []),
   ]
+  return { offered, settled: isDispatchedForEdit(gate) && order.accountingInvoiceId !== null }
 }
 
 /**
@@ -2277,11 +2283,14 @@ export async function updateSalesOrderAddressesAndNotes(
       // A webshop order's invoice is not updated or built for a country it was not sold for: said now, not only at the later edit that meets it.
       const moved = await movedStampedOrder(tx, id, input)
       if (moved) {
-        const offered = await invoiceActionsOffered(tx, id)
+        const { offered, settled } = await invoiceActionsOffered(tx, id)
         const last = offered.pop()
-        const said = last === undefined
-          ? `${moved.reason.charAt(0).toUpperCase()}${moved.reason.slice(1)}.`
-          : `A later ${offered.length ? `${offered.join(', ')} or ` : ''}${last} of this order will be refused${moved.unreadable ? '' : ' for this delivery country'}: ${moved.reason}.`
+        const capital = (sentence: string) => `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}.`
+        const said = last !== undefined
+          ? `A later ${offered.length ? `${offered.join(', ')} or ` : ''}${last} of this order will be refused${moved.unreadable ? '' : ' for this delivery country'}: ${moved.reason}.`
+          : settled && moved.fact
+            ? `${capital(moved.fact)} The posted invoice stays as it is: nothing on this order will update it.`
+            : capital(moved.reason)
         warning = [warning, said].filter(Boolean).join(' ')
       }
       await tx.salesOrder.update({

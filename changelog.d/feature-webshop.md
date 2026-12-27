@@ -114,6 +114,5 @@
 - A refused edit or exchange of a webshop order now says that nothing was changed or recorded, why, and what to do, instead of speaking of an invoice out of step with its total.
 - Erasing a person also blanks the reasons staff typed about that person's webshop checkouts.
 - A webshop sales invoice refused for lacking its EU VAT treatment now says to use **Build again**, once the row shows Failed.
-- The address warning of a webshop order names only what the order still offers (edit, exchange, Build again), and is also given, as is the refusal of an edit that changes a paid total, where the country the order was sold for cannot be read.
-- An exempt product on a webshop export order is no longer put on the zero-rated rate by the fallback for a reverse-charge rate without a country.
+- The address warning of a webshop order names only what the order still offers (edit, exchange, Build again on a failed invoice row), says for a dispatched order with a posted invoice that nothing will update it, and is also given, as is the refusal of an edit that changes a paid total, where the country the order was sold for cannot be read.
 - The list of parked shop refunds treats a gift card line as the recording of the refund does.

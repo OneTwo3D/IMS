@@ -370,7 +370,7 @@ test('an order whose sold-for country cannot be read is refused as unreadable; a
   for (const soldTo of [null, '']) {
     const a = args({ stamp: stamp(null, null), basis: skip(false), soldTo, destination: 'DE' })
     assert.equal(stampedInvoiceIsBuiltAsItStands(a), false)
-    assert.match(refused(treatStampedOrderInvoice(a)).reason, /the country the order was sold for cannot be read/)
+    assert.match(refused(treatStampedOrderInvoice(a)).reason, /the country the order was sold for cannot be read, so its invoice cannot be built or updated/)
   }
   moved(args({ soldTo: null, destination: 'FR' }), /sold under IOSS/)
   stays(args({ ...untaxed, stamp: stamp(null, null), basis: skip(true), soldTo: null, destination: 'FR' }))
@@ -380,7 +380,7 @@ test('a stamp or tax that cannot be read says that the order itself has to be lo
   for (const [a, reason] of [
     [args({ basis: null }), /the EU VAT stamp of the order cannot be read/],
     [args({ orderTax: 'x' }), /the tax of the order cannot be read/],
-    [args({ stamp: stamp(null, null), basis: skip(false), soldTo: null }), /the country the order was sold for cannot be read/],
+    [args({ stamp: stamp(null, null), basis: skip(false), soldTo: null }), /the country the order was sold for cannot be read, so its invoice cannot be built or updated/],
   ] as const) {
     const treatment = treatStampedOrderInvoice(a)
     assert.ok(treatment.kind === 'refused' && treatment.statesWayOut, String(reason))
