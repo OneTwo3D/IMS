@@ -226,10 +226,12 @@ export async function assertCasesWithinOrderMoney(tx: Tx, orderId: string, caseI
   const stated = sum(items.filter((unit) => !unit.discountable).map((unit) => unit.money)) + shipping + sum(amounts.filter((amount) => amount.kind !== 'SHIPPING').map((amount) => number(amount.agreedNet)))
   const left = limits.stillRefundable * fx
   const listed = sum(items.filter((unit) => unit.discountable).map((unit) => unit.money)) * share
-  if (exceeds(stated, listed, left)) refuse(`Only ${shown(left)} is left to refund on this order.`)
+  // What the items of the order still have. Item money can only be paid out of it, beside what is stated of it.
+  const itemsLeft = limits.netOrderTotal * fx - number(claims.order.shippingForeign) - sum(claims.prior.filter((row) => row.lineKind !== 'shipping').map((row) => number(row.totalForeign)))
+  const itemsRoom = Math.max(0, itemsLeft - (stated - shipping))
+  if (exceeds(stated, Math.min(listed, itemsRoom), left)) refuse(`Only ${shown(left)} is left to refund on this order.`)
   // Goodwill, fees and units are all paid out of what the ITEMS were paid; the shipping's money is not theirs.
   if (units(mine).length > 0 || mine.owedAmounts.some((amount) => amount.kind !== 'SHIPPING')) {
-    const itemsLeft = limits.netOrderTotal * fx - number(claims.order.shippingForeign) - sum(claims.prior.filter((row) => row.lineKind !== 'shipping').map((row) => number(row.totalForeign)))
     if (exceeds(stated - shipping, listed, itemsLeft)) refuse(`Only ${shown(itemsLeft)} is left to refund on the items of this order.`)
   }
 }
