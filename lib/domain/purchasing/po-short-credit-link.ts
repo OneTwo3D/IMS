@@ -13,7 +13,7 @@ import { recordGrirShortRefundCredit } from '@/lib/domain/accounting/grir-subled
 import { roundMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { PoShortClosingRefusal } from '@/lib/domain/purchasing/po-short-closing-refusal'
 import { billIsFxManaged, returnCreditPpvByLine } from '@/lib/domain/purchasing/purchase-bill-fx'
-import { shortCreditAllocation, shortCreditGross, shortCreditNetBase, shortCreditNetShares } from '@/lib/domain/purchasing/short-closing-credit'
+import { shortClosingUndoBlocker, shortCreditAllocation, shortCreditGross, shortCreditNetBase, shortCreditNetShares, UNDO_FACTS_SELECT } from '@/lib/domain/purchasing/short-closing-credit'
 import { resolveSupplierCreditNoteTransitBase } from '@/lib/domain/purchasing/supplier-credit-note'
 import { supplierCreditNoteAmountBase } from '@/lib/domain/purchasing/supplier-credit-note-amount'
 
@@ -27,8 +27,8 @@ const PIECE_SELECT = {
   creditNote: { select: { status: true } },
   closing: {
     select: {
-      id: true, resolution: true, undoneAt: true, poLineId: true,
-      poLine: { select: { poId: true, product: { select: { sku: true } }, po: { select: { currency: true } } } },
+      id: true, resolution: true, undoneAt: true, poLineId: true, seq: true, bills: UNDO_FACTS_SELECT.bills,
+      poLine: { select: { poId: true, product: { select: { sku: true } }, shortClosings: UNDO_FACTS_SELECT.poLine.select.shortClosings, po: { select: { currency: true, status: true } } } },
     },
   },
   purchaseInvoice: { include: { lines: true } },
@@ -81,7 +81,9 @@ export function shortCreditMismatch(amount: Decimal, pieces: readonly ShortPiece
   return `The supplier credited ${amount.toFixed(2)}, but ${qty.eq(1) ? 'this 1 unit is' : `these ${qty.toNumber()} units are`} ${gross.toFixed(2)}. `
     + (whileClosing
       ? 'Close only the units this credit covers, or choose "No, draft a new credit note".'
-      : 'Undo the closing, then close part of the units as supplier refund and part as written off, or record this credit note for something else.')
+      : pieces.every((piece) => shortClosingUndoBlocker(piece.closing) === null)
+        ? 'Undo the closing, then close part of the units as supplier refund and part as written off, or record this credit note for something else.'
+        : 'Check the amount with the supplier, or record this credit note for something else.')
 }
 
 /**

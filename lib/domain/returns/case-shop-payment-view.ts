@@ -12,6 +12,8 @@ export type CaseShopPayment = {
   /** The parked row is being read again: nothing can be answered yet. */
   retrying: boolean
   storeCredit: boolean
+  /** Set where this may be the rest of a refund of this case that "only this was paid" left unpaid: the amount. */
+  restOfPaid: string | null
   choices: Array<{
     refundId: string
     /** What the case asked, VAT included; null when it cannot be worked out. */
@@ -46,6 +48,7 @@ export async function readCaseShopPayments(client: Prisma.TransactionClient, ord
       paid: paid?.toFixed(digits) ?? null,
       retrying: park.retrying,
       storeCredit,
+      restOfPaid: answerable && state?.short.some((entry) => entry.caseId === caseId && paid.lte(entry.gross)) ? paid.toFixed(digits) : null,
       choices: !answerable ? [] : asked.map((entry) => {
         const equal = entry.gross !== null && paid.equals(entry.gross)
         return {

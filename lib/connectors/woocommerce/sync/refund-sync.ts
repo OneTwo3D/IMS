@@ -2,6 +2,7 @@
  * WooCommerce → IMS refund sync.
  */
 
+import { cancelledOrderParkMessage, findUnfinishedCancelledRefund, UNFINISHED_REFUND_PARK_MARK, unfinishedCancelledRefundMessage } from '@/lib/domain/sales/cancelled-order-refund'
 import type { RefundUnitSplit } from '@/lib/domain/sales/refund-service'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { Prisma } from '@/app/generated/prisma/client'
@@ -23,6 +24,7 @@ import { importCaseShopRefund } from '@/lib/domain/sales/shop-refund-case-link'
 import { CASE_PARK_MARK } from '@/lib/domain/sales/shop-refund-question'
 import { findOpenShopRefunds, shopRefundParkMessage } from '@/lib/domain/sales/shop-refund-tasks'
 import { activeRefundParkWhere, WC_REFUND_PARK_RECORD_KIND } from '@/lib/domain/sales/refund-park-recovery'
+import { isShopRefundSettledOutside } from '@/lib/domain/sales/refund-settled-outside'
 // o3d-w00 (Codex r7 #3): shared with the exception inbox's hand-recording path — see refund-line-link.
 import { easRefundRefusal, refundStatedTax, refundTaxOnEasRate } from '@/lib/domain/accounting/eu-vat-credit-note'
 import { matchRefundedFeeLines, refundedOrderLineId } from './refund-line-link'
@@ -646,10 +648,28 @@ async function resolveActionableParks(
 // WooCommerce refund (an amount mismatch re-imported every sweep, a still-failing retry) must keep ONE
 // current row, not append a fresh one each time — unbounded copies would grow the table and crowd real
 // QUARANTINED refunds out of the 50-row exception inbox. Updates the existing actionable park in place.
-type RefundParkInput = { soId: string; externalId: string; status: 'PENDING' | 'FAILED' | 'QUARANTINED'; errorMessage: string; payload?: unknown }
+type RefundParkInput = { soId: string; externalId: string; status: 'PENDING' | 'FAILED' | 'QUARANTINED'; errorMessage: string; payload?: unknown; /** The refund row exists but carries no books (findUnfinishedCancelledRefund): park all the same. */ overUnfinishedRefund?: true }
 
 async function upsertRefundPark(client: Pick<typeof db, '$transaction'>, input: RefundParkInput): Promise<void> {
   await client.$transaction((tx) => writeRefundParkTx(tx, input))
+}
+
+/** A refund row saved on a cancelled order without its books: parked once. The park is what "Settled outside IMS" closes. */
+async function holdUnfinishedCancelledRefund(
+  client: typeof db | Parameters<typeof upsertRefundPark>[0] & Pick<typeof db, 'shoppingSyncLog'>,
+  soId: string,
+  wcRefund: { id: number },
+  creditNoteNumber: string | null,
+): Promise<{ outcome: 'quarantined-refusal' | 'handled-unapplied-resolvable' | 'handled-unapplied-terminal'; error: string }> {
+  const rows = await client.shoppingSyncLog.findMany({
+    where: { recordKind: WC_REFUND_PARK_RECORD_KIND, entityId: soId, externalId: String(wcRefund.id), status: { in: ['QUARANTINED', 'SYNCED'] } },
+    select: { status: true, errorMessage: true },
+  })
+  const error = unfinishedCancelledRefundMessage(creditNoteNumber)
+  if (rows.some((row) => row.errorMessage?.startsWith(SETTLED_OUTSIDE_IMS_NOTE_PREFIX))) return { outcome: 'handled-unapplied-terminal', error }
+  if (rows.some((row) => row.status === 'QUARANTINED')) return { outcome: 'handled-unapplied-resolvable', error }
+  await upsertRefundPark(client, { soId, externalId: String(wcRefund.id), status: 'QUARANTINED', errorMessage: error, payload: wcRefund, overUnfinishedRefund: true })
+  return { outcome: 'quarantined-refusal', error }
 }
 
 /** The write itself, for a caller that already is in a transaction (a return case decides and parks in one). */
@@ -695,7 +715,9 @@ async function writeRefundParkTx(tx: Prisma.TransactionClient, input: RefundPark
   // for this external id, a park (which asserts the refund is unresolved) would be contradictory — skip it.
   // soft-delete exception (identity check): includes a soft-deleted refund on purpose, so a redelivered external refund is recognised and never re-created (the row still holds the unique external id).
   const landed = await tx.salesOrderRefund.findFirst({ where: { externalRefundId: Number(input.externalId) }, select: { id: true } })
-  if (landed) return
+  if (landed && !input.overUnfinishedRefund) return
+  // Settled by a person meanwhile (under this lock): no new park, or the question would be asked again.
+  if (await isShopRefundSettledOutside(tx, input.soId, input.externalId)) return
 
   const rows = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "sales_orders" WHERE id = ${input.soId} FOR UPDATE`
   if (rows.length === 0) return
@@ -974,6 +996,9 @@ export async function syncWcRefund(
         // o3d-q0x56.8: the ORDER's currency, read only to tell a base-currency order (rate 1 by definition) from a
         // foreign one whose stored rate is missing. The shipping identity is still resolved by the writer, not here.
         currency: true,
+        // Read to tell a refund row saved on a cancelled order without its books (findUnfinishedCancelledRefund).
+        status: true,
+        refundStatus: true,
         // o3d-w00 (Codex r7 #5): currency and taxRateName are NOT read here any more. r6 resolved and
         // priced the shipping identity in this function; the writer does it now, from its own locked
         // read, so reading them here would only be a second, staler copy of the same two columns.
@@ -1020,7 +1045,7 @@ export async function syncWcRefund(
     // ANOTHER order — o3d-7yf: verify ownership. Same order => idempotent success; different order => fail
     // closed rather than silently reporting "handled" and leaving THIS order without its refund.
     // soft-delete exception (identity check): includes a soft-deleted refund on purpose, so a redelivered external refund is recognised and never re-created (the row still holds the unique external id).
-    const existing = await client.salesOrderRefund.findFirst({ where: { externalRefundId: wcRefund.id }, select: { orderId: true, returnCaseId: true } })
+    const existing = await client.salesOrderRefund.findFirst({ where: { externalRefundId: wcRefund.id }, select: { id: true, orderId: true, returnCaseId: true } })
     if (existing) {
       if (existing.orderId === so.id) {
         // A return case refund this shop refund paid, linked by a delivery that stopped before its entries or its second request.
@@ -1028,7 +1053,15 @@ export async function syncWcRefund(
         // Already synced. A prior delivery may have committed the refund but then failed a post-commit step
         // and written a FAILED park — every later delivery lands here, so resolve that lingering park now
         // rather than leaving it actionable forever (inbox / deletion+rebind guard / retention exemption).
+        // A row saved on a cancelled order without its books is NOT "recorded": it is held for a person, once.
+        const unfinished = await findUnfinishedCancelledRefund(client as unknown as typeof db, existing.id, so)
+        if (unfinished) return holdUnfinishedCancelledRefund(client, so.id, wcRefund, unfinished.creditNoteNumber)
         await resolveActionableParks(client, so.id, String(wcRefund.id))
+        // Booked since it was held as unfinished (Retry Accounting): that hold is over.
+        await client.shoppingSyncLog.updateMany({
+          where: { ...activeRefundParkWhere(), entityId: so.id, externalId: String(wcRefund.id), status: 'QUARANTINED', errorMessage: { contains: UNFINISHED_REFUND_PARK_MARK } },
+          data: { status: 'SYNCED', syncedAt: new Date(), errorMessage: null },
+        })
         return { outcome: 'already-applied' }
       }
       // PERMANENT: a WC refund id maps to one order, so this can never become applicable here.
@@ -1038,13 +1071,8 @@ export async function syncWcRefund(
     // o3d-pnc8p: A PARITY HOLD AN OPERATOR ACKNOWLEDGED AS SETTLED OUTSIDE IMS (in Xero, with the accountant). Its park is resolved, so the active-park guard
     // below no longer sees it, and the refund is still in WooCommerce: without this every sweep would hold it again, or raise the credit note the hold exists to
     // prevent. Terminal: nothing in IMS will ever apply it.
-    const settledOutside = await client.shoppingSyncLog.findFirst({
-      where: { recordKind: WC_REFUND_PARK_RECORD_KIND, entityId: so.id, externalId: String(wcRefund.id), status: 'SYNCED', errorMessage: { startsWith: SETTLED_OUTSIDE_IMS_NOTE_PREFIX } },
-      select: { errorMessage: true },
-    })
-    if (typeof settledOutside?.errorMessage === 'string' && settledOutside.errorMessage.startsWith(SETTLED_OUTSIDE_IMS_NOTE_PREFIX)) {
-      return { outcome: 'handled-unapplied-terminal', error: `WooCommerce refund ${wcRefund.id} was acknowledged as settled outside IMS; nothing is recorded for it.` }
-    }
+    const settledOutside = () => ({ outcome: 'handled-unapplied-terminal' as const, error: `WooCommerce refund ${wcRefund.id} was acknowledged as settled outside IMS; nothing is recorded for it.` })
+    if (await isShopRefundSettledOutside(client, so.id, String(wcRefund.id))) return settledOutside()
 
     // o3d-iup: a refund we deliberately PARKED (a monetary-only refund the order can't tax uniformly)
     // creates no SalesOrderRefund, so without this guard the sweep would re-import and re-refuse it every
@@ -1127,6 +1155,8 @@ export async function syncWcRefund(
         ...(dependencies.queueSettledRefund ? { queue: dependencies.queueSettledRefund } : {}),
         park: (tx, message) => writeRefundParkTx(tx, { soId: so.id, externalId: String(wcRefund.id), status: 'QUARANTINED', errorMessage: message, payload: wcRefund }),
       })
+      // Settled by a person after the look above, under the lock the import takes.
+      if (forCase.kind === 'settled') return settledOutside()
       if (forCase.kind === 'already') {
         await finishCaseShopRefund(client as typeof db, wcRefund.id)
         return { outcome: 'already-applied' }
@@ -1983,6 +2013,24 @@ export async function syncWcRefund(
       // poller, and a second credit note is precisely what must not be raised. HTTP 500 on every
       // redelivery with a cursor that never advances is the endless retry o3d-bx9 removed.
       return { outcome: 'handled-unapplied-terminal', error: suppressedMessage }
+    }
+
+    // A CANCELLED ORDER: one park saying what a person can do. No retry (only a person can tell whether the invoice was already credited), and no
+    // "recording restocks the units" note: the goods never left.
+    if (!result.success && result.cancelledOrder) {
+      const error = cancelledOrderParkMessage(wcRefund.id, refundAmountForeign.toDecimalPlaces(2).toFixed(2), so.currency)
+      await upsertRefundPark(client, { soId: so.id, externalId: String(wcRefund.id), status: 'QUARANTINED', errorMessage: error, payload: wcRefund })
+      await writeActivity({
+        entityType: 'SALES_ORDER',
+        entityId: so.id,
+        action: 'refund_sync_parked_order_cancelled',
+        tag: 'sync',
+        level: 'WARNING',
+        description: error,
+        metadata: { externalRefundId: wcRefund.id, parentOrderId: externalOrderId },
+        resolveUser: false,
+      })
+      return { outcome: 'quarantined-refusal', error }
     }
 
     if (!result.success) {

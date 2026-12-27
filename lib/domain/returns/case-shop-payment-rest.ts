@@ -7,9 +7,13 @@
  */
 import { createHash } from 'node:crypto'
 
+import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import type { db as appDb } from '@/lib/db'
+import { ReturnCaseError } from '@/lib/domain/returns/errors'
+import { owedRests, REST_DROPPED_EVENT, REST_EVENT_CODES, REST_OWED_EVENT, restKey } from '@/lib/domain/returns/owed-rest'
 import { restageReturnCase } from '@/lib/domain/returns/stage'
-import { SHOP_REFUND_REST_EVENT } from '@/lib/domain/sales/shop-refund-case-link'
+import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
+import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { finishSettledRefund, REFUND_SETTLED_NOT_QUEUED_WARNING } from '@/lib/domain/sales/refund-settlement'
 import type { RefundRequestLine, ReturnCaseRefundRequest } from '@/lib/domain/sales/refund-service'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
@@ -28,22 +32,40 @@ export type RestLine = {
 /** `discount`: the share of the order discount the rest reverses, per tax rate where it was taxed per rate. */
 export type RestIntent = { wcRefundId: number; fromRefundId: string; actorId: string | null; lines: RestLine[]; discount?: Array<{ taxRateId: string | null; foreign: number; base: number }> }
 
-const keyOf = (wcRefundId: number) => `rest:${wcRefundId}`
-
-async function readRest(client: Pick<Client, 'returnCaseEvent'>, caseId: string) {
-  const events = await client.returnCaseEvent.findMany({
-    where: { caseId, code: { in: [SHOP_REFUND_REST_EVENT, 'refund_requested'] } },
+async function readRestEvents(client: Pick<Client, 'returnCaseEvent'>, caseId: string) {
+  return client.returnCaseEvent.findMany({
+    where: { caseId, code: { in: [...REST_EVENT_CODES] } },
     orderBy: [{ at: 'asc' }, { id: 'asc' }],
     select: { code: true, data: true },
   })
-  const made = new Set(events.filter((event) => event.code === 'refund_requested').map((event) => (event.data as { key?: string } | null)?.key))
-  const intents = events.filter((event) => event.code === SHOP_REFUND_REST_EVENT).map((event) => event.data as unknown as RestIntent)
-  return { intents, owed: intents.filter((intent) => !made.has(keyOf(intent.wcRefundId))) }
 }
 
 /** The second requests of a case still to be made. Read only. */
 export async function readOwedCaseRests(client: Pick<Client, 'returnCaseEvent'>, caseId: string): Promise<RestIntent[]> {
-  return (await readRest(client, caseId)).owed
+  return owedRests<RestIntent>(await readRestEvents(client, caseId))
+}
+
+/**
+ * A PERSON DECIDES THAT THE REST IS NOT PAID. Nothing is booked. Under the refund writer's own locks, so it cannot cross a request
+ * being made; a repeat changes nothing. The caller has checked `sales.refund`.
+ */
+export async function dropOwedCaseRest(input: { caseId: string; wcRefundId: number; actorId: string | null }, client?: Client): Promise<'dropped' | 'already'> {
+  const db = client ?? (await import('@/lib/db')).db
+  if (!(await readReturnCasesEnabled(db))) throw new ReturnCaseError('switched_off', 'return cases are switched off')
+  const found = await db.returnCase.findUnique({ where: { id: input.caseId }, select: { orderId: true } })
+  if (!found) throw new ReturnCaseError('case_not_found', 'return case not found')
+  return db.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${REFUND_ACCOUNTING_LOCK_KEY})`
+    await lockSalesOrder(tx, found.orderId)
+    const events = await readRestEvents(tx, input.caseId)
+    if (events.some((event) => event.code === REST_DROPPED_EVENT && (event.data as { wcRefundId?: number } | null)?.wcRefundId === input.wcRefundId)) return 'already'
+    if (!owedRests<RestIntent>(events).some((intent) => intent.wcRefundId === input.wcRefundId)) {
+      const made = events.some((event) => event.code === 'refund_requested' && (event.data as { key?: string } | null)?.key === restKey(input.wcRefundId))
+      throw new ReturnCaseError('refund_refused', made ? 'The rest has already been requested. Withdraw that request instead.' : 'This case has changed. Reload the page.')
+    }
+    await restageReturnCase(tx, input.caseId, { code: REST_DROPPED_EVENT, now: new Date(), actorId: input.actorId, data: { wcRefundId: input.wcRefundId } })
+    return 'dropped'
+  }, { maxWait: 10_000, timeout: 30_000 })
 }
 
 /** Make them. Returns why one could not be made yet, or undefined. */
@@ -65,7 +87,7 @@ async function requestRest(client: Client, caseId: string, intent: RestIntent): 
     totalBase: line.totalBase,
     lineKind: line.shipping ? 'shipping' : 'sale',
   }))
-  const key = keyOf(intent.wcRefundId)
+  const key = restKey(intent.wcRefundId)
   const request: ReturnCaseRefundRequest = {
     discountable: lines.map(() => false),
     discountParts: intent.discount ?? [],
@@ -129,7 +151,7 @@ export async function finishCaseShopPayments(client?: Client): Promise<{ queued:
       failed(`refund ${id}`, error)
     }
   }
-  const intents = await db.returnCaseEvent.findMany({ where: { code: SHOP_REFUND_REST_EVENT }, orderBy: { at: 'asc' }, distinct: ['caseId'], select: { caseId: true } })
+  const intents = await db.returnCaseEvent.findMany({ where: { code: REST_OWED_EVENT }, orderBy: { at: 'asc' }, distinct: ['caseId'], select: { caseId: true } })
   for (const { caseId } of intents) {
     try {
       const owed = await readOwedCaseRests(db, caseId)

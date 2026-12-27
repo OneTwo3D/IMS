@@ -370,10 +370,10 @@ export function ExceptionsClient({ data }: Props) {
           row={recordingPark}
           isPending={isPending}
           onClose={() => setRecordingPark(null)}
-          onSubmit={(allocations, reason) => {
+          onSubmit={(allocations, reason, confirmNotAlreadyCredited) => {
             const park = recordingPark
             runAction(
-              () => recordRefundParkManually(park.id, allocations, reason),
+              () => recordRefundParkManually(park.id, allocations, reason, { confirmNotAlreadyCredited }),
               'Refund recorded manually — the credit note was raised and the row is resolved.',
             )
             setRecordingPark(null)
@@ -794,7 +794,7 @@ export function ExceptionsClient({ data }: Props) {
                           variant="outline"
                           size="sm"
                           disabled={isPending}
-                          title={withLedgerCheck('For a refund whose credit note was settled in Xero with the accountant. Closes this row and records who and why; nothing is created in IMS or sent to Xero, and the refund is not synced again.')}
+                          title={withLedgerCheck('For a refund that was settled, or needs nothing, outside IMS (its credit note settled in Xero). Closes this row and records who and why; nothing is created in IMS or sent to Xero, and the refund is not synced again.')}
                           onClick={() => { setSettledOutsideReason(''); setSettledOutsideCreditNote(''); setSettledOutsideNoCreditNote(false); setSettlingOutsideParkId(settlingOutsideParkId === row.id ? null : row.id) }}
                         >
                           <CheckCircle2 className="h-3 w-3 mr-1" />Settled outside IMS
@@ -818,15 +818,15 @@ export function ExceptionsClient({ data }: Props) {
                     <TableRow>
                       <TableCell colSpan={6} className="bg-muted/30 space-y-2">
                         <p className="text-xs text-muted-foreground">
-                          Acknowledge that this refund was settled outside IMS (its credit note settled in Xero with the accountant). Nothing is created in IMS or sent to Xero, returned stock is not restocked, and the refund is not synced again. An open fee repayment on an earlier refund stays open until it is acknowledged as applied.
+                          Acknowledge that this refund was settled outside IMS ({row.orderCancelled ? <>its order is cancelled: the invoice was credited there already, or was never posted</> : <>its credit note settled in Xero with the accountant</>}). Nothing is created in IMS or sent to Xero, returned stock is not restocked, and the refund is not synced again. An open fee repayment on an earlier refund stays open until it is acknowledged as applied.
                         </p>
-                        {row.vatOnlyHold ? (
+                        {row.noCreditNoteAllowed ? (
                           <label className="flex items-center gap-2 text-xs">
                             <input type="checkbox" checked={settledOutsideNoCreditNote} onChange={(event) => setSettledOutsideNoCreditNote(event.target.checked)} />
-                            No credit note is needed (the invoice is already ex-VAT in Xero, so there is nothing to reverse)
+                            No credit note is needed ({row.vatOnlyHold ? 'the invoice is already ex-VAT in Xero, so there is nothing to reverse' : 'no invoice was posted, so there is nothing to credit'})
                           </label>
                         ) : null}
-                        {!(row.vatOnlyHold && settledOutsideNoCreditNote) ? (
+                        {!(row.noCreditNoteAllowed && settledOutsideNoCreditNote) ? (
                           <>
                             <Label htmlFor={`settled-outside-cn-${row.id}`} className="text-xs">The Xero credit note it was settled with (its number; IMS checks it exists in Xero and names this order or refund)</Label>
                             <Input id={`settled-outside-cn-${row.id}`} value={settledOutsideCreditNote} maxLength={50} onChange={(event) => setSettledOutsideCreditNote(event.target.value)} />
@@ -838,10 +838,10 @@ export function ExceptionsClient({ data }: Props) {
                           <Button
                             type="button"
                             size="sm"
-                            disabled={isPending || settledOutsideReason.trim() === '' || (settledOutsideCreditNote.trim() === '' && !(row.vatOnlyHold && settledOutsideNoCreditNote))}
+                            disabled={isPending || settledOutsideReason.trim() === '' || (settledOutsideCreditNote.trim() === '' && !(row.noCreditNoteAllowed && settledOutsideNoCreditNote))}
                             onClick={() => {
                               const reason = settledOutsideReason
-                              const noCreditNote = row.vatOnlyHold && settledOutsideNoCreditNote
+                              const noCreditNote = row.noCreditNoteAllowed && settledOutsideNoCreditNote
                               const creditNote = noCreditNote ? null : settledOutsideCreditNote
                               setSettlingOutsideParkId(null)
                               runAction(() => acknowledgeRefundParkSettledOutsideIms(row.id, reason, creditNote, { noCreditNoteNeeded: noCreditNote }), 'Acknowledged as settled outside IMS. Nothing was created; the row is closed.')
@@ -2326,10 +2326,11 @@ function RecordRefundManuallyDialog({
 }: {
   row: RefundSyncParkRow
   isPending: boolean
-  onSubmit: (allocations: RefundParkAllocationInput[], reason: string) => void
+  onSubmit: (allocations: RefundParkAllocationInput[], reason: string, confirmNotAlreadyCredited: boolean) => void
   onClose: () => void
 }) {
   const [reason, setReason] = useState('')
+  const [notCredited, setNotCredited] = useState(false)
   const [amounts, setAmounts] = useState<Record<string, string>>({})
   const targetKey = (target: RefundParkAllocationTarget) => target.lineId ?? 'shipping'
   const allocated = Object.values(amounts).reduce((sum, value) => sum + (Number(value) || 0), 0)
@@ -2365,6 +2366,18 @@ function RecordRefundManuallyDialog({
               Enter <strong>GROSS (tax-inclusive)</strong> amounts; each is converted to net at the VAT rate its credit
               will be posted at, and the split must add up to the refund exactly.
             </p>
+            {row.orderCancelled ? (
+              <div className="rounded-md border border-amber-300 bg-amber-50/60 p-3 space-y-2">
+                <p className="text-xs">
+                  This order is cancelled. Recording the refund raises a credit note against its posted invoice, and IMS cannot see whether the
+                  invoice has already been credited in the accounting system. No stock is booked: the goods never left.
+                </p>
+                <label className="flex items-center gap-2 text-xs">
+                  <input type="checkbox" checked={notCredited} onChange={(event) => setNotCredited(event.target.checked)} />
+                  I have checked: the invoice has not already been credited
+                </label>
+              </div>
+            ) : null}
             <div className="space-y-1.5">
               <Label htmlFor="record-refund-reason">Reason / reference *</Label>
               <Input
@@ -2439,7 +2452,7 @@ function RecordRefundManuallyDialog({
             <Button
               type="button"
               // The server re-checks all of this; disabling here just stops a submission that cannot succeed.
-              disabled={isPending || !reconciled || !reason.trim()}
+              disabled={(row.orderCancelled && !notCredited) || isPending || !reconciled || !reason.trim()}
               onClick={() => onSubmit(
                 row.allocationTargets
                   .map((target) => ({
@@ -2448,8 +2461,7 @@ function RecordRefundManuallyDialog({
                     grossAmountForeign: Number(amounts[targetKey(target)]) || 0,
                   }))
                   .filter((allocation) => allocation.grossAmountForeign > 0),
-                reason,
-              )}
+                reason, notCredited)}
             >
               {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}Record refund
             </Button>

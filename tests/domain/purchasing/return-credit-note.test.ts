@@ -218,3 +218,54 @@ test('billed ahead with a hand-entered credit note and an unrecorded return cred
   assert.equal(again.draft, null)
   assert.equal(again.earlierCreditCounted, true)
 })
+
+// A bill with more than one VAT rate: the returned units take the VAT of their own line, never the bill's average.
+const vatLine = (poLineId: string | null, totalForeign: number, taxRateValue: number, qtyBilled = 10) =>
+  ({ poLineId, qtyBilled: poLineId ? qtyBilled : 0, totalForeign, taxRateValue, taxReverseCharge: false })
+const vatBill = (lines: ReturnType<typeof vatLine>[], over: Parameters<typeof bill>[0] = {}) => {
+  const subtotalForeign = lines.reduce((sum, l) => sum + l.totalForeign, 0)
+  const totalForeign = lines.reduce((sum, l) => sum + l.totalForeign + Math.round(l.totalForeign * l.taxRateValue * 100) / 100, 0)
+  return bill({ subtotalForeign, totalForeign: Math.round(totalForeign * 100) / 100, lines, ...over })
+}
+const goodsAndCarriage = () => vatBill([vatLine('L1', 100, 0.2), vatLine(null, 50, 0)])
+const drafted = (poLines: ReturnType<typeof aheadLine>[], bills: ReturnType<typeof bill>[], returned: Record<string, number>, covered: Record<string, number> = {}) =>
+  computeReturnCreditNoteDraft({
+    currency: 'GBP', poLines, bills, coveredUnits: units(covered), knownCreditedUnits: units(covered), currentReturnUnits: units(returned),
+  }).draft
+
+test('mixed VAT: goods at 20% with carriage without VAT are credited at 20%', () => {
+  assert.equal(drafted([aheadLine('L1', 10, 2)], [goodsAndCarriage()], { L1: 2 })?.amountForeign, 24)
+})
+
+test('mixed VAT: of two lines at different rates, the returned one takes its own', () => {
+  const lines = () => [vatBill([vatLine('L1', 100, 0.2), vatLine('L2', 100, 0.05)])]
+  assert.equal(drafted([aheadLine('L1', 10, 2), aheadLine('L2', 10, 0)], lines(), { L1: 2 })?.amountForeign, 24)
+  assert.equal(drafted([aheadLine('L1', 10, 0), aheadLine('L2', 10, 2)], lines(), { L2: 2 })?.amountForeign, 21)
+})
+
+test('mixed VAT: the calculation in money takes each line’s own rate too', () => {
+  const out = computeReturnCreditNoteDraft({
+    currency: 'GBP', poLines: [aheadLine('L1', 10, 2)], bills: [goodsAndCarriage()], coveredUnits: null, currentReturnUnits: units({ L1: 2 }),
+  })
+  assert.equal(out.draft?.amountForeign, 24)
+  assert.equal(out.earlierCreditCounted, undefined)
+})
+
+test('mixed VAT: two part returns of one line add up to the line to the penny, never more', () => {
+  // 2 units, net 0.04, VAT 0.01: each half is 0.025.
+  const bills = (credited = 0) => [vatBill([vatLine('L1', 0.04, 0.2, 2), vatLine(null, 1, 0)], { alreadyCreditedForeign: credited, alreadyReturnCreditedForeign: credited })]
+  const first = drafted([aheadLine('L1', 2, 1)], bills(), { L1: 1 })!.amountForeign
+  const second = drafted([aheadLine('L1', 2, 2)], bills(first), { L1: 1 }, { L1: 1 })!.amountForeign
+  assert.deepEqual([first, second], [0.03, 0.02])
+})
+
+test('mixed VAT: an earlier draft at the bill average keeps its amount and does not change what the next units are worth', () => {
+  const bills = [vatBill([vatLine('L1', 100, 0.2), vatLine(null, 50, 0)], { alreadyCreditedForeign: 22.6667, alreadyReturnCreditedForeign: 22.6667 })]
+  assert.equal(drafted([aheadLine('L1', 10, 4)], bills, { L1: 2 }, { L1: 2 })?.amountForeign, 24)
+})
+
+test('mixed VAT: the last units of a bill of goods lines take the rest only when it is rounding', () => {
+  // Both lines at their own rates: 120 + 105 = 225. An earlier averaged draft of 2 units of L1 (22.50) does not move money onto L2.
+  const bills = [vatBill([vatLine('L1', 100, 0.2), vatLine('L2', 100, 0.05)], { alreadyCreditedForeign: 22.5, alreadyReturnCreditedForeign: 22.5 })]
+  assert.equal(drafted([aheadLine('L1', 0, 10), aheadLine('L2', 0, 10)], bills, { L2: 10 }, { L1: 10 })?.amountForeign, 105)
+})

@@ -83,11 +83,11 @@ test('one cap for the money of an order: items, goodwill and fees of all cases, 
     await w.batch()
     const line = w.lines[0]!
     // 5 units of 10: 2 units and 31 of goodwill are more than the 50 the order sold.
-    await assert.rejects(() => request(w, 2, goodwill(31)), /Only 50\.00 GBP without VAT is left to refund on this order/)
+    await assert.rejects(() => request(w, 2, goodwill(31)), /Only 50\.00 GBP without VAT is left to refund on the items of this order/)
     await assert.rejects(() => request(w, 2, goodwill(31, line)), /for one of the items or fees/)
     const first = await request(w, 2, goodwill(20))
     await assert.rejects(async () => request(w, 0, goodwill(11)), new RegExp(`Return case ${await caseNumber(w, first)} already claims part of it`))
-    await assert.rejects(() => request(w, 3, goodwill(1)), /is left to refund on this order/)
+    await assert.rejects(() => request(w, 3, goodwill(1)), /is left to refund on the items of this order/)
     assert.equal(await w.db.returnCase.count({ where: { orderId: w.s.orderId } }), 1)
     // Changing the amounts of a case is held to the same cap.
     const second = await request(w, 0, goodwill(10))

@@ -11,11 +11,13 @@
  *
  * Locks, in the refund writer's order: the accounting key, the per-shop-refund key, the order. Everything is read again under them.
  */
+import { isShopRefundSettledOutside } from '@/lib/domain/sales/refund-settled-outside'
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { businessDateYmd } from '@/lib/business-date'
 import type { db as appDb } from '@/lib/db'
 import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { currencyMinorUnits, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { REST_OWED_EVENT } from '@/lib/domain/returns/owed-rest'
 import { restageReturnCase } from '@/lib/domain/returns/stage'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
@@ -34,7 +36,9 @@ type Tx = Parameters<Parameters<Client['$transaction']>[0]>[0]
 export { CASE_PARK_MARK, STORE_CREDIT_PARK_MARK }
 /** Timeline codes. */
 export const SHOP_REFUND_LINKED_EVENT = 'shop_refund_linked'
-export const SHOP_REFUND_REST_EVENT = 'shop_payment_rest'
+export const SHOP_REFUND_REST_EVENT = REST_OWED_EVENT
+/** A shop refund a person said was the rest of one already recorded ("only this was paid", and the rest came later): nothing booked. */
+export const SHOP_REFUND_REST_PAID_EVENT = 'shop_refund_rest_paid'
 
 export type CaseShopRefund = {
   refundId: string
@@ -63,6 +67,8 @@ export type CaseShopState = {
   other: OpenShopRefund[]
   /** Refunds of the order's cases that a shop refund has already been linked to. */
   linked: Array<{ externalRefundId: number; gross: Decimal | null; caseId: string; caseNumber: string }>
+  /** What "only this was paid" left unpaid of a case's refunds and no shop refund has been said to be since, VAT included. */
+  short: Array<{ caseId: string; caseNumber: string; gross: Decimal }>
 }
 
 export type CaseShopDecision =
@@ -71,7 +77,7 @@ export type CaseShopDecision =
   /** No return case is concerned: the shop refund goes the way it always did. */
   | { kind: 'not-case' }
 
-type StateClient = Pick<Tx, 'salesOrder' | 'salesOrderRefund' | 'returnCase' | 'wmsOperatorTask' | 'taxRate' | 'accountingSyncLog'>
+type StateClient = Pick<Tx, 'salesOrder' | 'salesOrderRefund' | 'returnCase' | 'wmsOperatorTask' | 'taxRate' | 'accountingSyncLog' | 'returnCaseEvent'>
 
 export async function readCaseShopState(client: StateClient, orderId: string): Promise<CaseShopState | null> {
   const refunds = await client.salesOrderRefund.findMany({
@@ -87,8 +93,20 @@ export async function readCaseShopState(client: StateClient, orderId: string): P
   const postedCodes = await readPostedInvoiceTaxCodes(client as never, orderId, order.accountingInvoiceId)
   const state: CaseShopState = {
     orderId, orderNumber: order.externalOrderNumber ?? order.orderNumber ?? orderId, currency: order.currency,
-    waiting: [], paidInShop: [], paidFromBank: [], other: open.filter((task) => !refunds.some((refund) => refund.id === task.refundId)), linked: [],
+    waiting: [], paidInShop: [], paidFromBank: [], other: open.filter((task) => !refunds.some((refund) => refund.id === task.refundId)), linked: [], short: [],
   }
+  const events = await client.returnCaseEvent.findMany({
+    where: { caseId: { in: [...new Set(refunds.map((refund) => refund.returnCaseId!))] }, code: { in: [SHOP_REFUND_LINKED_EVENT, SHOP_REFUND_REST_PAID_EVENT] } },
+    orderBy: [{ at: 'asc' }, { id: 'asc' }],
+    select: { caseId: true, code: true, data: true },
+  })
+  const short = new Map<string, Decimal>()
+  for (const event of events) {
+    const data = event.data as { shortGross?: string; gross?: string } | null
+    const change = event.code === SHOP_REFUND_LINKED_EVENT ? toDecimal(data?.shortGross ?? 0) : toDecimal(data?.gross ?? 0).neg()
+    short.set(event.caseId, (short.get(event.caseId) ?? toDecimal(0)).add(change))
+  }
+  for (const [caseId, gross] of short) if (gross.gt(0)) state.short.push({ caseId, caseNumber: numbers.get(caseId) ?? caseId, gross })
   for (const refund of refunds) {
     if (refund.storeCreditRefund) continue
     const gross = async () => (refund.paidGrossForeign != null ? toDecimal(refund.paidGrossForeign) : readRefundGrossForeign(client, refund.id, postedCodes))
@@ -130,6 +148,11 @@ export function decideCaseShopRefund(state: CaseShopState | null, shopRefund: { 
     const concerned = [...expected, ...paidFromBank, ...state.linked]
     if (concerned.length === 0) return { kind: 'not-case' }
     return { kind: 'park', message: `WooCommerce refund ${wcRefundId} on order ${state.orderNumber} was NOT recorded and nothing was linked: its amount could not be read, and return case ${cases(concerned)} has a refund on this order. ${CASE_PARK_MARK}` }
+  }
+  // No more than what "only this was paid" left unpaid: it may be that rest, which the case's credit note already covers.
+  const owing = state.short.filter((entry) => amount.toDecimalPlaces(currencyMinorUnits(currency)).lte(entry.gross))
+  if (owing.length > 0) {
+    return { kind: 'park', message: `${head} Return case ${cases(owing)} recorded that less was paid than its refund, and this is no more than what was short. If it is that rest, say so on the case: nothing is booked, so check first that the credit note was not lowered meanwhile. ${CASE_PARK_MARK}` }
   }
   if (expected.length === 0) {
     // A second shop refund of an amount already matched to a case: money may have been paid twice, so a person looks.
@@ -212,6 +235,7 @@ export type CaseShopRefundImport = {
 export type CaseShopRefundImportResult =
   | { kind: 'linked'; refundId: string; accountingError?: string; productIds: string[] }
   | { kind: 'already' }
+  | { kind: 'settled' }
   | { kind: 'park'; message: string }
   | { kind: 'not-case' }
 
@@ -228,6 +252,8 @@ export async function importCaseShopRefund(client: Client, input: CaseShopRefund
       await lockShopRefund(tx, input.orderId, input.wcRefundId)
       const held = await holderOf(tx, input.wcRefundId)
       if (held) return held.orderId === input.orderId ? { kind: 'already' } : { kind: 'not-case' }
+      // A person may have answered its parked row since the delivery was read: it must not be linked to another waiting case.
+      if (await isShopRefundSettledOutside(tx, input.orderId, String(input.wcRefundId))) return { kind: 'settled' }
       const state = await readCaseShopState(tx, input.orderId)
       const decision = decideCaseShopRefund(state, input)
       if (decision.kind === 'not-case') return decision

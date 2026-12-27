@@ -36,15 +36,12 @@ function chargedRate(line: ShortCreditBill['lines'][number]): Decimal | null {
   return line.taxRateValue == null ? null : toDecimal(line.taxRateValue)
 }
 
-/**
- * The order line's lines on a bill that charges more than one VAT rate: their net and their gross, each line at its own rate. Null when the
- * bill has one rate, or the line's rate is not stored: the bill's own figures then say it (and to the cent as the bill does).
- */
-function ownLineVat(bill: ShortCreditBill, poLineId: string, currency: string): { net: Decimal; gross: Decimal } | null {
+const chargedRates = (bill: Pick<ShortCreditBill, 'lines'>) => new Set(bill.lines.flatMap((line) => chargedRate(line)?.toFixed(6) ?? []))
+
+/** The order line's lines on the bill: their net and their gross, each line at its own charged rate. Null when a rate is not stored. */
+function ownLinesAtChargedRate(bill: Pick<ShortCreditBill, 'lines'>, poLineId: string, currency: string): { net: Decimal; gross: Decimal } | null {
   const own = bill.lines.filter((line) => line.poLineId === poLineId)
   if (own.some((line) => chargedRate(line) === null)) return null
-  const rates = new Set(bill.lines.flatMap((line) => chargedRate(line)?.toFixed(6) ?? []))
-  if (rates.size < 2) return null
   let net = toDecimal(0)
   let gross = toDecimal(0)
   for (const line of own) {
@@ -52,6 +49,14 @@ function ownLineVat(bill: ShortCreditBill, poLineId: string, currency: string): 
     gross = gross.add(toDecimal(line.totalForeign)).add(roundMoney(multiplyMoney(line.totalForeign, chargedRate(line)!), currency))
   }
   return net.gt(0) ? { net, gross } : null
+}
+
+/**
+ * The above on a bill that charges more than one VAT rate. Null when it charges one: the bill's own figures then say it (and to the cent as
+ * the bill does).
+ */
+export function ownLineVat(bill: Pick<ShortCreditBill, 'lines'>, poLineId: string, currency: string): { net: Decimal; gross: Decimal } | null {
+  return chargedRates(bill).size < 2 ? null : ownLinesAtChargedRate(bill, poLineId, currency)
 }
 
 /**
@@ -69,8 +74,8 @@ export function shortCreditLineNets(
   })
 }
 
-/** `netForeign` of the order line on the bill with its VAT, not rounded. */
-function unroundedGross(bill: ShortCreditBill, poLineId: string, netForeign: DecimalInput, currency: string): Decimal {
+/** `netForeign` of the order line on the bill with its VAT, not rounded: the line's own rate on a mixed-VAT bill, else the bill's figures. */
+export function unroundedGross(bill: ShortCreditBill, poLineId: string, netForeign: DecimalInput, currency: string): Decimal {
   const own = ownLineVat(bill, poLineId, currency)
   if (own) return toDecimal(netForeign).mul(own.gross).div(own.net)
   const subtotal = toDecimal(bill.subtotalForeign)
@@ -106,8 +111,28 @@ export function noRoomKind(room: Decimal): 'covered' | 'part_covered' {
 }
 
 /**
- * The net, in the units of `grossAmount`, of a credit for these pieces where their own VAT rate decides it. Null when the bill's average
- * rate does (`resolveSupplierCreditNoteTransitBase`).
+ * The net, in the units of `grossAmount`, of a credit for these pieces at the VAT their own bill lines charge, never at the bill's average.
+ * For a credit that is sent on the units' own tax treatment. Null when none of them stores its VAT.
+ */
+export function unitsNetBase(
+  bill: ShortCreditBill,
+  pieces: ReadonlyArray<{ poLineId: string; netForeign: DecimalInput }>,
+  grossAmount: Decimal,
+  currency: string,
+): Decimal | null {
+  const own = pieces.map((piece) => ownLinesAtChargedRate(bill, piece.poLineId, currency))
+  if (own.every((figures) => figures === null)) return null
+  const net = pieces.reduce((sum, piece) => sum.add(toDecimal(piece.netForeign)), toDecimal(0))
+  const gross = pieces.reduce((sum, piece, index) => {
+    const figures = own[index]
+    return sum.add(figures ? toDecimal(piece.netForeign).mul(figures.gross).div(figures.net) : unroundedGross(bill, piece.poLineId, piece.netForeign, currency))
+  }, toDecimal(0))
+  return gross.gt(0) ? grossAmount.mul(net).div(gross).toDecimalPlaces(4) : null
+}
+
+/**
+ * `unitsNetBase` where the bill's average rate would be wrong for the units: the bill charges more than one rate, or has a reverse-charge
+ * line (whose VAT is in the bill's tax total and was never charged). Null otherwise: the average decides (`resolveSupplierCreditNoteTransitBase`).
  */
 export function shortCreditNetBase(
   bill: ShortCreditBill,
@@ -115,13 +140,41 @@ export function shortCreditNetBase(
   grossAmount: Decimal,
   currency: string,
 ): Decimal | null {
-  if (!pieces.some((piece) => ownLineVat(bill, piece.poLineId, currency))) return null
-  const net = pieces.reduce((sum, piece) => sum.add(toDecimal(piece.netForeign)), toDecimal(0))
-  const gross = pieces.reduce((sum, piece) => sum.add(unroundedGross(bill, piece.poLineId, piece.netForeign, currency)), toDecimal(0))
-  return gross.gt(0) ? grossAmount.mul(net).div(gross).toDecimalPlaces(4) : null
+  if (!bill.lines.some((line) => line.taxReverseCharge === true) && chargedRates(bill).size < 2) return null
+  return unitsNetBase(bill, pieces, grossAmount, currency)
 }
 
 const CREDIT_QUESTION_TOLERANCE = '0.05'
+
+/** What says whether a closing can be undone, as `undoPoLineShortClosingInTx` asks it. */
+export const UNDO_FACTS_SELECT = {
+  seq: true,
+  bills: { select: { creditNote: { select: { status: true } } } },
+  poLine: {
+    select: {
+      shortClosings: { where: { undoneAt: null }, select: { seq: true, bills: { select: { creditNote: { select: { status: true } } } } } },
+      po: { select: { status: true } },
+    },
+  },
+} as const
+
+/**
+ * Why the undo of this closing would be refused, or null. 'status': the order's. 'posted': a credit note is posted on a piece of this closing
+ * or of a later one of the line, which would have to be undone first. 'later': later closings only have to be undone first.
+ */
+export function shortClosingUndoBlocker(closing: {
+  seq: number
+  bills: ReadonlyArray<{ creditNote: { status: string } | null }>
+  poLine: {
+    shortClosings: ReadonlyArray<{ seq: number; bills: ReadonlyArray<{ creditNote: { status: string } | null }> }>
+    po: { status: Parameters<typeof validateShortClosingUndoReopen>[0] }
+  }
+}): 'status' | 'posted' | 'later' | null {
+  if (!validateShortClosingUndoReopen(closing.poLine.po.status).success) return 'status'
+  const later = closing.poLine.shortClosings.filter((other) => other.seq > closing.seq)
+  if ([closing, ...later].some((one) => one.bills.some((piece) => piece.creditNote?.status === 'POSTED'))) return 'posted'
+  return later.length > 0 ? 'later' : null
+}
 
 /**
  * The question asked before a supplier credit note that is linked to nothing is recorded on an order with closed billed units whose
@@ -154,7 +207,12 @@ export async function closedUnitsCreditQuestion(
         },
       },
       creditNote: { select: { amountForeign: true } },
-      closing: { select: { resolution: true, poLineId: true, poLine: { select: { po: { select: { status: true } }, product: { select: { sku: true } } } } } },
+      closing: {
+        select: {
+          ...UNDO_FACTS_SELECT, resolution: true, poLineId: true,
+          poLine: { select: { ...UNDO_FACTS_SELECT.poLine.select, product: { select: { sku: true } } } },
+        },
+      },
     },
     orderBy: [{ closing: { seq: 'asc' } }, { id: 'asc' }],
   })
@@ -171,13 +229,20 @@ export async function closedUnitsCreditQuestion(
     const bySku = new Map<string, Decimal>()
     for (const one of group) bySku.set(one.closing.poLine.product.sku, (bySku.get(one.closing.poLine.product.sku) ?? toDecimal(0)).add(toDecimal(one.qty)))
     const what = [...bySku].map(([sku, units]) => `${units.toNumber()} closed ${units.eq(1) ? 'unit' : 'units'} of ${sku}`).join(' and ')
-    // An order that cannot be reopened refuses the undo, so it is not advised.
+    // An undo that would be refused is not advised.
     const { status } = piece.closing.poLine.po
-    const canUndo = validateShortClosingUndoReopen(status).success
+    const blocker = shortClosingUndoBlocker(piece.closing)
+    const canUndo = blocker === null
     if (piece.closing.resolution === 'WRITTEN_OFF') {
-      return `${bill} has ${what} written off as never arriving. ` + (canUndo
+      const byHand = 'If this credit note is for them, record it, and after posting it move its value before VAT by hand: debit Stock in Transit, credit the write-off account.'
+      const advice = blocker === null
         ? 'If this credit note is for them, undo the closing, then close them as supplier refund.'
-        : `The order is ${status}, so that closing cannot be undone. If this credit note is for them, record it, and after posting it move its value before VAT by hand: debit Stock in Transit, credit the write-off account.`)
+        : blocker === 'later'
+          ? 'If this credit note is for them, undo the later closing of that line first, then this one, and close them as supplier refund.'
+          : blocker === 'posted'
+            ? `A credit note for this closing or a later one of that line is already posted, so that closing cannot be undone. ${byHand}`
+            : `The order is ${status}, so that closing cannot be undone. ${byHand}`
+      return `${bill} has ${what} written off as never arriving. ${advice}`
     }
     if (!piece.creditNote) {
       const invoice = piece.purchaseInvoice

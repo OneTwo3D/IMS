@@ -411,7 +411,7 @@ test('[#1127 R1 L7] readOrderCreditNoteKeys: the order id, EVERY refund id (olde
 test('[#1127 R1 L10] lookupSalesCreditNoteByNumber: one read-only GET by number; voided ones are not live; a number that would re-punctuate the query is refused unasked', async () => {
   const calls: string[] = []
   const get = async (path: string) => { calls.push(decodeURIComponent(path)); return { ok: true, status: 200, data: { CreditNotes: [{ CreditNoteID: 'a', CreditNoteNumber: 'CN-11629', Status: 'VOIDED' }, { CreditNoteID: 'b', CreditNoteNumber: 'cn-11573', Status: 'AUTHORISED', Total: 40 }] } } as never }
-  assert.deepEqual(await lookupSalesCreditNoteByNumber('CN-11573', { get }), { ok: true, found: [{ creditNoteId: 'b', status: 'AUTHORISED', reference: null, total: 40 }] })
+  assert.deepEqual(await lookupSalesCreditNoteByNumber('CN-11573', { get }), { ok: true, found: [{ creditNoteId: 'b', status: 'AUTHORISED', reference: null, total: 40, currency: null }] })
   assert.match(calls[0]!, /CreditNoteNumber == "CN-11573"/)
   assert.deepEqual(await lookupSalesCreditNoteByNumber('CN-11629', { get }), { ok: true, found: [] })
   assert.equal((await lookupSalesCreditNoteByNumber('CN"1 OR 1==1', { get })).ok, false)

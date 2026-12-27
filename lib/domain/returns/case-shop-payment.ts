@@ -5,6 +5,8 @@
  * REST_FOLLOWS  the same, and a second request for the difference (only when less was paid).
  * ONLY_THIS     less was paid than the case's refund is recorded as paid with: the record was wrong. Linked, nothing booked; the
  *               person is told to correct the credit note by the difference.
+ * REST_PAID     the shop refund is the rest of one that ONLY_THIS left unpaid: the case's refund already covers it. Nothing is booked
+ *               and the parked row is closed for good.
  * SEPARATE      the shop refund is imported as its own refund by the ordinary route; the case's refund keeps waiting.
  *
  * Each closes the parked row too, and each can be repeated without effect.
@@ -22,16 +24,17 @@ import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { netForPaidGross } from '@/lib/domain/sales/refund-paid-gross'
+import { settledOutsideImsNote, SETTLED_OUTSIDE_IMS_NOTE_PREFIX } from '@/lib/domain/sales/refund-cn-parity'
 import { isExternalRefundIdUniqueConflict } from '@/lib/domain/sales/refund-idempotency'
 import { REFUND_PAYMENT_SETTLED, REFUND_PAYMENT_WAITING } from '@/lib/domain/sales/refund-payment-hold'
 import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
 import {
   finishSettledRefund, prepareRefundSettlement, queueSettledRefundAccounting, recordRefundSettlementTx, SettlementRefused, SETTLEMENT_TX_OPTIONS,
 } from '@/lib/domain/sales/refund-settlement'
-import { CASE_PARK_MARK, SHOP_REFUND_LINKED_EVENT, SHOP_REFUND_REST_EVENT, STORE_CREDIT_PARK_MARK, readCaseShopState, shopRefundDay } from '@/lib/domain/sales/shop-refund-case-link'
+import { CASE_PARK_MARK, SHOP_REFUND_LINKED_EVENT, SHOP_REFUND_REST_EVENT, SHOP_REFUND_REST_PAID_EVENT, STORE_CREDIT_PARK_MARK, readCaseShopState, shopRefundDay } from '@/lib/domain/sales/shop-refund-case-link'
 import { closeShopRefundTask, readRefundGrossForeign } from '@/lib/domain/sales/shop-refund-tasks'
 
-export type ShopPaymentAnswer = 'PAID_THIS' | 'REST_FOLLOWS' | 'ONLY_THIS' | 'SEPARATE'
+export type ShopPaymentAnswer = 'PAID_THIS' | 'REST_FOLLOWS' | 'ONLY_THIS' | 'REST_PAID' | 'SEPARATE'
 
 export type AnswerShopPaymentInput = {
   caseId: string
@@ -44,7 +47,11 @@ export type AnswerShopPaymentInput = {
 
 export type AnswerShopPaymentResult = { alreadyAnswered: boolean; warning?: string }
 
-export type AnswerShopPaymentDeps = { queue?: (refundId: string) => Promise<string | undefined> }
+export type AnswerShopPaymentDeps = {
+  queue?: (refundId: string) => Promise<string | undefined>
+  /** For tests: runs between "a separate refund" and its import. */
+  beforeImport?: () => Promise<void>
+}
 
 function refuse(message: string): never {
   throw new ReturnCaseError('payment_refused', message)
@@ -90,6 +97,7 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
     const warning = [accounting, rest].filter(Boolean).join(' ')
     return { alreadyAnswered: true, ...(warning ? { warning } : {}) }
   }
+  if (input.answer === 'REST_PAID') return recordRestPaid(client, input, { orderId, wcRefundId, number: found.number })
   const before = await repeated()
   if (before) return before
   const marked = (row: { status: string; errorMessage: string | null }) => row.status === 'QUARANTINED' && row.errorMessage?.includes(CASE_PARK_MARK) === true
@@ -99,6 +107,8 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
     const link = await client.shoppingOrderLink.findFirst({ where: { orderId, connector: 'woocommerce' }, select: { externalOrderId: true } })
     if (!link) refuse('This order is no longer linked to a WooCommerce order.')
     const { syncWcRefund } = await import('@/lib/connectors/woocommerce/sync/refund-sync')
+    await deps.beforeImport?.()
+    // "The rest" may have answered meanwhile: the refund writer refuses a shop refund that is settled, under the lock both take.
     const result = await syncWcRefund(Number(link.externalOrderId), park.payload as never, { db: client, separateFromCase: true })
     if (result.outcome === 'applied' || result.outcome === 'already-applied') {
       await closePark()
@@ -160,7 +170,9 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
         where: { ...activeRefundParkWhere(), externalId: String(wcRefundId), entityId: orderId },
         data: { status: 'SYNCED', syncedAt: new Date(), errorMessage: null },
       })
-      await restageReturnCase(tx, input.caseId, { code: SHOP_REFUND_LINKED_EVENT, now: new Date(), actorId: input.actorId, data: { refundId, externalRefundId: wcRefundId } })
+      // What a "only this was paid" leaves unpaid is kept, so that the rest is not credited again if it is paid later.
+      const shortGross = overstated ? { shortGross: asked.sub(amount).toFixed(digits) } : {}
+      await restageReturnCase(tx, input.caseId, { code: SHOP_REFUND_LINKED_EVENT, now: new Date(), actorId: input.actorId, data: { refundId, externalRefundId: wcRefundId, ...shortGross } })
 
       let queue = false
       if (waiting) {
@@ -203,6 +215,48 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
   const rest = input.answer === 'REST_FOLLOWS' ? await requestOwedCaseRest(client, input.caseId, wcRefundId) : undefined
   const warning = [accounting, rest, correction].filter(Boolean).join(' ')
   return { alreadyAnswered: false, ...(warning ? { warning } : {}) }
+}
+
+/**
+ * A person says the parked shop refund is the rest "only this was paid" left unpaid. Under the refund writer's locks; books nothing: IMS
+ * cannot see whether the credit note was lowered in the accounting system meanwhile, so the page asks the person to check it first.
+ */
+async function recordRestPaid(
+  client: typeof appDb, input: AnswerShopPaymentInput, at: { orderId: string; wcRefundId: number; number: string },
+): Promise<AnswerShopPaymentResult> {
+  const { orderId, wcRefundId } = at
+  const by = (input.actorId ? (await client.user.findUnique({ where: { id: input.actorId }, select: { name: true } }))?.name : null) ?? 'a person'
+  return client.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${REFUND_ACCOUNTING_LOCK_KEY})`
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wc_refund:${wcRefundId}`}))`
+    await lockSalesOrder(tx, orderId)
+    const park = await tx.shoppingSyncLog.findFirst({ where: { id: input.parkId, entityType: 'SalesOrder', entityId: orderId }, select: { status: true, errorMessage: true, payload: true } })
+    if (park?.status === 'SYNCED' && park.errorMessage?.startsWith(SETTLED_OUTSIDE_IMS_NOTE_PREFIX)) return { alreadyAnswered: true }
+    // soft-delete exception (identity check): a shop refund already recorded is something else by now.
+    const taken = await tx.salesOrderRefund.findFirst({ where: { externalRefundId: wcRefundId }, select: { id: true } })
+    if (taken || park?.status !== 'QUARANTINED' || !park.errorMessage?.includes(CASE_PARK_MARK) || park.errorMessage.includes(STORE_CREDIT_PARK_MARK)) throw new ReturnCaseError('payment_refused', GONE)
+    const paid = parkedRefund(park.payload)
+    const short = (await readCaseShopState(tx, orderId))?.short.find((entry) => entry.caseId === input.caseId)
+    if (!paid || !short || paid.amount.gt(short.gross)) throw new ReturnCaseError('payment_refused', 'This is more than what this case recorded as unpaid. Nothing was changed.')
+    const { currency } = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { currency: true } })
+    const gross = paid.amount.toFixed(currencyMinorUnits(currency))
+    await tx.shoppingSyncLog.updateMany({
+      where: { ...activeRefundParkWhere(), externalId: String(wcRefundId), entityId: orderId },
+      data: { status: 'SYNCED', syncedAt: new Date(), errorMessage: settledOutsideImsNote({ by, reason: `the rest of the refund of return case ${at.number}`, hold: park.errorMessage }) },
+    })
+    await restageReturnCase(tx, input.caseId, { code: SHOP_REFUND_REST_PAID_EVENT, now: new Date(), actorId: input.actorId, data: { externalRefundId: wcRefundId, gross } })
+    await logActivityInTransaction(tx, {
+      userId: input.actorId,
+      entityType: 'SALES_ORDER',
+      entityId: orderId,
+      tag: 'sync',
+      action: 'wc_refund_confirmed_rest_of_ims_refund',
+      level: 'INFO',
+      description: `WooCommerce refund ${wcRefundId} (${gross} ${currency}) was confirmed by a person on return case ${at.number} as the rest of its refund. Nothing was booked: the refund's credit note must cover it.`,
+      metadata: { shoppingSyncLogId: input.parkId, externalRefundId: wcRefundId, returnCaseId: input.caseId },
+    })
+    return { alreadyAnswered: false }
+  }, SETTLEMENT_TX_OPTIONS)
 }
 
 /** The difference, spread over what the refund was made of (the order discount is inside those figures), the rounding on the largest. */

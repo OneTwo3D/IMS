@@ -89,8 +89,8 @@ test('every writer of order notes, internal notes and tracking numbers is in the
  *                 updates the status of an existing row
  */
 const SYNC_LOG_CENSUS: Record<string, { writers: number; verdict: string }> = {
-  'app/actions/sync-exceptions.ts': { writers: 7, verdict: 'no-identity (operator resolution: status updateMany; the hand-linked status Mark handled writes status, the operator id and time; o3d-pnc8p: the settled-outside-IMS acknowledgement writes status, the operator\'s name and reason and the hold text it closed)' },
-  'lib/domain/returns/case-shop-payment.ts': { writers: 2, verdict: 'no-identity (closes the parked WooCommerce refund row a person answered on a return case: status, time and a cleared message; no name, address or contact)' },
+  'app/actions/sync-exceptions.ts': { writers: 7, verdict: 'no-identity (operator resolution: status updateMany; the hand-linked status Mark handled writes status, the operator id and time; o3d-pnc8p: the settled-outside-IMS acknowledgement writes status, the operator\'s name and reason and the hold text it closed, and beside the parked payload the credit note\'s number, total, status, currency and a parity flag, no customer data; a payload written back onto an erased order is projected again by the guard trigger)' },
+  'lib/domain/returns/case-shop-payment.ts': { writers: 3, verdict: 'no-identity (closes the parked WooCommerce refund row a person answered on a return case: status, time and a cleared message, or for the rest of a refund the settled-outside-IMS note with the operator, the case number and the hold text; no customer name, address or contact)' },
   'lib/domain/sales/shop-refund-case-link.ts': { writers: 2, verdict: 'no-identity (closes the parked row of a linked WooCommerce refund and records the link: status, order and refund ids; no name, address or contact)' },
   'lib/domain/sales/shop-refund-confirm.ts': { writers: 1, verdict: 'no-identity (marks the parked WooCommerce refund row SYNCED after an operator confirms it settles an IMS refund: status and ids only; no name, address or contact)' },
   'lib/connectors/woocommerce/sync/completion-refusal.ts': { writers: 5, verdict: 'no-identity (completion refusal record: WooCommerce order id, status, refusal kind and the fulfilment refusal message; no address, name or contact)' },
@@ -102,11 +102,11 @@ const SYNC_LOG_CENSUS: Record<string, { writers: number; verdict: string }> = {
   'lib/connectors/woocommerce/sync/regime-policy-hold.ts': { writers: 2, verdict: 'scrubbed (a queued invoice parked back as a held sales invoice: the contact is scrubbed under the order lock when the order is erased)' },
   'lib/connectors/woocommerce/sync/order-status.ts': { writers: 1, verdict: 'no-identity (status push record)' },
   'lib/connectors/woocommerce/sync/product-sync.ts': { writers: 7, verdict: 'no-identity (products: the product-push failure rows (product_push_retry / product_push_failed) hold only the product id, a truncated error text and retry counters and timestamps; no name, address or contact)' },
-  'lib/connectors/woocommerce/sync/refund-sync.ts': { writers: 6, verdict: 'raw-woo (refund parks carry the raw refund and its free-text reason)' },
+  'lib/connectors/woocommerce/sync/refund-sync.ts': { writers: 7, verdict: 'raw-woo (refund parks carry the raw refund and its free-text reason) / no-identity (the close of an unfinished-record hold once that refund is booked: status, time and a cleared message)' },
   'lib/connectors/woocommerce/sync/stock-sync.ts': { writers: 2, verdict: 'no-identity (stock)' },
   'lib/connectors/woocommerce/sync/tracking-reconcile.ts': { writers: 1, verdict: 'raw-woo (verification mark: reconcileTrackingItems carries the order tracking numbers; same family as the outbound tracking items, same unmet raw-payload scrub obligation)' },
   'lib/connectors/woocommerce/sync/tracking-sync.ts': { writers: 4, verdict: 'raw-woo (outbound tracking items carry tracking numbers)' },
-  'lib/domain/sales/refund-service.ts': { writers: 1, verdict: 'no-identity (status updateMany)' },
+  'lib/domain/sales/refund-service.ts': { writers: 2, verdict: 'no-identity (status updateMany, and the close of the held refund of a cancelled order when it is recorded by hand: status, time and a cleared message)' },
 }
 
 test('every writer of shopping_sync_logs is in the census', () => {
