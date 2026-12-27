@@ -17,6 +17,8 @@ const two = { lines: [1, 2], layers: [{ wh: 'A' as const, qty: 3, cost: 4 }] }
 
 const CANCEL_TEXT = 'This order was not paid. Cancel the order; the case then closes by itself.'
 
+const UNRECORDED_STEP = 'No payment is recorded on this order: check before paying anything back'
+
 const unpaid = (w: CaseRefundWorld, over: Record<string, unknown> = {}) =>
   w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { paidAt: null, accountingInvoiceId: null, invoiceNumber: null, ...over } })
 
@@ -115,6 +117,8 @@ test('[not charged] a case on part of the order is not "not charged"', { skip },
       assert.notEqual((await shown(w, part.id)).listed.nextStep.text, CANCEL_TEXT, String(units))
       await shopCancel(w)
       assert.notEqual((await caseRow(w, part.id)).outcome, 'NOT_CHARGED', String(units))
+      const after = await shown(w, part.id)
+      assert.deepEqual([after.detail.nextStep.text, after.listed.nextStep.text], [UNRECORDED_STEP, UNRECORDED_STEP], String(units))
     })
   }
 })
@@ -294,5 +298,106 @@ test('[not charged] a sales invoice that may stand in the ledger prevents it, wi
     } finally {
       await w.db.accountingSyncLog.deleteMany({ where: { referenceId: w.s.orderId, type: 'SALES_INVOICE' } })
     }
+  })
+})
+
+test('[store credit] an order partly paid with store credit does not close as "payment not taken"', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await unpaid(w, { storeCreditForeign: '5' })
+    const id = await w.open('CANCEL', 3)
+    assert.notEqual((await shown(w, id)).listed.nextStep.text, CANCEL_TEXT)
+    await shopCancel(w)
+    assert.equal(await at(w, id), 'REFUND_DUE:')
+    assert.equal((await shown(w, id)).listed.nextStep.text, CANCELLED_STEP)
+  })
+})
+
+const invoiceRow = (w: CaseRefundWorld, externalTransactionId: string, payload: Record<string, unknown> = {}) =>
+  w.db.accountingSyncLog.create({ data: { connector: 'xero', type: 'SALES_INVOICE', status: 'SYNCED', externalTransactionId, referenceType: 'SalesOrder', referenceId: w.s.orderId, payload: payload as never } })
+const removeInvoiceRows = (w: CaseRefundWorld) => w.db.accountingSyncLog.deleteMany({ where: { referenceId: w.s.orderId, type: 'SALES_INVOICE' } })
+
+test('[invoice row] no promise that cancelling closes the case while a sales invoice may stand', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await unpaid(w)
+    await invoiceRow(w, `NB-${randomUUID().slice(0, 8)}`)
+    try {
+      const id = await w.open('CANCEL', 3)
+      const before = await shown(w, id)
+      assert.notEqual(before.detail.nextStep.text, CANCEL_TEXT)
+      assert.notEqual(before.listed.nextStep.text, CANCEL_TEXT)
+      await shopCancel(w)
+      assert.equal((await shown(w, id)).listed.nextStep.text, UNRECORDED_STEP)
+    } finally {
+      await removeInvoiceRows(w)
+    }
+  })
+})
+
+test('[invoice row] a parallel-run draft is no invoice: the case closes as not charged', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await unpaid(w)
+    await invoiceRow(w, `PD-${randomUUID().slice(0, 8)}`, { _parallelDraft: { version: 1, prefix: 'IMS-', sourceInvoiceNumber: 'x' } })
+    try {
+      const id = await w.open('CANCEL', 3)
+      assert.equal((await shown(w, id)).listed.nextStep.text, CANCEL_TEXT)
+      await shopCancel(w)
+      assert.equal(await at(w, id), 'CLOSED:NOT_CHARGED')
+    } finally {
+      await removeInvoiceRows(w)
+    }
+  })
+})
+
+test('[invoice row] a completed deletion of the invoice closes the case as not charged', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    const invoiceId = `DEL-${randomUUID().slice(0, 8)}`
+    await unpaid(w, { accountingInvoiceId: invoiceId })
+    await invoiceRow(w, invoiceId)
+    try {
+      const id = await w.open('CANCEL', 3)
+      await shopCancel(w)
+      assert.equal(await at(w, id), 'REFUND_DUE:')
+      await w.db.accountingDocumentDeletion.create({
+        data: { kind: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: w.s.orderId, documentId: w.s.orderId, externalDocumentId: invoiceId, originalNumber: 'INV-1', releasedNumber: 'INV-1-DEL', targetStatus: 'DELETED' },
+      })
+      const { completeAccountingDocumentDeletion } = await import('@/lib/domain/accounting/document-delete-service')
+      assert.equal(await completeAccountingDocumentDeletion(invoiceId), 'completed')
+      assert.equal(await at(w, id), 'CLOSED:NOT_CHARGED')
+      assert.equal((await events(w, id)).at(-1), 'order_invoice_removed')
+    } finally {
+      await w.db.accountingDocumentDeletion.deleteMany({ where: { referenceId: w.s.orderId } })
+      await removeInvoiceRows(w)
+    }
+  })
+})
+
+test('[cancel guard] with a stop unconfirmed, the refusal asks for the stop first', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { accountingInvoiceId: null } })
+    const connection = await w.db.wmsConnection.create({ data: { connector: 'mintsoft', label: `stop-${randomUUID().slice(0, 8)}` } })
+    await w.db.wmsOrderPushLink.create({ data: { orderId: w.s.orderId, connector: 'mintsoft', state: 'SYNCED', externalOrderId: `x-${randomUUID()}` } })
+    try {
+      const id = await w.open('CANCEL', 3)
+      const { number } = await caseRow(w, id)
+      assert.ok((await shown(w, id)).detail.unstoppedUnits > 0, 'the stop is unconfirmed')
+      const refused = await operatorCancel(w)
+      assert.equal(refused.error, `Return case ${number} still has money to pay back. Press "Confirm stopped" on the case, request that refund, then cancel the order.`)
+    } finally {
+      await w.db.wmsOrderPushLink.deleteMany({ where: { orderId: w.s.orderId } })
+      await w.db.wmsConnection.delete({ where: { id: connection.id } })
+    }
+  })
+})
+
+test('[cancel guard] with only the rest of a payment owed, the refusal names that', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { accountingInvoiceId: null } })
+    await w.batch()
+    const id = await w.open('CANCEL', 3)
+    await w.request(id)
+    await w.db.returnCaseEvent.create({ data: { caseId: id, code: 'shop_payment_rest', at: new Date(), toStage: 'REFUND_DUE', data: { wcRefundId: 42, lines: [] } } })
+    const { number } = await caseRow(w, id)
+    const refused = await operatorCancel(w)
+    assert.equal(refused.error, `Return case ${number} still has the rest of a payment to pay back. IMS tries again by itself; if it cannot, press "Do not pay the rest" on the case. Then cancel the order.`)
   })
 })

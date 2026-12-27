@@ -12,7 +12,7 @@ import { readRefundGrossFromLines } from '@/lib/domain/returns/refund-gross'
 import { readRefundPayment } from '@/lib/domain/returns/refund-payment'
 import { readOwedCaseRests } from '@/lib/domain/returns/case-shop-payment-rest'
 import { readCaseShopPayments } from '@/lib/domain/returns/case-shop-payment-view'
-import { factsLineIds, neverShippingLineIds, readCasesAwaitingCancel, readStageFacts, payableQty, unstoppedQty, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
+import { factsLineIds, neverShippingLineIds, onlyAStopBlocksRefund, readCasesAwaitingCancel, readStageFacts, unstoppedQty, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
 import { businessDateYmd } from '@/lib/business-date'
 import { currencyMinorUnits } from '@/lib/domain/math/decimal'
 import { RETURN_STATE_LANGUAGES, type ReturnStateCode, type ReturnStateLanguage } from '@/lib/domain/returns/state-text'
@@ -30,7 +30,7 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
     include: {
       order: {
         select: {
-          id: true, status: true, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true, erasedAt: true,
+          id: true, status: true, paidAt: true, storeCreditForeign: true, payments: { where: { refundId: null }, take: 1, select: { id: true } }, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true, erasedAt: true,
           totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true, taxRatePercent: true, discountTaxSplit: true, pricesIncludeVat: true,
           shoppingLinks: { select: { id: true } },
           lines: { select: { id: true, sku: true, description: true, taxForeign: true, totalForeign: true, taxRateId: true, externalFeeItemId: true, wclcFeeKind: true } },
@@ -148,11 +148,7 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
   /** Some returned units have not arrived and are not paid for: they can be paid before they do. */
   const goodsAwaited = unpaid.some((fact) => fact.route === 'RETURN' && fact.approvedQty.sub(fact.receivedQty).sub(fact.scrappedQty).sub(fact.notArrivedQty).gt(0))
 
-  // Nothing can be requested only because a stop is unconfirmed: no unit is payable, even paid before the goods arrive, and
-  // no amount is payable on its own (case-refund.ts).
-  const unitsPayable = stageFacts.lines.some((fact) => payableQty({ ...fact, payBeforeGoods: true }).gt(0))
-  const goodsOutstanding = stageFacts.lines.some((fact) => fact.route === 'RETURN' && fact.approvedQty.sub(fact.receivedQty).sub(fact.scrappedQty).sub(fact.notArrivedQty).gt(0))
-  const stopBlocksRefund = toStop.length > 0 && !unitsPayable && !(stageFacts.amountsOutstanding && !goodsOutstanding)
+  const stopBlocksRefund = toStop.length > 0 && onlyAStopBlocksRefund(stageFacts)
 
   const digits = currencyMinorUnits(row.order.currency)
   const shopPayments = await readCaseShopPayments(client, row.orderId, row.id)

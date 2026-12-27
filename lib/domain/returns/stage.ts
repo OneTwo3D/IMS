@@ -8,6 +8,7 @@
 import type { Prisma, ReturnCaseOutcome, ReturnCaseSource, ReturnCaseStage, ReturnCaseRoute } from '@/app/generated/prisma/client'
 import { SALES_INVOICE_SYNC_TYPES } from '@/lib/domain/accounting/cancel-order-invoice-sync'
 import { MAY_HAVE_REACHED_LEDGER_WHERE } from '@/lib/domain/accounting/ledger-standing'
+import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { NEVER_SHIPS_LINE } from '@/lib/domain/accounting/no-shipment-release'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { coverOf, orderRoom, ORDER_ROOM_SELECT } from '@/lib/domain/returns/case-cover'
@@ -115,6 +116,16 @@ export function deriveReturnCaseStage(facts: StageFacts): DerivedStage {
   return { stage: 'CLOSED', outcome }
 }
 
+/**
+ * NOTHING CAN BE REQUESTED YET only because a stop is unconfirmed: no unit is payable, even paid before the goods arrive,
+ * and no amount is payable on its own (case-refund.ts).
+ */
+export function onlyAStopBlocksRefund(facts: StageFacts): boolean {
+  return facts.lines.some((line) => unstoppedQty(line).gt(0))
+    && !facts.lines.some((line) => payableQty({ ...line, payBeforeGoods: true }).gt(0))
+    && !(facts.amountsOutstanding && !facts.lines.some((line) => outstandingGoodsQty(line).gt(0)))
+}
+
 export const RETURN_CASE_FACTS_SELECT = {
   id: true,
   orderId: true,
@@ -128,7 +139,7 @@ export const RETURN_CASE_FACTS_SELECT = {
   closedAt: true,
   order: {
     select: {
-      taxForeign: true, status: true, noRefundClosedAt: true, paidAt: true, invoiceNumber: true, accountingInvoiceId: true,
+      taxForeign: true, status: true, noRefundClosedAt: true, paidAt: true, invoiceNumber: true, accountingInvoiceId: true, storeCreditForeign: true,
       payments: { where: { refundId: null }, take: 1, select: { id: true } },
       ...ORDER_ROOM_SELECT,
     },
@@ -171,12 +182,14 @@ export function factsLineIds(rows: ReadonlyArray<Pick<ReturnCaseFactsRow, 'lines
 }
 
 /**
- * NEVER CHARGED. Nothing was taken and nothing billed (no payment, no invoice, no refund), and every line of the order that
+ * NEVER CHARGED. Nothing was taken and nothing billed (no payment, no store credit, no invoice, no refund), and every line of the order that
  * ships is wholly on this case's "do not send" lines. A case for part of an order is not.
  */
 function neverChargedInFull(row: ReturnCaseFactsRow, neverShips: ReadonlySet<string>): boolean {
   const { order } = row
   if (order.paidAt !== null || order.payments.length > 0 || order.invoiceNumber || order.accountingInvoiceId || order.refunds.length > 0) return false
+  // Store credit is a payment of part of the order (schema: storeCreditForeign).
+  if (toDecimal(order.storeCreditForeign ?? 0).gt(0)) return false
   const notToSend = (lineId: string) => row.lines
     .filter((line) => line.route === 'CANCEL' && line.componentProductId === null && line.salesOrderLineId === lineId)
     .reduce((sum, line) => sum.add(toDecimal(line.approvedQty ?? 0)), ZERO)
@@ -251,7 +264,28 @@ export async function readCasesAwaitingCancel(client: Prisma.TransactionClient, 
   })
   if (rows.length === 0) return new Set()
   const neverShips = await neverShippingLineIds(client, factsLineIds(rows))
-  return new Set(rows.filter((row) => cancelWouldCloseIt(row, neverShips)).map((row) => row.id))
+  const closing = rows.filter((row) => cancelWouldCloseIt(row, neverShips))
+  const invoiced = await readOrdersWithStandingSalesInvoice(client, closing.map((row) => row.orderId))
+  return new Set(closing.filter((row) => !invoiced.has(row.orderId)).map((row) => row.id))
+}
+
+/**
+ * The orders among `orderIds` for which a sales invoice may stand in the ledger. A parallel-run draft has no ledger effect,
+ * and a document whose deletion IMS has completed is gone, although its sync row stays as it was.
+ */
+async function readOrdersWithStandingSalesInvoice(client: Prisma.TransactionClient, orderIds: readonly string[]): Promise<Set<string>> {
+  if (orderIds.length === 0) return new Set()
+  const rows = await client.accountingSyncLog.findMany({
+    where: { referenceType: 'SalesOrder', referenceId: { in: [...orderIds] }, type: { in: [...SALES_INVOICE_SYNC_TYPES] }, ...MAY_HAVE_REACHED_LEDGER_WHERE },
+    select: { referenceId: true, externalTransactionId: true, payload: true },
+  })
+  const invoices = rows.filter((row) => !isParallelDraftSyncRow(row))
+  if (invoices.length === 0) return new Set()
+  const deleted = new Set((await client.accountingDocumentDeletion.findMany({
+    where: { kind: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: { in: [...orderIds] }, state: 'COMPLETED' },
+    select: { externalDocumentId: true },
+  })).map((deletion) => deletion.externalDocumentId))
+  return new Set(invoices.filter((row) => !row.externalTransactionId || !deleted.has(row.externalTransactionId)).map((row) => row.referenceId))
 }
 
 /**
@@ -267,10 +301,7 @@ export async function readStageFacts(
 ): Promise<StageFacts> {
   const facts = stageFactsOf(row, neverShips, options)
   if (!facts.notCharged) return facts
-  const mayStand = await client.accountingSyncLog.count({
-    where: { referenceType: 'SalesOrder', referenceId: row.orderId, type: { in: [...SALES_INVOICE_SYNC_TYPES] }, ...MAY_HAVE_REACHED_LEDGER_WHERE },
-  })
-  return mayStand > 0 ? { ...facts, notCharged: false } : facts
+  return (await readOrdersWithStandingSalesInvoice(client, [row.orderId])).size > 0 ? { ...facts, notCharged: false } : facts
 }
 
 /** Timeline code: the units or the money left on the order do not cover what the case asked, so it ends without them. */

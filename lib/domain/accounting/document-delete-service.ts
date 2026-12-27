@@ -482,7 +482,6 @@ export async function completeAccountingDocumentDeletion(externalDocumentId: str
           data: { withdrawnAt: new Date() },
         })
         unwound.invoicePdfsWithdrawn = withdrawn.count
-        await restageReturnCasesOfOrder(tx, order.id, { code: 'order_invoice_removed', now: new Date() }, { onlyIfChanged: true })
       }
       unwound.events = await voidDocumentEvents(tx, SALES_EVENT_TYPES, externalDocumentId, deletion.id)
     } else {
@@ -554,6 +553,10 @@ export async function completeAccountingDocumentDeletion(externalDocumentId: str
       where: { id: deletion.id },
       data: { state: 'COMPLETED', completedAt: new Date(), snapshot: { ...(deletion.snapshot as Record<string, unknown>), unwound } as Prisma.InputJsonValue },
     })
+    // After the row says COMPLETED: a case reads it to see that the invoice no longer stands.
+    if (deletion.kind === 'SALES_INVOICE') {
+      await restageReturnCasesOfOrder(tx, deletion.documentId, { code: 'order_invoice_removed', now: new Date() }, { onlyIfChanged: true })
+    }
     await logActivityInTransaction(tx, {
       userId: deletion.requestedById,
       entityType: deletion.kind === 'SALES_INVOICE' ? 'SALES_ORDER' : 'PURCHASE_ORDER',

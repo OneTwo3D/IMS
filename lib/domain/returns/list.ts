@@ -81,7 +81,8 @@ const ROW_SELECT = {
   id: true, number: true, kind: true, source: true, stage: true, outcome: true, receivedAt: true, decidedAt: true, rejectedAt: true, refundDueAt: true, openQuestion: true,
   order: {
     select: {
-      id: true, status: true, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true,
+      id: true, status: true, paidAt: true, storeCreditForeign: true, payments: { where: { refundId: null }, take: 1, select: { id: true } },
+      orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true,
       totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true, taxRatePercent: true, discountTaxSplit: true, pricesIncludeVat: true,
     },
   },
@@ -128,7 +129,7 @@ export function caseWorkFacts(row: {
   stage: ReturnCaseStage; kind: ReturnCaseKind; outcome: ReturnCaseOutcome | null; receivedAt: Date; decidedAt: Date | null; refundDueAt: Date | null; openQuestion: string | null
   lines: ReadonlyArray<{ route: string | null; approvedQty: unknown; receivedQty: unknown; scrappedQty: unknown }>
   refunds: ReadonlyArray<{ paymentState: string | null; settledAt: Date | null; createdAt: Date }>
-  order?: { status: string }
+  order?: { status: string; paidAt?: Date | null; storeCreditForeign?: unknown; payments?: readonly unknown[] }
 }): CaseWorkFacts {
   const back = row.lines.filter((line) => line.route === 'RETURN')
   const sum = (pick: (line: (typeof back)[number]) => unknown) => back.reduce((total, line) => total + Number(pick(line) ?? 0), 0)
@@ -147,6 +148,8 @@ export function caseWorkFacts(row: {
     arrivedUnits: sum((line) => Number(line.receivedQty) + Number(line.scrappedQty)),
     openQuestion: row.openQuestion !== null,
     orderCancelled: row.order?.status === 'CANCELLED',
+    // Nothing on the order says money was taken: no payment date, no payment, no store credit.
+    nothingRecordedAsPaid: row.order?.paidAt === null && row.order.payments?.length === 0 && !(Number(row.order.storeCreditForeign ?? 0) > 0),
   }
 }
 
