@@ -10,7 +10,7 @@ import { ATTEMPT_PROVEN_NEVER_MADE_WHERE, REVISION_BUMPING_CONNECTOR_WHERE } fro
 import { UNCLAIMED_ATTEMPT_REVISION, nextAttemptRevision, type AttemptRef } from './sync-log-attempt'
 
 /** SALES_INVOICE sync types that recognise revenue for a sales order. */
-const SALES_INVOICE_SYNC_TYPES = ['SALES_INVOICE', 'SALES_INVOICE_UPDATE'] as const
+export const SALES_INVOICE_SYNC_TYPES = ['SALES_INVOICE', 'SALES_INVOICE_UPDATE'] as const
 
 /**
  * A PROCESSING row younger than this is treated as actively in-flight and left alone (audit-H4): the
@@ -156,7 +156,7 @@ export function cancelWithPostedInvoiceMessage(invoice: { connector: string; id:
   return `This order's invoice is already posted to ${invoice.connector} (${invoice.id}), and cancelling the order neither voids it nor credits it, so the receivable and its revenue deferral would stay in the ledger. Refund the order in full first (the refund raises the credit note), then cancel it.`
 }
 
-/** What the operator task for a STOREFRONT cancellation of an order with a posted invoice says. The order is already cancelled, and a cancelled order cannot be refunded in IMS. */
+/** What the operator task for a STOREFRONT cancellation of an order with a posted invoice says. The one refund IMS records on a cancelled order is a parked WooCommerce one, by a person ("Record manually"). */
 export function cancelledWithPostedInvoiceTaskText(invoice: { connector: string; id: string }, orderNumber: string): string {
   return withLedgerCheck(`Order ${orderNumber} was cancelled by the storefront while its invoice is posted to ${invoice.connector} (${invoice.id}). IMS raised no void or credit note and cannot refund a cancelled order, so the invoice must be credited: raise a credit note against it in ${invoice.connector} by hand. If WooCommerce has refunded the money and IMS holds that refund under Sync > Exceptions, use "Record manually" there instead: it raises the credit note, so do one or the other, never both. The order's revenue deferral and inventory allocation journals also stay in the ledger until they are reversed by hand.`)
 }

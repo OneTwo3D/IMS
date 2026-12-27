@@ -16,6 +16,34 @@ const permitted = async () => session
 mock.module('next/cache', { namedExports: { revalidatePath: () => undefined, revalidateTag: () => undefined } })
 mock.module('@/lib/auth/server', { namedExports: { requirePermission: permitted, requireInternalUser: permitted, requireRole: permitted, requireFreshPermission: permitted, requireApiAuth: permitted, requireAuth: permitted } })
 mock.module('@/lib/auth', { namedExports: { auth: async () => session } })
+/** What the (mocked, read-only) Xero lookup answers for a credit note number. */
+const xeroCreditNotes = new Map<string, { total: number | null; reference: string }>()
+/** What the (mocked) WooCommerce read of an order's refunds answers, by its path. */
+const shopRefunds = new Map<string, unknown[]>()
+let mocked: Promise<void> | undefined
+/** Called before anything that imports these is imported. */
+const mockRemotes = () => (mocked ??= (async () => {
+  const creditNotes = await import('../../lib/connectors/xero/order-credit-notes.ts')
+  mock.module('@/lib/connectors/xero/order-credit-notes', {
+    namedExports: {
+      ...creditNotes,
+      lookupSalesCreditNoteByNumber: async (number: string) => {
+        const found = xeroCreditNotes.get(number)
+        return { ok: true, found: found ? [{ creditNoteId: `id-${number}`, status: 'AUTHORISED', ...found }] : [] }
+      },
+    },
+  })
+  const api = await import('../../lib/connectors/woocommerce/api.ts')
+  mock.module('@/lib/connectors/woocommerce/api', {
+    namedExports: {
+      ...api,
+      wcFetch: async (path: string, params?: { page?: string }) => {
+        const data = params?.page && params.page !== '1' ? [] : shopRefunds.get(path)
+        return data ? { data, totalItems: data.length } : { error: `offline: ${path}` }
+      },
+    },
+  })
+})())
 
 const skip = process.env.RUN_DB_CONCURRENCY_TESTS !== '1'
 const r2 = (value: number) => Math.round(value * 100) / 100
@@ -32,8 +60,16 @@ test.after(async () => {
 type Line = { accountCode?: string; debit?: number; credit?: number }
 type World = Awaited<ReturnType<typeof world>>
 
+/** This order's accounting rows: its own, its refunds', and the daily batch journals made since this order was (the batch names no order). */
+async function ownRows(db: ShopRefundScenario['db'], orderId: string, startedAt: Date) {
+  const refunds = await db.salesOrderRefund.findMany({ where: { orderId }, select: { id: true } })
+  return { OR: [{ type: { in: [...BATCH_TYPES] }, createdAt: { gte: startedAt } }, { referenceId: { in: [orderId, ...refunds.map((refund) => refund.id)] } }] }
+}
+
 async function world(s: ShopRefundScenario, options: { invoicePosted: boolean }) {
   const { db } = s
+  await mockRemotes()
+  const startedAt = new Date()
   await db.user.upsert({ where: { id: session.user.id }, create: { id: session.user.id, email: session.user.email, name: 'cancelled', passwordHash: 'x' }, update: {} })
   const zero = await db.taxRate.create({ data: { name: `zero ${s.orderId}`, rate: 0, accountingTaxType: 'ZERORATEDOUTPUT' }, select: { id: true } })
   await db.salesOrderLine.updateMany({ where: { orderId: s.orderId }, data: { taxRateId: zero.id } })
@@ -51,7 +87,7 @@ async function world(s: ShopRefundScenario, options: { invoicePosted: boolean })
   const { syncWcRefund } = await import('@/lib/connectors/woocommerce/sync/refund-sync')
   const { retryWaitingRefundAccounting } = await import('@/lib/domain/sales/waiting-refund-retry')
 
-  const post = () => db.accountingSyncLog.updateMany({ where: { status: 'PENDING' }, data: { status: 'SYNCED' } })
+  const post = async () => db.accountingSyncLog.updateMany({ where: { status: 'PENDING', ...(await ownRows(db, s.orderId, startedAt)) }, data: { status: 'SYNCED' } })
   const nightly = async () => { await post(); await s.batch(); await post() }
   /** As WooCommerce does it: the shop cancels, the webhook applies it with the status bypass. */
   const cancelByShop = async () => {
@@ -77,7 +113,7 @@ async function world(s: ShopRefundScenario, options: { invoicePosted: boolean })
   const measure = async () => {
     const refunds = await db.salesOrderRefund.findMany({ where: { orderId: s.orderId }, include: { lines: true } })
     const order = await db.salesOrder.findUniqueOrThrow({ where: { id: s.orderId } })
-    const rows = await db.accountingSyncLog.findMany({ where: { status: { not: 'CANCELLED' }, OR: [{ type: { in: [...BATCH_TYPES] } }, { referenceId: { in: [s.orderId, ...refunds.map((r) => r.id)] } }] }, select: { type: true, referenceId: true, payload: true } })
+    const rows = await db.accountingSyncLog.findMany({ where: { status: { not: 'CANCELLED' }, ...(await ownRows(db, s.orderId, startedAt)) }, select: { type: true, referenceId: true, payload: true } })
     const journal = rows.filter((row) => row.type !== 'CREDIT_NOTE' && row.type !== 'SALES_INVOICE').flatMap((row) => (row.payload as { lines?: Line[] }).lines ?? [])
     const net = (code: string) => r2(journal.filter((line) => line.accountCode === code).reduce((sum, line) => sum + (line.debit ?? 0) - (line.credit ?? 0), 0))
     const creditNotes = rows.filter((row) => row.type === 'CREDIT_NOTE')
@@ -93,7 +129,7 @@ async function world(s: ShopRefundScenario, options: { invoicePosted: boolean })
       receivableDocuments: r2(invoiced - credited), sales: r2(-invoiced + credited + net('4000')), unearned: net('2100'), allocated: net('1210'), inventory: net('1200'),
     }
   }
-  return { s, db, actions, INTERNAL_ACTION_BYPASS, nightly, cancelByShop, operatorRefund, deliverShopRefund, shopRefundId, parks, releaseJob, measure, zeroId: zero.id }
+  return { s, db, startedAt, externalOrderId, actions, INTERNAL_ACTION_BYPASS, nightly, cancelByShop, operatorRefund, deliverShopRefund, shopRefundId, parks, releaseJob, measure, zeroId: zero.id }
 }
 
 async function withOrder(options: { invoicePosted: boolean }, body: (w: World) => Promise<void>) {
@@ -312,13 +348,12 @@ async function priced(w: World, shape: Shape, qty: number) {
     { lineId: s.lineId, lineKind: 'sale' as const, grossAmountForeign: Number(goodsGross.toFixed(2)) },
     ...(refundedShipping > 0 ? [{ lineId: null, lineKind: 'shipping' as const, grossAmountForeign: Number((refundedShipping * (1 + vat)).toFixed(2)) }] : []),
   ]
-  return { id, gross, net, allocations, deliver: () => syncWcRefund(Number(link.externalOrderId), refund) }
+  return { id, gross, net, allocations, refund, deliver: () => syncWcRefund(Number(link.externalOrderId), refund) }
 }
 
 async function ledger(w: World) {
   const { db, s } = w
-  const refunds = await db.salesOrderRefund.findMany({ where: { orderId: s.orderId }, select: { id: true } })
-  const rows = await db.accountingSyncLog.findMany({ where: { status: { not: 'CANCELLED' }, OR: [{ type: { in: [...BATCH_TYPES] } }, { referenceId: { in: [s.orderId, ...refunds.map((r) => r.id)] } }] }, select: { type: true, payload: true } })
+  const rows = await db.accountingSyncLog.findMany({ where: { status: { not: 'CANCELLED' }, ...(await ownRows(db, s.orderId, w.startedAt)) }, select: { type: true, payload: true } })
   const journal = rows.filter((row) => row.type !== 'CREDIT_NOTE' && row.type !== 'SALES_INVOICE').flatMap((row) => (row.payload as { lines?: Line[] }).lines ?? [])
   const net = (code: string) => r2(journal.filter((line) => line.accountCode === code).reduce((sum, line) => sum + (line.debit ?? 0) - (line.credit ?? 0), 0))
   const credited = r2(rows.filter((row) => row.type === 'CREDIT_NOTE').flatMap((row) => (row.payload as { lines?: Array<{ quantity?: number; unitAmount?: number }> }).lines ?? []).reduce((sum, line) => sum + (line.quantity ?? 0) * (line.unitAmount ?? 0), 0))
@@ -394,7 +429,8 @@ for (const [name, shape] of Object.entries(SHAPES)) {
           assert.equal(open!.status, 'DONE', 'the "credit this invoice" task is closed')
         } else {
           assert.equal(open!.status, 'OPEN')
-          assert.match(open!.queryText, new RegExp(`Still to credit: ${(byHand.net - shape.unit * 2).toFixed(2)} ${shape.currency} before VAT`))
+          // Stated including VAT, so that what was settled outside IMS (known only with VAT) can be counted too.
+          assert.match(open!.queryText, new RegExp(`Still to credit: ${((byHand.net - shape.unit * 2) * (1 + shape.vat)).toFixed(2)} ${shape.currency} including VAT`))
         }
       })
     }
@@ -452,11 +488,11 @@ test('an exchange on a cancelled order is refused and saves nothing, and the pub
     await w.cancelByShop()
     const lines = [{ lineId: w.s.lineId, productId: w.s.productId, description: 'sh', qty: 4, totalBase: 40, totalForeign: 40 }]
     const exchange = await w.s.rig.createSalesOrderRefund(w.db, {
-      orderId: w.s.orderId, lines, reason: 'swap', creditNotePrefix: 'X-', externalRefundId: nextExternalId++, recordOnCancelledOrder: true,
+      orderId: w.s.orderId, lines, reason: 'swap', creditNotePrefix: 'X-', externalRefundId: nextExternalId++, recordOnCancelledOrder: { parkId: 'none' },
       exchange: { check: async () => null, apply: async () => { throw new Error('must not be reached') } } as never,
     })
     assert.equal(exchange.success, false)
-    const forged = await w.actions.createRefund(w.s.orderId, lines, 'forged', undefined, { recordOnCancelledOrder: true })
+    const forged = await w.actions.createRefund(w.s.orderId, lines, 'forged', undefined, { recordOnCancelledOrder: { parkId: 'none' } })
     assert.equal(forged.success, false)
     assertNothingSaved(await w.measure(), 'nothing is saved')
   })
@@ -493,7 +529,9 @@ for (const chargeback of [false, true]) {
       const { getExceptionInboxData, acknowledgeRefundParkSettledOutsideIms } = await exceptions()
       const row = (await getExceptionInboxData()).refundSyncParks.find((r) => r.id === park.id)!
       assert.deepEqual([row.manuallyRecordable, row.settledOutsideAcknowledgeable], [false, true])
+      // An order that never had an invoice: no row, and no invoice id on it.
       await db.accountingSyncLog.deleteMany({ where: { type: 'SALES_INVOICE', referenceId: s.orderId } })
+      await db.salesOrder.update({ where: { id: s.orderId }, data: { accountingInvoiceId: null } })
       assert.equal((await acknowledgeRefundParkSettledOutsideIms(park.id, 'credited by hand', null, { noCreditNoteNeeded: true })).success, true)
       assert.equal((await w.deliverShopRefund()).outcome, 'handled-unapplied-terminal')
     })
@@ -538,3 +576,311 @@ test('two part refunds recorded by hand that add up to the whole order leave eve
     assert.equal((await task(w))[0]!.status, 'DONE')
   })
 })
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// THE SAME MONEY NOT TWICE, and not lost: the two ways out against each other, against what is already settled, and against the cancel.
+// ---------------------------------------------------------------------------------------------------------------------------------------
+
+type Shop = Awaited<ReturnType<typeof priced>>
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+const rowOf = async (w: World, shop: Shop) => w.db.shoppingSyncLog.findFirstOrThrow({ where: { entityId: w.s.orderId, externalId: String(shop.id), status: 'QUARANTINED' }, select: { id: true } })
+const record = async (w: World, shop: Shop, parkId: string) => (await exceptions()).recordRefundParkManually(parkId, shop.allocations, 'refunded in the shop', { confirmNotAlreadyCredited: true })
+const settle = async (parkId: string, number: string | null) => (await exceptions()).acknowledgeRefundParkSettledOutsideIms(parkId, 'credited by hand', number, number ? {} : { noCreditNoteNeeded: true })
+const inXero = (number: string, total: number, shop: Shop) => xeroCreditNotes.set(number, { total, reference: String(shop.id) })
+const creditedOnce = async (w: World) => ({ refunds: await w.db.salesOrderRefund.count({ where: { orderId: w.s.orderId, deletedAt: null } }), credited: (await ledger(w)).credited })
+
+/** Holds the order's row lock while `first` and then `second` are started, so that they take it in that order. */
+async function inOrder<A, B>(w: World, first: () => Promise<A>, second: () => Promise<B>): Promise<[A, B]> {
+  const { lockSalesOrder } = await import('@/lib/domain/sales/allocation-service')
+  let started: [Promise<A>, Promise<B>] | undefined
+  await w.db.$transaction(async (tx) => {
+    await lockSalesOrder(tx, w.s.orderId)
+    const a = first()
+    await sleep(2_000)
+    const b = second()
+    await sleep(2_000)
+    started = [a, b]
+  }, { timeout: 60_000, maxWait: 20_000 })
+  return Promise.all(started!)
+}
+
+for (const settleFirst of [false, true]) {
+  test(`Record manually and "Settled outside IMS" at the same time, ${settleFirst ? 'settle' : 'record'} first: exactly one succeeds`, { skip, timeout: 300_000 }, async (t) => {
+    await withOrder({ invoicePosted: true }, async (w) => {
+      const shop = await priced(w, PLAIN, 4)
+      await w.cancelByShop()
+      await shop.deliver()
+      const { id } = await rowOf(w, shop)
+      inXero('CN-RACE', 40, shop)
+      const byHand = () => record(w, shop, id)
+      const outside = () => settle(id, 'CN-RACE')
+      const [first, second] = settleFirst ? await inOrder(w, outside, byHand) : await inOrder(w, byHand, outside)
+      say(t, 'first', first); say(t, 'second', second)
+      assert.deepEqual([first.success, second.success], [true, false])
+      assert.deepEqual(await creditedOnce(w), settleFirst ? { refunds: 0, credited: 0 } : { refunds: 1, credited: 40 })
+    })
+  })
+}
+
+test('Record manually twice at once records one refund and one credit note', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const shop = await priced(w, PLAIN, 2)
+    await w.cancelByShop()
+    await shop.deliver()
+    const { id } = await rowOf(w, shop)
+    const results = await inOrder(w, () => record(w, shop, id), () => record(w, shop, id))
+    say(t, 'results', results)
+    assert.deepEqual(await creditedOnce(w), { refunds: 1, credited: 20 })
+    assert.equal((await w.db.accountingSyncLog.count({ where: { type: 'CREDIT_NOTE', referenceId: { in: (await w.db.salesOrderRefund.findMany({ where: { orderId: w.s.orderId } })).map((r) => r.id) } } })), 1)
+  })
+})
+
+for (const settledFirst of [true, false]) {
+  test(`the task counts a refund settled outside IMS, ${settledFirst ? 'before' : 'after'} one recorded by hand, and closes when nothing is left`, { skip, timeout: 300_000 }, async (t) => {
+    await withOrder({ invoicePosted: true }, async (w) => {
+      const a = await priced(w, PLAIN, 2)
+      const b = await priced(w, PLAIN, 2)
+      await w.cancelByShop()
+      await a.deliver()
+      await b.deliver()
+      inXero('CN-1', 20, a)
+      const outside = async () => assert.equal((await settle((await rowOf(w, a)).id, 'CN-1')).success, true)
+      const byHand = async () => assert.equal((await record(w, b, (await rowOf(w, b)).id)).success, true)
+      await (settledFirst ? outside() : byHand())
+      const [half] = await task(w)
+      say(t, 'task after one', half)
+      assert.equal(half!.status, 'OPEN')
+      assert.match(half!.queryText, /Still to credit: 20\.00 GBP including VAT/)
+      if (settledFirst) assert.match(half!.queryText, new RegExp(`WooCommerce refund ${a.id} of 20\\.00 was settled with CN-1`))
+      await (settledFirst ? byHand() : outside())
+      assert.equal((await task(w))[0]!.status, 'DONE')
+    })
+  })
+}
+
+/** What the old fault left of a shop refund: the rows, on a cancelled order, without its books. */
+async function halfSave(w: World, shop: Shop, waiting: boolean) {
+  assert.equal((await shop.deliver()).outcome, 'applied')
+  await w.cancelByShop()
+  const { id } = await w.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: w.s.orderId, externalRefundId: shop.id } })
+  await w.db.accountingSyncLog.deleteMany({ where: { referenceId: id } })
+  await w.db.shoppingSyncLog.deleteMany({ where: { entityId: w.s.orderId } })
+  await w.db.salesOrderRefund.update({ where: { id }, data: { accountingRetryRequired: waiting, accountingRetrySyncs: w.s.rig.Prisma.DbNull, reversalStagingState: 'NOT_STAGED', accountingWarning: null, accountingCreditNoteId: null } })
+  await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { refundStatus: 'NONE' } })
+  return id
+}
+
+test('a half-saved row still waiting for its accounting is never completed, by the release job or "Retry Accounting"', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const shop = await priced(w, PLAIN, 4)
+    const id = await halfSave(w, shop, true)
+    const job = await w.releaseJob()
+    const retried = await w.actions.retryRefundAccounting(id, { internalBypassToken: w.INTERNAL_ACTION_BYPASS })
+    say(t, 'job', job); say(t, 'retry', retried)
+    assert.equal(retried.success, false)
+    assert.match((retried as { error: string }).error, /cancelled/)
+    assert.equal((await ledger(w)).credited, 0)
+    assert.equal(await w.db.accountingSyncLog.count({ where: { type: 'CREDIT_NOTE', referenceId: id } }), 0)
+  })
+})
+
+test('Record manually is refused while the order holds an unfinished refund, which the refusal names', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const broken = await priced(w, PLAIN, 2)
+    const next = await priced(w, PLAIN, 2)
+    await halfSave(w, broken, false)
+    await next.deliver()
+    const refused = await record(w, next, (await rowOf(w, next)).id)
+    say(t, 'refused', refused)
+    assert.equal(refused.success, false)
+    assert.match((refused as { error: string }).error, new RegExp(`unfinished record of WooCommerce refund ${broken.id}`))
+    assert.deepEqual(await creditedOnce(w), { refunds: 1, credited: 0 })
+    assert.equal((await task(w))[0]!.status, 'OPEN')
+  })
+})
+
+test('"Settled outside IMS" checks the credit note\'s amount, and its reuse between two refunds of one order', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const a = await priced(w, PLAIN, 2)
+    const b = await priced(w, PLAIN, 2)
+    await w.cancelByShop()
+    await a.deliver()
+    await b.deliver()
+    const link = w.externalOrderId
+    const name = (number: string, total: number | null) => xeroCreditNotes.set(number, { total, reference: link })
+    name('CN-SMALL', 10); name('CN-NONE', null); name('CN-A', 20); name('CN-BOTH', 40); name('CN-B', 20)
+    const first = (await rowOf(w, a)).id
+    const second = (await rowOf(w, b)).id
+    for (const number of ['CN-SMALL', 'CN-NONE']) assert.equal((await settle(first, number)).success, false, number)
+    assert.equal((await settle(first, 'CN-A')).success, true)
+    const reused = await settle(second, 'cn-a')
+    say(t, 'reused', reused)
+    assert.equal(reused.success, false)
+    assert.equal((await settle(second, 'CN-B')).success, true)
+    assert.equal((await task(w))[0]!.status, 'DONE')
+  })
+})
+
+test('one credit note large enough for both refunds closes both', { skip, timeout: 300_000 }, async () => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const a = await priced(w, PLAIN, 2)
+    const b = await priced(w, PLAIN, 2)
+    await w.cancelByShop()
+    await a.deliver()
+    await b.deliver()
+    xeroCreditNotes.set('CN-BOTH', { total: 40, reference: w.externalOrderId })
+    for (const shop of [a, b]) assert.equal((await settle((await rowOf(w, shop)).id, 'CN-BOTH')).success, true)
+    assert.equal((await task(w))[0]!.status, 'DONE')
+  })
+})
+
+test('"Settled outside IMS" cannot name the credit note IMS raised for another refund of the order', { skip, timeout: 300_000 }, async () => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const a = await priced(w, PLAIN, 2)
+    const b = await priced(w, PLAIN, 2)
+    await w.cancelByShop()
+    await a.deliver()
+    await b.deliver()
+    assert.equal((await record(w, a, (await rowOf(w, a)).id)).success, true)
+    const { creditNoteNumber } = await w.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: w.s.orderId } })
+    xeroCreditNotes.set(creditNoteNumber!, { total: 20, reference: w.externalOrderId })
+    assert.equal((await settle((await rowOf(w, b)).id, creditNoteNumber)).success, false)
+  })
+})
+
+const INVOICE_ROWS = {
+  'none': null,
+  'still pending': { status: 'PENDING' as const },
+  'failed': { status: 'FAILED' as const },
+  'voided': { status: 'SYNCED' as const, settlementBasis: 'VERIFIED_REVERSAL' },
+}
+for (const [name, invoice] of Object.entries(INVOICE_ROWS)) {
+  for (const known of [false, true]) {
+    // With an invoice id on the order and nothing to say it is gone, Xero may hold the invoice.
+    const offered = !known || name === 'voided'
+    test(`invoice ${name}, ${known ? 'an' : 'no'} invoice id on the order: Record manually is refused and "no credit note needed" is ${offered ? '' : 'not '}offered`, { skip, timeout: 300_000 }, async (t) => {
+      await withOrder({ invoicePosted: false }, async (w) => {
+        if (known) await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { accountingInvoiceId: `XERO-${w.s.orderId}` } })
+        await w.cancelByShop()
+        await w.deliverShopRefund()
+        if (invoice) await w.db.accountingSyncLog.create({ data: { connector: 'xero', type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: w.s.orderId, payload: { lines: [] }, ...invoice } as never })
+        const park = await parkRow(w)
+        const { recordRefundParkManually, getExceptionInboxData } = await exceptions()
+        assert.equal((await getExceptionInboxData()).refundSyncParks.find((r) => r.id === park.id)!.noCreditNoteAllowed, offered)
+        const refused = await recordRefundParkManually(park.id, [{ lineId: w.s.lineId, lineKind: 'sale', grossAmountForeign: 40 }], 'refunded', { confirmNotAlreadyCredited: true })
+        say(t, 'record', refused)
+        assert.equal(refused.success, false)
+        const closed = await settle(park.id, null)
+        say(t, 'settle', closed)
+        assert.equal(closed.success, offered)
+        assertNothingSaved(await w.measure(), 'nothing is saved')
+      })
+    })
+  }
+}
+
+test('a refund recorded properly before the cancel and still waiting for its accounting is answered as recorded', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const shop = await priced(w, PLAIN, 2)
+    assert.equal((await shop.deliver()).outcome, 'applied')
+    await w.cancelByShop()
+    const { id } = await w.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: w.s.orderId } })
+    await w.db.accountingSyncLog.deleteMany({ where: { referenceId: id } })
+    await w.db.salesOrderRefund.update({ where: { id }, data: { accountingRetryRequired: true, accountingRetrySyncs: w.s.rig.Prisma.DbNull, reversalStagingState: 'NOT_STAGED', accountingWarning: null, accountingCreditNoteId: null } })
+    const again = await shop.deliver()
+    say(t, 'again', again)
+    assert.equal(again.outcome, 'already-applied')
+  })
+})
+
+test('the task raised after a part refund says what is already credited', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const shop = await priced(w, PLAIN, 2)
+    assert.equal((await shop.deliver()).outcome, 'applied')
+    await w.cancelByShop()
+    const [open] = await task(w)
+    say(t, 'task', open)
+    const { creditNoteNumber } = await w.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: w.s.orderId } })
+    assert.match(open!.queryText, new RegExp(`credit note ${creditNoteNumber} of 20\\.00`))
+    assert.match(open!.queryText, /Still to credit: 20\.00 GBP including VAT/)
+    assert.doesNotMatch(open!.queryText, /cannot refund a cancelled order, so the invoice must be credited/)
+  })
+})
+
+for (const cancelFirst of [false, true]) {
+  test(`a cancel against a refund, the ${cancelFirst ? 'cancel' : 'refund'} winning: the books are whole either way`, { skip, timeout: 300_000 }, async (t) => {
+    await withOrder({ invoicePosted: true }, async (w) => {
+      const refund = () => w.operatorRefund()
+      const cancel = () => w.cancelByShop()
+      const [a, b] = cancelFirst ? await inOrder(w, cancel, refund) : await inOrder(w, refund, cancel)
+      const answer = (cancelFirst ? b : a) as { success: boolean; error?: string }
+      say(t, 'refund', answer)
+      assert.equal(answer.success, !cancelFirst)
+      if (cancelFirst) assertNothingSaved(await w.measure(), 'nothing is saved')
+      else assert.deepEqual(await creditedOnce(w), { refunds: 1, credited: 40 })
+      assert.equal((await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId } })).status, 'CANCELLED')
+      assert.deepEqual((await task(w)).map((row) => row.status), cancelFirst ? ['OPEN'] : [])
+    })
+  })
+}
+
+test('with credit note posting switched off, Record manually on a cancelled order saves nothing', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const key = 'xero_sync_credit_note'
+    const previous = await w.db.setting.findUnique({ where: { key } })
+    try {
+      await w.cancelByShop()
+      await w.deliverShopRefund()
+      await w.db.setting.upsert({ where: { key }, create: { key, value: 'off' }, update: { value: 'off' } })
+      const park = await parkRow(w)
+      const { recordRefundParkManually } = await exceptions()
+      const refused = await recordRefundParkManually(park.id, [{ lineId: w.s.lineId, lineKind: 'sale', grossAmountForeign: 40 }], 'refunded', { confirmNotAlreadyCredited: true })
+      say(t, 'refused', refused)
+      assert.match((refused as { error: string }).error, /credit note posting is switched off/)
+      assertNothingSaved(await w.measure(), 'nothing is saved')
+    } finally {
+      if (previous) await w.db.setting.update({ where: { key }, data: { value: previous.value } })
+      else await w.db.setting.deleteMany({ where: { key } })
+    }
+  })
+})
+
+test('one "order updated" delivery carrying both the cancel and the refund, through the webhook handler, parks the refund', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const wanted: Array<[string, string]> = [['wc_initial_import_completed', 'true'], ['wc_sync_enabled', 'true'], ['wc_url', 'https://shop.example.invalid'], ['plugin_woocommerce_enabled', 'true']]
+    const previous = await w.db.setting.findMany({ where: { key: { in: wanted.map(([key]) => key) } } })
+    const shop = await priced(w, PLAIN, 4)
+    const path = `/orders/${w.externalOrderId}/refunds`
+    try {
+      for (const [key, value] of wanted) await w.db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+      shopRefunds.set(path, [shop.refund])
+      const order = {
+        id: Number(w.externalOrderId), number: w.externalOrderId, status: 'cancelled', currency: 'GBP', total: '40.00', total_tax: '0.00', shipping_total: '0.00', discount_total: '0.00',
+        date_created: '2026-11-16T10:00:00', date_created_gmt: '2026-11-16T10:00:00', date_modified: '2026-11-17T10:00:00', date_modified_gmt: '2026-11-17T10:00:00', date_paid_gmt: '2026-11-16T10:00:00',
+        billing: {}, shipping: {}, line_items: [], shipping_lines: [], fee_lines: [], coupon_lines: [], tax_lines: [], meta_data: [], refunds: [{ id: shop.id, total: '-40.00' }], customer_note: '', payment_method: '', prices_include_tax: false,
+      }
+      const { handleWcOrderDeliveryForTest } = await webhook()
+      const response = await handleWcOrderDeliveryForTest(order)
+      say(t, 'response', response)
+      assert.equal(response.status, 200, JSON.stringify(response.body))
+      assert.equal((await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId } })).status, 'CANCELLED')
+      assert.deepEqual((await w.db.shoppingSyncLog.findMany({ where: { entityId: w.s.orderId, externalId: String(shop.id) } })).map((row) => row.status), ['QUARANTINED'])
+      assertNothingSaved(await w.measure(), 'nothing is saved')
+    } finally {
+      shopRefunds.delete(path)
+      await w.db.setting.deleteMany({ where: { key: { in: wanted.map(([key]) => key) } } })
+      for (const row of previous) await w.db.setting.create({ data: { key: row.key, value: row.value } })
+    }
+  })
+})
+
+/** The real handler of an order delivery, as the inbox calls it. */
+async function webhook() {
+  const { processWcWebhookPayload } = await import('@/lib/connectors/woocommerce/webhooks')
+  return {
+    handleWcOrderDeliveryForTest: async (order: unknown) => {
+      const response = await processWcWebhookPayload({ resource: 'orders', topic: 'order.updated', payload: order, originAttestation: 'store:shop.example.invalid' })
+      return { status: response.status, body: await response.json() as unknown }
+    },
+  }
+}

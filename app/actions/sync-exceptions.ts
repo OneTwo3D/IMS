@@ -2,7 +2,11 @@
 
 import { hasImportedWooLink, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { findPostedSalesInvoiceSync } from '@/lib/domain/accounting/cancel-order-invoice-sync'
-import { UNFINISHED_REFUND_PARK_MARK } from '@/lib/domain/sales/cancelled-order-refund'
+import {
+  cancelledOrderNeedsNoCreditNote, findOrderUnfinishedCancelledRefund, findUnfinishedCancelledRefund, readParkedRefundGross, settleCancelledInvoiceTask,
+  settledCreditNoteRefusal, UNFINISHED_REFUND_PARK_MARK, unfinishedRefundBlocksRecordingMessage,
+} from '@/lib/domain/sales/cancelled-order-refund'
+import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { CASE_PARK_MARK } from '@/lib/domain/sales/shop-refund-question'
 import { feeRepaymentInstruction, isRefundParityHold, isVatOnlyRefundHold, settledOutsideImsNote } from '@/lib/domain/sales/refund-cn-parity'
 import { XERO_SALES_CREDIT_NOTE_TYPE } from '@/lib/connectors/xero/credit-notes'
@@ -1549,21 +1553,6 @@ export async function getExceptionInboxSummary(): Promise<ExceptionInboxSummary>
 }
 
 /**
- * o3d-w00 (Codex r1 #3 / r2 #2): the gross amount of the parked WooCommerce refund, read out of the
- * stored payload. This is the figure the hand-recorded allocation is RECONCILED to — the operator's
- * amounts are gross and must add up to it — not merely a hint displayed alongside. Returns null for a
- * park with no payload rather than guessing a number; the action then refuses and points at Retry,
- * which re-reads the refund from WooCommerce and re-parks it with the payload.
- */
-function readParkedRefundGross(payload: unknown): string | null {
-  if (payload == null || typeof payload !== 'object') return null
-  const amount = (payload as { amount?: unknown }).amount
-  if (typeof amount === 'string' && amount.trim()) return amount.trim()
-  if (typeof amount === 'number' && Number.isFinite(amount)) return String(amount)
-  return null
-}
-
-/**
  * o3d-w00 (Codex r7 #3): the UNITS the parked WooCommerce refund returned, keyed by the ORDER line item
  * they came off.
  *
@@ -2089,7 +2078,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
       const order = log.entityId ? refundOrderById.get(log.entityId) : undefined
       const held = log.status === 'QUARANTINED' && Boolean(log.entityId) && Boolean(log.externalId)
       const orderCancelled = order?.status === 'CANCELLED'
-      const uncreditable = held && orderCancelled && !(await findPostedSalesInvoiceSync(db, log.entityId!))
+      const uncreditable = held && orderCancelled && (await cancelledOrderNeedsNoCreditNote(db, log.entityId!))
       const payloadAmount = readParkedRefundGross(log.payload)
       // zvec.19: which IMS refunds still owed to WooCommerce this parked refund could be the payment of (the same amount). A read failure offers none.
       let confirmableImsRefunds: Array<{ imsRefundId: string; creditNoteNumber: string | null }> = []
@@ -3519,6 +3508,7 @@ export async function recordRefundParkManually(
       select: {
         id: true,
         status: true,
+        refundStatus: true,
         currency: true,
         fxRateToBase: true,
         // The order-default VAT identity: what the invoice charged shipping under, and what
@@ -3566,6 +3556,9 @@ export async function recordRefundParkManually(
     if (cancelled && options?.confirmNotAlreadyCredited !== true) {
       return { success: false, error: withLedgerCheck('This order is cancelled. Check that its invoice has not already been credited in the accounting system, confirm that, and record the refund again.') }
     }
+    // Said before the balance checks below, which an unfinished record would otherwise answer with a message about amounts.
+    const unfinished = cancelled ? await findOrderUnfinishedCancelledRefund(db, order.id, order) : null
+    if (unfinished) return { success: false, error: unfinishedRefundBlocksRecordingMessage(unfinished) }
     const orderLineById = new Map(order.lines.map((line) => [line.id, line]))
     const unknown = cleaned.find((allocation) => allocation.lineKind === 'sale' && !orderLineById.has(allocation.lineId!))
     if (unknown) {
@@ -3853,7 +3846,7 @@ export async function recordRefundParkManually(
         // IOSS credit notes: the gross WooCommerce returned (the figure the allocation was just reconciled to). A scheme credit note must total it exactly; ignored unless the Sales Invoices switch is on and the order is on a scheme.
         statedGrossForeign: parkedGross.toNumber(),
         // The writer accepts this only for an order with a posted invoice, checked under the order lock.
-        ...(cancelled ? { recordOnCancelledOrder: true } : {}),
+        ...(cancelled ? { recordOnCancelledOrder: { parkId: park.id } } : {}),
         // Codex r3 #2: re-take the per-target caps under the refund transaction's order lock, so two
         // concurrent recordings against this order cannot both pass their own pre-flight and jointly
         // over-refund one line.
@@ -5792,7 +5785,7 @@ export async function acknowledgeRefundParkSettledOutsideIms(parkId: string, rea
     if (why.length > ACKNOWLEDGEMENT_REASON_MAX) return { success: false, error: `Keep the reason under ${ACKNOWLEDGEMENT_REASON_MAX} characters.` }
     const park = await db.shoppingSyncLog.findFirst({
       where: { id: parkId, ...REFUND_PARK_WHERE, status: 'QUARANTINED' },
-      select: { id: true, entityId: true, externalId: true, errorMessage: true },
+      select: { id: true, entityId: true, externalId: true, errorMessage: true, payload: true },
     })
     if (!park?.entityId || !park.externalId) return { success: false, error: 'This refund is no longer held (already resolved, retried, or removed).' }
     // A cancelled order's held refund is the other hold this closes (IMS records it only against a posted invoice, and may have been credited by hand already).
@@ -5802,12 +5795,12 @@ export async function acknowledgeRefundParkSettledOutsideIms(parkId: string, rea
     if (!parity && !cancelled) {
       return { success: false, error: withLedgerCheck('Only a refund held by the storefront refund parity checks can be acknowledged as settled outside IMS. Use Retry, Record manually or Wrong order for this row.') }
     }
-    if (noCreditNote && !isVatOnlyRefundHold(park.errorMessage) && !(cancelled && !(await findPostedSalesInvoiceSync(db, park.entityId)))) {
+    if (noCreditNote && !isVatOnlyRefundHold(park.errorMessage) && !(cancelled && (await cancelledOrderNeedsNoCreditNote(db, park.entityId)))) {
       return { success: false, error: `Only a VAT-only refund${cancelled ? ', or a cancelled order whose invoice was never posted,' : ''} can be closed without naming a credit note; for this hold, name the Xero credit note it was settled with.` }
     }
     // #1127 R1 L10 / R2 L4: the credit note named is verified, read only, to exist in Xero as a live sales credit note OF THIS ORDER OR REFUND (its number or reference
     // names the WooCommerce order id or this refund id) before the park is closed.
-    let verified: { creditNoteId: string } | null = null
+    let verified: { creditNoteId: string; total: number | null } | null = null
     if (number !== '') {
       const found = await lookupSalesCreditNoteByNumber(number)
       if (!found.ok) return { success: false, error: `IMS could not check credit note ${number} in Xero (${found.error}), so nothing was changed.` }
@@ -5821,12 +5814,30 @@ export async function acknowledgeRefundParkSettledOutsideIms(parkId: string, rea
     const by = session.user.name?.trim() || session.user.email || session.user.id
     const note = settledOutsideImsNote({ by, reason: noCreditNote ? `no credit note needed: ${why}` : why, hold: park.errorMessage, creditNoteNumber: number || null })
     const closed = await db.$transaction(async (tx) => {
+      // The order lock "Record manually" records under, so the two cannot both succeed.
+      await lockSalesOrder(tx, park.entityId!)
+      const order = await tx.salesOrder.findUnique({ where: { id: park.entityId! }, select: { status: true, refundStatus: true } })
+      const externalRefundId = Number(park.externalId)
+      const live = Number.isSafeInteger(externalRefundId)
+        ? await tx.salesOrderRefund.findFirst({ where: { externalRefundId, deletedAt: null }, select: { id: true, creditNoteNumber: true } })
+        : null
+      // An unfinished record is not a recorded refund: closing it here is its way out.
+      if (live && order && !(await findUnfinishedCancelledRefund(tx, live.id, order))) {
+        return withLedgerCheck(`Refund ${park.externalId} has been recorded in IMS (credit note ${live.creditNoteNumber ?? 'pending'}), so it was not settled outside IMS and nothing was changed. Retry this row to close it.`)
+      }
+      const orderCancelled = order?.status === 'CANCELLED'
+      if (orderCancelled && number !== '') {
+        const refusal = await settledCreditNoteRefusal(tx, { orderId: park.entityId!, parkId: park.id, creditNoteNumber: number, creditNoteTotal: verified?.total ?? null, parkedGross: readParkedRefundGross(park.payload) })
+        if (refusal) return refusal
+      }
       // Compare-and-set on the hold still standing as it was read: a Retry or another acknowledgement in between wins, and this one changes nothing.
       const updated = await tx.shoppingSyncLog.updateMany({
         where: { id: park.id, status: 'QUARANTINED', errorMessage: park.errorMessage },
         data: { status: 'SYNCED', errorMessage: note, syncedAt: new Date() },
       })
       if (updated.count !== 1) return false
+      // The "credit this invoice" task must not go on asking for what this credit note already covers.
+      if (orderCancelled && number !== '') await settleCancelledInvoiceTask(tx, { orderId: park.entityId! })
       await logActivityInTransaction(tx, {
         entityType: 'SALES_ORDER',
         entityId: park.entityId!,
@@ -5839,6 +5850,7 @@ export async function acknowledgeRefundParkSettledOutsideIms(parkId: string, rea
       })
       return true
     })
+    if (typeof closed === 'string') return { success: false, error: closed }
     if (!closed) return { success: false, error: 'This row changed while you were looking at it (retried or already acknowledged). Reload the page.' }
     revalidatePath('/sync/exceptions')
     return { success: true }

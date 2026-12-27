@@ -4336,7 +4336,7 @@ export async function createRefund(
     /** The operator confirms this refund is not the money removed from the payment, so the order's live removal credit note does not block it (see `createSalesOrderRefund`). */
     acknowledgeRemovalCreditNote?: boolean
     /** A person records a parked storefront refund on a cancelled order (internal callers only; see `createSalesOrderRefund`). */
-    recordOnCancelledOrder?: boolean
+    recordOnCancelledOrder?: { parkId: string }
     /**
      * o3d-w00 (Codex r3 #2): cap each order line / the shipping charge at its own remaining balance,
      * inside the refund transaction's order lock. Internal-only, like the other provenance-bearing
@@ -4564,7 +4564,7 @@ export async function createRefund(
       ...(isInternal && options?.returnCaseRequest ? { returnCaseRequest: options.returnCaseRequest } : {}),
       enforcePerTargetBalances,
       deriveSaleLineNetsFromStoredBalance,
-      recordOnCancelledOrder: isInternal && options?.recordOnCancelledOrder === true,
+      recordOnCancelledOrder: isInternal ? options?.recordOnCancelledOrder : undefined,
       maxRefundedQtyByLines: isInternal ? options?.maxRefundedQtyByLines : undefined,
       wcAmendment: isInternal ? options?.wcAmendment === true : undefined,
       ...(isInternal && typeof options?.refundedViaGateway === 'boolean' ? { refundedViaGateway: options.refundedViaGateway } : {}),

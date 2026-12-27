@@ -1,4 +1,5 @@
 import { markWcOrderDirtyForStockGuard } from '@/lib/connectors/woocommerce/sync/stock-dirty-orders'
+import { partlyCreditedTaskText, readCancelledInvoiceCredit } from '@/lib/domain/sales/cancelled-order-refund'
 import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { MOVED_STOCK_HOLD_REFUSAL, OPEN_MOVED_STOCK_TASK } from '@/lib/domain/wms/moved-stock-hold'
 import { isKitIgnoredComponentType } from '@/lib/products/kit-component-policy'
@@ -3476,6 +3477,11 @@ export async function cancelSalesOrderFulfillmentState(
       select: { orderNumber: true, externalOrderNumber: true },
     })
     const orderLabel = orderRow?.orderNumber ?? orderRow?.externalOrderNumber ?? input.orderId
+    // What refunds before the cancel (or settled outside IMS) already credited is said, so nobody credits the whole invoice on top.
+    const credit = await readCancelledInvoiceCredit(tx, input.orderId)
+    const taskText = credit.recorded.length + credit.settled.length > 0 && credit.left > 0
+      ? partlyCreditedTaskText(credit)
+      : cancelledWithPostedInvoiceTaskText(postedInvoiceAtCancel, orderLabel)
     // A DURABLE task on the order, not just an activity row: a cancelled order drops out of the standing invariants, so nothing else would
     // ever say that a receivable is still open. One task per (order, invoice): a repeated cancel does not raise a second.
     await raiseWmsOperatorTask(tx, {
@@ -3483,7 +3489,7 @@ export async function cancelSalesOrderFulfillmentState(
       orderId: input.orderId,
       externalOrderId: postedInvoiceAtCancel.id,
       reason: 'CANCELLED_POSTED_INVOICE',
-      queryText: cancelledWithPostedInvoiceTaskText(postedInvoiceAtCancel, orderLabel),
+      queryText: taskText,
       dedupeBasis: `cancelled-posted-invoice:${input.orderId}:${postedInvoiceAtCancel.id}`,
       payload: { orderNumber: orderRow?.orderNumber ?? null, externalOrderNumber: postedInvoiceAtCancel.id },
     })
@@ -3494,7 +3500,7 @@ export async function cancelSalesOrderFulfillmentState(
         action: 'cancelled_with_posted_invoice',
         tag: 'accounting',
         level: 'WARNING',
-        description: cancelledWithPostedInvoiceTaskText(postedInvoiceAtCancel, orderLabel),
+        description: taskText,
         metadata: { syncLogId: postedInvoiceAtCancel.id, invoiceConnector: postedInvoiceAtCancel.connector },
       }),
     })

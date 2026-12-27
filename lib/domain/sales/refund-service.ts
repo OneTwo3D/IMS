@@ -39,7 +39,7 @@ import { unstampedOrderIsScheme } from '@/lib/domain/sales/eu-vat-scheme-evidenc
 import { readPaidUnits } from '@/lib/domain/returns/case-paid-units'
 import { manualRefundStatusRefusal } from '@/lib/domain/sales/refund-status-rule'
 import { findPostedSalesInvoiceSync } from '@/lib/domain/accounting/cancel-order-invoice-sync'
-import { CANCELLED_ORDER_CREDIT_NOTES_OFF_REFUSAL, CANCELLED_ORDER_NO_INVOICE_REFUSAL, CANCELLED_ORDER_REFUND_REFUSAL, findUnfinishedCancelledRefund, settleCancelledInvoiceTask, unfinishedCancelledRefundMessage } from '@/lib/domain/sales/cancelled-order-refund'
+import { CANCELLED_ORDER_CREDIT_NOTES_OFF_REFUSAL, CANCELLED_ORDER_NO_INVOICE_REFUSAL, CANCELLED_ORDER_PARK_GONE_REFUSAL, findOrderUnfinishedCancelledRefund, unfinishedRefundBlocksRecordingMessage, CANCELLED_ORDER_REFUND_REFUSAL, findUnfinishedCancelledRefund, settleCancelledInvoiceTask, unfinishedCancelledRefundMessage } from '@/lib/domain/sales/cancelled-order-refund'
 import { priorRefundedTax } from '@/lib/domain/sales/refund-182-prior-tax'
 import { addMoney, currencyMinorUnits, multiplyMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { parseLateCostShares } from '@/lib/domain/accounting/group-b-late-cost-transit'
@@ -5339,7 +5339,7 @@ export async function createSalesOrderRefund(
      */
     deriveSaleLineNetsFromStoredBalance?: boolean
     /** A person records a parked storefront refund on a CANCELLED order (internal callers only). Accepted only when the order has a posted invoice. */
-    recordOnCancelledOrder?: boolean
+    recordOnCancelledOrder?: { parkId: string }
     /**
      * o3d-w00 (Codex r4 #2): the accounting tax identity each target was CONVERTED at by the caller,
      * re-checked here against the identity this transaction will actually post it under.
@@ -6021,12 +6021,20 @@ export async function createSalesOrderRefund(
     // A CANCELLED ORDER IS NOT REFUNDED, except by a person who records a parked shop refund against its posted invoice. Decided here: after
     // the replays (a refund recorded before the cancel still answers) and before any write, with the status read under the order lock.
     if (so.status === 'CANCELLED') {
-      const byHand = input.recordOnCancelledOrder === true && input.externalRefundId != null && !input.chargeback && !input.paymentRemovalRecordId && !input.exchange
+      const byHand = input.recordOnCancelledOrder != null && input.externalRefundId != null && !input.chargeback && !input.paymentRemovalRecordId && !input.exchange
       const refusal = !byHand ? CANCELLED_ORDER_REFUND_REFUSAL
         : !(await findPostedSalesInvoiceSync(tx, input.orderId)) ? CANCELLED_ORDER_NO_INVOICE_REFUSAL
         : input.creditNotePostingEnabled === false ? CANCELLED_ORDER_CREDIT_NOTES_OFF_REFUSAL
         : null
       if (refusal) return { error: refusal, quarantine: true as const, cancelledOrder: true as const } as const
+      // The held refund, re-read under the order lock "Settled outside IMS" also takes: it may have been closed since the person opened it.
+      const park = await tx.shoppingSyncLog.findFirst({
+        where: { ...activeRefundParkWhere(), id: input.recordOnCancelledOrder!.parkId, status: 'QUARANTINED', entityId: input.orderId, externalId: String(input.externalRefundId) },
+        select: { id: true },
+      })
+      if (!park) return { error: CANCELLED_ORDER_PARK_GONE_REFUSAL, quarantine: true as const, cancelledOrder: true as const } as const
+      const unfinished = await findOrderUnfinishedCancelledRefund(tx, input.orderId, so)
+      if (unfinished) return { error: unfinishedRefundBlocksRecordingMessage(unfinished), quarantine: true as const, cancelledOrder: true as const } as const
     }
 
     // -----------------------------------------------------------------------
@@ -7070,7 +7078,7 @@ export async function createSalesOrderRefund(
       ? 'REFUNDED'
       : 'PARTIALLY_REFUNDED'
     // Safety net for the refusal above. THROWN, never returned: the refund rows are written by now, and a return would commit them.
-    if (so.status === 'CANCELLED' && input.recordOnCancelledOrder !== true) throw new CancelledOrderRefundError(CANCELLED_ORDER_REFUND_REFUSAL)
+    if (so.status === 'CANCELLED' && !input.recordOnCancelledOrder) throw new CancelledOrderRefundError(CANCELLED_ORDER_REFUND_REFUSAL)
     // A replaced return that STILL refunds the whole order (replacement worth nothing) would leave the order fully refunded: it would hold no demand and the replacement lines could not be shipped.
     if (exchangeApplied && newStatus === 'REFUNDED') {
       throw new ReturnExchangeRefusedError(returnExchangeRefusals.wouldFullyRefund)
@@ -7082,7 +7090,14 @@ export async function createSalesOrderRefund(
       where: { id: input.orderId },
       data: { refundStatus: refundDispositionForStatus(newStatus) },
     })
-    if (so.status === 'CANCELLED') await settleCancelledInvoiceTask(tx, { orderId: input.orderId, full: newStatus === 'REFUNDED', creditNoteNumber })
+    if (so.status === 'CANCELLED') {
+      // The held refund is closed with the refund itself, so it can never be settled outside IMS as well.
+      await tx.shoppingSyncLog.updateMany({
+        where: { ...activeRefundParkWhere(), entityId: input.orderId, externalId: String(input.externalRefundId) },
+        data: { status: 'SYNCED', syncedAt: new Date(), errorMessage: null },
+      })
+      await settleCancelledInvoiceTask(tx, { orderId: input.orderId, full: newStatus === 'REFUNDED' })
+    }
 
     // THE WAREHOUSE MUST ACT: a refund of an order already pushed to a warehouse is an operator task ("raise a query"; IMS writes no comment
     // to the warehouse). It is recorded HERE, in the refund's own transaction, so the refund and its task commit together and a failure of
@@ -8041,6 +8056,11 @@ export async function retrySalesOrderRefundAccounting(
       })
       // SOFT DELETE: a deleted refund is closed; a retry would re-stage its credit note and journals.
       if (!refund || refund.deletedAt) return { success: false, error: 'Refund not found', notWaiting: true }
+      // A refund row on a cancelled order whose refund status was never written is what an earlier fault left of a REFUSED refund (a refund
+      // recorded properly writes it in its own transaction): completing its accounting would credit a refund IMS says it did not record.
+      if (refund.order.status === 'CANCELLED' && refund.order.refundStatus === 'NONE') {
+        return { success: false, error: withLedgerCheck('This order is cancelled and this refund was never completed: IMS will not post anything for it. If its invoice is in the accounting system and nobody has credited it, credit it there by hand.') }
+      }
       if (!refund.accountingRetryRequired) {
         return { success: false, error: 'No failed refund accounting action is pending for this refund', notWaiting: true }
       }
