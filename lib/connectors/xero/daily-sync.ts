@@ -1519,6 +1519,7 @@ export async function recreateMissingDailyBatchLogs(
   const orphanA1Orders = await db.salesOrder.findMany({
     where: { revenueDeferredDate: journaledDateFilter },
     select: {
+      id: true,
       revenueDeferredDate: true,
       revenueDeferredBatchRef: true,
       unearnedRevenueAmount: true,
@@ -1598,7 +1599,7 @@ export async function recreateMissingDailyBatchLogs(
     // ACC-H12: with revenue shipped before payment only the deferred part of a refund was adjusted against Unearned.
     const shippedBeforeDeferral = (order.shipments ?? []).reduce((sum, shipment) => sum + Number(shipment.revenueRecognizedAmount ?? 0), 0)
     const deferredPartByRefundId = shippedBeforeDeferral > 0
-      ? new Map(preBatchRefundDeferredParts(order.refunds, revenueDeferralGrossAmount({ id: '', ...order }), shippedBeforeDeferral).map((part) => [part.refundId, part.deferredPart]))
+      ? new Map(preBatchRefundDeferredParts(order.refunds, revenueDeferralGrossAmount(order), shippedBeforeDeferral).map((part) => [part.refundId, part.deferredPart]))
       : null
     for (const refund of order.refunds ?? []) {
       if (!refund.deferralAdjustmentRef) continue
@@ -1612,6 +1613,25 @@ export async function recreateMissingDailyBatchLogs(
       summary.refundCount += 1
       summary.total += deferredPartByRefundId ? (deferredPartByRefundId.get(refund.id) ?? 0) : Number(refund.totalBase ?? 0)
     }
+  }
+  // A refund request withdrawn after the adjustment took it out has a counter entry of its own, so a lost adjustment is rebuilt WITH it.
+  const withdrawnDeletions = await db.salesOrderRefundDeletion.findMany({
+    where: { orderId: { in: orphanA1Orders.map((order) => order.id) }, reversal: { path: ['netted'], not: Prisma.AnyNull } },
+    select: { orderId: true, reversal: true },
+  })
+  const deferralDayOf = new Map(orphanA1Orders.map((order) => [order.id, order.revenueDeferredDate]))
+  for (const deletion of withdrawnDeletions) {
+    const netted = (deletion.reversal as { netted?: { ref: string; amount: number } } | null)?.netted
+    if (!netted) continue
+    const summary = foldDailyBatchRow(
+      adjustmentBatches,
+      'A1',
+      { stagedAt: deferralDayOf.get(deletion.orderId) ?? null, persistedRef: netted.ref },
+      () => ({ refundCount: 0, total: 0 }),
+    )
+    if (!summary) continue
+    summary.refundCount += 1
+    summary.total += netted.amount
   }
 
   const a1Batches = new Map<string, DailyBatchRecreateBucket<{ orderCount: number; total: number }>>()
@@ -1629,7 +1649,7 @@ export async function recreateMissingDailyBatchLogs(
     // ACC-H12: the paid-day journal of an order with revenue shipped before payment is its gross deferral less that
     // revenue, whatever refunds were netted or not (the stored figure then also carries refunds of shipped goods).
     summary.total += shippedBeforeDeferral > 0
-      ? Math.max(0, revenueDeferralGrossAmount({ id: '', ...order }) - shippedBeforeDeferral)
+      ? Math.max(0, revenueDeferralGrossAmount(order) - shippedBeforeDeferral)
       : Number(order.unearnedRevenueAmount ?? 0) + nettedBack
   }
 

@@ -124,7 +124,7 @@ A second WooCommerce refund for an amount that is already attached to a case is 
 
 ### Withdraw a request
 
-Use **Withdraw the request** only if no money has been paid back. No credit note is made, and units that were taken off the order are owed to the customer again. IMS refuses when it can no longer take the request back, and says why.
+Use **Withdraw the request** only if no money has been paid back. No credit note is made, and units that were taken off the order are owed to the customer again. A request can also be withdrawn after the nightly batch has run for the order: IMS then puts the amount back into deferred revenue with an entry of its own. IMS refuses when it can no longer take the request back, and says why.
 
 ## Booking goods in
 

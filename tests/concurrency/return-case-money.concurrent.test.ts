@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 
-import { mockRequestEnvironment, withCaseRefunds, RUN, type CaseRefundWorld } from './return-case-refund-fixtures'
+import { assertFinished, mockRequestEnvironment, withCaseRefunds, RUN, type CaseRefundWorld } from './return-case-refund-fixtures'
 
 mockRequestEnvironment()
 const skip = !RUN
@@ -220,4 +220,188 @@ test('"the rest follows" carries the rest of the order discount with it: sales, 
       assert.equal(await refundOf(w, await w.open('CANCEL', 1)), 5)
     })
   }
+})
+
+const withdrawRefund = async (caseId: string, refundId: string) => (await import('@/lib/domain/returns/case-refund-withdraw')).withdrawCaseRefund({ caseId, refundId, actorId: null })
+/** What the books hold for the order: allocated stock, unearned revenue and sales, over the batch journals and the refunds' own. */
+const balances = async (w: CaseRefundWorld) => {
+  const books = await w.books()
+  return { allocated: r2(books.allocated + await w.refundNet('1210')), unearned: r2(books.unearned + await w.refundNet('2100')), sales: r2(books.sales + await w.refundNet('4000')) }
+}
+const deferred = async (w: CaseRefundWorld) => n((await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { unearnedRevenueAmount: true } })).unearnedRevenueAmount)
+
+/** Ends the case, reserves the stock again and ships everything: the books are then as if no refund had been asked for. */
+async function endAndFinish(w: CaseRefundWorld, caseId: string, label: string) {
+  const service = await import('@/lib/domain/returns/service')
+  await service.withdrawReturnCase(caseId, { actorId: null }, new Date(), w.db)
+  const { autoAllocateOrder } = await import('@/app/actions/allocation')
+  const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
+  await autoAllocateOrder(w.s.orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS } as never)
+  await assertFinished(w, { sent: 5, kept: 50 }, label)
+}
+
+test('a request the first nightly batch took out of the deferred revenue can be withdrawn, and the books come out right', { skip }, async () => {
+  for (const variant of [{ label: 'at once', ship: 0, shipping: 0 }, { label: 'one unit sent between', ship: 1, shipping: 0 }, { label: 'with shipping', ship: 0, shipping: 10 }]) {
+    await withCaseRefunds({ ...five, shipping: variant.shipping }, async (w) => {
+      const caseId = await w.open('CANCEL', 2)
+      const { refundId } = await w.request(caseId)
+      await w.batch()
+      const { deferralAdjustmentRef } = await w.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { deferralAdjustmentRef: true } })
+      assert.ok(deferralAdjustmentRef, `${variant.label}: the batch took the request out of the deferral`)
+      if (variant.ship) {
+        await w.ship([variant.ship])
+        await w.batch()
+      }
+      const before = { stored: await deferred(w), ...await balances(w) }
+      await withdrawRefund(caseId, refundId)
+      await w.post()
+      // The 20 of the two units is deferred revenue again, and no longer a reversal of sales.
+      const after = { stored: await deferred(w), ...await balances(w) }
+      assert.deepEqual([r2(after.stored - before.stored), r2(after.unearned - before.unearned), r2(after.sales - before.sales)], [20, -20, 20], `${variant.label} ${JSON.stringify({ before, after })}`)
+      assert.equal((await w.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { deferralAdjustmentRef: true } })).deferralAdjustmentRef, null)
+      // The next batch adds nothing of its own about it.
+      await w.batch()
+      assert.equal(await deferred(w), after.stored, variant.label)
+      await endAndFinish(w, caseId, `${variant.label}, finished`)
+    })
+  }
+})
+
+test('the sweep that rebuilds lost batch journals rebuilds what a withdrawn request had taken out', { skip }, async () => {
+  await withCaseRefunds(five, async (w) => {
+    const caseId = await w.open('CANCEL', 2)
+    const { refundId } = await w.request(caseId)
+    await w.batch()
+    await withdrawRefund(caseId, refundId)
+    await w.batch()
+    const before = await balances(w)
+    // The journals of the order's first batch are lost, as after a crash before they were stored.
+    const order = await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { revenueDeferredBatchRef: true } })
+    const netted = await w.db.salesOrderRefundDeletion.findUniqueOrThrow({ where: { refundId }, select: { reversal: true } })
+    const references = [order.revenueDeferredBatchRef!, (netted.reversal as { netted: { ref: string } }).netted.ref]
+    const gone = await w.db.accountingSyncLog.deleteMany({ where: { type: 'DAILY_BATCH_REVENUE_DEFERRAL', referenceId: { in: references } } })
+    assert.equal(gone.count, 2)
+    const { recreateMissingDailyBatchLogs } = await import('@/lib/connectors/xero/daily-sync')
+    const { getXeroSettings } = await import('@/lib/connectors/xero/settings')
+    await recreateMissingDailyBatchLogs(await getXeroSettings(), 'GBP')
+    await w.post()
+    assert.equal(await w.db.accountingSyncLog.count({ where: { type: 'DAILY_BATCH_REVENUE_DEFERRAL', referenceId: { in: references } } }), 2)
+    assert.deepEqual(await balances(w), before)
+    await endAndFinish(w, caseId, 'rebuilt, finished')
+  })
+})
+
+test('a request the batch took out is not withdrawn where its part cannot be told: journal gone, or goods sent before payment and a second request', { skip }, async () => {
+  await withCaseRefunds(five, async (w) => {
+    const first = await w.open('CANCEL', 2)
+    const { refundId } = await w.request(first)
+    const second = await w.open('CANCEL', 1)
+    await w.request(second)
+    await w.batch()
+    await w.ship([1])
+    const shipment = await w.db.shipment.findFirstOrThrow({ where: { orderId: w.s.orderId }, select: { id: true } })
+    await w.db.shipment.update({ where: { id: shipment.id }, data: { cogsRelievedFromInventoryAt: new Date() } })
+    await assert.rejects(() => withdrawRefund(first, refundId), /cannot take that back/)
+    await w.db.shipment.update({ where: { id: shipment.id }, data: { cogsRelievedFromInventoryAt: null } })
+    const { deferralAdjustmentRef } = await w.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { deferralAdjustmentRef: true } })
+    await w.db.accountingSyncLog.deleteMany({ where: { type: 'DAILY_BATCH_REVENUE_DEFERRAL', referenceId: deferralAdjustmentRef! } })
+    await assert.rejects(() => withdrawRefund(first, refundId), /cannot take that back/)
+    assert.equal(await w.db.salesOrderRefund.count({ where: { orderId: w.s.orderId, deletedAt: null } }), 2)
+  })
+})
+
+/** A small repeatable random source. */
+function random(seed: number) {
+  let state = seed >>> 0
+  const next = () => {
+    state = (state + 0x6d2b79f5) >>> 0
+    let t = Math.imul(state ^ (state >>> 15), 1 | state)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+  return { int: (from: number, to: number) => from + Math.floor(next() * (to - from + 1)), chance: (p: number) => next() < p }
+}
+
+type Claim = { line: number; units: number; goodwill: number; goodwillLine: number | null; shipping: number }
+
+/**
+ * Lines of 2 and 3 units, all sent. Cases claim units, goodwill (for a line or for none) and shipping in any order, and are then paid in any
+ * order. A case is refused exactly when it claims more than is left, an accepted one is paid what was approved, and the books come out right.
+ */
+async function claimsHistory(seed: number): Promise<string | null> {
+  const r = random(seed)
+  const discount = r.chance(0.6) ? 25 : 0
+  const shipping = r.chance(0.5) ? 10 : 0
+  const vat = r.chance(0.3) ? 0.2 : 0
+  const share = (50 - discount) / 50
+  const log: string[] = []
+  try {
+    await withCaseRefunds({ lines: [2, 3], layers: [{ wh: 'A' as const, qty: 5, cost: 4 }], discount, shipping, vat }, async (w) => {
+      await w.batch()
+      await w.ship([2, 3])
+      await w.batch()
+      const service = await import('@/lib/domain/returns/service')
+      const accepted: Array<Claim & { id: string }> = []
+      const lineQty = [2, 3]
+      for (let attempt = 0; attempt < 7; attempt++) {
+        const claim: Claim = { line: r.int(0, 1), units: r.chance(0.6) ? r.int(1, 2) : 0, goodwill: r.chance(0.5) ? r.int(1, 15) : 0, goodwillLine: r.chance(0.4) ? r.int(0, 1) : null, shipping: shipping && r.chance(0.2) ? r.int(1, 10) : 0 }
+        if (!claim.units && !claim.goodwill && !claim.shipping) claim.units = 1
+        if (!claim.goodwill) claim.goodwillLine = null
+        const all = [...accepted, claim]
+        const sum = (of: (entry: Claim) => number) => all.reduce((total, entry) => total + of(entry), 0)
+        const unitsOn = (line: number) => sum((entry) => (entry.line === line ? entry.units : 0))
+        const goodwillOn = (line: number) => sum((entry) => (entry.goodwillLine === line ? entry.goodwill : 0))
+        if (claim.units && unitsOn(claim.line) > lineQty[claim.line]!) continue
+        const goodwillAll = sum((entry) => entry.goodwill)
+        const touched = [claim.units ? claim.line : null, claim.goodwill ? claim.goodwillLine : null].filter((line): line is number => line !== null)
+        const tooMuch = touched.some((line) => goodwillOn(line) > 0 && goodwillOn(line) + 10 * unitsOn(line) > 10 * lineQty[line]!)
+          || ((claim.units > 0 || claim.goodwill > 0) && goodwillAll > 0 && goodwillAll + 10 * share * sum((entry) => entry.units) > 50 * share + 0.02)
+          || (claim.shipping > 0 && sum((entry) => entry.shipping) > claim.shipping && sum((entry) => entry.shipping) > shipping)
+        const text = JSON.stringify(claim)
+        const opened = await service.openReturnCase({
+          orderId: w.s.orderId, kind: 'RETURN', idempotencyKey: randomUUID(),
+          lines: claim.units ? [{ salesOrderLineId: w.lines[claim.line]!, qty: claim.units }] : [],
+          amounts: [
+            ...(claim.goodwill ? [{ kind: 'GOODWILL' as const, agreedNet: claim.goodwill, salesOrderLineId: claim.goodwillLine === null ? null : w.lines[claim.goodwillLine]! }] : []),
+            ...(claim.shipping ? [{ kind: 'SHIPPING' as const, agreedNet: claim.shipping }] : []),
+          ],
+        }, 'SUPPORT', new Date(), w.db).then((made) => made.id, (error: Error) => error)
+        log.push(`${text}${typeof opened === 'string' ? '' : ' refused'}`)
+        assert.equal(typeof opened !== 'string', tooMuch, `refusal of ${text}: ${typeof opened === 'string' ? 'accepted' : opened.message}`)
+        if (typeof opened !== 'string') continue
+        const rows = await w.db.returnCaseLine.findMany({ where: { caseId: opened }, select: { id: true } })
+        await service.approveReturnCase(opened, { actorId: null, lines: rows.map((row) => ({ caseLineId: row.id, route: 'RETURN' as const })) }, new Date(), w.db)
+        accepted.push({ ...claim, id: opened })
+      }
+      let paid = 0
+      const order = [...accepted]
+      while (order.length > 0) {
+        const [next] = order.splice(r.int(0, order.length - 1), 1)
+        const got = await refundOf(w, next!.id, early)
+        const made = (await w.refunds()).at(-1)!
+        const { markCaseRefundPaid } = await import('@/lib/domain/returns/case-refund-payment')
+        await markCaseRefundPaid({ caseId: next!.id, refundId: made.id, day: new Date().toISOString().slice(0, 10), reference: 'bank', actorId: null })
+        await w.post()
+        const approved = r2(10 * share * next!.units + next!.goodwill + Math.min(next!.shipping, shipping))
+        log.push(`paid ${got} of ${approved}`)
+        assert.ok(Math.abs(got - approved) <= 0.011, `paid ${got}, approved ${approved}`)
+        paid = r2(paid + got)
+      }
+      assert.ok(paid <= 50 - discount + shipping + 0.02, `paid ${paid} of an order of ${50 - discount + shipping}`)
+      await assertFinished(w, { sent: 5, kept: r2(50 - paid) }, 'finished')
+    })
+    return null
+  } catch (error) {
+    return `seed ${seed} [discount ${discount} shipping ${shipping} vat ${vat}] ${log.join(' | ')}: ${(error as Error).message.slice(0, 500)}`
+  }
+}
+
+test('random claims of units, goodwill and shipping: refused only when too much, paid as approved, books right', { skip, timeout: 3_600_000 }, async () => {
+  const [from, to] = process.env.RETURN_MONEY_SEEDS ? process.env.RETURN_MONEY_SEEDS.split('-').map(Number) : [1, 12]
+  const failures: string[] = []
+  for (let seed = from!; seed <= (to ?? from)!; seed++) {
+    const failure = await claimsHistory(seed)
+    if (failure) failures.push(failure)
+  }
+  assert.deepEqual(failures, [])
 })

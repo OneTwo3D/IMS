@@ -1,7 +1,8 @@
 /**
  * WITHDRAWING A REFUND REQUEST THAT HAS NOT BEEN PAID. The caller has checked `sales.refund`.
  *
- * Nothing of the refund's money was posted: the credit note and the revenue pair are dropped with it. The stock entry it sent at the request
+ * Nothing of the refund's money was posted: the credit note and the revenue pair are dropped with it. Where the order's first nightly batch ran
+ * while the request waited, it took the request out of the revenue it deferred: that part is deferred again. The stock entry it sent at the request
  * (DR Inventory / CR Allocated Inventory) is cancelled where it was never sent, else countered. The refund row is kept, marked deleted, with its
  * lines in the deletion record; the case owes the units and the money again, and the order's stock is reserved again. A paid refund is never
  * withdrawn.
@@ -78,7 +79,7 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
       refuse('This refund has been paid, so it cannot be withdrawn.')
     }
     if (refund.accountingRetryRequired) refuse('This refund\'s stock entry is still to be queued. Use "Retry Accounting", then withdraw the request.')
-    if (refund.accountingCreditNoteId !== null || refund.deferralAdjustmentRef !== null || refund.returnCostSplit !== null || refund.returnInTransit) {
+    if (refund.accountingCreditNoteId !== null || refund.returnCostSplit !== null || refund.returnInTransit) {
       refuse('This refund has entries that a withdrawal cannot take back. Correct it in the accounts instead.')
     }
     const step = await input.beforeWithdraw?.(tx, { refundId: refund.id, orderId })
@@ -125,6 +126,10 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
       }
     }
 
+    const netted = refund.deferralAdjustmentRef === null ? null : await deferAgain(tx, { orderId, refundId: refund.id, ref: refund.deferralAdjustmentRef, totalBase: refund.totalBase }, now)
+    // Kept with the deletion: a rebuild of the lost adjustment journal still has to include it (daily-sync.ts).
+    if (netted) reversal.netted = netted
+
     await resolveRefundReservationReleaseOutbox(refund.id, { client: tx as never })
     await tx.wmsOperatorTask.updateMany({
       where: { connector: 'woocommerce', reason: 'SHOP_REFUND_DUE', externalOrderId: refund.id, status: 'OPEN' },
@@ -138,7 +143,7 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
       // Nothing of it stands in the accounts, so the figures later refunds net off are zero.
       data: {
         deletedAt: now, deletedById: input.actorId, deleteReason: WITHDRAW_REASON,
-        unearnedReversedAmount: 0, unearnedReversalParkedAmount: null, allocatedReliefAmount: 0,
+        unearnedReversedAmount: 0, unearnedReversalParkedAmount: null, allocatedReliefAmount: 0, deferralAdjustmentRef: null,
       },
     })
     await tx.returnCaseAmount.updateMany({ where: { caseId: input.caseId, refundId: refund.id }, data: { refundId: null } })
@@ -151,7 +156,10 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
     const marks = [refund, ...remaining].flatMap((row) => parseRefundHeldEntries(row.heldEntries)?.stampsBefore ?? [])
     await tx.salesOrder.update({
       where: { id: orderId },
-      data: { refundStatus: disposition, ...(order.refundStatus === 'FULL' && disposition !== 'FULL' ? orderStampsToRestore(order, marks) : {}) },
+      data: {
+        refundStatus: disposition, ...(order.refundStatus === 'FULL' && disposition !== 'FULL' ? orderStampsToRestore(order, marks) : {}),
+        ...(netted ? { unearnedRevenueAmount: { increment: netted.amount } } : {}),
+      },
     })
 
     await tx.salesOrderRefundDeletion.create({
@@ -189,6 +197,50 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
 }
 
 const WITHDRAW_REASON = 'Refund request withdrawn'
+
+/**
+ * THE FIRST NIGHTLY BATCH TOOK THE WAITING REQUEST OUT OF THE DEFERRED REVENUE (DR unearned / CR sales in its adjustment journal). The counter
+ * entry puts that part back, for the amount the journal states for this refund; the caller raises the order's deferral by the same amount.
+ */
+async function deferAgain(
+  tx: Tx,
+  refund: { orderId: string; refundId: string; ref: string; totalBase: Prisma.Decimal },
+  now: Date,
+): Promise<{ ref: string; amount: number }> {
+  const cannot = 'The nightly batch took this request out of the deferred revenue, and IMS cannot take that back by itself. Correct it in the accounts instead.'
+  const batches = await tx.accountingSyncLog.findMany({
+    where: { type: 'DAILY_BATCH_REVENUE_DEFERRAL', referenceId: refund.ref, status: { not: 'CANCELLED' } },
+    orderBy: { createdAt: 'desc' },
+    select: { connector: true, payload: true },
+  })
+  const row = batches[0]
+  const payload = (row?.payload ?? {}) as { date?: string; lines?: Array<{ accountCode?: string; debit?: number; credit?: number }>; refundAdjustments?: Array<{ refundId: string | null; amount: number }> }
+  const amount = (payload.refundAdjustments ?? []).filter((entry) => entry.refundId === refund.refundId).reduce((sum, entry) => sum + entry.amount, 0)
+  const unearned = payload.lines?.find((line) => (line.debit ?? 0) > 0)?.accountCode
+  const sales = payload.lines?.find((line) => (line.credit ?? 0) > 0)?.accountCode
+  if (!row || !(amount > 0) || !unearned || !sales || !isRegisteredAccountingConnector(row.connector)) refuse(cannot)
+  // With goods sent before the order was paid, the batch divided several requests between sent and unsent goods in their order: one of them
+  // cannot be taken out again on its own.
+  const others = await tx.salesOrderRefund.count({ where: { orderId: refund.orderId, id: { not: refund.refundId }, deletedAt: null, deferralAdjustmentRef: { not: null } } })
+  if (others > 0 && await tx.shipment.count({ where: { orderId: refund.orderId, cogsRelievedFromInventoryAt: { not: null } } }) > 0) refuse(cannot)
+  const description = 'Refund request withdrawn: revenue deferred again'
+  const outcome = await queueAccountingSyncTxWithOutcome(tx, {
+    type: 'UNEARNED_REV_REVERSAL',
+    referenceType: 'SalesOrderRefundDeletion',
+    referenceId: refund.refundId,
+    idempotencyKey: `refund-withdraw:${refund.refundId}:deferral`,
+    chartConnector: row.connector,
+    connector: row.connector,
+    payload: {
+      date: refundDeleteCounterDate(payload.date ?? null, now),
+      reference: `Refund request withdrawn: ${refund.refundId}`,
+      narration: 'A refund request was withdrawn: the revenue the nightly batch took out of the deferral for it is deferred again',
+      lines: [{ accountCode: sales, description, debit: amount }, { accountCode: unearned, description, credit: amount }],
+    },
+  })
+  if (!outcome.queued && outcome.reason !== 'already-queued' && outcome.reason !== 'shadowed') refuse(`The entry that defers the revenue again could not be queued (${outcome.reason ?? 'refused'}), so the request stands.`)
+  return { ref: refund.ref, amount }
+}
 const FOLLOW_UP_FAILED = 'refund_withdraw_followup_failed'
 /** Set on the deletion record of a withdrawal: the reason alone is free text a person may also type when deleting a refund. */
 const WITHDRAWAL_MARK = 'caseRefundWithdrawal'

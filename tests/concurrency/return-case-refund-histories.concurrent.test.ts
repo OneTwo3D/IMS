@@ -126,15 +126,12 @@ async function history(seed: number) {
         if (r.chance(0.25)) {
           steps.push('withdraw')
           const netted = (await w.db.salesOrderRefund.findUniqueOrThrow({ where: { id: made.refundId } })).deferralAdjustmentRef !== null
-          if (netted) {
-            // The order's first batch ran while the refund waited and took it out of the deferral: it can only be paid.
-            assert.equal(batchedBefore, false, `seed ${seed}: netted by a later first batch only`)
-            await assert.rejects(() => withdraw(w, caseId, made.refundId), /cannot take back/)
-          } else {
-            await withdraw(w, caseId, made.refundId)
-            await maybeBatch()
-            made = await w.request(caseId)
-          }
+          // The order's first batch may have run while the refund waited and taken it out of the deferral: it is withdrawn all the same.
+          if (netted) assert.equal(batchedBefore, false, `seed ${seed}: netted by a later first batch only`)
+          await withdraw(w, caseId, made.refundId)
+          if (netted) steps.push('(netted)')
+          await maybeBatch()
+          made = await w.request(caseId)
         }
         await w.post()
         const less = r.chance(0.3) ? 3 : 0
