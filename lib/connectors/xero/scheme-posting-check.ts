@@ -14,6 +14,7 @@ import { regimePolicyProblem } from '@/lib/domain/accounting/eu-vat-regime-polic
 import { REGIME_POLICY_BLOCKED_REFUSAL } from '@/lib/connectors/woocommerce/sync/regime-policy-hold'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { isSchemeMarker, isTreatedMarker, readImportedInvoiceEvidence, readImportedInvoiceStamp, treatmentMarkerOf, type EvidenceReader } from '@/lib/domain/sales/imported-order-invoice-evidence'
+import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
 import type { BeforeRemoteWrite } from './invoices'
 
 /** Null when `taxType` is shown to be a known, ACTIVE, revenue, exactly 0% type by the proven stored list; otherwise the reason. */
@@ -212,7 +213,12 @@ export async function missingSchemeTreatmentRefusal(
   const number = String(input.payload.invoiceNumber ?? '(no number)')
   if (input.kind === 'create') {
     if (await readImportedInvoiceStamp(client, input.orderId) === null) return null
-    return withLedgerCheck(`NOTHING WAS SENT. Sales invoice ${number} was refused: the order was sold under an EU VAT treatment, but this invoice does not carry it and would book the VAT as ordinary VAT. Post the invoice by hand in Xero, then record it on this row with the settle action on /sync.`)
+    // A stamped order with no imported link is a webshop order, the one whose invoice can be built again (invoice-rebuild-rule.ts).
+    const order = await client.salesOrder.findUnique({ where: { id: input.orderId }, select: { shoppingLinks: { select: { connector: true, handLinked: true } } } })
+    const refused = `NOTHING WAS SENT. Sales invoice ${number} was refused: the order was sold under an EU VAT treatment, but this invoice does not carry it and would book the VAT as ordinary VAT.`
+    return hasImportedWooLink(order?.shoppingLinks)
+      ? withLedgerCheck(`${refused} Post the invoice by hand in Xero, then record it on this row with the settle action on /sync.`)
+      : withLedgerCheck(`${refused} Use Build again on this row to build the invoice from the order; or, where the row does not offer it, post the invoice by hand in Xero and record it on this row with the settle action on /sync.`)
   }
   const accountingInvoiceId = typeof input.payload.accountingInvoiceId === 'string' ? input.payload.accountingInvoiceId : ''
   if (accountingInvoiceId === '') return null

@@ -2357,6 +2357,8 @@ It is offered only for a webshop order (not an imported one, and not one entered
 - a queued row is waiting to be sent again by itself (wait until it shows Failed);
 - a setting is still wrong. The message names it and nothing changes.
 
+A webshop invoice that is refused because it lacks the order's EU VAT treatment names **Build again** as the way out; the same refusal for an imported order says to post the invoice by hand in Xero and record it on the row.
+
 If Xero turns out to hold the invoice number already, the posting refuses it as for any other invoice and sends nothing.
 
 **When the invoice date is locked in Xero.** The new invoice keeps the original date. Xero does not accept an invoice dated on or before its lock date, so such a row fails each time it is sent; having been sent, it carries the number stamp and **Build again** is no longer offered on it. Agree with whoever keeps the books which to do: either someone with the right to change lock dates in Xero moves the lock date back, you press **Retry** on the row, and the lock date is restored; or the invoice is raised in Xero by hand in an open period and the row is settled on /sync with the Xero invoice id.

@@ -752,6 +752,26 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     }
   })
 
+  await t.test('a create that lost its treatment names Build again for a webshop order, and posting by hand for an imported one', async () => {
+    const { order, payload } = await ordered({ country: 'DE' })
+    const unmarked = { ...(payload as unknown as Record<string, unknown>) }
+    delete unmarked._euVatTreatment
+    const ask = () => missingSchemeTreatmentRefusal(db, { orderId: order.id, payload: unmarked, kind: 'create' })
+    const head = /NOTHING WAS SENT\. Sales invoice \S+ was refused: the order was sold under an EU VAT treatment, but this invoice does not carry it and would book the VAT as ordinary VAT\. /
+    const webshop = (await ask())!
+    assert.match(webshop, head)
+    assert.match(webshop, /Use Build again on this row to build the invoice from the order; or, where the row does not offer it, post the invoice by hand in Xero and record it on this row with the settle action on \/sync\./)
+    const link = await db.shoppingOrderLink.create({ data: { orderId: order.id, connector: 'woocommerce', externalOrderId: `m4-${order.id}` } })
+    try {
+      const imported = (await ask())!
+      assert.match(imported, head)
+      assert.match(imported, /VAT as ordinary VAT\. Post the invoice by hand in Xero, then record it on this row with the settle action on \/sync\./)
+      assert.doesNotMatch(imported, /Build again/)
+    } finally {
+      await db.shoppingOrderLink.delete({ where: { id: link.id } })
+    }
+  })
+
   await t.test('an update whose invoice date cannot be read is treated all the same', async (t) => {
     const was = await db.setting.findUnique({ where: { key: 'xero_sync_sales_invoice_update' } })
     await db.setting.upsert({ where: { key: 'xero_sync_sales_invoice_update' }, create: { key: 'xero_sync_sales_invoice_update', value: 'submitted' }, update: { value: 'submitted' } })

@@ -112,3 +112,4 @@
 - An edit or exchange that would update the invoice of a webshop order for a delivery country the order was not sold for is now refused, also when the VAT total stays the same.
 - A refused edit or exchange of a webshop order now says that nothing was changed or recorded, why, and what to do, instead of speaking of an invoice out of step with its total.
 - Erasing a person also blanks the reasons staff typed about that person's webshop checkouts.
+- A webshop sales invoice refused for lacking its EU VAT treatment now says to use **Build again**.
