@@ -46,6 +46,8 @@ test('only claimable xero/accounting.post jobs whose sync row is gone are delete
   await job('orphan-retryable', 'RETRYABLE_FAILED')
   await job('orphan-abandoned', 'PROCESSING', { lockedAt: stale })
   await job('orphan-running', 'PROCESSING', { lockedAt: new Date() })
+  // Inside the drain's 15-minute lease: still held.
+  await job('orphan-leased', 'PROCESSING', { lockedAt: new Date(Date.now() - 12 * 60_000) })
   await job('orphan-dead', 'PERMANENT_FAILED')
   await job('orphan-done', 'SUCCEEDED')
   await job('other-connector', 'PENDING', { connector: 'quickbooks' })
@@ -64,5 +66,5 @@ test('only claimable xero/accounting.post jobs whose sync row is gone are delete
   assert.deepEqual(await left(), all, 'a refused database loses nothing')
 
   await clearOrphanedXeroJobs(db)
-  assert.deepEqual(await left(), ['has-row', 'orphan-dead', 'orphan-done', 'orphan-running', 'other-connector'])
+  assert.deepEqual(await left(), ['has-row', 'orphan-dead', 'orphan-done', 'orphan-leased', 'orphan-running', 'other-connector'])
 })

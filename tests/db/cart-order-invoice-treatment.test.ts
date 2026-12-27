@@ -679,7 +679,6 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
       assert.equal(result.success, true, result.error)
       return String(result.warning)
     }
-    const why = /this order was sold under VOEC for delivery to NO.*Set the delivery country back to NO/i
     const dispatched = async (orderId: string) => db.salesOrder.update({ where: { id: orderId }, data: { status: 'SHIPPED' } })
     const reasonAlone = /^This order was sold under VOEC for delivery to NO, and its delivery address now names SE\. Set the delivery country back to NO, or refund the order and place a new one for the other address\.$/
     // Said once, wherever a posting of the order still waits or has failed: the poster refuses it for the new country.
@@ -960,12 +959,28 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     const lines = [{ lineId: line.id, productId: line.productId, description: line.description, qty: Number(line.qty), totalForeign: Number(line.totalForeign), totalBase: Number(line.totalBase), lineKind: 'sale' as const }]
     const { createRefund } = await import('@/app/actions/sales')
     const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
-    const { CANCELLED_ORDER_REFUND_REFUSAL } = await import('@/lib/domain/sales/cancelled-order-refund')
-    // As staff refund it, as an internal caller does, and naming a held refund: only an internal caller's name for one is read.
+    const { CANCELLED_ORDER_REFUND_REFUSAL, CANCELLED_ORDER_NO_INVOICE_REFUSAL } = await import('@/lib/domain/sales/cancelled-order-refund')
+    /** What a refund would write besides its own rows: a credit note number drawn, an accounting row, a payment. */
+    const elsewhere = async () => ({
+      numbers: await db.$queryRaw`SELECT counter FROM document_number_sequences WHERE document_type = 'credit_note'`,
+      accounting: await db.accountingSyncLog.count(),
+      payments: await db.payment.count({ where: { orderId: order.id } }),
+    })
+    const before = await elsewhere()
+    // As staff refund it, as an internal caller does, and naming a held refund without the shop's refund id.
     for (const options of [undefined, { internalBypassToken: INTERNAL_ACTION_BYPASS }, { recordOnCancelledOrder: { parkId: 'none' } }]) {
       const result = await createRefund(order.id, lines, 'back', undefined, options)
       assert.deepEqual([result.success, result.error], [false, CANCELLED_ORDER_REFUND_REFUSAL])
     }
+    // The one way such a refund is recorded needs an internal caller, a shop refund id and a posted invoice: an internal caller with the first two is told about the
+    // third, and a caller from outside may not send a shop refund id at all.
+    const held = { externalRefundId: 990_001, recordOnCancelledOrder: { parkId: 'none' } }
+    const internal = await createRefund(order.id, lines, 'back', undefined, { internalBypassToken: INTERNAL_ACTION_BYPASS, ...held })
+    assert.deepEqual([internal.success, internal.error], [false, CANCELLED_ORDER_NO_INVOICE_REFUSAL])
+    const outside = await createRefund(order.id, lines, 'back', undefined, held)
+    assert.equal(outside.success, false)
+    assert.match(String(outside.error), /may only be set by internal sync callers/)
+    assert.deepEqual(await elsewhere(), before)
     assert.equal(await db.salesOrderRefund.count({ where: { orderId: order.id } }), 0)
     assert.equal(await db.salesOrderRefundLine.count({ where: { salesOrderLineId: line.id } }), 0)
     assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: order.id } })).refundStatus, 'NONE')
