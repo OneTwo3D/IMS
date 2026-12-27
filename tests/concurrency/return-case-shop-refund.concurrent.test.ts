@@ -66,7 +66,7 @@ async function ledger(w: CaseRefundWorld, refundId: string) {
 
 const readPayments = async (w: CaseRefundWorld, caseId: string) =>
   (await import('@/lib/domain/returns/case-shop-payment-view')).readCaseShopPayments(w.db as never, w.s.orderId, caseId)
-const answer = async (w: CaseRefundWorld, input: { caseId: string; parkId: string; refundId?: string; answer: 'PAID_THIS' | 'REST_FOLLOWS' | 'ONLY_THIS' | 'REST_PAID' | 'SEPARATE' }, deps: { queue?: () => Promise<string | undefined>; claimed?: () => Promise<void>; importSeparate?: () => Promise<{ outcome: string; error?: string }> } = {}) =>
+const answer = async (w: CaseRefundWorld, input: { caseId: string; parkId: string; refundId?: string; answer: 'PAID_THIS' | 'REST_FOLLOWS' | 'ONLY_THIS' | 'REST_PAID' | 'SEPARATE' }, deps: { queue?: () => Promise<string | undefined>; beforeImport?: () => Promise<void> } = {}) =>
   (await import('@/lib/domain/returns/case-shop-payment')).answerCaseShopPayment(w.db as never, { actorId: null, ...input }, deps)
 const markPaid = async (w: CaseRefundWorld, caseId: string, refundId: string, how: { paidIn?: 'BANK' | 'SHOP'; paidGross?: number } = {}) =>
   (await import('@/lib/domain/returns/case-refund-payment')).markCaseRefundPaid({ caseId, refundId, day: today(), reference: 'bank 1', actorId: null, ...how })
@@ -898,7 +898,7 @@ async function oneWon(w: CaseRefundWorld, caseId: string, label: string) {
   const own = (await liveRefunds(w)).length - 1
   const restPaid = await w.db.returnCaseEvent.count({ where: { caseId, code: 'shop_refund_rest_paid' } })
   assert.equal(own + restPaid, 1, `${label}: ${own} refunds of its own, ${restPaid} times the rest`)
-  assert.equal((await parks(w)).length, 0, label)
+  assert.equal(await w.db.shoppingSyncLog.count({ where: { entityId: w.s.orderId, status: { in: ['QUARANTINED', 'PENDING', 'FAILED'] } } }), 0, label)
 }
 
 /** Holds the shop refund's own lock while `first` and then `second` reach it, so that the order between them is known. */
@@ -952,43 +952,44 @@ test('"the rest" and "a separate refund" unordered, and "the rest" against a red
   }
 })
 
-test('"a separate refund" claims the row while it imports: a redelivery leaves it, "the rest" is refused', { skip }, async () => {
-  await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
-    const { caseId, rest, parkId } = await restAsked(w, shop)
-    let during = 0
-    await answer(w, { caseId, parkId, answer: 'SEPARATE' }, { claimed: async () => {
-      assert.equal((await shop.deliver(rest)).outcome, 'handled-unapplied-resolvable')
-      await assert.rejects(() => answer(w, { caseId, parkId, answer: 'REST_PAID' }), /being recorded as a separate refund/)
-      during += 1
-    } })
-    assert.equal(during, 1)
-    await oneWon(w, caseId, 'claimed')
-  }))
-})
+/** What Retry on the parked row does: it is set back to be read again, and the shop refund is delivered. */
+async function retry(w: CaseRefundWorld, shop: Shop, rest: ReturnType<typeof shopRefund>) {
+  await w.db.shoppingSyncLog.updateMany({ where: { entityId: w.s.orderId, externalId: String(rest.id), status: 'QUARANTINED' }, data: { status: 'PENDING' } })
+  return shop.deliver(rest)
+}
 
-test('a claim left by a crash between claim and import does not lock the payment: "a separate refund" again records it', { skip }, async () => {
+test('Retry on the parked row during "a separate refund": it is recorded once, or "the rest" wins and the import is refused', { skip }, async () => {
   await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
     const { caseId, rest, parkId } = await restAsked(w, shop)
-    await assert.rejects(() => answer(w, { caseId, parkId, answer: 'SEPARATE' }, { claimed: async () => { throw new Error('the process stopped') } }), /the process stopped/)
-    assert.equal((await shop.deliver(rest)).outcome, 'handled-unapplied-resolvable')
-    await assert.rejects(() => answer(w, { caseId, parkId, answer: 'REST_PAID' }), /being recorded as a separate refund/)
-    await answer(w, { caseId, parkId, answer: 'SEPARATE' })
+    await answer(w, { caseId, parkId, answer: 'SEPARATE' }, { beforeImport: async () => { await retry(w, shop, rest) } })
+    await oneWon(w, caseId, 'retried')
     assert.equal((await liveRefunds(w)).length, 2)
-    await oneWon(w, caseId, 'after the crash')
+  }))
+  await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
+    const { caseId, rest, parkId } = await restAsked(w, shop)
+    await assert.rejects(() => answer(w, { caseId, parkId, answer: 'SEPARATE' }, { beforeImport: async () => {
+      await retry(w, shop, rest)
+      await answer(w, { caseId, parkId, answer: 'REST_PAID' })
+    } }), /settled outside IMS/)
+    // Nothing is saved and nothing is asked again.
+    await oneWon(w, caseId, 'the rest during the import')
+    assert.equal((await liveRefunds(w)).length, 1)
+    assert.equal(await w.db.shoppingSyncLog.count({ where: { entityId: w.s.orderId, externalId: String(rest.id), status: { in: ['QUARANTINED', 'PENDING', 'FAILED'] } } }), 0)
+    assert.equal((await shop.deliver(rest)).outcome, 'handled-unapplied-terminal')
   }))
 })
 
-test('a refused or failing import gives the claim back: the question stands as before, and "the rest" can answer it', { skip }, async () => {
-  await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
-    const { caseId, parkId } = await restAsked(w, shop)
-    const before = (await parks(w))[0]!.errorMessage
-    await assert.rejects(() => answer(w, { caseId, parkId, answer: 'SEPARATE' }, { importSeparate: async () => ({ outcome: 'retryable-failure', error: 'not now' }) }), /not now/)
-    assert.equal((await parks(w))[0]!.errorMessage, before)
-    await assert.rejects(() => answer(w, { caseId, parkId, answer: 'SEPARATE' }, { importSeparate: async () => { throw new Error('broken') } }), /broken/)
-    assert.equal((await parks(w))[0]!.errorMessage, before)
-    await answer(w, { caseId, parkId, answer: 'REST_PAID' })
-    await oneWon(w, caseId, 'after the refusals')
-  }))
+test('a stop between "a separate refund" and its import leaves nothing behind: either answer can be given again', { skip }, async () => {
+  for (const next of ['SEPARATE', 'REST_PAID'] as const) {
+    await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
+      const { caseId, parkId } = await restAsked(w, shop)
+      const before = (await parks(w))[0]!.errorMessage
+      await assert.rejects(() => answer(w, { caseId, parkId, answer: 'SEPARATE' }, { beforeImport: async () => { throw new Error('the process stopped') } }), /the process stopped/)
+      assert.equal((await parks(w))[0]!.errorMessage, before)
+      await answer(w, { caseId, parkId, answer: next })
+      await oneWon(w, caseId, next)
+    }))
+  }
 })
 
 // A SHOP REFUND OF 0.00 THAT CARRIES ALL THE UNITS is held, not booked: no unit is counted twice and no money moves.

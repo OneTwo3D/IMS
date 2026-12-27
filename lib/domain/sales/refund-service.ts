@@ -134,11 +134,11 @@ import { lockSalesOrder, lockStockLevels } from '@/lib/domain/sales/allocation-s
 export const REFUND_TX_OPTIONS = { maxWait: 5000, timeout: 20000 }
 export { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
-import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
+import { activeRefundParkWhere, WC_REFUND_PARK_RECORD_KIND } from '@/lib/domain/sales/refund-park-recovery'
 import { raiseWmsOperatorTask, refundNoteQuery, warehouseOrderRef } from '@/lib/domain/wms/operator-tasks'
 import { SHOP_REFUND_CONNECTOR, raiseShopRefundTask } from '@/lib/domain/sales/shop-refund-tasks'
 import { returnExchangeRefusals } from '@/lib/domain/sales/return-exchange'
-import { storeCreditCreditNoteNumber, type RefundParityFactsInput } from '@/lib/domain/sales/refund-cn-parity'
+import { SETTLED_OUTSIDE_IMS_NOTE_PREFIX, storeCreditCreditNoteNumber, type RefundParityFactsInput } from '@/lib/domain/sales/refund-cn-parity'
 import { findRestockedInboxesToAdopt, loadFreeLoggedReturnUnits, raiseAdoptionReclassTask, type InboxAdoption } from '@/lib/domain/sales/return-restock-cost'
 import { pendingDeletionError } from '@/lib/domain/accounting/document-delete-pending'
 
@@ -5899,6 +5899,12 @@ export async function createSalesOrderRefund(
           newStatus: so.refundStatus === 'FULL' ? 'REFUNDED' as const : 'PARTIALLY_REFUNDED' as const,
         }
       }
+      // A person settled this shop refund's parked row (under the same per-refund lock): it is never recorded after that.
+      const settled = await tx.shoppingSyncLog.findFirst({
+        where: { recordKind: WC_REFUND_PARK_RECORD_KIND, entityId: input.orderId, externalId: String(input.externalRefundId), status: 'SYNCED', errorMessage: { startsWith: SETTLED_OUTSIDE_IMS_NOTE_PREFIX } },
+        select: { errorMessage: true },
+      })
+      if (settled?.errorMessage?.startsWith(SETTLED_OUTSIDE_IMS_NOTE_PREFIX)) return { error: `WooCommerce refund ${input.externalRefundId} has already been settled outside IMS, so nothing is recorded for it.` } as const
     }
 
     // -----------------------------------------------------------------------------------------------

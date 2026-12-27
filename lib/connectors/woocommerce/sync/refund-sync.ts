@@ -696,6 +696,12 @@ async function writeRefundParkTx(tx: Prisma.TransactionClient, input: RefundPark
   // soft-delete exception (identity check): includes a soft-deleted refund on purpose, so a redelivered external refund is recognised and never re-created (the row still holds the unique external id).
   const landed = await tx.salesOrderRefund.findFirst({ where: { externalRefundId: Number(input.externalId) }, select: { id: true } })
   if (landed) return
+  // Settled by a person meanwhile (under this lock): no new park, or the question would be asked again.
+  const settled = await tx.shoppingSyncLog.findFirst({
+    where: { recordKind: WC_REFUND_PARK_RECORD_KIND, entityId: input.soId, externalId: input.externalId, status: 'SYNCED', errorMessage: { startsWith: SETTLED_OUTSIDE_IMS_NOTE_PREFIX } },
+    select: { errorMessage: true },
+  })
+  if (settled?.errorMessage?.startsWith(SETTLED_OUTSIDE_IMS_NOTE_PREFIX)) return
 
   const rows = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "sales_orders" WHERE id = ${input.soId} FOR UPDATE`
   if (rows.length === 0) return
