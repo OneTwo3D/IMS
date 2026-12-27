@@ -134,6 +134,7 @@ mock.module('@/lib/db', {
       // payload, so the double has to have one — a batch built against no connection would be a
       // different scenario from the one these tests are about.
       accountingToken: { findUnique: async () => ({ tenantId: 'tenant-A' }) },
+      salesOrderRefundDeletion: { findMany: async () => [] },
       salesOrder: {
         findMany: async ({ where }: { where: Record<string, unknown> }) => {
           const rows = 'revenueDeferredDate' in where ? salesOrderRows.a1 : salesOrderRows.a2

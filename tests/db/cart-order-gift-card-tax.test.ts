@@ -42,7 +42,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
   const { queueSalesInvoiceForOrder } = await import('@/lib/domain/sales/sales-invoice-queue')
   const { lockSalesOrder } = await import('@/lib/domain/sales/allocation-service')
   const { rebuildOrderInvoice } = await import('@/lib/domain/sales/invoice-rebuild')
-  const { postedTaxCodesFromPayload, withGiftCardLines } = await import('@/lib/domain/sales/posted-invoice-tax-codes')
+  const { postedTaxCodesFromPayload, withStampedGiftCardLines } = await import('@/lib/domain/sales/posted-invoice-tax-codes')
 
   const { resolvePostedRefundTaxIdentity, buildTaxTypeRateIndex } = await import('@/lib/domain/sales/refund-posted-tax-identity')
 
@@ -71,12 +71,12 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     await world.cleanUp()
   })
 
-  type Spec = { country: string; price?: string; ddp?: string[]; patch?: object; deps?: Partial<DepsOptions> }
-  async function ordered({ country, price = '10.00', ddp = [], patch = {}, deps: over = {} }: Spec) {
+  type Spec = { country: string; price?: string; ddp?: string[]; patch?: object; deps?: Partial<DepsOptions>; cardsOnly?: boolean }
+  async function ordered({ country, price = '10.00', ddp = [], patch = {}, deps: over = {}, cardsOnly = false }: Spec) {
     const goods = await item(price, 1000)
     const card = await item('25.00', 0, { taxCategory: 'ZERO' })
     const address = { country, postcode: '10115', city: 'Town', line1: '1 Test Street' }
-    const cart = await basket([{ productId: goods.id, quantity: 2 }, { productId: card.id, quantity: 2 }], { shipTo: address, contact: { name: 'Zebediah Quillfeather', email: world.email(), phone: null }, ...patch })
+    const cart = await basket([...(cardsOnly ? [] : [{ productId: goods.id, quantity: 2 }]), { productId: card.id, quantity: 2 }], { shipTo: address, contact: { name: 'Zebediah Quillfeather', email: world.email(), phone: null }, ...patch })
     const { quote } = await import('@/lib/domain/cart/quote/gather-facts')
     const { cartToQuoteInput } = await import('@/lib/domain/cart/basket/service')
     const now = new Date()
@@ -187,6 +187,28 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     })
   }
 
+  // Orders of nothing but cards. (The treated scheme documents, whose marker the poster judges, are in cart-order-invoice-treatment.test.ts.)
+  for (const [name, spec, posted] of cases) {
+    await t.test(`cards only, ${name}`, async () => {
+      const make = async () => { const made = await ordered({ ...spec, cardsOnly: true }); if (posted) await post(made); return made }
+      const made = await make()
+      assert.equal(made.order.lines.length, 1)
+      onNoVat(made.payload, [50])
+      const check = async (note: Payload, amount: number) => {
+        onNoVat(note, [amount])
+        assert.equal(note.lines.length, 1)
+        assert.deepEqual(findSalesDocumentTaxTypeProblems(note as never), [])
+        await postableNote(note)
+      }
+      await check(await refund(made, [share(made.card, 1)], 'partial refund of the only card'), 25)
+      const whole = await make()
+      await check(await refund(whole, [share(whole.card, 2)], 'whole refund of the cards'), 50)
+      // An amount with no order line, which only a direct call can send: on an order of cards alone it is a card's.
+      const amount = await make()
+      await check(await refund(amount, [{ lineId: null, productId: null, description: 'Amount refund', qty: 0, totalBase: 10, totalForeign: 10, lineKind: 'sale' as const }], 'unlinked amount refund'), 10)
+    })
+  }
+
   await t.test('the regimes of the VOEC and DDP cases are the ones named', async () => {
     for (const [regime, spec] of [['VOEC', { country: 'NO' }], ['DDP', { country: 'DE', price: '200.00' }]] as const) {
       const { payload } = await ordered(spec)
@@ -252,8 +274,8 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     await post(made)
     const codes = postedTaxCodesFromPayload(old)!
     assert.equal(codes.giftCardsOnNoVat, false)
-    assert.equal(await withGiftCardLines(db, made.order.id, codes), codes, 'the record is followed')
-    assert.deepEqual([...(await withGiftCardLines(db, made.order.id, null))!.giftCardLineIds!], [made.card.id])
+    assert.equal(await withStampedGiftCardLines(db, made.order.id, codes), codes, 'the record is followed')
+    assert.deepEqual([...(await withStampedGiftCardLines(db, made.order.id, null))!.giftCardLineIds!], [made.card.id])
     const note = await refund(made, [share(made.card, 1)], 'partial refund of a card posted on another code')
     assert.deepEqual(cardsOf(note), [])
     assert.deepEqual(note.lines.map((l) => [l.quantity * l.unitAmount, l.taxType]), [[25, 'ZERORATEDOUTPUT']])

@@ -10,6 +10,7 @@
  */
 import type { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { PAID_UNITS_SELECT, paidUnitsOf } from '@/lib/domain/returns/case-paid-units'
 import { refundLimits } from '@/lib/domain/sales/refund-limits'
 
 export type CaseCover = { caseLineId: string; salesOrderLineId: string; route: 'CANCEL' | 'RETURN'; qty: string; foreign: string }
@@ -39,7 +40,7 @@ export const ORDER_ROOM_SELECT = {
     where: { deletedAt: null },
     select: {
       totalBase: true, totalsBasis: true, returnCaseCover: true,
-      lines: { select: { salesOrderLineId: true, lineKind: true, qty: true, paidForQty: true, totalForeign: true } },
+      lines: { select: { salesOrderLineId: true, lineKind: true, qty: true, totalForeign: true, ...PAID_UNITS_SELECT } },
     },
   },
 } satisfies Prisma.SalesOrderSelect
@@ -67,7 +68,7 @@ export function orderRoom(order: OrderRoomRow): OrderRoom {
   return {
     units(lineId) {
       const left = itemRows.filter((row) => row.salesOrderLineId === lineId).reduce(
-        (sum, row) => sum.sub(toDecimal(row.qty).gt(0) ? toDecimal(row.qty) : toDecimal(row.paidForQty ?? 0)),
+        (sum, row) => sum.sub(toDecimal(row.qty).gt(0) ? toDecimal(row.qty) : toDecimal(paidUnitsOf(row))),
         toDecimal(lines.get(lineId)?.qty ?? 0),
       )
       return left.gt(0) ? left : toDecimal(0)

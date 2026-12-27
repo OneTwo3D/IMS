@@ -130,7 +130,7 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
         select: {
           paymentState: true, paidGrossForeign: true, refundedAt: true, totalForeign: true, totalBase: true,
           order: { select: { currency: true, accountingInvoiceId: true } },
-          lines: { orderBy: { id: 'asc' }, select: { salesOrderLineId: true, productId: true, description: true, lineKind: true, returnCaseLineId: true, totalForeign: true, totalBase: true } },
+          lines: { orderBy: { id: 'asc' }, select: { salesOrderLineId: true, productId: true, description: true, lineKind: true, returnCaseLineId: true, totalForeign: true, totalBase: true, discountTaxRateId: true } },
         },
       })
       const waiting = refund?.paymentState === REFUND_PAYMENT_WAITING
@@ -166,7 +166,7 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
       if (waiting) {
         const paidNet = equal ? toDecimal(refund.totalForeign) : netForPaidGross(refund.totalForeign, asked, amount)
         if (input.answer === 'REST_FOLLOWS') {
-          const intent: RestIntent = { wcRefundId, fromRefundId: refundId, actorId: input.actorId, lines: restLines(refund, paidNet) }
+          const intent: RestIntent = { wcRefundId, fromRefundId: refundId, actorId: input.actorId, ...restLines(refund, paidNet) }
           await restageReturnCase(tx, input.caseId, { code: SHOP_REFUND_REST_EVENT, now: new Date(), actorId: input.actorId, data: intent as never })
         }
         const settled = await recordRefundSettlementTx(tx, {
@@ -207,25 +207,31 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
 
 /** The difference, spread over what the refund was made of (the order discount is inside those figures), the rounding on the largest. */
 function restLines(
-  refund: { totalForeign: unknown; totalBase: unknown; lines: ReadonlyArray<{ salesOrderLineId: string | null; productId: string | null; description: string; lineKind: string | null; returnCaseLineId: string | null; totalForeign: unknown; totalBase: unknown }> },
+  refund: { totalForeign: unknown; totalBase: unknown; lines: ReadonlyArray<{ salesOrderLineId: string | null; productId: string | null; description: string; lineKind: string | null; returnCaseLineId: string | null; totalForeign: unknown; totalBase: unknown; discountTaxRateId: string | null }> },
   paidNet: Decimal,
-): RestIntent['lines'] {
+): Pick<RestIntent, 'lines' | 'discount'> {
   const restForeign = toDecimal(refund.totalForeign as never).sub(paidNet).toDecimalPlaces(4)
   const restBase = toDecimal(refund.totalBase as never).mul(restForeign).div(toDecimal(refund.totalForeign as never)).toDecimalPlaces(4)
-  const rows = refund.lines.filter((line) => line.lineKind !== 'discount' && toDecimal(line.totalForeign as never).gt(0))
-  const sumForeign = rows.reduce((sum, line) => sum.add(toDecimal(line.totalForeign as never)), toDecimal(0))
-  const sumBase = rows.reduce((sum, line) => sum.add(toDecimal(line.totalBase as never)), toDecimal(0))
-  const lines = rows.map((line) => ({
+  const part = (value: unknown, rest: Decimal, total: unknown) => toDecimal(value as never).mul(rest).div(toDecimal(total as never)).toDecimalPlaces(4)
+  // The order discount goes with the items in the same share: the rest then reverses sales and discount as the whole refund would.
+  const discount = refund.lines.filter((line) => line.lineKind === 'discount').map((line) => ({
+    taxRateId: line.discountTaxRateId,
+    foreign: part(line.totalForeign, restForeign, refund.totalForeign).neg().toNumber(),
+    base: part(line.totalBase, restBase, refund.totalBase).neg().toNumber(),
+  })).filter((line) => line.foreign > 0)
+  const lines = refund.lines.filter((line) => line.lineKind !== 'discount' && toDecimal(line.totalForeign as never).gt(0)).map((line) => ({
     salesOrderLineId: line.salesOrderLineId,
     productId: line.productId,
     description: line.description,
     shipping: line.lineKind === 'shipping',
     caseLineId: line.returnCaseLineId,
-    totalForeign: toDecimal(line.totalForeign as never).mul(restForeign).div(sumForeign).toDecimalPlaces(4),
-    totalBase: toDecimal(line.totalBase as never).mul(restBase).div(sumBase).toDecimalPlaces(4),
+    totalForeign: part(line.totalForeign, restForeign, refund.totalForeign),
+    totalBase: part(line.totalBase, restBase, refund.totalBase),
   }))
+  // The rounding rest goes on the largest row, so that the rows less the discount are exactly what is still owed.
   const largest = lines.reduce((best, line) => (line.totalForeign.gt(best.totalForeign) ? line : best), lines[0]!)
-  largest.totalForeign = largest.totalForeign.add(restForeign.sub(lines.reduce((sum, line) => sum.add(line.totalForeign), toDecimal(0))))
-  largest.totalBase = largest.totalBase.add(restBase.sub(lines.reduce((sum, line) => sum.add(line.totalBase), toDecimal(0))))
-  return lines.map((line) => ({ ...line, totalForeign: line.totalForeign.toNumber(), totalBase: line.totalBase.toNumber() })).filter((line) => line.totalForeign > 0)
+  const sum = (values: readonly Decimal[]) => values.reduce((total, value) => total.add(value), toDecimal(0))
+  largest.totalForeign = largest.totalForeign.add(restForeign.add(sum(discount.map((line) => toDecimal(line.foreign)))).sub(sum(lines.map((line) => line.totalForeign))))
+  largest.totalBase = largest.totalBase.add(restBase.add(sum(discount.map((line) => toDecimal(line.base)))).sub(sum(lines.map((line) => line.totalBase))))
+  return { lines: lines.map((line) => ({ ...line, totalForeign: line.totalForeign.toNumber(), totalBase: line.totalBase.toNumber() })).filter((line) => line.totalForeign > 0), discount }
 }

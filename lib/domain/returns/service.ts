@@ -455,6 +455,7 @@ export async function approveReturnCaseInTx(tx: Tx, caseId: string, input: Appro
     if (approved.gt(requested)) invalid(`more is approved than was asked for on case line ${line.id}`)
     const agreed = change?.agreedNet === undefined || change.agreedNet === null ? null : parseFigure(change.agreedNet, 'an agreed amount', { zero: true })
     const payBeforeGoods = change?.payBeforeGoods === true
+    if (line.componentProductId && approved.gt(0) && agreed === null) invalid('say the amount to pay for the single part, without VAT (0 if nothing is paid for it)')
     approvedUnits = approvedUnits.add(approved)
     if (booked.has(line.id)) {
       const arrived = toDecimal(line.receivedQty).add(line.scrappedQty)

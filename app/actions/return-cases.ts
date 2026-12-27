@@ -159,7 +159,7 @@ const openSchema = z.object({
   staffNote: z.string().max(4000).optional(),
 })
 const approveSchema = z.object({
-  lines: z.array(z.object({ caseLineId: z.string().min(1), approvedQty: figure, route: z.enum(['CANCEL', 'RETURN']).nullable().optional(), cancelQty: figure.optional() })).max(500),
+  lines: z.array(z.object({ caseLineId: z.string().min(1), approvedQty: figure, route: z.enum(['CANCEL', 'RETURN']).nullable().optional(), cancelQty: figure.optional(), agreedNet: figure.optional() })).max(500),
 })
 
 const BAD_INPUT: ReturnCaseActionResult = { success: false, error: 'Some of what was entered cannot be read. Check the figures and try again.' }

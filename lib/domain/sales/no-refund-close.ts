@@ -128,7 +128,7 @@ export function assessNoRefundClose(facts: NoRefundCloseFacts): NoRefundCloseAss
       eligible: false,
       reason: facts.status === 'ON_HOLD'
         ? facts.returnCaseHold
-          ? 'This order is on hold for a return case. Withdraw the return case on its case page, which releases the hold, then close it.'
+          ? 'This order is on hold for a return case. Withdraw the return case on its case page, which releases the hold, then close it. A case that can no longer be withdrawn releases the hold once a refund has taken its units off the order: request that refund from the case first.'
           : 'This order is on hold. Release the hold first, then close it.'
         : `This order is ${facts.status}; only a partly shipped order that is still being fulfilled can be closed without a refund.`,
     }

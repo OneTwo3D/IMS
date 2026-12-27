@@ -3142,6 +3142,11 @@ async function queueRefundAccountingActions(input: {
     // Only for a line that is credited as No VAT too: one that keeps a tax code from an older snapshot keeps the account that goes with it.
     (line.lineKind ?? 'sale') === 'sale' && line.lineId && creditNoteTaxTypeOf(line) === 'NONE' ? noVatFeeAccounts.get(line.lineId) : undefined
 
+  // A gift card the posted invoice carried as No VAT is marked as one, or the connector would refuse the No VAT line. A sale amount with no line is a card's where every line of the order is one.
+  const everyLineIsGiftCard = (orderForCN?.lines.length ?? 0) > 0 && orderForCN!.lines.every((line) => postedCnCodes?.giftCardLineIds?.has(line.id))
+  const isNoVatGiftCard = (line: { lineId?: string | null; lineKind?: string | null }): boolean =>
+    (line.lineKind ?? 'sale') === 'sale' && creditNoteTaxTypeOf(line) === 'NONE' && (line.lineId ? Boolean(postedCnCodes?.giftCardLineIds?.has(line.lineId)) : everyLineIsGiftCard)
+
   // THE RECORDED OBLIGATIONS OF THIS HAND-OFF: the credit note, plus every sync staging recorded.
   // Opened before the first enqueue so the configuration it checks against is the one that held when
   // the hand-off began — see openRefundAccountingObligationLedger.
@@ -3246,8 +3251,7 @@ async function queueRefundAccountingActions(input: {
           : line.lineKind === 'discount'
             ? (settings.discountAccount || settings.salesAccount)
             : settings.salesAccount),
-        ...(noVatFeeAccountOf(line) ? { noTaxKind: 'fee-no-tax' as const } : {}),
-        ...(line.lineId && postedCnCodes?.giftCardLineIds?.has(line.lineId) && creditNoteTaxTypeOf(line) === 'NONE' ? { noTaxKind: 'gift-card-no-tax' as const } : {}),
+        ...(noVatFeeAccountOf(line) ? { noTaxKind: 'fee-no-tax' as const } : isNoVatGiftCard(line) ? { noTaxKind: 'gift-card-no-tax' as const } : {}),
         // Post under the tax identity SNAPSHOTTED at refund creation (o3d-w00) — the rate the invoice
         // actually validated — instead of re-predicting it from the order default here, which mis-taxed
         // deactivated-rate/reverse-charge/mixed-rate refunds. Fall back to the old prediction only for

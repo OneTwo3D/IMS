@@ -295,7 +295,9 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
       // Three of part B break two kit units: one kit is left, the unshipped one.
       const [after] = await readReturnableLines(db, o.id)
       assert.deepEqual([after!.unshipped, after!.shipped], ['1', '0'])
-      await service.approveReturnCase(part.id, { actorId: null }, now)
+      await assert.rejects(service.approveReturnCase(part.id, { actorId: null }, now), refusedWith('invalid_input'))
+      const [partLine] = (await caseRow(part.id)).lines
+      await service.approveReturnCase(part.id, { actorId: null, lines: [{ caseLineId: partLine!.id, agreedNet: '3' }] }, now)
       assert.deepEqual(await routes(part.id), ['RETURN:3'])
     })
 

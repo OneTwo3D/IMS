@@ -42,8 +42,8 @@ Use **New case** on the list, or **Open return or refund** on an order. Choose t
 
 - A case needs an order: a quote cannot have one and shows no button. Orders in any status can.
 - A line shows how many units can still be taken. Units that another open case already holds are not offered again, and an order refunded in full (also by amount only) has none left.
-- A unit and its money are claimed once. While a case holds units or money (also before it is approved), a refund made on the order page cannot take them: the refusal names the case. All cases of an order together cannot claim more money than the order has left. A case of the kind "not known" holds nothing until it is decided.
-- Of a kit of which only part has been sent, only the parts that left can come back: choose the single parts. It cannot be cancelled or come back as a whole kit. The kits of the line that left complete can still come back whole, as long as no claim on a single part has used one of their parts.
+- A unit and its money are claimed once. While a case holds units or money (also before it is approved), a refund made on the order page cannot take them: the refusal names the case. All cases of an order together cannot claim more money than the order has left. Goodwill, fees and units together cannot claim more than what is left of the money paid for the items (the shipping paid is not part of it), and the cases together cannot claim more shipping than is left. Goodwill that is not for a particular item is taken from money no other case claims and that the case's own units are not waiting for. A case of the kind "not known" holds nothing until it is decided.
+- Of a kit of which only part has been sent, only the parts that left can come back: choose the single parts. It cannot be cancelled or come back as a whole kit. The kits of the line that left complete can still come back whole, as long as no claim on a single part has used one of their parts. A claimed single part counts as the kit it breaks into, and it claims no money until an amount is agreed for it at approval.
 - A withdrawal is recorded as the customer made it, even above the quantity ordered. The case never claims more than the line has.
 - A line whose stock records cannot be read is shown with an explanation and cannot be chosen.
 
@@ -51,7 +51,7 @@ Use **New case** on the list, or **Open return or refund** on an order. Choose t
 
 The case page shows the next step, the items, the units still to be stopped, the amounts, the total with VAT, the refund, the text the customer reads and a timeline.
 
-- **Approve**: enter the quantity of each line. Where only one way is still possible and it is not what was asked (for example the units have shipped since), the form says so and approves the possible one. Where units could either be held back or come back, choose **Do not send** or **Comes back**; the number possible for each is shown. When some units of a line are still to be held back and the rest come back, choose **Some of each** and say how many are not to be sent; the case then has one line of each.
+- **Approve**: enter the quantity of each line. Where only one way is still possible and it is not what was asked (for example the units have shipped since), the form says so and approves the possible one. Where units could either be held back or come back, choose **Do not send** or **Comes back**; the number possible for each is shown. When some units of a line are still to be held back and the rest come back, choose **Some of each** and say how many are not to be sent; the case then has one line of each. For a single part of a kit, also enter the **amount to pay for this part**, without VAT (0 if nothing is paid for it): a part has no price of its own.
 - **Reject**: write why. The reason is for staff only and is added to the staff notes.
 - **Customer withdrew the request**: closes the case. Not offered once goods have been booked or a refund has been made. It is also refused when another case's refund has refunded the whole order and counted units of this case as not to be sent.
 - **Change amounts without an item**: before approval this needs permission to process sales orders; after approval it needs permission to refund.
@@ -59,7 +59,7 @@ The case page shows the next step, the items, the units still to be stopped, the
 
 **Copy instructions** puts the return instructions on the clipboard in English, German, French or Spanish, when the case is waiting for goods.
 
-If the order is cancelled or its lines are changed, its cases move to the stage that now applies and the timeline says why. An order that a case holds cannot be closed without a refund (it is on hold): the case has to be withdrawn or end first.
+If the order is cancelled or its lines are changed, its cases move to the stage that now applies and the timeline says why. An order that a case holds cannot be closed without a refund (it is on hold): the case has to be withdrawn or end first. A case that can no longer be withdrawn releases the hold once a refund has taken its units off the order.
 
 ## Stopping units before they ship
 
@@ -75,7 +75,7 @@ Like the rest of the section, this is not switched on yet.
 
 ### Request the refund
 
-Press **Request refund**. The form shows what is payable now: each row with its units or what the money is for, its amount without VAT and the most it can be. You can lower an amount or **Leave out** a row, and put it back. Goodwill that is not for a particular item is left out as a whole, and can be requested later. The order discount, the total without VAT and the figure to pay with VAT are shown in the order currency. IMS works out every figure; where a request is not possible, or needs care, the form says why.
+Press **Request refund**. The form shows what is payable now: each row with its units or what the money is for, its amount without VAT and the most it can be. You can lower an amount or **Leave out** a row, and put it back. Goodwill that is not for a particular item is left out as a whole, and can be requested later. The order discount, the total without VAT and the figure to pay with VAT are shown in the order currency. IMS works out every figure; where a request is not possible, or needs care, the form says why. The case's units are paid their price, but never more than what is left of the money paid for their line (its price less its share of the order discount) and for the items: where goodwill or another refund has already given back part of that money, they are paid what is left, which can be 0. Goodwill on a line, given earlier or in the same request, is deducted from what that line's units still bring, and money charged for shipping and not yet refunded is kept for a shipping refund. Where less than the price is paid, the order discount taken off is adjusted so that sales and discount still add up. A refund of everything that is left cannot be requested while goods are still to be sent: lower it, mark the units as not to be sent in a case, or request it after they have been sent.
 
 - VAT is added to the amounts where they have it. The figure with VAT comes from the rates at the time of the request and does not change if a tax rate is edited later.
 - Units coming back are payable once they are booked in. To pay before that, tick **Pay before the goods arrive** and give the reason.
@@ -110,7 +110,7 @@ Otherwise nothing is booked, the case shows the question, and the refund is also
 |---|---|
 | **This paid it** (the amounts agree) | The WooCommerce refund is attached to the request and the payment is recorded. |
 | **45.00 is right** (the amounts differ) | The request is corrected to what was paid, then recorded as paid. |
-| **The rest follows** (less was paid) | The same, and a second request is made for the difference, waiting for its own payment. |
+| **The rest follows** (less was paid) | The same, and a second request is made for the difference, waiting for its own payment. On an order with a discount the second request carries the rest of the discount. |
 | **Only 18.00 was paid** (the request is recorded as paid with more) | The record was wrong. The WooCommerce refund is attached and nothing is booked; correct the credit note and the payment in the accounting system by the difference shown. |
 | **This is a separate refund** | The WooCommerce refund is recorded on its own. The case's request keeps waiting. If it takes units or money the case claims, the case asks about that. |
 
@@ -124,7 +124,7 @@ A second WooCommerce refund for an amount that is already attached to a case is 
 
 ### Withdraw a request
 
-Use **Withdraw the request** only if no money has been paid back. No credit note is made, and units that were taken off the order are owed to the customer again. IMS refuses when it can no longer take the request back, and says why.
+Use **Withdraw the request** only if no money has been paid back. No credit note is made, and units that were taken off the order are owed to the customer again. A request can also be withdrawn after the nightly batch has run for the order: IMS then puts the amount back into deferred revenue with an entry of its own, and marks the order as deferred again if a later refund of the rest had cleared that mark, so the next batch does not defer it twice. IMS refuses when it can no longer take the request back, and says why.
 
 ## Booking goods in
 

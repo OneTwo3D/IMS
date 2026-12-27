@@ -182,7 +182,7 @@ export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<st
           line.refundLines.reduce((sum, refundLine) => sum.add(toDecimal((line.route === 'CANCEL' ? refundLine.qty : refundLine.paidForQty) ?? 0)), ZERO),
         ),
         // A kit component is counted by its kit, not by the order line.
-        ...(room && line.componentProductId === null ? { unitsLeft: room.units(line.salesOrderLineId), moneyLeft: room.money(line.salesOrderLineId) } : {}),
+        ...(room ? { ...(line.componentProductId === null ? { unitsLeft: room.units(line.salesOrderLineId) } : {}), moneyLeft: room.money(line.salesOrderLineId) } : {}),
         receivedQty: toDecimal(line.receivedQty),
         scrappedQty: toDecimal(line.scrappedQty),
         notArrivedQty: toDecimal(line.notArrivedQty),

@@ -1,5 +1,5 @@
 import { Prisma } from '@/app/generated/prisma/client'
-import { REFUND_PAYMENT_SETTLED } from '@/lib/domain/sales/refund-payment-hold'
+import { REFUND_PAYMENT_SETTLED, REFUND_PAYMENT_WAITING } from '@/lib/domain/sales/refund-payment-hold'
 
 /**
  * WHAT A WAITING REFUND KEEPS (SalesOrderRefund.heldEntries), and the one write of "paid" (settledAt).
@@ -36,6 +36,27 @@ export function orderStampsToRestore(
     if (value != null) restore[field] = field.endsWith('Date') || field.endsWith('At') ? new Date(value) : value
   }
   return restore as Pick<Prisma.SalesOrderUncheckedUpdateInput, RefundOrderStampField>
+}
+
+/**
+ * A refund is about to clear the order's marks (the order is refunded in full). A refund still waiting on the order may be withdrawn or paid
+ * smaller, which puts them back from what IT saw before it, and a mark the nightly batch set after it was made is not in that: record it now.
+ */
+export async function keepOrderStampsForWaitingRefunds(tx: Prisma.TransactionClient, orderId: string): Promise<void> {
+  if ((await tx.returnCase.count({ where: { orderId } })) === 0) return // only a return case's refund waits
+  const waiting = await tx.salesOrderRefund.findMany({ where: { orderId, deletedAt: null, paymentState: REFUND_PAYMENT_WAITING }, select: { id: true, heldEntries: true } })
+  if (waiting.length === 0) return
+  const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: REFUND_ORDER_STAMP_SELECT })
+  for (const refund of waiting) {
+    const held = parseRefundHeldEntries(refund.heldEntries)
+    if (!held) continue
+    const stampsBefore = { ...held.stampsBefore }
+    for (const field of REFUND_ORDER_STAMP_FIELDS) {
+      const value = order[field]
+      if (stampsBefore[field] == null && value != null) stampsBefore[field] = value instanceof Date ? value.toISOString() : value
+    }
+    await tx.salesOrderRefund.update({ where: { id: refund.id }, data: { heldEntries: refundHeldEntries({ unearned: held.unearned, stampsBefore, asked: held.asked }) } })
+  }
 }
 
 export type RefundHeldEntries = {

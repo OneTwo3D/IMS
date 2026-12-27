@@ -293,6 +293,40 @@ test('scanner API: closing missing units', { skip }, async (t) => {
     assert.equal((await f.drafts(po)).length, 2)
   })
 
+  await t.test('only a loose note on a bill of the closed line, or on no bill, holds the draft back', async () => {
+    /** Line 1 billed on two bills (6 then 4) and line 2 on its own: 8 of line 1 arrived. */
+    const twoLines = async () => {
+      const po = await f.mkOrder({ lines: [{ qty: 10, unit: 10 }, { qty: 5, unit: 4 }] })
+      await f.receive(po, 8)
+      const first = await f.bill(po, 6, 10, '2026-12-01')
+      const last = await f.bill(po, 4, 10, '2026-12-02')
+      const other = await f.bill(po, 5, 4, undefined, po.lines[1]!.lineId)
+      return { po, first, last, other }
+    }
+    const loose = (po: ShortOrder, purchaseInvoiceId: string | null, status: 'DRAFT' | 'POSTED' = 'POSTED') => db.supplierCreditNote.create({
+      data: { poId: po.id, purchaseInvoiceId, supplierId: po.supplierId, reference: `HAND-${randomUUID().slice(0, 8)}`, amountForeign: 5, amountBase: 5, currency: 'GBP', fxRateToBase: 1, status, createdBy: f.userId },
+    })
+
+    const elsewhere = await twoLines()
+    await loose(elsewhere.po, elsewhere.other)
+    const drafted = await post(elsewhere.po.lineId, body('SUPPLIER_REFUND'))
+    assert.deepEqual([drafted.status, drafted.body.closing?.creditNoteDrafted], [200, true], JSON.stringify(drafted.body))
+    const writtenOff = await twoLines()
+    await loose(writtenOff.po, writtenOff.other)
+    assert.equal((await post(writtenOff.po.lineId, body('WRITTEN_OFF'))).status, 200)
+
+    // The bill the units are taken from, another bill of the same line, and no bill at all.
+    for (const where of ['last', 'first', 'none'] as const) {
+      const held = await twoLines()
+      const note = await loose(held.po, where === 'none' ? null : held[where])
+      const refused = await post(held.po.lineId, body('WRITTEN_OFF'))
+      assert.deepEqual(error(refused), [422, 'refused'], where)
+      assert.match(refused.body.error.message, new RegExp(note.reference!), where)
+      const res = await post(held.po.lineId, body('SUPPLIER_REFUND'))
+      assert.deepEqual([res.status, res.body.closing?.creditNoteDrafted], [200, false], `${where}: ${JSON.stringify(res.body)}`)
+    }
+  })
+
   await t.test('qtyMissing: required to close, and a part of a line is not closed twice', async () => {
     const po = await f.mkOrder()
     await f.receive(po, 6)
@@ -362,7 +396,7 @@ test('scanner API: closing missing units', { skip }, async (t) => {
     const noRoom = 'Bill INV-1 has no room left for a supplier credit of 20.00 GBP (its credit notes already cover it), so no credit note was drafted for it.'
     const of = (nets: number[], warnings: string[], resolution: 'SUPPLIER_REFUND' | 'WRITTEN_OFF' = 'SUPPLIER_REFUND') =>
       closingDraftedCredit({
-        resolution, currency: 'GBP', warnings,
+        resolution, currency: 'GBP', warnings, poLineId: 'line',
         bills: nets.map((netForeign) => ({ netForeign, purchaseInvoice: { subtotalForeign: 100, taxForeign: 20, totalForeign: 120, lines: [] } as never })),
       })
     assert.deepEqual([of([20], []), of([20, 10], [noRoom]), of([20], [noRoom]), of([0], []), of([], []), of([20], [], 'WRITTEN_OFF'), of([0.004], []), of([0.005], [])],

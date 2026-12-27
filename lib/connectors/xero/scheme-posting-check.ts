@@ -14,6 +14,7 @@ import { regimePolicyProblem } from '@/lib/domain/accounting/eu-vat-regime-polic
 import { REGIME_POLICY_BLOCKED_REFUSAL } from '@/lib/connectors/woocommerce/sync/regime-policy-hold'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { isSchemeMarker, isTreatedMarker, readImportedInvoiceEvidence, readImportedInvoiceStamp, treatmentMarkerOf, type EvidenceReader } from '@/lib/domain/sales/imported-order-invoice-evidence'
+import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
 import type { BeforeRemoteWrite } from './invoices'
 
 /** Null when `taxType` is shown to be a known, ACTIVE, revenue, exactly 0% type by the proven stored list; otherwise the reason. */
@@ -91,9 +92,18 @@ export async function euSchemePostingRefusal(payload: Record<string, unknown>, n
 export const CREDIT_NOTE_POLICY_REFUSAL = (creditNoteNumber: string, problem: string): string =>
   withLedgerCheck(`NOTHING WAS SENT. Credit note ${creditNoteNumber} was refused: ${problem}. The credit note was built under the previous settings and an earlier attempt on this row may already have created it in Xero, so IMS does not rebuild it. Check Xero for credit note ${creditNoteNumber} first. If it is there, record it on this row with the settle action on /sync. If it is not, either restore the previous EU VAT settings (Settings > Accounting) and retry this row on /sync, or post the credit note by hand in Xero and record it on this row with the settle action on /sync.`)
 
-/** The scheme posting-type proof of a treated credit note. A marker that says null is of gift cards only: no line is on a scheme type, so there is none to prove. One that says nothing is refused. */
-async function creditNoteTypeProblem(recorded: unknown, now: Date = new Date()): Promise<string | null> {
-  if (recorded === null) return null
+/** A document with nothing on a scheme type: at least one gift card, every line on No VAT as a gift card or an untaxed fee, and no shipping or discount beside them. */
+function hasNoSchemeTypedLine(payload: Record<string, unknown>): boolean {
+  const lines = payload.lines
+  if (!Array.isArray(lines) || lines.length === 0) return false
+  if (Number(payload.shippingAmount ?? 0) !== 0 || Number(payload.discountAmount ?? 0) !== 0 || payload.discountParts !== undefined) return false
+  const rows = lines as Array<{ taxType?: unknown; noTaxKind?: unknown } | null>
+  return rows.every((line) => line?.taxType === 'NONE' && (line.noTaxKind === 'gift-card-no-tax' || line.noTaxKind === 'fee-no-tax')) && rows.some((line) => line?.noTaxKind === 'gift-card-no-tax')
+}
+
+/** The scheme posting-type proof of a treated credit note. A marker that says null is accepted only where no line is on a scheme type (`hasNoSchemeTypedLine`), so there is none to prove. Any other missing type is refused. */
+async function creditNoteTypeProblem(payload: Record<string, unknown>, recorded: unknown, now: Date = new Date()): Promise<string | null> {
+  if (recorded === null && hasNoSchemeTypedLine(payload)) return null
   const type = typeof recorded === 'string' ? recorded.trim() : ''
   return type === '' ? 'the treatment marker names no scheme posting type' : storedSchemePostingTypeProblem(type, now)
 }
@@ -107,7 +117,7 @@ export async function euCreditNoteSchemePostingRefusal(payload: Record<string, u
   const number = String(payload.creditNoteNumber ?? '(no number)')
   const policyProblem = await regimePolicyProblem(m.regimePolicy)
   if (policyProblem !== null) return CREDIT_NOTE_POLICY_REFUSAL(number, policyProblem)
-  const problem = await creditNoteTypeProblem(m.schemePostingTaxType, now)
+  const problem = await creditNoteTypeProblem(payload, m.schemePostingTaxType, now)
   if (problem === null) return null
   return withLedgerCheck(`NOTHING WAS SENT. Credit note ${number} was refused: ${problem}. The credit note was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the refund on any other. Check Xero for credit note ${number} first. Fix the Xero tax type or the IMS rate's scheme posting type, then retry this row on /sync.`)
 }
@@ -169,7 +179,7 @@ export function finalCreditNoteSchemeAndPolicyCheck(payload: Record<string, unkn
     const marker = payload[EU_VAT_TREATMENT_PAYLOAD_KEY] as { applied?: unknown; document?: unknown; route?: unknown; schemePostingTaxType?: unknown; regimePolicy?: unknown } | null | undefined
     if (typeof marker !== 'object' || marker === null || marker.applied !== true || marker.document !== 'credit-note') return { ok: true }
     const number = String(payload.creditNoteNumber ?? '(no number)')
-    const typeProblem = await creditNoteTypeProblem(marker.schemePostingTaxType)
+    const typeProblem = await creditNoteTypeProblem(payload, marker.schemePostingTaxType)
     if (typeProblem !== null) {
       return { ok: false, error: withLedgerCheck(`NOTHING WAS SENT. Credit note ${number} was refused immediately before it left: ${typeProblem}. The credit note was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the refund on any other. Check Xero for credit note ${number} first. Fix the Xero tax type or the IMS rate's scheme posting type, then retry this row on /sync.`) }
     }
@@ -203,7 +213,12 @@ export async function missingSchemeTreatmentRefusal(
   const number = String(input.payload.invoiceNumber ?? '(no number)')
   if (input.kind === 'create') {
     if (await readImportedInvoiceStamp(client, input.orderId) === null) return null
-    return withLedgerCheck(`NOTHING WAS SENT. Sales invoice ${number} was refused: the order was sold under an EU VAT treatment, but this invoice does not carry it and would book the VAT as ordinary VAT. Post the invoice by hand in Xero, then record it on this row with the settle action on /sync.`)
+    // A stamped order with no imported link is a webshop order, the one whose invoice can be built again (invoice-rebuild-rule.ts).
+    const order = await client.salesOrder.findUnique({ where: { id: input.orderId }, select: { shoppingLinks: { select: { connector: true, handLinked: true } } } })
+    const refused = `NOTHING WAS SENT. Sales invoice ${number} was refused: the order was sold under an EU VAT treatment, but this invoice does not carry it and would book the VAT as ordinary VAT.`
+    return hasImportedWooLink(order?.shoppingLinks)
+      ? withLedgerCheck(`${refused} Post the invoice by hand in Xero, then record it on this row with the settle action on /sync.`)
+      : withLedgerCheck(`${refused} Use Build again on this row to build the invoice from the order; or, where the row does not offer it, post the invoice by hand in Xero and record it on this row with the settle action on /sync.`)
   }
   const accountingInvoiceId = typeof input.payload.accountingInvoiceId === 'string' ? input.payload.accountingInvoiceId : ''
   if (accountingInvoiceId === '') return null
