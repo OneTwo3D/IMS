@@ -348,6 +348,12 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     assert.ok(off.started.ok, JSON.stringify(off.started))
   })
 
+  await t.test('a basket of virtual goods billed to another country than it was quoted for has its invoice', async () => {
+    const { order, payload } = await ordered({ country: 'GB', items: [{ virtual: true }], patch: { billTo: address('DE') } })
+    const { movedDestinationPostingRefusal } = await import('@/lib/connectors/xero/scheme-posting-check')
+    assert.equal(await movedDestinationPostingRefusal(db, { orderId: order.id, payload: payload as unknown as Record<string, unknown>, kind: 'create' }), null)
+  })
+
   await t.test('with the sales invoice switched off nothing is queued and nothing is refused', async () => {
     const out = await completedWithout({ country: 'DE', items: [{ price: '200.00' }] }, 'xero_sync_sales_invoice', 'off')
     const settingBack = out.result
@@ -363,6 +369,10 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
       const result = await completeCheckout(checkout.id, new Date(), { provider: checkout.provider })
       assert.ok(result.ok, JSON.stringify([result, (await row(checkout.id)).lastErrorCode]))
       assert.deepEqual(await invoices(result.orderId), [])
+      // The order says that it has none and why: nothing builds one later.
+      const told = await db.activityLog.findMany({ where: { entityId: result.orderId, action: 'sales_invoice_not_queued' } })
+      assert.deepEqual(told.map((entry) => entry.level), ['WARNING'])
+      assert.match(told[0]!.description, /Sales Invoices is switched off.*fee/i)
     } finally {
       await db.setting.update({ where: { key: 'xero_sync_sales_invoice' }, data: { value: 'submitted' } })
       await db.setting.update({ where: { key: 'xero_eu_fee_account' }, data: { value: '232' } })
@@ -618,21 +628,25 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     assert.deepEqual([tried, stopped], [['VOEC', 'an EU business sale', 'a domestic sale', 'an export moved into the EU', 'an export moved into the UK'], ['IOSS', 'DDP']])
   })
 
-  await t.test('an exchange on a scheme order whose delivery country was changed since is refused and records nothing', async (t) => {
+  await t.test('an exchange on a scheme order with a posted invoice is not offered and records nothing', async (t) => {
     await staffAtWork(t)
     const { order } = await posted({ country: 'NO' })
-    await moveTo(order.id, 'SE')
+    const { getReturnExchangeOffer } = await import('@/app/actions/sales')
+    const offer = await getReturnExchangeOffer(order.id)
+    assert.equal(offer.offered, false)
+    assert.match(String(offer.blockedReason), /sold under an EU VAT scheme.*raise a new order/)
     const before = await written(order.id)
     const refusedExchange = await exchanged(order)
     assert.equal(refusedExchange.success, false)
-    assert.match(String(refusedExchange.error), /^The exchange was refused, so nothing was recorded: this order was sold under VOEC for delivery to NO.*Set the delivery country back to NO/)
+    assert.match(String(refusedExchange.error), /sold under an EU VAT scheme.*raise a new order/)
     assert.equal(await written(order.id), before)
-    // With the country back the refusal is no longer the country's: a replacement line adds to the VAT collected under the scheme, which is refused as before.
-    await moveTo(order.id, 'NO')
-    const still = await exchanged(order)
-    assert.equal(still.success, false)
-    assert.match(String(still.error), /the VAT collected was .* and the order now carries /)
-    assert.doesNotMatch(String(still.error), /delivery country/)
+    // An order of the importer's is judged as before: its edit keeps the VAT or is refused.
+    await db.shoppingOrderLink.create({ data: { orderId: order.id, connector: 'woocommerce', externalOrderId: `x-${order.id}` } })
+    try {
+      assert.doesNotMatch(String((await getReturnExchangeOffer(order.id)).blockedReason), /EU VAT scheme/)
+    } finally {
+      await db.shoppingOrderLink.deleteMany({ where: { orderId: order.id } })
+    }
   })
 
   const invoiceRows = (orderId: string, data: { status?: 'FAILED'; attemptedInvoiceNumber?: string }) => db.accountingSyncLog.updateMany({ where: { referenceId: orderId, type: 'SALES_INVOICE' }, data })
@@ -692,12 +706,12 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     assert.equal(await warned(done.id, 'SE'), `This order was sold under VOEC for delivery to NO, and its delivery address now names SE. The posted invoice stays as it is.${waiting}`)
     // Posted and not dispatched: the invoice is not built again.
     const open = (await posted({ country: 'NO' })).order
-    assert.match(await warned(open.id, 'SE'), /^A later edit or exchange of this order will be refused for this delivery country: /)
+    assert.match(await warned(open.id, 'SE'), /^A later edit of this order will be refused for this delivery country: /)
     // A packed shipment holds an edit only until it is reopened, so the edit is still named.
     const { shipFromWarehouseId } = await db.salesOrder.findUniqueOrThrow({ where: { id: open.id } })
     const packed = await db.shipment.create({ data: { orderId: open.id, warehouseId: shipFromWarehouseId!, status: 'PACKED' } })
     try {
-      assert.match(await warned(open.id, 'SE'), /^A later edit or exchange of this order will be refused for this delivery country: /)
+      assert.match(await warned(open.id, 'SE'), /^A later edit of this order will be refused for this delivery country: /)
     } finally {
       await db.shipment.delete({ where: { id: packed.id } })
     }
@@ -759,7 +773,6 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
   await t.test('a refused edit or exchange of a webshop order is told as a refusal, with the way out', async (t) => {
     await staffAtWork(t)
     const edit = /^The edit was refused, so nothing was changed: /
-    const exchange = /^The exchange was refused, so nothing was recorded: /
     const newOrder = /\. Refund what is returned and put the new items on a new order\.$/
     const told = async (result: Promise<{ success: boolean; error?: string }>, start: RegExp, ...rest: RegExp[]) => {
       const { success, error } = await result
@@ -787,13 +800,8 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
       await db.setting.update({ where: { key }, data: { value: '820' } })
     }
 
-    // An exchange that changes the VAT collected.
-    await told(exchanged(order), exchange, /the VAT collected was /, newOrder)
-
-    // The exchange of an order delivered elsewhere since.
-    await moveTo(order.id, 'SE')
-    await told(exchanged(order), exchange, /sold under VOEC for delivery to NO/, /for the other address\.$/)
-    await moveTo(order.id, 'NO')
+    // An exchange is not taken at all once the invoice of a scheme order is posted.
+    await told(exchanged(order), /^An exchange cannot be recorded on this order\. /, /sold under an EU VAT scheme/, /raise a new order for the replacement\.$/)
 
     // An edit that changes it, on an order that is not paid, so that its total may change.
     await db.payment.deleteMany({ where: { orderId: order.id } })

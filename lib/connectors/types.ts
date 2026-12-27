@@ -325,7 +325,6 @@ export interface AccountingConnector {
   isConfigured(): Promise<boolean>
   isConnected(): Promise<boolean>
   postJournalEntry(entry: JournalEntry): Promise<SyncResult>
-  postInvoice(data: InvoiceData): Promise<SyncResult>
   postBill(data: BillData): Promise<SyncResult>
   postCreditNote(data: CreditNoteData): Promise<SyncResult>
   findOrCreateContact(name: string, email?: string, isSupplier?: boolean): Promise<SyncResult>

@@ -413,6 +413,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
     discountAmount: connectorEmitsDiscount(payload) ? payload.discountAmount : undefined,
   }, documentTotal.toNumber())
   if (reconciliation) throw new SalesInvoiceDoesNotReconcileError(reconciliation, so.currency)
+  // A check stops here: it says whether the document reconciles, not whether the treatment of a made-here order below would refuse it (a moved country, a missing account).
   if (options?.checkOnly) return
 
   // THE EU VAT TREATMENT OF AN ORDER MADE HERE (lib/domain/sales/stamped-order-treatment.ts). A stamped order that did not come from WooCommerce (a webshop order) is invoiced the way the
@@ -447,6 +448,20 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
     if (refusal) {
       // Refused only where an invoice would be queued: with the type switched off nothing is queued and nothing is refused.
       if (settings.connector && await isAccountingSyncTypeEnabledFor(settings.connector, so.accountingInvoiceId ? 'SALES_INVOICE_UPDATE' : 'SALES_INVOICE')) throw refusal
+      // No row is made, so the order itself says that nothing was queued and why: nothing builds the posting later.
+      if (settings.connector) {
+        await (reader as unknown as { activityLog: Pick<typeof db.activityLog, 'create'> }).activityLog.create({
+          data: {
+            entityType: 'SALES_ORDER',
+            entityId: so.id,
+            action: 'sales_invoice_not_queued',
+            tag: 'sales',
+            level: 'WARNING',
+            description: `${so.accountingInvoiceId ? 'No update of the sales invoice' : 'No sales invoice'} was queued for this order: Sales Invoices is switched off, and the document could not have been built anyway. ${treatment.kind === 'refused' ? treatment.reason : ''}`.trim(),
+            metadata: { orderId: so.id },
+          },
+        })
+      }
       options?.onUpdateOutcome?.({ queued: false, reason: 'not-configured' })
       return
     }

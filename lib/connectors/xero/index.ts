@@ -6,7 +6,6 @@
 import type {
   AccountingConnector,
   JournalEntry,
-  InvoiceData,
   BillData,
   CreditNoteData,
   SyncResult,
@@ -15,7 +14,6 @@ import { isConnected } from './auth'
 import { syncChartOfAccounts } from './accounts'
 import { findOrCreateContact } from './contacts'
 import { findOrCreateItem } from './items'
-import { pushSalesInvoice } from './invoices'
 import { pushPurchaseBill } from './bills'
 import { pushCreditNote } from './credit-notes'
 import { pushManualJournal } from './journals'
@@ -41,11 +39,6 @@ export class XeroConnector implements AccountingConnector {
   async postJournalEntry(entry: JournalEntry): Promise<SyncResult> {
     const result = await pushManualJournal(entry)
     return { success: result.success, externalId: result.journalId, error: result.error }
-  }
-
-  async postInvoice(data: InvoiceData): Promise<SyncResult> {
-    const result = await pushSalesInvoice(data)
-    return { success: result.success, externalId: result.invoiceId, error: result.error }
   }
 
   async postBill(data: BillData): Promise<SyncResult> {

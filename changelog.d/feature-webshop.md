@@ -124,3 +124,9 @@
 - An order made by a webshop checkout can no longer be deleted, also while its payment is still being taken; cancel it instead.
 - The comparison of webshop quotes with past shop orders no longer counts equal amounts under another tax scheme as a match.
 - The store recorder ends with nothing written where the shop has more order or tax-rate pages than it reads, and gives up on a read after a minute. The docs now say that signed reads of the helper plugin note a one-time number in the shop's options table; no shop data is changed.
+- With Sales Invoices switched off, a webshop order whose invoice could not have been built now says so in its activity log.
+- The list of sync rows reads an order further only where a webshop checkout made it, when deciding whether **Build again** is offered.
+- The uncoded-extras refusal of a sales invoice now applies to manual orders only; an order linked by another connector than WooCommerce (none imports today) is no longer checked.
+- A fee line that carries a landed-cost kind is never expected to ship, also on an imported order whose fee line names no fee item.
+- The refund dialog no longer offers an exchange on a webshop order sold under an EU VAT scheme once its invoice is posted; it says to record a refund and raise a new order.
+- An unused way to send a sales invoice to Xero outside the sync queue was removed.

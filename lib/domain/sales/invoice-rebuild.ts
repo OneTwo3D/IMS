@@ -51,11 +51,13 @@ export async function rebuildableInvoiceRows(
 ): Promise<Set<string>> {
   const failed = listed.filter((r) => r.status === 'FAILED' && r.type === 'SALES_INVOICE' && r.referenceType === 'SalesOrder')
   if (failed.length === 0) return new Set()
-  const orderIds = [...new Set(failed.map((r) => r.referenceId))]
-  const [orders, rows] = await Promise.all([
-    client.salesOrder.findMany({ where: { id: { in: orderIds } }, select: { id: true, ...INVOICE_REBUILD_ORDER_SELECT } }),
-    client.accountingSyncLog.findMany({ where: INVOICE_REBUILD_ROWS_WHERE(orderIds) }),
-  ])
+  // Only an order a webshop checkout made can be built again, so the others are left at this one query: the screens that list sync rows ask on every load.
+  const orders = await client.salesOrder.findMany({
+    where: { id: { in: [...new Set(failed.map((r) => r.referenceId))] }, cartCheckout: { isNot: null } },
+    select: { id: true, ...INVOICE_REBUILD_ORDER_SELECT },
+  })
+  if (orders.length === 0) return new Set()
+  const rows = await client.accountingSyncLog.findMany({ where: INVOICE_REBUILD_ROWS_WHERE(orders.map((o) => o.id)) })
   return new Set(failed.filter((r) => {
     const order = orders.find((o) => o.id === r.referenceId)
     return order !== undefined && invoiceRebuildRefusal(order, rows.filter((row) => row.referenceId === order.id), { syncLogId: r.id, attemptRevision: r.attemptRevision }) === null

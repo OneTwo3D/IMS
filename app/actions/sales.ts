@@ -238,6 +238,7 @@ import { ORDER_TX_OPTIONS, allocateNewOrder, createSalesOrderInTx } from '@/lib/
 import { deleteSalesOrderAttachmentsInTx, drainOrderAttachmentFileDeletions } from '@/lib/domain/order-attachments'
 import { recordPegsRemovedWithLines } from '@/lib/domain/sales/peg-service'
 import { SHOP_DESYNC_WARNING, paidOrderTotalChangeRefusal, resolveSalesOrderAddressEditBlock, resolveSalesOrderEditBlock, isDispatchedForEdit, shopDesyncAcknowledgementRefusal, type SalesOrderEditInput } from '@/lib/domain/sales/order-edit-affordance'
+import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
 import { RETURN_EXCHANGE_OFF_REFUSAL, RETURN_EXCHANGE_SETTING_KEY, exchangeRequestRefusal, resolveReturnExchangeBlock, returnExchangeEnabledFromSetting, returnExchangeRefusals } from '@/lib/domain/sales/return-exchange'
 import { readReturnsInTransitEnabled } from '@/lib/domain/sales/return-expectation'
 import { loadWmsWriteOffRoute } from '@/lib/domain/inventory/wms-write-off-route'
@@ -2185,7 +2186,7 @@ async function invoiceActionsOffered(tx: Prisma.TransactionClient, orderId: stri
   const rows = await tx.accountingSyncLog.findMany({ where: INVOICE_REBUILD_ROWS_WHERE([orderId]), select: { id: true, type: true, status: true, referenceType: true, referenceId: true, attemptRevision: true } })
   const offered = [
     ...(resolveSalesOrderEditBlock(later) ? [] : ['edit']),
-    ...(returnExchangeEnabledFromSetting(exchanges?.value) && !resolveReturnExchangeBlock({ ...later, accountingBookedAhead: exchangeBookedAhead(order) }) ? ['exchange'] : []),
+    ...(returnExchangeEnabledFromSetting(exchanges?.value) && !resolveReturnExchangeBlock({ ...later, ...exchangeFacts(order) }) ? ['exchange'] : []),
     ...((await rebuildableInvoiceRows(tx, rows)).size > 0 ? ['"Build again"'] : []),
   ]
   return { offered, settled: isDispatchedForEdit(gate) && order.accountingInvoiceId !== null }
@@ -3651,10 +3652,17 @@ async function readReturnExchangeEnabled(): Promise<boolean> {
   return returnExchangeEnabledFromSetting(row?.value)
 }
 
-const EXCHANGE_BOOKED_AHEAD_SELECT = { revenueDeferredDate: true, inventoryAllocatedDate: true } as const
+const EXCHANGE_BOOKED_AHEAD_SELECT = {
+  revenueDeferredDate: true, inventoryAllocatedDate: true, euVatRegime: true, euVatRegimeStampedAt: true, accountingInvoiceId: true,
+  shoppingLinks: { select: { connector: true, handLinked: true } },
+} as const
 
-function exchangeBookedAhead(row: { revenueDeferredDate: Date | null; inventoryAllocatedDate: Date | null }): boolean {
-  return row.revenueDeferredDate !== null || row.inventoryAllocatedDate !== null
+/** What the exchange rule reads besides the edit gate. An imported order's scheme invoice is judged by its own treatment when the exchange is recorded. */
+function exchangeFacts(row: Prisma.SalesOrderGetPayload<{ select: typeof EXCHANGE_BOOKED_AHEAD_SELECT }>): { accountingBookedAhead: boolean; schemeInvoicePosted: boolean } {
+  return {
+    accountingBookedAhead: row.revenueDeferredDate !== null || row.inventoryAllocatedDate !== null,
+    schemeInvoicePosted: row.euVatRegime !== null && row.euVatRegimeStampedAt !== null && row.accountingInvoiceId !== null && !hasImportedWooLink(row.shoppingLinks),
+  }
 }
 
 type PreparedWriteOk = Extract<Awaited<ReturnType<typeof prepareSalesOrderWrite>>, { ok: true }>
@@ -3716,7 +3724,7 @@ export async function getReturnExchangeOffer(orderId: string): Promise<ReturnExc
   const current = await db.salesOrder.findUnique({ where: { id: orderId }, select: { ...EDIT_GUARD_SELECT, ...EXCHANGE_BOOKED_AHEAD_SELECT } })
   if (!current) return { ...off, blockedReason: 'Order not found' }
   const { gate } = await readOrderEditGateInput(db as unknown as Prisma.TransactionClient, orderId, current)
-  const block = resolveReturnExchangeBlock({ ...gate, accountingBookedAhead: exchangeBookedAhead(current) })
+  const block = resolveReturnExchangeBlock({ ...gate, ...exchangeFacts(current) })
   if (block) return { ...off, blockedReason: block.reason }
   if (!permitted) return { ...off, blockedReason: returnExchangeRefusals.needsRefundPermission }
   return { ...off, offered: true, needsShopAcknowledgement: current._count.shoppingLinks > 0 }
@@ -3762,7 +3770,7 @@ function buildReturnExchangeHook(args: {
       if (!current) return 'Order not found'
       if (current.currency !== prepared.currency || Number(current.fxRateToBase) !== prepared.pinnedFxRate) return returnExchangeRefusals.rateChanged
       const { gate } = await readOrderEditGateInput(tx, orderId, current)
-      const block = resolveReturnExchangeBlock({ ...gate, accountingBookedAhead: exchangeBookedAhead(current) })
+      const block = resolveReturnExchangeBlock({ ...gate, ...exchangeFacts(current) })
       if (block) return block.reason
       // The warehouse order the amend gate was read for must still be the order's.
       if ((current.wmsOrderPush?.externalOrderId ?? null) !== args.wmsGateOrderId) return returnExchangeRefusals.warehouseMoved
