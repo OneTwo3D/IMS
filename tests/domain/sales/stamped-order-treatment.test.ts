@@ -4,7 +4,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { treatStampedOrderInvoice, type StampedOrderTreatmentArgs } from '@/lib/domain/sales/stamped-order-treatment'
+import { stampedInvoiceIsBuiltAsItStands, treatmentSetupProblem, treatStampedOrderInvoice, type StampedOrderTreatmentArgs } from '@/lib/domain/sales/stamped-order-treatment'
 import { EU_VAT_TREATMENT_PAYLOAD_KEY, predictedUntaxedTotal } from '@/lib/domain/accounting/eu-vat-treatment'
 import type { StoredEuVatRegimeBasis, StampedRegime } from '@/lib/domain/accounting/eu-vat-regime-stamp'
 import type { TreatablePayload } from '@/lib/domain/accounting/eu-vat-treatment'
@@ -43,7 +43,7 @@ function args(over: Partial<StampedOrderTreatmentArgs<TestPayload>> = {}): Stamp
     },
     stamp: stamp('IOSS', '820'), basis: schemeBasis('4.56'),
     lines: [goodsLine], accounts: ACCOUNTS, orderTotal: '28.56', orderTax: '4.5600', orderRatePercent: '0.19',
-    schemePostingTypeProblem: null, regimePolicy: POLICY, ...over,
+    schemePostingTypeProblem: null, regimePolicy: POLICY, connector: 'xero', headerRateId: 'r19', ...over,
   } as StampedOrderTreatmentArgs<TestPayload>
 }
 
@@ -268,4 +268,42 @@ test('the coupon-discount shape of a treated document is sent on the zero-rated 
   })))
   const sent = buildSalesInvoicePayload(payload as unknown as Parameters<typeof buildSalesInvoicePayload>[0], 'AUTHORISED', 'contact', new Set(), 'GBP', '860', () => 0) as { LineItems: Array<{ Description: string; TaxType: string; AccountCode: string; UnitAmount: number }> }
   assert.deepEqual(sent.LineItems.map((l) => [l.AccountCode, l.TaxType]), [['200', 'ZERORATEDOUTPUT'], ['820', 'NONE'], ['210', 'ZERORATEDOUTPUT']])
+})
+
+test('the VAT line names no percentage where the header rate, which the figure is read from, is not the one the taxed lines are on', () => {
+  assert.equal(vatLineOf(treated(treatStampedOrderInvoice(args({ headerRateId: 'r25', orderRatePercent: '0.25' }))))[0]!.description, 'IOSS VAT collected — DE')
+  assert.equal(vatLineOf(treated(treatStampedOrderInvoice(args({ headerRateId: null }))))[0]!.description, 'IOSS VAT collected — DE')
+})
+
+test('a missing account is named where the menu shows it', () => {
+  assert.match(refused(treatStampedOrderInvoice(args({ accounts: { ...ACCOUNTS, ioss: null } }))).reason, /under Integrations, Xero, Accounts/)
+})
+
+test('a connector other than Xero is refused by the treatment itself, and an order built as it stands asks nothing of it', () => {
+  for (const connector of ['quickbooks', null]) {
+    for (const over of [{ connector }, { connector, stamp: stamp(null, null), basis: skip(true), orderTax: '0', orderTotal: '24.00', lines: [{ ...goodsLine, taxForeign: '0' }] }]) {
+      assert.equal(refused(treatStampedOrderInvoice(args(over))).missing, 'connector')
+    }
+    assert.deepEqual(treatStampedOrderInvoice(args({ connector, stamp: stamp(null, null), basis: skip(false) })), { kind: 'untouched' })
+  }
+})
+
+test('an order is built as it stands only when it is readably outside every scheme and carries no landed-cost fee', () => {
+  const outside = { stamp: stamp(null, null), basis: skip(false), lines: [goodsLine], orderTax: '3.80' }
+  assert.equal(stampedInvoiceIsBuiltAsItStands(outside), true)
+  assert.equal(stampedInvoiceIsBuiltAsItStands({ ...outside, basis: skip(true) }), false)
+  assert.equal(stampedInvoiceIsBuiltAsItStands({ ...outside, basis: null }), false)
+  assert.equal(stampedInvoiceIsBuiltAsItStands({ ...outside, stamp: stamp('IOSS', '820') }), false)
+  assert.equal(stampedInvoiceIsBuiltAsItStands({ ...outside, orderTax: 'x' }), false)
+  assert.equal(stampedInvoiceIsBuiltAsItStands({ ...outside, lines: [{ ...goodsLine, wclcFeeKind: 'duty_flat' }] }), false)
+})
+
+test('a marked fee that carries VAT outside a scheme is refused by the check that is asked before payment too', () => {
+  const need = { connector: 'xero', scheme: null, markedFees: true, taxedFee: true, rounding: false, accounts: ACCOUNTS, postingTypeProblem: null }
+  assert.equal(treatmentSetupProblem(need)?.missing, 'taxed_fee')
+  assert.equal(treatmentSetupProblem({ ...need, scheme: 'DDP' }), null)
+  assert.equal(treatmentSetupProblem({ ...need, taxedFee: false }), null)
+  const lines = [goodsLine, { productId: null, taxRateId: 'r19', taxForeign: '0.57', wclcFeeKind: 'uhf' }]
+  const payload = { currency: 'GBP', lines: [{ ...goods, quantity: 1 }, { description: 'Handling', quantity: 1, unitAmount: 3, accountCode: '200', taxType: 'OUTPUT2' }] }
+  assert.equal(refused(treatStampedOrderInvoice(args({ stamp: stamp(null, null), basis: skip(false), lines, payload, orderTotal: '16.57', orderTax: '4.37' }))).missing, 'taxed_fee')
 })

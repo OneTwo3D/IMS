@@ -123,6 +123,8 @@ export type PostedInvoiceTaxCodes = {
   rateIdsByCode: ReadonlyMap<string, ReadonlyArray<{ rateId: string; basis: 'sales_line' | 'plain' }>>
   /** code -> the normalised percentages of those rates, filled by the reader (empty from the pure parse). */
   ratesByCode: ReadonlyMap<string, ReadonlySet<string>>
+  /** The fee lines the invoice posted as No VAT (`fee-no-tax` on NONE): the account each went to and its amount at two places (`postedNoVatFeeAccounts`). */
+  noVatFeeLines: ReadonlyArray<{ accountCode: string; amount: string }>
   /** True when the posted invoice carried its coupon discount on the discount account (lib/domain/accounting/coupon-discount-shape.ts). A credit note against it is refused until credit notes know that shape. */
   couponDiscountToAccount?: boolean
   /** Rates the record gives two different codes (in its goods lines or its discount parts): never guessed, and a refund of such a rate is refused (`postedCodesAmbiguityRefusal`). */
@@ -155,6 +157,48 @@ function codesByRate(items: unknown, ambiguousInto?: Set<string>): Map<string, s
     out.set(rateId, code)
   }
   for (const id of ambiguous) { out.delete(id); ambiguousInto?.add(id) }
+  return out
+}
+
+/** The code of a line posted with no VAT. */
+const NO_VAT = 'NONE'
+
+/** The `fee-no-tax` lines of a sent payload that name their account. */
+function noVatFeeLinesOf(lines: readonly unknown[]): Array<{ accountCode: string; amount: string }> {
+  return lines.flatMap((item) => {
+    if (typeof item !== 'object' || item === null) return []
+    const line = item as Record<string, unknown>
+    const accountCode = text(line.accountCode)
+    const quantity = Number(line.quantity)
+    const unit = Number(line.unitAmount)
+    if (line.noTaxKind !== 'fee-no-tax' || line.taxType !== NO_VAT || !accountCode || !Number.isFinite(quantity) || !Number.isFinite(unit)) return []
+    return [{ accountCode, amount: toDecimal(quantity).times(unit).minus(Number(line.discountAmount ?? 0)).toFixed(2) }]
+  })
+}
+
+/** What the matching of fee lines reads of an order line. */
+export type PostedFeeOrderLine = { id: string; productId: string | null; taxRateId?: string | null; taxForeign: unknown; totalForeign: unknown }
+
+/**
+ * WHICH ORDER LINES DID THE INVOICE POST AS A FEE WITH NO VAT, AND TO WHICH ACCOUNT? Line id -> account. A posted line names no order line, so an order line that
+ * stores no product, no rate and no VAT is matched by its amount, and is answered only where the posted fee lines of that amount are enough for every such order line
+ * of it and name one account. Anything else is left out, and a refund of it is judged as a line with no VAT rate of its own.
+ */
+export function postedNoVatFeeAccounts(lines: ReadonlyArray<PostedFeeOrderLine>, posted: PostedInvoiceTaxCodes | null): Map<string, string> {
+  const out = new Map<string, string>()
+  if (!posted || posted.noVatFeeLines.length === 0) return out
+  const byAmount = new Map<string, string[]>()
+  for (const line of lines) {
+    if (line.productId || line.taxRateId || Number(line.taxForeign) !== 0 || !(Number(line.totalForeign) > 0)) continue
+    const amount = toDecimal(String(line.totalForeign)).toFixed(2)
+    byAmount.set(amount, [...(byAmount.get(amount) ?? []), line.id])
+  }
+  for (const [amount, ids] of byAmount) {
+    const matches = posted.noVatFeeLines.filter((fee) => fee.amount === amount)
+    const accounts = new Set(matches.map((fee) => fee.accountCode))
+    if (matches.length < ids.length || accounts.size !== 1) continue
+    for (const id of ids) out.set(id, [...accounts][0]!)
+  }
   return out
 }
 
@@ -201,6 +245,7 @@ export function postedTaxCodesFromPayload(payload: unknown): PostedInvoiceTaxCod
     rateIdsByCode,
     ratesByCode: new Map(),
     ambiguousRateIds,
+    noVatFeeLines: noVatFeeLinesOf(record.lines),
     ...(payloadHasCouponDiscountShape(record) ? { couponDiscountToAccount: true } : {}),
   }
 }
@@ -282,10 +327,12 @@ export async function readPostedInvoiceRecord(
   const codes = (pendingBody ? postedTaxCodesFromPayload(pendingBody.payload) : null) ?? (body ? postedTaxCodesFromPayload(body.payload) : null)
   if (!codes) return none('unusable')
   const rateIds = [...new Set([...codes.rateIdsByCode.values()].flatMap((bound) => bound.map((b) => b.rateId)))]
-  if (rateIds.length === 0) return { codes, reason: null }
+  // A fee posted on NONE was posted at no VAT, whatever the tax table holds.
+  const noVat: Array<[string, Set<string>]> = codes.noVatFeeLines.length > 0 ? [[NO_VAT, new Set(['0'])]] : []
+  if (rateIds.length === 0) return { codes: { ...codes, ratesByCode: new Map(noVat) }, reason: null }
   const rates = await client.taxRate.findMany({ where: { id: { in: rateIds } }, select: { id: true, rate: true, reverseCharge: true, accountingTaxType: true } })
   const byId = new Map(rates.map((r) => [r.id, r] as const))
-  const ratesByCode = new Map<string, Set<string>>()
+  const ratesByCode = new Map<string, Set<string>>(noVat)
   for (const [code, bound] of codes.rateIdsByCode) {
     if (options.reverseChargeSalesTaxType && code === options.reverseChargeSalesTaxType) continue
     const pcts = new Set<string>()
@@ -350,12 +397,12 @@ export function postedShippingTaxType(posted: PostedInvoiceTaxCodes | null, curr
   return posted.shippingCode
 }
 
-/** lineId -> the code that order line was posted on, for every line whose rate the posted record states (a line with no rate, or an unstated one, is absent: its code is derived as before). */
+/** lineId -> the code that order line was posted on: every line whose rate the posted record states, and every fee it posted as No VAT. Any other line is absent (its code is derived as before). */
 export function postedTaxTypeByLineId(
-  lines: ReadonlyArray<{ id: string; taxRateId?: string | null }>,
+  lines: ReadonlyArray<PostedFeeOrderLine>,
   posted: PostedInvoiceTaxCodes | null,
 ): Map<string, string> {
-  const out = new Map<string, string>()
+  const out = new Map<string, string>([...postedNoVatFeeAccounts(lines, posted).keys()].map((id) => [id, NO_VAT]))
   for (const line of lines) {
     const code = postedLineTaxType(posted, line.taxRateId)
     if (code) out.set(line.id, code)

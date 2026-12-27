@@ -73,7 +73,8 @@ test('an unknown code gets the general sentence and may be tried again', () => {
 test('no order yet and flagged: payment dealt with for every code, try again only where it can help', () => {
   for (const code of CHECKOUT_CODES) {
     const healable = ['provider_unreachable', 'capture_failed', 'capture_unanswered', 'capture_not_recorded', 'capture_unknown_after_check', 'invoice_not_queued', 'completion_failed', 'regime_disagrees', 'payment_overdue',
-      'invoice_vat_account_missing', 'invoice_fee_account_missing', 'invoice_rounding_account_missing', 'invoice_tax_type_unproven'].includes(code)
+      'invoice_vat_account_missing', 'invoice_fee_account_missing', 'invoice_rounding_account_missing', 'invoice_tax_type_unproven',
+      'invoice_shipping_account_missing', 'invoice_discount_account_missing', 'invoice_reverse_charge_type_missing', 'invoice_rate_scheme_incomplete', 'invoice_connector_unsupported'].includes(code)
     assert.deepEqual(offered(flagged(code)), healable ? ['dealtWith', 'retry'] : ['dealtWith'], code)
     for (const status of ['STARTED', 'FAILED', 'EXPIRED', 'CANCELLED'] as const) assert.deepEqual(offered(flagged(code, { status })), ['dealtWith'], `${code} ${status}`)
   }
@@ -151,4 +152,20 @@ test('the sentence of an unanswered capture is true also where there was no prov
   assert.doesNotMatch(text, /^A request to take the money was not answered/)
   assert.match(text, /did not answer, or was not available to be asked/)
   assert.match(text, /not known whether it was taken/)
+})
+
+test('a setting an invoice was refused for is named to staff, and none hides behind a general code', () => {
+  const named: Array<[string, RegExp]> = [
+    ['invoice_vat_account_missing', /EU IOSS\/VOEC VAT collected.*Integrations, Xero, Accounts/],
+    ['invoice_fee_account_missing', /EU landed-cost fees.*Integrations, Xero, Accounts/],
+    ['invoice_rounding_account_missing', /Rounding Difference.*Integrations, Xero, Accounts/],
+    ['invoice_shipping_account_missing', /shipping account.*Integrations, Xero, Accounts/],
+    ['invoice_discount_account_missing', /discount account.*Integrations, Xero, Accounts/],
+    ['invoice_reverse_charge_type_missing', /reverse-charge sales tax type.*Integrations, Xero, Accounts/],
+    ['invoice_rate_scheme_incomplete', /scheme posting type.*Settings, Accounting, Tax/],
+    ['invoice_connector_unsupported', /Xero.*Integrations/],
+    ['invoice_fee_taxed_outside_scheme', /fee carries VAT/],
+  ]
+  for (const [code, pattern] of named) assert.match(staffSentence(flagged(code)), pattern, code)
+  assert.doesNotMatch(staffSentence(flagged('regime_disagrees')), /account/)
 })

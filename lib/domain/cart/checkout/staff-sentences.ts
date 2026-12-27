@@ -65,24 +65,48 @@ export const STAFF_SENTENCES: Record<CheckoutCode, Sentence> = {
     retry: true,
   },
   invoice_vat_account_missing: {
-    text: 'The order could not be made: the account for the VAT collected on EU sales is not set (EU IOSS/VOEC VAT collected, or EU DDP charges collected, under Sync, Xero, Accounts). Set it, then try again.',
+    text: 'The order could not be made: the account for the VAT collected on EU sales is not set (EU IOSS/VOEC VAT collected, or EU DDP charges collected, under Integrations, Xero, Accounts). Set it, then try again.',
     retry: true,
   },
   invoice_fee_account_missing: {
-    text: 'The order could not be made: the account for duty and handling fees is not set (EU landed-cost fees, under Sync, Xero, Accounts). Set it, then try again.',
+    text: 'The order could not be made: the account for duty and handling fees is not set (EU landed-cost fees, under Integrations, Xero, Accounts). Set it, then try again.',
     retry: true,
   },
   invoice_rounding_account_missing: {
-    text: 'The order could not be made: the account for rounding pennies is not set (Rounding Difference, under Sync, Xero, Accounts). Set it, then try again.',
+    text: 'The order could not be made: the account for rounding pennies is not set (Rounding Difference, under Integrations, Xero, Accounts). Set it, then try again.',
     retry: true,
   },
   invoice_tax_type_unproven: {
     text: 'The order could not be made: IMS cannot show that the tax type for EU sales is active in Xero and adds no tax. IMS tries again by itself. If it goes on, check the tax type in Xero and that IMS has read the Xero tax rates today.',
     retry: true,
   },
+  invoice_shipping_account_missing: {
+    text: 'The order could not be made: the shipping account is not set (under Integrations, Xero, Accounts), so its invoice would leave the shipping out. Set it, then try again.',
+    retry: true,
+  },
+  invoice_discount_account_missing: {
+    text: 'The order could not be made: the discount account is not set (under Integrations, Xero, Accounts), so its invoice would leave the discount out. Set it, then try again.',
+    retry: true,
+  },
+  invoice_reverse_charge_type_missing: {
+    text: 'The order could not be made: the reverse-charge sales tax type is not set (under Integrations, Xero, Accounts). Set it, then try again.',
+    retry: true,
+  },
+  invoice_rate_scheme_incomplete: {
+    text: 'The order could not be made: the VAT rate for this country has only one of the IOSS or VOEC category and the scheme posting type. Set both on the rate (under Settings, Accounting, Tax), then try again.',
+    retry: true,
+  },
+  invoice_connector_unsupported: {
+    text: 'The order could not be made: the invoice of this sale can only be posted to Xero, and another accounting connector is in use. Switch to Xero under Integrations, then try again.',
+    retry: true,
+  },
+  invoice_fee_taxed_outside_scheme: {
+    text: 'The order could not be made: a duty or handling fee carries VAT on a sale outside the EU VAT schemes, and IMS cannot invoice that. Refund the payment at the payment provider, or make the order by hand.',
+    retry: false,
+  },
   completion_failed: { text: 'The order could not be made. Trying again can help.', retry: true },
   regime_disagrees: {
-    text: 'The order could not be made: its VAT scheme does not come out as it was priced, which can be a changed tax rate or a missing VAT account. Trying again can help once that is put right.',
+    text: 'The order could not be made: its VAT scheme does not come out as it was priced, which can be a changed tax rate. Trying again can help once that is put right.',
     retry: true,
   },
   captured_after_check: {

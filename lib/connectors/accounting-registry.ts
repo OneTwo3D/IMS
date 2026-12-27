@@ -72,6 +72,8 @@ export type AccountingSyncLogRow = {
   abandonedBeforeRemoteCall: boolean | null
   syncedAt: string | null
   createdAt: string
+  /** A FAILED sales invoice row whose invoice may be built again from its order (buildSalesInvoiceAgain). */
+  canBuildAgain?: boolean
 }
 
 export type AccountingConnectorSettings = Record<string, string>
@@ -287,6 +289,7 @@ const ACCOUNTING_CONNECTOR_FACTORIES: {
         abandonedBeforeRemoteCall: row.abandonedBeforeRemoteCall,
         syncedAt: row.syncedAt,
         createdAt: row.createdAt,
+        ...(row.canBuildAgain ? { canBuildAgain: true } : {}),
       }))
     },
     async triggerSync() {

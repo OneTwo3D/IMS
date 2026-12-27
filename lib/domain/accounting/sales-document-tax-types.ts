@@ -187,7 +187,7 @@ export function describeSalesDocumentTaxTypeRefusal(
     `NOTHING WAS SENT. ${document} was refused: ${parts.join('; ')}. IMS never posts a sales line on "No VAT" by default - `
     + `a missing code is a mapping fault, and an explicit "No VAT" is only accepted on a line that names why it carries no tax. `
     + `Map the tax rate to a real accounting tax type in IMS (or, for a rate that is deliberately NONE, give it a real type), `
-    + `then re-import or re-queue the document.`
+    + `then queue the document again: re-import an order that came from WooCommerce, or use Build again on /sync for a webshop order's sales invoice.`
   )
 }
 

@@ -361,7 +361,7 @@ test('the scheme data of a webshop order', { skip }, async (t) => {
       assert.deepEqual(await reasons(), [['WARNING', 'eu_rated_not_on_scheme'], ['WARNING', 'vat_account_not_configured']])
       assert.deepEqual(await written(), counts)
       const after = await row(checkout.id)
-      assert.deepEqual([after.status, after.lastErrorCode, after.salesOrderId, after.needsAttentionAt !== null, after.captureState], ['PAID', 'regime_disagrees', null, true, null])
+      assert.deepEqual([after.status, after.lastErrorCode, after.salesOrderId, after.needsAttentionAt !== null, after.captureState], ['PAID', 'invoice_vat_account_missing', null, true, null])
       assert.ok(after.frozenInput !== null)
       const activity = await db.activityLog.findMany({ where: { entityId: checkout.id } })
       assert.ok(!JSON.stringify(activity).includes('Quillfeather'))

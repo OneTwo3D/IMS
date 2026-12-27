@@ -10,6 +10,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { db } from '@/lib/db'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
+import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
 import { orderIsErasedInTx, scrubContactInAccountingPayload } from '@/lib/domain/erasure/erase-personal-data'
 import { retireSalesInvoiceForCancelledOrder } from '@/lib/domain/accounting/cancel-order-invoice-sync'
 import { regimePolicyDifference } from '@/lib/domain/accounting/eu-vat-regime-policy'
@@ -26,6 +27,10 @@ import { buildHeldSalesInvoicePayload, heldSalesInvoiceQueueWhere, HELD_SALES_IN
  */
 export const REGIME_ACCOUNT_CHANGED_REFUSAL = (invoiceNumber: string, accounts: string[]): string =>
   withLedgerCheck(`NOTHING WAS SENT. Sales invoice ${invoiceNumber} was refused: the EU VAT account setting(s) changed since it was prepared (${accounts.join(', ')}). The regime stamped on the order still applies and this invoice was built on the accounts it was prepared with, so re-importing the order will not fix it. Either restore the previous account setting(s) in Settings > Accounting and retry this row on /sync, or post the invoice by hand in Xero and record it on this row with the settle action on /sync.`)
+
+/** As above for an order made here (a webshop order), which has no shop order to import again. */
+export const REGIME_ACCOUNT_CHANGED_MADE_HERE_REFUSAL = (invoiceNumber: string, accounts: string[]): string =>
+  withLedgerCheck(`NOTHING WAS SENT. Sales invoice ${invoiceNumber} was refused: the EU VAT account setting(s) changed since it was prepared (${accounts.join(', ')}), and this invoice was built on the accounts it was prepared with. Either restore the previous account setting(s) under Integrations, Xero, Accounts and retry this row on /sync; or, where neither the IOSS nor the DDP account is among them, use Build again on this row to build the invoice under the settings now in force; or post the invoice by hand in Xero and record it on this row with the settle action on /sync.`)
 
 /** What the operator is told when the invoice cannot be superseded because an earlier attempt may already have created it. */
 export const REGIME_POLICY_BLOCKED_REFUSAL = (invoiceNumber: string, problem: string): string =>
@@ -44,8 +49,8 @@ export type RegimePolicyHoldOutcome =
   | { kind: 'held' }                                // superseded and parked as a held invoice
   | { kind: 'draft_retired' }                       // a parallel-phase DRAFT: retired, and NOT parked (see below)
   | { kind: 'lost' }                                // the claim or attempt moved on: nothing was changed
-  | { kind: 'refuse'; problem: string }             // changed, but it cannot be parked (not a WooCommerce order): the poster refuses it
-  | { kind: 'account_changed'; problem: string; accounts: string[] }  // an ACCOUNT setting changed: the stamped regime and the treated lines keep their old accounts, so a re-import cannot adopt it; not superseded, refused with steps that work
+  | { kind: 'refuse'; problem: string }             // changed, but it cannot be parked (not an order imported from WooCommerce): the poster refuses it
+  | { kind: 'account_changed'; problem: string; accounts: string[]; madeHere?: true }  // an ACCOUNT setting changed: the stamped regime and the treated lines keep their old accounts, so a re-import cannot adopt it; not superseded, refused with steps that work
   | { kind: 'blocked'; problem: string }            // changed, but an earlier attempt may have created the invoice in Xero: never superseded, left refused for ledger reconciliation
 
 /**
@@ -84,12 +89,21 @@ export async function holdInvoiceOnRegimePolicyChange(params: {
   if (difference === null) return { kind: 'unaffected' }
   const problem = difference.problem
   // An account setting (IOSS, DDP, fee, rounding) is baked into the stamp (write-once) and the treated lines, so rebuilding under the new account is refused by the stamp and would only end in an order-changed hold: nothing is superseded, the row stays refused (FAILED, retryable) and the operator is told what works.
-  if (difference.accountsChanged.length > 0) return { kind: 'account_changed', problem, accounts: difference.accountsChanged }
+  if (difference.accountsChanged.length > 0) {
+    // An order made here (no imported WooCommerce link; a link joined by hand is not one) has nothing to re-import, and is told so.
+    const order = params.referenceType === 'SalesOrder'
+      ? await db.salesOrder.findUnique({ where: { id: params.referenceId }, select: { shoppingLinks: { select: { connector: true, handLinked: true } } } })
+      : null
+    const madeHere = order !== null && !hasImportedWooLink(order.shoppingLinks)
+    return { kind: 'account_changed', problem, accounts: difference.accountsChanged, ...(madeHere ? { madeHere: true as const } : {}) }
+  }
   if (params.referenceType !== 'SalesOrder') return { kind: 'refuse', problem }
   const invoiceNumber = typeof params.payload.invoiceNumber === 'string' ? params.payload.invoiceNumber : ''
   return db.$transaction(async (tx): Promise<RegimePolicyHoldOutcome> => {
     await lockSalesOrder(tx, params.referenceId)
-    const link = await tx.shoppingOrderLink.findFirst({ where: { orderId: params.referenceId, connector: 'woocommerce' }, select: { externalOrderId: true, externalOrderNumber: true } })
+    const links = await tx.shoppingOrderLink.findMany({ where: { orderId: params.referenceId, connector: 'woocommerce' }, select: { connector: true, handLinked: true, externalOrderId: true, externalOrderNumber: true } })
+    // Only an imported order is rebuilt by a re-import: one joined to a shop order by hand is an order made here.
+    const link = links.find((candidate) => hasImportedWooLink([candidate]))
     if (!link) return { kind: 'refuse', problem }
     // Retire the queued row first: fenced on the claim and the attempt, so a concurrent post or retry makes this fail and nothing is parked.
     // DURABLE PROOF THAT NO CREATE WAS EVER DISPATCHED FOR THIS ROW, or nothing is superseded: a superseded row is replaced by a release under a NEW idempotency key, which a prior attempt's evidence (scoped to the old key) would not stop, so a create that
