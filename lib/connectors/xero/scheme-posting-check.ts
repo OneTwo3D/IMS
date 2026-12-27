@@ -218,7 +218,7 @@ export async function missingSchemeTreatmentRefusal(
     const refused = `NOTHING WAS SENT. Sales invoice ${number} was refused: the order was sold under an EU VAT treatment, but this invoice does not carry it and would book the VAT as ordinary VAT.`
     return hasImportedWooLink(order?.shoppingLinks)
       ? withLedgerCheck(`${refused} Post the invoice by hand in Xero, then record it on this row with the settle action on /sync.`)
-      : withLedgerCheck(`${refused} Use Build again on this row to build the invoice from the order; or, where the row does not offer it, post the invoice by hand in Xero and record it on this row with the settle action on /sync.`)
+      : withLedgerCheck(`${refused} Once this row shows Failed, use Build again on it to build the invoice from the order; or, where the row does not offer it, post the invoice by hand in Xero and record it on this row with the settle action on /sync.`)
   }
   const accountingInvoiceId = typeof input.payload.accountingInvoiceId === 'string' ? input.payload.accountingInvoiceId : ''
   if (accountingInvoiceId === '') return null

@@ -162,7 +162,7 @@ import { matchContinuedOrderLines } from '@/lib/domain/sales/order-edit-lines'
 import { draftLinesKeptForEndedCases, returnCaseOrderEditRefusal } from '@/lib/domain/returns/order-edit-guard'
 import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
-import { movedDestination, storedDestinationFacts, STAMPED_DESTINATION_SELECT } from '@/lib/domain/sales/stamped-order-treatment'
+import { destinationRefusal, storedDestinationFacts, STAMPED_DESTINATION_SELECT } from '@/lib/domain/sales/stamped-order-treatment'
 import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceTreatmentRefusedError, SalesInvoiceExtraWithoutTaxCodeError, SalesInvoiceEuTreatmentError, assertInvoiceQueuedOrNotOwed } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import {
   INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE,
@@ -1955,7 +1955,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       if (moneyRefusal) {
         // A webshop order moved to a country it was not sold for is told that, whatever the new country's VAT made of the total.
         const moved = await movedStampedOrder(tx, id, input)
-        return { error: moved ? `The edit was refused, so nothing was changed: ${moved}.` : moneyRefusal } as const
+        return { error: moved ? `The edit was refused, so nothing was changed: ${moved.reason}.` : moneyRefusal } as const
       }
 
       // A RETURN CASE points at order lines. Asked before anything is written (a refusal here commits an empty transaction): a draft replaces every line, a confirmed order keeps the ones that continue.
@@ -2162,11 +2162,26 @@ function destinationChangeWayOut(gate: SalesOrderEditInput): string {
   return `Edit order is not available: ${block.reason} ${way}`
 }
 
-/** Why the invoice of a stamped order is refused once it is delivered to these addresses, or null (`movedDestination`). */
-async function movedStampedOrder(tx: Prisma.TransactionClient, orderId: string, addresses: { shippingAddress?: unknown; billingAddress?: unknown }): Promise<string | null> {
+/** Why the invoice of a stamped order is refused once it is delivered to these addresses, or null (`destinationRefusal`). */
+async function movedStampedOrder(tx: Prisma.TransactionClient, orderId: string, addresses: { shippingAddress?: unknown; billingAddress?: unknown }) {
   const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: STAMPED_DESTINATION_SELECT })
   const facts = storedDestinationFacts({ ...order, shippingAddress: addresses.shippingAddress, billingAddress: addresses.billingAddress })
-  return facts ? movedDestination(facts) : null
+  return facts ? destinationRefusal(facts) : null
+}
+
+/** What a later attempt meets that refusal through: the edit, the exchange and "Build again", as far as the order's state still offers each. */
+async function invoiceActionsOffered(tx: Prisma.TransactionClient, orderId: string): Promise<string[]> {
+  const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { ...EDIT_GUARD_SELECT, ...EXCHANGE_BOOKED_AHEAD_SELECT } })
+  const { gate } = await readOrderEditGateInput(tx, orderId, order)
+  // An invoice still waiting to be posted holds an edit only until it is posted.
+  const later = { ...gate, invoiceNotPosted: false }
+  const exchanges = await tx.setting.findUnique({ where: { key: RETURN_EXCHANGE_SETTING_KEY }, select: { value: true } })
+  return [
+    ...(resolveSalesOrderEditBlock(later) ? [] : ['edit']),
+    ...(returnExchangeEnabledFromSetting(exchanges?.value) && !resolveReturnExchangeBlock({ ...later, accountingBookedAhead: exchangeBookedAhead(order) }) ? ['exchange'] : []),
+    // Only an invoice that has not posted can be built again.
+    ...(order.accountingInvoiceId === null ? ['"Build again"'] : []),
+  ]
 }
 
 /**
@@ -2261,7 +2276,12 @@ export async function updateSalesOrderAddressesAndNotes(
       // A webshop order's invoice is not updated or built for a country it was not sold for: said now, not only at the later edit that meets it.
       const moved = await movedStampedOrder(tx, id, input)
       if (moved) {
-        warning = [warning, `A later edit, exchange or "Build again" of this order will be refused for this delivery country: ${moved}.`].filter(Boolean).join(' ')
+        const offered = await invoiceActionsOffered(tx, id)
+        const last = offered.pop()
+        const said = last === undefined
+          ? `${moved.reason.charAt(0).toUpperCase()}${moved.reason.slice(1)}.`
+          : `A later ${offered.length ? `${offered.join(', ')} or ` : ''}${last} of this order will be refused${moved.unreadable ? '' : ' for this delivery country'}: ${moved.reason}.`
+        warning = [warning, said].filter(Boolean).join(' ')
       }
       await tx.salesOrder.update({
         where: { id },

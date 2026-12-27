@@ -424,6 +424,11 @@ test('completing a checkout', { skip }, async (t) => {
       const payload = invoice!.payload as { lines: Array<{ taxType?: string; noTaxKind?: string }>; shippingTaxType?: string }
       assert.deepEqual([payload.lines.filter((l) => l.noTaxKind === undefined).map((l) => l.taxType), payload.shippingTaxType], [['ZERORATEDOUTPUT'], 'ZERORATEDOUTPUT'], name)
     }
+    // An exempt product is not zero-rated goods: as the picker's own export rule, the fallback leaves it alone.
+    await db.taxRate.update({ where: { id: stray.id }, data: { taxCategory: 'EXEMPT' } })
+    const c = await paid({ products: [await item('20.00', 1000, { taxCategory: 'EXEMPT' })], ...EXPORT })
+    await completed(c.id)
+    assert.deepEqual((await orderOf(c.id)).lines.map((l) => l.taxRateId), [null])
   })
 
   await t.test('a failure leaves the checkout PAID with the attempt counted and no error text, and nothing written', async (tt) => {

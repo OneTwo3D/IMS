@@ -1927,6 +1927,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
         kind: 'sale',
         lineTaxRate: line.taxRate,
         postedTaxType: postedTaxTypeByLineId([line], postedCodesByOrderId.get(order.id) ?? null).get(line.id) ?? null,
+        giftCard: Boolean(postedCodesByOrderId.get(order.id)?.giftCardLineIds?.has(line.id)),
         chargedLine: { currency: order.currency, netForeign: line.totalForeign, taxForeign: line.taxForeign },
         orderDefaultTaxType,
         orderUniform,

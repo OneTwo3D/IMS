@@ -221,6 +221,15 @@ function soldForUnreadable(args: DestinationFacts): boolean {
   return !args.erased && args.stamp!.regime === null && args.basis?.outcome === 'SKIP' && args.basis.vatExemptB2b === false && blank(args.soldTo)
 }
 
+const soldForRefusal = () => unreadableFact('the country the order was sold for cannot be read, so its invoice cannot be built')
+
+/** Why the delivery country alone refuses the invoice, or null: the country it was sold for cannot be read, or the order has moved (`movedDestination`). */
+export function destinationRefusal(args: DestinationFacts): { reason: string; unreadable: boolean } | null {
+  if (soldForUnreadable(args)) return { reason: soldForRefusal().reason, unreadable: true }
+  const moved = movedDestination(args)
+  return moved === null ? null : { reason: moved, unreadable: false }
+}
+
 /**
  * THE GIFT CARDS OF THE ORDER ON NO VAT, whatever its route: line for line with the order's lines. A line so marked is left alone by the rest of the treatment.
  * Amounts are untouched, and the rate binding goes with the code it bound.
@@ -284,7 +293,7 @@ function storedRoute<P extends TreatablePayload>(args: StampedOrderTreatmentArgs
 export function treatStampedOrderInvoice<P extends TreatablePayload>(args: StampedOrderTreatmentArgs<P>): StampedOrderTreatment<P> {
   const { stamp, lines } = args
   if (stamp === null) return { kind: 'untouched' }
-  if (soldForUnreadable(args)) return unreadableFact('the country the order was sold for cannot be read, so its invoice cannot be built')
+  if (soldForUnreadable(args)) return soldForRefusal()
   const moved = movedDestination(args)
   if (moved !== null) return { ...refused(moved), statesWayOut: true }
   const built = withStampedGiftCards(args.payload, args)

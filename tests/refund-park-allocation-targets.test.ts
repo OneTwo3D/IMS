@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 
+import * as identityRule from '@/lib/domain/sales/refund-posted-tax-identity'
+
 /**
  * o3d-w00 (Codex r2 #3): what the exception inbox OFFERS as places the refunded money can have come
  * from. The loader used to expose `SalesOrder.lines` and nothing else, so a refund that included postage
@@ -73,6 +75,9 @@ const PRIOR_REFUND_LINES = [
   { salesOrderLineId: null, lineKind: 'shipping', totalForeign: 1, refund: { orderId: 'so-1' } },
 ]
 
+/** The webshop stamp of the order, where a test gives it one. */
+let STAMP: { giftCardProductIds: string[] } | null = null
+
 const emptyModel = {
   async findMany() { return [] },
   async findFirst() { return null },
@@ -90,7 +95,7 @@ mock.module('@/lib/db', {
           return { ...emptyModel, async findMany() { return [PARK] }, async count() { return 1 } }
         }
         if (property === 'salesOrder') {
-          return { ...emptyModel, async findMany() { return [ORDER] } }
+          return { ...emptyModel, async findMany() { return [ORDER] }, async findUnique() { return STAMP ? { euVatRegimeBasis: STAMP, lines: ORDER.lines.map((line) => ({ id: line.id, productId: line.id, taxForeign: line.taxForeign })) } : null } }
         }
         if (property === 'salesOrderRefundLine') {
           return {
@@ -107,6 +112,17 @@ mock.module('@/lib/db', {
         return emptyModel
       },
     }),
+  },
+})
+/** Every question the loader asks of the posted-identity rule. */
+const IDENTITY_QUESTIONS: Array<{ label: string; giftCard?: boolean }> = []
+mock.module('@/lib/domain/sales/refund-posted-tax-identity', {
+  namedExports: {
+    ...identityRule,
+    resolvePostedRefundTaxIdentity: (input: Parameters<typeof identityRule.resolvePostedRefundTaxIdentity>[0]) => {
+      IDENTITY_QUESTIONS.push(input)
+      return identityRule.resolvePostedRefundTaxIdentity(input)
+    },
   },
 })
 mock.module('@/lib/accounting', {
@@ -131,6 +147,8 @@ mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => {} 
 mock.module('next/cache', { namedExports: { revalidatePath: () => {} } })
 
 test.beforeEach(() => {
+  STAMP = null
+  IDENTITY_QUESTIONS.length = 0
   TAX_RATES = DEFAULT_TAX_RATES.map((taxRate) => ({ ...taxRate }))
   ORDER.taxForeign = 3
   ORDER.lines[0].taxRate.accountingTaxType = 'OUTPUT2'
@@ -277,4 +295,11 @@ test('shipping is unrecordable when the order-default rate is deactivated (o3d-w
   const shipping = targets.find((target) => target.kind === 'shipping')
   assert.match(shipping?.unrecordableReason ?? '', /order's default VAT identity/)
   assert.equal(targets.find((target) => target.lineId === 'line-1')?.unrecordableReason, null, 'its own code still resolves')
+})
+
+test('a gift card line is asked about as a gift card, as when the refund is recorded', async () => {
+  STAMP = { giftCardProductIds: ['line-2'] }
+  const { getExceptionInboxData } = await import('@/app/actions/sync-exceptions')
+  await getExceptionInboxData()
+  assert.deepEqual(IDENTITY_QUESTIONS.filter((q) => q.label !== 'Shipping').map((q) => [q.label, q.giftCard]), [['Widget', false], ['Book', true]])
 })
