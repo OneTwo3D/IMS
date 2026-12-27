@@ -108,6 +108,24 @@ test('closing missing units: mixed VAT, discarded notes, holds and wording', { s
     }
   })
 
+  await t.test('mixed VAT with reverse-charge goods: the credit is planned on the goods lines only', async () => {
+    const { po, billId } = await mixedBill()
+    // The goods line self-accounted, the carriage charged 20%: the supplier is owed 100 + 60, and nothing on the goods beyond their net.
+    const goods = await db.purchaseInvoiceLine.findFirstOrThrow({ where: { invoiceId: billId, poLineId: po.lineId } })
+    await db.purchaseInvoiceLine.update({ where: { id: goods.id }, data: { taxReverseCharge: true } })
+    await db.purchaseInvoiceLine.updateMany({ where: { invoiceId: billId, costLineId: { not: null } }, data: { taxRateValue: 0.2, taxType: goods.taxType, taxRateId: goods.taxRateId } })
+    await db.purchaseInvoice.update({ where: { id: billId }, data: { taxForeign: 30, totalForeign: 180 } })
+    await refund(po)
+    const [draft] = await notesOf(po)
+    assert.equal(Number(draft!.amountForeign), 20)
+    await f.post(draft!.id)
+    const transit = await db.transitSubledgerMovement.findFirstOrThrow({ where: { idempotencyKey: `supplier-credit-note:${draft!.id}` } })
+    assert.equal(Number(transit.baseDelta), -20)
+    assert.equal(await refundNet(po), 20)
+    const log = await db.accountingSyncLog.findFirstOrThrow({ where: { referenceType: 'SupplierCreditNote', referenceId: draft!.id } })
+    assert.equal((log.payload as any).lines.length, 1, 'no share of it falls on the carriage')
+  })
+
   await t.test('a bill line that does not store its VAT keeps the bill average', async () => {
     const { po, billId } = await mixedBill()
     await db.purchaseInvoiceLine.updateMany({ where: { invoiceId: billId }, data: { taxRateValue: null, taxBookedAt: null } })

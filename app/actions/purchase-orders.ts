@@ -6338,11 +6338,12 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
     const creditBill = cn.purchaseInvoice
     // The credit's NET in base currency: ONE computation, the figure the transit row carries as well as the GR/IR row (worked out before the
     // transaction because the price-variance split below is derived from the GR/IR allocation of exactly this figure).
+    const creditGrossBase = supplierCreditNoteAmountBase(cn.amountForeign, creditRate)
     const ownRateNetBase = closedUnitsOwnRate && cn.purchaseInvoice
-      ? shortCreditNetBase(cn.purchaseInvoice, closedUnitPieces, supplierCreditNoteAmountBase(cn.amountForeign, creditRate), cn.currency)
+      ? shortCreditNetBase(cn.purchaseInvoice, closedUnitPieces, creditGrossBase, cn.currency)
       : null
     const creditNetBase = reverseChargePlan ? supplierCreditNoteAmountBase(reverseChargePlan.netTotal, creditRate).toNumber() : ownRateNetBase ? ownRateNetBase.toNumber() : resolveSupplierCreditNoteTransitBase({
-      grossBase: supplierCreditNoteAmountBase(cn.amountForeign, creditRate).toNumber(),
+      grossBase: creditGrossBase.toNumber(),
       billSubtotalForeign: Number(cn.purchaseInvoice?.subtotalForeign ?? 0),
       billTaxForeign: Number(cn.purchaseInvoice?.taxForeign ?? 0),
     })
