@@ -44,10 +44,10 @@ const WAIT_FOR_THE_LIST = 'The stored list is refreshed hourly by the job Xero T
  */
 type ByHand = 'create' | 'create-at-socket' | 'update' | 'credit-note' | 'parallel-draft'
 const BY_HAND: Record<Exclude<ByHand, 'parallel-draft'>, string> = {
-  create: 'use Build again where this row offers it, or post the invoice by hand in Xero and record it on this row with the settle action on /sync.',
-  'create-at-socket': 'post the invoice by hand in Xero and record it on this row with the settle action on /sync.',
+  create: 'check Xero for the invoice and, only if it is not there, use Build again where this row offers it, or post the invoice by hand in Xero and record it on this row with the settle action on /sync.',
+  'create-at-socket': 'check Xero for the invoice and, only if it is not there, post the invoice by hand in Xero and record it on this row with the settle action on /sync.',
   update: 'make the change by hand in Xero and record it on this row with the settle action on /sync.',
-  'credit-note': 'post the credit note by hand in Xero and record it on this row with the settle action on /sync.',
+  'credit-note': 'check Xero for the credit note and, only if it is not there, post the credit note by hand in Xero and record it on this row with the settle action on /sync.',
 }
 /** A parallel-phase draft is a comparison document, so nothing is asked to be posted for it. */
 const DRAFT_ONLY = "this is a comparison draft only (Xeroom's invoice is the real one), so nothing needs to be posted by hand."

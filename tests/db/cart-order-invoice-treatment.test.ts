@@ -280,7 +280,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     const wrongType = (where: string, text: string) => {
       assert.match(text, /keeps the type it was built with, so retrying it cannot succeed: correct the type on the IMS tax rate, then /, where)
       assert.match(text, /by hand in Xero and record it on this row with the settle action on \/sync\./, where)
-      if (where === 'create') assert.match(text, /then use Build again where this row offers it, or post the invoice by hand/, where)
+      if (where === 'create') assert.match(text, /only if it is not there, use Build again where this row offers it, or post the invoice by hand/, where)
       else assert.doesNotMatch(text, /Build again/, where)
       if (/by hand/.test(text)) assert.match(text, /BEFORE acting on this: check whether the current version is already in the accounting system/, where)
     }
@@ -328,7 +328,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
       // A posting that names no type: no list and no retry can help it.
       const nameless = { ...payload, _euVatTreatment: { ...(payload._euVatTreatment as object), schemePostingTaxType: '' } } as unknown as Record<string, unknown>
       const unnamed = String(await euSchemePostingRefusal(nameless))
-      assert.match(unnamed, /was built without a scheme posting type, so retrying it cannot succeed: set it on the IMS tax rate, then use Build again where this row offers it, or post the invoice by hand/)
+      assert.match(unnamed, /was built without a scheme posting type, so retrying it cannot succeed: set it on the IMS tax rate, then check Xero for the invoice and, only if it is not there, use Build again where this row offers it, or post the invoice by hand/)
       assert.doesNotMatch(unnamed, /fix is in Xero/)
       // A parallel-phase draft is a comparison document: nothing is posted by hand for it.
       const draft = String(await euSchemePostingRefusal({ ...payload, _parallelDraft: { version: 1, prefix: DEFAULT_PARALLEL_DRAFT_PREFIX, sourceInvoiceNumber: 'T-1' } } as unknown as Record<string, unknown>))
