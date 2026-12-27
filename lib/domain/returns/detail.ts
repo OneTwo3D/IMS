@@ -71,7 +71,7 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
   // A rejected case still shows what was asked, and what that came to.
   const counted = row.lines.map((line) => lineUnitsThatCount(line, line.salesOrderLine.qty, decided && row.rejectedAt === null))
   const money = returnCaseMoney(
-    row.lines.map((line, index) => ({ units: counted[index]!, agreedNet: line.agreedNet, orderLine: line.salesOrderLine })),
+    row.lines.map((line, index) => ({ units: counted[index]!, agreedNet: line.agreedNet, isPart: line.componentProductId !== null, orderLine: line.salesOrderLine })),
     row.amounts.map((amount) => ({ kind: amount.kind, agreedNet: amount.agreedNet, feeLine: amount.salesOrderLine })),
     { ...row.order, linesTaxForeign: row.order.lines.reduce((sum, line) => sum.add(toDecimal(line.taxForeign)), toDecimal(0)) },
   )

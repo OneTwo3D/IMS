@@ -23,8 +23,13 @@ export async function readProposalGross(tx: Prisma.TransactionClient, proposal: 
     },
   })
   const digits = currencyMinorUnits(proposal.currency)
-  // An order without VAT: the figure is the figure (refund-payment.ts reads a paid one the same way).
-  if (toDecimal(order.taxForeign).isZero()) return toDecimal(proposal.totalForeign).toFixed(digits)
+  // Rounded cumulatively with the case refunds already on the order, as the request will be (shop-refund-tasks.ts).
+  const rounded = async (own: ReturnType<typeof toDecimal>) => {
+    const before = await readCaseRefundsGrossExact(tx, proposal.orderId)
+    return before.plus(own).toDecimalPlaces(digits).minus(before.toDecimalPlaces(digits)).toFixed(digits)
+  }
+  // An order without VAT: the figure is the net.
+  if (toDecimal(order.taxForeign).isZero()) return rounded(toDecimal(proposal.totalForeign))
 
   const orderDefaultTaxType = order.taxRateName
     ? (await tx.taxRate.findFirst({ where: { name: order.taxRateName, active: true }, select: { accountingTaxType: true } }))?.accountingTaxType ?? null
@@ -59,8 +64,5 @@ export async function readProposalGross(tx: Prisma.TransactionClient, proposal: 
   const rates = postedAwareRateIndex(await tx.taxRate.findMany({ where: { usedFor: { not: 'PURCHASE' } }, select: { accountingTaxType: true, rate: true } }), posted)
   // Units cancelled for 0 carry no money and need no rate.
   const own = refundGrossForeign(lines.filter((line) => Number(line.totalForeign) !== 0), rates, proposal.currency, 8)
-  if (!own) return null
-  // Rounded cumulatively with the case refunds already on the order, as the request will be (shop-refund-tasks.ts).
-  const before = await readCaseRefundsGrossExact(tx, proposal.orderId)
-  return before.plus(own).toDecimalPlaces(digits).minus(before.toDecimalPlaces(digits)).toFixed(digits)
+  return own ? rounded(own) : null
 }

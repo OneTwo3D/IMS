@@ -326,6 +326,7 @@ mock.module('@/lib/db', {
         state.settings[where.key] != null ? { key: where.key, value: state.settings[where.key] } : null
       ) },
       accountingToken: { findUnique: async () => ({ tenantId: 'tenant-A' }) },
+      salesOrderRefundDeletion: { findMany: async () => [] },
       salesOrder: {
         findMany: async ({ where }: { where: OuterOrderWhere }) => {
           // Three different callers reach this one method and they must not be confused:

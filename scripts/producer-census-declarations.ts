@@ -251,6 +251,8 @@ export const DECLARATIONS: readonly Declaration[] = [
     'Queues the refund COGS_REVERSAL or UNEARNED_REV_REVERSAL outside a transaction.'),
   d('lib/domain/returns/case-refund-withdraw.ts::withdrawCaseRefund::queueAccountingSyncTxWithOutcome#1', 'xero', 'inventory.journals', 'queue-producer', 'required',
     'Queues the counter-journal (debit and credit swapped) of a refund stock journal that may already have posted when the refund request is withdrawn, inside the withdrawal transaction.'),
+  d('lib/domain/returns/case-refund-withdraw.ts::deferAgain::queueAccountingSyncTxWithOutcome#1', 'xero', 'inventory.journals', 'queue-producer', 'required',
+    'Queues the entry that defers revenue again when a refund request is withdrawn after the nightly batch took it out of the deferral, inside the withdrawal transaction.'),
   d('lib/domain/returns/case-refund-withdraw.ts::reserveAgain::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
     'Asks the shopping facade to push the stock of the products reserved again after a refund request was withdrawn (after the withdrawal commits).'),
   d('lib/domain/sales/refund-delete-service.ts::runRefundDeleteFollowUps::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',

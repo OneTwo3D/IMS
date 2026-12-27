@@ -11,6 +11,7 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { readOrderLineUnits } from '@/lib/domain/returns/availability'
+import { PAID_UNITS_SELECT, paidUnitsOf } from '@/lib/domain/returns/case-paid-units'
 import { coverRows, type CaseCover } from '@/lib/domain/returns/case-cover'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { restageReturnCase } from '@/lib/domain/returns/stage'
@@ -56,7 +57,7 @@ async function readClaims(tx: Tx, orderId: string, options: { exceptRefundId?: s
       lines: { select: { id: true, qty: true, totalForeign: true } },
       refunds: {
         where: { deletedAt: null, ...(exceptRefundId ? { id: { not: exceptRefundId } } : {}) },
-        select: { returnCaseCover: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, qty: true, paidForQty: true, totalForeign: true, bookedUnshippedQty: true } } },
+        select: { returnCaseCover: true, lines: { select: { salesOrderLineId: true, lineKind: true, returnCaseLineId: true, qty: true, totalForeign: true, bookedUnshippedQty: true, ...PAID_UNITS_SELECT } } },
       },
     },
   })
@@ -79,9 +80,10 @@ async function readClaims(tx: Tx, orderId: string, options: { exceptRefundId?: s
       const route = decided ? line.route : arrived > 0 ? 'RETURN' as const : line.requestedRoute
       const units = claimed - paid - number(line.notArrivedQty)
       if (!(units > 0) || (decided && !route)) return []
+      // A single part of a kit has no price of its own: it claims the amount agreed for it, and never the price of a kit.
       const money = line.agreedNet !== null
         ? (number(line.agreedNet) * units) / number(line.approvedQty)
-        : (number(orderLine.totalForeign) * units) / number(orderLine.qty)
+        : line.componentProductId !== null ? 0 : (number(orderLine.totalForeign) * units) / number(orderLine.qty)
       return [{ caseLineId: line.id, salesOrderLineId: line.salesOrderLineId, componentProductId: line.componentProductId, route, units, money, discountable: line.agreedNet === null }]
     }),
     owedAmounts: found.amounts.filter((amount) => !found.refunds.some((refund) => refund.id === amount.refundId)),
@@ -98,6 +100,17 @@ function paidShare(claims: Claims, netOrderTotal: number): number {
   return listed > 0 ? Math.min(1, Math.max(0, paid / listed)) : 1
 }
 
+/** Units of the order line that these claims take: whole units, and for single parts as many kits as they break into. */
+function orderUnitsOf(units: ReadonlyArray<{ componentProductId: string | null; units: number }>, requirements: ReadonlyArray<{ productId: string; factor: unknown }> = []): number {
+  const whole = units.filter((unit) => unit.componentProductId === null).reduce((sum, unit) => sum + unit.units, 0)
+  const broken = requirements.map((requirement) => {
+    const claimed = units.filter((unit) => unit.componentProductId === requirement.productId).reduce((sum, unit) => sum + unit.units, 0)
+    const factor = number(requirement.factor)
+    return factor > 0 ? Math.ceil(claimed / factor - 1e-9) : 0
+  })
+  return whole + Math.max(0, ...broken)
+}
+
 /** The cases whose claims these refund rows would eat into, and whether it is the money over the whole order. */
 function overlaps(claims: Claims, rows: readonly BesideRow[], stillRefundableBase: number): Claims['cases'] {
   const fx = number(claims.order.fxRateToBase) || 1
@@ -109,16 +122,18 @@ function overlaps(claims: Claims, rows: readonly BesideRow[], stillRefundableBas
     if (mine.length === 0) continue
     const before = claims.prior.filter((row) => row.salesOrderLineId === lineId && row.lineKind !== 'shipping')
     const claimants = claims.cases.filter((entry) => entry.units.some((unit) => unit.salesOrderLineId === lineId) || entry.owedAmounts.some((amount) => amount.salesOrderLineId === lineId))
-    const claimedUnits = claimants.flatMap((entry) => entry.units).filter((unit) => unit.salesOrderLineId === lineId).reduce((sum, unit) => sum + unit.units, 0)
+    const kitUnits = (route?: string) => orderUnitsOf(claimants.flatMap((entry) => entry.units)
+      .filter((unit) => unit.salesOrderLineId === lineId && (!route || unit.route === route)), claims.sent.get(lineId)?.requirements)
+    const claimedUnits = kitUnits()
     const claimedMoney = claimants.flatMap((entry) => entry.units).filter((unit) => unit.salesOrderLineId === lineId).reduce((sum, unit) => sum + unit.money, 0)
       + claimants.flatMap((entry) => entry.owedAmounts).filter((amount) => amount.salesOrderLineId === lineId).reduce((sum, amount) => sum + number(amount.agreedNet), 0)
     const units = mine.reduce((sum, row) => sum + row.qty, 0)
     const money = mine.reduce((sum, row) => sum + foreignOf(row), 0)
-    const freeUnits = number(line.qty) - before.reduce((sum, row) => sum + (number(row.qty) || number(row.paidForQty)), 0) - claimedUnits
+    const freeUnits = number(line.qty) - before.reduce((sum, row) => sum + (number(row.qty) || paidUnitsOf(row)), 0) - claimedUnits
     const freeMoney = number(line.totalForeign) - before.reduce((sum, row) => sum + number(row.totalForeign), 0) - claimedMoney
     // A "do not send" claims units still to send, a "comes back" sent ones: a refund takes one kind or the other.
     const shipped = number(claims.sent.get(lineId)?.shipped)
-    const claimedOf = (route: string) => claimants.flatMap((entry) => entry.units).filter((unit) => unit.salesOrderLineId === lineId && unit.route === route).reduce((sum, unit) => sum + unit.units, 0)
+    const claimedOf = (route: string) => kitUnits(route)
     const unsentPart = mine.reduce((sum, row) => sum + Math.min(row.qty, row.bookedUnshippedQty), 0)
     const unsentFree = number(line.qty) - shipped - before.reduce((sum, row) => sum + number(row.bookedUnshippedQty), 0) - claimedOf('CANCEL')
     const takesClaimed = (claimedOf('CANCEL') > 0 && unsentPart > unsentFree + 1e-9)
@@ -174,8 +189,7 @@ export async function assertCasesWithinOrderMoney(tx: Tx, orderId: string, caseI
   })
   const limits = refundLimits(order, order.refunds)
   const fx = number(claims.order.fxRateToBase) || 1
-  // A part of a kit has no price of its own: it is checked in units only.
-  const units = (entry: Claims['cases'][number]) => entry.units.filter((unit) => unit.componentProductId === null)
+  const units = (entry: Claims['cases'][number]) => entry.units
   const items = counted.flatMap(units)
   const amounts = counted.flatMap((entry) => entry.owedAmounts)
   const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0)
@@ -200,14 +214,50 @@ export async function assertCasesWithinOrderMoney(tx: Tx, orderId: string, caseI
       + sum(amounts.filter((amount) => amount.salesOrderLineId === lineId).map((amount) => number(amount.agreedNet)))
     if (exceeds(stated, sum(onLine.filter((unit) => unit.discountable).map((unit) => unit.money)), left)) refuse(`Only ${shown(left)} is left to refund for one of the items or fees of this case.`)
   }
-  // Shipping is never paid beyond what is left of it (case-refund.ts), so no more than that is claimed by it.
+  // Shipping is never paid beyond what is left of it (case-refund.ts), so the cases together may not claim more of it.
   const shippingLeft = Math.max(0, number(claims.order.shippingForeign) - sum(claims.prior.filter((row) => row.lineKind === 'shipping').map((row) => number(row.totalForeign))))
-  const shipping = Math.min(shippingLeft, sum(amounts.filter((amount) => amount.kind === 'SHIPPING').map((amount) => number(amount.agreedNet))))
+  const shippingClaimed = sum(amounts.filter((amount) => amount.kind === 'SHIPPING').map((amount) => number(amount.agreedNet)))
+  const myShipping = sum(mine.owedAmounts.filter((amount) => amount.kind === 'SHIPPING').map((amount) => number(amount.agreedNet)))
+  // One case's claim above the shipping is capped when it is paid; it is another case that would end with nothing.
+  if (myShipping > 0 && shippingClaimed > myShipping && shippingClaimed > shippingLeft + 0.02) refuse(`Only ${shown(shippingLeft - (shippingClaimed - myShipping))} of the shipping is left to claim on this order.`)
+  const shipping = Math.min(shippingLeft, shippingClaimed)
   // Stated money is what is paid; a listed price is not.
   const share = paidShare(claims, limits.netOrderTotal)
   const stated = sum(items.filter((unit) => !unit.discountable).map((unit) => unit.money)) + shipping + sum(amounts.filter((amount) => amount.kind !== 'SHIPPING').map((amount) => number(amount.agreedNet)))
   const left = limits.stillRefundable * fx
-  if (exceeds(stated, sum(items.filter((unit) => unit.discountable).map((unit) => unit.money)) * share, left)) refuse(`Only ${shown(left)} is left to refund on this order.`)
+  const listed = sum(items.filter((unit) => unit.discountable).map((unit) => unit.money)) * share
+  if (exceeds(stated, listed, left)) refuse(`Only ${shown(left)} is left to refund on this order.`)
+  // Goodwill, fees and units are all paid out of what the ITEMS were paid; the shipping's money is not theirs.
+  if (units(mine).length > 0 || mine.owedAmounts.some((amount) => amount.kind !== 'SHIPPING')) {
+    const itemsLeft = limits.netOrderTotal * fx - number(claims.order.shippingForeign) - sum(claims.prior.filter((row) => row.lineKind !== 'shipping').map((row) => number(row.totalForeign)))
+    if (exceeds(stated - shipping, listed, itemsLeft)) refuse(`Only ${shown(itemsLeft)} is left to refund on the items of this order.`)
+  }
+}
+
+/**
+ * The money of each order line, at the lines' own figures (before any order discount; `moneyPart` takes a unit's price down to what
+ * was paid for it), that the OTHER open cases of the order claim: their
+ * units and the amounts they put on that line. Goodwill for no item in particular is paid from what is left beside it.
+ */
+export async function claimedByOtherCases(tx: Tx, orderId: string, caseId: string, moneyPart: (lineId: string) => number = () => 1): Promise<Map<string, number>> {
+  return claimedBy(tx, orderId, (id) => id !== caseId, { amounts: true, moneyPart })
+}
+
+/** The money of each order line that this case's own units still wait for: those not paid yet, at the lines' own figures. */
+export async function claimedByOwnCase(tx: Tx, orderId: string, caseId: string, moneyPart: (lineId: string) => number = () => 1): Promise<Map<string, number>> {
+  return claimedBy(tx, orderId, (id) => id === caseId, { amounts: false, moneyPart })
+}
+
+async function claimedBy(tx: Tx, orderId: string, wanted: (caseId: string) => boolean, options: { amounts: boolean; moneyPart: (lineId: string) => number }): Promise<Map<string, number>> {
+  const claimed = new Map<string, number>()
+  const claims = await readClaims(tx, orderId, { undecided: true })
+  const add = (lineId: string, money: number) => claimed.set(lineId, (claimed.get(lineId) ?? 0) + money)
+  for (const entry of claims?.cases ?? []) {
+    if (!wanted(entry.id)) continue
+    for (const unit of entry.units) add(unit.salesOrderLineId, unit.money * (unit.discountable ? options.moneyPart(unit.salesOrderLineId) : 1))
+    for (const amount of options.amounts ? entry.owedAmounts : []) if (amount.salesOrderLineId) add(amount.salesOrderLineId, number(amount.agreedNet))
+  }
+  return claimed
 }
 
 /**

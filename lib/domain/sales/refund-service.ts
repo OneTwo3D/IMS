@@ -55,7 +55,7 @@ import { WAITING_REFUND_JOURNAL_UNSETTLED } from '@/lib/domain/sales/waiting-ref
 import { isWaitingRefund } from '@/lib/domain/sales/refund-staging-pending'
 import { refundLimits } from '@/lib/domain/sales/refund-limits'
 import { REFUND_PAYMENT_SETTLED, REFUND_PAYMENT_WAITING, isRefundAwaitingPayment, wasRefundHeldForPayment } from '@/lib/domain/sales/refund-payment-hold'
-import { REFUND_ORDER_STAMP_SELECT, heldUnearnedReversalKey, markRefundSettledTx, parseRefundHeldEntries, refundHeldEntries } from '@/lib/domain/sales/refund-held-entries'
+import { REFUND_ORDER_STAMP_SELECT, heldUnearnedReversalKey, keepOrderStampsForWaitingRefunds, markRefundSettledTx, parseRefundHeldEntries, refundHeldEntries } from '@/lib/domain/sales/refund-held-entries'
 import { REFUND_PARK_MANUAL_RESOLUTION_HINT } from '@/lib/domain/sales/refund-manual-resolution'
 import { findGrossOverPaidBalance, findOverAllocatedRefundTarget, invalidQuantityRefusal, nonSaleRowRefusal, overAllocatedRefundTargetMessage, publicRefundLineRefusal } from '@/lib/domain/sales/refund-target-balances'
 import { orderDiscountReversal, refundableBase, refundableNet } from '@/lib/domain/sales/refund-line-net'
@@ -4597,6 +4597,7 @@ async function stageRefundAccountingReversals(
       // left holding a ref with no stamp would make the delete guard match a batch the row is no
       // longer part of, and block that order forever. The A1 ref is still discarded with nothing
       // checking that the deferral reversal below covers what A1 posted.
+      await keepOrderStampsForWaitingRefunds(tx, params.orderId)
       await tx.salesOrder.update({
         where: { id: params.orderId },
         data: {
@@ -5164,6 +5165,8 @@ export async function orderDiscountReversalParts(
     fxRate: number
     refundedNetByLine: ReadonlyMap<string, number>
     postedInvoiceCodes: Parameters<typeof postedCodesAmbiguityRefusal>[0]
+    /** A refund from a return case: earlier case rows that took no discount (goodwill, an agreed amount) do not count as sale lines already refunded. */
+    caseRefund?: boolean
   },
 ): Promise<{ error: string } | { parts: Array<{ foreign: number; base: number; entry?: NonNullable<ReturnType<typeof parseDiscountTaxSplit>>[number] }> }> {
   const { order, fxRate } = params
@@ -5175,14 +5178,18 @@ export async function orderDiscountReversalParts(
   }
   const minorUnits = currencyMinorUnits(order.currency)
   const discountSplit = parseDiscountTaxSplit(order.discountTaxSplit)
+  // Counted as refunded sale lines, such a row would have the discount of its amount taken off the units claimed after it.
+  const priorRows = (await tx.salesOrderRefundLine.findMany({
+    where: { refund: { orderId: params.orderId } },
+    select: {
+      salesOrderLineId: true, lineKind: true, totalForeign: true, totalBase: true, discountTaxRateId: true,
+      ...(params.caseRefund ? { returnCaseLineId: true, returnCaseLine: { select: { agreedNet: true } }, refund: { select: { returnCaseId: true } } } : {}),
+    },
+  })).filter((row) => !(params.caseRefund && row.lineKind === 'sale' && row.refund?.returnCaseId && (!row.returnCaseLineId || row.returnCaseLine?.agreedNet != null)))
   if (discountSplit) {
     // The discount was taxed at its lines' rates and posted as one negative line per rate: it is reversed per rate too, each share under its own rate's code, so the credit note credits the right VAT per rate.
     const ambiguousSplit = postedCodesAmbiguityRefusal(params.postedInvoiceCodes, discountSplit.map((entry) => entry.taxRateId))
     if (ambiguousSplit) return { error: ambiguousSplit }
-    const priorRows = await tx.salesOrderRefundLine.findMany({
-      where: { refund: { orderId: params.orderId } },
-      select: { salesOrderLineId: true, lineKind: true, totalForeign: true, totalBase: true, discountTaxRateId: true },
-    })
     // Each group's code is the one the posted invoice carried its discount part on (postedDiscountTaxType); only a group the posted record does not state (no posted invoice yet, or an invoice with no readable
     // record) is read from its rate NOW, as the invoice build does (refreshedDiscountSplit), not from the snapshot the draft was saved with.
     const plan = planSplitDiscountReversal({
@@ -5207,14 +5214,10 @@ export async function orderDiscountReversalParts(
     })
     return { parts: plan.map((part) => ({ foreign: part.foreign, base: part.base, entry: part.entry })) }
   }
-  const priorDiscountRows = await tx.salesOrderRefundLine.findMany({
-    where: { refund: { orderId: params.orderId } },
-    select: { salesOrderLineId: true, lineKind: true, totalForeign: true, totalBase: true },
-  })
   let priorSaleNet = 0
   let priorDiscountForeign = 0
   let priorDiscountBase = 0
-  for (const row of priorDiscountRows) {
+  for (const row of priorRows) {
     if (row.lineKind === 'discount') {
       priorDiscountForeign -= refundBoundaryNumber(row.totalForeign)
       priorDiscountBase -= refundBoundaryNumber(row.totalBase)
@@ -5244,6 +5247,8 @@ export async function orderDiscountReversalParts(
  */
 export type ReturnCaseRefundRequest = {
   discountable: readonly boolean[]
+  /** Given: the order discount this refund reverses (positive figures), instead of the share worked out from its rows. */
+  discountParts?: ReadonlyArray<{ taxRateId: string | null; foreign: number; base: number; entry?: NonNullable<ReturnType<typeof parseDiscountTaxSplit>>[number] }>
   check: (tx: Prisma.TransactionClient) => Promise<string | null>
   apply: (tx: Prisma.TransactionClient, created: { refundId: string; lineIds: readonly string[] }) => Promise<void>
 }
@@ -5383,7 +5388,8 @@ export async function createSalesOrderRefund(
   }
   // Keep discount lines (negative totalBase, qty 0) which the qty>0/totalBase>0 filter
   // would otherwise drop — a chargeback mirrors the invoice's order-discount line.
-  const refundLines = input.lines.filter((line) => line.qty > 0 || line.totalBase > 0 || line.lineKind === 'discount')
+  // (A return case links its claims to the lines by their place, so none of its rows is dropped: one that pays no money still records its units.)
+  const refundLines = input.lines.filter((line) => Boolean(input.returnCaseRequest) || line.qty > 0 || line.totalBase > 0 || line.lineKind === 'discount')
   if (!refundLines.length) return { success: false, error: 'Select at least one line to refund' }
 
   // scjz.70: a chargeback never restocks (customer keeps the goods), so neutralise
@@ -5681,10 +5687,14 @@ export async function createSalesOrderRefund(
         && (input.returnCaseRequest ? input.returnCaseRequest.discountable[index] === true : l.qty > 0))
       const refundedNetByLine = new Map<string, number>()
       for (const l of sold) refundedNetByLine.set(l.lineId!, (refundedNetByLine.get(l.lineId!) ?? 0) + (l.totalForeign ?? 0))
-      const reversal = await orderDiscountReversalParts(tx, {
-        orderId: input.orderId, order: so, fxRate, refundedNetByLine,
-        postedInvoiceCodes: postedInvoiceCodes,
-      })
+      const given = input.returnCaseRequest?.discountParts
+      const split = given ? parseDiscountTaxSplit(so.discountTaxSplit) : null
+      const reversal = given
+        ? { parts: given.map((part) => ({ foreign: part.foreign, base: part.base, entry: part.entry ?? split?.find((entry) => (entry.taxRateId ?? '') === part.taxRateId) })) }
+        : await orderDiscountReversalParts(tx, {
+          orderId: input.orderId, order: so, fxRate, refundedNetByLine, caseRefund: Boolean(input.returnCaseRequest),
+          postedInvoiceCodes: postedInvoiceCodes,
+        })
       if ('error' in reversal) return { error: reversal.error } as const
       // Each share posts on the code the INVOICE posted that rate's discount part on (discountSplitEntryTaxType, the one derivation): the group's own code, else the order default rate's (the same
       // active-rate-by-name lookup the invoice and the snapshot below make), so a group with no code of its own (the no-rate lines) is reversed on the code its sale was discounted on.
@@ -7094,7 +7104,9 @@ export async function createSalesOrderRefund(
     // refund's own transaction, so a committed refund always has its task. When the person's WooCommerce refund is imported it is matched to this
     // refund instead of raising a second credit note (lib/domain/sales/shop-refund-tasks.ts). Only a refund a person recorded here: a storefront
     // refund (WOO_SYNC) is already paid and a chargeback was taken by the payment provider.
-    if (refundSource === 'MANUAL_UI' && so.shoppingLinks.some((link) => link.connector === SHOP_REFUND_CONNECTOR)) {
+    // A return case's refund of nothing (a free line, an amount set to 0) is settled at once: there is nothing for the shop to pay.
+    if (refundSource === 'MANUAL_UI' && so.shoppingLinks.some((link) => link.connector === SHOP_REFUND_CONNECTOR)
+      && !(input.returnCaseRequest && createdRefundLines.reduce((sum, line) => sum + line.totalForeign, 0) === 0)) {
       await raiseShopRefundTask(tx, {
         orderId: input.orderId,
         orderNumber: so.orderNumber ?? input.orderId,

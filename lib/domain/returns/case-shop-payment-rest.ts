@@ -25,7 +25,8 @@ export type RestLine = {
   totalForeign: number
   totalBase: number
 }
-export type RestIntent = { wcRefundId: number; fromRefundId: string; actorId: string | null; lines: RestLine[] }
+/** `discount`: the share of the order discount the rest reverses, per tax rate where it was taxed per rate. */
+export type RestIntent = { wcRefundId: number; fromRefundId: string; actorId: string | null; lines: RestLine[]; discount?: Array<{ taxRateId: string | null; foreign: number; base: number }> }
 
 const keyOf = (wcRefundId: number) => `rest:${wcRefundId}`
 
@@ -67,6 +68,7 @@ async function requestRest(client: Client, caseId: string, intent: RestIntent): 
   const key = keyOf(intent.wcRefundId)
   const request: ReturnCaseRefundRequest = {
     discountable: lines.map(() => false),
+    discountParts: intent.discount ?? [],
     check: async (tx) => ((await readOwedCaseRests(tx, caseId)).some((owed) => owed.wcRefundId === intent.wcRefundId) ? null : 'This refund has already been requested.'),
     apply: async (tx, created) => {
       await tx.salesOrderRefund.update({ where: { id: created.refundId }, data: { returnCaseId: caseId } })
@@ -109,21 +111,34 @@ export async function finishCaseShopRefund(client: Client, wcRefundId: number): 
 export async function finishCaseShopPayments(client?: Client): Promise<{ queued: number; requested: number; failed: number }> {
   const db = client ?? (await import('@/lib/db')).db
   const result = { queued: 0, requested: 0, failed: 0 }
-  // Older than a moment: the call that recorded the payment queues it itself.
+  // All of them, not a first batch: ones that keep failing would otherwise hide every newer or older one for good.
   const unqueued = await db.salesOrderRefund.findMany({
     where: { deletedAt: null, accountingRetryRequired: true, accountingWarning: REFUND_SETTLED_NOT_QUEUED_WARNING },
-    orderBy: { createdAt: 'asc' }, take: 20, select: { id: true },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true },
   })
-  for (const { id } of unqueued) {
-    if (await finishSettledRefund(db, id)) result.failed += 1
-    else result.queued += 1
+  // One that throws is counted and left for the next run; it stops no other.
+  const failed = (what: string, error: unknown) => {
+    console.error(`[case-shop-payment] ${what} could not be finished`, error)
+    result.failed += 1
   }
-  const intents = await db.returnCaseEvent.findMany({ where: { code: SHOP_REFUND_REST_EVENT }, orderBy: { at: 'desc' }, take: 200, select: { caseId: true } })
-  for (const caseId of new Set(intents.map((event) => event.caseId))) {
-    const owed = await readOwedCaseRests(db, caseId)
-    if (owed.length === 0) continue
-    if (await requestOwedCaseRest(db, caseId)) result.failed += 1
-    else result.requested += owed.length
+  for (const { id } of unqueued) {
+    try {
+      if (await finishSettledRefund(db, id)) result.failed += 1
+      else result.queued += 1
+    } catch (error) {
+      failed(`refund ${id}`, error)
+    }
+  }
+  const intents = await db.returnCaseEvent.findMany({ where: { code: SHOP_REFUND_REST_EVENT }, orderBy: { at: 'asc' }, distinct: ['caseId'], select: { caseId: true } })
+  for (const { caseId } of intents) {
+    try {
+      const owed = await readOwedCaseRests(db, caseId)
+      if (owed.length === 0) continue
+      if (await requestOwedCaseRest(db, caseId)) result.failed += 1
+      else result.requested += owed.length
+    } catch (error) {
+      failed(`the rest of return case ${caseId}`, error)
+    }
   }
   return result
 }

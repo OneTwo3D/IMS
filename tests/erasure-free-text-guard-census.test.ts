@@ -83,7 +83,8 @@ const WRITERS: Record<string, Record<string, number>> = {
     // in `accounting_warning` (one of the trigger's guarded columns): no customer text.
     'lib/domain/sales/refund-service.ts': 13,
     // A refund that waits for its payment: the service writes its held entries (journal lines naming the order number, order stamps); settlement corrects its amounts, and `markRefundSettledTx` stamps the payment with a fixed warning. No customer text.
-    'lib/domain/sales/refund-held-entries.ts': 1,
+    // The second write records the order stamps into waiting refunds before a full refund clears them: the same held entries.
+    'lib/domain/sales/refund-held-entries.ts': 2,
     // Settlement corrects a waiting refund's amounts and stores the payment reference typed by the operator, which is dropped when the order has been erased.
     'lib/domain/sales/refund-settlement.ts': 2,
     // Links a refund requested from a return case to that case (an id): not a free-text column; pinned all the same.

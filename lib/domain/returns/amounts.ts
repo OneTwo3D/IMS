@@ -11,6 +11,8 @@ export type MoneyLine = {
   /** Units that count: approved, or asked for while undecided (never more than the line has). */
   units: DecimalInput
   agreedNet: DecimalInput | null
+  /** A single part of a kit: without an agreed amount it has no price. */
+  isPart?: boolean
   orderLine: { qty: DecimalInput; totalForeign: DecimalInput; taxForeign: DecimalInput }
 }
 
@@ -52,7 +54,7 @@ export function returnCaseMoney(lines: readonly MoneyLine[], amounts: readonly M
     const qty = toDecimal(line.orderLine.qty)
     const units = toDecimal(line.units)
     if (units.isZero()) return ZERO
-    const net = line.agreedNet !== null ? toDecimal(line.agreedNet) : qty.gt(0) ? toDecimal(line.orderLine.totalForeign).mul(units).div(qty) : ZERO
+    const net = line.agreedNet !== null ? toDecimal(line.agreedNet) : line.isPart ? ZERO : qty.gt(0) ? toDecimal(line.orderLine.totalForeign).mul(units).div(qty) : ZERO
     return gross(net, rateOf(line.orderLine.taxForeign, line.orderLine.totalForeign))
   })
   const shipping = toDecimal(order.shippingForeign)

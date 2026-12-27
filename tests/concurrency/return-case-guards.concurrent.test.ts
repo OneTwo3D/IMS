@@ -241,12 +241,12 @@ test('on a discounted order a claim counts at what was paid: the rest can be ref
 })
 
 test('the order discount is taken off the items only, not off the shipping', { skip }, async () => {
-  // Items 50 less 25, shipping 10: 3 units are 15 of 35, so 20 is left for goodwill.
+  // Items 50 less 25, shipping 10: 3 units are 15 of the 25 paid for the items, so 10 is left for goodwill (the shipping's 10 is not).
   await withCaseRefunds({ ...one, discount: 25, shipping: 10 }, async (w) => {
     await w.batch()
     await request(w, 3)
-    await assert.rejects(() => request(w, 0, goodwill(20.5)), /is left to refund on this order/)
-    await request(w, 0, goodwill(20))
+    await assert.rejects(() => request(w, 0, goodwill(10.5)), /is left to refund on the items of this order/)
+    await request(w, 0, goodwill(10))
   })
 })
 
