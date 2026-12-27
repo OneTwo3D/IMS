@@ -15,6 +15,7 @@ mock.module('@/lib/notifications', { namedExports: { notify: async () => {} } })
 
 // The finalisation builds the invoice twice: dry before anything moves, and again inside its transaction. A refusal of the second one only is made here.
 let refuseInTransaction = false
+let declineInTransaction: 'queue' | 'treatment' | null = null
 
 let s: Scratch
 let productId: string
@@ -23,13 +24,15 @@ let seq = 0
 before(async () => {
   s = await startScratch('ims-refusal-prefix') // first: the application's database client is made from its address
   const queue = await import('@/lib/domain/sales/sales-invoice-queue')
-  const { SalesInvoiceDiscountSplitError } = await import('@/lib/domain/sales/sales-invoice-reconciliation')
+  const { SalesInvoiceDiscountSplitError, SalesInvoiceNotQueuedError, SalesInvoiceTreatmentRefusedError } = await import('@/lib/domain/sales/sales-invoice-reconciliation')
   const real = queue.queueSalesInvoiceForOrder
   mock.module('@/lib/domain/sales/sales-invoice-queue', {
     namedExports: {
       ...queue,
       queueSalesInvoiceForOrder: async (...args: Parameters<typeof real>) => {
         if (refuseInTransaction && args[1]?.enqueueInTx) throw new SalesInvoiceDiscountSplitError(5, 'GBP')
+        if (declineInTransaction === 'queue' && args[1]?.enqueueInTx) throw new SalesInvoiceNotQueuedError('refused')
+        if (declineInTransaction === 'treatment' && args[1]?.enqueueInTx) throw new SalesInvoiceTreatmentRefusedError('no account', 'ioss')
         return real(...args)
       },
     },
@@ -91,7 +94,44 @@ test('a draft whose invoice is refused says that it was not finalised, by the dr
   }
 })
 
-// The queue's own refusals already say that nothing was saved: nothing is put in front of them.
+// Finalising a draft commits a new exchange rate first, so "nothing was saved" would not be true there.
+// [mutation: answer e.message for a SalesInvoiceNotQueuedError in the catch of the finalisation]
+test('a draft whose invoice the queue declines says that it was not finalised, and not that nothing was saved', async () => {
+  const { createSalesOrder, updateSalesOrderStatus } = await import('@/app/actions/sales')
+  for (const [kind, sentence] of [
+    ['queue', 'The draft was not finalised: its sales invoice could not be queued (the accounting queue declined it: refused).'],
+    ['treatment', 'The draft was not finalised: its sales invoice needs its EU VAT treatment and cannot be built with it: no account.'],
+  ] as const) {
+    const draft = await createSalesOrder(input({ isDraft: true, shippingForeign: 0 }) as never)
+    assert.equal(draft.success, true, draft.error)
+    declineInTransaction = kind
+    try {
+      const answer = await updateSalesOrderStatus(draft.order!.id, 'PENDING_PAYMENT')
+      assert.deepEqual([answer.success, answer.error], [false, sentence])
+      assert.equal((await s.db.salesOrder.findUniqueOrThrow({ where: { id: draft.order!.id } })).status, 'DRAFT')
+    } finally {
+      declineInTransaction = null
+    }
+  }
+})
+
+// [mutation: answer the allocator's text bare in the catch of the finalisation]
+test('a draft whose stock cannot be allocated says that it was not finalised', async () => {
+  const { createSalesOrder, updateSalesOrderStatus } = await import('@/app/actions/sales')
+  const draft = await createSalesOrder(input({ isDraft: true, shippingForeign: 0 }) as never)
+  assert.equal(draft.success, true, draft.error)
+  const open = await s.db.warehouse.findMany({ where: { availableForSale: true }, select: { id: true } })
+  await s.db.warehouse.updateMany({ where: { id: { in: open.map((w) => w.id) } }, data: { availableForSale: false } })
+  try {
+    const answer = await updateSalesOrderStatus(draft.order!.id, 'PENDING_PAYMENT')
+    assert.deepEqual([answer.success, answer.error], [false, 'The draft was not finalised: No warehouses available for sale'])
+    assert.equal((await s.db.salesOrder.findUniqueOrThrow({ where: { id: draft.order!.id } })).status, 'DRAFT')
+  } finally {
+    await s.db.warehouse.updateMany({ where: { id: { in: open.map((w) => w.id) } }, data: { availableForSale: true } })
+  }
+})
+
+// Order creation: the queue's refusals already say that nothing was saved, so nothing is put in front of them.
 test('a declined enqueue keeps its own sentence', async () => {
   const { createSalesOrder } = await import('@/app/actions/sales')
   await s.sql(`create or replace function ref_block_sync() returns trigger language plpgsql as $$ begin raise exception 'forced'; end $$`)

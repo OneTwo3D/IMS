@@ -261,6 +261,25 @@ test('the shop API checkout endpoints', { skip }, async (t) => {
     assert.equal(await db.cartCheckout.count({ where: { cartId: b.id } }), 1)
   })
 
+  await t.test('a set-up the invoice needs is missing: 422, and nothing about the set-up is told', async () => {
+    const b = await basket((await item('13.73')).id, { shipTo: { country: 'DE', postcode: '10115' } })
+    const account = await db.setting.findUniqueOrThrow({ where: { key: 'xero_eu_vat_ioss_account' } })
+    await db.setting.delete({ where: { key: account.key } })
+    try {
+      options = { overrides: { dutyConfig: { ddpCountries: [], includeHandling: true, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' }, euFeeConfig: {} } }
+      const quoted = await call(quoting.POST, 'POST', b.id, {}, b.headers)
+      assert.equal(quoted.body.quote.treatment?.scheme, 'eu_ioss', quoted.text)
+      const reply = await start(b, { expectedTotal: quoted.body.quote.amountDue, expectedCurrency: 'GBP' })
+      assert.deepEqual(errorOf(reply), [422, 'cross_border_not_supported', { scheme: 'eu_ioss', deliveryTerms: 'DDP' }], reply.text)
+      assert.equal(reply.body.error.message, 'Baskets for this destination and delivery terms cannot be checked out at the moment.')
+      assert.equal(await db.cartCheckout.count({ where: { cartId: b.id } }), 0)
+    } finally {
+      options = {}
+      await db.setting.create({ data: { key: account.key, value: account.value } })
+      await db.activityLog.deleteMany({ where: { action: 'cart_checkout_not_started_vat' } })
+    }
+  })
+
   await t.test('the other refusals of a start', async () => {
     const product = await item('13.73')
     const nameless = await basket(product.id, { contact: { name: null, email: null, phone: null } })

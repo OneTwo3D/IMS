@@ -1871,7 +1871,7 @@ npm run tax:rekey -- --apply --confirm <digest> --allow-unposted
 ## EU IOSS / VOEC rate configuration (preflight and seed)
 
 A rate sold under IOSS or VOEC keeps its charged `accountingTaxType` and gains `schemePostingTaxType` (the destination's zero-rated Xero type, for example `TAX131`) plus the reporting category `IOSS` or `VOEC`.
-This is configuration only: no document builder reads it yet, so it changes no posted line. See *EU IOSS / VOEC rate configuration* in the Xero sync guide (`help-docs/xero-sync.md`) for the model.
+Setting them posts nothing by itself. The invoice of an IOSS or VOEC order sends its goods, shipping and discount lines on `schemePostingTaxType`, and its credit note on the type the invoice used (behind the Sales Invoices sync type). See *EU IOSS / VOEC rate configuration* in the Xero sync guide (`help-docs/xero-sync.md`) for the model.
 
 ```
 npm run eu-vat:preflight                                   # read only: what is missing or mismatched against lib/tax/eu-vat-seed.json

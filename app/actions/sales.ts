@@ -162,7 +162,7 @@ import { matchContinuedOrderLines } from '@/lib/domain/sales/order-edit-lines'
 import { draftLinesKeptForEndedCases, returnCaseOrderEditRefusal } from '@/lib/domain/returns/order-edit-guard'
 import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { resolveOrderEditWmsGate } from '@/lib/domain/sales/order-edit-wms-gate'
-import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceExtraWithoutTaxCodeError, assertInvoiceQueuedOrNotOwed } from '@/lib/domain/sales/sales-invoice-reconciliation'
+import { SalesInvoiceDoesNotReconcileError, SalesInvoiceOriginalDateUnknownError, SalesInvoiceDiscountSplitTaxCodeError, SalesInvoicePostedCodesAmbiguousError, SalesInvoiceNotQueuedError, SalesInvoiceTreatmentRefusedError, SalesInvoiceExtraWithoutTaxCodeError, assertInvoiceQueuedOrNotOwed } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import {
   INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE,
   STORED_INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE,
@@ -2936,8 +2936,12 @@ export async function applySalesOrderStatusTransition(
           : `Did not finalise the order: its sales invoice could not be queued (${e.name})`,
         metadata: { targetStatus, error: errorMessage },
       })
-      // Only a finalisation queues an invoice here, so it is the draft that was not finalised. The other two sentences say what was not done themselves.
-      return { success: false, error: e instanceof SalesInvoiceDoesNotReconcileError ? `The draft was not finalised: ${errorMessage}` : errorMessage }
+      // Only a finalisation queues an invoice here, so it is the draft that was not finalised. The queue's own sentences are not used: they say that
+      // nothing was saved, and the draft's new exchange rate was saved before the transaction.
+      const refusal = e instanceof SalesInvoiceTreatmentRefusedError
+        ? `its sales invoice needs its EU VAT treatment and cannot be built with it: ${e.reason}.`
+        : e instanceof SalesInvoiceNotQueuedError ? `its sales invoice could not be queued (the accounting queue declined it: ${e.reason}).` : errorMessage
+      return { success: false, error: `The draft was not finalised: ${refusal}` }
     }
     await logActivity({
       entityType: 'SALES_ORDER',

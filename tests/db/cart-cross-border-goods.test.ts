@@ -29,14 +29,15 @@ test('a webshop sale across a border of awkward goods and figures', { skip }, as
     s.totalsAgree(sale)
   })
 
-  for (const [name, spec] of [
-    ['IOSS', { currency: 'EUR', country: 'DE', items: [{ price: '33.33', quantity: 3 }, { price: '0.99', quantity: 7 }] }],
-    ['EU duty paid', { currency: 'EUR', country: 'DE', items: [{ price: '66.67', quantity: 3 }, { price: '0.99', quantity: 7 }] }],
-    ['VOEC', { currency: 'NOK', country: 'NO', items: [{ price: '33.33', quantity: 3 }, { price: '0.99', quantity: 7 }] }],
-    ['export duty paid', { currency: 'USD', country: 'US', items: [{ price: '33.33', quantity: 3 }, { price: '0.99', quantity: 7 }] }],
+  for (const [name, spec, treatment] of [
+    ['IOSS', { currency: 'EUR', country: 'DE', items: [{ price: '33.33', quantity: 3 }, { price: '0.99', quantity: 7 }] }, ['eu_ioss', 'DDP']],
+    ['EU duty paid', { currency: 'EUR', country: 'DE', items: [{ price: '66.67', quantity: 3 }, { price: '0.99', quantity: 7 }] }, ['eu_ddp', 'DDP']],
+    ['VOEC', { currency: 'NOK', country: 'NO', items: [{ price: '33.33', quantity: 3 }, { price: '0.99', quantity: 7 }] }, ['voec', 'DDP']],
+    ['export duty paid', { currency: 'USD', country: 'US', items: [{ price: '33.33', quantity: 3 }, { price: '0.99', quantity: 7 }] }, ['export', 'DDP']],
   ] as const) {
     await t.test(`a coupon of 7%: ${name}`, async () => {
       const sale = await s.sold({ ...spec, items: [...spec.items], coupon: { code: 'SEVEN', percent: '7' } })
+      assert.deepEqual([sale.quoted.treatment?.scheme, sale.quoted.treatment?.deliveryTerms], [...treatment])
       assert.notEqual(sale.quoted.totals.couponDiscountTotal, '0.00', 'the coupon took something off')
       s.totalsAgree(sale)
     })
@@ -45,6 +46,9 @@ test('a webshop sale across a border of awkward goods and figures', { skip }, as
   await t.test('neither pounds nor euros: a Norwegian basket of several awkward lines', async () => {
     const sale = await s.sold({ currency: 'NOK', country: 'NO', items: [{ price: '12.34', quantity: 3 }, { price: '0.07', quantity: 11 }, { price: '99.99' }] })
     assert.deepEqual([sale.order.currency, sale.order.euVatRegime, sale.payload.currency], ['NOK', 'VOEC', 'NOK'])
+    // By hand at 13.4567: goods 166.06 x 3, 0.94 x 11 and 1345.54, shipping 3.95 (the stand-in names no currency, so its price is already in the
+    // basket's): 1858.01 net; 25% VAT is 464.5025.
+    assert.deepEqual([sale.quoted.totals.grandTotal, sale.quoted.totals.taxTotal], ['2322.51', '464.50'])
     s.totalsAgree(sale)
   })
 
@@ -64,8 +68,14 @@ test('a webshop sale across a border of awkward goods and figures', { skip }, as
     const refund = await s.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: sale.order.id } })
     const notes = await s.db.accountingSyncLog.findMany({ where: { referenceId: refund.id, type: 'CREDIT_NOTE' } })
     assert.deepEqual(notes.map((r) => [r.status, r.errorMessage]), [['PENDING', null]])
-    const note = notes[0]!.payload as unknown as { lines: { description: string; quantity: number; unitAmount: number; taxType: string }[]; _euVatTreatment: { document: string; refundTotal: string } }
-    assert.equal(note._euVatTreatment.document, 'credit-note')
+    const note = notes[0]!.payload as unknown as { lines: { description: string; quantity: number; unitAmount: number; taxType: string; accountCode: string }[]; _euVatTreatment: { document: string; route: string; regime: string; vatAccount: string; vatAmount: string; refundTotal: string } }
+    const treated = note._euVatTreatment
+    assert.deepEqual([treated.document, treated.route, treated.regime, treated.vatAccount], ['credit-note', 'scheme', 'IOSS', '820'])
+    // The goods on the zero-rated type, and one line without tax that gives back the VAT on the scheme's VAT account.
+    const vat = line.taxForeign.div(3).toDecimalPlaces(2).toFixed(2)
+    assert.deepEqual(note.lines.map((l) => [l.taxType, l.accountCode, (l.quantity * l.unitAmount).toFixed(2)]),
+      [['ZERORATEDOUTPUT', '200', net.toFixed(2)], ['NONE', '820', vat]], JSON.stringify(note))
+    assert.equal(treated.vatAmount, vat)
     const { euCreditNoteSchemePostingRefusal } = await import('@/lib/connectors/xero/scheme-posting-check')
     assert.equal(await euCreditNoteSchemePostingRefusal(note as never), null)
     // Every line of the note is on a zero rate or on no tax, so its total is the sum of its lines: one unit's net and the VAT charged on it.

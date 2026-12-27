@@ -38,11 +38,20 @@ test('a webshop sale across a border, from basket to queued invoice', { skip }, 
     assert.deepEqual(s.feeKinds(order), expected.fees)
     assert.equal(payload._euVatTreatment?.route, expected.route)
     assert.equal(payload._euVatTreatment?.regime, expected.regime)
+    // All the VAT on one line, on the account of the scheme: 820 for IOSS and VOEC, 821 for duty paid. No such line outside a scheme.
+    const vatAccount = expected.regime === 'DDP' ? '821' : expected.regime === null ? null : '820'
+    assert.deepEqual(
+      sale.document.lines.filter((line) => line.AccountCode === '820' || line.AccountCode === '821').map((line) => [line.AccountCode, line.Quantity, line.UnitAmount.toFixed(2)]),
+      vatAccount === null ? [] : [[vatAccount, 1, quoted.totals.taxTotal]],
+    )
   }
 
   await t.test('eu_ioss: a private buyer in Germany, 100.00 EUR of goods under two HS codes', async () => {
     const sale = await s.sold({ currency: 'EUR', country: 'DE', items: [{ price: '40.00', hsCode: '847790' }, { price: '40.00', hsCode: '392690' }] })
     assert.equal(sale.quoted.totals.goodsNet, '100.00')
+    // By hand: goods 100.00, shipping 3.95 (the stand-in names no currency, so its price is already in the basket's), duty 2 x 3.00, handling
+    // 2 x 2.00: 113.95 net; 20% VAT is 22.79.
+    assert.deepEqual([sale.quoted.totals.grandTotal, sale.quoted.totals.taxTotal], ['136.74', '22.79'])
     check(sale, { scheme: 'eu_ioss', terms: 'DDP', regime: 'IOSS', deliveryTerm: 'IOSS_DDP', iossNumber: SHOP_IOSS_NUMBER, eori: null, fees: ['duty_flat', 'uhf'], route: 'scheme' })
   })
 

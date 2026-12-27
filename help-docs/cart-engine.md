@@ -12,7 +12,7 @@ The webshop sells a sold-out product only where **Webshop pre-order** is ticked 
 
 ## Selling to other countries
 
-A checkout takes baskets to the UK and abroad: EU private buyers (IOSS up to 150 EUR of goods, duty paid above), EU businesses, Norway (VOEC) and exports, duty paid or unpaid. A basket is stopped before anything is paid where the tax rate of the destination has no IOSS or VOEC set-up, or an account its invoice needs is missing; the activity log says which (see below). Without the shop IOSS number the order is still made, with a warning on the order.
+A checkout takes baskets to the UK and abroad: EU private buyers (IOSS up to 150 EUR of goods, duty paid above), EU businesses, Norway (VOEC) and exports, duty paid or unpaid. A basket is stopped before anything is paid where the tax rate of the destination has no IOSS or VOEC set-up, or where the VAT account (IOSS or DDP), the EU fee account or the rounding account its invoice needs is not set, or the scheme's posting type cannot be confirmed with Xero; the activity log says which (see below). The other accounts, such as shipping, discount and the reverse-charge tax type, are checked only after payment: if one of them is missing, the paid checkout gets no order and is listed under **Webshop checkouts to check**. Without the shop IOSS number the order is still made, with a warning on the order.
 
 The warehouse is sent the IOSS number of an IOSS order (where that setting of the Mintsoft integration is on) and a buyer's VAT number where the order has one. It is **not** sent the EORI number, whether a parcel goes duty paid or unpaid, or the duty amounts.
 

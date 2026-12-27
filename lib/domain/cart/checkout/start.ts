@@ -166,7 +166,7 @@ async function schemeSupport(priced: CompleteQuote, input: FrozenInput): Promise
   return {
     ok: false, code: 'cross_border_not_supported',
     // A domestic basket is stopped by how its rate is set up, which the shopper is told nothing about.
-    message: treatment.scheme === 'domestic' ? 'This basket cannot be checked out at the moment.' : 'Baskets for this destination and delivery terms cannot be checked out yet.',
+    message: treatment.scheme === 'domestic' ? 'This basket cannot be checked out at the moment.' : 'Baskets for this destination and delivery terms cannot be checked out at the moment.',
     details: { scheme: treatment.scheme, deliveryTerms: treatment.deliveryTerms },
   }
 }

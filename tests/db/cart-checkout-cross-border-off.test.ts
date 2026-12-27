@@ -53,7 +53,7 @@ test('with sales across a border switched off, only domestic baskets and exports
     assert.deepEqual([quoted.treatment?.scheme, quoted.treatment?.deliveryTerms], expected, name)
     const before = await rowCounts()
     const result: StartResult = await start(cart, quoted.amountDue, options)
-      assert.ok(!result.ok && result.code === 'cross_border_not_supported', JSON.stringify(result))
+    assert.ok(!result.ok && result.code === 'cross_border_not_supported', JSON.stringify(result))
     assert.deepEqual(result.details, { scheme: expected[0], deliveryTerms: expected[1] }, name)
     assert.deepEqual(await rowCounts(), before, name)
   }
