@@ -1,0 +1,318 @@
+import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import test, { mock } from 'node:test'
+import { config } from 'dotenv'
+
+import { INTEGRATION_PLUGIN_SETTING_KEYS } from '../../lib/integration-plugin-keys.ts'
+
+/**
+ * A GIFT CARD LINE ON A CREDIT NOTE OF AN EU IOSS / VOEC / DDP ORDER, against a real PostgreSQL (scratch database). The posted invoice kept the card on No VAT (`gift-card-no-tax`); the credit note
+ * must do the same. No Xero call is made: the queue writes a row and nothing posts.
+ *
+ * `createRefund` itself refuses a gift card line on a mixed order (the line has no VAT rate of its own), EXCEPT for a refund the EAS plugin priced on rate 182, whose own stated figures replace that check. So the storefront cases here are rate-182
+ * refunds; the whole-order reversal, the refusals and the ordinary order are exercised on the treatment itself, over refund rows as the writer records them.
+ */
+const RUN = process.env.RUN_DB_CONCURRENCY_TESTS === '1'
+const skip = !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1'
+
+let depsPromise: ReturnType<typeof loadDepsOnce> | undefined
+function loadDeps() { depsPromise ??= loadDepsOnce(); return depsPromise }
+async function loadDepsOnce() {
+  config({ path: '.env.local', quiet: true })
+  config({ quiet: true })
+  mock.module('../../lib/domain/sales/post-refund-release.ts', { namedExports: { releaseReservationsAfterRefund: async () => undefined } })
+  mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {}, unstable_cache: (fn: unknown) => fn } })
+  const realAuth = await import('../../lib/auth/server.ts')
+  mock.module('../../lib/auth/server.ts', { namedExports: { ...realAuth, requirePermission: async () => ({ user: { id: 'gift-cn-test' } }), requireFreshPermission: async () => ({ user: { id: 'gift-cn-test' } }), freshAuthFailureResult: () => null } })
+  const [{ db }, actions, bypass, { getBaseCurrencyCode }] = await Promise.all([
+    import('../../lib/db/index.ts'), import('../../app/actions/sales.ts'), import('../../lib/internal-action-bypass.ts'), import('../../lib/base-currency.ts'),
+  ])
+  return { db, createRefund: actions.createRefund, bypass: bypass.INTERNAL_ACTION_BYPASS, baseCurrency: await getBaseCurrencyCode() }
+}
+type Deps = Awaited<ReturnType<typeof loadDepsOnce>>
+type Db = Deps['db']
+
+/** Xero active, sync on, credit notes posting, every account configured; the Sales Invoices switch as asked. Returns what to put back. */
+async function configure(db: Db, switchOn: boolean, extra: Record<string, string> = {}): Promise<() => Promise<void>> {
+  const entries: Array<[string, string]> = Object.entries({
+    [INTEGRATION_PLUGIN_SETTING_KEYS.xero]: 'true', xero_sync_enabled: 'true', xero_sync_credit_note: 'draft', xero_sync_sales_invoice: switchOn ? 'draft' : 'off',
+    xero_sales_account: '200', xero_shipping_account: '260', xero_discount_account: '270', xero_eu_vat_ioss_account: '821', xero_eu_vat_ddp_account: '232', xero_eu_fee_account: '232', xero_rounding_difference_account: '860',
+    ...extra,
+  })
+  const before = new Map((await db.setting.findMany({ where: { key: { in: entries.map(([k]) => k) } } })).map((row) => [row.key, row.value]))
+  for (const [key, value] of entries) await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+  return async () => {
+    for (const [key] of entries) {
+      const previous = before.get(key)
+      if (previous === undefined) await db.setting.deleteMany({ where: { key } })
+      else await db.setting.update({ where: { key }, data: { value: previous } })
+    }
+  }
+}
+
+/** The stored Xero tax-rate list the treatment proves the scheme posting type against. */
+async function seedXeroList(db: Db, rates: Record<string, string>) {
+  const { replaceXeroTaxRateList } = await import('../../lib/connectors/xero/tax-rate-store.ts')
+  const { TAX_RATE_DRIFT_LAST_CHECKED_SETTING } = await import('../../lib/connectors/xero/tax-rate-drift-sweeper.ts')
+  const now = new Date()
+  await db.accountingToken.deleteMany({ where: { connector: 'xero' } })
+  await db.accountingToken.create({ data: { connector: 'xero', accessToken: 'test', expiresAt: new Date(now.getTime() + 3_600_000), tenantId: 'tenant-eu-vat-cn-test' } })
+  await db.$transaction(async (tx) => {
+    await replaceXeroTaxRateList(tx, {
+      tenantId: 'tenant-eu-vat-cn-test',
+      fetchedAt: now,
+      rows: Object.entries(rates).map(([taxType, effectiveRate]) => ({ taxType, name: taxType, status: 'ACTIVE' as const, reportTaxType: null, effectiveRate, displayTaxRate: effectiveRate, components: [], canApply: { assets: false, equity: false, expenses: false, liabilities: false, revenue: true } })),
+    })
+    await tx.setting.upsert({ where: { key: TAX_RATE_DRIFT_LAST_CHECKED_SETTING }, create: { key: TAX_RATE_DRIFT_LAST_CHECKED_SETTING, value: now.toISOString() }, update: { value: now.toISOString() } })
+  })
+}
+
+const REGIMES = { IOSS: { account: '821' }, VOEC: { account: '821' }, DDP: { account: '232' } } as const
+type Regime = keyof typeof REGIMES
+type Fixture = { orderId: string; rateId: string; productId: string | null; goods: string; card: string; fee: string | null }
+type Line = { lineId: string | null; productId: null; description: string; qty: 0; totalBase: number; lineKind: 'sale' | 'shipping'; chargedTaxForeign?: number }
+
+/**
+ * Goods 100.00 (VAT 19.00), a gift card 50.00 (no tax, no rate), shipping 10.00 (VAT 1.90); total 180.90. The posted invoice carries the card as `gift-card-no-tax` unless `invoice` says there is none or gives other card lines.
+ */
+async function seed(deps: Deps, opts: { regime?: Regime | 'none'; invoice?: 'none' | Array<Record<string, unknown>>; untaxedFee?: boolean; /** The card line matched no product (no IMS product for the item). */ unlinkedCard?: boolean } = {}): Promise<Fixture> {
+  const { db } = deps
+  const { Prisma } = await import('../../app/generated/prisma/client.ts')
+  const d = (value: string) => new Prisma.Decimal(value)
+  const suffix = randomUUID().slice(0, 8)
+  const regime = opts.regime ?? 'IOSS'
+  const scheme = regime !== 'none'
+  const rate = await db.taxRate.create({
+    data: { name: `GC VAT ${suffix}`, rate: d('0.19'), usedFor: 'SALES', accountingTaxType: `GC_CHARGED_${suffix}`, countryCode: 'DE', taxCategory: 'STANDARD', active: true, ...(scheme ? { reportingCategory: 'IOSS', schemePostingTaxType: 'TAX131' } : {}) },
+  })
+  const product = opts.unlinkedCard ? null : await db.product.create({ data: { sku: `GIFT-${suffix}`, name: 'Gift card', type: 'NON_INVENTORY' }, select: { id: true } })
+  const cardSku = `GIFT-${suffix}`
+  const line = (description: string, sku: string | null, net: string, tax: string, taxRateId: string | null) => ({
+    description, sku, qty: d('1'), unitPriceForeign: d(net), unitPriceBase: d(net), taxForeign: d(tax), taxBase: d(tax), totalForeign: d(net), totalBase: d(net), taxRateId,
+  })
+  const feeNet = opts.untaxedFee ? 5 : 0
+  const total = String(180.9 + feeNet)
+  const invoiceId = `INV-GC-${suffix}`
+  const order = await db.salesOrder.create({
+    data: {
+      orderNumber: `GC-${suffix}`, status: 'SHIPPED', currency: deps.baseCurrency, fxRateToBase: d('1'), pricesIncludeVat: false, taxRateName: rate.name, taxRatePercent: d('0.19'), accountingInvoiceId: invoiceId,
+      subtotalForeign: d(String(160 + feeNet)), subtotalBase: d(String(160 + feeNet)), taxForeign: d('20.90'), taxBase: d('20.90'), totalForeign: d(total), totalBase: d(total), shippingForeign: d('10'), shippingBase: d('10'),
+      ...(scheme
+        ? { euVatRegime: regime, euVatLineAccount: REGIMES[regime].account, euVatRegimeStampedAt: new Date(), euVatRegimeBasis: { version: 1, outcome: 'SCHEME', scheme: { imsRateIds: [rate.id], schemePostingTaxType: 'TAX131' }, warnings: [] } }
+        : { euVatRegimeStampedAt: new Date(), euVatRegimeBasis: { version: 1, outcome: 'SKIP', skipReason: 'no_scheme_vat', warnings: [] } }),
+      lines: { create: [line('Widget', 'WIDGET', '100.00', '19.00', rate.id), { ...line('Gift card', cardSku, '50.00', '0', null), productId: product?.id ?? null }, ...(opts.untaxedFee ? [line('Packing fee', null, '5.00', '0', null)] : [])] },
+    },
+    select: { id: true, lines: { select: { id: true, description: true } } },
+  })
+  const lineId = (description: string) => order.lines.find((l) => l.description === description)?.id ?? null
+  if (opts.invoice !== 'none') {
+    const posted = (description: string, unitAmount: number, accountCode: string, taxType: string, noTaxKind?: string, itemCode?: string) => ({ ...(itemCode ? { itemCode } : {}), description, quantity: 1, unitAmount, accountCode, taxType, ...(noTaxKind ? { noTaxKind } : {}) })
+    await db.accountingSyncLog.create({
+      data: {
+        connector: 'xero', type: 'SALES_INVOICE', status: 'SYNCED', externalTransactionId: invoiceId, referenceType: 'SalesOrder', referenceId: order.id,
+        payload: {
+          currency: deps.baseCurrency, lineAmountsIncludeTax: false, _euVatTreatment: { applied: true, route: scheme ? 'scheme' : 'none', regime: scheme ? regime : null },
+          lines: [
+            posted('Widget', 100, '200', 'TAX131', undefined, 'WIDGET'),
+            ...(opts.invoice?.map((l) => ({ ...l, itemCode: cardSku })) ?? [posted('Gift card', 50, '200', 'NONE', 'gift-card-no-tax', opts.unlinkedCard ? undefined : cardSku)]),
+            ...(opts.untaxedFee ? [posted('Packing fee', 5, '200', 'NONE', 'fee-no-tax')] : []),
+            posted('Shipping', 10, '260', 'TAX131'),
+            posted('VAT collected', 20.9, scheme ? REGIMES[regime].account : '821', 'NONE', 'eu-vat-recovery'),
+          ],
+        },
+      },
+    })
+  }
+  return { orderId: order.id, rateId: rate.id, productId: product?.id ?? null, goods: lineId('Widget')!, card: lineId('Gift card')!, fee: lineId('Packing fee') }
+}
+
+async function cleanup(db: Db, fx: Fixture) {
+  const refunds = await db.salesOrderRefund.findMany({ where: { orderId: fx.orderId }, select: { id: true } })
+  const ids = refunds.map((r) => r.id)
+  await db.accountingSyncLog.deleteMany({ where: { referenceId: { in: [...ids, fx.orderId] } } })
+  await db.accountingEvent.deleteMany({ where: { sourceEntityId: { in: [...ids, fx.orderId] } } })
+  await db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId: fx.orderId } } })
+  await db.salesOrderRefund.deleteMany({ where: { orderId: fx.orderId } })
+  await db.activityLog.deleteMany({ where: { entityId: fx.orderId } })
+  await db.salesOrderLine.deleteMany({ where: { orderId: fx.orderId } })
+  await db.salesOrder.deleteMany({ where: { id: fx.orderId } })
+  await db.taxRate.deleteMany({ where: { id: fx.rateId } })
+  if (fx.productId) await db.product.deleteMany({ where: { id: fx.productId } })
+}
+
+/** The settings, the stored Xero list and the token for one test, all put back after it. */
+async function arrange(t: { after: (fn: () => Promise<void>) => void }, opts: Parameters<typeof seed>[1] = {}) {
+  const deps = await loadDeps()
+  const restore = await configure(deps.db, true, { eu_vat_refund182_hold_threshold: '0' })
+  const fx = await seed(deps, opts)
+  t.after(async () => {
+    await cleanup(deps.db, fx)
+    await deps.db.xeroTaxRateList.deleteMany({ where: { connector: 'xero', tenantId: 'tenant-eu-vat-cn-test' } })
+    await deps.db.xeroTaxRate.deleteMany({ where: { connector: 'xero' } })
+    await deps.db.setting.deleteMany({ where: { key: 'xero_tax_rate_drift_last_checked_at' } })
+    await deps.db.accountingToken.deleteMany({ where: { connector: 'xero', tenantId: 'tenant-eu-vat-cn-test' } })
+    await restore()
+  })
+  await seedXeroList(deps.db, { TAX131: '0.000000' })
+  return { deps, fx }
+}
+
+const item = (lineId: string | null, description: string, net: number, tax: number, lineKind: 'sale' | 'shipping' = 'sale'): Line => ({ lineId, productId: null, description, qty: 0, totalBase: net, lineKind, chargedTaxForeign: tax })
+const card = (fx: Fixture, net = 50) => item(fx.card, 'Gift card', net, 0)
+const goods = (fx: Fixture) => item(fx.goods, 'Widget', 100, 19)
+const shipping = () => item(null, 'Shipping', 10, 1.9, 'shipping')
+const wooRefundId = () => 3_000_000 + Math.floor(Math.random() * 6_000_000)
+
+/** A storefront refund the EAS plugin priced on rate 182 (`tax` is the VAT it states), through the real `createRefund`. Returns the queued credit note. */
+async function refundAndRead(deps: Deps, fx: Fixture, lines: Line[], stated: number, tax: number) {
+  const result = await deps.createRefund(fx.orderId, lines, 'gift card test', undefined, { internalBypassToken: deps.bypass, externalRefundId: wooRefundId(), statedGrossForeign: stated, eas182StatedTaxForeign: tax })
+  assert.equal(result.success, true, result.error)
+  const refund = await deps.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: fx.orderId }, select: { id: true } })
+  const row = await deps.db.accountingSyncLog.findFirst({ where: { type: 'CREDIT_NOTE', referenceId: refund.id }, select: { payload: true } })
+  assert.ok(row?.payload, 'a credit note row was queued')
+  return row.payload as Record<string, unknown>
+}
+
+type DirectLine = { orderLineId: string | null; description: string; net: number; rate: string | null; lineKind?: 'sale' | 'shipping' }
+
+/** Refund rows as the writer records them on a scheme order (every line snapshots the posting type; a gift card line has no rate to freeze), and the treatment run on the payload built for them. */
+async function treatDirectly(deps: Deps, fx: Fixture, lines: DirectLine[], opts: { stated?: string | null; source?: 'WOOCOMMERCE_SYNC' | 'CHARGEBACK_POLLER'; plain?: boolean } = {}) {
+  const refund = await deps.db.salesOrderRefund.create({
+    data: {
+      orderId: fx.orderId, creditNoteNumber: `CN-GC-${randomUUID().slice(0, 8)}`, totalForeign: '1', totalBase: '1', totalsBasis: 'NET', source: opts.source ?? 'WOOCOMMERCE_SYNC', statedGrossForeign: opts.stated ?? null,
+      lines: { create: lines.map((l) => ({ salesOrderLineId: l.orderLineId, description: l.description, qty: 1, unitPriceForeign: String(l.net), unitPriceBase: String(l.net), totalForeign: String(l.net), totalBase: String(l.net), lineKind: l.lineKind ?? 'sale', ...(opts.plain ? {} : { postingTaxType: 'TAX131', schemeTaxRateValue: l.rate }) })) },
+    },
+    select: { id: true, lines: { select: { id: true, description: true } } },
+  })
+  const { treatCreditNotePayload } = await import('../../lib/domain/sales/eu-vat-credit-note-treatment.ts')
+  const payload = {
+    creditNoteNumber: 'CN-GC', currency: deps.baseCurrency, lineAmountsIncludeTax: false,
+    lines: lines.map((l) => ({ description: l.description, quantity: 1, unitAmount: l.net, accountCode: l.lineKind === 'shipping' ? '260' : '200', taxType: 'PLAIN' })),
+  }
+  const ids = lines.map((l) => refund.lines.find((row) => row.description === l.description)!.id)
+  return treatCreditNotePayload({ refundId: refund.id, orderId: fx.orderId, payload, refundLineIds: ids, connector: 'xero', accounts: { ioss: '821', ddp: '232', fee: '232', rounding: '860' }, now: new Date(), enqueueHeldRow: async () => { throw new Error('nothing here is held') } })
+}
+const treatedPayload = (outcome: Awaited<ReturnType<typeof treatDirectly>>) => {
+  assert.equal(outcome.kind, 'treated', JSON.stringify(outcome))
+  return (outcome as { payload: Record<string, unknown> }).payload
+}
+
+const wholeOrder = (fx: Fixture): DirectLine[] => [
+  { orderLineId: fx.goods, description: 'Widget', net: 100, rate: '0.19' },
+  { orderLineId: fx.card, description: 'Gift card', net: 50, rate: null },
+  { orderLineId: null, description: 'Shipping', net: 10, rate: '0.19', lineKind: 'shipping' },
+]
+
+type Posted = { description: string; accountCode: string; taxType: string; noTaxKind?: string; unitAmount: number; taxRatePosted?: number }
+const shape = (payload: Record<string, unknown>) => (payload.lines as Posted[]).map((l) => [l.description, l.accountCode, l.taxType, l.noTaxKind ?? null, l.unitAmount])
+const CARD = (amount = 50) => ['Gift card', '200', 'NONE', 'gift-card-no-tax', amount]
+const WIDGET = ['Widget', '200', 'TAX131', null, 100]
+const SHIPPING = ['Shipping', '260', 'TAX131', null, 10]
+const VAT = (regime: Regime, amount: number) => [`${regime === 'DDP' ? 'DDP import' : regime} VAT refunded`, REGIMES[regime].account, 'NONE', 'eu-vat-recovery', amount]
+
+async function postable(payload: Record<string, unknown>, type: string | null) {
+  assert.equal((payload._euVatTreatment as { schemePostingTaxType?: unknown } | undefined)?.schemePostingTaxType, type, JSON.stringify(payload))
+  const { euCreditNoteSchemePostingRefusal, composeFinalBeforePost } = await import('../../lib/connectors/xero/scheme-posting-check.ts')
+  assert.equal(await euCreditNoteSchemePostingRefusal(payload), null)
+  assert.deepEqual(await composeFinalBeforePost(null, payload, 'create')({} as never), { ok: true })
+}
+
+test('[gift card credit note] IOSS, the card alone: No VAT, no VAT line, no scheme type named, and it may post', { skip }, async (t) => {
+  const { deps, fx } = await arrange(t)
+  const payload = await refundAndRead(deps, fx, [card(fx)], 50, 0)
+  assert.deepEqual(shape(payload), [CARD()])
+  await postable(payload, null)
+})
+
+test('[gift card credit note] a marker naming NO scheme type posts only a document of gift cards: any other line is refused by the queue check and by the final check', { skip }, async (t) => {
+  const { deps, fx } = await arrange(t)
+  const good = await refundAndRead(deps, fx, [card(fx)], 50, 0)
+  await postable(good, null)
+  const lines = good.lines as Array<Record<string, unknown>>
+  const other = (patch: Record<string, unknown>) => ({ ...good, lines: [...lines, { description: 'x', quantity: 1, unitAmount: 1, accountCode: '200', ...patch }] })
+  const bad: Record<string, Record<string, unknown>> = {
+    goods: other({ taxType: 'TAX131' }),
+    fee: other({ taxType: 'NONE', noTaxKind: 'fee-no-tax' }),
+    vat: other({ taxType: 'NONE', noTaxKind: 'eu-vat-recovery' }),
+    rounding: other({ taxType: 'NONE', noTaxKind: 'rounding-difference' }),
+    typedCard: other({ taxType: 'TAX131', noTaxKind: 'gift-card-no-tax' }),
+    empty: { ...good, lines: [] },
+    shipping: { ...good, shippingAmount: 10, shippingAccountCode: '260', shippingTaxType: 'TAX131' },
+    discount: { ...good, discountAmount: 1, discountAccountCode: '270' },
+    blankType: { ...good, _euVatTreatment: { ...(good._euVatTreatment as object), schemePostingTaxType: '' } },
+    noType: { ...good, _euVatTreatment: { ...(good._euVatTreatment as object), schemePostingTaxType: undefined } },
+  }
+  const { euCreditNoteSchemePostingRefusal, composeFinalBeforePost } = await import('../../lib/connectors/xero/scheme-posting-check.ts')
+  for (const [name, payload] of Object.entries(bad)) {
+    assert.match((await euCreditNoteSchemePostingRefusal(payload)) ?? '', /names no scheme posting type/, `queue check: ${name}`)
+    const final = await composeFinalBeforePost(null, payload, 'create')({} as never)
+    assert.match(final.ok ? '' : final.error, /names no scheme posting type/, `final check: ${name}`)
+  }
+})
+
+test('[gift card credit note] IOSS, part of the card amount', { skip }, async (t) => {
+  const { deps, fx } = await arrange(t)
+  const payload = await refundAndRead(deps, fx, [card(fx, 20)], 20, 0)
+  assert.deepEqual(shape(payload), [CARD(20)])
+  await postable(payload, null)
+})
+
+for (const regime of ['IOSS', 'VOEC', 'DDP'] as const) {
+  test(`[gift card credit note] ${regime}, card and goods: only the goods go on the scheme type, the VAT is the goods' alone`, { skip }, async (t) => {
+    const { deps, fx } = await arrange(t, { regime })
+    const payload = await refundAndRead(deps, fx, [goods(fx), card(fx)], 169, 19)
+    assert.deepEqual(shape(payload), [WIDGET, CARD(), VAT(regime, 19)])
+    await postable(payload, 'TAX131')
+  })
+
+  test(`[gift card credit note] ${regime}, the chargeback's whole-order reversal matches the invoice`, { skip }, async (t) => {
+    const { deps, fx } = await arrange(t, { regime })
+    const payload = treatedPayload(await treatDirectly(deps, fx, wholeOrder(fx), { source: 'CHARGEBACK_POLLER' }))
+    assert.deepEqual(shape(payload), [WIDGET, CARD(), SHIPPING, VAT(regime, 20.9)])
+    await postable(payload, 'TAX131')
+  })
+}
+
+test('[gift card credit note] IOSS, card and shipping', { skip }, async (t) => {
+  const { deps, fx } = await arrange(t)
+  const payload = await refundAndRead(deps, fx, [card(fx), shipping()], 61.9, 1.9)
+  assert.deepEqual(shape(payload), [CARD(), SHIPPING, VAT('IOSS', 1.9)])
+  await postable(payload, 'TAX131')
+})
+
+test('[gift card credit note] IOSS, a card beside an untaxed fee: both on No VAT, each naming why', { skip }, async (t) => {
+  const { deps, fx } = await arrange(t, { untaxedFee: true })
+  const payload = await refundAndRead(deps, fx, [card(fx), item(fx.fee, 'Packing fee', 5, 0)], 55, 0)
+  assert.deepEqual(shape(payload), [CARD(), ['Packing fee', '200', 'NONE', 'fee-no-tax', 5]])
+  await postable(payload, 'TAX131')
+})
+
+test('[gift card credit note] IOSS, the invoice has the item both as a card and not and nothing tells them apart: refused for a person, never guessed', { skip }, async (t) => {
+  const line = (noTaxKind?: string) => ({ itemCode: 'GIFT-50', description: 'Gift card', quantity: 1, unitAmount: 50, accountCode: '200', taxType: noTaxKind ? 'NONE' : 'TAX131', ...(noTaxKind ? { noTaxKind } : {}) })
+  const { deps, fx } = await arrange(t, { invoice: [line('gift-card-no-tax'), line()] })
+  const outcome = await treatDirectly(deps, fx, [{ orderLineId: fx.card, description: 'Gift card', net: 50, rate: null }], { stated: '50' })
+  assert.equal(outcome.kind, 'refused', JSON.stringify(outcome))
+  if (outcome.kind !== 'refused') return
+  assert.equal(outcome.code, 'hand_post')
+  assert.match(outcome.reason, /cannot tell for certain whether a refunded line is one of them/)
+})
+
+test('[gift card credit note] IOSS, a card that matched no product is a gift card, not an untaxed fee', { skip }, async (t) => {
+  const { deps, fx } = await arrange(t, { unlinkedCard: true })
+  const payload = await refundAndRead(deps, fx, [card(fx)], 50, 0)
+  assert.deepEqual(shape(payload), [CARD()])
+  await postable(payload, null)
+})
+
+test('[gift card credit note] IOSS, no invoice of IMS\'s to read: as before, the line is not taken for a card', { skip }, async (t) => {
+  const { deps, fx } = await arrange(t, { invoice: 'none' })
+  const payload = await refundAndRead(deps, fx, [card(fx)], 50, 0)
+  assert.deepEqual(shape(payload), [['Gift card', '200', 'TAX131', null, 50]])
+})
+
+test('[gift card credit note] an ordinary order with a gift card: the treatment does not touch the payload', { skip }, async (t) => {
+  const { deps, fx } = await arrange(t, { regime: 'none' })
+  const outcome = await treatDirectly(deps, fx, wholeOrder(fx), { plain: true })
+  assert.deepEqual(outcome, { kind: 'skipped', why: 'not_scheme' })
+})

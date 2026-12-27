@@ -91,6 +91,21 @@ export async function euSchemePostingRefusal(payload: Record<string, unknown>, n
 export const CREDIT_NOTE_POLICY_REFUSAL = (creditNoteNumber: string, problem: string): string =>
   withLedgerCheck(`NOTHING WAS SENT. Credit note ${creditNoteNumber} was refused: ${problem}. The credit note was built under the previous settings and an earlier attempt on this row may already have created it in Xero, so IMS does not rebuild it. Check Xero for credit note ${creditNoteNumber} first. If it is there, record it on this row with the settle action on /sync. If it is not, either restore the previous EU VAT settings (Settings > Accounting) and retry this row on /sync, or post the credit note by hand in Xero and record it on this row with the settle action on /sync.`)
 
+/** A document of gift cards only: every line on No VAT as a gift card, and no shipping or discount beside them. Nothing on it is on a scheme type. */
+function isGiftCardsOnly(payload: Record<string, unknown>): boolean {
+  const lines = payload.lines
+  if (!Array.isArray(lines) || lines.length === 0) return false
+  if (Number(payload.shippingAmount ?? 0) !== 0 || Number(payload.discountAmount ?? 0) !== 0 || payload.discountParts !== undefined) return false
+  return (lines as Array<{ taxType?: unknown; noTaxKind?: unknown } | null>).every((line) => line?.taxType === 'NONE' && line.noTaxKind === 'gift-card-no-tax')
+}
+
+/** The scheme posting-type proof of a treated credit note. A marker that says null is accepted only where the payload is of gift cards only: no line is on a scheme type, so there is none to prove. Any other missing type is refused. */
+async function creditNoteTypeProblem(payload: Record<string, unknown>, recorded: unknown, now: Date = new Date()): Promise<string | null> {
+  if (recorded === null && isGiftCardsOnly(payload)) return null
+  const type = typeof recorded === 'string' ? recorded.trim() : ''
+  return type === '' ? 'the treatment marker names no scheme posting type' : storedSchemePostingTypeProblem(type, now)
+}
+
 /** The credit note's last look before the claim is re-taken: a payload carrying the credit-note treatment marker is judged on the recorded regime policy and the stored Xero proof of its zero-rated type. Every other payload returns null and is posted as before. */
 export async function euCreditNoteSchemePostingRefusal(payload: Record<string, unknown>, now: Date = new Date()): Promise<string | null> {
   const marker = payload[EU_VAT_TREATMENT_PAYLOAD_KEY]
@@ -100,8 +115,7 @@ export async function euCreditNoteSchemePostingRefusal(payload: Record<string, u
   const number = String(payload.creditNoteNumber ?? '(no number)')
   const policyProblem = await regimePolicyProblem(m.regimePolicy)
   if (policyProblem !== null) return CREDIT_NOTE_POLICY_REFUSAL(number, policyProblem)
-  const type = typeof m.schemePostingTaxType === 'string' ? m.schemePostingTaxType.trim() : ''
-  const problem = type === '' ? 'the treatment marker names no scheme posting type' : await storedSchemePostingTypeProblem(type, now)
+  const problem = await creditNoteTypeProblem(payload, m.schemePostingTaxType, now)
   if (problem === null) return null
   return withLedgerCheck(`NOTHING WAS SENT. Credit note ${number} was refused: ${problem}. The credit note was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the refund on any other. Check Xero for credit note ${number} first. Fix the Xero tax type or the IMS rate's scheme posting type, then retry this row on /sync.`)
 }
@@ -163,8 +177,7 @@ export function finalCreditNoteSchemeAndPolicyCheck(payload: Record<string, unkn
     const marker = payload[EU_VAT_TREATMENT_PAYLOAD_KEY] as { applied?: unknown; document?: unknown; route?: unknown; schemePostingTaxType?: unknown; regimePolicy?: unknown } | null | undefined
     if (typeof marker !== 'object' || marker === null || marker.applied !== true || marker.document !== 'credit-note') return { ok: true }
     const number = String(payload.creditNoteNumber ?? '(no number)')
-    const type = typeof marker.schemePostingTaxType === 'string' ? marker.schemePostingTaxType.trim() : ''
-    const typeProblem = type === '' ? 'the treatment marker names no scheme posting type' : await storedSchemePostingTypeProblem(type)
+    const typeProblem = await creditNoteTypeProblem(payload, marker.schemePostingTaxType)
     if (typeProblem !== null) {
       return { ok: false, error: withLedgerCheck(`NOTHING WAS SENT. Credit note ${number} was refused immediately before it left: ${typeProblem}. The credit note was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the refund on any other. Check Xero for credit note ${number} first. Fix the Xero tax type or the IMS rate's scheme posting type, then retry this row on /sync.`) }
     }
