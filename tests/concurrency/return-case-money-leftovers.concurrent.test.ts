@@ -66,15 +66,15 @@ const restage = async (w: CaseRefundWorld, caseId: string) => {
 }
 
 test('goodwill is never paid out of the shipping money: it is lowered to what the items were paid, and a typed figure above it is refused', { skip }, async () => {
-  await withCaseRefunds({ ...five, shipping: 10 }, async (w) => {
+  await withCaseRefunds({ ...five, shipping: 10, discount: 10 }, async (w) => {
     await sent(w)
     const id = await caseOf(w, [0], [goodwill(8)])
-    await w.stated(id, 60)
+    await w.stated(id, 45) // 50 of lines at list price, 40 paid for them after the discount
     const shown = await preview(w, id)
-    assert.deepEqual([shown.totalForeign, shown.goodwillReduced], [50, true])
+    assert.deepEqual([shown.totalForeign, shown.goodwillReduced], [40, true])
     const key = shown.rows[0]!.key
-    await assert.rejects(() => preview(w, id, { amounts: { [key]: 50.01 } }), /Only .* left|left of what the items/)
-    assert.equal(await paid(w, id), 50)
+    await assert.rejects(() => preview(w, id, { amounts: { [key]: 40.01 } }), /Only .* left|left of what the items/)
+    assert.equal(await paid(w, id), 40)
     assert.equal(await stageOf(w, id), 'CLOSED')
     assert.equal(await paid(w, await caseOf(w, [0], [shipping(10)])), 10)
   })
@@ -134,11 +134,11 @@ test('a refund that pays less than the item price says so', { skip }, async () =
 
 test('with VAT a refund never pays back more than the customer paid', { skip }, async () => {
   await withCaseRefunds({ ...two, discount: 50, vat: 0.2 }, async (w) => {
-    // The second line carries no VAT, and the discount is taxed at one rate (not split): 100 net of lines, 50 off, 50 paid.
+    // The second line carries no VAT and the discount is not split by rate: 50 was paid, 5 of it VAT.
     const zero = await w.db.taxRate.create({ data: { name: `zero ${randomUUID().slice(0, 8)}`, rate: 0, usedFor: 'SALES', accountingTaxType: `Z_${randomUUID().slice(0, 8)}`, active: true } })
     try {
       await w.db.salesOrderLine.update({ where: { id: w.lines[1]! }, data: { taxRateId: zero.id, taxForeign: 0, taxBase: 0 } })
-      await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { taxForeign: 0, taxBase: 0, totalForeign: 50, totalBase: 50 } })
+      await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { taxForeign: 5, taxBase: 5, totalForeign: 50, totalBase: 50 } })
       await sent(w)
       // 45 agreed for units of the taxed line is 54 with VAT, and 50 was paid.
       const id = await caseOf(w, [5, 0], [], 45)

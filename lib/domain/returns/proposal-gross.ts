@@ -11,7 +11,7 @@ import type { CaseRefundProposal } from '@/lib/domain/returns/case-refund'
 import { discountSplitEntryTaxType } from '@/lib/domain/sales/discount-tax-split'
 import { postedAwareRateIndex, postedDiscountTaxType, postedHeaderDiscountTaxType, postedShippingTaxType, postedTaxTypeByLineId, readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { creditNoteLineTaxTypeResolver } from '@/lib/domain/sales/refund-posted-tax-identity'
-import { readCaseRefundsGrossExact, refundGrossForeign } from '@/lib/domain/sales/shop-refund-tasks'
+import { readCaseRefundsGrossExact, refundGrossForeign, refundGrossFromStoredRates } from '@/lib/domain/sales/shop-refund-tasks'
 import { loadExportOrderZeroRate } from '@/lib/tax/export-order-zero-rate'
 
 export async function readProposalGross(tx: Prisma.TransactionClient, proposal: CaseRefundProposal, reverseChargeSalesTaxType: string | null | undefined): Promise<string | null> {
@@ -65,4 +65,33 @@ export async function readProposalGross(tx: Prisma.TransactionClient, proposal: 
   // Units cancelled for 0 carry no money and need no rate.
   const own = refundGrossForeign(lines.filter((line) => Number(line.totalForeign) !== 0), rates, proposal.currency, 8)
   return own ? rounded(own) : null
+}
+
+/**
+ * THE REFUNDS OF AN ORDER TOGETHER NEVER PAY BACK MORE THAN THE CUSTOMER PAID, VAT included. The limits of a refund are net figures, and
+ * where an order's lines carry different rates, a net amount that fits can come to more money than was taken. Returns the sentence that
+ * says so, or null. An earlier refund made elsewhere counts at what it is recorded as paid, else at what is known of it (at least its net).
+ */
+export async function overpaidWithVat(tx: Prisma.TransactionClient, proposal: CaseRefundProposal, reverseChargeSalesTaxType: string | null | undefined): Promise<string | null> {
+  const own = await readProposalGross(tx, proposal, reverseChargeSalesTaxType)
+  if (own === null || Number(own) === 0) return null
+  const order = await tx.salesOrder.findUniqueOrThrow({
+    where: { id: proposal.orderId },
+    select: {
+      totalForeign: true,
+      refunds: {
+        where: { deletedAt: null, returnCaseId: null },
+        select: { totalForeign: true, paidGrossForeign: true, storefrontAmountForeign: true, statedGrossForeign: true, lines: { select: { totalForeign: true, reverseCharge: true, postedTaxRate: true } } },
+      },
+    },
+  })
+  const digits = currencyMinorUnits(proposal.currency)
+  const elsewhere = order.refunds.reduce((sum, refund) => sum.plus(toDecimal(
+    refund.paidGrossForeign ?? refund.storefrontAmountForeign ?? refund.statedGrossForeign
+      ?? refundGrossFromStoredRates(refund.lines, proposal.currency) ?? refund.totalForeign,
+  )), toDecimal(0))
+  const cases = (await readCaseRefundsGrossExact(tx, proposal.orderId)).toDecimalPlaces(digits)
+  const over = elsewhere.plus(cases).plus(toDecimal(own)).minus(toDecimal(order.totalForeign))
+  if (over.lte(toDecimal(1).div(10 ** digits))) return null
+  return `With VAT this would pay back ${over.toFixed(digits)} more than the customer paid. Lower one of the amounts.`
 }
