@@ -881,7 +881,7 @@ export async function linkOrDraftShortCredit(input: LinkOrDraftShortCreditInput)
         })
         if (drafted < ids.length) throw new PoShortClosingRefusal(DISCARDED_NOTE_REPEAT, 409)
       }
-      const again = saved.creditNoteId ? await postedNoteTransitWarning(tx, saved.creditNoteId) : null
+      const again = saved.creditNoteId ? await postedNoteTransitWarning(tx, saved.creditNoteId, saved.createdAt) : null
       return { replayed: true, drafts: [], warnings: again ? [again] : [], po: null }
     }
     await lockOrderAndLinkedFreight(tx, input.poId)

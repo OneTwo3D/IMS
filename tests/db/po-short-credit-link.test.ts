@@ -346,7 +346,7 @@ test('supplier credits entered by hand for closed missing units', { skip }, asyn
         const billId = (await db.purchaseInvoice.findFirstOrThrow({ where: { poId: po.id } })).id
         const noteId = await loose(po, billId, 22)
         const request = async () => ({ requestId: randomUUID(), poLineId: po.lineId, qty: 2, expectedMissing: 2, resolution: 'SUPPLIER_REFUND' as const, linkCreditNoteIds: [noteId], shown: await shownFor(po.lineId) })
-        const expected = /1\.60 GBP (is|will be) left wrong in Stock in Transit and has to be moved by hand: debit Stock in Transit/
+        const expected = /1\.60 GBP too much was taken out of Stock in Transit.*debit Stock in Transit 1\.60 GBP, credit the purchase price variance account/
         let warnings: string[]
         if (how === 'posted then chosen while closing') {
           await f.post(noteId)
