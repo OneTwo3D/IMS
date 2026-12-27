@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { toDecimal } from '@/lib/domain/math/decimal'
-import { shortCreditGross, shortCreditLinkStart, shortCreditNetBase } from '@/lib/domain/purchasing/short-closing-credit'
+import { shortCreditGross, shortCreditNetBase } from '@/lib/domain/purchasing/short-closing-credit'
+import { shortCreditLinkStart } from '@/lib/domain/purchasing/short-credit-link-start'
 
 /** The expected supplier credit for closed units (the VAT of their own bill line), and where the link dialog starts. */
 const line = (poLineId: string | null, totalForeign: number, taxRateValue: number | null, taxReverseCharge = false) =>

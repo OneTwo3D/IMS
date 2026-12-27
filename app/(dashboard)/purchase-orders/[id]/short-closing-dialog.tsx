@@ -25,7 +25,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import type { PoShortResolutionValue } from '@/lib/domain/purchasing/po-line-short-closing'
-import { shortCreditLinkStart } from '@/lib/domain/purchasing/short-closing-credit'
+import { shortCreditLinkStart } from '@/lib/domain/purchasing/short-credit-link-start'
 import type { ShortClosingPreview } from '@/lib/domain/purchasing/po-line-short-preview'
 
 /** The line as it was shown when the dialog was opened. */
