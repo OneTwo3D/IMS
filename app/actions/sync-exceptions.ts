@@ -5834,7 +5834,7 @@ export async function acknowledgeRefundParkSettledOutsideIms(parkId: string, rea
       // Compare-and-set on the hold still standing as it was read: a Retry or another acknowledgement in between wins, and this one changes nothing.
       const updated = await tx.shoppingSyncLog.updateMany({
         where: { id: park.id, status: 'QUARANTINED', errorMessage: park.errorMessage },
-        data: { status: 'SYNCED', errorMessage: note, syncedAt: new Date(), ...(number !== '' ? { payload: parkPayloadWithSettlement(park.payload, number, verified?.total ?? null) } : {}) },
+        data: { status: 'SYNCED', errorMessage: note, syncedAt: new Date(), ...(number !== '' ? { payload: parkPayloadWithSettlement(park.payload, { creditNoteNumber: number, creditNoteTotal: verified?.total ?? null, status: verified?.status ?? null, currency: verified?.currency ?? null, parityHold: parity }) } : {}) },
       })
       if (updated.count !== 1) return false
       // The "credit this invoice" task must not go on asking for what this credit note already covers.

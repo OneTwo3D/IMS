@@ -39,7 +39,7 @@ import { unstampedOrderIsScheme } from '@/lib/domain/sales/eu-vat-scheme-evidenc
 import { readPaidUnits } from '@/lib/domain/returns/case-paid-units'
 import { manualRefundStatusRefusal } from '@/lib/domain/sales/refund-status-rule'
 import { findPostedSalesInvoiceSync } from '@/lib/domain/accounting/cancel-order-invoice-sync'
-import { CANCELLED_ORDER_CREDIT_NOTES_OFF_REFUSAL, CANCELLED_ORDER_NO_INVOICE_REFUSAL, CANCELLED_ORDER_PARK_GONE_REFUSAL, findOrderUnfinishedCancelledRefund, overCreditRefusal, unfinishedRefundBlocksRecordingMessage, CANCELLED_ORDER_REFUND_REFUSAL, findUnfinishedCancelledRefund, settleCancelledInvoiceTask, unfinishedCancelledRefundMessage } from '@/lib/domain/sales/cancelled-order-refund'
+import { CANCELLED_ORDER_CREDIT_NOTES_OFF_REFUSAL, CANCELLED_ORDER_NO_INVOICE_REFUSAL, CANCELLED_ORDER_PARK_GONE_REFUSAL, findOrderUnfinishedCancelledRefund, overCreditRefusal, readParkedRefundGross, CANCELLED_ORDER_PARK_NO_AMOUNT_REFUSAL, unfinishedRefundBlocksRecordingMessage, CANCELLED_ORDER_REFUND_REFUSAL, findUnfinishedCancelledRefund, settleCancelledInvoiceTask, unfinishedCancelledRefundMessage } from '@/lib/domain/sales/cancelled-order-refund'
 import { priorRefundedTax } from '@/lib/domain/sales/refund-182-prior-tax'
 import { addMoney, currencyMinorUnits, multiplyMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { parseLateCostShares } from '@/lib/domain/accounting/group-b-late-cost-transit'
@@ -6031,12 +6031,15 @@ export async function createSalesOrderRefund(
       // The held refund, re-read under the order lock "Settled outside IMS" also takes: it may have been closed since the person opened it.
       const park = await tx.shoppingSyncLog.findFirst({
         where: { ...activeRefundParkWhere(), id: input.recordOnCancelledOrder!.parkId, status: 'QUARANTINED', entityId: input.orderId, externalId: String(input.externalRefundId) },
-        select: { id: true },
+        select: { id: true, payload: true },
       })
       if (!park) return { error: CANCELLED_ORDER_PARK_GONE_REFUSAL, quarantine: true as const, cancelledOrder: true as const } as const
       const unfinished = await findOrderUnfinishedCancelledRefund(tx, input.orderId, so)
       if (unfinished) return { error: unfinishedRefundBlocksRecordingMessage(unfinished), quarantine: true as const, cancelledOrder: true as const } as const
-      const overCredit = input.statedGrossForeign == null ? null : await overCreditRefusal(tx, input.orderId, Number(input.statedGrossForeign))
+      // What would be credited is read from the held refund itself: the action states a gross only while IMS posts the sales invoices.
+      const parkedGross = Math.abs(Number(readParkedRefundGross(park.payload) ?? Number.NaN))
+      if (!Number.isFinite(parkedGross)) return { error: CANCELLED_ORDER_PARK_NO_AMOUNT_REFUSAL, quarantine: true as const, cancelledOrder: true as const } as const
+      const overCredit = await overCreditRefusal(tx, input.orderId, parkedGross)
       if (overCredit) return { error: overCredit, quarantine: true as const, cancelledOrder: true as const } as const
     }
 

@@ -7,7 +7,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { findPostedSalesInvoiceSync, SALES_INVOICE_SYNC_TYPES } from '@/lib/domain/accounting/cancel-order-invoice-sync'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { VERIFIED_REVERSAL_SETTLEMENT_BASIS } from '@/lib/domain/accounting/sync-row-settlement'
-import { SETTLED_OUTSIDE_IMS_NOTE_PREFIX } from '@/lib/domain/sales/refund-cn-parity'
+import { isRefundParityHold, SETTLED_OUTSIDE_IMS_NOTE_PREFIX } from '@/lib/domain/sales/refund-cn-parity'
 import { activeRefundParkWhere } from '@/lib/domain/sales/refund-park-recovery'
 
 export const CANCELLED_ORDER_REFUND_REFUSAL = withLedgerCheck(
@@ -46,6 +46,9 @@ export function unfinishedCancelledRefundMessage(creditNoteNumber: string | null
 
 export const CANCELLED_ORDER_PARK_GONE_REFUSAL =
   'This refund is no longer held: it was retried, resolved or settled outside IMS in the meantime. Nothing was saved. Reload the page.'
+
+export const CANCELLED_ORDER_PARK_NO_AMOUNT_REFUSAL =
+  'This held refund carries no amount, so IMS cannot check what it would credit. Nothing was saved. Use Retry on this row first.'
 
 export function unfinishedRefundBlocksRecordingMessage(refund: { externalRefundId: number | null; creditNoteNumber: string | null }): string {
   const which = refund.externalRefundId != null ? `WooCommerce refund ${refund.externalRefundId}` : 'a refund'
@@ -103,24 +106,29 @@ export function readParkedRefundGross(payload: unknown): string | null {
 /** Where the park's payload keeps the number a settlement was verified against: a field, never read back out of the note, which holds a person's text. */
 const SETTLEMENT_PAYLOAD_KEY = '_imsSettledOutside'
 
-/** The park's payload with the settlement's verified credit note added: its number and its total as Xero stated it. */
-export function parkPayloadWithSettlement(payload: unknown, creditNoteNumber: string, creditNoteTotal: number | null): Prisma.InputJsonObject {
+/** The park's payload with what the settlement was verified against: the credit note as Xero stated it, and whether the hold was a parity one. */
+export function parkPayloadWithSettlement(
+  payload: unknown,
+  settlement: { creditNoteNumber: string; creditNoteTotal: number | null; status: string | null; currency: string | null; parityHold: boolean },
+): Prisma.InputJsonObject {
   const kept = payload != null && typeof payload === 'object' && !Array.isArray(payload) ? (payload as Prisma.InputJsonObject) : {}
-  return { ...kept, [SETTLEMENT_PAYLOAD_KEY]: { creditNoteNumber, creditNoteTotal } }
+  return { ...kept, [SETTLEMENT_PAYLOAD_KEY]: settlement }
 }
 
 /**
  * The order's held refunds that a person closed as settled outside IMS against a credit note. `creditNoteNumber` null: a settlement made before the
  * number was stored, known only from its note. `gross` null: IMS does not know the amount. `total`: the named credit note's, null where not stored.
+ * `posted`: false where the note named was not a posted credit note in the order's currency (only an order not yet cancelled lets one through), so it
+ * counts for nothing. `parityHold`: the refund's own amount need not be what the note credited (a fee repayment credits nothing).
  */
-async function readSettledRefunds(tx: Pick<Prisma.TransactionClient, 'shoppingSyncLog'>, orderId: string) {
+async function readSettledRefunds(tx: Pick<Prisma.TransactionClient, 'shoppingSyncLog'>, orderId: string, orderCurrency: string) {
   const rows = await tx.shoppingSyncLog.findMany({
     where: { ...activeRefundParkWhere(), status: 'SYNCED', entityId: orderId, errorMessage: { startsWith: SETTLED_OUTSIDE_IMS_NOTE_PREFIX } },
     select: { id: true, externalId: true, errorMessage: true, payload: true },
     orderBy: { syncedAt: 'asc' },
   })
   return rows.flatMap((row) => {
-    const stored = (row.payload as { [SETTLEMENT_PAYLOAD_KEY]?: { creditNoteNumber?: unknown; creditNoteTotal?: unknown } } | null)?.[SETTLEMENT_PAYLOAD_KEY]
+    const stored = (row.payload as { [SETTLEMENT_PAYLOAD_KEY]?: { creditNoteNumber?: unknown; creditNoteTotal?: unknown; status?: unknown; currency?: unknown; parityHold?: unknown } } | null)?.[SETTLEMENT_PAYLOAD_KEY]
     const creditNoteNumber = typeof stored?.creditNoteNumber === 'string' ? stored.creditNoteNumber : null
     const total = typeof stored?.creditNoteTotal === 'number' && Number.isFinite(stored.creditNoteTotal) ? Math.abs(stored.creditNoteTotal) : null
     const note = row.errorMessage ?? ''
@@ -128,7 +136,10 @@ async function readSettledRefunds(tx: Pick<Prisma.TransactionClient, 'shoppingSy
     if (creditNoteNumber === null && !note.includes('(settled with Xero credit note ')) return []
     const amount = readParkedRefundGross(row.payload)
     const gross = amount === null || !Number.isFinite(Number(amount)) ? null : Math.abs(Number(amount))
-    return [{ parkId: row.id, externalRefundId: row.externalId, creditNoteNumber, gross, total, note }]
+    const posted = stored === undefined || ((stored.status === 'AUTHORISED' || stored.status === 'PAID') && stored.currency === orderCurrency.toUpperCase())
+    // The hold's own text follows this marker in the note, after anything a person typed.
+    const parityHold = typeof stored?.parityHold === 'boolean' ? stored.parityHold : isRefundParityHold(note.slice(note.lastIndexOf('The hold it closed: ')))
+    return [{ parkId: row.id, externalRefundId: row.externalId, creditNoteNumber, gross, total: posted ? total : null, posted, parityHold, note }]
   })
 }
 
@@ -162,19 +173,23 @@ export async function readCancelledInvoiceCredit(tx: Prisma.TransactionClient, o
     if (!refund.creditNoteNumber || (await findUnfinishedCancelledRefund(tx, refund.id, order))) continue
     recorded.push({ creditNoteNumber: refund.creditNoteNumber, gross: grossOf(refund) })
   }
-  const settled = await readSettledRefunds(tx, orderId)
+  const settled = await readSettledRefunds(tx, orderId, order.currency)
   // EACH CREDIT NOTE COUNTS ONCE, however many refunds name it: at the total Xero stated, else at IMS's own figure for a note IMS raised, else (not
-  // stored) at the refunds settled with it. A settlement known only from its note cannot be grouped and counts by its refund.
+  // stored) at the refunds settled with it. A settlement known only from its note cannot be grouped and counts by its refund. A parity hold's own
+  // amount is never counted (it need not have been credited), nor is a note that was not posted: `left` is so never less than what is really left.
+  const creditedBy = (refund: (typeof settled)[number]) => (refund.parityHold || !refund.posted ? 0 : refund.gross ?? 0)
   const key = (number: string) => number.trim().toLowerCase()
   const numbers = new Set([...recorded, ...settled].flatMap((credit) => (credit.creditNoteNumber === null ? [] : [key(credit.creditNoteNumber)])))
   let unknown = settled.some((refund) => refund.creditNoteNumber === null)
-  let credited = settled.reduce((sum, refund) => sum + (refund.creditNoteNumber === null ? refund.gross ?? 0 : 0), 0)
+  let credited = settled.reduce((sum, refund) => sum + (refund.creditNoteNumber === null ? creditedBy(refund) : 0), 0)
   const amounts = new Map<string, number>()
   for (const number of numbers) {
     const own = recorded.filter((refund) => key(refund.creditNoteNumber) === number)
     const named = settled.filter((refund) => refund.creditNoteNumber !== null && key(refund.creditNoteNumber) === number)
     const stated = named.flatMap((refund) => (refund.total === null ? [] : [refund.total]))
-    const amount = stated.length > 0 ? Math.max(...stated) : (own.length > 0 ? own : named).reduce((sum, refund) => sum + (refund.gross ?? 0), 0)
+    const amount = stated.length > 0 ? Math.max(...stated)
+      : own.length > 0 ? own.reduce((sum, refund) => sum + refund.gross, 0)
+        : named.reduce((sum, refund) => sum + creditedBy(refund), 0)
     if (stated.length === 0 && own.length === 0) unknown = true
     amounts.set(number, amount)
     credited += amount
@@ -197,7 +212,8 @@ export async function readCancelledInvoiceCredit(tx: Prisma.TransactionClient, o
 export async function overCreditRefusal(tx: Prisma.TransactionClient, orderId: string, wouldCredit: number): Promise<string | null> {
   const credit = await readCancelledInvoiceCredit(tx, orderId)
   // Only where a refund was settled outside IMS: IMS's own refunds are held to the order by the refund ceilings. The margin is for rounding.
-  if (credit.settled.length === 0 || credit.unknown || wouldCredit <= credit.left + 0.015) return null
+  // Where a figure is unknown, `left` is the most that can be left: more than it is still refused, and what fits it is let through though not certain.
+  if (credit.settled.length === 0 || wouldCredit <= credit.left + 0.015) return null
   return withLedgerCheck(`Only ${credit.left.toFixed(2)} ${credit.currency} of this order's invoice is left to credit after the credit notes already raised or named, less than the ${wouldCredit.toFixed(2)} this refund would credit. Nothing was saved. If one of those credit notes already covers this refund, mark it as "Settled outside IMS" and name it.`)
 }
 
@@ -208,8 +224,10 @@ export function partlyCreditedTaskText(credit: Awaited<ReturnType<typeof readCan
       const number = refund.creditNoteNumber
       const amount = refund.gross === null ? 'an amount IMS does not know' : refund.gross.toFixed(2)
       // The note's own total where it is not the refund's amount, unless it is already listed above as IMS's note.
-      const whole = number !== null && !credit.recorded.some((own) => own.creditNoteNumber === number) && credit.amountOf(number).toFixed(2) !== amount
-        ? ` (a credit note of ${credit.amountOf(number).toFixed(2)}, counted once)` : ''
+      const own = number !== null && credit.recorded.some((recorded) => recorded.creditNoteNumber === number)
+      const whole = number === null || own ? ''
+        : !refund.posted ? ' (not a posted credit note in this order\'s currency when it was named, so it is not counted: check it)'
+          : credit.amountOf(number).toFixed(2) !== amount ? ` (a credit note of ${credit.amountOf(number).toFixed(2)}, counted once)` : ''
       return `WooCommerce refund ${refund.externalRefundId} of ${amount} was settled with ${number ?? 'the credit note named on its held row'}${whole}`
     }),
   ].join('; ')
@@ -269,9 +287,11 @@ export async function settledCreditNoteRefusal(
     return withLedgerCheck(`Credit note ${number} ${total == null ? 'has no total Xero would state' : `is for ${total.toFixed(2)}`}, less than the ${gross.toFixed(2)} refunded, so nothing was changed. Name a credit note that covers this refund.`)
   }
   const same = (other: string) => other.trim().toLowerCase() === number.trim().toLowerCase()
+  const own = credit.recorded.filter((refund) => same(refund.creditNoteNumber))
   const used: Array<number | null> = [
-    ...credit.recorded.filter((refund) => same(refund.creditNoteNumber)).map((refund) => refund.gross),
-    ...credit.settled.filter((refund) => refund.parkId !== input.parkId).flatMap((refund) => {
+    ...own.map((refund) => refund.gross),
+    // A parity hold settled with IMS's own note (a fee repayment names it) took nothing more of it.
+    ...credit.settled.filter((refund) => refund.parkId !== input.parkId && !(own.length > 0 && refund.parityHold)).flatMap((refund) => {
       if (refund.creditNoteNumber !== null) return same(refund.creditNoteNumber) ? [refund.gross] : []
       // Known only from the note: that it names this number is enough to say IMS does not know what is left of it.
       return refund.note.toLowerCase().includes(`credit note ${number.trim().toLowerCase()})`) ? [null] : []

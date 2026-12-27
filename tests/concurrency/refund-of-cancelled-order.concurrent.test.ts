@@ -1044,3 +1044,127 @@ test('a cancel after everything is already credited raises no task to credit the
     assert.equal(await w.db.activityLog.count({ where: { entityId: w.s.orderId, action: 'cancelled_with_posted_invoice' } }), 0)
   })
 })
+
+/** Runs `body` with IMS's Sales Invoices posting switched off, as it is while another tool raises the invoices: the action then sends no stated gross. */
+async function withSalesInvoicesOff(w: World, body: () => Promise<void>) {
+  const key = 'xero_sync_sales_invoice'
+  const previous = await w.db.setting.findUnique({ where: { key } })
+  try {
+    await w.db.setting.upsert({ where: { key }, create: { key, value: 'off' }, update: { value: 'off' } })
+    await body()
+  } finally {
+    if (previous) await w.db.setting.update({ where: { key }, data: { value: previous.value } })
+    else await w.db.setting.deleteMany({ where: { key } })
+  }
+}
+/** As a settlement made before the credit note was stored beside it: only its note names the number. */
+async function forgetStoredNote(w: World, parkId: string) {
+  const row = await w.db.shoppingSyncLog.findUniqueOrThrow({ where: { id: parkId }, select: { payload: true } })
+  const payload = { ...(row.payload as Record<string, unknown>) }
+  delete payload._imsSettledOutside
+  await w.db.shoppingSyncLog.update({ where: { id: parkId }, data: { payload: payload as never } })
+}
+
+test('with Sales Invoices posting off, Record manually still credits no more than the named credit notes leave', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    await withSalesInvoicesOff(w, async () => {
+      const a = await priced(w, PLAIN, 2)
+      const b = await priced(w, PLAIN, 2)
+      await w.cancelByShop()
+      await a.deliver()
+      await b.deliver()
+      namedCreditNote(w, 'CN-ALL', 40)
+      assert.equal((await settle((await rowOf(w, a)).id, 'CN-ALL')).success, true)
+      const refused = await record(w, b, (await rowOf(w, b)).id)
+      say(t, 'record', refused)
+      assert.equal(refused.success, false)
+      assert.match((refused as { error: string }).error, /Only 0\.00 GBP of this order's invoice is left to credit/)
+      assert.deepEqual(await creditedOnce(w), { refunds: 0, credited: 0 })
+    })
+  })
+})
+
+test('the writer refuses to record a held refund whose amount it cannot read, rather than skip the check', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    await w.cancelByShop()
+    await w.deliverShopRefund()
+    const park = await parkRow(w)
+    await w.db.shoppingSyncLog.update({ where: { id: park.id }, data: { payload: {} } })
+    const result = await w.s.rig.createSalesOrderRefund(w.db, {
+      orderId: w.s.orderId, lines: [{ lineId: w.s.lineId, productId: w.s.productId, description: 'sh', qty: 4, totalBase: 40, totalForeign: 40 }],
+      reason: 'by hand', creditNotePrefix: 'X-', externalRefundId: w.shopRefundId, recordOnCancelledOrder: { parkId: park.id },
+    })
+    say(t, 'result', result)
+    assert.equal(result.success, false)
+    assert.match((result as { error: string }).error, /carries no amount/)
+    assertNothingSaved(await w.measure(), 'nothing is saved')
+  })
+})
+
+for (const units of [3, 2]) {
+  test(`where a settled credit note's total is unknown, a refund of ${units} units ${units === 3 ? 'above what can be left is refused' : 'that fits what can be left is recorded'}`, { skip, timeout: 300_000 }, async (t) => {
+    await withOrder({ invoicePosted: true }, async (w) => {
+      const a = await priced(w, PLAIN, 2)
+      const b = await priced(w, PLAIN, units)
+      await w.cancelByShop()
+      await a.deliver()
+      await b.deliver()
+      namedCreditNote(w, 'CN-OLD', 20)
+      const first = (await rowOf(w, a)).id
+      assert.equal((await settle(first, 'CN-OLD')).success, true)
+      await forgetStoredNote(w, first)
+      const answer = await record(w, b, (await rowOf(w, b)).id)
+      say(t, 'record', answer)
+      assert.equal(answer.success, units === 2, JSON.stringify(answer))
+    })
+  })
+}
+
+test('a settled fee repayment whose credit note total is unknown does not count its own amount against the invoice', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const shop = await priced(w, PLAIN, 4)
+    await w.cancelByShop()
+    await shop.deliver()
+    const own = (await rowOf(w, shop)).id
+    const fee = await feeRepaymentPark(w, '25.00')
+    namedCreditNote(w, 'CN-FIRST', 5)
+    assert.equal((await settle(fee.id, 'CN-FIRST')).success, true)
+    await forgetStoredNote(w, fee.id)
+    const recorded = await record(w, shop, own)
+    say(t, 'record', recorded)
+    assert.equal(recorded.success, true, JSON.stringify(recorded))
+  })
+})
+
+test('a repayment settled with IMS\'s own credit note does not stop that note covering another refund', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const a = await priced(w, PLAIN, 2)
+    const b = await priced(w, PLAIN, 2)
+    await w.cancelByShop()
+    await a.deliver()
+    await b.deliver()
+    assert.equal((await record(w, a, (await rowOf(w, a)).id)).success, true)
+    const number = await creditNoteOf(w)
+    namedCreditNote(w, number, 40)
+    assert.equal((await settle((await feeRepaymentPark(w, '5.00')).id, number)).success, true)
+    const settled = await settle((await rowOf(w, b)).id, number)
+    say(t, 'settled', settled)
+    assert.equal(settled.success, true, JSON.stringify(settled))
+  })
+})
+
+for (const [what, facts] of [['a draft', { status: 'DRAFT' }], ['in another currency', { currency: 'EUR' }]] as const) {
+  test(`a repayment settled before the cancel with a credit note that is ${what} does not hide the invoice still to be credited`, { skip, timeout: 300_000 }, async (t) => {
+    await withOrder({ invoicePosted: true }, async (w) => {
+      const park = await feeRepaymentPark(w, '40.00')
+      namedCreditNote(w, 'CN-UNFIT', 40, facts)
+      assert.equal((await settle(park.id, 'CN-UNFIT')).success, true, 'an order that is not cancelled refuses nothing new')
+      await w.cancelByShop()
+      const [open] = await task(w)
+      say(t, 'task', open)
+      assert.equal(open?.status, 'OPEN')
+      assert.match(open!.queryText, /Still to credit: at most 40\.00 GBP including VAT/)
+      assert.match(open!.queryText, /not counted/)
+    })
+  })
+}
