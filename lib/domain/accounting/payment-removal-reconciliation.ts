@@ -144,7 +144,7 @@ export async function sumWcRefundsGrossSince(tx: Prisma.TransactionClient, order
 }
 
 /** A NET refund's gross, built per line; whatever cannot be placed is counted at its net (an understatement, so the hand-credit warning is the one that fires). */
-function netRefundAsGross(r: { totalForeign: DecimalInput; lines: Array<{ totalForeign: DecimalInput; chargedTaxForeign: DecimalInput | null; postedTaxRate?: DecimalInput | null; salesOrderLine: { totalForeign: DecimalInput; taxForeign: DecimalInput } | null }> }): Decimal {
+export function netRefundAsGross(r: { totalForeign: DecimalInput; lines: Array<{ totalForeign: DecimalInput; chargedTaxForeign: DecimalInput | null; postedTaxRate?: DecimalInput | null; salesOrderLine: { totalForeign: DecimalInput; taxForeign: DecimalInput } | null }> }): Decimal {
   const header = toDecimal(r.totalForeign)
   let linesNet = toDecimal(0)
   let tax = toDecimal(0)

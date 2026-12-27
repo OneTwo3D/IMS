@@ -158,6 +158,73 @@ test('with VAT a refund never pays back more than the customer paid', { skip }, 
   })
 })
 
+/**
+ * 50 was paid, 5 of it VAT; the second line carries none. `rest` is a case for 3 of that line, after `before` has put an earlier refund
+ * on the order: the warning of that case is what the check says of the two together.
+ */
+async function afterEarlier(before: (w: CaseRefundWorld, zeroRate: string) => Promise<void>) {
+  let warning: string | undefined
+  await withCaseRefunds({ ...two, discount: 50, vat: 0.2 }, async (w) => {
+    const zero = await w.db.taxRate.create({ data: { name: `zero ${randomUUID().slice(0, 8)}`, rate: 0, usedFor: 'SALES', accountingTaxType: `Z_${randomUUID().slice(0, 8)}`, active: true } })
+    try {
+      await w.db.salesOrderLine.update({ where: { id: w.lines[1]! }, data: { taxRateId: zero.id, taxForeign: 0, taxBase: 0 } })
+      await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { taxForeign: 5, taxBase: 5, totalForeign: 50, totalBase: 50 } })
+      await sent(w)
+      await before(w, zero.id)
+      const rest = await caseOf(w, [0, 0], [goodwill(3, w.lines[1]!)])
+      warning = (await preview(w, rest)).warning
+    } finally {
+      await w.db.taxRate.update({ where: { id: zero.id }, data: { active: false } })
+    }
+  })
+  return warning
+}
+
+/** A case refund of 40 net (48 with VAT) whose stored rates are lost, with the payment recorded or not. */
+const unpricedCaseRefund = (paidGross: number | null) => async (w: CaseRefundWorld) => {
+  const made = await w.request(await caseOf(w, [5, 0], [], 40), early)
+  await w.db.salesOrderRefundLine.updateMany({ where: { refundId: made.refundId }, data: { postedTaxRate: null } })
+  await w.db.salesOrderRefund.update({ where: { id: made.refundId }, data: { paidGrossForeign: paidGross } })
+}
+
+/** A refund made outside the cases: 40, on the taxed line. */
+const elsewhere = (data: Record<string, unknown> = {}, line: Record<string, unknown> = {}) => async (w: CaseRefundWorld) => {
+  await w.db.salesOrderRefund.create({ data: {
+    orderId: w.s.orderId, totalForeign: 40, totalBase: 40, totalsBasis: 'NET', ...data,
+    lines: { create: [{ salesOrderLineId: w.lines[0]!, description: 'elsewhere', qty: 0, unitPriceBase: 0, totalForeign: 40, totalBase: 40, ...line }] },
+  } })
+}
+
+test('the check with VAT counts an earlier case refund it cannot price at what was paid, never at nothing', { skip }, async () => {
+  assert.match(await afterEarlier(unpricedCaseRefund(48)) ?? '', /pay back 1\.00 more/)
+  assert.equal(await afterEarlier(unpricedCaseRefund(null)), undefined)
+})
+
+test('the check with VAT puts VAT on an earlier net refund without stored rates, and only where there was VAT', { skip }, async () => {
+  assert.match(await afterEarlier(elsewhere()) ?? '', /pay back 1\.00 more/)
+  // Already with VAT, stated by the shop, or reverse charged: taken as it stands.
+  assert.equal(await afterEarlier(elsewhere({ totalsBasis: 'GROSS' })), undefined)
+  assert.equal(await afterEarlier(elsewhere({ statedGrossForeign: 40 })), undefined)
+  assert.equal(await afterEarlier(elsewhere({}, { reverseCharge: true })), undefined)
+})
+
+test('the check with VAT compares at least the net where the VAT of the new refund cannot be worked out', { skip }, async () => {
+  const unknown = (paidGross: number) => async (w: CaseRefundWorld, zeroRate: string) => {
+    await unpricedCaseRefund(paidGross)(w)
+    await w.db.taxRate.update({ where: { id: zeroRate }, data: { accountingTaxType: null } })
+    await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { taxRateName: null } })
+  }
+  assert.match(await afterEarlier(unknown(48)) ?? '', /pay back 1\.00 more/)
+  assert.equal(await afterEarlier(unknown(47)), undefined)
+})
+
+test('the check with VAT lets an order be refunded unit by unit in full, half pennies and all', { skip }, async () => {
+  await withCaseRefunds({ ...five, vat: 0.175, discount: 0.09 }, async (w) => {
+    await sent(w)
+    for (let unit = 0; unit < 5; unit++) assert.ok(await paid(w, await caseOf(w, [1])) > 0)
+  })
+})
+
 test('the "Refund in WooCommerce" task asks for the figure the case page shows, also on half pennies', { skip }, async () => {
   await withCaseRefunds(five, async (w) => {
     await sent(w)
@@ -188,7 +255,7 @@ for (const [currency, fx] of [['GBP', 1], ['JPY', 190]] as const) {
       const detail = (await readReturnCaseDetail(w.db, id, context))!
       const listed = (await listReturnCasesOf(w.db, { orderId: w.s.orderId }, context)).rows[0]!
       const asked = Number((await preview(w, id)).grossForeign)
-      assert.equal(asked, currency === 'JPY' ? 9 : 9.46)
+      assert.equal(asked, currency === 'JPY' ? 10 : 9.46)
       assert.deepEqual([Number(detail.total), Number(detail.items[0]!.amount), Number(listed.amount)], [asked, asked, asked])
     })
   })

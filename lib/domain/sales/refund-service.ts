@@ -7108,6 +7108,7 @@ export async function createSalesOrderRefund(
     if (refundSource === 'MANUAL_UI' && so.shoppingLinks.some((link) => link.connector === SHOP_REFUND_CONNECTOR)
       && !(input.returnCaseRequest && createdRefundLines.reduce((sum, line) => sum + line.totalForeign, 0) === 0)) {
       await raiseShopRefundTask(tx, {
+        caseRefund: Boolean(input.returnCaseRequest),
         orderId: input.orderId,
         orderNumber: so.orderNumber ?? input.orderId,
         refundId: createdRefund.id,
