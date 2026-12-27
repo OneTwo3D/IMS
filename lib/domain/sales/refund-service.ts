@@ -5492,6 +5492,8 @@ export async function createSalesOrderRefund(
         // The destination, for the code an export's shipping and discount will be invoiced on (lib/tax/export-order-zero-rate.ts).
         shippingAddress: true,
         billingAddress: true,
+        // Which lines the webshop sold as gift cards: they are not goods lines of an export.
+        euVatRegimeBasis: true,
         shoppingLinks: { select: { connector: true, handLinked: true } },
         lines: {
           select: {

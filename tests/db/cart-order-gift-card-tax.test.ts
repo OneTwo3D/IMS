@@ -34,6 +34,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
   const { createRefund } = await import('@/app/actions/sales')
   const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
   const { predictedUntaxedTotal } = await import('@/lib/domain/accounting/eu-vat-treatment')
+  const { findSalesDocumentTaxTypeProblems } = await import('@/lib/domain/accounting/sales-document-tax-types')
   const { euCreditNoteSchemePostingRefusal, composeFinalBeforePost } = await import('@/lib/connectors/xero/scheme-posting-check')
 
   const [, de] = shop.made.rates
@@ -109,6 +110,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     ['domestic, before the invoice is posted', { country: 'GB' }, false],
     ['domestic', { country: 'GB' }, true],
     ['export', { country: 'US' }, true],
+    ['export, before the invoice is posted', { country: 'US' }, false],
     ['EU IOSS', { country: 'DE' }, true],
     ['EU business', { country: 'DE', ...business }, true],
     ['EU business, before the invoice is posted', { country: 'DE', ...business }, false],
@@ -122,6 +124,12 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
       assert.equal(predictedUntaxedTotal(payload as never)!.plus(payload._euVatTreatment ? 0 : order.taxForeign.toString()).toFixed(2), order.totalForeign.toFixed(2))
       const goodsType = payload.lines.find((l) => l.noTaxKind === undefined)!.taxType
       assert.ok(goodsType && goodsType !== 'NONE', 'the goods keep their code')
+      // Nothing of the invoice lacks a code, so the poster takes it.
+      assert.deepEqual(findSalesDocumentTaxTypeProblems(payload as never), [])
+      if (spec.country === 'US') {
+        assert.ok(Number(order.shippingForeign) > 0, 'there is shipping to code')
+        assert.deepEqual([goodsType, payload.shippingTaxType], ['ZERORATEDOUTPUT', 'ZERORATEDOUTPUT'])
+      }
       if (posted) await post(made)
 
       const cardOnly = await refund(made, [share(made.card, 1)], 'partial refund of the card')
@@ -140,17 +148,19 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
 
       const rest = await ordered(spec)
       if (posted) await post(rest)
-      // EXPORT: the shipping of an export order with a gift card has no posting code of its own to reverse (an open point of the invoice, apart from the
-      // card's), so its whole refund is of the lines.
-      const shipping = spec.country === 'US' ? 0 : Number(rest.order.shippingBase)
+      const shipping = Number(rest.order.shippingBase)
       const whole = await refund(rest, [
         ...rest.order.lines.map((line) => share(line, Number(line.qty))),
         ...(shipping > 0 ? [{ lineId: null, productId: null, description: 'Shipping refund', qty: 0, totalBase: shipping, totalForeign: Number(rest.order.shippingForeign), lineKind: 'shipping' as const }] : []),
       ], 'whole refund')
       onNoVat(whole, [50])
       const net = predictedUntaxedTotal(whole as never)!
-      const unrefunded = spec.country === 'US' ? rest.order.shippingForeign.toString() : '0'
-      assert.equal(net.plus(whole._euVatTreatment ? 0 : rest.order.taxForeign.toString()).plus(unrefunded).toFixed(2), rest.order.totalForeign.toFixed(2), 'the credit note totals the order')
+      assert.equal(net.plus(whole._euVatTreatment ? 0 : rest.order.taxForeign.toString()).toFixed(2), rest.order.totalForeign.toFixed(2), 'the credit note totals the order')
+      if (spec.country === 'US') {
+        assert.deepEqual(findSalesDocumentTaxTypeProblems(whole as never), [])
+        // The goods' line and the shipping's, and no other but the card's.
+        assert.deepEqual(whole.lines.filter((l) => l.noTaxKind === undefined).map((l) => l.taxType), ['ZERORATEDOUTPUT', 'ZERORATEDOUTPUT'])
+      }
     })
   }
 })

@@ -18,7 +18,7 @@ export async function readProposalGross(tx: Prisma.TransactionClient, proposal: 
   const order = await tx.salesOrder.findUniqueOrThrow({
     where: { id: proposal.orderId },
     select: {
-      accountingInvoiceId: true, taxForeign: true, taxRateName: true, taxRatePercent: true, shippingAddress: true, billingAddress: true,
+      accountingInvoiceId: true, taxForeign: true, taxRateName: true, taxRatePercent: true, shippingAddress: true, billingAddress: true, euVatRegimeBasis: true,
       lines: { select: { id: true, productId: true, taxRateId: true, taxForeign: true, totalForeign: true, taxRate: { select: { accountingTaxType: true, reverseCharge: true } } } },
     },
   })

@@ -1,4 +1,5 @@
 import { isStoredUntaxedFee } from '@/lib/domain/accounting/eu-vat-treatment'
+import { isStampedGiftCardLine } from '@/lib/domain/accounting/gift-card-lines'
 import { isNoTaxType } from '@/lib/domain/accounting/sales-document-tax-types'
 import { toIsoCountryCode } from '@/lib/countries'
 import { db } from '@/lib/db'
@@ -25,24 +26,25 @@ export async function salesOrderDestinationCountry(shippingAddress: unknown, bil
   return (toIsoCountryCode(raw) ?? raw)?.toLowerCase() || null
 }
 
-type ExportOrderLine = { productId?: string | null; taxRateId?: string | null; taxForeign?: unknown }
+type ExportOrderLine = { productId: string | null; taxRateId?: string | null; taxForeign?: unknown }
 
 /**
  * THE RATE SHIPPING AND THE ORDER DISCOUNT OF AN EXPORT ORDER TAKE when the order has no VAT of its own to give them (lib/tax/export-shipping-zero-rate.ts). The sales invoice and a refund raised before it has posted both ask here,
  * so they carry the same code. Null (they keep the order default's code, as before) unless ALL of:
  *  - the order has no VAT rate above 0%, and its default rate has no code, or "No VAT";
- *  - there is at least one goods line and every goods line is on zero-rated output. A stored no-tax fee is not a goods line. So an order of only EXEMPT, gift-card or no-tax lines, or with no lines, is left
- *    alone: nothing on it says its shipping is zero-rated rather than exempt, and the invoice asks the operator for an order VAT rate;
+ *  - there is at least one goods line and every goods line is on zero-rated output. A stored no-tax fee is not a goods line, and neither is a gift card by the order's stamp (`euVatRegimeBasis`, which only a
+ *    webshop order has; on any other order every line is judged). So an order of only EXEMPT, gift-card or no-tax lines, or with no lines, is left alone: nothing on it says its shipping is zero-rated rather
+ *    than exempt, and the invoice asks the operator for an order VAT rate;
  *  - the destination takes the export zero rate and has no sales rate of its own above 0%.
  */
 export async function loadExportOrderZeroRate<L extends ExportOrderLine>(
   client: Pick<typeof db, 'organisation' | 'taxRate'>,
-  order: { shippingAddress: unknown; billingAddress: unknown; taxRatePercent: unknown; lines: ReadonlyArray<L> },
+  order: { shippingAddress: unknown; billingAddress: unknown; taxRatePercent: unknown; euVatRegimeBasis: unknown; lines: ReadonlyArray<L> },
   codes: { orderDefaultTaxType: string | null; lineTaxType: (line: L) => string | null | undefined },
 ): Promise<{ id: string; accountingTaxType: string | null } | null> {
   if (Number(order.taxRatePercent ?? 0) !== 0) return null
   if (codes.orderDefaultTaxType?.trim() && !isNoTaxType(codes.orderDefaultTaxType)) return null
-  const goods = order.lines.filter((line) => !isStoredUntaxedFee(line))
+  const goods = order.lines.filter((line) => !isStoredUntaxedFee(line) && !isStampedGiftCardLine(order.euVatRegimeBasis, line))
   if (goods.length === 0 || !goods.every((line) => Number(line.taxForeign ?? 0) === 0 && codes.lineTaxType(line) === EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE)) return null
   const destination = await salesOrderDestinationCountry(order.shippingAddress, order.billingAddress, client)
   if (!destination || !takesExportZeroRate(destination)) return null
