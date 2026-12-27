@@ -5,6 +5,7 @@ import { Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { buildSalesInvoiceAgain } from '@/app/actions/accounting-sync'
+import { buildAgainMessage } from '@/lib/domain/sales/invoice-rebuild-message'
 
 /**
  * "Build again" beside Retry on a failed sales invoice row, shown only for a row the server marked as buildable. Retry re-sends the stored invoice; this replaces it
@@ -17,8 +18,7 @@ export function BuildInvoiceAgainControl({ syncLogId, attemptRevision, onDone }:
   async function handleBuild() {
     setBuilding(true)
     try {
-      const result = await buildSalesInvoiceAgain(syncLogId, attemptRevision)
-      onDone(result.success ? `Invoice ${result.invoiceNumber ?? ''} was built again and is queued to be sent.` : result.error ?? 'The invoice was not built again.')
+      onDone(await buildAgainMessage(() => buildSalesInvoiceAgain(syncLogId, attemptRevision)))
     } finally {
       setBuilding(false)
       setOpen(false)

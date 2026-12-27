@@ -162,8 +162,9 @@ test('a setting an invoice was refused for is named to staff, and none hides beh
     ['invoice_shipping_account_missing', /shipping account.*Integrations, Xero, Accounts/],
     ['invoice_discount_account_missing', /discount account.*Integrations, Xero, Accounts/],
     ['invoice_reverse_charge_type_missing', /reverse-charge sales tax type.*Integrations, Xero, Accounts/],
-    ['invoice_rate_scheme_incomplete', /scheme posting type.*Settings, Accounting, Tax/],
-    ['invoice_connector_unsupported', /Xero.*Integrations/],
+    // No screen has a field for the scheme posting type, and the rate form offers no IOSS or VOEC category: the EU VAT rate set-up command writes both.
+    ['invoice_rate_scheme_incomplete', /scheme posting type.*No screen sets these.*administrator.*npm run eu-vat:seed/],
+    ['invoice_connector_unsupported', /Xero.*under Settings, System, Plugins/],
     ['invoice_fee_taxed_outside_scheme', /fee carries VAT/],
   ]
   for (const [code, pattern] of named) assert.match(staffSentence(flagged(code)), pattern, code)

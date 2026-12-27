@@ -243,6 +243,42 @@ test('build a webshop invoice again', { skip }, async (t) => {
     assert.deepEqual((await invoices(orderId)).map((r) => r.status), ['PENDING'])
   })
 
+  await t.test('a retired tax code, or a pending deletion, refuses with a sentence and changes nothing', async () => {
+    await feeAccountSetting('232')
+    const { orderId, row: queued } = await ordered()
+    await db.accountingSyncLog.update({ where: { id: queued.id }, data: { status: 'FAILED', attemptRevision: 1 } })
+    const failed = { id: queued.id, attemptRevision: 1 }
+    const before = await snapshot(orderId)
+
+    // A re-key cleared the rate the invoice binds its discount code to, and it has no live tax code now (the guard's "missing tax code").
+    const rateId = (queued.payload as { discountTaxRateId?: string }).discountTaxRateId!
+    const rate = await db.taxRate.findUniqueOrThrow({ where: { id: rateId }, select: { accountingTaxType: true } })
+    const key = 'tax_rekey_cleared_rates'
+    await db.setting.create({ data: { key, value: JSON.stringify({ [rateId]: { at: new Date().toISOString() } }) } })
+    await db.taxRate.update({ where: { id: rateId }, data: { accountingTaxType: 'TAXNOTLIVE' } })
+    try {
+      const refused = await press(failed)
+      assert.equal(refused.success, false)
+      assert.match(refused.error!, /was not built again.*tax code.*Integrations, Xero, Tax/)
+      assert.deepEqual(await snapshot(orderId), before)
+    } finally {
+      await db.setting.delete({ where: { key } })
+      await db.taxRate.update({ where: { id: rateId }, data: { accountingTaxType: rate.accountingTaxType } })
+    }
+
+    const deletion = await db.accountingDocumentDeletion.create({
+      data: { kind: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: orderId, documentId: orderId, externalDocumentId: `xi-del-${orderId}`, originalNumber: 'INV-GONE', releasedNumber: 'INV-GONE-D' },
+    })
+    try {
+      const refused = await press(failed)
+      assert.equal(refused.success, false)
+      assert.match(refused.error!, /INV-GONE is being deleted/)
+      assert.deepEqual(await snapshot(orderId), before)
+    } finally {
+      await db.accountingDocumentDeletion.delete({ where: { id: deletion.id } })
+    }
+  })
+
   await t.test('with sales invoice posting switched off nothing is changed', async () => {
     const { orderId } = await ordered()
     await db.setting.update({ where: { key: 'xero_sync_sales_invoice' }, data: { value: 'off' } })

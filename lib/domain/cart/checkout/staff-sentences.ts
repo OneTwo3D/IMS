@@ -93,11 +93,11 @@ export const STAFF_SENTENCES: Record<CheckoutCode, Sentence> = {
     retry: true,
   },
   invoice_rate_scheme_incomplete: {
-    text: 'The order could not be made: the VAT rate for this country has only one of the IOSS or VOEC category and the scheme posting type. Set both on the rate (under Settings, Accounting, Tax), then try again.',
+    text: 'The order could not be made: the EU VAT set-up of the rate for this country is incomplete (it has only one of the IOSS or VOEC category and the scheme posting type). No screen sets these. Ask an administrator to apply the EU VAT rate set-up again (the command npm run eu-vat:seed), then try again.',
     retry: true,
   },
   invoice_connector_unsupported: {
-    text: 'The order could not be made: the invoice of this sale can only be posted to Xero, and another accounting connector is in use. Switch to Xero under Integrations, then try again.',
+    text: 'The order could not be made: the invoice of this sale can only be posted to Xero, and another accounting connector is in use. Switch to Xero under Settings, System, Plugins, then try again.',
     retry: true,
   },
   invoice_fee_taxed_outside_scheme: {
