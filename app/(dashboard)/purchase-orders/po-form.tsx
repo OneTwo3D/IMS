@@ -21,6 +21,7 @@ import { previewPoLineMargins, type PoMarginPreview } from '@/app/actions/purcha
 import { updateProductListPrice } from '@/app/actions/product-list-price'
 import { poFormLineFloorQty } from '@/lib/domain/purchasing/po-form-line-floor'
 import { parseDiscountInput as parseDiscount } from '@/lib/domain/purchasing/parse-discount'
+import { savedDiscountText, storedDiscountField, type OpenedDiscount } from '@/lib/domain/sales/discount-text'
 import { MARGIN_BLOCK_ERROR_PREFIX, marginBlockMessageForDisplay } from '@/lib/domain/purchasing/margin-threshold-constants'
 import type { PickerProduct } from '@/app/actions/product-picker'
 import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
@@ -102,6 +103,8 @@ type LineItem = {
   purchaseUnitId: string // '' = stock units
   unitCostForeign: number // cost per purchase unit
   discount: string // user-entered discount, e.g. "5%" or "2.50"
+  /** An edit: what the discount field was filled with, and the stored text behind it. */
+  openedDiscount?: OpenedDiscount
   /** Optional per-line delivery date (YYYY-MM-DD). '' = inherit the order's Expected Delivery. */
   expectedDelivery: string
   /** Internal per-line remark; '' = none. Never sent to the supplier. */
@@ -323,6 +326,8 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
       const displayUnitCost = purchaseUnitId ? preUnitCost * puFactor : preUnitCost
       const product = lineProducts.find((p) => p.id === l.productId)
       const floorQty = poFormLineFloorQty(l)
+      // A CSV import can leave a discount amount with no text, or with free text: the field then takes the amount, or saving would drop the discount.
+      const discount = storedDiscountField({ text: l.discountStr, amount: l.discountAmount, base: displayQty * displayUnitCost, keepPercentage: true })
       return {
         key: makeKey(),
         poLineId: l.id,
@@ -334,7 +339,8 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
         qty: displayQty,
         purchaseUnitId,
         unitCostForeign: Math.round(displayUnitCost * 10000) / 10000,
-        discount: l.discountStr ?? '',
+        discount,
+        openedDiscount: { field: discount, text: l.discountStr },
         expectedDelivery: l.expectedDelivery ? l.expectedDelivery.slice(0, 10) : '',
         notes: l.notes ?? '',
         productCategory: (product?.taxCategory ?? 'STANDARD') as TaxCategory,
@@ -760,7 +766,7 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
             ? l.unitCostForeign / (unitMap[l.purchaseUnitId]?.conversionFactor ?? 1)
             : l.unitCostForeign,
           sortOrder: i,
-          discountStr: l.discount || undefined,
+          discountStr: savedDiscountText(l.discount, l.openedDiscount),
           expectedDelivery: l.expectedDelivery || null,
           notes: l.notes.trim() || null,
           discountAmount: discAmount > 0 ? discAmount : undefined,
