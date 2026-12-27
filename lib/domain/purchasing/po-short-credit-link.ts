@@ -84,6 +84,19 @@ export function shortCreditMismatch(amount: Decimal, pieces: readonly ShortPiece
       : 'Undo the closing, then close part of the units as supplier refund and part as written off, or record this credit note for something else.')
 }
 
+/**
+ * One credit amount cannot mirror two VAT treatments, and posting would refuse it: units of different lines booked on different tax codes
+ * take a note each. Reverse charge is posted line by line, so it is not refused; nor is a line that stores no code.
+ */
+export function assertOneCreditTreatment(pieces: readonly ShortPieceRow[]): void {
+  if (new Set(pieces.map((piece) => piece.closing.poLineId)).size < 2) return
+  const lines = pieces.flatMap((piece) => piece.purchaseInvoice!.lines.filter((line) => line.poLineId === piece.closing.poLineId))
+  if (lines.some((line) => line.taxReverseCharge || !line.taxType?.trim())) return
+  if (new Set(lines.map((line) => line.taxType!.trim().toUpperCase())).size > 1) {
+    throw new PoShortClosingRefusal('These closed units are billed at different VAT rates or tax codes, so one credit note cannot cover them. Nothing was saved. Enter one credit note per VAT rate, ticking only the units at that rate.')
+  }
+}
+
 /** Deletes the drafts IMS made for these pieces (the person's note takes their place). A draft already on its way to accounting refuses. */
 export async function deleteReplacedDrafts(tx: Client, pieces: readonly ShortPieceRow[]): Promise<void> {
   const ids = [...new Set(pieces.flatMap((p) => (p.creditNoteId && !p.creditNoteByHand ? [p.creditNoteId] : [])))]
@@ -154,6 +167,8 @@ export async function linkExistingCreditNote(
   }
   const mismatch = shortCreditMismatch(toDecimal(note.amountForeign), pieces, input.whileClosing)
   if (mismatch) throw new PoShortClosingRefusal(mismatch)
+  // A note already posted has nothing left to be refused at.
+  if (note.status !== 'POSTED') assertOneCreditTreatment(pieces)
   await deleteReplacedDrafts(tx, pieces)
   await pointPiecesAtNote(tx, note.id, pieces)
   if (note.status !== 'POSTED') return null

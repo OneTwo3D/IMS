@@ -15,7 +15,7 @@ const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
 test('closing missing units: mixed VAT, discarded notes, holds and wording', { skip }, async (t) => {
   const f = await shortClosingFixtures()
   const { db } = f
-  t.after(async () => { f.actAs('ADMIN'); await db.poShortCreditRequest.deleteMany({ where: { createdById: f.userId } }); await f.cleanup() })
+  t.after(async () => { f.actAs('ADMIN'); await db.poShortCreditRequest.deleteMany({ where: { createdById: f.userId } }); await f.cleanup(); await db.taxRate.deleteMany({ where: { id: { in: rates } } }).catch(() => {}) })
   const actions = await import('../../app/actions/po-short-closing.ts')
 
   const today = () => new Date().toISOString().slice(0, 10)
@@ -232,6 +232,125 @@ test('closing missing units: mixed VAT, discarded notes, holds and wording', { s
     const asked = await record(po, billId, 10)
     assert.match(asked.error!, /leave only GBP 10\.00 of the GBP 20\.00/)
     assert.doesNotMatch(asked.error!, /waiting for the supplier's refund/)
+  })
+
+  const rates: string[] = []
+  const taxRate = async (rate: number, accountingTaxType: string, reverseCharge = false) => {
+    const row = await db.taxRate.create({ data: { name: `short-${randomUUID().slice(0, 8)}`, rate, usedFor: 'PURCHASE', accountingTaxType, countryCode: 'GB', reverseCharge } })
+    rates.push(row.id)
+    return row
+  }
+  type Rate = Awaited<ReturnType<typeof taxRate>>
+  /** One bill over an order line per entry of `goods` (10 at 10.00 each, 8 and 5 arrived), and carriage where given; each line booked on its rate. */
+  async function billOn(goods: Rate[], carriage?: Rate) {
+    const po = await f.mkOrder({ vat: 0.2, lines: goods.map(() => ({ qty: 10, unit: 10 })) })
+    const freight = carriage ? await db.freightCostLine.create({ data: { poId: po.id, description: 'carriage', amountForeign: 50, amountBase: 50, vatable: false } }) : null
+    for (const [index, line] of po.lines.entries()) await f.receive(po, index === 0 ? 8 : 5, line.lineId)
+    const result = await f.orders.createInvoice(po.id, {
+      invoiceDate: today(), invoiceNumber: `INV-${randomUUID().slice(0, 8)}`,
+      lines: [
+        ...po.lines.map((line) => ({ kind: 'product' as const, poLineId: line.lineId, qtyBilled: 10, unitCostForeign: 10 })),
+        ...(freight ? [{ kind: 'cost' as const, costLineId: freight.id, description: 'carriage', amountForeign: 50 }] : []),
+      ],
+    })
+    assert.equal(result.success, true, result.error)
+    const bill = await db.purchaseInvoice.findFirstOrThrow({ where: { poId: po.id }, include: { lines: true } })
+    let tax = 0
+    for (const line of bill.lines) {
+      const at = po.lines.findIndex((l) => l.lineId === line.poLineId)
+      const rate = at >= 0 ? goods[at]! : carriage!
+      tax += Number(line.totalForeign) * Number(rate.rate)
+      await db.purchaseInvoiceLine.update({ where: { id: line.id }, data: { taxRateId: rate.id, taxRateValue: rate.rate, taxType: rate.accountingTaxType, taxReverseCharge: rate.reverseCharge } })
+    }
+    await db.purchaseInvoice.update({ where: { id: bill.id }, data: { taxForeign: tax, totalForeign: Number(bill.subtotalForeign) + tax } })
+    return { po, billId: bill.id }
+  }
+  /** Closes 2 units of the first line and 5 of the second; the ids of their pieces, IMS's drafts left as they are. */
+  async function closeBoth(po: ShortOrder) {
+    for (const [index, line] of po.lines.entries()) await f.close(po, { qty: index === 0 ? 2 : 5, resolution: 'SUPPLIER_REFUND', lineId: line.lineId })
+    return (await piecesOf(po)).map((piece) => piece.id)
+  }
+  const sent = async (noteId: string) => {
+    const log = await db.accountingSyncLog.findFirstOrThrow({ where: { referenceType: 'SupplierCreditNote', referenceId: noteId } })
+    const payload = log.payload as any
+    return { lines: payload.lines.map((line: any) => [line.taxType, line.unitAmount]).sort(), allocate: payload.allocateAmount }
+  }
+  const transitOf = async (noteId: string) => Number((await db.transitSubledgerMovement.findFirstOrThrow({ where: { idempotencyKey: `supplier-credit-note:${noteId}` } })).baseDelta)
+
+  await t.test('one note over reverse-charge and standard-rated units splits as the units are', async () => {
+    const { po, billId } = await billOn([await taxRate(0.2, 'REVERSECHARGES', true), await taxRate(0.2, 'INPUT2')])
+    const pieceIds = await closeBoth(po)
+    const note = await record(po, billId, 80, { pieceIds })
+    assert.equal(note.success, true, note.error)
+    await db.purchaseInvoice.update({ where: { id: billId }, data: { accountingInvoiceId: `xero-${randomUUID()}`, accountingInvoiceConnector: 'xero' } })
+    await f.post(note.id!)
+    assert.deepEqual((await sent(note.id!)).lines, [['INPUT2', 50], ['REVERSECHARGES', 20]])
+    assert.equal((await sent(note.id!)).allocate, 80)
+    assert.equal(await transitOf(note.id!), -70)
+    assert.equal(await refundNet(po), 70)
+  })
+
+  await t.test('reverse-charge goods with carriage without VAT: the credit is all reverse charge', async () => {
+    const { po } = await billOn([await taxRate(0.2, 'REVERSECHARGES', true)], await taxRate(0, 'NONE'))
+    await refund(po)
+    const [draft] = await notesOf(po)
+    assert.equal(Number(draft!.amountForeign), 20)
+    await f.post(draft!.id)
+    assert.deepEqual((await sent(draft!.id)).lines, [['REVERSECHARGES', 20]])
+    assert.equal(await transitOf(draft!.id), -20)
+  })
+
+  await t.test('zero-rated goods with carriage on the no-VAT code: the draft posts on the goods code', async () => {
+    const { po } = await billOn([await taxRate(0, 'ZERORATEDINPUT')], await taxRate(0, 'NONE'))
+    await refund(po)
+    const [draft] = await notesOf(po)
+    assert.equal(Number(draft!.amountForeign), 20)
+    await f.post(draft!.id)
+    assert.deepEqual((await sent(draft!.id)).lines, [['ZERORATEDINPUT', 20]])
+    assert.equal(await transitOf(draft!.id), -20)
+  })
+
+  await t.test('one note over units at two VAT rates is refused when it is linked, and one per rate posts', async () => {
+    const { po, billId } = await billOn([await taxRate(0.2, 'INPUT2'), await taxRate(0.05, 'RRINPUT')])
+    const pieceIds = await closeBoth(po)
+    const drafts = (await notesOf(po)).map((n) => n.id)
+    const together = await record(po, billId, 76.5, { pieceIds })
+    assert.equal(together.success, false, JSON.stringify(together))
+    assert.match(together.error!, /one credit note per VAT rate/)
+    assert.deepEqual((await notesOf(po)).map((n) => n.id), drafts, 'nothing saved, IMS drafts kept')
+    const loose = await record(po, billId, 76.5, { notForClosedUnits: true })
+    assert.equal(loose.success, true, loose.error)
+    const linked = await actions.linkOrDraftPoShortCredit({ requestId: randomUUID(), poId: po.id, billId, pieceIds, creditNoteId: loose.id! })
+    assert.equal(linked.success, false, JSON.stringify(linked))
+    assert.match(linked.success ? '' : linked.error, /one credit note per VAT rate/)
+    assert.equal((await f.orders.discardSupplierCreditNote(po.id, loose.id!)).success, true)
+    const lineOf = new Map((await db.purchaseOrderLineShortClosingBill.findMany({ where: { id: { in: pieceIds } }, select: { id: true, closing: { select: { poLineId: true } } } })).map((p) => [p.closing.poLineId, p.id]))
+    for (const [index, amount] of [24, 52.5].entries()) {
+      const note = await record(po, billId, amount, { pieceIds: [lineOf.get(po.lines[index]!.lineId)!] })
+      assert.equal(note.success, true, note.error)
+      await f.post(note.id!)
+    }
+  })
+
+  await t.test('a repeat of "draft now" after the undo deleted the draft says the note is gone', async () => {
+    const { po, billId } = await plain()
+    await refund(po)
+    const [piece] = await piecesOf(po)
+    // Back to waiting with no note: a hand note takes the draft's place and is discarded.
+    const hand = await record(po, billId, 20, { pieceIds: [piece!.id] })
+    assert.equal(hand.success, true, hand.error)
+    assert.equal((await f.orders.discardSupplierCreditNote(po.id, hand.id!)).success, true)
+    const requestId = randomUUID()
+    const draftNow = () => actions.linkOrDraftPoShortCredit({ requestId, poId: po.id, billId, pieceIds: [piece!.id], creditNoteId: null })
+    const made = await draftNow()
+    assert.equal(made.success, true, JSON.stringify(made))
+    assert.equal((await draftNow()).success, true, 'a repeat while the draft is there is still a success')
+    const closing = await db.purchaseOrderLineShortClosing.findFirstOrThrow({ where: { poLineId: po.lineId } })
+    await f.undo(closing.id)
+    const again = await draftNow()
+    assert.equal(again.success, false, JSON.stringify(again))
+    assert.match(again.success ? '' : again.error, /has since been discarded/)
+    assert.equal((await notesOf(po)).length, 0)
   })
 
   await t.test('a confirmation that did not arrive whole says nothing was saved', async () => {

@@ -868,6 +868,14 @@ export async function linkOrDraftShortCredit(input: LinkOrDraftShortCreditInput)
       if (saved.creditNoteId && await tx.supplierCreditNote.count({ where: { id: saved.creditNoteId } }) === 0) {
         throw new PoShortClosingRefusal(DISCARDED_NOTE_REPEAT, 409)
       }
+      // "Draft now" stores no note id: its drafts are those its pieces still name (an undo deletes them, a hand note replaces them).
+      if (!input.creditNoteId) {
+        const ids = [...new Set(input.pieceIds)]
+        const drafted = await tx.purchaseOrderLineShortClosingBill.count({
+          where: { id: { in: ids }, creditNoteId: { not: null }, creditNoteByHand: false, closing: { undoneAt: null } },
+        })
+        if (drafted < ids.length) throw new PoShortClosingRefusal(DISCARDED_NOTE_REPEAT, 409)
+      }
       const again = saved.creditNoteId ? await postedNoteTransitWarning(tx, saved.creditNoteId) : null
       return { replayed: true, drafts: [], warnings: again ? [again] : [], po: null }
     }

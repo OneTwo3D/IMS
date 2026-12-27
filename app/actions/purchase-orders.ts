@@ -93,7 +93,7 @@ import {
 import { getBaseCurrencyCode, resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { cancelPurchaseOrderAction } from '@/lib/domain/purchasing/cancel-purchase-order-action'
 import { resolvePurchaseOrderFxRateToBase } from '@/lib/domain/purchasing/purchase-order-fx'
-import { validateRecordSupplierCreditNote, buildSupplierCreditNoteSyncPayload, resolveSupplierCreditNoteTaxType, resolveSupplierCreditNoteTransitBase, SUPPLIER_CREDIT_NOTE_MIXED_VAT_MESSAGE, SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE, SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_INEXACT_MESSAGE, SupplierCreditNoteEnqueueDeclined, SupplierCreditNoteChangedWhilePosting, supplierCreditDraftRemedy, planReverseChargeSupplierCredit, billNetPayable } from '@/lib/domain/purchasing/supplier-credit-note'
+import { validateRecordSupplierCreditNote, buildSupplierCreditNoteSyncPayload, resolveSupplierCreditNoteTaxType, resolveSupplierCreditNoteTransitBase, SUPPLIER_CREDIT_NOTE_MIXED_VAT_MESSAGE, SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE, SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_INEXACT_MESSAGE, SupplierCreditNoteEnqueueDeclined, SupplierCreditNoteChangedWhilePosting, supplierCreditDraftRemedy, planReverseChargeSupplierCredit, billNetPayable, creditedPortionLines } from '@/lib/domain/purchasing/supplier-credit-note'
 import { CREDIT_CAP_BILL_SELECT, PurchaseBillBelowPostedCreditError, exceedsCreditRoom, postedSupplierCreditForeign, supplierCreditCeilingForeign } from '@/lib/domain/purchasing/supplier-credit-cap'
 import { recordTransitSubledgerMovement } from '@/lib/domain/accounting/transit-subledger-movement'
 import { receiptJournalAmount } from '@/lib/domain/accounting/receipt-journal-amount'
@@ -191,11 +191,11 @@ import {
 import { linkedFreightOrderIds, receiveCompletedFreightForGoodsOrders, receiveCompletedFreightOrders } from '@/lib/domain/purchasing/linked-freight-receipt'
 import { creditedUnitsOfLine, orderCreditUnits, parseReturnedUnits } from '@/lib/domain/purchasing/credited-units'
 import { inFreshTransaction, lockOrderAndLinkedFreight } from '@/lib/domain/purchasing/po-line-short-closing'
-import { deleteReplacedDrafts, pointPiecesAtNote, readLinkablePieces, shortCreditMismatch } from '@/lib/domain/purchasing/po-short-credit-link'
+import { assertOneCreditTreatment, deleteReplacedDrafts, pointPiecesAtNote, readLinkablePieces, shortCreditMismatch } from '@/lib/domain/purchasing/po-short-credit-link'
 import { PoShortClosingRefusal } from '@/lib/domain/purchasing/po-short-closing-refusal'
 import { DISCARDED_NOTE_REPEAT } from '@/lib/domain/purchasing/po-short-closing-refusal'
 import { RequestIdClaimedError } from '@/lib/domain/inventory/request-claim'
-import { closedUnitsCreditQuestion, closedUnitsHint, isDraftedByClosing, isShortClosingCredit, shortCreditNetBase, shortClosingBillRefusal, shortCreditAllocation, shortCreditNetShares, shortPiecesFingerprint, SHORT_CLOSING_CREDIT_SELECT, SHORT_CREDIT_PIECES } from '@/lib/domain/purchasing/short-closing-credit'
+import { closedUnitsCreditQuestion, closedUnitsHint, isDraftedByClosing, isShortClosingCredit, shortCreditNetBase, shortCreditLineNets, shortClosingBillRefusal, shortCreditAllocation, shortCreditNetShares, shortPiecesFingerprint, SHORT_CLOSING_CREDIT_SELECT, SHORT_CREDIT_PIECES } from '@/lib/domain/purchasing/short-closing-credit'
 import { describeFlooredLandedCredit, type FlooredLandedCreditEntry } from '@/lib/domain/purchasing/landed-cost-floor-text'
 import { logFlooredLandedCredit } from '@/lib/domain/purchasing/landed-cost-floor-activity'
 import type { CancelPurchaseOrderResult } from '@/lib/domain/purchasing/cancellation-service'
@@ -6069,6 +6069,7 @@ export async function recordSupplierFreightCreditNote(input: {
           pieces = await readLinkablePieces(tx, { poId: po.id, billId: selectedInvoice.id, pieceIds })
           const mismatch = shortCreditMismatch(toDecimal(input.amountForeign), pieces)
           if (mismatch) return { refusal: mismatch }
+          assertOneCreditTreatment(pieces)
           await deleteReplacedDrafts(tx, pieces)
         }
         const refusal = await recordingRefusal(tx, { ...selectedInvoice, ...lockedBill })
@@ -6213,18 +6214,20 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
     })
     const legacyTreatmentsAmbiguous = anyLegacyLine
       && !legacyTreatmentsReproduceBillTax({ treatments: billTreatments, billTaxForeign: cn.purchaseInvoice?.taxForeign ?? 0, currency: cn.currency })
-    // A credit for closed missing units on a bill with more than one rate reverses THE UNITS' OWN bill lines, so only those decide its tax
-    // treatment and its net. `creditLineIndexes` are the bill lines it is taken from: every line for any other credit.
+    // A credit for closed missing units on a bill with more than one tax treatment reverses THE UNITS' OWN bill lines, so only those decide its
+    // tax treatment and its net (where their VAT is stored; otherwise as for any credit). `creditLineIndexes` are the bill lines it is taken from: every line for any other credit.
     const forClosedUnits = isShortClosingCredit(cn)
     const closedUnitPieces = cn.shortClosingBills.map((piece) => ({ poLineId: piece.closing.poLineId, netForeign: piece.netForeign }))
-    const closedUnitsOwnRate = forClosedUnits && cn.purchaseInvoice
-      && shortCreditNetBase(cn.purchaseInvoice, closedUnitPieces, toDecimal(cn.amountForeign), cn.currency) !== null
-    const creditLineIndexes = billTreatments.map((_, i) => i)
-      .filter((i) => !closedUnitsOwnRate || closedUnitPieces.some((piece) => piece.poLineId === billLinesBooked[i]?.poLineId))
+    const closedUnitLineIndexes = billTreatments.map((_, i) => i)
+      .filter((i) => closedUnitPieces.some((piece) => piece.poLineId === billLinesBooked[i]?.poLineId))
+    const closedUnitsOwnLines = forClosedUnits && closedUnitLineIndexes.length > 0
+      && closedUnitLineIndexes.every((i) => billLinesBooked[i]!.taxReverseCharge === true || billLinesBooked[i]!.taxRateValue != null)
+      && new Set(billTreatments.map((t) => `${t.reverseCharge}|${t.rate}|${t.taxType?.trim().toUpperCase()}`)).size > 1
+    const creditLineIndexes = closedUnitsOwnLines ? closedUnitLineIndexes : billTreatments.map((_, i) => i)
     const creditTreatments = creditLineIndexes.map((i) => billTreatments[i]!)
     const creditNoteTreatment = resolveSupplierCreditNoteTaxType({
       // Of the units' own lines, their rates say whether there was tax; the bill's total is of other lines too.
-      billHadTax: !closedUnitsOwnRate && Number(cn.purchaseInvoice?.taxForeign ?? 0) > 0,
+      billHadTax: !closedUnitsOwnLines && Number(cn.purchaseInvoice?.taxForeign ?? 0) > 0,
       billLines: creditTreatments,
     })
     const isReverseCharge = creditNoteTreatment.reverseCharge === true
@@ -6303,7 +6306,12 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
       const availableForeign = Math.max(0, payableForeign - others)
       const creditForeign = Number(cn.amountForeign)
       if (creditForeign > availableForeign + 0.0001) return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE(payableForeign.toFixed(2), availableForeign.toFixed(2), cn.isReturnGenerated, isDraftedByClosing(cn)) }
-      const planned = planReverseChargeSupplierCredit({ amount: creditForeign, lines: creditTreatments, currency: cn.currency })
+      // Of closed units, what is credited of each of their lines, so reverse-charge and other units each keep their own value.
+      const closedNets = closedUnitsOwnLines ? shortCreditLineNets(billLinesBooked, closedUnitPieces) : null
+      const planLines = closedNets
+        ? creditedPortionLines({ lines: creditTreatments, nets: creditLineIndexes.map((i) => closedNets[i]!.toNumber()), amount: creditForeign, currency: cn.currency })
+        : creditTreatments
+      const planned = planReverseChargeSupplierCredit({ amount: creditForeign, lines: planLines, currency: cn.currency })
       if (planned === 'exceeds') return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE(payableForeign.toFixed(2), availableForeign.toFixed(2), cn.isReturnGenerated, isDraftedByClosing(cn)) }
       if (planned === 'inexact') return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_INEXACT_MESSAGE }
       // The plan names the lines it was given: back to the bill's own.
@@ -6339,7 +6347,7 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
     // The credit's NET in base currency: ONE computation, the figure the transit row carries as well as the GR/IR row (worked out before the
     // transaction because the price-variance split below is derived from the GR/IR allocation of exactly this figure).
     const creditGrossBase = supplierCreditNoteAmountBase(cn.amountForeign, creditRate)
-    const ownRateNetBase = closedUnitsOwnRate && cn.purchaseInvoice
+    const ownRateNetBase = closedUnitsOwnLines && cn.purchaseInvoice
       ? shortCreditNetBase(cn.purchaseInvoice, closedUnitPieces, creditGrossBase, cn.currency)
       : null
     const creditNetBase = reverseChargePlan ? supplierCreditNoteAmountBase(reverseChargePlan.netTotal, creditRate).toNumber() : ownRateNetBase ? ownRateNetBase.toNumber() : resolveSupplierCreditNoteTransitBase({

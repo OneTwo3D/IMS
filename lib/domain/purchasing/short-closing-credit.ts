@@ -54,6 +54,21 @@ function ownLineVat(bill: ShortCreditBill, poLineId: string, currency: string): 
   return net.gt(0) ? { net, gross } : null
 }
 
+/**
+ * How much of each bill line's net the pieces are (same order as `lines`): a piece's net is shared over its order line's lines by their
+ * own nets, and every other line has none.
+ */
+export function shortCreditLineNets(
+  lines: ReadonlyArray<{ poLineId: string | null; totalForeign: DecimalInput }>,
+  pieces: ReadonlyArray<{ poLineId: string; netForeign: DecimalInput }>,
+): Decimal[] {
+  return lines.map((line) => {
+    const whole = lines.filter((other) => other.poLineId === line.poLineId).reduce((sum, other) => sum.add(toDecimal(other.totalForeign)), toDecimal(0))
+    const credited = pieces.filter((piece) => piece.poLineId === line.poLineId).reduce((sum, piece) => sum.add(toDecimal(piece.netForeign)), toDecimal(0))
+    return whole.gt(0) ? credited.mul(toDecimal(line.totalForeign)).div(whole) : toDecimal(0)
+  })
+}
+
 /** `netForeign` of the order line on the bill with its VAT, not rounded. */
 function unroundedGross(bill: ShortCreditBill, poLineId: string, netForeign: DecimalInput, currency: string): Decimal {
   const own = ownLineVat(bill, poLineId, currency)
