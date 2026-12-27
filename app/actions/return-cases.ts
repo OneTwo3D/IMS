@@ -382,6 +382,9 @@ export type CaseRefundView = {
   /** `leaveKey`: what leaving the row out leaves out. Money without an item is left out whole, over all its rows. */
   rows: Array<{ key: string; leaveKey: string; kind: CaseRefundProposal['rows'][number]['kind']; description: string; units: number; paidForUnits: number; amount: string; max: string }>
   discount: string | null
+  /** An item, or goodwill, comes to less than it would, because part of the money was already paid back or claimed. */
+  reduced: boolean
+  goodwillReduced: boolean
   total: string
   /** What would be paid; null when the VAT cannot be worked out. */
   totalWithVat: string | null
@@ -427,6 +430,8 @@ export async function proposeCaseRefundAction(caseId: string, input: z.input<typ
           amount: shown[index]!.toFixed(digits), max: toDecimal(row.maxForeign).toFixed(digits),
         })),
         discount: discount.gt(0) ? discount.toFixed(digits) : null,
+        reduced: proposal.reduced === true,
+        goodwillReduced: proposal.goodwillReduced === true,
         total: total.toFixed(digits),
         totalWithVat: proposal.grossForeign,
         vatOnTop: proposal.grossForeign !== null && total.lt(proposal.grossForeign),

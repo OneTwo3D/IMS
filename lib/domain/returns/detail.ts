@@ -4,6 +4,7 @@ import { toDecimal } from '@/lib/domain/math/decimal'
 import { caseAmountShown, lineUnitsThatCount, returnCaseMoney } from '@/lib/domain/returns/amounts'
 import { readApprovalOptions, type ApprovalOption } from '@/lib/domain/returns/approval'
 import { readOrderLineUnits } from '@/lib/domain/returns/availability'
+import { lineDiscountShares } from '@/lib/domain/returns/case-refund-money'
 import { customerReturnCases } from '@/lib/domain/returns/customer-view'
 import { caseWorkFacts, type ReturnCaseContext } from '@/lib/domain/returns/list'
 import { returnCaseLateReasons, returnCaseNextStep } from '@/lib/domain/returns/next-step'
@@ -30,9 +31,9 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
       order: {
         select: {
           id: true, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true, erasedAt: true,
-          totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true, taxRatePercent: true,
+          totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true, taxRatePercent: true, discountTaxSplit: true, pricesIncludeVat: true,
           shoppingLinks: { select: { id: true } },
-          lines: { select: { id: true, sku: true, description: true, taxForeign: true, externalFeeItemId: true, wclcFeeKind: true } },
+          lines: { select: { id: true, sku: true, description: true, taxForeign: true, totalForeign: true, taxRateId: true, externalFeeItemId: true, wclcFeeKind: true } },
         },
       },
       lines: {
@@ -70,8 +71,9 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
 
   // A rejected case still shows what was asked, and what that came to.
   const counted = row.lines.map((line) => lineUnitsThatCount(line, line.salesOrderLine.qty, decided && row.rejectedAt === null))
+  const { shares } = lineDiscountShares(row.order, currencyMinorUnits(row.order.currency))
   const money = returnCaseMoney(
-    row.lines.map((line, index) => ({ units: counted[index]!, agreedNet: line.agreedNet, isPart: line.componentProductId !== null, orderLine: line.salesOrderLine })),
+    row.lines.map((line, index) => ({ units: counted[index]!, agreedNet: line.agreedNet, isPart: line.componentProductId !== null, orderLine: line.salesOrderLine, discountShare: shares.get(line.salesOrderLineId) })),
     row.amounts.map((amount) => ({ kind: amount.kind, agreedNet: amount.agreedNet, feeLine: amount.salesOrderLine })),
     { ...row.order, linesTaxForeign: row.order.lines.reduce((sum, line) => sum.add(toDecimal(line.taxForeign)), toDecimal(0)) },
   )

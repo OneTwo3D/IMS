@@ -9,7 +9,8 @@
  */
 import type { Prisma, ReturnCaseKind, ReturnCaseStage, ReturnCaseOutcome } from '@/app/generated/prisma/client'
 import { readOpenShopQuestions } from '@/lib/domain/sales/shop-refund-question'
-import { toDecimal } from '@/lib/domain/math/decimal'
+import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
+import { lineDiscountShares } from '@/lib/domain/returns/case-refund-money'
 import { caseAmountShown, lineUnitsThatCount, returnCaseMoney, type CaseAmountShown } from '@/lib/domain/returns/amounts'
 import { dayStart, nextDayStart, todayStart } from '@/lib/domain/returns/dates'
 import { readReturnCaseLateLimits } from '@/lib/domain/returns/late-limits'
@@ -80,13 +81,13 @@ const ROW_SELECT = {
   order: {
     select: {
       id: true, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true,
-      totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true, taxRatePercent: true,
+      totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true, taxRatePercent: true, discountTaxSplit: true, pricesIncludeVat: true,
     },
   },
   lines: {
     orderBy: [{ salesOrderLineId: 'asc' }, { id: 'asc' }],
     select: {
-      componentProductId: true, route: true, requestedQty: true, approvedQty: true, receivedQty: true, scrappedQty: true, agreedNet: true,
+      salesOrderLineId: true, componentProductId: true, route: true, requestedQty: true, approvedQty: true, receivedQty: true, scrappedQty: true, agreedNet: true,
       salesOrderLine: { select: { sku: true, description: true, qty: true, totalForeign: true, taxForeign: true } },
     },
   },
@@ -148,8 +149,13 @@ export function caseWorkFacts(row: {
 
 async function toListRows(client: Prisma.TransactionClient, rows: readonly Row[], context: ReturnCaseContext): Promise<ReturnCaseListRow[]> {
   if (rows.length === 0) return []
-  const orderTax = await client.salesOrderLine.groupBy({ by: ['orderId'], where: { orderId: { in: rows.map((row) => row.order.id) } }, _sum: { taxForeign: true } })
-  const taxOfOrder = new Map(orderTax.map((row) => [row.orderId, row._sum.taxForeign ?? 0]))
+  // All the lines of these orders: their VAT, and each line's share of the order discount.
+  const linesOfOrder = new Map<string, Array<{ id: string; totalForeign: Prisma.Decimal; taxForeign: Prisma.Decimal; taxRateId: string | null }>>()
+  for (const line of await client.salesOrderLine.findMany({ where: { orderId: { in: rows.map((row) => row.order.id) } }, select: { id: true, orderId: true, totalForeign: true, taxForeign: true, taxRateId: true } })) {
+    const of = linesOfOrder.get(line.orderId)
+    if (of) of.push(line)
+    else linesOfOrder.set(line.orderId, [line])
+  }
   const partIds = [...new Set(rows.flatMap((row) => row.lines.flatMap((line) => (line.componentProductId ? [line.componentProductId] : []))))]
   const parts = new Map((partIds.length === 0 ? [] : await client.product.findMany({ where: { id: { in: partIds } }, select: { id: true, sku: true } })).map((part) => [part.id, part.sku]))
 
@@ -175,10 +181,12 @@ async function toListRows(client: Prisma.TransactionClient, rows: readonly Row[]
     })
     const named = [...items].map(([name, qty]) => `${qty} x ${name}`)
     const back = facts.arrivedUnits > 0 ? ` (${facts.arrivedUnits} back)` : ''
+    const orderLines = linesOfOrder.get(row.order.id) ?? []
+    const { shares } = lineDiscountShares({ ...row.order, lines: orderLines }, currencyMinorUnits(row.order.currency))
     const money = returnCaseMoney(
-      row.lines.map((line, index) => ({ units: units[index]!, agreedNet: line.agreedNet, isPart: line.componentProductId !== null, orderLine: line.salesOrderLine })),
+      row.lines.map((line, index) => ({ units: units[index]!, agreedNet: line.agreedNet, isPart: line.componentProductId !== null, orderLine: line.salesOrderLine, discountShare: shares.get(line.salesOrderLineId) })),
       row.rejectedAt ? [] : row.amounts.map((amount) => ({ kind: amount.kind, agreedNet: amount.agreedNet, feeLine: amount.salesOrderLine })),
-      { ...row.order, linesTaxForeign: taxOfOrder.get(row.order.id) ?? 0 },
+      { ...row.order, linesTaxForeign: orderLines.reduce((sum, line) => sum.add(toDecimal(line.taxForeign)), toDecimal(0)) },
     )
     const shown = caseAmountShown(row.stage === 'CLOSED', money.total, row.refunds.map((refund) => readRefundPayment(refund, row.order, grossOfRefund.get(refund.id)).paidGrossForeign))
     return {
