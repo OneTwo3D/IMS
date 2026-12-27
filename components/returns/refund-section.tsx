@@ -48,7 +48,7 @@ export function RefundSection(props: Props) {
 
   return (
     <div className="space-y-3">
-      <ShopPaymentQuestions {...props} mayAnswer={actions.includes('mark_paid')} />
+      <ShopPaymentQuestions {...props} mayAnswer={actions.includes('mark_paid')} mayDropRest={actions.includes('drop_rest')} />
       {unpaid.map((refund) => <WaitingRefund key={refund.id} {...props} refund={refund} />)}
       {view.stopBlocksRefund && (
         <p className="text-sm">A refund can be requested once the units are confirmed as stopped. Confirm them under Stop before they ship.</p>

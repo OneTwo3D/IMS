@@ -11,7 +11,7 @@ import { hasPermission, type Permission } from '@/lib/permissions'
 export type ReturnCaseAction =
   | 'approve' | 'reject' | 'withdraw' | 'set_amounts' | 'staff_note'
   | 'book_in' | 'undo_booking' | 'never_arrived' | 'proof_of_sending' | 'answer_question'
-  | 'confirm_stopped' | 'request_refund' | 'mark_paid' | 'withdraw_refund'
+  | 'confirm_stopped' | 'request_refund' | 'mark_paid' | 'withdraw_refund' | 'drop_rest'
 
 /** Booking and taking back are offered in every stage: a late or a wrong booking is put right wherever the case is. */
 const ALWAYS = ['book_in', 'undo_booking'] as const
@@ -23,7 +23,7 @@ export const RETURN_CASE_STAGE_ACTIONS: Readonly<Record<ReturnCaseStage, readonl
   TO_DECIDE: ['approve', 'reject', 'withdraw', 'set_amounts', 'staff_note', 'proof_of_sending', 'answer_question', ...ALWAYS, 'confirm_stopped', ...WAITING],
   STOPPING: ['withdraw', 'set_amounts', 'staff_note', 'never_arrived', 'proof_of_sending', ...ALWAYS, 'confirm_stopped', 'request_refund', ...WAITING],
   WAITING_GOODS: ['withdraw', 'set_amounts', 'staff_note', 'never_arrived', 'proof_of_sending', ...ALWAYS, 'request_refund', ...WAITING],
-  REFUND_DUE: ['withdraw', 'set_amounts', 'staff_note', 'never_arrived', 'proof_of_sending', ...ALWAYS, 'request_refund', ...WAITING],
+  REFUND_DUE: ['withdraw', 'set_amounts', 'staff_note', 'never_arrived', 'proof_of_sending', ...ALWAYS, 'request_refund', ...WAITING, 'drop_rest'],
   CLOSED: ['staff_note', ...ALWAYS, ...WAITING],
 }
 
@@ -34,7 +34,7 @@ export function returnCaseActionPermissions(action: ReturnCaseAction | 'open', f
   return [returnCaseActionPermission(action, facts)]
 }
 
-const MONEY: ReadonlySet<ReturnCaseAction | 'open'> = new Set<ReturnCaseAction | 'open'>(['request_refund', 'mark_paid', 'withdraw_refund'])
+const MONEY: ReadonlySet<ReturnCaseAction | 'open'> = new Set<ReturnCaseAction | 'open'>(['request_refund', 'mark_paid', 'withdraw_refund', 'drop_rest'])
 
 export function returnCaseActionPermission(action: Exclude<ReturnCaseAction, 'book_in' | 'undo_booking'> | 'open', facts: { approved: boolean }): Permission {
   return MONEY.has(action) || (action === 'set_amounts' && facts.approved) ? 'sales.refund' : 'sales.process'
@@ -67,6 +67,8 @@ export type CaseActionFacts = {
   stopBlocksRefund: boolean
   /** A requested refund is not paid yet. */
   unpaidRefunds: boolean
+  /** A second request for the rest of a payment is still to be made. */
+  restsOwed?: boolean
 }
 
 /** The actions to offer: of this stage, possible on these facts (the service's own rules), and allowed to the role. */
@@ -85,6 +87,7 @@ export function availableReturnCaseActions(role: string, facts: CaseActionFacts)
     if (action === 'confirm_stopped' && !(approved && !facts.withdrawn && facts.unstoppedUnits > 0)) return false
     if (action === 'request_refund' && !(approved && !facts.withdrawn && !facts.replaced && !facts.openQuestion && facts.refundable && !facts.stopBlocksRefund)) return false
     if ((action === 'mark_paid' || action === 'withdraw_refund') && !facts.unpaidRefunds) return false
+    if (action === 'drop_rest' && !facts.restsOwed) return false
     return returnCaseActionPermissions(action, { approved }).some((permission) => hasPermission(role, permission))
   })
 }

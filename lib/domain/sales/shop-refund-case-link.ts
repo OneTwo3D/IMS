@@ -16,6 +16,7 @@ import { businessDateYmd } from '@/lib/business-date'
 import type { db as appDb } from '@/lib/db'
 import { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { currencyMinorUnits, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { REST_OWED_EVENT } from '@/lib/domain/returns/owed-rest'
 import { restageReturnCase } from '@/lib/domain/returns/stage'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
@@ -34,7 +35,7 @@ type Tx = Parameters<Parameters<Client['$transaction']>[0]>[0]
 export { CASE_PARK_MARK, STORE_CREDIT_PARK_MARK }
 /** Timeline codes. */
 export const SHOP_REFUND_LINKED_EVENT = 'shop_refund_linked'
-export const SHOP_REFUND_REST_EVENT = 'shop_payment_rest'
+export const SHOP_REFUND_REST_EVENT = REST_OWED_EVENT
 
 export type CaseShopRefund = {
   refundId: string

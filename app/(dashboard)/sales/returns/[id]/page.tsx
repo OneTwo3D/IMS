@@ -35,6 +35,7 @@ export default async function ReturnCasePage({ params }: { params: Promise<{ id:
       refundable: view.refundable,
       stopBlocksRefund: view.stopBlocksRefund,
       unpaidRefunds: view.refunds.some((refund) => !refund.paid) || view.shopPayments.length > 0,
+      restsOwed: view.restsOwed.length > 0,
     })
     : []
 

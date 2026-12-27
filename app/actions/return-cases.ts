@@ -19,6 +19,7 @@ import { previewCaseRefund, proposalVersion, requestCaseRefund, type CaseRefundP
 import { markCaseRefundPaid } from '@/lib/domain/returns/case-refund-payment'
 import { answerCaseShopPayment } from '@/lib/domain/returns/case-shop-payment'
 import { withdrawCaseRefund } from '@/lib/domain/returns/case-refund-withdraw'
+import { dropOwedCaseRest } from '@/lib/domain/returns/case-shop-payment-rest'
 import { confirmStopped } from '@/lib/domain/returns/return-stop'
 import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
 import { readReturnCaseDetail } from '@/lib/domain/returns/detail'
@@ -94,11 +95,12 @@ export type ReturnCaseActionResult =
 const SWITCHED_OFF: ReturnCaseActionResult = { success: false, error: 'Returns (RMA) is switched off. Nothing was changed.', code: 'switched_off' }
 
 /**
- * MONEY NEEDS A RECENT SIGN-IN, as on the order page: requesting a refund, recording its payment and withdrawing it. A
+ * MONEY NEEDS A RECENT SIGN-IN, as on the order page: requesting a refund, recording its payment, withdrawing it and dropping the
+ * rest of a payment. A
  * session without the permission still throws; one that signed in too long ago gets the failure the page answers with the
  * sign-in prompt.
  */
-async function freshMoneySession(action: 'request_refund' | 'mark_paid' | 'withdraw_refund') {
+async function freshMoneySession(action: 'request_refund' | 'mark_paid' | 'withdraw_refund' | 'drop_rest') {
   try {
     return { session: await requireFreshPermission(returnCaseActionPermission(action, { approved: true })) }
   } catch (error) {
@@ -516,6 +518,18 @@ export async function withdrawCaseRefundAction(caseId: string, input: { refundId
     const result = await withdrawCaseRefund({ caseId, refundId, actorId: session.user.id })
     // The withdrawal writes its own activity record.
     return { caseId, orderId: found.orderId, log: '', done: '', ...(result.warning ? { warning: `The request is withdrawn. ${result.warning}` } : {}) }
+  }, MAYBE_SAVED)
+}
+
+export async function dropCaseRestAction(caseId: string, input: { wcRefundId: number }): Promise<ReturnCaseActionResult> {
+  const { session, failure } = await freshMoneySession('drop_rest')
+  if (failure) return failure
+  const wcRefundId = Number(input?.wcRefundId)
+  if (!Number.isSafeInteger(wcRefundId)) return BAD_INPUT
+  return write(async () => {
+    const found = await caseRef(caseId)
+    const result = await dropOwedCaseRest({ caseId, wcRefundId, actorId: session.user.id })
+    return { caseId, orderId: found.orderId, log: result === 'already' ? '' : 'return_case_rest_dropped', done: `Dropped the rest of a payment on return case ${found.number}` }
   }, MAYBE_SAVED)
 }
 

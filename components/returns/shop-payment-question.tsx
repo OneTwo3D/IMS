@@ -5,10 +5,11 @@
  * The server works out which answers fit; each answer can be repeated without doing anything twice.
  */
 import { useState } from 'react'
-import { answerCaseShopPaymentAction } from '@/app/actions/return-cases'
+import { answerCaseShopPaymentAction, dropCaseRestAction } from '@/app/actions/return-cases'
 import { caseMoneyText } from '@/components/returns/format'
 import type { CaseRun } from '@/components/returns/run'
 import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import type { ReturnCaseDetail } from '@/lib/domain/returns/detail'
 
 type Payment = ReturnCaseDetail['shopPayments'][number]
@@ -17,6 +18,7 @@ type Answer = 'PAID_THIS' | 'REST_FOLLOWS' | 'ONLY_THIS' | 'SEPARATE'
 type Props = {
   view: ReturnCaseDetail
   mayAnswer: boolean
+  mayDropRest: boolean
   pending: boolean
   run: CaseRun
   errorOf: (where: string) => string | null
@@ -28,10 +30,32 @@ export function ShopPaymentQuestions(props: Props) {
   return (
     <>
       {props.view.shopPayments.map((payment) => <Question key={payment.parkId} {...props} payment={payment} />)}
-      {props.view.restsOwed.map((amount, index) => (
-        <p key={index} className="text-sm">A second request for {money(amount)}, the rest of a payment, is still to be made. IMS tries again by itself.</p>
-      ))}
+      {props.view.restsOwed.map((rest) => <OwedRest key={rest.wcRefundId} {...props} rest={rest} />)}
     </>
+  )
+}
+
+function OwedRest({ view, mayDropRest, pending, run, errorOf, clearProblem, rest }: Props & { rest: ReturnCaseDetail['restsOwed'][number] }) {
+  const money = caseMoneyText(rest.amount, view.order.currency)
+  const [asking, setAsking] = useState(false)
+  const where = `rest:${rest.wcRefundId}`
+  return (
+    <div className="space-y-2 text-sm">
+      <p>A second request for {money}, the rest of a payment, is still to be made. IMS tries again by itself. If it cannot be made, you can drop it.</p>
+      {mayDropRest && (
+        <Button type="button" size="sm" variant="outline" disabled={pending} onClick={() => { clearProblem(where); setAsking(true) }}>Do not pay the rest</Button>
+      )}
+      <ConfirmDialog
+        open={asking}
+        onOpenChange={(next) => { if (!next) { clearProblem(where); setAsking(false) } }}
+        title="Do not pay the rest?"
+        description={`IMS will not ask for the remaining ${money}. Nothing is booked.`}
+        confirmLabel="Do not pay the rest"
+        pending={pending}
+        error={errorOf(where)}
+        onConfirm={() => run(where, () => dropCaseRestAction(view.id, { wcRefundId: rest.wcRefundId }), 'The rest is not requested.', () => setAsking(false))}
+      />
+    </div>
   )
 }
 
