@@ -104,3 +104,4 @@
 - A setting that is missing when a paid webshop checkout is completed is now named on the checkout for every case (VAT accounts, shipping, discount, reverse charge, rate set-up, accounting connector), and a gift card on an EU business order keeps no VAT rate.
 - /sync offers **Build again** on a failed sales invoice of a webshop order, when nothing can have reached Xero: the invoice is built from the order again with the corrected settings, under the same number.
 - A new order or a draft whose sales invoice is refused now says that the order was not saved, or the draft not finalised, before the reason.
+- A webshop checkout now accepts sales across a border: EU IOSS, EU duty paid, EU business, Norway VOEC and exports delivered duty paid, each with its VAT scheme, identifiers and one treated sales invoice for the amount the shopper was quoted. The warehouse is not sent the EORI number, the delivery term or the duty amounts. The webshop stays switched off.

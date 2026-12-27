@@ -10,6 +10,12 @@ The webshop refuses a product whose price is 0 unless it is marked **Sold free o
 
 The webshop sells a sold-out product only where **Webshop pre-order** is ticked on the product (see [Products](products.md)). Without the tick a checkout that wants more than is free is refused as out of stock. **When out of stock** (oversell) on the product does not change this.
 
+## Selling to other countries
+
+A checkout takes baskets to the UK and abroad: EU private buyers (IOSS up to 150 EUR of goods, duty paid above), EU businesses, Norway (VOEC) and exports, duty paid or unpaid. A basket is stopped before anything is paid where the tax rate of the destination has no IOSS or VOEC set-up, or an account its invoice needs is missing; the activity log says which (see below). Without the shop IOSS number the order is still made, with a warning on the order.
+
+The warehouse is sent the IOSS number of an IOSS order (where that setting of the Mintsoft integration is on) and a buyer's VAT number where the order has one. It is **not** sent the EORI number, whether a parcel goes duty paid or unpaid, or the duty amounts.
+
 ## Interrupted checkouts
 
 A customer can close the browser after paying, or a message from the payment provider can get lost. The job **Checkout recovery** (**Settings > System > Scheduler**, group *Cart engine*, every 5 minutes, off until it is switched on) finishes such checkouts:

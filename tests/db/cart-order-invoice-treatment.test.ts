@@ -7,7 +7,7 @@ import { completionShop } from '../helpers/cart-completion-world'
 
 /**
  * THE SALES INVOICE OF A WEBSHOP ORDER ACROSS A BORDER, from a basket to the queued row, against a real database: the EU VAT treatment the WooCommerce import
- * gives its invoices, then the poster's own checks on what was queued. The gate that holds such sales back is forced open. GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
+ * gives its invoices, then the poster's own checks on what was queued. GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
  */
 const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
 if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
@@ -17,7 +17,6 @@ process.env.SETTINGS_ENCRYPTION_KEY ||= 'a'.repeat(64)
 
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
-mock.module('@/lib/domain/cart/checkout/cross-border', { namedExports: { CROSS_BORDER_INVOICING_READY: true } })
 
 const DUTY_CONFIG = { ddpCountries: ['US'], includeHandling: false, transportMode: 'courier' as const, preferentialRates: false, exportCountry: 'GB' }
 const DUTY = { ok: true as const, value: { state: 'usable' as const, duty: '10.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: 'GBP' } }

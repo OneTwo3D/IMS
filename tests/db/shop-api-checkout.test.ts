@@ -250,15 +250,15 @@ test('the shop API checkout endpoints', { skip }, async (t) => {
     assert.equal(await db.cartCheckout.count({ where: { cartId: b.id } }), 0)
   })
 
-  await t.test('an IOSS basket is 422 cross_border_not_supported', async () => {
+  await t.test('an IOSS basket is started', async () => {
     const b = await basket((await item('13.73')).id, { shipTo: { country: 'DE', postcode: '10115' } })
     options = { overrides: { dutyConfig: { ddpCountries: [], includeHandling: true, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' }, euFeeConfig: {} } }
     const quoted = await call(quoting.POST, 'POST', b.id, {}, b.headers)
     assert.deepEqual([quoted.body.quote.status, quoted.body.quote.treatment?.scheme], ['complete', 'eu_ioss'], quoted.text)
     const reply = await start(b, { expectedTotal: quoted.body.quote.amountDue, expectedCurrency: 'GBP' })
     options = {}
-    assert.deepEqual(errorOf(reply), [422, 'cross_border_not_supported', { scheme: 'eu_ioss', deliveryTerms: 'DDP' }])
-    assert.equal(await db.cartCheckout.count({ where: { cartId: b.id } }), 0)
+    assert.deepEqual([reply.status, reply.body.checkout?.status, reply.body.checkout?.amountDue], [201, 'STARTED', quoted.body.quote.amountDue], reply.text)
+    assert.equal(await db.cartCheckout.count({ where: { cartId: b.id } }), 1)
   })
 
   await t.test('the other refusals of a start', async () => {

@@ -3,6 +3,7 @@ import test from 'node:test'
 
 import type { StartResult } from '@/lib/domain/cart/checkout/start'
 import { checkoutShop, couponFact, type DepsOptions } from '../helpers/cart-checkout-fixtures'
+import { completionShop } from '../helpers/cart-completion-world'
 
 /** STARTING A CHECKOUT (lib/domain/cart/checkout) against a real database. GATED on RUN_DB_RETENTION_TESTS (npm run test:db). */
 const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
@@ -156,47 +157,12 @@ test('starting a checkout', { skip }, async (t) => {
     assert.deepEqual(await rowCounts(), before)
   })
 
-  // Facts that let a basket shipped abroad quote complete.
-  const abroad: DepsOptions['overrides'] = {
-    thresholdFx: { ok: true, currency: 'EUR', rate: '1.2' },
-    dutyConfig: { ddpCountries: ['US'], includeHandling: false, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' },
-    euFeeConfig: {},
-  }
   /** The total of a quote of the basket, as the caller would have been shown it. */
   const totalOf = async (cart: Basket, options: DepsOptions) => {
     const quoted = await service.quoteCart(cart.id, cart.owner, deps(options), new Date())
     assert.ok(quoted.ok && quoted.value.quote.status === 'complete', JSON.stringify(quoted))
     return quoted.value.quote
   }
-
-  await t.test('stage 4 checks out domestic baskets and exports delivered duty unpaid only', async () => {
-    const id = await product('abroad', { salesPriceBase: '20.00', hsCode: '847780', countryOfOrigin: 'CN', weight: '0.5' })
-    await stock(id, 100)
-    const norway: DepsOptions = { overrides: { ...abroad, thresholdFx: { ok: true, currency: 'NOK', rate: '13' } } }
-    const business: DepsOptions = { overrides: abroad, businessId: { state: 'valid', identifier: { kind: 'vat_number', value: 'DE123456789' } } }
-    const cases: [string, string, number, DepsOptions, object, [string, string | null]][] = [
-      ['eu_ioss', 'DE', 1, { overrides: abroad }, {}, ['eu_ioss', 'DDP']],
-      ['eu_ddp', 'DE', 20, { overrides: abroad }, {}, ['eu_ddp', 'DDP']],
-      ['voec', 'NO', 1, norway, {}, ['voec', 'DDP']],
-      ['eu_business', 'DE', 1, business, { customerType: 'business', vatNumber: 'DE123456789' }, ['eu_business', 'DDU']],
-      ['export DDP', 'US', 1, { overrides: abroad }, {}, ['export', 'DDP']],
-    ]
-    for (const [name, country, quantity, options, patch, expected] of cases) {
-      const cart = await basket([{ productId: id, quantity }], { shipTo: { country, postcode: '10115' }, ...patch })
-      const quoted = await totalOf(cart, options)
-      assert.deepEqual([quoted.treatment?.scheme, quoted.treatment?.deliveryTerms], expected, name)
-      const before = await rowCounts()
-      const result = refused(await start(cart, quoted.amountDue, options), 'cross_border_not_supported')
-      assert.deepEqual(result.details, { scheme: expected[0], deliveryTerms: expected[1] }, name)
-      assert.deepEqual(await rowCounts(), before, name)
-    }
-    for (const [country, expected] of [['AU', ['export', 'DDU']], ['GB', ['domestic', null]]] as const) {
-      const cart = await basket([{ productId: id, quantity: 1 }], { shipTo: { country, postcode: '2000' } })
-      const quoted = await totalOf(cart, { overrides: abroad })
-      assert.deepEqual([quoted.treatment?.scheme, quoted.treatment?.deliveryTerms], expected)
-      started(await start(cart, quoted.amountDue, { overrides: abroad }))
-    }
-  })
 
   await t.test('a foreign-currency basket with no exchange rate is not started, and the support check is a second guard', async () => {
     const { cart } = await two('no-rate')
@@ -420,9 +386,6 @@ test('starting a checkout', { skip }, async (t) => {
     await unchanged(await start(cart, '22.74', { coupons: [couponFact(0, 'store_credit', '30.00')], balances: [{ index: 0, balance: '30.00', currency: 'GBP' }] }), 'store_credit_not_supported')
     await db.cart.update({ where: { id: cart.id }, data: { codes: [] } })
     await unchanged(await start(cart, '52.74', { whilePricing: async () => { await db.cart.update({ where: { id: cart.id }, data: { version: { increment: 1 } } }) } }), 'basket_changed')
-    await db.cart.update({ where: { id: cart.id }, data: { shipTo: { country: 'US', postcode: '10001' } } })
-    const quoted = await totalOf(cart, { overrides: abroad })
-    await unchanged(await start(cart, quoted.amountDue, { overrides: abroad }), 'cross_border_not_supported')
     assert.equal((await checkouts(cart.id))[0]!.id, old.checkout.id)
   })
 
@@ -636,4 +599,46 @@ test('starting a checkout', { skip }, async (t) => {
     }
     assert.ok(seen.includes('sale_price_kept'), `PRECONDITION: the trace of the rules was frozen (${seen.join(' ')})`)
   })
+})
+
+test('starting a checkout of every treatment', { skip }, async (t) => {
+  // A shop with what a scheme order's invoice needs: the accounts, the scheme categories of the rates and the stored Xero tax list.
+  const world = await completionShop()
+  t.after(world.cleanUp)
+  const { shop } = world
+  const { db, service, deps, basket, checkouts, product, stock } = shop
+  const { startCheckout } = await import('@/lib/domain/cart/checkout/start')
+  await db.taxRate.update({ where: { id: shop.made.rates[2]! }, data: { reportingCategory: 'VOEC', schemePostingTaxType: 'ZERORATEDOUTPUT', accountingTaxType: 'NOVOEC' } })
+
+  // Facts that let a basket shipped abroad quote complete; the threshold rate with its date and source, which the VAT decision reads.
+  const at = { asOf: new Date().toISOString(), source: 'fx_rates:manual' }
+  const abroad: DepsOptions['overrides'] = {
+    thresholdFx: { ok: true, currency: 'EUR', rate: '1.2', ...at },
+    dutyConfig: { ddpCountries: ['US'], includeHandling: false, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' },
+    euFeeConfig: {},
+  }
+  const id = await product('abroad', { salesPriceBase: '20.00', hsCode: '847780', countryOfOrigin: 'CN', weight: '0.5' })
+  await stock(id, 100)
+  const norway: DepsOptions = { overrides: { ...abroad, thresholdFx: { ok: true, currency: 'NOK', rate: '13', ...at } } }
+  const business: DepsOptions = { overrides: abroad, businessId: { state: 'valid', identifier: { kind: 'vat_number', value: 'DE123456789' } } }
+  const cases: [string, string, number, DepsOptions, object, [string, string | null]][] = [
+    ['eu_ioss', 'DE', 1, { overrides: abroad }, {}, ['eu_ioss', 'DDP']],
+    ['eu_ddp', 'DE', 20, { overrides: abroad }, {}, ['eu_ddp', 'DDP']],
+    ['voec', 'NO', 1, norway, {}, ['voec', 'DDP']],
+    ['eu_business', 'DE', 1, business, { customerType: 'business', vatNumber: 'DE123456789' }, ['eu_business', 'DDU']],
+    ['export DDP', 'US', 1, { overrides: abroad }, {}, ['export', 'DDP']],
+    ['export DDU', 'AU', 1, { overrides: abroad }, {}, ['export', 'DDU']],
+    ['domestic', 'GB', 1, { overrides: abroad }, {}, ['domestic', null]],
+  ]
+  for (const [name, country, quantity, options, patch, expected] of cases) {
+    await t.test(`${name} is started`, async () => {
+      const cart = await basket([{ productId: id, quantity }], { shipTo: { country, postcode: '10115' }, ...patch })
+      const quoted = await service.quoteCart(cart.id, cart.owner, deps(options), new Date())
+      assert.ok(quoted.ok && quoted.value.quote.status === 'complete', JSON.stringify(quoted))
+      const { quote } = quoted.value
+      assert.deepEqual([quote.treatment?.scheme, quote.treatment?.deliveryTerms], expected)
+      started(await startCheckout({ cartId: cart.id, owner: cart.owner, expectedTotal: quote.amountDue, expectedCurrency: 'GBP', deps: deps(options), now: new Date() }))
+      assert.equal((await checkouts(cart.id)).length, 1)
+    })
+  }
 })

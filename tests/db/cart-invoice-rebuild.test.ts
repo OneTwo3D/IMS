@@ -19,7 +19,6 @@ process.env.XERO_ACCOUNTING_OUTBOX_ENABLED = 'false'
 
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
-mock.module('@/lib/domain/cart/checkout/cross-border', { namedExports: { CROSS_BORDER_INVOICING_READY: true } })
 let actor: string | null = null
 const session = async () => ({ user: { id: actor, role: 'ADMIN' } })
 const permissions: string[] = []

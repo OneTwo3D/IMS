@@ -8,7 +8,7 @@ import { completionShop } from '../helpers/cart-completion-world'
 
 /**
  * WHAT A WEBSHOP ORDER ACROSS A BORDER CARRIES (scheme, delivery term, identifiers, duty parts), from a basket through to the order, against a real
- * database. The gate that holds such sales back is forced open. GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
+ * database. GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
  */
 const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
 if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
@@ -18,7 +18,6 @@ process.env.SETTINGS_ENCRYPTION_KEY ||= 'a'.repeat(64)
 
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
-mock.module('@/lib/domain/cart/checkout/cross-border', { namedExports: { CROSS_BORDER_INVOICING_READY: true } })
 
 const IOSS_NUMBER = 'IM3720000224'
 const SETTINGS: [string, string][] = [['xero_eu_vat_ioss_account', '820'], ['xero_eu_vat_ddp_account', '821'], ['shop_ioss_number', IOSS_NUMBER]]

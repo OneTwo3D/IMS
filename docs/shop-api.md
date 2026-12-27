@@ -274,7 +274,7 @@ Every call can be sent again, also when its answer was lost; there are no retry 
 | `already_paid` | 409 | Do not pay: complete the checkout in `details.checkoutId`. |
 | `not_paid` | 409 | `STARTED`: pay first. `PAYMENT_PENDING`: ask again later. `FAILED`, `EXPIRED` or `CANCELLED`: start a new checkout. Read the checkout to know which. |
 | `order_gone` | 409 | The order of this completed checkout was removed. Repeating will not bring it back: tell the customer to get in touch, and not to pay again. |
-| `cross_border_not_supported` | 422 | Baskets for this destination and delivery terms cannot be checked out yet (`details.scheme`, `details.deliveryTerms`). |
+| `cross_border_not_supported` | 422 | The IMS is not set up to sell to this destination on these delivery terms: a tax rate or an account is missing (`details.scheme`, `details.deliveryTerms`). Also a domestic basket whose rate is set up wrongly. Nothing was written; the shopper cannot put it right. |
 | `store_credit_not_supported` | 422 | Take the store credit or gift card (`details.creditTotal` of it applies) out of `codes`, then quote and start again. |
 | `no_exchange_rate` | 422 | Not an answer a shop gets: a basket whose currency has no rate answers `incomplete`, with the reason `no_exchange_rate` in `details.quote` (see Incomplete reasons). |
 | `contact_missing` | 422 | Set the parts of `contact` that `details.missing` names, then start again. |
