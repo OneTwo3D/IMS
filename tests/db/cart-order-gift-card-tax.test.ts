@@ -1,3 +1,4 @@
+import '../helpers/xero-attested.ts'
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 
@@ -14,6 +15,7 @@ if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
   throw new Error('REQUIRE_DB_RETENTION_TESTS=1 but RUN_DB_RETENTION_TESTS is not 1, so every test in tests/db/cart-order-gift-card-tax.test.ts would have been skipped')
 }
 process.env.SETTINGS_ENCRYPTION_KEY ||= 'a'.repeat(64)
+process.env.XERO_ACCOUNTING_OUTBOX_ENABLED = 'false'
 
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {}, unstable_cache: (fn: unknown) => fn } })
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
@@ -37,9 +39,22 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
   const { findSalesDocumentTaxTypeProblems } = await import('@/lib/domain/accounting/sales-document-tax-types')
   const { euCreditNoteSchemePostingRefusal, composeFinalBeforePost } = await import('@/lib/connectors/xero/scheme-posting-check')
 
-  const [, de] = shop.made.rates
+  const { queueSalesInvoiceForOrder } = await import('@/lib/domain/sales/sales-invoice-queue')
+  const { lockSalesOrder } = await import('@/lib/domain/sales/allocation-service')
+  const { rebuildOrderInvoice } = await import('@/lib/domain/sales/invoice-rebuild')
+  const { postedTaxCodesFromPayload, withGiftCardLines } = await import('@/lib/domain/sales/posted-invoice-tax-codes')
+
+  const { resolvePostedRefundTaxIdentity, buildTaxTypeRateIndex } = await import('@/lib/domain/sales/refund-posted-tax-identity')
+
+  const [, de, no] = shop.made.rates
   await db.taxRate.update({ where: { id: shop.made.rates[0]! }, data: { accountingTaxType: 'OUTPUT2' } })
   await db.taxRate.update({ where: { id: de! }, data: { reportingCategory: 'IOSS', schemePostingTaxType: 'ZERORATEDOUTPUT', accountingTaxType: 'OUTPUT2' } })
+  await db.taxRate.update({ where: { id: no! }, data: { reportingCategory: 'VOEC', schemePostingTaxType: 'ZERORATEDOUTPUT', accountingTaxType: 'OUTPUT2' } })
+  await db.currency.upsert({ where: { code: 'NOK' }, create: { code: 'NOK', name: 'NOK', symbol: 'NOK' }, update: {} })
+  const nok = await db.fxRate.create({ data: { fromCurrency: 'GBP', toCurrency: 'NOK', rate: 13.5, fetchedAt: new Date(), source: 'manual', manualOverride: true } })
+  t.after(() => db.fxRate.deleteMany({ where: { id: nok.id } }))
+  const updateSetting = await db.setting.findUnique({ where: { key: 'xero_sync_sales_invoice_update' } })
+  await db.setting.upsert({ where: { key: 'xero_sync_sales_invoice_update' }, create: { key: 'xero_sync_sales_invoice_update', value: 'submitted' }, update: { value: 'submitted' } })
   const creditSetting = await db.setting.findUnique({ where: { key: 'xero_sync_credit_note' } })
   await db.setting.upsert({ where: { key: 'xero_sync_credit_note' }, create: { key: 'xero_sync_credit_note', value: 'draft' }, update: { value: 'draft' } })
   t.after(async () => {
@@ -51,12 +66,14 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     await db.salesOrderRefund.deleteMany({ where: { orderId: { in: orders } } })
     if (creditSetting) await db.setting.update({ where: { key: creditSetting.key }, data: { value: creditSetting.value } })
     else await db.setting.deleteMany({ where: { key: 'xero_sync_credit_note' } })
+    if (updateSetting) await db.setting.update({ where: { key: updateSetting.key }, data: { value: updateSetting.value } })
+    else await db.setting.deleteMany({ where: { key: 'xero_sync_sales_invoice_update' } })
     await world.cleanUp()
   })
 
-  type Spec = { country: string; ddp?: string[]; patch?: object; deps?: Partial<DepsOptions> }
-  async function ordered({ country, ddp = [], patch = {}, deps: over = {} }: Spec) {
-    const goods = await item('10.00', 1000)
+  type Spec = { country: string; price?: string; ddp?: string[]; patch?: object; deps?: Partial<DepsOptions> }
+  async function ordered({ country, price = '10.00', ddp = [], patch = {}, deps: over = {} }: Spec) {
+    const goods = await item(price, 1000)
     const card = await item('25.00', 0, { taxCategory: 'ZERO' })
     const address = { country, postcode: '10115', city: 'Town', line1: '1 Test Street' }
     const cart = await basket([{ productId: goods.id, quantity: 2 }, { productId: card.id, quantity: 2 }], { shipTo: address, contact: { name: 'Zebediah Quillfeather', email: world.email(), phone: null }, ...patch })
@@ -100,6 +117,11 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     assert.ok(note, `${what}: a credit note was queued (${result.warning})`)
     return note.payload as unknown as Payload
   }
+  /** What the poster asks of a queued credit note, on every route. */
+  async function postableNote(payload: Payload) {
+    assert.equal(await euCreditNoteSchemePostingRefusal(payload), null)
+    assert.deepEqual(await composeFinalBeforePost(null, payload, 'create')({} as never), { ok: true })
+  }
   const cardsOf = (payload: Payload) => payload.lines.filter((l) => l.noTaxKind === 'gift-card-no-tax')
   const onNoVat = (payload: Payload, amounts: number[]) => {
     assert.deepEqual(cardsOf(payload).map((l) => [l.quantity * l.unitAmount, l.accountCode, l.taxType, l.taxRateId]), amounts.map((a) => [a, '200', 'NONE', undefined]))
@@ -114,6 +136,8 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
     ['EU IOSS', { country: 'DE' }, true],
     ['EU business', { country: 'DE', ...business }, true],
     ['EU business, before the invoice is posted', { country: 'DE', ...business }, false],
+    ['VOEC', { country: 'NO' }, true],
+    ['EU DDP', { country: 'DE', price: '200.00' }, true],
   ]
   for (const [name, spec, posted] of cases) {
     await t.test(name, async () => {
@@ -136,14 +160,12 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
       onNoVat(cardOnly, [25])
       assert.equal(cardOnly.lines.length, 1, 'no VAT line for a card')
       assert.equal(cardOnly.lines[0]!.taxRatePosted, 0)
-      if (cardOnly._euVatTreatment) {
-        assert.equal(cardOnly._euVatTreatment.schemePostingTaxType, null)
-        assert.equal(await euCreditNoteSchemePostingRefusal(cardOnly), null)
-        assert.deepEqual(await composeFinalBeforePost(null, cardOnly, 'create')({} as never), { ok: true })
-      }
+      if (cardOnly._euVatTreatment) assert.equal(cardOnly._euVatTreatment.schemePostingTaxType, null)
+      await postableNote(cardOnly)
 
       const goodsOnly = await refund(made, [share(made.goods, 1)], 'partial refund of the goods')
       assert.deepEqual(cardsOf(goodsOnly), [])
+      await postableNote(goodsOnly)
       assert.equal(goodsOnly.lines.find((l) => l.noTaxKind === undefined)!.taxType, goodsType)
 
       const rest = await ordered(spec)
@@ -154,6 +176,7 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
         ...(shipping > 0 ? [{ lineId: null, productId: null, description: 'Shipping refund', qty: 0, totalBase: shipping, totalForeign: Number(rest.order.shippingForeign), lineKind: 'shipping' as const }] : []),
       ], 'whole refund')
       onNoVat(whole, [50])
+      await postableNote(whole)
       const net = predictedUntaxedTotal(whole as never)!
       assert.equal(net.plus(whole._euVatTreatment ? 0 : rest.order.taxForeign.toString()).toFixed(2), rest.order.totalForeign.toFixed(2), 'the credit note totals the order')
       if (spec.country === 'US') {
@@ -163,4 +186,76 @@ test('a gift card bought in the webshop posts on No VAT, invoice and credit note
       }
     })
   }
+
+  await t.test('the regimes of the VOEC and DDP cases are the ones named', async () => {
+    for (const [regime, spec] of [['VOEC', { country: 'NO' }], ['DDP', { country: 'DE', price: '200.00' }]] as const) {
+      const { payload } = await ordered(spec)
+      assert.equal((payload._euVatTreatment as { regime?: string } | undefined)?.regime, regime)
+    }
+  })
+
+  await t.test('an update of the invoice keeps the card on No VAT', async () => {
+    for (const spec of [{ country: 'GB' }, { country: 'DE' }]) {
+      const made = await ordered(spec)
+      await post(made)
+      await db.$transaction(async (tx) => {
+        await lockSalesOrder(tx, made.order.id)
+        await queueSalesInvoiceForOrder(made.order.id, { client: tx as unknown as typeof db, updateInTx: true })
+      })
+      const update = await db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: made.order.id, type: 'SALES_INVOICE_UPDATE' } })
+      const payload = update.payload as unknown as Payload
+      onNoVat(payload, [50])
+      assert.deepEqual(findSalesDocumentTaxTypeProblems(payload as never), [], spec.country)
+    }
+  })
+
+  await t.test('an invoice built again keeps the card on No VAT', async () => {
+    for (const spec of [{ country: 'GB' }, { country: 'DE' }]) {
+      const made = await ordered(spec)
+      const failed = await db.accountingSyncLog.update({ where: { id: made.invoice.id }, data: { status: 'FAILED' } })
+      const result = await rebuildOrderInvoice({ orderId: made.order.id, clicked: { syncLogId: failed.id, attemptRevision: failed.attemptRevision }, userId: null })
+      assert.ok(result.ok, JSON.stringify(result))
+      const fresh = await db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: made.order.id, type: 'SALES_INVOICE', id: { not: failed.id } } })
+      const payload = fresh.payload as unknown as Payload
+      onNoVat(payload, [50])
+      assert.deepEqual(findSalesDocumentTaxTypeProblems(payload as never), [], spec.country)
+    }
+  })
+
+  await t.test('a card whose line names a reverse-charged rate is recorded as No VAT, not as reverse-charged', async () => {
+    const made = await ordered({ country: 'GB' })
+    await post(made)
+    const reverseCharged = await db.taxRate.create({ data: { name: `RC ${made.order.id}`, rate: 0, accountingTaxType: 'ZERORATEDOUTPUT', reverseCharge: true, usedFor: 'SALES' } })
+    await db.salesOrderLine.update({ where: { id: made.card.id }, data: { taxRateId: reverseCharged.id } })
+    try {
+      onNoVat(await refund(made, [share(made.card, 1)], 'refund of a card on a reverse-charged rate'), [25])
+      const line = await db.salesOrderRefundLine.findFirstOrThrow({ where: { salesOrderLineId: made.card.id } })
+      assert.deepEqual([line.accountingTaxType, line.reverseCharge], ['NONE', false])
+      // What a parked storefront refund is checked against says the same.
+      const identity = resolvePostedRefundTaxIdentity({ kind: 'sale', giftCard: true, lineTaxRate: reverseCharged as never, postedTaxType: 'NONE', chargedLine: { currency: 'GBP', netForeign: 25, taxForeign: 0 }, orderDefaultTaxType: 'OUTPUT2', rateByTaxType: buildTaxTypeRateIndex([{ accountingTaxType: 'NONE', rate: 0 }]), label: 'card' })
+      assert.ok(identity.ok, JSON.stringify(identity))
+      assert.deepEqual([identity.accountingTaxType, identity.reverseCharge], ['NONE', false])
+    } finally {
+      await db.salesOrderLine.update({ where: { id: made.card.id }, data: { taxRateId: made.card.taxRateId } })
+      await db.salesOrderRefundLine.updateMany({ where: { salesOrderLineId: made.card.id }, data: { accountingTaxType: 'NONE' } })
+    }
+  })
+
+  await t.test('an invoice that was posted with the card on another code is credited as it was posted', async () => {
+    // Domestic, because there the card's line names a rate: a record can only be followed through the rate its line was posted from.
+    const made = await ordered({ country: 'GB' })
+    assert.ok(made.card.taxRateId, 'PRECONDITION: the card line names a rate')
+    // The record as such an invoice would have left it: the card an ordinary line, on the code its rate had then.
+    const old = { ...made.payload, lines: made.payload.lines.map((l) => { if (l.noTaxKind !== 'gift-card-no-tax') return l; const { noTaxKind: _kind, ...line } = l; void _kind; return { ...line, taxType: 'ZERORATEDOUTPUT', taxRateId: made.card.taxRateId!, taxRateBasis: 'sales_line' } }) }
+    await db.accountingSyncLog.update({ where: { id: made.invoice.id }, data: { payload: old as never } })
+    await post(made)
+    const codes = postedTaxCodesFromPayload(old)!
+    assert.equal(codes.giftCardsOnNoVat, false)
+    assert.equal(await withGiftCardLines(db, made.order.id, codes), codes, 'the record is followed')
+    assert.deepEqual([...(await withGiftCardLines(db, made.order.id, null))!.giftCardLineIds!], [made.card.id])
+    const note = await refund(made, [share(made.card, 1)], 'partial refund of a card posted on another code')
+    assert.deepEqual(cardsOf(note), [])
+    assert.deepEqual(note.lines.map((l) => [l.quantity * l.unitAmount, l.taxType]), [[25, 'ZERORATEDOUTPUT']])
+    await postableNote(note)
+  })
 })

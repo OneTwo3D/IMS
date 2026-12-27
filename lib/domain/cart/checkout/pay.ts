@@ -254,6 +254,32 @@ const contradicts = (row: Row, state: PaymentState) =>
   (state === 'failed' && (row.status === 'PAID' || row.status === 'COMPLETED'))
   || (state === 'authorised' && (row.status === 'FAILED' || row.status === 'EXPIRED' || row.status === 'CANCELLED'))
 
+/** Whether the provider is asked before a word is applied: only where it contradicts the checkout and could change it. */
+const toBeConfirmed = (row: Row, state: PaymentState) =>
+  contradicts(row, state) && row.settledByHandAt === null && !secondPayment(row)
+  && !(state === 'failed' && underReview(row) && row.lastErrorCode === 'payment_reversed')
+
+/**
+ * A word that changes nothing still leaves a trace where it can contradict an answer the provider is being asked for: a `failed` of an ended
+ * checkout writes its row (`updatedAt`), so that an `authorised` asked for before it is not applied over it. The checkout's row is locked.
+ */
+async function heard(tx: Prisma.TransactionClient, row: Row, state: PaymentState) {
+  if (state !== 'failed' || row.settledByHandAt !== null) return
+  if (row.status !== 'FAILED' && row.status !== 'EXPIRED' && row.status !== 'CANCELLED') return
+  await tx.cartCheckout.update({ where: { id: row.id }, data: { updatedAt: new Date() } })
+}
+
+/** A `failed` of a paid checkout that the provider would not confirm: nothing is changed, and staff are told once, to look at the provider's own page. */
+async function noteUnconfirmedReversal(tx: Prisma.TransactionClient, row: Row) {
+  const action = 'cart_payment_reversal_unconfirmed'
+  if ((await tx.activityLog.count({ where: { action, entityType: 'SYSTEM', entityId: row.id } })) > 0) return
+  await logActivityInTransaction(tx, {
+    userId: null, entityType: 'SYSTEM', entityId: row.id, action, tag: 'sales', level: 'WARNING',
+    description: `Webshop checkout ${row.id}: the payment provider (${row.paymentProvider ?? 'unknown'}, reference ${row.paymentReference ?? 'unknown'}) sent word that the payment failed, but did not confirm it when asked. The checkout stays paid. Look the payment up on the provider's own page.`,
+    metadata: { checkoutId: row.id, provider: row.paymentProvider, reference: row.paymentReference },
+  })
+}
+
 /** The provider's answer, or null: nothing in time, a throw and a state nobody knows are all no answer. */
 async function answerOf<T extends { state: PaymentState }>(question: () => Promise<T>, timeoutMs: number): Promise<T | null> {
   try {
@@ -265,17 +291,53 @@ async function answerOf<T extends { state: PaymentState }>(question: () => Promi
 }
 
 /**
- * What `status` answered about a `said` that contradicted the checkout, applied to the checkout as it is now: only that answer counts. An
- * `authorised` of an ended checkout that is not confirmed may still be money taken, so it is flagged `payment_unclear`; a `failed` of a paid one
- * that is not confirmed changes nothing. The basket's row and the checkout's row are locked.
+ * What `status` answered about a `said` that contradicted the checkout, applied to the checkout as it is now: only that answer counts. Null is no
+ * answer, or one that is too old to apply. An `authorised` of an ended checkout that is not confirmed may still be money taken, so it is noted and
+ * flagged `payment_unclear`; a `failed` of a paid one that is not confirmed changes nothing, is noted for staff and answers 'send_again'. The
+ * basket's row and the checkout's row are locked.
  */
-async function applyConfirmed(tx: Prisma.TransactionClient, row: Row, said: Report, again: Report | null, now: Date): Promise<void> {
-  // A flag that is there stays.
-  if (said.state === 'authorised' && (!again || again.state === 'pending') && contradicts(row, 'authorised') && row.settledByHandAt === null) {
-    if (underReview(row)) return
+async function applyConfirmed(tx: Prisma.TransactionClient, row: Row, said: Report, again: Report | null, now: Date): Promise<'done' | 'send_again'> {
+  const clear = again && again.state !== 'pending' ? again : null
+  if (row.settledByHandAt !== null) {
+    // Staff settled it while the provider was asked: the money in question is noted, with the answer or without one.
+    await noteAfterSettled(tx, row, clear ?? said)
+  } else if (!clear && said.state === 'authorised' && contradicts(row, 'authorised')) {
     await noteReported(tx, row, said)
-    await flag(tx, row, 'payment_unclear', now)
+    // A flag that is there stays.
+    if (!underReview(row)) await flag(tx, row, 'payment_unclear', now)
+  } else if (!clear && said.state === 'failed' && toBeConfirmed(row, 'failed')) {
+    await noteUnconfirmedReversal(tx, row)
+    return 'send_again'
   } else if (again) await apply(tx, row, again, now)
+  return 'done'
+}
+
+/** How often one word is asked about while the checkout keeps changing under the question. */
+const MOST_QUESTIONS = 3
+
+/**
+ * Asks `status` about a word that contradicts the checkout, outside any transaction, and applies the answer under the locks. `seen` is when the
+ * checkout was last written as the question was decided on. An answer asked for before the checkout was written again (another notification, a call,
+ * staff) may be the older word, so it is not applied: the provider is asked again, and after MOST_QUESTIONS the word stays unconfirmed. Null: there
+ * is no such checkout any more.
+ */
+async function confirm(
+  { provider, checkoutId, cartId, reference, said, seen, now, timeoutMs }:
+  { provider: PaymentProvider; checkoutId: string; cartId: string | null; reference: string; said: Report; seen: Date; now: Date; timeoutMs: number },
+): Promise<'done' | 'send_again' | null> {
+  let since = seen.getTime()
+  for (let asked = 1; ; asked += 1) {
+    const again = await answerOf(() => provider.status(reference), timeoutMs)
+    const result = await onCheckout(checkoutId, cartId, async (tx, row) => {
+      const older = row.updatedAt.getTime() !== since
+      if (older && again && row.settledByHandAt === null && asked < MOST_QUESTIONS) {
+        since = row.updatedAt.getTime()
+        return 'ask_again' as const
+      }
+      return applyConfirmed(tx, row, said, older && row.settledByHandAt === null ? null : again, now)
+    })
+    if (result !== 'ask_again') return result
+  }
 }
 
 /** One transaction: the basket's row, then the checkout's, then `change`. Null: there is no such checkout. */
@@ -345,16 +407,13 @@ async function askAndApply({ provider, row, returnUrl, hint, now, timeoutMs = PR
     }
     if (current.paymentReference === null) await tx.cartCheckout.update({ where: { id: current.id }, data: { paymentReference: said.reference } })
     // Settled since the question was asked.
-    if (contradicts(current, said.state)) return 'ask_again' as const
+    if (contradicts(current, said.state)) return { seen: (await tx.cartCheckout.findUniqueOrThrow({ where: { id: current.id }, select: { updatedAt: true } })).updatedAt }
+    await heard(tx, current, said.state)
     await apply(tx, current, said, now)
     return 'done' as const
   })
-  if (applied === 'ask_again') {
-    const again = await ask(() => provider.status(said.reference))
-    await onCheckout(row.id, row.cartId, async (tx, current) => {
-      await applyConfirmed(tx, current, said, again, now)
-      return true
-    })
+  if (applied !== null && applied !== 'done') {
+    await confirm({ provider, checkoutId: row.id, cartId: row.cartId, reference: said.reference, said, seen: applied.seen, now, timeoutMs })
   }
   const current = await reread()
   return current ? askedAnswer(current, 'provider', said.redirectUrl ?? null, current.cart?.version ?? null) : notFound()
@@ -423,16 +482,11 @@ export async function resumePayment(args: { checkoutId: string; provider: Paymen
   return askAndApply({ provider: args.provider, row, returnUrl: null, now: args.now, timeoutMs: args.providerTimeoutMs })
 }
 
-/** Whether the provider is asked before a notification's word is applied: only where it contradicts the checkout and could change it. */
-const toBeConfirmed = (row: Row, state: PaymentState) =>
-  contradicts(row, state) && row.settledByHandAt === null && !secondPayment(row)
-  && !(state === 'failed' && underReview(row) && row.lastErrorCode === 'payment_reversed')
-
 /**
  * A notification of `provider`. 400: its signature or shape does not hold, or it names a state nobody knows. 404: no checkout of this provider has
  * the reference, which also happens before it is stored: the provider sends it again. 200: understood, also where it was flagged for staff. 503: a
- * `failed` of a paid checkout that the provider could not confirm when asked, so nothing was changed: the provider sends it again. The answer never
- * says why.
+ * `failed` of a paid checkout that the provider could not confirm when asked, so nothing was changed: one warning is written for staff, and the
+ * provider sends it again. The answer never says why.
  *
  * NOTIFICATIONS COME LATE AND OUT OF ORDER, so one that contradicts the checkout is not applied on its own word: `status` is asked, outside any
  * transaction, and its answer is applied instead, by the rules of `askAndApply`.
@@ -456,17 +510,12 @@ export async function applyPaymentNotification(
   }
   const said: Report = { state: notification.state, amount: notification.amount, currency: notification.currency }
   const applied = await onCheckout(found.id, found.cartId, async (tx, row) => {
-    if (toBeConfirmed(row, said.state)) return 'ask' as const
+    if (toBeConfirmed(row, said.state)) return { seen: row.updatedAt }
+    await heard(tx, row, said.state)
     await apply(tx, row, said, now)
     return 'done' as const
   })
-  if (applied !== 'ask') return { status: applied ? 200 : 404 }
-  const again = await answerOf(() => provider.status(notification.reference), providerTimeoutMs)
-  const confirmed = await onCheckout(found.id, found.cartId, async (tx, row) => {
-    // Judged under the locks: the checkout may have been settled or have moved while the provider was asked.
-    if ((!again || again.state === 'pending') && said.state === 'failed' && toBeConfirmed(row, 'failed')) return 'send_again' as const
-    await applyConfirmed(tx, row, said, again, now)
-    return 'done' as const
-  })
+  if (applied === null || applied === 'done') return { status: applied ? 200 : 404 }
+  const confirmed = await confirm({ provider, checkoutId: found.id, cartId: found.cartId, reference: notification.reference, said, seen: applied.seen, now, timeoutMs: providerTimeoutMs })
   return { status: confirmed === 'send_again' ? 503 : confirmed ? 200 : 404 }
 }

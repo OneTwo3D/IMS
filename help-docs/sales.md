@@ -309,6 +309,8 @@ If a refund on the order still has accounting to finish, the order cannot be mar
 
 A partial refund of an amount only (no quantities) does not reduce what is owed.
 
+A webshop order with goods and a gift card is not taxed uniformly, because the card is on No VAT. This holds for an export and a zero-rated domestic order too. A refund of an amount alone, not tied to lines, is refused for such an order: allocate it to the lines.
+
 **Closing an order gives back its unshipped reservation.** When an order is set to **Shipped**, **Completed** or **Delivered** while its allocation is larger than what shipped, the unshipped part of the allocation is released and the stock becomes available again. What a picked or packed shipment still holds is kept. If the release cannot be made the status change still goes through and the allocation is left as it was.
 
 **Despatches reported by the warehouse (Mintsoft).** The goods have already left, so IMS records what it can. If the order is **On Hold** or **Pending payment** and already has shipments, the shipments are marked shipped and stock and cost are booked as normal, but the order itself is left exactly as it is (it is not marked Shipped, the hold is not released, nothing is sent to the storefront), and an administrator gets a "Despatch on an order that is not ready to ship" notice and an activity-log warning. Review the order by hand. It keeps its status: at present there is no button on the order page that marks such an order as shipped, also after it is paid or moved to Processing. If the order is a **Draft**, or has no shipment yet, IMS does not record the despatch (doing so would finalise the draft or lift the hold): it appears as a stuck despatch under **Sync > Exceptions** for you to decide what to do.

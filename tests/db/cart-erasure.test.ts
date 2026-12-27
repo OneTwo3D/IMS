@@ -379,8 +379,14 @@ test('erasure covers baskets and checkouts', { skip }, async (t) => {
         await checkedOrder(converted, await order({ customerId: person, customerEmail: address })),
         await checkedOrder(converted, null),
       ]
+      // An order of theirs that has since been moved to another customer: their own checkout's entry on it goes, an entry about another checkout stays.
+      const movedOrder = await order({ customerId: person, customerEmail: address })
+      theirs.push(await checkedOrder(await cart(person, address, { status: 'CONVERTED' }), movedOrder))
+      const next = email()
+      await db.salesOrder.update({ where: { id: movedOrder }, data: { customerId: await customer(next), customerEmail: next } })
+      const foreign = await db.activityLog.create({ data: { entityType: 'SALES_ORDER', entityId: movedOrder, action: 'cart_checkout_checked', tag: 'sales', level: 'INFO', description: 'x', userId: user.id, metadata: { checkoutId: `other-${randomUUID()}`, reason: 'about somebody else' } }, select: { id: true } })
       const theirsBefore = await all(theirs)
-      assert.deepEqual(theirsBefore.map((each) => each.reason), [reason, reason, reason])
+      assert.deepEqual(theirsBefore.map((each) => each.reason), [reason, reason, reason, reason])
 
       // A guest order: its own basket, and another basket of the same e-mail.
       const guestAddress = email()
@@ -399,6 +405,7 @@ test('erasure covers baskets and checkouts', { skip }, async (t) => {
 
       assert.ok((await erase(person)).success)
       await blanked(theirs, theirsBefore)
+      assert.equal(((await db.activityLog.findUniqueOrThrow({ where: { id: foreign.id } })).metadata as { reason: string }).reason, 'about somebody else')
       assert.deepEqual(await Promise.all(guests.map(said)), guestsBefore, 'not the customer\'s')
       for (const orderId of [guestOrder, lone]) {
         const result = await eraseOrderPersonalData(orderId, { trigger: 'ON_REQUEST', userId: null })

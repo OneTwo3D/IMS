@@ -259,6 +259,8 @@ The warehouse is sent the shop's IOSS number only where **Send the IOSS number t
 
 It must take the money **once** when the IMS asks twice to capture the same payment, because a lost answer is asked again. Check this in the provider's test system, with the other rules under "Payment" in [`docs/cart-engine.md`](../cart-engine.md#payment).
 
+Before it is connected, limit repeated notifications for one payment reference, in the web server or the adapter: a repeated notification that contradicts its checkout costs a question to the provider each time (up to three). The provider's own resends end after a time, so after that a failed payment it never confirmed shows only as the activity log warning `cart_payment_reversal_unconfirmed`: somebody has to watch for it. **Check:** the limit is in place, and the person who reads the warnings knows this one.
+
 ### 4.11 Look at the screens
 
 Nobody has looked at these in a browser yet. Signed in, on a computer and on a phone: **Webshop checkouts to check** on `/sync/exceptions`, **Build again** on a failed invoice on **Integrations**, the two marks on the product form, and an order made by the walk-through.

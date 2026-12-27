@@ -539,6 +539,8 @@ export type PostedRefundTaxIdentityInput = {
    * able to express it is how that substitution is kept from coming back.
    */
   chargedShipping?: ChargedShippingSnapshot | null
+  /** A gift card by the order's stamp: its identity is the posted No VAT one, and it is not reverse-charged whatever rate its line names. */
+  giftCard?: boolean
   /** The order's single safe identity, for a sale line that has no TaxRate row of its own. */
   orderUniform?: { singleSafeTaxType: string | null; uniformlyReverseCharged: boolean }
   /** settings.reverseChargeSalesTaxType ('' disables the swap). */
@@ -842,7 +844,7 @@ function resolveIdentityCode(input: PostedRefundTaxIdentityInput): ResolvedIdent
   // the order's single safe identity for it, so the pre-flight must too, or the two reads disagree by
   // construction (Codex r4 #2).
   const unlinkedSale = isSale && !input.lineTaxRate
-  const reverseCharge = isSale
+  const reverseCharge = isSale && !input.giftCard
     ? (unlinkedSale
         ? Boolean(input.orderUniform?.uniformlyReverseCharged)
         : Boolean(input.lineTaxRate?.reverseCharge))

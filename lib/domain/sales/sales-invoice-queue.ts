@@ -420,6 +420,8 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   const stampedHere = so.euVatRegimeStampedAt && !hasImportedWooLink(so.shoppingLinks)
     ? { stamp: { regime: so.euVatRegime, vatAccount: so.euVatLineAccount, stampedAt: so.euVatRegimeStampedAt }, basis: so.euVatRegimeBasis as unknown as StoredEuVatRegimeBasis | null, lines: so.lines, orderTax: String(so.taxForeign) }
     : null
+  // AN UPDATE TAKES THE SAME: a gift card goes on No VAT whatever code an earlier posting of the invoice carried it on. No webshop invoice has ever been
+  // posted (the webshop has never been switched on), so there is no older code to keep.
   // A domestic sale with no landed-cost fee is queued as it was built, its gift cards on No VAT, and nothing more is read for it.
   if (stampedHere && stampedInvoiceIsBuiltAsItStands(stampedHere)) {
     document = withStampedGiftCards(payload as unknown as TreatablePayload, stampedHere) as unknown as typeof payload

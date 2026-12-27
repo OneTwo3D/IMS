@@ -5819,7 +5819,9 @@ export async function createSalesOrderRefund(
       if (lineKind === 'discount' && discountTaxIdentity) {
         return { accountingTaxType: discountTaxIdentity.accountingTaxType, reverseCharge: discountTaxIdentity.reverseCharge }
       }
-      // A fee the invoice posted as No VAT keeps that identity, whatever the rest of the order is taxed at.
+      // A gift card (no VAT by the order's stamp, so not reverse-charged whatever rate its line names) and a fee the invoice posted as No VAT keep that
+      // identity, whatever the rest of the order is taxed at.
+      if (lineKind === 'sale' && lineId && postedInvoiceCodes?.giftCardLineIds?.has(lineId)) return { accountingTaxType: 'NONE', reverseCharge: false }
       if (lineKind === 'sale' && lineId && postedCodeByLineId.get(lineId) === 'NONE' && !salesLineTaxById.get(lineId)) return { accountingTaxType: 'NONE', reverseCharge: false }
       // A line-linked refund carries its OWN rate (read via the relation, so a rate deactivated after the
       // sale still resolves).
@@ -6658,6 +6660,7 @@ export async function createSalesOrderRefund(
           // checked here and the identity snapshotted below cannot differ by construction.
           lineTaxRate: refundLine.lineId ? salesLineTaxById.get(refundLine.lineId) ?? null : null,
           postedTaxType: refundLine.lineId ? postedCodeByLineId.get(refundLine.lineId) ?? null : null,
+          giftCard: Boolean(refundLine.lineId && postedInvoiceCodes?.giftCardLineIds?.has(refundLine.lineId)),
           orderDefaultTaxType: lineKind === 'shipping' ? shippingTaxType : orderDefaultTaxType,
           orderUniform: {
             singleSafeTaxType: orderSingleSafeTaxType,

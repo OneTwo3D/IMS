@@ -38,6 +38,8 @@ Each active administrator gets a notification, once, when a checkout needs a che
 
 Compare the checkout with the payment provider's own records before you act on it.
 
+If the provider sends word that a payment of a paid checkout failed, but does not confirm it when IMS asks, nothing changes and you are not notified. The activity log gets one warning for that checkout: look the payment up on the provider's own page.
+
 ## Checkouts to check
 
 **Sync > Exceptions** has a section **Webshop checkouts to check**. It lists the checkouts that a notification named, and every checkout that was paid an hour or more ago and still has no order. The section is there only when there is something in it. It shows no customer details: use the order number, or look the payment reference up at the payment provider. Each row says in words what happened.
