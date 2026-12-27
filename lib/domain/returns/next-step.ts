@@ -90,7 +90,7 @@ export type NextStep = { who: NextStepWho | null; text: string }
 
 export const CANCEL_UNPAID_ORDER_STEP = 'This order was not paid. Cancel the order; the case then closes by itself.'
 
-export const CANCELLED_ORDER_STEP = 'The order is cancelled: pay the customer back by hand and correct it in the accounting system'
+export const CANCELLED_ORDER_STEP = 'The order is cancelled: pay the customer back by hand and check the accounting system'
 
 export function returnCaseNextStep(facts: CaseWorkFacts): NextStep {
   if (facts.cancelCloses && (facts.stage === 'STOPPING' || facts.stage === 'REFUND_DUE')) {

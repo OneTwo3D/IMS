@@ -207,7 +207,7 @@ test('[cancel after refund] a manual order paid by hand, invoice posted, nothing
 })
 
 const events = (w: CaseRefundWorld, caseId: string) => w.db.returnCaseEvent.findMany({ where: { caseId }, orderBy: [{ at: 'asc' }, { id: 'asc' }], select: { code: true } }).then((rows) => rows.map((row) => row.code))
-const CANCELLED_STEP = 'The order is cancelled: pay the customer back by hand and correct it in the accounting system'
+const CANCELLED_STEP = 'The order is cancelled: pay the customer back by hand and check the accounting system'
 
 /** An unpaid order, cancelled by the shop, whose case closed as not charged. */
 async function notCharged(w: CaseRefundWorld) {
