@@ -18,6 +18,8 @@ const state = {
   provisionalThrows: false,
   releaseRecheckThrows: false,
   releaseOrderFails: false,
+  returnSweepThrows: false,
+  returnSweepOneFails: false,
   readdirThrows: false,
   connected: true,
 }
@@ -87,6 +89,10 @@ mock.module('@/lib/domain/sales/refund-allocation-release', {
   namedExports: { sweepWithheldFullRefunds: async () => { if (state.releaseRecheckThrows) throw new Error('release re-check exploded'); if (state.releaseOrderFails) return { orders: 2, released: 1, stillWithheld: 0, failed: [{ refundId: 'refund-9', orderId: 'order-9', error: 'lock timeout' }] }; return { orders: 0, released: 0, stillWithheld: 0, failed: [] } } },
 })
 
+mock.module('@/lib/domain/purchasing/return-reports', {
+  namedExports: { sweepPendingReturnReports: async () => { if (state.returnSweepThrows) throw new Error('return sweep exploded'); return { written: 1, failures: state.returnSweepOneFails ? ['Supplier return r-9: its reports could not be written'] : [] } } },
+})
+
 const request = (): Request => new Request('http://localhost/api/cron/x')
 
 test('backup: a configured remote target whose upload rejects answers 500 and is recorded failed; local-only stays 200', async () => {
@@ -118,7 +124,7 @@ test('accounting-sync: a healthy drain with a throwing sweep answers 500; every 
   const { GET } = await import('@/app/api/cron/accounting-sync/route')
   assert.equal((await GET(request())).status, 200)
 
-  for (const key of ['repairThrows', 'reenqueueThrows', 'provisionalThrows', 'retireThrows', 'releaseRecheckThrows'] as const) {
+  for (const key of ['repairThrows', 'reenqueueThrows', 'provisionalThrows', 'retireThrows', 'releaseRecheckThrows', 'returnSweepThrows', 'returnSweepOneFails'] as const) {
     state[key] = true
     const response = await GET(request())
     assert.equal(response.status, 500, key)

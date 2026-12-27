@@ -57,7 +57,7 @@ function missingDraftNotice(credit: ReturnCreditOutcome): string | null {
   // Below one cent is rounding.
   if (credit.suppressedReturnCredit < 0.01) return null
   if (credit.creditNote && credit.draftSince) {
-    return `The supplier credit note drafted for this return was for less than is owed, because other credit notes already use part of the bill, and it has been ${credit.draftSince} since. Ask Finance to check the supplier credit notes and to raise by hand only what is missing.`
+    return `The supplier credit note drafted for this return was for less than is owed, because other credit notes already use part of the bill, and it has been ${credit.draftSince} since. Ask Finance to check the supplier credit notes: part of what is owed may still be missing.`
   }
   return credit.creditNote
     ? 'The draft supplier credit note is for less than is owed, because other credit notes already use part of the bill. Ask Finance to check the supplier credit notes and to raise by hand only what is missing.'

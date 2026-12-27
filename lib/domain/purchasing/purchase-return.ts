@@ -705,7 +705,9 @@ export async function logPurchaseReturnBooked(tx: Prisma.TransactionClient, inpu
   userId: string
   outcome?: SupplierReturnOutcome | null
 }): Promise<void> {
-  const { po, lineCount, reason, userId } = input
+  const { po, lineCount, reason } = input
+  // As the entries written after the commit did, an account that has gone by now must not stop the booking.
+  const userId = (await tx.user.findUnique({ where: { id: input.userId }, select: { id: true } }))?.id ?? null
   const replacement = input.outcome === 'REPLACEMENT'
   await logActivityInTransaction(tx, {
     userId,
