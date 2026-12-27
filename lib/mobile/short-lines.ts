@@ -1,6 +1,14 @@
+import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { claimRequestId, RequestIdClaimedError } from '@/lib/domain/inventory/request-claim'
+import { readStockReceiptAccountsTx } from '@/lib/accounting'
+import { chartOrThrow, tryReadLandedCostChartBeforeTx } from '@/lib/domain/purchasing/landed-cost-service'
+import { closePoLineShort, closingDraftedCredit } from '@/lib/domain/purchasing/po-line-short-closing'
+import { PoShortClosingRefusal } from '@/lib/domain/purchasing/po-short-closing-refusal'
+import { PoShortJournalRefused } from '@/lib/domain/purchasing/po-short-write-off-journal'
+import { readPoShortWriteOffReason } from '@/lib/domain/purchasing/po-short-write-off-setup'
+import { hasPermission } from '@/lib/permissions'
 import {
   hasPoOutstandingQty,
   loadPurchaseOrderLineOutstandingQty,
@@ -10,18 +18,27 @@ import { isShortNoteOver, loadCurrentShortNotes } from '@/lib/domain/purchasing/
 import { addMoney, floorQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import { lockPurchaseOrders } from '@/lib/domain/wms/transfer-asn-lock-order'
 import { assertRequestIdUnusedElsewhere, requestIdConflict } from '@/lib/mobile/committed'
-import { externalWmsWarehouseIds, type ShortLine, type ShortResolution } from '@/lib/mobile/dto'
+import { externalWmsWarehouseIds, type ShortAnswer, type ShortLine, type ShortResolution } from '@/lib/mobile/dto'
 import { MobileApiError } from '@/lib/mobile/route'
 
 /**
- * Incomplete purchase orders on the handheld scanner, and "the rest is coming later" (docs/mobile-api.md). A note only: it closes
- * nothing, moves no stock and posts nothing. Permission is the caller's.
+ * Incomplete purchase orders on the handheld scanner, and what is done with a short line (docs/mobile-api.md). "Coming later" is a
+ * note: it closes nothing, moves no stock and posts nothing. A supplier refund or a write-off closes the units, as on the order page
+ * (lib/domain/purchasing/po-line-short-closing.ts). Permission is the caller's.
  */
 
-export type ShortNoteInput = { requestId: string; qty: number; resolution: ShortResolution; note: string | null }
+export type ShortNoteInput = {
+  requestId: string
+  qty: number
+  resolution: ShortResolution
+  note: string | null
+  /** A closing only: what the scanner showed as closable. Not part of what a repeat must match. */
+  qtyMissing?: number
+}
 
 const DESTINATION_EXTERNAL =
   'This purchase order goes to a warehouse run by an external warehouse system, so it is not handled on the scanner.'
+const DESTINATION_INACTIVE = 'The destination warehouse of this purchase order is not active.'
 
 /**
  * What is outstanding on lines of goods orders that are partly received into an active warehouse the IMS runs itself. The order with
@@ -159,7 +176,7 @@ export async function saveComingLater(poLineId: string, input: ShortNoteInput, u
       if (po.type !== 'GOODS' || po.status !== 'PARTIALLY_RECEIVED') {
         throw new MobileApiError(422, 'refused', 'This purchase order is not partly received, so nothing on it can be marked as coming later.')
       }
-      if (!po.destinationWarehouse?.active) throw new MobileApiError(422, 'refused', 'The destination warehouse of this purchase order is not active.')
+      if (!po.destinationWarehouse?.active) throw new MobileApiError(422, 'refused', DESTINATION_INACTIVE)
 
       // The time of writing, under the lock, and not of the transaction's start: the newest row is the note shown.
       await tx.purchaseOrderLineShortNote.create({ data: { requestId, poLineId, qty: toDecimal(qty), coversLandedQty: addMoney(outstanding.landed.qty, toDecimal(qty)), note, createdById: userId, createdAt: new Date() } })
@@ -177,4 +194,118 @@ export async function saveComingLater(poLineId: string, input: ShortNoteInput, u
     throw error
   }
   return { requestId }
+}
+
+/**
+ * What the person on the scanner may choose. Closing needs both permissions (ADMIN and MANAGER); a write-off also a usable write-off
+ * reason, the same test the closing makes.
+ */
+export async function shortResolutionsFor(role: string): Promise<ShortResolution[]> {
+  if (!hasPermission(role, 'purchasing.receive')) return []
+  if (!hasPermission(role, 'purchasing.create')) return ['COMING_LATER']
+  return (await canWriteOff()) ? ['COMING_LATER', 'SUPPLIER_REFUND', 'WRITTEN_OFF'] : ['COMING_LATER', 'SUPPLIER_REFUND']
+}
+
+/** False also when the accounting settings cannot be read: the rest of /meta must still answer. */
+async function canWriteOff(): Promise<boolean> {
+  try {
+    const connector = chartOrThrow(await tryReadLandedCostChartBeforeTx()).connector
+    const transit = connector ? (await readStockReceiptAccountsTx(db, connector)).transitAccount : null
+    return (await readPoShortWriteOffReason(db, transit)).ok
+  } catch (error) {
+    console.error('[mobile-api] write-off reason not read', error instanceof Error ? error.name : typeof error)
+    return false
+  }
+}
+
+/** The answer for a closing, read from what it keeps, so the first answer and a repeat are the same (`undone` apart). */
+async function closingAnswer(requestId: string) {
+  const row = await db.purchaseOrderLineShortClosing.findUnique({
+    where: { requestId },
+    select: {
+      id: true, poLineId: true, resolution: true, qty: true, billedQty: true, note: true, source: true, undoneAt: true, warnings: true,
+      bills: { select: { netForeign: true, purchaseInvoice: { include: { lines: true } } } },
+      poLine: { select: { po: { select: { currency: true } } } },
+    },
+  })
+  if (!row) return null
+  const answer: ShortAnswer = {
+    requestId,
+    closing: {
+      id: row.id,
+      resolution: row.resolution,
+      qty: row.qty.toString(),
+      billedQty: row.billedQty.toString(),
+      creditNoteDrafted: closingDraftedCredit({ ...row, currency: row.poLine.po.currency }),
+      undone: row.undoneAt !== null,
+    },
+  }
+  return { row, answer }
+}
+
+/**
+ * A repeat's answer, for any resolution; null when nothing was done under this requestId; 409 when something else was. A closing made
+ * on the order page is something else.
+ */
+export async function findShortRequest(poLineId: string, input: ShortNoteInput): Promise<ShortAnswer | null> {
+  const found = await closingAnswer(input.requestId)
+  if (found) {
+    const { row, answer } = found
+    const same = row.source === 'SCANNER' && row.poLineId === poLineId && row.resolution === input.resolution
+      && row.qty.equals(toDecimal(input.qty)) && row.note === input.note
+    if (!same) throw requestIdConflict()
+    return answer
+  }
+  if (input.resolution === 'COMING_LATER') return findShortNote(poLineId, input)
+  // A note under this id is another kind too.
+  await assertRequestIdUnusedElsewhere(input.requestId, 'short_closing')
+  return null
+}
+
+/** The scanner's own refusals about where the order goes, as for "coming later". */
+async function assertScannerDestination(tx: Prisma.TransactionClient, poId: string): Promise<void> {
+  const po = await tx.purchaseOrder.findUniqueOrThrow({
+    where: { id: poId },
+    select: { destinationWarehouseId: true, destinationWarehouse: { select: { active: true } } },
+  })
+  if (po.destinationWarehouseId && (await externalWmsWarehouseIds(tx)).includes(po.destinationWarehouseId)) {
+    throw new PoShortClosingRefusal(DESTINATION_EXTERNAL)
+  }
+  if (!po.destinationWarehouse?.active) throw new PoShortClosingRefusal(DESTINATION_INACTIVE)
+}
+
+/** Closes missing units as a supplier refund or as written off. Permission is the caller's. */
+export async function closeFromScanner(
+  poLineId: string,
+  input: ShortNoteInput & { resolution: Exclude<ShortResolution, 'COMING_LATER'>; qtyMissing: number },
+  userId: string,
+): Promise<{ poId: string; answer: ShortAnswer }> {
+  let poId: string
+  try {
+    const result = await closePoLineShort({
+      requestId: input.requestId,
+      poLineId,
+      qty: input.qty,
+      resolution: input.resolution,
+      note: input.note,
+      // Closing part of a line twice over, by two people or by a repeat under a new id, finds another figure here.
+      expectedMissing: input.qtyMissing,
+      source: 'SCANNER',
+      userId,
+      chart: await tryReadLandedCostChartBeforeTx(),
+      extraChecks: assertScannerDestination,
+    })
+    poId = result.poId
+  } catch (error) {
+    if (error instanceof RequestIdClaimedError) throw requestIdConflict()
+    if (error instanceof PoShortJournalRefused) throw new MobileApiError(422, 'refused', error.message)
+    if (error instanceof PoShortClosingRefusal) {
+      // The service's words for a reused id, with its status.
+      if (error.message === new RequestIdClaimedError().message) throw requestIdConflict()
+      throw new MobileApiError(error.status, error.status === 404 ? 'not_found' : error.status === 409 ? 'changed' : 'refused', error.message)
+    }
+    throw error
+  }
+  const found = await closingAnswer(input.requestId)
+  return { poId, answer: found!.answer }
 }

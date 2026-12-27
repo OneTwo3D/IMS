@@ -261,11 +261,18 @@ The unit cost is validated as finite and non-negative before stock movements are
 
 A paired scanner (**Settings > Scanners**) can list the goods orders that are waiting and receive them. It always books into the order's own destination warehouse, under the same rules and refusals as receiving here, and never shows costs. While the scanner asks for a PIN (**Ask for a PIN**, on by default), sign in with your scanner PIN before you book: the receipt is then recorded in your name. Looking at the waiting orders needs no PIN. Orders going to a warehouse run by the 3PL are left off its waiting list, and the scanner refuses to receive them. If the scanner loses the connection after sending a receipt, it sends the same receipt again and is told it was booked; nothing is booked twice.
 
-### Short orders on a scanner: coming later
+### Short orders on a scanner
 
-A scanner also lists what is still outstanding on part-received orders into a warehouse you run yourself, oldest receipt first, with or without a bill. An order from which nothing has arrived is only in the waiting list, and orders into a 3PL-run warehouse are not listed. For a short line the operator can note that **the rest is coming later**, with a short remark. It needs a role that may receive purchase orders and no PIN.
+A scanner also lists what is still outstanding on part-received orders into a warehouse you run yourself, oldest receipt first, with or without a bill. An order from which nothing has arrived is only in the waiting list, and orders into a 3PL-run warehouse are not listed. For a short line the operator can note that **the rest is coming later**, with a short remark. It needs a role that may receive purchase orders and no PIN. A manager can also close the missing units there, as **supplier refund** or **written off** (below).
 
-The note closes nothing, moves no stock and posts nothing. The order page shows it under the product on that line, with the quantity that was short when it was written, the date and who wrote it. A newer note replaces the one shown. It disappears once that quantity has arrived (also if you then raise the line), or once nothing is outstanding. Recording a supplier refund or writing off a missing quantity is not available from the scanner.
+The note closes nothing, moves no stock and posts nothing. The order page shows it under the product on that line, with the quantity that was short when it was written, the date and who wrote it. A newer note replaces the one shown. It disappears once that quantity has arrived (also if you then raise the line), or once nothing is outstanding.
+
+**Closing missing units from the scanner** does the same as [Close missing units of one line](#close-missing-units-of-one-line) on the order page, with these differences:
+
+- It needs a PIN sign-in by someone who may both receive and create purchase orders (Admin or Manager). Warehouse staff can only say "coming later". On a scanner with **Ask for a PIN** switched off nobody can close. **Written off** is offered only while a write-off reason is set under **Settings > Inventory**.
+- The scanner does not ask about credit notes. If the order has a supplier credit note that was entered by hand and is linked to no closed units, a supplier refund is saved without a draft (the line then says **Waiting for a credit note**: use **Link or draft credit note**), and writing off billed units is refused: close those on the order page.
+- It shows no preview and no amounts, and its warnings (for example that no journal was written) are not shown on the scanner: they are in the activity log as a warning on the order.
+- There is no undo on the scanner. Undo on the order page.
 
 ### Sales orders pegged to this purchase order
 
@@ -309,7 +316,7 @@ If the supplier was billed for more than was received (a prepaid supplier), clos
 
 ## Close missing units of one line
 
-When some units of a line will never arrive but the order should stay open for the rest, close just those units. If they may still come, leave the order open. The line's **...** menu offers **Close missing units** while the order is **Partially Received** and ordered units of that line have not arrived. It needs the **Create purchase orders** permission.
+When some units of a line will never arrive but the order should stay open for the rest, close just those units. If they may still come, leave the order open. The line's **...** menu offers **Close missing units** while the order is **Partially Received** and ordered units of that line have not arrived. It needs the **Create purchase orders** permission. A manager can also do it [from a scanner](#short-orders-on-a-scanner).
 
 1. Choose how many units to close. All missing units are filled in.
 2. Choose what happens to them:

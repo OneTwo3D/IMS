@@ -291,7 +291,7 @@ export async function shortClosingFixtures() {
   return {
     db, run, orders, service, fxSettings, userId: device.user.id, warehouseId: gic.id, reason, mkReason, setSetting, mkCurrency, mkOrder,
     tryReceive, receive, tryBill, bill, giveBack, freight, closeInput, close, undo, post, drafts, sit, grir, grirRows, variance, cogs, journals,
-    layerValue, lineFacts, status, actAs, cleanup,
+    layerValue, lineFacts, status, actAs, cleanup, mobile: fx,
   }
 }
 export type ShortClosingFixtures = Awaited<ReturnType<typeof shortClosingFixtures>>

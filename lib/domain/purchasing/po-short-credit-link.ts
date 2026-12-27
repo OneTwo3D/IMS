@@ -43,13 +43,23 @@ export function isWaitingPiece(piece: ShortPieceRow): boolean {
   return piece.creditNoteId === null || (piece.creditNote?.status === 'DRAFT' && !piece.creditNoteByHand)
 }
 
-/** The piece's value as the supplier would credit it: its net grossed up as its bill's credit is. */
-export function shortPieceGross(piece: ShortPieceRow): Decimal {
-  const bill = piece.purchaseInvoice!
-  const currency = piece.closing.poLine.po.currency
+/**
+ * `netForeign` of a bill, grossed up as the supplier's return credit is. Zero when it rounds to nothing: then there is no credit note
+ * to draft. The one rule for what is drafted, what a linked note must match and what the scanner is told.
+ */
+export function shortCreditGross(
+  bill: Parameters<typeof supplierCreditCeilingForeign>[0] & { subtotalForeign: DecimalInput },
+  netForeign: DecimalInput,
+  currency: string,
+): Decimal {
   const subtotal = toDecimal(bill.subtotalForeign)
   if (!subtotal.gt(0)) return toDecimal(0)
-  return roundMoney(toDecimal(piece.netForeign).mul(toDecimal(supplierCreditCeilingForeign(bill, currency))).div(subtotal), currency)
+  return roundMoney(toDecimal(netForeign).mul(toDecimal(supplierCreditCeilingForeign(bill, currency))).div(subtotal), currency)
+}
+
+/** The piece's value as the supplier would credit it. */
+export function shortPieceGross(piece: ShortPieceRow): Decimal {
+  return shortCreditGross(piece.purchaseInvoice!, piece.netForeign, piece.closing.poLine.po.currency)
 }
 
 /** The order's waiting pieces, oldest closing first. */
