@@ -12,7 +12,7 @@ import { readRefundGrossFromLines } from '@/lib/domain/returns/refund-gross'
 import { readRefundPayment } from '@/lib/domain/returns/refund-payment'
 import { readOwedCaseRests } from '@/lib/domain/returns/case-shop-payment-rest'
 import { readCaseShopPayments } from '@/lib/domain/returns/case-shop-payment-view'
-import { neverShippingLineIds, stageFactsOf, payableQty, unstoppedQty, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
+import { factsLineIds, neverShippingLineIds, readCasesAwaitingCancel, stageFactsOf, payableQty, unstoppedQty, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
 import { businessDateYmd } from '@/lib/business-date'
 import { currencyMinorUnits } from '@/lib/domain/math/decimal'
 import { RETURN_STATE_LANGUAGES, type ReturnStateCode, type ReturnStateLanguage } from '@/lib/domain/returns/state-text'
@@ -131,7 +131,7 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
 
   // What is still to be stopped and what a refund could still be asked for, from the same facts as the stage.
   const factsRow = await client.returnCase.findUniqueOrThrow({ where: { id: row.id }, select: RETURN_CASE_FACTS_SELECT })
-  const stageFacts = stageFactsOf(factsRow, await neverShippingLineIds(client, factsRow.lines.map((line) => line.salesOrderLineId)))
+  const stageFacts = stageFactsOf(factsRow, await neverShippingLineIds(client, factsLineIds([factsRow])))
   const active = stageFacts.decided && !stageFacts.rejected && !stageFacts.withdrawn
   const factOfLine = new Map(factsRow.lines.map((line, index) => [line.id, stageFacts.lines[index]!]))
   const toStop = !active ? [] : items.flatMap((item) => {
@@ -143,7 +143,7 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
   const unpaid = [...factOfLine.values()].filter((fact) => !fact.nothingToPay
     && fact.approvedQty.sub(fact.refundedQty).sub(fact.route === 'RETURN' ? fact.notArrivedQty : 0).gt(0)
     && (fact.unitsLeft === undefined || fact.route !== 'RETURN' || fact.moneyLeft !== false))
-  const refundable = active && !stageFacts.replaced && (unpaid.length > 0 || stageFacts.amountsOutstanding)
+  const refundable = active && !stageFacts.replaced && !stageFacts.notCharged && (unpaid.length > 0 || stageFacts.amountsOutstanding)
   /** Some returned units have not arrived and are not paid for: they can be paid before they do. */
   const goodsAwaited = unpaid.some((fact) => fact.route === 'RETURN' && fact.approvedQty.sub(fact.receivedQty).sub(fact.scrappedQty).sub(fact.notArrivedQty).gt(0))
 
@@ -170,7 +170,9 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
     source: row.source,
     stage: row.stage,
     outcome: row.outcome,
-    nextStep: returnCaseNextStep({ ...facts, shopQuestion: shopPayments.some((payment) => !payment.storeCredit) }),
+    nextStep: returnCaseNextStep({
+      ...facts, shopQuestion: shopPayments.some((payment) => !payment.storeCredit), cancelCloses: (await readCasesAwaitingCancel(client, [row.id])).has(row.id),
+    }),
     lateReasons: returnCaseLateReasons(facts, context.cutoffs, context.limits),
     receivedAt: row.receivedAt,
     decidedAt: row.decidedAt,

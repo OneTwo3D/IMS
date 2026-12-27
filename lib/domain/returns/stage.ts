@@ -40,7 +40,7 @@ export type StageFacts = {
   openQuestion: boolean
   /** The case is closed as "replaced": nothing more is payable. */
   replaced: boolean
-  /** The payment was never taken and the order is cancelled. Nothing records this yet. */
+  /** The order is cancelled, was never paid or invoiced, and this case is for everything on it that ships. */
   notCharged: boolean
   lines: readonly StageLineFacts[]
   /** Money without an item that no refund covers yet. */
@@ -124,7 +124,13 @@ export const RETURN_CASE_FACTS_SELECT = {
   replacementOrderId: true,
   openQuestion: true,
   closedAt: true,
-  order: { select: { taxForeign: true, status: true, noRefundClosedAt: true, ...ORDER_ROOM_SELECT } },
+  order: {
+    select: {
+      taxForeign: true, status: true, noRefundClosedAt: true, paidAt: true, invoiceNumber: true, accountingInvoiceId: true,
+      payments: { where: { refundId: null }, take: 1, select: { id: true } },
+      ...ORDER_ROOM_SELECT,
+    },
+  },
   lines: {
     select: {
       id: true, salesOrderLineId: true, componentProductId: true, route: true, approvedQty: true, stoppedQty: true, receivedQty: true, scrappedQty: true,
@@ -157,10 +163,29 @@ export async function neverShippingLineIds(client: Prisma.TransactionClient, ord
   return new Set(rows.map((row) => row.id))
 }
 
+/** The order lines to ask `neverShippingLineIds` about for these rows: those of the cases and all others of their orders. */
+export function factsLineIds(rows: ReadonlyArray<Pick<ReturnCaseFactsRow, 'lines' | 'order'>>): string[] {
+  return [...new Set(rows.flatMap((row) => [...row.lines.map((line) => line.salesOrderLineId), ...row.order.lines.map((line) => line.id)]))]
+}
+
+/**
+ * NEVER CHARGED. Nothing was taken and nothing billed (no payment, no invoice, no refund), and every line of the order that
+ * ships is wholly on this case's "do not send" lines. A case for part of an order is not.
+ */
+function neverChargedInFull(row: ReturnCaseFactsRow, neverShips: ReadonlySet<string>): boolean {
+  const { order } = row
+  if (order.paidAt !== null || order.payments.length > 0 || order.invoiceNumber || order.accountingInvoiceId || order.refunds.length > 0) return false
+  const notToSend = (lineId: string) => row.lines
+    .filter((line) => line.route === 'CANCEL' && line.componentProductId === null && line.salesOrderLineId === lineId)
+    .reduce((sum, line) => sum.add(toDecimal(line.approvedQty ?? 0)), ZERO)
+  return row.lines.some((line) => line.route === 'CANCEL' && toDecimal(line.approvedQty ?? 0).gt(0))
+    && order.lines.every((line) => neverShips.has(line.id) || notToSend(line.id).gte(toDecimal(line.qty)))
+}
+
 /**
  * The stored rows as stage facts. A CANCEL unit of goods is stopped once confirmed (`stoppedQty`); a line that never ships
  * needs no stopping, and nothing on a CANCELLED order can still ship. An amount without an item is covered once it names a
- * refund of the case that is not deleted. UNTIL A LATER STEP RECORDS IT there is no "never charged".
+ * refund of the case that is not deleted. `neverShips` covers every line of the order (factsLineIds).
  */
 export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<string>, options: { ignoreRoom?: boolean } = {}): StageFacts {
   const cancelledOrder = row.order.status === 'CANCELLED'
@@ -174,7 +199,7 @@ export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<st
     withdrawn: row.withdrawnAt !== null,
     openQuestion: row.openQuestion !== null,
     replaced: row.replacementOrderId !== null,
-    notCharged: false,
+    notCharged: cancelledOrder && neverChargedInFull(row, neverShips),
     lines: row.lines.map((line) => {
       const approvedQty = toDecimal(line.approvedQty ?? 0)
       return {
@@ -201,6 +226,30 @@ export function stageFactsOf(row: ReturnCaseFactsRow, neverShips: ReadonlySet<st
     restOwed: owedRests(row.events).length > 0,
     refunds: row.refunds.map((refund) => ({ paid: readRefundPayment(refund, row.order).paid })),
   }
+}
+
+/**
+ * The order of this case was never charged and cancelling it would close the case as "not charged": the next step is to
+ * cancel it. Only an approved case that still waits for a stop or a refund.
+ */
+function cancelWouldCloseIt(row: ReturnCaseFactsRow, neverShips: ReadonlySet<string>): boolean {
+  return row.decidedAt !== null && row.rejectedAt === null && row.withdrawnAt === null && row.openQuestion === null && row.replacementOrderId === null
+    && row.order.status !== 'CANCELLED' && neverChargedInFull(row, neverShips)
+}
+
+/** The cases among `caseIds` whose next step is to cancel their order (next-step.ts). */
+export async function readCasesAwaitingCancel(client: Prisma.TransactionClient, caseIds: readonly string[]): Promise<Set<string>> {
+  if (caseIds.length === 0) return new Set()
+  const rows = await client.returnCase.findMany({
+    where: {
+      id: { in: [...caseIds] }, stage: { in: ['STOPPING', 'REFUND_DUE'] },
+      order: { status: { not: 'CANCELLED' }, paidAt: null, accountingInvoiceId: null },
+    },
+    select: RETURN_CASE_FACTS_SELECT,
+  })
+  if (rows.length === 0) return new Set()
+  const neverShips = await neverShippingLineIds(client, factsLineIds(rows))
+  return new Set(rows.filter((row) => cancelWouldCloseIt(row, neverShips)).map((row) => row.id))
 }
 
 /** Timeline code: the units or the money left on the order do not cover what the case asked, so it ends without them. */
@@ -230,7 +279,7 @@ export async function restageReturnCase(
   const stored = await tx.returnCase.findUniqueOrThrow({ where: { id: caseId }, select: RETURN_CASE_FACTS_SELECT })
   // The change being made is a fact too, and its timeline row is written below.
   const row = { ...stored, events: [...stored.events, { code: change.code, data: (change.data ?? null) as Prisma.JsonValue }] }
-  const neverShips = await neverShippingLineIds(tx, row.lines.map((line) => line.salesOrderLineId))
+  const neverShips = await neverShippingLineIds(tx, factsLineIds([row]))
   // Every change to a case passes here, so its hold on the order can never be left behind.
   await syncReturnHold(tx, row, neverShips, change.now)
   const derived = deriveReturnCaseStage(stageFactsOf(row, neverShips))

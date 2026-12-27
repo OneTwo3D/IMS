@@ -12,6 +12,7 @@ import { readOpenShopQuestions } from '@/lib/domain/sales/shop-refund-question'
 import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
 import { lineDiscountShares } from '@/lib/domain/returns/case-refund-money'
 import { caseAmountShown, lineUnitsThatCount, returnCaseMoney, type CaseAmountShown } from '@/lib/domain/returns/amounts'
+import { readCasesAwaitingCancel } from '@/lib/domain/returns/stage'
 import { dayStart, nextDayStart, todayStart } from '@/lib/domain/returns/dates'
 import { readReturnCaseLateLimits } from '@/lib/domain/returns/late-limits'
 import { readRefundGrossFromLines } from '@/lib/domain/returns/refund-gross'
@@ -166,6 +167,8 @@ async function toListRows(client: Prisma.TransactionClient, rows: readonly Row[]
     where: { returnCaseId: { in: rows.filter((row) => asked.has(row.order.id)).map((row) => row.id) } }, select: { returnCaseId: true },
   })).map((refund) => refund.returnCaseId))
 
+  const awaitingCancel = await readCasesAwaitingCancel(client, rows.map((row) => row.id))
+
   const grossOfRefund = await readRefundGrossFromLines(client, rows.flatMap((row) => row.refunds.map((refund) => refund.id)))
 
   return rows.map((row) => {
@@ -200,7 +203,7 @@ async function toListRows(client: Prisma.TransactionClient, rows: readonly Row[]
       customerId: row.order.customerId,
       customerName: row.order.customerName,
       items: named.length === 0 ? '' : `${named.slice(0, 2).join(', ')}${named.length > 2 ? ` +${named.length - 2} more` : ''}${back}`,
-      nextStep: returnCaseNextStep({ ...facts, shopQuestion: everAsked.has(row.id) }),
+      nextStep: returnCaseNextStep({ ...facts, shopQuestion: everAsked.has(row.id), cancelCloses: awaitingCancel.has(row.id) }),
       amount: shown.amount?.toFixed(2) ?? null,
       amountKind: shown.kind,
       currency: row.order.currency,

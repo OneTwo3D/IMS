@@ -80,11 +80,18 @@ export type CaseWorkFacts = {
   openQuestion: boolean
   /** A shop refund of the order waits for an answer on the case: paying now could pay twice. */
   shopQuestion?: boolean
+  /** The order was never charged and cancelling it closes the case (stage.ts). Its stage, and so who acts, stays. */
+  cancelCloses?: boolean
 }
 
 export type NextStep = { who: NextStepWho | null; text: string }
 
+export const CANCEL_UNPAID_ORDER_STEP = 'This order was not paid. Cancel the order; the case then closes by itself.'
+
 export function returnCaseNextStep(facts: CaseWorkFacts): NextStep {
+  if (facts.cancelCloses && (facts.stage === 'STOPPING' || facts.stage === 'REFUND_DUE')) {
+    return { who: facts.stage === 'STOPPING' ? 'warehouse' : 'accounts', text: CANCEL_UNPAID_ORDER_STEP }
+  }
   switch (facts.stage) {
     case 'TO_DECIDE':
       if (facts.openQuestion) return { who: 'support', text: 'Check the goods that arrived' }
