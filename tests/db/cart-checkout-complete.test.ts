@@ -41,6 +41,10 @@ test('completing a checkout', { skip }, async (t) => {
   const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
   const customers = world.customers
   t.after(world.cleanUp)
+  const auth = await import('@/lib/auth/server')
+  const staff = async () => ({ user: { id: null, role: 'ADMIN' } })
+  mock.module('@/lib/auth/server', { namedExports: { ...auth, requirePermission: staff, requireInternalUser: staff } })
+  const { deleteSalesOrder } = await import('@/app/actions/sales')
 
   const row = (id: string) => db.cartCheckout.findUniqueOrThrow({ where: { id }, include: { holds: true } })
   const orderOf = async (checkoutId: string) => db.salesOrder.findUniqueOrThrow({
@@ -127,6 +131,26 @@ test('completing a checkout', { skip }, async (t) => {
       assert.deepEqual([checkout.status, checkout.captureState, checkout.lastErrorCode, checkout.needsAttentionAt !== null], ['COMPLETED', state, code, state === 'failed'], name)
       assert.deepEqual([order.payments.length, order.paidAt !== null, order.unregisteredPaidAt !== null], [0, true, true], name)
     }
+  })
+
+  await t.test('an order made by a checkout is not deleted, also while its capture is out', async () => {
+    const c = await paid({ products: [await item()] })
+    let whileOut: { success: boolean; error?: string } | null = null
+    // With no invoice row (Sales Invoices off, or purged after its retention time) nothing else would hold the delete.
+    const withoutInvoice = async (orderId: string) => { await db.accountingSyncLog.deleteMany({ where: { referenceId: orderId } }) }
+    const result = await completed(c.id, {
+      ...provider(),
+      capture: async () => {
+        const orderId = (await row(c.id)).salesOrderId!
+        await withoutInvoice(orderId)
+        whileOut = await deleteSalesOrder(orderId)
+        return { ok: false, code: 'declined' }
+      },
+    } as PaymentProvider)
+    const refused = { success: false, error: 'This order was made by a webshop checkout, which holds the record of the payment of the shopper, so it cannot be deleted. Cancel it instead.' }
+    assert.deepEqual(whileOut, refused)
+    assert.deepEqual(await deleteSalesOrder(result.orderId), refused)
+    assert.deepEqual([(await row(c.id)).salesOrderId, (await orderOf(c.id)).id], [result.orderId, result.orderId])
   })
 
   await t.test('a capture that is never answered is given up after the time limit', async () => {
