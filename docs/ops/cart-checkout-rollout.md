@@ -27,6 +27,18 @@ This runbook tries the webshop checkout on a test installation, lists what has t
 
 ## 1. Before you start
 
+**Note how these are set before you change them:** `XERO_WRITE_ALLOWED_TENANT`, **Enable Xero Sync**, **Sales Invoices** and the job **Accounting Sync Queue**. [Section 5](#put-the-test-installation-back) puts them back.
+
+**Look at the accounting queue before you grant the demo organisation or switch on the sync and the job.** Work already queued, or held back earlier for want of a grant, is then sent too: into the demo ledger, mixed with the walk-through. This only reads:
+
+```bash
+psql "${DATABASE_URL%%\?*}" -c "SELECT connector, type, status, count(*) FROM accounting_sync_logs WHERE status IN ('PENDING','PROCESSING') GROUP BY 1,2,3 ORDER BY 1,2"
+```
+
+`(0 rows)` means that nothing is waiting. Otherwise look at the entries first (Xero screen, tab **Sync**, **Sync Log**).
+
+**Then set up what this table lists:**
+
 | Needed | How to tell |
 |---|---|
 | A **test** installation, never production. Its environment has `IMS_INSTANCE_ROLE` set to `stage`, `development` or `e2e` | `echo "$IMS_INSTANCE_ROLE"`; also read the running service's environment file |
@@ -39,16 +51,6 @@ This runbook tries the webshop checkout on a test installation, lists what has t
 | A test product: in stock in a warehouse the webshop sells from, price below 100 GBP, with weight, sizes, HS code and country of origin, linked to the shop | the product page |
 | In Xero's screen (**Integrations**, Xero): tab **Sync**: **Enable Xero Sync** and **Sales Invoices** on; tab **Accounts**: all accounts set; tab **Tax**: the Xero tax rates read today | the screen |
 | **Settings → System**, tab **Scheduler**: **Accounting Sync Queue** on | the screen |
-
-**Note how these are set before you change them:** `XERO_WRITE_ALLOWED_TENANT`, **Enable Xero Sync**, **Sales Invoices** and the job **Accounting Sync Queue**. [Section 5](#put-the-test-installation-back) puts them back.
-
-**Look at the accounting queue before you grant the demo organisation or switch on the sync and the job.** Work already queued, or held back earlier for want of a grant, is then sent too: into the demo ledger, mixed with the walk-through. This only reads:
-
-```bash
-psql "${DATABASE_URL%%\?*}" -c "SELECT connector, type, status, count(*) FROM accounting_sync_logs WHERE status IN ('PENDING','PROCESSING') GROUP BY 1,2,3 ORDER BY 1,2"
-```
-
-`(0 rows)` means that nothing is waiting. Otherwise look at the entries first (Xero screen, tab **Sync**, **Sync Log**).
 
 **Use only made-up names, addresses and e-mail addresses.** Quotes send the address to Calcurates and, where duty is due, the goods to Dutify.
 
@@ -310,7 +312,7 @@ Step 3 alone stops everything. What happens to checkouts already paid:
 
 Set each of these as you noted it in section 1:
 
-- `XERO_WRITE_ALLOWED_TENANT`: where you added the grant, remove it from the environment file and restart the installation. **Check:** `npm run outbound:status` reads **HELD (no grant)** for Xero.
+- `XERO_WRITE_ALLOWED_TENANT`: where you added the grant, remove it from the environment file and restart the installation. **Check**, in a new shell with the environment loaded again (loading the file again does not unset a variable whose line is gone): `npm run outbound:status` reads **HELD (no grant)** for Xero.
 - **Enable Xero Sync** and **Sales Invoices** (Xero screen, tab **Sync**).
 - The job **Accounting Sync Queue** (**Settings → System**, tab **Scheduler**, **Save & Apply**).
 - The payment account row for `dummy`: Xero screen, tab **Accounts**, **Payment Account Mapping**, the bin button of the row, **Save Settings**.
