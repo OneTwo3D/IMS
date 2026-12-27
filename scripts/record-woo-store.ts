@@ -2,11 +2,13 @@
 /**
  * RECORD A WOOCOMMERCE STORE (npm run record:woo-store): its open orders for the initial-import rehearsal, or chosen past orders for the cart replay.
  *
- * READ-ONLY. Every request is a GET: the orders (by default the open ones, the owner-decided statuses, paged exactly as the initial import pages
+ * NO SHOP DATA IS CHANGED. Every request is a GET: the orders (by default the open ones, the owner-decided statuses, paged exactly as the initial import pages
  * them, until the first EMPTY page, which is recorded too; with --orders, the past orders a file names, for the cart replay), each product / variation the order lines name and its parent, the coupons those orders used,
  * the tax-rate table, and from the onetwoInventory Helper plugin (1.6.0 or later) the discount rules, the catalogue structure and the
- * customers' role slugs. Nothing is written to the store, no webhook is registered, nothing is sent to any other system. Any read that
- * fails ends the run with no file; a product or variation answered 404 is recorded as deleted.
+ * customers' role slugs. The one thing the store writes: the helper plugin notes each signed read's one-time number in the shop's options
+ * table for a short time, and clears old ones. No webhook is registered, nothing is sent to any other system. Any read that fails or takes
+ * longer than a minute, and a list longer than the recorder reads, ends the run with no file; a product or variation answered 404 is
+ * recorded as deleted.
  *
  *   npm run record:woo-store -- --env-file <file> --out <recording.json> [--statuses processing,pending,on-hold | --orders <ids.txt>]
  *
@@ -53,6 +55,9 @@ import {
 
 const PER_PAGE = 100
 const MAX_PAGES = 200
+const MAX_TAX_PAGES = 20
+/** For one read of the store, its body included. The helper plugin's reads have a shorter one of their own (cart-reference.ts). */
+const READ_DEADLINE_MS = 60_000
 
 type Args = { envFile: string; out: string; statuses: string[]; ordersFile?: string } | { error: string }
 
@@ -104,6 +109,9 @@ const failed = (what: string, status: number) => new Error(`${what}: HTTP ${stat
 
 type OrdersRead = { raw: WcFullOrder[]; pages: WooRecording['pages']; statuses: string[] }
 
+/** A list cut short would be recorded as the whole: where the last page asked for still had rows, nothing is written. */
+const tooLong = (what: string, lastPage: number) => new Error(`${what}: page ${lastPage}, the last one the recorder asks for, still had rows; nothing was written`)
+
 const pageOf = (page: number, r: Page, returned: number) => ({ page, status: r.status, returned, totalHeader: r.total, totalPagesHeader: r.totalPages, ...(r.errorCode ? { errorCode: r.errorCode } : {}) })
 
 /** The orders of the given statuses, page by page until the first empty one (or the store's refusal of a page past the last). */
@@ -117,10 +125,10 @@ async function readByStatus(get: RecorderSources['get'], statuses: string[], rep
     const orders = pastEnd ? [] : (r.body as WcFullOrder[])
     pages.push(pageOf(page, r, orders.length))
     report(`orders page ${page}: HTTP ${r.status}, ${orders.length} order(s)`)
-    if (orders.length === 0) break
+    if (orders.length === 0) return { raw, pages, statuses }
     raw.push(...orders)
   }
-  return { raw, pages, statuses }
+  throw tooLong('orders', MAX_PAGES)
 }
 
 /** The orders with the given ids, whatever their status, in the order asked. Every one has to come back. */
@@ -202,11 +210,12 @@ export async function buildRecording(sources: RecorderSources, selection: string
   const taxRates: RecordedTaxRate[] = []
   let limitedTaxRates = 0
   const limited = (t: Record<string, unknown>) => [t.postcode, t.city, t.postcodes, t.cities].some((value) => (Array.isArray(value) ? value.length > 0 : typeof value === 'string' && value !== ''))
-  for (let page = 1; page <= 20; page += 1) {
+  for (let page = 1; ; page += 1) {
     const r = await get('taxes', { per_page: '100', page: String(page) })
     report(`taxes page ${page}: HTTP ${r.status}`)
     if (r.status !== 200 || !Array.isArray(r.body)) throw failed(`taxes page ${page}`, r.status)
     if (r.body.length === 0) break
+    if (page === MAX_TAX_PAGES) throw tooLong('taxes', MAX_TAX_PAGES)
     for (const t of r.body as Array<Record<string, unknown>>) if (limited(t)) limitedTaxRates += 1
     else taxRates.push({ id: Number(t.id), country: String(t.country ?? ''), state: String(t.state ?? ''), rate: String(t.rate ?? ''), name: String(t.name ?? ''), class: String(t.class ?? ''), compound: t.compound === true, shipping: t.shipping === true, priority: Number(t.priority ?? 1) })
   }
@@ -237,6 +246,21 @@ function readOrderIds(file: string): number[] {
   return lines.map(Number)
 }
 
+/** The request function of the wc/v3 reads: GET, one fixed path prefix, status code and counts reported, never the credentials. */
+export function woocommerceGet(base: string, authorization: string, deadlineMs: number = READ_DEADLINE_MS): RecorderSources['get'] {
+  return async (route, query = {}) => {
+    const url = new URL(`${base}/wp-json/wc/v3/${route}`)
+    for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v)
+    const res = await fetch(url, { method: 'GET', headers: { authorization, 'user-agent': 'ims-rehearsal-readonly-recorder' }, signal: AbortSignal.timeout(deadlineMs) })
+    const text = await res.text()
+    let body: unknown = null
+    try { body = JSON.parse(text) } catch { body = null }
+    const num = (h: string): number | null => { const v = res.headers.get(h); return v === null ? null : Number(v) }
+    const errorCode = body && typeof body === 'object' && !Array.isArray(body) && typeof (body as { code?: unknown }).code === 'string' ? (body as { code: string }).code : undefined
+    return { status: res.status, body: res.ok ? body : null, total: num('x-wp-total'), totalPages: num('x-wp-totalpages'), errorCode }
+  }
+}
+
 async function main(argv: readonly string[]): Promise<number> {
   const args = parseRecordArgs(argv)
   if ('error' in args) {
@@ -256,18 +280,7 @@ async function main(argv: readonly string[]): Promise<number> {
   const authorization = `Basic ${Buffer.from(`${env.WOO_CONSUMER_KEY}:${env.WOO_CONSUMER_SECRET}`).toString('base64')}`
   const helper = { settings: { url: base, secret: env.WOO_WEBHOOK_SECRET } }
 
-  // The request function of the wc/v3 reads: GET, one fixed path prefix, status code and counts reported, never the credentials.
-  async function get(route: string, query: Record<string, string> = {}): Promise<Page> {
-    const url = new URL(`${base}/wp-json/wc/v3/${route}`)
-    for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v)
-    const res = await fetch(url, { method: 'GET', headers: { authorization, 'user-agent': 'ims-rehearsal-readonly-recorder' } })
-    const text = await res.text()
-    let body: unknown = null
-    try { body = JSON.parse(text) } catch { body = null }
-    const num = (h: string): number | null => { const v = res.headers.get(h); return v === null ? null : Number(v) }
-    const errorCode = body && typeof body === 'object' && !Array.isArray(body) && typeof (body as { code?: unknown }).code === 'string' ? (body as { code: string }).code : undefined
-    return { status: res.status, body: res.ok ? body : null, total: num('x-wp-total'), totalPages: num('x-wp-totalpages'), errorCode }
-  }
+  const get = woocommerceGet(base, authorization)
 
   const { recording, serialised, idMap } = await buildRecording({
     get,

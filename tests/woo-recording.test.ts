@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -11,7 +13,7 @@ import { WCLC_FEE_KINDS } from '@/lib/connectors/woocommerce/sync/field-mapping'
 import { readWcEuVatFacts } from '@/lib/connectors/woocommerce/sync/eu-vat-facts'
 import { specialVatRegion } from '@/lib/domain/cart/quote/shipment-vat'
 import { startFakeWooCommerce } from '@/tests/helpers/fake-woocommerce'
-import { buildRecording, parseRecordArgs, writeRecording, type RecorderSources } from '@/scripts/record-woo-store'
+import { buildRecording, parseRecordArgs, woocommerceGet, writeRecording, type RecorderSources } from '@/scripts/record-woo-store'
 
 const REAL_EMAIL = 'Jane.Doe@real-shop.example'
 const REAL_NAME = 'Jane'
@@ -841,7 +843,8 @@ test('a recording holds no cost and no stock', async () => {
     if (route.startsWith('products')) fields = query!._fields!
     return route === 'orders' ? { status: 200, body: (query!.page ?? '1') === '1' ? [order] : [], total: 1, totalPages: 1 } : get(route, query)
   } }, ['processing'], () => {})
-  assert.doesNotMatch(serialised, /7\.77|stockQuantity|manageStock/)
+  // Without the recording's own timestamp, whose seconds and milliseconds can read 7.77 on their own.
+  assert.doesNotMatch(JSON.stringify({ ...JSON.parse(serialised), recordedAt: undefined }), /7\.77|stockQuantity|manageStock/)
   assert.doesNotMatch(fields, /stock|cogs/)
   assert.equal(recording.catalogue[0]!.virtual, false)
 })
@@ -1022,4 +1025,28 @@ test('a surname that is a field name of an order does not refuse the recording',
 test('the free-shipping slot of coupon_info survives', () => {
   const info = redactOrder(newRedactionContext(900_000), couponOrder([7, 'JANE-DOE-10', 'percent', '10', true]), 0).coupon_lines[0]!.meta_data!.find((m) => m.key === 'coupon_info')!
   assert.deepEqual(JSON.parse(info.value as string).slice(2), ['percent', '10', true])
+})
+
+test('a list longer than the recorder reads stops the recording', async () => {
+  for (const [route, last] of [['orders', 200], ['taxes', 20]] as const) {
+    const { sources } = recorderShop()
+    const get = sources.get
+    const rows = route === 'orders' ? [personal(4790, 0)] : [{ id: 1, country: 'FR', rate: '20.0000' }]
+    if (route === 'orders') rows[0] = { ...rows[0]!, coupon_lines: [] } as never
+    let pages = 0
+    const endless = { ...sources, get: (async (asked, query) => (asked === route ? { status: 200, body: (pages = Number(query!.page), rows), total: null, totalPages: null } : get(asked, query))) as RecorderSources['get'] }
+    await assert.rejects(buildRecording(endless, ['processing'], () => {}), new RegExp(`${route}.*page ${last}.*nothing was written`), route)
+    assert.equal(pages, last, route)
+  }
+})
+
+test('a read of the store has a deadline that covers its body', async (t) => {
+  // Headers at once, a body that never ends.
+  const server = createServer((_request, response) => { response.writeHead(200, { 'content-type': 'application/json' }); response.write('[') })
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const get = woocommerceGet(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, 'Basic x', 200)
+  const started = Date.now()
+  await assert.rejects(get('orders'), { name: 'TimeoutError' })
+  assert.ok(Date.now() - started < 10_000)
 })

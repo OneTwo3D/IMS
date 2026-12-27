@@ -1,6 +1,7 @@
 /**
  * WHAT THE IMS CART ENGINE READS FROM THE SHOP: discount rules, customer roles, coupons, free-shipping methods, the products that
- * still hold a fixed price in another currency and the structure of its catalogue (products, categories, brands). READ ONLY: every request is a GET and nothing here has a method parameter.
+ * still hold a fixed price in another currency and the structure of its catalogue (products, categories, brands). NO SHOP DATA IS CHANGED: every request is a GET and nothing here has a method parameter
+ * (the helper plugin notes each signed read's one-time number in the shop's options table for a short time, and clears old ones).
  *
  * Two transports, both guarded. Rules, roles, the fixed-price list and the catalogue come from the onetwoInventory Helper plugin (1.6.0 or later, installed by the owner; 1.7.0 or later for origins and shipping classes),
  * signed like the incumbents probe over `timestamp \n GET \n path \n nonce` (the roles read: path and `?ids=`) and held to HELPER_READ_ALLOWLIST (aelia-rates.ts). Coupons

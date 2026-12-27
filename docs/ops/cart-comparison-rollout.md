@@ -290,7 +290,7 @@ Do this early: **a failure of a replay counts on the day it was replayed** and s
 the same order that passes removes it.
 
 Optional: a recording of chosen past orders makes replay cases for the test suite (`npm run record:woo-store`, read-only key,
-files outside the checkout; see [`docs/woocommerce.md`](../woocommerce.md)).
+files outside the checkout; no shop data is changed, though the helper plugin notes each signed read's one-time number in the shop's options table for a short time, and clears old ones; see [`docs/woocommerce.md`](../woocommerce.md)).
 
 ## 8. The report page, on screen
 
@@ -397,7 +397,7 @@ on WooCommerce, with nothing further switched on.
 2. `cart_comparison_enabled` to `false`, then `cart_engine_enabled` to `false` (in that order: the engine cannot be turned off
    while the comparison is on).
 
-Stored results may stay; there is no data to undo. The helper plugin may stay installed: its cart reads change nothing.
+Stored results may stay; there is no data to undo. The helper plugin may stay installed: its cart reads change no shop data (the helper plugin notes each signed read's one-time number in the shop's options table for a short time, and clears old ones).
 
 **A run already in progress is not stopped** by the switches: they are read when a run starts, so it goes on to its end or its
 cap. To stop further provider calls at once, set `cart_duty_daily_call_budget` and `cart_shipping_daily_call_budget` to `0`; the

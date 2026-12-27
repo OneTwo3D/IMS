@@ -123,3 +123,4 @@
 - A webshop checkout of goods that are shipped now needs a street, a city and a postcode (no postcode or city where a country has none); an incomplete address is refused before payment as `address_incomplete`, naming the missing parts.
 - An order made by a webshop checkout can no longer be deleted, also while its payment is still being taken; cancel it instead.
 - The comparison of webshop quotes with past shop orders no longer counts equal amounts under another tax scheme as a match.
+- The store recorder ends with nothing written where the shop has more order or tax-rate pages than it reads, and gives up on a read after a minute. The docs now say that signed reads of the helper plugin note a one-time number in the shop's options table; no shop data is changed.

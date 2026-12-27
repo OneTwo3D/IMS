@@ -896,7 +896,7 @@ A single companion WordPress plugin provides every WC-side hook IMS uses. The pl
 - **Aelia rate read (plugin 1.3.0)** — exposes `GET /wp-json/oti/v1/aelia-rates`, a READ-ONLY endpoint (it writes nothing) signed the same way as the other endpoints (HMAC-SHA256 of the empty body in `X-OTI-Signature`). It returns Aelia's base currency and, per currency, `rate`, `markup` (Aelia's `rate_markup`), `set_manually`, `decimals` when Aelia holds one, and Aelia's own last-update time. It reads Aelia's settings option `wc_aelia_currency_switcher` (`exchange_rates`) and the store currency (`woocommerce_currency`).
 - **Answers are never cached (plugin 1.5.4)** — a page cache on the store (LiteSpeed keeps REST answers, "not found" ones included) could serve an old signed answer again, also to a request with no signature. From 1.5.4 every answer the helper's routes give, including refusals and unknown helper addresses, and the invoice PDF carry `Cache-Control: no-store, no-cache, private`, tells LiteSpeed Cache not to store it and sets `DONOTCACHEPAGE`. **The plugin has to be updated on the store for this to apply.** IMS also adds a new random `oti_nc` query parameter to each read (Aelia rates and the incumbents probe), so a read is not answered from an entry stored earlier, whatever plugin version the store runs. The parameter relies on the store's cache not being set to ignore unknown query parameters; if it caches REST answers, exclude `/wp-json/oti/` from the cache as well. Answers a store cached before the update stay in its cache until they expire or the cache is purged, so purge the store's cache once after installing 1.5.4.
 
-- **Cart reference reads (plugin 1.6.0; 1.7.0 adds shipping classes, origins and virtual products)** — four GET-only routes for the cart engine, which is switched off unless an administrator switches it on (see below).
+- **Cart reference reads (plugin 1.6.0; 1.7.0 adds shipping classes, origins and virtual products)** — four GET-only routes for the cart engine (no shop data is changed; the helper plugin notes each signed read's one-time number in the shop's options table for a short time, and clears old ones), which is switched off unless an administrator switches it on (see below).
 
 ### Cart reference reads (plugin 1.6.0 and 1.7.0, used only by the staff test quote)
 
@@ -915,7 +915,7 @@ The four helper-plugin routes are signed with the webhook secret over the timest
 
 ### Recording for the cart replay (schema 2)
 
-`npm run record:woo-store` (see [Installation](installation.md#replaying-a-recording-of-the-real-store)) writes a recording that holds enough of the shop to price its past orders again offline. It is read only, and it has not yet been run against the shop. It needs helper plugin 1.6.0 and the webhook secret. Schema 1 recordings still work for the import rehearsal; the cart replay refuses them, because they hold no prices.
+`npm run record:woo-store` (see [Installation](installation.md#replaying-a-recording-of-the-real-store)) writes a recording that holds enough of the shop to price its past orders again offline. Its requests are GETs and no shop data is changed (the helper plugin notes each signed read's one-time number in the shop's options table for a short time, and clears old ones). It has not yet been run against the shop. It needs helper plugin 1.6.0 and the webhook secret. Schema 1 recordings still work for the import rehearsal; the cart replay refuses them, because they hold no prices.
 
 | Added in schema 2 | What is kept |
 |---|---|
