@@ -8,7 +8,7 @@
  */
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { currentRegimePolicy } from '@/lib/domain/accounting/eu-vat-regime-policy'
-import { normaliseDestination } from '@/lib/domain/accounting/eu-vat-regime'
+import { EU27, normaliseDestination } from '@/lib/domain/accounting/eu-vat-regime'
 import {
   applyEuVatTreatment, EU_VAT_TREATMENT_PAYLOAD_KEY, ROUNDING_MINOR_UNITS_CAP, ROUNDING_MINOR_UNITS_PER_COMPONENT, storedLineKindOf,
   type EuVatTreatmentRoute, type TreatablePayload,
@@ -98,14 +98,19 @@ export async function treatImportedOrderUpdate<P extends TreatablePayload>(clien
   const orderTotal = toDecimal(Number(order.totalForeign ?? 0)).plus(toDecimal(Number(order.storeCreditForeign ?? 0))).toString()
   const orderVat = money(order.taxForeign, currency)
 
+  const destination = destinationOf(order.shippingAddress) || destinationOf(order.billingAddress)
+
   let route: EuVatTreatmentRoute
   let postingTypeProblem: string | null = null
   if (stamp === null) {
     if (unlinkedScheme || isSchemeMarker(marker)) return evidenceMissing(typeof marker?.regime === 'string' ? marker.regime : null)
     if (!isTreatedMarker(marker)) return { kind: 'untouched' }
     if (marker?.route !== 'b2b_zero_rate') return refused(withLedgerCheck('This order\'s invoice carries landed-cost fees posted on their own account, and IMS cannot rebuild it. Correct the invoice in Xero by hand.'))
+    if (!EU27.has(destination)) {
+      return refused('This order\'s invoice is a VAT-exempt EU business sale and cannot be changed to a country outside the EU, or to an address with no recognised country.')
+    }
     if (Number(orderVat) !== 0) {
-      return refused(`This order was invoiced as a VAT-exempt EU business sale. After this change it would carry ${orderVat} ${currency} of VAT, which that invoice cannot. Refund what is returned and put the new items on a new order.`)
+      return refused(withLedgerCheck(`This order was invoiced as a VAT-exempt EU business sale. After this change it would carry ${orderVat} ${currency} of VAT, which that invoice cannot. If goods are being exchanged, refund what is returned and put the new items on a new order. If the VAT exemption is no longer right, credit the order and place it again with VAT.`))
     }
     route = { kind: 'b2b_zero_rate' }
   } else {
@@ -113,7 +118,6 @@ export async function treatImportedOrderUpdate<P extends TreatablePayload>(clien
     if (original === null) return unlinkedScheme ? evidenceMissing(stamp.regime) : { kind: 'untouched' }
     const problem = stampProblem(stamp, original)
     if (problem !== null) return problem
-    const destination = destinationOf(order.shippingAddress) || destinationOf(order.billingAddress)
     if (destination !== normaliseDestination(stamp.destination)) {
       return refused(`This order was sold under ${stamp.regime} for delivery to ${normaliseDestination(stamp.destination)}. Its invoice cannot be changed to another country.`)
     }

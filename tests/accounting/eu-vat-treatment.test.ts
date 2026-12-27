@@ -418,3 +418,21 @@ test('a regime decision of REFUSE is refused by its own reason, not by the gener
   assert.equal(routed.ok, false)
   assert.match(routed.ok ? '' : routed.reason, /EU VAT regime cannot be established: the facts conflict/)
 })
+
+test('a retyped part keeps no rate binding, whether the code is the rate\'s current one or a posted one', () => {
+  const posted = { postedFromRateId: 'ims-rate', postedFromRateBasis: 'sales_line' }
+  const payload: TreatablePayload = {
+    currency: 'EUR', lineAmountsIncludeTax: false,
+    lines: [{ description: 'Widget', quantity: 1, unitAmount: 100, accountCode: '200', taxType: 'OLD', ...posted }],
+    shippingAmount: 10, shippingAccountCode: '260', shippingTaxType: 'OLD', shippingPostedFromRateId: 'ims-rate', shippingPostedFromRateBasis: 'plain',
+    discountAmount: 5, discountAccountCode: '270', discountTaxType: 'OLD', discountPostedFromRateId: 'ims-rate', discountPostedFromRateBasis: 'plain',
+    discountParts: [{ amount: 5, taxType: 'OLD', ...posted }],
+  }
+  for (const route of [{ kind: 'scheme', regime: 'IOSS', vatAccount: '821', vatAmount: '19.95', schemePostingTaxType: 'TAX131', vatDescription: 'VAT' }, { kind: 'b2b_zero_rate' }] as const) {
+    const treated = applyEuVatTreatment(payload, {
+      route, lineKinds: ['goods'], feeAccount: '232', roundingAccount: '860', orderTotal: route.kind === 'scheme' ? '124.95' : '105', lineTax: ['0'], schemePostingTypeProblem: null,
+    })
+    assert.ok(treated.ok, treated.ok ? '' : treated.reason)
+    assert.doesNotMatch(JSON.stringify(treated.payload), /FromRate|TaxRate(Id|Basis)|taxRate(Id|Basis)/, route.kind)
+  }
+})

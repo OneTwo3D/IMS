@@ -129,9 +129,10 @@ export type EuVatTreatmentResult<P extends TreatablePayload> =
   | { ok: false; reason: string }
 
 const BINDING_KEYS = {
-  line: ['taxRateId', 'taxRateBasis'],
-  shipping: ['shippingTaxRateId', 'shippingTaxRateBasis'],
-  discount: ['discountTaxRateId', 'discountTaxRateBasis'],
+  // With the `posted…` keys an order edit writes when it re-sends an earlier update's code: a retyped part must bind no ordinary rate to the scheme's type in the posted record.
+  line: ['taxRateId', 'taxRateBasis', 'postedFromRateId', 'postedFromRateBasis'],
+  shipping: ['shippingTaxRateId', 'shippingTaxRateBasis', 'shippingPostedFromRateId', 'shippingPostedFromRateBasis'],
+  discount: ['discountTaxRateId', 'discountTaxRateBasis', 'discountPostedFromRateId', 'discountPostedFromRateBasis'],
 } as const
 
 function withoutKeys<T extends Record<string, unknown>>(value: T, keys: readonly string[]): T {

@@ -40,6 +40,8 @@ async function seedWorld(t: { after: (fn: () => Promise<void>) => void }): Promi
   const { replaceXeroTaxRateList } = await import('@/lib/connectors/xero/tax-rate-store')
   const { TAX_RATE_DRIFT_LAST_CHECKED_SETTING } = await import('@/lib/connectors/xero/tax-rate-drift-sweeper')
   const tag = uid()
+  const startedAt = new Date()
+  const settingsBefore = (await db.setting.findMany({ select: { key: true } })).map((r) => r.key)
   const leftover = await db.setting.findMany({ where: { OR: [{ key: { startsWith: 'xero_' } }, { key: 'plugin_xero_enabled' }, { key: 'return_exchange_enabled' }] } })
   await db.setting.deleteMany({ where: { key: { in: leftover.map((r) => r.key) } } })
   const settings: Array<[string, string]> = [
@@ -56,9 +58,10 @@ async function seedWorld(t: { after: (fn: () => Promise<void>) => void }): Promi
   await db.accountingToken.deleteMany({ where: { connector: 'xero' } })
   await db.accountingToken.create({ data: { connector: 'xero', accessToken: 'test', expiresAt: new Date(now.getTime() + 3_600_000), tenantId: TENANT } })
   await db.$transaction(async (tx) => {
+    // OLD_: a live code the test rate no longer carries, so an update can re-send it as a POSTED code.
     await replaceXeroTaxRateList(tx, {
       tenantId: TENANT, fetchedAt: now,
-      rows: [{ taxType: 'TAX131', name: 'TAX131', status: 'ACTIVE', reportTaxType: null, effectiveRate: '0.000000', displayTaxRate: '0.000000', components: [], canApply: { assets: false, equity: false, expenses: false, liabilities: false, revenue: true } }],
+      rows: ['TAX131', `OLD_${tag}`].map((taxType) => ({ taxType, name: taxType, status: 'ACTIVE', reportTaxType: null, effectiveRate: '0.000000', displayTaxRate: '0.000000', components: [], canApply: { assets: false, equity: false, expenses: false, liabilities: false, revenue: true } })),
     })
     await tx.setting.upsert({ where: { key: TAX_RATE_DRIFT_LAST_CHECKED_SETTING }, create: { key: TAX_RATE_DRIFT_LAST_CHECKED_SETTING, value: now.toISOString() }, update: { value: now.toISOString() } })
   })
@@ -66,6 +69,13 @@ async function seedWorld(t: { after: (fn: () => Promise<void>) => void }): Promi
   t.after(async () => {
     const ids = world.orderIds
     const refundIds = (await db.salesOrderRefund.findMany({ where: { orderId: { in: ids } }, select: { id: true } })).map((r) => r.id)
+    // Queued work first, while the rows that name it still exist: this file's delivery jobs and reservation releases would otherwise be run by a later file of the same database.
+    for (const id of ids) await db.integrationOutbox.deleteMany({ where: { payloadJson: { path: ['orderId'], equals: id } } })
+    // Creating an order queues a delivery job whose sync row the seed then removes, so no id finds it any more: every one made since this test began is its own (the tier runs one file at a time).
+    await db.integrationOutbox.deleteMany({ where: { connector: 'xero', operation: 'accounting.post', createdAt: { gte: startedAt } } })
+    await db.wcStockDirtyOrder.deleteMany({ where: { orderId: { in: ids } } })
+    await db.outboundShadowWrite.deleteMany({ where: { subjectId: { in: [...ids, ...refundIds] } } })
+    await db.activityLog.deleteMany({ where: { action: { in: ['xero_sync_batch', 'xero_stored_tenant_refused'] }, createdAt: { gte: startedAt } } })
     await db.wmsOperatorTask.deleteMany({ where: { orderId: { in: ids } } })
     await db.shoppingOrderLink.deleteMany({ where: { orderId: { in: ids } } })
     await db.accountingSyncLog.deleteMany({ where: { referenceId: { in: [...ids, ...refundIds] } } })
@@ -89,6 +99,8 @@ async function seedWorld(t: { after: (fn: () => Promise<void>) => void }): Promi
     await db.xeroTaxRate.deleteMany({ where: { connector: 'xero' } })
     await db.accountingToken.deleteMany({ where: { connector: 'xero', tenantId: TENANT } })
     await db.setting.deleteMany({ where: { key: { in: [TAX_RATE_DRIFT_LAST_CHECKED_SETTING, ...settings.map(([k]) => k), ...leftover.map((r) => r.key)] } } })
+    // Keys the actions under test added (coverage dates and the like). Document counters stay: a number is never handed out twice.
+    await db.setting.deleteMany({ where: { key: { notIn: settingsBefore }, NOT: { key: { startsWith: 'document_counter:' } } } })
     for (const r of leftover) await db.setting.create({ data: { key: r.key, value: r.value } })
     await db.user.deleteMany({ where: { id: 'test-user' } })
   })
@@ -348,7 +360,19 @@ test('the poster refuses an invoice payload that should carry the treatment and 
   const ordinaryUpdate = await queue(ordinary.id, 'SALES_INVOICE_UPDATE', plain({ accountingInvoiceId: await invoiceIdOf(ordinary.id) }))
   const draftCreate = await queue(draft.id, 'SALES_INVOICE', plain({ _postingMode: 'draft', _parallelDraft: { version: 1, prefix: 'IMS-', sourceInvoiceNumber: 'INV-POSTER' }, invoiceNumber: 'IMS-INV-POSTER' }))
 
-  await processPendingXeroSync()
+  // The processor takes a bounded, oldest-first batch of the whole table, and this database is shared with other files. Run it in direct mode (no delivery jobs, which would
+  // queue behind theirs) with every other file's claimable row held off until after it, then put each back as it was.
+  const others = await db.accountingSyncLog.findMany({ where: { connector: 'xero', status: { in: ['PENDING', 'PROCESSING'] }, referenceId: { notIn: w.orderIds } }, select: { id: true, processingStartedAt: true } })
+  const outboxMode = process.env.XERO_ACCOUNTING_OUTBOX_ENABLED
+  await db.accountingSyncLog.updateMany({ where: { id: { in: others.map((r) => r.id) } }, data: { processingStartedAt: new Date('2999-01-01T00:00:00Z') } })
+  process.env.XERO_ACCOUNTING_OUTBOX_ENABLED = 'false'
+  try {
+    await processPendingXeroSync()
+  } finally {
+    if (outboxMode === undefined) delete process.env.XERO_ACCOUNTING_OUTBOX_ENABLED
+    else process.env.XERO_ACCOUNTING_OUTBOX_ENABLED = outboxMode
+    for (const r of others) await db.accountingSyncLog.update({ where: { id: r.id }, data: { processingStartedAt: r.processingStartedAt } })
+  }
   const errorOf = async (id: string) => String((await db.accountingSyncLog.findUniqueOrThrow({ where: { id }, select: { errorMessage: true } })).errorMessage)
   const UPDATE = /NOTHING WAS SENT\. The update of sales invoice INV-POSTER was refused: the order was sold under an EU VAT treatment/
   assert.match(await errorOf(unmarkedUpdate), UPDATE)
@@ -360,4 +384,84 @@ test('the poster refuses an invoice payload that should carry the treatment and 
     assert.notEqual(error, 'null', 'the row was processed')
     assert.doesNotMatch(error, /sold under an EU VAT treatment/)
   }
+})
+
+/** An EU business order as the importer leaves it: zero-rated lines, no stamp, a posted create marked b2b_zero_rate. */
+async function seedB2bOrder(w: World, t: { after: (fn: () => Promise<void>) => void }) {
+  const { db, actions } = await loadDeps()
+  const rate = await db.taxRate.create({ data: { name: `ZQIT ZERO ${w.tag}`, rate: '0', usedFor: 'SALES', taxCategory: 'ZERO', accountingTaxType: `ZERO_${w.tag}`, active: true }, select: { id: true, name: true } })
+  t.after(async () => { await db.taxRate.deleteMany({ where: { id: rate.id } }) })
+  const extra = { taxRateName: rate.name, taxRateValue: 0, lines: [{ productId: w.productId, sku: w.sku, description: 'Widget', qty: 2, unitPriceForeign: 50, taxRateId: rate.id }] }
+  const created = await actions.createSalesOrder(inputFor(w, 2, 50, extra) as never)
+  assert.equal(created.success, true, created.error)
+  const id = created.order!.id
+  w.orderIds.push(id)
+  await db.accountingSyncLog.deleteMany({ where: { referenceId: id } })
+  const order = await db.salesOrder.findUniqueOrThrow({ where: { id }, select: { taxForeign: true, totalForeign: true } })
+  assert.equal(Number(order.taxForeign), 0)
+  const invoiceId = `XERO-IT-${w.tag}-${w.orderIds.length}`
+  await db.shoppingOrderLink.create({ data: { orderId: id, connector: 'woocommerce', externalOrderId: `it-${w.tag}-${w.orderIds.length}` } })
+  await db.salesOrder.update({ where: { id }, data: { accountingInvoiceId: invoiceId, accountingInvoiceConnector: 'xero', invoiceNumber: `INV-IT-${w.tag}-${w.orderIds.length}`, invoicedAt: new Date('2026-09-30T00:00:00Z') } })
+  await db.accountingSyncLog.create({
+    data: {
+      connector: 'xero', type: 'SALES_INVOICE', status: 'SYNCED', referenceType: 'SalesOrder', referenceId: id, externalTransactionId: invoiceId, createdAt: new Date(Date.now() - 60_000),
+      payload: {
+        date: '2026-09-30', currency: 'GBP', lineAmountsIncludeTax: false, shippingAmount: 10, shippingAccountCode: '260', shippingTaxType: 'ZERORATEDOUTPUT',
+        lines: [{ itemCode: w.sku, description: 'Widget', quantity: 2, unitAmount: 50, accountCode: '200', taxType: 'ZERORATEDOUTPUT' }],
+        _euVatTreatment: { applied: true, route: 'b2b_zero_rate', regime: null, vatAccount: null, schemePostingTaxType: null, feesRecoded: 0, orderTotal: String(order.totalForeign) },
+      },
+    },
+  })
+  return { id, extra }
+}
+
+test('an EU business sale cannot be moved outside the EU or to no country; another EU country stays zero-rated', SKIP, async (t) => {
+  const w = await seedWorld(t)
+  const o = await seedB2bOrder(w, t)
+  const before = await written(o.id)
+  for (const country of ['US', 'GB', '']) {
+    const address = { line1: '5 Elsewhere', country }
+    const r = await edit(w, o.id, 2, 50, { ...o.extra, shippingAddress: address, billingAddress: address })
+    assert.equal(r.success, false, `country "${country}"`)
+    assert.match(String(r.error), /^The edit was refused, so nothing was changed: This order's invoice is a VAT-exempt EU business sale and cannot be changed to a country outside the EU/, `country "${country}"`)
+    assert.equal(await written(o.id), before, `country "${country}"`)
+  }
+  const moved = await edit(w, o.id, 2, 50, { ...o.extra, shippingAddress: { line1: '3 Rue', country: 'FR' } })
+  assert.equal(moved.success, true, moved.error)
+  const p = await updatePayload(o.id)
+  assert.deepEqual(shapeOf(p), [[2, 50, '200', 'ZERORATEDOUTPUT', null]])
+  assert.equal(p._euVatTreatment?.route, 'b2b_zero_rate')
+})
+
+test('a treated update carries no posted-origin rate binding left by an earlier untreated update', SKIP, async (t) => {
+  const w = await seedWorld(t)
+  const { db } = await loadDeps()
+  const treated = await seedOrder(w, 2, 50)
+  const ordinary = await seedOrder(w, 2, 50, { regime: null, posted: 'ordinary' })
+  // An earlier update went out untreated on a code the rate no longer carries, bound to the rate.
+  for (const o of [treated, ordinary]) {
+    const { accountingInvoiceId } = await db.salesOrder.findUniqueOrThrow({ where: { id: o.id }, select: { accountingInvoiceId: true } })
+    const binding = { taxRateId: w.rate.id, taxRateBasis: 'sales_line' }
+    await db.accountingSyncLog.create({
+      data: {
+        connector: 'xero', type: 'SALES_INVOICE_UPDATE', status: 'SYNCED', referenceType: 'SalesOrder', referenceId: o.id, externalTransactionId: accountingInvoiceId,
+        payload: {
+          accountingInvoiceId, date: '2026-09-30', currency: 'GBP', lineAmountsIncludeTax: false,
+          shippingAmount: 10, shippingAccountCode: '260', shippingTaxType: `OLD_${w.tag}`, shippingTaxRateId: w.rate.id, shippingTaxRateBasis: 'plain',
+          lines: [{ itemCode: w.sku, description: 'Widget', quantity: 2, unitAmount: 50, accountCode: '200', taxType: `OLD_${w.tag}`, ...binding }],
+        },
+      },
+    })
+  }
+  const postedKeys = (p: UpdatePayload) => [...Object.keys(p), ...p.lines.flatMap((l) => Object.keys(l))].filter((key) => /postedFromRate|PostedFromRate/.test(key)).sort()
+
+  // Control: the built update really does carry them.
+  assert.equal((await edit(w, ordinary.id, 2, 50, { notes: 'a' })).success, true)
+  assert.deepEqual(postedKeys(await updatePayload(ordinary.id)), ['postedFromRateBasis', 'postedFromRateId', 'shippingPostedFromRateBasis', 'shippingPostedFromRateId'])
+
+  const r = await edit(w, treated.id, 2, 50, { notes: 'a' })
+  assert.equal(r.success, true, r.error)
+  const p = await updatePayload(treated.id)
+  assert.equal(p.shippingTaxType, 'TAX131')
+  assert.deepEqual(postedKeys(p), [])
 })
