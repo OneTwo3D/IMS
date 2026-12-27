@@ -169,6 +169,7 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   po_line_short_notes: { kind: 'MUST_BE_EMPTY', reason: 'notes operators put on short purchase order lines' },
   po_line_short_closing_bills: { kind: 'MUST_BE_EMPTY', reason: 'the supplier bills behind closed missing purchase order units' },
   po_line_short_closings: { kind: 'MUST_BE_EMPTY', reason: 'closed missing units of purchase order lines' },
+  po_short_credit_requests: { kind: 'MUST_BE_EMPTY', reason: 'repeat protection of supplier credit requests for closed missing purchase order units' },
   parcel_line_saves: { kind: 'MUST_BE_EMPTY', reason: 'stock transfers' },
   stock_transfers: { kind: 'MUST_BE_EMPTY', reason: 'stock transfers' },
   storefront_order_erasure_obligations: { kind: 'MUST_BE_EMPTY', reason: 'storefront erasure obligations: order ids only, written by the order sync' },

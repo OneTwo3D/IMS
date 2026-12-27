@@ -76,7 +76,7 @@ test('the order page actions for closing missing units', { skip }, async (t) => 
     }
     const refund = await actions.previewPoShortClosing({ poLineId: po.lineId, qty: 2, resolution: 'SUPPLIER_REFUND' })
     assert.equal(refund.success, true, JSON.stringify(refund))
-    if (refund.success) assert.deepEqual(refund.preview.drafts, [{ billNumber: number, amountForeign: 20, currency: 'GBP' }])
+    if (refund.success) assert.deepEqual(refund.preview.drafts.map(({ billId, ...draft }) => (assert.ok(billId), draft)), [{ billNumber: number, amountForeign: 20, currency: 'GBP' }])
     const tooMany = await actions.previewPoShortClosing({ poLineId: po.lineId, qty: 3, resolution: 'SUPPLIER_REFUND' })
     assert.deepEqual(tooMany, { success: false, error: 'Only 2 are still missing.' })
     assert.deepEqual(await written(po), before)

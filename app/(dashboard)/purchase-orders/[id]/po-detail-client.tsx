@@ -73,7 +73,7 @@ import { MARGIN_BLOCK_ERROR_PREFIX, marginBlockMessageForDisplay } from '@/lib/d
 import { PoLineNote } from '../po-line-note'
 import { SupplierCreditNotesCard } from './supplier-credit-notes-card'
 import { ReplacementCreditButton } from './replacement-credit-button'
-import { ClosedUnitsNotes, ShortClosingDialog, ShortClosingLineMenu, ShortClosingUndoDialog, type ShortClosingTarget } from './short-closing-dialog'
+import { ClosedUnitsNotes, ShortClosingDialog, ShortCreditLinkDialog, ShortClosingLineMenu, ShortClosingUndoDialog, type ShortClosingTarget } from './short-closing-dialog'
 import type { PoShortClosingRow, PoShortClosingView } from '@/app/actions/po-short-closing'
 import { businessDateYmd } from '@/lib/business-date'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
@@ -2217,6 +2217,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
   // Missing units: the line being closed, and the closing being undone.
   const [closingTarget, setClosingTarget] = useState<ShortClosingTarget | null>(null)
   const [undoTarget, setUndoTarget] = useState<{ row: PoShortClosingRow; sku: string } | null>(null)
+  const [linkTarget, setLinkTarget] = useState<PoShortClosingRow | null>(null)
   // Block-mode minimum margin (o3d-hqvrp.380): set when the server refused to confirm the order, so an override note can be entered.
   const [sendMarginBlocked, setSendMarginBlocked] = useState(false)
   const [sendOverrideNote, setSendOverrideNote] = useState('')
@@ -2685,6 +2686,23 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
           }}
         />
       )}
+      {linkTarget && (
+        <ShortCreditLinkDialog
+          poId={po.id}
+          row={linkTarget}
+          waiting={shortClosing.waiting}
+          notes={shortClosing.notes}
+          money={money}
+          onCancel={(stale) => { setLinkTarget(null); if (stale) router.refresh() }}
+          onDone={(message, linkWarnings) => {
+            setLinkTarget(null)
+            setError('')
+            setNotice(message)
+            setWarnings((before) => [...new Set([...before, ...linkWarnings])])
+            router.refresh()
+          }}
+        />
+      )}
       {undoTarget && (
         <ShortClosingUndoDialog
           row={undoTarget.row}
@@ -2872,7 +2890,9 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                       <ClosedUnitsNotes
                         rows={shortClosing.closings.filter((row) => row.poLineId === line.id)}
                         canUndo={canCreate}
+                        canLink={canInvoice}
                         onUndo={(row) => setUndoTarget({ row, sku: line.sku })}
+                        onLink={setLinkTarget}
                       />
                       {canCreate && po.type === 'GOODS' && po.status === 'PARTIALLY_RECEIVED' && line.qtyToAnnounce > 0 && (
                         <ShortClosingLineMenu sku={line.sku} onClose={() => setClosingTarget({ lineId: line.id, sku: line.sku, missing: line.qtyToAnnounce, ordered: line.qty })} />
@@ -3386,6 +3406,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
         poId={po.id}
         currency={po.currency}
         bills={po.invoices.map((inv) => ({ id: inv.id, label: `${inv.invoiceNumber ?? 'No invoice number'} (${money(inv.totalForeign)})` }))}
+        waiting={shortClosing.waiting}
         creditNotes={po.supplierCreditNotes}
       />
     </div>
