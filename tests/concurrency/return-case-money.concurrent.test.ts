@@ -612,3 +612,29 @@ test('own units left with no money stay on the refund as settled at 0, and every
     assert.equal(await w.db.accountingSyncLog.count({ where: { referenceId: refund.id, type: 'CREDIT_NOTE', status: { notIn: ['FAILED', 'CANCELLED'] } } }), 1)
   })
 })
+
+test('an order without VAT: the figure shown is the figure the request records, also on half pennies', { skip }, async () => {
+  await withCaseRefunds(five, async (w) => {
+    await w.batch()
+    await w.ship([5])
+    await w.batch()
+    const { previewCaseRefund } = await import('@/lib/domain/returns/case-refund')
+    const { readCaseRefundGross } = await import('@/lib/domain/sales/shop-refund-tasks')
+    const ids: string[] = []
+    for (let i = 0; i < 2; i += 1) {
+      const id = await w.open('CANCEL', 0, goodwill(8))
+      await w.stated(id, 8.425)
+      ids.push(id)
+    }
+    const shown: Array<string | null> = []
+    const made: string[] = []
+    for (const id of ids) {
+      shown.push((await previewCaseRefund(id)).grossForeign)
+      made.push((await w.request(id)).refundId)
+      await w.post()
+    }
+    const recorded = await readCaseRefundGross(w.db as never, made)
+    assert.deepEqual(made.map((id) => recorded.get(id)!.toFixed(2)), ['8.43', '8.42'])
+    assert.deepEqual(shown, ['8.43', '8.42'])
+  })
+})
