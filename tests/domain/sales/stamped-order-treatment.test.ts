@@ -4,7 +4,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { stampedInvoiceIsBuiltAsItStands, treatmentSetupProblem, treatStampedOrderInvoice, type StampedOrderTreatmentArgs } from '@/lib/domain/sales/stamped-order-treatment'
+import { deliveryCountry, stampedInvoiceIsBuiltAsItStands, treatmentSetupProblem, treatStampedOrderInvoice, type StampedOrderTreatmentArgs } from '@/lib/domain/sales/stamped-order-treatment'
 import { EU_VAT_TREATMENT_PAYLOAD_KEY, predictedUntaxedTotal } from '@/lib/domain/accounting/eu-vat-treatment'
 import type { StoredEuVatRegimeBasis, StampedRegime } from '@/lib/domain/accounting/eu-vat-regime-stamp'
 import type { TreatablePayload } from '@/lib/domain/accounting/eu-vat-treatment'
@@ -43,7 +43,7 @@ function args(over: Partial<StampedOrderTreatmentArgs<TestPayload>> = {}): Stamp
     },
     stamp: stamp('IOSS', '820'), basis: schemeBasis('4.56'),
     lines: [goodsLine], accounts: ACCOUNTS, orderTotal: '28.56', orderTax: '4.5600', orderRatePercent: '0.19',
-    schemePostingTypeProblem: null, regimePolicy: POLICY, connector: 'xero', headerRateId: 'r19', ...over,
+    schemePostingTypeProblem: null, regimePolicy: POLICY, connector: 'xero', headerRateId: 'r19', destination: 'DE', soldTo: 'DE', ...over,
   } as StampedOrderTreatmentArgs<TestPayload>
 }
 
@@ -289,7 +289,7 @@ test('a connector other than Xero is refused by the treatment itself, and an ord
 })
 
 test('an order is built as it stands only when it is readably outside every scheme and carries no landed-cost fee', () => {
-  const outside = { stamp: stamp(null, null), basis: skip(false), lines: [goodsLine], orderTax: '3.80' }
+  const outside = { stamp: stamp(null, null), basis: skip(false), lines: [goodsLine], orderTax: '3.80', destination: 'GB', soldTo: 'GB' }
   assert.equal(stampedInvoiceIsBuiltAsItStands(outside), true)
   assert.equal(stampedInvoiceIsBuiltAsItStands({ ...outside, basis: skip(true) }), false)
   assert.equal(stampedInvoiceIsBuiltAsItStands({ ...outside, basis: null }), false)
@@ -319,4 +319,60 @@ test('a gift card of a stamped order goes on No VAT, also where nothing else of 
   const payload = treated(treatStampedOrderInvoice(args(over)))
   assert.deepEqual(payload.lines, [goods, { itemCode: 'SKU1', description: 'Gift card', quantity: 1, unitAmount: 25, accountCode: '200', taxType: 'NONE', noTaxKind: 'gift-card-no-tax' }])
   assert.equal(EU_VAT_TREATMENT_PAYLOAD_KEY in payload, false, 'no setting is read for it, so no marker')
+})
+
+/** An order of each kind, as sold to `soldTo`, with its delivery address now in `destination`. */
+const untaxed = { orderTax: '0', orderTotal: '24.00', lines: [{ ...goodsLine, taxForeign: '0' }] }
+const domestic = (soldTo: string, destination: string) => args({ stamp: stamp(null, null), basis: skip(false), soldTo, destination })
+const exported = (soldTo: string, destination: string) => args({ ...untaxed, stamp: stamp(null, null), basis: skip(false), soldTo, destination })
+const businessSale = (destination: string) => args({ ...untaxed, stamp: stamp(null, null), basis: skip(true), destination })
+const schemeSale = (regime: 'IOSS' | 'VOEC' | 'DDP', sold: string, destination: string) => args({
+  stamp: stamp(regime, regime === 'DDP' ? '821' : '820'),
+  basis: schemeBasis('4.56', { scheme: { ...schemeBasis('4.56').scheme!, destination: sold } }), soldTo: sold, destination,
+})
+
+function moved(a: StampedOrderTreatmentArgs<TestPayload>, pattern: RegExp) {
+  assert.equal(stampedInvoiceIsBuiltAsItStands(a), false)
+  const reason = refused(treatStampedOrderInvoice(a)).reason
+  assert.match(reason, pattern)
+  assert.match(reason, /Set the delivery country back to .+, or refund the order and place a new one for the other address/)
+}
+const stays = (a: StampedOrderTreatmentArgs<TestPayload>) => assert.notEqual(treatStampedOrderInvoice(a).kind, 'refused', `${a.soldTo} to ${a.destination}`)
+
+test('a scheme order cannot be moved to another country: IOSS, VOEC and DDP, Monaco being its own', () => {
+  for (const [regime, sold, to] of [['IOSS', 'DE', 'FR'], ['IOSS', 'MC', 'FR'], ['IOSS', 'FR', 'MC'], ['VOEC', 'NO', 'SE'], ['DDP', 'DE', 'US'], ['DDP', 'DE', '']] as const) {
+    moved(schemeSale(regime, sold, to), new RegExp(`sold under ${regime} for delivery to ${sold}, and its delivery address now names ${to || 'no recognised country'}`))
+  }
+  stays(schemeSale('IOSS', 'DE', 'DE'))
+})
+
+test('an EU business sale cannot be moved outside the EU-27; another EU country stays zero-rated', () => {
+  for (const to of ['US', 'GB', 'NO', 'MC', 'XI', '']) moved(businessSale(to), /VAT-exempt EU business sale/)
+  stays(businessSale('FR'))
+  stays(businessSale('DE'))
+})
+
+test('a domestic order stays in the UK VAT area', () => {
+  for (const to of ['DE', 'US', 'JE', 'NO', '']) moved(domestic('GB', to), /sold for delivery to GB/)
+  stays(domestic('GB', 'IM'))
+  stays(domestic('IM', 'GB'))
+  stays(domestic('GB', 'GB'))
+})
+
+test('an order sold abroad without VAT cannot be moved into the UK, the EU or Norway', () => {
+  for (const [sold, to] of [['US', 'GB'], ['US', 'IM'], ['US', 'DE'], ['US', 'MC'], ['US', 'NO'], ['JE', 'GB'], ['NO', 'SE'], ['DE', 'NO'], ['US', '']] as const) {
+    moved(exported(sold, to), new RegExp(`sold for delivery to ${sold}`))
+  }
+  for (const [sold, to] of [['US', 'CH'], ['US', 'JE'], ['NO', 'US'], ['DE', 'FR'], ['DE', 'US'], ['US', 'US']] as const) stays(exported(sold, to))
+})
+
+test('where the IMS does not know the country an order was sold for, only the stamp is compared', () => {
+  stays(args({ stamp: stamp(null, null), basis: skip(false), soldTo: null, destination: 'DE' }))
+  moved(args({ soldTo: null, destination: 'FR' }), /sold under IOSS/)
+})
+
+test('the delivery country is the shipping address\'s, else the billing address\'s, a name read as its code', () => {
+  assert.equal(deliveryCountry({ country: 'Germany' }, { country: 'FR' }), 'DE')
+  assert.equal(deliveryCountry(null, { country: 'uk' }), 'GB')
+  assert.equal(deliveryCountry({ country: '' }, null), '')
 })

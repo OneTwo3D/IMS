@@ -17,6 +17,8 @@ process.env.SETTINGS_ENCRYPTION_KEY ||= 'a'.repeat(64)
 
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
+// Staff editing an order or recording an exchange: the signed-in person the actions ask for.
+const STAFF = 'test-webshop-staff'
 
 const DUTY_CONFIG = { ddpCountries: ['US'], includeHandling: false, transportMode: 'courier' as const, preferentialRates: false, exportCountry: 'GB' }
 const DUTY = { ok: true as const, value: { state: 'usable' as const, duty: '10.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: 'GBP' } }
@@ -25,6 +27,11 @@ type Line = { description: string; quantity: number; unitAmount: number; account
 type Payload = Record<string, unknown> & { lines: Line[]; shippingTaxType?: string; _euVatTreatment?: { route: string; regime: string | null; orderTotal: string; regimePolicy: Record<string, string> } }
 
 test('the sales invoice of a webshop order across a border', { skip }, async (t) => {
+  const realAuth = await import('@/lib/auth/server')
+  const session = { user: { id: STAFF, role: 'ADMIN' } }
+  mock.module('@/lib/auth/server', {
+    namedExports: { ...realAuth, requirePermission: async () => session, requireInternalUser: async () => session, requireRole: async () => session, requireFreshPermission: async () => session, freshAuthFailureResult: () => null },
+  })
   const world = await completionShop()
   const { shop, item } = world
   const { db, basket, deps } = shop
@@ -315,7 +322,6 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     }
   })
 
-  type Ordered = Awaited<ReturnType<typeof ordered>>['order']
   /** A refund of the goods, or of the whole order (goods, fees and the shipping's money), recorded as staff record one. */
   async function refunded(order: Ordered, full: boolean) {
     const { createRefund } = await import('@/app/actions/sales')
@@ -457,6 +463,120 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
       await assert.rejects(updated(order), { name: imported ? 'SalesInvoiceEuTreatmentError' : 'SalesInvoiceTreatmentRefusedError' })
       assert.equal(await db.accountingSyncLog.count({ where: { referenceId: order.id, type: 'SALES_INVOICE_UPDATE' } }), 0)
     }
+  })
+
+  type Ordered = Awaited<ReturnType<typeof ordered>>['order']
+  /** The sales invoice update and the exchange switched on, and a member of staff, for as long as a test runs. */
+  async function staffAtWork(t: { after: (fn: () => Promise<void>) => void }) {
+    const keys = ['xero_sync_sales_invoice_update', 'return_exchange_enabled']
+    const was = await db.setting.findMany({ where: { key: { in: keys } } })
+    for (const [key, value] of [[keys[0]!, 'submitted'], [keys[1]!, 'true']]) await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+    await db.user.upsert({ where: { id: STAFF }, create: { id: STAFF, email: `${STAFF}@example.invalid`, name: 'staff', passwordHash: 'x' }, update: {} })
+    t.after(async () => {
+      await db.setting.deleteMany({ where: { key: { in: keys } } })
+      for (const row of was) await db.setting.create({ data: { key: row.key, value: row.value } })
+      const ids = await world.orderIds()
+      const refunds = await db.salesOrderRefund.findMany({ where: { orderId: { in: ids } }, select: { id: true } })
+      await db.accountingSyncLog.deleteMany({ where: { referenceId: { in: refunds.map((r) => r.id) } } })
+      await db.returnExpectation.deleteMany({ where: { orderId: { in: ids } } })
+      await db.salesOrderLine.updateMany({ where: { orderId: { in: ids } }, data: { exchangeForRefundId: null } })
+      await db.salesOrderRefundLine.deleteMany({ where: { refundId: { in: refunds.map((r) => r.id) } } })
+      await db.salesOrderRefund.deleteMany({ where: { orderId: { in: ids } } })
+      await db.user.deleteMany({ where: { id: STAFF } })
+    })
+  }
+  /** The order saved as the edit form sends it after opening it, delivered to `country`. */
+  async function edited(orderId: string, country: string, extra: Record<string, unknown> = {}) {
+    const { updateSalesOrder } = await import('@/app/actions/sales')
+    const stored = await db.salesOrder.findUniqueOrThrow({ where: { id: orderId }, include: { lines: { orderBy: { id: 'asc' } } } })
+    const to = { ...(stored.shippingAddress as Record<string, string>), country }
+    return updateSalesOrder(orderId, {
+      customerName: stored.customerName!, customerEmail: stored.customerEmail!, currency: stored.currency, shipFromWarehouseId: stored.shipFromWarehouseId!,
+      billingAddress: to, shippingAddress: to, taxRateName: stored.taxRateName ?? undefined, taxRateValue: Number(stored.taxRatePercent ?? 0), pricesIncludeVat: false,
+      shippingForeign: Number(stored.shippingForeign), shippingService: stored.shippingService ?? undefined, isDraft: false,
+      lines: stored.lines.map((l) => ({ orderLineId: l.id, productId: l.productId!, sku: l.sku!, description: l.description, qty: Number(l.qty), unitPriceForeign: Number(l.unitPriceForeign), taxRateId: l.taxRateId })),
+      ...extra,
+    } as never, stored.updatedAt.toISOString())
+  }
+  /** One unit of the first line returned and the same product sent in its place. */
+  async function exchanged(order: Ordered) {
+    const { createRefund } = await import('@/app/actions/sales')
+    const line = order.lines[0]!
+    const back = [{ lineId: line.id, productId: line.productId, description: line.description, qty: 1, totalForeign: Number(line.totalForeign) / Number(line.qty), totalBase: Number(line.totalBase) / Number(line.qty), lineKind: 'sale' as const }]
+    return createRefund(order.id, back, 'swap', undefined, { exchange: { lines: [{ productId: line.productId!, qty: 1, unitPriceForeign: Number(line.unitPriceForeign), taxRateId: line.taxRateId }] } })
+  }
+  /** Everything an edit or an exchange writes. */
+  async function written(orderId: string) {
+    const order = await db.salesOrder.findUniqueOrThrow({ where: { id: orderId }, include: { lines: { orderBy: { id: 'asc' } }, refunds: true, allocations: { orderBy: { id: 'asc' } } } })
+    return JSON.stringify({ order, rows: await db.accountingSyncLog.count({ where: { referenceId: orderId } }) })
+  }
+  const updates = (orderId: string) => db.accountingSyncLog.count({ where: { referenceId: orderId, type: 'SALES_INVOICE_UPDATE' } })
+  const moveTo = (orderId: string, country: string) => db.salesOrder.update({ where: { id: orderId }, data: { shippingAddress: address(country), billingAddress: address(country) } })
+
+  // Every route a webshop order is sold on: where it was sold to, somewhere the invoice still holds, and somewhere it does not.
+  const routes: Array<[string, Spec, string | null, string]> = [
+    ['IOSS', { country: 'DE' }, null, 'FR'],
+    ['VOEC', { country: 'NO' }, null, 'SE'],
+    ['DDP', { country: 'DE', items: [{ price: '200.00' }] }, null, 'US'],
+    ['an EU business sale', { country: 'DE', ...business('DE123456789') }, 'FR', 'US'],
+    ['a domestic sale', { country: 'GB' }, 'IM', 'DE'],
+    ['an export moved into the EU', { country: 'CH' }, 'CA', 'DE'],
+    ['an export moved into the UK', { country: 'CH' }, null, 'GB'],
+  ]
+
+  await t.test('the invoice of a webshop order is not updated for a delivery country it was not sold for', async (t) => {
+    await staffAtWork(t)
+    for (const [name, spec, held, refusedCountry] of routes) {
+      const { order } = await posted(spec)
+      await moveTo(order.id, refusedCountry)
+      await assert.rejects(updated(order), (error: Error) => error.name === 'SalesInvoiceTreatmentRefusedError' && /Set the delivery country back to /.test(error.message), name)
+      assert.equal(await updates(order.id), 0, name)
+      await moveTo(order.id, held ?? spec.country)
+      const { rows } = await updated(order)
+      assert.equal(rows.length, 1, name)
+    }
+  })
+
+  await t.test('an edit that changes the delivery country of a webshop order is refused and writes nothing', async (t) => {
+    await staffAtWork(t)
+    const tried: string[] = []
+    for (const [name, spec, , refusedCountry] of routes) {
+      const { order } = await posted(spec)
+      // A landed-cost fee line stops any edit of a confirmed order: the update of such an order is asked for above.
+      if (order.lines.some((line) => line.wclcFeeKind !== null)) continue
+      tried.push(name)
+      const before = await written(order.id)
+      const moved = await edited(order.id, refusedCountry)
+      assert.equal(moved.success, false, name)
+      assert.match(String(moved.error), /Set the delivery country back to /, `${name}: ${moved.error}`)
+      assert.equal(await written(order.id), before, name)
+      // The same edit, the country left as it was.
+      const kept = await edited(order.id, spec.country, { notes: 'ring the bell' })
+      assert.equal(kept.success, true, `${name}: ${kept.error}`)
+      assert.equal(await updates(order.id), 1, name)
+    }
+    t.diagnostic(`edited: ${tried.join(', ')}`)
+    assert.ok(tried.includes('a domestic sale') && tried.includes('an export moved into the UK'), tried.join(', '))
+  })
+
+  await t.test('an exchange on a webshop order whose delivery country was changed since is refused and records nothing', async (t) => {
+    await staffAtWork(t)
+    // The exchange's credit note needs the home rate's own accounting code.
+    const [gb] = shop.made.rates
+    const code = (await db.taxRate.findUniqueOrThrow({ where: { id: gb! } })).accountingTaxType
+    await db.taxRate.update({ where: { id: gb! }, data: { accountingTaxType: 'OUTPUT2' } })
+    t.after(() => db.taxRate.update({ where: { id: gb! }, data: { accountingTaxType: code } }))
+    const { order } = await posted({ country: 'GB' })
+    await moveTo(order.id, 'DE')
+    const before = await written(order.id)
+    const refusedExchange = await exchanged(order)
+    assert.equal(refusedExchange.success, false)
+    assert.match(String(refusedExchange.error), /sold for delivery to GB.*Set the delivery country back to GB/)
+    assert.equal(await written(order.id), before)
+    await moveTo(order.id, 'GB')
+    const kept = await exchanged(order)
+    assert.equal(kept.success, true, kept.error)
+    assert.equal(await updates(order.id), 1)
   })
 
   /** The order's invoice rows taken away and asked for again, with a shopping link of the order as given. */

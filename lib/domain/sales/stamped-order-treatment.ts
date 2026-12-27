@@ -6,9 +6,11 @@
  * answer and nothing is decided again: a setting, rate or exchange rate changed since does not change it. The lines are built by the same `applyEuVatTreatment`, with the
  * same total check, and the payload carries the same marker, which the Xero poster checks before it sends anything.
  *
- * It refuses, and never guesses: a basis it cannot read, an order whose tax no longer equals what was stamped (it was edited since), a missing account, a posting type
+ * It refuses, and never guesses: a delivery country the order was not sold for (`movedDestination`), a basis it cannot read, an order whose tax no longer equals what was stamped (it was edited since), a missing account, a posting type
  * the stored Xero list cannot prove, a document that does not total the order.
  */
+import { toIsoCountryCode } from '@/lib/countries'
+import { EU27, normaliseDestination, SCHEME_DESTINATIONS } from '@/lib/domain/accounting/eu-vat-regime'
 import type { RegimePolicy } from '@/lib/domain/accounting/eu-vat-regime-policy'
 import type { StampedRegime, StoredEuVatRegimeBasis } from '@/lib/domain/accounting/eu-vat-regime-stamp'
 import {
@@ -36,6 +38,10 @@ export type StampedOrderTreatmentArgs<P extends TreatablePayload> = {
   headerRateId: string | null
   /** The accounting connector in use. */
   connector: string | null
+  /** The country the order is delivered to now (`deliveryCountry`), '' for none that is recognised. */
+  destination: string
+  /** The country a webshop checkout quoted the order for, or null where no quote says one. A scheme stamp holds its own. */
+  soldTo: string | null
   /** Why the scheme's posting type cannot be relied on (`storedSchemePostingTypeProblem`), or null. Read only on a scheme route. */
   schemePostingTypeProblem: string | null
   /** The regime settings in force now (`currentRegimePolicy`), recorded on the marker: the poster refuses a document prepared under others. */
@@ -130,6 +136,48 @@ function atSentUnitPrices<P extends TreatablePayload>(payload: P, orderTotal: st
 }
 
 /**
+ * THE DELIVERY COUNTRY, as the regime resolver reads it: the shipping address's, else the billing address's; a country written as a name is its code.
+ * The same reading as the importer's update treatment (imported-order-invoice-treatment.ts), which does not export its own.
+ */
+export function deliveryCountry(shippingAddress: unknown, billingAddress: unknown): string {
+  const of = (address: unknown) => {
+    const country = (address as { country?: unknown } | null | undefined)?.country
+    return typeof country === 'string' ? normaliseDestination(toIsoCountryCode(country) ?? country) : ''
+  }
+  return of(shippingAddress) || of(billingAddress)
+}
+
+/** Where a UK rate is due: the home area of a webshop quote (lib/domain/cart/quote/steps/tax-treatment.ts). Jersey and Guernsey are not in it. */
+const UK_VAT_AREA: ReadonlySet<string> = new Set(['GB', 'IM'])
+
+/**
+ * IS THE ORDER NOW DELIVERED TO A COUNTRY ITS INVOICE WAS NOT MADE FOR? An edit that keeps the VAT total would otherwise post, or keep, the treatment of the
+ * first country. Why, in words for staff with the way out, or null.
+ *   - a scheme order: any other country than the stamp's (Monaco and Norway are each their own, as in the resolver);
+ *   - an EU business sale: a country outside the EU-27;
+ *   - any other order, which the stamp holds no country for: a home order leaving the UK VAT area; one sold abroad brought into it, or into a country the
+ *     schemes cover (`SCHEME_DESTINATIONS`) from outside the EU, Norway being its own; and, sold abroad, no recognised country at all.
+ */
+function movedDestination(args: Pick<StampedOrderTreatmentArgs<TreatablePayload>, 'stamp' | 'basis' | 'destination' | 'soldTo'>): string | null {
+  const { stamp, basis, destination } = args
+  const now = destination || 'no recognised country'
+  const why = (sold: string, back: string) => `${sold}, and its delivery address now names ${now}. Set the delivery country back to ${back}, or refund the order and place a new one for the other address`
+  if (stamp!.regime !== null) {
+    const sold = normaliseDestination(basis?.scheme?.destination)
+    // (A stamp with no country cannot be read: `storedRoute` says so.)
+    return sold === '' || destination === sold ? null : why(`this order was sold under ${stamp!.regime} for delivery to ${sold}`, sold)
+  }
+  if (basis?.vatExemptB2b === true) return EU27.has(destination) ? null : why('this order was sold as a VAT-exempt EU business sale', 'an EU country')
+  const sold = args.soldTo
+  if (sold === null || destination === sold) return null
+  const inEu = (country: string) => SCHEME_DESTINATIONS.has(country) && country !== 'NO'
+  const holds = UK_VAT_AREA.has(sold)
+    ? UK_VAT_AREA.has(destination)
+    : destination !== '' && !UK_VAT_AREA.has(destination) && (!SCHEME_DESTINATIONS.has(destination) || (inEu(sold) && inEu(destination)))
+  return holds ? null : why(`this order was sold for delivery to ${sold}`, sold)
+}
+
+/**
  * THE GIFT CARDS OF THE ORDER ON NO VAT, whatever its route: line for line with the order's lines. A line so marked is left alone by the rest of the treatment.
  * Amounts are untouched, and the rate binding goes with the code it bound.
  */
@@ -148,14 +196,14 @@ export function withStampedGiftCards<P extends TreatablePayload>(payload: P, arg
 }
 
 /**
- * IS THE INVOICE OF THIS STAMPED ORDER POSTED EXACTLY AS IT WAS BUILT (its gift cards apart, `withStampedGiftCards`)? Yes for an order outside a scheme, not a business sale and with no landed-cost fee: nothing of the
+ * IS THE INVOICE OF THIS STAMPED ORDER POSTED EXACTLY AS IT WAS BUILT (its gift cards apart, `withStampedGiftCards`)? Yes for an order outside a scheme, not a business sale, with no landed-cost fee and still delivered where it was sold for: nothing of the
  * treatment applies to it, so no setting, posting type or regime policy is read for it. Anything that cannot be read is no, and `treatStampedOrderInvoice` says why.
  */
-export function stampedInvoiceIsBuiltAsItStands(args: Pick<StampedOrderTreatmentArgs<TreatablePayload>, 'stamp' | 'basis' | 'lines' | 'orderTax'>): boolean {
+export function stampedInvoiceIsBuiltAsItStands(args: Pick<StampedOrderTreatmentArgs<TreatablePayload>, 'stamp' | 'basis' | 'lines' | 'orderTax' | 'destination' | 'soldTo'>): boolean {
   const { stamp, basis } = args
   return stamp !== null && stamp.regime === null && basis !== null && typeof basis === 'object' && basis.version === 1
     && basis.outcome === 'SKIP' && basis.vatExemptB2b === false && amount(args.orderTax) !== null
-    && !args.lines.map(storedLineKindOf).includes('marked-fee')
+    && !args.lines.map(storedLineKindOf).includes('marked-fee') && movedDestination(args) === null
 }
 
 /** The route the stored stamp and basis give, or why they give none. */
@@ -192,6 +240,8 @@ function storedRoute<P extends TreatablePayload>(args: StampedOrderTreatmentArgs
 export function treatStampedOrderInvoice<P extends TreatablePayload>(args: StampedOrderTreatmentArgs<P>): StampedOrderTreatment<P> {
   const { stamp, lines } = args
   if (stamp === null) return { kind: 'untouched' }
+  const moved = movedDestination(args)
+  if (moved !== null) return refused(moved)
   const built = withStampedGiftCards(args.payload, args)
   if (stampedInvoiceIsBuiltAsItStands(args)) return built === args.payload ? { kind: 'untouched' } : { kind: 'treated', payload: built }
   const stored = storedRoute(args, stamp)

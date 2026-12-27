@@ -23,7 +23,7 @@ import { EU_VAT_TREATMENT_PAYLOAD_KEY, isStoredUntaxedFee, type TreatablePayload
 import { currentRegimePolicy } from '@/lib/domain/accounting/eu-vat-regime-policy'
 import type { StoredEuVatRegimeBasis } from '@/lib/domain/accounting/eu-vat-regime-stamp'
 import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
-import { treatStampedOrderInvoice, stampedInvoiceIsBuiltAsItStands, withStampedGiftCards } from '@/lib/domain/sales/stamped-order-treatment'
+import { deliveryCountry, treatStampedOrderInvoice, stampedInvoiceIsBuiltAsItStands, withStampedGiftCards } from '@/lib/domain/sales/stamped-order-treatment'
 import { treatImportedOrderUpdate } from '@/lib/domain/sales/imported-order-invoice-treatment'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { usableStoredFxRate } from '@/lib/currencies/stored-document-rate'
@@ -87,7 +87,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
       euVatRegimeBasis: true,
       taxForeign: true,
       // A webshop order: its first invoice takes the date of the payment and the coupon-discount shape an imported order's would.
-      cartCheckout: { select: { id: true, couponCodes: true } },
+      cartCheckout: { select: { id: true, couponCodes: true, frozenQuote: true } },
       paidAt: true,
       // The invoice's document date is the storefront creation day (else the stamp written when the first post went out): an UPDATE keeps it.
       externalCreatedAt: true,
@@ -418,7 +418,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   let document = payload
   let retyped = false
   const stampedHere = so.euVatRegimeStampedAt && !hasImportedWooLink(so.shoppingLinks)
-    ? { stamp: { regime: so.euVatRegime, vatAccount: so.euVatLineAccount, stampedAt: so.euVatRegimeStampedAt }, basis: so.euVatRegimeBasis as unknown as StoredEuVatRegimeBasis | null, lines: so.lines, orderTax: String(so.taxForeign) }
+    ? { stamp: { regime: so.euVatRegime, vatAccount: so.euVatLineAccount, stampedAt: so.euVatRegimeStampedAt }, basis: so.euVatRegimeBasis as unknown as StoredEuVatRegimeBasis | null, lines: so.lines, orderTax: String(so.taxForeign), destination: deliveryCountry(so.shippingAddress, so.billingAddress), soldTo: (so.cartCheckout?.frozenQuote as { treatment?: { destination?: string } | null } | null | undefined)?.treatment?.destination ?? null }
     : null
   // AN UPDATE TAKES THE SAME: a gift card goes on No VAT whatever code an earlier posting of the invoice carried it on. No webshop invoice has ever been
   // posted (the webshop has never been switched on), so there is no older code to keep.
