@@ -153,8 +153,7 @@ async function withZeroRates(tx: Prisma.TransactionClient, quote: CompleteQuote,
     tx,
   )
   // The resolver can answer a reverse-charge rate without a country, which no export is sold on: the line takes the store's zero-rated output rate then.
-  // Not an EXEMPT product: it is no zero-rated sale, and the picker's own export rule leaves it alone too.
-  const exempt = new Set(products.filter((product) => product.taxCategory === 'EXEMPT').map((product) => product.id))
+  // An EXEMPT product too: exported goods are zero-rated also where the product would be exempt at home, and a line without a rate leaves an invoice that cannot be posted.
   const fallback = [...rates.values()].some((rate) => rate.reverseCharge) ? await storeZeroRate(tx, EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE) : null
   return {
     ...quote,
@@ -162,7 +161,7 @@ async function withZeroRates(tx: Prisma.TransactionClient, quote: CompleteQuote,
       // A gift card is not a sale of goods: it keeps no rate.
       if (line.voucher) return line
       const rate = rates.get(line.productId)
-      const zero = !rate ? null : rate.reverseCharge ? (exempt.has(line.productId) ? null : fallback?.id) : rate.taxRateValue === 0 ? rate.taxRateId : null
+      const zero = !rate ? null : rate.reverseCharge ? fallback?.id : rate.taxRateValue === 0 ? rate.taxRateId : null
       return line.taxRateId === null && zero && requireDecimal(line.tax!).isZero() ? { ...line, taxRateId: zero } : line
     }),
   }

@@ -44,6 +44,24 @@ export const INVOICE_REBUILD_ORDER_SELECT = {
 export const INVOICE_REBUILD_ROWS_WHERE = (orderIds: string[]): Prisma.AccountingSyncLogWhereInput =>
   ({ referenceType: 'SalesOrder', referenceId: { in: orderIds }, type: { in: ['SALES_INVOICE', 'SALES_INVOICE_UPDATE'] } })
 
+/** The listed rows whose invoice can be built again (the rule of the action, asked for what a screen offers or names). */
+export async function rebuildableInvoiceRows(
+  client: Pick<Prisma.TransactionClient, 'salesOrder' | 'accountingSyncLog'>,
+  listed: ReadonlyArray<{ id: string; type: string; status: string; referenceType: string; referenceId: string; attemptRevision: number }>,
+): Promise<Set<string>> {
+  const failed = listed.filter((r) => r.status === 'FAILED' && r.type === 'SALES_INVOICE' && r.referenceType === 'SalesOrder')
+  if (failed.length === 0) return new Set()
+  const orderIds = [...new Set(failed.map((r) => r.referenceId))]
+  const [orders, rows] = await Promise.all([
+    client.salesOrder.findMany({ where: { id: { in: orderIds } }, select: { id: true, ...INVOICE_REBUILD_ORDER_SELECT } }),
+    client.accountingSyncLog.findMany({ where: INVOICE_REBUILD_ROWS_WHERE(orderIds) }),
+  ])
+  return new Set(failed.filter((r) => {
+    const order = orders.find((o) => o.id === r.referenceId)
+    return order !== undefined && invoiceRebuildRefusal(order, rows.filter((row) => row.referenceId === order.id), { syncLogId: r.id, attemptRevision: r.attemptRevision }) === null
+  }).map((r) => r.id))
+}
+
 class InvoiceRebuildRefused extends Error {}
 
 export type InvoiceRebuildResult = { ok: true; syncLogId: string; invoiceNumber: string | null } | { ok: false; error: string }

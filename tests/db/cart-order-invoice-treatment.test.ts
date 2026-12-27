@@ -486,7 +486,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     })
   }
   /** The order saved as the edit form sends it after opening it, delivered to `country`. */
-  async function edited(orderId: string, country: string, extra: Record<string, unknown> = {}) {
+  async function edited(orderId: string, country: string, extra: Record<string, unknown> = {}, options?: { acknowledgeShopDesync: boolean }) {
     const { updateSalesOrder } = await import('@/app/actions/sales')
     const stored = await db.salesOrder.findUniqueOrThrow({ where: { id: orderId }, include: { lines: { orderBy: { id: 'asc' } } } })
     const to = { ...(stored.shippingAddress as Record<string, string>), country }
@@ -496,7 +496,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
       shippingForeign: Number(stored.shippingForeign), shippingService: stored.shippingService ?? undefined, isDraft: false,
       lines: stored.lines.map((l) => ({ orderLineId: l.id, productId: l.productId!, sku: l.sku!, description: l.description, qty: Number(l.qty), unitPriceForeign: Number(l.unitPriceForeign), taxRateId: l.taxRateId })),
       ...extra,
-    } as never, stored.updatedAt.toISOString())
+    } as never, stored.updatedAt.toISOString(), options)
   }
   /** One unit of the first line returned and the same product sent in its place. */
   async function exchanged(order: Ordered) {
@@ -588,6 +588,8 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     assert.doesNotMatch(String(still.error), /delivery country/)
   })
 
+  const invoiceRows = (orderId: string, data: { status?: 'FAILED'; attemptedInvoiceNumber?: string }) => db.accountingSyncLog.updateMany({ where: { referenceId: orderId, type: 'SALES_INVOICE' }, data })
+
   await t.test('editing the addresses of a webshop order to another country warns that its invoice will be refused', async (t) => {
     await staffAtWork(t)
     const { updateSalesOrderAddressesAndNotes } = await import('@/app/actions/sales')
@@ -599,6 +601,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     }
     for (const [name, spec, held, refusedCountry] of routes) {
       const { order } = await ordered(spec)
+      await invoiceRows(order.id, { status: 'FAILED' })
       // An IOSS or DDP order has fee lines, which the order form cannot hold: no edit and no exchange.
       const ways = name === 'IOSS' || name === 'DDP' ? '"Build again"' : 'edit, exchange or "Build again"'
       assert.match(String(await save(order.id, refusedCountry)), new RegExp(`(^|\\. )A later ${ways} of this order will be refused for this delivery country: .*Set the delivery country back to `), name)
@@ -617,20 +620,32 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     }
     const why = /this order was sold under VOEC for delivery to NO.*Set the delivery country back to NO/i
     const dispatched = async (orderId: string) => db.salesOrder.update({ where: { id: orderId }, data: { status: 'SHIPPED' } })
-    // Dispatched with its invoice still to post: neither edit nor exchange.
+    const reasonAlone = /^This order was sold under VOEC for delivery to NO, and its delivery address now names SE\. Set the delivery country back to NO, or refund the order and place a new one for the other address\.$/
+    // Dispatched with its invoice still to post: neither edit nor exchange, and no button to build a row that is still queued.
     const unposted = (await ordered({ country: 'NO' })).order
     await dispatched(unposted.id)
+    assert.match(await warned(unposted.id, 'SE'), reasonAlone)
+    // "Build again" is named where the invoice row offers it: it failed and nothing of it can be in Xero.
+    await invoiceRows(unposted.id, { status: 'FAILED' })
     assert.match(await warned(unposted.id, 'SE'), /^A later "Build again" of this order will be refused for this delivery country: /)
-    // Dispatched and posted: nothing is left to refuse, so the warning names no action, and still says why.
+    // It may have been sent: no button.
+    await invoiceRows(unposted.id, { attemptedInvoiceNumber: 'INV-MAYBE' })
+    assert.match(await warned(unposted.id, 'SE'), reasonAlone)
+    // Dispatched and posted: nothing updates the posted invoice, and the advice for one that could still be changed is not given.
     const done = (await posted({ country: 'NO' })).order
     await dispatched(done.id)
-    const note = await warned(done.id, 'SE')
-    assert.match(note, /^This order was sold under VOEC for delivery to NO/)
-    assert.match(note, why)
-    assert.doesNotMatch(note, /A later|Build again|exchange/)
+    assert.equal(await warned(done.id, 'SE'), 'This order was sold under VOEC for delivery to NO, and its delivery address now names SE. The posted invoice stays as it is: nothing on this order will update it.')
     // Posted and not dispatched: the invoice is not built again.
     const open = (await posted({ country: 'NO' })).order
     assert.match(await warned(open.id, 'SE'), /^A later edit or exchange of this order will be refused for this delivery country: /)
+    // A packed shipment holds an edit only until it is reopened, so the edit is still named.
+    const { shipFromWarehouseId } = await db.salesOrder.findUniqueOrThrow({ where: { id: open.id } })
+    const packed = await db.shipment.create({ data: { orderId: open.id, warehouseId: shipFromWarehouseId!, status: 'PACKED' } })
+    try {
+      assert.match(await warned(open.id, 'SE'), /^A later edit or exchange of this order will be refused for this delivery country: /)
+    } finally {
+      await db.shipment.delete({ where: { id: packed.id } })
+    }
     // With exchanges switched off, none is named.
     await db.setting.update({ where: { key: 'return_exchange_enabled' }, data: { value: 'false' } })
     assert.match(await warned(open.id, 'SE'), /^A later edit of this order will be refused for this delivery country: /)
@@ -639,7 +654,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
   await t.test('a webshop order whose sold-for country cannot be read is warned at the address edit and told so in front of the paid total', async (t) => {
     await staffAtWork(t)
     const { updateSalesOrderAddressesAndNotes } = await import('@/app/actions/sales')
-    const unreadable = /the country the order was sold for cannot be read, so its invoice cannot be built\. Nothing on the order's screens can put this right/i
+    const unreadable = /the country the order was sold for cannot be read, so its invoice cannot be built or updated\. Nothing on the order's screens can put this right/i
     const { order } = await posted({ country: 'GB' })
     await db.cartCheckout.updateMany({ where: { salesOrderId: order.id }, data: { frozenQuote: {} as never } })
     const { updatedAt } = await db.salesOrder.findUniqueOrThrow({ where: { id: order.id } })
@@ -658,9 +673,9 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     // An order that is no stamped webshop order hears of the paid total, as before.
     await db.shoppingOrderLink.create({ data: { orderId: order.id, connector: 'woocommerce', externalOrderId: `u-${order.id}` } })
     try {
-      const imported = await edited(order.id, 'GB', { lines: dearer, acknowledgeShopDesync: true })
+      const imported = await edited(order.id, 'GB', { lines: dearer }, { acknowledgeShopDesync: true })
       assert.equal(imported.success, false)
-      assert.doesNotMatch(String(imported.error), /sold for/)
+      assert.match(String(imported.error), /^A payment or store credit is recorded on this order, so an edit must leave its total \(\d+\.\d\d GBP\) and currency unchanged; this one would make it \d+\.\d\d GBP\. Nothing was changed\.$/)
     } finally {
       await db.shoppingOrderLink.deleteMany({ where: { orderId: order.id } })
     }

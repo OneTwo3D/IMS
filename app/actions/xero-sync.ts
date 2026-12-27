@@ -595,7 +595,8 @@ export async function getXeroSyncLogs(limit = 50): Promise<XeroSyncLogRow[]> {
     orderBy: { createdAt: 'desc' },
     take: limit,
   })
-  const rebuildable = await rebuildableInvoiceRows(rows)
+  const { rebuildableInvoiceRows } = await import('@/lib/domain/sales/invoice-rebuild')
+  const rebuildable = await rebuildableInvoiceRows(db, rows)
   return rows.map(r => ({
     id: r.id,
     type: r.type,
@@ -612,22 +613,6 @@ export async function getXeroSyncLogs(limit = 50): Promise<XeroSyncLogRow[]> {
     createdAt: r.createdAt.toISOString(),
     ...(rebuildable.has(r.id) ? { canBuildAgain: true as const } : {}),
   }))
-}
-
-/** The listed rows whose invoice can be built again (lib/domain/sales/invoice-rebuild-rule.ts, the same question the action asks). */
-async function rebuildableInvoiceRows(listed: ReadonlyArray<{ id: string; type: string; status: string; referenceType: string; referenceId: string; attemptRevision: number }>): Promise<Set<string>> {
-  const failed = listed.filter((r) => r.status === 'FAILED' && r.type === 'SALES_INVOICE' && r.referenceType === 'SalesOrder')
-  if (failed.length === 0) return new Set()
-  const orderIds = [...new Set(failed.map((r) => r.referenceId))]
-  const [{ invoiceRebuildRefusal }, { INVOICE_REBUILD_ORDER_SELECT, INVOICE_REBUILD_ROWS_WHERE }] = await Promise.all([import('@/lib/domain/sales/invoice-rebuild-rule'), import('@/lib/domain/sales/invoice-rebuild')])
-  const [orders, rows] = await Promise.all([
-    db.salesOrder.findMany({ where: { id: { in: orderIds } }, select: { id: true, ...INVOICE_REBUILD_ORDER_SELECT } }),
-    db.accountingSyncLog.findMany({ where: INVOICE_REBUILD_ROWS_WHERE(orderIds) }),
-  ])
-  return new Set(failed.filter((r) => {
-    const order = orders.find((o) => o.id === r.referenceId)
-    return order !== undefined && invoiceRebuildRefusal(order, rows.filter((row) => row.referenceId === order.id), { syncLogId: r.id, attemptRevision: r.attemptRevision }) === null
-  }).map((r) => r.id))
 }
 
 // ---------------------------------------------------------------------------
