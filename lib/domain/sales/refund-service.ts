@@ -5817,6 +5817,8 @@ export async function createSalesOrderRefund(
       if (lineKind === 'discount' && discountTaxIdentity) {
         return { accountingTaxType: discountTaxIdentity.accountingTaxType, reverseCharge: discountTaxIdentity.reverseCharge }
       }
+      // A fee the invoice posted as No VAT keeps that identity, whatever the rest of the order is taxed at.
+      if (lineKind === 'sale' && lineId && postedCodeByLineId.get(lineId) === 'NONE' && !salesLineTaxById.get(lineId)) return { accountingTaxType: 'NONE', reverseCharge: false }
       // A line-linked refund carries its OWN rate (read via the relation, so a rate deactivated after the
       // sale still resolves).
       const linked = lineId ? salesLineTaxById.get(lineId) : undefined
@@ -7627,6 +7629,7 @@ export async function fenceRetryPostedTax(
     shoppingLinks: readonly ShoppingLinkBasis[]
     lines: readonly {
       id: string
+      productId: string | null
       totalForeign: DecimalInput
       taxForeign: DecimalInput
       taxRateId?: string | null
@@ -7985,6 +7988,7 @@ export async function retrySalesOrderRefundAccounting(
               lines: {
                 select: {
                   id: true,
+                  productId: true,
                   totalForeign: true,
                   taxForeign: true,
                   taxRateId: true,

@@ -19,7 +19,7 @@ export async function readProposalGross(tx: Prisma.TransactionClient, proposal: 
     where: { id: proposal.orderId },
     select: {
       accountingInvoiceId: true, taxForeign: true, taxRateName: true, taxRatePercent: true, shippingAddress: true, billingAddress: true,
-      lines: { select: { id: true, productId: true, taxRateId: true, taxForeign: true, taxRate: { select: { accountingTaxType: true, reverseCharge: true } } } },
+      lines: { select: { id: true, productId: true, taxRateId: true, taxForeign: true, totalForeign: true, taxRate: { select: { accountingTaxType: true, reverseCharge: true } } } },
     },
   })
   const digits = currencyMinorUnits(proposal.currency)

@@ -707,6 +707,11 @@ On a partly shipped line, a refund made in IMS with no return warehouse (not a c
 shipped first: it gets the unearned reversal and the Allocated Inventory reversal, not a COGS reversal. All other refunds
 count shipped units first.
 
+**Fees the invoice posted with no VAT.** A duty or handling fee of an EU duty-paid order has no VAT and no VAT rate. When the posted invoice
+carried that line as a fee with No VAT, a full or partial refund of it is credited with No VAT on the same account as on the invoice, whatever
+the fee account settings say today. Any other line without a VAT rate is still refused, and so is a fee line when IMS holds no record of how the
+invoice posted it, or when two fee lines of the same amount went to different accounts.
+
 ### Allocated Inventory is closed when an order finishes
 
 An order can leave a small amount on Allocated Inventory when the units were bought at different prices: a part refund

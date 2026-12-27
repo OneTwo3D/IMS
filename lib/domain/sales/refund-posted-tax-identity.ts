@@ -835,6 +835,9 @@ type ResolvedIdentityCode =
 /** Step 1: WHICH accounting tax code this target posts under. Mirrors resolveRefundLineTaxIdentity. */
 function resolveIdentityCode(input: PostedRefundTaxIdentityInput): ResolvedIdentityCode {
   const isSale = input.kind === 'sale'
+  // A FEE THE INVOICE POSTED AS NO VAT (the only line with no rate that the posted record gives a code, posted-invoice-tax-codes.ts) is credited as No VAT: it has
+  // the identity it was posted with and needs no other.
+  if (isSale && !input.lineTaxRate && input.postedTaxType === 'NONE') return { ok: true, accountingTaxType: 'NONE', reverseCharge: false, unlinkedSale: true }
   // A sale line with NO TaxRate row is not line-linked for tax at all: refund-service falls through to
   // the order's single safe identity for it, so the pre-flight must too, or the two reads disagree by
   // construction (Codex r4 #2).

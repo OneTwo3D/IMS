@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { postedDiscountTaxType, postedHeaderDiscountTaxType, postedLineTaxType, postedShippingTaxType, postedTaxCodesFromPayload, postedTaxTypeByLineId, withPostedCodeRates, postedInvoicePayloadProjection, invoiceRowTombstonePayload } from '@/lib/domain/sales/posted-invoice-tax-codes'
+import { postedDiscountTaxType, postedHeaderDiscountTaxType, postedLineTaxType, postedShippingTaxType, postedTaxCodesFromPayload, postedTaxTypeByLineId, postedNoVatFeeAccounts, withPostedCodeRates, postedInvoicePayloadProjection, invoiceRowTombstonePayload } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { creditNoteLineTaxTypeResolver, resolvePostedRefundTaxIdentity, buildTaxTypeRateIndex } from '@/lib/domain/sales/refund-posted-tax-identity'
 
 /**
@@ -54,11 +54,13 @@ test('a rate the record gives two different codes is ambiguous and left out; an 
   assert.equal(postedTaxCodesFromPayload('x'), null)
 })
 
+const line = (id: string, taxRateId: string | null) => ({ id, productId: 'p1', taxRateId, taxForeign: 1, totalForeign: 10 })
+
 test('postedTaxTypeByLineId maps order lines through their rate and skips lines the record does not state', () => {
   const posted = postedTaxCodesFromPayload(payload)
-  const map = postedTaxTypeByLineId([{ id: 'l1', taxRateId: 'A' }, { id: 'l2', taxRateId: null }, { id: 'l3', taxRateId: 'Z' }], posted)
+  const map = postedTaxTypeByLineId([line('l1', 'A'), line('l2', null), line('l3', 'Z')], posted)
   assert.deepEqual([...map], [['l1', 'OLD-A']])
-  assert.equal(postedTaxTypeByLineId([{ id: 'l1', taxRateId: 'A' }], null).size, 0)
+  assert.equal(postedTaxTypeByLineId([line('l1', 'A')], null).size, 0)
 })
 
 test('the credit-note line code: snapshot, then the POSTED code, then the rate\'s current code', () => {
@@ -169,4 +171,21 @@ test('a posted code re-sent by an update is read from the `…FromRateId` key th
   assert.equal(postedLineTaxType(posted, 'R'), 'OLD')
   assert.equal(postedShippingTaxType(posted, 'D'), 'S')
   assert.deepEqual(posted.rateIdsByCode.get('OLD'), [{ rateId: 'R', basis: 'sales_line' }])
+})
+
+// [mutation: match a line that has a product, a rate or VAT of its own, guess between two accounts, or spread one posted fee over two order lines: red]
+test('a posted No VAT fee line is matched to an order line only when nothing else could be meant', () => {
+  const fee = (accountCode: string, amount: number) => ({ taxType: 'NONE', noTaxKind: 'fee-no-tax', accountCode, quantity: 1, unitAmount: amount })
+  const posted = (...fees: unknown[]) => postedTaxCodesFromPayload({ lines: fees })
+  const order = (id: string, over: Partial<{ productId: string; taxRateId: string; taxForeign: number; totalForeign: number }> = {}) =>
+    ({ id, productId: over.productId ?? null, taxRateId: over.taxRateId ?? null, taxForeign: over.taxForeign ?? 0, totalForeign: over.totalForeign ?? 12 })
+  assert.deepEqual([...postedNoVatFeeAccounts([order('a')], posted(fee('821', 12)))], [['a', '821']])
+  assert.equal(postedNoVatFeeAccounts([order('a', { productId: 'p' })], posted(fee('821', 12))).size, 0)
+  assert.equal(postedNoVatFeeAccounts([order('a', { taxRateId: 'r' })], posted(fee('821', 12))).size, 0)
+  assert.equal(postedNoVatFeeAccounts([order('a', { taxForeign: 1 })], posted(fee('821', 12))).size, 0)
+  assert.equal(postedNoVatFeeAccounts([order('a', { totalForeign: 13 })], posted(fee('821', 12))).size, 0, 'another amount')
+  assert.equal(postedNoVatFeeAccounts([order('a'), order('b')], posted(fee('821', 12))).size, 0, 'two order lines, one posted fee')
+  assert.equal(postedNoVatFeeAccounts([order('a')], posted(fee('821', 12), fee('822', 12))).size, 0, 'two accounts')
+  assert.equal(postedNoVatFeeAccounts([order('a'), order('b')], posted(fee('821', 12), fee('821', 12))).size, 2)
+  assert.equal(postedNoVatFeeAccounts([order('a')], posted({ ...fee('821', 12), noTaxKind: undefined })).size, 0, 'a NONE line the invoice did not mark as a fee')
 })
