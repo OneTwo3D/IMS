@@ -3850,10 +3850,10 @@ export async function recordRefundParkManually(
       {
         internalBypassToken: INTERNAL_ACTION_BYPASS,
         externalRefundId,
-        // The writer accepts this only for an order with a posted invoice, checked under the order lock.
-        ...(cancelled ? { recordOnCancelledOrder: true } : {}),
         // IOSS credit notes: the gross WooCommerce returned (the figure the allocation was just reconciled to). A scheme credit note must total it exactly; ignored unless the Sales Invoices switch is on and the order is on a scheme.
         statedGrossForeign: parkedGross.toNumber(),
+        // The writer accepts this only for an order with a posted invoice, checked under the order lock.
+        ...(cancelled ? { recordOnCancelledOrder: true } : {}),
         // Codex r3 #2: re-take the per-target caps under the refund transaction's order lock, so two
         // concurrent recordings against this order cannot both pass their own pre-flight and jointly
         // over-refund one line.
@@ -5803,7 +5803,7 @@ export async function acknowledgeRefundParkSettledOutsideIms(parkId: string, rea
       return { success: false, error: withLedgerCheck('Only a refund held by the storefront refund parity checks can be acknowledged as settled outside IMS. Use Retry, Record manually or Wrong order for this row.') }
     }
     if (noCreditNote && !isVatOnlyRefundHold(park.errorMessage) && !(cancelled && !(await findPostedSalesInvoiceSync(db, park.entityId)))) {
-      return { success: false, error: 'Only a VAT-only refund, or a cancelled order whose invoice was never posted, can be closed without naming a credit note; for this hold, name the Xero credit note it was settled with.' }
+      return { success: false, error: `Only a VAT-only refund${cancelled ? ', or a cancelled order whose invoice was never posted,' : ''} can be closed without naming a credit note; for this hold, name the Xero credit note it was settled with.` }
     }
     // #1127 R1 L10 / R2 L4: the credit note named is verified, read only, to exist in Xero as a live sales credit note OF THIS ORDER OR REFUND (its number or reference
     // names the WooCommerce order id or this refund id) before the park is closed.
