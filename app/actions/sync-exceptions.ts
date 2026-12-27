@@ -3,7 +3,7 @@
 import { hasImportedWooLink, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { findPostedSalesInvoiceSync } from '@/lib/domain/accounting/cancel-order-invoice-sync'
 import {
-  cancelledOrderNeedsNoCreditNote, findOrderUnfinishedCancelledRefund, findUnfinishedCancelledRefund, readParkedRefundGross, settleCancelledInvoiceTask,
+  cancelledOrderNeedsNoCreditNote, findOrderUnfinishedCancelledRefund, findUnfinishedCancelledRefund, parkPayloadWithSettlement, readParkedRefundGross, settleCancelledInvoiceTask,
   settledCreditNoteRefusal, UNFINISHED_REFUND_PARK_MARK, unfinishedRefundBlocksRecordingMessage,
 } from '@/lib/domain/sales/cancelled-order-refund'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
@@ -5800,7 +5800,7 @@ export async function acknowledgeRefundParkSettledOutsideIms(parkId: string, rea
     }
     // #1127 R1 L10 / R2 L4: the credit note named is verified, read only, to exist in Xero as a live sales credit note OF THIS ORDER OR REFUND (its number or reference
     // names the WooCommerce order id or this refund id) before the park is closed.
-    let verified: { creditNoteId: string; total: number | null } | null = null
+    let verified: { creditNoteId: string; status: string; currency: string | null; total: number | null } | null = null
     if (number !== '') {
       const found = await lookupSalesCreditNoteByNumber(number)
       if (!found.ok) return { success: false, error: `IMS could not check credit note ${number} in Xero (${found.error}), so nothing was changed.` }
@@ -5827,13 +5827,13 @@ export async function acknowledgeRefundParkSettledOutsideIms(parkId: string, rea
       }
       const orderCancelled = order?.status === 'CANCELLED'
       if (orderCancelled && number !== '') {
-        const refusal = await settledCreditNoteRefusal(tx, { orderId: park.entityId!, parkId: park.id, creditNoteNumber: number, creditNoteTotal: verified?.total ?? null, parkedGross: readParkedRefundGross(park.payload) })
+        const refusal = await settledCreditNoteRefusal(tx, { orderId: park.entityId!, parkId: park.id, creditNoteNumber: number, creditNote: verified, parkedGross: readParkedRefundGross(park.payload) })
         if (refusal) return refusal
       }
       // Compare-and-set on the hold still standing as it was read: a Retry or another acknowledgement in between wins, and this one changes nothing.
       const updated = await tx.shoppingSyncLog.updateMany({
         where: { id: park.id, status: 'QUARANTINED', errorMessage: park.errorMessage },
-        data: { status: 'SYNCED', errorMessage: note, syncedAt: new Date() },
+        data: { status: 'SYNCED', errorMessage: note, syncedAt: new Date(), ...(number !== '' ? { payload: parkPayloadWithSettlement(park.payload, number) } : {}) },
       })
       if (updated.count !== 1) return false
       // The "credit this invoice" task must not go on asking for what this credit note already covers.

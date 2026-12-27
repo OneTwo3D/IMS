@@ -100,9 +100,19 @@ export function readParkedRefundGross(payload: unknown): string | null {
   return null
 }
 
-const SETTLED_WITH = /\(settled with Xero credit note (.+?)\)\. Nothing was created in IMS/
+/** Where the park's payload keeps the number a settlement was verified against: a field, never read back out of the note, which holds a person's text. */
+const SETTLEMENT_PAYLOAD_KEY = '_imsSettledOutside'
 
-/** The order's held refunds that a person closed as settled outside IMS against a named credit note. */
+/** The park's payload with the settlement's verified credit note number added. */
+export function parkPayloadWithSettlement(payload: unknown, creditNoteNumber: string): Prisma.InputJsonObject {
+  const kept = payload != null && typeof payload === 'object' && !Array.isArray(payload) ? (payload as Prisma.InputJsonObject) : {}
+  return { ...kept, [SETTLEMENT_PAYLOAD_KEY]: { creditNoteNumber } }
+}
+
+/**
+ * The order's held refunds that a person closed as settled outside IMS against a credit note. `creditNoteNumber` null: a settlement made before the
+ * number was stored, known only from its note. `gross` null: IMS does not know the amount.
+ */
 async function readSettledRefunds(tx: Pick<Prisma.TransactionClient, 'shoppingSyncLog'>, orderId: string) {
   const rows = await tx.shoppingSyncLog.findMany({
     where: { ...activeRefundParkWhere(), status: 'SYNCED', entityId: orderId, errorMessage: { startsWith: SETTLED_OUTSIDE_IMS_NOTE_PREFIX } },
@@ -110,8 +120,14 @@ async function readSettledRefunds(tx: Pick<Prisma.TransactionClient, 'shoppingSy
     orderBy: { syncedAt: 'asc' },
   })
   return rows.flatMap((row) => {
-    const creditNoteNumber = SETTLED_WITH.exec(row.errorMessage ?? '')?.[1]
-    return creditNoteNumber ? [{ parkId: row.id, externalRefundId: row.externalId, creditNoteNumber, gross: Math.abs(Number(readParkedRefundGross(row.payload) ?? 0)) }] : []
+    const stored = (row.payload as { [SETTLEMENT_PAYLOAD_KEY]?: { creditNoteNumber?: unknown } } | null)?.[SETTLEMENT_PAYLOAD_KEY]?.creditNoteNumber
+    const creditNoteNumber = typeof stored === 'string' ? stored : null
+    const note = row.errorMessage ?? ''
+    // A settlement that named no credit note credited nothing.
+    if (creditNoteNumber === null && !note.includes('(settled with Xero credit note ')) return []
+    const amount = readParkedRefundGross(row.payload)
+    const gross = amount === null || !Number.isFinite(Number(amount)) ? null : Math.abs(Number(amount))
+    return [{ parkId: row.id, externalRefundId: row.externalId, creditNoteNumber, gross, note }]
   })
 }
 
@@ -146,24 +162,26 @@ export async function readCancelledInvoiceCredit(tx: Prisma.TransactionClient, o
     recorded.push({ creditNoteNumber: refund.creditNoteNumber, gross: grossOf(refund) })
   }
   const settled = await readSettledRefunds(tx, orderId)
-  const left = [...recorded, ...settled].reduce((rest, credit) => rest - credit.gross, total)
+  const left = [...recorded, ...settled].reduce((rest, credit) => rest - (credit.gross ?? 0), total)
   return {
     label: order.orderNumber ?? order.externalOrderNumber ?? orderId,
     currency: order.currency,
     left: left < MONEY_EPSILON ? 0 : left,
     recorded,
     settled,
+    /** A settlement IMS cannot put a figure on: `left` is then the most that can be left. */
+    unknown: settled.some((refund) => refund.gross === null || refund.creditNoteNumber === null),
   }
 }
 
 export function partlyCreditedTaskText(credit: Awaited<ReturnType<typeof readCancelledInvoiceCredit>>): string {
   const already = [
     ...credit.recorded.map((refund) => `credit note ${refund.creditNoteNumber} of ${refund.gross.toFixed(2)}`),
-    ...credit.settled.map((refund) => `WooCommerce refund ${refund.externalRefundId} of ${refund.gross.toFixed(2)} was settled with ${refund.creditNoteNumber}`),
+    ...credit.settled.map((refund) => `WooCommerce refund ${refund.externalRefundId} of ${refund.gross === null ? 'an amount IMS does not know' : refund.gross.toFixed(2)} was settled with ${refund.creditNoteNumber ?? 'the credit note named on its held row'}`),
   ].join('; ')
   return withLedgerCheck(
     `Order ${credit.label} is cancelled and its invoice is only partly credited. Already credited: ${already}. ` +
-    `Still to credit: ${credit.left.toFixed(2)} ${credit.currency} including VAT. ` +
+    `Still to credit: ${credit.unknown ? 'at most ' : ''}${credit.left.toFixed(2)} ${credit.currency} including VAT${credit.unknown ? ' (check in the accounting system what the settled credit notes cover first)' : ''}. ` +
     'Credit only that rest in the accounting system by hand, not the whole invoice; a further WooCommerce refund held under Sync > Exceptions can be recorded with "Record manually" instead. ' +
     'The order\'s revenue deferral and inventory allocation journals may still stand in the ledger. A part refund of a cancelled order does not reverse its inventory allocation journal (if one was posted): that stays until further refunds complete the order, or reverse it by hand.',
   )
@@ -198,18 +216,35 @@ export async function cancelledOrderNeedsNoCreditNote(tx: Pick<Prisma.Transactio
 /** Why the named credit note cannot close this held refund of a cancelled order, or null. Read under the order lock, so two cannot both use it. */
 export async function settledCreditNoteRefusal(
   tx: Prisma.TransactionClient,
-  input: { orderId: string; parkId: string; creditNoteNumber: string; creditNoteTotal: number | null; parkedGross: string | null },
+  input: { orderId: string; parkId: string; creditNoteNumber: string; creditNote: { status: string; currency: string | null; total: number | null } | null; parkedGross: string | null },
 ): Promise<string | null> {
   const gross = Math.abs(Number(input.parkedGross ?? Number.NaN))
   if (!Number.isFinite(gross)) return 'This held refund carries no amount to check the credit note against, so nothing was changed. Use Retry on this row first.'
-  const { creditNoteNumber: number, creditNoteTotal: total } = input
+  const number = input.creditNoteNumber
+  const { status, currency, total } = input.creditNote ?? { status: 'UNKNOWN', currency: null, total: null }
+  if (status !== 'AUTHORISED' && status !== 'PAID') {
+    return withLedgerCheck(`Credit note ${number} is not posted in Xero (its status is ${status}), so it credits nothing yet and nothing was changed. Approve it there, or name the posted one.`)
+  }
+  const credit = await readCancelledInvoiceCredit(tx, input.orderId)
+  if (currency !== credit.currency.toUpperCase()) {
+    return withLedgerCheck(`Credit note ${number} ${currency === null ? 'states no currency' : `is in ${currency}, not ${credit.currency}`}, so it cannot be checked against this refund and nothing was changed.`)
+  }
   if (total == null || total + MONEY_EPSILON < gross) {
     return withLedgerCheck(`Credit note ${number} ${total == null ? 'has no total Xero would state' : `is for ${total.toFixed(2)}`}, less than the ${gross.toFixed(2)} refunded, so nothing was changed. Name a credit note that covers this refund.`)
   }
   const same = (other: string) => other.trim().toLowerCase() === number.trim().toLowerCase()
-  const credit = await readCancelledInvoiceCredit(tx, input.orderId)
-  const used = [...credit.recorded, ...credit.settled.filter((refund) => refund.parkId !== input.parkId)].filter((refund) => same(refund.creditNoteNumber))
-  const taken = used.reduce((sum, refund) => sum + refund.gross, 0)
+  const used: Array<number | null> = [
+    ...credit.recorded.filter((refund) => same(refund.creditNoteNumber)).map((refund) => refund.gross),
+    ...credit.settled.filter((refund) => refund.parkId !== input.parkId).flatMap((refund) => {
+      if (refund.creditNoteNumber !== null) return same(refund.creditNoteNumber) ? [refund.gross] : []
+      // Known only from the note: that it names this number is enough to say IMS does not know what is left of it.
+      return refund.note.toLowerCase().includes(`credit note ${number.trim().toLowerCase()})`) ? [null] : []
+    }),
+  ]
+  if (used.includes(null)) {
+    return withLedgerCheck(`Credit note ${number} already settles another refund of this order for an amount IMS does not know, so it cannot also cover these ${gross.toFixed(2)}. Nothing was changed. Name the credit note this refund was settled with.`)
+  }
+  const taken = used.reduce<number>((sum, amount) => sum + (amount ?? 0), 0)
   if (used.length > 0 && total + MONEY_EPSILON < taken + gross) {
     return withLedgerCheck(`Credit note ${number} (${total.toFixed(2)}) already covers ${taken.toFixed(2)} of another refund of this order, so it cannot also cover these ${gross.toFixed(2)}. Nothing was changed. Name the credit note this refund was settled with.`)
   }

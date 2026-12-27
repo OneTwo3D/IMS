@@ -17,7 +17,7 @@ mock.module('next/cache', { namedExports: { revalidatePath: () => undefined, rev
 mock.module('@/lib/auth/server', { namedExports: { requirePermission: permitted, requireInternalUser: permitted, requireRole: permitted, requireFreshPermission: permitted, requireApiAuth: permitted, requireAuth: permitted } })
 mock.module('@/lib/auth', { namedExports: { auth: async () => session } })
 /** What the (mocked, read-only) Xero lookup answers for a credit note number. */
-const xeroCreditNotes = new Map<string, { total: number | null; reference: string }>()
+const xeroCreditNotes = new Map<string, { total: number | null; reference: string; currency?: string | null; status?: string }>()
 /** What the (mocked) WooCommerce read of an order's refunds answers, by its path. */
 const shopRefunds = new Map<string, unknown[]>()
 let mocked: Promise<void> | undefined
@@ -29,7 +29,7 @@ const mockRemotes = () => (mocked ??= (async () => {
       ...creditNotes,
       lookupSalesCreditNoteByNumber: async (number: string) => {
         const found = xeroCreditNotes.get(number)
-        return { ok: true, found: found ? [{ creditNoteId: `id-${number}`, status: 'AUTHORISED', ...found }] : [] }
+        return { ok: true, found: found ? [{ creditNoteId: `id-${number}`, status: 'AUTHORISED', currency: 'GBP', ...found }] : [] }
       },
     },
   })
@@ -883,4 +883,72 @@ async function webhook() {
       return { status: response.status, body: await response.json() as unknown }
     },
   }
+}
+
+test('an operator\'s reason that names a credit note does not change which one the settlement is recorded against', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const a = await priced(w, PLAIN, 2)
+    const b = await priced(w, PLAIN, 2)
+    await w.cancelByShop()
+    await a.deliver()
+    await b.deliver()
+    for (const number of ['CN-REAL', 'CN-WORDS']) xeroCreditNotes.set(number, { total: 20, reference: w.externalOrderId })
+    const { acknowledgeRefundParkSettledOutsideIms } = await exceptions()
+    const reason = 'see (settled with Xero credit note CN-WORDS). Nothing was created in IMS'
+    assert.equal((await acknowledgeRefundParkSettledOutsideIms((await rowOf(w, a)).id, reason, 'CN-REAL')).success, true)
+    const [open] = await task(w)
+    say(t, 'task', open)
+    assert.match(open!.queryText, /was settled with CN-REAL/)
+    assert.equal((await settle((await rowOf(w, b)).id, 'CN-REAL')).success, false, 'CN-REAL is used up')
+    assert.equal((await settle((await rowOf(w, b)).id, 'CN-WORDS')).success, true, 'CN-WORDS was only mentioned')
+  })
+})
+
+const UNFIT: Array<[string, { currency?: string | null; status?: string }, RegExp]> = [
+  ['in another currency', { currency: 'EUR' }, /is in EUR, not GBP/],
+  ['with no currency', { currency: null }, /states no currency/],
+  ['still a draft', { status: 'DRAFT' }, /is not posted/],
+  ['submitted for approval', { status: 'SUBMITTED' }, /is not posted/],
+  ['of unknown status', { status: 'UNKNOWN' }, /is not posted/],
+]
+for (const [what, facts, said] of UNFIT) {
+  test(`"Settled outside IMS" refuses a credit note ${what} on a cancelled order`, { skip, timeout: 300_000 }, async (t) => {
+    await withOrder({ invoicePosted: true }, async (w) => {
+      await w.cancelByShop()
+      await w.deliverShopRefund()
+      const park = await parkRow(w)
+      xeroCreditNotes.set('CN-UNFIT', { total: 40, reference: w.externalOrderId, ...facts })
+      const refused = await settle(park.id, 'CN-UNFIT')
+      say(t, 'answer', refused)
+      assert.equal(refused.success, false)
+      assert.match((refused as { error: string }).error, said)
+      assert.equal((await w.parks())[0]!.status, 'QUARANTINED')
+      xeroCreditNotes.set('CN-UNFIT', { total: 40, reference: w.externalOrderId, status: 'PAID' })
+      assert.equal((await settle(park.id, 'CN-UNFIT')).success, true, 'posted and paid')
+    })
+  })
+}
+
+for (const legacy of [false, true]) {
+  test(`a credit note already naming another refund ${legacy ? 'in an older settlement note' : 'whose amount IMS does not know'} is not used again`, { skip, timeout: 300_000 }, async (t) => {
+    await withOrder({ invoicePosted: true }, async (w) => {
+      const a = await priced(w, PLAIN, 2)
+      const b = await priced(w, PLAIN, 2)
+      await w.cancelByShop()
+      await a.deliver()
+      await b.deliver()
+      xeroCreditNotes.set('CN-BIG', { total: 400, reference: w.externalOrderId })
+      const first = (await rowOf(w, a)).id
+      assert.equal((await settle(first, 'CN-BIG')).success, true)
+      const row = await w.db.shoppingSyncLog.findUniqueOrThrow({ where: { id: first }, select: { payload: true } })
+      const payload = { ...(row.payload as Record<string, unknown>) }
+      // Either the amount is gone from the settled row, or (a settlement made before the number was stored) only its note names the number.
+      delete payload[legacy ? '_imsSettledOutside' : 'amount']
+      await w.db.shoppingSyncLog.update({ where: { id: first }, data: { payload: payload as never } })
+      const refused = await settle((await rowOf(w, b)).id, 'CN-BIG')
+      say(t, 'answer', refused)
+      assert.equal(refused.success, false)
+      assert.match((refused as { error: string }).error, /IMS does not know/)
+    })
+  })
 }
