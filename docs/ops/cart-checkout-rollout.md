@@ -288,12 +288,15 @@ Dutify bills every call. For shop baskets there is **no daily cut-off**: adminis
 
 ### 4.13 Paying a customer back
 
-**A paid webshop order that has not been shipped cannot be cancelled and refunded today. This MUST be closed before the shop opens.** Once its invoice is posted, the order page offers no **Refund** until something is shipped, and **Cancel** asks for a full refund first (`canRefundOrder` and `REFUNDABLE_STATUSES` decide what is offered). Also open:
+A paid webshop order that has not been shipped is refunded first and cancelled after, while return cases are switched off:
 
-- The refusal of a refund on a cancelled order (`lib/domain/sales/cancelled-order-refund.ts`) names a task on the order that may not exist, and does not say to pay the customer back.
-- No task tells staff to pay money back on a webshop order: a refund raises the credit note, and the money has to be returned at the payment provider by hand.
+1. Open the order, press **Refund**, enter every unit and tick **Refund the shipping charge** where the order charged shipping, all in the one refund. An order can read **Fully refunded** with a very small shipping charge still unrefunded, and **Refund** is then no longer offered. Leave **Return to Warehouse** as **No stock return**.
+2. Once the order shows **Fully refunded**, set it to **Cancelled**.
+3. Return the money to the customer at the payment provider.
 
-**Check:** cancel and refund a paid, unshipped order of the walk-through: the credit note is raised, and staff are told to return the money.
+The refund raises the credit note. **Open until payments send refunds themselves (the payments plan):** IMS does not pay the customer, and no task tells staff to, so the money is returned by hand at the payment provider.
+
+**Check:** refund and cancel a paid, unshipped order of the walk-through: the credit note is raised for the invoice's total, the order is cancelled, and the money is returned at the payment provider.
 
 ### 4.14 Before real traffic
 

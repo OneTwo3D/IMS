@@ -521,7 +521,7 @@ For Kit / Bundle sales, refunds reverse the component-level stock movements. Ret
 
 ### Refunding an order before anything is sent
 
-An order whose invoice is posted can only be cancelled after a full refund. For an order that did not come from a shop (entered by hand, including one linked to a shop order by hand), **Refund** is therefore offered before anything has shipped, in Processing, On Hold, Allocated, Picking or Packing, and in Pending Payment once a payment, a receipt or an invoice number is recorded on it. It needs the permission to refund. It is not offered this way while return cases are switched on. An order imported from a shop is refunded in the shop.
+An order whose invoice is posted can only be cancelled after a full refund. For an order that no connected shop can refund (entered by hand, including one linked to a shop order by hand, or placed through the webshop checkout), **Refund** is therefore offered before anything has shipped, in Processing, On Hold, Allocated, Picking or Packing, and in Pending Payment once a payment, a receipt or an invoice number is recorded on it. It needs the permission to refund. It is not offered this way while return cases are switched on. An order imported from a shop is refunded in the shop. For a webshop order, return the money at the payment provider.
 
 1. Press **Refund**, enter every unit and tick **Refund the shipping charge** where the order charged shipping. The order is fully refunded only when the shipping is refunded too. Refunding in steps is fine: the box stays available until the shipping has been refunded.
 2. Leave **Return to Warehouse** as **No stock return**: nothing has left.

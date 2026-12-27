@@ -245,7 +245,7 @@ test('[eu vat credit note] switch ON, scheme order, PARTIAL refund (goods + one 
     assert.ok(text)
     assert.match(text, /NOTHING WAS SENT\. Credit note .* was refused: the EU VAT regime settings changed since it was prepared \(cutIn\)/)
     assert.match(text, /Check Xero for credit note .* first/)
-    assert.match(text, /restore the previous EU VAT settings \(Settings > Accounting\) and retry this row on \/sync, or post the credit note by hand in Xero and record it on this row with the settle action on \/sync/)
+    assert.match(text, /restore the previous EU VAT settings \(Settings > Accounting\) and retry this row on \/sync, or post the credit note by hand in Xero and record it on this row with the settle action on \/sync\. Use the accounts and tax types that the posted invoice carries\./)
   }
   await deps.db.setting.deleteMany({ where: { key: 'eu_vat_gift_card_flag_cut_in' } })
   assert.deepEqual(await composeFinalBeforePost(null, row.payload, 'create')({} as never), { ok: true }, 'restoring the setting is what lets the same payload post')
