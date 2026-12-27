@@ -22,6 +22,8 @@ This runbook tries the webshop checkout on a test installation, lists what has t
 - confirmation e-mails for cart orders
 - reporting orders to EAS
 - the EORI number on shipping labels
+- counting the uses of a coupon that has a usage limit: the shop is not told that the webshop used one, so such a coupon is accepted again and again while the shop's own count is below the limit, until the bridge to the shop records the uses
+- what an order gets from its shop link, which a webshop order does not have: the TrackShip tracking e-mail and the mobile push notification are not sent, the fulfilment analytics count the order under the channel "manual", and the Xero payment reconciliation reports it as suspect while its capture is pending
 
 **Marks.** **[writes IMS]** changes this system. **[books]** writes into the demo ledger. **[billed]** can send a request that Dutify charges for. **[outside]** asks a public service.
 
@@ -196,6 +198,21 @@ SQL
 
 It must return no row. Give the rates of a returned type tax types of their own under **Settings → Accounting**, tab **Tax**.
 
+**Import settings while invoices wait.** The treated invoice of a webshop order (a scheme, business or fee-carrying sale) is held where the settings it was prepared under have changed, and these include the importer's: changing the import mode while such invoices are waiting refuses every one of them when it is sent, and each then needs **Build again**. **Check** before changing them: the Sync Log shows no waiting sales invoice of a webshop order.
+
+**No webshop order with hand-made links only.** An imported order that lost its imported link and was linked again by hand would be invoiced as a webshop order. This query (it only reads) must return no row:
+
+```bash
+psql "${DATABASE_URL%%\?*}" <<'SQL'
+SELECT o.id, o."orderNumber"
+FROM sales_orders o
+WHERE o.eu_vat_regime_stamped_at IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM cart_checkouts c WHERE c.sales_order_id = o.id)
+  AND EXISTS (SELECT 1 FROM shopping_order_links l WHERE l."orderId" = o.id)
+  AND NOT EXISTS (SELECT 1 FROM shopping_order_links l WHERE l."orderId" = o.id AND NOT l."handLinked");
+SQL
+```
+
 ### 4.3 A VAT rate for every country sold to
 
 A rate is needed for the UK, each EU country, Monaco and Norway: a basket for one of the UK, the EU or Norway without a rate cannot be quoted. Exports are charged no VAT and need no rate. **Monaco needs a rate of its own**: without one it is quoted on the French rate, and then refused at checkout. **Check:** quote one basket for each country the shop will offer.
@@ -268,6 +285,22 @@ Nobody has looked at these in a browser yet. Signed in, on a computer and on a p
 ### 4.12 Duty calls cost money
 
 Dutify bills every call. For shop baskets there is **no daily cut-off**: administrators are told once when a day's calls pass `cart_duty_live_alert_calls` (100 unless set). `cart_duty_daily_call_budget` (25) stops only the comparison and the staff test quote. An answer is kept for 24 hours. **When the Dutify account or its settings change,** old answers can still be used for that day; no button or command removes them, so wait a day or ask a developer to delete them from the database (the `settings` rows whose key starts `cart_duty_cache:`).
+
+### 4.13 Paying a customer back
+
+**A paid webshop order that has not been shipped cannot be cancelled and refunded today. This MUST be closed before the shop opens.** Once its invoice is posted, the order page offers no **Refund** until something is shipped, and **Cancel** asks for a full refund first (`canRefundOrder` and `REFUNDABLE_STATUSES` decide what is offered). Also open:
+
+- The refusal of a refund on a cancelled order (`lib/domain/sales/cancelled-order-refund.ts`) names a task on the order that may not exist, and does not say to pay the customer back.
+- No task tells staff to pay money back on a webshop order: a refund raises the credit note, and the money has to be returned at the payment provider by hand.
+
+**Check:** cancel and refund a paid, unshipped order of the walk-through: the credit note is raised, and staff are told to return the money.
+
+### 4.14 Before real traffic
+
+- **A rate limiter outage** lets shop calls through and logs a row for each request. Log it once a minute instead.
+- **The e-mail match of baskets** (used by erasure) has no index. Add one on the basket's contact e-mail, lower-cased and trimmed.
+
+**Check:** a developer confirms that both are in the release.
 
 ## 5. Switching off
 

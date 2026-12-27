@@ -120,6 +120,8 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   CartLine: { erased: [], notPersonal: ['id', 'cartId', 'productId'], retained: {} },
   // A checkout of a basket and the stock it holds. `frozenInput` is what the person entered. `frozenQuote` is kept: it holds products, amounts, ids and
   // codes of the engine, and no name, address, e-mail, phone, business identifier or coupon code (tests/db/cart-checkout-start.test.ts).
+  // `couponCodes` is kept although `Cart.codes` is erased: the business keeps the coupon codes on past orders (the order's invoice is built from them), and only a code
+  // that exists as a coupon is ever accepted, so a typed e-mail address or name is not kept unless a coupon is called that.
   CartCheckout: { erased: ['frozenInput'], notPersonal: ['id', 'cartId', 'frozenQuote', 'quoteHash', 'currency', 'paymentProvider', 'paymentReference', 'captureState', 'salesOrderId', 'lastErrorCode', 'couponCodes', 'businessIdCheckedById'], retained: {} },
   CartStockHold: { erased: [], notPersonal: ['id', 'checkoutId', 'productId'], retained: {} },
   // Cart comparison results. `parts` holds amounts and `trace` holds SKUs, amounts, ids and codes only (an allowlist, lib/domain/cart/comparison/
