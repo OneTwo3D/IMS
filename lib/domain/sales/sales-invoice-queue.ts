@@ -442,7 +442,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
       // Through the caller's transaction where there is one, from the settings already read.
       regimePolicy: await currentRegimePolicy(options?.client ? { client: options.client, settings } : { settings }),
     })
-    const refusal = treatment.kind === 'refused' ? new SalesInvoiceTreatmentRefusedError(treatment.reason, treatment.missing) : null
+    const refusal = treatment.kind === 'refused' ? new SalesInvoiceTreatmentRefusedError(treatment.reason, treatment.missing, treatment.statesWayOut) : null
     if (refusal) {
       // Refused only where an invoice would be queued: with the type switched off nothing is queued and nothing is refused.
       if (settings.connector && await isAccountingSyncTypeEnabledFor(settings.connector, so.accountingInvoiceId ? 'SALES_INVOICE_UPDATE' : 'SALES_INVOICE')) throw refusal

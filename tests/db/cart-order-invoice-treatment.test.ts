@@ -579,6 +579,53 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     assert.equal(await updates(order.id), 1)
   })
 
+  await t.test('a refused edit or exchange of a webshop order is told as a refusal, with the way out', async (t) => {
+    await staffAtWork(t)
+    const edit = /^The edit was refused, so nothing was changed: /
+    const exchange = /^The exchange was refused, so nothing was recorded: /
+    const newOrder = /\. Refund what is returned and put the new items on a new order\.$/
+    const told = async (result: Promise<{ success: boolean; error?: string }>, start: RegExp, ...rest: RegExp[]) => {
+      const { success, error } = await result
+      assert.equal(success, false)
+      for (const pattern of [start, ...rest]) assert.match(String(error), pattern)
+      assert.doesNotMatch(String(error), /out of step|needs its EU VAT treatment|Nothing was saved/)
+    }
+    const { order } = await posted({ country: 'NO' })
+
+    // Another country: the reason carries its own way out, said once.
+    await told(edited(order.id, 'SE'), edit, /this order was sold under VOEC for delivery to NO/, /for the other address\.$/)
+
+    // A setting that went: put it right.
+    const key = 'xero_eu_vat_ioss_account'
+    await db.setting.update({ where: { key }, data: { value: '' } })
+    try {
+      await told(edited(order.id, 'NO'), edit, /account is not set under Integrations, Xero, Accounts/, /\. Put that right, then try again\.$/)
+    } finally {
+      await db.setting.update({ where: { key }, data: { value: '820' } })
+    }
+    await db.setting.update({ where: { key }, data: { value: '999' } })
+    try {
+      await told(edited(order.id, 'NO'), edit, /Set the account setting back to 820, then try again\.$/)
+    } finally {
+      await db.setting.update({ where: { key }, data: { value: '820' } })
+    }
+
+    // An exchange that changes the VAT collected.
+    await told(exchanged(order), exchange, /the VAT collected was /, newOrder)
+
+    // The exchange of an order delivered elsewhere since.
+    await moveTo(order.id, 'SE')
+    await told(exchanged(order), exchange, /sold under VOEC for delivery to NO/, /for the other address\.$/)
+    await moveTo(order.id, 'NO')
+
+    // An edit that changes it, on an order that is not paid, so that its total may change.
+    await db.payment.deleteMany({ where: { orderId: order.id } })
+    await db.salesOrder.update({ where: { id: order.id }, data: { paidAt: null, unregisteredPaidAt: null, status: 'PENDING_PAYMENT' } })
+    const dearer = order.lines.map((l) => ({ orderLineId: l.id, productId: l.productId, sku: l.sku, description: l.description, qty: Number(l.qty) + 1, unitPriceForeign: Number(l.unitPriceForeign), taxRateId: l.taxRateId }))
+    await told(edited(order.id, 'NO', { lines: dearer }), edit, /the VAT collected was /, newOrder)
+    assert.equal(await updates(order.id), 0)
+  })
+
   /** The order's invoice rows taken away and asked for again, with a shopping link of the order as given. */
   async function requeuedWithLink(orderId: string, handLinked: boolean) {
     const { queueSalesInvoiceForOrder } = await import('@/lib/domain/sales/sales-invoice-queue')

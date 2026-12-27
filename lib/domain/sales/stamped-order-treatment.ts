@@ -54,7 +54,7 @@ export type MissingTreatmentSetting = keyof EuVatTreatmentAccounts | 'posting_ty
 export type StampedOrderTreatment<P extends TreatablePayload> =
   | { kind: 'untouched' }
   | { kind: 'treated'; payload: P }
-  | { kind: 'refused'; reason: string; missing?: MissingTreatmentSetting }
+  | { kind: 'refused'; reason: string; missing?: MissingTreatmentSetting; statesWayOut?: true }
 
 /** Where the settings are, as the menu shows it: the sidebar's Integrations, then Xero, then its Accounts tab. */
 export const XERO_ACCOUNTS_PLACE = 'Integrations, Xero, Accounts'
@@ -227,7 +227,7 @@ function storedRoute<P extends TreatablePayload>(args: StampedOrderTreatmentArgs
   const setting = stamp.regime === 'DDP' ? 'ddp' : 'ioss'
   const configured = args.accounts[setting]
   if (configured!.trim() !== stamp.vatAccount!.trim()) {
-    return refused(`the order's VAT was recorded for account ${stamp.vatAccount}, and the "${TREATMENT_ACCOUNT_LABEL[setting]}" setting now names ${configured}`)
+    return { ...refused(`the order's VAT was recorded for account ${stamp.vatAccount}, and the "${TREATMENT_ACCOUNT_LABEL[setting]}" setting now names ${configured}. Set the account setting back to ${stamp.vatAccount}, then try again`), statesWayOut: true }
   }
   return {
     route: {
@@ -241,7 +241,7 @@ export function treatStampedOrderInvoice<P extends TreatablePayload>(args: Stamp
   const { stamp, lines } = args
   if (stamp === null) return { kind: 'untouched' }
   const moved = movedDestination(args)
-  if (moved !== null) return refused(moved)
+  if (moved !== null) return { ...refused(moved), statesWayOut: true }
   const built = withStampedGiftCards(args.payload, args)
   if (stampedInvoiceIsBuiltAsItStands(args)) return built === args.payload ? { kind: 'untouched' } : { kind: 'treated', payload: built }
   const stored = storedRoute(args, stamp)

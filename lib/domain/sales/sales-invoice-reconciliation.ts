@@ -182,13 +182,21 @@ export class SalesInvoiceNotQueuedError extends Error {
 
 /**
  * The invoice of a stamped order that did not come from WooCommerce needs its EU VAT treatment (lib/domain/sales/stamped-order-treatment.ts) and cannot be built with it. It is
- * never queued without it. A subclass of the not-queued refusal, so every caller that refuses a declined invoice refuses this. `missing` names the setting where one is the cause.
+ * never queued without it. A subclass of the not-queued refusal, so every caller that refuses a declined invoice refuses this. `missing` names the setting where one is the cause;
+ * `statesWayOut` says that the reason already tells staff what to do.
  */
 export class SalesInvoiceTreatmentRefusedError extends SalesInvoiceNotQueuedError {
-  constructor(reason: string, public readonly missing?: 'ioss' | 'ddp' | 'fee' | 'rounding' | 'posting_type' | 'connector' | 'taxed_fee') {
+  constructor(reason: string, public readonly missing?: 'ioss' | 'ddp' | 'fee' | 'rounding' | 'posting_type' | 'connector' | 'taxed_fee', public readonly statesWayOut = false) {
     super(reason)
     this.message = `The sales invoice of this order needs its EU VAT treatment and cannot be built with it: ${reason}. Nothing was saved.`
     this.name = 'SalesInvoiceTreatmentRefusedError'
+  }
+
+  /** The reason and the way out, to follow the sentence of an edit or an exchange that was refused. */
+  forStaff(): string {
+    if (this.statesWayOut) return `${this.reason}.`
+    const setting = this.missing !== undefined && this.missing !== 'taxed_fee'
+    return `${this.reason}. ${setting ? 'Put that right, then try again.' : 'Refund what is returned and put the new items on a new order.'}`
   }
 }
 
