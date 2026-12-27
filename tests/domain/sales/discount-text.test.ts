@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { discountTextAmount, readDiscountText, savedDiscountText, storedDiscountField } from '@/lib/domain/sales/discount-text'
+import { discountTextAmount, openedAfterConversion, readDiscountText, savedDiscountText, storedDiscountField } from '@/lib/domain/sales/discount-text'
 import { buildSalesOrderWriteModel, type SalesOrderWriteModel } from '@/lib/domain/sales/sales-order-write-model'
 
 test('only a whole number or percentage is read; trailing text, codes and commas are not', () => {
@@ -93,4 +93,13 @@ test('round trip: the discount and every total are unchanged, with and without V
       }
     }
   }
+})
+
+test('a currency change keeps a coupon code, and replaces a text that was an amount in the old currency', () => {
+  const code = openedAfterConversion({ field: '12.5', text: '8mw2' }, '12.5', '14.75')
+  assert.equal(savedDiscountText('14.75', code), '8mw2')
+  assert.equal(savedDiscountText('3', code), '3', 'typed afterwards')
+  assert.equal(savedDiscountText('3.54', openedAfterConversion({ field: '12.5', text: '8mw2' }, '3', '3.54')), '3.54', 'typed before the change')
+  assert.equal(savedDiscountText('5.9', openedAfterConversion({ field: '5', text: '5' }, '5', '5.9')), '5.9')
+  assert.equal(savedDiscountText('10%', openedAfterConversion({ field: '10%', text: '10%' }, '10%', '10%')), '10%')
 })

@@ -55,6 +55,15 @@ export function savedDiscountText(field: string, opened: OpenedDiscount | undefi
   return field || undefined
 }
 
+/**
+ * A new exchange rate restates the field without the operator touching it. A stored text the field did not show (a coupon code) is still the stored text then, so it follows
+ * the restated field; a text the field did show ("5") is an amount in the old currency and is replaced by the restated one.
+ */
+export function openedAfterConversion(opened: OpenedDiscount | undefined, before: string, after: string): OpenedDiscount | undefined {
+  if (!opened || before !== opened.field || opened.text === opened.field) return opened
+  return { field: after, text: opened.text }
+}
+
 export function unreadableDiscountMessage(input: string): string {
   return `The discount "${input.trim()}" is not a number or a percentage. Enter for example 5, 12.50 or 10%.`
 }

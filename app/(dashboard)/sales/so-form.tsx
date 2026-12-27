@@ -31,7 +31,7 @@ import { FxRateInput, FxRateNotice } from '@/components/currencies/fx-rate-field
 import { SHOP_DESYNC_WARNING } from '@/lib/domain/sales/order-edit-affordance'
 import { FX_RATE_CHANGED_FORM_MESSAGE, convertAnchored, convertDiscountAnchored, fxBlocksSubmit, isFxRateChangedError, usableRate, type MoneyAnchor } from '@/lib/currencies/form-fx-rate'
 import { defaultWarehouseId as pickDefaultWarehouseId } from '@/lib/warehouse-default'
-import { discountTextAmount, readDiscountText, savedDiscountText, storedDiscountField, unreadableDiscountMessage, type OpenedDiscount } from '@/lib/domain/sales/discount-text'
+import { discountTextAmount, openedAfterConversion, readDiscountText, savedDiscountText, storedDiscountField, unreadableDiscountMessage, type OpenedDiscount } from '@/lib/domain/sales/discount-text'
 
 type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 
@@ -265,7 +265,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
   const [shippingAmount, setShippingAmount] = useState(() => (order ? editShippingFromOrder(order) : 0))
   const [shippingService, setShippingService] = useState(order?.shippingService ?? '')
   const [fees, setFees] = useState<FeeLine[]>([])
-  const [openedOrderDiscount] = useState(() => (order ? editOrderDiscountFromOrder(order) : undefined))
+  const [openedOrderDiscount, setOpenedOrderDiscount] = useState(() => (order ? editOrderDiscountFromOrder(order) : undefined))
   const [orderDiscount, setOrderDiscount] = useState(openedOrderDiscount?.field ?? '')
   useEffect(() => { latest.current = { lines, orderDiscount, shippingAmount, fees } }, [lines, orderDiscount, shippingAmount, fees])
   // Editing: read the table rate of the order's foreign currency once. The lines stay as saved; the rate guards the write.
@@ -324,8 +324,13 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
         if (r.anchor) anchors.set(key, r.anchor)
         return r.value
       }
-      setLines(cur.lines.map((l) => ({ ...l, unitPrice: num(`p:${l.key}`, l.unitPrice), discount: disc(`d:${l.key}`, l.discount) })))
-      setOrderDiscount(disc('orderDisc', cur.orderDiscount))
+      setLines(cur.lines.map((l) => {
+        const discount = disc(`d:${l.key}`, l.discount)
+        return { ...l, unitPrice: num(`p:${l.key}`, l.unitPrice), discount, openedDiscount: openedAfterConversion(l.openedDiscount, l.discount, discount) }
+      }))
+      const orderDisc = disc('orderDisc', cur.orderDiscount)
+      setOrderDiscount(orderDisc)
+      setOpenedOrderDiscount((opened) => openedAfterConversion(opened, cur.orderDiscount, orderDisc))
       setShippingAmount(num('ship', cur.shippingAmount))
       setFees(cur.fees.map((f) => ({ ...f, amount: num(`f:${f.key}`, f.amount) })))
     })
