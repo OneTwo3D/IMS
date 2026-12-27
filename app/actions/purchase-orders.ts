@@ -196,7 +196,7 @@ import { assertOneCreditTreatment, deleteReplacedDrafts, pointPiecesAtNote, read
 import { PoShortClosingRefusal } from '@/lib/domain/purchasing/po-short-closing-refusal'
 import { DISCARDED_NOTE_REPEAT } from '@/lib/domain/purchasing/po-short-closing-refusal'
 import { RequestIdClaimedError } from '@/lib/domain/inventory/request-claim'
-import { closedUnitsCreditQuestion, closedUnitsHint, isDraftedByClosing, isShortClosingCredit, shortCreditNetBase, shortCreditLineNets, shortClosingBillRefusal, shortCreditAllocation, shortCreditNetShares, shortPiecesFingerprint, SHORT_CLOSING_CREDIT_SELECT, SHORT_CREDIT_PIECES } from '@/lib/domain/purchasing/short-closing-credit'
+import { closedUnitsCreditQuestion, closedUnitsHint, isDraftedByClosing, isShortClosingCredit, unitsNetBase, shortCreditLineNets, shortClosingBillRefusal, shortCreditAllocation, shortCreditNetShares, shortPiecesFingerprint, SHORT_CLOSING_CREDIT_SELECT, SHORT_CREDIT_PIECES } from '@/lib/domain/purchasing/short-closing-credit'
 import { describeFlooredLandedCredit, type FlooredLandedCreditEntry } from '@/lib/domain/purchasing/landed-cost-floor-text'
 import { logFlooredLandedCredit } from '@/lib/domain/purchasing/landed-cost-floor-activity'
 import type { CancelPurchaseOrderResult } from '@/lib/domain/purchasing/cancellation-service'
@@ -6226,9 +6226,14 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
       : returnPieces ?? []
     const unitLineIndexes = billTreatments.map((_, i) => i)
       .filter((i) => unitPieces.some((piece) => piece.poLineId === billLinesBooked[i]?.poLineId))
-    const unitLinesHaveVat = unitLineIndexes.every((i) => billLinesBooked[i]!.taxReverseCharge === true || billLinesBooked[i]!.taxRateValue != null)
-    const unitsOwnLines = (forClosedUnits || returnAtOwnVat) && unitLineIndexes.length > 0 && unitLinesHaveVat
-      && new Set(billTreatments.map((t) => `${t.reverseCharge}|${t.rate}|${t.taxType?.trim().toUpperCase()}`)).size > 1
+    const storesVat = (line: (typeof billLinesBooked)[number]) => line.taxReverseCharge === true || line.taxRateValue != null
+    const treatmentsDiffer = new Set(billTreatments.map((t) => `${t.reverseCharge}|${t.rate}|${t.taxType?.trim().toUpperCase()}`)).size > 1
+    // A line that does not store its VAT leaves the drafted amount at the bill's average, so it cannot be sent on the units' own code. Reverse-charge
+    // closed units owe no VAT of their own, so nothing about another line changes theirs.
+    const billStoresVat = billLinesBooked.every(storesVat)
+    const unitsOwnLines = (forClosedUnits || returnAtOwnVat) && treatmentsDiffer && unitLineIndexes.length > 0
+      && unitLineIndexes.every((i) => storesVat(billLinesBooked[i]!))
+      && (billStoresVat || (forClosedUnits && unitLineIndexes.every((i) => billLinesBooked[i]!.taxReverseCharge === true)))
     const creditLineIndexes = unitsOwnLines ? unitLineIndexes : billTreatments.map((_, i) => i)
     const creditTreatments = creditLineIndexes.map((i) => billTreatments[i]!)
     const creditNoteTreatment = resolveSupplierCreditNoteTaxType({
@@ -6292,6 +6297,11 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
     // One credit amount cannot mirror a bill that mixes VAT treatments: refused BEFORE anything is claimed (the credit stays a draft). Per-line credits are a follow-up.
     // A bill with a reverse-charge line is credited by its own lines against its NET PAYABLE (below), so mixing reverse-charge with standard lines is supported there; any other mix is still refused.
     const billHasReverseCharge = creditTreatments.some((t) => t.reverseCharge)
+    // Checked here as well as through `mixed`: two lines on one code at different rates, or a reverse-charge plan, would otherwise send it.
+    if (shouldQueueXero && treatmentsDiffer && !billStoresVat && !unitsOwnLines) {
+      if (cn.isReturnGenerated && !forClosedUnits) return { success: false, error: SUPPLIER_RETURN_CREDIT_MIXED_VAT_MESSAGE('vat_not_recorded') }
+      if (forClosedUnits && !billHasReverseCharge) return { success: false, error: SUPPLIER_CREDIT_NOTE_MIXED_VAT_MESSAGE }
+    }
     // A return's draft cannot be discarded or split, so it says why it cannot be sent instead.
     if (shouldQueueXero && creditNoteTreatment.mixed && !billHasReverseCharge && cn.isReturnGenerated && !forClosedUnits) {
       const why = unitsOwnLines ? 'units_mixed' : returnPieces === null ? 'no_units' : !returnAtOwnVat ? 'not_own_vat' : 'vat_not_recorded'
@@ -6358,8 +6368,9 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
     // The credit's NET in base currency: ONE computation, the figure the transit row carries as well as the GR/IR row (worked out before the
     // transaction because the price-variance split below is derived from the GR/IR allocation of exactly this figure).
     const creditGrossBase = supplierCreditNoteAmountBase(cn.amountForeign, creditRate)
+    // On the units' own lines the net is at their own charged rate, never the bill's average.
     const ownRateNetBase = unitsOwnLines && cn.purchaseInvoice
-      ? shortCreditNetBase(cn.purchaseInvoice, unitPieces, creditGrossBase, cn.currency)
+      ? unitsNetBase(cn.purchaseInvoice, unitPieces, creditGrossBase, cn.currency)
       : null
     const creditNetBase = reverseChargePlan ? supplierCreditNoteAmountBase(reverseChargePlan.netTotal, creditRate).toNumber() : ownRateNetBase ? ownRateNetBase.toNumber() : resolveSupplierCreditNoteTransitBase({
       grossBase: creditGrossBase.toNumber(),

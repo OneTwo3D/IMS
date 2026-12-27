@@ -25,14 +25,14 @@ test('supplier returns on mixed-VAT bills', { skip }, async (t) => {
   }
   type Rate = Awaited<ReturnType<typeof taxRate>>
   /** One bill over an order line per entry of `goods`, and carriage of 50.00 where given; each bill line booked on its rate. */
-  async function billOn(goods: Rate[], carriage?: Rate, options: { currency?: string; rate?: number } = {}) {
-    const po = await f.mkOrder({ vat: 0.2, lines: goods.map(() => ({ qty: 10, unit: 10 })), ...options })
+  async function billOn(goods: Rate[], carriage?: Rate, options: { currency?: string; rate?: number; received?: number; billUnit?: number } = {}) {
+    const po = await f.mkOrder({ vat: 0.2, lines: goods.map(() => ({ qty: 10, unit: 10 })), currency: options.currency, rate: options.rate })
     const freight = carriage ? await db.freightCostLine.create({ data: { poId: po.id, description: 'carriage', amountForeign: 50, amountBase: 50, vatable: false } }) : null
-    for (const line of po.lines) await f.receive(po, 10, line.lineId)
+    for (const [index, line] of po.lines.entries()) await f.receive(po, index === goods.length - 1 ? options.received ?? 10 : 10, line.lineId)
     const result = await f.orders.createInvoice(po.id, {
       invoiceDate: today(), invoiceNumber: `INV-${randomUUID().slice(0, 8)}`,
       lines: [
-        ...po.lines.map((line) => ({ kind: 'product' as const, poLineId: line.lineId, qtyBilled: 10, unitCostForeign: 10 })),
+        ...po.lines.map((line) => ({ kind: 'product' as const, poLineId: line.lineId, qtyBilled: 10, unitCostForeign: options.billUnit ?? 10 })),
         ...(freight ? [{ kind: 'cost' as const, costLineId: freight.id, description: 'carriage', amountForeign: 50 }] : []),
       ],
     })
@@ -119,6 +119,68 @@ test('supplier returns on mixed-VAT bills', { skip }, async (t) => {
     assert.deepEqual(await sent(draft.id), [['INPUT2', 24]])
     assert.equal(await transitOf(draft.id), -16)
   })
+
+  /** Gives back 2 units of the last goods line, by a return or (8 of 10 arrived) by closing them as missing; then the draft. */
+  async function twoUnits(how: 'returned' | 'closed', goods: Rate[], carriage?: Rate, options: { currency?: string; rate?: number; billUnit?: number } = {}) {
+    const made = await billOn(goods, carriage, { ...options, received: how === 'closed' ? 8 : 10 })
+    if (how === 'returned') await giveBack(made.po, goods.map((_, i) => (i === goods.length - 1 ? 2 : 0)))
+    else await f.close(made.po, { qty: 2, resolution: 'SUPPLIER_REFUND', lineId: made.po.lines[goods.length - 1]!.lineId })
+    return { ...made, draft: await newest(made.po) }
+  }
+  const rc = () => taxRate(0.2, 'REVERSECHARGES', true)
+  const zeroRated = () => taxRate(0, 'ZERORATEDINPUT')
+
+  for (const how of ['returned', 'closed'] as const) {
+    await t.test(`${how}: zero-rated units beside reverse-charge goods clear their own value, with no variance`, async () => {
+      const { po, draft } = await twoUnits(how, [await rc(), await zeroRated()])
+      assert.equal(Number(draft.amountForeign), 20)
+      await f.post(draft.id)
+      assert.deepEqual(await sent(draft.id), [['ZERORATEDINPUT', 20]])
+      assert.equal(await transitOf(draft.id), -20)
+      assert.equal(await f.grir(po), 0)
+      assert.equal(await f.variance(po), 0)
+    })
+
+    await t.test(`${how}: zero-rated units beside reverse-charge carriage clear their own value`, async () => {
+      const { po, draft } = await twoUnits(how, [await zeroRated()], await rc())
+      assert.equal(Number(draft.amountForeign), 20)
+      await f.post(draft.id)
+      assert.deepEqual(await sent(draft.id), [['ZERORATEDINPUT', 20]])
+      assert.equal(await transitOf(draft.id), -20)
+      assert.equal(await f.grir(po), 0)
+    })
+
+    await t.test(`${how}: EUR at per-event rates, billed above the order price: transit takes the order value and the variance stays`, async () => {
+      f.fxSettings.setPurchaseEventFxStepsCompleteForTests(true)
+      await f.setSetting('purchase_event_fx_rates_enabled', 'true')
+      try {
+        const currency = await f.mkCurrency(1.25)
+        const { po, draft } = await twoUnits(how, [await rc(), await zeroRated()], undefined, { currency, rate: 1.25, billUnit: 11 })
+        assert.equal(Number(draft.amountForeign), 22)
+        await f.post(draft.id)
+        assert.deepEqual(await sent(draft.id), [['ZERORATEDINPUT', 2], ['ZERORATEDINPUT', 20]])
+        assert.equal(await transitOf(draft.id), -16)
+        assert.equal(Number((await db.supplierCreditNote.findUniqueOrThrow({ where: { id: draft.id } })).ppvBase), 1.6)
+        assert.equal(await f.grir(po), 0)
+      } finally {
+        await f.setSetting('purchase_event_fx_rates_enabled', 'false')
+        f.fxSettings.setPurchaseEventFxStepsCompleteForTests(null)
+      }
+    })
+
+    await t.test(`${how}: a bill line with no stored VAT, and more than one treatment: not posted`, async () => {
+      const made = await billOn([await taxRate(0.2, 'INPUT2')], await taxRate(0, 'NONE'), { received: how === 'closed' ? 8 : 10 })
+      await db.purchaseInvoiceLine.updateMany({ where: { invoiceId: made.billId, costLineId: { not: null } }, data: { taxRateValue: null, taxType: null, taxRateId: null, taxBookedAt: null } })
+      if (how === 'returned') await giveBack(made.po, [2])
+      else await f.close(made.po, { qty: 2, resolution: 'SUPPLIER_REFUND' })
+      const draft = await newest(made.po)
+      assert.equal(Number(draft.amountForeign), how === 'returned' ? 22.6667 : 22.67)
+      const result = await f.orders.postSupplierCreditNote(draft.id)
+      assert.equal(result.success, false, JSON.stringify(result))
+      assert.match(result.error!, how === 'returned' ? /does not record the VAT/ : /mixes VAT treatments/)
+      assert.equal(await statusOf(draft.id), 'DRAFT')
+    })
+  }
 
   await t.test('reverse-charge goods with carriage at 20%: the credit is all on the goods line', async () => {
     const { po, billId } = await billOn([await taxRate(0.2, 'REVERSECHARGES', true)], await taxRate(0.2, 'INPUT2'))

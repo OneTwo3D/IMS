@@ -239,6 +239,26 @@ test('closing missing units: mixed VAT, discarded notes, holds and wording', { s
     assert.doesNotMatch(open.error!, /undo/)
   })
 
+  await t.test('a later closing with a posted note cannot be undone, so no earlier one is advised to be', async () => {
+    const written = await plain()
+    await f.close(written.po, { qty: 1 })
+    await refund(written.po, 1)
+    await f.post((await notesOf(written.po))[0]!.id)
+    const asked = await record(written.po, written.billId, 5)
+    assert.equal(asked.needsConfirmation, true, JSON.stringify(asked))
+    assert.doesNotMatch(asked.error!, /undo the|The order is/)
+    assert.match(asked.error!, /already posted, so that closing cannot be undone/)
+    assert.match(asked.error!, /debit Stock in Transit, credit the write-off account/)
+
+    const drafted = await plain()
+    await refund(drafted.po, 1)
+    await refund(drafted.po, 1)
+    await f.post((await notesOf(drafted.po))[1]!.id)
+    const earlier = await record(drafted.po, drafted.billId, 5)
+    assert.equal(earlier.needsConfirmation, true, JSON.stringify(earlier))
+    assert.doesNotMatch(earlier.error!, /undo/)
+  })
+
   await t.test('credits that cover all the units: said as covered, not as waiting for a refund', async () => {
     // A second bill, of another line, has room: a credit for it is asked about the closed units too.
     const po = await f.mkOrder({ lines: [{ qty: 10, unit: 10 }, { qty: 5, unit: 4 }] })
