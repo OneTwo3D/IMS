@@ -114,15 +114,6 @@ export async function convertReplacementToCreditInTx(tx: Prisma.TransactionClien
     ? await reconcilePurchaseBillFx(tx, { poId, connector: accountingSettings.connector, syncEnabled: accountingSettings.syncEnabled, at: new Date() })
     : NO_BILL_FX_RECONCILE
 
-  // Kept with the return, so that a repeat of this request can report it if this process dies after the commit.
-  await keepPendingReturnReport(tx, returnId, pendingReturnReport({
-    userId: input.userId,
-    po: { id: po.id, reference: po.reference, currency: po.currency },
-    chartConnector: accountingSettings.connector,
-    credit,
-    billFx,
-  }))
-
   const units = roundQuantity([...openByLine.values()].reduce((sum, qty) => sum.add(qty), toDecimal(0)), 4).toNumber()
   await logActivityInTransaction(tx, {
     userId: input.userId,
@@ -137,6 +128,16 @@ export async function convertReplacementToCreditInTx(tx: Prisma.TransactionClien
       ...(credit.creditNote ? { draftCreditNoteId: credit.creditNote.id } : {}),
     },
   })
+
+  // Kept with the return, so that a repeat of this request can report it if this process dies after the commit. After the entry
+  // above: the report's time must not be earlier than this conversion's own entry.
+  await keepPendingReturnReport(tx, returnId, pendingReturnReport({
+    userId: input.userId,
+    po: { id: po.id, reference: po.reference, currency: po.currency },
+    chartConnector: accountingSettings.connector,
+    credit,
+    billFx,
+  }))
 
   const products = await tx.purchaseOrderLine.findMany({ where: { id: { in: poLineIds } }, select: { productId: true } })
   return {

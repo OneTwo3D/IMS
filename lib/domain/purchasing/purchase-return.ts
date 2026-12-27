@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { Prisma, type PurchaseOrderStatus, type SupplierReturnOutcome } from '@/app/generated/prisma/client'
 import { getAccountingSettings, queueAccountingSyncTx, readStockReceiptAccountsTx } from '@/lib/accounting'
 import { accountingPayloadKey } from '@/lib/accounting/payload-key'
-import { logActivity } from '@/lib/activity-log'
+import { logActivityInTransaction } from '@/lib/activity-log'
 import { businessDateYmd } from '@/lib/business-date'
 import { cogsEntryDataFromConsumed, consumeFifoLayersStrict, getPoLineAttributableLayerQty } from '@/lib/cost-layers'
 import { assertNoPendingDeletion } from '@/lib/domain/accounting/document-delete-pending'
@@ -697,43 +697,48 @@ export async function repeatPurchaseReturnStockFollowUps(client: Pick<Prisma.Tra
   }
 }
 
-/** Everything after the commit: the reports, the activity entries and warnings, and the stock follow-ups. */
+/** The page return's "returned" entries. Call inside the booking's transaction: a repeat writes nothing, so entries written afterwards could be lost for good. */
+export async function logPurchaseReturnBooked(tx: Prisma.TransactionClient, input: {
+  po: Pick<PurchaseReturnOrder, 'id' | 'reference'>
+  lineCount: number
+  reason: string
+  userId: string
+  outcome?: SupplierReturnOutcome | null
+}): Promise<void> {
+  const { po, lineCount, reason, userId } = input
+  const replacement = input.outcome === 'REPLACEMENT'
+  await logActivityInTransaction(tx, {
+    userId,
+    entityType: 'PURCHASE_ORDER',
+    entityId: po.id,
+    action: 'returned',
+    tag: 'purchase',
+    level: 'INFO',
+    description: replacement
+      ? `Created return for PO ${po.reference}; the supplier is to send a replacement`
+      : `Created return for PO ${po.reference}`,
+    metadata: { reference: po.reference, lineCount, reason, ...(replacement ? { outcome: input.outcome } : {}) },
+  })
+  // Log stock movement for the return
+  await logActivityInTransaction(tx, {
+    userId,
+    entityType: 'STOCK_ADJUSTMENT',
+    entityId: po.id,
+    action: 'purchase_return',
+    tag: 'stock',
+    level: 'INFO',
+    description: `Returned stock for PO ${po.reference}`,
+    metadata: { reference: po.reference, lineCount, reason },
+  })
+}
+
+/** Everything after the commit: the reports, warnings and stock follow-ups. */
 export async function finishPurchaseReturn(input: {
   po: PurchaseReturnOrder
   lines: ReturnLineInput[]
-  reason: string
   booked: BookedPurchaseReturn
-  /** The caller wrote the "returned" entry inside its transaction. */
-  bookingLogged?: boolean
-  outcome?: SupplierReturnOutcome | null
 }): Promise<void> {
-  const { po, lines: linesWithQty, reason, booked } = input
-  const id = po.id
-  if (!input.bookingLogged) {
-    await logActivity({
-      entityType: 'PURCHASE_ORDER',
-      entityId: id,
-      action: 'returned',
-      tag: 'purchase',
-      level: 'INFO',
-      description: input.outcome === 'REPLACEMENT'
-        ? `Created return for PO ${po.reference}; the supplier is to send a replacement`
-        : `Created return for PO ${po.reference}`,
-      metadata: { reference: po.reference, lineCount: linesWithQty.length, reason, ...(input.outcome === 'REPLACEMENT' ? { outcome: input.outcome } : {}) },
-    })
-
-    // Log stock movement for the return
-    await logActivity({
-      entityType: 'STOCK_ADJUSTMENT',
-      entityId: id,
-      action: 'purchase_return',
-      tag: 'stock',
-      level: 'INFO',
-      description: `Returned stock for PO ${po.reference}`,
-      metadata: { reference: po.reference, lineCount: linesWithQty.length, reason },
-    })
-  }
-
+  const { po, lines: linesWithQty, booked } = input
   await writePendingReturnReports({ id: booked.purchaseReturnId })
 
   await runPurchaseReturnStockFollowUps({

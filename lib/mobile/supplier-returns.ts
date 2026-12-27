@@ -168,7 +168,7 @@ export async function returnToSupplierFromScanner(input: SupplierReturnInput, us
   const accountingSettings = await getAccountingSettings()
   const lines = [{ poLineId, qtyReturned: qty, warehouseId }]
 
-  let outcome: { replayed: CommittedReturn } | { replayed: null; booked: BookedPurchaseReturn; reason: string }
+  let outcome: { replayed: CommittedReturn } | { replayed: null; booked: BookedPurchaseReturn }
   try {
     outcome = await db.$transaction(async (tx) => {
       await claimRequestId(tx, requestId, 'supplier_return')
@@ -208,7 +208,7 @@ export async function returnToSupplierFromScanner(input: SupplierReturnInput, us
           metadata: { reference: po.reference, lineCount: 1, reason: reason.name },
         })
       }
-      return { replayed: null, booked, reason: reason.name }
+      return { replayed: null, booked }
     }, PURCHASE_RETURN_TX_OPTIONS)
   } catch (error) {
     const known = asMobileError(error)
@@ -226,10 +226,10 @@ export async function returnToSupplierFromScanner(input: SupplierReturnInput, us
   }
 
   if (outcome.replayed) return answerCommitted(input, outcome.replayed, true)
-  const { booked, reason } = outcome
+  const { booked } = outcome
   // The return is committed: a report or warning that fails must not tell the scanner it was not booked.
   try {
-    await finishPurchaseReturn({ po, lines, reason, booked, bookingLogged: true, outcome: input.outcome })
+    await finishPurchaseReturn({ po, lines, booked })
   } catch (error) {
     console.error('[mobile-api] supplier return follow-up failed', error instanceof Error ? error.name : typeof error)
   }

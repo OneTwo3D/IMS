@@ -29,9 +29,12 @@ export async function GET(request: Request) {
   // Each sweep below is independent and keeps running when another fails, so a failure is CARRIED into the result as `errors`, not dropped.
   const sweepErrors: string[] = []
   const answer = (body: Record<string, unknown>) => {
-    const withErrors = sweepErrors.length > 0 ? { ...body, errors: sweepErrors } : body
+    const full = supplierReturnReportsWritten > 0 ? { ...body, supplierReturnReportsWritten } : body
+    const withErrors = sweepErrors.length > 0 ? { ...full, errors: sweepErrors } : full
     return cronResultResponse(withErrors, { outcomeClass: cronOutcome('accounting-sync', withErrors as never) })
   }
+  // What a supplier return booked but never reported, its request not repeated. No connector call, so before the gates too.
+  const supplierReturnReportsWritten = await writeUnreportedSupplierReturns(sweepErrors)
   const provisional = await reconcileProvisionalRefusals()
   if (provisional.error) sweepErrors.push(provisional.error)
   const provisionalPostingRefusals = provisional.refusals
@@ -123,6 +126,20 @@ async function recheckWithheldRefunds(sweepErrors: string[]): Promise<{ orders: 
     console.error('accounting-sync cron: withheld refund release re-check failed', recheckError)
     sweepErrors.push(`Withheld refund release re-check failed: ${failureText(recheckError)}`)
     return undefined
+  }
+}
+
+async function writeUnreportedSupplierReturns(sweepErrors: string[]): Promise<number> {
+  try {
+    const { sweepPendingReturnReports } = await import('@/lib/domain/purchasing/return-reports')
+    const swept = await sweepPendingReturnReports()
+    // One return that threw does not stop the rest; each is reported here so the tick still answers an error.
+    sweepErrors.push(...swept.failures)
+    return swept.written
+  } catch (sweepError) {
+    console.error('accounting-sync cron: unreported supplier return sweep failed', sweepError)
+    sweepErrors.push(`Unreported supplier return sweep failed: ${failureText(sweepError)}`)
+    return 0
   }
 }
 

@@ -12,7 +12,12 @@ const RUN = process.env.RUN_DB_CONCURRENCY_TESTS === '1'
 const SKIP = { skip: !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1' } as const
 
 mock.module('@/lib/auth', { namedExports: { auth: async () => null } })
-mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
+/** Set to make the next page action stop right after its commit. */
+const crash = { afterCommit: false }
+mock.module('next/cache', { namedExports: {
+  revalidatePath: () => { if (crash.afterCommit) { crash.afterCommit = false; throw new Error('the process stopped here') } },
+  revalidateTag: () => {},
+} })
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
 
 test('what a supplier return has to report', SKIP, async (t) => {
@@ -271,6 +276,148 @@ test('what a supplier return has to report', SKIP, async (t) => {
     assert.equal((await actionsLogged(po)).some((a) => a.startsWith('return_credit_check')), false)
   })
 
+  type Stored = { at: string; credit: Record<string, unknown>; fxNotQueued: unknown[] }
+  const stored = async (returnId: string) => (await db.purchaseReturn.findUniqueOrThrow({ where: { id: returnId }, select: { pendingReports: true } })).pendingReports as unknown as Stored[] | null
+  const store = (returnId: string, reports: unknown[]) => db.purchaseReturn.update({ where: { id: returnId }, data: { pendingReports: reports as never } })
+  /** As if the order's bill could not take all of the cumulative return credit. */
+  const suppress = async (returnId: string, amount: number) => {
+    const kept = (await stored(returnId))?.[0]
+    // A return that had nothing to say gets a report of the figure alone.
+    const owner = await db.purchaseReturn.findUniqueOrThrow({ where: { id: returnId }, select: { po: { select: { id: true, reference: true, currency: true } } } })
+    const report = kept ?? { at: new Date().toISOString(), userId: device.user.id, po: owner.po, chartConnector: null, fxNotQueued: [], credit: { overBilling: { hasInvoices: false, hasOverBilling: false }, creditNote: null, severalBills: false } }
+    await store(returnId, [{ ...report, credit: { ...report.credit, suppressedReturnCredit: amount, handEnteredCredit: false } }])
+  }
+  const reportsModule = await import('@/lib/domain/purchasing/return-reports')
+  const { writePendingReturnReports } = reportsModule
+  const suppressedEntry = async (po: Po) => (await entries(po)).filter((r) => r.action === 'return_credit_suppressed').at(-1)!
+
+  await t.test('a late report does not state an older return credit figure after a newer return', async () => {
+    const alone = await billed(false)
+    const only = await bookAndDie(alone, randomUUID(), false)
+    await suppress(only.purchaseReturnId, 5)
+    await writePendingReturnReports({ id: only.purchaseReturnId })
+    assert.match((await suppressedEntry(alone)).description, /GBP 5\.00 of return credit \(cumulative\)/)
+
+    const po = await billed(false)
+    const first = await bookAndDie(po, randomUUID(), false)
+    await suppress(first.purchaseReturnId, 5)
+    await giveBack(po, po.lineId, 1)
+    await writePendingReturnReports({ id: first.purchaseReturnId })
+    const entry = await suppressedEntry(po)
+    assert.doesNotMatch(entry.description, /5\.00|cumulative/)
+    assert.match(entry.description, /worked out again since/)
+  })
+  await t.test('a late report is also superseded by a later change to a credit, and that change is not superseded by itself', async () => {
+    const po = await billed(false)
+    const replacement = await bookAndDie(po, randomUUID(), false, { outcome: 'REPLACEMENT' })
+    const accountingSettings = await getAccountingSettings()
+    await receive(po, 3)
+    const credit = await db.$transaction((tx) => purchaseReturns.returnPurchaseOrderInTx(tx, {
+      po: { id: po.poId, reference: 'x', supplierId: supplier.id, currency: 'GBP', lines: [{ id: po.lineId, productId: po.productId }] } as never,
+      lines: [{ poLineId: po.lineId, qtyReturned: 1, warehouseId: gic.id }], reason: 'faulty', notes: null, idempotencyKey: randomUUID(), userId: device.user.id, accountingSettings,
+    }), purchaseReturns.PURCHASE_RETURN_TX_OPTIONS)
+    await suppress(credit.purchaseReturnId, 5)
+    const open = await db.purchaseReturnReplacementValue.findMany({ where: { returnLine: { returnId: replacement.purchaseReturnId } }, select: { qty: true, qtyReplaced: true } })
+    const units = open.reduce((sum, row) => sum + Number(row.qty) - Number(row.qtyReplaced), 0)
+    await db.$transaction((tx) => convertReplacementToCreditInTx(tx, { poId: po.poId, returnId: replacement.purchaseReturnId, requestId: randomUUID(), units, userId: device.user.id, accountingSettings }), purchaseReturns.PURCHASE_RETURN_TX_OPTIONS)
+    await writePendingReturnReports({ id: credit.purchaseReturnId })
+    assert.match((await suppressedEntry(po)).description, /worked out again since/)
+    await suppress(replacement.purchaseReturnId, 4)
+    await writePendingReturnReports({ id: replacement.purchaseReturnId })
+    assert.match((await suppressedEntry(po)).description, /GBP 4\.00 of return credit/)
+  })
+
+  for (const since of ['posted', 'deleted'] as const) {
+    await t.test(`a late report does not call a credit note that was ${since} since a draft to discard or post`, async () => {
+      const po = await billed()
+      const key = randomUUID()
+      const booked = await bookAndDie(po, key, false)
+      const where = { id: booked.creditNote!.id }
+      if (since === 'posted') await db.supplierCreditNote.update({ where, data: { status: 'POSTED' } })
+      else await db.supplierCreditNote.delete({ where })
+      const repeat = await again(po, key)
+      const entry = (await entries(po)).find((r) => r.action === 'return_credit_check_hand_entered')!
+      for (const text of [repeat.notice ?? '', entry.description]) {
+        assert.match(text, new RegExp(`has been (posted|deleted) since`))
+        assert.ok(text.includes(since), text)
+        assert.doesNotMatch(text, /discard it|post the return draft|leave the return draft|DRAFT|draft supplier/)
+      }
+    })
+  }
+
+  await t.test('the "returned" entries of a page return are there although it stopped right after its commit', async () => {
+    const po = await billed()
+    crash.afterCommit = true
+    const res = await again(po, randomUUID())
+    assert.equal(res.success, false)
+    assert.equal(await waiting(po), 1, 'booked')
+    const logged = await db.activityLog.findMany({ where: { entityId: po.poId, action: { in: ['returned', 'purchase_return'] }, level: 'INFO' }, select: { action: true } })
+    assert.deepEqual(logged.map((r) => r.action).sort(), ['purchase_return', 'returned'])
+    await writePendingReturnReports({ id: (await db.purchaseReturn.findFirstOrThrow({ where: { poId: po.poId } })).id })
+  })
+
+  const countOf = (po: Po, action: string) => db.activityLog.count({ where: { entityId: po.poId, action } })
+  await t.test('a report that cannot be finished leaves no entry behind, so the retry does not double it', async () => {
+    const po = await billed()
+    const booked = await bookAndDie(po, randomUUID(), false)
+    const [report] = (await stored(booked.purchaseReturnId))!
+    const fx = { ...report!, fxNotQueued: [{ invoiceId: 'x', invoiceNumber: null, transitDelta: '1', outcome: { queued: false, reason: 'refused' } }] }
+    await store(booked.purchaseReturnId, [fx, { at: report!.at }])
+    assert.deepEqual(await writePendingReturnReports({ id: booked.purchaseReturnId }), [])
+    assert.equal(await countOf(po, 'purchase_fx_variance_not_queued'), 0)
+    await store(booked.purchaseReturnId, [fx])
+    await writePendingReturnReports({ id: booked.purchaseReturnId })
+    assert.equal(await countOf(po, 'purchase_fx_variance_not_queued'), 1)
+    assert.equal(await waiting(po), 0)
+  })
+
+  await t.test('the sweep writes what was never repeated, leaves a fresh one, and is not held up by one that fails', async () => {
+    const { sweepPendingReturnReports } = reportsModule
+    const anHourAgo = new Date(Date.now() - 3_600_000).toISOString()
+    const age = async (returnId: string) => store(returnId, (await stored(returnId))!.map((report) => ({ ...report, at: anHourAgo })))
+    const fresh = await billed()
+    await bookAndDie(fresh, randomUUID(), false)
+    const due = await billed()
+    const dueReturn = await bookAndDie(due, randomUUID(), false)
+    await age(dueReturn.purchaseReturnId)
+    const bad = await billed()
+    const badReturn = await bookAndDie(bad, randomUUID(), false)
+    await store(badReturn.purchaseReturnId, [{ at: anHourAgo }])
+    try {
+      const swept = await sweepPendingReturnReports()
+      assert.equal(swept.failures.filter((text) => text.includes(badReturn.purchaseReturnId)).length, 1)
+      assert.deepEqual(await actionsLogged(due), BOTH)
+      assert.equal(await waiting(due), 0)
+      assert.equal(await waiting(fresh), 1)
+      assert.deepEqual(await actionsLogged(fresh), [])
+
+      // Bounded: of two that are due, one run of one row takes at most one.
+      const other = await billed()
+      const otherReturn = await bookAndDie(other, randomUUID(), false)
+      await age(otherReturn.purchaseReturnId)
+      const freshReturn = await db.purchaseReturn.findFirstOrThrow({ where: { poId: fresh.poId } })
+      await age(freshReturn.id)
+      await store(badReturn.purchaseReturnId, [{ at: new Date().toISOString() }])
+      await sweepPendingReturnReports({ limit: 1 })
+      assert.equal(await waiting(other) + await waiting(fresh), 1)
+
+      // The accounting sync cron runs it.
+      const previousSecret = process.env.CRON_SECRET
+      process.env.CRON_SECRET = 'supplier-return-sweep-test'
+      try {
+        const { GET } = await import('../../app/api/cron/accounting-sync/route')
+        const response = await GET(new Request('http://localhost/api/cron/accounting-sync', { headers: { authorization: 'Bearer supplier-return-sweep-test' } }))
+        assert.equal(response.status, 200)
+        assert.equal(await waiting(other) + await waiting(fresh), 0)
+      } finally {
+        if (previousSecret === undefined) delete process.env.CRON_SECRET
+        else process.env.CRON_SECRET = previousSecret
+      }
+    } finally {
+      await db.purchaseReturn.update({ where: { id: badReturn.purchaseReturnId }, data: { pendingReports: Prisma.DbNull } })
+    }
+  })
+
   await t.test('a refused return journal is in the exception inbox from the booking, reported once, and left alone once handled', async () => {
     const keys = ['plugin_xero_enabled']
     const before = await db.setting.findMany({ where: { key: { in: keys } } })
@@ -297,6 +444,23 @@ test('what a supplier return has to report', SKIP, async (t) => {
       await again(handled, handledKey)
       assert.equal((await actionsLogged(handled)).includes('supplier_return_journal_not_queued'), false)
       assert.notEqual((await inbox(second.purchaseReturnId))[0]!.resolvedAt, null)
+
+      // While somebody is settling the posting, nothing is reported; once it is marked handled, it stays so.
+      const { lockPostingKey } = await import('@/lib/domain/accounting/posting-suppression')
+      const busy = await billed(false)
+      const third = await bookAndDie(busy, randomUUID(), false, { settings })
+      const row3 = await db.accountingPostingRefusal.findFirstOrThrow({ where: { referenceId: third.purchaseReturnId } })
+      await db.$transaction(async (tx) => {
+        await lockPostingKey(tx as never, { type: row3.type, referenceType: row3.referenceType, referenceId: row3.referenceId, scope: row3.scope })
+        await tx.accountingPostingRefusal.update({ where: { id: row3.id }, data: { resolvedAt: new Date(), resolution: 'handled' } })
+        assert.deepEqual(await writePendingReturnReports({ id: third.purchaseReturnId }), [])
+      }, { timeout: 60_000 })
+      assert.equal(await waiting(busy), 1)
+      assert.equal(await countOf(busy, 'supplier_return_journal_not_queued'), 0)
+      await writePendingReturnReports({ id: third.purchaseReturnId })
+      assert.equal(await waiting(busy), 0)
+      assert.equal(await countOf(busy, 'supplier_return_journal_not_queued'), 0)
+      assert.notEqual((await inbox(third.purchaseReturnId))[0]!.resolvedAt, null)
     } finally {
       await db.setting.deleteMany({ where: { key: { in: keys } } })
       for (const setting of before) await db.setting.create({ data: { key: setting.key, value: setting.value } })
