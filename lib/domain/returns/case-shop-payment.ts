@@ -11,6 +11,8 @@
  *
  * Each closes the parked row too, and each can be repeated without effect.
  */
+import { randomUUID } from 'node:crypto'
+
 import type { db as appDb } from '@/lib/db'
 import { businessDateYmd as businessDay } from '@/lib/business-date'
 import { logActivityInTransaction } from '@/lib/activity-log'
@@ -47,7 +49,13 @@ export type AnswerShopPaymentInput = {
 
 export type AnswerShopPaymentResult = { alreadyAnswered: boolean; warning?: string }
 
-export type AnswerShopPaymentDeps = { queue?: (refundId: string) => Promise<string | undefined> }
+export type AnswerShopPaymentDeps = {
+  queue?: (refundId: string) => Promise<string | undefined>
+  /** For tests: runs once "a separate refund" has claimed the parked row; a throw here leaves the claim, as a crash would. */
+  claimed?: () => Promise<void>
+  /** For tests: stands in for the import of the separate refund. */
+  importSeparate?: (orderNumber: number, payload: unknown) => Promise<{ outcome: string; error?: string }>
+}
 
 function refuse(message: string): never {
   throw new ReturnCaseError('payment_refused', message)
@@ -102,22 +110,28 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
   if (input.answer === 'SEPARATE') {
     const link = await client.shoppingOrderLink.findFirst({ where: { orderId, connector: 'woocommerce' }, select: { externalOrderId: true } })
     if (!link) refuse('This order is no longer linked to a WooCommerce order.')
-    // The import takes its own locks, so the two answers that book nothing alike are kept apart by one of their own (`answerGate`): under
-    // it, the parked row must still be waiting.
-    return client.$transaction(async (gate) => {
-      await answerGate(gate, wcRefundId)
+    // The import runs in transactions of its own: the row is claimed first, so that "the rest" cannot close it meanwhile.
+    const claim = await claimForSeparate(client, parkWhere, wcRefundId)
+    if (!claim) {
       const answered = await repeated()
       if (answered) return answered
-      const fresh = await client.shoppingSyncLog.findFirst({ where: parkWhere, select: { status: true, errorMessage: true } })
-      if (!fresh || !marked(fresh)) refuse(GONE)
+      refuse(GONE)
+    }
+    await deps.claimed?.()
+    let recorded = false
+    try {
       const { syncWcRefund } = await import('@/lib/connectors/woocommerce/sync/refund-sync')
-      const result = await syncWcRefund(Number(link.externalOrderId), park.payload as never, { db: client, separateFromCase: true })
+      const run = deps.importSeparate ?? ((orderNumber, payload) => syncWcRefund(orderNumber, payload as never, { db: client, separateFromCase: true }))
+      const result = await run(Number(link.externalOrderId), park.payload)
       if (result.outcome === 'applied' || result.outcome === 'already-applied') {
+        recorded = true
         await closePark()
         return { alreadyAnswered: result.outcome === 'already-applied' }
       }
       refuse(result.error ?? 'The WooCommerce refund could not be recorded. See Sync > Exceptions.')
-    }, { maxWait: 30_000, timeout: 120_000 })
+    } finally {
+      if (!recorded) await releaseClaim(client, parkWhere, wcRefundId, claim)
+    }
   }
 
   if (!input.refundId) refuse('Choose the refund this payment was for.')
@@ -220,9 +234,36 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
   return { alreadyAnswered: false, ...(warning ? { warning } : {}) }
 }
 
-/** Taken first, before any other lock: "a separate refund" holds it while the import runs, "the rest" while it closes the parked row. */
-const answerGate = (tx: Parameters<Parameters<typeof appDb.$transaction>[0]>[0], wcRefundId: number) =>
-  tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wc_refund_answer:${wcRefundId}`}))`
+/**
+ * "A SEPARATE REFUND" CLAIMS THE PARKED ROW while its import runs: a mark in the row's own text, written and read under the shop refund's
+ * lock. The row stays quarantined, so a redelivery leaves it alone, and "the rest" refuses it. A claim a crash left behind does not stop
+ * another "separate refund" (the writer records a shop refund once), which also drops claims older than any import runs.
+ */
+const CLAIM = / \[being recorded as a separate refund ([0-9a-f-]+) (\d+)\]/g
+const CLAIM_ABANDONED_MS = 10 * 60_000
+
+type ParkWhere = { id: string; entityType: string; entityId: string }
+
+async function claimForSeparate(client: typeof appDb, parkWhere: ParkWhere, wcRefundId: number): Promise<string | null> {
+  const claim = ` [being recorded as a separate refund ${randomUUID()} ${Date.now()}]`
+  return client.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wc_refund:${wcRefundId}`}))`
+    const row = await tx.shoppingSyncLog.findFirst({ where: parkWhere, select: { status: true, errorMessage: true } })
+    if (row?.status !== 'QUARANTINED' || !row.errorMessage?.includes(CASE_PARK_MARK)) return null
+    const running = row.errorMessage.replace(CLAIM, (mark, _id, at: string) => (Date.now() - Number(at) > CLAIM_ABANDONED_MS ? '' : mark))
+    await tx.shoppingSyncLog.updateMany({ where: parkWhere, data: { errorMessage: running + claim } })
+    return claim
+  })
+}
+
+/** The import failed: this claim is given back, and only this one. */
+async function releaseClaim(client: typeof appDb, parkWhere: ParkWhere, wcRefundId: number, claim: string): Promise<void> {
+  await client.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wc_refund:${wcRefundId}`}))`
+    const row = await tx.shoppingSyncLog.findFirst({ where: parkWhere, select: { errorMessage: true } })
+    if (row?.errorMessage?.includes(claim)) await tx.shoppingSyncLog.updateMany({ where: parkWhere, data: { errorMessage: row.errorMessage.replace(claim, '') } })
+  })
+}
 
 /** A person says the parked shop refund is the rest "only this was paid" left unpaid. Under the refund writer's locks; books nothing. */
 async function recordRestPaid(
@@ -231,7 +272,6 @@ async function recordRestPaid(
   const { orderId, wcRefundId } = at
   const by = (input.actorId ? (await client.user.findUnique({ where: { id: input.actorId }, select: { name: true } }))?.name : null) ?? 'a person'
   return client.$transaction(async (tx) => {
-    await answerGate(tx, wcRefundId)
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(${REFUND_ACCOUNTING_LOCK_KEY})`
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wc_refund:${wcRefundId}`}))`
     await lockSalesOrder(tx, orderId)
@@ -240,6 +280,9 @@ async function recordRestPaid(
     // soft-delete exception (identity check): a shop refund already recorded is something else by now.
     const taken = await tx.salesOrderRefund.findFirst({ where: { externalRefundId: wcRefundId }, select: { id: true } })
     if (taken || park?.status !== 'QUARANTINED' || !park.errorMessage?.includes(CASE_PARK_MARK) || park.errorMessage.includes(STORE_CREDIT_PARK_MARK)) throw new ReturnCaseError('payment_refused', GONE)
+    if (park.errorMessage.search(CLAIM) !== -1) {
+      throw new ReturnCaseError('payment_refused', 'This WooCommerce refund is being recorded as a separate refund. If that did not finish, answer "This is a separate refund" again.')
+    }
     const paid = parkedRefund(park.payload)
     const short = (await readCaseShopState(tx, orderId))?.short.find((entry) => entry.caseId === input.caseId)
     if (!paid || !short || paid.amount.gt(short.gross)) throw new ReturnCaseError('payment_refused', 'This is more than what this case recorded as unpaid. Nothing was changed.')

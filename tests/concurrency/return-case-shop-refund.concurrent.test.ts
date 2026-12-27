@@ -66,7 +66,7 @@ async function ledger(w: CaseRefundWorld, refundId: string) {
 
 const readPayments = async (w: CaseRefundWorld, caseId: string) =>
   (await import('@/lib/domain/returns/case-shop-payment-view')).readCaseShopPayments(w.db as never, w.s.orderId, caseId)
-const answer = async (w: CaseRefundWorld, input: { caseId: string; parkId: string; refundId?: string; answer: 'PAID_THIS' | 'REST_FOLLOWS' | 'ONLY_THIS' | 'REST_PAID' | 'SEPARATE' }, deps: { queue?: () => Promise<string | undefined> } = {}) =>
+const answer = async (w: CaseRefundWorld, input: { caseId: string; parkId: string; refundId?: string; answer: 'PAID_THIS' | 'REST_FOLLOWS' | 'ONLY_THIS' | 'REST_PAID' | 'SEPARATE' }, deps: { queue?: () => Promise<string | undefined>; claimed?: () => Promise<void>; importSeparate?: () => Promise<{ outcome: string; error?: string }> } = {}) =>
   (await import('@/lib/domain/returns/case-shop-payment')).answerCaseShopPayment(w.db as never, { actorId: null, ...input }, deps)
 const markPaid = async (w: CaseRefundWorld, caseId: string, refundId: string, how: { paidIn?: 'BANK' | 'SHOP'; paidGross?: number } = {}) =>
   (await import('@/lib/domain/returns/case-refund-payment')).markCaseRefundPaid({ caseId, refundId, day: today(), reference: 'bank 1', actorId: null, ...how })
@@ -950,6 +950,45 @@ test('"the rest" and "a separate refund" unordered, and "the rest" against a red
       await oneWon(w, caseId, `redelivery ${round}`)
     }))
   }
+})
+
+test('"a separate refund" claims the row while it imports: a redelivery leaves it, "the rest" is refused', { skip }, async () => {
+  await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
+    const { caseId, rest, parkId } = await restAsked(w, shop)
+    let during = 0
+    await answer(w, { caseId, parkId, answer: 'SEPARATE' }, { claimed: async () => {
+      assert.equal((await shop.deliver(rest)).outcome, 'handled-unapplied-resolvable')
+      await assert.rejects(() => answer(w, { caseId, parkId, answer: 'REST_PAID' }), /being recorded as a separate refund/)
+      during += 1
+    } })
+    assert.equal(during, 1)
+    await oneWon(w, caseId, 'claimed')
+  }))
+})
+
+test('a claim left by a crash between claim and import does not lock the payment: "a separate refund" again records it', { skip }, async () => {
+  await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
+    const { caseId, rest, parkId } = await restAsked(w, shop)
+    await assert.rejects(() => answer(w, { caseId, parkId, answer: 'SEPARATE' }, { claimed: async () => { throw new Error('the process stopped') } }), /the process stopped/)
+    assert.equal((await shop.deliver(rest)).outcome, 'handled-unapplied-resolvable')
+    await assert.rejects(() => answer(w, { caseId, parkId, answer: 'REST_PAID' }), /being recorded as a separate refund/)
+    await answer(w, { caseId, parkId, answer: 'SEPARATE' })
+    assert.equal((await liveRefunds(w)).length, 2)
+    await oneWon(w, caseId, 'after the crash')
+  }))
+})
+
+test('a refused or failing import gives the claim back: the question stands as before, and "the rest" can answer it', { skip }, async () => {
+  await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
+    const { caseId, parkId } = await restAsked(w, shop)
+    const before = (await parks(w))[0]!.errorMessage
+    await assert.rejects(() => answer(w, { caseId, parkId, answer: 'SEPARATE' }, { importSeparate: async () => ({ outcome: 'retryable-failure', error: 'not now' }) }), /not now/)
+    assert.equal((await parks(w))[0]!.errorMessage, before)
+    await assert.rejects(() => answer(w, { caseId, parkId, answer: 'SEPARATE' }, { importSeparate: async () => { throw new Error('broken') } }), /broken/)
+    assert.equal((await parks(w))[0]!.errorMessage, before)
+    await answer(w, { caseId, parkId, answer: 'REST_PAID' })
+    await oneWon(w, caseId, 'after the refusals')
+  }))
 })
 
 // A SHOP REFUND OF 0.00 THAT CARRIES ALL THE UNITS is held, not booked: no unit is counted twice and no money moves.
