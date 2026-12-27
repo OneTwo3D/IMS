@@ -112,6 +112,11 @@ function Question({ view, mayAnswer, pending, run, errorOf, clearProblem, paymen
           )}
         </div>
       )}
+      {payment.restOfPaid !== null && (
+        <p className="text-sm">
+          This may be the rest of the refund that was recorded as only partly paid. Check that refund&apos;s credit note in the accounting system first: if it was lowered because this money had not been paid, raise it again by {paidText} before you choose &quot;This was the rest&quot;, because IMS books nothing then.
+        </p>
+      )}
       {payment.retrying || payment.paid === null ? null : mayAnswer ? (
         <div className="flex flex-wrap gap-2">
           {choice?.canPay && (

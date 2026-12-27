@@ -152,7 +152,7 @@ export function decideCaseShopRefund(state: CaseShopState | null, shopRefund: { 
   // No more than what "only this was paid" left unpaid: it may be that rest, which the case's credit note already covers.
   const owing = state.short.filter((entry) => amount.toDecimalPlaces(currencyMinorUnits(currency)).lte(entry.gross))
   if (owing.length > 0) {
-    return { kind: 'park', message: `${head} Return case ${cases(owing)} recorded that less was paid than its refund, and this is no more than what was short. If it is that rest, say so on the case: nothing is booked. ${CASE_PARK_MARK}` }
+    return { kind: 'park', message: `${head} Return case ${cases(owing)} recorded that less was paid than its refund, and this is no more than what was short. If it is that rest, say so on the case: nothing is booked, so check first that the credit note was not lowered meanwhile. ${CASE_PARK_MARK}` }
   }
   if (expected.length === 0) {
     // A second shop refund of an amount already matched to a case: money may have been paid twice, so a person looks.

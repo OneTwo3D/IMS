@@ -217,7 +217,10 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
   return { alreadyAnswered: false, ...(warning ? { warning } : {}) }
 }
 
-/** A person says the parked shop refund is the rest "only this was paid" left unpaid. Under the refund writer's locks; books nothing. */
+/**
+ * A person says the parked shop refund is the rest "only this was paid" left unpaid. Under the refund writer's locks; books nothing: IMS
+ * cannot see whether the credit note was lowered in the accounting system meanwhile, so the page asks the person to check it first.
+ */
 async function recordRestPaid(
   client: typeof appDb, input: AnswerShopPaymentInput, at: { orderId: string; wcRefundId: number; number: string },
 ): Promise<AnswerShopPaymentResult> {
@@ -249,7 +252,7 @@ async function recordRestPaid(
       tag: 'sync',
       action: 'wc_refund_confirmed_rest_of_ims_refund',
       level: 'INFO',
-      description: `WooCommerce refund ${wcRefundId} (${gross} ${currency}) was confirmed by a person on return case ${at.number} as the rest of its refund. Nothing was booked.`,
+      description: `WooCommerce refund ${wcRefundId} (${gross} ${currency}) was confirmed by a person on return case ${at.number} as the rest of its refund. Nothing was booked: the refund's credit note must cover it.`,
       metadata: { shoppingSyncLogId: input.parkId, externalRefundId: wcRefundId, returnCaseId: input.caseId },
     })
     return { alreadyAnswered: false }
