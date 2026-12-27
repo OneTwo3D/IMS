@@ -90,7 +90,7 @@ export async function settleCancelledInvoiceTask(
         `Order ${order.orderNumber ?? order.externalOrderNumber ?? input.orderId} is cancelled and its invoice is only partly credited (credit note ${numbers}). ` +
         `Still to credit: ${Math.max(0, left).toFixed(2)} ${order.currency} before VAT, plus its VAT. ` +
         'Credit that rest in the accounting system by hand, not the whole invoice; a further WooCommerce refund held under Sync > Exceptions can be recorded with "Record manually" instead. ' +
-        'The order\'s revenue deferral and inventory allocation journals may still need reversing by hand.',
+        'A part refund of a cancelled order does not reverse its inventory allocation journal (if one was posted): that stays until further refunds complete the order, or reverse it by hand.',
       ),
     },
   })

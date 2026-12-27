@@ -257,3 +257,284 @@ test('for comparison: the same full refund recorded BEFORE the shop cancels leav
     assert.deepEqual({ refundStatus, receivableDocuments, sales, unearned, allocated, inventory }, { refundStatus: 'FULL', receivableDocuments: 0, sales: 0, unearned: 0, allocated: 0, inventory: 0 })
   })
 })
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// THE PERSON'S TWO WAYS OUT OF THE PARK, on Sync > Exceptions: "Record manually" (posted invoice only) and "Settled outside IMS".
+// ---------------------------------------------------------------------------------------------------------------------------------------
+
+type Shape = { unit: number; vat: number; shipping: number; currency: string; fx: number }
+const PLAIN: Shape = { unit: 10, vat: 0, shipping: 0, currency: 'GBP', fx: 1 }
+const SHAPES: Record<string, Shape> = {
+  plain: PLAIN,
+  'with VAT': { ...PLAIN, vat: 0.2 },
+  'in a foreign currency': { ...PLAIN, currency: 'EUR', fx: 1.25 },
+  'sold at a discount': { ...PLAIN, unit: 9 },
+  'with shipping and VAT': { ...PLAIN, vat: 0.2, shipping: 6 },
+}
+
+/** Re-prices the order, then describes a shop refund of `qty` units (and the shipping, when every unit is refunded). */
+async function priced(w: World, shape: Shape, qty: number) {
+  const { db, s } = w
+  const { Prisma } = s.rig
+  const D = (value: number) => new Prisma.Decimal(value.toFixed(4))
+  const { unit, vat, shipping, fx, currency } = shape
+  let taxRateId = w.zeroId
+  let taxRateName: string | null = null
+  if (vat > 0) {
+    const rate = await db.taxRate.create({ data: { name: `vat ${s.orderId}`, rate: vat, accountingTaxType: `T${s.orderId.slice(-8)}` }, select: { id: true, name: true } })
+    taxRateId = rate.id
+    taxRateName = rate.name
+  }
+  const goods = unit * 4
+  await db.salesOrderLine.update({ where: { id: s.lineId }, data: { unitPriceForeign: D(unit), unitPriceBase: D(unit / fx), totalForeign: D(goods), totalBase: D(goods / fx), taxForeign: D(goods * vat), taxBase: D((goods * vat) / fx), taxRateId } })
+  const net = goods + shipping
+  await db.salesOrder.update({
+    where: { id: s.orderId },
+    data: {
+      currency, fxRateToBase: D(fx), taxRateName, taxRatePercent: D(vat), pricesIncludeVat: false,
+      subtotalForeign: D(goods), subtotalBase: D(goods / fx), shippingForeign: D(shipping), shippingBase: D(shipping / fx),
+      taxForeign: D(net * vat), taxBase: D((net * vat) / fx), totalForeign: D(net * (1 + vat)), totalBase: D((net * (1 + vat)) / fx),
+    },
+  })
+  const refundedShipping = qty === 4 ? shipping : 0
+  const goodsGross = unit * qty * (1 + vat)
+  const gross = goodsGross + refundedShipping * (1 + vat)
+  const money = (value: number) => (-value).toFixed(2)
+  const id = nextExternalId++
+  const refund = {
+    id, parent_id: 0, date_created: '2026-11-17T10:00:00', date_created_gmt: '2026-11-17T10:00:00', amount: gross.toFixed(2), reason: '', refunded_by: 1, refunded_payment: true, meta_data: [], fee_lines: [],
+    shipping_lines: refundedShipping > 0 ? [{ id: 9100, method_title: 'Post', method_id: 'flat_rate', total: money(refundedShipping), total_tax: money(refundedShipping * vat), taxes: [], meta_data: [] }] : [],
+    line_items: [{ id: 9001, name: 'sh', product_id: 1, variation_id: 0, quantity: -qty, total: money(unit * qty), total_tax: money(unit * qty * vat), subtotal: money(unit * qty), subtotal_tax: money(unit * qty * vat), sku: '', price: unit, meta_data: [{ id: 1, key: '_refunded_item_id', value: '501' }], taxes: [] }],
+  } as never
+  const link = await db.shoppingOrderLink.findFirstOrThrow({ where: { orderId: s.orderId }, select: { externalOrderId: true } })
+  const { syncWcRefund } = await import('@/lib/connectors/woocommerce/sync/refund-sync')
+  const allocations = [
+    { lineId: s.lineId, lineKind: 'sale' as const, grossAmountForeign: Number(goodsGross.toFixed(2)) },
+    ...(refundedShipping > 0 ? [{ lineId: null, lineKind: 'shipping' as const, grossAmountForeign: Number((refundedShipping * (1 + vat)).toFixed(2)) }] : []),
+  ]
+  return { id, gross, net, allocations, deliver: () => syncWcRefund(Number(link.externalOrderId), refund) }
+}
+
+async function ledger(w: World) {
+  const { db, s } = w
+  const refunds = await db.salesOrderRefund.findMany({ where: { orderId: s.orderId }, select: { id: true } })
+  const rows = await db.accountingSyncLog.findMany({ where: { status: { not: 'CANCELLED' }, OR: [{ type: { in: [...BATCH_TYPES] } }, { referenceId: { in: [s.orderId, ...refunds.map((r) => r.id)] } }] }, select: { type: true, payload: true } })
+  const journal = rows.filter((row) => row.type !== 'CREDIT_NOTE' && row.type !== 'SALES_INVOICE').flatMap((row) => (row.payload as { lines?: Line[] }).lines ?? [])
+  const net = (code: string) => r2(journal.filter((line) => line.accountCode === code).reduce((sum, line) => sum + (line.debit ?? 0) - (line.credit ?? 0), 0))
+  const credited = r2(rows.filter((row) => row.type === 'CREDIT_NOTE').flatMap((row) => (row.payload as { lines?: Array<{ quantity?: number; unitAmount?: number }> }).lines ?? []).reduce((sum, line) => sum + (line.quantity ?? 0) * (line.unitAmount ?? 0), 0))
+  return { credited, sales4000: net('4000'), unearned: net('2100'), allocated: net('1210'), inventory: net('1200') }
+}
+
+const task = (w: World) => w.db.wmsOperatorTask.findMany({ where: { orderId: w.s.orderId, reason: 'CANCELLED_POSTED_INVOICE' }, select: { status: true, queryText: true } })
+const exceptions = () => import('@/app/actions/sync-exceptions')
+const parkRow = async (w: World) => {
+  const rows = await w.db.shoppingSyncLog.findMany({ where: { entityId: w.s.orderId, status: 'QUARANTINED' }, select: { id: true, errorMessage: true } })
+  assert.equal(rows.length, 1, `one held refund: ${JSON.stringify(rows)}`)
+  return rows[0]!
+}
+const stock = async (w: World) => ({
+  onHand: (await w.db.stockLevel.findMany({ where: { productId: w.s.productId } })).reduce((sum, level) => sum + Number(level.quantity), 0),
+  reserved: (await w.db.stockLevel.findMany({ where: { productId: w.s.productId } })).reduce((sum, level) => sum + Number(level.reservedQty), 0),
+})
+
+async function recordByHand(t: TestContext, shape: Shape, qty: number, deferred: boolean, cancelFirst: boolean) {
+  let result: { books: Awaited<ReturnType<typeof ledger>>; stock: Awaited<ReturnType<typeof stock>>; tasks: Awaited<ReturnType<typeof task>>; net: number } | undefined
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const extraRate = () => w.db.taxRate.deleteMany({ where: { name: `vat ${w.s.orderId}` } })
+    try {
+      const shop = await priced(w, shape, qty)
+      if (deferred) await w.nightly()
+      if (cancelFirst) {
+        await w.cancelByShop()
+        assert.equal((await shop.deliver()).outcome, 'quarantined-refusal')
+        const park = await parkRow(w)
+        const { recordRefundParkManually } = await exceptions()
+        const unconfirmed = await recordRefundParkManually(park.id, shop.allocations, 'refunded in the shop')
+        assert.equal(unconfirmed.success, false, 'it needs the confirmation')
+        const recorded = await recordRefundParkManually(park.id, shop.allocations, 'refunded in the shop', { confirmNotAlreadyCredited: true })
+        assert.equal(recorded.success, true, JSON.stringify(recorded))
+        assert.equal((await shop.deliver()).outcome, 'already-applied', 'a redelivery answers that it is recorded')
+      } else {
+        const delivered = await shop.deliver()
+        assert.equal(delivered.outcome, 'applied', JSON.stringify(delivered))
+        await w.cancelByShop()
+        assert.equal((await shop.deliver()).outcome, 'already-applied', 'recorded before the cancel: still answers that it is recorded')
+      }
+      await w.releaseJob()
+      await w.nightly()
+      result = { books: await ledger(w), stock: await stock(w), tasks: await task(w), net: shop.net }
+      say(t, cancelFirst ? 'recorded after the cancel' : 'recorded before the cancel', result)
+    } finally {
+      await w.db.salesOrderLine.updateMany({ where: { orderId: w.s.orderId }, data: { taxRateId: w.zeroId } })
+      await extraRate()
+    }
+  })
+  return result!
+}
+
+for (const [name, shape] of Object.entries(SHAPES)) {
+  for (const deferred of [false, true]) {
+    for (const qty of [4, 2]) {
+      test(`Record manually, ${qty === 4 ? 'full' : 'partial'}, order ${name}, cancelled ${deferred ? 'after' : 'before'} the nightly batch: the books are those of a refund recorded before the cancel`, { skip, timeout: 300_000 }, async (t) => {
+        const byHand = await recordByHand(t, shape, qty, deferred, true)
+        const before = await recordByHand(t, shape, qty, deferred, false)
+        // A PART refund after the batch: the cancel deleted the allocation rows a part refund reverses from, so the whole allocation debit stays
+        // (the cancellation records it as standing) until a further refund completes the order. Recorded before the cancel, half is reversed first.
+        const standing = deferred && qty === 2
+        assert.deepEqual(byHand.books, standing ? { ...before.books, allocated: 16, inventory: -16 } : before.books)
+        if (standing) assert.deepEqual([before.books.allocated, before.books.inventory], [8, -8])
+        assert.deepEqual(byHand.stock, before.stock)
+        assert.equal(byHand.stock.reserved, 0)
+        assert.equal(byHand.stock.onHand, 4, 'nothing is restocked: the goods never left')
+        const [open] = byHand.tasks
+        if (qty === 4) {
+          const { credited, sales4000, unearned, allocated, inventory } = byHand.books
+          assert.equal(credited, byHand.net, 'the whole invoice is credited (net)')
+          assert.deepEqual({ unearned, allocated, inventory, sales: r2((credited - byHand.net) / shape.fx + sales4000) }, { unearned: 0, allocated: 0, inventory: 0, sales: 0 })
+          assert.equal(open!.status, 'DONE', 'the "credit this invoice" task is closed')
+        } else {
+          assert.equal(open!.status, 'OPEN')
+          assert.match(open!.queryText, new RegExp(`Still to credit: ${(byHand.net - shape.unit * 2).toFixed(2)} ${shape.currency} before VAT`))
+        }
+      })
+    }
+  }
+}
+
+test('Record manually is refused without a posted invoice; "Settled outside IMS" closes the refund with no credit note', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: false }, async (w) => {
+    await w.cancelByShop()
+    await w.deliverShopRefund()
+    const park = await parkRow(w)
+    const { recordRefundParkManually, acknowledgeRefundParkSettledOutsideIms, getExceptionInboxData } = await exceptions()
+    const row = (await getExceptionInboxData()).refundSyncParks.find((r) => r.id === park.id)!
+    say(t, 'row', row)
+    assert.deepEqual([row.manuallyRecordable, row.settledOutsideAcknowledgeable, row.orderCancelled, row.noCreditNoteAllowed], [true, true, true, true])
+    const refused = await recordRefundParkManually(park.id, [{ lineId: w.s.lineId, lineKind: 'sale', grossAmountForeign: 40 }], 'refunded', { confirmNotAlreadyCredited: true })
+    say(t, 'refused', refused)
+    assert.equal(refused.success, false)
+    assert.match((refused as { error: string }).error, /holds no posted invoice/)
+    assertNothingSaved(await w.measure(), 'nothing is saved')
+    const settled = await acknowledgeRefundParkSettledOutsideIms(park.id, 'no invoice was ever raised', null, { noCreditNoteNeeded: true })
+    assert.equal(settled.success, true, JSON.stringify(settled))
+    assert.equal((await w.deliverShopRefund()).outcome, 'handled-unapplied-terminal')
+    assertNothingSaved(await w.measure(), 'nothing is saved')
+    assert.deepEqual(await w.parks().then((parks) => parks.map((p) => p.status)), ['SYNCED'])
+  })
+})
+
+test('with a posted invoice, "Settled outside IMS" asks for the credit note', { skip, timeout: 300_000 }, async () => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    await w.cancelByShop()
+    await w.deliverShopRefund()
+    const park = await parkRow(w)
+    const { acknowledgeRefundParkSettledOutsideIms, getExceptionInboxData } = await exceptions()
+    assert.equal((await getExceptionInboxData()).refundSyncParks.find((r) => r.id === park.id)!.noCreditNoteAllowed, false)
+    const refused = await acknowledgeRefundParkSettledOutsideIms(park.id, 'credited by hand', null, { noCreditNoteNeeded: true })
+    assert.equal(refused.success, false)
+    assert.match((refused as { error: string }).error, /name the Xero credit note/)
+    assert.equal((await w.parks())[0]!.status, 'QUARANTINED')
+  })
+})
+
+test('two deliveries of the refund at the same time leave one held refund and nothing saved', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    await w.cancelByShop()
+    const results = await Promise.all([w.deliverShopRefund(), w.deliverShopRefund()])
+    say(t, 'results', results)
+    assert.deepEqual((await w.parks()).map((p) => p.status), ['QUARANTINED'])
+    assertNothingSaved(await w.measure(), 'nothing is saved')
+  })
+})
+
+test('an exchange on a cancelled order is refused and saves nothing, and the public action cannot ask to record on one', { skip, timeout: 300_000 }, async () => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    await w.cancelByShop()
+    const lines = [{ lineId: w.s.lineId, productId: w.s.productId, description: 'sh', qty: 4, totalBase: 40, totalForeign: 40 }]
+    const exchange = await w.s.rig.createSalesOrderRefund(w.db, {
+      orderId: w.s.orderId, lines, reason: 'swap', creditNotePrefix: 'X-', externalRefundId: nextExternalId++, recordOnCancelledOrder: true,
+      exchange: { check: async () => null, apply: async () => { throw new Error('must not be reached') } } as never,
+    })
+    assert.equal(exchange.success, false)
+    const forged = await w.actions.createRefund(w.s.orderId, lines, 'forged', undefined, { recordOnCancelledOrder: true })
+    assert.equal(forged.success, false)
+    assertNothingSaved(await w.measure(), 'nothing is saved')
+  })
+})
+
+for (const chargeback of [false, true]) {
+  test(`a ${chargeback ? 'chargeback' : 'shop refund'} row an earlier fault saved on a cancelled order without its books is not reported as recorded`, { skip, timeout: 300_000 }, async (t) => {
+    await withOrder({ invoicePosted: true }, async (w) => {
+      const { db, s } = w
+      assert.equal((await w.deliverShopRefund()).outcome, 'applied')
+      await w.cancelByShop()
+      // What the fault left: the refund rows, and neither the order's refund status nor any accounting.
+      const { id } = await db.salesOrderRefund.findFirstOrThrow({ where: { orderId: s.orderId } })
+      await db.accountingSyncLog.deleteMany({ where: { referenceId: id } })
+      await db.shoppingSyncLog.deleteMany({ where: { entityId: s.orderId } })
+      await db.salesOrderRefund.update({ where: { id }, data: { accountingRetryRequired: false, accountingRetrySyncs: s.rig.Prisma.DbNull, reversalStagingState: 'NOT_STAGED', accountingWarning: null, accountingCreditNoteId: null, chargeback } })
+      await db.salesOrder.update({ where: { id: s.orderId }, data: { refundStatus: 'NONE' } })
+      if (chargeback) {
+        const answer = await w.actions.raiseChargebackForReversedOrder(s.orderId, { internalBypassToken: w.INTERNAL_ACTION_BYPASS })
+        say(t, 'chargeback', answer)
+        assert.equal(answer.manualResolutionRequired, true)
+        return
+      }
+      const writer = await w.operatorRefund(w.shopRefundId)
+      say(t, 'writer', writer)
+      assert.equal(writer.success, false)
+      assert.match(writer.error ?? '', /unfinished record of this refund/)
+      const first = await w.deliverShopRefund()
+      const second = await w.deliverShopRefund()
+      say(t, 'first', first); say(t, 'second', second)
+      assert.equal(first.outcome, 'quarantined-refusal')
+      assert.equal(second.outcome, 'handled-unapplied-resolvable')
+      const park = await parkRow(w)
+      const { getExceptionInboxData, acknowledgeRefundParkSettledOutsideIms } = await exceptions()
+      const row = (await getExceptionInboxData()).refundSyncParks.find((r) => r.id === park.id)!
+      assert.deepEqual([row.manuallyRecordable, row.settledOutsideAcknowledgeable], [false, true])
+      await db.accountingSyncLog.deleteMany({ where: { type: 'SALES_INVOICE', referenceId: s.orderId } })
+      assert.equal((await acknowledgeRefundParkSettledOutsideIms(park.id, 'credited by hand', null, { noCreditNoteNeeded: true })).success, true)
+      assert.equal((await w.deliverShopRefund()).outcome, 'handled-unapplied-terminal')
+    })
+  })
+}
+
+test('the texts: the cancellation task names Record manually, and the chargeback is reported once', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    await w.cancelByShop()
+    const [open] = await task(w)
+    say(t, 'task', open)
+    assert.match(open!.queryText, /use "Record manually" there instead/)
+    for (let i = 0; i < 3; i++) await w.actions.raiseChargebackForReversedOrder(w.s.orderId, { internalBypassToken: w.INTERNAL_ACTION_BYPASS })
+    const told = await w.db.activityLog.findMany({ where: { entityId: w.s.orderId, action: 'chargeback_requires_manual_handling' }, select: { description: true } })
+    say(t, 'told', told)
+    assert.equal(told.length, 1)
+    assert.match(told[0]!.description ?? '', /The payment was taken back on a cancelled order\. IMS recorded nothing; credit the invoice by hand\./)
+    const refused = await w.operatorRefund()
+    assert.match(refused.error ?? '', /This order is cancelled, so IMS cannot refund it\. Nothing was saved\. If its invoice is already in the accounting system, credit it there by hand; the task on this order says how\./)
+  })
+})
+
+test('two part refunds recorded by hand that add up to the whole order leave every account at nothing', { skip, timeout: 300_000 }, async (t) => {
+  await withOrder({ invoicePosted: true }, async (w) => {
+    const first = await priced(w, PLAIN, 2)
+    const second = await priced(w, PLAIN, 2)
+    await w.nightly()
+    await w.cancelByShop()
+    const { recordRefundParkManually } = await exceptions()
+    for (const shop of [first, second]) {
+      await shop.deliver()
+      const park = await parkRow(w)
+      const recorded = await recordRefundParkManually(park.id, shop.allocations, 'refunded in the shop', { confirmNotAlreadyCredited: true })
+      assert.equal(recorded.success, true, JSON.stringify(recorded))
+      say(t, 'books', await ledger(w))
+      say(t, 'task', await task(w))
+    }
+    await w.releaseJob()
+    await w.nightly()
+    const { credited, sales4000, unearned, allocated, inventory } = await ledger(w)
+    assert.deepEqual({ credited, sales: r2(credited - 40 + sales4000), unearned, allocated, inventory }, { credited: 40, sales: 0, unearned: 0, allocated: 0, inventory: 0 })
+    assert.equal((await task(w))[0]!.status, 'DONE')
+  })
+})

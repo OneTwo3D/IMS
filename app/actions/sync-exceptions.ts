@@ -1,6 +1,9 @@
 'use server'
 
 import { hasImportedWooLink, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
+import { findPostedSalesInvoiceSync } from '@/lib/domain/accounting/cancel-order-invoice-sync'
+import { UNFINISHED_REFUND_PARK_MARK } from '@/lib/domain/sales/cancelled-order-refund'
+import { CASE_PARK_MARK } from '@/lib/domain/sales/shop-refund-question'
 import { feeRepaymentInstruction, isRefundParityHold, isVatOnlyRefundHold, settledOutsideImsNote } from '@/lib/domain/sales/refund-cn-parity'
 import { XERO_SALES_CREDIT_NOTE_TYPE } from '@/lib/connectors/xero/credit-notes'
 import { creditNoteBelongsTo, lookupSalesCreditNoteByNumber, readNotDuplicateAcks, readSalesCreditNoteStatus } from '@/lib/connectors/xero/order-credit-notes'
@@ -570,7 +573,11 @@ export type RefundSyncParkRow = {
    * opens it: Retry re-reads the refund from WooCommerce and re-parks it with the payload.
    */
   manuallyRecordable: boolean
-  /** o3d-pnc8p: a refund-parity hold, closable only by acknowledging it as settled outside IMS (creates nothing; operator and reason recorded). */
+  /** The park's order is cancelled: recording it by hand needs a confirmation that the invoice was not already credited. */
+  orderCancelled: boolean
+  /** A hold that may be closed as settled outside IMS with no credit note: a VAT-only hold, or a cancelled order whose invoice was never posted. */
+  noCreditNoteAllowed: boolean
+  /** o3d-pnc8p: a refund-parity hold or a cancelled order's refund, closable by acknowledging it as settled outside IMS (creates nothing; operator and reason recorded). */
   settledOutsideAcknowledgeable: boolean
   /** #1127 R2 MED-6: the VAT-only hold, which may be closed with no credit note. */
   vatOnlyHold: boolean
@@ -1806,6 +1813,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
           select: {
             id: true,
             orderNumber: true,
+            status: true,
             currency: true,
             taxRateName: true,
             accountingInvoiceId: true,
@@ -2079,6 +2087,9 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
       .slice(0, SECTION_LIMIT),
     refundSyncParks: await Promise.all(refundLogs.map(async (log) => {
       const order = log.entityId ? refundOrderById.get(log.entityId) : undefined
+      const held = log.status === 'QUARANTINED' && Boolean(log.entityId) && Boolean(log.externalId)
+      const orderCancelled = order?.status === 'CANCELLED'
+      const uncreditable = held && orderCancelled && !(await findPostedSalesInvoiceSync(db, log.entityId!))
       const payloadAmount = readParkedRefundGross(log.payload)
       // zvec.19: which IMS refunds still owed to WooCommerce this parked refund could be the payment of (the same amount). A read failure offers none.
       let confirmableImsRefunds: Array<{ imsRefundId: string; creditNoteNumber: string | null }> = []
@@ -2105,8 +2116,10 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
         // ordinary retryable failures whose remedy is Retry (usually after fixing the amount in the
         // storefront) — offering a manual credit note for those would invite a duplicate.
         // o3d-k26m.17: never for a refund-parity hold, whose manual credit note would be wrong (see recordRefundParkManually).
-        manuallyRecordable: log.status === 'QUARANTINED' && Boolean(log.entityId) && Boolean(log.externalId) && !isRefundParityHold(log.errorMessage),
-        settledOutsideAcknowledgeable: log.status === 'QUARANTINED' && Boolean(log.entityId) && Boolean(log.externalId) && isRefundParityHold(log.errorMessage),
+        manuallyRecordable: held && !isRefundParityHold(log.errorMessage) && !log.errorMessage?.includes(UNFINISHED_REFUND_PARK_MARK),
+        settledOutsideAcknowledgeable: held && (isRefundParityHold(log.errorMessage) || (orderCancelled && !log.errorMessage?.includes(CASE_PARK_MARK))),
+        orderCancelled,
+        noCreditNoteAllowed: (held && isVatOnlyRefundHold(log.errorMessage)) || uncreditable,
         vatOnlyHold: log.status === 'QUARANTINED' && isVatOnlyRefundHold(log.errorMessage),
         currency: order?.currency ?? null,
         refundGrossForeign: payloadAmount,
@@ -3418,6 +3431,7 @@ export async function recordRefundParkManually(
   parkId: string,
   allocations: RefundParkAllocationInput[],
   reason: string,
+  options?: { /** Cancelled order only: the person states that the invoice was not already credited. */ confirmNotAlreadyCredited?: boolean },
 ): Promise<MutationResult> {
   try {
     await requirePermission('sync')
@@ -3504,6 +3518,7 @@ export async function recordRefundParkManually(
       where: { id: park.entityId },
       select: {
         id: true,
+        status: true,
         currency: true,
         fxRateToBase: true,
         // The order-default VAT identity: what the invoice charged shipping under, and what
@@ -3545,6 +3560,11 @@ export async function recordRefundParkManually(
     })
     if (!order) {
       return { success: false, error: 'The order this refund belongs to no longer exists.' }
+    }
+    // A CANCELLED ORDER: its invoice may already have been credited by hand (the task on the order asks for that), which IMS cannot see.
+    const cancelled = order.status === 'CANCELLED'
+    if (cancelled && options?.confirmNotAlreadyCredited !== true) {
+      return { success: false, error: 'This order is cancelled. Check that its invoice has not already been credited in the accounting system, confirm that, and record the refund again.' }
     }
     const orderLineById = new Map(order.lines.map((line) => [line.id, line]))
     const unknown = cleaned.find((allocation) => allocation.lineKind === 'sale' && !orderLineById.has(allocation.lineId!))
@@ -3601,7 +3621,8 @@ export async function recordRefundParkManually(
       .filter(([externalLineItemId]) => !matchedExternalLineIds.has(externalLineItemId))
       .map(([externalLineItemId, qty]) => ({ externalLineItemId, qty }))
     let returnWarehouseId: string | undefined
-    if (restockedLineIds.length > 0) {
+    // Nothing of a cancelled order was despatched, so there is nothing to bring back and no warehouse to ask for.
+    if (restockedLineIds.length > 0 && !cancelled) {
       const returnWarehouse = await db.warehouse.findFirst({
         where: { defaultReturnWarehouse: true, active: true },
         select: { id: true },
@@ -3829,6 +3850,8 @@ export async function recordRefundParkManually(
       {
         internalBypassToken: INTERNAL_ACTION_BYPASS,
         externalRefundId,
+        // The writer accepts this only for an order with a posted invoice, checked under the order lock.
+        ...(cancelled ? { recordOnCancelledOrder: true } : {}),
         // IOSS credit notes: the gross WooCommerce returned (the figure the allocation was just reconciled to). A scheme credit note must total it exactly; ignored unless the Sales Invoices switch is on and the order is on a scheme.
         statedGrossForeign: parkedGross.toNumber(),
         // Codex r3 #2: re-take the per-target caps under the refund transaction's order lock, so two
@@ -3869,7 +3892,9 @@ export async function recordRefundParkManually(
         // o3d-w00 (Codex r7 #3): say what happened to the GOODS as well as the money. A hand-recorded
         // itemised refund now brings its units back; the reader has to be able to tell that from a
         // monetary one that brought none back, without opening the metadata.
-        (restockedUnits === 0
+        (cancelled
+          ? ' The order is cancelled and its goods never left, so no stock was booked. The person confirmed that the invoice had not already been credited.'
+          : restockedUnits === 0
           ? ' No units were returned (monetary refund).'
           : result.returnStock?.notBooked && result.returnStock.waiting
             ? ` The ${restockedUnits} returned unit(s) are not in stock yet: IMS books them when it finishes the refund's accounting.`
@@ -5770,11 +5795,15 @@ export async function acknowledgeRefundParkSettledOutsideIms(parkId: string, rea
       select: { id: true, entityId: true, externalId: true, errorMessage: true },
     })
     if (!park?.entityId || !park.externalId) return { success: false, error: 'This refund is no longer held (already resolved, retried, or removed).' }
-    if (!isRefundParityHold(park.errorMessage)) {
+    // A cancelled order's held refund is the other hold this closes (IMS records it only against a posted invoice, and may have been credited by hand already).
+    const parity = isRefundParityHold(park.errorMessage)
+    const cancelled = (!parity || noCreditNote) && !park.errorMessage?.includes(CASE_PARK_MARK)
+      && (await db.salesOrder.findUnique({ where: { id: park.entityId }, select: { status: true } }))?.status === 'CANCELLED'
+    if (!parity && !cancelled) {
       return { success: false, error: withLedgerCheck('Only a refund held by the storefront refund parity checks can be acknowledged as settled outside IMS. Use Retry, Record manually or Wrong order for this row.') }
     }
-    if (noCreditNote && !isVatOnlyRefundHold(park.errorMessage)) {
-      return { success: false, error: 'Only a VAT-only refund can be closed without naming a credit note; for this hold, name the Xero credit note it was settled with.' }
+    if (noCreditNote && !isVatOnlyRefundHold(park.errorMessage) && !(cancelled && !(await findPostedSalesInvoiceSync(db, park.entityId)))) {
+      return { success: false, error: 'Only a VAT-only refund, or a cancelled order whose invoice was never posted, can be closed without naming a credit note; for this hold, name the Xero credit note it was settled with.' }
     }
     // #1127 R1 L10 / R2 L4: the credit note named is verified, read only, to exist in Xero as a live sales credit note OF THIS ORDER OR REFUND (its number or reference
     // names the WooCommerce order id or this refund id) before the park is closed.
