@@ -341,7 +341,7 @@ test('the order page marks recorded credit-note VAT and totals as estimates, sho
 })
 
 test('a shipping refund is its own line at the order default rate, outside the discount share', () => {
-  const order: Fixture = { ...manualExclusive20, fxRateToBase: 1.25, shippingForeign: 6, discountAmount: 2, discount: { amount: 2, amountsIncludeVat: false }, lines: [line('a', 'Widget A', 2, 10, 20, 4, 0.2)] }
+  const order = { ...manualExclusive20, fxRateToBase: 1.25, shippingForeign: 6, discountAmount: 2, discount: { amount: 2, amountsIncludeVat: false }, lines: [line('a', 'Widget A', 2, 10, 20, 4, 0.2)] }
   const without = buildRefundRequest(order, [{ lineId: 'a', qty: 1 }])
   const withShipping = buildRefundRequest(order, [{ lineId: 'a', qty: 1 }], 6)
   assert.deepEqual(withShipping.discountReversal, without.discountReversal)

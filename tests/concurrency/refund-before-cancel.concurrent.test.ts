@@ -90,15 +90,15 @@ async function page(s: ShopRefundScenario) {
       booked: { hasPayment: order.payments.some((payment) => !payment.refundId), hasInvoice: Boolean(order.invoiceNumber), paidAt: order.paidAt ? new Date(order.paidAt) : null },
     }),
     shippingLeft: order.refundBeforeCancel ? refundableShippingNet(order.shippingForeign, prior) : 0,
-    request: (qty: number, shippingNet: number) => buildRefundRequest(
-      {
+    request: (qty: number, shippingNet: number) => {
+      // Built as the page builds it (moneyViewOrderOf).
+      const moneyOrder = {
         pricesIncludeVat: order.amountsIncludeVat, taxRatePercent: order.taxRatePercent, subtotalForeign: order.subtotalForeign, discountAmount: order.discountAmount,
         shippingForeign: order.shippingForeign, taxForeign: order.taxForeign, totalForeign: order.totalForeign, fxRateToBase: order.fxRateToBase,
         currencyMinorUnits: order.currencyMinorUnits, priorRefundLines: prior, discount: { amount: order.discountAmount, amountsIncludeVat: order.amountsIncludeVat }, lines: order.lines,
-      },
-      [{ lineId: s.lineId, qty }],
-      shippingNet,
-    ),
+      }
+      return buildRefundRequest(moneyOrder, [{ lineId: s.lineId, qty }], shippingNet)
+    },
   }
 }
 
