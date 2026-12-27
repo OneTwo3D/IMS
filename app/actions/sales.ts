@@ -2102,7 +2102,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
         }
         // THE POSTED INVOICE: its update is queued in this transaction. An order with no posted invoice has nothing to update (an invoice still queued refused the edit above).
         if (current.accountingInvoiceId) {
-          await queueSalesInvoiceForOrder(id, { client: tx as unknown as typeof db, updateInTx: true, linesKeptWithoutVat: (linesWithoutVat?.size ?? 0) > 0, onUpdateOutcome: (o) => { invoiceUpdateOutcome = o } })
+          await queueSalesInvoiceForOrder(id, { client: tx as unknown as typeof db, updateInTx: true, onUpdateOutcome: (o) => { invoiceUpdateOutcome = o } })
           // EXPLICITLY queued, shadowed (the producer-side hold) or not owed -- never silence. The update helper returns without asking the queue when the chart or the invoice belongs to another connector than the active one, or
           // the connector cannot update invoices; none of those records an outcome, and that used to commit the edit with the posted invoice left at the old lines. No outcome is a refusal: the edit rolls back.
           const recorded = invoiceUpdateOutcome as { queued: boolean; reason?: string } | null
@@ -2384,7 +2384,7 @@ export async function updateSalesOrderAddressesAndNotes(
  * invoice id, IMS cannot mutate that accounting document through this create
  * queue; attempts are logged so post-push changes are not silently dropped.
  */
-async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boolean; client?: typeof db; enqueueInTx?: boolean; updateInTx?: boolean; /** The edit left a line unrated as a possible gift card: one that would go out with no tax code refuses the edit. */ linesKeptWithoutVat?: boolean; onUpdateOutcome?: (outcome: { queued: boolean; reason?: string }) => void }): Promise<void> {
+async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boolean; client?: typeof db; enqueueInTx?: boolean; updateInTx?: boolean; onUpdateOutcome?: (outcome: { queued: boolean; reason?: string }) => void }): Promise<void> {
   // `client` is the creating transaction when the order is not committed yet (the pre-commit reconciliation of a live order).
   const reader = options?.client ?? db
   const so = await reader.salesOrder.findUnique({
@@ -2763,7 +2763,7 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
         const outcome = await queueAccountingSyncTxWithOutcome(tx, { ...queueParams, chartConnector: queueParams.chartConnector })
         // Thrown inside the transaction: the row just written goes with the edit.
         if (outcome.queued && uncoded.length > 0) throw new SalesInvoiceExtraWithoutTaxCodeError(uncoded.map((problem) => problem.where), so.currency)
-        if (outcome.queued && options.linesKeptWithoutVat && uncodedMaybeCards.length > 0) throw new SalesInvoiceUncertainGiftCardError(uncodedMaybeCards, so.currency)
+        if (outcome.queued && uncodedMaybeCards.length > 0) throw new SalesInvoiceUncertainGiftCardError(uncodedMaybeCards, so.currency)
         if (outcome.queued && euUpdate?.kind === 'refused') throw new SalesInvoiceEuTreatmentError(euUpdate.reason, so.currency)
         options.onUpdateOutcome?.(outcome)
         return outcome
@@ -4889,6 +4889,7 @@ export async function createRefund(
     if (e instanceof PendingDocumentDeletionError) return { success: false, error: e.message }
     if (e instanceof SalesInvoiceDiscountSplitTaxCodeError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
     if (e instanceof SalesInvoicePostedCodesAmbiguousError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
+    if (e instanceof SalesInvoiceUncertainGiftCardError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
     if (e instanceof SalesInvoiceEuTreatmentError) return { success: false, error: `The exchange was refused, so nothing was recorded: ${e.message}` }
     if (e instanceof SalesInvoiceDoesNotReconcileError || e instanceof SalesInvoiceNotQueuedError) return { success: false, error: `The exchange would leave the order's invoice out of step with its total, so nothing was recorded: ${e.message}` }
     if (options?.externalRefundId && isExternalRefundIdUniqueConflict(e)) {
