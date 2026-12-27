@@ -2889,6 +2889,8 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                       )}
                       <ClosedUnitsNotes
                         rows={shortClosing.closings.filter((row) => row.poLineId === line.id)}
+                        waiting={shortClosing.waiting}
+                        notes={shortClosing.notes}
                         canUndo={canCreate}
                         canLink={canInvoice}
                         onUndo={(row) => setUndoTarget({ row, sku: line.sku })}

@@ -35,7 +35,7 @@ test('linking or drafting, and closing with chosen notes, ask for the invoicing 
   denied = new Set(['purchasing.invoice'])
   const link = await actions.linkOrDraftPoShortCredit({ requestId: 'r', poId: 'p', billId: 'b', pieceIds: ['x'], creditNoteId: null })
   assert.deepEqual(link, { success: false, error: 'Forbidden: missing permission purchasing.invoice' })
-  const request = { requestId: 'r', poLineId: 'l', qty: 1, expectedMissing: 1, resolution: 'SUPPLIER_REFUND' as const, shown: { billedQty: 0, bills: [], drafts: [], writeOff: null } }
+  const request = { requestId: 'r', poLineId: 'l', qty: 1, expectedMissing: 1, resolution: 'SUPPLIER_REFUND' as const, shown: { billedQty: 0, bills: [], drafts: [], writeOff: null, receivesOrder: false } }
   const linking = await actions.closePoShortUnits({ ...request, linkCreditNoteIds: ['n'] })
   assert.deepEqual(linking, { success: false, error: 'Forbidden: missing permission purchasing.invoice' })
   assert.deepEqual(calls, [], 'nothing reached the service')

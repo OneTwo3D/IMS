@@ -193,8 +193,9 @@ import { creditedUnitsOfLine, orderCreditUnits, parseReturnedUnits } from '@/lib
 import { inFreshTransaction, lockOrderAndLinkedFreight } from '@/lib/domain/purchasing/po-line-short-closing'
 import { deleteReplacedDrafts, pointPiecesAtNote, readLinkablePieces, shortCreditMismatch } from '@/lib/domain/purchasing/po-short-credit-link'
 import { PoShortClosingRefusal } from '@/lib/domain/purchasing/po-short-closing-refusal'
+import { DISCARDED_NOTE_REPEAT } from '@/lib/domain/purchasing/po-short-closing-refusal'
 import { RequestIdClaimedError } from '@/lib/domain/inventory/request-claim'
-import { closedUnitsCreditQuestion, closedUnitsHint, isDraftedByClosing, isShortClosingCredit, shortClosingBillRefusal, shortCreditAllocation, shortCreditNetShares, shortPiecesFingerprint, SHORT_CLOSING_CREDIT_SELECT, SHORT_CREDIT_PIECES } from '@/lib/domain/purchasing/short-closing-credit'
+import { closedUnitsCreditQuestion, closedUnitsHint, isDraftedByClosing, isShortClosingCredit, shortCreditNetBase, shortClosingBillRefusal, shortCreditAllocation, shortCreditNetShares, shortPiecesFingerprint, SHORT_CLOSING_CREDIT_SELECT, SHORT_CREDIT_PIECES } from '@/lib/domain/purchasing/short-closing-credit'
 import { describeFlooredLandedCredit, type FlooredLandedCreditEntry } from '@/lib/domain/purchasing/landed-cost-floor-text'
 import { logFlooredLandedCredit } from '@/lib/domain/purchasing/landed-cost-floor-activity'
 import type { CancelPurchaseOrderResult } from '@/lib/domain/purchasing/cancellation-service'
@@ -5970,13 +5971,14 @@ export async function recordSupplierFreightCreditNote(input: {
       [...pieceIds].sort(), Boolean(input.notForClosedUnits),
     ])
     // Before any check that the saved note itself would now fail.
-    const savedRequest = async (client: Pick<Prisma.TransactionClient, 'poShortCreditRequest'>) => {
+    const savedRequest = async (client: Pick<Prisma.TransactionClient, 'poShortCreditRequest' | 'supplierCreditNote'>) => {
       if (!input.requestId) return null
       const saved = await client.poShortCreditRequest.findUnique({ where: { requestId: input.requestId } })
       if (!saved) return null
-      return saved.fingerprint === fingerprint && saved.creditNoteId
-        ? { replayed: saved.creditNoteId }
-        : { refusal: new RequestIdClaimedError().message }
+      if (saved.fingerprint !== fingerprint || !saved.creditNoteId) return { refusal: new RequestIdClaimedError().message }
+      return await client.supplierCreditNote.count({ where: { id: saved.creditNoteId } }) === 0
+        ? { refusal: DISCARDED_NOTE_REPEAT }
+        : { replayed: saved.creditNoteId }
     }
     const before = await savedRequest(db)
     if (before) return 'replayed' in before ? { success: true, id: before.replayed } : { success: false, error: before.refusal }
@@ -6145,7 +6147,7 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
         // The selected bill's booked lines: the credit mirrors THEIR tax treatment, not the supplier's current default.
         purchaseInvoice: {
           select: {
-            subtotalForeign: true, taxForeign: true, accountingInvoiceId: true, accountingInvoiceConnector: true, fxRateToBase: true, fxRateSource: true, fxEventRateToBase: true,
+            subtotalForeign: true, taxForeign: true, totalForeign: true, accountingInvoiceId: true, accountingInvoiceConnector: true, fxRateToBase: true, fxRateSource: true, fxEventRateToBase: true,
             lines: { select: { poLineId: true, costLineId: true, qtyBilled: true, totalForeign: true, stockUnitForeign: true, taxType: true, taxRateValue: true, taxRateId: true, taxReverseCharge: true, taxBookedAt: true } },
           },
         },
@@ -6211,9 +6213,19 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
     })
     const legacyTreatmentsAmbiguous = anyLegacyLine
       && !legacyTreatmentsReproduceBillTax({ treatments: billTreatments, billTaxForeign: cn.purchaseInvoice?.taxForeign ?? 0, currency: cn.currency })
+    // A credit for closed missing units on a bill with more than one rate reverses THE UNITS' OWN bill lines, so only those decide its tax
+    // treatment and its net. `creditLineIndexes` are the bill lines it is taken from: every line for any other credit.
+    const forClosedUnits = isShortClosingCredit(cn)
+    const closedUnitPieces = cn.shortClosingBills.map((piece) => ({ poLineId: piece.closing.poLineId, netForeign: piece.netForeign }))
+    const closedUnitsOwnRate = forClosedUnits && cn.purchaseInvoice
+      && shortCreditNetBase(cn.purchaseInvoice, closedUnitPieces, toDecimal(cn.amountForeign), cn.currency) !== null
+    const creditLineIndexes = billTreatments.map((_, i) => i)
+      .filter((i) => !closedUnitsOwnRate || closedUnitPieces.some((piece) => piece.poLineId === billLinesBooked[i]?.poLineId))
+    const creditTreatments = creditLineIndexes.map((i) => billTreatments[i]!)
     const creditNoteTreatment = resolveSupplierCreditNoteTaxType({
-      billHadTax: Number(cn.purchaseInvoice?.taxForeign ?? 0) > 0,
-      billLines: billTreatments,
+      // Of the units' own lines, their rates say whether there was tax; the bill's total is of other lines too.
+      billHadTax: !closedUnitsOwnRate && Number(cn.purchaseInvoice?.taxForeign ?? 0) > 0,
+      billLines: creditTreatments,
     })
     const isReverseCharge = creditNoteTreatment.reverseCharge === true
     const creditNoteTaxType = creditNoteTreatment.taxType
@@ -6270,7 +6282,7 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
     // the ledger will not receive.
     // One credit amount cannot mirror a bill that mixes VAT treatments: refused BEFORE anything is claimed (the credit stays a draft). Per-line credits are a follow-up.
     // A bill with a reverse-charge line is credited by its own lines against its NET PAYABLE (below), so mixing reverse-charge with standard lines is supported there; any other mix is still refused.
-    const billHasReverseCharge = billTreatments.some((t) => t.reverseCharge)
+    const billHasReverseCharge = creditTreatments.some((t) => t.reverseCharge)
     if (shouldQueueXero && creditNoteTreatment.mixed && !billHasReverseCharge) return { success: false, error: SUPPLIER_CREDIT_NOTE_MIXED_VAT_MESSAGE }
     // A credit that would be sent to the ledger is not priced on an inactive rate, and not on a treatment that cannot be told: refused before anything is claimed.
     if (shouldQueueXero) {
@@ -6291,10 +6303,11 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
       const availableForeign = Math.max(0, payableForeign - others)
       const creditForeign = Number(cn.amountForeign)
       if (creditForeign > availableForeign + 0.0001) return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE(payableForeign.toFixed(2), availableForeign.toFixed(2), cn.isReturnGenerated, isDraftedByClosing(cn)) }
-      const planned = planReverseChargeSupplierCredit({ amount: creditForeign, lines: billTreatments, currency: cn.currency })
+      const planned = planReverseChargeSupplierCredit({ amount: creditForeign, lines: creditTreatments, currency: cn.currency })
       if (planned === 'exceeds') return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_EXCEEDS_MESSAGE(payableForeign.toFixed(2), availableForeign.toFixed(2), cn.isReturnGenerated, isDraftedByClosing(cn)) }
       if (planned === 'inexact') return { success: false, error: SUPPLIER_CREDIT_NOTE_REVERSE_CHARGE_INEXACT_MESSAGE }
-      reverseChargePlan = planned
+      // The plan names the lines it was given: back to the bill's own.
+      reverseChargePlan = { ...planned, lines: planned.lines.map((line) => ({ ...line, billLineIndex: creditLineIndexes[line.billLineIndex]! })) }
     }
     // The credit's payload is built BEFORE the claim so an undecided tax type is refused while the credit is still a DRAFT: claiming first would leave it POSTED, refused by the poster with
     // no Xero credit and no way back (posting requires DRAFT). A legacy bill line can reconstruct the right VAT and still have no mapped tax type.
@@ -6325,7 +6338,10 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
     const creditBill = cn.purchaseInvoice
     // The credit's NET in base currency: ONE computation, the figure the transit row carries as well as the GR/IR row (worked out before the
     // transaction because the price-variance split below is derived from the GR/IR allocation of exactly this figure).
-    const creditNetBase = reverseChargePlan ? supplierCreditNoteAmountBase(reverseChargePlan.netTotal, creditRate).toNumber() : resolveSupplierCreditNoteTransitBase({
+    const ownRateNetBase = closedUnitsOwnRate && cn.purchaseInvoice
+      ? shortCreditNetBase(cn.purchaseInvoice, closedUnitPieces, supplierCreditNoteAmountBase(cn.amountForeign, creditRate), cn.currency)
+      : null
+    const creditNetBase = reverseChargePlan ? supplierCreditNoteAmountBase(reverseChargePlan.netTotal, creditRate).toNumber() : ownRateNetBase ? ownRateNetBase.toNumber() : resolveSupplierCreditNoteTransitBase({
       grossBase: supplierCreditNoteAmountBase(cn.amountForeign, creditRate).toNumber(),
       billSubtotalForeign: Number(cn.purchaseInvoice?.subtotalForeign ?? 0),
       billTaxForeign: Number(cn.purchaseInvoice?.taxForeign ?? 0),
@@ -6334,7 +6350,6 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
     // difference on it), never from the bill's overall proportion. A one-line credit becomes a stock line and a PPV line with exact amounts and tax; a
     // reverse-charge plan has the price-variance part of each credited line split off its own plan line. Re-checked under the locks (below).
     // A credit for closed missing units is split the same way, over exactly the units its closing names.
-    const forClosedUnits = isShortClosingCredit(cn)
     const creditSplitApplies = (cn.isReturnGenerated || forClosedUnits) && Boolean(creditBill && billIsFxManaged(creditBill))
     // o3d-ygc2x: the credit clears only the lines of the return that raised it (its reference), on its own bill, at most what that return took back.
     const creditScope = creditSplitApplies && creditBill && !forClosedUnits
@@ -6391,7 +6406,7 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
         creditPpvResidueForeign = residue
         creditPpvSplit = { account: creditPpvAccount, plan }
       } else {
-        const goodsRate = billTreatments.find((t, i) => creditBill.lines[i]?.poLineId)?.rate ?? 0
+        const goodsRate = creditLineIndexes.map((i) => (creditBill.lines[i]?.poLineId ? billTreatments[i] : undefined)).find(Boolean)?.rate ?? 0
         const single = planCreditPpvSplit({ grossForeign: cn.amountForeign, taxRate: goodsRate, ppvNetForeign: creditPpvNetForeign, currency: cn.currency })
         creditPpvSplit = { account: creditPpvAccount, single: { stockNet: single.stockNet.toNumber(), stockTax: single.stockTax.toNumber(), ppvNet: single.ppvNet.toNumber(), ppvTax: single.ppvTax.toNumber() } }
       }
@@ -6519,7 +6534,7 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
         const lockedBill = await tx.purchaseInvoice.findUnique({
           where: { id: cn.purchaseInvoiceId },
           select: {
-            subtotalForeign: true, taxForeign: true, accountingInvoiceId: true, accountingInvoiceConnector: true, fxRateToBase: true, fxRateSource: true, fxEventRateToBase: true,
+            subtotalForeign: true, taxForeign: true, totalForeign: true, accountingInvoiceId: true, accountingInvoiceConnector: true, fxRateToBase: true, fxRateSource: true, fxEventRateToBase: true,
             lines: { select: { poLineId: true, costLineId: true, qtyBilled: true, totalForeign: true, stockUnitForeign: true, taxType: true, taxRateValue: true, taxRateId: true, taxReverseCharge: true } },
           },
         })

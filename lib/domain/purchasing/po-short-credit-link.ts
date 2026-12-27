@@ -13,10 +13,9 @@ import { recordGrirShortRefundCredit } from '@/lib/domain/accounting/grir-subled
 import { roundMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { PoShortClosingRefusal } from '@/lib/domain/purchasing/po-short-closing-refusal'
 import { billIsFxManaged, returnCreditPpvByLine } from '@/lib/domain/purchasing/purchase-bill-fx'
-import { shortCreditAllocation, shortCreditNetShares } from '@/lib/domain/purchasing/short-closing-credit'
+import { shortCreditAllocation, shortCreditGross, shortCreditNetBase, shortCreditNetShares } from '@/lib/domain/purchasing/short-closing-credit'
 import { resolveSupplierCreditNoteTransitBase } from '@/lib/domain/purchasing/supplier-credit-note'
 import { supplierCreditNoteAmountBase } from '@/lib/domain/purchasing/supplier-credit-note-amount'
-import { supplierCreditCeilingForeign } from '@/lib/domain/purchasing/supplier-credit-cap'
 
 /** How far the supplier's figure may be from the units' gross value, in the order's currency. */
 export const SHORT_CREDIT_TOLERANCE = '0.05'
@@ -43,23 +42,9 @@ export function isWaitingPiece(piece: ShortPieceRow): boolean {
   return piece.creditNoteId === null || (piece.creditNote?.status === 'DRAFT' && !piece.creditNoteByHand)
 }
 
-/**
- * `netForeign` of a bill, grossed up as the supplier's return credit is. Zero when it rounds to nothing: then there is no credit note
- * to draft. The one rule for what is drafted, what a linked note must match and what the scanner is told.
- */
-export function shortCreditGross(
-  bill: Parameters<typeof supplierCreditCeilingForeign>[0] & { subtotalForeign: DecimalInput },
-  netForeign: DecimalInput,
-  currency: string,
-): Decimal {
-  const subtotal = toDecimal(bill.subtotalForeign)
-  if (!subtotal.gt(0)) return toDecimal(0)
-  return roundMoney(toDecimal(netForeign).mul(toDecimal(supplierCreditCeilingForeign(bill, currency))).div(subtotal), currency)
-}
-
 /** The piece's value as the supplier would credit it. */
 export function shortPieceGross(piece: ShortPieceRow): Decimal {
-  return shortCreditGross(piece.purchaseInvoice!, piece.netForeign, piece.closing.poLine.po.currency)
+  return shortCreditGross(piece.purchaseInvoice!, piece.closing.poLineId, piece.netForeign, piece.closing.poLine.po.currency)
 }
 
 /** The order's waiting pieces, oldest closing first. */
@@ -157,7 +142,7 @@ export async function linkExistingCreditNote(
   const note = await tx.supplierCreditNote.findFirst({
     where: { id: input.creditNoteId, poId: input.poId },
     include: {
-      purchaseInvoice: { select: { subtotalForeign: true, taxForeign: true } },
+      purchaseInvoice: { select: { subtotalForeign: true, taxForeign: true, totalForeign: true, lines: true } },
       shortClosingBills: { where: { closing: { undoneAt: null } }, select: { id: true } },
     },
   })
@@ -175,9 +160,15 @@ export async function linkExistingCreditNote(
 
   // The net the posting cleared, where IMS sent it to accounting; otherwise worked out as posting does.
   const cleared = await tx.transitSubledgerMovement.findFirst({ where: { idempotencyKey: `supplier-credit-note:${note.id}` }, select: { baseDelta: true } })
+  const ownRate = cleared || !note.purchaseInvoice ? null : shortCreditNetBase(
+    note.purchaseInvoice,
+    pieces.map((piece) => ({ poLineId: piece.closing.poLineId, netForeign: piece.netForeign })),
+    supplierCreditNoteAmountBase(note.amountForeign, note.fxEventRateToBase ?? note.fxRateToBase),
+    note.currency,
+  )
   const netBase = cleared
     ? toDecimal(cleared.baseDelta).neg().add(toDecimal(note.ppvBase ?? 0))
-    : toDecimal(resolveSupplierCreditNoteTransitBase({
+    : ownRate ?? toDecimal(resolveSupplierCreditNoteTransitBase({
       grossBase: supplierCreditNoteAmountBase(note.amountForeign, note.fxEventRateToBase ?? note.fxRateToBase).toNumber(),
       billSubtotalForeign: Number(note.purchaseInvoice?.subtotalForeign ?? 0),
       billTaxForeign: Number(note.purchaseInvoice?.taxForeign ?? 0),

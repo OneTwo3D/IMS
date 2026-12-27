@@ -3,7 +3,9 @@
  * No server imports: client-safe helpers read it too.
  */
 import type { Prisma } from '@/app/generated/prisma/client'
-import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { multiplyMoney, roundMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { supplierCreditCeilingForeign, type CreditCapBill } from '@/lib/domain/purchasing/supplier-credit-cap'
+import { validateShortClosingUndoReopen } from '@/lib/domain/workflows/action-guards'
 
 /**
  * A supplier credit note drafted for units closed as never arriving: a live closing's piece names it. Such a note is not "hand entered"
@@ -19,6 +21,106 @@ export const SHORT_CLOSING_CREDIT_SELECT = { where: { closing: { undoneAt: null 
 /** A linked note IMS drafted itself: it goes only by undoing its closing. A linked note a person entered may be discarded. */
 export function isDraftedByClosing(note: { shortClosingBills: ReadonlyArray<{ creditNoteByHand: boolean }> }): boolean {
   return note.shortClosingBills.some((piece) => !piece.creditNoteByHand)
+}
+
+/** A bill as the expected credit is worked out from it. */
+export type ShortCreditBill = {
+  totalForeign: DecimalInput
+  subtotalForeign: DecimalInput
+  lines: ReadonlyArray<CreditCapBill['lines'][number] & { poLineId: string | null }>
+}
+
+/** The VAT a bill line charges the buyer (none on reverse charge); null when the line does not store it. */
+function chargedRate(line: ShortCreditBill['lines'][number]): Decimal | null {
+  if (line.taxReverseCharge === true) return toDecimal(0)
+  return line.taxRateValue == null ? null : toDecimal(line.taxRateValue)
+}
+
+/**
+ * The order line's lines on a bill that charges more than one VAT rate: their net and their gross, each line at its own rate. Null when the
+ * bill has one rate, or the line's rate is not stored: the bill's own figures then say it (and to the cent as the bill does).
+ */
+function ownLineVat(bill: ShortCreditBill, poLineId: string, currency: string): { net: Decimal; gross: Decimal } | null {
+  const own = bill.lines.filter((line) => line.poLineId === poLineId)
+  if (own.some((line) => chargedRate(line) === null)) return null
+  const rates = new Set(bill.lines.flatMap((line) => chargedRate(line)?.toFixed(6) ?? []))
+  if (rates.size < 2) return null
+  let net = toDecimal(0)
+  let gross = toDecimal(0)
+  for (const line of own) {
+    net = net.add(toDecimal(line.totalForeign))
+    gross = gross.add(toDecimal(line.totalForeign)).add(roundMoney(multiplyMoney(line.totalForeign, chargedRate(line)!), currency))
+  }
+  return net.gt(0) ? { net, gross } : null
+}
+
+/** `netForeign` of the order line on the bill with its VAT, not rounded. */
+function unroundedGross(bill: ShortCreditBill, poLineId: string, netForeign: DecimalInput, currency: string): Decimal {
+  const own = ownLineVat(bill, poLineId, currency)
+  if (own) return toDecimal(netForeign).mul(own.gross).div(own.net)
+  const subtotal = toDecimal(bill.subtotalForeign)
+  if (!subtotal.gt(0)) return toDecimal(0)
+  return toDecimal(netForeign).mul(toDecimal(supplierCreditCeilingForeign(bill, currency))).div(subtotal)
+}
+
+/**
+ * `netForeign` of an order line on a bill, with the VAT of that line, as the supplier would credit it. Zero when it rounds to nothing: then
+ * there is no credit note to draft. The one rule for what is drafted, what a linked note must match and what the scanner is told.
+ */
+export function shortCreditGross(bill: ShortCreditBill, poLineId: string, netForeign: DecimalInput, currency: string): Decimal {
+  return roundMoney(unroundedGross(bill, poLineId, netForeign, currency), currency)
+}
+
+/** What the credit note for those units would be: `amount` null when the bill's credit notes leave no room for it. `room` is what they leave. */
+export function shortCreditAmount(
+  bill: ShortCreditBill & { supplierCreditNotes: ReadonlyArray<{ amountForeign: DecimalInput }> },
+  poLineId: string,
+  netForeign: DecimalInput,
+  currency: string,
+): { gross: Decimal; amount: Decimal | null; room: Decimal } {
+  const ceiling = toDecimal(supplierCreditCeilingForeign(bill, currency))
+  const gross = shortCreditGross(bill, poLineId, netForeign, currency)
+  const room = ceiling.sub(bill.supplierCreditNotes.reduce((sum, note) => sum.add(toDecimal(note.amountForeign)), toDecimal(0)))
+  if (gross.gt(room.add('0.01'))) return { gross, amount: null, room }
+  return { gross, amount: gross.gt(room) ? room : gross, room }
+}
+
+/** Why no credit note can be drafted for units that have a value: the bill's credit notes leave nothing, or only part of it. */
+export function noRoomKind(room: Decimal): 'covered' | 'part_covered' {
+  return room.gt('0.005') ? 'part_covered' : 'covered'
+}
+
+/**
+ * The net, in the units of `grossAmount`, of a credit for these pieces where their own VAT rate decides it. Null when the bill's average
+ * rate does (`resolveSupplierCreditNoteTransitBase`).
+ */
+export function shortCreditNetBase(
+  bill: ShortCreditBill,
+  pieces: ReadonlyArray<{ poLineId: string; netForeign: DecimalInput }>,
+  grossAmount: Decimal,
+  currency: string,
+): Decimal | null {
+  if (!pieces.some((piece) => ownLineVat(bill, piece.poLineId, currency))) return null
+  const net = pieces.reduce((sum, piece) => sum.add(toDecimal(piece.netForeign)), toDecimal(0))
+  const gross = pieces.reduce((sum, piece) => sum.add(unroundedGross(bill, piece.poLineId, piece.netForeign, currency)), toDecimal(0))
+  return gross.gt(0) ? grossAmount.mul(net).div(gross).toDecimalPlaces(4) : null
+}
+
+/**
+ * Where "Link or draft credit note" starts for one closing: the bill, the pieces on it that can be ticked and those ticked already. Units
+ * with no note come first. Otherwise units that have the draft IMS made, when there is a note on that bill to use instead of it.
+ */
+export function shortCreditLinkStart<P extends { id: string; closingId: string; billId: string; hasDraft: boolean }>(
+  closingId: string,
+  waiting: ReadonlyArray<P>,
+  notes: ReadonlyArray<{ billId: string }>,
+): { billId: string; pieces: P[]; ticked: string[]; draftsOnly: boolean } | null {
+  const own = waiting.filter((piece) => piece.closingId === closingId)
+  const first = own.find((piece) => !piece.hasDraft) ?? own.find((piece) => notes.some((note) => note.billId === piece.billId))
+  if (!first) return null
+  const pieces = waiting.filter((piece) => piece.billId === first.billId)
+  const ticked = pieces.filter((piece) => piece.closingId === closingId && piece.hasDraft === first.hasDraft).map((piece) => piece.id)
+  return { billId: first.billId, pieces, ticked, draftsOnly: first.hasDraft }
 }
 
 const CREDIT_QUESTION_TOLERANCE = '0.05'
@@ -43,11 +145,18 @@ export async function closedUnitsCreditQuestion(
     },
     select: {
       qty: true,
+      netForeign: true,
       creditNoteId: true,
       creditNoteByHand: true,
-      purchaseInvoice: { select: { id: true, invoiceNumber: true } },
+      purchaseInvoice: {
+        select: {
+          id: true, invoiceNumber: true, totalForeign: true, subtotalForeign: true,
+          lines: { select: { poLineId: true, totalForeign: true, taxRateValue: true, taxReverseCharge: true } },
+          supplierCreditNotes: { select: { amountForeign: true } },
+        },
+      },
       creditNote: { select: { amountForeign: true } },
-      closing: { select: { resolution: true, poLine: { select: { product: { select: { sku: true } } } } } },
+      closing: { select: { resolution: true, poLineId: true, poLine: { select: { po: { select: { status: true } }, product: { select: { sku: true } } } } } },
     },
     orderBy: [{ closing: { seq: 'asc' } }, { id: 'asc' }],
   })
@@ -64,10 +173,24 @@ export async function closedUnitsCreditQuestion(
     const bySku = new Map<string, Decimal>()
     for (const one of group) bySku.set(one.closing.poLine.product.sku, (bySku.get(one.closing.poLine.product.sku) ?? toDecimal(0)).add(toDecimal(one.qty)))
     const what = [...bySku].map(([sku, units]) => `${units.toNumber()} closed ${units.eq(1) ? 'unit' : 'units'} of ${sku}`).join(' and ')
+    // An order that cannot be reopened refuses the undo, so it is not advised.
+    const { status } = piece.closing.poLine.po
+    const canUndo = validateShortClosingUndoReopen(status).success
     if (piece.closing.resolution === 'WRITTEN_OFF') {
-      return `${bill} has ${what} written off as never arriving. If this credit note is for them, undo the closing, then close them as supplier refund.`
+      return `${bill} has ${what} written off as never arriving. ` + (canUndo
+        ? 'If this credit note is for them, undo the closing, then close them as supplier refund.'
+        : `The order is ${status}, so that closing cannot be undone. If this credit note is for them, record it, and after posting it move its value before VAT by hand: debit Stock in Transit, credit the write-off account.`)
     }
-    if (!piece.creditNote) return `${bill} is waiting for the supplier's refund of ${what}. A credit note recorded without ticking those units is not linked to them.`
+    if (!piece.creditNote) {
+      const invoice = piece.purchaseInvoice
+      const credit = invoice ? shortCreditAmount(invoice, piece.closing.poLineId, piece.netForeign, input.currency) : null
+      if (invoice && credit && credit.gross.gt(0) && credit.amount === null) {
+        return noRoomKind(credit.room) === 'covered'
+          ? `${bill}'s credit notes already cover the ${what}, so no credit note is drafted for them.`
+          : `${bill} has ${what} with no credit note: its credit notes leave only ${input.currency} ${credit.room.toFixed(2)} of the ${input.currency} ${credit.gross.toFixed(2)} they come to.`
+      }
+      return `${bill} is waiting for the supplier's refund of ${what}. A credit note recorded without ticking those units is not linked to them.`
+    }
     const draft = toDecimal(piece.creditNote.amountForeign)
     const same = draft.sub(input.amountForeign).abs().lte(CREDIT_QUESTION_TOLERANCE)
     if (piece.creditNoteByHand) {
@@ -75,7 +198,8 @@ export async function closedUnitsCreditQuestion(
         + (same ? ' Check that draft, and if it is this credit, post that one instead of recording another.' : ' If this credit note is that refund, do not record it here: post the draft, or discard it first.')
     }
     return `${bill} is waiting for the supplier's refund of ${what}: a draft credit note of ${input.currency} ${draft.toFixed(2)} already exists on it.`
-      + (same ? ' Check that draft, and if it is this credit, post that one instead of recording another.' : ' If this credit note is that refund, do not record it here: post the draft, or undo the closing first.')
+      + (same ? ' Check that draft, and if it is this credit, post that one instead of recording another.'
+        : ` If this credit note is that refund, do not record it here: post the draft${canUndo ? ', or undo the closing first' : ''}.`)
   })
   return `${[...new Set(sentences)].join(' ')} Record this one only if it is for something else.`
 }

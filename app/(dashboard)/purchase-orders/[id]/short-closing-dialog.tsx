@@ -25,6 +25,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import type { PoShortResolutionValue } from '@/lib/domain/purchasing/po-line-short-closing'
+import { shortCreditLinkStart } from '@/lib/domain/purchasing/short-closing-credit'
 import type { ShortClosingPreview } from '@/lib/domain/purchasing/po-line-short-preview'
 
 /** The line as it was shown when the dialog was opened. */
@@ -60,15 +61,18 @@ function closedText(row: PoShortClosingRow): string {
   // Units the supplier never billed are neither refunded nor written off.
   if (row.billedQty <= 0) return `${row.qty} closed: not billed`
   if (row.resolution === 'WRITTEN_OFF') return `${row.qty} closed: written off`
-  const tail = row.notDrafted.map((bill) => `no credit note drafted for bill ${bill.billNumber} (${bill.why === 'covered' ? 'its credit notes already cover it' : 'it shows no value for these units'})`)
+  const why = { covered: 'its credit notes already cover it', part_covered: 'its credit notes cover all but part of it', no_value: 'it shows no value for these units' }
+  const tail = row.notDrafted.map((bill) => `no credit note drafted for bill ${bill.billNumber} (${why[bill.why]})`)
   if (row.credit === 'draft') tail.unshift(row.noteByHand ? 'credit note entered, not posted yet' : 'waiting for credit note')
   if (row.credit === 'posted') tail.unshift('credit note posted')
   const text = `${row.qty} closed: supplier refund${tail.length ? `, ${tail.join(', ')}` : ''}`
   return row.waitingForNote ? `${text}. Waiting for a credit note` : text
 }
 
-export function ClosedUnitsNotes({ rows, canUndo, canLink, onUndo, onLink }: {
+export function ClosedUnitsNotes({ rows, waiting, notes, canUndo, canLink, onUndo, onLink }: {
   rows: PoShortClosingRow[]
+  waiting: PoShortWaitingPiece[]
+  notes: PoShortLinkableNote[]
   canUndo: boolean
   canLink: boolean
   onUndo: (row: PoShortClosingRow) => void
@@ -79,8 +83,10 @@ export function ClosedUnitsNotes({ rows, canUndo, canLink, onUndo, onLink }: {
       {rows.map((row) => (
         <p key={row.id} className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground" data-testid="po-line-closed-units">
           <span>{closedText(row)}</span>
-          {canLink && (row.waitingForNote || row.notDrafted.some((bill) => bill.why === 'covered')) && (
-            <button type="button" className="font-medium text-foreground underline underline-offset-2" onClick={() => onLink(row)}>Link or draft credit note</button>
+          {canLink && (row.waitingForNote || row.notDrafted.some((bill) => bill.why !== 'no_value') || shortCreditLinkStart(row.id, waiting, notes)) && (
+            <button type="button" className="font-medium text-foreground underline underline-offset-2" onClick={() => onLink(row)}>
+              {shortCreditLinkStart(row.id, waiting, notes)?.draftsOnly ? 'Link credit note' : 'Link or draft credit note'}
+            </button>
           )}
           {canUndo && row.canUndo && (
             <button type="button" className="font-medium text-foreground underline underline-offset-2" onClick={() => onUndo(row)}>Undo</button>
@@ -338,14 +344,15 @@ export function ShortCreditLinkDialog({ poId, row, waiting, notes, money, onCanc
   const [requestId] = useState(() => crypto.randomUUID())
   const [error, setError] = useState('')
   const [isPending, startTransition] = useTransition()
-  // This closing's units with no note, one bill at a time.
-  const first = waiting.find((piece) => piece.closingId === row.id && !piece.hasDraft)
-  const billPieces = waiting.filter((piece) => piece.billId === first?.billId)
-  const [ticked, setTicked] = useState<string[]>(() => billPieces.filter((piece) => piece.closingId === row.id && !piece.hasDraft).map((piece) => piece.id))
+  // This closing's waiting units, one bill at a time.
+  const start = shortCreditLinkStart(row.id, waiting, notes)
+  const billPieces = start?.pieces ?? []
+  const first = billPieces.find((piece) => piece.billId === start?.billId)
+  const [ticked, setTicked] = useState<string[]>(() => start?.ticked ?? [])
   const [noteId, setNoteId] = useState('')
   const billNotes = notes.filter((entered) => entered.billId === first?.billId)
-  const draftable = billPieces.filter((piece) => ticked.includes(piece.id)).every((piece) => !piece.hasDraft)
-  const ready = Boolean(first) && ticked.length > 0 && (noteId !== '' || draftable)
+  const replacesDraft = billPieces.some((piece) => ticked.includes(piece.id) && piece.hasDraft)
+  const ready = Boolean(first) && ticked.length > 0 && (noteId !== '' || !replacesDraft)
 
   function confirm() {
     if (!first || !ready) return
@@ -365,7 +372,7 @@ export function ShortCreditLinkDialog({ poId, row, waiting, notes, money, onCanc
     <Dialog open onOpenChange={() => {}}>
       <DialogContent showCloseButton={false} className="max-h-[90vh] max-w-lg overflow-y-auto sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>Link or draft credit note</DialogTitle>
+          <DialogTitle>{start?.draftsOnly ? 'Link credit note' : 'Link or draft credit note'}</DialogTitle>
         </DialogHeader>
         <div className="space-y-3 text-sm">
           {first ? (
@@ -374,12 +381,14 @@ export function ShortCreditLinkDialog({ poId, row, waiting, notes, money, onCanc
               <WaitingUnitTicks pieces={billPieces} ticked={ticked} disabled={isPending} money={money} onChange={(ids) => { setTicked(ids); setError('') }} />
               <fieldset className="space-y-1">
                 <legend className="mb-1 font-medium">Credit note</legend>
-                <NoteChoice name="short-credit-link" label="Draft a new credit note" checked={noteId === ''} disabled={isPending} onChoose={() => { setNoteId(''); setError('') }} />
+                {!start?.draftsOnly && <NoteChoice name="short-credit-link" label="Draft a new credit note" checked={noteId === ''} disabled={isPending} onChoose={() => { setNoteId(''); setError('') }} />}
                 {billNotes.map((entered) => (
                   <NoteChoice key={entered.id} name="short-credit-link" label={`${entered.label}, ${money(entered.amount)}, ${entered.status.toLowerCase()}`} checked={noteId === entered.id} disabled={isPending} onChoose={() => { setNoteId(entered.id); setError('') }} />
                 ))}
               </fieldset>
-              {!draftable && noteId === '' && <p className="text-xs text-muted-foreground">Some ticked units already have a draft. Choose a credit note, or untick them.</p>}
+              {replacesDraft && <p className="text-xs text-muted-foreground">{noteId
+                ? 'The draft credit note IMS made for the ticked units is deleted, and the chosen one takes its place.'
+                : 'Ticked units already have a draft IMS made. Choose the credit note to use instead of it: that draft is deleted.'}</p>}
               {billNotes.some((entered) => entered.id === noteId && entered.status === 'POSTED') && <p className="text-xs text-amber-700 dark:text-amber-400">That credit note is posted, so the closing cannot be undone afterwards.</p>}
             </>
           ) : (
@@ -391,7 +400,7 @@ export function ShortCreditLinkDialog({ poId, row, waiting, notes, money, onCanc
           <Button type="button" variant="outline" disabled={isPending} onClick={() => onCancel(Boolean(error))}>Cancel</Button>
           <Button type="button" disabled={!ready || isPending} onClick={confirm}>
             {isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-            {noteId ? 'Link credit note' : 'Draft credit note'}
+            {noteId || start?.draftsOnly ? 'Link credit note' : 'Draft credit note'}
           </Button>
         </DialogFooter>
       </DialogContent>

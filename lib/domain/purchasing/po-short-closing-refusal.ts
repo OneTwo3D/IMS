@@ -5,3 +5,7 @@ export class PoShortClosingRefusal extends Error {
     this.name = 'PoShortClosingRefusal'
   }
 }
+
+/** A repeat of a request whose credit note has been discarded since: it is not success, and nothing is recorded again. */
+export const DISCARDED_NOTE_REPEAT =
+  'The credit note from this request has since been discarded, so nothing was saved again. Close this and reload the page, and enter it anew if it is still needed.'

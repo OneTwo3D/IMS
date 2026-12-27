@@ -413,7 +413,7 @@ test('supplier credits entered by hand for closed missing units', { skip }, asyn
     for (const bad of [
       () => actions.linkOrDraftPoShortCredit({ requestId: randomUUID(), poId: po.id, billId, pieceIds: 'x' as any, creditNoteId: null }),
       () => actions.linkOrDraftPoShortCredit({ requestId: randomUUID(), poId: po.id, billId: { not: '' } as any, pieceIds: [piece!.id], creditNoteId: null }),
-      async () => actions.closePoShortUnits({ requestId: randomUUID(), poLineId: po.lineId, qty: 1, expectedMissing: 0, resolution: 'SUPPLIER_REFUND', linkCreditNoteIds: [{}] as any, shown: { billedQty: 0, bills: [], drafts: [], writeOff: null } }),
+      async () => actions.closePoShortUnits({ requestId: randomUUID(), poLineId: po.lineId, qty: 1, expectedMissing: 0, resolution: 'SUPPLIER_REFUND', linkCreditNoteIds: [{}] as any, shown: { billedQty: 0, bills: [], drafts: [], writeOff: null, receivesOrder: false } }),
     ]) assert.match(((await bad()) as any).error, /did not arrive complete/)
     assert.match((await record(po, billId, 1, { pieceIds: [{ a: 1 }] })).error ?? '', /did not arrive complete/)
   })

@@ -38,7 +38,7 @@ test('the order page actions for closing missing units', { skip }, async (t) => 
   const input = async (po: ShortOrder, over: Partial<Parameters<typeof actions.closePoShortUnits>[0]> = {}) => {
     const request = { requestId: randomUUID(), poLineId: po.lineId, qty: 2, expectedMissing: 2, resolution: 'WRITTEN_OFF' as const, ...over }
     const previewed = await actions.previewPoShortClosing({ poLineId: request.poLineId, qty: request.qty, resolution: request.resolution })
-    return { ...request, shown: previewed.success ? previewed.preview.shown : { billedQty: 0, bills: [], drafts: [], writeOff: null } }
+    return { ...request, shown: previewed.success ? previewed.preview.shown : { billedQty: 0, bills: [], drafts: [], writeOff: null, receivesOrder: false } }
   }
 
   await t.test('each action needs the create permission itself', async () => {

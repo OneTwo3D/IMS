@@ -9,7 +9,7 @@ import { shortClosingFixtures, type ShortOrder } from '../helpers/po-short-closi
  * no longer matches what the close would do, what a repeat answers, and requests that arrive broken. GATED on RUN_DB_RETENTION_TESTS.
  */
 const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
-const NOTHING = { billedQty: 0, bills: [], drafts: [], writeOff: null }
+const NOTHING = { billedQty: 0, bills: [], drafts: [], writeOff: null, receivesOrder: false }
 
 test('closing missing units from the order page: the edges', { skip }, async (t) => {
   const f = await shortClosingFixtures()
