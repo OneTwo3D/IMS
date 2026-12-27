@@ -348,10 +348,15 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     for (const full of [false, true]) {
       const which = full ? 'full' : 'partial'
       for (const [spec, account] of [[{ country: 'DE' }, '820'], [{ country: 'DE', items: [{ price: '200.00' }] }, '821']] as const) {
-        // A DDP duty fee bears no VAT and has no rate: its refund is refused here as on an imported order, so only the goods of a DDP order are refunded.
-        if (full && account === '821') continue
+        // A DDP duty fee bears no VAT and has no rate: a full refund of a posted DDP invoice credits it with No VAT on the fee account.
         const { order } = await ordered(spec as Spec)
         assert.equal(await db.shoppingOrderLink.count({ where: { orderId: order.id } }), 0)
+        if (full && account === '821') {
+          // The invoice as the poster leaves it: the fee line's No VAT is read from what was posted.
+          const invoiceId = `inv-${order.id}`
+          await db.accountingSyncLog.updateMany({ where: { referenceId: order.id, type: 'SALES_INVOICE' }, data: { status: 'SYNCED', externalTransactionId: invoiceId, attemptRevision: 1 } })
+          await db.salesOrder.update({ where: { id: order.id }, data: { accountingInvoiceId: invoiceId } })
+        }
         const note = await refunded(order, full)
         assert.equal(note._euVatTreatment?.document, 'credit-note', which)
         assert.deepEqual(note.lines.filter((l) => l.noTaxKind === 'eu-vat-recovery').map((l) => [l.accountCode, l.taxType]), [[account, 'NONE']], which)
