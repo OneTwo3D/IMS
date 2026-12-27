@@ -499,10 +499,10 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'lib/domain/returns/case-refund-withdraw.ts',
-    figures: ['unearnedRevenueAmount'],
+    figures: ['revenueDeferredDate', 'unearnedRevenueAmount'],
     treatment: 'not-refund-sensitive',
     reason:
-      'Publishes no figure: `unearnedRevenueAmount` is only written, raised by the amount the nightly batch had taken out of the deferral for a refund request that is now withdrawn. Nothing here nets, renders or exports revenue.',
+      'Publishes no figure: `unearnedRevenueAmount` is only written, raised by the amount the nightly batch had taken out of the deferral for a refund request that is now withdrawn, and `revenueDeferredDate` is a TIMESTAMP read only to refuse where the order would not be marked deferred. Nothing here nets, renders or exports revenue.',
   },
   {
     file: 'lib/cost-layers.ts',
