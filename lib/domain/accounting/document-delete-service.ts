@@ -28,6 +28,7 @@ import { queueAccountingSyncTxWithOutcome } from '@/lib/accounting'
 import { getXeroSettings } from '@/lib/connectors/xero/settings'
 import { newDeleteSuffixToken, releasedDocumentNumber } from '@/lib/connectors/xero/document-delete'
 import { asRoutableAccountingConnector } from '@/lib/accounting/connector-provenance'
+import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { recordTransitSubledgerMovement } from '@/lib/domain/accounting/transit-subledger-movement'
 import { DOCUMENT_DELETED_VOID_BASIS } from '@/lib/domain/accounting/accounting-event-void-basis'
@@ -552,6 +553,10 @@ export async function completeAccountingDocumentDeletion(externalDocumentId: str
       where: { id: deletion.id },
       data: { state: 'COMPLETED', completedAt: new Date(), snapshot: { ...(deletion.snapshot as Record<string, unknown>), unwound } as Prisma.InputJsonValue },
     })
+    // After the row says COMPLETED: a case reads it to see that the invoice no longer stands.
+    if (deletion.kind === 'SALES_INVOICE') {
+      await restageReturnCasesOfOrder(tx, deletion.documentId, { code: 'order_invoice_removed', now: new Date() }, { onlyIfChanged: true })
+    }
     await logActivityInTransaction(tx, {
       userId: deletion.requestedById,
       entityType: deletion.kind === 'SALES_INVOICE' ? 'SALES_ORDER' : 'PURCHASE_ORDER',

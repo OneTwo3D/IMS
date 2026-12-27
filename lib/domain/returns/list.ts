@@ -12,6 +12,7 @@ import { readOpenShopQuestions } from '@/lib/domain/sales/shop-refund-question'
 import { currencyMinorUnits, toDecimal } from '@/lib/domain/math/decimal'
 import { lineDiscountShares } from '@/lib/domain/returns/case-refund-money'
 import { caseAmountShown, lineUnitsThatCount, returnCaseMoney, type CaseAmountShown } from '@/lib/domain/returns/amounts'
+import { readCasesAwaitingCancel } from '@/lib/domain/returns/stage'
 import { dayStart, nextDayStart, todayStart } from '@/lib/domain/returns/dates'
 import { readReturnCaseLateLimits } from '@/lib/domain/returns/late-limits'
 import { readRefundGrossFromLines } from '@/lib/domain/returns/refund-gross'
@@ -80,7 +81,8 @@ const ROW_SELECT = {
   id: true, number: true, kind: true, source: true, stage: true, outcome: true, receivedAt: true, decidedAt: true, rejectedAt: true, refundDueAt: true, openQuestion: true,
   order: {
     select: {
-      id: true, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true,
+      id: true, status: true, paidAt: true, storeCreditForeign: true, payments: { where: { refundId: null }, take: 1, select: { id: true } },
+      orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true,
       totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true, taxRatePercent: true, discountTaxSplit: true, pricesIncludeVat: true,
     },
   },
@@ -127,6 +129,7 @@ export function caseWorkFacts(row: {
   stage: ReturnCaseStage; kind: ReturnCaseKind; outcome: ReturnCaseOutcome | null; receivedAt: Date; decidedAt: Date | null; refundDueAt: Date | null; openQuestion: string | null
   lines: ReadonlyArray<{ route: string | null; approvedQty: unknown; receivedQty: unknown; scrappedQty: unknown }>
   refunds: ReadonlyArray<{ paymentState: string | null; settledAt: Date | null; createdAt: Date }>
+  order?: { status: string; paidAt?: Date | null; storeCreditForeign?: unknown; payments?: readonly unknown[] }
 }): CaseWorkFacts {
   const back = row.lines.filter((line) => line.route === 'RETURN')
   const sum = (pick: (line: (typeof back)[number]) => unknown) => back.reduce((total, line) => total + Number(pick(line) ?? 0), 0)
@@ -144,6 +147,9 @@ export function caseWorkFacts(row: {
     expectedUnits: sum((line) => line.approvedQty),
     arrivedUnits: sum((line) => Number(line.receivedQty) + Number(line.scrappedQty)),
     openQuestion: row.openQuestion !== null,
+    orderCancelled: row.order?.status === 'CANCELLED',
+    // Nothing on the order says money was taken: no payment date, no payment, no store credit.
+    nothingRecordedAsPaid: row.order?.paidAt === null && row.order.payments?.length === 0 && !(Number(row.order.storeCreditForeign ?? 0) > 0),
   }
 }
 
@@ -165,6 +171,8 @@ async function toListRows(client: Prisma.TransactionClient, rows: readonly Row[]
     // soft-delete exception: a withdrawn request still keeps the question on its case.
     where: { returnCaseId: { in: rows.filter((row) => asked.has(row.order.id)).map((row) => row.id) } }, select: { returnCaseId: true },
   })).map((refund) => refund.returnCaseId))
+
+  const awaitingCancel = await readCasesAwaitingCancel(client, rows.map((row) => row.id))
 
   const grossOfRefund = await readRefundGrossFromLines(client, rows.flatMap((row) => row.refunds.map((refund) => refund.id)))
 
@@ -200,7 +208,7 @@ async function toListRows(client: Prisma.TransactionClient, rows: readonly Row[]
       customerId: row.order.customerId,
       customerName: row.order.customerName,
       items: named.length === 0 ? '' : `${named.slice(0, 2).join(', ')}${named.length > 2 ? ` +${named.length - 2} more` : ''}${back}`,
-      nextStep: returnCaseNextStep({ ...facts, shopQuestion: everAsked.has(row.id) }),
+      nextStep: returnCaseNextStep({ ...facts, shopQuestion: everAsked.has(row.id), cancelCloses: awaitingCancel.has(row.id) }),
       amount: shown.amount?.toFixed(2) ?? null,
       amountKind: shown.kind,
       currency: row.order.currency,

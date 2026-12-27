@@ -449,7 +449,7 @@ test('return cases', { skip: process.env.RUN_DB_CONCURRENCY_TESTS !== '1' }, asy
       const cancelled = await order('cancelled', [{ productId: widget, qty: 1 }])
       const onCancelled = await open(cancelled.id, [{ salesOrderLineId: cancelled.lineIds[0]!, qty: 1 }])
       await db.salesOrder.update({ where: { id: cancelled.id }, data: { status: 'CANCELLED' } })
-      assert.equal((await approve(onCancelled.id)).stage, 'REFUND_DUE')
+      assert.equal((await approve(onCancelled.id)).stage, 'CLOSED') // (never paid and never invoiced: nothing is owed)
 
       // A shipment row written beside the dispatch path reaches no case: the dispatch path's own tests are in return-case-stop.
       const late = await order('late-ship', [{ productId: widget, qty: 1 }])

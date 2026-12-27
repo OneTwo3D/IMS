@@ -23,9 +23,10 @@ import { coverRows, orderRoom } from '@/lib/domain/returns/case-cover'
 import { ReturnCaseError } from '@/lib/domain/returns/errors'
 import { overpaidWithVat, readProposalGross } from '@/lib/domain/returns/proposal-gross'
 import { autoConfirmStoppedInTx } from '@/lib/domain/returns/return-stop'
-import { neverShippingLineIds, payableQty, restageReturnCase, stageFactsOf, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
+import { factsLineIds, neverShippingLineIds, payableQty, restageReturnCase, stageFactsOf, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
+import { giftCardDiscountRefusal } from '@/lib/domain/sales/gift-card-refund-rules'
 import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { refundLimits } from '@/lib/domain/sales/refund-limits'
 import { manualRefundStatusRefusal } from '@/lib/domain/sales/refund-status-rule'
@@ -130,7 +131,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
     },
   })
   // The refund writer refuses a cancelled order, from a case and from the order page alike.
-  if (order.status === 'CANCELLED') refuse(withLedgerCheck('The order is cancelled, so IMS cannot refund it from this case. If its invoice is already in the accounting system, credit it there by hand; the task on the order says how.'))
+  if (order.status === 'CANCELLED') refuse(withLedgerCheck('This order is cancelled, so IMS cannot make a refund for it. Pay the customer back and correct it in the accounting system by hand, then note it here.'))
   const fx = number(order.fxRateToBase) || 1
   const minorUnits = currencyMinorUnits(order.currency)
   // A share of a base figure is rounded as the base currency is: rounded as a yen order is, 0.21 GBP would be nothing.
@@ -204,7 +205,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
     return round(stated, 4)
   }
 
-  const facts = stageFactsOf(found, neverShips)
+  const facts = stageFactsOf(found, await neverShippingLineIds(client, factsLineIds([found])))
   let goodsOutstanding = false
   for (const [index, line] of found.lines.entries()) {
     const fact = facts.lines[index]!
@@ -542,6 +543,11 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       else if (toSend - stopped > 1e-9) warning ??= OTHER_CASE_NOT_STOPPED
     }
   }
+  // The writer's own rule for a gift card on a discounted order, said here so the request stops before anything is confirmed.
+  warning = giftCardDiscountRefusal({
+    reversalParts: discountParts.length, refundedNetByLine: netOf((row) => row.amountForeign), lines: order.lines,
+    giftCardLineIds: postedInvoiceCodes?.giftCardLineIds, alreadyRefunded: order.refunds.some((made) => made.lines.some((line) => line.salesOrderLineId)),
+  }) ?? warning
   return { orderId: found.orderId, currency: order.currency, rows: kept, discountForeign, discountParts, ...(discountMoved ? { discountMoved } : {}), ...(reduced ? { reduced: true as const } : {}), ...(goodwillReduced ? { goodwillReduced: true as const } : {}), totalForeign, totalBase, ...(warning ? { warning } : {}) }
 }
 

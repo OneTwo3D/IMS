@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 
-import { assertFinished, mockRequestEnvironment, withCaseRefunds, RUN, type CaseRefundWorld, type OrderMoney } from './return-case-refund-fixtures'
+import { assertFinished, mockRequestEnvironment, withCaseRefunds, withScheme, RUN, type CaseRefundWorld, type OrderMoney } from './return-case-refund-fixtures'
 
 mockRequestEnvironment()
 const skip = !RUN
@@ -650,43 +650,9 @@ test('a yen order at a real rate is asked about and linked like any other', { sk
   }))
 })
 
-/** A one-stop-shop order as the accounts are set up for it: the scheme's accounts, and the tax list the posting type is checked against. */
-async function withScheme(w: CaseRefundWorld, body: () => Promise<void>) {
-  const settings = { xero_sync_sales_invoice: 'draft', xero_eu_vat_ioss_account: '821', xero_eu_vat_ddp_account: '232', xero_eu_fee_account: '232', xero_rounding_difference_account: '860' }
-  const before = new Map((await w.db.setting.findMany({ where: { key: { in: Object.keys(settings) } } })).map((row) => [row.key, row.value]))
-  for (const [key, value] of Object.entries(settings)) await w.db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
-  const { replaceXeroTaxRateList } = await import('@/lib/connectors/xero/tax-rate-store')
-  const { TAX_RATE_DRIFT_LAST_CHECKED_SETTING } = await import('@/lib/connectors/xero/tax-rate-drift-sweeper')
-  const now = new Date()
-  await w.db.accountingToken.deleteMany({ where: { connector: 'xero' } })
-  await w.db.accountingToken.create({ data: { connector: 'xero', accessToken: 'test', expiresAt: new Date(now.getTime() + 3_600_000), tenantId: 'tenant-shop-question' } })
-  await w.db.$transaction(async (tx) => {
-    await replaceXeroTaxRateList(tx, {
-      tenantId: 'tenant-shop-question', fetchedAt: now,
-      rows: [{ taxType: 'TAX131', name: 'TAX131', status: 'ACTIVE', reportTaxType: null, effectiveRate: '0.000000', displayTaxRate: '0.000000', components: [], canApply: { assets: false, equity: false, expenses: false, liabilities: false, revenue: true } }],
-    })
-    await tx.setting.upsert({ where: { key: TAX_RATE_DRIFT_LAST_CHECKED_SETTING }, create: { key: TAX_RATE_DRIFT_LAST_CHECKED_SETTING, value: now.toISOString() }, update: { value: now.toISOString() } })
-  })
-  await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { euVatRegime: 'IOSS', euVatLineAccount: '2200', euVatRegimeStampedAt: now, euVatRegimeBasis: { scheme: { schemePostingTaxType: 'TAX131' } } } })
-  try {
-    await body()
-  } finally {
-    await w.db.accountingToken.deleteMany({ where: { connector: 'xero' } })
-    // Other tests need an empty Xero tax list, in whatever order the files run.
-    await w.db.xeroTaxRate.deleteMany({ where: { tenantId: 'tenant-shop-question' } })
-    await w.db.xeroTaxRateList.deleteMany({ where: { tenantId: 'tenant-shop-question' } })
-    await w.db.setting.deleteMany({ where: { key: TAX_RATE_DRIFT_LAST_CHECKED_SETTING } })
-    for (const key of Object.keys(settings)) {
-      const previous = before.get(key)
-      if (previous === undefined) await w.db.setting.deleteMany({ where: { key } })
-      else await w.db.setting.update({ where: { key }, data: { value: previous } })
-    }
-  }
-}
-
 test('one-stop-shop: another amount is refused with the figure to type, and withdraw, request it and Retry links it', { skip }, async () => {
   for (const pay of [10, 30]) {
-    await withCaseRefunds({ ...one, vat: 0.21, currency: 'EUR', fx: 1.25 }, (w) => withShop(w, (shop) => withScheme(w, async () => {
+    await withCaseRefunds({ ...one, vat: 0.21, currency: 'EUR', fx: 1.25 }, (w) => withShop(w, (shop) => withScheme(w, 'IOSS', async () => {
       await w.batch()
       const { caseId, refundId } = await requested(w)
       assert.notEqual((await refundRow(w, refundId)).schemeTreatedAt, null)

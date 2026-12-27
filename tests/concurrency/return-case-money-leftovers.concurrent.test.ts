@@ -334,6 +334,6 @@ test('a case on a cancelled order says IMS cannot refund it from the case', { sk
     await w.batch()
     const id = await w.open('CANCEL', 2)
     await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { status: 'CANCELLED' } })
-    await assert.rejects(() => w.request(id), /The order is cancelled, so IMS cannot refund it from this case\. If its invoice is already in the accounting system, credit it there by hand; the task on the order says how\./)
+    await assert.rejects(() => w.request(id), /This order is cancelled, so IMS cannot make a refund for it\. Pay the customer back and correct it in the accounting system by hand, then note it here\./)
   })
 })
