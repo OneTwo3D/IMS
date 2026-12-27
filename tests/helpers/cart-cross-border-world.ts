@@ -161,8 +161,9 @@ export async function crossBorderShop(fx: Partial<Record<keyof typeof FX, string
 
   type Sold = Awaited<ReturnType<typeof sold>>
   /** The quote's `grandTotal`, to the penny, in the order, its receipt and its queued invoice. */
-  function totalsAgree({ quoted, order, document, checkout }: Sold) {
+  function totalsAgree({ quoted, order, payload, document, checkout }: Sold) {
     const total = quoted.totals.grandTotal
+    assert.deepEqual([order.ledgerTotalPinned, payload.orderTotal, payload.orderTotalRequired], [true, Number(total), true])
     assert.deepEqual(
       [order.totalForeign.toFixed(2), order.taxForeign.toFixed(2), checkout.amountDue.toFixed(2), order.payments.map((payment) => payment.amount.toFixed(2)), document.total],
       [total, quoted.totals.taxTotal, total, [total], total],

@@ -33,6 +33,9 @@ test('the order and invoice of a webshop checkout with a coupon are those of an 
   const { completeCheckout } = await import('@/lib/domain/cart/checkout/complete')
   const { importWcOrder } = await import('@/lib/connectors/woocommerce/sync/order-import')
   const { queueSalesInvoiceForOrder } = await import('@/lib/domain/sales/sales-invoice-queue')
+  const { buildSalesInvoicePayload } = await import('@/lib/connectors/xero/invoices')
+  const { predictXeroDocumentTotal } = await import('@/lib/connectors/xero/write-path')
+  const { loadStoredXeroRateOf } = await import('@/lib/connectors/xero/tax-rate-lookup')
   const before = await db.setting.findMany({ where: { key: { in: SHAPE_SETTINGS } } })
   const imported: string[] = []
   t.after(async () => {
@@ -213,6 +216,71 @@ test('the order and invoice of a webshop checkout with a coupon are those of an 
       assert.equal((await invoiceColumns(webshop))[1], false, percent)
       const lines = await db.salesOrderLine.findMany({ where: { orderId: webshop } })
       assert.deepEqual(lines.map((l) => l.warrantyReplacement), [percent === '100'])
+    }
+  })
+
+  /** What Xero would total the queued invoice as: the builder's document (the rounding line with it), each line's tax rounded on its own. */
+  async function xeroTotal(payload: unknown) {
+    const rates = await loadStoredXeroRateOf()
+    assert.ok(rates.ok, JSON.stringify(rates))
+    const sent = buildSalesInvoicePayload(payload as never, 'AUTHORISED', 'contact', new Set(), 'GBP', '860', rates.rateOf) as { LineItems: Array<{ Description: string; Quantity: number; UnitAmount: number; DiscountAmount?: number; TaxType: string }>; LineAmountTypes: string }
+    const total = predictXeroDocumentTotal(sent.LineItems.map((l) => ({ quantity: l.Quantity, unitAmount: l.UnitAmount, discountAmount: l.DiscountAmount, taxType: l.TaxType })), sent.LineAmountTypes === 'Inclusive', rates.rateOf)
+    assert.ok(total.ok, JSON.stringify(total))
+    return { total: total.total.toFixed(2), rounding: sent.LineItems.filter((l) => l.Description === 'Rounding adjustment').map((l) => l.UnitAmount) }
+  }
+  type Pinned = Payload & { orderTotal?: number; orderTotalRequired?: boolean }
+  const queuedInvoice = async (orderId: string) => (await invoices(orderId))[0] as Pinned
+
+  await t.test('two lines of 0.03 with 20% VAT: paid 0.07, and the invoice totals 0.07 whatever the rounding setting says', async () => {
+    await db.taxRate.update({ where: { id: shop.made.rates[0]! }, data: { accountingTaxType: 'OUTPUT2' } })
+    assert.equal(await db.setting.findUnique({ where: { key: 'xero_round_to_order_total_enabled' } }), null)
+    const [a, b] = [await item('0.03', 0), await item('0.03', 0)]
+    const c = await paid({ products: [{ ...a, quantity: 1, virtual: true }, { ...b, quantity: 1, virtual: true }] }, { paidAt: PAID_AT })
+    const result = await completeCheckout(c.id, COMPLETED_AT, { provider: null })
+    assert.ok(result.ok, JSON.stringify(result))
+    const order = await db.salesOrder.findUniqueOrThrow({ where: { id: result.orderId } })
+    assert.deepEqual([order.totalForeign.toFixed(2), order.taxForeign.toFixed(2), order.ledgerTotalPinned], ['0.07', '0.01', true])
+    const payload = await queuedInvoice(order.id)
+    assert.deepEqual([payload.orderTotal, payload.orderTotalRequired], [0.07, true])
+    assert.deepEqual(await xeroTotal(payload), { total: '0.07', rounding: [-0.01] })
+  })
+
+  await t.test('an ordinary UK order is pinned too and needs no rounding line', async () => {
+    await db.taxRate.update({ where: { id: shop.made.rates[0]! }, data: { accountingTaxType: 'OUTPUT2' } })
+    const p = await item('10.00')
+    const c = await paid({ products: [{ ...p, quantity: 1 }] }, { paidAt: PAID_AT })
+    const result = await completeCheckout(c.id, COMPLETED_AT, { provider: null })
+    assert.ok(result.ok, JSON.stringify(result))
+    const order = await db.salesOrder.findUniqueOrThrow({ where: { id: result.orderId } })
+    const payload = await queuedInvoice(order.id)
+    assert.deepEqual([order.ledgerTotalPinned, payload.orderTotal, payload.orderTotalRequired], [true, Number(order.totalForeign), true])
+    assert.deepEqual(await xeroTotal(payload), { total: order.totalForeign.toFixed(2), rounding: [] })
+  })
+
+  await t.test('an order with store credit: the invoice is held to the full goods value, pinned or not', async () => {
+    await db.taxRate.update({ where: { id: shop.made.rates[0]! }, data: { accountingTaxType: 'OUTPUT2' } })
+    const p = await item('50.00')
+    const c = await paid({ products: [{ ...p, quantity: 1 }] }, { paidAt: PAID_AT })
+    const result = await completeCheckout(c.id, COMPLETED_AT, { provider: null })
+    assert.ok(result.ok, JSON.stringify(result))
+    const order = await db.salesOrder.findUniqueOrThrow({ where: { id: result.orderId } })
+    const full = Number(order.totalForeign)
+    // As an order with 10.00 of store credit on it is stored (checkout refuses credit today).
+    await db.salesOrder.update({ where: { id: order.id }, data: { totalForeign: order.totalForeign.minus(10), storeCreditForeign: 10 } })
+    const again = async () => {
+      await db.accountingSyncLog.deleteMany({ where: { referenceId: order.id, type: 'SALES_INVOICE' } })
+      await queueSalesInvoiceForOrder(order.id)
+      return queuedInvoice(order.id)
+    }
+    const pinned = await again()
+    assert.deepEqual([pinned.orderTotal, pinned.orderTotalRequired], [full, true])
+    await db.salesOrder.update({ where: { id: order.id }, data: { ledgerTotalPinned: false } })
+    await db.setting.create({ data: { key: 'xero_round_to_order_total_enabled', value: 'true' } })
+    try {
+      const unpinned = await again()
+      assert.deepEqual([unpinned.orderTotal, unpinned.orderTotalRequired], [full, undefined])
+    } finally {
+      await db.setting.deleteMany({ where: { key: 'xero_round_to_order_total_enabled' } })
     }
   })
 })

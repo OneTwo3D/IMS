@@ -129,17 +129,18 @@ async function recordStartRefusal(quote: CompleteQuote, code: string, reason: st
 }
 
 /**
- * What the order's invoice will need to be treated, asked before anything is paid: the accounts and, for a scheme, the posting type, by the same check the
- * invoice itself is held to. Nothing is read for a basket whose invoice is not treated, and nothing is asked where no sales invoice would be queued.
+ * What the order's invoice will need, asked before anything is paid, by the same check the invoice itself is held to: the rounding account, which every order
+ * needs because its invoice has to total what was paid, and for a treated invoice the other accounts and, for a scheme, the posting type. Nothing is asked
+ * where no sales invoice would be queued, and a plain sale asks for nothing on a connector other than Xero, whose setting the rounding account is.
  */
 async function invoiceSetup(priced: CompleteQuote, decision: Extract<EuVatRegimeDecision, { kind: 'SCHEME' | 'SKIP' }>, settings: Awaited<ReturnType<typeof getAccountingSettings>>) {
   const scheme = decision.kind === 'SCHEME' ? decision.regime : null
   const retyped = scheme !== null || (decision.kind === 'SKIP' && decision.vatExemptB2b)
   const markedFees = priced.fees.length > 0
-  if (!retyped && !markedFees) return null
   if (!settings.syncEnabled || !settings.connector || !(await isAccountingSyncTypeEnabledFor(settings.connector, 'SALES_INVOICE'))) return null
+  if (!retyped && !markedFees && settings.connector !== 'xero') return null
   return treatmentSetupProblem({
-    connector: settings.connector, scheme, markedFees, taxedFee: scheme === null && priced.fees.some((fee) => !requireDecimal(fee.tax!).isZero()), rounding: retyped,
+    connector: settings.connector, scheme, markedFees, taxedFee: scheme === null && priced.fees.some((fee) => !requireDecimal(fee.tax!).isZero()), rounding: true,
     accounts: { ioss: settings.euVatIossAccount || null, ddp: settings.euVatDdpAccount || null, fee: settings.euFeeAccount || null, rounding: settings.roundingDifferenceAccount || null },
     postingTypeProblem: decision.kind === 'SCHEME' ? await storedSchemePostingTypeProblem(decision.schemePostingTaxType, new Date()) : null,
   })

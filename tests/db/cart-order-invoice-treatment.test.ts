@@ -110,6 +110,7 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     assert.equal(await euSchemePostingRefusal(payload), null)
     assert.deepEqual(await finalSchemeAndPolicyCheck(payload, 'create')({ method: 'PUT', path: 'Invoices' } as never), { ok: true })
     assert.deepEqual(await db.$transaction((tx) => retiredTaxCodesInPayload(tx, { type: 'SALES_INVOICE', payload })), [])
+    assert.equal(payload.orderTotalRequired, true, 'held to what was paid')
     const sent = buildSalesInvoicePayload(payload as never, 'AUTHORISED', 'contact', new Set(), 'GBP', '860', () => 0) as { LineItems: Array<{ Description: string }> }
     assert.ok(sent.LineItems.filter((l) => l.Description === 'Rounding adjustment').length <= 1, 'one rounding line at most')
   }
@@ -272,6 +273,8 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
   await t.test('the start refuses what the invoice would refuse, before anything is paid', async () => {
     const cases: Array<[string, Spec, () => Promise<() => Promise<unknown>>, string]> = [
       ['DDP without the fee account', { country: 'DE', items: [{ price: '200.00' }] }, without('xero_eu_fee_account'), 'invoice_setup_fee'],
+      // Every order a checkout makes is held to what was paid, so a plain sale asks for the rounding account too.
+      ['a domestic sale without the rounding account', { country: 'GB' }, without('xero_rounding_difference_account'), 'invoice_setup_rounding'],
       ['IOSS without the rounding account', { country: 'DE' }, without('xero_rounding_difference_account'), 'invoice_setup_rounding'],
       ['a business sale without the rounding account', { country: 'DE', ...business('DE123456789') }, without('xero_rounding_difference_account'), 'invoice_setup_rounding'],
       ['IOSS without its VAT account', { country: 'DE' }, without('xero_eu_vat_ioss_account'), 'invoice_setup_ioss'],
@@ -289,10 +292,8 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
   })
 
   await t.test('a domestic basket, and any basket while no sales invoice is queued, starts without them', async () => {
-    for (const [spec, key] of [[{ country: 'GB' }, 'xero_eu_fee_account'], [{ country: 'GB' }, 'xero_rounding_difference_account']] as const) {
-      const out = await startedWithout(spec, without(key))
-      assert.ok(out.started.ok, JSON.stringify(out.started))
-    }
+    const plain = await startedWithout({ country: 'GB' }, without('xero_eu_fee_account'))
+    assert.ok(plain.started.ok, JSON.stringify(plain.started))
     const off = await startedWithout({ country: 'DE' }, async () => {
       const restoreRounding = await without('xero_rounding_difference_account')()
       await db.setting.update({ where: { key: 'xero_sync_sales_invoice' }, data: { value: 'off' } })

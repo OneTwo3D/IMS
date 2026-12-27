@@ -16,6 +16,7 @@ export { checkoutParties, toPennies }
  *
  * AMOUNTS. `totalForeign` is what was charged after store credit (`amountDue`); the lines, the shipping and `taxForeign` stay at full value. The
  * header figures are the quote's and are never added up again from the lines, so goods, shipping, fees and tax may add up to a penny more or less.
+ * The order is PINNED (`ledgerTotalPinned`): its invoice carries its total and a rounding line where the ledger's per-line VAT comes out otherwise.
  */
 
 const RATE_SCALE = 6 // unit prices
@@ -132,6 +133,8 @@ export function orderWriteFromQuote(args: {
     lines: [...goods, ...fees],
     data: {
       status: paidAt ? 'PROCESSING' : 'PENDING_PAYMENT',
+      // What was paid is what the invoice totals: VAT is rounded once on the order and once a line in the ledger, and no setting may decide whether that penny is made good.
+      ledgerTotalPinned: true,
       currency: quote.currency,
       fxRateToBase: rate.toFixed(),
       customerName: parties.customerName,

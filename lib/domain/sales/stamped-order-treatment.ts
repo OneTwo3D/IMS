@@ -116,7 +116,7 @@ export type TreatmentNeed = {
   markedFees: boolean
   /** One of those lines carries VAT: outside a scheme there is no treatment for it. */
   taxedFee: boolean
-  /** A rounding account is asked for: known only once the document is built, so a checkout asks for it beforehand where the lines are re-typed. */
+  /** A rounding account is asked for. Whether a line is needed is known only once the document is built, so a checkout asks for the account beforehand, for every order. */
   rounding: boolean
   accounts: EuVatTreatmentAccounts
   /** Why the scheme's posting type cannot be relied on (`storedSchemePostingTypeProblem`), or null. */

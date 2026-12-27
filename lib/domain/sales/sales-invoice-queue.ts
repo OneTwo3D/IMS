@@ -304,6 +304,8 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
           })),
         })
   }
+  // WHAT THE DOCUMENT MUST TOTAL. It states the full goods value: store credit used on the order is settled against it, not taken off it, and `totalForeign` is what is left after it.
+  const documentTotal = toDecimal(so.totalForeign).add(toDecimal(so.storeCreditForeign ?? 0))
   const payload = {
     ...(couponShaped ? { [COUPON_DISCOUNT_PAYLOAD_KEY]: true as const } : {}),
     invoiceNumber: accountingInvoiceNumber,
@@ -371,8 +373,8 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
     // document totals what the order totals. Not part of the posting key (lib/accounting/payload-key.ts).
     // An order accepted on the rounding allowance carries the figure whatever the setting says, and the connector refuses the document if it cannot meet it.
     ...(so.ledgerTotalPinned
-      ? { orderTotal: toDecimal(so.totalForeign).add(toDecimal(so.storeCreditForeign ?? 0)).toNumber(), orderTotalRequired: true as const }
-      : roundToOrderTotal ? { orderTotal: Number(so.totalForeign) } : {}),
+      ? { orderTotal: documentTotal.toNumber(), orderTotalRequired: true as const }
+      : roundToOrderTotal ? { orderTotal: documentTotal.toNumber() } : {}),
   }
 
   // AN UPDATE OF AN IMPORTED ORDER'S INVOICE KEEPS ITS EU VAT TREATMENT (lib/domain/sales/imported-order-invoice-treatment.ts). A refusal is thrown below, only where the update really is queued.
@@ -409,7 +411,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
     discountParts: connectorEmitsDiscount(payload) ? payload.discountParts?.map((part) => ({ amount: part.amount, rate: rateOfSentCode(part.taxType) })) : undefined,
     shippingAmount: connectorEmitsShipping(payload) ? payload.shippingAmount : undefined,
     discountAmount: connectorEmitsDiscount(payload) ? payload.discountAmount : undefined,
-  }, Number(so.totalForeign))
+  }, documentTotal.toNumber())
   if (reconciliation) throw new SalesInvoiceDoesNotReconcileError(reconciliation, so.currency)
   if (options?.checkOnly) return
 
@@ -434,8 +436,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
       payload: payload as unknown as TreatablePayload,
       connector: settings.connector,
       accounts: { ioss: settings.euVatIossAccount ?? null, ddp: settings.euVatDdpAccount ?? null, fee: settings.euFeeAccount ?? null, rounding: settings.roundingDifferenceAccount ?? null },
-      // The document states the full goods value: store credit used on the order is settled against it, not taken off it.
-      orderTotal: toDecimal(so.totalForeign).add(toDecimal(so.storeCreditForeign ?? 0)).toString(),
+      orderTotal: documentTotal.toString(),
       headerRateId: orderDefaultRate?.id ?? null,
       orderRatePercent: so.taxRatePercent === null ? null : String(so.taxRatePercent),
       schemePostingTypeProblem: postingType ? await storedSchemePostingTypeProblem(postingType, new Date(), reader) : null,
