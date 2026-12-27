@@ -25,7 +25,6 @@ import { autoConfirmStoppedInTx } from '@/lib/domain/returns/return-stop'
 import { neverShippingLineIds, payableQty, restageReturnCase, stageFactsOf, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
 import { readReturnCasesEnabled } from '@/lib/domain/returns/switch'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
-import { giftCardDiscountRefusal } from '@/lib/domain/sales/gift-card-refund-rules'
 import { readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { refundLimits } from '@/lib/domain/sales/refund-limits'
 import { manualRefundStatusRefusal } from '@/lib/domain/sales/refund-status-rule'
@@ -291,8 +290,10 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
 
   const refundedNetByLine = new Map<string, number>()
   for (const row of kept) if (row.discountable && row.salesOrderLineId) refundedNetByLine.set(row.salesOrderLineId, (refundedNetByLine.get(row.salesOrderLineId) ?? 0) + row.amountForeign)
-  const postedInvoiceCodes = await readPostedInvoiceTaxCodes(client as never, found.orderId, order.accountingInvoiceId)
-  const reversal = await orderDiscountReversalParts(client, { orderId: found.orderId, order, fxRate: fx, refundedNetByLine, postedInvoiceCodes })
+  const reversal = await orderDiscountReversalParts(client, {
+    orderId: found.orderId, order, fxRate: fx, refundedNetByLine,
+    postedInvoiceCodes: await readPostedInvoiceTaxCodes(client as never, found.orderId, order.accountingInvoiceId),
+  })
   if ('error' in reversal) refuse(reversal.error)
   const discountForeign = round(reversal.parts.reduce((sum, part) => sum + part.foreign, 0), 4)
   const discountBase = reversal.parts.reduce((sum, part) => sum + part.base, 0)
@@ -339,8 +340,6 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
       else if (toSend - stopped > 1e-9) warning ??= OTHER_CASE_NOT_STOPPED
     }
   }
-  // The writer's own rule for a gift card on a discounted order, said here so the request stops before anything is confirmed.
-  warning = giftCardDiscountRefusal({ reversalParts: reversal.parts.length, refundedNetByLine, lines: order.lines, giftCardLineIds: postedInvoiceCodes?.giftCardLineIds, alreadyRefunded: order.refunds.some((made) => made.lines.some((line) => line.salesOrderLineId)) }) ?? warning
   return { orderId: found.orderId, currency: order.currency, rows: kept, discountForeign, discountParts: reversal.parts, totalForeign, totalBase, ...(warning ? { warning } : {}) }
 }
 
