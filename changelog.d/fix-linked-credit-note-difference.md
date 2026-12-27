@@ -1,0 +1,3 @@
+### Linked posted credit notes: warn from the real difference (purchasing)
+- Linking an already posted supplier credit note to units closed as missing now warns from what the note really posted: the net and VAT its lines should have (in the note's currency), how far Stock in Transit is out and any price difference to journal. Nothing is said when neither the VAT nor the price is out. Bills mixing reverse-charge and VAT-charging lines used to give no warning, and per-event exchange rates a wrong figure.
+- With credit note posting off, a credit on a fully reverse-charge bill no longer shows a false GR/IR price variance.

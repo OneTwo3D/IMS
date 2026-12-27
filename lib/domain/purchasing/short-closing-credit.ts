@@ -144,6 +144,15 @@ export function shortCreditNetBase(
   return unitsNetBase(bill, pieces, grossAmount, currency)
 }
 
+/**
+ * True when the units' own VAT cannot be told from what their bill lines store, on a bill where the average would be wrong for them
+ * (`shortCreditNetBase`).
+ */
+export function shortCreditVatUnknown(bill: Pick<ShortCreditBill, 'lines'>, pieces: ReadonlyArray<{ poLineId: string }>): boolean {
+  if (!bill.lines.some((line) => line.taxReverseCharge === true) && chargedRates(bill).size === 0) return false
+  return pieces.some((piece) => bill.lines.some((line) => line.poLineId === piece.poLineId && chargedRate(line) === null))
+}
+
 const CREDIT_QUESTION_TOLERANCE = '0.05'
 
 /** What says whether a closing can be undone, as `undoPoLineShortClosingInTx` asks it. */
