@@ -18,7 +18,7 @@ import { getClientIp } from '@/lib/request-ip'
 /** A sender's limit. */
 const NOTIFICATIONS_PER_MINUTE = 120
 
-const answer = (status: 200 | 400 | 404 | 429 | 500, headers: Record<string, string> = {}) =>
+const answer = (status: 200 | 400 | 404 | 429 | 500 | 503, headers: Record<string, string> = {}) =>
   new Response('done', { status, headers: { 'Cache-Control': 'no-store', 'Content-Type': 'text/plain; charset=utf-8', ...headers } })
 
 export type DummyNotificationDependencies = {

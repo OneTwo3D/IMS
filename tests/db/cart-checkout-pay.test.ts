@@ -55,8 +55,14 @@ test('paying a checkout', { skip }, async (t) => {
   const bytes = (body: object) => Buffer.from(JSON.stringify(body))
   const refusal = (result: Awaited<ReturnType<typeof pay>> | Awaited<ReturnType<typeof resume>>) => (result.ok ? result : [result.code, result.details])
   const provided = (state: PaymentState = 'authorised') => fakePaymentProvider(state)
-  const notify = (provider: PaymentProvider, id: string, state: PaymentState, over: object = {}) =>
-    applyPaymentNotification(provider, fakeNotification({ reference: `fake_${id}`, state, amount: TOTAL, currency: 'GBP', ...over }), new Date())
+  /** A notification alone: what the provider answers when asked is left as it is. */
+  const send = (provider: PaymentProvider, id: string, state: PaymentState, over: object = {}, providerTimeoutMs?: number) =>
+    applyPaymentNotification(provider, fakeNotification({ reference: `fake_${id}`, state, amount: TOTAL, currency: 'GBP', ...over }), new Date(), { providerTimeoutMs })
+  /** A notification of a provider that also answers that state when asked. */
+  const notify = (provider: PaymentProvider, id: string, state: PaymentState, over: object = {}) => {
+    ;(provider as ReturnType<typeof fakePaymentProvider>).set(`fake_${id}`, state, over)
+    return send(provider, id, state, over)
+  }
   const fakeNotification = (body: object, signature = 'good') => ({ headers: new Headers({ 'x-fake-signature': signature }), rawBody: bytes(body) })
   const flags = async (id: string) => {
     const r = await row(id)
@@ -265,6 +271,129 @@ test('paying a checkout', { skip }, async (t) => {
     assert.deepEqual([once.status, once.paidAt !== null], ['PAID', true])
     assert.deepEqual(await notify(c.provider, c.id, 'authorised', { amount: '37.690' }), { status: 200 })
     assert.deepEqual(await row(c.id), once)
+  })
+
+  /** A checkout that is paid, at the provider too. */
+  async function paidAtProvider() {
+    const c = await pending()
+    assert.deepEqual(await notify(c.provider, c.id, 'authorised'), { status: 200 })
+    c.provider.asked.length = 0
+    return c
+  }
+  /** A checkout whose payment failed, with nothing asked since. */
+  async function endedCheckout() {
+    const c = await failed()
+    c.provider.asked.length = 0
+    return c
+  }
+  /** What the provider answers when asked: a state, a throw, or nothing in time. */
+  const answers = (provider: ReturnType<typeof fakePaymentProvider>, id: string, said: PaymentState | 'throws' | 'silent') => {
+    provider.failing = said === 'throws' ? new Error('down') : null
+    if (said === 'silent') provider.status = () => new Promise<never>(() => {})
+    else if (said !== 'throws') provider.set(`fake_${id}`, said)
+  }
+  const reported = async (id: string) => db.activityLog.count({ where: { action: 'cart_payment_reported', entityId: id } })
+
+  await t.test('a late authorised of an ended checkout is asked about, outside any transaction: failed leaves it ended', async () => {
+    const c = await endedCheckout()
+    const before = await row(c.id)
+    answers(c.provider, c.id, 'failed')
+    const status = c.provider.status
+    c.provider.status = async (reference) => {
+      // Nobody holds the checkout's row while the provider is asked.
+      await db.$transaction((tx) => tx.$queryRaw`SELECT "id" FROM "cart_checkouts" WHERE "id" = ${c.id} FOR UPDATE NOWAIT`)
+      return status(reference)
+    }
+    assert.deepEqual(await send(c.provider, c.id, 'authorised'), { status: 200 })
+    assert.deepEqual(c.provider.asked, [`fake_${c.id}`])
+    assert.deepEqual(await row(c.id), before)
+  })
+
+  await t.test('a late authorised that the provider confirms is PAID, and its repeat asks nobody', async () => {
+    const c = await endedCheckout()
+    answers(c.provider, c.id, 'authorised')
+    assert.deepEqual(await send(c.provider, c.id, 'authorised'), { status: 200 })
+    assert.deepEqual(await flags(c.id), ['PAID', null, false])
+    const once = await row(c.id)
+    assert.deepEqual(await send(c.provider, c.id, 'authorised'), { status: 200 })
+    assert.deepEqual([await row(c.id), c.provider.asked.length], [once, 1])
+  })
+
+  await t.test('a late authorised that the provider does not confirm is flagged payment_unclear, once however often it comes', async () => {
+    for (const said of ['throws', 'silent', 'pending'] as const) {
+      const c = await endedCheckout()
+      answers(c.provider, c.id, said)
+      assert.deepEqual(await send(c.provider, c.id, 'authorised', {}, 50), { status: 200 }, said)
+      assert.deepEqual(await flags(c.id), ['FAILED', 'payment_unclear', true], said)
+      const flagged = await row(c.id)
+      assert.equal(flagged.paidAt, null, said)
+      assert.deepEqual(await send(c.provider, c.id, 'authorised', {}, 50), { status: 200 }, said)
+      assert.deepEqual([await row(c.id), await reported(c.id)], [flagged, 1], said)
+    }
+  })
+
+  await t.test('failed for a paid checkout is asked about: authorised does not flag it, failed is payment_reversed', async () => {
+    const c = await paidAtProvider()
+    const before = await row(c.id)
+    answers(c.provider, c.id, 'authorised')
+    assert.deepEqual(await send(c.provider, c.id, 'failed'), { status: 200 })
+    assert.deepEqual([await row(c.id), c.provider.asked.length], [before, 1])
+    answers(c.provider, c.id, 'failed')
+    assert.deepEqual(await send(c.provider, c.id, 'failed'), { status: 200 })
+    assert.deepEqual(await flags(c.id), ['PAID', 'payment_reversed', true])
+    const flagged = await row(c.id)
+    // Flagged already: a repeat has nothing to learn, so it is taken without a question.
+    answers(c.provider, c.id, 'throws')
+    assert.deepEqual(await send(c.provider, c.id, 'failed'), { status: 200 })
+    assert.deepEqual([await row(c.id), c.provider.asked.length], [flagged, 2])
+  })
+
+  await t.test('failed for a paid checkout that the provider cannot confirm changes nothing and is asked to be sent again: 503', async () => {
+    for (const said of ['throws', 'silent', 'pending'] as const) {
+      const c = await paidAtProvider()
+      const before = await row(c.id)
+      const status = c.provider.status
+      answers(c.provider, c.id, said)
+      assert.deepEqual(await send(c.provider, c.id, 'failed', {}, 50), { status: 503 }, said)
+      assert.deepEqual(await row(c.id), before, said)
+      // Sent again once the provider answers, it counts.
+      c.provider.status = status
+      answers(c.provider, c.id, 'failed')
+      assert.deepEqual(await send(c.provider, c.id, 'failed'), { status: 200 }, said)
+      assert.deepEqual(await flags(c.id), ['PAID', 'payment_reversed', true], said)
+    }
+  })
+
+  await t.test('a checkout started while a late authorised is being confirmed is cancelled by the money, or, once paying, keeps it for staff', async () => {
+    for (const under of ['STARTED', 'PAYMENT_PENDING'] as const) {
+      const c = await endedCheckout()
+      answers(c.provider, c.id, 'authorised')
+      const status = c.provider.status
+      let other = ''
+      c.provider.status = async (reference) => {
+        const next = await startCheckout({ cartId: c.cart.id, owner: c.cart.owner, expectedTotal: TOTAL, expectedCurrency: 'GBP', deps: deps(), now: new Date() })
+        assert.ok(next.ok, JSON.stringify(next))
+        other = next.checkout.id
+        await db.cartCheckout.update({ where: { id: other }, data: { status: under } })
+        return status(reference)
+      }
+      assert.deepEqual(await send(c.provider, c.id, 'authorised'), { status: 200 }, under)
+      assert.deepEqual(await flags(c.id), under === 'STARTED' ? ['PAID', null, false] : ['FAILED', 'duplicate_payment', true], under)
+      assert.equal((await row(other)).status, under === 'STARTED' ? 'CANCELLED' : 'PAYMENT_PENDING', under)
+    }
+  })
+
+  await t.test('a checkout settled by hand and a second payment are taken as before, without a question', async () => {
+    const settled = await endedCheckout()
+    await db.cartCheckout.update({ where: { id: settled.id }, data: { settledByHandAt: new Date() } })
+    const second = await endedCheckout()
+    await db.cartCheckout.update({ where: { id: second.id }, data: { needsAttentionAt: new Date(), lastErrorCode: 'duplicate_payment' } })
+    for (const c of [settled, second]) {
+      c.provider.failing = new Error('down')
+      const before = await row(c.id)
+      assert.deepEqual(await send(c.provider, c.id, 'authorised'), { status: 200 })
+      assert.deepEqual([await row(c.id), c.provider.asked.length], [before, 0])
+    }
   })
 
   await t.test('a notification for an unknown reference is 404, one with a bad signature 400, and neither changes anything', async () => {
@@ -739,6 +868,7 @@ test('paying a checkout', { skip }, async (t) => {
   async function unclear(second: 'pending' | 'throws' = 'throws', meanwhile: 'FAILED' | 'EXPIRED' | 'CANCELLED' = 'FAILED') {
     const c = await pending()
     let asked = 0
+    const real = c.provider.status
     c.provider.status = async () => {
       asked += 1
       const said = { amount: TOTAL, currency: 'GBP', redirectUrl: null }
@@ -752,6 +882,7 @@ test('paying a checkout', { skip }, async (t) => {
     }
     const answered = await pay(c, c.provider)
     assert.equal(asked, 2)
+    c.provider.status = real // it answers again from now on
     return { ...c, answered }
   }
 

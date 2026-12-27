@@ -49,7 +49,7 @@ The guest token is in the create answer and in no other. Only its hash is stored
 | `GET /checkouts/:id` | none | 200 `{ checkout }` |
 | `POST /checkouts/:id/pay` | `{ returnUrl?, hint? }`, `{}` or none | 200 `{ status, redirectUrl }` |
 | `POST /checkouts/:id/complete` | `{}` or none | 200 `{ orderNumber, replayed }` |
-| `POST /payments/dummy/notify` | the provider's | 200, 400 or 404, the word `done` |
+| `POST /payments/dummy/notify` | the provider's | 200, 400, 404 or 503, the word `done` |
 
 Every call below also sends `Authorization` and `X-Api-Version: 1`, but the provider's notification.
 
@@ -289,7 +289,7 @@ The quote inside `total_changed` and `incomplete` is read like any other; a line
 
 ### The test provider's notification
 
-`POST /api/shop/v1/payments/dummy/notify` is called by the test payment provider, not by the shop. It takes no service credential and no version header: the body is signed (`x-cart-payment-signature`, `cart-engine.md`, Payment). It exists only while the switch is on and on an instance declared as not production; elsewhere it is 404. The answer is always the word `done`; the status is 200 (understood), 400 (not accepted), 404 (no such payment, or no such route: send it again later), 429 (too many from one address: 120 a minute) or 500. Where the IMS does not know the sender's address (no trusted proxy configured) it applies no limit of its own, and the web server in front has to.
+`POST /api/shop/v1/payments/dummy/notify` is called by the test payment provider, not by the shop. It takes no service credential and no version header: the body is signed (`x-cart-payment-signature`, `cart-engine.md`, Payment). It exists only while the switch is on and on an instance declared as not production; elsewhere it is 404. The answer is always the word `done`; the status is 200 (understood), 400 (not accepted), 404 (no such payment, or no such route: send it again later), 429 (too many from one address: 120 a minute), 500, or 503 (a `failed` for a paid checkout that the provider did not confirm when asked: send it again later). A notification that contradicts the checkout can take up to 20 seconds longer, while the provider is asked. Where the IMS does not know the sender's address (no trusted proxy configured) it applies no limit of its own, and the web server in front has to.
 
 ### Programs that buy for a customer
 

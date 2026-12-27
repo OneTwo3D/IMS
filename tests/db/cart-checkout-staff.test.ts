@@ -413,6 +413,7 @@ test('checkouts that need staff', { skip }, async (t) => {
     const completing = completeCheckout(c.id, new Date(), { provider: provider.provider as never, providerTimeoutMs: 60_000 })
     const call = await provider.call(0)
     const { amountDue, currency, paymentReference, salesOrderId } = await row(c.id)
+    fake.set(paymentReference!, 'failed', { amount: amountDue.toFixed(2), currency }) // what it answers when asked
     await applyPaymentNotification(fake, notice({ reference: paymentReference, state: 'failed', amount: amountDue.toFixed(2), currency }), new Date())
     assert.equal((await row(c.id)).lastErrorCode, 'payment_reversed')
     await check(c.id)
@@ -847,6 +848,7 @@ test('checkouts that need staff', { skip }, async (t) => {
   const ordersOf = (address: string) => db.salesOrder.count({ where: { customerEmail: address } })
   const reversed = async (id: string) => {
     const { amountDue, currency, paymentReference } = await row(id)
+    fake.set(paymentReference!, 'failed', { amount: amountDue.toFixed(2), currency }) // what it answers when asked
     return applyPaymentNotification(fake, notice({ reference: paymentReference, state: 'failed', amount: amountDue.toFixed(2), currency }), new Date())
   }
 

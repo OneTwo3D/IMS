@@ -259,7 +259,10 @@ test('the recovery of interrupted checkouts', { skip }, async (t) => {
     const c = await paid({ products: [await item()] })
     await completeCheckout(c.id, new Date(), { provider: fake })
     const { amountDue, currency, paymentReference } = await row(c.id)
-    const report = (state: string) => applyPaymentNotification(fake, notice({ reference: paymentReference, state, amount: amountDue.toFixed(2), currency }), new Date())
+    const report = (state: 'failed') => {
+      fake.set(paymentReference!, state, { amount: amountDue.toFixed(2), currency }) // what it answers when asked
+      return applyPaymentNotification(fake, notice({ reference: paymentReference, state, amount: amountDue.toFixed(2), currency }), new Date())
+    }
     await report('failed')
     assert.deepEqual(await run(after(3)), nothing)
     assert.equal((await notices()).length, 2)

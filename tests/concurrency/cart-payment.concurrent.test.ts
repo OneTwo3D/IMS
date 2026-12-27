@@ -18,6 +18,9 @@ import { fakePaymentProvider } from '../helpers/cart-payment-fixtures'
  *   arm 5  paying against the erasure of the person, each order forced
  *   arm 6  money for a failed checkout against a new start of the same basket: at most one live checkout (20 times)
  *
+ * A notification that contradicts the checkout is confirmed with the provider's `status` before it is applied, so in arms 2 and 6 the provider
+ * holds the state it last notified of.
+ *
  * The providers are stand-ins: nothing here reaches a network.
  */
 const RUN = process.env.RUN_DB_CONCURRENCY_TESTS === '1'
@@ -88,6 +91,7 @@ test('arm 2: authorised and failed at once', { skip: !RUN }, async () => {
     const c = await pending()
     const authorisedFirst = i % 2 === 0
     const [first, second]: PaymentState[] = authorisedFirst ? ['authorised', 'failed'] : ['failed', 'authorised']
+    c.provider.set(`fake_${c.id}`, second!)
     await inOrder(c.cart.id, () => notify(c.provider, c.id, first!), () => notify(c.provider, c.id, second!))
     const after = await row(c.id)
     // Failed after paid is a reversal; authorised after failed is late money for an unchanged basket.
@@ -216,14 +220,20 @@ test('arm 6: money for a failed checkout against a new start of its basket', { s
   for (let i = 0; i < TIMES; i += 1) {
     const c = await pending()
     await notify(c.provider, c.id, 'failed')
+    c.provider.set(`fake_${c.id}`, 'authorised')
+    // The new start is over before the provider answers, in both orders: so it happens while the money is being confirmed, where no lock is held.
+    let finished!: () => void
+    const startOver = new Promise<void>((resolve) => { finished = resolve })
+    const status = c.provider.status
+    c.provider.status = async (reference) => { await startOver; return status(reference) }
     const money = () => notify(c.provider, c.id, 'authorised')
-    const again = () => start(c.cart)
+    const again = () => start(c.cart).finally(finished)
     const startFirst = i % 2 === 0
     const [notified, next] = startFirst
       ? await inOrder(c.cart.id, again, money).then(([s, m]) => [m, s] as const)
       : await inOrder(c.cart.id, money, again)
     assert.deepEqual(notified, { status: 200 }, `round ${i}`)
-    assert.equal(next.ok ? 'started' : next.code, startFirst ? 'started' : 'checkout_in_progress', `round ${i}`)
+    assert.equal(next.ok ? 'started' : next.code, 'started', `round ${i}`)
     const rows = await shop.checkouts(c.cart.id)
     assert.deepEqual(rows.filter((each) => ['STARTED', 'PAYMENT_PENDING', 'PAID'].includes(each.status)).map((each) => each.id), [c.id], `round ${i}`)
     assert.equal(rows.find((each) => each.id === c.id)!.status, 'PAID')
