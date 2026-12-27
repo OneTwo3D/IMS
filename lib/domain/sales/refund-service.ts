@@ -514,9 +514,10 @@ export type ReturnExchangeHook = {
   apply(tx: Prisma.TransactionClient, context: { refundId: string; creditNoteNumber: string }): Promise<{ addedNetBase: number }>
 }
 
-/** Thrown inside the refund transaction to roll it back with an operator-wording message (the exchange would leave the order fully refunded). */
+/** Thrown inside the refund transaction to roll it back when a cancelled order's refund is refused after its rows were written. */
 class CancelledOrderRefundError extends Error {}
 
+/** Thrown inside the refund transaction to roll it back with an operator-wording message (the exchange would leave the order fully refunded). */
 class ReturnExchangeRefusedError extends Error {
   constructor(message: string) {
     super(message)
