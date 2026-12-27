@@ -4,7 +4,7 @@ import test from 'node:test'
 import { creditNoteLineFacts } from '@/lib/domain/sales/credit-note-display'
 
 const taxRates = [{ accountingTaxType: 'OUTPUT2', rate: 0.2 }, { accountingTaxType: 'ZERORATED', rate: 0 }]
-const orderLines = [{ id: 'l1', taxRate: { accountingTaxType: 'ZERORATED', reverseCharge: false } }]
+const orderLines = [{ id: 'l1', productId: 'p1', taxForeign: 0, totalForeign: 10, taxRate: { accountingTaxType: 'ZERORATED', reverseCharge: false } }]
 
 // [mutation: read totalForeign unconditionally, or take the order line's code instead of the persisted snapshot]
 test('a base-only refund line on a base-currency order shows the BASE column the credit note posts, at its snapshotted code', () => {

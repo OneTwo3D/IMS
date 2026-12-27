@@ -22,7 +22,7 @@ import { toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 export function creditNoteLineFacts(input: {
   orderCurrency: string
   baseCurrency: string
-  orderLines: readonly { id: string; taxRateId?: string | null; taxRate?: PostedRefundTaxRate | null }[]
+  orderLines: readonly { id: string; productId: string | null; taxForeign: DecimalInput; totalForeign: DecimalInput; taxRateId?: string | null; taxRate?: PostedRefundTaxRate | null }[]
   /** The codes the order's posted invoice carried (readPostedInvoiceTaxCodes): a line with no snapshot is read on them, and priced at the rate they were posted at. */
   postedCodes?: PostedInvoiceTaxCodes | null
   reverseChargeSalesTaxType?: string | null

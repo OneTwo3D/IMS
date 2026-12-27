@@ -1827,6 +1827,7 @@ export async function getExceptionInboxData(): Promise<ExceptionInboxData> {
             lines: {
               select: {
                 id: true,
+                productId: true,
                 description: true,
                 sku: true,
                 // The line's own money snapshot: the NET it was sold at and the VAT taken on it. Codex

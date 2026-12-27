@@ -232,12 +232,13 @@ export function applyEuVatCreditNoteTreatment<P extends TreatablePayload>(payloa
   if (types.size !== 1) return refuse(`the refund lines name more than one scheme posting type (${[...types].join(', ')})`)
   const schemePostingTaxType = [...types][0]!
 
-  const marked = plan.lineKinds.filter((kind) => kind === 'marked-fee').length
+  // A fee the builder already credits as the invoice posted it (No VAT, on the invoice's own account) keeps that account: the setting is for the others.
+  const marked = plan.lineKinds.filter((kind, index) => kind === 'marked-fee' && payload.lines[index]?.noTaxKind !== 'fee-no-tax').length
   if (marked > 0 && isBlank(plan.feeAccount)) return refuse('a landed-cost fee is on the refund but the "EU landed-cost fees" account is not configured, so the fee cannot be posted')
 
   const lines: TreatableLine[] = payload.lines.map((line, index) => {
     if (plan.lineKinds[index] === 'marked-fee') {
-      return { ...withoutBinding(line), accountCode: plan.feeAccount!.trim(), taxType: NO_TAX, noTaxKind: 'fee-no-tax', euFeeMarked: true, taxRatePosted: 0 }
+      return { ...withoutBinding(line), accountCode: line.noTaxKind === 'fee-no-tax' ? line.accountCode : plan.feeAccount!.trim(), taxType: NO_TAX, noTaxKind: 'fee-no-tax', euFeeMarked: true, taxRatePosted: 0 }
     }
     // `taxRatePosted` is the rate of the type the line POSTS on (never sent; read by the credit-note PDF and its rounding row). The treatment retypes the line, so the rate
     // frozen on the plain payload (the order's own VAT rate) no longer applies: the scheme type is proven exactly 0% (storedSchemePostingTypeProblem) and NONE carries no tax.

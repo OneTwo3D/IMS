@@ -180,7 +180,7 @@ import {
 import { coversDocumentTotal } from '@/lib/domain/accounting/paid-coverage'
 import { refreshedDiscountSplit } from '@/lib/domain/sales/discount-tax-split-codes'
 import { parseRetiredCodes, RETIRED_CODES_SETTING, validLiveCodes } from '@/lib/tax/retired-tax-code-guard'
-import { postedAwareRateIndex, postedCodesAmbiguityRefusal, postedDiscountTaxType, postedHeaderDiscountTaxType, postedLineTaxType, readPostedInvoiceRecord, updateLineTaxType, postedShippingTaxType, postedTaxTypeByLineId, readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
+import { postedAwareRateIndex, postedCodesAmbiguityRefusal, postedDiscountTaxType, postedHeaderDiscountTaxType, postedLineTaxType, readPostedInvoiceRecord, updateLineTaxType, postedShippingTaxType, postedNoVatFeeAccounts, postedTaxTypeByLineId, readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { discountSplitEntryTaxType, discountSplitTaxCodeRefusal, invoiceDiscountParts, parseDiscountTaxSplit, type DiscountTaxSplitEntry } from '@/lib/domain/sales/discount-tax-split'
 import { decideChargebackOrderDiscount, resolvePostedOrderDiscount } from '@/lib/domain/accounting/posted-order-discount'
 import { claimDocumentNumber, mintCommittedDocumentNumber, retryWhenNumberTaken } from '@/lib/domain/numbering/mint'
@@ -3598,7 +3598,10 @@ async function queueRefundAccountingActions(input: {
         lines: {
           select: {
             id: true,
+            productId: true,
             taxRateId: true,
+            taxForeign: true,
+            totalForeign: true,
             taxRate: { select: { accountingTaxType: true, reverseCharge: true } },
           },
         },
@@ -3642,6 +3645,12 @@ async function queueRefundAccountingActions(input: {
     headerDiscountTaxType: postedHeaderDiscountTaxType(postedCnCodes),
     postedTaxTypeByLineId: postedTaxTypeByLineId(orderForCN?.lines ?? [], postedCnCodes),
   })
+
+  // The fees the posted invoice carried as No VAT, and the account each went to: credited as they were posted, whatever the accounts are set to today.
+  const noVatFeeAccounts = postedNoVatFeeAccounts(orderForCN?.lines ?? [], postedCnCodes)
+  const noVatFeeAccountOf = (line: { lineId?: string | null; lineKind?: string | null }): string | undefined =>
+    // Only for a line that is credited as No VAT too: one that keeps a tax code from an older snapshot keeps the account that goes with it.
+    (line.lineKind ?? 'sale') === 'sale' && line.lineId && creditNoteTaxTypeOf(line) === 'NONE' ? noVatFeeAccounts.get(line.lineId) : undefined
 
   // THE RECORDED OBLIGATIONS OF THIS HAND-OFF: the credit note, plus every sync staging recorded.
   // Opened before the first enqueue so the configuration it checks against is the one that held when
@@ -3742,11 +3751,12 @@ async function queueRefundAccountingActions(input: {
         unitAmount: creditNoteLinePricing(line, orderForCN?.currency === baseCurrency).unitAmount,
         // Never changes what the line credits: the coupon discount this line hands back (new invoice shape only), returned by the connector on the discount account.
         ...(couponShares.has(line.id) ? { couponDiscountShare: couponShares.get(line.id)!.toNumber() } : {}),
-        accountCode: line.lineKind === 'shipping'
+        accountCode: noVatFeeAccountOf(line) ?? (line.lineKind === 'shipping'
           ? (settings.shippingAccount || settings.salesAccount)
           : line.lineKind === 'discount'
             ? (settings.discountAccount || settings.salesAccount)
-            : settings.salesAccount,
+            : settings.salesAccount),
+        ...(noVatFeeAccountOf(line) ? { noTaxKind: 'fee-no-tax' as const } : {}),
         // Post under the tax identity SNAPSHOTTED at refund creation (o3d-w00) — the rate the invoice
         // actually validated — instead of re-predicting it from the order default here, which mis-taxed
         // deactivated-rate/reverse-charge/mixed-rate refunds. Fall back to the old prediction only for
@@ -3756,6 +3766,7 @@ async function queueRefundAccountingActions(input: {
         // (lib/tax/retired-tax-code-guard.ts); absent for a swapped or snapshot-only code, which the guard refuses only if a re-key retired it.
         ...((): Record<string, string> => {
           const code = creditNoteTaxTypeOf(line) ?? undefined
+          if (code === 'NONE') return {}
           const own = orderForCN?.lines.find((ol) => ol.id === line.lineId)
           // The order line's own rate when the code is its derivation (a sales goods line), else the order-default rate when the code is that rate's own code (plain); never a rate the code cannot be traced to.
           if (own?.taxRateId && (code === undefined || own.taxRate?.accountingTaxType == null || code === taxTypeForBasis('sales_line', { baseTaxType: own.taxRate.accountingTaxType, reverseCharge: own.taxRate.reverseCharge, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType }))) return rateBinding(own.taxRateId, 'sales_line')
@@ -5308,7 +5319,7 @@ export async function raisePartialPaymentRemovalCreditNote(
       discountAmount: true, discountTaxSplit: true, accountingInvoiceId: true, currency: true, fxRateToBase: true, taxRatePercent: true, pricesIncludeVat: true,
       shoppingLinks: { select: { connector: true, handLinked: true } },
       taxRateName: true,
-      lines: { select: { id: true, productId: true, description: true, totalBase: true, taxRateId: true, taxRate: { select: { rate: true, accountingTaxType: true, reverseCharge: true } } } },
+      lines: { select: { id: true, productId: true, description: true, totalBase: true, totalForeign: true, taxForeign: true, taxRateId: true, taxRate: { select: { rate: true, accountingTaxType: true, reverseCharge: true } } } },
     },
   })
   if (!order) return { raised: false, error: 'Order not found' }
