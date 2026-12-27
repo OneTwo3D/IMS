@@ -609,6 +609,7 @@ Every answer but a checkout writes nothing; an older checkout stays as it was.
 | `store_credit_not_supported` | Store credit is applied and there is no ledger to take it from. `details.creditTotal`. |
 | `no_exchange_rate` | A quote without an exchange rate. `details.currency`. |
 | `contact_missing` | `details.missing` names `contact.name`, `contact.email` or both. |
+| `address_incomplete` | Judged after `contact_missing`, and only where something is shipped (`shippingNotNeeded` is false): each address the basket has must name `line1`, `city` and `postcode`, blank counting as missing; with no address at all the delivery address's are named. No postcode is asked for in AE AO BD BH BO BS BW BZ CL CO CW GH GT HK JM KN MZ NG NP QA SR UG ST VN WS ZW, and no city in SG. `details.missing` names them, `shipTo.*` and `billTo.*`. |
 | `out_of_stock` | `shortages`: for each short product its `productId`, what the basket can get (`available`) and the basket lines that need it without the pre-order mark (`lineIndexes`). `available` is what is in stock for the product, and other lines of the basket may need it too (also marked ones), so lowering the named lines alone may not help. |
 | `checkout_in_progress` | `details.status`, `details.checkoutId`. |
 | `payment_under_review` | Money of a checkout of the basket is being checked, or its live checkout is flagged for staff: the customer must not pay again. `details.checkoutId`, the flagged one. |

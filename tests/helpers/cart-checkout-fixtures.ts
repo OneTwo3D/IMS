@@ -112,7 +112,7 @@ export async function checkoutShop() {
     const owner: CartOwner = { kind: 'guest', token: guestToken! }
     const filled = await service.replaceCartLines(cart.id, owner, 1, lines)
     if (!filled.ok) throw new Error(JSON.stringify(filled))
-    const set = await service.updateCart(cart.id, owner, 2, { shipTo: { country: 'GB', postcode: 'CB1 1AA' }, shippingOptionId: 'A', contact: CONTACT, ...patch })
+    const set = await service.updateCart(cart.id, owner, 2, { shipTo: { country: 'GB', line1: '1 Test Street', city: 'Cambridge', postcode: 'CB1 1AA' }, shippingOptionId: 'A', contact: CONTACT, ...patch })
     if (!set.ok) throw new Error(JSON.stringify(set))
     return { id: cart.id, owner, view: set.value as CartView }
   }

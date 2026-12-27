@@ -45,18 +45,40 @@ export function readFrozenInput(value: Prisma.JsonValue): FrozenInput | null {
   return ok ? (value as unknown as Omit<FrozenInput, 'shipTo' | 'billTo'> & { shipTo: QuoteAddress | null; billTo: QuoteAddress | null }) : null
 }
 
-export type CheckoutRefusal = 'cross_border_not_supported' | 'store_credit_not_supported' | 'no_exchange_rate' | 'out_of_stock' | 'contact_missing' | 'kit_not_usable'
+export type CheckoutRefusal = 'cross_border_not_supported' | 'store_credit_not_supported' | 'no_exchange_rate' | 'out_of_stock' | 'contact_missing' | 'address_incomplete' | 'kit_not_usable'
 
 export type CheckoutRefusalDetails =
   | { scheme: string | null; deliveryTerms: string | null } // cross_border_not_supported
   | { creditTotal: Money } // store_credit_not_supported
   | { currency: string } // no_exchange_rate
   | { missing: ('contact.name' | 'contact.email')[] } // contact_missing
+  | { missing: AddressPart[] } // address_incomplete
   | { lineIndexes: number[] } // kit_not_usable: the basket lines whose kit cannot be expanded
 
 export type CheckoutSupport = { ok: true } | { ok: false; code: CheckoutRefusal; message: string; details?: CheckoutRefusalDetails }
 
 const refuse = (code: CheckoutRefusal, message: string, details: CheckoutRefusalDetails): CheckoutSupport => ({ ok: false, code, message, details })
+
+type AddressPart = `${'shipTo' | 'billTo'}.${'line1' | 'city' | 'postcode'}`
+
+/** Countries that have no postcode, and those whose address has no city. */
+const NO_POSTCODE: ReadonlySet<string> = new Set('AE AO BD BH BO BS BW BZ CL CO CW GH GT HK JM KN MZ NG NP QA SR UG ST VN WS ZW'.split(' '))
+const NO_CITY: ReadonlySet<string> = new Set(['SG'])
+
+/**
+ * The parts a carrier needs and an address does not give: of each address the basket has, as both are written on the order (`checkoutParties`
+ * takes one for the other where only one is given). With none, it is the delivery address that is missing.
+ */
+function missingAddressParts({ shipTo, billTo }: CartView): AddressPart[] {
+  const given: Array<['shipTo' | 'billTo', QuoteAddress | null]> = shipTo === null && billTo === null
+    ? [['shipTo', null]]
+    : ([['shipTo', shipTo], ['billTo', billTo]] as const).filter(([, address]) => address !== null).map(([name, address]) => [name, address])
+  return given.flatMap(([name, address]) => {
+    const country = address?.country.toUpperCase() ?? ''
+    const asked = ['line1', ...(NO_CITY.has(country) ? [] : ['city']), ...(NO_POSTCODE.has(country) ? [] : ['postcode'])] as Array<'line1' | 'city' | 'postcode'>
+    return asked.filter((part) => !address?.[part]?.trim()).map((part) => `${name}.${part}` as const)
+  })
+}
 
 /** Whether a complete quote of the basket can be checked out. Stock is judged apart, under its locks. */
 export function checkoutSupport(quote: CompleteQuote, cart: CartView, ledger?: BalanceLedger): CheckoutSupport {
@@ -71,5 +93,8 @@ export function checkoutSupport(quote: CompleteQuote, cart: CartView, ledger?: B
   if (quote.fxRateToBase === null) return refuse('no_exchange_rate', 'There is no exchange rate for the currency of this basket.', { currency: quote.currency })
   const missing = (['name', 'email'] as const).filter((part) => !cart.contact[part]?.trim()).map((part) => `contact.${part}` as const)
   if (missing.length > 0) return refuse('contact_missing', 'The basket has no contact name or no contact e-mail address.', { missing })
+  // Nothing is shipped where every line is virtual (the quote's shipping step).
+  const parts = quote.lines.every((line) => line.virtual === true) ? [] : missingAddressParts(cart)
+  if (parts.length > 0) return refuse('address_incomplete', 'An address of the basket is incomplete.', { missing: parts })
   return { ok: true }
 }

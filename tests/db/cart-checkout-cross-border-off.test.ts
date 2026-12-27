@@ -48,7 +48,7 @@ test('with sales across a border switched off, only domestic baskets and exports
     ['export DDP', 'US', 1, { overrides: abroad }, {}, ['export', 'DDP']],
   ]
   for (const [name, country, quantity, options, patch, expected] of cases) {
-    const cart = await basket([{ productId: id, quantity }], { shipTo: { country, postcode: '10115' }, ...patch })
+    const cart = await basket([{ productId: id, quantity }], { shipTo: { country, line1: '1 Test Street', city: 'Town', postcode: '10115' }, ...patch })
     const quoted = await totalOf(cart, options)
     assert.deepEqual([quoted.treatment?.scheme, quoted.treatment?.deliveryTerms], expected, name)
     const before = await rowCounts()
@@ -58,7 +58,7 @@ test('with sales across a border switched off, only domestic baskets and exports
     assert.deepEqual(await rowCounts(), before, name)
   }
   for (const [country, expected] of [['AU', ['export', 'DDU']], ['GB', ['domestic', null]]] as const) {
-    const cart = await basket([{ productId: id, quantity: 1 }], { shipTo: { country, postcode: '2000' } })
+    const cart = await basket([{ productId: id, quantity: 1 }], { shipTo: { country, line1: '1 Test Street', city: 'Town', postcode: '2000' } })
     const quoted = await totalOf(cart, { overrides: abroad })
     assert.deepEqual([quoted.treatment?.scheme, quoted.treatment?.deliveryTerms], expected)
     const result = await start(cart, quoted.amountDue, { overrides: abroad })

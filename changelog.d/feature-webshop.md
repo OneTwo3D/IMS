@@ -120,3 +120,4 @@
 - A webshop sales invoice or invoice update that waited in the queue is not sent to Xero when the order's delivery country has since been changed to one the order was not sold for. The row says so and how to put it right, and editing the addresses warns when such a row is waiting.
 - A refusal about a tax type now tells a stored Xero tax-rate list that proves nothing (wait for the hourly refresh, then retry) from a type that Xero shows inactive or taxed.
 - A webshop export of a product that is VAT exempt now stands on the zero-rated output rate, so its invoice can be posted.
+- A webshop checkout of goods that are shipped now needs a street, a city and a postcode (no postcode or city where a country has none); an incomplete address is refused before payment as `address_incomplete`, naming the missing parts.

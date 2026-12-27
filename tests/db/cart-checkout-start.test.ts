@@ -195,6 +195,43 @@ test('starting a checkout', { skip }, async (t) => {
     }
   })
 
+  await t.test('goods that are shipped need a street, a city and a postcode, save where a country has none', async () => {
+    const id = await stocked('address', 50)
+    const full = { country: 'GB', line1: '1 Test Street', city: 'Cambridge', postcode: 'CB1 1AA' }
+    for (const [name, patch, missing] of [
+      ['a country and a postcode', { shipTo: { country: 'GB', postcode: 'CB1 1AA' } }, ['shipTo.line1', 'shipTo.city']],
+      ['blank parts', { shipTo: { ...full, line1: '  ', city: '', postcode: ' ' } }, ['shipTo.line1', 'shipTo.city', 'shipTo.postcode']],
+      ['a billing address of its own', { shipTo: full, billTo: { country: 'GB', line1: '2 Test Street' } }, ['billTo.city', 'billTo.postcode']],
+    ] as const) {
+      const cart = await basket([{ productId: id, quantity: 2 }], { ...patch })
+      const before = await rowCounts()
+      assert.deepEqual(refused(await start(cart), 'address_incomplete').details, { missing: [...missing] }, name)
+      assert.deepEqual(await rowCounts(), before, name)
+    }
+    const quoted = await totalOf(await basket([{ productId: id, quantity: 2 }]), {})
+    const { view } = await basket([{ productId: id, quantity: 2 }])
+    const judged = (country: string, part: object, virtual = false) => {
+      const answer = checkoutSupport({ ...quoted, lines: quoted.lines.map((line) => ({ ...line, virtual })) }, { ...view, shipTo: { country, line1: '1 Test Street', ...part } })
+      return answer.ok ? [] : [answer.code, answer.details]
+    }
+    // No postcode is asked for where there is none, and no city in Singapore.
+    for (const country of 'AE AO BD BH BO BS BW BZ CL CO CW GH GT HK JM KN MZ NG NP QA SR UG ST VN WS ZW'.split(' ')) assert.deepEqual(judged(country, { city: 'Town' }), [], country)
+    assert.deepEqual(judged('SG', { postcode: '049315' }), [])
+    assert.deepEqual(judged('SG', {}), ['address_incomplete', { missing: ['shipTo.postcode'] }])
+    assert.deepEqual(judged('AE', {}), ['address_incomplete', { missing: ['shipTo.city'] }])
+    // Nothing is shipped: no address part is asked for.
+    assert.deepEqual(judged('GB', {}, true), [])
+    // A basket of virtual goods really is started on a country alone.
+    const download = await stocked('address-virtual', 0)
+    const cart = await basket([{ productId: download, quantity: 2 }], { shipTo: { country: 'GB' }, shippingOptionId: null })
+    const options = { virtual: [download] }
+    const started = await start(cart, (await totalOf(cart, options)).amountDue, options)
+    assert.ok(started.ok, JSON.stringify(started))
+    // The contact is asked for first.
+    const nameless = checkoutSupport(quoted, { ...view, contact: { name: null, email: null, phone: null }, shipTo: { country: 'GB' } })
+    assert.ok(!nameless.ok && nameless.code === 'contact_missing')
+  })
+
   await t.test('a sold-out product with oversellAllowed true and no mark is out_of_stock', async () => {
     const id = await stocked('short', 1, { oversellAllowed: true })
     const cart = await basket([{ productId: id, quantity: 2 }])
@@ -632,7 +669,7 @@ test('starting a checkout of every treatment', { skip }, async (t) => {
   ]
   for (const [name, country, quantity, options, patch, expected] of cases) {
     await t.test(`${name} is started`, async () => {
-      const cart = await basket([{ productId: id, quantity }], { shipTo: { country, postcode: '10115' }, ...patch })
+      const cart = await basket([{ productId: id, quantity }], { shipTo: { country, line1: '1 Test Street', city: 'Town', postcode: '10115' }, ...patch })
       const quoted = await service.quoteCart(cart.id, cart.owner, deps(options), new Date())
       assert.ok(quoted.ok && quoted.value.quote.status === 'complete', JSON.stringify(quoted))
       const { quote } = quoted.value

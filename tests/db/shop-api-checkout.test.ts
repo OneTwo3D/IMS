@@ -251,7 +251,7 @@ test('the shop API checkout endpoints', { skip }, async (t) => {
   })
 
   await t.test('an IOSS basket is started', async () => {
-    const b = await basket((await item('13.73')).id, { shipTo: { country: 'DE', postcode: '10115' } })
+    const b = await basket((await item('13.73')).id, { shipTo: { country: 'DE', line1: '1 Test Street', city: 'Town', postcode: '10115' } })
     options = { overrides: { dutyConfig: { ddpCountries: [], includeHandling: true, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' }, euFeeConfig: {} } }
     const quoted = await call(quoting.POST, 'POST', b.id, {}, b.headers)
     assert.deepEqual([quoted.body.quote.status, quoted.body.quote.treatment?.scheme], ['complete', 'eu_ioss'], quoted.text)
@@ -262,7 +262,7 @@ test('the shop API checkout endpoints', { skip }, async (t) => {
   })
 
   await t.test('a set-up the invoice needs is missing: 422, and nothing about the set-up is told', async () => {
-    const b = await basket((await item('13.73')).id, { shipTo: { country: 'DE', postcode: '10115' } })
+    const b = await basket((await item('13.73')).id, { shipTo: { country: 'DE', line1: '1 Test Street', city: 'Town', postcode: '10115' } })
     const account = await db.setting.findUniqueOrThrow({ where: { key: 'xero_eu_vat_ioss_account' } })
     await db.setting.delete({ where: { key: account.key } })
     try {

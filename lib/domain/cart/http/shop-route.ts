@@ -43,6 +43,7 @@ export const SHOP_ERROR_STATUS = {
   store_credit_not_supported: 422,
   no_exchange_rate: 422,
   contact_missing: 422,
+  address_incomplete: 422,
   kit_not_usable: 422,
   payment_not_configured: 503,
   provider_unreachable: 503, // ask again, do not start a new payment

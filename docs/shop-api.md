@@ -278,6 +278,7 @@ Every call can be sent again, also when its answer was lost; there are no retry 
 | `store_credit_not_supported` | 422 | Take the store credit or gift card (`details.creditTotal` of it applies) out of `codes`, then quote and start again. |
 | `no_exchange_rate` | 422 | Not an answer a shop gets: a basket whose currency has no rate answers `incomplete`, with the reason `no_exchange_rate` in `details.quote` (see Incomplete reasons). |
 | `contact_missing` | 422 | Set the parts of `contact` that `details.missing` names, then start again. |
+| `address_incomplete` | 422 | Set the parts of `shipTo` or `billTo` that `details.missing` names (`shipTo.line1`, `shipTo.city`, `shipTo.postcode`, `billTo.*`), then start again. Not asked of a basket with nothing to ship; no postcode is asked for in a country without one, and no city in Singapore. |
 | `kit_not_usable` | 422 | Remove the lines in `details.lineIndexes`; a kit cannot be put together at the moment. |
 | `payment_not_configured` | 503 | `details.reason` is `no_provider` (no payment can be taken at present: tell the customer to try later) or `store_credit` (the checkout has store credit applied, which cannot be paid yet: take it out of `codes` and start again; trying later does not help). |
 | `provider_unreachable` | 503 | Ask again later with the same call. Do not start a new payment or a new checkout. |
@@ -440,6 +441,7 @@ A body with a key that is not listed is refused (`body`, `unknown_key`); an addr
 | `store_credit_not_supported` | 422 | See Checkout codes. |
 | `no_exchange_rate` | 422 | See Checkout codes. |
 | `contact_missing` | 422 | See Checkout codes. |
+| `address_incomplete` | 422 | See Checkout codes. |
 | `kit_not_usable` | 422 | See Checkout codes. |
 | `payment_not_configured` | 503 | See Checkout codes. |
 | `provider_unreachable` | 503 | See Checkout codes. |
