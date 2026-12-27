@@ -154,10 +154,13 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
     const disposition = refundDispositionAfterDelete({ orderTotalBase: order.totalBase, orderTaxBase: order.taxBase, remaining })
     if (disposition === null) refuse('An earlier refund of this order has no recorded VAT basis, so the order\'s refund state cannot be worked out.')
     const marks = [refund, ...remaining].flatMap((row) => parseRefundHeldEntries(row.heldEntries)?.stampsBefore ?? [])
+    const restored = order.refundStatus === 'FULL' && disposition !== 'FULL' ? orderStampsToRestore(order, marks) : {}
+    // The revenue goes back into deferral only on an order that says it is deferred: without the mark the next batch would defer it again.
+    if (netted && !order.revenueDeferredDate && !restored.revenueDeferredDate) refuse(CANNOT_DEFER_AGAIN)
     await tx.salesOrder.update({
       where: { id: orderId },
       data: {
-        refundStatus: disposition, ...(order.refundStatus === 'FULL' && disposition !== 'FULL' ? orderStampsToRestore(order, marks) : {}),
+        refundStatus: disposition, ...restored,
         ...(netted ? { unearnedRevenueAmount: { increment: netted.amount } } : {}),
       },
     })
@@ -197,6 +200,7 @@ export async function withdrawCaseRefund(input: WithdrawCaseRefundInput, now: Da
 }
 
 const WITHDRAW_REASON = 'Refund request withdrawn'
+const CANNOT_DEFER_AGAIN = 'The nightly batch took this request out of the deferred revenue, and IMS cannot take that back by itself. Correct it in the accounts instead.'
 
 /**
  * THE FIRST NIGHTLY BATCH TOOK THE WAITING REQUEST OUT OF THE DEFERRED REVENUE (DR unearned / CR sales in its adjustment journal). The counter
@@ -207,7 +211,6 @@ async function deferAgain(
   refund: { orderId: string; refundId: string; ref: string; totalBase: Prisma.Decimal },
   now: Date,
 ): Promise<{ ref: string; amount: number }> {
-  const cannot = 'The nightly batch took this request out of the deferred revenue, and IMS cannot take that back by itself. Correct it in the accounts instead.'
   const batches = await tx.accountingSyncLog.findMany({
     where: { type: 'DAILY_BATCH_REVENUE_DEFERRAL', referenceId: refund.ref, status: { not: 'CANCELLED' } },
     orderBy: { createdAt: 'desc' },
@@ -218,11 +221,11 @@ async function deferAgain(
   const amount = (payload.refundAdjustments ?? []).filter((entry) => entry.refundId === refund.refundId).reduce((sum, entry) => sum + entry.amount, 0)
   const unearned = payload.lines?.find((line) => (line.debit ?? 0) > 0)?.accountCode
   const sales = payload.lines?.find((line) => (line.credit ?? 0) > 0)?.accountCode
-  if (!row || !(amount > 0) || !unearned || !sales || !isRegisteredAccountingConnector(row.connector)) refuse(cannot)
+  if (!row || !(amount > 0) || !unearned || !sales || !isRegisteredAccountingConnector(row.connector)) refuse(CANNOT_DEFER_AGAIN)
   // With goods sent before the order was paid, the batch divided several requests between sent and unsent goods in their order: one of them
   // cannot be taken out again on its own.
   const others = await tx.salesOrderRefund.count({ where: { orderId: refund.orderId, id: { not: refund.refundId }, deletedAt: null, deferralAdjustmentRef: { not: null } } })
-  if (others > 0 && await tx.shipment.count({ where: { orderId: refund.orderId, cogsRelievedFromInventoryAt: { not: null } } }) > 0) refuse(cannot)
+  if (others > 0 && await tx.shipment.count({ where: { orderId: refund.orderId, cogsRelievedFromInventoryAt: { not: null } } }) > 0) refuse(CANNOT_DEFER_AGAIN)
   const description = 'Refund request withdrawn: revenue deferred again'
   const outcome = await queueAccountingSyncTxWithOutcome(tx, {
     type: 'UNEARNED_REV_REVERSAL',

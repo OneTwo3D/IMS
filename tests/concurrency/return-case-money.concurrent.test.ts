@@ -503,6 +503,23 @@ test('lines at different VAT rates: units after goodwill are paid to the cent, r
       await approveReturnCase(opened.id, { actorId: null, lines: [{ caseLineId: row.id, route: 'RETURN' }] }, new Date(), w.db)
       const { previewCaseRefund } = await import('@/lib/domain/returns/case-refund')
       const shown = await previewCaseRefund(opened.id, early)
+      // The split between the rates moves after the proposal and before the lock, with every total as it was: the old parts must not be booked.
+      const { db: appDb } = await import('@/lib/db')
+      const original: unknown = appDb.$transaction
+      const transaction = appDb.$transaction.bind(appDb) as (...args: unknown[]) => Promise<unknown>
+      const split = (first: number) => [{ ...entry(zero.taxRateId!, 0, zeroRate.accountingTaxType!), netForeign: first, netBase: first }, { ...entry(rate.id, 0.2, rate.accountingTaxType!), netForeign: 40 - first, netBase: 40 - first, taxForeign: (40 - first) * 0.2, taxBase: (40 - first) * 0.2 }]
+      let calls = 0
+      ;(appDb as { $transaction: unknown }).$transaction = async (...args: unknown[]) => {
+        const result = await transaction(...args)
+        if (++calls === 1) await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { discountTaxSplit: split(25) } })
+        return result
+      }
+      try {
+        await assert.rejects(() => w.request(opened.id, early), /changed while the refund was being requested/)
+      } finally {
+        ;(appDb as { $transaction: unknown }).$transaction = original
+      }
+      await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { discountTaxSplit: split(20) } })
       assert.equal(await refundOf(w, opened.id, early), 10)
       assert.equal(shown.totalForeign, 10)
       const refunds = await w.db.salesOrderRefund.findMany({ where: { orderId: w.s.orderId }, orderBy: { createdAt: 'asc' }, select: { totalForeign: true, lines: { select: { totalForeign: true, postedTaxRate: true } } } })
@@ -540,5 +557,58 @@ test('goodwill without a line leaves the money of the case\'s own units that are
     await w.db.returnCaseLine.update({ where: { id: row.id }, data: { receivedQty: 2 } })
     assert.equal(await refundOf(w, id, { leaveOut: [`line:${row.id}`] }), 30)
     assert.equal(await refundOf(w, id), 20)
+  })
+})
+
+test('a withdrawal after an ordinary refund completed the order puts the deferral marks back: the revenue is not deferred twice', { skip }, async () => {
+  await withCaseRefunds(five, async (w) => {
+    const caseId = await w.open('CANCEL', 2)
+    const { refundId } = await w.request(caseId)
+    await w.batch()
+    const before = await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { revenueDeferredDate: true, revenueDeferredBatchRef: true } })
+    assert.ok(before.revenueDeferredDate)
+    const { createRefund } = await import('@/app/actions/sales')
+    const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
+    const made = await createRefund(w.s.orderId, [{ lineId: w.lines[0]!, productId: w.s.productId, description: 'rest', qty: 3, totalBase: 30, totalForeign: 30 }] as never, 'Customer refund', undefined, { internalBypassToken: INTERNAL_ACTION_BYPASS } as never)
+    assert.equal(made.success, true, made.success ? '' : made.error)
+    await w.post()
+    assert.equal((await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { revenueDeferredDate: true } })).revenueDeferredDate, null)
+    await withdrawRefund(caseId, refundId)
+    await w.post()
+    assert.deepEqual(await w.db.salesOrder.findUniqueOrThrow({ where: { id: w.s.orderId }, select: { revenueDeferredDate: true, revenueDeferredBatchRef: true } }), before)
+    const stored = await deferred(w)
+    const books = await balances(w)
+    assert.equal(books.unearned, -20)
+    await w.batch()
+    assert.deepEqual([await deferred(w), await balances(w)], [stored, books], 'the next batch adds nothing')
+    const service = await import('@/lib/domain/returns/service')
+    await service.withdrawReturnCase(caseId, { actorId: null }, new Date(), w.db)
+    const { autoAllocateOrder } = await import('@/app/actions/allocation')
+    await autoAllocateOrder(w.s.orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS } as never)
+    await assertFinished(w, { sent: 2, kept: 20 }, 'finished')
+  })
+})
+
+test('own units left with no money stay on the refund as settled at 0, and every row is linked to its own claim', { skip }, async () => {
+  await withCaseRefunds({ ...five, shipping: 10 }, async (w) => {
+    await w.batch()
+    await w.ship([5])
+    await w.batch()
+    const id = await w.open('RETURN', 2, { amounts: [{ kind: 'SHIPPING', agreedNet: 10 }] })
+    // The order's money then comes down to the shipping's 10 alone (as money given back elsewhere would leave it).
+    await w.db.salesOrder.update({ where: { id: w.s.orderId }, data: { totalForeign: 10, totalBase: 10 } })
+    const caseLine = await w.db.returnCaseLine.findFirstOrThrow({ where: { caseId: id }, select: { id: true } })
+    assert.equal(await refundOf(w, id, early), 10)
+    const refund = await w.db.salesOrderRefund.findFirstOrThrow({
+      where: { orderId: w.s.orderId, returnCaseId: id },
+      select: { id: true, lines: { orderBy: { totalForeign: 'asc' }, select: { lineKind: true, totalForeign: true, returnCaseLineId: true, paidForQty: true } } },
+    })
+    assert.deepEqual(refund.lines.map((row) => [row.lineKind, n(row.totalForeign), row.returnCaseLineId, n(row.paidForQty)]), [['sale', 0, caseLine.id, 2], ['shipping', 10, null, 0]])
+    assert.equal((await w.db.returnCaseAmount.findFirstOrThrow({ where: { caseId: id }, select: { refundId: true } })).refundId, refund.id)
+    // Paid and posted with its line of nothing.
+    const { markCaseRefundPaid } = await import('@/lib/domain/returns/case-refund-payment')
+    await markCaseRefundPaid({ caseId: id, refundId: refund.id, day: new Date().toISOString().slice(0, 10), reference: 'bank', actorId: null, paidIn: 'BANK' })
+    await w.post()
+    assert.equal(await w.db.accountingSyncLog.count({ where: { referenceId: refund.id, type: 'CREDIT_NOTE', status: { notIn: ['FAILED', 'CANCELLED'] } } }), 1)
   })
 })

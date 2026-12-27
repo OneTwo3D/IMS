@@ -55,7 +55,7 @@ import { WAITING_REFUND_JOURNAL_UNSETTLED } from '@/lib/domain/sales/waiting-ref
 import { isWaitingRefund } from '@/lib/domain/sales/refund-staging-pending'
 import { refundLimits } from '@/lib/domain/sales/refund-limits'
 import { REFUND_PAYMENT_SETTLED, REFUND_PAYMENT_WAITING, isRefundAwaitingPayment, wasRefundHeldForPayment } from '@/lib/domain/sales/refund-payment-hold'
-import { REFUND_ORDER_STAMP_SELECT, heldUnearnedReversalKey, markRefundSettledTx, parseRefundHeldEntries, refundHeldEntries } from '@/lib/domain/sales/refund-held-entries'
+import { REFUND_ORDER_STAMP_SELECT, heldUnearnedReversalKey, keepOrderStampsForWaitingRefunds, markRefundSettledTx, parseRefundHeldEntries, refundHeldEntries } from '@/lib/domain/sales/refund-held-entries'
 import { REFUND_PARK_MANUAL_RESOLUTION_HINT } from '@/lib/domain/sales/refund-manual-resolution'
 import { findGrossOverPaidBalance, findOverAllocatedRefundTarget, invalidQuantityRefusal, nonSaleRowRefusal, overAllocatedRefundTargetMessage, publicRefundLineRefusal } from '@/lib/domain/sales/refund-target-balances'
 import { orderDiscountReversal, refundableBase, refundableNet } from '@/lib/domain/sales/refund-line-net'
@@ -4597,6 +4597,7 @@ async function stageRefundAccountingReversals(
       // left holding a ref with no stamp would make the delete guard match a batch the row is no
       // longer part of, and block that order forever. The A1 ref is still discarded with nothing
       // checking that the deferral reversal below covers what A1 posted.
+      await keepOrderStampsForWaitingRefunds(tx, params.orderId)
       await tx.salesOrder.update({
         where: { id: params.orderId },
         data: {
@@ -5387,7 +5388,8 @@ export async function createSalesOrderRefund(
   }
   // Keep discount lines (negative totalBase, qty 0) which the qty>0/totalBase>0 filter
   // would otherwise drop — a chargeback mirrors the invoice's order-discount line.
-  const refundLines = input.lines.filter((line) => line.qty > 0 || line.totalBase > 0 || line.lineKind === 'discount')
+  // (A return case links its claims to the lines by their place, so none of its rows is dropped: one that pays no money still records its units.)
+  const refundLines = input.lines.filter((line) => Boolean(input.returnCaseRequest) || line.qty > 0 || line.totalBase > 0 || line.lineKind === 'discount')
   if (!refundLines.length) return { success: false, error: 'Select at least one line to refund' }
 
   // scjz.70: a chargeback never restocks (customer keeps the goods), so neutralise

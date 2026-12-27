@@ -71,7 +71,7 @@ export type CaseRefundProposal = {
   rows: CaseRefundRow[]
   /** The order discount taken off, order currency. */
   discountForeign: number
-  /** The same per tax rate, for working out the VAT (proposal-gross.ts). Not part of what a request is checked against. */
+  /** The same per tax rate, for working out the VAT (proposal-gross.ts) and, where it was moved, what the request books. */
   discountParts: OrderDiscountPart[]
   /** Set where the discount reversed is not the rows' plain share of it: the request then reverses exactly `discountParts`. */
   discountMoved?: boolean
@@ -496,7 +496,14 @@ export type RequestCaseRefundResult = {
 const approvedPart = (proposal: CaseRefundProposal): string => JSON.stringify([
   proposal.rows.map((row) => [row.key, row.qty, row.paidForQty, row.amountForeign, row.amountBase]),
   proposal.discountForeign, proposal.totalForeign, proposal.totalBase,
+  // The discount's split between the VAT rates: it can move with every total as it was.
+  proposal.discountMoved ?? false, proposal.discountParts.map((part) => [part.entry?.taxRateId ?? null, part.foreign, part.base]),
 ])
+
+/** What a moved discount hands the refund service: exactly these parts. */
+const movedParts = (proposal: CaseRefundProposal): ReturnCaseRefundRequest['discountParts'] => (proposal.discountMoved
+  ? proposal.discountParts.map((part) => ({ taxRateId: part.entry?.taxRateId ?? null, entry: part.entry, foreign: part.foreign, base: part.base }))
+  : undefined)
 
 const fingerprintOf = (input: RequestCaseRefundInput): string => createHash('sha256').update(JSON.stringify([
   input.caseId,
@@ -561,9 +568,7 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
   let underLock: string | null = null
   const request: ReturnCaseRefundRequest = {
     discountable: proposal.rows.map((row) => row.discountable),
-    ...(proposal.discountMoved
-      ? { discountParts: proposal.discountParts.map((part) => ({ taxRateId: part.entry?.taxRateId ?? null, entry: part.entry, foreign: part.foreign, base: part.base })) }
-      : {}),
+    discountParts: movedParts(proposal),
     check: async (tx) => {
       underLock = null
       try {
@@ -571,6 +576,8 @@ export async function requestCaseRefund(input: RequestCaseRefundInput, now: Date
         else {
           const again = await proposeCaseRefund(tx, input.caseId, input)
           underLock = again.warning ?? (approvedPart(again) !== asked ? CHANGED : null)
+          // Booked as worked out here, under the lock, never as worked out before it.
+          request.discountParts = movedParts(again)
         }
       } catch (error) {
         if (!(error instanceof ReturnCaseError)) throw error
