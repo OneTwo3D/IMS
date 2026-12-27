@@ -893,7 +893,12 @@ export async function reconcilePurchaseBillFx(
 }
 
 /** AFTER the commit: report each FX journal the queue declined while it was owed (an activity write uses its own connection). */
-export async function reportPurchaseFxVarianceNotQueued(poId: string, poReference: string, result: PurchaseBillFxReconcileResult): Promise<void> {
+export async function reportPurchaseFxVarianceNotQueued(
+  poId: string,
+  poReference: string,
+  result: PurchaseBillFxReconcileResult,
+  inTransaction?: Parameters<typeof reportPostingNotQueued>[0]['inTransaction'],
+): Promise<void> {
   if (result.notQueued.length === 0) return
   for (const entry of result.notQueued) {
     await reportPostingNotQueued({
@@ -910,6 +915,7 @@ export async function reportPurchaseFxVarianceNotQueued(poId: string, poReferenc
         + 'edit or receipt of the order does the same), then mark this row handled.',
       outcome: entry.outcome,
       metadata: { reference: poReference, invoiceId: entry.invoiceId, invoiceNumber: entry.invoiceNumber, chartConnector: 'xero' },
+      inTransaction,
     })
   }
 }

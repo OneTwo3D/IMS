@@ -410,6 +410,8 @@ When the supplier will not send a replacement, open the order's **Returns** list
 - On **Supplier Returns** and on the returns note, a return that was partly replaced before you pressed the button asks for credit for the rest only, and says how many were already replaced.
 - Nothing is posted to accounting until the credit note is posted. The choice cannot be undone.
 
+**Warnings that are written late.** A return's warnings for Finance are normally written to the order's activity as soon as it is booked. If the server stops in between, they are written when the request is repeated, or otherwise by the accounting sync run some minutes later (every 5 minutes, also with no accounting system connected). A late warning tells you if the draft credit note it is about has been posted or deleted since, and gives no "could not be auto-created" figure if the order's return credit has been worked out again in the meantime: check the supplier credit notes then.
+
 **If the supplier sends neither a replacement nor a credit**, use this button all the same and leave the draft credit note open: it is the reminder of the money owed. If the supplier finally refuses, the owner or a manager writes the amount off as a separate step. IMS has no button for that. If no draft could be created, ask Finance to record the credit by hand. (For units that were never billed there is no money owed and no draft.)
 
 ### Sending the parcel: Supplier Returns
