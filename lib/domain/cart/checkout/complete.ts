@@ -6,6 +6,7 @@ import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { atMost, TooSlow } from '@/lib/connectors/deadline'
 import { upsertCustomer } from '@/lib/connectors/woocommerce/sync/field-mapping'
 import { db } from '@/lib/db'
+import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, pickExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
 import { B2B_ZERO_RATE_TAX_TYPE } from '@/lib/domain/accounting/eu-vat-treatment'
 import { readShopIossNumber } from '@/lib/domain/accounting/shop-ioss-number'
 import { warnShopIossNumberMissing } from '@/lib/domain/accounting/shop-ioss-number-missing'
@@ -22,7 +23,6 @@ import { queueSalesInvoiceForOrder } from '@/lib/domain/sales/sales-invoice-queu
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { salesOrderDestinationCountry } from '@/lib/tax/export-order-zero-rate'
-import { pickExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
 import { resolveLineTaxRateBatch } from '@/lib/tax/resolve-rate'
 import { isStorableText } from '../basket/input'
 import { lockCartForPayment } from '../basket/service'
@@ -152,25 +152,32 @@ async function withZeroRates(tx: Prisma.TransactionClient, quote: CompleteQuote,
     { destinationCountry, usedFor: 'SALES', orderDefault: { id: null, name: null, rate: 0, accountingTaxType: null } },
     tx,
   )
+  // The resolver can answer a reverse-charge rate without a country, which no export is sold on: the line takes the store's zero-rated output rate then.
+  const fallback = [...rates.values()].some((rate) => rate.reverseCharge) ? await storeZeroRate(tx, EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE) : null
   return {
     ...quote,
     lines: quote.lines.map((line) => {
       // A gift card is not a sale of goods: it keeps no rate.
       if (line.voucher) return line
       const rate = rates.get(line.productId)
-      const zero = rate && rate.taxRateValue === 0 && !rate.reverseCharge
-      return line.taxRateId === null && zero && requireDecimal(line.tax!).isZero() ? { ...line, taxRateId: rate.taxRateId } : line
+      const zero = !rate ? null : rate.reverseCharge ? fallback?.id : rate.taxRateValue === 0 ? rate.taxRateId : null
+      return line.taxRateId === null && zero && requireDecimal(line.tax!).isZero() ? { ...line, taxRateId: zero } : line
     }),
   }
 }
 
-/** With no such rate set up the order is written as quoted: it is still a sale with no VAT, and its invoice states the business tax type either way. */
-async function onBusinessZeroRate(tx: Prisma.TransactionClient, quote: CompleteQuote): Promise<CompleteQuote> {
+/** The store's zero-rated sales rate of one tax type, reverse charge apart (`pickExportZeroRate`), or null. */
+async function storeZeroRate(tx: Prisma.TransactionClient, accountingTaxType: string) {
   const rates = await tx.taxRate.findMany({
-    where: { active: true, accountingTaxType: B2B_ZERO_RATE_TAX_TYPE, reverseCharge: false, usedFor: { in: ['SALES', 'BOTH'] } },
+    where: { active: true, accountingTaxType, reverseCharge: false, usedFor: { in: ['SALES', 'BOTH'] } },
     select: { id: true, rate: true, accountingTaxType: true, reverseCharge: true, active: true, countryCode: true },
   })
-  const zero = pickExportZeroRate(rates.map((rate) => ({ ...rate, rate: Number(rate.rate) })))
+  return pickExportZeroRate(rates.map((rate) => ({ ...rate, rate: Number(rate.rate) })))
+}
+
+/** With no such rate set up the order is written as quoted: it is still a sale with no VAT, and its invoice states the business tax type either way. */
+async function onBusinessZeroRate(tx: Prisma.TransactionClient, quote: CompleteQuote): Promise<CompleteQuote> {
+  const zero = await storeZeroRate(tx, B2B_ZERO_RATE_TAX_TYPE)
   if (!zero) return quote
   const onZero = <T extends { taxRateId: string | null; tax: string | null }>(item: T): T =>
     item.taxRateId === null && requireDecimal(item.tax!).isZero() ? { ...item, taxRateId: zero.id } : item

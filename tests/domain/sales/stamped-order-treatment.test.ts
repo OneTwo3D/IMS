@@ -43,7 +43,7 @@ function args(over: Partial<StampedOrderTreatmentArgs<TestPayload>> = {}): Stamp
     },
     stamp: stamp('IOSS', '820'), basis: schemeBasis('4.56'),
     lines: [goodsLine], accounts: ACCOUNTS, orderTotal: '28.56', orderTax: '4.5600', orderRatePercent: '0.19',
-    schemePostingTypeProblem: null, regimePolicy: POLICY, connector: 'xero', headerRateId: 'r19', destination: 'DE', soldTo: 'DE', ...over,
+    schemePostingTypeProblem: null, regimePolicy: POLICY, connector: 'xero', headerRateId: 'r19', destination: 'DE', soldTo: 'DE', erased: false, delivered: false, ...over,
   } as StampedOrderTreatmentArgs<TestPayload>
 }
 
@@ -289,7 +289,7 @@ test('a connector other than Xero is refused by the treatment itself, and an ord
 })
 
 test('an order is built as it stands only when it is readably outside every scheme and carries no landed-cost fee', () => {
-  const outside = { stamp: stamp(null, null), basis: skip(false), lines: [goodsLine], orderTax: '3.80', destination: 'GB', soldTo: 'GB' }
+  const outside = { stamp: stamp(null, null), basis: skip(false), lines: [goodsLine], orderTax: '3.80', destination: 'GB', soldTo: 'GB', erased: false, delivered: false }
   assert.equal(stampedInvoiceIsBuiltAsItStands(outside), true)
   assert.equal(stampedInvoiceIsBuiltAsItStands({ ...outside, basis: skip(true) }), false)
   assert.equal(stampedInvoiceIsBuiltAsItStands({ ...outside, basis: null }), false)
@@ -366,9 +366,14 @@ test('an order sold abroad without VAT cannot be moved into the UK, the EU or No
   for (const [sold, to] of [['US', 'CH'], ['US', 'JE'], ['NO', 'US'], ['DE', 'FR'], ['DE', 'US'], ['US', 'US']] as const) stays(exported(sold, to))
 })
 
-test('where the IMS does not know the country an order was sold for, only the stamp is compared', () => {
-  stays(args({ stamp: stamp(null, null), basis: skip(false), soldTo: null, destination: 'DE' }))
+test('an order whose sold-for country cannot be read is refused as unreadable; a scheme or business sale does not need it', () => {
+  for (const soldTo of [null, '']) {
+    const a = args({ stamp: stamp(null, null), basis: skip(false), soldTo, destination: 'DE' })
+    assert.equal(stampedInvoiceIsBuiltAsItStands(a), false)
+    assert.match(refused(treatStampedOrderInvoice(a)).reason, /the country the order was sold for cannot be read/)
+  }
   moved(args({ soldTo: null, destination: 'FR' }), /sold under IOSS/)
+  stays(args({ ...untaxed, stamp: stamp(null, null), basis: skip(true), soldTo: null, destination: 'FR' }))
 })
 
 test('the delivery country is the shipping address\'s, else the billing address\'s, a name read as its code', () => {

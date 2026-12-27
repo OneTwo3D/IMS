@@ -42,6 +42,10 @@ export type StampedOrderTreatmentArgs<P extends TreatablePayload> = {
   destination: string
   /** The country a webshop checkout quoted the order for, or null where no quote says one. A scheme stamp holds its own. */
   soldTo: string | null
+  /** The order's personal data has been erased: its addresses are gone, so there is no delivery country to compare. */
+  erased: boolean
+  /** The order is delivered and closed, so its address can no longer be edited. */
+  delivered: boolean
   /** Why the scheme's posting type cannot be relied on (`storedSchemePostingTypeProblem`), or null. Read only on a scheme route. */
   schemePostingTypeProblem: string | null
   /** The regime settings in force now (`currentRegimePolicy`), recorded on the marker: the poster refuses a document prepared under others. */
@@ -157,11 +161,16 @@ const UK_VAT_AREA: ReadonlySet<string> = new Set(['GB', 'IM'])
  *   - an EU business sale: a country outside the EU-27;
  *   - any other order, which the stamp holds no country for: a home order leaving the UK VAT area; one sold abroad brought into it, or into a country the
  *     schemes cover (`SCHEME_DESTINATIONS`) from outside the EU, Norway being its own; and, sold abroad, no recognised country at all.
+ * An erased order is not compared: its addresses are gone and cannot be written again, and a sale that was made is still invoiced, as it was sold.
  */
-function movedDestination(args: Pick<StampedOrderTreatmentArgs<TreatablePayload>, 'stamp' | 'basis' | 'destination' | 'soldTo'>): string | null {
+type DestinationFacts = Pick<StampedOrderTreatmentArgs<TreatablePayload>, 'stamp' | 'basis' | 'destination' | 'soldTo' | 'erased' | 'delivered'>
+function movedDestination(args: DestinationFacts): string | null {
   const { stamp, basis, destination } = args
+  if (args.erased) return null
   const now = destination || 'no recognised country'
-  const why = (sold: string, back: string) => `${sold}, and its delivery address now names ${now}. Set the delivery country back to ${back}, or refund the order and place a new one for the other address`
+  const why = (sold: string, back: string) => `${sold}, and its delivery address now names ${now}. ${args.delivered
+    ? 'The address of a delivered order can no longer be edited, so the invoice has to be entered by hand in the accounting system'
+    : `Set the delivery country back to ${back}, or refund the order and place a new one for the other address`}`
   if (stamp!.regime !== null) {
     const sold = normaliseDestination(basis?.scheme?.destination)
     // (A stamp with no country cannot be read: `storedRoute` says so.)
@@ -175,6 +184,14 @@ function movedDestination(args: Pick<StampedOrderTreatmentArgs<TreatablePayload>
     ? UK_VAT_AREA.has(destination)
     : destination !== '' && !UK_VAT_AREA.has(destination) && (!SCHEME_DESTINATIONS.has(destination) || (inEu(sold) && inEu(destination)))
   return holds ? null : why(`this order was sold for delivery to ${sold}`, sold)
+}
+
+/**
+ * A sale outside a scheme that is no business sale is compared with the country its checkout quoted, and the stamp holds none: where no quote says
+ * one either, nothing can be judged, so the invoice is refused rather than built for whatever the address says now. An erased order is not compared.
+ */
+function soldForUnreadable(args: DestinationFacts): boolean {
+  return !args.erased && args.stamp!.regime === null && args.basis?.outcome === 'SKIP' && args.basis.vatExemptB2b === false && blank(args.soldTo)
 }
 
 /**
@@ -199,11 +216,11 @@ export function withStampedGiftCards<P extends TreatablePayload>(payload: P, arg
  * IS THE INVOICE OF THIS STAMPED ORDER POSTED EXACTLY AS IT WAS BUILT (its gift cards apart, `withStampedGiftCards`)? Yes for an order outside a scheme, not a business sale, with no landed-cost fee and still delivered where it was sold for: nothing of the
  * treatment applies to it, so no setting, posting type or regime policy is read for it. Anything that cannot be read is no, and `treatStampedOrderInvoice` says why.
  */
-export function stampedInvoiceIsBuiltAsItStands(args: Pick<StampedOrderTreatmentArgs<TreatablePayload>, 'stamp' | 'basis' | 'lines' | 'orderTax' | 'destination' | 'soldTo'>): boolean {
+export function stampedInvoiceIsBuiltAsItStands(args: DestinationFacts & Pick<StampedOrderTreatmentArgs<TreatablePayload>, 'lines' | 'orderTax'>): boolean {
   const { stamp, basis } = args
   return stamp !== null && stamp.regime === null && basis !== null && typeof basis === 'object' && basis.version === 1
     && basis.outcome === 'SKIP' && basis.vatExemptB2b === false && amount(args.orderTax) !== null
-    && !args.lines.map(storedLineKindOf).includes('marked-fee') && movedDestination(args) === null
+    && !args.lines.map(storedLineKindOf).includes('marked-fee') && movedDestination(args) === null && !soldForUnreadable(args)
 }
 
 /** The route the stored stamp and basis give, or why they give none. */
@@ -240,6 +257,7 @@ function storedRoute<P extends TreatablePayload>(args: StampedOrderTreatmentArgs
 export function treatStampedOrderInvoice<P extends TreatablePayload>(args: StampedOrderTreatmentArgs<P>): StampedOrderTreatment<P> {
   const { stamp, lines } = args
   if (stamp === null) return { kind: 'untouched' }
+  if (soldForUnreadable(args)) return refused('the country the order was sold for cannot be read, so its invoice cannot be built')
   const moved = movedDestination(args)
   if (moved !== null) return { ...refused(moved), statesWayOut: true }
   const built = withStampedGiftCards(args.payload, args)

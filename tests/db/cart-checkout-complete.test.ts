@@ -407,6 +407,25 @@ test('completing a checkout', { skip }, async (t) => {
     assert.deepEqual([order.lines.map((l) => l.taxForeign.toFixed(2)), order.taxForeign.toFixed(2), order.taxRateName], [['0.00'], '0.00', null])
   })
 
+  await t.test('a reverse-charge rate without a country in the database leaves an export order and an EU business order on the zero rate', async (tt) => {
+    const stray = await db.taxRate.create({ data: { name: `RC stray ${Date.now()}`, rate: 0, accountingTaxType: 'ZERORATEDOUTPUT', reverseCharge: true, usedFor: 'SALES' }, select: { id: true } })
+    tt.after(async () => {
+      await db.salesOrderLine.updateMany({ where: { taxRateId: stray.id }, data: { taxRateId: null } })
+      await db.taxRate.delete({ where: { id: stray.id } })
+    })
+    const EU_BUSINESS = { country: 'DE', input: { customerType: 'business' as const, vatNumber: 'DE123456789', shipTo: { country: 'DE', postcode: '10115' } }, facts: { businessId: { state: 'valid' as const, identifier: { kind: 'vat_number' as const, value: 'DE123456789' } }, dutyConfig: DDU_DUTY } }
+    for (const [name, spec] of [['export', EXPORT], ['EU business', EU_BUSINESS]] as const) {
+      const c = await paid({ products: [await item('20.00')], ...spec })
+      await completed(c.id)
+      const order = await orderOf(c.id)
+      const codes = await db.taxRate.findMany({ where: { id: { in: order.lines.map((l) => l.taxRateId ?? '') } }, select: { accountingTaxType: true, reverseCharge: true } })
+      assert.deepEqual(codes.map((r) => [r.accountingTaxType, r.reverseCharge]), [['ZERORATEDOUTPUT', false]], name)
+      const [invoice] = await invoices(order.id)
+      const payload = invoice!.payload as { lines: Array<{ taxType?: string; noTaxKind?: string }>; shippingTaxType?: string }
+      assert.deepEqual([payload.lines.filter((l) => l.noTaxKind === undefined).map((l) => l.taxType), payload.shippingTaxType], [['ZERORATEDOUTPUT'], 'ZERORATEDOUTPUT'], name)
+    }
+  })
+
   await t.test('a failure leaves the checkout PAID with the attempt counted and no error text, and nothing written', async (tt) => {
     const c = await paid({ products: [await item()] })
     // A total the lines cannot add up to: the invoice refuses, and the order goes with it.

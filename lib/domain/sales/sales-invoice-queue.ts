@@ -86,6 +86,9 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
       euVatRegimeStampedAt: true,
       euVatRegimeBasis: true,
       taxForeign: true,
+      // An erased order's addresses are gone, and a delivered one's can no longer be edited: what a stamped order's delivery country is judged by.
+      status: true,
+      erasedAt: true,
       // A webshop order: its first invoice takes the date of the payment and the coupon-discount shape an imported order's would.
       cartCheckout: { select: { id: true, couponCodes: true, frozenQuote: true } },
       paidAt: true,
@@ -418,7 +421,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   let document = payload
   let retyped = false
   const stampedHere = so.euVatRegimeStampedAt && !hasImportedWooLink(so.shoppingLinks)
-    ? { stamp: { regime: so.euVatRegime, vatAccount: so.euVatLineAccount, stampedAt: so.euVatRegimeStampedAt }, basis: so.euVatRegimeBasis as unknown as StoredEuVatRegimeBasis | null, lines: so.lines, orderTax: String(so.taxForeign), destination: deliveryCountry(so.shippingAddress, so.billingAddress), soldTo: (so.cartCheckout?.frozenQuote as { treatment?: { destination?: string } | null } | null | undefined)?.treatment?.destination ?? null }
+    ? { stamp: { regime: so.euVatRegime, vatAccount: so.euVatLineAccount, stampedAt: so.euVatRegimeStampedAt }, basis: so.euVatRegimeBasis as unknown as StoredEuVatRegimeBasis | null, lines: so.lines, orderTax: String(so.taxForeign), destination: deliveryCountry(so.shippingAddress, so.billingAddress), soldTo: (so.cartCheckout?.frozenQuote as { treatment?: { destination?: string } | null } | null | undefined)?.treatment?.destination ?? null, erased: so.erasedAt !== null, delivered: so.status === 'DELIVERED' }
     : null
   // AN UPDATE TAKES THE SAME: a gift card goes on No VAT whatever code an earlier posting of the invoice carried it on. No webshop invoice has ever been
   // posted (the webshop has never been switched on), so there is no older code to keep.

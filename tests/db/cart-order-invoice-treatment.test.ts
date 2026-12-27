@@ -627,6 +627,39 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
   })
 
   /** The order's invoice rows taken away and asked for again, with a shopping link of the order as given. */
+  /** "Build again", as pressed on the order's invoice row once it has failed. */
+  async function builtAgain(orderId: string) {
+    const { rebuildOrderInvoice } = await import('@/lib/domain/sales/invoice-rebuild')
+    const [queued] = await invoices(orderId)
+    const failed = await db.accountingSyncLog.update({ where: { id: queued!.id }, data: { status: 'FAILED' }, select: { id: true, attemptRevision: true } })
+    return rebuildOrderInvoice({ orderId, clicked: { syncLogId: failed.id, attemptRevision: failed.attemptRevision }, userId: null })
+  }
+
+  await t.test('Build again of an erased order builds it as sold: its addresses are gone', async () => {
+    const { eraseOrderPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
+    for (const [name, country, route] of [['domestic', 'GB', undefined], ['export', 'CH', undefined], ['scheme', 'NO', 'scheme']] as const) {
+      const { order, payload } = await ordered({ country })
+      await db.accountingSyncLog.updateMany({ where: { referenceId: order.id, type: 'SALES_INVOICE' }, data: { status: 'FAILED' } })
+      const erased = await eraseOrderPersonalData(order.id, { trigger: 'ON_REQUEST', userId: null })
+      assert.ok(erased.success, `${name}: ${JSON.stringify(erased)}`)
+      const result = await builtAgain(order.id)
+      assert.ok(result.ok, `${name}: ${JSON.stringify(result)}`)
+      const again = (await db.accountingSyncLog.findUniqueOrThrow({ where: { id: result.syncLogId } })).payload as unknown as Payload
+      assert.deepEqual([again._euVatTreatment?.route, again.lines.map((l) => l.taxType)], [route, payload.lines.map((l) => l.taxType)], name)
+      assert.equal(payload._euVatTreatment?.route, route, name)
+    }
+  })
+
+  await t.test('Build again of a delivered order moved earlier is refused: its address can no longer be edited', async () => {
+    const { order } = await ordered({ country: 'GB' })
+    await moveTo(order.id, 'DE')
+    await db.salesOrder.update({ where: { id: order.id }, data: { status: 'DELIVERED' } })
+    const result = await builtAgain(order.id)
+    assert.ok(!result.ok)
+    assert.match(result.error, /sold for delivery to GB, and its delivery address now names DE\. The address of a delivered order can no longer be edited, so the invoice has to be entered by hand in the accounting system/)
+    assert.doesNotMatch(result.error, /Set the delivery country back/)
+  })
+
   async function requeuedWithLink(orderId: string, handLinked: boolean) {
     const { queueSalesInvoiceForOrder } = await import('@/lib/domain/sales/sales-invoice-queue')
     const link = await db.shoppingOrderLink.create({ data: { orderId, connector: 'woocommerce', externalOrderId: `x-${orderId}`, handLinked } })
