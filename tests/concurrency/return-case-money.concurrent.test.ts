@@ -396,6 +396,60 @@ async function claimsHistory(seed: number): Promise<string | null> {
   }
 }
 
+/**
+ * One line of 5, all sent, mostly with an order discount. Goodwill and units are claimed one after the other, each paid before the next is
+ * opened. Units are never refused and are paid their price or the money left, whichever is less; goodwill within the money left is paid whole.
+ */
+async function paidThenClaimedHistory(seed: number): Promise<string | null> {
+  const r = random(seed)
+  const discount = [0, 5, 25, 25][r.int(0, 3)]!
+  const vat = r.chance(0.3) ? 0.2 : 0
+  const price = (50 - discount) / 5
+  const log: string[] = []
+  try {
+    await withCaseRefunds({ ...five, discount, vat }, async (w) => {
+      await w.batch()
+      await w.ship([5])
+      await w.batch()
+      const { markCaseRefundPaid } = await import('@/lib/domain/returns/case-refund-payment')
+      const { previewCaseRefund } = await import('@/lib/domain/returns/case-refund')
+      let left = 50 - discount
+      let units = 5
+      for (let attempt = 0; attempt < 6 && left > 0.005; attempt++) {
+        const gift = units === 0 || r.chance(0.4)
+        const value = gift ? r.int(1, Math.min(15, Math.floor(left))) : r.int(1, Math.min(3, units))
+        const expected = gift ? value : r2(Math.min(price * value, left))
+        log.push(`${gift ? 'goodwill' : 'units'} ${value} of left ${left}`)
+        const caseId = gift ? await w.open('CANCEL', 0, goodwill(value)) : await w.open('RETURN', value)
+        assert.equal((await previewCaseRefund(caseId, early)).totalForeign, expected, 'shown')
+        assert.equal(await refundOf(w, caseId, early), expected)
+        const made = (await w.refunds()).at(-1)!
+        await markCaseRefundPaid({ caseId, refundId: made.id, day: new Date().toISOString().slice(0, 10), reference: 'bank', actorId: null, paidIn: 'BANK' })
+        await w.post()
+        left = r2(left - expected)
+        if (!gift) units -= value
+      }
+      const lines = (await w.refunds()).flatMap((refund) => refund.lines)
+      const of = (kind: string) => r2(lines.filter((row) => row.lineKind === kind).reduce((sum, row) => sum + n(row.totalForeign), 0))
+      assert.ok(of('sale') <= 50 && -of('discount') <= discount && r2(of('sale') + of('discount')) === r2(50 - discount - left), `sale ${of('sale')} discount ${of('discount')} left ${left}`)
+      await assertFinished(w, { sent: 5, kept: r2(50 - (50 - discount - left)) }, 'finished')
+    })
+    return null
+  } catch (error) {
+    return `seed ${seed} [discount ${discount} vat ${vat}] ${log.join(' | ')}: ${(error as Error).message.slice(0, 500)}`
+  }
+}
+
+test('random claims opened after earlier ones were paid: units never refused, paid their price or the money left', { skip, timeout: 3_600_000 }, async () => {
+  const [from, to] = process.env.RETURN_MONEY_SEEDS ? process.env.RETURN_MONEY_SEEDS.split('-').map(Number) : [1, 12]
+  const failures: string[] = []
+  for (let seed = from!; seed <= to!; seed++) {
+    const failure = await paidThenClaimedHistory(seed)
+    if (failure) failures.push(failure)
+  }
+  assert.deepEqual(failures, [])
+})
+
 test('random claims of units, goodwill and shipping: refused only when too much, paid as approved, books right', { skip, timeout: 3_600_000 }, async () => {
   const [from, to] = process.env.RETURN_MONEY_SEEDS ? process.env.RETURN_MONEY_SEEDS.split('-').map(Number) : [1, 12]
   const failures: string[] = []
