@@ -31,7 +31,7 @@ export type CrossBorderSpec = {
   currency: 'EUR' | 'NOK' | 'USD' | 'GBP'
   country: 'DE' | 'FR' | 'NO' | 'US'
   /** Goods: the price in pounds, and the product columns of each. */
-  items: Array<{ price: string; quantity?: number; hsCode?: string; kit?: boolean }>
+  items: Array<{ price: string; quantity?: number; hsCode?: string; kit?: boolean; taxCategory?: 'EXEMPT' }>
   business?: boolean
   coupon?: { code: string; percent: string }
 }
@@ -87,8 +87,8 @@ export async function crossBorderShop(fx: Partial<Record<keyof typeof FX, string
 
   async function goods(spec: CrossBorderSpec) {
     const lines: { productId: string; quantity: number }[] = []
-    for (const { price, quantity = 1, hsCode = '847790', kit } of spec.items) {
-      const data = { hsCode, countryOfOrigin: 'GB', weight: '0.5' }
+    for (const { price, quantity = 1, hsCode = '847790', kit, taxCategory } of spec.items) {
+      const data = { hsCode, countryOfOrigin: 'GB', weight: '0.5', ...(taxCategory && { taxCategory }) }
       if (!kit) {
         lines.push({ productId: (await item(price, 100, data)).id, quantity })
         continue

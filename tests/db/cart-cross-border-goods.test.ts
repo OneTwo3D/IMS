@@ -52,6 +52,21 @@ test('a webshop sale across a border of awkward goods and figures', { skip }, as
     s.totalsAgree(sale)
   })
 
+  await t.test('an export of goods that are exempt at home stands on the zero-rated output rate', async () => {
+    const sale = await s.sold({ currency: 'USD', country: 'US', items: [{ price: '33.33', taxCategory: 'EXEMPT' }, { price: '7.77' }] })
+    assert.equal(sale.quoted.treatment?.scheme, 'export')
+    const rates = await s.db.taxRate.findMany({ where: { id: { in: sale.order.lines.flatMap((l) => (l.taxRateId === null ? [] : [l.taxRateId])) } }, select: { id: true, accountingTaxType: true, rate: true } })
+    const rateOf = new Map(rates.map((r) => [r.id, [r.accountingTaxType, Number(r.rate)]]))
+    const goods = sale.order.lines.filter((l) => l.wclcFeeKind === null)
+    assert.deepEqual(goods.map((l) => rateOf.get(l.taxRateId ?? '')), goods.map(() => ['ZERORATEDOUTPUT', 0]))
+    s.totalsAgree(sale)
+  })
+
+  await t.test('an export of exempt goods alone, shipping too', async () => {
+    const sale = await s.sold({ currency: 'USD', country: 'US', items: [{ price: '33.33', taxCategory: 'EXEMPT' }] })
+    s.totalsAgree(sale)
+  })
+
   await t.test('partly refunded afterwards: the invoice stays and the credit note gives back what was refunded', async () => {
     const sale = await s.sold({ currency: 'EUR', country: 'DE', items: [{ price: '13.33', quantity: 3 }, { price: '7.77' }] })
     s.totalsAgree(sale)
