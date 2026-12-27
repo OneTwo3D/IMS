@@ -4633,7 +4633,11 @@ export async function runRefundFollowUps(
     appliedExchange?: AppliedExchange | null
   },
 ): Promise<Awaited<ReturnType<typeof createRefund>>> {
-    if (internalBypassToken !== INTERNAL_ACTION_BYPASS) return { success: false, error: 'Not allowed' }
+    // Exported from a server-action file, and for this server's refund writers only: nobody else runs it, whatever they may do.
+    if (internalBypassToken !== INTERNAL_ACTION_BYPASS) {
+      await requirePermission('sales.refund')
+      return { success: false, error: 'Not allowed' }
+    }
     const { orderId, reason, returnWarehouseId, externalRefundId, refundResult, accountingSettings, creditNotePostingEnabled, conditionCheck = false, returnCondition = null, appliedExchange = null } = input
 
     revalidatePath('/sales')

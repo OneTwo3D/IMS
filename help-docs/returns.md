@@ -9,7 +9,7 @@ One place for every return, withdrawal and refund-only request: what has been as
 These steps have no button yet. The case shows the next step in words and you do it outside the case.
 
 - Linking a refund made on the order page to a case. A refund made with the refund dialog on the order page is **not** linked to any case. A WooCommerce refund is matched only to a refund the case has requested (see below).
-- Cancelling the units and refunding in one step, recording that nothing is charged, and giving store credit from a case.
+- A button for cancelling the units and refunding in one step, recording that nothing is charged, and giving store credit from a case. The webshop can do the first and the last (see [Cancel with a refund](#cancel-with-a-refund-and-store-credit)); nothing calls it yet.
 - Reopening a closed case.
 
 ## The list
@@ -129,6 +129,16 @@ While the question is open, **Mark as paid** is not offered for the order's requ
 A second WooCommerce refund for an amount that is already attached to a case is never booked by itself: it asks. A WooCommerce refund that arrives after the request was withdrawn is recorded on its own, and the case asks you to look at it.
 
 A case with a second request still to be made stays at **Refund to pay**, and the page says how much it is. IMS tries to make it again by itself. If it cannot be made, or you have agreed not to pay it, press **Do not pay the rest**: IMS will not ask for it and nothing is booked. Once the request has been made it can only be withdrawn.
+
+### Cancel with a refund, and store credit
+
+This is for the webshop. No screen offers it and nothing calls it yet; like the rest of the section it does nothing while return cases are switched off.
+
+- **One step.** A case is opened to not send the units (all that are still to be sent, or the lines given), approved, and the refund is made, in one go. If any part is refused, nothing is left: no case, no refund, no released stock. The order itself is never cancelled by this step.
+- **Units that may be at the warehouse.** The case is opened and waits for **Confirm stopped**. No money moves. The refund is requested afterwards.
+- **An order never charged.** For the whole order, no refund is made: cancel the order. For part of it, the units come off with a refund of 0.
+- **Store credit.** All or part of the refund can be given as store credit. The store credit part is its own refund, with an ordinary credit note number, recorded as settled in store credit; nothing waits to be paid for it. A WooCommerce order takes no store credit from IMS: give it in WooCommerce.
+- **Store credit and money.** The refund is split into two: the store credit refund, which carries the units, and a money refund for the rest, which waits to be paid. The money refund is requested straight after the first one. If that fails, the case stays at **Refund to pay**, says how much is still to be requested, and IMS tries again by itself; **Do not pay the rest** drops it. Because it is the second refund of the order, its accounting can wait until the first one's journal has posted; **Mark as paid** is available after that.
 
 ### Withdraw a request
 
