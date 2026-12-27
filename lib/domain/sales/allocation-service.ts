@@ -1,5 +1,6 @@
 import { markWcOrderDirtyForStockGuard } from '@/lib/connectors/woocommerce/sync/stock-dirty-orders'
 import { partlyCreditedTaskText, readCancelledInvoiceCredit } from '@/lib/domain/sales/cancelled-order-refund'
+import { caseMoneyCancelRefusal } from '@/lib/domain/returns/cancel-guard'
 import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { MOVED_STOCK_HOLD_REFUSAL, OPEN_MOVED_STOCK_TASK } from '@/lib/domain/wms/moved-stock-hold'
 import { isKitIgnoredComponentType } from '@/lib/products/kit-component-policy'
@@ -3305,6 +3306,12 @@ export async function cancelSalesOrderFulfillmentState(
   // will never ship, so A2's debit is reversed here (DR Inventory / CR Allocated Inventory) instead of left standing.
   const invoiceGoneDeferral = isInvoiceGoneDeferral(lockedOrder)
 
+  // A return case may still owe money on this order, and a cancelled order cannot be refunded (returns/cancel-guard.ts).
+  if (!input.bypass && !input.automated) {
+    const owed = await caseMoneyCancelRefusal(tx, input.orderId)
+    if (owed) throw new PermanentStatusTransitionError(owed)
+  }
+
   // o3d-hqvrp.41: an invoice that already reached the ledger is not voided or credited by a cancellation,
   // and the deferral and allocation journals behind it stay too. A manual cancel is refused until the order
   // has been refunded in full (the credit note is the accounting reversal). A cancel driven by the storefront
@@ -3464,12 +3471,12 @@ export async function cancelSalesOrderFulfillmentState(
     where: { id: input.orderId },
     data: { ...(input.data ?? {}), status: 'CANCELLED' },
   })
-  // Nothing of a cancelled order can still ship, so a return case on it moves on in the same transaction.
-  await restageReturnCasesOfOrder(tx, input.orderId, { code: 'order_cancelled', now: new Date() })
-
   // Retire any still-pending SALES_INVOICE accounting work in the SAME transaction, so the real-time
   // sync drain cannot post an ACCREC invoice for this now-cancelled, never-shipped order (o3d-5rs).
   await cancelPendingSalesInvoiceSyncForOrder(tx, input.orderId, new Date())
+  // Nothing of a cancelled order can still ship, so a return case on it moves on in the same transaction. After the
+  // retirement above: an invoice that was never sent does not count as charged (returns/stage.ts).
+  await restageReturnCasesOfOrder(tx, input.orderId, { code: 'order_cancelled', now: new Date() })
 
   if (postedInvoiceAtCancel) {
     const orderRow = await tx.salesOrder.findUnique({

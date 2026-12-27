@@ -169,6 +169,12 @@ export const RETURNS_EXCHANGE_NOTICE =
  */
 export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   {
+    file: 'lib/domain/sales/refund-before-cancel.ts',
+    figures: ['revenueDeferralBasis', 'revenueDeferralUnwindInvoiceId', 'revenueDeferralUnwindOwedAt', 'revenueDeferralUnwoundAmount', 'revenueDeferredDate'],
+    treatment: 'not-refund-sensitive',
+    reason: 'Read only to tell whether the order\'s invoice is gone before the order page offers Refund; no figure is shown or summed.',
+  },
+  {
     file: 'lib/domain/erasure/erasure-classification.ts',
     figures: ['revenueDeferredBatchRef', 'revenueDeferralUnwindReason', 'revenueDeferralUnwindRef', 'revenueDeferralUnwindInvoiceId'],
     treatment: 'not-refund-sensitive',

@@ -6,7 +6,7 @@
  * on whom. This reads the shipment statuses only; it adds no stored state.
  */
 
-import { statusAcceptsManualRefund } from './refund-status-rule'
+import { manualRefundStatusRefusal, statusAcceptsManualRefund } from './refund-status-rule'
 
 export type FulfilmentTone = 'ready' | 'picking' | 'packed' | 'partial' | 'dispatched'
 
@@ -79,10 +79,15 @@ export function canRefundOrder(input: {
   refundStatus: string
   partlyShipped: boolean
   exchangeOffered: boolean
+  /** An unshipped order whose Cancel waits for a refund made in IMS (see `readRefundBeforeCancel`). */
+  refundBeforeCancel?: boolean
+  /** The payment facts the server's status rule reads, for an order still waiting for payment. */
+  booked?: Parameters<typeof manualRefundStatusRefusal>[1]
 }): boolean {
   if (input.refundStatus === 'PARTIAL' || input.exchangeOffered) return true
   if (input.refundStatus === 'FULL') return false
   if (['SHIPPED', 'COMPLETED', 'DELIVERED'].includes(input.status)) return true
+  if (input.refundBeforeCancel && input.status !== 'CANCELLED' && manualRefundStatusRefusal(input.status, input.booked) === null) return true
   return input.partlyShipped && statusAcceptsManualRefund(input.status)
 }
 

@@ -212,8 +212,10 @@ test('"the rest follows" carries the rest of the order discount with it: sales, 
       assert.equal(r2(paid.reduce((sum, row) => sum + n(row.paidGrossForeign), 0)), r2(20 * (1 + vat)))
       // Its credit note: sales at the items' price and the discount account for its share, both at the order's VAT.
       const note = await w.db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: rest.id, type: 'CREDIT_NOTE' }, select: { payload: true } })
+      // (By account: the refund's rows are read without an order, and a row that has since been updated can come back last.)
       assert.deepEqual(
-        (note.payload as { lines: Array<{ accountCode: string; unitAmount: number; taxRatePosted: number }> }).lines.map((row) => [row.accountCode, row.unitAmount, row.taxRatePosted]),
+        (note.payload as { lines: Array<{ accountCode: string; unitAmount: number; taxRatePosted: number }> }).lines
+          .map((row) => [row.accountCode, row.unitAmount, row.taxRatePosted] as const).sort(([a], [b]) => a.localeCompare(b)),
         [['4000', 16, vat], ['4020', -8, vat]],
       )
       // The last unit, with the discount that is left for it.

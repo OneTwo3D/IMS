@@ -29,6 +29,8 @@ export const DECLARATIONS = [
     reason: "The audited verified-in-ledger action's compare-and-swap: the write lands only while the row is STILL in the exact status, attempt, document id and basis the operator was shown (the status is the row's own value read a moment earlier, so the clause is not a literal). It narrows the write to the shown row; the row's shape was already judged by ledgerStanding and workSlotStanding." },
   { key: "lib/domain/accounting/pre-cutoff-row-exit.ts::closeOne::cmp-synced#1", class: "GUARD",
     reason: "The pre-cut-off operator exit refuses to close a batch-level row when another attempt under the same batch reference is SYNCED, FAILED or PROCESSING (it may have posted the journal): the row is read to REFUSE, never to count a document as posted." },
+  { key: "lib/domain/returns/stage.ts::readOrdersWithStandingSalesInvoice::id-read#1", class: "GUARD",
+    reason: "The id of a row already selected by MAY_HAVE_REACHED_LEDGER_WHERE is matched against the orders' completed document deletions, to drop a row whose document IMS has deleted. A row without an id stays counted. Nothing is read as posted from the id." },
   { key: "lib/domain/accounting/pre-cutoff-row-exit.ts::classifyPreCutoffRow::id-read#1", class: "GUARD",
     reason: "The operator exit for a row queued before the writer-side cut-off REFUSES a row that names a document id (a document exists or may exist), alongside the dispatch and remote-attempt evidence: the id is read to refuse, never to count a row as posted." },
   { key: "lib/connectors/xero/store-credit-settlement-sweep.ts::findLostStoreCreditAllocations::where-admits-synced#1", class: "DISPLAY",
@@ -246,6 +248,8 @@ export const SHADOW_READER_DECLARATIONS = [
     reason: "Re-reads only the PENDING registration row ids this call requested to supersede, to refuse if one moved; a shadow is CANCELLED from creation so it is never among them, and the answer never rests on the absence of a row." },
   { key: "lib/domain/accounting/deferred-trueup.ts::UNEARNED_REVERSAL_NETTING_WHERE::UNPROVEN_CANCELLED_WHERE", class: "EXEMPT",
     reason: "Report-only (o3d-3la07 D3): it widens the read so the true-up run SAYS which rows may have posted; it changes no arithmetic and deletes nothing." },
+  { key: "lib/domain/returns/stage.ts::readOrdersWithStandingSalesInvoice::MAY_HAVE_REACHED_LEDGER_WHERE", class: "EXEMPT",
+    reason: "Only adds caution to a case's stage: an unpaid cancelled order with a sales-invoice row that may stand in the ledger is not closed as never charged and stays at 'Refund to pay'. It writes no ledger entry and deletes nothing. A shadow sent nothing, so a shadow row that has expired leaves the order rightly read as not invoiced." },
   { key: "app/actions/sales.ts::readPaymentRegistrations::UNPROVEN_CANCELLED_WHERE", class: "DURABLE_SHADOW",
     reason: "Reads INVOICE_PAYMENT rows by the payload's paymentId to decide whether a local payment may be retracted. A shadow's sync row expires with retention, so the function also asks findDurableShadowRecords (the shadow summary carries the non-secret payment id) and reads a recorded shadow as the same undecided registration." },
 ]
