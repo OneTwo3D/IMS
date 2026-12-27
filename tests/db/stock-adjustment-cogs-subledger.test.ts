@@ -36,6 +36,7 @@ test('stock adjustments on the COGS account write the COGS sub-ledger row', { sk
   const { queueReturnRestockValueJournal } = await import('@/lib/domain/sales/return-restock-cost')
   const { crossCheckSubledgerAgainstQueuedJournals, COGS_CROSS_CHECK_FLOWS } = await import('@/lib/domain/accounting/subledger-journal-cross-check')
   const { businessDateYmd } = await import('@/lib/business-date')
+  const { retainedPayloadEvidence } = await import('@/lib/domain/accounting/retained-payload-evidence')
 
   const RUN = `ACG-${process.pid}-${randomUUID().slice(0, 8)}`
   const COGS = `C${RUN}`
@@ -139,6 +140,9 @@ test('stock adjustments on the COGS account write the COGS sub-ledger row', { sk
   // Nor a compacted one, which would otherwise be counted as unreadable.
   await db.accountingSyncLog.create({ data: { connector: 'xero', type: 'INVENTORY_ADJUSTMENT', status: 'SYNCED', referenceType: 'StockMovement', referenceId: inboxIds[0]!, payload: {} } })
   assert.equal((await check()).unreadableJournalCount, after.unreadableJournalCount)
+  // A marked one keeps its mark when retention empties it: its row still counts, so it is reported as unreadable.
+  await db.accountingSyncLog.create({ data: { connector: 'xero', type: 'INVENTORY_ADJUSTMENT', status: 'SYNCED', referenceType: 'StockMovement', referenceId: inboxIds[0]!, payload: retainedPayloadEvidence({ _cogsSubledger: true, date: today, lines: [] }) as { _cogsSubledger: true } } })
+  assert.equal((await check()).unreadableJournalCount, after.unreadableJournalCount + 1)
 
   // Nothing queued (the type is switched off): no journal and no row.
   await db.setting.update({ where: { key: 'xero_sync_inventory_adjustment' }, data: { value: 'off' } })
