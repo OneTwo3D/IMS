@@ -1,0 +1,235 @@
+import assert from 'node:assert/strict'
+import test, { mock } from 'node:test'
+
+import { couponFact, type DepsOptions } from '../helpers/cart-checkout-fixtures'
+import { completionShop } from '../helpers/cart-completion-world'
+
+/**
+ * A PAID WEBSHOP ORDER THAT HAS NOT SHIPPED CAN BE REFUNDED AND THEN CANCELLED, from a basket through the real checkout, against a real database. Its invoice is
+ * posted, so Cancel waits for a full refund; the order page offers Refund (`readRefundBeforeCancel`, `canRefundOrder`) and its dialog's own request is sent to the
+ * app's refund and status actions. The queued credit note totals what the posted invoice totals, to the penny, and cancelling leaves nothing reserved.
+ * GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
+ */
+const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
+if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
+  throw new Error('REQUIRE_DB_RETENTION_TESTS=1 but RUN_DB_RETENTION_TESTS is not 1, so every test in tests/db/cart-order-refund-before-cancel.test.ts would have been skipped')
+}
+process.env.SETTINGS_ENCRYPTION_KEY ||= 'a'.repeat(64)
+
+mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {}, unstable_cache: (fn: unknown) => fn } })
+const STAFF = 'test-webshop-refund-staff'
+// The duty step of a cross-border quote, stubbed: nothing is asked outside.
+const CROSS_BORDER = {
+  dutyConfig: { ddpCountries: ['US'], includeHandling: false, transportMode: 'courier' as const, preferentialRates: false, exportCountry: 'GB' }, euFeeConfig: {},
+  duty: { ok: true as const, value: { state: 'usable' as const, duty: '10.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: 'GBP' } },
+}
+
+type Spec = { country: string; items: Array<{ price: string; quantity: number }>; codes?: string[]; deps?: Partial<DepsOptions> }
+
+test('a paid, unshipped webshop order is refunded and then cancelled', { skip }, async (t) => {
+  const realAuth = await import('@/lib/auth/server')
+  const session = { user: { id: STAFF, role: 'ADMIN' } }
+  mock.module('@/lib/auth/server', {
+    namedExports: { ...realAuth, requirePermission: async () => session, requireInternalUser: async () => session, requireRole: async () => session, requireApiAuth: async () => session, requireFreshPermission: async () => session, freshAuthFailureResult: () => null },
+  })
+  const shopping = await import('@/lib/shopping')
+  mock.module('@/lib/shopping', { namedExports: { ...shopping, enqueueStockSync: async () => {}, scheduleShoppingOrderStatusPush: () => {} } })
+  const world = await completionShop()
+  const { shop, item } = world
+  const { db, basket, deps } = shop
+
+  // The total of every posted credit note printed: the writer's own planner on the queued payload, rounding line included.
+  const printed: number[] = []
+  const document = await import('@/lib/domain/sales/credit-note-document')
+  mock.module('@/lib/domain/sales/credit-note-document', {
+    namedExports: {
+      ...document,
+      postedCreditNoteModel: (input: Parameters<typeof document.postedCreditNoteModel>[0]) => {
+        const model = document.postedCreditNoteModel(input)
+        printed.push(model.total.gross)
+        return model
+      },
+    },
+  })
+
+  const { startCheckout } = await import('@/lib/domain/cart/checkout/start')
+  const { payCheckout } = await import('@/lib/domain/cart/checkout/pay')
+  const { completeCheckout } = await import('@/lib/domain/cart/checkout/complete')
+  const { getSalesOrder, createRefund, updateSalesOrderStatus } = await import('@/app/actions/sales')
+  const { readRefundBeforeCancel } = await import('@/lib/domain/sales/refund-before-cancel')
+  const { canRefundOrder } = await import('@/lib/domain/sales/fulfilment-summary')
+  const { buildRefundRequest, refundableShippingNet } = await import('@/lib/domain/sales/sales-order-money-view')
+  const { euCreditNoteSchemePostingRefusal, finalSchemeAndPolicyCheck } = await import('@/lib/connectors/xero/scheme-posting-check')
+  const { buildSalesInvoicePayload } = await import('@/lib/connectors/xero/invoices')
+  const { GET } = await import('@/app/api/credit-note/[id]/route')
+
+  const [gb, de] = shop.made.rates
+  const gbBefore = await db.taxRate.findUniqueOrThrow({ where: { id: gb! } })
+  await db.taxRate.update({ where: { id: gb! }, data: { accountingTaxType: 'OUTPUT2' } })
+  await db.taxRate.update({ where: { id: de! }, data: { reportingCategory: 'IOSS', schemePostingTaxType: 'ZERORATEDOUTPUT', accountingTaxType: 'OUTPUT2' } })
+  const settingsBefore = await db.setting.findMany({ where: { key: { in: ['xero_sync_credit_note', 'return_cases_enabled'] } } })
+  await db.setting.upsert({ where: { key: 'xero_sync_credit_note' }, create: { key: 'xero_sync_credit_note', value: 'draft' }, update: { value: 'draft' } })
+  await db.setting.deleteMany({ where: { key: 'return_cases_enabled' } })
+  await db.user.upsert({ where: { id: STAFF }, create: { id: STAFF, email: `${STAFF}@example.invalid`, name: 'staff', passwordHash: 'x' }, update: {} })
+  t.after(async () => {
+    const orders = await world.orderIds()
+    const refunds = (await db.salesOrderRefund.findMany({ where: { orderId: { in: orders } }, select: { id: true } })).map((r) => r.id)
+    await db.accountingSyncLog.deleteMany({ where: { referenceId: { in: refunds } } })
+    await db.salesOrderRefundLine.deleteMany({ where: { refundId: { in: refunds } } })
+    await db.salesOrderRefund.deleteMany({ where: { id: { in: refunds } } })
+    await db.taxRate.update({ where: { id: gb! }, data: { accountingTaxType: gbBefore.accountingTaxType } })
+    await db.setting.deleteMany({ where: { key: { in: ['xero_sync_credit_note', 'return_cases_enabled'] } } })
+    if (settingsBefore.length > 0) await db.setting.createMany({ data: settingsBefore.map(({ key, value }) => ({ key, value })) })
+    await world.cleanUp()
+  })
+
+  /** An order made by the checkout: basket, start, payment, completion; then its queued invoice marked as the poster leaves a posted one. */
+  async function postedOrder({ country, items, codes, deps: over = {} }: Spec) {
+    const bought = []
+    for (const spec of items) bought.push({ ...(await item(spec.price, 1000)), quantity: spec.quantity })
+    const address = { country, postcode: '10115', city: 'Town', line1: '1 Test Street' }
+    const cart = await basket(bought.map((p) => ({ productId: p.id, quantity: p.quantity })), { shipTo: address, contact: { name: 'Zebediah Quillfeather', email: world.email(), phone: null }, ...(codes ? { codes } : {}) })
+    const { quote } = await import('@/lib/domain/cart/quote/gather-facts')
+    const { cartToQuoteInput } = await import('@/lib/domain/cart/basket/service')
+    const now = new Date()
+    const using = deps({ overrides: CROSS_BORDER, ...over })
+    const priced = await quote(cartToQuoteInput(cart.view, now), using)
+    assert.equal(priced.status, 'complete', JSON.stringify(priced))
+    const started = await startCheckout({ cartId: cart.id, owner: cart.owner, expectedTotal: (priced as { amountDue: string }).amountDue, expectedCurrency: 'GBP', deps: using, now })
+    assert.ok(started.ok, JSON.stringify(started))
+    const provider = world.provider() as unknown as import('@/lib/domain/cart/providers/payment').PaymentProvider
+    const paid = await payCheckout({ checkoutId: started.checkout.id, owner: cart.owner, returnUrl: null, now: new Date(), provider })
+    assert.ok(paid.ok && paid.status === 'PAID', JSON.stringify(paid))
+    const completed = await completeCheckout(started.checkout.id, new Date(), { provider })
+    assert.ok(completed.ok, JSON.stringify(completed))
+    const order = await db.salesOrder.findUniqueOrThrow({ where: { id: completed.orderId }, include: { lines: true, shoppingLinks: true } })
+    assert.equal(order.shoppingLinks.length, 0)
+    assert.ok(order.paidAt)
+    assert.equal(await db.shipment.count({ where: { orderId: order.id, status: 'SHIPPED' } }), 0)
+
+    const [created, ...more] = await db.accountingSyncLog.findMany({ where: { referenceId: order.id, type: 'SALES_INVOICE' } })
+    assert.equal(more.length, 0)
+    const invoice = created!.payload as Record<string, unknown> & { orderTotal?: number }
+    assert.equal(invoice.orderTotal, order.totalForeign.toNumber(), 'the invoice is held to the order total')
+    const invoiceId = `inv-${order.id}`
+    await db.accountingSyncLog.update({ where: { id: created!.id }, data: { status: 'SYNCED', externalTransactionId: invoiceId } })
+    await db.salesOrder.update({ where: { id: order.id }, data: { accountingInvoiceId: invoiceId, accountingInvoiceConnector: 'xero' } })
+    const sent = buildSalesInvoicePayload(invoice as never, 'AUTHORISED', 'contact', new Set(), 'GBP', '860', (type: string) => (type === 'OUTPUT2' ? 20 : 0)) as { LineItems: Array<{ Description: string }> }
+    const rounded = sent.LineItems.some((l) => l.Description === 'Rounding adjustment')
+    return { order, products: bought.map((p) => p.id), total: order.totalForeign.toNumber(), rounded, units: bought.reduce((sum, p) => sum + p.quantity, 0) }
+  }
+  type Made = Awaited<ReturnType<typeof postedOrder>>
+
+  const held = async (made: Made) => ({
+    reserved: (await db.stockLevel.findMany({ where: { productId: { in: made.products } } })).reduce((sum, level) => sum + level.reservedQty.toNumber(), 0),
+    allocations: await db.orderAllocation.count({ where: { orderId: made.order.id } }),
+  })
+
+  /** What the order page reads and asks, and what its dialog would send (moneyViewOrderOf in so-detail-client.tsx). */
+  async function page(made: Made) {
+    const order = (await getSalesOrder(made.order.id))!
+    const prior = order.refunds.flatMap((refund) => refund.lines)
+    const offered = canRefundOrder({
+      status: order.status, refundStatus: order.refundStatus, partlyShipped: order.partlyShipped === true, exchangeOffered: false,
+      refundBeforeCancel: order.refundBeforeCancel,
+      booked: { hasPayment: order.payments.some((payment) => !payment.refundId), hasInvoice: Boolean(order.invoiceNumber), paidAt: order.paidAt ? new Date(order.paidAt) : null },
+    })
+    const shippingLeft = order.refundBeforeCancel ? refundableShippingNet(order.shippingForeign, prior) : 0
+    const moneyOrder = {
+      pricesIncludeVat: order.amountsIncludeVat, taxRatePercent: order.taxRatePercent, subtotalForeign: order.subtotalForeign, discountAmount: order.discountAmount,
+      shippingForeign: order.shippingForeign, taxForeign: order.taxForeign, totalForeign: order.totalForeign, storeCreditForeign: order.storeCreditForeign, fxRateToBase: order.fxRateToBase,
+      currencyMinorUnits: order.currencyMinorUnits, priorRefundLines: prior, discount: { amount: order.discountAmount, amountsIncludeVat: order.amountsIncludeVat, split: order.discountTaxSplit }, lines: order.lines,
+    }
+    /** `units`: how many of each line, at most what is left of it. */
+    const request = (units: number, withShipping: boolean) => buildRefundRequest(moneyOrder, order.lines.map((line) => ({
+      lineId: line.id,
+      qty: Math.min(units, line.qty - prior.filter((p) => p.salesOrderLineId === line.id).reduce((sum, p) => sum + p.qty, 0)),
+    })).filter((selection) => selection.qty > 0), withShipping ? shippingLeft : 0)
+    return { order, offered, shippingLeft, request }
+  }
+
+  /** The refund the dialog sends, and the total of the credit note queued for it. */
+  async function refund(made: Made, units: number, withShipping: boolean) {
+    assert.equal(await readRefundBeforeCancel(db, made.order.id), true)
+    const shown = await page(made)
+    assert.equal(shown.order.refundBeforeCancel, true)
+    assert.equal(shown.offered, true, 'the page offers Refund')
+    const sent = shown.request(units, withShipping)
+    const result = await createRefund(made.order.id, sent.lines, 'Customer refund')
+    assert.ok(result.success, result.error)
+    assert.equal(result.recordedNetForeign, sent.total.net, 'what was previewed is what was recorded')
+    const row = await db.salesOrderRefund.findFirstOrThrow({ where: { orderId: made.order.id }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] })
+    const queued = await db.accountingSyncLog.findMany({ where: { referenceId: row.id, type: 'CREDIT_NOTE' } })
+    assert.deepEqual(queued.map((r) => [r.status, r.errorMessage]), [['PENDING', null]])
+    const note = queued[0]!.payload as Record<string, unknown> & { orderTotal?: number }
+    assert.equal(await euCreditNoteSchemePostingRefusal(note), null)
+    assert.deepEqual(await finalSchemeAndPolicyCheck(note, 'create')({ method: 'PUT', path: 'CreditNotes' } as never), { ok: true })
+    printed.length = 0
+    const response = await GET(new Request(`http://localhost/api/credit-note/${row.id}`) as never, { params: Promise.resolve({ id: row.id }) })
+    assert.equal(response.status, 200)
+    assert.equal(printed.length, 1)
+    return { note, total: printed[0]! }
+  }
+
+  const cancel = (made: Made) => updateSalesOrderStatus(made.order.id, 'CANCELLED')
+  const refused = async (made: Made) => {
+    const result = await cancel(made)
+    assert.equal(result.success, false)
+    assert.match(result.error ?? '', /Refund the order in full first/)
+  }
+  async function cancelled(made: Made) {
+    const result = await cancel(made)
+    assert.ok(result.success, result.error)
+    assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id } })).status, 'CANCELLED')
+    assert.deepEqual(await held(made), { reserved: 0, allocations: 0 })
+    // The invoice was credited in full first, so no "credit this invoice by hand" task is raised.
+    assert.equal(await db.wmsOperatorTask.count({ where: { orderId: made.order.id, reason: 'CANCELLED_POSTED_INVOICE' } }), 0)
+  }
+
+  async function inFull(spec: Spec) {
+    const made = await postedOrder(spec)
+    assert.equal((await held(made)).reserved, made.units, 'the order holds its stock')
+    assert.ok(made.order.shippingForeign.toNumber() > 0, 'shipping is charged')
+    await refused(made)
+    const { note, total } = await refund(made, 1000, true)
+    assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id } })).refundStatus, 'FULL')
+    assert.deepEqual([note.orderTotal, total], [made.total, made.total], 'the credit note totals what the posted invoice totals')
+    await cancelled(made)
+    return { made, note }
+  }
+
+  const COUPON: Spec = {
+    country: 'GB', items: [{ price: '3.33', quantity: 3 }, { price: '1.99', quantity: 7 }], codes: ['TEN'],
+    deps: { coupons: [couponFact(0, 'percent', '10')], shippingNet: '3.33' },
+  }
+
+  await t.test('a home order', async () => {
+    await inFull({ country: 'GB', items: [{ price: '10.00', quantity: 2 }] })
+  })
+
+  await t.test('an order stamped IOSS', async () => {
+    const { made, note } = await inFull({ country: 'DE', items: [{ price: '10.00', quantity: 2 }] })
+    assert.equal(made.order.euVatRegime, 'IOSS')
+    assert.equal((note._euVatTreatment as { document?: string } | undefined)?.document, 'credit-note')
+  })
+
+  await t.test('an order with a coupon and shipping whose lines do not add up to the pinned total', async () => {
+    const { made } = await inFull(COUPON)
+    assert.ok(made.order.ledgerTotalPinned)
+    assert.ok(made.order.lines.some((l) => Number(l.couponDiscountAmount ?? 0) > 0), 'the coupon took something off')
+    assert.ok(made.rounded, 'the invoice needs a rounding line to reach the total')
+  })
+
+  await t.test('a partial refund leaves Cancel refused; after the rest it is accepted', async () => {
+    const made = await postedOrder(COUPON)
+    await refused(made)
+    const first = await refund(made, 2, false)
+    assert.equal(first.note.orderTotal, undefined)
+    assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: made.order.id } })).refundStatus, 'PARTIAL')
+    await refused(made)
+    const rest = await refund(made, 1000, true)
+    assert.equal(rest.note.orderTotal, undefined, 'neither of two notes is the whole invoice')
+    t.diagnostic(`invoice ${made.total.toFixed(2)}, credit notes ${first.total.toFixed(2)} + ${rest.total.toFixed(2)} = ${(first.total + rest.total).toFixed(2)}`)
+    await cancelled(made)
+  })
+})
