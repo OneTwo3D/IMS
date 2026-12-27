@@ -9,11 +9,12 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { Prisma as PrismaRuntime } from '@/app/generated/prisma/client'
 import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { businessDateYmd } from '@/lib/business-date'
+import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { recordGrirShortRefundCredit } from '@/lib/domain/accounting/grir-subledger-movement'
 import { roundMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { PoShortClosingRefusal } from '@/lib/domain/purchasing/po-short-closing-refusal'
 import { billIsFxManaged, returnCreditPpvByLine } from '@/lib/domain/purchasing/purchase-bill-fx'
-import { shortClosingUndoBlocker, shortCreditAllocation, shortCreditGross, shortCreditNetBase, shortCreditNetShares, UNDO_FACTS_SELECT } from '@/lib/domain/purchasing/short-closing-credit'
+import { shortClosingUndoBlocker, shortCreditAllocation, shortCreditGross, shortCreditNetBase, shortCreditNetShares, shortCreditVatUnknown, UNDO_FACTS_SELECT, type ShortCreditBill } from '@/lib/domain/purchasing/short-closing-credit'
 import { resolveSupplierCreditNoteTransitBase } from '@/lib/domain/purchasing/supplier-credit-note'
 import { supplierCreditNoteAmountBase } from '@/lib/domain/purchasing/supplier-credit-note-amount'
 
@@ -118,30 +119,69 @@ export async function pointPiecesAtNote(tx: Client, creditNoteId: string, pieces
   })
 }
 
+/** A penny in base currency is what splitting a credit line by line can leave: not a difference. */
+const TRANSIT_DIFFERENCE_ROUNDING = '0.01'
+
 /**
- * A note posted BEFORE it was linked took its whole net out of Stock in Transit. Posted after the link, the part of it that is the bill's
- * price above the order's (per-event exchange rates only) would have gone to price variance instead. No posting is changed: the person is
- * told the amount. Null when there is none.
+ * A note posted BEFORE it was linked was worked out without the units. Measured from its own posted record: what it took out of Stock in
+ * Transit (the sub-ledger row written with its journal, at its own rate) against what it would have taken out had it been linked first
+ * (the units' net at their own VAT, less the part that is the bill's price above the order's: per-event rates only). No posting is changed:
+ * the person is told which way, how much and what to do. Null when there is no difference.
  */
-export function postedBeforeLinkWarning(input: {
+export function postedNoteDifferenceWarning(input: {
   label: string
-  note: { ppvBase: DecimalInput | null; fxRateToBase: DecimalInput; fxEventRateToBase: DecimalInput | null }
-  bill: { fxRateSource: string | null; fxEventRateToBase: DecimalInput | null; lines: Parameters<typeof returnCreditPpvByLine>[0]['billLines'] }
-  allocation: ReadonlyMap<string, Decimal>
+  note: { amountForeign: DecimalInput; ppvBase: DecimalInput | null; fxRateToBase: DecimalInput; fxEventRateToBase: DecimalInput | null }
+  bill: ShortCreditBill & { fxRateSource: string | null; fxEventRateToBase: DecimalInput | null; taxForeign: DecimalInput; lines: Parameters<typeof returnCreditPpvByLine>[0]['billLines'] }
+  pieces: ReadonlyArray<{ poLineId: string; netForeign: DecimalInput; qty: DecimalInput }>
+  /** The sub-ledger's figure for the note's posting; null when IMS has none. */
+  cleared: DecimalInput | null
   currency: string
   baseCurrency: string
-  /** Said while the note is only being chosen. */
-  before?: boolean
 }): string | null {
-  if (input.note.ppvBase !== null || !billIsFxManaged(input.bill)) return null
-  const foreign = [...returnCreditPpvByLine({ allocation: input.allocation, billLines: input.bill.lines, currency: input.currency }).values()]
-    .reduce((sum, value) => sum.add(value), toDecimal(0))
-  const amount = roundMoney(foreign.div(toDecimal(input.note.fxEventRateToBase ?? input.note.fxRateToBase)), input.baseCurrency)
-  if (amount.isZero()) return null
-  const value = `${amount.abs().toFixed(2)} ${input.baseCurrency}`
-  const [debit, credit] = amount.gt(0) ? ['Stock in Transit', 'the purchase price variance account'] : ['the purchase price variance account', 'Stock in Transit']
-  return `Credit note ${input.label} was posted before it was linked to these units, so the difference between the bill price and the order price was not split off. `
-    + `${value} ${input.before ? 'will be' : 'is'} left wrong in Stock in Transit and has to be moved by hand: debit ${debit}, credit ${credit}.`
+  const { note, bill, pieces, currency, baseCurrency } = input
+  const head = `Credit note ${input.label} was posted before it was linked to these units`
+  const money = (value: Decimal) => `${value.abs().toFixed(2)} ${baseCurrency}`
+  if (shortCreditVatUnknown(bill, pieces)) {
+    return withLedgerCheck(`${head}, and the bill does not record the VAT of their line, so IMS cannot work out what it should have taken out of Stock in Transit for them. `
+      + 'Check it in the accounting system and move any difference by hand.')
+  }
+  const rate = note.fxEventRateToBase ?? note.fxRateToBase
+  const grossBase = supplierCreditNoteAmountBase(note.amountForeign, rate)
+  const unitsNet = shortCreditNetBase(bill, pieces, grossBase, currency) ?? toDecimal(resolveSupplierCreditNoteTransitBase({
+    grossBase: grossBase.toNumber(), billSubtotalForeign: Number(bill.subtotalForeign), billTaxForeign: Number(bill.taxForeign),
+  }))
+  const priceForeign = billIsFxManaged(bill)
+    ? [...returnCreditPpvByLine({ allocation: unitAllocation(pieces), billLines: bill.lines, currency }).values()].reduce((sum, value) => sum.add(value), toDecimal(0))
+    : toDecimal(0)
+  const due = roundMoney(unitsNet.sub(priceForeign.div(toDecimal(rate))), baseCurrency)
+  if (input.cleared === null) {
+    return withLedgerCheck(`${head}, and IMS holds no record of what it took out of Stock in Transit (it has no accounting posting of the note). `
+      + `For these units the amount taken out should be ${money(due)}: check it in the accounting system and move any difference by hand.`)
+  }
+  const taken = toDecimal(input.cleared).neg()
+  const difference = roundMoney(taken.sub(due), baseCurrency)
+  if (difference.abs().lte(TRANSIT_DIFFERENCE_ROUNDING)) return null
+  // The posted record holds the transit part; with the price-variance part (if the posting split one off) it is the note's posted net.
+  const postedNet = roundMoney(taken.add(toDecimal(note.ppvBase ?? 0)), baseCurrency)
+  const dueNet = roundMoney(unitsNet, baseCurrency)
+  let vatPart = postedNet.sub(dueNet)
+  if (vatPart.abs().lte(TRANSIT_DIFFERENCE_ROUNDING)) vatPart = toDecimal(0)
+  let pricePart = difference.sub(vatPart)
+  if (pricePart.abs().lte(TRANSIT_DIFFERENCE_ROUNDING)) { pricePart = toDecimal(0); if (!vatPart.isZero()) vatPart = difference }
+  const steps: string[] = []
+  if (!vatPart.isZero()) {
+    steps.push(`The net of the note is wrong, and its VAT by as much the other way: change the lines of that credit note in the accounting system (same total, on the VAT codes these units have on their bill) `
+      + `so that their net is ${money(dueNet)} instead of ${money(postedNet)}.`)
+  }
+  if (!pricePart.isZero()) {
+    const [debit, credit] = pricePart.gt(0) ? ['Stock in Transit', 'the purchase price variance account'] : ['the purchase price variance account', 'Stock in Transit']
+    steps.push(`The difference between the bill price and the order price was not split off: debit ${debit} ${money(pricePart)}, credit ${credit}.`)
+  }
+  return withLedgerCheck(`${head}. ${money(difference)} too ${difference.gt(0) ? 'much' : 'little'} was taken out of Stock in Transit, to be put right by hand. ${steps.join(' ')}`)
+}
+
+function unitAllocation(pieces: ReadonlyArray<{ poLineId: string; qty: DecimalInput }>): Map<string, Decimal> {
+  return shortCreditAllocation(pieces.map((piece) => ({ id: '', qty: piece.qty, closing: { poLineId: piece.poLineId } })))
 }
 
 /**
@@ -176,7 +216,7 @@ export async function linkExistingCreditNote(
   if (note.status !== 'POSTED') return null
 
   // The net the posting cleared, where IMS sent it to accounting; otherwise worked out as posting does.
-  const cleared = await tx.transitSubledgerMovement.findFirst({ where: { idempotencyKey: `supplier-credit-note:${note.id}` }, select: { baseDelta: true } })
+  const cleared = await postedTransitDelta(tx, note.id)
   const ownRate = cleared || !note.purchaseInvoice ? null : shortCreditNetBase(
     note.purchaseInvoice,
     pieces.map((piece) => ({ poLineId: piece.closing.poLineId, netForeign: piece.netForeign })),
@@ -184,7 +224,7 @@ export async function linkExistingCreditNote(
     note.currency,
   )
   const netBase = cleared
-    ? toDecimal(cleared.baseDelta).neg().add(toDecimal(note.ppvBase ?? 0))
+    ? toDecimal(cleared).neg().add(toDecimal(note.ppvBase ?? 0))
     : ownRate ?? toDecimal(resolveSupplierCreditNoteTransitBase({
       grossBase: supplierCreditNoteAmountBase(note.amountForeign, note.fxEventRateToBase ?? note.fxRateToBase).toNumber(),
       billSubtotalForeign: Number(note.purchaseInvoice?.subtotalForeign ?? 0),
@@ -199,19 +239,30 @@ export async function linkExistingCreditNote(
   return postedNoteTransitWarning(tx, note.id)
 }
 
-/** The above, read from what is stored: for the link and for a repeat of its request. */
-export async function postedNoteTransitWarning(tx: Prisma.TransactionClient, creditNoteId: string): Promise<string | null> {
+/**
+ * The above, read from what is stored: for the link and for a repeat of its request. `linkedAt` (a repeat): a note posted after that was
+ * linked first, and was posted for these units.
+ */
+export async function postedNoteTransitWarning(tx: Prisma.TransactionClient, creditNoteId: string, linkedAt?: Date): Promise<string | null> {
   const note = await tx.supplierCreditNote.findUnique({
     where: { id: creditNoteId },
     select: {
-      status: true, ppvBase: true, fxRateToBase: true, fxEventRateToBase: true, currency: true, creditNoteNumber: true, reference: true,
-      purchaseInvoice: { select: { fxRateSource: true, fxEventRateToBase: true, lines: { select: { poLineId: true, qtyBilled: true, totalForeign: true, stockUnitForeign: true } } } },
-      shortClosingBills: { where: { closing: { undoneAt: null } }, select: { id: true, qty: true, closing: { select: { poLineId: true } } } },
+      status: true, postedAt: true, amountForeign: true, ppvBase: true, fxRateToBase: true, fxEventRateToBase: true, currency: true, creditNoteNumber: true, reference: true,
+      purchaseInvoice: { include: { lines: true } },
+      shortClosingBills: { where: { closing: { undoneAt: null } }, select: { qty: true, netForeign: true, closing: { select: { poLineId: true } } } },
     },
   })
-  if (note?.status !== 'POSTED' || !note.purchaseInvoice) return null
-  return postedBeforeLinkWarning({
+  if (note?.status !== 'POSTED' || !note.purchaseInvoice || note.shortClosingBills.length === 0) return null
+  if (linkedAt && note.postedAt && note.postedAt > linkedAt) return null
+  return postedNoteDifferenceWarning({
     label: note.creditNoteNumber ?? note.reference ?? creditNoteId, note, bill: note.purchaseInvoice,
-    allocation: shortCreditAllocation(note.shortClosingBills), currency: note.currency, baseCurrency: await resolveBaseCurrencyCode(tx),
+    pieces: note.shortClosingBills.map((piece) => ({ poLineId: piece.closing.poLineId, qty: piece.qty, netForeign: piece.netForeign })),
+    cleared: await postedTransitDelta(tx, creditNoteId), currency: note.currency, baseCurrency: await resolveBaseCurrencyCode(tx),
   })
+}
+
+/** The Stock in Transit movement recorded with the note's posting; null when none was. */
+export async function postedTransitDelta(tx: Pick<Prisma.TransactionClient, 'transitSubledgerMovement'>, creditNoteId: string): Promise<Prisma.Decimal | null> {
+  const row = await tx.transitSubledgerMovement.findFirst({ where: { idempotencyKey: `supplier-credit-note:${creditNoteId}` }, select: { baseDelta: true } })
+  return row?.baseDelta ?? null
 }
