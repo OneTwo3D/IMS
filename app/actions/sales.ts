@@ -1,5 +1,6 @@
 'use server'
 
+import { CANCELLED_ORDER_CHARGEBACK_MESSAGE, findUnfinishedCancelledRefund } from '@/lib/domain/sales/cancelled-order-refund'
 import { awaitingShopPaymentRefusal, isAwaitingShopPayment } from '@/lib/domain/sales/awaiting-payment'
 import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { warrantyStampAfterEdit } from '@/lib/domain/accounting/warranty-coupons'
@@ -4339,6 +4340,8 @@ export async function createRefund(
     paymentRemovalRecordId?: string
     /** The operator confirms this refund is not the money removed from the payment, so the order's live removal credit note does not block it (see `createSalesOrderRefund`). */
     acknowledgeRemovalCreditNote?: boolean
+    /** A person records a parked storefront refund on a cancelled order (internal callers only; see `createSalesOrderRefund`). */
+    recordOnCancelledOrder?: { parkId: string }
     /**
      * o3d-w00 (Codex r3 #2): cap each order line / the shipping charge at its own remaining balance,
      * inside the refund transaction's order lock. Internal-only, like the other provenance-bearing
@@ -4410,6 +4413,7 @@ export async function createRefund(
   recordedNetForeign?: number
   conflict?: RefundCreationConflict
   quarantine?: true
+  cancelledOrder?: true
   /** The failure was an exception (a lock timeout, a dropped connection) that a later attempt may not meet. Absent on every deliberate refusal. */
   transient?: true
   /** Set when an exchange was recorded: what the replacement lines added to the order (VAT included, order currency). The caller compares it with the credit note to show the difference; IMS charges and refunds nothing. */
@@ -4565,6 +4569,7 @@ export async function createRefund(
       ...(isInternal && options?.returnCaseRequest ? { returnCaseRequest: options.returnCaseRequest } : {}),
       enforcePerTargetBalances,
       deriveSaleLineNetsFromStoredBalance,
+      recordOnCancelledOrder: isInternal ? options?.recordOnCancelledOrder : undefined,
       maxRefundedQtyByLines: isInternal ? options?.maxRefundedQtyByLines : undefined,
       wcAmendment: isInternal ? options?.wcAmendment === true : undefined,
       ...(isInternal && typeof options?.refundedViaGateway === 'boolean' ? { refundedViaGateway: options.refundedViaGateway } : {}),
@@ -4932,9 +4937,11 @@ export async function raiseChargebackForReversedOrder(
   // poll returns the benign "already exists".
   const existingChargeback = await db.salesOrderRefund.findFirst({
     where: { orderId, chargeback: true, deletedAt: null }, // a soft-deleted chargeback is not the order's chargeback
-    select: { id: true, accountingRetryRequired: true, accountingRetrySyncs: true, reversalStagingState: true, accountingWarning: true, accountingCreditNoteId: true },
+    select: { id: true, accountingRetryRequired: true, accountingRetrySyncs: true, reversalStagingState: true, accountingWarning: true, accountingCreditNoteId: true, order: { select: { status: true, refundStatus: true } } },
   })
   if (existingChargeback) {
+    // Saved on a cancelled order without its books: not a chargeback that exists, and no retry of the poll can finish it.
+    if (await findUnfinishedCancelledRefund(db, existingChargeback.id, existingChargeback.order)) return reportChargebackOnCancelledOrder(orderId)
     // Waiting for a journal to post is not an unfinished hand-off where the credit note was handed off: the release job finishes the rest.
     const waitsForJournal = isWaitingRefund(existingChargeback) && existingChargeback.accountingWarning === WAITING_REFUND_JOURNAL_UNSETTLED
       && refundCreditNoteHandedOff({
@@ -5270,6 +5277,7 @@ export async function raiseChargebackForReversedOrder(
   // already recorded on the order by the activity log below. Say so, so the poller reconciles payment
   // truth and alerts finance on the first failure instead of holding paidAt against a poll that can
   // never succeed on its own.
+  if (result.cancelledOrder) return reportChargebackOnCancelledOrder(orderId)
   if (result.quarantine) {
     await logActivity({
       entityType: 'SALES_ORDER',
@@ -5286,6 +5294,18 @@ export async function raiseChargebackForReversedOrder(
     return { raised: false, error: result.error, manualResolutionRequired: true }
   }
   return { raised: result.success, error: result.error }
+}
+
+/** A payment taken back on a cancelled order: finance is told once, and the poller is told that asking again cannot help. */
+async function reportChargebackOnCancelledOrder(orderId: string): Promise<{ raised: false; error: string; manualResolutionRequired: true }> {
+  const told = await db.activityLog.findFirst({
+    where: { entityType: 'SALES_ORDER', entityId: orderId, action: 'chargeback_requires_manual_handling', description: CANCELLED_ORDER_CHARGEBACK_MESSAGE },
+    select: { id: true },
+  })
+  if (!told) {
+    await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, action: 'chargeback_requires_manual_handling', tag: 'accounting', level: 'WARNING', description: CANCELLED_ORDER_CHARGEBACK_MESSAGE, resolveUser: false })
+  }
+  return { raised: false, error: CANCELLED_ORDER_CHARGEBACK_MESSAGE, manualResolutionRequired: true }
 }
 
 /**
