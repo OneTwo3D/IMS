@@ -90,7 +90,7 @@ test('every writer of order notes, internal notes and tracking numbers is in the
  */
 const SYNC_LOG_CENSUS: Record<string, { writers: number; verdict: string }> = {
   'app/actions/sync-exceptions.ts': { writers: 7, verdict: 'no-identity (operator resolution: status updateMany; the hand-linked status Mark handled writes status, the operator id and time; o3d-pnc8p: the settled-outside-IMS acknowledgement writes status, the operator\'s name and reason and the hold text it closed)' },
-  'lib/domain/returns/case-shop-payment.ts': { writers: 2, verdict: 'no-identity (closes the parked WooCommerce refund row a person answered on a return case: status, time and a cleared message; no name, address or contact)' },
+  'lib/domain/returns/case-shop-payment.ts': { writers: 3, verdict: 'no-identity (closes the parked WooCommerce refund row a person answered on a return case: status, time and a cleared message, or for the rest of a refund the settled-outside-IMS note with the operator, the case number and the hold text; no customer name, address or contact)' },
   'lib/domain/sales/shop-refund-case-link.ts': { writers: 2, verdict: 'no-identity (closes the parked row of a linked WooCommerce refund and records the link: status, order and refund ids; no name, address or contact)' },
   'lib/domain/sales/shop-refund-confirm.ts': { writers: 1, verdict: 'no-identity (marks the parked WooCommerce refund row SYNCED after an operator confirms it settles an IMS refund: status and ids only; no name, address or contact)' },
   'lib/connectors/woocommerce/sync/completion-refusal.ts': { writers: 5, verdict: 'no-identity (completion refusal record: WooCommerce order id, status, refusal kind and the fulfilment refusal message; no address, name or contact)' },
