@@ -79,7 +79,9 @@ Press **Request refund**. The form shows what is payable now: each row with its 
 
 - VAT is added to the amounts where they have it. The figure with VAT comes from the rates at the time of the request and does not change if a tax rate is edited later.
 - The refunds of an order together cannot pay back more, VAT included, than the customer paid. This can happen where the lines have different VAT rates: the form then says by how much, and you lower one of the amounts. A difference of a penny or two that comes only from VAT rounded line by line is allowed, so the figure to pay can be that much more than the order total; the shop may then refuse the last penny or two, and you refund what it accepts.
-- A case on a cancelled order cannot be refunded from the case. If the order's invoice is already in the accounting system, it is credited there by hand, as the task on the order says.
+- A case on a cancelled order cannot be refunded from the case, and IMS cannot make a refund for a cancelled order at all. Pay the customer back and correct it in the accounting system by hand, then note it on the case. If the order's invoice is already in the accounting system, the task on the order says what to credit.
+- You cannot cancel an order while one of its approved cases still has money to pay back on a paid order and no refund has been requested. Request that refund first, then cancel the order. A cancellation made in the webshop is never refused.
+- **Never charged.** An order that was not paid and not invoiced needs no refund: cancel it, and a case that covers every unit still to be sent closes as "Cancelled, not charged". A case on only part of the order stays open. If a payment or an invoice is recorded on the order afterwards, the case opens again and the history says why.
 - Units coming back are payable once they are booked in. To pay before that, tick **Pay before the goods arrive** and give the reason.
 - Units still to be stopped are payable once they are confirmed.
 - If the case or the order changed while the form was open, nothing is requested: check the new figures and press the button again.
