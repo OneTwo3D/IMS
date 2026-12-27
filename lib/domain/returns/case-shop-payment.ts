@@ -102,13 +102,22 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
   if (input.answer === 'SEPARATE') {
     const link = await client.shoppingOrderLink.findFirst({ where: { orderId, connector: 'woocommerce' }, select: { externalOrderId: true } })
     if (!link) refuse('This order is no longer linked to a WooCommerce order.')
-    const { syncWcRefund } = await import('@/lib/connectors/woocommerce/sync/refund-sync')
-    const result = await syncWcRefund(Number(link.externalOrderId), park.payload as never, { db: client, separateFromCase: true })
-    if (result.outcome === 'applied' || result.outcome === 'already-applied') {
-      await closePark()
-      return { alreadyAnswered: result.outcome === 'already-applied' }
-    }
-    refuse(result.error ?? 'The WooCommerce refund could not be recorded. See Sync > Exceptions.')
+    // The import takes its own locks, so the two answers that book nothing alike are kept apart by one of their own (`answerGate`): under
+    // it, the parked row must still be waiting.
+    return client.$transaction(async (gate) => {
+      await answerGate(gate, wcRefundId)
+      const answered = await repeated()
+      if (answered) return answered
+      const fresh = await client.shoppingSyncLog.findFirst({ where: parkWhere, select: { status: true, errorMessage: true } })
+      if (!fresh || !marked(fresh)) refuse(GONE)
+      const { syncWcRefund } = await import('@/lib/connectors/woocommerce/sync/refund-sync')
+      const result = await syncWcRefund(Number(link.externalOrderId), park.payload as never, { db: client, separateFromCase: true })
+      if (result.outcome === 'applied' || result.outcome === 'already-applied') {
+        await closePark()
+        return { alreadyAnswered: result.outcome === 'already-applied' }
+      }
+      refuse(result.error ?? 'The WooCommerce refund could not be recorded. See Sync > Exceptions.')
+    }, { maxWait: 30_000, timeout: 120_000 })
   }
 
   if (!input.refundId) refuse('Choose the refund this payment was for.')
@@ -211,6 +220,10 @@ export async function answerCaseShopPayment(client: typeof appDb, input: AnswerS
   return { alreadyAnswered: false, ...(warning ? { warning } : {}) }
 }
 
+/** Taken first, before any other lock: "a separate refund" holds it while the import runs, "the rest" while it closes the parked row. */
+const answerGate = (tx: Parameters<Parameters<typeof appDb.$transaction>[0]>[0], wcRefundId: number) =>
+  tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wc_refund_answer:${wcRefundId}`}))`
+
 /** A person says the parked shop refund is the rest "only this was paid" left unpaid. Under the refund writer's locks; books nothing. */
 async function recordRestPaid(
   client: typeof appDb, input: AnswerShopPaymentInput, at: { orderId: string; wcRefundId: number; number: string },
@@ -218,6 +231,7 @@ async function recordRestPaid(
   const { orderId, wcRefundId } = at
   const by = (input.actorId ? (await client.user.findUnique({ where: { id: input.actorId }, select: { name: true } }))?.name : null) ?? 'a person'
   return client.$transaction(async (tx) => {
+    await answerGate(tx, wcRefundId)
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(${REFUND_ACCOUNTING_LOCK_KEY})`
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wc_refund:${wcRefundId}`}))`
     await lockSalesOrder(tx, orderId)

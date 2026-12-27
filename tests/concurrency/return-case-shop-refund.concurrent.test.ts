@@ -886,6 +886,72 @@ test('more than was short after "only this was paid" is a refund of its own, as 
   }))
 })
 
+// TWO ANSWERS TO ONE SHOP REFUND AT ONCE: it is the rest, or it is a refund of its own, never both.
+async function restAsked(w: CaseRefundWorld, shop: Shop) {
+  const { caseId } = await onlyThis(w, shop)
+  const rest = shopRefund(wcId(), 5)
+  await shop.deliver(rest)
+  const [payment] = await readPayments(w, caseId)
+  return { caseId, rest, parkId: payment!.parkId }
+}
+async function oneWon(w: CaseRefundWorld, caseId: string, label: string) {
+  const own = (await liveRefunds(w)).length - 1
+  const restPaid = await w.db.returnCaseEvent.count({ where: { caseId, code: 'shop_refund_rest_paid' } })
+  assert.equal(own + restPaid, 1, `${label}: ${own} refunds of its own, ${restPaid} times the rest`)
+  assert.equal((await parks(w)).length, 0, label)
+}
+
+/** Holds the shop refund's own lock while `first` and then `second` reach it, so that the order between them is known. */
+async function inTurn(w: CaseRefundWorld, wcRefundId: number, first: () => Promise<unknown>, second: () => Promise<unknown>) {
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  let locked!: () => void
+  const taken = new Promise<void>((resolve) => { locked = resolve })
+  const holder = w.db.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wc_refund:${wcRefundId}`}))`
+    locked()
+    await held
+  }, { timeout: 30_000 })
+  await taken
+  const a = first()
+  await new Promise((resolve) => setTimeout(resolve, 700))
+  const b = second()
+  await new Promise((resolve) => setTimeout(resolve, 700))
+  release()
+  await holder
+  return Promise.allSettled([a, b])
+}
+
+for (const firstAnswer of ['REST_PAID', 'SEPARATE'] as const) {
+  test(`"the rest" and "a separate refund" at once, ${firstAnswer} first: one of the two is recorded`, { skip }, async () => {
+    await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
+      const { caseId, rest, parkId } = await restAsked(w, shop)
+      const other = firstAnswer === 'REST_PAID' ? 'SEPARATE' as const : 'REST_PAID' as const
+      const results = await inTurn(w, rest.id, () => answer(w, { caseId, parkId, answer: firstAnswer }), () => answer(w, { caseId, parkId, answer: other }))
+      assert.deepEqual(results.map((result) => result.status), ['fulfilled', 'rejected'], JSON.stringify(results))
+      await oneWon(w, caseId, firstAnswer)
+    }))
+  })
+}
+
+test('"the rest" and "a separate refund" unordered, and "the rest" against a redelivery: one outcome', { skip }, async () => {
+  for (let round = 0; round < ROUNDS; round++) {
+    await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
+      const { caseId, rest, parkId } = await restAsked(w, shop)
+      const say = (value: 'REST_PAID' | 'SEPARATE') => answer(w, { caseId, parkId, answer: value })
+      await Promise.allSettled(round % 2 === 0 ? [say('REST_PAID'), say('SEPARATE')] : [say('SEPARATE'), say('REST_PAID')])
+      await oneWon(w, caseId, `answers ${round}`)
+    }))
+    await withCaseRefunds(one, (w) => withShop(w, async (shop) => {
+      const { caseId, rest, parkId } = await restAsked(w, shop)
+      const results = await Promise.allSettled([answer(w, { caseId, parkId, answer: 'REST_PAID' }), shop.deliver(rest), shop.deliver(rest)])
+      assert.equal(results[0]!.status, 'fulfilled', `redelivery ${round}`)
+      assert.equal((await shop.deliver(rest)).outcome, 'handled-unapplied-terminal', `redelivery ${round}`)
+      await oneWon(w, caseId, `redelivery ${round}`)
+    }))
+  }
+})
+
 // A SHOP REFUND OF 0.00 THAT CARRIES ALL THE UNITS is held, not booked: no unit is counted twice and no money moves.
 test('a shop refund of nothing that carries all the units books nothing beside the case refund', { skip }, async () => {
   for (const when of ['waiting', 'paid'] as const) {
