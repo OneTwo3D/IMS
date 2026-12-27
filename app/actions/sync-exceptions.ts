@@ -3564,7 +3564,7 @@ export async function recordRefundParkManually(
     // A CANCELLED ORDER: its invoice may already have been credited by hand (the task on the order asks for that), which IMS cannot see.
     const cancelled = order.status === 'CANCELLED'
     if (cancelled && options?.confirmNotAlreadyCredited !== true) {
-      return { success: false, error: 'This order is cancelled. Check that its invoice has not already been credited in the accounting system, confirm that, and record the refund again.' }
+      return { success: false, error: withLedgerCheck('This order is cancelled. Check that its invoice has not already been credited in the accounting system, confirm that, and record the refund again.') }
     }
     const orderLineById = new Map(order.lines.map((line) => [line.id, line]))
     const unknown = cleaned.find((allocation) => allocation.lineKind === 'sale' && !orderLineById.has(allocation.lineId!))

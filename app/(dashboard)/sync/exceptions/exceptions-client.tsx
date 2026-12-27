@@ -818,7 +818,7 @@ export function ExceptionsClient({ data }: Props) {
                     <TableRow>
                       <TableCell colSpan={6} className="bg-muted/30 space-y-2">
                         <p className="text-xs text-muted-foreground">
-                          Acknowledge that this refund was settled outside IMS ({row.orderCancelled ? 'its order is cancelled: the invoice was credited by hand, or was never posted' : 'its credit note settled in Xero with the accountant'}). Nothing is created in IMS or sent to Xero, returned stock is not restocked, and the refund is not synced again. An open fee repayment on an earlier refund stays open until it is acknowledged as applied.
+                          Acknowledge that this refund was settled outside IMS ({row.orderCancelled ? <>its order is cancelled: the invoice was credited there already, or was never posted</> : <>its credit note settled in Xero with the accountant</>}). Nothing is created in IMS or sent to Xero, returned stock is not restocked, and the refund is not synced again. An open fee repayment on an earlier refund stays open until it is acknowledged as applied.
                         </p>
                         {row.noCreditNoteAllowed ? (
                           <label className="flex items-center gap-2 text-xs">
