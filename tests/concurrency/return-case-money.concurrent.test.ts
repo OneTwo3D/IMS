@@ -405,3 +405,47 @@ test('random claims of units, goodwill and shipping: refused only when too much,
   }
   assert.deepEqual(failures, [])
 })
+
+/** Makes the order one of the shop's and delivers refunds of it. */
+async function shopOrder(w: CaseRefundWorld, body: (deliver: (amount: string) => Promise<{ outcome: string }>) => Promise<void>) {
+  const orderNumber = Number.parseInt(randomUUID().replace(/\D/g, '').padEnd(8, '1').slice(0, 8), 10)
+  await w.db.shoppingOrderLink.create({ data: { orderId: w.s.orderId, connector: 'woocommerce', externalOrderId: String(orderNumber) } })
+  const { syncWcRefund } = await import('@/lib/connectors/woocommerce/sync/refund-sync')
+  const at = `${new Date().toISOString().slice(0, 10)}T10:00:00`
+  try {
+    await body((amount) => syncWcRefund(orderNumber, { id: 1_000_000 + Math.floor(Math.random() * 900_000_000), parent_id: 1, date_created: at, date_created_gmt: at, amount, reason: '', refunded_by: 1, refunded_payment: true, meta_data: [], line_items: [], shipping_lines: [], fee_lines: [] } as never, { db: w.db as never }) as never)
+  } finally {
+    await w.db.shoppingSyncLog.deleteMany({ where: { entityId: w.s.orderId } })
+  }
+}
+
+test('a shop refund whose amount cannot be read is asked about on the case, not fetched again for ever', { skip }, async () => {
+  await withCaseRefunds(five, async (w) => shopOrder(w, async (deliver) => {
+    await w.batch()
+    await w.request(await w.open('CANCEL', 2))
+    assert.equal((await deliver('1,2.3x')).outcome, 'quarantined-refusal')
+    assert.equal((await w.refunds()).length, 1)
+  }))
+})
+
+test('a case refund of nothing raises no "Refund in WooCommerce" task', { skip }, async () => {
+  await withCaseRefunds(five, async (w) => shopOrder(w, async () => {
+    await w.batch()
+    const caseId = await w.open('CANCEL', 1)
+    const line = await w.db.returnCaseLine.findFirstOrThrow({ where: { caseId }, select: { id: true } })
+    await w.request(caseId, { amounts: { [`line:${line.id}`]: 0 } })
+    assert.equal((await w.refunds()).length, 1)
+    assert.equal(await w.db.wmsOperatorTask.count({ where: { orderId: w.s.orderId, reason: 'SHOP_REFUND_DUE' } }), 0)
+  }))
+})
+
+test('an amount typed a penny under the one proposed is the amount requested', { skip }, async () => {
+  await withCaseRefunds(five, async (w) => {
+    await w.batch()
+    const caseId = await w.open('CANCEL', 0, goodwill(10.0099))
+    const amount = await w.db.returnCaseAmount.findFirstOrThrow({ where: { caseId }, select: { id: true } })
+    await w.ship([5])
+    await w.batch()
+    assert.equal(await refundOf(w, caseId, { amounts: { [`amount:${amount.id}:${w.lines[0]!}`]: 10 } }), 10)
+  })
+})

@@ -7102,7 +7102,9 @@ export async function createSalesOrderRefund(
     // refund's own transaction, so a committed refund always has its task. When the person's WooCommerce refund is imported it is matched to this
     // refund instead of raising a second credit note (lib/domain/sales/shop-refund-tasks.ts). Only a refund a person recorded here: a storefront
     // refund (WOO_SYNC) is already paid and a chargeback was taken by the payment provider.
-    if (refundSource === 'MANUAL_UI' && so.shoppingLinks.some((link) => link.connector === SHOP_REFUND_CONNECTOR)) {
+    // A return case's refund of nothing (a free line, an amount set to 0) is settled at once: there is nothing for the shop to pay.
+    if (refundSource === 'MANUAL_UI' && so.shoppingLinks.some((link) => link.connector === SHOP_REFUND_CONNECTOR)
+      && !(input.returnCaseRequest && createdRefundLines.reduce((sum, line) => sum + line.totalForeign, 0) === 0)) {
       await raiseShopRefundTask(tx, {
         orderId: input.orderId,
         orderNumber: so.orderNumber ?? input.orderId,

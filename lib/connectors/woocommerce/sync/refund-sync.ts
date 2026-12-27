@@ -1114,15 +1114,16 @@ export async function syncWcRefund(
     // second credit note), or record it as a separate refund (the usual route). An order with no open task is imported exactly as before.
     // The cheap unlocked read decides whether this applies at all; the decision is made again under the per-refund lock the writer and the park
     // write also take, so a delivery that lost a race to a confirmation answers "already in IMS" instead of parking a refund that was just settled.
-    const wcAmount = parseDecimalAbs(wcRefund.amount)
-
     // A RETURN CASE ASKED FOR A REFUND OF THIS ORDER (switch `return_cases_enabled`): link and record it where nothing else could be meant, else ask
     // on the case (lib/domain/sales/shop-refund-case-link.ts). Every other order falls through to what follows, unchanged.
     // (A client without a settings table is a test double of the older import: there is no switch to be on.)
     if (!dependencies.separateFromCase && client.setting && await readReturnCasesEnabled(client as typeof db)) {
       const statedAmount = String(wcRefund.amount ?? '').trim()
       const forCase = await importCaseShopRefund(client as typeof db, {
-        orderId: so.id, wcRefundId: wcRefund.id, amount: wcAmount, amountMissing: statedAmount === '' || !Number.isFinite(Number(statedAmount)), storeCredit: storeCreditAttemptOf(wcRefund) !== null, dateCreated: wcRefund.date_created,
+        orderId: so.id, wcRefundId: wcRefund.id,
+        // An amount that cannot be read is asked about on the case, not thrown on and fetched again for ever.
+        amount: Number.isFinite(Number(statedAmount)) ? parseDecimalAbs(statedAmount) : toDecimal(0),
+        amountMissing: statedAmount === '' || !Number.isFinite(Number(statedAmount)), storeCredit: storeCreditAttemptOf(wcRefund) !== null, dateCreated: wcRefund.date_created,
         ...(dependencies.queueSettledRefund ? { queue: dependencies.queueSettledRefund } : {}),
         park: (tx, message) => writeRefundParkTx(tx, { soId: so.id, externalId: String(wcRefund.id), status: 'QUARANTINED', errorMessage: message, payload: wcRefund }),
       })
@@ -1157,6 +1158,7 @@ export async function syncWcRefund(
       }
     }
 
+    const wcAmount = parseDecimalAbs(wcRefund.amount)
     if (!dependencies.separateFromCase && (await findOpenShopRefunds(client, so.id)).length > 0) {
       type Decision = { kind: 'landed-here' } | { kind: 'park'; message: string } | { kind: 'none' }
       const decision = await client.$transaction(async (tx): Promise<Decision> => {

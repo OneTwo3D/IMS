@@ -7,3 +7,4 @@ Nothing differs while `return_cases_enabled` is off.
 - "The rest follows" on an order with a discount carries the rest of the discount, so the second credit note reverses sales, discount and VAT as one refund would have.
 - The refund cron tries every recorded shop payment and every second request still owed; ones that keep failing no longer hide the others.
 - A requested refund can be withdrawn after the order's first nightly batch: the revenue the batch took out of the deferral is deferred again with its own entry, also when a lost batch journal is rebuilt.
+- Smaller faults: a shop refund whose amount cannot be read is asked about on the case instead of being retried; a case refund of 0 raises no "Refund in WooCommerce" task; an amount typed a penny under the proposed one is used as typed; an old refund stored with VAT no longer makes an order look refunded in full too early.

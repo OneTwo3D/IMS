@@ -168,7 +168,7 @@ export async function proposeCaseRefund(client: Tx, caseId: string, options: Cas
     if (!Number.isFinite(stated) || stated < 0) refuse('An amount must be a number of 0 or more.')
     // The page shows whole minor units: typing what it shows means the figure behind it, also where that has more decimals.
     const shown = (value: number) => Number(toDecimal(value).toFixed(minorUnits))
-    if (stated !== proposed && Math.abs(stated - proposed) < 1 / 10 ** minorUnits - 1e-9) return proposed
+    if (stated !== proposed && stated === shown(proposed)) return proposed
     if (stated > max + 1e-9) {
       if (stated !== shown(max)) refuse(`Only ${toDecimal(max).toFixed(minorUnits)} is left to refund on one of these rows.`)
       return max
