@@ -15,15 +15,31 @@ import { REGIME_POLICY_BLOCKED_REFUSAL } from '@/lib/connectors/woocommerce/sync
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { isSchemeMarker, isTreatedMarker, readImportedInvoiceEvidence, readImportedInvoiceStamp, treatmentMarkerOf, type EvidenceReader } from '@/lib/domain/sales/imported-order-invoice-evidence'
 import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
+import { destinationRefusal, STAMPED_DESTINATION_SELECT, storedDestinationFacts } from '@/lib/domain/sales/stamped-order-treatment'
 import type { BeforeRemoteWrite } from './invoices'
+
+/** Why the type cannot be posted on, and whether it is the stored list that proves nothing about it (no usable list, or the code is not in it). */
+type SchemeTypeProblem = { problem: string; listUnusable: boolean }
+
+async function storedSchemeTypeCheck(taxType: string, now: Date, client: Client): Promise<SchemeTypeProblem | null> {
+  const token = await client.accountingToken.findUnique({ where: { connector: 'xero' }, select: { tenantId: true } })
+  const read = await readStoredXeroList(client, now, token?.tenantId ?? null)
+  if (!read.ok) return { problem: `the scheme posting type ${taxType} cannot be shown to be zero-rated because the stored Xero tax-rate list cannot be relied on (${read.refusal.code}: ${read.refusal.detail})`, listUnusable: true }
+  const problem = schemePostingTypeProblem(read.list.rows, taxType)
+  return problem === null ? null : { problem, listUnusable: !read.list.rows.some((r) => r.taxType === taxType.trim()) }
+}
 
 /** Null when `taxType` is shown to be a known, ACTIVE, revenue, exactly 0% type by the proven stored list; otherwise the reason. */
 export async function storedSchemePostingTypeProblem(taxType: string, now: Date = new Date(), client: Client = db as unknown as Client): Promise<string | null> {
-  const token = await client.accountingToken.findUnique({ where: { connector: 'xero' }, select: { tenantId: true } })
-  const read = await readStoredXeroList(client, now, token?.tenantId ?? null)
-  if (!read.ok) return `the scheme posting type ${taxType} cannot be shown to be zero-rated because the stored Xero tax-rate list cannot be relied on (${read.refusal.code}: ${read.refusal.detail})`
-  return schemePostingTypeProblem(read.list.rows, taxType)
+  return (await storedSchemeTypeCheck(taxType, now, client))?.problem ?? null
 }
+
+/** The way out where the stored list proves nothing: there is no button that reads it, so the hourly job is what staff wait for. Changing the type in Xero would not help. */
+const WAIT_FOR_THE_LIST = 'The stored list is refreshed hourly by the job Xero Tax Rate Drift Detection (Settings, System, Scheduler). Wait for its next run, with Xero connected and the job on, then retry this row on /sync.'
+/** The way out where the list is read and shows the type unfit. */
+const fixTheType = (first: string) => `${first} the tax type active and zero-rated in Xero, wait for the next hourly refresh of the stored list, then retry this row on /sync.`
+/** The closing advice of an update's and a credit note's refusal. */
+const typeAdvice = (listUnusable: boolean) => (listUnusable ? WAIT_FOR_THE_LIST : "Fix the Xero tax type or the IMS rate's scheme posting type, then retry this row on /sync.")
 
 /**
  * The REVERSE-CHARGE SALES TAX TYPE (the code a reverse-charge line posts on instead of its taxable code) must be a known, ACTIVE, revenue, exactly 0% Xero type, proven by the stored list: a taxable code there would let Xero add VAT the reconciliation models at 0%,
@@ -60,8 +76,8 @@ export const SALES_INVOICE_UPDATE_POLICY_REFUSAL = (invoiceNumber: string, probl
  * The scheme posting-type refusal of a queued sales-invoice UPDATE. This gate can run after an earlier update already reached Xero and its response was lost, so the instruction is: check the invoice's current version in Xero first; if this update already landed, record it on the row
  * with the settle action; otherwise fix the type and retry the row. (A re-import does not retry an update.)
  */
-export const SALES_INVOICE_UPDATE_TYPE_REFUSAL = (invoiceNumber: string, problem: string, beforeTheSocket = false): string =>
-  withLedgerCheck(`NOTHING WAS SENT. The update of sales invoice ${invoiceNumber} was refused${beforeTheSocket ? ' immediately before it left' : ''}: ${problem}. The update was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the order on any other. Check Xero for the current version of invoice ${invoiceNumber} first. If this update already landed there, record it on this row with the settle action on /sync. Otherwise fix the Xero tax type or the IMS rate's scheme posting type, then retry this row on /sync.`)
+export const SALES_INVOICE_UPDATE_TYPE_REFUSAL = (invoiceNumber: string, problem: string, beforeTheSocket = false, listUnusable = false): string =>
+  withLedgerCheck(`NOTHING WAS SENT. The update of sales invoice ${invoiceNumber} was refused${beforeTheSocket ? ' immediately before it left' : ''}: ${problem}. The update was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the order on any other. Check Xero for the current version of invoice ${invoiceNumber} first. If this update already landed there, record it on this row with the settle action on /sync. ${listUnusable ? `Otherwise: ${WAIT_FOR_THE_LIST}` : "Otherwise fix the Xero tax type or the IMS rate's scheme posting type, then retry this row on /sync."}`)
 
 /**
  * The poster's last look. `payload` is a queued sales-invoice payload; only one carrying the treatment marker for a scheme order is judged (every other payload returns null and is posted as before).
@@ -82,10 +98,11 @@ export async function euSchemePostingRefusal(payload: Record<string, unknown>, n
   }
   if (m.route !== 'scheme') return null
   const type = typeof m.schemePostingTaxType === 'string' ? m.schemePostingTaxType.trim() : ''
-  const problem = type === '' ? 'the treatment marker names no scheme posting type' : await storedSchemePostingTypeProblem(type, now)
-  if (problem === null) return null
-  if (kind === 'update') return SALES_INVOICE_UPDATE_TYPE_REFUSAL(String(payload.invoiceNumber ?? '(no number)'), problem)
-  return `NOTHING WAS SENT. Sales invoice ${String(payload.invoiceNumber ?? '(no number)')} was refused: ${problem}. The invoice was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the order on any other. Make the tax type active and zero-rated in Xero, then retry this row on /sync.`
+  const found = type === '' ? NO_TYPE_NAMED : await storedSchemeTypeCheck(type, now, db as unknown as Client)
+  if (found === null) return null
+  const { problem, listUnusable } = found
+  if (kind === 'update') return SALES_INVOICE_UPDATE_TYPE_REFUSAL(String(payload.invoiceNumber ?? '(no number)'), problem, false, listUnusable)
+  return `NOTHING WAS SENT. Sales invoice ${String(payload.invoiceNumber ?? '(no number)')} was refused: ${problem}. The invoice was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the order on any other. ${listUnusable ? WAIT_FOR_THE_LIST : fixTheType('Make')}`
 }
 
 /** What the operator is told when a queued credit note's regime settings changed since it was prepared. A credit note is never superseded or rebuilt in place (its row may already have been claimed, and a claimed row is never provably unsent), so the two ways out are the ones that work: restore the setting, or post it by hand. */
@@ -102,10 +119,10 @@ function hasNoSchemeTypedLine(payload: Record<string, unknown>): boolean {
 }
 
 /** The scheme posting-type proof of a treated credit note. A marker that says null is accepted only where no line is on a scheme type (`hasNoSchemeTypedLine`), so there is none to prove. Any other missing type is refused. */
-async function creditNoteTypeProblem(payload: Record<string, unknown>, recorded: unknown, now: Date = new Date()): Promise<string | null> {
+async function creditNoteTypeProblem(payload: Record<string, unknown>, recorded: unknown, now: Date = new Date()): Promise<SchemeTypeProblem | null> {
   if (recorded === null && hasNoSchemeTypedLine(payload)) return null
   const type = typeof recorded === 'string' ? recorded.trim() : ''
-  return type === '' ? 'the treatment marker names no scheme posting type' : storedSchemePostingTypeProblem(type, now)
+  return type === '' ? NO_TYPE_NAMED : storedSchemeTypeCheck(type, now, db as unknown as Client)
 }
 
 /** The credit note's last look before the claim is re-taken: a payload carrying the credit-note treatment marker is judged on the recorded regime policy and the stored Xero proof of its zero-rated type. Every other payload returns null and is posted as before. */
@@ -117,17 +134,17 @@ export async function euCreditNoteSchemePostingRefusal(payload: Record<string, u
   const number = String(payload.creditNoteNumber ?? '(no number)')
   const policyProblem = await regimePolicyProblem(m.regimePolicy)
   if (policyProblem !== null) return CREDIT_NOTE_POLICY_REFUSAL(number, policyProblem)
-  const problem = await creditNoteTypeProblem(payload, m.schemePostingTaxType, now)
-  if (problem === null) return null
-  return withLedgerCheck(`NOTHING WAS SENT. Credit note ${number} was refused: ${problem}. The credit note was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the refund on any other. Check Xero for credit note ${number} first. Fix the Xero tax type or the IMS rate's scheme posting type, then retry this row on /sync.`)
+  const found = await creditNoteTypeProblem(payload, m.schemePostingTaxType, now)
+  if (found === null) return null
+  return withLedgerCheck(`NOTHING WAS SENT. Credit note ${number} was refused: ${found.problem}. The credit note was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the refund on any other. Check Xero for credit note ${number} first. ${typeAdvice(found.listUnusable)}`)
 }
 
 /** The scheme posting-type proof of a treated scheme payload (the stored Xero list, read now); null for every other payload or when the type is proven zero-rated and active. */
-async function schemeTypeProblem(payload: Record<string, unknown>, now: Date = new Date()): Promise<string | null> {
+async function schemeTypeProblem(payload: Record<string, unknown>, now: Date = new Date()): Promise<SchemeTypeProblem | null> {
   const marker = payload[EU_VAT_TREATMENT_PAYLOAD_KEY] as { applied?: unknown; route?: unknown; schemePostingTaxType?: unknown } | null | undefined
   if (typeof marker !== 'object' || marker === null || marker.applied !== true || marker.route !== 'scheme') return null
   const type = typeof marker.schemePostingTaxType === 'string' ? marker.schemePostingTaxType.trim() : ''
-  return type === '' ? 'the treatment marker names no scheme posting type' : storedSchemePostingTypeProblem(type, now)
+  return type === '' ? NO_TYPE_NAMED : storedSchemeTypeCheck(type, now, db as unknown as Client)
 }
 
 /**
@@ -141,10 +158,11 @@ export function finalSchemeAndPolicyCheck(payload: Record<string, unknown>, kind
   if ((payload[EU_VAT_TREATMENT_PAYLOAD_KEY] as { document?: unknown } | null | undefined)?.document === 'credit-note') return finalCreditNoteSchemeAndPolicyCheck(payload)
   return async () => {
     const number = String(payload.invoiceNumber ?? '(no number)')
-    const typeProblem = await schemeTypeProblem(payload)
-    if (typeProblem !== null) {
-      if (kind === 'update') return { ok: false, error: SALES_INVOICE_UPDATE_TYPE_REFUSAL(number, typeProblem, true) }
-      return { ok: false, error: `NOTHING WAS SENT. Sales invoice ${number} was refused immediately before it left: ${typeProblem}. The invoice was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the order on any other. The dispatch for this row was already recorded, so check Xero for invoice ${number} first; if it is not there, make the tax type active and zero-rated in Xero, then retry this row on /sync.` }
+    const found = await schemeTypeProblem(payload)
+    if (found !== null) {
+      const { problem, listUnusable } = found
+      if (kind === 'update') return { ok: false, error: SALES_INVOICE_UPDATE_TYPE_REFUSAL(number, problem, true, listUnusable) }
+      return { ok: false, error: `NOTHING WAS SENT. Sales invoice ${number} was refused immediately before it left: ${problem}. The invoice was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the order on any other. The dispatch for this row was already recorded, so check Xero for invoice ${number} first. If it is not there: ${listUnusable ? WAIT_FOR_THE_LIST : fixTheType('make')}` }
     }
     const marker = payload[EU_VAT_TREATMENT_PAYLOAD_KEY] as { applied?: unknown; regimePolicy?: unknown } | null | undefined
     if (typeof marker !== 'object' || marker === null || marker.applied !== true) return { ok: true }
@@ -179,9 +197,9 @@ export function finalCreditNoteSchemeAndPolicyCheck(payload: Record<string, unkn
     const marker = payload[EU_VAT_TREATMENT_PAYLOAD_KEY] as { applied?: unknown; document?: unknown; route?: unknown; schemePostingTaxType?: unknown; regimePolicy?: unknown } | null | undefined
     if (typeof marker !== 'object' || marker === null || marker.applied !== true || marker.document !== 'credit-note') return { ok: true }
     const number = String(payload.creditNoteNumber ?? '(no number)')
-    const typeProblem = await creditNoteTypeProblem(payload, marker.schemePostingTaxType)
-    if (typeProblem !== null) {
-      return { ok: false, error: withLedgerCheck(`NOTHING WAS SENT. Credit note ${number} was refused immediately before it left: ${typeProblem}. The credit note was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the refund on any other. Check Xero for credit note ${number} first. Fix the Xero tax type or the IMS rate's scheme posting type, then retry this row on /sync.`) }
+    const found = await creditNoteTypeProblem(payload, marker.schemePostingTaxType)
+    if (found !== null) {
+      return { ok: false, error: withLedgerCheck(`NOTHING WAS SENT. Credit note ${number} was refused immediately before it left: ${found.problem}. The credit note was built for an IOSS, VOEC or DDP order on a zero-rated type and would not total the refund on any other. Check Xero for credit note ${number} first. ${typeAdvice(found.listUnusable)}`) }
     }
     const policyProblem = await regimePolicyProblem(marker.regimePolicy)
     return policyProblem === null ? { ok: true } : { ok: false, error: CREDIT_NOTE_POLICY_REFUSAL(number, policyProblem) }
@@ -196,6 +214,31 @@ export function creditNoteBeforePost(payload: Record<string, unknown>): BeforeRe
   const marker = payload[EU_VAT_TREATMENT_PAYLOAD_KEY] as { applied?: unknown; document?: unknown } | null | undefined
   if (typeof marker !== 'object' || marker === null || marker.applied !== true || marker.document !== 'credit-note') return undefined
   return composeFinalBeforePost(null, payload, 'create')
+}
+
+const NO_TYPE_NAMED: SchemeTypeProblem = { problem: 'the treatment marker names no scheme posting type', listUnusable: false }
+
+/**
+ * THE DELIVERY COUNTRY, JUDGED AGAIN BY THE POSTER. A queued sales invoice can wait, and the addresses of the order can be edited meanwhile: an order made here
+ * (stamped, with no imported WooCommerce link) is not invoiced or updated for a country it was not sold for, whatever its route. Read from the order as stored
+ * now, by the rule the invoice was built under (`destinationRefusal`). Returns the refusal, or null to proceed. The caller skips parallel-phase drafts.
+ */
+export async function movedDestinationPostingRefusal(
+  client: Pick<typeof db, 'salesOrder'>,
+  input: { orderId: string; payload: Record<string, unknown>; kind: 'create' | 'update' },
+): Promise<string | null> {
+  const order = await client.salesOrder.findUnique({ where: { id: input.orderId }, select: STAMPED_DESTINATION_SELECT })
+  const facts = order === null ? null : storedDestinationFacts(order)
+  const refusal = facts === null ? null : destinationRefusal(facts)
+  if (refusal === null) return null
+  const number = String(input.payload.invoiceNumber ?? '(no number)')
+  const what = input.kind === 'create' ? `Sales invoice ${number}` : `The update of sales invoice ${number}`
+  if (refusal.back !== null && !facts!.delivered) {
+    return `NOTHING WAS SENT. ${what} was refused: ${refusal.fact}. Set the delivery country back to ${refusal.back} (Edit addresses & notes on the order), then retry this row on /sync.`
+  }
+  return input.kind === 'create'
+    ? withLedgerCheck(`NOTHING WAS SENT. ${what} was refused: ${refusal.reason}. Post the invoice by hand in Xero, then record it on this row with the settle action on /sync.`)
+    : withLedgerCheck(`NOTHING WAS SENT. ${what} was refused: ${refusal.reason}. Correct the invoice by hand in Xero, then record it on this row with the settle action on /sync.`)
 }
 
 /**

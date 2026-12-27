@@ -197,11 +197,12 @@ export function movedDestination(args: DestinationFacts): string | null {
 }
 
 /** `movedDestination` in its two halves: what no longer matches, and what staff do about it. */
-function movedParts(args: DestinationFacts): { fact: string; advice: string } | null {
+function movedParts(args: DestinationFacts): { fact: string; advice: string; back: string } | null {
   const { stamp, basis, destination } = args
   if (args.erased) return null
   const now = destination || 'no recognised country'
   const why = (sold: string, back: string) => ({
+    back,
     fact: `${sold}, and its delivery address now names ${now}`,
     advice: args.delivered
       ? 'The address of a delivered order can no longer be edited, so the invoice has to be entered by hand in the accounting system'
@@ -233,10 +234,10 @@ function soldForUnreadable(args: DestinationFacts): boolean {
 const soldForRefusal = () => unreadableFact('the country the order was sold for cannot be read, so its invoice cannot be built or updated')
 
 /** Why the delivery country alone refuses the invoice, or null: the country it was sold for cannot be read, or the order has moved (`movedDestination`). */
-export function destinationRefusal(args: DestinationFacts): { reason: string; unreadable: boolean; fact: string | null } | null {
-  if (soldForUnreadable(args)) return { reason: soldForRefusal().reason, unreadable: true, fact: null }
+export function destinationRefusal(args: DestinationFacts): { reason: string; unreadable: boolean; fact: string | null; back: string | null } | null {
+  if (soldForUnreadable(args)) return { reason: soldForRefusal().reason, unreadable: true, fact: null, back: null }
   const moved = movedParts(args)
-  return moved === null ? null : { reason: `${moved.fact}. ${moved.advice}`, unreadable: false, fact: moved.fact }
+  return moved === null ? null : { reason: `${moved.fact}. ${moved.advice}`, unreadable: false, fact: moved.fact, back: moved.back }
 }
 
 /**

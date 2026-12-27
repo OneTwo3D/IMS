@@ -2286,12 +2286,18 @@ export async function updateSalesOrderAddressesAndNotes(
         const { offered, settled } = await invoiceActionsOffered(tx, id)
         const last = offered.pop()
         const capital = (sentence: string) => `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}.`
+        // A posting already queued, or failed and open to Retry, goes out under this order: the poster refuses it for the new country (`movedDestinationPostingRefusal`).
+        const waiting = (await tx.accountingSyncLog.findMany({
+          where: { referenceType: 'SalesOrder', referenceId: id, status: { in: ['PENDING', 'PROCESSING', 'FAILED'] }, OR: [{ type: 'SALES_INVOICE', externalTransactionId: null }, { type: 'SALES_INVOICE_UPDATE' }] },
+          select: { payload: true },
+        })).some((row) => !isParallelDraftSyncRow(row))
+        const stillWaiting = waiting ? `An invoice posting of this order that is still waiting or failed will be refused${moved.unreadable ? '' : ' for this delivery country'} when it is sent.` : null
         const said = last !== undefined
           ? `A later ${offered.length ? `${offered.join(', ')} or ` : ''}${last} of this order will be refused${moved.unreadable ? '' : ' for this delivery country'}: ${moved.reason}.`
           : settled && moved.fact
-            ? `${capital(moved.fact)} The posted invoice stays as it is: nothing on this order will update it.`
+            ? `${capital(moved.fact)} The posted invoice stays as it is${waiting ? '.' : ': nothing on this order will update it.'}`
             : capital(moved.reason)
-        warning = [warning, said].filter(Boolean).join(' ')
+        warning = [warning, said, stillWaiting].filter(Boolean).join(' ')
       }
       await tx.salesOrder.update({
         where: { id },

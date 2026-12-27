@@ -86,10 +86,11 @@ test('build a webshop invoice again', { skip }, async (t) => {
 
   const BUYER = { name: 'Zebediah Quillfeather', phone: null }
   /** A paid DDP order to Germany (goods over the IOSS threshold, with its duty fee on the fee account) and its queued invoice. */
-  async function paidCheckout() {
+  const addressIn = (country: string) => ({ country, postcode: country === 'GB' ? 'CB1 1AA' : '10115', city: 'Town', line1: '1 Test Street' })
+  async function paidCheckout(country = 'DE') {
     const bought = await item('200.00')
     const email = world.email()
-    const address = { country: 'DE', postcode: '10115', city: 'Town', line1: '1 Test Street' }
+    const address = addressIn(country)
     const cart = await basket([{ productId: bought.id, quantity: 1 }], { shipTo: address, contact: { ...BUYER, email } })
     const { quote } = await import('@/lib/domain/cart/quote/gather-facts')
     const { cartToQuoteInput } = await import('@/lib/domain/cart/basket/service')
@@ -104,8 +105,8 @@ test('build a webshop invoice again', { skip }, async (t) => {
     assert.ok(paid.ok && paid.status === 'PAID', JSON.stringify(paid))
     return { checkoutId: started.checkout.id, provider, email }
   }
-  async function ordered() {
-    const { checkoutId, provider, email } = await paidCheckout()
+  async function ordered(country = 'DE') {
+    const { checkoutId, provider, email } = await paidCheckout(country)
     const done = await completeCheckout(checkoutId, new Date(), { provider })
     assert.ok(done.ok, JSON.stringify(done))
     const [row] = await invoices(done.orderId)
@@ -184,6 +185,54 @@ test('build a webshop invoice again', { skip }, async (t) => {
     assert.equal(await db.payment.count({ where: { orderId } }), 1, 'PRECONDITION: the webshop receipt is recorded')
     assert.equal(payments.length, 1, JSON.stringify(await db.activityLog.findMany({ where: { entityId: orderId }, select: { action: true, description: true } })))
     assert.equal(await listed(old!.id), false)
+  })
+
+  await t.test('an invoice still waiting is not posted for a delivery country the order was not sold for', async () => {
+    const { movedDestinationPostingRefusal } = await import('@/lib/connectors/xero/scheme-posting-check')
+    await feeAccountSetting('232')
+    const move = (orderId: string, country: string) => db.salesOrder.update({ where: { id: orderId }, data: { shippingAddress: addressIn(country), billingAddress: addressIn(country) } })
+    const retried = async (id: string) => {
+      await db.accountingSyncLog.update({ where: { id }, data: { status: 'PENDING' } })
+      return send(id)
+    }
+    // The home rate needs an accounting code of its own for a home sale to be posted.
+    const gb = shop.made.rates[0]!
+    const { accountingTaxType: code } = await db.taxRate.findUniqueOrThrow({ where: { id: gb } })
+    await db.taxRate.update({ where: { id: gb }, data: { accountingTaxType: 'OUTPUT2' } })
+    // A sale with no VAT treatment (home) and one on a scheme route.
+    for (const [sold, other] of [['GB', 'DE'], ['DE', 'FR']] as const) {
+      const { orderId, row: queued } = await ordered(sold)
+      await move(orderId, other)
+      const before = ledger.posts.length
+      const refused = await send(queued.id)
+      assert.equal(refused.status, 'FAILED', `${sold}: ${refused.errorMessage}`)
+      assert.match(String(refused.errorMessage), new RegExp(`^NOTHING WAS SENT\\. Sales invoice \\S+ was refused: .*its delivery address now names ${other}\\. Set the delivery country back to ${sold} .*then retry this row on /sync\\.$`), sold)
+      assert.equal(ledger.posts.length, before, `${sold}: nothing was sent`)
+
+      const update = await db.accountingSyncLog.create({ data: { connector: 'xero', type: 'SALES_INVOICE_UPDATE', referenceType: 'SalesOrder', referenceId: orderId, status: 'PENDING', payload: { ...payloadOf(queued), accountingInvoiceId: `xi-update-${sold}` } as never } })
+      const refusedUpdate = await send(update.id)
+      assert.match(String(refusedUpdate.errorMessage), new RegExp(`^NOTHING WAS SENT\\. The update of sales invoice \\S+ was refused: .*Set the delivery country back to ${sold} `), sold)
+      assert.equal(ledger.posts.length, before, `${sold}: no update was sent`)
+      await db.accountingSyncLog.delete({ where: { id: update.id } })
+
+      // An order from WooCommerce is judged by the importer, not here.
+      const judged = () => movedDestinationPostingRefusal(db, { orderId, payload: payloadOf(queued), kind: 'create' })
+      await db.shoppingOrderLink.create({ data: { orderId, connector: 'woocommerce', externalOrderId: `m-${orderId}` } })
+      assert.equal(await judged(), null)
+      await db.shoppingOrderLink.deleteMany({ where: { orderId } })
+      // Delivered: the address can no longer be changed, so the way out is entry by hand.
+      const { status } = await db.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { status: true } })
+      await db.salesOrder.update({ where: { id: orderId }, data: { status: 'DELIVERED' } })
+      assert.match(String(await judged()), /entered by hand in the accounting system.*settle action on \/sync/)
+      await db.salesOrder.update({ where: { id: orderId }, data: { status } })
+
+      // The way the refusal names works.
+      await move(orderId, sold)
+      const sent = await retried(queued.id)
+      assert.equal(sent.status, 'SYNCED', `${sold}: ${sent.errorMessage}`)
+      assert.equal(ledger.posts.length, before + 1)
+    }
+    await db.taxRate.update({ where: { id: gb }, data: { accountingTaxType: code } })
   })
 
   await t.test('a setting still wrong refuses with the staff sentence and changes nothing', async () => {

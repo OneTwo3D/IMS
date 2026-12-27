@@ -4,6 +4,7 @@ import test, { mock } from 'node:test'
 import type { BusinessIdFact } from '@/lib/domain/cart/quote/types'
 import { couponFact, type DepsOptions } from '../helpers/cart-checkout-fixtures'
 import { completionShop } from '../helpers/cart-completion-world'
+import { readStoredXeroList } from '@/lib/tax/purchase-tax-import'
 
 /**
  * THE SALES INVOICE OF A WEBSHOP ORDER ACROSS A BORDER, from a basket to the queued row, against a real database: the EU VAT treatment the WooCommerce import
@@ -246,6 +247,51 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     }
     const again = await completeCheckout(checkout.id, new Date(Date.now() + 100 * 3_600_000), { provider: checkout.provider })
     assert.ok(again.ok, JSON.stringify(again))
+  })
+
+  await t.test('the poster tells a stored Xero list that proves nothing from a tax type Xero shows inactive', async () => {
+    const { payload } = await ordered({ country: 'DE' })
+    const creditNote = { creditNoteNumber: 'CN-TEST', _euVatTreatment: { ...payload._euVatTreatment, document: 'credit-note' } } as unknown as Record<string, unknown>
+    const { euCreditNoteSchemePostingRefusal } = await import('@/lib/connectors/xero/scheme-posting-check')
+    const asked = async () => ({
+      create: String(await euSchemePostingRefusal(payload)),
+      update: String(await euSchemePostingRefusal({ ...payload, accountingInvoiceId: 'x' }, new Date(), 'update')),
+      last: JSON.stringify(await finalSchemeAndPolicyCheck(payload, 'create')({ method: 'PUT', path: 'Invoices' } as never)),
+      lastUpdate: JSON.stringify(await finalSchemeAndPolicyCheck(payload, 'update')({ method: 'POST', path: 'Invoices' } as never)),
+      creditNote: String(await euCreditNoteSchemePostingRefusal(creditNote)),
+      lastCreditNote: JSON.stringify(await finalSchemeAndPolicyCheck(creditNote, 'create')({ method: 'PUT', path: 'CreditNotes' } as never)),
+    })
+    const type = await db.xeroTaxRate.findFirstOrThrow({ where: { taxType: 'ZERORATEDOUTPUT' } })
+
+    // A row changed without its digest: the list proves nothing about any type.
+    await db.xeroTaxRate.update({ where: { id: type.id }, data: { status: 'ARCHIVED' } })
+    try {
+      for (const [where, text] of Object.entries(await asked())) {
+        assert.match(text, /hourly by the job Xero Tax Rate Drift Detection .*retry this row on \/sync/, where)
+        assert.doesNotMatch(text, /make the tax type active|fix the Xero tax type/i, where)
+      }
+    } finally {
+      await db.xeroTaxRate.update({ where: { id: type.id }, data: { status: 'ACTIVE' } })
+    }
+
+    // A list that is current and shows the type archived.
+    const { replaceXeroTaxRateList } = await import('@/lib/connectors/xero/tax-rate-store')
+    const stored = await readStoredXeroList(db as never, new Date(), 'tenant-cart-test')
+    assert.ok(stored.ok, JSON.stringify(stored))
+    const store = (status: 'ACTIVE' | 'ARCHIVED') => db.$transaction((tx) => replaceXeroTaxRateList(tx, {
+      tenantId: stored.list.tenantId, fetchedAt: stored.list.fetchedAt, rows: stored.list.rows.map((r) => (r.taxType === 'ZERORATEDOUTPUT' ? { ...r, status } : r)),
+    }))
+    await store('ARCHIVED')
+    try {
+      for (const [where, text] of Object.entries(await asked())) {
+        assert.match(text, /make the tax type active and zero-rated in Xero|fix the Xero tax type/i, where)
+        assert.doesNotMatch(text, /cannot be relied on/, where)
+      }
+      assert.match(String(await euSchemePostingRefusal(payload)), /Make the tax type active and zero-rated in Xero, wait for the next hourly refresh of the stored list, then retry this row on \/sync\./)
+    } finally {
+      await store('ACTIVE')
+    }
+    assert.equal(await euSchemePostingRefusal(payload), null)
   })
 
   /** A start asked with a setting taken away: what it answers and what it wrote. */
@@ -622,20 +668,28 @@ test('the sales invoice of a webshop order across a border', { skip }, async (t)
     const why = /this order was sold under VOEC for delivery to NO.*Set the delivery country back to NO/i
     const dispatched = async (orderId: string) => db.salesOrder.update({ where: { id: orderId }, data: { status: 'SHIPPED' } })
     const reasonAlone = /^This order was sold under VOEC for delivery to NO, and its delivery address now names SE\. Set the delivery country back to NO, or refund the order and place a new one for the other address\.$/
+    // Said once, wherever a posting of the order still waits or has failed: the poster refuses it for the new country.
+    const waiting = ' An invoice posting of this order that is still waiting or failed will be refused for this delivery country when it is sent.'
+    const alone = new RegExp(reasonAlone.source.replace(/\$$/, '') + waiting.replace(/[.]/g, '\\.') + '$')
     // Dispatched with its invoice still to post: neither edit nor exchange, and no button to build a row that is still queued.
     const unposted = (await ordered({ country: 'NO' })).order
     await dispatched(unposted.id)
-    assert.match(await warned(unposted.id, 'SE'), reasonAlone)
+    assert.match(await warned(unposted.id, 'SE'), alone)
     // "Build again" is named where the invoice row offers it: it failed and nothing of it can be in Xero.
     await invoiceRows(unposted.id, { status: 'FAILED' })
-    assert.match(await warned(unposted.id, 'SE'), /^A later "Build again" of this order will be refused for this delivery country: /)
+    const rebuildable = await warned(unposted.id, 'SE')
+    assert.match(rebuildable, /^A later "Build again" of this order will be refused for this delivery country: /)
+    assert.ok(rebuildable.endsWith(waiting), rebuildable)
     // It may have been sent: no button.
     await invoiceRows(unposted.id, { attemptedInvoiceNumber: 'INV-MAYBE' })
-    assert.match(await warned(unposted.id, 'SE'), reasonAlone)
+    assert.match(await warned(unposted.id, 'SE'), alone)
     // Dispatched and posted: nothing updates the posted invoice, and the advice for one that could still be changed is not given.
     const done = (await posted({ country: 'NO' })).order
     await dispatched(done.id)
     assert.equal(await warned(done.id, 'SE'), 'This order was sold under VOEC for delivery to NO, and its delivery address now names SE. The posted invoice stays as it is: nothing on this order will update it.')
+    // With an earlier update still waiting, something of this order would still reach the invoice, so that is not claimed.
+    await db.accountingSyncLog.create({ data: { connector: 'xero', type: 'SALES_INVOICE_UPDATE', referenceType: 'SalesOrder', referenceId: done.id, status: 'PENDING', payload: {} } })
+    assert.equal(await warned(done.id, 'SE'), `This order was sold under VOEC for delivery to NO, and its delivery address now names SE. The posted invoice stays as it is.${waiting}`)
     // Posted and not dispatched: the invoice is not built again.
     const open = (await posted({ country: 'NO' })).order
     assert.match(await warned(open.id, 'SE'), /^A later edit or exchange of this order will be refused for this delivery country: /)

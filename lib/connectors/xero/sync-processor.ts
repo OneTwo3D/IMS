@@ -5,7 +5,7 @@
 
 import { businessDateYmd, LONDON_POSTED_DAY_CONVENTION, POSTED_DAY_CONVENTION_FIELD } from '@/lib/business-date'
 import { refusedCreditNoteError as refusedCreditNoteErrorOf } from '@/lib/domain/accounting/eu-vat-credit-note'
-import { composeFinalBeforePost, creditNoteBeforePost, euCreditNoteSchemePostingRefusal, euSchemePostingRefusal, missingSchemeTreatmentRefusal } from './scheme-posting-check'
+import { composeFinalBeforePost, creditNoteBeforePost, euCreditNoteSchemePostingRefusal, euSchemePostingRefusal, missingSchemeTreatmentRefusal, movedDestinationPostingRefusal } from './scheme-posting-check'
 import { holdInvoiceOnRegimePolicyChange, REGIME_ACCOUNT_CHANGED_MADE_HERE_REFUSAL, REGIME_ACCOUNT_CHANGED_REFUSAL, REGIME_POLICY_BLOCKED_REFUSAL } from '@/lib/connectors/woocommerce/sync/regime-policy-hold'
 import { resolveSalesPostContact } from '@/lib/domain/erasure/accounting-contact'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
@@ -8021,6 +8021,9 @@ export async function processClaimedEntry(
       if (referenceType === 'SalesOrder' && !isParallelDraftSyncRow({ payload })) {
         const untreated = await missingSchemeTreatmentRefusal(db, { orderId: referenceId, payload: payload as Record<string, unknown>, kind: 'create' })
         if (untreated) return { success: false, error: untreated }
+        // Every route, not only a scheme's: the addresses can have been edited while this row waited.
+        const moved = await movedDestinationPostingRefusal(db, { orderId: referenceId, payload: payload as Record<string, unknown>, kind: 'create' })
+        if (moved) return { success: false, error: moved }
       }
       // Store-credit settlement: the plan the importer recorded on the payload (only ever there while the switch was on). The guard admits an order that carries credit only for exactly this credit.
       const settlementPlan = referenceType === 'SalesOrder' ? readSettlementPlan(payload as Record<string, unknown>) : null
@@ -8117,6 +8120,9 @@ export async function processClaimedEntry(
       if (referenceType === 'SalesOrder' && !isParallelDraftSyncRow({ payload })) {
         const untreated = await missingSchemeTreatmentRefusal(db, { orderId: referenceId, payload: payload as Record<string, unknown>, kind: 'update' })
         if (untreated) return { success: false, error: untreated }
+        // Every route, not only a scheme's: the addresses can have been edited while this row waited.
+        const moved = await movedDestinationPostingRefusal(db, { orderId: referenceId, payload: payload as Record<string, unknown>, kind: 'update' })
+        if (moved) return { success: false, error: moved }
       }
       const accountingInvoiceId = payload.accountingInvoiceId as string | undefined
       if (!accountingInvoiceId) {
