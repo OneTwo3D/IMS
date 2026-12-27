@@ -91,17 +91,18 @@ export async function euSchemePostingRefusal(payload: Record<string, unknown>, n
 export const CREDIT_NOTE_POLICY_REFUSAL = (creditNoteNumber: string, problem: string): string =>
   withLedgerCheck(`NOTHING WAS SENT. Credit note ${creditNoteNumber} was refused: ${problem}. The credit note was built under the previous settings and an earlier attempt on this row may already have created it in Xero, so IMS does not rebuild it. Check Xero for credit note ${creditNoteNumber} first. If it is there, record it on this row with the settle action on /sync. If it is not, either restore the previous EU VAT settings (Settings > Accounting) and retry this row on /sync, or post the credit note by hand in Xero and record it on this row with the settle action on /sync.`)
 
-/** A document of gift cards only: every line on No VAT as a gift card, and no shipping or discount beside them. Nothing on it is on a scheme type. */
-function isGiftCardsOnly(payload: Record<string, unknown>): boolean {
+/** A document with nothing on a scheme type: at least one gift card, every line on No VAT as a gift card or an untaxed fee, and no shipping or discount beside them. */
+function hasNoSchemeTypedLine(payload: Record<string, unknown>): boolean {
   const lines = payload.lines
   if (!Array.isArray(lines) || lines.length === 0) return false
   if (Number(payload.shippingAmount ?? 0) !== 0 || Number(payload.discountAmount ?? 0) !== 0 || payload.discountParts !== undefined) return false
-  return (lines as Array<{ taxType?: unknown; noTaxKind?: unknown } | null>).every((line) => line?.taxType === 'NONE' && line.noTaxKind === 'gift-card-no-tax')
+  const rows = lines as Array<{ taxType?: unknown; noTaxKind?: unknown } | null>
+  return rows.every((line) => line?.taxType === 'NONE' && (line.noTaxKind === 'gift-card-no-tax' || line.noTaxKind === 'fee-no-tax')) && rows.some((line) => line?.noTaxKind === 'gift-card-no-tax')
 }
 
-/** The scheme posting-type proof of a treated credit note. A marker that says null is accepted only where the payload is of gift cards only: no line is on a scheme type, so there is none to prove. Any other missing type is refused. */
+/** The scheme posting-type proof of a treated credit note. A marker that says null is accepted only where no line is on a scheme type (`hasNoSchemeTypedLine`), so there is none to prove. Any other missing type is refused. */
 async function creditNoteTypeProblem(payload: Record<string, unknown>, recorded: unknown, now: Date = new Date()): Promise<string | null> {
-  if (recorded === null && isGiftCardsOnly(payload)) return null
+  if (recorded === null && hasNoSchemeTypedLine(payload)) return null
   const type = typeof recorded === 'string' ? recorded.trim() : ''
   return type === '' ? 'the treatment marker names no scheme posting type' : storedSchemePostingTypeProblem(type, now)
 }

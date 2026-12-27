@@ -98,7 +98,7 @@ export async function treatCreditNotePayload(params: {
     }),
     db.salesOrderRefund.findUnique({
       where: { id: params.refundId },
-      select: { creditNoteNumber: true, source: true, statedGrossForeign: true, eas182StatedTaxForeign: true, lines: { select: { id: true, salesOrderLineId: true, postingTaxType: true, schemeTaxRateValue: true } } },
+      select: { creditNoteNumber: true, source: true, statedGrossForeign: true, eas182StatedTaxForeign: true, lines: { select: { id: true, salesOrderLineId: true, lineKind: true, postingTaxType: true, schemeTaxRateValue: true } } },
     }),
   ])
   if (!order || !refund) return { kind: 'refused', reason: 'the order or the refund could not be found to build its credit note' }
@@ -136,13 +136,16 @@ export async function treatCreditNotePayload(params: {
   const refundLineById = new Map(refund.lines.map((line) => [line.id, line]))
   const lineKinds: CreditNoteLineKind[] = []
   const linePostingTypes: Array<string | null> = []
-  for (const id of params.refundLineIds) {
+  // An amount with no order line is a gift card's where the payload marks it one, or where every line of the order is one.
+  const everyLineIsGiftCard = order.lines.length > 0 && order.lines.every((line) => invoicedGiftCardVerdict(invoice, line) === 'gift-card')
+  for (const [position, id] of params.refundLineIds.entries()) {
     const refundLine = refundLineById.get(id)
     if (!refundLine) return { kind: 'refused', reason: `Credit note ${number}: a refund line could not be found to read its posting type. Nothing was queued.` }
     const orderLine = refundLine.salesOrderLineId === null ? undefined : orderLineById.get(refundLine.salesOrderLineId)
     const giftCard = orderLine === undefined ? 'other' : invoicedGiftCardVerdict(invoice, orderLine)
     if (giftCard === 'uncertain') return { kind: 'refused', reason: unmatchedGiftCardRefusal(number), code: 'hand_post' }
-    lineKinds.push(orderLine === undefined ? 'goods' : giftCard === 'gift-card' ? 'gift-card' : storedLineKindOf(orderLine))
+    const unlinkedCard = lines[position]!.noTaxKind === 'gift-card-no-tax' || ((refundLine.lineKind ?? 'sale') === 'sale' && everyLineIsGiftCard)
+    lineKinds.push(orderLine === undefined ? (unlinkedCard ? 'gift-card' : 'goods') : giftCard === 'gift-card' ? 'gift-card' : storedLineKindOf(orderLine))
     linePostingTypes.push(refundLine.postingTaxType)
   }
 

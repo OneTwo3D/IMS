@@ -200,7 +200,7 @@ export type EuVatCreditNotePlan = {
 }
 
 export type EuVatCreditNoteResult<P extends TreatablePayload> =
-  | { ok: true; payload: P; applied: { regime: string; /** Null where the credit note is of gift cards only. */ schemePostingTaxType: string | null; feesRecoded: number; vatLine: boolean } }
+  | { ok: true; payload: P; applied: { regime: string; /** Null where no line of the credit note is on a scheme type (gift cards, and untaxed fees beside them). */ schemePostingTaxType: string | null; feesRecoded: number; vatLine: boolean } }
   | { ok: false; reason: string }
 
 const refuse = (reason: string): { ok: false; reason: string } => ({ ok: false, reason })
@@ -220,11 +220,11 @@ function withoutBinding<T extends Record<string, unknown>>(value: T): T {
   return copy as T
 }
 
-/** The positions whose snapshot names the scheme's type: never a gift card, and an untaxed fee only where there is nothing else to ask. */
+/** The positions whose snapshot names the scheme's type: never a gift card, and an untaxed fee only where there is nothing else to ask and no gift card (a card and untaxed fees post on No VAT alone). */
 export function creditNoteTypedPositions(kinds: readonly CreditNoteLineKind[]): number[] {
   const of = (keep: (kind: CreditNoteLineKind) => boolean) => kinds.flatMap((kind, index) => (keep(kind) ? [index] : []))
   const typed = of((kind) => kind !== 'untaxed-fee' && kind !== 'gift-card')
-  return typed.length > 0 ? typed : of((kind) => kind !== 'gift-card')
+  return typed.length > 0 || kinds.includes('gift-card') ? typed : of(() => true)
 }
 
 export function applyEuVatCreditNoteTreatment<P extends TreatablePayload>(payload: P, plan: EuVatCreditNotePlan): EuVatCreditNoteResult<P> {
@@ -244,6 +244,9 @@ export function applyEuVatCreditNoteTreatment<P extends TreatablePayload>(payloa
   if (types.size > 1) return refuse(`the refund lines name more than one scheme posting type (${[...types].join(', ')})`)
   const schemePostingTaxType = [...types][0] ?? null
 
+  // Only a line that goes out on the scheme type needs one.
+  if (schemePostingTaxType === null && plan.lineKinds.some((kind) => kind === 'goods')) return refuse('a refund line has no scheme posting type, so IMS cannot book it on the scheme\'s zero-rated type')
+
   // A fee the builder already credits as the invoice posted it (No VAT, on the invoice's own account) keeps that account: the setting is for the others.
   const marked = plan.lineKinds.filter((kind, index) => kind === 'marked-fee' && payload.lines[index]?.noTaxKind !== 'fee-no-tax').length
   if (marked > 0 && isBlank(plan.feeAccount)) return refuse('a landed-cost fee is on the refund but the "EU landed-cost fees" account is not configured, so the fee cannot be posted')
@@ -256,16 +259,16 @@ export function applyEuVatCreditNoteTreatment<P extends TreatablePayload>(payloa
     // `taxRatePosted` is the rate of the type the line POSTS on (never sent; read by the credit-note PDF and its rounding row). The treatment retypes the line, so the rate
     // frozen on the plain payload (the order's own VAT rate) no longer applies: the scheme type is proven exactly 0% (storedSchemePostingTypeProblem) and NONE carries no tax.
     if (plan.lineKinds[index] === 'untaxed-fee') return { ...withoutBinding(line), taxType: NO_TAX, noTaxKind: 'fee-no-tax', taxRatePosted: 0 }
-    return { ...withoutBinding(line), taxType: schemePostingTaxType!, taxRatePosted: 0 }
+    return { ...withoutBinding(line), taxType: schemePostingTaxType as string, taxRatePosted: 0 }
   })
 
   const vat = dec(plan.vatAmount)
   if (vat === null) return refuse('the refund\'s tax cannot be read')
   if (vat.isNegative()) return refuse('the refund\'s tax is negative, so it cannot be reversed on the VAT account')
   const currency = payload.currency
-  // With no line on the scheme type the document is of gift cards only, which carry no VAT and need no rounding: anything else there is a wrong figure.
+  // With no line on the scheme type the document is of gift cards and untaxed fees only, which carry no VAT and need no rounding: anything else there is a wrong figure.
   if (schemePostingTaxType === null && (!vat.isZero() || (plan.roundingReversal != null && !dec(plan.roundingReversal.amount)?.isZero()))) {
-    return refuse('the credit note is of gift cards only, which carry no VAT, but it would carry a VAT or rounding line')
+    return refuse('the credit note is of gift cards and untaxed fees only, which carry no VAT, but it would carry a VAT or rounding line')
   }
   let next: P = { ...payload, lines }
   const vatLine = !vat.isZero()
