@@ -6,6 +6,8 @@
  * Five stages. When several apply, the first in this order wins: TO_DECIDE, STOPPING, REFUND_DUE, WAITING_GOODS, CLOSED.
  */
 import type { Prisma, ReturnCaseOutcome, ReturnCaseSource, ReturnCaseStage, ReturnCaseRoute } from '@/app/generated/prisma/client'
+import { SALES_INVOICE_SYNC_TYPES } from '@/lib/domain/accounting/cancel-order-invoice-sync'
+import { MAY_HAVE_REACHED_LEDGER_WHERE } from '@/lib/domain/accounting/ledger-standing'
 import { NEVER_SHIPS_LINE } from '@/lib/domain/accounting/no-shipment-release'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { coverOf, orderRoom, ORDER_ROOM_SELECT } from '@/lib/domain/returns/case-cover'
@@ -252,6 +254,25 @@ export async function readCasesAwaitingCancel(client: Prisma.TransactionClient, 
   return new Set(rows.filter((row) => cancelWouldCloseIt(row, neverShips)).map((row) => row.id))
 }
 
+/**
+ * The stored facts, plus the one thing the order row cannot say. A sales invoice may stand in the ledger although the order
+ * holds neither its number nor its id (the write back of the id failed, or has not run yet): then the order was not "never
+ * charged". Writing that id back later therefore changes no case.
+ */
+export async function readStageFacts(
+  client: Prisma.TransactionClient,
+  row: ReturnCaseFactsRow,
+  neverShips: ReadonlySet<string>,
+  options: { ignoreRoom?: boolean } = {},
+): Promise<StageFacts> {
+  const facts = stageFactsOf(row, neverShips, options)
+  if (!facts.notCharged) return facts
+  const mayStand = await client.accountingSyncLog.count({
+    where: { referenceType: 'SalesOrder', referenceId: row.orderId, type: { in: [...SALES_INVOICE_SYNC_TYPES] }, ...MAY_HAVE_REACHED_LEDGER_WHERE },
+  })
+  return mayStand > 0 ? { ...facts, notCharged: false } : facts
+}
+
 /** Timeline code: the units or the money left on the order do not cover what the case asked, so it ends without them. */
 export const NOTHING_LEFT_EVENT = 'nothing_left_to_refund'
 
@@ -282,11 +303,11 @@ export async function restageReturnCase(
   const neverShips = await neverShippingLineIds(tx, factsLineIds([row]))
   // Every change to a case passes here, so its hold on the order can never be left behind.
   await syncReturnHold(tx, row, neverShips, change.now)
-  const derived = deriveReturnCaseStage(stageFactsOf(row, neverShips))
+  const derived = deriveReturnCaseStage(await readStageFacts(tx, row, neverShips))
   if (options.onlyIfChanged && derived.stage === row.stage && derived.outcome === row.outcome) return derived
   // Closed although the case still asked for something: the history says why nothing more was paid.
   const ranOut = derived.stage === 'CLOSED' && row.stage !== 'CLOSED'
-    && deriveReturnCaseStage(stageFactsOf(row, neverShips, { ignoreRoom: true })).stage !== 'CLOSED'
+    && deriveReturnCaseStage(await readStageFacts(tx, row, neverShips, { ignoreRoom: true })).stage !== 'CLOSED'
   await tx.returnCase.update({
     where: { id: caseId },
     data: { stage: derived.stage, outcome: derived.outcome, closedAt: derived.stage === 'CLOSED' ? row.closedAt ?? change.now : null },

@@ -205,3 +205,94 @@ test('[cancel after refund] a manual order paid by hand, invoice posted, nothing
     }
   })
 })
+
+const events = (w: CaseRefundWorld, caseId: string) => w.db.returnCaseEvent.findMany({ where: { caseId }, orderBy: [{ at: 'asc' }, { id: 'asc' }], select: { code: true } }).then((rows) => rows.map((row) => row.code))
+const CANCELLED_STEP = 'The order is cancelled: pay the customer back by hand and correct it in the accounting system'
+
+/** An unpaid order, cancelled by the shop, whose case closed as not charged. */
+async function notCharged(w: CaseRefundWorld) {
+  await unpaid(w)
+  const id = await w.open('CANCEL', 3)
+  await shopCancel(w)
+  assert.equal(await at(w, id), 'CLOSED:NOT_CHARGED')
+  return id
+}
+
+test('[recorded afterwards] a payment reopens a case closed as not charged, deleting it closes it again, and an unchanged case gets no history row', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    const id = await notCharged(w)
+    const { addPayment, deletePayment } = await import('@/app/actions/sales')
+    try {
+      const paid = await addPayment({ orderId: w.s.orderId, amount: 10, currency: 'GBP' })
+      assert.equal(paid.success, true, paid.error)
+      assert.equal(await at(w, id), 'REFUND_DUE:')
+      const after = await shown(w, id)
+      assert.deepEqual([after.detail.nextStep.text, after.listed.nextStep.text, after.detail.refundable], [CANCELLED_STEP, CANCELLED_STEP, false])
+      const history = await events(w, id)
+      assert.equal(history.at(-1), 'order_paid')
+      const again = await addPayment({ orderId: w.s.orderId, amount: 5, currency: 'GBP' })
+      assert.equal(again.success, true, again.error)
+      assert.deepEqual(await events(w, id), history, 'nothing changed, nothing written')
+      for (const payment of await w.db.payment.findMany({ where: { orderId: w.s.orderId } })) {
+        const removed = await deletePayment(payment.id, w.s.orderId)
+        assert.equal(removed.success, true, removed.error)
+      }
+      assert.equal(await at(w, id), 'CLOSED:NOT_CHARGED')
+      assert.equal((await events(w, id)).at(-1), 'order_payment_removed')
+    } finally {
+      await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+    }
+  })
+})
+
+/** What the shop sends for this order. */
+const wcPayload = (w: CaseRefundWorld, over: Record<string, unknown>) => ({
+  id: 900000 + Math.floor(Math.random() * 90000), number: `W-${w.s.orderId.slice(-6)}`, status: 'cancelled', currency: 'GBP', total: '30.00', customer_id: 0, order_key: 'key',
+  billing: {}, shipping: {}, line_items: [], shipping_lines: [], coupon_lines: [], fee_lines: [], tax_lines: [], refunds: [], meta_data: [], ...over,
+}) as never
+
+test('[recorded afterwards] a shop payment or a shop invoice number reopens a case closed as not charged', { skip }, async () => {
+  const later: Array<[string, Record<string, unknown>, string]> = [
+    ['payment', { date_paid_gmt: new Date().toISOString().slice(0, 19), payment_method: 'card' }, 'order_paid'],
+    ['invoice number', { meta_data: [{ key: '_wcpdf_invoice_number', value: `WC-INV-${randomUUID().slice(0, 8)}` }] }, 'order_invoiced'],
+  ]
+  for (const [label, over, code] of later) {
+    await withCaseRefunds(one, async (w) => {
+      const id = await notCharged(w)
+      const { updateExistingWcOrderFromPayload } = await import('@/lib/connectors/woocommerce/sync/order-import')
+      try {
+        await updateExistingWcOrderFromPayload(w.s.orderId, wcPayload(w, over))
+        assert.equal(await at(w, id), 'REFUND_DUE:', label)
+        assert.ok((await events(w, id)).includes(code), label)
+      } finally {
+        await w.db.payment.deleteMany({ where: { orderId: w.s.orderId } })
+        await w.db.shoppingSyncLog.deleteMany({ where: { entityId: w.s.orderId } })
+      }
+    })
+  }
+})
+
+test('[recorded afterwards] an invoice number generated in IMS reopens a case closed as not charged', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    const id = await notCharged(w)
+    const { generateInvoiceNumber } = await import('@/app/actions/sales')
+    const made = await generateInvoiceNumber(w.s.orderId)
+    assert.equal(made.success, true, made.error)
+    assert.equal(await at(w, id), 'REFUND_DUE:')
+    assert.equal((await events(w, id)).at(-1), 'order_invoiced')
+  })
+})
+
+test('[not charged] a sales invoice that may stand in the ledger prevents it, with or without the order knowing its id', { skip }, async () => {
+  await withCaseRefunds(one, async (w) => {
+    await unpaid(w)
+    await w.db.accountingSyncLog.create({ data: { connector: 'xero', type: 'SALES_INVOICE', status: 'SYNCED', externalTransactionId: `NB-${randomUUID().slice(0, 8)}`, referenceType: 'SalesOrder', referenceId: w.s.orderId, payload: {} } })
+    try {
+      const id = await w.open('CANCEL', 3)
+      await shopCancel(w)
+      assert.equal(await at(w, id), 'REFUND_DUE:')
+    } finally {
+      await w.db.accountingSyncLog.deleteMany({ where: { referenceId: w.s.orderId, type: 'SALES_INVOICE' } })
+    }
+  })
+})

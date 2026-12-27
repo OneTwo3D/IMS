@@ -6203,6 +6203,8 @@ export async function generateInvoiceNumber(id: string, options?: { skipLog?: bo
           })
         : toRecord.invoiceNumber
       await tx.salesOrder.update({ where: { id }, data: { invoiceNumber: invNum, invoicedAt: new Date() } })
+      // A cancelled order can be given a number: a case closed as never charged is then open again.
+      await restageReturnCasesOfOrder(tx, id, { code: 'order_invoiced', now: new Date() }, { onlyIfChanged: true })
       return { invoiceNumber: invNum, orderNumber: getSalesOrderReference({ id, ...so }) }
     })
     if ('externallySupplied' in result) {
@@ -6500,6 +6502,8 @@ export async function addPayment(input: {
           data: { unregisteredPaidAt: null },
         })
       }
+      // Money on a cancelled order is still recorded: a return case closed as never charged is then wrong.
+      if (!refundId) await restageReturnCasesOfOrder(tx, input.orderId, { code: 'order_paid', now: new Date() }, { onlyIfChanged: true })
       return { so, becamePaid, paymentId: payment.id, paidAt: payment.paidAt, paymentAmount: payment.amount, settlementRateToBase, baseCurrency }
     }, STOCK_TX_OPTIONS)
     if ('error' in txResult) return { success: false, error: txResult.error }
@@ -6853,6 +6857,7 @@ async function removePaymentAndSettlePaidAt(
     },
   })
   if (!stillFullyPaid) await recordPaidStateChange(tx, { orderId: input.orderId, previousPaidAt: input.paidAt, paidAt: null, source: 'delete-payment' })
+  await restageReturnCasesOfOrder(tx, input.orderId, { code: 'order_payment_removed', now: new Date() }, { onlyIfChanged: true })
   return becameUnpaid
 }
 

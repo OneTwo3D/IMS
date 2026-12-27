@@ -88,6 +88,7 @@ import { EU_VAT_TREATMENT_PAYLOAD_KEY, routeFor } from '@/lib/domain/accounting/
 import { invoiceReconciliationProblem } from '@/lib/domain/sales/sales-invoice-reconciliation'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { directCreateMarker, isFulfilmentStatus, resolveDirectCreateMarker } from '@/lib/fulfillment/pre-fulfilment-reallocation'
+import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { resolveLineTaxRateBatch } from '@/lib/tax/resolve-rate'
 import { addMoney, currencyMinorUnits, roundMoney, roundQuantity, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
@@ -1425,6 +1426,8 @@ async function recordWcPaidTransition(orderId: string, wcOrder: WcFullOrder, set
     const covers = !ambiguous && remaining.lte(0)
     await tx.salesOrder.update({ where: { id: orderId }, data: { paidAt, unregisteredPaidAt: paidAt } })
     await recordPaidStateChange(tx, { orderId, previousPaidAt: null, paidAt, source: 'wc-paid-transition' })
+    // The shop may report a payment on an order cancelled here: a return case closed as never charged opens again.
+    await restageReturnCasesOfOrder(tx, orderId, { code: 'order_paid', now: new Date() }, { onlyIfChanged: true })
     const reference = order.externalOrderNumber ?? order.orderNumber ?? orderId
     if (ambiguous || covers) return { receipt: null, reference, ambiguous, existingCount: existing.length }
     const receipt = await tx.payment.create({
@@ -1831,6 +1834,7 @@ async function updateExistingWcOrderCore(
       },
     })
     if (incomingPaidAt) await recordPaidStateChange(tx, { orderId, previousPaidAt: paidBeforeUpdate, paidAt: incomingPaidAt, source: 'wc-order-update' })
+    if (incomingPaidAt) await restageReturnCasesOfOrder(tx, orderId, { code: 'order_paid', now: new Date() }, { onlyIfChanged: true })
     // The per-line customs value override follows WooCommerce too, matched on the WooCommerce line item id (the lines themselves are not rebuilt here).
     if (!staleDelivery && Array.isArray(wcOrder.line_items)) {
       for (const item of wcOrder.line_items) {
@@ -1956,6 +1960,7 @@ async function applyResolvedWcInvoiceNumber(
         data: { invoiceNumber: decision.to },
       })
       if (written.count !== 1) return { decision, applied: false }
+      await restageReturnCasesOfOrder(tx, orderId, { code: 'order_invoiced', now: new Date() }, { onlyIfChanged: true })
       // The incumbent's number is the evidence of the incumbent's invoice: the order is invoiced from the moment it is recorded (and a corrected number stays so).
       await recomputeSalesOrderInvoicingState(tx as unknown as InvoicingStateClient, orderId)
     }

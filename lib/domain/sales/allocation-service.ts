@@ -3471,12 +3471,12 @@ export async function cancelSalesOrderFulfillmentState(
     where: { id: input.orderId },
     data: { ...(input.data ?? {}), status: 'CANCELLED' },
   })
-  // Nothing of a cancelled order can still ship, so a return case on it moves on in the same transaction.
-  await restageReturnCasesOfOrder(tx, input.orderId, { code: 'order_cancelled', now: new Date() })
-
   // Retire any still-pending SALES_INVOICE accounting work in the SAME transaction, so the real-time
   // sync drain cannot post an ACCREC invoice for this now-cancelled, never-shipped order (o3d-5rs).
   await cancelPendingSalesInvoiceSyncForOrder(tx, input.orderId, new Date())
+  // Nothing of a cancelled order can still ship, so a return case on it moves on in the same transaction. After the
+  // retirement above: an invoice that was never sent does not count as charged (returns/stage.ts).
+  await restageReturnCasesOfOrder(tx, input.orderId, { code: 'order_cancelled', now: new Date() })
 
   if (postedInvoiceAtCancel) {
     const orderRow = await tx.salesOrder.findUnique({

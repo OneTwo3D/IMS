@@ -12,7 +12,7 @@ import { readRefundGrossFromLines } from '@/lib/domain/returns/refund-gross'
 import { readRefundPayment } from '@/lib/domain/returns/refund-payment'
 import { readOwedCaseRests } from '@/lib/domain/returns/case-shop-payment-rest'
 import { readCaseShopPayments } from '@/lib/domain/returns/case-shop-payment-view'
-import { factsLineIds, neverShippingLineIds, readCasesAwaitingCancel, stageFactsOf, payableQty, unstoppedQty, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
+import { factsLineIds, neverShippingLineIds, readCasesAwaitingCancel, readStageFacts, payableQty, unstoppedQty, RETURN_CASE_FACTS_SELECT } from '@/lib/domain/returns/stage'
 import { businessDateYmd } from '@/lib/business-date'
 import { currencyMinorUnits } from '@/lib/domain/math/decimal'
 import { RETURN_STATE_LANGUAGES, type ReturnStateCode, type ReturnStateLanguage } from '@/lib/domain/returns/state-text'
@@ -30,7 +30,7 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
     include: {
       order: {
         select: {
-          id: true, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true, erasedAt: true,
+          id: true, status: true, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true, erasedAt: true,
           totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true, taxRatePercent: true, discountTaxSplit: true, pricesIncludeVat: true,
           shoppingLinks: { select: { id: true } },
           lines: { select: { id: true, sku: true, description: true, taxForeign: true, totalForeign: true, taxRateId: true, externalFeeItemId: true, wclcFeeKind: true } },
@@ -131,7 +131,7 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
 
   // What is still to be stopped and what a refund could still be asked for, from the same facts as the stage.
   const factsRow = await client.returnCase.findUniqueOrThrow({ where: { id: row.id }, select: RETURN_CASE_FACTS_SELECT })
-  const stageFacts = stageFactsOf(factsRow, await neverShippingLineIds(client, factsLineIds([factsRow])))
+  const stageFacts = await readStageFacts(client, factsRow, await neverShippingLineIds(client, factsLineIds([factsRow])))
   const active = stageFacts.decided && !stageFacts.rejected && !stageFacts.withdrawn
   const factOfLine = new Map(factsRow.lines.map((line, index) => [line.id, stageFacts.lines[index]!]))
   const toStop = !active ? [] : items.flatMap((item) => {
@@ -143,7 +143,8 @@ export async function readReturnCaseDetail(client: Prisma.TransactionClient, cas
   const unpaid = [...factOfLine.values()].filter((fact) => !fact.nothingToPay
     && fact.approvedQty.sub(fact.refundedQty).sub(fact.route === 'RETURN' ? fact.notArrivedQty : 0).gt(0)
     && (fact.unitsLeft === undefined || fact.route !== 'RETURN' || fact.moneyLeft !== false))
-  const refundable = active && !stageFacts.replaced && !stageFacts.notCharged && (unpaid.length > 0 || stageFacts.amountsOutstanding)
+  // IMS cannot refund a cancelled order (case-refund.ts).
+  const refundable = active && !stageFacts.replaced && row.order.status !== 'CANCELLED' && (unpaid.length > 0 || stageFacts.amountsOutstanding)
   /** Some returned units have not arrived and are not paid for: they can be paid before they do. */
   const goodsAwaited = unpaid.some((fact) => fact.route === 'RETURN' && fact.approvedQty.sub(fact.receivedQty).sub(fact.scrappedQty).sub(fact.notArrivedQty).gt(0))
 

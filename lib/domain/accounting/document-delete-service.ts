@@ -28,6 +28,7 @@ import { queueAccountingSyncTxWithOutcome } from '@/lib/accounting'
 import { getXeroSettings } from '@/lib/connectors/xero/settings'
 import { newDeleteSuffixToken, releasedDocumentNumber } from '@/lib/connectors/xero/document-delete'
 import { asRoutableAccountingConnector } from '@/lib/accounting/connector-provenance'
+import { restageReturnCasesOfOrder } from '@/lib/domain/returns/stage'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { recordTransitSubledgerMovement } from '@/lib/domain/accounting/transit-subledger-movement'
 import { DOCUMENT_DELETED_VOID_BASIS } from '@/lib/domain/accounting/accounting-event-void-basis'
@@ -481,6 +482,7 @@ export async function completeAccountingDocumentDeletion(externalDocumentId: str
           data: { withdrawnAt: new Date() },
         })
         unwound.invoicePdfsWithdrawn = withdrawn.count
+        await restageReturnCasesOfOrder(tx, order.id, { code: 'order_invoice_removed', now: new Date() }, { onlyIfChanged: true })
       }
       unwound.events = await voidDocumentEvents(tx, SALES_EVENT_TYPES, externalDocumentId, deletion.id)
     } else {

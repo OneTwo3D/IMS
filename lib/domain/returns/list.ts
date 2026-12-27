@@ -81,7 +81,7 @@ const ROW_SELECT = {
   id: true, number: true, kind: true, source: true, stage: true, outcome: true, receivedAt: true, decidedAt: true, rejectedAt: true, refundDueAt: true, openQuestion: true,
   order: {
     select: {
-      id: true, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true,
+      id: true, status: true, orderNumber: true, externalOrderNumber: true, customerId: true, customerName: true, currency: true,
       totalForeign: true, taxForeign: true, shippingForeign: true, discountAmount: true, taxRatePercent: true, discountTaxSplit: true, pricesIncludeVat: true,
     },
   },
@@ -128,6 +128,7 @@ export function caseWorkFacts(row: {
   stage: ReturnCaseStage; kind: ReturnCaseKind; outcome: ReturnCaseOutcome | null; receivedAt: Date; decidedAt: Date | null; refundDueAt: Date | null; openQuestion: string | null
   lines: ReadonlyArray<{ route: string | null; approvedQty: unknown; receivedQty: unknown; scrappedQty: unknown }>
   refunds: ReadonlyArray<{ paymentState: string | null; settledAt: Date | null; createdAt: Date }>
+  order?: { status: string }
 }): CaseWorkFacts {
   const back = row.lines.filter((line) => line.route === 'RETURN')
   const sum = (pick: (line: (typeof back)[number]) => unknown) => back.reduce((total, line) => total + Number(pick(line) ?? 0), 0)
@@ -145,6 +146,7 @@ export function caseWorkFacts(row: {
     expectedUnits: sum((line) => line.approvedQty),
     arrivedUnits: sum((line) => Number(line.receivedQty) + Number(line.scrappedQty)),
     openQuestion: row.openQuestion !== null,
+    orderCancelled: row.order?.status === 'CANCELLED',
   }
 }
 

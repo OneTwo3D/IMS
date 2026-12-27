@@ -80,6 +80,8 @@ export type CaseWorkFacts = {
   openQuestion: boolean
   /** A shop refund of the order waits for an answer on the case: paying now could pay twice. */
   shopQuestion?: boolean
+  /** The order is cancelled: IMS cannot make a refund for it, so a case that owes money is settled by hand. */
+  orderCancelled?: boolean
   /** The order was never charged and cancelling it closes the case (stage.ts). Its stage, and so who acts, stays. */
   cancelCloses?: boolean
 }
@@ -87,6 +89,8 @@ export type CaseWorkFacts = {
 export type NextStep = { who: NextStepWho | null; text: string }
 
 export const CANCEL_UNPAID_ORDER_STEP = 'This order was not paid. Cancel the order; the case then closes by itself.'
+
+export const CANCELLED_ORDER_STEP = 'The order is cancelled: pay the customer back by hand and correct it in the accounting system'
 
 export function returnCaseNextStep(facts: CaseWorkFacts): NextStep {
   if (facts.cancelCloses && (facts.stage === 'STOPPING' || facts.stage === 'REFUND_DUE')) {
@@ -105,7 +109,8 @@ export function returnCaseNextStep(facts: CaseWorkFacts): NextStep {
       }
     case 'REFUND_DUE':
       if (facts.shopQuestion) return { who: 'accounts', text: 'Answer the question about the WooCommerce refund' }
-      return { who: 'accounts', text: facts.unpaidRefundSince ? 'Pay the requested refund' : 'Refund the customer' }
+      if (facts.unpaidRefundSince) return { who: 'accounts', text: 'Pay the requested refund' }
+      return { who: 'accounts', text: facts.orderCancelled ? CANCELLED_ORDER_STEP : 'Refund the customer' }
     case 'CLOSED':
       return { who: null, text: 'Nothing to do' }
   }
