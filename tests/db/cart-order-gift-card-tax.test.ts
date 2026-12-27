@@ -1,0 +1,156 @@
+import assert from 'node:assert/strict'
+import test, { mock } from 'node:test'
+
+import type { BusinessIdFact } from '@/lib/domain/cart/quote/types'
+import type { DepsOptions } from '../helpers/cart-checkout-fixtures'
+import { completionShop } from '../helpers/cart-completion-world'
+
+/**
+ * A GIFT CARD SOLD IN THE WEBSHOP POSTS ON NO VAT, on its invoice and on every credit note, whatever the order's VAT treatment: from a basket through
+ * the real completion and the real refund to the queued rows, against a real database. GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
+ */
+const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
+if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
+  throw new Error('REQUIRE_DB_RETENTION_TESTS=1 but RUN_DB_RETENTION_TESTS is not 1, so every test in tests/db/cart-order-gift-card-tax.test.ts would have been skipped')
+}
+process.env.SETTINGS_ENCRYPTION_KEY ||= 'a'.repeat(64)
+
+mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {}, unstable_cache: (fn: unknown) => fn } })
+mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => {} } })
+
+const DUTY = { ok: true as const, value: { state: 'usable' as const, duty: '10.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: 'GBP' } }
+const dutyConfig = (ddpCountries: string[]) => ({ ddpCountries, includeHandling: false, transportMode: 'courier' as const, preferentialRates: false, exportCountry: 'GB' })
+
+type Line = { description: string; quantity: number; unitAmount: number; accountCode: string; taxType?: string; noTaxKind?: string; taxRateId?: string; taxRatePosted?: number }
+type Payload = Record<string, unknown> & { lines: Line[]; _euVatTreatment?: { route: string; schemePostingTaxType: string | null } }
+
+test('a gift card bought in the webshop posts on No VAT, invoice and credit note', { skip }, async (t) => {
+  const world = await completionShop()
+  const { shop, item } = world
+  const { db, basket, deps } = shop
+  const { startCheckout } = await import('@/lib/domain/cart/checkout/start')
+  const { payCheckout } = await import('@/lib/domain/cart/checkout/pay')
+  const { completeCheckout } = await import('@/lib/domain/cart/checkout/complete')
+  const { createRefund } = await import('@/app/actions/sales')
+  const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
+  const { predictedUntaxedTotal } = await import('@/lib/domain/accounting/eu-vat-treatment')
+  const { euCreditNoteSchemePostingRefusal, composeFinalBeforePost } = await import('@/lib/connectors/xero/scheme-posting-check')
+
+  const [, de] = shop.made.rates
+  await db.taxRate.update({ where: { id: shop.made.rates[0]! }, data: { accountingTaxType: 'OUTPUT2' } })
+  await db.taxRate.update({ where: { id: de! }, data: { reportingCategory: 'IOSS', schemePostingTaxType: 'ZERORATEDOUTPUT', accountingTaxType: 'OUTPUT2' } })
+  const creditSetting = await db.setting.findUnique({ where: { key: 'xero_sync_credit_note' } })
+  await db.setting.upsert({ where: { key: 'xero_sync_credit_note' }, create: { key: 'xero_sync_credit_note', value: 'draft' }, update: { value: 'draft' } })
+  t.after(async () => {
+    const orders = await world.orderIds()
+    const refunds = await db.salesOrderRefund.findMany({ where: { orderId: { in: orders } }, select: { id: true } })
+    await db.accountingSyncLog.deleteMany({ where: { referenceId: { in: refunds.map((r) => r.id) } } })
+    await db.accountingEvent.deleteMany({ where: { sourceEntityId: { in: refunds.map((r) => r.id) } } })
+    await db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId: { in: orders } } } })
+    await db.salesOrderRefund.deleteMany({ where: { orderId: { in: orders } } })
+    if (creditSetting) await db.setting.update({ where: { key: creditSetting.key }, data: { value: creditSetting.value } })
+    else await db.setting.deleteMany({ where: { key: 'xero_sync_credit_note' } })
+    await world.cleanUp()
+  })
+
+  type Spec = { country: string; ddp?: string[]; patch?: object; deps?: Partial<DepsOptions> }
+  async function ordered({ country, ddp = [], patch = {}, deps: over = {} }: Spec) {
+    const goods = await item('10.00', 1000)
+    const card = await item('25.00', 0, { taxCategory: 'ZERO' })
+    const address = { country, postcode: '10115', city: 'Town', line1: '1 Test Street' }
+    const cart = await basket([{ productId: goods.id, quantity: 2 }, { productId: card.id, quantity: 2 }], { shipTo: address, contact: { name: 'Zebediah Quillfeather', email: world.email(), phone: null }, ...patch })
+    const { quote } = await import('@/lib/domain/cart/quote/gather-facts')
+    const { cartToQuoteInput } = await import('@/lib/domain/cart/basket/service')
+    const now = new Date()
+    const using = deps({ overrides: { dutyConfig: dutyConfig(ddp), euFeeConfig: {}, duty: DUTY }, virtual: [card.id], ...over })
+    const priced = await quote(cartToQuoteInput(cart.view, now), using)
+    assert.equal(priced.status, 'complete', JSON.stringify(priced))
+    const started = await startCheckout({ cartId: cart.id, owner: cart.owner, expectedTotal: (priced as { amountDue: string }).amountDue, expectedCurrency: 'GBP', deps: using, now })
+    assert.ok(started.ok, JSON.stringify(started))
+    const provider = world.provider() as unknown as import('@/lib/domain/cart/providers/payment').PaymentProvider
+    const paid = await payCheckout({ checkoutId: started.checkout.id, owner: cart.owner, returnUrl: null, now: new Date(), provider })
+    assert.ok(paid.ok && paid.status === 'PAID', JSON.stringify(paid))
+    const completed = await completeCheckout(started.checkout.id, new Date(), { provider })
+    assert.ok(completed.ok, JSON.stringify(completed))
+    const order = await db.salesOrder.findUniqueOrThrow({ where: { id: completed.orderId }, include: { lines: true } })
+    const invoice = await db.accountingSyncLog.findFirstOrThrow({ where: { referenceId: order.id, type: 'SALES_INVOICE' } })
+    const lineOf = (productId: string) => order.lines.find((l) => l.productId === productId)!
+    return { order, invoice, payload: invoice.payload as unknown as Payload, goods: lineOf(goods.id), card: lineOf(card.id) }
+  }
+  type Ordered = Awaited<ReturnType<typeof ordered>>
+
+  /** The invoice as Xero confirmed it: a refund then reads its codes from the record. */
+  async function post(made: Ordered) {
+    const externalId = `inv-${made.order.id}`
+    await db.accountingSyncLog.update({ where: { id: made.invoice.id }, data: { status: 'SYNCED', externalTransactionId: externalId, syncedAt: new Date() } })
+    await db.salesOrder.update({ where: { id: made.order.id }, data: { accountingInvoiceId: externalId, accountingInvoiceConnector: 'xero' } })
+  }
+
+  const share = (line: Ordered['card'], qty: number) => ({
+    lineId: line.id, productId: line.productId, description: line.description ?? 'Line', qty,
+    totalBase: Number(line.totalBase) * qty / Number(line.qty), totalForeign: Number(line.totalForeign) * qty / Number(line.qty), lineKind: 'sale' as const,
+  })
+  async function refund(made: Ordered, lines: Parameters<typeof createRefund>[1], what: string) {
+    const before = await db.salesOrderRefund.findMany({ where: { orderId: made.order.id }, select: { id: true } })
+    const result = await createRefund(made.order.id, lines, what, undefined, { internalBypassToken: INTERNAL_ACTION_BYPASS })
+    assert.equal(result.success, true, `${what}: ${result.error}`)
+    const row = await db.salesOrderRefund.findFirstOrThrow({ where: { orderId: made.order.id, id: { notIn: before.map((r) => r.id) } }, select: { id: true } })
+    const note = await db.accountingSyncLog.findFirst({ where: { type: 'CREDIT_NOTE', referenceId: row.id }, select: { payload: true } })
+    assert.ok(note, `${what}: a credit note was queued (${result.warning})`)
+    return note.payload as unknown as Payload
+  }
+  const cardsOf = (payload: Payload) => payload.lines.filter((l) => l.noTaxKind === 'gift-card-no-tax')
+  const onNoVat = (payload: Payload, amounts: number[]) => {
+    assert.deepEqual(cardsOf(payload).map((l) => [l.quantity * l.unitAmount, l.accountCode, l.taxType, l.taxRateId]), amounts.map((a) => [a, '200', 'NONE', undefined]))
+  }
+
+  const business: Partial<Spec> = { patch: { customerType: 'business', vatNumber: 'DE123456789' }, deps: { businessId: { state: 'valid', identifier: { kind: 'vat_number', value: 'DE123456789' } } as BusinessIdFact } }
+  const cases: Array<[string, Spec, boolean]> = [
+    ['domestic, before the invoice is posted', { country: 'GB' }, false],
+    ['domestic', { country: 'GB' }, true],
+    ['export', { country: 'US' }, true],
+    ['EU IOSS', { country: 'DE' }, true],
+    ['EU business', { country: 'DE', ...business }, true],
+    ['EU business, before the invoice is posted', { country: 'DE', ...business }, false],
+  ]
+  for (const [name, spec, posted] of cases) {
+    await t.test(name, async () => {
+      const made = await ordered(spec)
+      const { order, payload } = made
+      // The invoice: the card on No VAT, every amount the order's.
+      onNoVat(payload, [50])
+      assert.equal(predictedUntaxedTotal(payload as never)!.plus(payload._euVatTreatment ? 0 : order.taxForeign.toString()).toFixed(2), order.totalForeign.toFixed(2))
+      const goodsType = payload.lines.find((l) => l.noTaxKind === undefined)!.taxType
+      assert.ok(goodsType && goodsType !== 'NONE', 'the goods keep their code')
+      if (posted) await post(made)
+
+      const cardOnly = await refund(made, [share(made.card, 1)], 'partial refund of the card')
+      onNoVat(cardOnly, [25])
+      assert.equal(cardOnly.lines.length, 1, 'no VAT line for a card')
+      assert.equal(cardOnly.lines[0]!.taxRatePosted, 0)
+      if (cardOnly._euVatTreatment) {
+        assert.equal(cardOnly._euVatTreatment.schemePostingTaxType, null)
+        assert.equal(await euCreditNoteSchemePostingRefusal(cardOnly), null)
+        assert.deepEqual(await composeFinalBeforePost(null, cardOnly, 'create')({} as never), { ok: true })
+      }
+
+      const goodsOnly = await refund(made, [share(made.goods, 1)], 'partial refund of the goods')
+      assert.deepEqual(cardsOf(goodsOnly), [])
+      assert.equal(goodsOnly.lines.find((l) => l.noTaxKind === undefined)!.taxType, goodsType)
+
+      const rest = await ordered(spec)
+      if (posted) await post(rest)
+      // EXPORT: the shipping of an export order with a gift card has no posting code of its own to reverse (an open point of the invoice, apart from the
+      // card's), so its whole refund is of the lines.
+      const shipping = spec.country === 'US' ? 0 : Number(rest.order.shippingBase)
+      const whole = await refund(rest, [
+        ...rest.order.lines.map((line) => share(line, Number(line.qty))),
+        ...(shipping > 0 ? [{ lineId: null, productId: null, description: 'Shipping refund', qty: 0, totalBase: shipping, totalForeign: Number(rest.order.shippingForeign), lineKind: 'shipping' as const }] : []),
+      ], 'whole refund')
+      onNoVat(whole, [50])
+      const net = predictedUntaxedTotal(whole as never)!
+      const unrefunded = spec.country === 'US' ? rest.order.shippingForeign.toString() : '0'
+      assert.equal(net.plus(whole._euVatTreatment ? 0 : rest.order.taxForeign.toString()).plus(unrefunded).toFixed(2), rest.order.totalForeign.toFixed(2), 'the credit note totals the order')
+    })
+  }
+})

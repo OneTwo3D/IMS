@@ -19,11 +19,12 @@ import { regimePolicyOf, type RegimePolicy } from '@/lib/domain/accounting/eu-va
 import { readEuVatRegimeMode, readGiftCardFlagCutIn } from '@/lib/connectors/woocommerce/sync/eu-vat-facts'
 import type { GiftCardCutIn } from '@/lib/domain/accounting/eu-vat-settings'
 import { predictedUntaxedTotal, storedLineKindOf } from '@/lib/domain/accounting/eu-vat-treatment'
+import { isStampedGiftCardLine } from '@/lib/domain/accounting/gift-card-lines'
 import type { AccountingEnqueueOutcome } from '@/lib/accounting'
 import { unstampedOrderIsScheme } from '@/lib/domain/sales/eu-vat-scheme-evidence'
 import { decideRefund182Hold } from '@/lib/domain/sales/refund-182-hold'
 import { priorRefundedTax } from '@/lib/domain/sales/refund-182-prior-tax'
-import { applyEuVatCreditNoteTreatment, eas182RefundFigures, persistedSchemeUntreatableRefusal, refund182HeldRefusal, noFrozenBasisRefusal, noInvoicedTypeRefusal, noStampRefusal, refundTaxAndTotal, reversalNotProvenRefusal, wholeOrderReversalFigures, invoiceToReverse, reversalAccountsDifference, EU_VAT_TREATMENT_PAYLOAD_KEY, type CreditNoteLineKind, type EuVatCreditNotePlan } from '@/lib/domain/accounting/eu-vat-credit-note'
+import { applyEuVatCreditNoteTreatment, eas182RefundFigures, persistedSchemeUntreatableRefusal, refund182HeldRefusal, noFrozenBasisRefusal, noInvoicedTypeRefusal, noStampRefusal, creditNoteTypedPositions, refundTaxAndTotal, reversalNotProvenRefusal, wholeOrderReversalFigures, invoiceToReverse, reversalAccountsDifference, EU_VAT_TREATMENT_PAYLOAD_KEY, type CreditNoteLineKind, type EuVatCreditNotePlan } from '@/lib/domain/accounting/eu-vat-credit-note'
 import { storedSchemePostingTypeProblem } from '@/lib/connectors/xero/scheme-posting-check'
 
 export type EuVatCreditNoteAccounts = { ioss: string | null; ddp: string | null; fee: string | null; rounding: string | null }
@@ -90,7 +91,7 @@ export async function treatCreditNotePayload(params: {
     db.salesOrder.findUnique({
       where: { id: params.orderId },
       select: {
-        currency: true, taxForeign: true, euVatRegime: true, euVatLineAccount: true, euVatRegimeStampedAt: true,
+        currency: true, taxForeign: true, euVatRegime: true, euVatLineAccount: true, euVatRegimeStampedAt: true, euVatRegimeBasis: true,
         lines: { select: { id: true, wclcFeeKind: true, productId: true, taxRateId: true, taxForeign: true, taxRate: { select: { reportingCategory: true, schemePostingTaxType: true } } } },
       },
     }),
@@ -135,14 +136,13 @@ export async function treatCreditNotePayload(params: {
     const refundLine = refundLineById.get(id)
     if (!refundLine) return { kind: 'refused', reason: `Credit note ${number}: a refund line could not be found to read its posting type. Nothing was queued.` }
     const orderLine = refundLine.salesOrderLineId === null ? undefined : orderLineById.get(refundLine.salesOrderLineId)
-    lineKinds.push(orderLine === undefined ? 'goods' : storedLineKindOf(orderLine))
+    lineKinds.push(orderLine === undefined ? 'goods' : isStampedGiftCardLine(order.euVatRegimeBasis, orderLine) ? 'gift-card' : storedLineKindOf(orderLine))
     linePostingTypes.push(refundLine.postingTaxType)
   }
 
   // The invoice's posting type was not recorded on a refund line (its stamp predates the type being kept): a person posts it, on a refused row.
-  // An untaxed fee is not on the scheme type (see applyEuVatCreditNoteTreatment): its snapshot is judged only when no other kind of line is there.
-  const typedPositions = lineKinds.map((kind, index) => (kind === 'untaxed-fee' ? -1 : index)).filter((index) => index >= 0)
-  const judged = typedPositions.length > 0 ? typedPositions : lineKinds.map((_, index) => index)
+  // A gift card is not on the scheme type and an untaxed fee is not either (see applyEuVatCreditNoteTreatment): the one's snapshot is never judged, the other's only when nothing else is there.
+  const judged = creditNoteTypedPositions(lineKinds)
   if (judged.some((index) => (linePostingTypes[index] ?? '').trim() === '')) return { kind: 'refused', reason: noInvoicedTypeRefusal(number), code: 'hand_post' }
 
   // THE FROZEN BASIS. Every figure below comes from the refund itself, snapshotted when it was created (each line's VAT rate and the refund's gross): never from a TaxRate or a setting read now, so a retry after a rate changed posts what the refund was. A refund with no frozen basis
@@ -159,7 +159,7 @@ export async function treatCreditNotePayload(params: {
     if (lineNet === null) return { kind: 'refused', reason: `Credit note ${number}: an amount on line ${index + 1} cannot be read. Nothing was queued.` }
     net = net.plus(lineNet)
     const rate = frozenRates[index]
-    if (rate !== null && rate !== undefined) pricedTax = pricedTax.plus(toDecimal(line.quantity).times(toDecimal(line.unitAmount)).times(toDecimal(rate)))
+    if (rate !== null && rate !== undefined && lineKinds[index] !== 'gift-card') pricedTax = pricedTax.plus(toDecimal(line.quantity).times(toDecimal(line.unitAmount)).times(toDecimal(rate)))
   }
 
   // The refund's own tax total, and the amount the document must total. A whole-order reversal (the payment poller's chargeback) reverses the order's whole collected VAT.

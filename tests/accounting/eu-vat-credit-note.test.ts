@@ -544,3 +544,18 @@ test('[credit note] the treatment re-freezes taxRatePosted at the rate the line 
   const goodsAndFees = result.payload.lines.filter((l) => l.noTaxKind !== 'eu-vat-recovery')
   assert.deepEqual(goodsAndFees.map((l) => l.taxRatePosted), [0, 0, 0])
 })
+
+test('[credit note] a gift card is on No VAT on its own account, and names no part of the one scheme type', () => {
+  const card = { description: 'Gift card', quantity: 1, unitAmount: 25, accountCode: '200', taxType: 'NONE', taxRateId: 'r0', taxRateBasis: 'sales_line' }
+  const both = applyEuVatCreditNoteTreatment(payload({ lines: [payload().lines[0]!, card] }), plan({ lineKinds: ['goods', 'gift-card'], linePostingTypes: ['TAX131', null], vatAmount: '19.00', refundTotal: '144.00' }))
+  assert.equal(both.ok, true, JSON.stringify(both))
+  if (!both.ok) return
+  assert.deepEqual(both.payload.lines[1], { description: 'Gift card', quantity: 1, unitAmount: 25, accountCode: '200', taxType: 'NONE', noTaxKind: 'gift-card-no-tax', taxRatePosted: 0 })
+  assert.equal(both.applied.schemePostingTaxType, 'TAX131')
+  // Cards alone name no scheme type, whatever their snapshot says, and still post.
+  const alone = applyEuVatCreditNoteTreatment(payload({ lines: [card] }), plan({ lineKinds: ['gift-card'], linePostingTypes: ['TAX131'], vatAmount: '0', refundTotal: '25.00' }))
+  assert.equal(alone.ok, true, JSON.stringify(alone))
+  if (!alone.ok) return
+  assert.equal(alone.applied.schemePostingTaxType, null)
+  assert.deepEqual(alone.payload.lines.map((l) => [l.taxType, l.noTaxKind]), [['NONE', 'gift-card-no-tax']])
+})

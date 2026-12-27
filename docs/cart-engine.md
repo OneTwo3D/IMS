@@ -714,6 +714,8 @@ The answer must be the quote's scheme: `eu_ioss` IOSS, `voec` VOEC, `eu_ddp` DDP
 
 Known differences: an `eu_ioss`, `voec` or `eu_ddp` order with no tax at all is stamped as the VAT rules say, with no scheme, so it stores no IOSS number and no delivery term of a scheme, as an imported order without tax does; its quote still says the scheme and the terms. A virtual product that is not a gift card is left out of the consignment's value by the quote and counted by the resolver, so a basket of goods and downloads that is over a limit only with the downloads cannot be checked out. Monaco has no rate of its own unless one is set up: the quote prices it on the French rate and the VAT rules refuse that (`rate_country_mismatch`), so its baskets are refused until Monaco has its own scheme rate. Whether a Norwegian business buyer should be charged VOEC VAT is open: it is charged today, like a private customer's.
 
+**Gift cards are on No VAT** on every webshop invoice and credit note, whatever the order's treatment, domestic and export included (kind `gift-card-no-tax`, on the line's own account). The order's lines carry no mark of it: the checkout stores the products sold as gift cards in the stamp's basis (`giftCardProductIds`), and the invoice (also an update of it, and Build again) reads them there. A credit note follows the invoice as posted, and where there is no usable record of one, the same stored list. A credit note of gift cards only names no scheme posting type and carries no VAT line. No amount changes.
+
 **Selling across a border** needs the set-up below; `CROSS_BORDER_INVOICING_READY` is true, so a basket of every treatment is checked out, and the webshop as a whole stays off (`cart_engine_enabled`).
 
 | Missing or wrong | Shopper | Staff |

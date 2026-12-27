@@ -3228,6 +3228,7 @@ async function queueRefundAccountingActions(input: {
             ? (settings.discountAccount || settings.salesAccount)
             : settings.salesAccount),
         ...(noVatFeeAccountOf(line) ? { noTaxKind: 'fee-no-tax' as const } : {}),
+        ...(line.lineId && postedCnCodes?.giftCardLineIds?.has(line.lineId) && creditNoteTaxTypeOf(line) === 'NONE' ? { noTaxKind: 'gift-card-no-tax' as const } : {}),
         // Post under the tax identity SNAPSHOTTED at refund creation (o3d-w00) — the rate the invoice
         // actually validated — instead of re-predicting it from the order default here, which mis-taxed
         // deactivated-rate/reverse-charge/mixed-rate refunds. Fall back to the old prediction only for

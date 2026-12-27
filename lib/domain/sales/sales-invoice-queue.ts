@@ -23,7 +23,7 @@ import { EU_VAT_TREATMENT_PAYLOAD_KEY, isStoredUntaxedFee, type TreatablePayload
 import { currentRegimePolicy } from '@/lib/domain/accounting/eu-vat-regime-policy'
 import type { StoredEuVatRegimeBasis } from '@/lib/domain/accounting/eu-vat-regime-stamp'
 import { hasImportedWooLink } from '@/lib/domain/sales/imported-woo-link'
-import { treatStampedOrderInvoice, stampedInvoiceIsBuiltAsItStands } from '@/lib/domain/sales/stamped-order-treatment'
+import { treatStampedOrderInvoice, stampedInvoiceIsBuiltAsItStands, withStampedGiftCards } from '@/lib/domain/sales/stamped-order-treatment'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { usableStoredFxRate } from '@/lib/currencies/stored-document-rate'
 import { loadExportOrderZeroRate } from '@/lib/tax/export-order-zero-rate'
@@ -37,6 +37,7 @@ import { parseRetiredCodes, RETIRED_CODES_SETTING, validLiveCodes } from '@/lib/
 import { postedCodesAmbiguityRefusal, postedDiscountTaxType, postedHeaderDiscountTaxType, postedLineTaxType, readPostedInvoiceRecord, updateLineTaxType, postedShippingTaxType } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { discountSplitEntryTaxType, discountSplitTaxCodeRefusal, invoiceDiscountParts, parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split'
 import { resolveSalesInvoiceNumberForPost } from '@/lib/domain/accounting/sales-invoice-number'
+import { isStampedGiftCardLine } from '@/lib/domain/accounting/gift-card-lines'
 import { queueSalesInvoiceUpdateForExistingAccountingInvoice } from '@/lib/domain/sales/sales-invoice-update-sync'
 import { Prisma } from '@/app/generated/prisma/client'
 import { roundDecimalNumber } from '@/lib/domain/sales/sales-order-write-model'
@@ -210,7 +211,7 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
     }
   }
   // A record that names no line's rate (an older WooCommerce invoice, a scheme-retyped one) cannot keep any line's code: flagged like a missing record, though the update still builds.
-  if (posted && posted.lineCodeByRateId.size === 0 && so.lines.some((l) => l.taxRateId)) postedFallbackReason = 'record-names-no-line-rates'
+  if (posted && posted.lineCodeByRateId.size === 0 && so.lines.some((l) => l.taxRateId && !isStampedGiftCardLine(so.euVatRegimeBasis, l))) postedFallbackReason = 'record-names-no-line-rates'
   const postedAmbiguity = postedCodesAmbiguityRefusal(posted, [...so.lines.map((l) => l.taxRateId), ...(storedDiscountSplit ?? []).map((entry) => entry.taxRateId)])
   if (postedAmbiguity) throw new SalesInvoicePostedCodesAmbiguousError(postedAmbiguity, so.currency)
   const discountPartsOrNull = discountSplit
@@ -411,8 +412,10 @@ export async function queueSalesInvoiceForOrder(id: string, options?: { checkOnl
   const stampedHere = so.euVatRegimeStampedAt && !hasImportedWooLink(so.shoppingLinks)
     ? { stamp: { regime: so.euVatRegime, vatAccount: so.euVatLineAccount, stampedAt: so.euVatRegimeStampedAt }, basis: so.euVatRegimeBasis as unknown as StoredEuVatRegimeBasis | null, lines: so.lines, orderTax: String(so.taxForeign) }
     : null
-  // A domestic sale with no landed-cost fee is queued as it was built, and nothing more is read for it.
-  if (stampedHere && !stampedInvoiceIsBuiltAsItStands(stampedHere)) {
+  // A domestic sale with no landed-cost fee is queued as it was built, its gift cards on No VAT, and nothing more is read for it.
+  if (stampedHere && stampedInvoiceIsBuiltAsItStands(stampedHere)) {
+    document = withStampedGiftCards(payload as unknown as TreatablePayload, stampedHere) as unknown as typeof payload
+  } else if (stampedHere) {
     const { basis } = stampedHere
     const postingType = so.euVatRegime ? basis?.scheme?.schemePostingTaxType : undefined
     const { storedSchemePostingTypeProblem } = await import('@/lib/connectors/xero/scheme-posting-check')

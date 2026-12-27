@@ -307,3 +307,16 @@ test('a marked fee that carries VAT outside a scheme is refused by the check tha
   const payload = { currency: 'GBP', lines: [{ ...goods, quantity: 1 }, { description: 'Handling', quantity: 1, unitAmount: 3, accountCode: '200', taxType: 'OUTPUT2' }] }
   assert.equal(refused(treatStampedOrderInvoice(args({ stamp: stamp(null, null), basis: skip(false), lines, payload, orderTotal: '16.57', orderTax: '4.37' }))).missing, 'taxed_fee')
 })
+
+test('a gift card of a stamped order goes on No VAT, also where nothing else of the treatment applies (domestic, export)', () => {
+  const card = { ...goods, description: 'Gift card', quantity: 1, unitAmount: 25 }
+  const basis = { ...skip(false), giftCardProductIds: ['p-card'] }
+  const over = {
+    stamp: stamp(null, null), basis, lines: [goodsLine, { productId: 'p-card', taxRateId: 'r0', taxForeign: '0.0000', wclcFeeKind: null }],
+    payload: { currency: 'GBP', lines: [{ ...goods }, { ...card }] },
+  }
+  assert.equal(stampedInvoiceIsBuiltAsItStands(args(over)), true)
+  const payload = treated(treatStampedOrderInvoice(args(over)))
+  assert.deepEqual(payload.lines, [goods, { itemCode: 'SKU1', description: 'Gift card', quantity: 1, unitAmount: 25, accountCode: '200', taxType: 'NONE', noTaxKind: 'gift-card-no-tax' }])
+  assert.equal(EU_VAT_TREATMENT_PAYLOAD_KEY in payload, false, 'no setting is read for it, so no marker')
+})

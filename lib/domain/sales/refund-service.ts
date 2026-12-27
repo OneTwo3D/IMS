@@ -62,7 +62,7 @@ import { orderDiscountReversal, refundableBase, refundableNet } from '@/lib/doma
 import { discountSplitEntryTaxType, parseDiscountTaxSplit } from '@/lib/domain/sales/discount-tax-split'
 import { refreshedDiscountSplit } from '@/lib/domain/sales/discount-tax-split-codes'
 import { couponShapeUnresolvedRefusal, resolveOrderCouponShape } from '@/lib/domain/accounting/coupon-discount-shape'
-import { postedAwareRateIndex, postedCodesAmbiguityRefusal, postedDiscountTaxType, postedHeaderDiscountTaxType, postedShippingTaxType, postedTaxTypeByLineId, readPostedInvoiceRecord, readPostedInvoiceTaxCodes } from '@/lib/domain/sales/posted-invoice-tax-codes'
+import { postedAwareRateIndex, postedCodesAmbiguityRefusal, postedDiscountTaxType, postedHeaderDiscountTaxType, postedShippingTaxType, postedTaxTypeByLineId, readPostedInvoiceRecord, readPostedInvoiceTaxCodes, withGiftCardLines } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { planSplitDiscountReversal } from '@/lib/domain/sales/discount-tax-split-plan'
 import { hasImportedWooLink, type ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { storedAmountsIncludeVat } from '@/lib/domain/sales/sales-order-vat-basis'
@@ -5562,7 +5562,7 @@ export async function createSalesOrderRefund(
     // THE CODES THE ORDER'S POSTED INVOICE WAS SENT WITH (null: no posted invoice, or no readable record of it, and then every derivation below reads the rates' current codes, as before). Owner ruling: after posting, a refund
     // reverses the invoice's goods lines and discount on the codes it posted with; a rate remapped since only affects invoices not yet posted.
     const postedInvoiceRecord = await readPostedInvoiceRecord(tx, so.id, so.accountingInvoiceId, { reverseChargeSalesTaxType: input.accountingSettings?.reverseChargeSalesTaxType })
-    const postedInvoiceCodes = postedInvoiceRecord.codes
+    const postedInvoiceCodes = await withGiftCardLines(tx, so.id, postedInvoiceRecord.codes)
     const postedCodeByLineId = postedTaxTypeByLineId(so.lines, postedInvoiceCodes)
     // The shipping line and the single (header-rate) discount line were posted on the order default rate's code as it was THEN, which the record states when it names the rate it was read from; else the current default.
     // Before the invoice has posted, an export with no order VAT takes the code the invoice will (lib/tax/export-order-zero-rate.ts).
@@ -5794,7 +5794,7 @@ export async function createSalesOrderRefund(
     const reverseChargedLineCount = so.lines.filter((line) => line.taxRate?.reverseCharge).length
     const orderHasReverseCharge = reverseChargedLineCount > 0
     const reverseChargeSwapUnavailable = orderHasReverseCharge && !reverseChargeSalesTaxType
-    const orderEffectiveTaxTypes = new Set(so.lines.map((line) => resolveSalesLineTaxType({
+    const orderEffectiveTaxTypes = new Set(so.lines.map((line) => postedInvoiceCodes?.giftCardLineIds?.has(line.id) ? 'NONE' : resolveSalesLineTaxType({
       baseTaxType: line.taxRate?.accountingTaxType ?? null,
       reverseCharge: line.taxRate?.reverseCharge,
       reverseChargeSalesTaxType,

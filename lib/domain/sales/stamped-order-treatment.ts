@@ -15,6 +15,7 @@ import {
   applyEuVatTreatment, DESTINATION_LABEL, EU_VAT_TREATMENT_PAYLOAD_KEY, predictedUntaxedTotal, storedLineKindOf,
   type EuVatTreatmentAccounts, type EuVatTreatmentRoute, type TreatablePayload,
 } from '@/lib/domain/accounting/eu-vat-treatment'
+import { isStampedGiftCardLine } from '@/lib/domain/accounting/gift-card-lines'
 import { currencyMinorUnits, roundMoney, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 
 /** What the order stores about one of its lines, in the payload's line order. */
@@ -129,7 +130,25 @@ function atSentUnitPrices<P extends TreatablePayload>(payload: P, orderTotal: st
 }
 
 /**
- * IS THE INVOICE OF THIS STAMPED ORDER POSTED EXACTLY AS IT WAS BUILT? Yes for an order outside a scheme, not a business sale and with no landed-cost fee: nothing of the
+ * THE GIFT CARDS OF THE ORDER ON NO VAT, whatever its route: line for line with the order's lines. A line so marked is left alone by the rest of the treatment.
+ * Amounts are untouched, and the rate binding goes with the code it bound.
+ */
+export function withStampedGiftCards<P extends TreatablePayload>(payload: P, args: Pick<StampedOrderTreatmentArgs<P>, 'basis' | 'lines'>): P {
+  if (!args.lines.some((line) => isStampedGiftCardLine(args.basis, line))) return payload
+  return {
+    ...payload,
+    lines: payload.lines.map((line, index) => {
+      const stored = args.lines[index]
+      if (!stored || !isStampedGiftCardLine(args.basis, stored)) return line
+      const card = { ...line, taxType: 'NONE', noTaxKind: 'gift-card-no-tax' as const }
+      for (const key of ['taxRateId', 'taxRateBasis', 'postedFromRateId', 'postedFromRateBasis']) delete (card as Record<string, unknown>)[key]
+      return card
+    }),
+  }
+}
+
+/**
+ * IS THE INVOICE OF THIS STAMPED ORDER POSTED EXACTLY AS IT WAS BUILT (its gift cards apart, `withStampedGiftCards`)? Yes for an order outside a scheme, not a business sale and with no landed-cost fee: nothing of the
  * treatment applies to it, so no setting, posting type or regime policy is read for it. Anything that cannot be read is no, and `treatStampedOrderInvoice` says why.
  */
 export function stampedInvoiceIsBuiltAsItStands(args: Pick<StampedOrderTreatmentArgs<TreatablePayload>, 'stamp' | 'basis' | 'lines' | 'orderTax'>): boolean {
@@ -172,7 +191,9 @@ function storedRoute<P extends TreatablePayload>(args: StampedOrderTreatmentArgs
 
 export function treatStampedOrderInvoice<P extends TreatablePayload>(args: StampedOrderTreatmentArgs<P>): StampedOrderTreatment<P> {
   const { stamp, lines } = args
-  if (stamp === null || stampedInvoiceIsBuiltAsItStands(args)) return { kind: 'untouched' }
+  if (stamp === null) return { kind: 'untouched' }
+  const built = withStampedGiftCards(args.payload, args)
+  if (stampedInvoiceIsBuiltAsItStands(args)) return built === args.payload ? { kind: 'untouched' } : { kind: 'treated', payload: built }
   const stored = storedRoute(args, stamp)
   if (!('route' in stored)) return stored
   const route = stored.route
@@ -181,12 +202,10 @@ export function treatStampedOrderInvoice<P extends TreatablePayload>(args: Stamp
   const taxedFee = lines.some((line, index) => lineKinds[index] === 'marked-fee' && amount(line.taxForeign ?? 0)?.isZero() !== true)
   const feeProblem = treatmentSetupProblem({ connector: args.connector, scheme: null, markedFees, taxedFee: route.kind !== 'scheme' && taxedFee, rounding: false, accounts: args.accounts, postingTypeProblem: null })
   if (feeProblem) return { kind: 'refused', ...feeProblem }
-  const giftCards = new Set(args.basis!.giftCardProductIds ?? [])
-  const apply = (roundingAccount: string | null) => applyEuVatTreatment(args.payload, {
+  const apply = (roundingAccount: string | null) => applyEuVatTreatment(built, {
     route, lineKinds, feeAccount: args.accounts.fee, roundingAccount, orderTotal: args.orderTotal,
     lineTax: lines.map((line) => String(line.taxForeign ?? 0)),
     schemePostingTypeProblem: route.kind === 'scheme' ? args.schemePostingTypeProblem : null,
-    operatorGiftCardLines: lines.map((line) => line.productId !== null && giftCards.has(line.productId) && amount(line.taxForeign)?.isZero() === true),
   })
   const treated = apply(args.accounts.rounding)
   if (!treated.ok) {

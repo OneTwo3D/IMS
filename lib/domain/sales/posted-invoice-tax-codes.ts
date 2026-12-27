@@ -19,6 +19,7 @@ import type { db } from '@/lib/db'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { ACCOUNTING_PAYLOAD_CONNECTION_KEY } from '@/lib/connectors/accounting-connection-provenance'
 import { ledgerStanding, NAMES_A_DOCUMENT_WHERE, PROVEN_LEDGER_FACT_WHERE } from '@/lib/domain/accounting/ledger-standing'
+import { isStampedGiftCardLine } from '@/lib/domain/accounting/gift-card-lines'
 import { COUPON_DISCOUNT_PAYLOAD_KEY, payloadHasCouponDiscountShape } from '@/lib/domain/accounting/coupon-discount-shape'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { toDecimal } from '@/lib/domain/math/decimal'
@@ -125,6 +126,10 @@ export type PostedInvoiceTaxCodes = {
   ratesByCode: ReadonlyMap<string, ReadonlySet<string>>
   /** The fee lines the invoice posted as No VAT (`fee-no-tax` on NONE): the account each went to and its amount at two places (`postedNoVatFeeAccounts`). */
   noVatFeeLines: ReadonlyArray<{ accountCode: string; amount: string }>
+  /** True when the posted invoice carried a gift card as No VAT (`gift-card-no-tax` on NONE). */
+  giftCardsOnNoVat: boolean
+  /** The webshop order's gift card lines, to be credited as No VAT (`withGiftCardLines`). Absent from the pure parse. */
+  giftCardLineIds?: ReadonlySet<string>
   /** True when the posted invoice carried its coupon discount on the discount account (lib/domain/accounting/coupon-discount-shape.ts). A credit note against it is refused until credit notes know that shape. */
   couponDiscountToAccount?: boolean
   /** Rates the record gives two different codes (in its goods lines or its discount parts): never guessed, and a refund of such a rate is refused (`postedCodesAmbiguityRefusal`). */
@@ -246,6 +251,7 @@ export function postedTaxCodesFromPayload(payload: unknown): PostedInvoiceTaxCod
     ratesByCode: new Map(),
     ambiguousRateIds,
     noVatFeeLines: noVatFeeLinesOf(record.lines),
+    giftCardsOnNoVat: record.lines.some((line) => (line as { noTaxKind?: unknown } | null)?.noTaxKind === 'gift-card-no-tax' && (line as { taxType?: unknown }).taxType === NO_VAT),
     ...(payloadHasCouponDiscountShape(record) ? { couponDiscountToAccount: true } : {}),
   }
 }
@@ -276,12 +282,30 @@ export type PostedRecordReadOptions = {
 }
 
 export async function readPostedInvoiceTaxCodes(
-  client: Pick<typeof db, 'accountingSyncLog' | 'taxRate'>,
+  client: Pick<typeof db, 'accountingSyncLog' | 'taxRate' | 'salesOrder'>,
   orderId: string,
   accountingInvoiceId: string | null | undefined,
   options: PostedRecordReadOptions = {},
 ): Promise<PostedInvoiceTaxCodes | null> {
-  return (await readPostedInvoiceRecord(client, orderId, accountingInvoiceId, options)).codes
+  return withGiftCardLines(client, orderId, (await readPostedInvoiceRecord(client, orderId, accountingInvoiceId, options)).codes)
+}
+
+/**
+ * A WEBSHOP ORDER'S GIFT CARDS ARE CREDITED AS NO VAT, whatever rate their lines name (lib/domain/accounting/gift-card-lines.ts). A posted invoice that carried them so says
+ * the same; one that did not is followed as posted. With no usable record of an invoice (not posted yet, say) the order's own stamp answers, and the record returned holds that alone.
+ * `codes` is what the invoice's record says, or null.
+ */
+export async function withGiftCardLines(
+  client: Pick<typeof db, 'salesOrder'>,
+  orderId: string,
+  codes: PostedInvoiceTaxCodes | null,
+): Promise<PostedInvoiceTaxCodes | null> {
+  if (codes && !codes.giftCardsOnNoVat) return codes
+  const order = await client.salesOrder.findUnique({ where: { id: orderId }, select: { euVatRegimeBasis: true, lines: { select: { id: true, productId: true, taxForeign: true } } } })
+  const ids = new Set((order?.lines ?? []).filter((line) => isStampedGiftCardLine(order!.euVatRegimeBasis, line)).map((line) => line.id))
+  if (ids.size === 0) return codes
+  const base = codes ?? postedTaxCodesFromPayload({ lines: [] })!
+  return { ...base, giftCardLineIds: ids, ratesByCode: new Map([...base.ratesByCode, [NO_VAT, new Set(['0'])]]) }
 }
 
 /**
@@ -397,14 +421,14 @@ export function postedShippingTaxType(posted: PostedInvoiceTaxCodes | null, curr
   return posted.shippingCode
 }
 
-/** lineId -> the code that order line was posted on: every line whose rate the posted record states, and every fee it posted as No VAT. Any other line is absent (its code is derived as before). */
+/** lineId -> the code that order line was posted on: every line whose rate the posted record states, every gift card and every fee it posted as No VAT. Any other line is absent (its code is derived as before). */
 export function postedTaxTypeByLineId(
   lines: ReadonlyArray<PostedFeeOrderLine>,
   posted: PostedInvoiceTaxCodes | null,
 ): Map<string, string> {
   const out = new Map<string, string>([...postedNoVatFeeAccounts(lines, posted).keys()].map((id) => [id, NO_VAT]))
   for (const line of lines) {
-    const code = postedLineTaxType(posted, line.taxRateId)
+    const code = posted?.giftCardLineIds?.has(line.id) ? NO_VAT : postedLineTaxType(posted, line.taxRateId)
     if (code) out.set(line.id, code)
   }
   return out
