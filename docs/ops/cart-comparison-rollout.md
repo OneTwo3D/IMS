@@ -16,7 +16,7 @@ for the shop yet, one is made and later revoked. Nothing else in this runbook ch
 |---|---|
 | The IMS is in full use and the owner has said to start | The owner's word |
 | The installation that will run the comparison imports the shop's orders, and holds its products (with shop links, counted in step 2; GBP prices, weights, sizes, HS codes, countries of origin), its VAT rates and current exchange rates | Open a few recent orders and their products |
-| The owner agrees to the Dutify budget: 25 calls a day on one installation, for its comparison run and test quotes together; administrators are told above 100 live calls a day (live checkout is not built and would not be cut off) | The owner's word |
+| The owner agrees to the Dutify budget: 25 calls a day on one installation, for its comparison run and test quotes together; administrators are told above 100 calls a day for webshop baskets, which are not cut off (see the [checkout rollout](cart-checkout-rollout.md)) | The owner's word |
 | Calcurates: the account setting that blocks rates after an unusual number of requests is off | Read it in Calcurates |
 | The Calcurates website key and the Dutify API key are to hand in the password store | Do **not** generate a new Calcurates key: it replaces the old one and the shop stops quoting shipping |
 | The plugin versions on the shop have been read again, and the duty plugin's and the free shipping settings with them | The engine's duty fees follow duty plugin 1.1.9 |
@@ -209,7 +209,7 @@ Optional. Leave them unless there is a reason:
 | `cart_shipping_daily_call_budget` | 50 Calcurates calls a UTC day; 0 stops them |
 | `cart_duty_timeout_ms` | 8000 (milliseconds) |
 | `cart_duty_daily_call_budget` | 25 Dutify calls a UTC day; 0 stops them |
-| `cart_duty_live_alert_calls` | 100 (live checkout only, which is not built) |
+| `cart_duty_live_alert_calls` | 100 (webshop baskets only) |
 | `calcurates_base_url` | `https://api.calcurates.com`. No screen or command sets it; leave it unset |
 
 `cart_comparison_started_at` is not entered by hand: the first LIVE run writes it.

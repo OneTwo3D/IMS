@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The webshop's way into the IMS, under `/api/shop/v1/`: it creates and changes baskets, asks what one costs, and checks one out into a sales order. The IMS does all the arithmetic (see `cart-engine.md`); the shop shows what it is answered and works out no price of its own. The only payment provider so far is a test provider that takes no money, and only baskets sent within the home country or exported delivered duty unpaid can be checked out.
+The webshop's way into the IMS, under `/api/shop/v1/`: it creates and changes baskets, asks what one costs, and checks one out into a sales order. The IMS does all the arithmetic (see `cart-engine.md`); the shop shows what it is answered and works out no price of its own. The only payment provider so far is a test provider that takes no money.
 
 ## The switch
 
